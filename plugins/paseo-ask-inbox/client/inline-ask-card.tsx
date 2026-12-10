@@ -1,0 +1,685 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import type {
+  PluginChatFooterItemProps,
+  PluginTimelineItemProps,
+} from "@getpaseo/plugin/client";
+import { useAgent } from "@getpaseo/plugin/client";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import {
+  PENDING_CARD_METADATA_KEY,
+  parsePendingCardMetadata,
+  type AskCardData,
+} from "../shared/ask-card";
+import { buildStructuredCardFingerprint } from "../shared/drafts";
+import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
+import { formatAnswerText } from "../shared/question-parser";
+import type { InboxAnswerDraft } from "../shared/types";
+import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
+import { NativeDeviceDraftBridge } from "./native-draft-bridge";
+import { QuestionAnswerInput } from "./question-answer-input";
+import { useQuestionDeck } from "./use-question-deck";
+
+let chatFooterActiveCount = 0;
+
+export function registerChatFooterAskCardActive(): () => void {
+  chatFooterActiveCount += 1;
+  return () => {
+    chatFooterActiveCount = Math.max(0, chatFooterActiveCount - 1);
+  };
+}
+
+export function ChatFooterAskCard({
+  agentId,
+  theme,
+  host,
+  layout,
+}: PluginChatFooterItemProps) {
+  const snapshot = useAgent(agentId, (entry) => ({
+    status: entry.status,
+    pendingRaw: entry.metadata?.[PENDING_CARD_METADATA_KEY] ?? null,
+  }));
+  const pendingCard = useMemo(
+    () => parsePendingCardMetadata(snapshot?.pendingRaw),
+    [snapshot?.pendingRaw],
+  );
+
+  if (!snapshot || !pendingCard) return null;
+  if (snapshot.status === "running" || snapshot.status === "initializing") return null;
+
+  return (
+    <InlineQuestion
+      key={pendingCard.cardId}
+      agentId={agentId}
+      hostId={host.id}
+      data={pendingCard}
+      theme={theme}
+      compact={layout.compact}
+      hideSettled
+    />
+  );
+}
+
+export function InlineAskCard(props: PluginTimelineItemProps<AskCardData>) {
+  if (props.item.data.reason === "relocated") return null;
+  // When native addChatFooterItem is active, it owns all pending cards;
+  // keep timeline renderer strictly for already-settled historical cards.
+  if (chatFooterActiveCount > 0 && props.item.data.status === "pending") return null;
+  return (
+    <InlineQuestion
+      key={props.item.data.cardId}
+      agentId={props.agentId}
+      hostId={props.host.id}
+      data={props.item.data}
+      theme={props.theme}
+      compact={props.layout.compact}
+      hideSettled={false}
+    />
+  );
+}
+
+interface InlineQuestionProps {
+  agentId: string;
+  hostId: string;
+  data: AskCardData;
+  theme: PluginTheme;
+  compact: boolean;
+  hideSettled: boolean;
+}
+
+function InlineQuestion({
+  agentId,
+  hostId,
+  data,
+  theme,
+  compact,
+  hideSettled,
+}: InlineQuestionProps) {
+  const colors = theme.colors;
+  const toast = useToast();
+
+  const [sending, setSending] = useState(false);
+  const [dismissing, setDismissing] = useState(false);
+  const [localSettled, setLocalSettled] = useState<{
+    status: "answered" | "dismissed" | "stale";
+    answeredText?: string;
+  } | null>(null);
+  const [expandedSettled, setExpandedSettled] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const sendingRef = useRef(false);
+  useEffect(() => {
+    if (data.status !== "pending") setLocalSettled(null);
+  }, [data.status]);
+  const effectiveStatus = data.status === "pending" ? localSettled?.status ?? data.status : data.status;
+  const effectiveAnswer = data.answeredText ?? localSettled?.answeredText ?? "";
+
+  const isDeck = data.questions.length > 1;
+  const cardFingerprint = buildStructuredCardFingerprint(hostId, agentId, data.cardId);
+  const deck = useQuestionDeck(
+    {
+      fingerprint: cardFingerprint,
+      serverId: hostId,
+      agentId,
+    },
+    data.questions,
+    sending || dismissing,
+    submitDraft,
+    () => setErrorText(null),
+  );
+  const { draft, index: safeIndex, holdBeforeSend, supportsQuickAutoSend, answeredCount, skippedCount } = deck;
+  const currentQuestion = data.questions[safeIndex]!;
+  const fillRecLabel = answeredCount + skippedCount === 0 ? "全选推荐" : "其余按推荐";
+
+  const previewText = useMemo(
+    () => formatAnswerText(data.questions, draft, { includeOptionLabels: true }).replace(/\n+/g, " · "),
+    [data.questions, draft],
+  );
+
+  if (data.reason === "relocated") return null;
+
+  if (effectiveStatus !== "pending") {
+    if (hideSettled) return null;
+    const statusLabel =
+      effectiveStatus === "answered"
+        ? "已回复"
+        : effectiveStatus === "superseded"
+          ? data.reason === "replacement" ? "已被新问题替换" : "已通过对话回复"
+          : effectiveStatus === "stale" ? "此题已处理" : "已忽略";
+    const statusIcon =
+      effectiveStatus === "dismissed" ? "MinusCircle" : "CheckCircle2";
+    const statusColor =
+      effectiveStatus === "dismissed" ? colors.foregroundMuted : colors.statusSuccess;
+
+    return (
+      <View
+        style={{
+          marginVertical: 6,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface1,
+          overflow: "hidden",
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: expandedSettled }}
+          onPress={() => setExpandedSettled((prev) => !prev)}
+          style={({ pressed }) => ({
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            backgroundColor: pressed ? colors.surface2 : "transparent",
+          })}
+        >
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <Icon name={statusIcon} size={16} color={statusColor} />
+            <Text style={{ color: statusColor, fontSize: 13, fontWeight: "600" }}>
+              {statusLabel}
+            </Text>
+            {effectiveAnswer ? (
+              <Text
+                numberOfLines={1}
+                style={{ flex: 1, color: colors.foreground, fontSize: 14, fontWeight: "500" }}
+              >
+                {effectiveAnswer.replace(/\n+/g, " · ")}
+              </Text>
+            ) : (
+              <Text
+                numberOfLines={1}
+                style={{ flex: 1, color: colors.foregroundMuted, fontSize: 13 }}
+              >
+                {data.questions[0]?.title ?? data.summary ?? ""}
+              </Text>
+            )}
+          </View>
+          <Icon
+            name={expandedSettled ? "ChevronUp" : "ChevronDown"}
+            size={15}
+            color={colors.foregroundMuted}
+          />
+        </Pressable>
+
+        {expandedSettled ? (
+          <View
+            style={{
+              paddingHorizontal: 14,
+              paddingBottom: 12,
+              paddingTop: 8,
+              borderTopWidth: 1,
+              borderTopColor: colors.border,
+              gap: 10,
+            }}
+          >
+            {data.questions.map((q) => (
+              <View key={q.id} style={{ gap: 4 }}>
+                <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                  {data.questions.length > 1 ? `${q.number}. ` : ""}
+                  {q.title}
+                </Text>
+                {q.options.map((opt) => (
+                  <Text
+                    key={opt.letter}
+                    style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 }}
+                  >
+                    {opt.letter}. {opt.label}
+                    {opt.recommended && !/推荐|recommended/i.test(opt.label) ? "（推荐）" : ""}
+                    {opt.description ? `：${opt.description}` : ""}
+                  </Text>
+                ))}
+              </View>
+            ))}
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
+  async function submitDraft(targetDraft: InboxAnswerDraft) {
+    if (sendingRef.current || dismissing) return;
+    sendingRef.current = true;
+    setSending(true);
+    setErrorText(null);
+    try {
+      const result = await submitInlineAskCardAnswer({
+        serverId: hostId,
+        agentId,
+        cardData: data,
+        draft: targetDraft,
+      });
+      if (result.status === "stale") {
+        toast.show(result.message ?? "该对话已更新", { variant: "info" });
+        setLocalSettled({ status: "stale" });
+        return;
+      }
+      setLocalSettled({ status: "answered", answeredText: result.answerText });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "发送失败";
+      setErrorText(message);
+      toast.error(message);
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  }
+
+  const handleDismiss = async () => {
+    if (sendingRef.current || dismissing) return;
+    setDismissing(true);
+    try {
+      const status = await dismissInlineAskCard({ serverId: hostId, agentId, cardData: data });
+      setLocalSettled({ status });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "操作失败");
+    } finally {
+      setDismissing(false);
+    }
+  };
+
+  const selection = answerFor(draft, currentQuestion);
+
+  return (
+    <View
+      style={{
+        marginVertical: 8,
+        borderRadius: 14,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+        padding: compact ? 14 : 16,
+        gap: 12,
+      }}
+    >
+      <NativeDeviceDraftBridge />
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: 4,
+              backgroundColor: colors.accent,
+            }}
+          />
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+            {isDeck
+              ? skippedCount > 0
+                ? `待确认 · 已答 ${answeredCount} · 跳过 ${skippedCount} / ${data.questions.length}`
+                : `待确认 · ${answeredCount}/${data.questions.length} 题`
+              : "待你选择"}
+          </Text>
+          {currentQuestion.multiSelect ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>· 可多选</Text>
+          ) : null}
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {isDeck && deck.recommendedRemaining > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${fillRecLabel}（仅填入预览，不自动发送）`}
+              disabled={sending || dismissing}
+              {...deck.fillRecommendedButtonProps}
+              style={({ pressed }) => ({
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: colors.accent,
+                backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                opacity: sending || dismissing ? 0.5 : 1,
+              })}
+            >
+              <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+                {fillRecLabel}
+              </Text>
+            </Pressable>
+          ) : null}
+          {supportsQuickAutoSend ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => deck.setHoldBeforeSend((prev) => !prev)}
+              style={({ pressed }) => ({
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: holdBeforeSend ? colors.accent : colors.border,
+                backgroundColor: pressed ? colors.surface2 : colors.surface0,
+              })}
+            >
+              <Text
+                style={{
+                  color: holdBeforeSend ? colors.accent : colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: "600",
+                }}
+              >
+                {holdBeforeSend ? "选后补充" : "点选即发"}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          <Pressable
+            accessibilityRole="button"
+            disabled={sending || dismissing}
+            onPress={() => void handleDismiss()}
+            style={({ pressed }) => ({
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderRadius: 6,
+              backgroundColor: pressed ? colors.surface2 : "transparent",
+              opacity: sending || dismissing ? 0.5 : 1,
+            })}
+          >
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>忽略</Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {isDeck ? (
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+          {data.questions.map((q, idx) => {
+            const active = idx === safeIndex;
+            const done = hasAnswer(q, draft);
+            const skipped = isSkipped(q, draft);
+            return (
+              <Pressable
+                key={q.id}
+                accessibilityRole="button"
+                accessibilityLabel={`第 ${q.number ?? idx + 1} 题，${done ? "已答" : skipped ? "已跳过" : "待答"}`}
+                accessibilityState={{ selected: active }}
+                disabled={sending || dismissing}
+                onPress={() => deck.goTo(idx)}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: active ? colors.accent : colors.border,
+                  backgroundColor: active ? colors.surface2 : colors.surface0,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  opacity: skipped && !active ? 0.72 : 1,
+                }}
+              >
+                <Text
+                  style={{
+                    color: active ? colors.foreground : colors.foregroundMuted,
+                    fontSize: 12,
+                    fontWeight: active ? "700" : "500",
+                  }}
+                >
+                  {q.number ?? idx + 1}
+                </Text>
+                {done ? (
+                  <Icon name="Check" size={12} color={colors.statusSuccess} />
+                ) : skipped ? (
+                  <Icon name="MinusCircle" size={12} color={colors.foregroundMuted} />
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+        <Text
+          style={{
+            flex: 1,
+            color: colors.foreground,
+            fontSize: 16,
+            lineHeight: 24,
+            fontWeight: "600",
+          }}
+        >
+          {isDeck ? `${currentQuestion.number}. ` : ""}
+          {currentQuestion.title}
+        </Text>
+        {deck.currentSkipped ? (
+          <View
+            style={{
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: 6,
+              backgroundColor: colors.surface2,
+              marginTop: 3,
+            }}
+          >
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+              已跳过
+            </Text>
+          </View>
+        ) : null}
+      </View>
+
+      {currentQuestion.options.length > 0 ? (
+        <View style={{ gap: 8 }}>
+          {currentQuestion.options.map((opt) => {
+            const selected = selection.letters.includes(opt.letter);
+            return (
+              <Pressable
+                key={opt.letter}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                disabled={sending || dismissing}
+                {...deck.optionButtonProps(opt.letter)}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 12,
+                  paddingVertical: 11,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: selected ? colors.accent : colors.border,
+                  backgroundColor: selected
+                    ? colors.surface2
+                    : pressed
+                      ? colors.surface2
+                      : colors.surface0,
+                  flexDirection: "row",
+                  alignItems: "flex-start",
+                  gap: 10,
+                  opacity: sending || dismissing ? 0.6 : 1,
+                })}
+              >
+                <View
+                  style={{
+                    width: 24,
+                    height: 24,
+                    borderRadius: currentQuestion.multiSelect ? 6 : 12,
+                    borderWidth: 1,
+                    borderColor: selected ? colors.accent : colors.border,
+                    backgroundColor: selected ? colors.accent : colors.surface1,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    marginTop: 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: selected ? colors.accentForeground : colors.foreground,
+                      fontSize: 12,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {opt.letter}
+                  </Text>
+                </View>
+
+                <View style={{ flex: 1, gap: 3 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                    <Text
+                      style={{
+                        color: colors.foreground,
+                        fontSize: 15,
+                        lineHeight: 22,
+                        fontWeight: selected ? "600" : "500",
+                        flexShrink: 1,
+                      }}
+                    >
+                      {opt.label}
+                    </Text>
+                    {opt.recommended ? (
+                      <View
+                        style={{
+                          paddingHorizontal: 6,
+                          paddingVertical: 1,
+                          borderRadius: 5,
+                          backgroundColor: colors.surface2,
+                          borderWidth: 1,
+                          borderColor: colors.accent,
+                        }}
+                      >
+                        <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+                          推荐
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  {opt.description ? (
+                    <Text
+                      style={{
+                        color: colors.foregroundMuted,
+                        fontSize: 14,
+                        lineHeight: 20,
+                      }}
+                    >
+                      {opt.description}
+                    </Text>
+                  ) : null}
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {currentQuestion.allowCustom || currentQuestion.options.length === 0 ? (
+        <QuestionAnswerInput
+          accessibilityLabel="补充说明或自定义回复"
+          onPrimary={deck.activate}
+          value={selection.customText}
+          onChangeText={deck.updateText}
+          placeholder={
+            currentQuestion.options.length > 0
+              ? "可补充说明，或直接输入你的决定…"
+              : "直接输入你的回复…"
+          }
+          placeholderTextColor={colors.foregroundMuted}
+          editable={!sending && !dismissing}
+          style={{
+            minHeight: 42,
+            maxHeight: 120,
+            paddingHorizontal: 12,
+            paddingVertical: 9,
+            borderRadius: 9,
+            borderWidth: 1,
+            borderColor: selection.customText.trim() ? colors.accent : colors.border,
+            backgroundColor: colors.surface0,
+            color: colors.foreground,
+            fontSize: 15,
+            lineHeight: 21,
+          }}
+        />
+      ) : null}
+
+      {errorText ? (
+        <Text style={{ color: colors.statusDanger, fontSize: 13 }}>{errorText}</Text>
+      ) : null}
+
+      {!deck.quickSend || deck.enabled ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            paddingTop: 4,
+            borderTopWidth: 1,
+            borderTopColor: colors.border,
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            style={{ flex: 1, color: colors.foregroundMuted, fontSize: 13 }}
+          >
+            {deck.action.kind === "send" && deck.action.enabled && previewText
+              ? `将发送：${previewText}`
+              : isDeck && skippedCount === data.questions.length
+                ? "已跳过全部题目，改答任一题或点忽略"
+                : isDeck
+                  ? skippedCount > 0
+                    ? `已答 ${answeredCount} · 跳过 ${skippedCount} / ${data.questions.length}`
+                    : `已答 ${answeredCount} / ${data.questions.length}`
+                  : "点选选项或输入说明后发送"}
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {isDeck ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={deck.currentSkipped ? "取消跳过此题" : "跳过此题"}
+                disabled={sending || dismissing}
+                {...deck.skipButtonProps}
+                style={({ pressed }) => ({
+                  minHeight: 38,
+                  paddingHorizontal: 12,
+                  borderRadius: 9,
+                  borderWidth: 1,
+                  borderColor: deck.currentSkipped ? colors.accent : colors.border,
+                  backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: sending || dismissing ? 0.5 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    color: deck.currentSkipped ? colors.accent : colors.foregroundMuted,
+                    fontSize: 13,
+                    fontWeight: "500",
+                  }}
+                >
+                  {deck.currentSkipped ? "取消跳过" : "跳过此题"}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={sending ? "发送中…" : deck.action.label}
+              disabled={!deck.enabled}
+              {...deck.primaryButtonProps}
+              style={({ pressed }) => ({
+                minHeight: 38,
+                paddingHorizontal: 16,
+                borderRadius: 9,
+                backgroundColor: colors.accent,
+                alignItems: "center",
+                justifyContent: "center",
+                flexDirection: "row",
+                gap: 6,
+                opacity: !deck.enabled ? 0.4 : pressed ? 0.85 : 1,
+              })}
+            >
+              <Icon name={deck.action.kind === "send" ? "Send" : "ArrowRight"} size={14} color={colors.accentForeground} />
+              <Text style={{ color: colors.accentForeground, fontSize: 14, fontWeight: "600" }}>
+                {sending ? "发送中…" : deck.action.label}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+}

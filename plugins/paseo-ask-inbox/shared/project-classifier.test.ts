@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseDailyBoard } from "./daily-board";
+import { shortHostLabel } from "./inbox-snapshot";
+import {
+  classifyBusinessProject,
+  findMatchingProjectRule,
+  isTruncatedPromptTitle,
+} from "./project-classifier";
+import { projectGroupRuleSchema } from "./settings";
+
+test("classifyBusinessProject defaults to generic repo and bot grouping with zero config", () => {
+  const repoGroup = classifyBusinessProject({
+    cwd: "/Users/demo/workspace/alpha-app",
+    projectName: "alpha-app",
+    agentTitle: "Fix login",
+  });
+  assert.deepEqual(repoGroup, { key: "repo:alpha-app", label: "alpha-app", order: 100 });
+
+  const botGroup = classifyBusinessProject({
+    botId: "primary",
+    agentTitle: "Companion",
+  });
+  assert.deepEqual(botGroup, { key: "bot:primary", label: "Companion", order: 45 });
+});
+
+test("classifyBusinessProject applies configured projectRules in order and preserves botMatch", () => {
+  const rules = [
+    projectGroupRuleSchema.parse({
+      key: "alpha",
+      label: "Alpha",
+      order: 10,
+      repoNames: ["alpha-app"],
+      pathFragments: ["/alpha-app"],
+      keywords: ["alpha"],
+      botMatch: "AlphaBot",
+    }),
+    projectGroupRuleSchema.parse({
+      key: "ops",
+      label: "Ops",
+      order: 20,
+      matchPrimaryBot: true,
+      keywords: ["daily-ops"],
+    }),
+  ];
+
+  const byRepo = classifyBusinessProject({
+    cwd: "/Users/demo/alpha-app",
+    agentTitle: "Release check",
+    rules,
+  });
+  assert.deepEqual(byRepo, { key: "alpha", label: "Alpha", order: 10 });
+
+  const matchedRule = findMatchingProjectRule({
+    cwd: "/Users/demo/alpha-app",
+    agentTitle: "Release check",
+    rules,
+  });
+  assert.equal(matchedRule?.botMatch, "AlphaBot");
+
+  const primaryBot = classifyBusinessProject({
+    botId: "primary",
+    agentTitle: "Main Assistant",
+    rules,
+  });
+  assert.deepEqual(primaryBot, { key: "ops", label: "Ops", order: 20 });
+
+  // ASCII keyword uses word boundaries so "alphabet" does not falsely match "alpha".
+  const nonMatch = classifyBusinessProject({
+    cwd: "/Users/demo/other",
+    agentTitle: "Alphabet sorting",
+    rules,
+  });
+  assert.equal(nonMatch.key, "repo:other");
+});
+
+test("isTruncatedPromptTitle respects generic Follow/Read prefixes and configured path markers", () => {
+  assert.equal(isTruncatedPromptTitle("Read and follow /tmp/routine.md"), true);
+  assert.equal(isTruncatedPromptTitle("Normal title"), false);
+  assert.equal(isTruncatedPromptTitle("notes/routines/daily.md", ["/routines/"]), true);
+});
+
+test("shortHostLabel trims optional configured prefix without hardcoding user names", () => {
+  assert.equal(shortHostLabel("Studio Mac"), "Studio Mac");
+  assert.equal(shortHostLabel("Alice's Mac", "Alice's "), "Mac");
+  assert.equal(shortHostLabel("alice's Mini", "Alice's"), "Mini");
+  assert.equal(shortHostLabel("Alice's ", "Alice's "), "Alice's");
+});
+
+test("parseDailyBoard extracts subject label generically for any bot or project name", () => {
+  const sample = `# 今日看板 · Nova（2026-12-08）
+一切正常
+
+## 待你处理
+- **确认发布**：等待拍板
+
+## 昨日成果
+- **构建通过**：全部单测绿灯
+
+## 正在跑
+- 监控巡检`;
+
+  const board = parseDailyBoard(sample);
+  assert.ok(board);
+  assert.equal(board.subjectLabel, "Nova");
+  assert.equal(board.title, "Nova 今日看板");
+});

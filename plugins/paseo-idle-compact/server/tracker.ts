@@ -1,0 +1,1343 @@
+import type {
+  PluginHandlerContext,
+  PluginHookAgent,
+  PluginSettings,
+  PluginTurnOutcome,
+} from "@getpaseo/plugin/server";
+import {
+  idleCompactSettings,
+  normalizeEngine,
+  type AutoOverride,
+  type CompactionOutcome,
+  type CompactionTrigger,
+  type DashboardRange,
+  type EngineKind,
+  type HostDashboardSnapshot,
+  type IdleCompactConfig,
+  type SessionKind,
+  type StatusSnapshot,
+  type TrackedSession,
+} from "../shared/config";
+import {
+  clearTelemetryCaches,
+  observeSessionCacheStatus,
+  runWithConcurrency,
+  scanLocalTranscriptTurns,
+} from "./cache-telemetry";
+import { buildHostDashboard, rangeSinceMs } from "./dashboard";
+import { CompactionLedger } from "./ledger";
+import {
+  AUTO_COMPACT_OVERRIDE_METADATA_KEY,
+  classifySession,
+  COMPACT_COMMAND,
+  evaluateCompactionCandidate,
+  findCompactionMessageId,
+  idleMinutesForProvider,
+  isCompactionTurn,
+  manualCompactionMessageId,
+  metadataValueForOverride,
+  parsePluginCompactionTrigger,
+  PLUGIN_COMPACT_MESSAGE_PREFIX,
+  readAutoOverride,
+  requiresTurnConfirmation,
+  resolveAutoEnabled,
+  type SessionIdentity,
+  type TailTimelineEntry,
+} from "./policy";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+
+interface TrackedEntry extends TrackedSession {
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface ActionRecord {
+  atMs: number;
+  agentId: string;
+  title: string | null;
+  provider: string;
+  turnId: string | null;
+  usedTokens: number;
+  outcome: CompactionOutcome;
+  reason?: string;
+}
+
+interface PendingCompaction {
+  trigger: CompactionTrigger;
+  sourceTurnId: string | null;
+  messageId: string;
+  sentAtMs: number;
+  engine: EngineKind;
+  provider: string;
+  model: string | null;
+  title: string | null;
+  preTokens: number;
+}
+
+const DEFAULT_CONFIG: IdleCompactConfig = idleCompactSettings.schema.parse({});
+const MAX_RECENT_ACTIONS = 20;
+const DASHBOARD_SCAN_MAX_DAYS = 30;
+const DAY_MS = 24 * 60 * 60_000;
+const PENDING_COMPACTION_TTL_MS = 30 * 60_000;
+const DASHBOARD_CACHE_TTL_MS = 15_000;
+const HYDRATE_COOLDOWN_MS = 10_000;
+const HYDRATE_OBSERVE_CONCURRENCY = 1;
+const MAX_COMPACTED_TURNS_CACHE = 500;
+
+function parseIsoMs(value?: string | null): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function resolveSessionPolicy(identity: SessionIdentity): {
+  sessionKind: SessionKind;
+  autoOverride: AutoOverride;
+  autoEnabled: boolean;
+} {
+  const sessionKind = classifySession(identity);
+  const autoOverride = readAutoOverride(identity.metadata);
+  return {
+    sessionKind,
+    autoOverride,
+    autoEnabled: resolveAutoEnabled(sessionKind, autoOverride),
+  };
+}
+
+export class IdleCompactTracker {
+  private readonly tracked = new Map<string, TrackedEntry>();
+  private readonly compactedTurns = new Map<string, string>();
+  private readonly pendingCompactions = new Map<string, PendingCompaction>();
+  private readonly recentActions: ActionRecord[] = [];
+  private readonly listeners = new Set<(snapshot: StatusSnapshot) => void>();
+  private readonly ledger: CompactionLedger;
+  private readonly scanTurns: typeof scanLocalTranscriptTurns;
+  private readonly settings: PluginSettings<typeof idleCompactSettings.schema>;
+  private readonly dashboardCache = new Map<
+    DashboardRange,
+    { snapshot: HostDashboardSnapshot; cachedAtMs: number }
+  >();
+  private readonly dashboardInFlight = new Map<DashboardRange, Promise<HostDashboardSnapshot>>();
+  private hydrateInFlight: Promise<void> | null = null;
+  private lastHydratedAtMs = 0;
+  private config: IdleCompactConfig = DEFAULT_CONFIG;
+  private lastPaseo: PaseoApi | null = null;
+  private disposed = false;
+
+  constructor(
+    settings: PluginSettings<typeof idleCompactSettings.schema>,
+    ledger = new CompactionLedger(),
+    scanTurns: typeof scanLocalTranscriptTurns = scanLocalTranscriptTurns,
+  ) {
+    this.settings = settings;
+    this.ledger = ledger;
+    this.scanTurns = scanTurns;
+    void this.ledger.ensureLoaded();
+  }
+
+  isHydrated(): boolean {
+    return this.lastHydratedAtMs > 0;
+  }
+
+  invalidateDashboardCache(): void {
+    this.dashboardCache.clear();
+  }
+
+  async warmDashboardCache(): Promise<void> {
+    if (this.disposed) return;
+    await this.getDashboard("30d");
+  }
+
+  subscribe(listener: (snapshot: StatusSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  rememberPaseo(paseo: PaseoApi): void {
+    this.lastPaseo = paseo;
+  }
+
+  async syncSettings(): Promise<IdleCompactConfig> {
+    const state = await this.settings.read();
+    if (state.status === "ready") {
+      this.config = state.values;
+    }
+    return this.config;
+  }
+
+  applySettings(values: IdleCompactConfig, paseo?: PaseoApi): void {
+    if (paseo) {
+      this.lastPaseo = paseo;
+    }
+    const activePaseo = paseo ?? this.lastPaseo;
+    this.config = values;
+    this.invalidateDashboardCache();
+    for (const entry of this.tracked.values()) {
+      if (entry.state !== "scheduled") continue;
+      const idleMinutes = idleMinutesForProvider(entry.provider, this.config);
+      if (!entry.autoEnabled || idleMinutes === null || idleMinutes <= 0) {
+        this.clearTimer(entry);
+        entry.state = entry.autoEnabled ? "skipped" : "monitoring";
+        entry.dueAtMs = null;
+        entry.reason = !entry.autoEnabled ? undefined : "provider-disabled";
+        continue;
+      }
+      entry.dueAtMs = entry.completedAtMs + idleMinutes * 60_000;
+      if (activePaseo) {
+        this.armTimer(entry, activePaseo);
+      }
+    }
+    this.emit();
+  }
+
+  async getDashboard(
+    range: DashboardRange,
+    options?: { force?: boolean },
+  ): Promise<HostDashboardSnapshot> {
+    const nowMs = Date.now();
+    if (!options?.force) {
+      const cached = this.dashboardCache.get(range);
+      if (cached && nowMs - cached.cachedAtMs < DASHBOARD_CACHE_TTL_MS) {
+        return cached.snapshot;
+      }
+      const inFlight = this.dashboardInFlight.get(range);
+      if (inFlight) {
+        return inFlight;
+      }
+    }
+
+    const task = (async () => {
+      await this.syncSettings();
+      await this.ledger.ensureLoaded();
+      const buildNowMs = Date.now();
+      const scanSinceMs =
+        range === "all"
+          ? Math.min(buildNowMs - DASHBOARD_SCAN_MAX_DAYS * DAY_MS, this.ledger.snapshot().startedAtMs)
+          : rangeSinceMs(range, buildNowMs);
+      const turns = await this.scanTurns({ sinceMs: scanSinceMs });
+      const snapshot = buildHostDashboard({
+        nowMs: buildNowMs,
+        range,
+        config: this.config,
+        ledger: this.ledger.snapshot(),
+        turns,
+      });
+      this.dashboardCache.set(range, { snapshot, cachedAtMs: Date.now() });
+      return snapshot;
+    })().finally(() => {
+      if (this.dashboardInFlight.get(range) === task) {
+        this.dashboardInFlight.delete(range);
+      }
+    });
+
+    this.dashboardInFlight.set(range, task);
+    return task;
+  }
+
+  async hydrateAgents(paseo: PaseoApi, options?: { force?: boolean }): Promise<void> {
+    if (this.disposed) return;
+    this.lastPaseo = paseo;
+    if (this.hydrateInFlight) {
+      return this.hydrateInFlight;
+    }
+    if (
+      !options?.force &&
+      this.lastHydratedAtMs > 0 &&
+      Date.now() - this.lastHydratedAtMs < HYDRATE_COOLDOWN_MS
+    ) {
+      return;
+    }
+
+    const run = this.runHydrateAgents(paseo).finally(() => {
+      if (this.hydrateInFlight === run) {
+        this.hydrateInFlight = null;
+      }
+    });
+    this.hydrateInFlight = run;
+    return run;
+  }
+
+  private async runHydrateAgents(paseo: PaseoApi): Promise<void> {
+    await this.syncSettings();
+    await this.ledger.ensureLoaded();
+    try {
+      const activeIds = new Set<string>();
+      const collected: Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"][] =
+        [];
+      let cursor: string | undefined;
+      do {
+        const result = await paseo.agents.list({
+          scope: "active",
+          includeBackground: false,
+          page: { limit: 100, cursor },
+        });
+        for (const item of result.entries) {
+          const snap = item.agent;
+          if (snap.archivedAt || snap.background) continue;
+          if (normalizeEngine(snap.provider) === null) continue;
+          activeIds.add(snap.id);
+          collected.push(snap);
+        }
+        cursor = result.pageInfo?.nextCursor ?? undefined;
+      } while (cursor);
+
+      const observations = await runWithConcurrency(
+        collected,
+        HYDRATE_OBSERVE_CONCURRENCY,
+        (snap) =>
+          observeSessionCacheStatus(snap, {
+            fallbackLastCallAtMs: this.tracked.get(snap.id)?.turnId
+              ? this.tracked.get(snap.id)?.completedAtMs ?? null
+              : null,
+          }),
+      );
+
+      for (let i = 0; i < collected.length; i += 1) {
+        const snap = collected[i]!;
+        const cacheStatus = observations[i]?.cacheStatus ?? null;
+        const usedTokens = snap.lastUsage?.contextWindowUsedTokens ?? 0;
+        const policy = resolveSessionPolicy(snap);
+        const isRunning = Boolean(snap.activeTurn) || snap.status === "running";
+        const model = snap.model ?? snap.runtimeInfo?.model ?? null;
+        const existing = this.tracked.get(snap.id);
+        if (existing) {
+          existing.workspaceId = snap.workspaceId ?? existing.workspaceId;
+          existing.title = snap.title ?? existing.title;
+          existing.model = model ?? existing.model;
+          existing.usedTokens = usedTokens;
+          existing.sessionKind = policy.sessionKind;
+          existing.autoOverride = policy.autoOverride;
+          existing.autoEnabled = policy.autoEnabled;
+          existing.isRunning = isRunning;
+          existing.cacheStatus = cacheStatus;
+          if (!existing.turnId && cacheStatus?.lastCallAtMs) {
+            existing.completedAtMs = cacheStatus.lastCallAtMs;
+          }
+          if ((!policy.autoEnabled || isRunning) && existing.state === "scheduled") {
+            this.clearTimer(existing);
+            existing.state = "monitoring";
+            existing.dueAtMs = null;
+            existing.reason = undefined;
+          }
+          continue;
+        }
+        this.tracked.set(snap.id, {
+          agentId: snap.id,
+          workspaceId: snap.workspaceId ?? null,
+          title: snap.title ?? null,
+          provider: snap.provider,
+          model,
+          sessionKind: policy.sessionKind,
+          autoOverride: policy.autoOverride,
+          autoEnabled: policy.autoEnabled,
+          isRunning,
+          turnId: null,
+          usedTokens,
+          completedAtMs: cacheStatus?.lastCallAtMs ?? parseIsoMs(snap.updatedAt) ?? Date.now(),
+          dueAtMs: null,
+          compactedAtMs: null,
+          cacheStatus,
+          state: "monitoring",
+        });
+      }
+
+      for (const [id, entry] of this.tracked.entries()) {
+        if (!activeIds.has(id) && entry.state !== "scheduled") {
+          this.clearTimer(entry);
+          this.tracked.delete(id);
+        }
+      }
+      if (this.compactedTurns.size > MAX_COMPACTED_TURNS_CACHE) {
+        for (const id of this.compactedTurns.keys()) {
+          if (!activeIds.has(id)) {
+            this.compactedTurns.delete(id);
+          }
+        }
+      }
+      this.lastHydratedAtMs = Date.now();
+      this.emit();
+    } catch {
+      return;
+    }
+  }
+
+  onTurnStarted(
+    agent:
+      | string
+      | Pick<
+          PluginHookAgent,
+          "id" | "workspaceId" | "parentAgentId" | "title" | "provider" | "cwd" | "background" | "metadata"
+        >,
+  ): void {
+    const agentId = typeof agent === "string" ? agent : agent.id;
+    const entry = this.tracked.get(agentId);
+    if (!entry) {
+      if (typeof agent === "string" || agent.background || normalizeEngine(agent.provider) === null) {
+        return;
+      }
+      const policy = resolveSessionPolicy({
+        cwd: agent.cwd,
+        background: agent.background,
+        parentAgentId: agent.parentAgentId,
+        metadata: agent.metadata,
+      });
+      this.tracked.set(agent.id, {
+        agentId: agent.id,
+        workspaceId: agent.workspaceId ?? null,
+        title: agent.title ?? null,
+        provider: agent.provider,
+        model: null,
+        sessionKind: policy.sessionKind,
+        autoOverride: policy.autoOverride,
+        autoEnabled: policy.autoEnabled,
+        isRunning: true,
+        turnId: null,
+        usedTokens: 0,
+        completedAtMs: Date.now(),
+        dueAtMs: null,
+        compactedAtMs: null,
+        cacheStatus: null,
+        state: "monitoring",
+      });
+      this.emit();
+      return;
+    }
+    this.clearTimer(entry);
+    let changed = false;
+    if (!entry.isRunning) {
+      entry.isRunning = true;
+      changed = true;
+    }
+    if (entry.state === "scheduled") {
+      entry.state = "monitoring";
+      entry.dueAtMs = null;
+      entry.reason = undefined;
+      changed = true;
+    }
+    if (changed) {
+      this.emit();
+    }
+  }
+
+  onTurnAborted(agentId: string): void {
+    const entry = this.tracked.get(agentId);
+    if (!entry) return;
+    this.clearTimer(entry);
+    let changed = false;
+    if (entry.isRunning) {
+      entry.isRunning = false;
+      changed = true;
+    }
+    if (entry.state === "scheduled") {
+      entry.state = "monitoring";
+      entry.dueAtMs = null;
+      entry.reason = undefined;
+      changed = true;
+    }
+    if (changed) {
+      this.emit();
+    }
+  }
+
+  cancelAgent(agentId: string, removeRecord = false): boolean {
+    const entry = this.tracked.get(agentId);
+    if (!entry) return false;
+    this.clearTimer(entry);
+    if (removeRecord) {
+      this.tracked.delete(agentId);
+      this.compactedTurns.delete(agentId);
+      this.pendingCompactions.delete(agentId);
+      this.emit();
+      return true;
+    }
+    if (entry.state === "scheduled") {
+      entry.state = "skipped";
+      entry.dueAtMs = null;
+      entry.reason = "cancelled";
+      this.pushAction(entry, "skipped", "cancelled");
+      const engine = normalizeEngine(entry.provider);
+      if (engine) {
+        void this.ledger.recordAttempt({
+          agentId: entry.agentId,
+          title: entry.title,
+          engine,
+          provider: entry.provider,
+          model: entry.model,
+          trigger: "auto",
+          outcome: "skipped",
+          reason: "cancelled",
+          preTokens: entry.usedTokens,
+        });
+      }
+      this.invalidateDashboardCache();
+      this.emit();
+      return true;
+    }
+    return false;
+  }
+
+  async onTurnEnded(
+    agent: Pick<
+      PluginHookAgent,
+      "id" | "workspaceId" | "parentAgentId" | "title" | "provider" | "cwd" | "background" | "metadata"
+    >,
+    outcome: PluginTurnOutcome,
+    turnId: string | null,
+    paseo: PaseoApi,
+  ): Promise<void> {
+    this.invalidateDashboardCache();
+    if (outcome.kind === "completed" && turnId) {
+      await this.onTurnCompleted(agent, turnId, paseo);
+      return;
+    }
+    await this.onTurnFailedOrCanceled(agent, outcome, turnId, paseo);
+  }
+
+  private async onTurnFailedOrCanceled(
+    agent: Pick<
+      PluginHookAgent,
+      "id" | "workspaceId" | "parentAgentId" | "title" | "provider" | "cwd" | "background" | "metadata"
+    >,
+    outcome: PluginTurnOutcome,
+    turnId: string | null,
+    paseo: PaseoApi,
+  ): Promise<void> {
+    if (this.disposed || agent.background) return;
+    this.lastPaseo = paseo;
+    const pending = this.pendingCompactions.get(agent.id);
+    const turnMatchesPrefix =
+      turnId !== null && turnId.includes(PLUGIN_COMPACT_MESSAGE_PREFIX);
+    if (!pending && !turnMatchesPrefix) {
+      this.onTurnAborted(agent.id);
+      return;
+    }
+
+    let entryMessageId: string | null = null;
+    let tailIsCompaction = false;
+    let matched =
+      pending !== undefined && turnId !== null && turnId.includes(pending.messageId);
+
+    if (!matched) {
+      try {
+        const { entries } = await paseo.agents.ref(agent.id).timeline.refetch({
+          direction: "tail",
+          limit: 1,
+          wholeTurns: true,
+        });
+        const tailEntries = entries as unknown as readonly TailTimelineEntry[];
+        entryMessageId = findCompactionMessageId(tailEntries, turnId);
+        tailIsCompaction = turnId !== null && isCompactionTurn(tailEntries, turnId);
+        if (pending !== undefined) {
+          matched =
+            entryMessageId === pending.messageId ||
+            tailIsCompaction ||
+            tailEntries.some(
+              (row) =>
+                row.item.type === "user_message" &&
+                row.item.clientMessageId === pending.messageId,
+            );
+        } else {
+          matched = parsePluginCompactionTrigger(entryMessageId) !== null;
+        }
+      } catch {
+        matched = false;
+      }
+    }
+
+    if (!matched) {
+      this.onTurnAborted(agent.id);
+      return;
+    }
+
+    this.pendingCompactions.delete(agent.id);
+    const outcomeKind: CompactionOutcome = outcome.kind === "canceled" ? "skipped" : "failed";
+    const reason =
+      outcome.kind === "canceled"
+        ? "cancelled"
+        : outcome.kind === "failed" && outcome.error?.message?.trim()
+          ? outcome.error.message.trim()
+          : "compaction-turn-failed";
+    const trigger =
+      pending?.trigger ?? parsePluginCompactionTrigger(entryMessageId) ?? "auto";
+    const engine = pending?.engine ?? normalizeEngine(agent.provider);
+    const existing = this.tracked.get(agent.id);
+    const nowMs = Date.now();
+
+    if (existing) {
+      this.clearTimer(existing);
+      existing.isRunning = false;
+      existing.dueAtMs = null;
+      existing.state = outcomeKind === "failed" ? "failed" : "skipped";
+      existing.reason = reason;
+      this.pushAction(existing, outcomeKind, reason);
+    } else {
+      const policy = resolveSessionPolicy({
+        cwd: agent.cwd,
+        background: agent.background,
+        parentAgentId: agent.parentAgentId,
+        metadata: agent.metadata,
+      });
+      const created: TrackedEntry = {
+        agentId: agent.id,
+        workspaceId: agent.workspaceId ?? null,
+        title: pending?.title ?? agent.title ?? null,
+        provider: pending?.provider ?? agent.provider,
+        model: pending?.model ?? null,
+        sessionKind: policy.sessionKind,
+        autoOverride: policy.autoOverride,
+        autoEnabled: policy.autoEnabled,
+        isRunning: false,
+        turnId,
+        usedTokens: pending?.preTokens ?? 0,
+        completedAtMs: nowMs,
+        dueAtMs: null,
+        compactedAtMs: null,
+        cacheStatus: null,
+        state: outcomeKind === "failed" ? "failed" : "skipped",
+        reason,
+      };
+      this.tracked.set(agent.id, created);
+      this.pushAction(created, outcomeKind, reason);
+    }
+
+    if (engine) {
+      await this.ledger.recordAttempt({
+        atMs: nowMs,
+        agentId: agent.id,
+        title: pending?.title ?? existing?.title ?? agent.title ?? null,
+        engine,
+        provider: pending?.provider ?? agent.provider,
+        model: pending?.model ?? existing?.model ?? null,
+        trigger,
+        outcome: outcomeKind,
+        reason,
+        preTokens: pending?.preTokens ?? existing?.usedTokens ?? 0,
+      });
+    }
+    if (outcomeKind === "failed") {
+      console.error(
+        `[paseo-idle-compact] failed ${pending?.provider ?? agent.provider} ${agent.id}: ${reason}`,
+      );
+    } else {
+      console.log(
+        `[paseo-idle-compact] skipped ${pending?.provider ?? agent.provider} ${agent.id}: ${reason}`,
+      );
+    }
+    this.emit();
+  }
+
+  async onTurnCompleted(
+    agent: Pick<
+      PluginHookAgent,
+      "id" | "workspaceId" | "parentAgentId" | "title" | "provider" | "cwd" | "background" | "metadata"
+    >,
+    turnId: string,
+    paseo: PaseoApi,
+  ): Promise<void> {
+    if (this.disposed || agent.background) return;
+    this.lastPaseo = paseo;
+    const config = await this.syncSettings();
+    const engine = normalizeEngine(agent.provider);
+    if (engine === null) return;
+    const idleMinutes = idleMinutesForProvider(agent.provider, config);
+
+    const session = paseo.agents.ref(agent.id);
+    const refreshed = await session.refresh();
+    const snap = refreshed?.agent ?? session.current();
+    const usedTokens =
+      snap?.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
+
+    if (snap?.archivedAt || session.archivedAt) {
+      this.cancelAgent(agent.id, true);
+      return;
+    }
+
+    const policy = resolveSessionPolicy({
+      cwd: snap?.cwd ?? agent.cwd,
+      background: snap?.background ?? agent.background,
+      parentAgentId: agent.parentAgentId,
+      labels: snap?.labels,
+      metadata: snap?.metadata ?? agent.metadata,
+    });
+
+    const previous = this.tracked.get(agent.id);
+    if (previous) {
+      this.clearTimer(previous);
+    }
+
+    const nowMs = Date.now();
+    const { cacheStatus, latestCompactBoundary } = await observeSessionCacheStatus(
+      snap ?? {
+        provider: agent.provider,
+        cwd: agent.cwd,
+        lastUsage: session.lastUsage,
+        runtimeInfo: session.runtimeInfo,
+      },
+      { fallbackLastCallAtMs: nowMs },
+    );
+    const model = snap?.model ?? snap?.runtimeInfo?.model ?? previous?.model ?? null;
+    const baseEntry: TrackedEntry = {
+      agentId: agent.id,
+      workspaceId: snap?.workspaceId ?? agent.workspaceId ?? previous?.workspaceId ?? null,
+      title: snap?.title ?? agent.title ?? previous?.title ?? null,
+      provider: snap?.provider ?? agent.provider,
+      model,
+      sessionKind: policy.sessionKind,
+      autoOverride: policy.autoOverride,
+      autoEnabled: policy.autoEnabled,
+      isRunning: false,
+      turnId,
+      usedTokens,
+      completedAtMs: nowMs,
+      dueAtMs: null,
+      compactedAtMs: previous?.compactedAtMs ?? null,
+      cacheStatus,
+      state: "monitoring",
+    };
+
+    const { entries } = await session.timeline.refetch({
+      direction: "tail",
+      limit: 1,
+      wholeTurns: true,
+    });
+    const tailEntries = entries as unknown as readonly TailTimelineEntry[];
+    if (isCompactionTurn(tailEntries, turnId)) {
+      const pending = this.pendingCompactions.get(agent.id);
+      const entryMessageId = findCompactionMessageId(tailEntries, turnId);
+      const matchesPending =
+        pending !== undefined &&
+        (!entryMessageId ||
+          entryMessageId === pending.messageId ||
+          turnId.includes(pending.messageId));
+      const recoveredTrigger = !matchesPending
+        ? parsePluginCompactionTrigger(entryMessageId)
+        : null;
+      const pluginTrigger = matchesPending ? pending.trigger : recoveredTrigger;
+
+      const boundaryPost = latestCompactBoundary?.postTokens ?? null;
+      const measuredPost =
+        boundaryPost !== null && boundaryPost > 0
+          ? boundaryPost
+          : usedTokens > 0
+            ? usedTokens
+            : null;
+
+      if (pluginTrigger !== null) {
+        if (matchesPending) {
+          this.pendingCompactions.delete(agent.id);
+        }
+        if (pluginTrigger === "auto" && matchesPending && pending.sourceTurnId) {
+          this.compactedTurns.set(agent.id, pending.sourceTurnId);
+        }
+        const preTokens = Math.max(
+          matchesPending ? pending.preTokens : 0,
+          latestCompactBoundary?.preTokens ?? 0,
+          usedTokens,
+        );
+        await this.ledger.recordAttempt({
+          atMs: nowMs,
+          agentId: agent.id,
+          title: baseEntry.title,
+          engine,
+          provider: baseEntry.provider,
+          model: baseEntry.model,
+          trigger: pluginTrigger,
+          outcome: "compacted",
+          reason: pluginTrigger === "manual" ? "manual" : undefined,
+          preTokens,
+        });
+        if (measuredPost !== null) {
+          await this.ledger.recordPostCompactTokens(
+            agent.id,
+            measuredPost,
+            nowMs,
+            latestCompactBoundary?.preTokens ?? null,
+          );
+        }
+        baseEntry.state = "compacted";
+        baseEntry.compactedAtMs = nowMs;
+        baseEntry.reason = pluginTrigger === "manual" ? "manual" : undefined;
+        this.pushAction(baseEntry, "compacted", baseEntry.reason);
+        console.log(
+          `[paseo-idle-compact] compacted ${baseEntry.provider} ${baseEntry.agentId} tokens=${preTokens}`,
+        );
+        this.tracked.set(agent.id, baseEntry);
+        this.emit();
+        return;
+      }
+
+      if (measuredPost !== null) {
+        await this.ledger.recordPostCompactTokens(
+          agent.id,
+          measuredPost,
+          nowMs,
+          latestCompactBoundary?.preTokens ?? null,
+        );
+      }
+      baseEntry.state = "compacted";
+      baseEntry.compactedAtMs = previous?.compactedAtMs ?? nowMs;
+      baseEntry.reason = previous?.state === "compacted" ? previous.reason : "manual";
+      this.tracked.set(agent.id, baseEntry);
+      this.emit();
+      return;
+    }
+
+    const pendingCompaction = this.pendingCompactions.get(agent.id);
+    if (pendingCompaction && nowMs - pendingCompaction.sentAtMs > PENDING_COMPACTION_TTL_MS) {
+      this.pendingCompactions.delete(agent.id);
+    }
+
+    if (usedTokens > 0) {
+      await this.ledger.recordPostCompactTokens(agent.id, usedTokens, nowMs);
+    }
+    await this.ledger.recordPostCompactTurn(
+      agent.id,
+      cacheStatus.hitPercent,
+      cacheStatus.turnCallCount ?? 1,
+      nowMs,
+    );
+
+    if (
+      this.pendingCompactions.has(agent.id) ||
+      !policy.autoEnabled ||
+      idleMinutes === null ||
+      idleMinutes <= 0 ||
+      usedTokens < config.tokenThreshold
+    ) {
+      this.tracked.set(agent.id, baseEntry);
+      this.emit();
+      return;
+    }
+
+    if (tailEntries.at(-1)?.turnId !== turnId) {
+      this.tracked.set(agent.id, baseEntry);
+      this.emit();
+      return;
+    }
+
+    baseEntry.state = "scheduled";
+    baseEntry.dueAtMs = nowMs + idleMinutes * 60_000;
+    this.tracked.set(agent.id, baseEntry);
+    this.armTimer(baseEntry, paseo);
+    this.emit();
+  }
+
+  async setSessionAuto(
+    agentId: string,
+    enabled: boolean,
+    paseo: PaseoApi,
+  ): Promise<{
+    ok: boolean;
+    autoEnabled: boolean;
+    autoOverride: AutoOverride;
+    message: string;
+  }> {
+    if (this.disposed) {
+      return { ok: false, autoEnabled: false, autoOverride: "default", message: "插件已停止" };
+    }
+    this.lastPaseo = paseo;
+    const config = await this.syncSettings();
+    const session = paseo.agents.ref(agentId);
+    try {
+      const refreshed = await session.refresh();
+      const snap = refreshed?.agent ?? session.current();
+      if (!snap) {
+        return { ok: false, autoEnabled: false, autoOverride: "default", message: "未找到该会话" };
+      }
+      if (snap.archivedAt) {
+        return { ok: false, autoEnabled: false, autoOverride: "default", message: "会话已归档" };
+      }
+      if (snap.background) {
+        return { ok: false, autoEnabled: false, autoOverride: "default", message: "后台内部任务不支持闲置压缩" };
+      }
+
+      const sessionKind = classifySession(snap);
+      const nextMetaValue = metadataValueForOverride(sessionKind, enabled);
+      await session.setMetadata({ [AUTO_COMPACT_OVERRIDE_METADATA_KEY]: nextMetaValue });
+
+      const autoOverride: AutoOverride =
+        nextMetaValue === true ? "on" : nextMetaValue === false ? "off" : "default";
+      const autoEnabled = resolveAutoEnabled(sessionKind, autoOverride);
+      const usedTokens = snap.lastUsage?.contextWindowUsedTokens ?? 0;
+      const nowMs = Date.now();
+      const existing = this.tracked.get(agentId);
+      const { cacheStatus } = await observeSessionCacheStatus(snap, {
+        fallbackLastCallAtMs: existing?.turnId ? existing.completedAtMs : null,
+      });
+      const isRunning = Boolean(snap.activeTurn) || snap.status === "running";
+      const model = snap.model ?? snap.runtimeInfo?.model ?? existing?.model ?? null;
+
+      const entry: TrackedEntry = existing ?? {
+        agentId: snap.id,
+        workspaceId: snap.workspaceId ?? null,
+        title: snap.title ?? null,
+        provider: snap.provider,
+        model,
+        sessionKind,
+        autoOverride,
+        autoEnabled,
+        isRunning,
+        turnId: null,
+        usedTokens,
+        completedAtMs: cacheStatus.lastCallAtMs ?? parseIsoMs(snap.updatedAt) ?? nowMs,
+        dueAtMs: null,
+        compactedAtMs: null,
+        cacheStatus,
+        state: "monitoring",
+      };
+
+      this.clearTimer(entry);
+      entry.workspaceId = snap.workspaceId ?? entry.workspaceId;
+      entry.title = snap.title ?? entry.title;
+      entry.provider = snap.provider;
+      entry.model = model;
+      entry.usedTokens = usedTokens;
+      entry.sessionKind = sessionKind;
+      entry.autoOverride = autoOverride;
+      entry.autoEnabled = autoEnabled;
+      entry.isRunning = isRunning;
+      entry.cacheStatus = cacheStatus;
+
+      if (!autoEnabled) {
+        if (entry.state === "scheduled" || entry.state === "skipped") {
+          entry.state = "monitoring";
+        }
+        entry.dueAtMs = null;
+        entry.reason = undefined;
+        this.tracked.set(agentId, entry);
+        this.emit();
+        return {
+          ok: true,
+          autoEnabled,
+          autoOverride,
+          message: autoOverride === "default" ? "已恢复默认关闭自动压缩" : "已为本会话关闭自动压缩",
+        };
+      }
+
+      const idleMinutes = idleMinutesForProvider(snap.provider, config);
+      if (
+        !this.pendingCompactions.has(agentId) &&
+        idleMinutes !== null &&
+        idleMinutes > 0 &&
+        !isRunning &&
+        usedTokens >= config.tokenThreshold
+      ) {
+        const { entries } = await session.timeline.refetch({
+          direction: "tail",
+          limit: 1,
+          wholeTurns: true,
+        });
+        const tailEntries = entries as unknown as readonly TailTimelineEntry[];
+        const latestTailTurnId = tailEntries.at(-1)?.turnId ?? null;
+        const alreadyCompacted =
+          latestTailTurnId !== null &&
+          (this.compactedTurns.get(agentId) === latestTailTurnId ||
+            isCompactionTurn(tailEntries, latestTailTurnId));
+
+        if (latestTailTurnId && !alreadyCompacted) {
+          entry.turnId = latestTailTurnId;
+          entry.completedAtMs = nowMs;
+          entry.state = "scheduled";
+          entry.dueAtMs = nowMs + idleMinutes * 60_000;
+          entry.reason = undefined;
+          this.tracked.set(agentId, entry);
+          this.armTimer(entry, paseo);
+          this.emit();
+          return {
+            ok: true,
+            autoEnabled,
+            autoOverride,
+            message: `已开启本会话自动压缩，${idleMinutes} 分钟后检查执行`,
+          };
+        }
+      }
+
+      if (entry.state === "scheduled" || entry.state === "skipped") {
+        entry.state = "monitoring";
+      }
+      entry.dueAtMs = null;
+      entry.reason = undefined;
+      this.tracked.set(agentId, entry);
+      this.emit();
+      return {
+        ok: true,
+        autoEnabled,
+        autoOverride,
+        message: autoOverride === "default" ? "已恢复默认开启自动压缩" : "已为本会话开启自动压缩",
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, autoEnabled: false, autoOverride: "default", message };
+    }
+  }
+
+  async compactNow(agentId: string, paseo: PaseoApi): Promise<{ ok: boolean; message: string }> {
+    if (this.disposed) return { ok: false, message: "插件已停止" };
+    this.lastPaseo = paseo;
+    const session = paseo.agents.ref(agentId);
+    try {
+      const refreshed = await session.refresh();
+      const snap = refreshed?.agent ?? session.current();
+      if (snap?.archivedAt || session.archivedAt) {
+        return { ok: false, message: "会话已归档" };
+      }
+      const { commands } = await session.commands();
+      const hasCompactCommand = commands.some(
+        ({ name, kind }) => name === "compact" && kind === "command",
+      );
+      if (!hasCompactCommand) {
+        return { ok: false, message: "当前引擎未提供 /compact 命令" };
+      }
+      const usedTokens =
+        snap?.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
+      const nowMs = Date.now();
+      const messageId = manualCompactionMessageId(nowMs);
+      await session.send(COMPACT_COMMAND, {
+        activeTurnBehavior: "queue",
+        messageId,
+      });
+      const existing = this.tracked.get(agentId);
+      const provider = snap?.provider ?? existing?.provider ?? "";
+      const engine = normalizeEngine(provider);
+      const title = snap?.title ?? existing?.title ?? null;
+      const model = snap?.model ?? snap?.runtimeInfo?.model ?? existing?.model ?? null;
+      if (engine && requiresTurnConfirmation(engine)) {
+        this.pendingCompactions.set(agentId, {
+          trigger: "manual",
+          sourceTurnId: existing?.turnId ?? null,
+          messageId,
+          sentAtMs: nowMs,
+          engine,
+          provider,
+          model,
+          title,
+          preTokens: usedTokens,
+        });
+        if (existing) {
+          this.clearTimer(existing);
+          existing.usedTokens = usedTokens;
+          existing.isRunning = true;
+          existing.dueAtMs = null;
+          if (existing.state !== "compacted") {
+            existing.state = "monitoring";
+            existing.reason = undefined;
+          }
+        }
+        this.emit();
+        return { ok: true, message: "已排队执行 /compact" };
+      }
+      if (existing) {
+        this.clearTimer(existing);
+        existing.usedTokens = usedTokens;
+        existing.state = "compacted";
+        existing.dueAtMs = null;
+        existing.compactedAtMs = nowMs;
+        existing.reason = "manual";
+        this.pushAction(existing, "compacted", "manual");
+      }
+      if (engine) {
+        await this.ledger.recordAttempt({
+          atMs: nowMs,
+          agentId,
+          title,
+          engine,
+          provider,
+          model,
+          trigger: "manual",
+          outcome: "compacted",
+          reason: "manual",
+          preTokens: usedTokens,
+        });
+        this.invalidateDashboardCache();
+      }
+      this.emit();
+      return { ok: true, message: "已排队执行 /compact" };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, message };
+    }
+  }
+
+  async evaluateEntry(agentId: string, paseo: PaseoApi): Promise<boolean> {
+    if (this.disposed || this.pendingCompactions.has(agentId)) return false;
+    this.lastPaseo = paseo;
+    const entry = this.tracked.get(agentId);
+    if (!entry || entry.state !== "scheduled" || !entry.turnId) return false;
+
+    const config = await this.syncSettings();
+    const session = paseo.agents.ref(agentId);
+    const engine = normalizeEngine(entry.provider);
+
+    try {
+      const refreshed = await session.refresh();
+      const snap = refreshed?.agent ?? session.current();
+      const usedTokens =
+        snap?.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
+      entry.usedTokens = usedTokens;
+
+      if (snap) {
+        const policy = resolveSessionPolicy(snap);
+        entry.sessionKind = policy.sessionKind;
+        entry.autoOverride = policy.autoOverride;
+        entry.autoEnabled = policy.autoEnabled;
+        entry.isRunning = Boolean(snap.activeTurn) || snap.status === "running";
+        entry.model = snap.model ?? snap.runtimeInfo?.model ?? entry.model;
+        const { cacheStatus } = await observeSessionCacheStatus(snap, {
+          fallbackLastCallAtMs: entry.completedAtMs,
+        });
+        entry.cacheStatus = cacheStatus;
+      }
+
+      const { commands } = await session.commands();
+      const hasCompactCommand = commands.some(
+        ({ name, kind }) => name === "compact" && kind === "command",
+      );
+
+      const { entries } = await session.timeline.refetch({
+        direction: "tail",
+        limit: 1,
+        wholeTurns: true,
+      });
+      const tailEntries = entries as unknown as readonly TailTimelineEntry[];
+      const latestTailTurnId = tailEntries.at(-1)?.turnId ?? null;
+      const wasCompactionTurn = isCompactionTurn(tailEntries, entry.turnId);
+
+      const decision = evaluateCompactionCandidate(
+        {
+          agentId: entry.agentId,
+          provider: entry.provider,
+          autoEnabled: entry.autoEnabled,
+          turnId: entry.turnId,
+          completedAtMs: entry.completedAtMs,
+          usedTokens,
+          archived: Boolean(snap?.archivedAt ?? session.archivedAt),
+          hasActiveTurn: Boolean(snap?.activeTurn ?? session.activeTurn),
+          hasCompactCommand,
+          latestTailTurnId,
+          wasCompactionTurn,
+          lastCompactedTurnId: this.compactedTurns.get(agentId) ?? null,
+        },
+        config,
+        Date.now(),
+      );
+
+      if (decision.action === "wait") {
+        entry.dueAtMs = decision.dueAtMs;
+        this.armTimer(entry, paseo);
+        this.emit();
+        return false;
+      }
+
+      this.clearTimer(entry);
+      entry.dueAtMs = null;
+
+      if (decision.action === "skip") {
+        entry.state = decision.reason === "session-auto-disabled" ? "monitoring" : "skipped";
+        entry.reason = decision.reason === "session-auto-disabled" ? undefined : decision.reason;
+        this.pushAction(entry, "skipped", decision.reason);
+        if (engine) {
+          await this.ledger.recordAttempt({
+            agentId: entry.agentId,
+            title: entry.title,
+            engine,
+            provider: entry.provider,
+            model: entry.model,
+            trigger: "auto",
+            outcome: "skipped",
+            reason: decision.reason,
+            preTokens: entry.usedTokens,
+          });
+          this.invalidateDashboardCache();
+        }
+        this.emit();
+        return false;
+      }
+
+      if (decision.action === "dry_run") {
+        entry.state = "dry_run";
+        entry.reason = "dry-run";
+        this.pushAction(entry, "dry_run", "dry-run");
+        if (engine) {
+          await this.ledger.recordAttempt({
+            agentId: entry.agentId,
+            title: entry.title,
+            engine,
+            provider: entry.provider,
+            model: entry.model,
+            trigger: "auto",
+            outcome: "dry_run",
+            reason: "dry-run",
+            preTokens: entry.usedTokens,
+          });
+          this.invalidateDashboardCache();
+        }
+        console.log(
+          `[paseo-idle-compact] dry-run ${entry.provider} ${entry.agentId} tokens=${entry.usedTokens}`,
+        );
+        this.emit();
+        return true;
+      }
+
+      await session.send(COMPACT_COMMAND, {
+        activeTurnBehavior: "queue",
+        messageId: decision.messageId,
+      });
+      const sentAtMs = Date.now();
+      if (engine && requiresTurnConfirmation(engine)) {
+        this.pendingCompactions.set(agentId, {
+          trigger: "auto",
+          sourceTurnId: entry.turnId,
+          messageId: decision.messageId,
+          sentAtMs,
+          engine,
+          provider: entry.provider,
+          model: entry.model,
+          title: entry.title,
+          preTokens: entry.usedTokens,
+        });
+        entry.isRunning = true;
+        entry.state = "monitoring";
+        entry.dueAtMs = null;
+        entry.reason = undefined;
+        console.log(
+          `[paseo-idle-compact] queued ${entry.provider} ${entry.agentId} tokens=${entry.usedTokens}`,
+        );
+        this.emit();
+        return true;
+      }
+      this.compactedTurns.set(agentId, entry.turnId);
+      entry.state = "compacted";
+      entry.compactedAtMs = sentAtMs;
+      entry.reason = undefined;
+      this.pushAction(entry, "compacted");
+      if (engine) {
+        await this.ledger.recordAttempt({
+          atMs: sentAtMs,
+          agentId: entry.agentId,
+          title: entry.title,
+          engine,
+          provider: entry.provider,
+          model: entry.model,
+          trigger: "auto",
+          outcome: "compacted",
+          preTokens: entry.usedTokens,
+        });
+        this.invalidateDashboardCache();
+      }
+      console.log(
+        `[paseo-idle-compact] compacted ${entry.provider} ${entry.agentId} tokens=${entry.usedTokens}`,
+      );
+      this.emit();
+      return true;
+    } catch (error) {
+      this.clearTimer(entry);
+      const message = error instanceof Error ? error.message : String(error);
+      entry.state = "failed";
+      entry.dueAtMs = null;
+      entry.reason = message;
+      this.pushAction(entry, "failed", message);
+      if (engine) {
+        await this.ledger.recordAttempt({
+          agentId: entry.agentId,
+          title: entry.title,
+          engine,
+          provider: entry.provider,
+          model: entry.model,
+          trigger: "auto",
+          outcome: "failed",
+          reason: message,
+          preTokens: entry.usedTokens,
+        });
+        this.invalidateDashboardCache();
+      }
+      console.error(
+        `[paseo-idle-compact] failed ${entry.provider} ${entry.agentId}: ${message}`,
+      );
+      this.emit();
+      return false;
+    }
+  }
+
+  async sweepAll(paseo: PaseoApi): Promise<{ checked: number; triggered: number }> {
+    this.lastPaseo = paseo;
+    const ids = [...this.tracked.values()]
+      .filter((entry) => entry.state === "scheduled")
+      .map((entry) => entry.agentId);
+    let triggered = 0;
+    for (const id of ids) {
+      if (await this.evaluateEntry(id, paseo)) {
+        triggered += 1;
+      }
+    }
+    return { checked: ids.length, triggered };
+  }
+
+  snapshot(): StatusSnapshot {
+    return {
+      nowMs: Date.now(),
+      config: this.config,
+      tracked: [...this.tracked.values()].map(({ timer: _timer, ...rest }) => rest),
+      recentActions: [...this.recentActions],
+    };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const entry of this.tracked.values()) {
+      this.clearTimer(entry);
+    }
+    this.tracked.clear();
+    this.compactedTurns.clear();
+    this.pendingCompactions.clear();
+    this.dashboardCache.clear();
+    this.dashboardInFlight.clear();
+    this.listeners.clear();
+    clearTelemetryCaches();
+  }
+
+  private emit(): void {
+    if (this.listeners.size === 0) return;
+    const snap = this.snapshot();
+    for (const listener of this.listeners) {
+      listener(snap);
+    }
+  }
+
+  private armTimer(entry: TrackedEntry, paseo: PaseoApi): void {
+    this.clearTimer(entry);
+    if (entry.dueAtMs === null) return;
+    const delayMs = Math.max(0, entry.dueAtMs - Date.now());
+    entry.timer = setTimeout(() => {
+      void this.evaluateEntry(entry.agentId, paseo);
+    }, delayMs);
+  }
+
+  private clearTimer(entry: TrackedEntry): void {
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+  }
+
+  private pushAction(
+    entry: TrackedEntry,
+    outcome: ActionRecord["outcome"],
+    reason?: string,
+  ): void {
+    this.recentActions.unshift({
+      atMs: Date.now(),
+      agentId: entry.agentId,
+      title: entry.title,
+      provider: entry.provider,
+      turnId: entry.turnId,
+      usedTokens: entry.usedTokens,
+      outcome,
+      reason,
+    });
+    if (this.recentActions.length > MAX_RECENT_ACTIONS) {
+      this.recentActions.length = MAX_RECENT_ACTIONS;
+    }
+  }
+}

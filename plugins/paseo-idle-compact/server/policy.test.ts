@@ -1,0 +1,650 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import type {
+  IdleCompactConfig,
+  TrackedSession,
+} from "../shared/config.ts";
+import {
+  buildPillPresentation,
+  describeAutoRule,
+  describeCacheStatus,
+  formatElapsedShort,
+  formatPillLabel,
+} from "../client/format.ts";
+import { aggregateHostDashboards } from "../client/aggregate.ts";
+import {
+  computeUsageHitPercent,
+  extractAntigravitySessionId,
+  extractAntigravityTurns,
+  extractClaudeTurns,
+  extractCodexSessionId,
+  extractCodexTurns,
+  parseAntigravityTranscriptTail,
+  parseClaudeTranscriptTail,
+  parseCodexTranscriptTail,
+} from "./cache-telemetry.ts";
+import { buildHostDashboard, estimateCompactionSavingsUsd } from "./dashboard.ts";
+import { CompactionLedger } from "./ledger.ts";
+import {
+  AUTO_COMPACT_OVERRIDE_METADATA_KEY,
+  classifySession,
+  compactionMessageId,
+  evaluateCompactionCandidate,
+  findCompactionMessageId,
+  isCompactionTurn,
+  manualCompactionMessageId,
+  metadataValueForOverride,
+  parsePluginCompactionTrigger,
+  readAutoOverride,
+  requiresTurnConfirmation,
+  resolveAutoEnabled,
+  type CompactionCandidate,
+} from "./policy.ts";
+
+const defaultConfig: IdleCompactConfig = {
+  dryRun: false,
+  showPillBelowThreshold: true,
+  tokenThreshold: 200_000,
+  antigravityIdleMinutes: 30,
+  claudeIdleMinutes: 50,
+  codexIdleMinutes: 30,
+  antigravityInputUsdPerMillion: 2,
+  claudeInputUsdPerMillion: 5,
+  codexInputUsdPerMillion: 2.5,
+};
+
+function makeCandidate(overrides: Partial<CompactionCandidate> = {}): CompactionCandidate {
+  return {
+    agentId: "agent_1",
+    provider: "antigravity",
+    autoEnabled: true,
+    turnId: "turn_42",
+    completedAtMs: 1_000_000,
+    usedTokens: 210_000,
+    archived: false,
+    hasActiveTurn: false,
+    hasCompactCommand: true,
+    latestTailTurnId: "turn_42",
+    wasCompactionTurn: false,
+    lastCompactedTurnId: null,
+    ...overrides,
+  };
+}
+
+function makeTracked(overrides: Partial<TrackedSession> = {}): TrackedSession {
+  return {
+    agentId: "a1",
+    workspaceId: "w1",
+    title: "Chat",
+    provider: "better-paseo-antigravity",
+    model: "gemini-4-neon",
+    sessionKind: "bot",
+    autoOverride: "default",
+    autoEnabled: true,
+    isRunning: false,
+    turnId: "t1",
+    usedTokens: 215_000,
+    completedAtMs: 9_000_000,
+    dueAtMs: null,
+    compactedAtMs: null,
+    cacheStatus: {
+      kind: "implicit",
+      lastCallAtMs: 9_280_000,
+      hitPercent: 98,
+      turnHitPercent: 98,
+      turnCallCount: 1,
+      ttlMinutes: null,
+      expiresAtMs: null,
+    },
+    state: "monitoring",
+    ...overrides,
+  };
+}
+
+test("classifies Bot chats separately from normal tasks, scheduled tasks, and Bot internal helpers", () => {
+  assert.equal(
+    classifySession({
+      cwd: "/Users/demo/.paseo/plugin-data/personal-assistants/bots/primary/workspace",
+      metadata: { "personal-assistants.bot-id": "primary" },
+      labels: {},
+      background: false,
+    }),
+    "bot",
+  );
+  assert.equal(
+    classifySession({
+      cwd: "/Users/demo/.paseo/plugin-data/personal-assistants/bots/00000000-0000-4000-8000-000000000001/workspace",
+      metadata: {},
+      labels: {},
+      background: false,
+    }),
+    "bot",
+  );
+  assert.equal(
+    classifySession({
+      cwd: "/Users/demo/notes",
+      metadata: {},
+      labels: { "paseo.parent-agent-id": "00000000-0000-4000-8000-000000000002" },
+      background: false,
+    }),
+    "task",
+  );
+  assert.equal(
+    classifySession({
+      cwd: "/Users/demo/notes",
+      metadata: {},
+      labels: { "paseo.schedule-id": "sched-weekly-demo" },
+      background: false,
+    }),
+    "scheduled",
+  );
+  assert.equal(
+    classifySession({
+      cwd: "/Users/demo/.paseo/plugin-data/personal-assistants/bots/primary/workspace",
+      metadata: { "personal-assistants.memory-extractor": "primary" },
+      background: true,
+    }),
+    "task",
+  );
+});
+
+test("resolves default auto-compaction by session kind and round-trips metadata overrides", () => {
+  assert.equal(resolveAutoEnabled("bot", readAutoOverride({})), true);
+  assert.equal(resolveAutoEnabled("task", readAutoOverride({})), false);
+  assert.equal(resolveAutoEnabled("scheduled", readAutoOverride({})), false);
+
+  assert.equal(metadataValueForOverride("task", true), true);
+  assert.equal(
+    resolveAutoEnabled("task", readAutoOverride({ [AUTO_COMPACT_OVERRIDE_METADATA_KEY]: true })),
+    true,
+  );
+  assert.equal(metadataValueForOverride("task", false), null);
+  assert.equal(metadataValueForOverride("bot", false), false);
+  assert.equal(metadataValueForOverride("bot", true), null);
+});
+
+test("evaluates idle windows, provider disablement, compaction loops, and dryRun", () => {
+  assert.deepEqual(
+    evaluateCompactionCandidate(makeCandidate(), defaultConfig, 1_000_000 + 29 * 60_000),
+    { action: "wait", dueAtMs: 1_000_000 + 30 * 60_000 },
+  );
+  assert.deepEqual(
+    evaluateCompactionCandidate(makeCandidate(), defaultConfig, 1_000_000 + 30 * 60_000),
+    { action: "compact", messageId: "paseo-idle-compact:turn_42" },
+  );
+  assert.equal(
+    evaluateCompactionCandidate(
+      makeCandidate({ provider: "claude" }),
+      defaultConfig,
+      1_000_000 + 49 * 60_000,
+    ).action,
+    "wait",
+  );
+  assert.equal(
+    evaluateCompactionCandidate(
+      makeCandidate({ provider: "claude" }),
+      defaultConfig,
+      1_000_000 + 50 * 60_000,
+    ).action,
+    "compact",
+  );
+  assert.deepEqual(
+    evaluateCompactionCandidate(
+      makeCandidate({ provider: "codex" }),
+      { ...defaultConfig, codexIdleMinutes: 0 },
+      1_000_000 + 120 * 60_000,
+    ),
+    { action: "skip", reason: "provider-disabled" },
+  );
+  assert.equal(
+    isCompactionTurn(
+      [{ turnId: "turn_99", item: { type: "user_message", text: "  /compact now" } }],
+      "turn_99",
+    ),
+    true,
+  );
+  assert.deepEqual(
+    evaluateCompactionCandidate(
+      makeCandidate(),
+      { ...defaultConfig, dryRun: true },
+      1_000_000 + 60 * 60_000,
+    ),
+    { action: "dry_run", messageId: "paseo-idle-compact:turn_42" },
+  );
+});
+
+test("exposes entry-call cache miss in multi-step Antigravity turns instead of masking as 99%", () => {
+  assert.equal(
+    extractAntigravitySessionId({
+      provider: "better-paseo-antigravity",
+      runtimeInfo: {
+        sessionId: 'plugin:{"version":1,"data":{"sessionId":"00000000-0000-4000-8000-000000000003"}}',
+      },
+    }),
+    "00000000-0000-4000-8000-000000000003",
+  );
+
+  const agyTail = [
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-08T04:00:00Z",
+      input_tokens: 3000,
+      cache_read_tokens: 460000,
+    }),
+    JSON.stringify({ type: "USER_INPUT", created_at: "2026-12-08T08:55:30Z" }),
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-08T08:55:35Z",
+      input_tokens: 466727,
+      cache_read_tokens: 0,
+    }),
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-08T08:55:45Z",
+      input_tokens: 3500,
+      cache_read_tokens: 468000,
+    }),
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-08T08:55:55Z",
+      input_tokens: 2500,
+      cache_read_tokens: 472000,
+    }),
+  ].join("\n");
+
+  const parsed = parseAntigravityTranscriptTail(agyTail);
+  assert.equal(parsed?.hitPercent, 0);
+  assert.equal(parsed?.turnCallCount, 3);
+  assert.equal(parsed?.turnHitPercent, 67);
+  assert.equal(parsed?.lastCallAtMs, Date.parse("2026-12-08T08:55:55Z"));
+
+  const turns = extractAntigravityTurns(agyTail);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0]!.entryCachedTokens, 460000);
+  assert.equal(turns[1]!.entryCachedTokens, 0);
+  assert.equal(turns[1]!.callCount, 3);
+});
+
+test("ignores Claude synthetic 0-token error entries, deduplicates streaming usage, and parses compact_boundary", () => {
+  const claudeTail = [
+    JSON.stringify({
+      type: "system",
+      subtype: "compact_boundary",
+      timestamp: "2026-12-08T08:00:00Z",
+      compactMetadata: { trigger: "auto", preTokens: 343138, postTokens: 12699 },
+    }),
+    JSON.stringify({
+      type: "user",
+      timestamp: "2026-12-08T08:28:00Z",
+      message: { role: "user", content: "continue" },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      requestId: "req_1",
+      timestamp: "2026-12-08T08:28:10Z",
+      message: {
+        id: "msg_1",
+        model: "claude-opus-5-5",
+        usage: {
+          input_tokens: 4,
+          cache_creation_input_tokens: 5142,
+          cache_read_input_tokens: 269818,
+          cache_creation: { ephemeral_1h_input_tokens: 5142, ephemeral_5m_input_tokens: 0 },
+        },
+      },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      requestId: "req_1",
+      timestamp: "2026-12-08T08:28:11Z",
+      message: {
+        id: "msg_1",
+        model: "claude-opus-5-5",
+        usage: {
+          input_tokens: 4,
+          cache_creation_input_tokens: 5142,
+          cache_read_input_tokens: 269818,
+          cache_creation: { ephemeral_1h_input_tokens: 5142, ephemeral_5m_input_tokens: 0 },
+        },
+      },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      isApiErrorMessage: true,
+      timestamp: "2026-12-08T08:35:00Z",
+      message: {
+        model: "<synthetic>",
+        usage: {
+          input_tokens: 0,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 0,
+          cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+        },
+      },
+    }),
+  ].join("\n");
+
+  const parsed = parseClaudeTranscriptTail(claudeTail);
+  assert.equal(parsed?.hitPercent, 98);
+  assert.equal(parsed?.turnHitPercent, 98);
+  assert.equal(parsed?.turnCallCount, 1);
+  assert.equal(parsed?.ttlMinutes, 60);
+  assert.equal(parsed?.lastCallAtMs, Date.parse("2026-12-08T08:28:11Z"));
+  assert.deepEqual(parsed?.latestCompactBoundary, {
+    atMs: Date.parse("2026-12-08T08:00:00Z"),
+    preTokens: 343138,
+    postTokens: 12699,
+  });
+
+  const turns = extractClaudeTurns(claudeTail);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0]!.callCount, 1);
+});
+
+test("parses Codex transcripts with cached tokens included in input_tokens and fixes usage fallback denominator", () => {
+  assert.equal(
+    extractCodexSessionId({
+      provider: "codex",
+      persistence: { metadata: { threadId: "00000000-0000-4000-8000-000000000004" } },
+    }),
+    "00000000-0000-4000-8000-000000000004",
+  );
+  assert.equal(
+    computeUsageHitPercent(
+      { inputTokens: 175597, cachedInputTokens: 174336 },
+      null,
+      "codex",
+    ),
+    99,
+  );
+
+  const codexTail = [
+    JSON.stringify({
+      timestamp: "2026-12-08T08:20:00Z",
+      type: "event_msg",
+      payload: { type: "task_started" },
+    }),
+    JSON.stringify({
+      timestamp: "2026-12-08T08:20:10Z",
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { input_tokens: 200000, cached_input_tokens: 0 },
+          total_token_usage: { input_tokens: 200000 },
+        },
+      },
+    }),
+    JSON.stringify({
+      timestamp: "2026-12-08T08:20:20Z",
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { input_tokens: 202000, cached_input_tokens: 199000 },
+          total_token_usage: { input_tokens: 402000 },
+        },
+      },
+    }),
+    JSON.stringify({
+      timestamp: "2026-12-08T08:20:20.500Z",
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { input_tokens: 202000, cached_input_tokens: 199000 },
+          total_token_usage: { input_tokens: 402000 },
+        },
+      },
+    }),
+  ].join("\n");
+
+  const parsed = parseCodexTranscriptTail(codexTail);
+  assert.equal(parsed?.hitPercent, 0);
+  assert.equal(parsed?.turnHitPercent, 50);
+  assert.equal(parsed?.turnCallCount, 2);
+
+  const turns = extractCodexTurns(codexTail);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0]!.entryCachedTokens, 0);
+  assert.equal(turns[0]!.allCachedTokens, 199000);
+});
+
+test("formats compact cache-hit and idle-duration pills across states and read-only Codex", () => {
+  const now = 10_000_000;
+  assert.equal(formatElapsedShort(now - 20_000, now), "刚刚");
+  assert.equal(formatElapsedShort(now - 12 * 60_000, now), "12m前");
+
+  const monitoring = makeTracked({
+    cacheStatus: {
+      kind: "implicit",
+      lastCallAtMs: now - 12 * 60_000,
+      hitPercent: 99,
+      turnHitPercent: 99,
+      turnCallCount: 1,
+      ttlMinutes: null,
+      expiresAtMs: null,
+    },
+  });
+  const idlePres = buildPillPresentation(monitoring, defaultConfig, now);
+  assert.equal(idlePres?.label, "99% · 12m");
+  assert.equal(idlePres?.tone, "hot");
+  assert.match(idlePres?.tooltip ?? "", /上下文 215k\/200k/);
+
+  assert.equal(
+    formatPillLabel(monitoring, defaultConfig, now, true),
+    "99% · 运行中",
+  );
+  assert.equal(
+    formatPillLabel(
+      makeTracked({ state: "scheduled", dueAtMs: now + 18 * 60_000, cacheStatus: monitoring.cacheStatus }),
+      defaultConfig,
+      now,
+    ),
+    "99% · 压18m",
+  );
+  assert.equal(
+    formatPillLabel(
+      makeTracked({ state: "compacted", compactedAtMs: now - 12 * 60_000 }),
+      defaultConfig,
+      now,
+    ),
+    "已压 12m前",
+  );
+  assert.equal(
+    formatPillLabel(makeTracked({ state: "failed", reason: "timeout" }), defaultConfig, now),
+    "压缩失败",
+  );
+  assert.equal(
+    formatPillLabel(
+      makeTracked({
+        provider: "codex",
+        autoEnabled: false,
+        cacheStatus: {
+          kind: "implicit",
+          lastCallAtMs: now - 7 * 60_000,
+          hitPercent: 94,
+          turnHitPercent: 94,
+          turnCallCount: 1,
+          ttlMinutes: null,
+          expiresAtMs: null,
+        },
+      }),
+      { ...defaultConfig, codexIdleMinutes: 0 },
+      now,
+    ),
+    "94% · 7m",
+  );
+  assert.equal(
+    formatPillLabel(
+      makeTracked({ usedTokens: 0, cacheStatus: null }),
+      defaultConfig,
+      now,
+    ),
+    null,
+  );
+
+  const multiStepView = describeCacheStatus(
+    {
+      kind: "implicit",
+      lastCallAtMs: now - 5 * 60_000,
+      hitPercent: 0,
+      turnHitPercent: 83,
+      turnCallCount: 6,
+      ttlMinutes: null,
+      expiresAtMs: null,
+    },
+    now,
+  );
+  assert.equal(multiStepView?.headline, "上轮入场命中 0% · 已闲置 5m");
+  assert.match(multiStepView?.detail ?? "", /整轮汇总 83%（6 次调用）/);
+  assert.match(
+    describeAutoRule(
+      { provider: "codex", sessionKind: "task", autoOverride: "default", autoEnabled: false },
+      { ...defaultConfig, codexIdleMinutes: 0 },
+    ),
+    /0 分钟/,
+  );
+});
+
+test("persists compaction ledger across reloads and computes 4C compaction-only estimated savings", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-ledger-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const startMs = Date.parse("2026-12-08T00:00:00Z");
+    const ledger = new CompactionLedger(ledgerPath, startMs);
+    await ledger.recordAttempt({
+      atMs: startMs + 60_000,
+      agentId: "agent_c1",
+      title: "Alpha Bot",
+      engine: "claude",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      trigger: "auto",
+      outcome: "compacted",
+      preTokens: 340_000,
+    });
+    assert.equal(
+      await ledger.recordPostCompactTokens("agent_c1", 20_000, startMs + 120_000),
+      true,
+    );
+    assert.equal(
+      await ledger.recordPostCompactTurn("agent_c1", 98, 4, startMs + 180_000),
+      true,
+    );
+    assert.equal(
+      await ledger.recordPostCompactTurn("agent_c1", 0, 2, startMs + 3_900_000),
+      true,
+    );
+
+    const reloaded = new CompactionLedger(ledgerPath, startMs + 5_000_000);
+    await reloaded.ensureLoaded();
+    const snap = reloaded.snapshot();
+    assert.equal(snap.records.length, 1);
+    assert.equal(snap.records[0]!.savedContextTokens, 320_000);
+    assert.equal(snap.records[0]!.postCompactWarmCalls, 5);
+    assert.equal(snap.records[0]!.postCompactColdCalls, 1);
+
+    assert.equal(estimateCompactionSavingsUsd(snap.records[0]!, defaultConfig), 2.4);
+
+    const withCompaction = buildHostDashboard({
+      nowMs: startMs + 4_000_000,
+      range: "7d",
+      config: defaultConfig,
+      ledger: snap,
+      turns: [
+        {
+          engine: "antigravity",
+          atMs: startMs + 300_000,
+          entryCachedTokens: 0,
+          entryTotalTokens: 400_000,
+          allCachedTokens: 50_000_000,
+          allTotalTokens: 51_000_000,
+          callCount: 100,
+        },
+      ],
+    });
+    assert.equal(withCompaction.compactions.autoCount, 1);
+    assert.equal(withCompaction.compactions.shedContextTokens, 320_000);
+    assert.equal(withCompaction.compactions.postCompactSavedTokens, 1_920_000);
+    assert.equal(withCompaction.compactions.estimatedSavingsUsd, 2.4);
+
+    const noCompaction = buildHostDashboard({
+      nowMs: startMs + 4_000_000,
+      range: "7d",
+      config: defaultConfig,
+      ledger: { version: 1, startedAtMs: startMs, records: [] },
+      turns: [
+        {
+          engine: "claude",
+          atMs: startMs + 300_000,
+          entryCachedTokens: 49_000_000,
+          entryTotalTokens: 50_000_000,
+          allCachedTokens: 49_000_000,
+          allTotalTokens: 50_000_000,
+          callCount: 100,
+        },
+      ],
+    });
+    assert.equal(noCompaction.cache.entryHitPercent, 98);
+    assert.equal(noCompaction.compactions.estimatedSavingsUsd, 0);
+
+    const merged = aggregateHostDashboards(
+      [
+        { hostId: "host-a", hostLabel: "Host A", snapshot: withCompaction },
+        { hostId: "host-b", hostLabel: "Host B", snapshot: noCompaction },
+      ],
+      "7d",
+    );
+    assert.equal(merged?.hostCount, 2);
+    assert.equal(merged?.compactions.autoCount, 1);
+    assert.equal(merged?.compactions.estimatedSavingsUsd, 2.4);
+    assert.equal(merged?.cache.entryHitPercent, 97);
+    assert.equal(merged?.recentEvents[0]?.hostLabel, "Host A");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("classifies plugin compaction message IDs and per-engine turn confirmation requirements", () => {
+  assert.equal(parsePluginCompactionTrigger(compactionMessageId("acp:turn-1")), "auto");
+  assert.equal(parsePluginCompactionTrigger(manualCompactionMessageId(12345)), "manual");
+  assert.equal(parsePluginCompactionTrigger("user-msg-1"), null);
+  assert.equal(parsePluginCompactionTrigger(null), null);
+
+  assert.equal(
+    findCompactionMessageId(
+      [
+        { turnId: "t1", item: { type: "user_message", text: "hello", clientMessageId: "u1" } },
+        {
+          turnId: "t2",
+          item: {
+            type: "user_message",
+            text: "/compact",
+            clientMessageId: "paseo-idle-compact:manual:99",
+          },
+        },
+      ],
+      "t2",
+    ),
+    "paseo-idle-compact:manual:99",
+  );
+  assert.equal(
+    findCompactionMessageId(
+      [{ turnId: "t1", item: { type: "user_message", text: "hello", clientMessageId: "u1" } }],
+      "t1",
+    ),
+    null,
+  );
+
+  assert.equal(requiresTurnConfirmation("antigravity"), true);
+  assert.equal(requiresTurnConfirmation("claude"), true);
+  assert.equal(requiresTurnConfirmation("codex"), false);
+});

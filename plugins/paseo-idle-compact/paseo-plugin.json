@@ -1,0 +1,17 @@
+{
+  "id": "paseo-idle-compact",
+  "name": "Idle Compact",
+  "description": "Automatic idle /compact for Paseo Bot chats (and opt-in per-session workspaces), with live prompt-cache hit-rate pills and a cross-host savings dashboard.",
+  "icon": "assets/icon.png",
+  "translations": {
+    "zh-CN": {
+      "name": "闲置压缩",
+      "description": "在长上下文会话超过各引擎缓存窗口且闲置后自动执行原生 /compact，在输入框上方展示实时缓存命中率与闲置时长，并提供跨主机统计看板。"
+    }
+  },
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.20.0",
+    "app": ">=0.20.0"
+  }
+}

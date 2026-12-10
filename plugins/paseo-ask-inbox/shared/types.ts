@@ -1,0 +1,250 @@
+import type { AskCardData } from "./ask-card";
+import type { ErrorRetrySummary } from "./error-retry";
+
+export const ASK_INBOX_SCREEN_ID = "ask-inbox";
+
+export const READ_AT_METADATA_KEY = "ask-inbox.readAt";
+
+export const HISTORY_METADATA_KEY = "ask-inbox.history";
+
+export const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
+
+export const BOT_ID_METADATA_KEY = "personal-assistants.bot-id";
+
+export const ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+export const HISTORY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+export const HISTORY_MAX_ITEMS = 50;
+
+export type InboxViewMode = "pending" | "history";
+
+export interface LinkedFileRef {
+  rawUrl: string;
+  path: string;
+  label: string;
+  lineStart?: number;
+  lineEnd?: number;
+}
+
+export type InboxHistoryAction =
+  | "answered"
+  | "dismissed"
+  | "annotated"
+  | "read"
+  | "approved"
+  | "denied"
+  | "retried"
+  | "delegated"
+  | "acknowledged";
+
+export interface InboxHistoryMetadataRecord {
+  kind: InboxItemKind;
+  action: InboxHistoryAction;
+  handledAt: string;
+  replyAtIso?: string;
+  title: string;
+  projectKey: string;
+  projectLabel: string;
+  summary: string;
+  responsePreview?: string;
+  askedPromptText?: string;
+  isBot?: boolean;
+  scheduleId?: string | null;
+}
+
+export interface InboxHistoryEntry {
+  id: string;
+  serverId: string;
+  hostLabel: string;
+  agentId: string;
+  workspaceId: string | null;
+  provider: string;
+  kind: InboxItemKind;
+  action: InboxHistoryAction;
+  handledAtMs: number;
+  replyAtIso: string | null;
+  title: string;
+  projectKey: string;
+  projectLabel: string;
+  summary: string;
+  responsePreview: string;
+  askedPromptText: string;
+  isBot: boolean;
+  scheduleId: string | null;
+  archived: boolean;
+}
+
+export interface ParsedOption {
+  letter: string;
+  label: string;
+  description?: string;
+  recommended: boolean;
+}
+
+export interface ParsedQuestion {
+  id: string;
+  number: number | null;
+  title: string;
+  options: ParsedOption[];
+  multiSelect: boolean;
+  allowCustom: boolean;
+}
+
+export interface ParsedReplyQuestions {
+  questions: ParsedQuestion[];
+  precedingContext: string;
+  replyPromptSummary: string;
+  hasReplyMarker: boolean;
+  recommendedFound: boolean;
+}
+
+export type ReportBlockKind = "heading" | "paragraph" | "list-item" | "quote" | "code" | "table";
+
+export interface ReportBlock {
+  id: string;
+  kind: ReportBlockKind;
+  level?: number;
+  markdown: string;
+  quoteText: string;
+}
+
+export interface ProjectClassification {
+  key: string;
+  label: string;
+  order: number;
+}
+
+export type InboxItemKind =
+  | "structured-question"
+  | "text-question"
+  | "native-question"
+  | "permission"
+  | "error"
+  | "report";
+
+export type InboxGroupMode = "project" | "host" | "time";
+
+export type InboxTypeFilter = "all" | "approvals" | "errors" | "questions" | "reports";
+
+export interface InboxItemBase {
+  fingerprint: string;
+  kind: InboxItemKind;
+  serverId: string;
+  hostLabel: string;
+  agentId: string;
+  workspaceId: string | null;
+  agentTitle: string;
+  workspaceTitle: string | null;
+  provider: string;
+  projectKey: string;
+  projectLabel: string;
+  projectOrder: number;
+  isBot: boolean;
+  scheduleId: string | null;
+  askedAt: number;
+}
+
+export interface QuestionInboxItemBase extends InboxItemBase {
+  questions: ParsedQuestion[];
+  precedingContext: string;
+  replyPromptSummary: string;
+}
+
+export interface StructuredQuestionInboxItem extends QuestionInboxItemBase {
+  kind: "structured-question";
+  cardId: string;
+  createdAtIso: string;
+  cardData: AskCardData;
+}
+
+export interface TextQuestionInboxItem extends QuestionInboxItemBase {
+  kind: "text-question";
+  replyText: string;
+}
+
+export interface NativeQuestionInboxItem extends QuestionInboxItemBase {
+  kind: "native-question";
+  requestId: string;
+  requestName: string;
+  rawInput: Record<string, unknown>;
+  requiresReloadBeforeRespond?: boolean;
+}
+
+export interface PermissionInboxItem extends InboxItemBase {
+  kind: "permission";
+  requestId: string;
+  requestKind: string;
+  requestName: string;
+  requestTitle: string;
+  description: string;
+  inputPreview: string;
+  rawInput: Record<string, unknown>;
+}
+
+export interface ErrorInboxItem extends InboxItemBase {
+  kind: "error";
+  errorMessage: string;
+  occurredAtIso: string;
+  turnId: string | null;
+  retrySummary?: ErrorRetrySummary;
+}
+
+export interface ReportInboxItem extends InboxItemBase {
+  kind: "report";
+  replyText: string;
+  summary: string;
+  blocks: ReportBlock[];
+  lastReplyAtIso: string;
+}
+
+export type QuestionInboxItem =
+  | StructuredQuestionInboxItem
+  | TextQuestionInboxItem
+  | NativeQuestionInboxItem;
+
+export type InboxItem =
+  | QuestionInboxItem
+  | PermissionInboxItem
+  | ErrorInboxItem
+  | ReportInboxItem;
+
+export interface PrimaryReturnTarget {
+  serverId: string;
+  agentId: string;
+  label: string;
+}
+
+export interface HostIssue {
+  serverId: string;
+  label: string;
+  reason: "offline" | "connecting-timeout" | "timeout" | "failed";
+  showingCache?: boolean;
+}
+
+export interface SyncingHostNotice {
+  serverId: string;
+  label: string;
+  kind: "connecting" | "syncing";
+  showingCache?: boolean;
+}
+
+export interface QuestionAnswerSelection {
+  letters: string[];
+  customText: string;
+  useCustom: boolean;
+  skipped?: boolean;
+}
+
+export type InboxAnswerDraft = Record<string, QuestionAnswerSelection>;
+
+export interface ProjectedTimelineRow {
+  timestamp: string;
+  turnId?: string | null;
+  item: {
+    type: string;
+    text?: unknown;
+    clientMessageId?: string | null;
+    messageId?: string | null;
+  };
+}

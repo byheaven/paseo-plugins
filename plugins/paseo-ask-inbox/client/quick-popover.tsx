@@ -1,0 +1,901 @@
+import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { useRef, useState, type ReactNode } from "react";
+import { Pressable, Text, View } from "react-native";
+import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
+import { parseDailyBoard } from "../shared/daily-board";
+import {
+  ASK_INBOX_SCREEN_ID,
+  type ErrorInboxItem,
+  type InboxAnswerDraft,
+  type InboxItem,
+  type PermissionInboxItem,
+  type QuestionInboxItem,
+  type ReportInboxItem,
+} from "../shared/types";
+import {
+  acknowledgeErrorItem,
+  clearOptimisticAnswered,
+  dismissNativeQuestion,
+  dismissStructuredQuestion,
+  dismissTextQuestion,
+  markInboxItemAnswered,
+  markReportAsRead,
+  respondPermissionApproval,
+  retryErroredAgent,
+  sendInboxAnswer,
+  type CrossHostInboxState,
+} from "./inbox-data";
+import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
+import { QuestionAnswerInput } from "./question-answer-input";
+import { useQuestionDeck } from "./use-question-deck";
+import { maximumPreviewHeight } from "./web";
+
+interface QuickPreviewProps extends Pick<PluginSidebarItemProps, "theme" | "openScreen"> {
+  preview: InboxPreview;
+  inbox: CrossHostInboxState;
+}
+
+export function QuickInboxPopover(props: QuickPreviewProps) {
+  const activeFingerprint = props.preview.target?.fingerprint;
+  const activeIndex = activeFingerprint
+    ? props.inbox.items.findIndex((item) => item.fingerprint === activeFingerprint)
+    : -1;
+  const activeItem = activeIndex >= 0 ? props.inbox.items[activeIndex] : undefined;
+
+  return (
+    <HoverPreviewSurface preview={props.preview} theme={props.theme}>
+      {activeItem ? (
+        <QuickPreviewItem
+          key={activeItem.fingerprint}
+          {...props}
+          currentItem={activeItem}
+          itemIndex={activeIndex}
+        />
+      ) : null}
+    </HoverPreviewSurface>
+  );
+}
+
+function QuickPreviewBody({ deck, children }: { deck: boolean; children: ReactNode }) {
+  const [minHeight, setMinHeight] = useState(0);
+  return (
+    <View
+      onLayout={deck ? ({ nativeEvent }) => {
+        const height = Math.min(maximumPreviewHeight, Math.ceil(nativeEvent.layout.height));
+        setMinHeight((previous) => Math.max(previous, height));
+      } : undefined}
+      style={{ padding: 12, gap: 10, minHeight: deck ? minHeight : undefined }}
+    >
+      {children}
+    </View>
+  );
+}
+
+function QuickPreviewItem({
+  currentItem,
+  itemIndex,
+  theme,
+  openScreen,
+  inbox,
+  preview,
+}: QuickPreviewProps & { currentItem: InboxItem; itemIndex: number }) {
+  const colors = theme.colors;
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const itemHostState = inbox.hostStates.get(currentItem.serverId);
+  const itemIsCached = itemHostState?.isCachedDisplay === true;
+
+  const openFullInbox = (agentId?: string) => {
+    preview.close();
+    openScreen({
+      screenId: ASK_INBOX_SCREEN_ID,
+      ...(agentId ? { params: { agentId, focusAt: String(Date.now()) } } : {}),
+    });
+  };
+
+  const handleAnswerSubmit = async (
+    item: QuestionInboxItem,
+    targetDraft: InboxAnswerDraft,
+    hint?: string,
+  ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const result = await sendInboxAnswer(item, targetDraft);
+      markInboxItemAnswered(item.fingerprint);
+      toast.show(
+        result.status === "stale"
+          ? result.message ?? "该对话已更新"
+          : hint
+            ? `已发送 ${hint} 给 ${item.agentTitle}`
+            : `已发送给 ${item.agentTitle}`,
+        { variant: result.status === "stale" ? "info" : "success" },
+      );
+      inbox.refetch();
+    } catch (error) {
+      clearOptimisticAnswered(item.fingerprint);
+      toast.error(error instanceof Error ? error.message : "发送失败");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleDismissQuestion = async (item: QuestionInboxItem) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      if (item.kind === "native-question") {
+        await dismissNativeQuestion(item);
+      } else if (item.kind === "structured-question") {
+        if ((await dismissStructuredQuestion(item)) === "stale") {
+          toast.show("此题已处理", { variant: "info" });
+          inbox.refetch();
+          return;
+        }
+      } else {
+        await dismissTextQuestion(item);
+      }
+      toast.show(`已忽略：${item.agentTitle}`, { variant: "default" });
+      inbox.refetch();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "忽略失败");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleMarkReportRead = async (item: ReportInboxItem) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const result = await markReportAsRead(item);
+      markInboxItemAnswered(item.fingerprint);
+      toast.show(
+        result.status === "stale"
+          ? result.message ?? "该汇报已处理"
+          : `已标为已读：${item.agentTitle}`,
+        { variant: result.status === "stale" ? "info" : "default" },
+      );
+      inbox.refetch();
+    } catch (error) {
+      clearOptimisticAnswered(item.fingerprint);
+      toast.error(error instanceof Error ? error.message : "标记已读失败");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handlePermissionDecision = async (
+    item: PermissionInboxItem,
+    behavior: "allow" | "deny",
+  ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const result = await respondPermissionApproval(item, behavior);
+      markInboxItemAnswered(item.fingerprint);
+      toast.show(
+        result.status === "stale"
+          ? result.message ?? "该审批已处理"
+          : behavior === "allow"
+            ? `已允许 ${item.agentTitle}`
+            : `已拒绝 ${item.agentTitle}`,
+        { variant: result.status === "stale" ? "info" : "success" },
+      );
+      inbox.refetch();
+    } catch (error) {
+      clearOptimisticAnswered(item.fingerprint);
+      toast.error(error instanceof Error ? error.message : "提交审批失败");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleErrorAction = async (item: ErrorInboxItem, retry: boolean) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const result = retry ? await retryErroredAgent(item) : await acknowledgeErrorItem(item);
+      markInboxItemAnswered(item.fingerprint);
+      toast.show(
+        result.status === "stale"
+          ? result.message ?? "这条错误已处理"
+          : retry
+            ? `已让 ${item.agentTitle} 继续执行`
+            : `已忽略出错：${item.agentTitle}`,
+        { variant: result.status === "stale" ? "info" : retry ? "success" : "default" },
+      );
+      inbox.refetch();
+    } catch (error) {
+      clearOptimisticAnswered(item.fingerprint);
+      toast.error(error instanceof Error ? error.message : "操作失败");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const questions = "questions" in currentItem ? currentItem.questions : [];
+  const deck = useQuestionDeck(
+    {
+      fingerprint: currentItem.fingerprint,
+      serverId: currentItem.serverId,
+      agentId: currentItem.agentId,
+      workspaceId: currentItem.workspaceId,
+    },
+    questions,
+    busy,
+    (draft, letter) => {
+      if ("questions" in currentItem) void handleAnswerSubmit(currentItem, draft, letter);
+    },
+  );
+  const question = questions[deck.index];
+
+  return (
+    <QuickPreviewBody deck={questions.length > 1}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            numberOfLines={1}
+            style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}
+          >
+            {currentItem.agentTitle}
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+            <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+              {currentItem.projectLabel}
+            </Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+              · {currentItem.hostLabel}
+              {itemIsCached ? "（缓存）" : ""}
+            </Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+              ·{" "}
+              {currentItem.kind === "report"
+                ? "汇报"
+                : currentItem.kind === "permission"
+                  ? "审批"
+                  : currentItem.kind === "error"
+                    ? "出错"
+                    : "提问"}
+            </Text>
+          </View>
+        </View>
+
+        {inbox.items.length > 1 ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="上一条"
+              disabled={itemIndex === 0}
+              onPress={() => {
+                const prevItem = inbox.items[Math.max(0, itemIndex - 1)];
+                if (prevItem) preview.select(prevItem.fingerprint);
+              }}
+              style={{
+                width: 26,
+                height: 26,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: colors.border,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: itemIndex === 0 ? 0.35 : 1,
+              }}
+            >
+              <Icon name="ArrowLeft" size={13} color={colors.foreground} />
+            </Pressable>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+              {itemIndex + 1}/{inbox.items.length}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="下一条"
+              disabled={itemIndex >= inbox.items.length - 1}
+              onPress={() => {
+                const nextItem = inbox.items[Math.min(inbox.items.length - 1, itemIndex + 1)];
+                if (nextItem) preview.select(nextItem.fingerprint);
+              }}
+              style={{
+                width: 26,
+                height: 26,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: colors.border,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: itemIndex >= inbox.items.length - 1 ? 0.35 : 1,
+              }}
+            >
+              <Icon name="ArrowRight" size={13} color={colors.foreground} />
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
+
+      {currentItem.kind === "permission" ? (
+        <View style={{ gap: 10 }}>
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: colors.statusWarning,
+              backgroundColor: colors.surface1,
+              gap: 6,
+            }}
+          >
+            <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "700" }}>
+              待审批 · {currentItem.requestTitle}
+            </Text>
+            <Text
+              numberOfLines={4}
+              style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}
+            >
+              {currentItem.description || currentItem.inputPreview || currentItem.requestName}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => void handlePermissionDecision(currentItem, "deny")}
+              style={({ pressed }) => ({
+                flex: 1,
+                minHeight: 34,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: colors.statusDanger,
+                backgroundColor: pressed ? colors.surface2 : colors.surface1,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: busy ? 0.5 : 1,
+              })}
+            >
+              <Text style={{ color: colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
+                拒绝
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => void handlePermissionDecision(currentItem, "allow")}
+              style={({ pressed }) => ({
+                flex: 1,
+                minHeight: 34,
+                borderRadius: 8,
+                backgroundColor: colors.accent,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: busy ? 0.5 : pressed ? 0.85 : 1,
+              })}
+            >
+              <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                允许执行
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : currentItem.kind === "error" ? (
+        <View style={{ gap: 10 }}>
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: colors.statusDanger,
+              backgroundColor: colors.surface1,
+              gap: 6,
+            }}
+          >
+            <Text style={{ color: colors.statusDanger, fontSize: 12, fontWeight: "700" }}>
+              {currentItem.retrySummary?.disposition === "exhausted"
+                ? `执行出错 · 已自动重试 ${currentItem.retrySummary.attempts}/${currentItem.retrySummary.maxAttempts}`
+                : currentItem.retrySummary?.disposition === "low_disk"
+                  ? "执行出错 · 磁盘空间不足"
+                  : currentItem.retrySummary?.disposition === "side_effect_blocked"
+                    ? "执行出错 · 含未落盘高风险操作"
+                    : "执行出错"}
+            </Text>
+            <Text
+              numberOfLines={4}
+              style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}
+            >
+              {currentItem.errorMessage}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => void handleErrorAction(currentItem, false)}
+              style={({ pressed }) => ({
+                flex: 1,
+                minHeight: 34,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: pressed ? colors.surface2 : colors.surface1,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: busy ? 0.5 : 1,
+              })}
+            >
+              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                知道了
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => void handleErrorAction(currentItem, true)}
+              style={({ pressed }) => ({
+                flex: 1,
+                minHeight: 34,
+                borderRadius: 8,
+                backgroundColor: colors.accent,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: busy ? 0.5 : pressed ? 0.85 : 1,
+              })}
+            >
+              <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                重试继续
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : currentItem.kind === "report" ? (
+        (() => {
+          const board = parseDailyBoard(currentItem.replyText, currentItem.blocks);
+          const previewItems = board
+            ? [...board.needsYou.slice(0, 1), ...board.yesterday.slice(0, board.needsYou.length > 0 ? 1 : 2)]
+            : [];
+          return (
+            <View style={{ gap: 10 }}>
+              {board ? (
+                <View
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface1,
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                    <View
+                      style={{
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface0,
+                        borderWidth: 1,
+                        borderColor: board.needsYou.length > 0 ? colors.statusWarning : colors.border,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: board.needsYou.length > 0 ? colors.statusWarning : colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: "600",
+                        }}
+                      >
+                        待定 {board.needsYou.length}
+                      </Text>
+                    </View>
+                    <View
+                      style={{
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface0,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                        成果 {board.yesterday.length}
+                      </Text>
+                    </View>
+                    <View
+                      style={{
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface0,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+                        在跑 {board.running.length}
+                      </Text>
+                    </View>
+                  </View>
+                  {previewItems.length > 0 ? (
+                    <View style={{ gap: 4 }}>
+                      {previewItems.map((entry) => (
+                        <Text
+                          key={entry.id}
+                          numberOfLines={1}
+                          style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}
+                        >
+                          · {entry.title}
+                        </Text>
+                      ))}
+                    </View>
+                  ) : board.headline ? (
+                    <Text
+                      numberOfLines={2}
+                      style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}
+                    >
+                      {board.headline}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : (
+                <View
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface1,
+                    gap: 6,
+                  }}
+                >
+                  <Text
+                    numberOfLines={5}
+                    style={{ color: colors.foreground, fontSize: 14, lineHeight: 21 }}
+                  >
+                    {currentItem.summary || currentItem.replyText.slice(0, 220)}
+                  </Text>
+                </View>
+              )}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={() => void handleMarkReportRead(currentItem)}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minHeight: 34,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: pressed ? colors.surface2 : colors.surface1,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 5,
+                    opacity: busy ? 0.5 : 1,
+                  })}
+                >
+                  <Icon name="Check" size={13} color={colors.foreground} />
+                  <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                    标为已读
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => openFullInbox(currentItem.agentId)}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minHeight: 34,
+                    borderRadius: 8,
+                    backgroundColor: colors.accent,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 5,
+                    opacity: pressed ? 0.85 : 1,
+                  })}
+                >
+                  <Icon name="ExternalLink" size={13} color={colors.accentForeground} />
+                  <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                    {board ? "打开看板" : "阅读与批注"}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          );
+        })()
+      ) : question ? (
+        (() => {
+          const sel = answerFor(deck.draft, question);
+          const fillRecLabel = deck.answeredCount + deck.skippedCount === 0 ? "全选推荐" : "其余按推荐";
+          return (
+            <View style={{ gap: 8 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  flexWrap: "wrap",
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap", flex: 1 }}>
+                  {currentItem.questions.length > 1
+                    ? currentItem.questions.map((q, idx) => {
+                        const done = hasAnswer(q, deck.draft);
+                        const skipped = isSkipped(q, deck.draft);
+                        const active = idx === deck.index;
+                        return (
+                          <Pressable
+                            key={q.id}
+                            accessibilityRole="button"
+                            accessibilityLabel={`第 ${q.number ?? idx + 1} 题，${done ? "已答" : skipped ? "已跳过" : "待答"}`}
+                            accessibilityState={{ selected: active }}
+                            disabled={busy}
+                            onPress={() => deck.goTo(idx)}
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 2,
+                              borderRadius: 10,
+                              borderWidth: 1,
+                              borderColor: active || done ? colors.accent : colors.border,
+                              backgroundColor: active ? colors.accent : colors.surface1,
+                              opacity: skipped && !active ? 0.72 : 1,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                color: active
+                                  ? colors.accentForeground
+                                  : skipped
+                                    ? colors.foregroundMuted
+                                    : colors.foreground,
+                                fontSize: 11,
+                                fontWeight: "600",
+                              }}
+                            >
+                              {q.number ?? idx + 1}
+                              {done ? " ✓" : skipped ? " 跳" : ""}
+                            </Text>
+                          </Pressable>
+                        );
+                      })
+                    : null}
+                </View>
+
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                  {deck.isDeck && deck.recommendedRemaining > 0 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`${fillRecLabel}（仅填入预览，不自动发送）`}
+                      disabled={busy}
+                      {...deck.fillRecommendedButtonProps}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 7,
+                        paddingVertical: 3,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: colors.accent,
+                        backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                        opacity: busy ? 0.5 : 1,
+                      })}
+                    >
+                      <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+                        {fillRecLabel}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="忽略此条提问"
+                    disabled={busy}
+                    onPress={() => void handleDismissQuestion(currentItem)}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: 7,
+                      paddingVertical: 3,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                      opacity: busy ? 0.5 : 1,
+                    })}
+                  >
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>忽略</Text>
+                  </Pressable>
+                </View>
+              </View>
+
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+                <Text style={{ flex: 1, color: colors.foreground, fontSize: 15, fontWeight: "600", lineHeight: 22 }}>
+                  {question.number !== null ? `${question.number}. ` : ""}
+                  {question.title}
+                </Text>
+                {deck.currentSkipped ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600", marginTop: 4 }}>
+                    已跳过
+                  </Text>
+                ) : null}
+              </View>
+
+              {question.options.length > 0 ? (
+                <View style={{ gap: 6 }}>
+                  {question.options.map((option) => {
+                    const selected = sel.letters.includes(option.letter);
+                    return (
+                      <Pressable
+                        key={option.letter}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected, disabled: busy }}
+                        disabled={busy}
+                        {...deck.optionButtonProps(option.letter)}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: 10,
+                          paddingVertical: 8,
+                          borderRadius: 8,
+                          borderWidth: selected ? 1.5 : 1,
+                          borderColor: selected ? colors.accent : colors.border,
+                          backgroundColor: selected || pressed ? colors.surface2 : colors.surface1,
+                          flexDirection: "row",
+                          alignItems: "flex-start",
+                          gap: 8,
+                        })}
+                      >
+                        <Text
+                          style={{
+                            color: selected ? colors.accent : colors.foregroundMuted,
+                            fontSize: 13,
+                            fontWeight: "700",
+                            marginTop: 2,
+                          }}
+                        >
+                          {option.letter}
+                        </Text>
+                        <View style={{ flex: 1, gap: 2 }}>
+                          <Text
+                            numberOfLines={2}
+                            style={{
+                              color: colors.foreground,
+                              fontSize: 14,
+                              lineHeight: 20,
+                              fontWeight: selected ? "600" : "500",
+                            }}
+                          >
+                            {option.label}
+                            {option.recommended ? "（推荐）" : ""}
+                          </Text>
+                          {option.description ? (
+                            <Text
+                              numberOfLines={2}
+                              style={{
+                                color: colors.foregroundMuted,
+                                fontSize: 12,
+                                lineHeight: 17,
+                              }}
+                            >
+                              {option.description}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {question.allowCustom || question.options.length === 0 ? (
+                <QuestionAnswerInput
+                  onPrimary={deck.activate}
+                  editable={!busy}
+                  numberOfLines={2}
+                  accessibilityLabel="快速补充或回复"
+                  value={sel.customText}
+                  onChangeText={deck.updateText}
+                  placeholder={deck.quickSend ? "先写补充再点选，或直接输入…" : "补充说明或自定义回复…"}
+                  placeholderTextColor={colors.foregroundMuted}
+                  style={{
+                    minHeight: 38,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface1,
+                    color: colors.foreground,
+                    fontSize: 14,
+                  }}
+                />
+              ) : null}
+
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => openFullInbox(currentItem.agentId)}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minHeight: 34,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: pressed ? colors.surface2 : colors.surface1,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  })}
+                >
+                  <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                    完整上下文
+                  </Text>
+                </Pressable>
+                {deck.isDeck ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={deck.currentSkipped ? "取消跳过此题" : "跳过此题"}
+                    disabled={busy}
+                    {...deck.skipButtonProps}
+                    style={({ pressed }) => ({
+                      minHeight: 34,
+                      paddingHorizontal: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: deck.currentSkipped ? colors.accent : colors.border,
+                      backgroundColor: pressed ? colors.surface2 : colors.surface1,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      opacity: busy ? 0.5 : 1,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        color: deck.currentSkipped ? colors.accent : colors.foregroundMuted,
+                        fontSize: 13,
+                        fontWeight: "500",
+                      }}
+                    >
+                      {deck.currentSkipped ? "取消跳过" : "跳过此题"}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {!deck.quickSend || deck.enabled ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={busy ? "发送中…" : deck.action.label}
+                    disabled={!deck.enabled}
+                    {...deck.primaryButtonProps}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      minHeight: 34,
+                      borderRadius: 8,
+                      backgroundColor: colors.accent,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      opacity: !deck.enabled ? 0.4 : pressed ? 0.85 : 1,
+                    })}
+                  >
+                    <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                      {busy ? "发送中…" : deck.action.label}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+          );
+        })()
+      ) : null}
+    </QuickPreviewBody>
+  );
+}

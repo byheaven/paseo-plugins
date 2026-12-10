@@ -1,0 +1,169 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import * as PluginUi from "@getpaseo/plugin/client/ui";
+import { Icon, ProviderIcon, type AgentChatProps } from "@getpaseo/plugin/client/ui";
+import type { ComponentType, ReactNode } from "react";
+import { Pressable, Text, View } from "react-native";
+import { ASK_INBOX_ACTIONS, OptionalShortcut } from "./inbox-actions";
+
+const uiExports = PluginUi as unknown as {
+  AgentChat?: ComponentType<AgentChatProps>;
+};
+
+const HostAgentChat = typeof uiExports.AgentChat === "function" ? uiExports.AgentChat : null;
+
+export function isAgentChatSupported(): boolean {
+  return HostAgentChat !== null;
+}
+
+export interface LiveChatPaneProps {
+  agentId: string;
+  serverId: string;
+  hostLabel: string;
+  title?: string;
+  provider?: string;
+  theme: PluginTheme;
+  compact: boolean;
+  hideHeader?: boolean;
+  composerMode?: "none" | "all";
+  placeholder?: string;
+  headerActions?: ReactNode;
+  onOpenAgent: () => void;
+}
+
+export function LiveChatPane({
+  agentId,
+  serverId,
+  hostLabel,
+  title,
+  provider,
+  theme,
+  compact,
+  hideHeader = false,
+  composerMode = "none",
+  placeholder = "直接追问或回复原对话…",
+  headerActions,
+  onOpenAgent,
+}: LiveChatPaneProps) {
+  const colors = theme.colors;
+
+  return (
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
+      {!hideHeader ? (
+        <View
+          style={{
+            paddingHorizontal: compact ? 12 : 14,
+            paddingVertical: 9,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+            backgroundColor: colors.surface1,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 7, minWidth: 0 }}>
+            <View
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: 4,
+                backgroundColor: colors.statusSuccess,
+              }}
+            />
+            {provider && title ? <ProviderIcon provider={provider} size={15} /> : null}
+            <Text
+              numberOfLines={1}
+              style={{
+                flexShrink: 1,
+                color: colors.foreground,
+                fontSize: 13,
+                fontWeight: "600",
+              }}
+            >
+              {title ?? "实时对话"}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={{
+                color: colors.foregroundMuted,
+                fontSize: 11,
+              }}
+            >
+              · {hostLabel}
+            </Text>
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {headerActions}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="在标签页打开原对话"
+              onPress={onOpenAgent}
+              style={({ pressed }) => ({
+                minHeight: 30,
+                paddingHorizontal: 9,
+                borderRadius: 7,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+              })}
+            >
+              <Icon name="ExternalLink" size={12} color={colors.foregroundMuted} />
+              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                标签页
+              </Text>
+              {!compact ? <OptionalShortcut action={ASK_INBOX_ACTIONS.openAgent} /> : null}
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {HostAgentChat ? (
+        <View style={{ flex: 1, minHeight: 0 }}>
+          <HostAgentChat
+            key={`${serverId}:${agentId}`}
+            agentId={agentId}
+            hostId={serverId}
+            composer={{ controls: composerMode, placeholder }}
+            testID="ask-inbox-agent-chat"
+          />
+        </View>
+      ) : (
+        <View
+          style={{
+            flex: 1,
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+            gap: 12,
+          }}
+        >
+          <Text style={{ color: colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>
+            当前客户端版本不支持内嵌实时对话，请在原标签页查看。
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={onOpenAgent}
+            style={({ pressed }) => ({
+              minHeight: 36,
+              paddingHorizontal: 14,
+              borderRadius: 8,
+              backgroundColor: colors.accent,
+              opacity: pressed ? 0.85 : 1,
+              alignItems: "center",
+              justifyContent: "center",
+            })}
+          >
+            <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+              打开原对话
+            </Text>
+          </Pressable>
+        </View>
+      )}
+    </View>
+  );
+}

@@ -1,0 +1,343 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  LAST_ERROR_METADATA_KEY,
+  PENDING_CARD_METADATA_KEY,
+  QUESTION_DISMISSED_AT_METADATA_KEY,
+  formatPermissionDisplayTitle,
+  formatPermissionInputPreview,
+  isQuestionReplyDismissed,
+  parsePendingCardMetadata,
+  type AskCardData,
+  type PermissionMcpIdentity,
+} from "../shared/ask-card";
+import { isCompactionTurn } from "../shared/compaction";
+import {
+  extractScheduleId,
+  isHiddenHelperAgent,
+  resolveScheduledDisplayTitle,
+} from "../shared/project-classifier";
+import {
+  fingerprintString,
+  parseReplyQuestions,
+  summarizeQuestionTitle,
+} from "../shared/question-parser";
+import {
+  isNoReplyText,
+  parseReportBlocks,
+  summarizeReport,
+} from "../shared/report-blocks";
+import {
+  formatDiskBytes,
+  type ErrorRetrySummary,
+} from "../shared/error-retry";
+import { ASK_INBOX_SCREEN_ID, type ProjectedTimelineRow } from "../shared/types";
+import { isSameWorkspaceChild } from "./resume-lifecycle";
+import { getScheduleMetaById } from "./schedule-meta";
+
+type TurnAfterHandler = Parameters<PluginServerContext["addHook"]>[1];
+type HookContext = Parameters<Extract<TurnAfterHandler, (...args: never[]) => unknown>>[1];
+type ServerPaseoApi = HookContext extends { paseo: infer P } ? P : never;
+
+interface HookAgentLike {
+  id: string;
+  workspaceId?: string | null;
+  parentAgentId?: string | null;
+  title?: string | null;
+  cwd?: string | null;
+  background?: boolean;
+  archivedAt?: string | null;
+  labels?: Readonly<Record<string, string>> | null;
+  metadata?: Record<string, unknown> | null;
+}
+
+interface PermissionRequestLike {
+  id: string;
+  kind: string;
+  name?: string;
+  title?: string;
+  description?: string;
+  mcp?: PermissionMcpIdentity | null;
+  input?: Record<string, unknown>;
+}
+
+const MAX_NOTIFIED_KEYS = 400;
+
+export class AskNotifier {
+  private readonly notified = new Set<string>();
+
+  constructor(private readonly server: PluginServerContext) {}
+
+  private rememberKey(key: string): boolean {
+    if (this.notified.has(key)) return false;
+    if (this.notified.size >= MAX_NOTIFIED_KEYS) {
+      const oldest = this.notified.values().next().value;
+      if (oldest !== undefined) this.notified.delete(oldest);
+    }
+    this.notified.add(key);
+    return true;
+  }
+
+  private shouldSkipAgent(agent: HookAgentLike): boolean {
+    return Boolean(agent.archivedAt) || isHiddenHelperAgent(agent);
+  }
+
+  async onStructuredCardPosted(
+    agent: HookAgentLike,
+    card: AskCardData,
+  ): Promise<void> {
+    if (this.shouldSkipAgent(agent)) return;
+    const dedupeKey = `ask-card:${agent.id}:${card.cardId}`;
+    if (!this.rememberKey(dedupeKey)) return;
+
+    const firstTitle = summarizeQuestionTitle(
+      card.questions[0]?.title ?? card.summary ?? "有新问题等你确认",
+    );
+    const title = agent.title?.trim() || "收件箱 · 待答";
+    const body =
+      card.questions.length > 1
+        ? `${card.questions.length} 题 · ${firstTitle}`
+        : firstTitle;
+
+    await this.server.notifications.send({
+      title,
+      body,
+      key: dedupeKey.slice(0, 128),
+      open: {
+        type: "screen",
+        screenId: ASK_INBOX_SCREEN_ID,
+        params: { agentId: agent.id },
+      },
+      data: { agentId: agent.id },
+    });
+  }
+
+  async onTurnCompleted(
+    agent: HookAgentLike,
+    turnId: string | null,
+    paseo: ServerPaseoApi,
+  ): Promise<void> {
+    if (!turnId || this.shouldSkipAgent(agent)) return;
+
+    const page = await paseo.agents
+      .ref(agent.id)
+      .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+    if (!page || page.error || !Array.isArray(page.entries)) return;
+    if (page.agent?.archivedAt) return;
+
+    const agentMeta =
+      page.agent?.metadata &&
+      typeof page.agent.metadata === "object" &&
+      !Array.isArray(page.agent.metadata)
+        ? (page.agent.metadata as Record<string, unknown>)
+        : agent.metadata ?? null;
+
+    if (parsePendingCardMetadata(agentMeta?.[PENDING_CARD_METADATA_KEY])) {
+      return;
+    }
+
+    const rows = page.entries as unknown as ProjectedTimelineRow[];
+    if (isCompactionTurn(rows, turnId)) return;
+    let replyText = "";
+    let replyAtMs = 0;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]!;
+      if (row.turnId && row.turnId !== turnId) continue;
+      if (row.item.type === "assistant_message" && typeof row.item.text === "string") {
+        replyText = row.item.text;
+        const parsedMs = Date.parse(row.timestamp);
+        replyAtMs = Number.isFinite(parsedMs) ? parsedMs : 0;
+        break;
+      }
+    }
+    if (!replyText.trim()) return;
+
+    const scheduleId = extractScheduleId(page.agent?.labels);
+    const scheduleMeta = scheduleId ? await getScheduleMetaById(scheduleId) : null;
+
+    const parsed = parseReplyQuestions(replyText);
+    if (parsed) {
+      if (isQuestionReplyDismissed(replyAtMs, agentMeta?.[QUESTION_DISMISSED_AT_METADATA_KEY])) {
+        return;
+      }
+      const digest = fingerprintString(replyText);
+      const dedupeKey = `ask-text:${agent.id}:${digest}`;
+      if (!this.rememberKey(dedupeKey)) return;
+
+      const firstTitle = summarizeQuestionTitle(
+        parsed.questions[0]?.title ?? parsed.replyPromptSummary ?? "有新问题等你确认",
+      );
+      const rawTitle = agent.title?.trim() || "收件箱 · 待答";
+      const title = scheduleId
+        ? resolveScheduledDisplayTitle({
+            rawTitle,
+            scheduleName: scheduleMeta?.name,
+          })
+        : rawTitle;
+      const body =
+        parsed.questions.length > 1
+          ? `${parsed.questions.length} 题 · ${firstTitle}`
+          : firstTitle;
+
+      await this.server.notifications.send({
+        title,
+        body,
+        key: dedupeKey.slice(0, 128),
+        open: {
+          type: "screen",
+          screenId: ASK_INBOX_SCREEN_ID,
+          params: { agentId: agent.id },
+        },
+        data: { agentId: agent.id },
+      });
+      return;
+    }
+
+    if (!scheduleId || isNoReplyText(replyText)) return;
+    if (scheduleMeta?.archiveOnFinish) return;
+
+    const digest = fingerprintString(replyText);
+    const dedupeKey = `inbox-report:${agent.id}:${digest}`;
+    if (!this.rememberKey(dedupeKey)) return;
+
+    const blocks = parseReportBlocks(replyText);
+    const rawTitle = agent.title?.trim() || page.agent?.title?.trim() || "收件箱 · 新汇报";
+    const title = resolveScheduledDisplayTitle({
+      rawTitle,
+      scheduleName: scheduleMeta?.name,
+      blocks,
+    });
+    const body = summarizeReport(blocks, replyText) || "有新的定时汇报待查阅";
+
+    await this.server.notifications.send({
+      title,
+      body,
+      key: dedupeKey.slice(0, 128),
+      open: {
+        type: "screen",
+        screenId: ASK_INBOX_SCREEN_ID,
+        params: { agentId: agent.id },
+      },
+      data: { agentId: agent.id },
+    });
+  }
+
+  async onTurnFailed(
+    agent: HookAgentLike,
+    turnId: string | null,
+    errorMessage: string,
+    paseo: ServerPaseoApi,
+    options?: { retrySummary?: ErrorRetrySummary },
+  ): Promise<void> {
+    if (this.shouldSkipAgent(agent)) return;
+    if (await isSameWorkspaceChild(paseo, agent)) return;
+    const cleaned = errorMessage.trim() || "执行异常中断";
+    const occurredAt = new Date().toISOString();
+    const retrySummary = options?.retrySummary;
+
+    await paseo.agents
+      .ref(agent.id)
+      .setMetadata({
+        [LAST_ERROR_METADATA_KEY]: {
+          turnId,
+          message: cleaned.slice(0, 600),
+          occurredAt,
+          ...(retrySummary ? { retrySummary } : {}),
+        },
+      })
+      .catch(() => {});
+
+    const dedupeKey = `ask-error:${agent.id}:${turnId ?? fingerprintString(cleaned)}`;
+    if (!this.rememberKey(dedupeKey)) return;
+
+    const title = agent.title?.trim() || "收件箱 · 执行出错";
+    let prefix = "执行出错";
+    if (retrySummary?.disposition === "exhausted") {
+      prefix = `自动重试 ${retrySummary.attempts}/${retrySummary.maxAttempts} 次仍失败`;
+    } else if (retrySummary?.disposition === "low_disk") {
+      const freeText =
+        typeof retrySummary.diskFreeBytes === "number"
+          ? `（仅剩 ${formatDiskBytes(retrySummary.diskFreeBytes)}）`
+          : "";
+      prefix = `磁盘空间不足${freeText}`;
+    } else if (retrySummary?.disposition === "side_effect_blocked") {
+      prefix = "含未落盘高风险操作，已暂停自动重试";
+    }
+    const body = `${prefix} · ${summarizeQuestionTitle(cleaned)}`;
+
+    await this.server.notifications.send({
+      title,
+      body,
+      key: dedupeKey.slice(0, 128),
+      open: {
+        type: "screen",
+        screenId: ASK_INBOX_SCREEN_ID,
+        params: { agentId: agent.id },
+      },
+      data: { agentId: agent.id },
+    });
+  }
+
+  async onPermissionRequested(
+    agent: HookAgentLike,
+    request: PermissionRequestLike,
+  ): Promise<void> {
+    if (this.shouldSkipAgent(agent)) return;
+
+    if (request.kind === "question") {
+      const dedupeKey = `ask-native:${agent.id}:${request.id}`;
+      if (!this.rememberKey(dedupeKey)) return;
+
+      const input =
+        request.input && typeof request.input === "object" && !Array.isArray(request.input)
+          ? (request.input as Record<string, unknown>)
+          : null;
+      const rawQuestions = input && Array.isArray(input.questions) ? input.questions : [];
+      const first = rawQuestions[0] as { question?: unknown; title?: unknown } | undefined;
+      const firstText =
+        (typeof first?.question === "string" && first.question.trim()) ||
+        (typeof first?.title === "string" && first.title.trim()) ||
+        request.description?.trim() ||
+        "有新的原生提问等你回复";
+
+      const title = agent.title?.trim() || "收件箱 · 待答";
+      const body =
+        rawQuestions.length > 1
+          ? `${rawQuestions.length} 题 · ${summarizeQuestionTitle(firstText)}`
+          : summarizeQuestionTitle(firstText);
+
+      await this.server.notifications.send({
+        title,
+        body,
+        key: dedupeKey.slice(0, 128),
+        open: {
+          type: "screen",
+          screenId: ASK_INBOX_SCREEN_ID,
+          params: { agentId: agent.id },
+        },
+        data: { agentId: agent.id },
+      });
+      return;
+    }
+
+    const dedupeKey = `ask-perm:${agent.id}:${request.id}`;
+    if (!this.rememberKey(dedupeKey)) return;
+
+    const actionName = formatPermissionDisplayTitle(request);
+    const preview = formatPermissionInputPreview(actionName, request.input);
+    const detail = request.description?.trim() || preview || actionName;
+    const title = agent.title?.trim() || "收件箱 · 待审批";
+    const body = `待审批 · ${summarizeQuestionTitle(detail)}`;
+
+    await this.server.notifications.send({
+      title,
+      body,
+      key: dedupeKey.slice(0, 128),
+      open: {
+        type: "screen",
+        screenId: ASK_INBOX_SCREEN_ID,
+        params: { agentId: agent.id },
+      },
+      data: { agentId: agent.id },
+    });
+  }
+}

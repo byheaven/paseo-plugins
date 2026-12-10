@@ -1,0 +1,337 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  LAST_ERROR_METADATA_KEY,
+  QUESTION_DISMISSED_AT_METADATA_KEY,
+} from "../shared/ask-card.ts";
+import {
+  PARENT_AGENT_ID_LABEL_KEY,
+  PARENT_SERVER_ID_LABEL_KEY,
+} from "../shared/project-classifier.ts";
+import { AskNotifier } from "./notifier.ts";
+
+interface MockAgentRecord {
+  id: string;
+  workspaceId: string | null;
+  title: string;
+  cwd: string;
+  background: boolean;
+  archivedAt: string | null;
+  labels: Record<string, string>;
+  metadata: Record<string, unknown>;
+}
+
+function createNotifierHarness(selfServerId: string, records: MockAgentRecord[]) {
+  const agents = new Map(records.map((record) => [record.id, record]));
+  const notifications: Array<{ title: string; body: string; key: string }> = [];
+
+  const server = {
+    notifications: {
+      async send(payload: { title: string; body: string; key: string }) {
+        notifications.push({ title: payload.title, body: payload.body, key: payload.key });
+      },
+    },
+  };
+
+  const paseo = {
+    hosts: {
+      async list() {
+        return { self: { serverId: selfServerId }, hosts: [] };
+      },
+    },
+    agents: {
+      ref(id: string) {
+        const record = agents.get(id);
+        return {
+          async refresh() {
+            return record ? { agent: record, project: null } : null;
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            if (!record) return;
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) delete record.metadata[k];
+              else record.metadata[k] = v;
+            }
+          },
+        };
+      },
+    },
+  };
+
+  const notifier = new AskNotifier(server as never);
+  return { notifier, agents, notifications, paseo: paseo as never };
+}
+
+test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifies cross-workspace, cross-host, and standalone errors", async () => {
+  const hostAServerId = "srv_host_a";
+  const hostBServerId = "srv_host_b";
+
+  const h = createNotifierHarness(hostAServerId, [
+    {
+      id: "parent-eval",
+      workspaceId: "wks_eval",
+      title: "#1641 M1 Blind Eval",
+      cwd: "/Users/demo/alpha",
+      background: false,
+      archivedAt: null,
+      labels: { [PARENT_SERVER_ID_LABEL_KEY]: hostAServerId },
+      metadata: {},
+    },
+    {
+      id: "child-judge-1",
+      workspaceId: "wks_eval",
+      title: "Blind Judge: Alpha M1 Eval (2208)",
+      cwd: "/Users/demo/alpha",
+      background: false,
+      archivedAt: null,
+      labels: {
+        [PARENT_SERVER_ID_LABEL_KEY]: hostAServerId,
+        [PARENT_AGENT_ID_LABEL_KEY]: "parent-eval",
+      },
+      metadata: {},
+    },
+    {
+      id: "bot-alpha",
+      workspaceId: "wks_bot_alpha",
+      title: "Alpha",
+      cwd: "/Users/demo/.paseo/plugin-data/personal-assistants/bots/alpha/workspace",
+      background: true,
+      archivedAt: null,
+      labels: {},
+      metadata: { "personal-assistants.bot-id": "alpha" },
+    },
+    {
+      id: "task-from-bot",
+      workspaceId: "wks_task_ios",
+      title: "#2207 iOS scroll jank",
+      cwd: "/Users/demo/alpha",
+      background: false,
+      archivedAt: null,
+      labels: {
+        [PARENT_SERVER_ID_LABEL_KEY]: hostAServerId,
+        [PARENT_AGENT_ID_LABEL_KEY]: "bot-alpha",
+      },
+      metadata: {},
+    },
+    {
+      id: "task-standalone",
+      workspaceId: "wks_standalone",
+      title: "Standalone workflow task",
+      cwd: "/Users/demo/notes",
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: {},
+    },
+  ]);
+
+  await h.notifier.onTurnFailed(
+    {
+      id: "child-judge-1",
+      workspaceId: "wks_eval",
+      parentAgentId: "parent-eval",
+      title: "Blind Judge: Alpha M1 Eval (2208)",
+      cwd: "/Users/demo/alpha",
+      background: false,
+      metadata: {},
+    },
+    "turn-child",
+    "You have no credits remaining",
+    h.paseo,
+  );
+  assert.equal(h.notifications.length, 0);
+  assert.equal(h.agents.get("child-judge-1")?.metadata[LAST_ERROR_METADATA_KEY], undefined);
+
+  await h.notifier.onTurnFailed(
+    {
+      id: "task-from-bot",
+      workspaceId: "wks_task_ios",
+      parentAgentId: "bot-alpha",
+      title: "#2207 iOS scroll jank",
+      cwd: "/Users/demo/alpha",
+      background: false,
+      metadata: {},
+    },
+    "turn-bot-task",
+    "Quota exceeded",
+    h.paseo,
+  );
+  assert.equal(h.notifications.length, 1);
+  assert.equal(h.notifications[0]?.title, "#2207 iOS scroll jank");
+  assert.ok(h.agents.get("task-from-bot")?.metadata[LAST_ERROR_METADATA_KEY]);
+
+  await h.notifier.onTurnFailed(
+    {
+      id: "task-standalone",
+      workspaceId: "wks_standalone",
+      parentAgentId: null,
+      title: "Standalone workflow task",
+      cwd: "/Users/demo/notes",
+      background: false,
+      metadata: {},
+    },
+    "turn-standalone",
+    "Tool failed",
+    h.paseo,
+  );
+  assert.equal(h.notifications.length, 2);
+  assert.equal(h.notifications[1]?.title, "Standalone workflow task");
+  assert.ok(h.agents.get("task-standalone")?.metadata[LAST_ERROR_METADATA_KEY]);
+
+  const hostBHarness = createNotifierHarness(hostBServerId, [
+    {
+      id: "parent-eval",
+      workspaceId: "wks_shared_name",
+      title: "Local unrelated id",
+      cwd: "/Users/demo/notes",
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: {},
+    },
+    {
+      id: "cross-host-task",
+      workspaceId: "wks_shared_name",
+      title: "Cross-host Host B task",
+      cwd: "/Users/demo/notes",
+      background: false,
+      archivedAt: null,
+      labels: {
+        [PARENT_SERVER_ID_LABEL_KEY]: hostAServerId,
+        [PARENT_AGENT_ID_LABEL_KEY]: "parent-eval",
+      },
+      metadata: {},
+    },
+  ]);
+
+  await hostBHarness.notifier.onTurnFailed(
+    {
+      id: "cross-host-task",
+      workspaceId: "wks_shared_name",
+      parentAgentId: "parent-eval",
+      title: "Cross-host Host B task",
+      cwd: "/Users/demo/notes",
+      background: false,
+      metadata: {},
+    },
+    "turn-cross-host",
+    "Host B failure",
+    hostBHarness.paseo,
+  );
+  assert.equal(hostBHarness.notifications.length, 1);
+  assert.equal(hostBHarness.notifications[0]?.title, "Cross-host Host B task");
+  assert.ok(hostBHarness.agents.get("cross-host-task")?.metadata[LAST_ERROR_METADATA_KEY]);
+});
+
+test("AskNotifier.onTurnCompleted suppresses text-question notification when dismissedAt covers reply and notifies on newer turns", async () => {
+  const notifications: Array<{ title: string; body: string; key: string }> = [];
+  const server = {
+    notifications: {
+      async send(payload: { title: string; body: string; key: string }) {
+        notifications.push({ title: payload.title, body: payload.body, key: payload.key });
+      },
+    },
+  };
+  let replyTs = "2026-12-08T10:00:05.000Z";
+  let replyText = "请选择。\n\n❓ 待你回复\n选 A 还是 B？";
+  const agent = {
+    id: "agent-dismissed-notify",
+    workspaceId: "wks-1",
+    title: "Dismissed turn test",
+    cwd: "/Users/demo/notes",
+    background: false,
+    archivedAt: null,
+    labels: {},
+    metadata: {
+      [QUESTION_DISMISSED_AT_METADATA_KEY]: "2026-12-08T10:00:10.000Z",
+    },
+  };
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              return {
+                error: null,
+                agent,
+                entries: [
+                  {
+                    turnId: "turn-1",
+                    timestamp: replyTs,
+                    item: { type: "assistant_message", text: replyText },
+                  },
+                ],
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const notifier = new AskNotifier(server as never);
+  await notifier.onTurnCompleted(agent as never, "turn-1", paseo as never);
+  assert.equal(notifications.length, 0);
+
+  replyTs = "2026-12-08T10:02:00.000Z";
+  replyText = "第二轮问题。\n\n❓ 待你回复\n确认下一步吗？";
+  await notifier.onTurnCompleted(agent as never, "turn-1", paseo as never);
+  assert.equal(notifications.length, 1);
+});
+
+test("AskNotifier.onTurnCompleted ignores /compact turns even if provider emits assistant text", async () => {
+  const notifications: Array<{ title: string; body: string; key: string }> = [];
+  const server = {
+    notifications: {
+      async send(payload: { title: string; body: string; key: string }) {
+        notifications.push({ title: payload.title, body: payload.body, key: payload.key });
+      },
+    },
+  };
+  const agent = {
+    id: "agent-compact-notify",
+    workspaceId: "wks-1",
+    title: "Compact notify test",
+    cwd: "/Users/demo/notes",
+    background: false,
+    archivedAt: null,
+    labels: {},
+    metadata: {},
+  };
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              return {
+                error: null,
+                agent,
+                entries: [
+                  {
+                    turnId: "turn-compact",
+                    timestamp: "2026-12-08T10:05:00.000Z",
+                    item: { type: "user_message", text: "/compact" },
+                  },
+                  {
+                    turnId: "turn-compact",
+                    timestamp: "2026-12-08T10:05:02.000Z",
+                    item: {
+                      type: "assistant_message",
+                      text: "Compacted.\n\n❓ 待你回复\n假问题",
+                    },
+                  },
+                ],
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const notifier = new AskNotifier(server as never);
+  await notifier.onTurnCompleted(agent as never, "turn-compact", paseo as never);
+  assert.equal(notifications.length, 0);
+});

@@ -1,0 +1,390 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import type { PluginHandlerContext, PluginHookAgent, PluginSettings } from "@getpaseo/plugin/server";
+import { idleCompactSettings, type IdleCompactConfig } from "../shared/config.ts";
+import { CompactionLedger } from "./ledger.ts";
+import { IdleCompactTracker } from "./tracker.ts";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+
+interface FakeAgentState {
+  id: string;
+  workspaceId: string | null;
+  parentAgentId: string | null;
+  title: string | null;
+  provider: string;
+  model: string | null;
+  cwd: string;
+  background: boolean;
+  archivedAt: string | null;
+  activeTurn: { turnId: string } | null;
+  status: string;
+  usedTokens: number;
+  metadata: Record<string, unknown>;
+  labels: Record<string, string>;
+  tailEntries: Array<{
+    turnId: string | null;
+    item: { type: string; text?: string; clientMessageId?: string };
+  }>;
+  sentCommands: Array<{ text: string; messageId?: string }>;
+}
+
+function createFakeSettings(overrides: Partial<IdleCompactConfig> = {}) {
+  const values: IdleCompactConfig = idleCompactSettings.schema.parse({
+    dryRun: false,
+    tokenThreshold: 200_000,
+    antigravityIdleMinutes: 30,
+    claudeIdleMinutes: 50,
+    codexIdleMinutes: 30,
+    ...overrides,
+  });
+  return {
+    async read() {
+      return { status: "ready" as const, values };
+    },
+    subscribe() {
+      return () => {};
+    },
+  } as unknown as PluginSettings<typeof idleCompactSettings.schema>;
+}
+
+function createFakePaseo(agents: Map<string, FakeAgentState>): PaseoApi {
+  return {
+    agents: {
+      ref(id: string) {
+        const current = () => {
+          const a = agents.get(id);
+          if (!a) return null;
+          return {
+            id: a.id,
+            workspaceId: a.workspaceId,
+            parentAgentId: a.parentAgentId,
+            title: a.title,
+            provider: a.provider,
+            model: a.model,
+            cwd: a.cwd,
+            background: a.background,
+            archivedAt: a.archivedAt,
+            activeTurn: a.activeTurn,
+            status: a.status,
+            metadata: a.metadata,
+            labels: a.labels,
+            lastUsage: { contextWindowUsedTokens: a.usedTokens },
+            runtimeInfo: { model: a.model },
+            updatedAt: new Date().toISOString(),
+          };
+        };
+        return {
+          current,
+          get archivedAt() {
+            return agents.get(id)?.archivedAt ?? null;
+          },
+          get activeTurn() {
+            return agents.get(id)?.activeTurn ?? null;
+          },
+          get lastUsage() {
+            const a = agents.get(id);
+            return a ? { contextWindowUsedTokens: a.usedTokens } : null;
+          },
+          get runtimeInfo() {
+            const a = agents.get(id);
+            return a ? { model: a.model } : null;
+          },
+          async refresh() {
+            const snap = current();
+            return snap ? { agent: snap } : null;
+          },
+          async commands() {
+            return { commands: [{ name: "compact", kind: "command" }] };
+          },
+          async send(text: string, opts?: { messageId?: string }) {
+            const a = agents.get(id);
+            assert.ok(a);
+            a.sentCommands.push({ text, messageId: opts?.messageId });
+          },
+          timeline: {
+            async refetch() {
+              const a = agents.get(id);
+              return { entries: a?.tailEntries ?? [] };
+            },
+          },
+        };
+      },
+      async list() {
+        return { entries: [], pageInfo: { nextCursor: null } };
+      },
+    },
+  } as unknown as PaseoApi;
+}
+
+function hookAgent(a: FakeAgentState): PluginHookAgent {
+  return {
+    id: a.id,
+    workspaceId: a.workspaceId,
+    parentAgentId: a.parentAgentId,
+    title: a.title,
+    provider: a.provider,
+    cwd: a.cwd,
+    background: a.background,
+    metadata: a.metadata,
+  } as unknown as PluginHookAgent;
+}
+
+function makeBotAgent(id: string, provider: string): FakeAgentState {
+  return {
+    id,
+    workspaceId: "ws-bot",
+    parentAgentId: null,
+    title: "Nova",
+    provider,
+    model: provider === "codex" ? "gpt-6.2-astra" : "gemini-4-neon",
+    cwd: "/Users/test/.paseo/plugin-data/personal-assistants/bots/primary/workspace",
+    background: false,
+    archivedAt: null,
+    activeTurn: null,
+    status: "idle",
+    usedTokens: 320_000,
+    metadata: { "personal-assistants.bot-id": "primary" },
+    labels: {},
+    tailEntries: [{ turnId: "turn-1", item: { type: "user_message", text: "hi" } }],
+    sentCommands: [],
+  };
+}
+
+test("defers Antigravity ledger recording until turn completion and marks async failure accurately", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-tracker-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger);
+    const bot = makeBotAgent("bot-fail", "better-paseo-antigravity");
+    const paseo = createFakePaseo(new Map([[bot.id, bot]]));
+
+    await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, "turn-1", paseo);
+    const scheduled = tracker.snapshot().tracked[0]!;
+    assert.equal(scheduled.state, "scheduled");
+    scheduled.completedAtMs -= 31 * 60_000;
+    const internalEntry = (tracker as unknown as { tracked: Map<string, { completedAtMs: number }> })
+      .tracked.get(bot.id)!;
+    internalEntry.completedAtMs -= 31 * 60_000;
+
+    const triggered = await tracker.evaluateEntry(bot.id, paseo);
+    assert.equal(triggered, true);
+    assert.equal(bot.sentCommands.length, 1);
+    assert.equal(bot.sentCommands[0]!.text, "/compact");
+    assert.equal(ledger.snapshot().records.length, 0);
+    assert.equal(tracker.snapshot().tracked[0]!.isRunning, true);
+    assert.equal(tracker.snapshot().tracked[0]!.state, "monitoring");
+
+    const compactMsgId = bot.sentCommands[0]!.messageId!;
+    bot.tailEntries = [
+      {
+        turnId: `acp:${compactMsgId}`,
+        item: { type: "user_message", text: "/compact", clientMessageId: compactMsgId },
+      },
+    ];
+    await tracker.onTurnEnded(
+      hookAgent(bot),
+      { kind: "failed", error: { message: "quota exceeded" } },
+      `acp:${compactMsgId}`,
+      paseo,
+    );
+
+    const records = ledger.snapshot().records;
+    assert.equal(records.length, 1);
+    assert.equal(records[0]!.outcome, "failed");
+    assert.equal(records[0]!.reason, "quota exceeded");
+    assert.equal(records[0]!.trigger, "auto");
+    assert.equal(tracker.snapshot().tracked[0]!.state, "failed");
+    assert.equal(tracker.snapshot().tracked[0]!.reason, "quota exceeded");
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("records compacted outcome and post-compact tokens when Antigravity /compact completes", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-tracker-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger);
+    const bot = makeBotAgent("bot-ok", "better-paseo-antigravity");
+    const paseo = createFakePaseo(new Map([[bot.id, bot]]));
+
+    const res = await tracker.compactNow(bot.id, paseo);
+    assert.equal(res.ok, true);
+    assert.equal(ledger.snapshot().records.length, 0);
+
+    const compactMsgId = bot.sentCommands[0]!.messageId!;
+    bot.usedTokens = 12_000;
+    bot.tailEntries = [
+      {
+        turnId: `acp:${compactMsgId}`,
+        item: { type: "user_message", text: "/compact", clientMessageId: compactMsgId },
+      },
+    ];
+    await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, `acp:${compactMsgId}`, paseo);
+
+    const records = ledger.snapshot().records;
+    assert.equal(records.length, 1);
+    assert.equal(records[0]!.outcome, "compacted");
+    assert.equal(records[0]!.trigger, "manual");
+    assert.equal(records[0]!.preTokens, 320_000);
+    assert.equal(records[0]!.postTokens, 12_000);
+    assert.equal(records[0]!.savedContextTokens, 308_000);
+    assert.equal(tracker.snapshot().tracked[0]!.state, "compacted");
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("handles cancellation, queued-behind-running turn, reload recovery, and Codex out-of-band recording", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-tracker-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger);
+    const claudeBot = makeBotAgent("claude-cancel", "claude");
+    const codexBot = makeBotAgent("codex-oob", "codex");
+    const agents = new Map([
+      [claudeBot.id, claudeBot],
+      [codexBot.id, codexBot],
+    ]);
+    const paseo = createFakePaseo(agents);
+
+    await tracker.compactNow(claudeBot.id, paseo);
+    const claudeMsgId = claudeBot.sentCommands[0]!.messageId!;
+
+    claudeBot.tailEntries = [{ turnId: "turn-prior", item: { type: "user_message", text: "work" } }];
+    await tracker.onTurnEnded(hookAgent(claudeBot), { kind: "completed" }, "turn-prior", paseo);
+    assert.equal(ledger.snapshot().records.length, 0);
+
+    claudeBot.tailEntries = [
+      {
+        turnId: "turn-compact",
+        item: { type: "user_message", text: "/compact", clientMessageId: claudeMsgId },
+      },
+    ];
+    await tracker.onTurnEnded(
+      hookAgent(claudeBot),
+      { kind: "canceled", reason: "user" },
+      "turn-compact",
+      paseo,
+    );
+    assert.equal(ledger.snapshot().records[0]!.outcome, "skipped");
+    assert.equal(ledger.snapshot().records[0]!.reason, "cancelled");
+
+    await tracker.compactNow(codexBot.id, paseo);
+    assert.equal(ledger.snapshot().records[0]!.engine, "codex");
+    assert.equal(ledger.snapshot().records[0]!.outcome, "compacted");
+
+    tracker.dispose();
+
+    const reloaded = new IdleCompactTracker(createFakeSettings(), ledger);
+    const recoveredBot = makeBotAgent("agy-reloaded", "better-paseo-antigravity");
+    recoveredBot.usedTokens = 15_000;
+    recoveredBot.tailEntries = [
+      {
+        turnId: "acp:paseo-idle-compact:turn-9",
+        item: {
+          type: "user_message",
+          text: "/compact",
+          clientMessageId: "paseo-idle-compact:turn-9",
+        },
+      },
+    ];
+    const reloadedPaseo = createFakePaseo(new Map([[recoveredBot.id, recoveredBot]]));
+    await reloaded.onTurnEnded(
+      hookAgent(recoveredBot),
+      { kind: "completed" },
+      "acp:paseo-idle-compact:turn-9",
+      reloadedPaseo,
+    );
+    assert.equal(ledger.snapshot().records[0]!.agentId, "agy-reloaded");
+    assert.equal(ledger.snapshot().records[0]!.trigger, "auto");
+    assert.equal(ledger.snapshot().records[0]!.outcome, "compacted");
+    reloaded.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("coalesces concurrent getDashboard calls, serves warm cache within TTL, and invalidates on settings change", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-cache-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    let scanCalls = 0;
+    let releaseFirstScan!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstScan = resolve;
+    });
+    const fakeScan = async () => {
+      scanCalls += 1;
+      if (scanCalls === 1) {
+        await firstGate;
+      }
+      return [];
+    };
+
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger, fakeScan);
+    const p1 = tracker.getDashboard("30d");
+    const p2 = tracker.getDashboard("30d");
+    releaseFirstScan();
+    const [d1, d2] = await Promise.all([p1, p2]);
+    assert.equal(scanCalls, 1);
+    assert.equal(d1.generatedAtMs, d2.generatedAtMs);
+
+    const d3 = await tracker.getDashboard("30d");
+    assert.equal(scanCalls, 1);
+    assert.equal(d3.generatedAtMs, d1.generatedAtMs);
+
+    tracker.applySettings(idleCompactSettings.schema.parse({ tokenThreshold: 150_000 }));
+    await tracker.getDashboard("30d");
+    assert.equal(scanCalls, 2);
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("coalesces concurrent hydrateAgents calls and respects cooldown between reconnects", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-hydrate-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    let listCalls = 0;
+    const fakePaseo = {
+      agents: {
+        ref() {
+          throw new Error("unexpected ref");
+        },
+        async list() {
+          listCalls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          return { entries: [], pageInfo: { nextCursor: null } };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger, async () => []);
+    assert.equal(tracker.isHydrated(), false);
+    await Promise.all([tracker.hydrateAgents(fakePaseo), tracker.hydrateAgents(fakePaseo)]);
+    assert.equal(listCalls, 1);
+    assert.equal(tracker.isHydrated(), true);
+
+    await tracker.hydrateAgents(fakePaseo);
+    assert.equal(listCalls, 1);
+
+    await tracker.hydrateAgents(fakePaseo, { force: true });
+    assert.equal(listCalls, 2);
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

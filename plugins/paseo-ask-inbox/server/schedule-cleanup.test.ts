@@ -1,0 +1,1044 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import contribute from "../index.server.ts";
+import { LAST_ERROR_METADATA_KEY, PENDING_CARD_METADATA_KEY } from "../shared/ask-card.ts";
+import { AUTO_RESUME_METADATA_KEY, buildAutoResumeMessageId } from "../shared/auto-resume.ts";
+import { ERROR_RETRY_METADATA_KEY, buildErrorRetryMessageId } from "../shared/error-retry.ts";
+import { unacknowledgedError } from "../shared/error-occurrence.ts";
+import { isNoReplyText } from "../shared/report-blocks.ts";
+import { READ_AT_METADATA_KEY, SCHEDULE_ID_LABEL_KEY } from "../shared/types.ts";
+import {
+  ScheduleCleanupCoordinator,
+  classifyCompletedScheduleTurn,
+  hasOpenAgentTab,
+  hasPersistedAsyncQuestions,
+  isNoReplyTimelineClean,
+  type ScheduleCleanupAgent,
+  type ScheduleCleanupWorkspace,
+  type TimelineEntryLike,
+} from "./schedule-cleanup.ts";
+import type { ScheduleMetaEntry } from "./schedule-meta.ts";
+
+interface MutableAgent extends Record<string, unknown> {
+  id: string;
+  workspaceId: string | null;
+  parentAgentId?: string | null;
+  cwd: string;
+  provider: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  lastUserMessageAt: string | null;
+  archivedAt: string | null;
+  background?: boolean;
+  internal?: boolean;
+  activeTurn?: { turnId: string } | null;
+  backgroundWork?: { count: number };
+  pendingPermissions: Array<{ id: string; kind: string; name?: string }>;
+  persistence?: unknown;
+  lastError?: string;
+  attentionReason?: string | null;
+  attentionTimestamp?: string | null;
+  labels: Record<string, string>;
+  metadata: Record<string, unknown>;
+}
+
+interface MutableWorkspace extends Record<string, unknown> {
+  id: string;
+  pinnedAt: string | null;
+  background: boolean;
+  archivingAt: string | null;
+  archivedAt: string | null;
+  status: string;
+}
+
+const DIGEST_SCHEDULE_ID = "sched-digest-demo";
+const SUBSTANTIVE_REPORT =
+  "**概览**：2026-12-08 新增 4 条；值得读 2 条。\n\n### 值得读\n\n- **Distributed Systems Notes**\n\n摘要已生成并归档。";
+const NEXT_SUBSTANTIVE_REPORT =
+  "**概览**：2026-12-09 新增 2 条；值得读 1 条。\n\n### 值得读\n\n- **Next Day Article**\n\n摘要已生成并归档。";
+
+function makeAgent(overrides: Partial<MutableAgent> & { id: string }): MutableAgent {
+  return {
+    workspaceId: `wks_${overrides.id}`,
+    parentAgentId: null,
+    cwd: "/Users/demo/notes",
+    provider: "better-paseo-antigravity",
+    status: "idle",
+    createdAt: "2026-12-08T00:30:04.000Z",
+    updatedAt: "2026-12-08T00:37:20.000Z",
+    lastUserMessageAt: "2026-12-08T00:30:04.000Z",
+    archivedAt: null,
+    background: false,
+    internal: false,
+    activeTurn: null,
+    backgroundWork: { count: 0 },
+    pendingPermissions: [],
+    persistence: null,
+    labels: { [SCHEDULE_ID_LABEL_KEY]: DIGEST_SCHEDULE_ID },
+    metadata: {},
+    ...overrides,
+  };
+}
+
+function makeTurnTimeline(params: {
+  turnId: string;
+  prompt?: string;
+  reply: string;
+  promptAt?: string;
+  replyAt?: string;
+  extraRows?: TimelineEntryLike[];
+}): TimelineEntryLike[] {
+  const promptAt = params.promptAt ?? "2026-12-08T00:30:05.000Z";
+  const replyAt = params.replyAt ?? "2026-12-08T00:37:20.000Z";
+  return [
+    ...(params.extraRows ?? []),
+    {
+      timestamp: promptAt,
+      turnId: params.turnId,
+      item: { type: "user_message", text: params.prompt ?? "Read and follow daily-digest.md." },
+    },
+    {
+      timestamp: replyAt,
+      turnId: params.turnId,
+      item: { type: "assistant_message", text: params.reply },
+    },
+  ];
+}
+
+function createHarness(options: {
+  agents: MutableAgent[];
+  workspaces?: MutableWorkspace[];
+  timelines: Record<string, { entries: TimelineEntryLike[]; hasOlder?: boolean; olderEntries?: TimelineEntryLike[] }>;
+  schedules?: Record<string, ScheduleMetaEntry>;
+}) {
+  const agentMap = new Map<string, MutableAgent>();
+  const workspaceMap = new Map<string, MutableWorkspace>();
+
+  for (const agent of options.agents) {
+    agentMap.set(agent.id, agent);
+    if (agent.workspaceId && !workspaceMap.has(agent.workspaceId)) {
+      workspaceMap.set(agent.workspaceId, {
+        id: agent.workspaceId,
+        pinnedAt: null,
+        background: false,
+        archivingAt: null,
+        archivedAt: null,
+        status: "attention",
+      });
+    }
+  }
+  for (const ws of options.workspaces ?? []) {
+    workspaceMap.set(ws.id, ws);
+  }
+
+  const archivedWorkspaceCalls: string[] = [];
+  const archivedAgentCalls: string[] = [];
+
+  const paseo = {
+    workspaces: {
+      ref(workspaceId: string) {
+        return {
+          async refresh() {
+            return workspaceMap.get(workspaceId) ?? null;
+          },
+          async archive() {
+            return paseo.workspaces.archive(workspaceId);
+          },
+        };
+      },
+      async archive(workspaceId: string) {
+        const ws = workspaceMap.get(workspaceId);
+        if (!ws) return { requestId: "r", workspaceId, archivedAt: null, error: "not found" };
+        const now = "2026-12-08T01:30:05.000Z";
+        ws.archivedAt = now;
+        archivedWorkspaceCalls.push(workspaceId);
+        for (const agent of agentMap.values()) {
+          if (agent.workspaceId === workspaceId && !agent.archivedAt) {
+            agent.archivedAt = now;
+          }
+        }
+        return { requestId: "r", workspaceId, archivedAt: now, error: null };
+      },
+    },
+    agents: {
+      async list(opts?: { filter?: { includeArchived?: boolean } }) {
+        const includeArchived = opts?.filter?.includeArchived === true;
+        const entries = [...agentMap.values()]
+          .filter((agent) => includeArchived || !agent.archivedAt)
+          .map((agent) => ({ agent }));
+        return { entries, pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref(agentId: string) {
+        return {
+          async refresh() {
+            const agent = agentMap.get(agentId);
+            return agent ? { agent, project: null } : null;
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            const agent = agentMap.get(agentId);
+            if (!agent) return;
+            for (const [key, value] of Object.entries(patch)) {
+              if (value === null) delete agent.metadata[key];
+              else agent.metadata[key] = value;
+            }
+          },
+          async archive() {
+            const agent = agentMap.get(agentId);
+            const now = "2026-12-08T01:30:05.000Z";
+            if (agent) agent.archivedAt = now;
+            archivedAgentCalls.push(agentId);
+            return { archivedAt: now };
+          },
+          timeline: {
+            async refetch(opts?: { direction?: string; cursor?: unknown }) {
+              const agent = agentMap.get(agentId) ?? null;
+              const record = options.timelines[agentId];
+              if (!record) {
+                return { entries: [], agent, hasOlder: false, startCursor: null, error: null };
+              }
+              if (opts?.direction === "before") {
+                return {
+                  entries: record.olderEntries ?? [],
+                  agent,
+                  hasOlder: false,
+                  startCursor: null,
+                  error: null,
+                };
+              }
+              return {
+                entries: record.entries,
+                agent,
+                hasOlder: record.hasOlder === true,
+                startCursor: record.hasOlder ? { epoch: "e1", seq: 1 } : null,
+                error: null,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const schedules = options.schedules ?? {
+    [DIGEST_SCHEDULE_ID]: {
+      id: DIGEST_SCHEDULE_ID,
+      name: "每日摘要整理",
+      archiveOnFinish: false,
+    },
+  };
+
+  const coordinator = new ScheduleCleanupCoordinator({
+    getScheduleMeta: async (id) => schedules[id] ?? null,
+    settleDelayMs: 0,
+    log: () => {},
+    warn: () => {},
+  });
+
+  function visibleUnreadScheduleReports(): string[] {
+    const visible: string[] = [];
+    for (const agent of agentMap.values()) {
+      if (agent.archivedAt) continue;
+      if (agent.workspaceId && workspaceMap.get(agent.workspaceId)?.archivedAt) continue;
+      if (unacknowledgedError(agent)) continue;
+      const scheduleId = agent.labels[SCHEDULE_ID_LABEL_KEY];
+      if (!scheduleId || schedules[scheduleId]?.archiveOnFinish) continue;
+      const timeline = options.timelines[agent.id]?.entries ?? [];
+      const lastAssistant = [...timeline]
+        .reverse()
+        .find((row) => row.item.type === "assistant_message" && typeof row.item.text === "string");
+      const text = typeof lastAssistant?.item.text === "string" ? lastAssistant.item.text : "";
+      if (!text || isNoReplyText(text)) continue;
+      if (agent.metadata[READ_AT_METADATA_KEY]) continue;
+      visible.push(agent.id);
+    }
+    return visible;
+  }
+
+  return {
+    coordinator,
+    paseo: paseo as never,
+    agentMap,
+    workspaceMap,
+    archivedWorkspaceCalls,
+    archivedAgentCalls,
+    visibleUnreadScheduleReports,
+  };
+}
+
+test("old unread substantive report + new NO_REPLY self-archives only the empty run and preserves unread report in Inbox", async () => {
+  const oldReport = makeAgent({
+    id: "report-0830",
+    workspaceId: "wks_0830",
+    createdAt: "2026-12-08T00:30:04.000Z",
+  });
+  const emptyRun = makeAgent({
+    id: "noop-0930",
+    workspaceId: "wks_0930",
+    createdAt: "2026-12-08T01:30:04.000Z",
+  });
+
+  const h = createHarness({
+    agents: [oldReport, emptyRun],
+    timelines: {
+      "report-0830": {
+        entries: makeTurnTimeline({ turnId: "t-old", reply: SUBSTANTIVE_REPORT }),
+      },
+      "noop-0930": {
+        entries: [
+          {
+            timestamp: "2026-12-08T01:30:05.000Z",
+            turnId: "t-noop",
+            item: { type: "user_message", text: "Read and follow daily-digest.md." },
+          },
+          {
+            timestamp: "2026-12-08T01:30:10.000Z",
+            turnId: "t-noop",
+            item: { type: "assistant_message", text: "正在检查今日新增条目..." },
+          },
+          {
+            timestamp: "2026-12-08T01:31:00.000Z",
+            turnId: "t-noop",
+            item: { type: "assistant_message", text: "NO_REPLY" },
+          },
+        ],
+      },
+    },
+  });
+
+  const result = await h.coordinator.onTurnCompleted(emptyRun as never, "t-noop", h.paseo);
+  assert.equal(result.action, "archived_no_reply");
+  assert.deepEqual(result.archivedWorkspaces, ["wks_0930"]);
+  assert.deepEqual(h.archivedWorkspaceCalls, ["wks_0930"]);
+  assert.equal(h.workspaceMap.get("wks_0830")?.archivedAt, null);
+  assert.equal(h.agentMap.get("report-0830")?.archivedAt, null);
+  assert.deepEqual(h.visibleUnreadScheduleReports(), ["report-0830"]);
+});
+
+test("old unread substantive report + new failed run never archives the unread report", async () => {
+  const oldReport = makeAgent({
+    id: "report-day1",
+    workspaceId: "wks_day1",
+    createdAt: "2026-12-08T00:30:04.000Z",
+  });
+  const failedRun = makeAgent({
+    id: "failed-day2",
+    workspaceId: "wks_day2",
+    createdAt: "2026-12-09T01:30:04.000Z",
+    status: "error",
+    lastError: "Upstream provider error",
+    metadata: {
+      [LAST_ERROR_METADATA_KEY]: {
+        turnId: "t-fail",
+        message: "Upstream provider error",
+        occurredAt: "2026-12-09T01:31:00.000Z",
+      },
+    },
+  });
+
+  const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<void>>();
+  const server = {
+    handle() {},
+    addHook(name: string, handler: (payload: unknown, ctx: unknown) => Promise<void>) {
+      hooks.set(name, handler);
+      return () => {};
+    },
+    notifications: { async send() {} },
+  };
+  const cleanup = contribute(server as never);
+
+  const h = createHarness({
+    agents: [oldReport, failedRun],
+    timelines: {
+      "report-day1": {
+        entries: makeTurnTimeline({ turnId: "t-day1", reply: SUBSTANTIVE_REPORT }),
+      },
+      "failed-day2": {
+        entries: [
+          {
+            timestamp: "2026-12-09T01:30:05.000Z",
+            turnId: "t-fail",
+            item: { type: "user_message", text: "Read and follow daily-digest.md." },
+          },
+        ],
+      },
+    },
+  });
+
+  try {
+    const turnAfter = hooks.get("agent.turn.after");
+    assert.ok(turnAfter);
+    await turnAfter(
+      {
+        agent: failedRun,
+        turnId: "t-fail",
+        outcome: { kind: "failed", error: { message: "Upstream provider error" } },
+      },
+      { paseo: h.paseo },
+    );
+    assert.deepEqual(h.archivedWorkspaceCalls, []);
+    assert.equal(h.workspaceMap.get("wks_day1")?.archivedAt, null);
+    assert.deepEqual(h.visibleUnreadScheduleReports(), ["report-day1"]);
+
+    const directGuard = await h.coordinator.onTurnCompleted(failedRun as never, "t-fail", h.paseo);
+    assert.equal(directGuard.action, "ignored");
+    assert.deepEqual(h.archivedWorkspaceCalls, []);
+    assert.equal(h.workspaceMap.get("wks_day1")?.archivedAt, null);
+
+    await turnAfter(
+      {
+        agent: failedRun,
+        turnId: "t-cancel",
+        outcome: { kind: "canceled", reason: "user_canceled" },
+      },
+      { paseo: h.paseo },
+    );
+    assert.deepEqual(h.archivedWorkspaceCalls, []);
+    assert.equal(h.workspaceMap.get("wks_day1")?.archivedAt, null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("old substantive report + new substantive report archives older workspace so Inbox keeps only latest report", async () => {
+  const oldUnread = makeAgent({
+    id: "report-day1",
+    workspaceId: "wks_day1",
+    createdAt: "2026-12-08T01:30:04.000Z",
+  });
+  const oldRead = makeAgent({
+    id: "report-day0",
+    workspaceId: "wks_day0",
+    createdAt: "2026-12-07T01:30:04.000Z",
+    metadata: { [READ_AT_METADATA_KEY]: "2026-12-07T02:00:00.000Z" },
+  });
+  const newReport = makeAgent({
+    id: "report-day2",
+    workspaceId: "wks_day2",
+    createdAt: "2026-12-09T01:30:04.000Z",
+  });
+  const otherScheduleReport = makeAgent({
+    id: "invest-day1",
+    workspaceId: "wks_invest",
+    createdAt: "2026-12-08T14:40:00.000Z",
+    labels: { [SCHEDULE_ID_LABEL_KEY]: "sched-daily-1" },
+  });
+
+  const h = createHarness({
+    agents: [oldRead, oldUnread, newReport, otherScheduleReport],
+    schedules: {
+      [DIGEST_SCHEDULE_ID]: { id: DIGEST_SCHEDULE_ID, name: "每日摘要整理", archiveOnFinish: false },
+      "sched-daily-1": { id: "sched-daily-1", name: "每日摘要", archiveOnFinish: false },
+    },
+    timelines: {
+      "report-day0": { entries: makeTurnTimeline({ turnId: "t0", reply: SUBSTANTIVE_REPORT }) },
+      "report-day1": { entries: makeTurnTimeline({ turnId: "t1", reply: SUBSTANTIVE_REPORT }) },
+      "report-day2": { entries: makeTurnTimeline({ turnId: "t2", reply: NEXT_SUBSTANTIVE_REPORT }) },
+      "invest-day1": { entries: makeTurnTimeline({ turnId: "ti", reply: SUBSTANTIVE_REPORT }) },
+    },
+  });
+
+  const result = await h.coordinator.onTurnCompleted(newReport as never, "t2", h.paseo);
+  assert.equal(result.action, "archived_superseded");
+  assert.deepEqual(result.archivedWorkspaces, ["wks_day0", "wks_day1"]);
+  assert.equal(h.workspaceMap.get("wks_day2")?.archivedAt, null);
+  assert.equal(h.workspaceMap.get("wks_invest")?.archivedAt, null);
+  assert.deepEqual(h.visibleUnreadScheduleReports(), ["report-day2", "invest-day1"]);
+});
+
+test("never archives non-scheduled sessions, archiveOnFinish=true schedules, or older sessions with pending questions, approvals, open tabs, pins, errors, active work, or foreign agents", async () => {
+  const nonScheduled = makeAgent({
+    id: "manual-chat",
+    workspaceId: "wks_manual",
+    createdAt: "2026-12-08T00:10:00.000Z",
+    labels: {},
+  });
+  const withPendingCard = makeAgent({
+    id: "old-pending-card",
+    workspaceId: "wks_card",
+    createdAt: "2026-12-08T00:15:00.000Z",
+    metadata: {
+      [PENDING_CARD_METADATA_KEY]: {
+        cardId: "ask-1",
+        createdAt: "2026-12-08T00:16:00.000Z",
+        status: "pending",
+        questions: [
+          {
+            id: "q-1",
+            number: 1,
+            title: "要不要归档这篇？",
+            options: [{ letter: "A", label: "归档", recommended: true }],
+            multiSelect: false,
+            allowCustom: true,
+          },
+        ],
+      },
+    },
+  });
+  const withPlainQuestion = makeAgent({
+    id: "old-plain-q",
+    workspaceId: "wks_plain_q",
+    createdAt: "2026-12-08T00:18:00.000Z",
+  });
+  const withPendingApproval = makeAgent({
+    id: "old-perm",
+    workspaceId: "wks_perm",
+    createdAt: "2026-12-08T00:20:00.000Z",
+    pendingPermissions: [{ id: "p-1", kind: "tool", name: "run_command" }],
+  });
+  const withPersistedCodexQ = makeAgent({
+    id: "old-codex-q",
+    workspaceId: "wks_codex_q",
+    createdAt: "2026-12-08T00:21:00.000Z",
+    status: "closed",
+    persistence: {
+      metadata: {
+        asyncQuestions: [{ item: { id: "q1", questions: [{ title: "Confirm?" }] } }],
+      },
+    },
+  });
+  const withOpenTab = makeAgent({
+    id: "old-open-tab",
+    workspaceId: "wks_open_tab",
+    createdAt: "2026-12-08T00:22:00.000Z",
+    labels: {
+      [SCHEDULE_ID_LABEL_KEY]: DIGEST_SCHEDULE_ID,
+      "paseo.open-agent-tab.cid_desktop": "true",
+    },
+  });
+  const withPinnedWorkspace = makeAgent({
+    id: "old-pinned",
+    workspaceId: "wks_pinned",
+    createdAt: "2026-12-08T00:23:00.000Z",
+  });
+  const withRunningWork = makeAgent({
+    id: "old-running",
+    workspaceId: "wks_running",
+    createdAt: "2026-12-08T00:24:00.000Z",
+    status: "running",
+  });
+  const withBackgroundWork = makeAgent({
+    id: "old-bg-work",
+    workspaceId: "wks_bg_work",
+    createdAt: "2026-12-08T00:25:00.000Z",
+    backgroundWork: { count: 1 },
+  });
+  const withAutoResume = makeAgent({
+    id: "old-auto-resume",
+    workspaceId: "wks_auto_resume",
+    createdAt: "2026-12-08T00:26:00.000Z",
+    metadata: {
+      [AUTO_RESUME_METADATA_KEY]: {
+        jobId: "j-1",
+        mode: "wait",
+        provider: "better-paseo-antigravity",
+        model: "gemini-4-neon",
+        windowId: "gemini-5h",
+        windowLabel: "Gemini · 5h",
+        reasonMessage: "Quota exceeded",
+        stoppedAt: "2026-12-08T00:26:30.000Z",
+        dueAt: "2026-12-08T03:00:00.000Z",
+        resetAt: "2026-12-08T02:58:00.000Z",
+        baseline: "2026-12-08T00:26:00.000Z",
+        attempts: 0,
+        maxAttempts: 3,
+        verifyChecks: 0,
+        lastSentAt: null,
+        status: "waiting",
+        statusNote: null,
+        delegatedBot: null,
+      },
+    },
+  });
+  const withForeignSibling = makeAgent({
+    id: "old-shared",
+    workspaceId: "wks_shared",
+    createdAt: "2026-12-08T00:27:00.000Z",
+  });
+  const foreignSibling = makeAgent({
+    id: "manual-in-shared",
+    workspaceId: "wks_shared",
+    createdAt: "2026-12-08T00:28:00.000Z",
+    labels: {},
+  });
+  const safeOldReport = makeAgent({
+    id: "old-safe",
+    workspaceId: "wks_safe",
+    createdAt: "2026-12-08T00:29:00.000Z",
+  });
+  const newReport = makeAgent({
+    id: "new-report",
+    workspaceId: "wks_new",
+    createdAt: "2026-12-09T01:30:04.000Z",
+  });
+
+  const h = createHarness({
+    agents: [
+      nonScheduled,
+      withPendingCard,
+      withPlainQuestion,
+      withPendingApproval,
+      withPersistedCodexQ,
+      withOpenTab,
+      withPinnedWorkspace,
+      withRunningWork,
+      withBackgroundWork,
+      withAutoResume,
+      withForeignSibling,
+      foreignSibling,
+      safeOldReport,
+      newReport,
+    ],
+    workspaces: [
+      {
+        id: "wks_pinned",
+        pinnedAt: "2026-12-08T00:23:30.000Z",
+        background: false,
+        archivingAt: null,
+        archivedAt: null,
+        status: "attention",
+      },
+    ],
+    timelines: {
+      "manual-chat": { entries: makeTurnTimeline({ turnId: "tm", reply: "NO_REPLY" }) },
+      "old-pending-card": { entries: makeTurnTimeline({ turnId: "tc", reply: SUBSTANTIVE_REPORT }) },
+      "old-plain-q": {
+        entries: makeTurnTimeline({
+          turnId: "tpq",
+          reply: `${SUBSTANTIVE_REPORT}\n\n1. 是否归档？\nA. 归档（推荐）\nB. 保留\n\n❓ 待你回复\n决定是否归档。`,
+        }),
+      },
+      "old-perm": { entries: makeTurnTimeline({ turnId: "tp", reply: SUBSTANTIVE_REPORT }) },
+      "old-codex-q": { entries: makeTurnTimeline({ turnId: "tcq", reply: SUBSTANTIVE_REPORT }) },
+      "old-open-tab": { entries: makeTurnTimeline({ turnId: "tot", reply: SUBSTANTIVE_REPORT }) },
+      "old-pinned": { entries: makeTurnTimeline({ turnId: "tpin", reply: SUBSTANTIVE_REPORT }) },
+      "old-running": { entries: makeTurnTimeline({ turnId: "trun", reply: SUBSTANTIVE_REPORT }) },
+      "old-bg-work": { entries: makeTurnTimeline({ turnId: "tbg", reply: SUBSTANTIVE_REPORT }) },
+      "old-auto-resume": { entries: makeTurnTimeline({ turnId: "tar", reply: SUBSTANTIVE_REPORT }) },
+      "old-shared": { entries: makeTurnTimeline({ turnId: "tsh", reply: SUBSTANTIVE_REPORT }) },
+      "manual-in-shared": { entries: makeTurnTimeline({ turnId: "tms", reply: "Working notes" }) },
+      "old-safe": { entries: makeTurnTimeline({ turnId: "tsafe", reply: SUBSTANTIVE_REPORT }) },
+      "new-report": { entries: makeTurnTimeline({ turnId: "tnew", reply: NEXT_SUBSTANTIVE_REPORT }) },
+    },
+  });
+
+  const nonScheduledResult = await h.coordinator.onTurnCompleted(nonScheduled as never, "tm", h.paseo);
+  assert.equal(nonScheduledResult.action, "ignored");
+  assert.equal(h.workspaceMap.get("wks_manual")?.archivedAt, null);
+
+  const result = await h.coordinator.onTurnCompleted(newReport as never, "tnew", h.paseo);
+  assert.equal(result.action, "archived_superseded");
+  assert.deepEqual(result.archivedWorkspaces, ["wks_safe"]);
+  assert.deepEqual(h.archivedWorkspaceCalls, ["wks_safe"]);
+
+  const protectedIds = [
+    "wks_manual",
+    "wks_card",
+    "wks_plain_q",
+    "wks_perm",
+    "wks_codex_q",
+    "wks_open_tab",
+    "wks_pinned",
+    "wks_running",
+    "wks_bg_work",
+    "wks_auto_resume",
+    "wks_shared",
+    "wks_new",
+  ];
+  for (const wsId of protectedIds) {
+    assert.equal(h.workspaceMap.get(wsId)?.archivedAt, null, `${wsId} must remain unarchived`);
+  }
+
+  assert.deepEqual(
+    classifyCompletedScheduleTurn({
+      agent: newReport as ScheduleCleanupAgent,
+      replyText: NEXT_SUBSTANTIVE_REPORT,
+      archiveOnFinish: true,
+    }),
+    { kind: "ignore", reason: "archive_on_finish" },
+  );
+});
+
+test("protects newer runs from straggler completions and guards NO_REPLY with prior history or shared workspaces", async () => {
+  const straggler = makeAgent({
+    id: "run-0830",
+    workspaceId: "wks_0830",
+    createdAt: "2026-12-08T00:30:00.000Z",
+  });
+  const newerRun = makeAgent({
+    id: "run-0930",
+    workspaceId: "wks_0930",
+    createdAt: "2026-12-08T01:30:00.000Z",
+  });
+  const hOrder = createHarness({
+    agents: [straggler, newerRun],
+    timelines: {
+      "run-0830": { entries: makeTurnTimeline({ turnId: "t1", reply: SUBSTANTIVE_REPORT }) },
+      "run-0930": { entries: makeTurnTimeline({ turnId: "t2", reply: NEXT_SUBSTANTIVE_REPORT }) },
+    },
+  });
+  const orderResult = await hOrder.coordinator.onTurnCompleted(straggler as never, "t1", hOrder.paseo);
+  assert.equal(orderResult.action, "noop");
+  assert.equal(hOrder.workspaceMap.get("wks_0930")?.archivedAt, null);
+
+  const followUpNoReply = makeAgent({
+    id: "followup-noop",
+    workspaceId: "wks_followup",
+    createdAt: "2026-12-08T01:30:00.000Z",
+  });
+  const hFollowUp = createHarness({
+    agents: [followUpNoReply],
+    timelines: {
+      "followup-noop": {
+        hasOlder: true,
+        olderEntries: makeTurnTimeline({ turnId: "t1", reply: SUBSTANTIVE_REPORT }),
+        entries: makeTurnTimeline({
+          turnId: "t2",
+          prompt: "再帮我核对一下第 1 条",
+          reply: "NO_REPLY",
+        }),
+      },
+    },
+  });
+  const followUpResult = await hFollowUp.coordinator.onTurnCompleted(
+    followUpNoReply as never,
+    "t2",
+    hFollowUp.paseo,
+  );
+  assert.equal(followUpResult.action, "ignored");
+  assert.equal(followUpResult.reason, "no_reply_has_prior_history");
+  assert.equal(hFollowUp.workspaceMap.get("wks_followup")?.archivedAt, null);
+
+  const autoResumedNoReply = makeAgent({
+    id: "resumed-noop",
+    workspaceId: "wks_resumed_noop",
+    createdAt: "2026-12-08T01:30:00.000Z",
+  });
+  const hResumed = createHarness({
+    agents: [autoResumedNoReply],
+    timelines: {
+      "resumed-noop": {
+        hasOlder: true,
+        olderEntries: [
+          {
+            timestamp: "2026-12-08T01:30:05.000Z",
+            turnId: "t1",
+            item: { type: "user_message", text: "Read and follow daily-digest.md." },
+          },
+        ],
+        entries: [
+          {
+            timestamp: "2026-12-08T02:00:05.000Z",
+            turnId: "t2",
+            item: {
+              type: "user_message",
+              text: "Continue where you left off.",
+              clientMessageId: buildAutoResumeMessageId("job-1", 1),
+            },
+          },
+          {
+            timestamp: "2026-12-08T02:00:30.000Z",
+            turnId: "t2",
+            item: { type: "assistant_message", text: "NO_REPLY" },
+          },
+        ],
+      },
+    },
+  });
+  const resumedResult = await hResumed.coordinator.onTurnCompleted(
+    autoResumedNoReply as never,
+    "t2",
+    hResumed.paseo,
+  );
+  assert.equal(resumedResult.action, "archived_no_reply");
+  assert.deepEqual(resumedResult.archivedWorkspaces, ["wks_resumed_noop"]);
+
+  const sharedNoReply = makeAgent({
+    id: "shared-noop",
+    workspaceId: "wks_shared_noop",
+    createdAt: "2026-12-08T01:30:00.000Z",
+  });
+  const manualTab = makeAgent({
+    id: "manual-tab",
+    workspaceId: "wks_shared_noop",
+    createdAt: "2026-12-08T01:30:10.000Z",
+    labels: {},
+  });
+  const hShared = createHarness({
+    agents: [sharedNoReply, manualTab],
+    timelines: {
+      "shared-noop": { entries: makeTurnTimeline({ turnId: "t1", reply: "NO_REPLY" }) },
+      "manual-tab": { entries: makeTurnTimeline({ turnId: "t2", reply: "Drafting" }) },
+    },
+  });
+  const sharedResult = await hShared.coordinator.onTurnCompleted(
+    sharedNoReply as never,
+    "t1",
+    hShared.paseo,
+  );
+  assert.equal(sharedResult.action, "archived_no_reply");
+  assert.deepEqual(sharedResult.archivedWorkspaces, []);
+  assert.deepEqual(sharedResult.archivedAgents, ["shared-noop"]);
+  assert.equal(hShared.workspaceMap.get("wks_shared_noop")?.archivedAt, null);
+  assert.equal(hShared.agentMap.get("manual-tab")?.archivedAt, null);
+
+  const openTabNoReply = makeAgent({
+    id: "open-noop",
+    workspaceId: "wks_open_noop",
+    labels: {
+      [SCHEDULE_ID_LABEL_KEY]: DIGEST_SCHEDULE_ID,
+      "paseo.open-agent-tab.cid_mobile": "true",
+    },
+  });
+  const hOpenNoop = createHarness({
+    agents: [openTabNoReply],
+    timelines: {
+      "open-noop": { entries: makeTurnTimeline({ turnId: "t1", reply: "NO_REPLY" }) },
+    },
+  });
+  const openNoopResult = await hOpenNoop.coordinator.onTurnCompleted(
+    openTabNoReply as never,
+    "t1",
+    hOpenNoop.paseo,
+  );
+  assert.equal(openNoopResult.action, "ignored");
+  assert.equal(openNoopResult.reason, "no_reply_open_tab");
+  assert.equal(hOpenNoop.workspaceMap.get("wks_open_noop")?.archivedAt, null);
+
+  assert.equal(hasOpenAgentTab({ "paseo.open-agent-tab.cid_1": "true" }), true);
+  assert.equal(hasOpenAgentTab({ "paseo.open-agent-tab.cid_1": "false" }), false);
+  assert.equal(
+    hasPersistedAsyncQuestions({
+      metadata: {
+        asyncQuestions: [{ item: { id: "q1", questions: [{ title: "Q" }] }, resolution: { ok: true } }],
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    isNoReplyTimelineClean(
+      makeTurnTimeline({ turnId: "t1", reply: "NO_REPLY" }),
+      "t1",
+    ),
+    true,
+  );
+});
+
+test("handles workspace-less scheduled agents by archiving the superseded agent directly", async () => {
+  const oldStandalone = makeAgent({
+    id: "standalone-old",
+    workspaceId: null,
+    createdAt: "2026-12-08T01:30:00.000Z",
+  });
+  const newStandalone = makeAgent({
+    id: "standalone-new",
+    workspaceId: null,
+    createdAt: "2026-12-09T01:30:00.000Z",
+  });
+  const h = createHarness({
+    agents: [oldStandalone, newStandalone],
+    timelines: {
+      "standalone-old": { entries: makeTurnTimeline({ turnId: "t1", reply: SUBSTANTIVE_REPORT }) },
+      "standalone-new": { entries: makeTurnTimeline({ turnId: "t2", reply: NEXT_SUBSTANTIVE_REPORT }) },
+    },
+  });
+
+  const result = await h.coordinator.onTurnCompleted(newStandalone as never, "t2", h.paseo);
+  assert.equal(result.action, "archived_superseded");
+  assert.deepEqual(result.archivedWorkspaces, []);
+  assert.deepEqual(result.archivedAgents, ["standalone-old"]);
+  assert.ok(h.agentMap.get("standalone-old")?.archivedAt);
+  assert.equal(h.agentMap.get("standalone-new")?.archivedAt, null);
+});
+
+test("never self-archives NO_REPLY carrying a pending card or permission, and allows a new report with a question to replace a plain old report", async () => {
+  const noopWithCard = makeAgent({
+    id: "noop-card",
+    workspaceId: "wks_noop_card",
+    metadata: {
+      [PENDING_CARD_METADATA_KEY]: {
+        cardId: "ask-noop",
+        createdAt: "2026-12-08T01:30:10.000Z",
+        status: "pending",
+        questions: [
+          {
+            id: "q-1",
+            number: 1,
+            title: "确认执行？",
+            options: [{ letter: "A", label: "是", recommended: true }],
+            multiSelect: false,
+            allowCustom: true,
+          },
+        ],
+      },
+    },
+  });
+  const noopWithPerm = makeAgent({
+    id: "noop-perm",
+    workspaceId: "wks_noop_perm",
+    pendingPermissions: [{ id: "perm-1", kind: "tool", name: "run" }],
+  });
+  const hNoopBlocked = createHarness({
+    agents: [noopWithCard, noopWithPerm],
+    timelines: {
+      "noop-card": { entries: makeTurnTimeline({ turnId: "t1", reply: "NO_REPLY" }) },
+      "noop-perm": { entries: makeTurnTimeline({ turnId: "t2", reply: "NO_REPLY" }) },
+    },
+  });
+  const resCard = await hNoopBlocked.coordinator.onTurnCompleted(noopWithCard as never, "t1", hNoopBlocked.paseo);
+  const resPerm = await hNoopBlocked.coordinator.onTurnCompleted(noopWithPerm as never, "t2", hNoopBlocked.paseo);
+  assert.equal(resCard.action, "ignored");
+  assert.equal(resPerm.action, "ignored");
+  assert.equal(hNoopBlocked.workspaceMap.get("wks_noop_card")?.archivedAt, null);
+  assert.equal(hNoopBlocked.workspaceMap.get("wks_noop_perm")?.archivedAt, null);
+
+  const oldPlain = makeAgent({
+    id: "old-plain",
+    workspaceId: "wks_old_plain",
+    createdAt: "2026-12-08T01:00:00.000Z",
+  });
+  const newBriefWithCard = makeAgent({
+    id: "new-brief-card",
+    workspaceId: "wks_new_brief",
+    createdAt: "2026-12-09T01:00:00.000Z",
+    metadata: {
+      [PENDING_CARD_METADATA_KEY]: {
+        cardId: "ask-brief",
+        createdAt: "2026-12-09T01:02:00.000Z",
+        status: "pending",
+        questions: [
+          {
+            id: "q-1",
+            number: 1,
+            title: "拍板今日推进方向？",
+            options: [{ letter: "A", label: "按推荐推进", recommended: true }],
+            multiSelect: false,
+            allowCustom: true,
+          },
+        ],
+      },
+    },
+  });
+  const hBrief = createHarness({
+    agents: [oldPlain, newBriefWithCard],
+    timelines: {
+      "old-plain": { entries: makeTurnTimeline({ turnId: "t1", reply: SUBSTANTIVE_REPORT }) },
+      "new-brief-card": { entries: makeTurnTimeline({ turnId: "t2", reply: NEXT_SUBSTANTIVE_REPORT }) },
+    },
+  });
+  const briefRes = await hBrief.coordinator.onTurnCompleted(newBriefWithCard as never, "t2", hBrief.paseo);
+  assert.equal(briefRes.action, "archived_superseded");
+  assert.deepEqual(briefRes.archivedWorkspaces, ["wks_old_plain"]);
+  assert.equal(hBrief.workspaceMap.get("wks_new_brief")?.archivedAt, null);
+});
+
+test("ScheduleCleanupCoordinator protects active error-retry runs and treats synthetic error-retry prompts as clean NO_REPLY", async () => {
+  const retryingOld = makeAgent({
+    id: "old-retrying",
+    workspaceId: "wks_retrying",
+    createdAt: "2026-12-08T01:00:00.000Z",
+    metadata: {
+      [ERROR_RETRY_METADATA_KEY]: {
+        jobId: "er-1",
+        provider: "better-paseo-antigravity",
+        model: "gemini-4-neon",
+        category: "process_exit",
+        reasonMessage: "Antigravity CLI closed output or exited (exit code 2).",
+        stoppedAt: "2026-12-08T01:01:00.000Z",
+        dueAt: "2026-12-08T01:01:20.000Z",
+        baseline: "2026-12-08T01:00:00.000Z",
+        attempts: 0,
+        maxAttempts: 2,
+        lastSentAt: null,
+        status: "waiting",
+        statusNote: null,
+        history: [],
+      },
+    },
+  });
+  const newRun = makeAgent({
+    id: "new-run-after-retry",
+    workspaceId: "wks_new_after_retry",
+    createdAt: "2026-12-09T01:00:00.000Z",
+  });
+  const h = createHarness({
+    agents: [retryingOld, newRun],
+    timelines: {
+      "old-retrying": { entries: makeTurnTimeline({ turnId: "t1", reply: SUBSTANTIVE_REPORT }) },
+      "new-run-after-retry": { entries: makeTurnTimeline({ turnId: "t2", reply: NEXT_SUBSTANTIVE_REPORT }) },
+    },
+  });
+  const res = await h.coordinator.onTurnCompleted(newRun as never, "t2", h.paseo);
+  assert.equal(res.action, "noop");
+  assert.equal(h.workspaceMap.get("wks_retrying")?.archivedAt, null);
+
+  assert.equal(
+    isNoReplyTimelineClean(
+      [
+        {
+          timestamp: "2026-12-09T01:00:00.000Z",
+          turnId: "t1",
+          item: { type: "user_message", text: "运行每日汇报" },
+        },
+        {
+          timestamp: "2026-12-09T01:00:20.000Z",
+          turnId: "t2",
+          item: {
+            type: "user_message",
+            text: "[系统自动重试] 继续",
+            clientMessageId: buildErrorRetryMessageId("er-1", 1),
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:30.000Z",
+          turnId: "t-compact",
+          item: {
+            type: "user_message",
+            text: "/compact",
+            clientMessageId: "paseo-idle-compact:t2",
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:40.000Z",
+          turnId: "t2",
+          item: { type: "assistant_message", text: "NO_REPLY" },
+        },
+      ],
+      "t2",
+    ),
+    true,
+  );
+
+  const compactRes = await h.coordinator.onTurnCompleted(newRun as never, "t-compact", {
+    ...h.paseo,
+    agents: {
+      ...(h.paseo as unknown as { agents: Record<string, unknown> }).agents,
+      ref() {
+        return {
+          async refresh() {
+            return { agent: newRun, project: null };
+          },
+          timeline: {
+            async refetch() {
+              return {
+                entries: [
+                  {
+                    timestamp: "2026-12-09T01:05:00.000Z",
+                    turnId: "t-compact",
+                    item: { type: "user_message", text: "/compact" },
+                  },
+                ],
+                agent: newRun,
+                hasOlder: false,
+                startCursor: null,
+                error: null,
+              };
+            },
+          },
+        };
+      },
+    },
+  } as never);
+  assert.equal(compactRes.action, "ignored");
+  assert.equal(compactRes.reason, "compaction_turn");
+});

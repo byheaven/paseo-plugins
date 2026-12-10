@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-plugin:
+    name: Check ${{ matrix.plugin }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin:
+          - paseo-ask-inbox
+          - paseo-idle-compact
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugins/${{ matrix.plugin }}/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+      - name: Install devDependencies
+        working-directory: plugins/${{ matrix.plugin }}
+        run: npm ci --ignore-scripts
+      - name: Typecheck
+        working-directory: plugins/${{ matrix.plugin }}
+        run: npm run typecheck
+      - name: Unit tests
+        working-directory: plugins/${{ matrix.plugin }}
+        run: npm test
+      - name: Cross-platform client audit
+        working-directory: plugins/${{ matrix.plugin }}
+        run: |
+          if grep -rnE "document\.|window\.|localStorage|navigator\.|className=|onClick=" client/ --exclude="web.ts" --exclude="*.test.ts" --exclude="*.test.tsx" --exclude="dock-badge.ts" --exclude="draft-store.ts" --exclude="cross-host-store.ts"; then
+            echo "Unexpected DOM/browser global outside gated web helpers" >&2
+            exit 1
+          fi
+      - name: Registry overview lint
+        working-directory: plugins/${{ matrix.plugin }}
+        run: |
+          if grep -nE "paseo plugin (add|install)|npm (install|i)\b" OVERVIEW.md; then
+            echo "OVERVIEW.md must not include installation commands" >&2
+            exit 1
+          fi
+      - name: Package dry run
+        working-directory: plugins/${{ matrix.plugin }}
+        run: npm pack --dry-run --ignore-scripts

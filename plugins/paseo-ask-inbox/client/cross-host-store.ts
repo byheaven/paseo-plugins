@@ -1,0 +1,1034 @@
+import type { PluginHostSummary } from "@getpaseo/plugin/client";
+import {
+  INBOX_CACHE_TTL_MS,
+  LIVE_SETTLEMENT_GRACE_MS,
+  agentDismissalKey,
+  deviceInboxCacheSchema,
+  extractFingerprintServerId,
+  filterSnapshotItemsForLocalState,
+  isCachedHostRecordFresh,
+  isQuestionInboxItemKind,
+  pruneDeviceInboxCache,
+  type CachedHostInboxRecord,
+  type DeviceInboxCache,
+} from "../shared/inbox-cache";
+import {
+  shortHostLabel,
+  sortInboxItems,
+  type HostInboxSnapshot,
+} from "../shared/inbox-snapshot";
+import type {
+  HostIssue,
+  InboxItem,
+  PrimaryReturnTarget,
+  SyncingHostNotice,
+} from "../shared/types";
+
+export const HOST_SYNC_SOFT_TIMEOUT_MS = 5_000;
+
+export type HostSyncSource = "subscription" | "fallback" | "cache";
+export type HostSnapshotFreshness = "none" | "cached" | "live";
+
+export interface HostInboxSlot {
+  readonly serverId: string;
+  readonly phase: "cached" | "syncing" | "ready" | "timeout" | "failed";
+  readonly source: HostSyncSource;
+  readonly snapshot: HostInboxSnapshot | null;
+  readonly snapshotFreshness?: HostSnapshotFreshness;
+  readonly cachedAtMs?: number;
+  readonly startedAtMs: number;
+  readonly updatedAtMs: number;
+  readonly error?: string;
+}
+
+export interface DerivedHostState {
+  readonly serverId: string;
+  readonly label: string;
+  readonly status: PluginHostSummary["status"];
+  readonly phase: HostInboxSlot["phase"] | "idle";
+  readonly snapshotFreshness: HostSnapshotFreshness;
+  readonly cachedAtMs: number;
+  readonly isCachedDisplay: boolean;
+  readonly canMutate: boolean;
+}
+
+export interface DerivedCrossHostInbox {
+  readonly items: InboxItem[];
+  readonly primaryReturnTarget: PrimaryReturnTarget | null;
+  readonly onlineHostLabels: Array<{ serverId: string; label: string }>;
+  readonly syncingHostLabels: string[];
+  readonly syncingHosts: SyncingHostNotice[];
+  readonly hostIssues: HostIssue[];
+  readonly hostStates: ReadonlyMap<string, DerivedHostState>;
+  readonly hasReadyOnlineHost: boolean;
+  readonly hasHydratedCache: boolean;
+  readonly isLoading: boolean;
+  readonly isFetching: boolean;
+  readonly canRefreshOnlineHosts: boolean;
+}
+
+export interface WebInboxCacheStorageAdapter {
+  readonly isWeb: () => boolean;
+  readonly readRaw: () => string | null;
+  readonly writeRaw: (raw: string) => void;
+  readonly registerLifecycle: (handlers: {
+    onFlush: () => void;
+    onStorageChange: (raw: string | null) => void;
+  }) => () => void;
+}
+
+interface CrossHostStoreState {
+  version: number;
+  cacheDirtyVersion: number;
+  slots: Map<string, HostInboxSlot>;
+  hostSummaries: Map<string, PluginHostSummary>;
+  connectingSinceMs: Map<string, number>;
+  connectingTimedOut: Set<string>;
+  settledAt: Map<string, number>;
+  dismissedAgents: Map<string, number>;
+  subscriptionUnsupported: Set<string>;
+  subscriptionActive: Set<string>;
+  listeners: Set<() => void>;
+  webHydrated: boolean;
+  webWriteTimer: ReturnType<typeof setTimeout> | null;
+  webLifecycleRefs: number;
+  webLifecycleCleanup: (() => void) | null;
+  now: () => number;
+  webAdapter: WebInboxCacheStorageAdapter | null;
+}
+
+const STORE_KEY = Symbol.for("paseo-ask-inbox.cross-host-store.v1");
+const WEB_CACHE_WRITE_DEBOUNCE_MS = 180;
+
+const sharedGlobal = globalThis as typeof globalThis & {
+  [STORE_KEY]?: Partial<CrossHostStoreState>;
+};
+
+function createInitialState(): CrossHostStoreState {
+  return {
+    version: 0,
+    cacheDirtyVersion: 0,
+    slots: new Map<string, HostInboxSlot>(),
+    hostSummaries: new Map<string, PluginHostSummary>(),
+    connectingSinceMs: new Map<string, number>(),
+    connectingTimedOut: new Set<string>(),
+    settledAt: new Map<string, number>(),
+    dismissedAgents: new Map<string, number>(),
+    subscriptionUnsupported: new Set<string>(),
+    subscriptionActive: new Set<string>(),
+    listeners: new Set<() => void>(),
+    webHydrated: false,
+    webWriteTimer: null,
+    webLifecycleRefs: 0,
+    webLifecycleCleanup: null,
+    now: Date.now,
+    webAdapter: null,
+  };
+}
+
+function getStore(): CrossHostStoreState {
+  if (!sharedGlobal[STORE_KEY]) {
+    sharedGlobal[STORE_KEY] = createInitialState();
+  }
+  const raw = sharedGlobal[STORE_KEY]!;
+  // Backfill newer fields seamlessly if an older host bundle initialized STORE_KEY first.
+  if (typeof raw.version !== "number") raw.version = 0;
+  if (typeof raw.cacheDirtyVersion !== "number") raw.cacheDirtyVersion = 0;
+  if (!raw.slots) raw.slots = new Map<string, HostInboxSlot>();
+  if (!raw.hostSummaries) raw.hostSummaries = new Map<string, PluginHostSummary>();
+  if (!raw.connectingSinceMs) raw.connectingSinceMs = new Map<string, number>();
+  if (!raw.connectingTimedOut) raw.connectingTimedOut = new Set<string>();
+  if (!raw.settledAt) raw.settledAt = new Map<string, number>();
+  if (!raw.dismissedAgents) raw.dismissedAgents = new Map<string, number>();
+  if (!raw.subscriptionUnsupported) raw.subscriptionUnsupported = new Set<string>();
+  if (!raw.subscriptionActive) raw.subscriptionActive = new Set<string>();
+  if (!raw.listeners) raw.listeners = new Set<() => void>();
+  if (typeof raw.webHydrated !== "boolean") raw.webHydrated = false;
+  if (raw.webWriteTimer === undefined) raw.webWriteTimer = null;
+  if (typeof raw.webLifecycleRefs !== "number") raw.webLifecycleRefs = 0;
+  if (raw.webLifecycleCleanup === undefined) raw.webLifecycleCleanup = null;
+  if (typeof raw.now !== "function") raw.now = Date.now;
+  if (raw.webAdapter === undefined) raw.webAdapter = null;
+
+  const store = raw as CrossHostStoreState;
+  if (!store.webHydrated && store.webAdapter?.isWeb()) {
+    store.webHydrated = true;
+    hydrateFromWebRaw(store, store.webAdapter.readRaw());
+  }
+  return store;
+}
+
+function emit(store: CrossHostStoreState, markCacheDirty = false): void {
+  store.version += 1;
+  if (markCacheDirty) {
+    store.cacheDirtyVersion += 1;
+  }
+  for (const listener of store.listeners) {
+    listener();
+  }
+}
+
+function slotFreshness(slot: HostInboxSlot | undefined): HostSnapshotFreshness {
+  if (!slot || !slot.snapshot) return "none";
+  if (slot.snapshotFreshness) return slot.snapshotFreshness;
+  return slot.phase === "ready" ? "live" : "cached";
+}
+
+function buildDeviceInboxCache(store: CrossHostStoreState): DeviceInboxCache {
+  const nowMs = store.now();
+  const hosts: Record<string, CachedHostInboxRecord> = {};
+  for (const [serverId, slot] of store.slots.entries()) {
+    if (!slot.snapshot) continue;
+    const freshness = slotFreshness(slot);
+    const savedAtMs =
+      freshness === "live"
+        ? Math.max(slot.updatedAtMs, slot.cachedAtMs ?? 0, slot.snapshot.generatedAtMs)
+        : (slot.cachedAtMs ?? slot.updatedAtMs);
+    if (!Number.isFinite(savedAtMs) || savedAtMs <= 0) continue;
+    hosts[serverId] = {
+      snapshot: slot.snapshot,
+      savedAtMs,
+    };
+  }
+  return pruneDeviceInboxCache(
+    {
+      hosts,
+      settledAt: Object.fromEntries(store.settledAt.entries()),
+      dismissedAgents: Object.fromEntries(store.dismissedAgents.entries()),
+    },
+    nowMs,
+  );
+}
+
+function flushWebCacheNow(store: CrossHostStoreState): void {
+  if (store.webWriteTimer !== null) {
+    clearTimeout(store.webWriteTimer);
+    store.webWriteTimer = null;
+  }
+  if (!store.webAdapter?.isWeb()) return;
+  try {
+    store.webAdapter.writeRaw(JSON.stringify(buildDeviceInboxCache(store)));
+  } catch {
+  }
+}
+
+function scheduleLocalCachePersistence(store: CrossHostStoreState, immediate: boolean): void {
+  if (!store.webAdapter?.isWeb()) return;
+  if (immediate) {
+    flushWebCacheNow(store);
+    return;
+  }
+  if (store.webWriteTimer !== null) {
+    clearTimeout(store.webWriteTimer);
+  }
+  store.webWriteTimer = setTimeout(() => {
+    store.webWriteTimer = null;
+    flushWebCacheNow(store);
+  }, WEB_CACHE_WRITE_DEBOUNCE_MS);
+}
+
+function parseDeviceInboxCacheRaw(raw: string | null): DeviceInboxCache | null {
+  if (!raw) return null;
+  try {
+    const parsedJson = JSON.parse(raw) as unknown;
+    const parsed = deviceInboxCacheSchema.safeParse(parsedJson);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function applyDeviceCacheMerge(store: CrossHostStoreState, cache: DeviceInboxCache): boolean {
+  const nowMs = store.now();
+  const pruned = pruneDeviceInboxCache(cache, nowMs);
+  let changed = false;
+
+  for (const [fp, ts] of Object.entries(pruned.settledAt)) {
+    const prev = store.settledAt.get(fp) ?? 0;
+    if (ts > prev) {
+      store.settledAt.set(fp, ts);
+      changed = true;
+    }
+  }
+
+  for (const [agentKey, ts] of Object.entries(pruned.dismissedAgents)) {
+    const prev = store.dismissedAgents.get(agentKey) ?? 0;
+    if (ts > prev) {
+      store.dismissedAgents.set(agentKey, ts);
+      changed = true;
+    }
+  }
+
+  // Strip newly merged tombstones from any existing cached slots.
+  for (const [serverId, slot] of store.slots.entries()) {
+    if (!slot.snapshot || slotFreshness(slot) === "live") continue;
+    const filtered = filterSnapshotItemsForLocalState({
+      snapshot: slot.snapshot,
+      isLiveSnapshot: false,
+      settledAt: store.settledAt,
+      dismissedAgents: store.dismissedAgents,
+      nowMs,
+    });
+    if (filtered !== slot.snapshot) {
+      store.slots.set(serverId, { ...slot, snapshot: filtered });
+      changed = true;
+    }
+  }
+
+  for (const [serverId, record] of Object.entries(pruned.hosts)) {
+    if (!isCachedHostRecordFresh(record, nowMs)) continue;
+    const existing = store.slots.get(serverId);
+    // Authoritative live data for this host always wins over local cache hydration.
+    if (existing && slotFreshness(existing) === "live") continue;
+    const existingCachedAt = existing?.cachedAtMs ?? 0;
+    if (
+      existing?.snapshot &&
+      existingCachedAt >= record.savedAtMs &&
+      existing.snapshot.generatedAtMs >= record.snapshot.generatedAtMs
+    ) {
+      continue;
+    }
+
+    const filteredSnapshot = filterSnapshotItemsForLocalState({
+      snapshot: record.snapshot,
+      isLiveSnapshot: false,
+      settledAt: store.settledAt,
+      dismissedAgents: store.dismissedAgents,
+      nowMs,
+    });
+
+    store.slots.set(serverId, {
+      serverId,
+      phase:
+        existing &&
+        (existing.phase === "syncing" ||
+          existing.phase === "timeout" ||
+          existing.phase === "failed")
+          ? existing.phase
+          : "cached",
+      source: existing?.source ?? "cache",
+      snapshot: filteredSnapshot,
+      snapshotFreshness: "cached",
+      cachedAtMs: record.savedAtMs,
+      startedAtMs: existing?.startedAtMs ?? record.savedAtMs,
+      updatedAtMs: existing?.updatedAtMs ?? record.savedAtMs,
+      ...(existing?.error ? { error: existing.error } : {}),
+    });
+    changed = true;
+  }
+
+  return changed;
+}
+
+function hydrateFromWebRaw(store: CrossHostStoreState, raw: string | null): boolean {
+  const cache = parseDeviceInboxCacheRaw(raw);
+  if (!cache) return false;
+  return applyDeviceCacheMerge(store, cache);
+}
+
+export function subscribeCrossHostStore(listener: () => void): () => void {
+  const store = getStore();
+  store.listeners.add(listener);
+  return () => {
+    store.listeners.delete(listener);
+  };
+}
+
+export function getCrossHostStoreVersion(): number {
+  return getStore().version;
+}
+
+export function getSnapshotCacheDirtyVersion(): number {
+  return getStore().cacheDirtyVersion;
+}
+
+export function exportDeviceInboxCache(): DeviceInboxCache {
+  return buildDeviceInboxCache(getStore());
+}
+
+export function hydrateDeviceInboxCache(cache: DeviceInboxCache): void {
+  const store = getStore();
+  if (applyDeviceCacheMerge(store, cache)) {
+    emit(store, false);
+  }
+}
+
+export function flushInboxSnapshotCache(): void {
+  flushWebCacheNow(getStore());
+}
+
+export function attachWebInboxCacheLifecycle(adapter: WebInboxCacheStorageAdapter): () => void {
+  const store = getStore();
+  store.webAdapter = adapter;
+  if (!store.webHydrated && adapter.isWeb()) {
+    store.webHydrated = true;
+    if (hydrateFromWebRaw(store, adapter.readRaw())) {
+      emit(store, false);
+    }
+  }
+  store.webLifecycleRefs += 1;
+  if (store.webLifecycleRefs === 1 && adapter.isWeb()) {
+    store.webLifecycleCleanup = adapter.registerLifecycle({
+      onFlush: () => flushInboxSnapshotCache(),
+      onStorageChange: (raw) => {
+        if (hydrateFromWebRaw(store, raw)) {
+          emit(store, false);
+        }
+      },
+    });
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    store.webLifecycleRefs = Math.max(0, store.webLifecycleRefs - 1);
+    if (store.webLifecycleRefs === 0) {
+      flushInboxSnapshotCache();
+      store.webLifecycleCleanup?.();
+      store.webLifecycleCleanup = null;
+    }
+  };
+}
+
+export function getHostInboxSlot(serverId: string): HostInboxSlot | undefined {
+  return getStore().slots.get(serverId);
+}
+
+export function getAllHostInboxSlots(): ReadonlyMap<string, HostInboxSlot> {
+  return getStore().slots;
+}
+
+export function syncKnownHostSummaries(hosts: readonly PluginHostSummary[]): void {
+  const store = getStore();
+  store.hostSummaries.clear();
+  for (const host of hosts) {
+    store.hostSummaries.set(host.serverId, host);
+  }
+}
+
+export function getKnownHostSummary(serverId: string): PluginHostSummary | undefined {
+  return getStore().hostSummaries.get(serverId);
+}
+
+export function getKnownHostDisplayLabel(serverId: string, fallbackLabel: string): string {
+  const slot = getStore().slots.get(serverId);
+  const fromSnapshot = slot?.snapshot?.hostLabel?.trim();
+  if (fromSnapshot) return fromSnapshot;
+  const host = getStore().hostSummaries.get(serverId);
+  return shortHostLabel(host?.label || fallbackLabel || serverId);
+}
+
+export function getHostConnectingSinceMs(serverId: string): number | undefined {
+  return getStore().connectingSinceMs.get(serverId);
+}
+
+export function getAllConnectingSinceMs(): ReadonlyMap<string, number> {
+  return getStore().connectingSinceMs;
+}
+
+export function getConnectingTimedOutHosts(): ReadonlySet<string> {
+  return getStore().connectingTimedOut;
+}
+
+export function isHostConnectingTimedOut(serverId: string): boolean {
+  return getStore().connectingTimedOut.has(serverId);
+}
+
+export function noteHostConnecting(serverId: string, nowMs?: number): number {
+  const store = getStore();
+  const existing = store.connectingSinceMs.get(serverId);
+  if (existing !== undefined) return existing;
+  const startedAt = nowMs ?? store.now();
+  store.connectingSinceMs.set(serverId, startedAt);
+  return startedAt;
+}
+
+export function markHostConnectingTimeout(serverId: string): void {
+  const store = getStore();
+  if (store.connectingTimedOut.has(serverId)) return;
+  store.connectingTimedOut.add(serverId);
+  emit(store);
+}
+
+export function clearHostConnecting(serverId: string): void {
+  const store = getStore();
+  const removedSince = store.connectingSinceMs.delete(serverId);
+  const removedTimeout = store.connectingTimedOut.delete(serverId);
+  if (removedTimeout || removedSince) {
+    if (removedTimeout) emit(store);
+  }
+}
+
+export function resetConnectingHostTimeouts(nowMs?: number): void {
+  const store = getStore();
+  if (store.connectingTimedOut.size === 0 && store.connectingSinceMs.size === 0) return;
+  const ts = nowMs ?? store.now();
+  const hadTimeouts = store.connectingTimedOut.size > 0;
+  store.connectingTimedOut.clear();
+  for (const serverId of Array.from(store.connectingSinceMs.keys())) {
+    store.connectingSinceMs.set(serverId, ts);
+  }
+  if (hadTimeouts) emit(store);
+}
+
+export function getSettledAtMap(): ReadonlyMap<string, number> {
+  return getStore().settledAt;
+}
+
+export function getDismissedAgentsMap(): ReadonlyMap<string, number> {
+  return getStore().dismissedAgents;
+}
+
+export function recordSettledInboxItem(
+  serverId: string,
+  fingerprint: string,
+  nowMs?: number,
+): void {
+  const store = getStore();
+  const ts = nowMs ?? store.now();
+  const prev = store.settledAt.get(fingerprint) ?? 0;
+  let changed = false;
+  if (ts > prev) {
+    store.settledAt.set(fingerprint, ts);
+    changed = true;
+  }
+
+  const slot = store.slots.get(serverId);
+  if (slot?.snapshot) {
+    const nextItems = slot.snapshot.items.filter((item) => item.fingerprint !== fingerprint);
+    if (nextItems.length !== slot.snapshot.items.length) {
+      store.slots.set(serverId, {
+        ...slot,
+        snapshot: {
+          ...slot.snapshot,
+          items: nextItems,
+        },
+      });
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    emit(store, true);
+    scheduleLocalCachePersistence(store, true);
+  }
+}
+
+export function recordDismissedAgentQuestions(
+  serverId: string,
+  agentId: string,
+  untilMs: number,
+  nowMs?: number,
+): void {
+  const store = getStore();
+  const ts = Math.max(untilMs, nowMs ?? store.now());
+  const key = agentDismissalKey(serverId, agentId);
+  const prev = store.dismissedAgents.get(key) ?? 0;
+  let changed = false;
+  if (ts > prev) {
+    store.dismissedAgents.set(key, ts);
+    changed = true;
+  }
+
+  const slot = store.slots.get(serverId);
+  if (slot?.snapshot) {
+    const nextItems = slot.snapshot.items.filter(
+      (item) =>
+        !(
+          item.agentId === agentId &&
+          isQuestionInboxItemKind(item.kind) &&
+          item.askedAt <= ts
+        ),
+    );
+    if (nextItems.length !== slot.snapshot.items.length) {
+      store.slots.set(serverId, {
+        ...slot,
+        snapshot: {
+          ...slot.snapshot,
+          items: nextItems,
+        },
+      });
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    emit(store, true);
+    scheduleLocalCachePersistence(store, true);
+  }
+}
+
+export function clearSettledInboxItems(params: {
+  readonly serverId: string;
+  readonly fingerprintPrefixes: readonly string[];
+  readonly clearAgentDismissalForAgentId?: string;
+}): void {
+  const store = getStore();
+  let changed = false;
+  for (const fp of Array.from(store.settledAt.keys())) {
+    if (params.fingerprintPrefixes.some((prefix) => fp.startsWith(prefix))) {
+      store.settledAt.delete(fp);
+      changed = true;
+    }
+  }
+  if (params.clearAgentDismissalForAgentId) {
+    if (
+      store.dismissedAgents.delete(
+        agentDismissalKey(params.serverId, params.clearAgentDismissalForAgentId),
+      )
+    ) {
+      changed = true;
+    }
+  }
+  if (changed) {
+    emit(store, true);
+    scheduleLocalCachePersistence(store, true);
+  }
+}
+
+export function isHostSubscriptionUnsupported(serverId: string): boolean {
+  return getStore().subscriptionUnsupported.has(serverId);
+}
+
+export function isHostSubscriptionActive(serverId: string): boolean {
+  return getStore().subscriptionActive.has(serverId);
+}
+
+export function markHostSubscriptionActive(serverId: string, active: boolean): void {
+  const store = getStore();
+  const changed = active
+    ? !store.subscriptionActive.has(serverId)
+    : store.subscriptionActive.has(serverId);
+  if (active) {
+    store.subscriptionActive.add(serverId);
+    store.subscriptionUnsupported.delete(serverId);
+  } else {
+    store.subscriptionActive.delete(serverId);
+  }
+  if (changed) emit(store);
+}
+
+export function markHostSubscriptionUnsupported(serverId: string): void {
+  const store = getStore();
+  store.subscriptionActive.delete(serverId);
+  if (!store.subscriptionUnsupported.has(serverId)) {
+    store.subscriptionUnsupported.add(serverId);
+    emit(store);
+  }
+}
+
+export function markHostSyncing(
+  serverId: string,
+  source: Exclude<HostSyncSource, "cache">,
+  nowMs?: number,
+): void {
+  const store = getStore();
+  const ts = nowMs ?? store.now();
+  const existing = store.slots.get(serverId);
+  if (existing && existing.phase === "syncing" && existing.source === source) return;
+  store.slots.set(serverId, {
+    serverId,
+    phase: "syncing",
+    source,
+    snapshot: existing?.snapshot ?? null,
+    snapshotFreshness: slotFreshness(existing),
+    cachedAtMs: existing?.cachedAtMs ?? 0,
+    startedAtMs: existing?.phase === "syncing" ? existing.startedAtMs : ts,
+    updatedAtMs: existing?.updatedAtMs ?? 0,
+  });
+  emit(store);
+}
+
+export function receiveHostSnapshot(
+  snapshot: HostInboxSnapshot,
+  source: Exclude<HostSyncSource, "cache">,
+  nowMs?: number,
+): void {
+  const store = getStore();
+  const ts = nowMs ?? store.now();
+  if (source === "subscription") {
+    store.subscriptionUnsupported.delete(snapshot.serverId);
+    store.subscriptionActive.add(snapshot.serverId);
+  }
+  store.connectingSinceMs.delete(snapshot.serverId);
+  store.connectingTimedOut.delete(snapshot.serverId);
+
+  // If a previously settled item reappears in a live snapshot well after our local settlement
+  // (e.g. marked unread or restored on another device), lift the stale local tombstone.
+  const activeFingerprints = new Set<string>();
+  for (const item of snapshot.items) {
+    activeFingerprints.add(item.fingerprint);
+    const settledTs = store.settledAt.get(item.fingerprint);
+    if (settledTs !== undefined && ts - settledTs > LIVE_SETTLEMENT_GRACE_MS) {
+      store.settledAt.delete(item.fingerprint);
+    }
+    if (isQuestionInboxItemKind(item.kind)) {
+      const key = agentDismissalKey(item.serverId, item.agentId);
+      const dismissedUntil = store.dismissedAgents.get(key);
+      if (
+        dismissedUntil !== undefined &&
+        item.askedAt <= dismissedUntil &&
+        ts - dismissedUntil > LIVE_SETTLEMENT_GRACE_MS
+      ) {
+        store.dismissedAgents.delete(key);
+      }
+    }
+  }
+
+  // Drop expired tombstones for this host once the authoritative snapshot omits them.
+  const hostPrefixMarker = `:${snapshot.serverId}:`;
+  for (const [fp, settledTs] of Array.from(store.settledAt.entries())) {
+    if (
+      fp.includes(hostPrefixMarker) &&
+      !activeFingerprints.has(fp) &&
+      ts - settledTs > LIVE_SETTLEMENT_GRACE_MS
+    ) {
+      store.settledAt.delete(fp);
+    }
+  }
+
+  store.slots.set(snapshot.serverId, {
+    serverId: snapshot.serverId,
+    phase: "ready",
+    source,
+    snapshot,
+    snapshotFreshness: "live",
+    cachedAtMs: ts,
+    startedAtMs: ts,
+    updatedAtMs: ts,
+  });
+  emit(store, true);
+  scheduleLocalCachePersistence(store, false);
+}
+
+export function markHostSyncTimeout(serverId: string, nowMs?: number): void {
+  const store = getStore();
+  const ts = nowMs ?? store.now();
+  const existing = store.slots.get(serverId);
+  if (existing?.phase === "ready") return;
+  if (existing?.phase === "timeout") return;
+  store.slots.set(serverId, {
+    serverId,
+    phase: "timeout",
+    source: existing?.source ?? "subscription",
+    snapshot: existing?.snapshot ?? null,
+    snapshotFreshness: slotFreshness(existing),
+    cachedAtMs: existing?.cachedAtMs ?? 0,
+    startedAtMs: existing?.startedAtMs ?? ts,
+    updatedAtMs: ts,
+  });
+  emit(store);
+}
+
+export function markHostSyncFailed(
+  serverId: string,
+  error: string,
+  source: Exclude<HostSyncSource, "cache">,
+  nowMs?: number,
+): void {
+  const store = getStore();
+  const ts = nowMs ?? store.now();
+  const existing = store.slots.get(serverId);
+  store.slots.set(serverId, {
+    serverId,
+    phase: "failed",
+    source,
+    snapshot: existing?.snapshot ?? null,
+    snapshotFreshness: slotFreshness(existing),
+    cachedAtMs: existing?.cachedAtMs ?? 0,
+    startedAtMs: existing?.startedAtMs ?? ts,
+    updatedAtMs: ts,
+    error,
+  });
+  emit(store);
+}
+
+export function clearHostSyncSlot(serverId: string): void {
+  const store = getStore();
+  const deleted = store.slots.delete(serverId);
+  store.subscriptionActive.delete(serverId);
+  store.connectingSinceMs.delete(serverId);
+  store.connectingTimedOut.delete(serverId);
+  if (deleted) emit(store);
+}
+
+export function resetCrossHostStoreForTests(
+  overrides: {
+    now?: () => number;
+    webAdapter?: WebInboxCacheStorageAdapter | null;
+  } = {},
+): void {
+  const prev = sharedGlobal[STORE_KEY];
+  if (prev) {
+    if (prev.webWriteTimer !== null && prev.webWriteTimer !== undefined) {
+      clearTimeout(prev.webWriteTimer);
+    }
+    prev.webLifecycleCleanup?.();
+  }
+  const next = createInitialState();
+  if (overrides.now) next.now = overrides.now;
+  if (overrides.webAdapter !== undefined) next.webAdapter = overrides.webAdapter;
+  sharedGlobal[STORE_KEY] = next;
+}
+
+export function deriveCrossHostInboxView(params: {
+  readonly hosts: readonly PluginHostSummary[];
+  readonly slots: ReadonlyMap<string, HostInboxSlot>;
+  readonly connectingSinceMs?: ReadonlyMap<string, number>;
+  readonly connectingTimedOut?: ReadonlySet<string>;
+  readonly settledAt?: ReadonlyMap<string, number>;
+  readonly dismissedAgents?: ReadonlyMap<string, number>;
+  readonly nowMs?: number;
+  readonly connectingTimeoutMs?: number;
+  readonly cacheTtlMs?: number;
+}): DerivedCrossHostInbox {
+  const nowMs = params.nowMs ?? Date.now();
+  const connectingTimeoutMs = params.connectingTimeoutMs ?? HOST_SYNC_SOFT_TIMEOUT_MS;
+  const cacheTtlMs = params.cacheTtlMs ?? INBOX_CACHE_TTL_MS;
+  const emptyNumberMap = new Map<string, number>();
+  const settledAt = params.settledAt ?? emptyNumberMap;
+  const dismissedAgents = params.dismissedAgents ?? emptyNumberMap;
+
+  const sortedHosts = params.hosts
+    .slice()
+    .sort((a, b) => a.serverId.localeCompare(b.serverId));
+
+  const items: InboxItem[] = [];
+  const onlineHostLabels: Array<{ serverId: string; label: string }> = [];
+  const syncingHostLabels: string[] = [];
+  const syncingHosts: SyncingHostNotice[] = [];
+  const hostIssues: HostIssue[] = [];
+  const hostStates = new Map<string, DerivedHostState>();
+  let livePrimaryReturnTarget: PrimaryReturnTarget | null = null;
+  let cachedPrimaryReturnTarget: PrimaryReturnTarget | null = null;
+  let hasReadyOnlineHost = false;
+  let hasHydratedCache = false;
+  let isFetching = false;
+  let onlineSyncingCount = 0;
+
+  const extractUsableSnapshot = (
+    slot: HostInboxSlot | undefined,
+  ): {
+    snapshot: HostInboxSnapshot | null;
+    freshness: HostSnapshotFreshness;
+    cachedAtMs: number;
+  } => {
+    if (!slot?.snapshot) {
+      return { snapshot: null, freshness: "none", cachedAtMs: 0 };
+    }
+    const freshness = slotFreshness(slot);
+    const cachedAtMs = slot.cachedAtMs ?? slot.updatedAtMs ?? slot.snapshot.generatedAtMs;
+    if (
+      freshness === "cached" &&
+      cachedAtMs > 0 &&
+      nowMs - cachedAtMs > cacheTtlMs
+    ) {
+      return { snapshot: null, freshness: "none", cachedAtMs: 0 };
+    }
+    const filtered = filterSnapshotItemsForLocalState({
+      snapshot: slot.snapshot,
+      isLiveSnapshot: freshness === "live",
+      settledAt,
+      dismissedAgents,
+      nowMs,
+    });
+    return { snapshot: filtered, freshness, cachedAtMs };
+  };
+
+  for (const host of sortedHosts) {
+    const slot = params.slots.get(host.serverId);
+    const usable = extractUsableSnapshot(slot);
+    const label = usable.snapshot?.hostLabel?.trim() || shortHostLabel(host.label);
+    if (usable.snapshot && usable.freshness === "cached") {
+      hasHydratedCache = true;
+    }
+
+    if (host.status === "offline" || host.status === "error") {
+      const showingCache = Boolean(usable.snapshot && usable.snapshot.items.length > 0);
+      if (usable.snapshot) {
+        for (const item of usable.snapshot.items) {
+          items.push({ ...item, hostLabel: label });
+        }
+        if (!cachedPrimaryReturnTarget && usable.snapshot.primaryReturnTarget) {
+          cachedPrimaryReturnTarget = usable.snapshot.primaryReturnTarget;
+        }
+      }
+      hostIssues.push({
+        serverId: host.serverId,
+        label,
+        reason: "offline",
+        ...(showingCache ? { showingCache: true } : {}),
+      });
+      hostStates.set(host.serverId, {
+        serverId: host.serverId,
+        label,
+        status: host.status,
+        phase: slot?.phase ?? "idle",
+        snapshotFreshness: usable.freshness,
+        cachedAtMs: usable.cachedAtMs,
+        isCachedDisplay: usable.snapshot !== null,
+        canMutate: false,
+      });
+      continue;
+    }
+
+    if (host.status === "connecting" || host.status === "idle") {
+      const showingCache = Boolean(usable.snapshot && usable.snapshot.items.length > 0);
+      if (usable.snapshot) {
+        for (const item of usable.snapshot.items) {
+          items.push({ ...item, hostLabel: label });
+        }
+        if (!cachedPrimaryReturnTarget && usable.snapshot.primaryReturnTarget) {
+          cachedPrimaryReturnTarget = usable.snapshot.primaryReturnTarget;
+        }
+      }
+
+      const startedAt = params.connectingSinceMs?.get(host.serverId);
+      const timedOut =
+        params.connectingTimedOut?.has(host.serverId) === true ||
+        (startedAt !== undefined && nowMs - startedAt >= connectingTimeoutMs);
+
+      if (timedOut) {
+        hostIssues.push({
+          serverId: host.serverId,
+          label,
+          reason: "connecting-timeout",
+          ...(showingCache ? { showingCache: true } : {}),
+        });
+      } else {
+        syncingHostLabels.push(label);
+        syncingHosts.push({
+          serverId: host.serverId,
+          label,
+          kind: "connecting",
+          ...(showingCache ? { showingCache: true } : {}),
+        });
+        isFetching = true;
+      }
+
+      hostStates.set(host.serverId, {
+        serverId: host.serverId,
+        label,
+        status: host.status,
+        phase: timedOut ? "timeout" : slot?.phase ?? "idle",
+        snapshotFreshness: usable.freshness,
+        cachedAtMs: usable.cachedAtMs,
+        isCachedDisplay: usable.snapshot !== null,
+        canMutate: false,
+      });
+      continue;
+    }
+
+    onlineHostLabels.push({ serverId: host.serverId, label });
+
+    if (usable.snapshot) {
+      for (const item of usable.snapshot.items) {
+        items.push({ ...item, hostLabel: label });
+      }
+      if (usable.freshness === "live") {
+        if (!livePrimaryReturnTarget && usable.snapshot.primaryReturnTarget) {
+          livePrimaryReturnTarget = usable.snapshot.primaryReturnTarget;
+        }
+      } else if (!cachedPrimaryReturnTarget && usable.snapshot.primaryReturnTarget) {
+        cachedPrimaryReturnTarget = usable.snapshot.primaryReturnTarget;
+      }
+    }
+
+    if (slot?.phase === "ready" && usable.freshness === "live") {
+      hasReadyOnlineHost = true;
+    }
+
+    const showingCache =
+      usable.freshness === "cached" && Boolean(usable.snapshot && usable.snapshot.items.length > 0);
+
+    if (!slot || slot.phase === "cached" || slot.phase === "syncing") {
+      isFetching = true;
+      onlineSyncingCount += 1;
+      if (usable.freshness !== "live") {
+        syncingHostLabels.push(label);
+        syncingHosts.push({
+          serverId: host.serverId,
+          label,
+          kind: "syncing",
+          ...(showingCache ? { showingCache: true } : {}),
+        });
+      }
+    } else if (slot.phase === "timeout") {
+      hostIssues.push({
+        serverId: host.serverId,
+        label,
+        reason: "timeout",
+        ...(showingCache ? { showingCache: true } : {}),
+      });
+    } else if (slot.phase === "failed") {
+      hostIssues.push({
+        serverId: host.serverId,
+        label,
+        reason: "failed",
+        ...(showingCache ? { showingCache: true } : {}),
+      });
+    }
+
+    const isStaleOnlineCache =
+      usable.freshness === "cached" && (slot?.phase === "timeout" || slot?.phase === "failed");
+
+    hostStates.set(host.serverId, {
+      serverId: host.serverId,
+      label,
+      status: host.status,
+      phase: slot?.phase ?? "idle",
+      snapshotFreshness: usable.freshness,
+      cachedAtMs: usable.cachedAtMs,
+      isCachedDisplay: isStaleOnlineCache,
+      canMutate: true,
+    });
+  }
+
+  sortInboxItems(items);
+
+  const isLoading = !hasReadyOnlineHost && !hasHydratedCache && syncingHostLabels.length > 0;
+  const canRefreshOnlineHosts =
+    hostIssues.length > 0 ||
+    (onlineHostLabels.length > 0 && onlineSyncingCount < onlineHostLabels.length);
+
+  return {
+    items,
+    primaryReturnTarget: livePrimaryReturnTarget ?? cachedPrimaryReturnTarget,
+    onlineHostLabels,
+    syncingHostLabels,
+    syncingHosts,
+    hostIssues,
+    hostStates,
+    hasReadyOnlineHost,
+    hasHydratedCache,
+    isLoading,
+    isFetching,
+    canRefreshOnlineHosts,
+  };
+}
+
+export function formatHostIssueLabel(issue: HostIssue): string {
+  const base =
+    issue.reason === "offline"
+      ? `${issue.label} 离线`
+      : issue.reason === "connecting-timeout"
+        ? `${issue.label} 连接超时`
+        : issue.reason === "timeout"
+          ? `${issue.label} 同步超时`
+          : `${issue.label} 读取失败`;
+  return issue.showingCache ? `${base}（缓存）` : base;
+}
+
+export function formatSyncingHostNotice(notice: SyncingHostNotice): string {
+  return notice.kind === "connecting" ? `${notice.label} 连接中…` : `${notice.label} 同步中…`;
+}
+
+export function shouldHoldAbsentSelectedFingerprint(
+  selectedFingerprint: string | null,
+  syncingHosts: readonly SyncingHostNotice[],
+): boolean {
+  if (!selectedFingerprint || syncingHosts.length === 0) return false;
+  const ownerServerId = extractFingerprintServerId(selectedFingerprint);
+  if (!ownerServerId) return false;
+  return syncingHosts.some((host) => host.serverId === ownerServerId);
+}

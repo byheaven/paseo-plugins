@@ -1,0 +1,360 @@
+import { useEffect, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import {
+  useSettings,
+  type PluginSurfaceProps,
+  type SettingsState,
+} from "@getpaseo/plugin/client";
+import {
+  SettingsAction,
+  SettingsCard,
+  SettingsInput,
+  SettingsRow,
+  SettingsSection,
+  TextInput,
+  type SettingsInputHandle,
+} from "@getpaseo/plugin/client/ui";
+import {
+  askInboxSettings,
+  DEFAULT_ASK_INBOX_CONFIG,
+  projectGroupRuleSchema,
+  type AskInboxConfig,
+} from "../shared/settings";
+import { z } from "zod";
+
+type ReadySettings = Extract<
+  SettingsState<typeof askInboxSettings.schema>,
+  { status: "ready" }
+>;
+
+const rulesArraySchema = z.array(projectGroupRuleSchema);
+
+function formatLines(values: readonly string[]): string {
+  return values.join("\n");
+}
+
+function parseLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function ReadyAskInboxSettings({
+  settings,
+  theme,
+  openInbox,
+}: {
+  settings: ReadySettings;
+  theme: PluginSurfaceProps["theme"];
+  openInbox: () => void;
+}) {
+  const prefixInputRef = useRef<SettingsInputHandle>(null);
+  const [stripPrefix, setStripPrefix] = useState(settings.values.hostLabelStripPrefix);
+  const [extraRootsText, setExtraRootsText] = useState(
+    formatLines(settings.values.extraAllowedRoots),
+  );
+  const [handoffGuidance, setHandoffGuidance] = useState(settings.values.handoffGuidance);
+  const [markersText, setMarkersText] = useState(
+    formatLines(settings.values.promptTitlePathMarkers),
+  );
+  const [rulesJson, setRulesJson] = useState(
+    JSON.stringify(settings.values.projectRules, null, 2),
+  );
+  const [showAdvanced, setShowAdvanced] = useState(settings.values.projectRules.length > 0);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setStripPrefix(settings.values.hostLabelStripPrefix);
+    prefixInputRef.current?.replaceText(settings.values.hostLabelStripPrefix);
+    setExtraRootsText(formatLines(settings.values.extraAllowedRoots));
+    setHandoffGuidance(settings.values.handoffGuidance);
+    setMarkersText(formatLines(settings.values.promptTitlePathMarkers));
+    setRulesJson(JSON.stringify(settings.values.projectRules, null, 2));
+  }, [settings.revision, settings.values]);
+
+  const handleSave = async () => {
+    setValidationError(null);
+    setSavedNotice(false);
+
+    let parsedRules = DEFAULT_ASK_INBOX_CONFIG.projectRules;
+    const trimmedJson = rulesJson.trim();
+    if (trimmedJson) {
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(trimmedJson);
+      } catch (err) {
+        setValidationError(
+          `项目分组规则 JSON 格式错误：${err instanceof Error ? err.message : "无法解析"}`,
+        );
+        return;
+      }
+      const checked = rulesArraySchema.safeParse(rawJson);
+      if (!checked.success) {
+        setValidationError(
+          `项目分组规则校验失败：${checked.error.issues[0]?.message ?? "字段不合法"}`,
+        );
+        return;
+      }
+      parsedRules = checked.data;
+    }
+
+    const next: AskInboxConfig = {
+      hostLabelStripPrefix: stripPrefix,
+      extraAllowedRoots: parseLines(extraRootsText),
+      projectRules: parsedRules,
+      handoffGuidance: handoffGuidance.trim(),
+      promptTitlePathMarkers: parseLines(markersText),
+    };
+
+    const saved = await settings.save(next, settings.revision);
+    if (saved) {
+      setSavedNotice(true);
+    }
+  };
+
+  const handleReset = async () => {
+    setValidationError(null);
+    setSavedNotice(false);
+    await settings.reset();
+  };
+
+  const multilineStyle = {
+    color: theme.colors.foreground,
+    backgroundColor: theme.colors.surface0,
+    borderColor: theme.colors.border,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 12,
+    minHeight: 72,
+    textAlignVertical: "top" as const,
+  };
+
+  return (
+    <>
+      <SettingsSection title="显示">
+        <SettingsCard>
+          <SettingsInput
+            ref={prefixInputRef}
+            label="主机名裁剪前缀"
+            hint="可选：去掉主机显示名开头的固定前缀（例如「Work 」可将「Work MacBook」显示为「MacBook」）"
+            initialValue={stripPrefix}
+            onChangeText={(text) => {
+              setStripPrefix(text);
+              setSavedNotice(false);
+            }}
+            placeholder="留空则显示完整主机名"
+            disabled={settings.saving}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="文件链接预览">
+        <SettingsCard>
+          <SettingsRow
+            label="额外允许预览目录"
+            hint="本机已在 Paseo 注册的项目目录会自动允许；如需预览额外目录，每行填写一个绝对路径或 ~/ 路径"
+          >
+            <View style={{ width: "100%", marginTop: 8 }}>
+              <TextInput
+                multiline
+                value={extraRootsText}
+                onChangeText={(text) => {
+                  setExtraRootsText(text);
+                  setSavedNotice(false);
+                }}
+                placeholder={"~/docs\n/path/to/workspace"}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                editable={!settings.saving}
+                style={multilineStyle}
+              />
+            </View>
+          </SettingsRow>
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Bot 切模交办">
+        <SettingsCard>
+          <SettingsRow
+            label="附加模型路由指引"
+            hint="可选：配额受限或报错交办给归属 Bot 时附加的规则说明或文档路径"
+          >
+            <View style={{ width: "100%", marginTop: 8 }}>
+              <TextInput
+                multiline
+                value={handoffGuidance}
+                onChangeText={(text) => {
+                  setHandoffGuidance(text);
+                  setSavedNotice(false);
+                }}
+                placeholder="例如：优先切到主用模型池，遵循项目内的路由文档"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                editable={!settings.saving}
+                style={multilineStyle}
+              />
+            </View>
+          </SettingsRow>
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="自定义项目分组与标题识别">
+        <SettingsCard>
+          <SettingsAction
+            label="自定义分组规则"
+            hint={
+              settings.values.projectRules.length > 0
+                ? `当前已配置 ${settings.values.projectRules.length} 条分组规则（留空则按项目目录与 Bot 名称自动分组）`
+                : "默认按 Paseo 项目目录名与 Bot 名称自动分组；展开可配置业务分组与专属 Bot 路由"
+            }
+            actionLabel={showAdvanced ? "收起" : "展开"}
+            onPress={() => setShowAdvanced((prev) => !prev)}
+          />
+          {showAdvanced ? (
+            <>
+              <SettingsRow
+                label="项目分组规则（JSON 数组）"
+                hint="字段：key, label, order, repoNames, pathFragments, keywords, matchPrimaryBot, botMatch"
+              >
+                <View style={{ width: "100%", marginTop: 8 }}>
+                  <TextInput
+                    multiline
+                    value={rulesJson}
+                    onChangeText={(text) => {
+                      setRulesJson(text);
+                      setSavedNotice(false);
+                    }}
+                    placeholder="[]"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    editable={!settings.saving}
+                    style={{ ...multilineStyle, minHeight: 160, fontFamily: "monospace" }}
+                  />
+                </View>
+              </SettingsRow>
+              <SettingsRow
+                label="原始提示词标题路径标记"
+                hint="可选：当定时任务标题包含这些路径片段时，自动改用日程名或正文首个标题（每行一条）"
+              >
+                <View style={{ width: "100%", marginTop: 8 }}>
+                  <TextInput
+                    multiline
+                    value={markersText}
+                    onChangeText={(text) => {
+                      setMarkersText(text);
+                      setSavedNotice(false);
+                    }}
+                    placeholder="/routines/"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    editable={!settings.saving}
+                    style={{ ...multilineStyle, minHeight: 56 }}
+                  />
+                </View>
+              </SettingsRow>
+            </>
+          ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="操作">
+        <SettingsCard>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 14,
+              paddingVertical: 12,
+              gap: 12,
+            }}
+          >
+            <View style={{ flex: 1 }}>
+              {validationError || settings.saveError ? (
+                <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+                  {validationError || settings.saveError}
+                </Text>
+              ) : savedNotice ? (
+                <Text style={{ color: theme.colors.statusSuccess, fontSize: 12 }}>
+                  已保存并同步到当前主机
+                </Text>
+              ) : (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  修改后点击保存立即生效
+                </Text>
+              )}
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              disabled={settings.saving}
+              onPress={() => void handleSave()}
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderRadius: 8,
+                backgroundColor: theme.colors.accent,
+                opacity: settings.saving ? 0.6 : 1,
+              }}
+            >
+              <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                {settings.saving ? "保存中…" : "保存设置"}
+              </Text>
+            </Pressable>
+          </View>
+          <SettingsAction
+            label="打开收件箱"
+            actionLabel="打开"
+            onPress={openInbox}
+          />
+          <SettingsAction
+            label="恢复默认设置"
+            hint="清空当前主机上的自定义分组规则与附加目录"
+            actionLabel="重置"
+            disabled={settings.saving}
+            onPress={() => void handleReset()}
+          />
+        </SettingsCard>
+      </SettingsSection>
+    </>
+  );
+}
+
+export function createAskInboxSettings(openInbox: () => void) {
+  return function AskInboxSettings({ theme }: PluginSurfaceProps) {
+    const settings = useSettings(askInboxSettings);
+
+    if (settings.status === "loading") {
+      return <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>读取中…</Text>;
+    }
+
+    if (settings.status !== "ready") {
+      return (
+        <SettingsSection title="收件箱">
+          <SettingsCard>
+            <SettingsAction
+              label="设置读取失败"
+              hint={settings.error}
+              actionLabel="重试"
+              onPress={() => void settings.reload()}
+            />
+            {settings.status === "invalid" ? (
+              <SettingsAction
+                label="恢复默认设置"
+                actionLabel="重置"
+                onPress={() => void settings.reset()}
+              />
+            ) : null}
+          </SettingsCard>
+        </SettingsSection>
+      );
+    }
+
+    return (
+      <ReadyAskInboxSettings
+        settings={settings}
+        theme={theme}
+        openInbox={openInbox}
+      />
+    );
+  };
+}

@@ -1,0 +1,547 @@
+import { z } from "zod";
+import {
+  PENDING_CARD_METADATA_KEY,
+  formatMcpIdentity,
+  parsePendingCardMetadata,
+  type PermissionMcpIdentity,
+} from "./ask-card";
+import { detectRateLimitStop, isAntigravityProvider } from "./auto-resume";
+import { extractBotId, isHiddenHelperAgent } from "./project-classifier";
+
+export const ERROR_RETRY_METADATA_KEY = "ask-inbox.errorRetry";
+
+export const ERROR_RETRY_MESSAGE_PREFIX = "ask-inbox:error-retry:";
+
+export const ERROR_RETRY_MAX_ATTEMPTS = 2;
+
+export const ERROR_RETRY_BACKOFF_MS = [15_000, 45_000] as const;
+
+export const ERROR_RETRY_JITTER_MAX_MS = 3_000;
+
+export const ERROR_RETRY_GRACE_MS = 90_000;
+
+export const ERROR_RETRY_SAME_STOP_MS = 10 * 60_000;
+
+export const ERROR_RETRY_LOW_DISK_BYTES = 512 * 1024 * 1024;
+
+export const ERROR_RETRY_WARN_DISK_BYTES = 1024 * 1024 * 1024;
+
+export const ERROR_RETRY_CONTINUATION_PROMPT =
+  "[系统自动重试] 上一回合因进程异常退出或瞬时传输中断而中止，会话已重新建立连接。请先结合历史记录与当前磁盘/仓库实际状态确认进度，严格继续未完成步骤——严禁重复已完成的写入、命令、消息发送或外部副作用；如对任何外部副作用状态不确定，请先核实或向用户确认后再执行。请沿用当前对话语言继续。";
+
+export const EMPTY_TURN_RETRY_PROMPT =
+  "[系统自动重试] 上一回合未返回正文或工具结果即意外结束（原始消息未重发）。请先核对当前上下文与磁盘最新状态，不要重复已完成的操作，直接继续完成原任务。请沿用当前对话语言继续。";
+
+export const errorRetryCategorySchema = z.enum([
+  "process_exit",
+  "transport_disconnect",
+  "upstream_transient",
+  "empty_turn",
+  "low_disk",
+  "side_effect_blocked",
+  "non_retryable",
+  "unknown",
+]);
+
+export type ErrorRetryCategory = z.output<typeof errorRetryCategorySchema>;
+
+export const activeRetryCategorySchema = z.enum([
+  "process_exit",
+  "transport_disconnect",
+  "upstream_transient",
+  "empty_turn",
+]);
+
+export type ActiveRetryCategory = z.output<typeof activeRetryCategorySchema>;
+
+export const errorRetryDispositionSchema = z.enum([
+  "exhausted",
+  "low_disk",
+  "side_effect_blocked",
+  "non_retryable",
+  "handoff_failed",
+]);
+
+export type ErrorRetryDisposition = z.output<typeof errorRetryDispositionSchema>;
+
+export const errorRetryAttemptSchema = z.object({
+  attempt: z.number().int().min(0).max(10),
+  at: z.string().min(1).max(64),
+  error: z.string().min(1).max(400),
+});
+
+export type ErrorRetryAttemptRecord = z.output<typeof errorRetryAttemptSchema>;
+
+export const errorRetrySummarySchema = z.object({
+  disposition: errorRetryDispositionSchema,
+  category: errorRetryCategorySchema,
+  attempts: z.number().int().min(0).max(10),
+  maxAttempts: z.number().int().min(1).max(10),
+  blockedTool: z.string().max(160).nullable().optional(),
+  diskFreeBytes: z.number().nonnegative().nullable().optional(),
+  history: z.array(errorRetryAttemptSchema).max(6).default([]),
+});
+
+export type ErrorRetrySummary = z.output<typeof errorRetrySummarySchema>;
+
+export const errorRetryStatusSchema = z.enum(["waiting", "retrying"]);
+
+export type ErrorRetryStatus = z.output<typeof errorRetryStatusSchema>;
+
+export const errorRetryStateSchema = z.object({
+  jobId: z.string().min(1).max(96),
+  stopTurnId: z.string().optional(),
+  provider: z.string().min(1).max(96),
+  model: z.string().max(128).nullable(),
+  runtimeModel: z.string().nullable().optional(),
+  category: activeRetryCategorySchema,
+  reasonMessage: z.string().min(1).max(600),
+  stoppedAt: z.string().min(1).max(64),
+  dueAt: z.string().min(1).max(64),
+  baseline: z.string().max(64).nullable(),
+  attempts: z.number().int().min(0).max(10),
+  maxAttempts: z.number().int().min(1).max(10),
+  lastSentAt: z.string().max(64).nullable(),
+  status: errorRetryStatusSchema,
+  statusNote: z.string().max(240).nullable(),
+  history: z.array(errorRetryAttemptSchema).max(6).default([]),
+});
+
+export type ErrorRetryState = z.output<typeof errorRetryStateSchema>;
+
+export const trackedErrorRetrySchema = z.object({
+  agentId: z.string().min(1).max(128),
+  workspaceId: z.string().max(128).nullable(),
+  title: z.string().max(160),
+  state: errorRetryStateSchema,
+});
+
+export type TrackedErrorRetryEntry = z.output<typeof trackedErrorRetrySchema>;
+
+export const errorRetrySnapshotSchema = z.object({
+  entries: z.array(trackedErrorRetrySchema),
+});
+
+export type ErrorRetrySnapshot = z.output<typeof errorRetrySnapshotSchema>;
+
+export type ErrorRetryEligibility =
+  | { eligible: true; isBot: boolean }
+  | {
+      eligible: false;
+      reason:
+        | "archived"
+        | "hidden_helper"
+        | "background"
+        | "subagent"
+        | "pending_user";
+    };
+
+export type ErrorRetryClassification =
+  | { retryable: true; category: ActiveRetryCategory; message: string }
+  | {
+      retryable: false;
+      ignore?: boolean;
+      category: "low_disk" | "non_retryable" | "unknown";
+      message: string;
+    };
+
+export interface TimelineToolRowLike {
+  readonly turnId?: string | null;
+  readonly seqEnd?: number;
+  readonly item?: {
+    readonly type?: string;
+    readonly callId?: string;
+    readonly name?: string;
+    readonly status?: string;
+    readonly mcp?: PermissionMcpIdentity | null;
+    readonly detail?: Record<string, unknown> | null;
+    readonly metadata?: Record<string, unknown> | null;
+  } | null;
+}
+
+const LOW_DISK_PATTERNS = [
+  /\bENOSPC\b/i,
+  /no space left on device/i,
+  /disk full/i,
+];
+
+const NON_RETRYABLE_CODES =
+  /invalid_api_key|authentication_error|permission_error|insufficient_quota|credit_balance_exhausted|billing_error|payment_required|invalid_request_error|context_length_exceeded|not_found_error|model_not_found/i;
+
+const NON_RETRYABLE_PATTERNS = [
+  /requires sign-in|sign in with agy|accounts\.google\.com/i,
+  /invalid[_ ]api[_ ]key|unauthorized|authentication failed|not authenticated|login required/i,
+  /\b(?:http|status|error|api error:?)\s*(?:400|401|402|403|404|422)\b/i,
+  /\bpermission denied\b|\bforbidden\b|\baccess denied\b/i,
+  /no credits remaining|insufficient[_ ]quota|credit[_ ]balance|payment[_ ]required|\bbilling\b|prepaid|insufficient (?:funds|credits)/i,
+  /invalid_request_error|model.*not supported|not supported when using|unknown model/i,
+  /context[ _-](?:length|window|size)|(?:prompt|input) is too long|maximum context|too many (?:input )?tokens/i,
+  /check paseo'?s executable path|failed to start official|launch arguments must include|minimum version|could not create a windows job object/i,
+  /canceled by (?:user|provider)|interrupted by user|\bAbortError\b/i,
+];
+
+const PROCESS_EXIT_PATTERNS = [
+  /antigravity cli closed output or exited/i,
+  /\bprocess exited with code\b/i,
+  /\bterminated by signal\b/i,
+  /\bexited unexpectedly\b|\bunexpectedly exited\b/i,
+  /\bcli process exited\b|\bapp-server exited\b|\bchild process exited\b/i,
+];
+
+const TRANSPORT_DISCONNECT_PATTERNS = [
+  /antigravity stdin pipe closed/i,
+  /failed to (?:write to|read from) antigravity (?:stdin|stdout) pipe/i,
+  /antigravity connection is closed/i,
+  /acp (?:transport|connection) closed/i,
+  /acp turn failed/i,
+  /\bconnection closed\b|\btransport closed\b/i,
+  /app-server disconnected|codex.*disconnected/i,
+  /stream (?:disconnected|closed unexpectedly|aborted|ended unexpectedly)/i,
+  /\bEPIPE\b|\bbroken pipe\b/i,
+  /\bECONNRESET\b|\bETIMEDOUT\b|\bECONNREFUSED\b|\bEAI_AGAIN\b|\bENOTFOUND\b/i,
+  /socket hang up|fetch failed|network error|connection reset|tls handshake/i,
+];
+
+const UPSTREAM_TRANSIENT_PATTERNS = [
+  /\b(?:http|status|error|api error:?)\s*(?:500|502|503|504|520|522|524|529)\b/i,
+  /\binternal server error\b|\bbad gateway\b|\bservice unavailable\b|\bgateway timeout\b/i,
+  /\boverloaded(?:_error)?\b|\btemporarily unavailable\b|\bserver_error\b/i,
+  /upstream.*(?:error|timeout|unavailable|reset)/i,
+  /try again (?:later|shortly|in a moment)/i,
+];
+
+const EMPTY_TURN_NOTICE_PATTERN =
+  /turn ended without returning text or tool results/i;
+
+const HIGH_RISK_TOOL_NAME_PATTERN =
+  /(?:send_agent_prompt|bot_delegate|send_message|slack|feishu|lark|telegram|discord|whatsapp|email|gmail|mail|tweet|publish|webhook|submit_order|place_order|cancel_order|modify_order|create_order|trade|transfer|payment|payout|delete_repo|delete_project|drop_table)/i;
+
+const HIGH_RISK_SHELL_COMMAND_PATTERN =
+  /(?:\bgit\s+push\b|\bgh\s+pr\s+(?:merge|create|close)\b|\bgh\s+release\s+create\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bwrangler\s+deploy\b|\bvercel\s+(?:--prod|deploy)\b|\bfly(?:ctl)?\s+deploy\b|\bkubectl\s+(?:apply|delete)\b|\bterraform\s+(?:apply|destroy)\b|\bcurl\b[^\n]*(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b|\bcurl\b[^\n]*(?:-d|--data|--data-raw|--data-binary|--form|-F)\b|\b(?:ssh|scp|rsync)\s+|\bsendmail\b|\brm\s+-[^\s]*r[^\s]*f|\border\b[^\n]*(?:submit|place|cancel|execute))/i;
+
+const UNSETTLED_TOOL_STATUSES = new Set(["running", "pending", "in_progress"]);
+
+export function parseErrorRetryState(raw: unknown): ErrorRetryState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = errorRetryStateSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export function parseErrorRetrySummary(raw: unknown): ErrorRetrySummary | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = errorRetrySummarySchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export function isErrorRetryMessageId(messageId: string | null | undefined): boolean {
+  return typeof messageId === "string" && messageId.startsWith(ERROR_RETRY_MESSAGE_PREFIX);
+}
+
+export function buildErrorRetryMessageId(jobId: string, attempt: number): string {
+  return `${ERROR_RETRY_MESSAGE_PREFIX}${jobId}:${attempt}`;
+}
+
+export function computeRetryJitterMs(agentId: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < agentId.length; i += 1) {
+    hash ^= agentId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % ERROR_RETRY_JITTER_MAX_MS;
+}
+
+export function computeErrorRetryDueAtMs(params: {
+  attempts: number;
+  agentId: string;
+  nowMs: number;
+  backoffMs?: readonly number[];
+  jitterMaxMs?: number;
+}): number {
+  const schedule = params.backoffMs ?? ERROR_RETRY_BACKOFF_MS;
+  const idx = Math.min(Math.max(0, params.attempts), Math.max(0, schedule.length - 1));
+  const base = schedule[idx] ?? ERROR_RETRY_BACKOFF_MS[ERROR_RETRY_BACKOFF_MS.length - 1]!;
+  const jitter =
+    params.jitterMaxMs === 0
+      ? 0
+      : computeRetryJitterMs(params.agentId) % (params.jitterMaxMs ?? ERROR_RETRY_JITTER_MAX_MS);
+  return params.nowMs + base + jitter;
+}
+
+export function selectRetryPrompt(category: ActiveRetryCategory): string {
+  return category === "empty_turn" ? EMPTY_TURN_RETRY_PROMPT : ERROR_RETRY_CONTINUATION_PROMPT;
+}
+
+export function classifyErrorForRetry(input: {
+  outcome:
+    | { kind: "completed" }
+    | { kind: "failed"; error?: { message?: string; code?: string } | null }
+    | { kind: "canceled"; reason?: string };
+  provider: string;
+  errorMessages: readonly string[];
+  noticeMessages: readonly string[];
+  hasAssistantText: boolean;
+  hasToolResults: boolean;
+  isCompactionTurn?: boolean;
+  nowMs: number;
+}): ErrorRetryClassification {
+  if (input.outcome.kind === "canceled") {
+    return {
+      retryable: false,
+      ignore: true,
+      category: "non_retryable",
+      message: input.outcome.reason?.trim() || "回合已取消",
+    };
+  }
+
+  if (input.outcome.kind === "completed") {
+    if (
+      !input.isCompactionTurn &&
+      isAntigravityProvider(input.provider) &&
+      !input.hasAssistantText &&
+      !input.hasToolResults
+    ) {
+      const emptyNotice = input.noticeMessages.find((msg) => EMPTY_TURN_NOTICE_PATTERN.test(msg));
+      if (emptyNotice) {
+        return {
+          retryable: true,
+          category: "empty_turn",
+          message: emptyNotice.trim().slice(0, 600),
+        };
+      }
+    }
+    return {
+      retryable: false,
+      ignore: true,
+      category: "non_retryable",
+      message: "",
+    };
+  }
+
+  const code = (input.outcome.error?.code ?? "").trim();
+  const primaryMessage = (input.outcome.error?.message ?? "").trim();
+  const candidates = [primaryMessage, ...input.errorMessages].filter((m) => m.length > 0);
+  const combined = candidates.join("\n").trim();
+  const display = (primaryMessage || input.errorMessages[0] || "执行异常中断").slice(0, 600);
+
+  if (input.isCompactionTurn) {
+    return { retryable: false, ignore: true, category: "non_retryable", message: display };
+  }
+
+  if (
+    detectRateLimitStop({
+      outcome: input.outcome,
+      errorMessages: input.errorMessages,
+      closingAssistantText: "",
+      nowMs: input.nowMs,
+    })
+  ) {
+    return { retryable: false, category: "non_retryable", message: display };
+  }
+
+  if (LOW_DISK_PATTERNS.some((pattern) => pattern.test(combined))) {
+    return { retryable: false, category: "low_disk", message: display };
+  }
+
+  if (
+    (code && NON_RETRYABLE_CODES.test(code)) ||
+    NON_RETRYABLE_PATTERNS.some((pattern) => pattern.test(combined))
+  ) {
+    return { retryable: false, category: "non_retryable", message: display };
+  }
+
+  if (PROCESS_EXIT_PATTERNS.some((pattern) => pattern.test(combined))) {
+    return { retryable: true, category: "process_exit", message: display };
+  }
+
+  if (TRANSPORT_DISCONNECT_PATTERNS.some((pattern) => pattern.test(combined))) {
+    return { retryable: true, category: "transport_disconnect", message: display };
+  }
+
+  if (UPSTREAM_TRANSIENT_PATTERNS.some((pattern) => pattern.test(combined))) {
+    return { retryable: true, category: "upstream_transient", message: display };
+  }
+
+  return { retryable: false, category: "unknown", message: display };
+}
+
+function describeToolCall(item: NonNullable<TimelineToolRowLike["item"]>): {
+  name: string;
+  mcpName: string;
+  command: string;
+  label: string;
+} {
+  const name = typeof item.name === "string" ? item.name.trim() : "";
+  const mcpName = formatMcpIdentity(item.mcp);
+  const detail = item.detail && typeof item.detail === "object" ? item.detail : null;
+  const command =
+    detail && typeof detail.command === "string"
+      ? detail.command.trim()
+      : detail && typeof detail.CommandLine === "string"
+        ? detail.CommandLine.trim()
+        : "";
+  const effectiveName = mcpName || name;
+  const label = command
+    ? `${effectiveName || "shell"}: ${command.slice(0, 96)}`
+    : effectiveName || "unknown_tool";
+  return { name, mcpName, command, label };
+}
+
+function isHighRiskToolCall(item: NonNullable<TimelineToolRowLike["item"]>): boolean {
+  const { name, mcpName, command } = describeToolCall(item);
+  if (mcpName && HIGH_RISK_TOOL_NAME_PATTERN.test(mcpName)) {
+    return true;
+  }
+  if (name && HIGH_RISK_TOOL_NAME_PATTERN.test(name)) {
+    return true;
+  }
+  if (command && HIGH_RISK_SHELL_COMMAND_PATTERN.test(command)) {
+    return true;
+  }
+  return false;
+}
+
+function hasKnownShellExitCode(item: NonNullable<TimelineToolRowLike["item"]>): boolean {
+  const detail = item.detail && typeof item.detail === "object" ? item.detail : null;
+  return typeof detail?.exitCode === "number" && Number.isFinite(detail.exitCode);
+}
+
+/**
+ * Blocks silent auto-retry only when the crashed turn left a high-risk external
+ * or irreversible tool call in an uncertain state (still running, or interrupted
+ * at the very tail of the turn without a known exit code). Completed local tools
+ * and earlier handled command failures remain eligible for deduplicated continuation.
+ */
+export function detectUnsettledHighRiskTool(
+  entries: readonly TimelineToolRowLike[],
+  turnId: string | null,
+): { blocked: true; toolLabel: string } | { blocked: false } {
+  const scoped = turnId
+    ? entries.filter((row) => !row.turnId || row.turnId === turnId)
+    : entries;
+
+  let lastUserIdx = -1;
+  for (let i = scoped.length - 1; i >= 0; i -= 1) {
+    if (scoped[i]?.item?.type === "user_message") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const turnRows = lastUserIdx >= 0 ? scoped.slice(lastUserIdx + 1) : scoped;
+
+  const latestByCall = new Map<
+    string,
+    { item: NonNullable<TimelineToolRowLike["item"]>; rowIndex: number }
+  >();
+  let latestMeaningfulIndex = -1;
+
+  for (let i = 0; i < turnRows.length; i += 1) {
+    const item = turnRows[i]?.item;
+    if (!item || typeof item !== "object") continue;
+    if (item.type === "tool_call") {
+      const key =
+        typeof item.callId === "string" && item.callId.trim()
+          ? item.callId.trim()
+          : `idx:${i}`;
+      latestByCall.set(key, { item, rowIndex: i });
+      latestMeaningfulIndex = i;
+    } else if (item.type === "assistant_message") {
+      latestMeaningfulIndex = i;
+    }
+  }
+
+  for (const { item, rowIndex } of latestByCall.values()) {
+    if (!isHighRiskToolCall(item)) continue;
+    const status = typeof item.status === "string" ? item.status.toLowerCase() : "";
+    if (UNSETTLED_TOOL_STATUSES.has(status)) {
+      return { blocked: true, toolLabel: describeToolCall(item).label };
+    }
+    const isTailTool = rowIndex === latestMeaningfulIndex;
+    if (isTailTool && (status === "failed" || status === "canceled") && !hasKnownShellExitCode(item)) {
+      return { blocked: true, toolLabel: describeToolCall(item).label };
+    }
+  }
+
+  return { blocked: false };
+}
+
+export function checkErrorRetryEligibility(input: {
+  agent: {
+    provider: string;
+    cwd?: string | null;
+    background?: boolean;
+    internal?: boolean;
+    archivedAt?: string | null;
+    parentAgentId?: string | null;
+    pendingPermissions?: readonly unknown[];
+    attentionReason?: string | null;
+    metadata?: Record<string, unknown> | null;
+  };
+  workspaceBackground: boolean;
+}): ErrorRetryEligibility {
+  const { agent, workspaceBackground } = input;
+  if (agent.archivedAt) return { eligible: false, reason: "archived" };
+  if (isHiddenHelperAgent(agent)) return { eligible: false, reason: "hidden_helper" };
+
+  const isBot = extractBotId({ metadata: agent.metadata, cwd: agent.cwd }) !== null;
+  if (!isBot && (agent.background === true || workspaceBackground)) {
+    return { eligible: false, reason: "background" };
+  }
+  if (agent.parentAgentId) {
+    return { eligible: false, reason: "subagent" };
+  }
+  if (
+    (agent.pendingPermissions && agent.pendingPermissions.length > 0) ||
+    agent.attentionReason === "permission" ||
+    parsePendingCardMetadata(agent.metadata?.[PENDING_CARD_METADATA_KEY]) !== null
+  ) {
+    return { eligible: false, reason: "pending_user" };
+  }
+  return { eligible: true, isBot };
+}
+
+export function formatRetryCountdown(dueAtMs: number, nowMs: number): string {
+  const diffSec = Math.ceil((dueAtMs - nowMs) / 1000);
+  if (diffSec <= 1) return "即将重试";
+  if (diffSec < 60) return `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  const remSec = diffSec % 60;
+  return remSec > 0 ? `${mins}m${remSec}s` : `${mins}m`;
+}
+
+export function formatErrorRetryBadgeLabel(state: ErrorRetryState, nowMs: number): string {
+  const nextAttempt = Math.min(state.attempts + 1, state.maxAttempts);
+  if (state.status === "retrying") {
+    return `正在重试 ${Math.max(1, state.attempts)}/${state.maxAttempts}`;
+  }
+  const dueMs = Date.parse(state.dueAt);
+  const short = Number.isFinite(dueMs) ? formatRetryCountdown(dueMs, nowMs) : "";
+  return short ? `自动重试 ${nextAttempt}/${state.maxAttempts} · ${short}` : `自动重试 ${nextAttempt}/${state.maxAttempts}`;
+}
+
+export function formatErrorRetryCategoryLabel(category: ErrorRetryCategory): string {
+  switch (category) {
+    case "process_exit":
+      return "进程异常退出";
+    case "transport_disconnect":
+      return "连接或管道断开";
+    case "upstream_transient":
+      return "上游瞬时故障";
+    case "empty_turn":
+      return "静默空回合";
+    case "low_disk":
+      return "宿主机磁盘空间不足";
+    case "side_effect_blocked":
+      return "存在未落盘高风险操作";
+    case "non_retryable":
+      return "不可自动重试错误";
+    default:
+      return "未分类错误";
+  }
+}
+
+export function formatDiskBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "未知";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${Math.round(bytes / (1024 * 1024))} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}

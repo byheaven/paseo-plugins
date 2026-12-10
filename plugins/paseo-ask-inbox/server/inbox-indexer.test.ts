@@ -1,0 +1,507 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { LAST_ERROR_METADATA_KEY } from "../shared/ask-card";
+import { ERROR_RETRY_METADATA_KEY } from "../shared/error-retry";
+import { resolveHistoryDetailFromTimeline } from "../shared/history-resolver";
+import { extractPendingReplyFromTimeline } from "../shared/question-parser";
+import { InboxIndexer } from "./inbox-indexer";
+import { listScheduleMeta, resetScheduleMetaCache } from "./schedule-meta";
+
+interface MockRow {
+  timestamp: string;
+  turnId?: string;
+  item: { type: string; text?: string; clientMessageId?: string; messageId?: string };
+}
+
+interface MockAgentRecord {
+  id: string;
+  workspaceId: string | null;
+  title: string;
+  cwd: string;
+  provider: string;
+  status: string;
+  updatedAt: string;
+  lastUserMessageAt: string | null;
+  createdAt: string;
+  archivedAt: string | null;
+  labels: Record<string, string>;
+  metadata: Record<string, unknown>;
+  pendingPermissions: Array<Record<string, unknown>>;
+  rows: MockRow[];
+}
+
+function createIndexerHarness(records: MockAgentRecord[]) {
+  const agents = new Map(records.map((r) => [r.id, r]));
+  let timelineCalls = 0;
+
+  const paseo = {
+    hosts: {
+      async list() {
+        return { self: { serverId: "srv_test_host_a", label: "Host A" } };
+      },
+    },
+    workspaces: {
+      async list() {
+        return {
+          entries: [
+            { id: "wks-1", title: "Workflow", name: "Workflow" },
+          ],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+    },
+    agents: {
+      async list() {
+        return {
+          entries: [...agents.values()].map((agent) => ({
+            agent,
+            project: { projectName: "notes", workspaceName: "Workflow" },
+          })),
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref(id: string) {
+        const record = agents.get(id)!;
+        return {
+          async refresh() {
+            return { agent: record };
+          },
+          timeline: {
+            async refetch(opts: {
+              direction?: string;
+              limit?: number;
+              cursor?: string;
+            }) {
+              timelineCalls += 1;
+              const rows = record.rows;
+              if (opts.direction === "before" && opts.cursor) {
+                const endIdx = Number(opts.cursor);
+                const limit = opts.limit ?? 30;
+                const startIdx = Math.max(0, endIdx - limit);
+                return {
+                  error: null,
+                  gap: false,
+                  staleCursor: false,
+                  agent: record,
+                  entries: rows.slice(startIdx, endIdx),
+                  hasOlder: startIdx > 0,
+                  startCursor: startIdx > 0 ? String(startIdx) : null,
+                };
+              }
+              const limit = opts.limit ?? 15;
+              const startIdx = Math.max(0, rows.length - limit);
+              return {
+                error: null,
+                gap: false,
+                staleCursor: false,
+                agent: record,
+                entries: rows.slice(startIdx),
+                hasOlder: startIdx > 0,
+                startCursor: startIdx > 0 ? String(startIdx) : null,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  return {
+    agents,
+    paseo,
+    getTimelineCalls: () => timelineCalls,
+    resetTimelineCalls: () => {
+      timelineCalls = 0;
+    },
+  };
+}
+
+test("InboxIndexer reuses memory and persisted disk cache across reloads and backfills assistant replies beyond tail 15", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-indexer-"));
+  const cachePath = join(dir, "index-cache.json");
+  const nowIso = "2026-12-08T15:00:00.000Z";
+  const nowMs = Date.parse(nowIso);
+
+  const longTailRows: MockRow[] = [
+    {
+      timestamp: "2026-12-08T14:58:00.000Z",
+      item: { type: "user_message", text: "Check deployment" },
+    },
+    {
+      timestamp: "2026-12-08T14:59:00.000Z",
+      item: {
+        type: "assistant_message",
+        text: "方案已就绪。\n\n❓ 待你回复\n1. 选择上线策略：\nA. 立即发布（推荐）\nB. 暂缓",
+      },
+    },
+    ...Array.from({ length: 18 }, (_, i) => ({
+      timestamp: `2026-12-08T14:59:${String(10 + i).padStart(2, "0")}.000Z`,
+      item: { type: "tool_call", text: `post-step-${i}` },
+    })),
+  ];
+
+  const idleNoQuestion: MockAgentRecord = {
+    id: "agent-quiet",
+    workspaceId: "wks-1",
+    title: "Completed task",
+    cwd: "/Users/demo/notes",
+    provider: "better-paseo-antigravity",
+    status: "closed",
+    updatedAt: "2026-12-08T14:50:00.000Z",
+    lastUserMessageAt: "2026-12-08T14:40:00.000Z",
+    createdAt: "2026-12-08T14:30:00.000Z",
+    archivedAt: null,
+    labels: {},
+    metadata: {},
+    pendingPermissions: [],
+    rows: [
+      {
+        timestamp: "2026-12-08T14:45:00.000Z",
+        item: { type: "assistant_message", text: "全部完成，无需回复。" },
+      },
+    ],
+  };
+
+  const deepReplyQuestion: MockAgentRecord = {
+    id: "agent-deep-question",
+    workspaceId: "wks-1",
+    title: "Release decision",
+    cwd: "/Users/demo/notes",
+    provider: "better-paseo-antigravity",
+    status: "idle",
+    updatedAt: "2026-12-08T14:59:30.000Z",
+    lastUserMessageAt: "2026-12-08T14:58:00.000Z",
+    createdAt: "2026-12-08T14:55:00.000Z",
+    archivedAt: null,
+    labels: {},
+    metadata: {},
+    pendingPermissions: [],
+    rows: longTailRows,
+  };
+
+  const harness = createIndexerHarness([idleNoQuestion, deepReplyQuestion]);
+  const indexer1 = new InboxIndexer({
+    cacheFilePath: cachePath,
+    loadSchedules: async () => [],
+    reconcileIntervalMs: 0,
+    now: () => nowMs,
+  });
+
+  try {
+    const first = await indexer1.ensureSnapshot(harness.paseo as never);
+    assert.equal(first.serverId, "srv_test_host_a");
+    assert.equal(first.hostLabel, "Host A");
+    assert.equal(first.items.length, 1);
+    assert.equal(first.items[0]?.kind, "text-question");
+    assert.equal(first.items[0]?.agentId, "agent-deep-question");
+    assert.equal(harness.getTimelineCalls(), 3);
+
+    harness.resetTimelineCalls();
+    const second = await indexer1.refresh(harness.paseo as never);
+    assert.equal(second.revision, first.revision);
+    assert.equal(harness.getTimelineCalls(), 0);
+
+    await indexer1.flushDiskCache();
+    indexer1.dispose();
+
+    const indexer2 = new InboxIndexer({
+      cacheFilePath: cachePath,
+      loadSchedules: async () => [],
+      reconcileIntervalMs: 0,
+      now: () => nowMs + 1000,
+    });
+    try {
+      harness.resetTimelineCalls();
+      const warmed = await indexer2.ensureSnapshot(harness.paseo as never);
+      assert.equal(warmed.items.length, 1);
+      assert.equal(warmed.items[0]?.agentId, "agent-deep-question");
+      assert.equal(harness.getTimelineCalls(), 0);
+    } finally {
+      indexer2.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("listScheduleMeta returns empty immediately without spawning CLI when schedules directory is missing or empty", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-sched-"));
+  const prevHome = process.env.PASEO_HOME;
+  const prevPath = process.env.PATH;
+  try {
+    process.env.PASEO_HOME = dir;
+    process.env.PATH = "";
+    resetScheduleMetaCache();
+    const t0 = performance.now();
+    const entries = await listScheduleMeta(true);
+    const elapsedMs = performance.now() - t0;
+    assert.deepEqual(entries, []);
+    assert.ok(elapsedMs < 50, `expected <50ms without CLI spawn, got ${elapsedMs.toFixed(1)}ms`);
+  } finally {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    resetScheduleMetaCache();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("InboxIndexer suppresses agents actively waiting for error-retry and propagates retrySummary on terminal errors", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-retry-idx-"));
+  const cachePath = join(dir, "index-cache.json");
+  const nowMs = Date.parse("2026-12-09T07:30:00.000Z");
+  const errIso = "2026-12-09T07:29:00.000Z";
+
+  const harness = createIndexerHarness([
+    {
+      id: "agent-retrying",
+      workspaceId: "wks-1",
+      title: "重试中任务",
+      cwd: "/Users/demo/notes",
+      provider: "better-paseo-antigravity",
+      status: "error",
+      updatedAt: errIso,
+      lastUserMessageAt: "2026-12-09T07:28:00.000Z",
+      createdAt: "2026-12-09T07:28:00.000Z",
+      archivedAt: null,
+      labels: {},
+      pendingPermissions: [],
+      rows: [],
+      lastError: "Antigravity CLI closed output or exited (exit code 2).",
+      attentionReason: "error",
+      attentionTimestamp: errIso,
+      metadata: {
+        [ERROR_RETRY_METADATA_KEY]: {
+          jobId: "j-retry",
+          provider: "better-paseo-antigravity",
+          model: "gemini-4-neon",
+          category: "process_exit",
+          reasonMessage: "Antigravity CLI closed output or exited (exit code 2).",
+          stoppedAt: errIso,
+          dueAt: "2026-12-09T07:30:20.000Z",
+          baseline: "2026-12-09T07:28:00.000Z",
+          attempts: 0,
+          maxAttempts: 2,
+          lastSentAt: null,
+          status: "waiting",
+          statusNote: null,
+          history: [],
+        },
+      },
+    } as never,
+    {
+      id: "agent-exhausted",
+      workspaceId: "wks-1",
+      title: "已耗尽重试任务",
+      cwd: "/Users/demo/notes",
+      provider: "better-paseo-antigravity",
+      status: "error",
+      updatedAt: errIso,
+      lastUserMessageAt: "2026-12-09T07:28:00.000Z",
+      createdAt: "2026-12-09T07:28:00.000Z",
+      archivedAt: null,
+      labels: {},
+      pendingPermissions: [],
+      rows: [],
+      lastError: "Antigravity CLI closed output or exited (exit code 2).",
+      attentionReason: "error",
+      attentionTimestamp: errIso,
+      metadata: {
+        [LAST_ERROR_METADATA_KEY]: {
+          turnId: "t-final",
+          message: "Antigravity CLI closed output or exited (exit code 2).",
+          occurredAt: errIso,
+          retrySummary: {
+            disposition: "exhausted",
+            category: "process_exit",
+            attempts: 2,
+            maxAttempts: 2,
+            history: [{ attempt: 1, at: errIso, error: "exit code 2" }],
+          },
+        },
+      },
+    } as never,
+  ]);
+
+  const indexer = new InboxIndexer({
+    cacheFilePath: cachePath,
+    loadSchedules: async () => [],
+    reconcileIntervalMs: 0,
+    now: () => nowMs,
+  });
+
+  try {
+    const snap = await indexer.ensureSnapshot(harness.paseo as never);
+    assert.equal(snap.items.length, 1);
+    assert.equal(snap.items[0]?.kind, "error");
+    assert.equal(snap.items[0]?.agentId, "agent-exhausted");
+    if (snap.items[0]?.kind === "error") {
+      assert.equal(snap.items[0].retrySummary?.disposition, "exhausted");
+      assert.equal(snap.items[0].retrySummary?.attempts, 2);
+    }
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("InboxIndexer, pending question parser, and history resolver preserve unanswered questions and reports across /compact turns", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-compact-idx-"));
+  const cachePath = join(dir, "index-cache.json");
+  const nowMs = Date.parse("2026-12-09T08:30:00.000Z");
+
+  const rowsAfterCompact: MockRow[] = [
+    {
+      timestamp: "2026-12-09T07:50:00.000Z",
+      turnId: "t-ask",
+      item: { type: "user_message", text: "评估迁移方案" },
+    },
+    {
+      timestamp: "2026-12-09T07:51:00.000Z",
+      turnId: "t-ask",
+      item: {
+        type: "assistant_message",
+        text: "方案对比完成。\n\n1. 选择哪条路线？\nA. 路线 A（推荐）\nB. 路线 B\n\n❓ 待你回复\n决定路线。",
+      },
+    },
+    {
+      timestamp: "2026-12-09T08:25:00.000Z",
+      turnId: "acp:paseo-idle-compact:t-ask",
+      item: {
+        type: "user_message",
+        text: "/compact",
+        clientMessageId: "paseo-idle-compact:t-ask",
+      },
+    },
+    {
+      timestamp: "2026-12-09T08:25:03.000Z",
+      turnId: "acp:paseo-idle-compact:t-ask",
+      item: {
+        type: "notification",
+        text: "Turn ended without returning text or tool results.",
+      },
+    },
+  ];
+
+  const harness = createIndexerHarness([
+    {
+      id: "agent-question-compacted",
+      workspaceId: "wks-1",
+      title: "Nova",
+      cwd: "/Users/demo/notes",
+      provider: "better-paseo-antigravity",
+      status: "idle",
+      updatedAt: "2026-12-09T08:25:03.000Z",
+      lastUserMessageAt: "2026-12-09T08:25:00.500Z",
+      createdAt: "2026-12-09T07:50:00.000Z",
+      archivedAt: null,
+      labels: {},
+      metadata: {},
+      pendingPermissions: [],
+      rows: rowsAfterCompact,
+    },
+  ]);
+
+  const indexer = new InboxIndexer({
+    cacheFilePath: cachePath,
+    loadSchedules: async () => [],
+    reconcileIntervalMs: 0,
+    now: () => nowMs,
+  });
+
+  try {
+    const snap = await indexer.ensureSnapshot(harness.paseo as never);
+    assert.equal(snap.items.length, 1);
+    assert.equal(snap.items[0]?.kind, "text-question");
+    assert.equal(snap.items[0]?.agentId, "agent-question-compacted");
+
+    const pending = extractPendingReplyFromTimeline(
+      rowsAfterCompact,
+      Date.parse("2026-12-09T08:25:00.500Z"),
+    );
+    assert.ok(pending);
+    assert.equal(pending.parsed.questions.length, 1);
+
+    const historyRows: MockRow[] = [
+      ...rowsAfterCompact,
+      {
+        timestamp: "2026-12-09T08:26:00.000Z",
+        turnId: "t-reply",
+        item: { type: "user_message", text: "1A" },
+      },
+      {
+        timestamp: "2026-12-09T08:27:00.000Z",
+        turnId: "t-reply",
+        item: { type: "assistant_message", text: "好的，按路线 A 执行。" },
+      },
+    ];
+    const resolved = resolveHistoryDetailFromTimeline(historyRows, {
+      kind: "text-question",
+      replyAtIso: "2026-12-09T07:51:00.000Z",
+      handledAtMs: Date.parse("2026-12-09T08:26:00.000Z"),
+    });
+    assert.equal(resolved?.userReplyText, "1A");
+    assert.equal(resolved?.followUpText, "好的，按路线 A 执行。");
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("InboxIndexer surfaces Paseo 0.20.3 structured mcp server.tool identity on wrapped MCP approvals", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-inbox-mcp-"));
+  const cachePath = join(dir, "index-cache.json");
+  const nowMs = Date.parse("2026-12-09T10:00:00.000Z");
+
+  const harness = createIndexerHarness([
+    {
+      id: "agent-mcp-approval",
+      workspaceId: "wks-1",
+      title: "Host A MCP Task",
+      cwd: "/Users/demo/notes",
+      provider: "better-paseo-antigravity",
+      status: "running",
+      updatedAt: "2026-12-09T09:59:50.000Z",
+      lastUserMessageAt: "2026-12-09T09:59:00.000Z",
+      createdAt: "2026-12-09T09:58:00.000Z",
+      archivedAt: null,
+      labels: {},
+      metadata: {},
+      pendingPermissions: [
+        {
+          id: "perm-mcp-1",
+          kind: "tool",
+          name: "call_mcp_tool",
+          title: "call_mcp_tool",
+          mcp: { server: "paseo", tool: "create_workspace" },
+          input: { isolation: "worktree" },
+        },
+      ],
+      rows: [],
+    },
+  ]);
+
+  const indexer = new InboxIndexer({
+    cacheFilePath: cachePath,
+    loadSchedules: async () => [],
+    reconcileIntervalMs: 0,
+    now: () => nowMs,
+  });
+
+  try {
+    const snap = await indexer.ensureSnapshot(harness.paseo as never);
+    assert.equal(snap.items.length, 1);
+    const item = snap.items[0];
+    assert.equal(item?.kind, "permission");
+    if (item?.kind === "permission") {
+      assert.equal(item.requestTitle, "paseo.create_workspace");
+    }
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

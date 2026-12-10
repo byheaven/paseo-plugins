@@ -1,0 +1,97 @@
+import { randomBytes } from "node:crypto";
+import {
+  defineAgentTool,
+  type AgentToolDefinition,
+} from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { BOT_SWITCH_MESSAGE_PREFIX } from "../shared/auto-resume";
+import { liveDelegation } from "./resume-lifecycle";
+import { switchAgentProviderInPlace } from "./provider-switch";
+
+const switchAgentProviderInputSchema = z.object({
+  agentId: z.string().min(1).max(128).describe("Target agent ID to switch in-place."),
+  expectedJobId: z.string().min(1).max(96).optional().describe("For a quota handoff, copy the expectedJobId from the handoff. A retired stop skips the switch."),
+  provider: z
+    .string()
+    .min(1)
+    .max(96)
+    .describe("Destination provider ID (for example claude, codex, or better-paseo-antigravity)."),
+  model: z.string().min(1).max(128).describe("Destination model ID supported by the provider."),
+  modeId: z
+    .string()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe("Optional session mode ID for the destination provider."),
+  thinkingOptionId: z
+    .string()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe("Optional thinking/effort option ID for the destination provider."),
+  providerOptions: z
+    .record(z.string(), z.unknown())
+    .optional()
+    .describe("Optional provider-specific feature values (for example { service_tier: 'priority' })."),
+  prompt: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64000)
+    .describe("Message queued on the target conversation right after switching providers."),
+  serverId: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Optional linked host serverId when switching an agent hosted on another machine."),
+});
+
+export function createSwitchAgentProviderTool(): AgentToolDefinition {
+  return defineAgentTool({
+    name: "switch_agent_provider",
+    title: "Switch an agent's provider and model in-place",
+    description:
+      "Execute an in-place provider/model switch on an existing conversation and queue a continuation prompt. Pure execution tool: pass the exact destination provider, model, optional modeId/thinkingOptionId/providerOptions, and prompt.",
+    input: switchAgentProviderInputSchema,
+    async execute(input, { paseo }) {
+      const targetServerId = input.serverId?.trim() || null;
+      const messageId = `${BOT_SWITCH_MESSAGE_PREFIX}${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+
+      const selfServerId = await paseo.hosts.list().then(directory => directory.self?.serverId ?? null).catch(() => null);
+      if (input.expectedJobId) {
+        const remote = targetServerId && targetServerId !== selfServerId ? await paseo.hosts.client(targetServerId) : null;
+        try {
+          if (!(await liveDelegation(remote ?? paseo, input.agentId, input.expectedJobId, Date.now()))) {
+            return { text: "The quota handoff has ended.", structuredContent: { ok: false, skipped: true } };
+          }
+        } finally {
+          if (remote) await remote.dispose();
+        }
+      }
+      await switchAgentProviderInPlace({
+        agentId: input.agentId,
+        provider: input.provider,
+        model: input.model,
+        modeId: input.modeId ?? null,
+        thinkingOptionId: input.thinkingOptionId ?? null,
+        providerOptions: input.providerOptions ?? null,
+        text: input.prompt,
+        messageId,
+        serverId: targetServerId,
+      });
+
+      return {
+        text: `Switched agent ${input.agentId}${targetServerId ? ` on ${targetServerId}` : ""} in-place to ${input.provider}/${input.model} and queued continuation prompt.`,
+        structuredContent: {
+          ok: true,
+          agentId: input.agentId,
+          serverId: targetServerId ?? selfServerId,
+          provider: input.provider,
+          model: input.model,
+          messageId,
+        },
+      };
+    },
+  });
+}

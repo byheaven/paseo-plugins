@@ -1,0 +1,568 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { PluginHostSummary } from "@getpaseo/plugin/client";
+import {
+  INBOX_CACHE_TTL_MS,
+  LIVE_SETTLEMENT_GRACE_MS,
+  pruneDeviceInboxCache,
+} from "../shared/inbox-cache";
+import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
+import type { ErrorInboxItem, ReportInboxItem, TextQuestionInboxItem } from "../shared/types";
+import {
+  HOST_SYNC_SOFT_TIMEOUT_MS,
+  attachWebInboxCacheLifecycle,
+  clearSettledInboxItems,
+  deriveCrossHostInboxView,
+  exportDeviceInboxCache,
+  flushInboxSnapshotCache,
+  getAllConnectingSinceMs,
+  getAllHostInboxSlots,
+  getConnectingTimedOutHosts,
+  getDismissedAgentsMap,
+  getSettledAtMap,
+  hydrateDeviceInboxCache,
+  markHostConnectingTimeout,
+  markHostSyncing,
+  noteHostConnecting,
+  receiveHostSnapshot,
+  recordDismissedAgentQuestions,
+  recordSettledInboxItem,
+  resetCrossHostStoreForTests,
+  shouldHoldAbsentSelectedFingerprint,
+  type HostInboxSlot,
+  type WebInboxCacheStorageAdapter,
+} from "./cross-host-store";
+
+function makeErrorItem(
+  serverId: string,
+  hostLabel: string,
+  id: string,
+  askedAt: number,
+): ErrorInboxItem {
+  return {
+    fingerprint: `err:${serverId}:${id}`,
+    kind: "error",
+    serverId,
+    hostLabel,
+    agentId: id,
+    workspaceId: "wks-1",
+    agentTitle: `Task ${id}`,
+    workspaceTitle: "Workflow",
+    provider: "better-paseo-antigravity",
+    projectKey: "workflow",
+    projectLabel: "Workspace",
+    projectOrder: 40,
+    isBot: false,
+    scheduleId: null,
+    askedAt,
+    errorMessage: "Failed",
+    occurredAtIso: new Date(askedAt).toISOString(),
+    turnId: "turn-1",
+  };
+}
+
+function makeTextQuestionItem(
+  serverId: string,
+  hostLabel: string,
+  agentId: string,
+  askedAt: number,
+): TextQuestionInboxItem {
+  return {
+    fingerprint: `text:${serverId}:${agentId}:${askedAt}:qhash`,
+    kind: "text-question",
+    serverId,
+    hostLabel,
+    agentId,
+    workspaceId: "wks-q",
+    agentTitle: `Question ${agentId}`,
+    workspaceTitle: "Alpha",
+    provider: "claude",
+    projectKey: "alpha",
+    projectLabel: "Alpha",
+    projectOrder: 10,
+    isBot: false,
+    scheduleId: null,
+    askedAt,
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "Proceed?",
+        options: [{ letter: "A", label: "Yes", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: "",
+    replyPromptSummary: "",
+    replyText: "Proceed?",
+  };
+}
+
+function makeReportItem(
+  serverId: string,
+  hostLabel: string,
+  agentId: string,
+  askedAt: number,
+  body = "Daily summary",
+): ReportInboxItem {
+  return {
+    fingerprint: `report:${serverId}:${agentId}:${askedAt}:rhash`,
+    kind: "report",
+    serverId,
+    hostLabel,
+    agentId,
+    workspaceId: "wks-r",
+    agentTitle: `Report ${agentId}`,
+    workspaceTitle: "Output",
+    provider: "better-paseo-antigravity",
+    projectKey: "output",
+    projectLabel: "Reading",
+    projectOrder: 30,
+    isBot: false,
+    scheduleId: "sched-1",
+    askedAt,
+    replyText: body,
+    summary: body.slice(0, 80),
+    blocks: [{ id: "b-1", kind: "paragraph", markdown: body, quoteText: body.slice(0, 80) }],
+    lastReplyAtIso: new Date(askedAt).toISOString(),
+  };
+}
+
+function makeSnapshot(
+  serverId: string,
+  hostLabel: string,
+  items: HostInboxSnapshot["items"],
+  generatedAtMs = 1_000,
+  primaryReturnTarget: HostInboxSnapshot["primaryReturnTarget"] = null,
+): HostInboxSnapshot {
+  return {
+    serverId,
+    hostLabel,
+    generatedAtMs,
+    revision: Math.max(1, Math.floor(generatedAtMs)),
+    items,
+    primaryReturnTarget,
+  };
+}
+
+function makeMemoryWebCacheAdapter(initialRaw: string | null = null): {
+  adapter: WebInboxCacheStorageAdapter;
+  getRaw: () => string | null;
+  triggerStorageEvent: (raw: string | null) => void;
+} {
+  let raw = initialRaw;
+  let onStorageChange: ((next: string | null) => void) | null = null;
+  return {
+    adapter: {
+      isWeb: () => true,
+      readRaw: () => raw,
+      writeRaw: (next) => {
+        raw = next;
+      },
+      registerLifecycle: (handlers) => {
+        onStorageChange = handlers.onStorageChange;
+        return () => {
+          onStorageChange = null;
+        };
+      },
+    },
+    getRaw: () => raw,
+    triggerStorageEvent: (next) => {
+      raw = next;
+      onStorageChange?.(next);
+    },
+  };
+}
+
+const THREE_HOSTS: PluginHostSummary[] = [
+  { serverId: "srv_host_a", label: "Host A", status: "online" },
+  { serverId: "srv_host_b", label: "Host B", status: "online" },
+  { serverId: "srv_host_c", label: "Host C", status: "online" },
+];
+
+test("renders items from fast host immediately while slow host is syncing or timed out", () => {
+  const slots = new Map<string, HostInboxSlot>([
+    [
+      "srv_host_b",
+      {
+        serverId: "srv_host_b",
+        phase: "ready",
+        source: "subscription",
+        snapshot: makeSnapshot("srv_host_b", "Host B", [makeErrorItem("srv_host_b", "Host B", "a1", 500)]),
+        startedAtMs: 100,
+        updatedAtMs: 140,
+      },
+    ],
+    [
+      "srv_host_a",
+      {
+        serverId: "srv_host_a",
+        phase: "syncing",
+        source: "subscription",
+        snapshot: null,
+        startedAtMs: 100,
+        updatedAtMs: 0,
+      },
+    ],
+    [
+      "srv_host_c",
+      {
+        serverId: "srv_host_c",
+        phase: "timeout",
+        source: "subscription",
+        snapshot: null,
+        startedAtMs: 100,
+        updatedAtMs: 5100,
+      },
+    ],
+  ]);
+
+  const view = deriveCrossHostInboxView({ hosts: THREE_HOSTS, slots, nowMs: 5_200 });
+  assert.equal(view.items.length, 1);
+  assert.equal(view.items[0]?.agentId, "a1");
+  assert.equal(view.isLoading, false);
+  assert.equal(view.canRefreshOnlineHosts, true);
+  assert.deepEqual(view.syncingHostLabels, ["Host A"]);
+  assert.deepEqual(view.hostIssues, [{ serverId: "srv_host_c", label: "Host C", reason: "timeout" }]);
+});
+
+test("exits loading immediately for 0-item empty state when online hosts synced even while Host C is stuck connecting, then degrades Host C after soft timeout", () => {
+  let now = 10_000;
+  resetCrossHostStoreForTests({ now: () => now });
+
+  const hosts: PluginHostSummary[] = [
+    { serverId: "srv_host_a", label: "Host A", status: "online" },
+    { serverId: "srv_host_b", label: "Host B", status: "online" },
+    { serverId: "srv_host_c", label: "Host C", status: "connecting" },
+  ];
+
+  receiveHostSnapshot(
+    makeSnapshot("srv_host_a", "Host A", [], now, {
+      serverId: "srv_host_a",
+      agentId: "nova-1",
+      label: "Nova",
+    }),
+    "subscription",
+    now,
+  );
+  receiveHostSnapshot(makeSnapshot("srv_host_b", "Host B", [], now), "subscription", now);
+  noteHostConnecting("srv_host_c", now);
+
+  // Immediately after Host A/Host B sync with 0 items while Host C is connecting:
+  // Inbox must NOT stay pinned in isLoading (empty state + Return to Nova + Dock badge 0 work immediately).
+  const initialView = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    connectingSinceMs: getAllConnectingSinceMs(),
+    connectingTimedOut: getConnectingTimedOutHosts(),
+    nowMs: now + 500,
+  });
+  assert.equal(initialView.items.length, 0);
+  assert.equal(initialView.isLoading, false);
+  assert.equal(initialView.hasReadyOnlineHost, true);
+  assert.equal(initialView.canRefreshOnlineHosts, true);
+  assert.deepEqual(initialView.primaryReturnTarget, {
+    serverId: "srv_host_a",
+    agentId: "nova-1",
+    label: "Nova",
+  });
+  assert.deepEqual(initialView.syncingHostLabels, ["Host C"]);
+  assert.deepEqual(initialView.syncingHosts, [
+    { serverId: "srv_host_c", label: "Host C", kind: "connecting" },
+  ]);
+  assert.deepEqual(initialView.hostIssues, []);
+
+  // After HOST_SYNC_SOFT_TIMEOUT_MS, Host C degrades to a calm non-blocking host issue banner and stops pinning isFetching.
+  markHostConnectingTimeout("srv_host_c");
+  const timedOutView = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    connectingSinceMs: getAllConnectingSinceMs(),
+    connectingTimedOut: getConnectingTimedOutHosts(),
+    nowMs: now + HOST_SYNC_SOFT_TIMEOUT_MS + 100,
+  });
+  assert.equal(timedOutView.isLoading, false);
+  assert.equal(timedOutView.isFetching, false);
+  assert.deepEqual(timedOutView.syncingHostLabels, []);
+  assert.deepEqual(timedOutView.syncingHosts, []);
+  assert.deepEqual(timedOutView.hostIssues, [
+    { serverId: "srv_host_c", label: "Host C", reason: "connecting-timeout" },
+  ]);
+});
+
+test("card selection is never pinned by an unrelated connecting host", () => {
+  const syncingHosts = [{ serverId: "srv_host_c", label: "Host C", kind: "connecting" as const }];
+
+  // Selected card belonged to Host A (already synced & cleared) while Host C is connecting -> do not hold stale selection.
+  assert.equal(
+    shouldHoldAbsentSelectedFingerprint("card:srv_host_a:agent-1:c1", syncingHosts),
+    false,
+  );
+  // Selected card belongs to Host C while Host C is still connecting -> hold only until Host C times out.
+  assert.equal(
+    shouldHoldAbsentSelectedFingerprint("card:srv_host_c:agent-9:c2", syncingHosts),
+    true,
+  );
+  // Once Host C times out (removed from syncingHosts) -> release immediately.
+  assert.equal(shouldHoldAbsentSelectedFingerprint("card:srv_host_c:agent-9:c2", []), false);
+});
+
+test("exits syncing state once slow host times out and merges late snapshot seamlessly when it arrives", () => {
+  const hosts: PluginHostSummary[] = [
+    { serverId: "srv_host_a", label: "Host A", status: "online" },
+    { serverId: "srv_host_c", label: "Host C", status: "online" },
+  ];
+  const slots = new Map<string, HostInboxSlot>([
+    [
+      "srv_host_a",
+      {
+        serverId: "srv_host_a",
+        phase: "ready",
+        source: "subscription",
+        snapshot: makeSnapshot("srv_host_a", "Host A", []),
+        startedAtMs: 100,
+        updatedAtMs: 150,
+      },
+    ],
+    [
+      "srv_host_c",
+      {
+        serverId: "srv_host_c",
+        phase: "timeout",
+        source: "subscription",
+        snapshot: null,
+        startedAtMs: 100,
+        updatedAtMs: 5100,
+      },
+    ],
+  ]);
+
+  const timedOutView = deriveCrossHostInboxView({ hosts, slots, nowMs: 5_200 });
+  assert.equal(timedOutView.isLoading, false);
+  assert.equal(timedOutView.syncingHostLabels.length, 0);
+  assert.deepEqual(timedOutView.hostIssues, [{ serverId: "srv_host_c", label: "Host C", reason: "timeout" }]);
+
+  slots.set("srv_host_c", {
+    serverId: "srv_host_c",
+    phase: "ready",
+    source: "subscription",
+    snapshot: makeSnapshot("srv_host_c", "Host C", [makeErrorItem("srv_host_c", "Host C", "late-1", 900)]),
+    startedAtMs: 100,
+    updatedAtMs: 7000,
+  });
+
+  const recoveredView = deriveCrossHostInboxView({ hosts, slots, nowMs: 7_100 });
+  assert.equal(recoveredView.isLoading, false);
+  assert.equal(recoveredView.hostIssues.length, 0);
+  assert.equal(recoveredView.items.length, 1);
+  assert.equal(recoveredView.items[0]?.agentId, "late-1");
+});
+
+test("hydrates per-host local snapshot cache for instant launch, marks offline cached hosts clearly, and supersedes cache on authoritative live sync", () => {
+  let now = 100_000;
+  const webMem = makeMemoryWebCacheAdapter();
+  resetCrossHostStoreForTests({ now: () => now, webAdapter: webMem.adapter });
+  const release = attachWebInboxCacheLifecycle(webMem.adapter);
+
+  const hostAItem = makeErrorItem("srv_host_a", "Host A", "host-a-1", now - 10_000);
+  const hostCItem = makeTextQuestionItem("srv_host_c", "Host C", "host-c-1", now - 5_000);
+  receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [hostAItem], now), "subscription", now);
+  receiveHostSnapshot(makeSnapshot("srv_host_c", "Host C", [hostCItem], now), "subscription", now);
+  flushInboxSnapshotCache();
+  release();
+
+  const savedRaw = webMem.getRaw();
+  assert.ok(savedRaw, "expected local snapshot cache to be persisted");
+
+  // Simulate cold app relaunch 2 minutes later: Host A online+syncing, Host C stuck connecting.
+  now += 120_000;
+  const relaunchMem = makeMemoryWebCacheAdapter(savedRaw);
+  resetCrossHostStoreForTests({ now: () => now, webAdapter: relaunchMem.adapter });
+  const releaseRelaunch = attachWebInboxCacheLifecycle(relaunchMem.adapter);
+
+  const hosts: PluginHostSummary[] = [
+    { serverId: "srv_host_a", label: "Host A", status: "online" },
+    { serverId: "srv_host_c", label: "Host C", status: "connecting" },
+  ];
+  markHostSyncing("srv_host_a", "subscription", now);
+  noteHostConnecting("srv_host_c", now);
+
+  // Frame 1: cached items from BOTH Host A and Host C render immediately with isLoading === false.
+  const launchView = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    connectingSinceMs: getAllConnectingSinceMs(),
+    connectingTimedOut: getConnectingTimedOutHosts(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    nowMs: now,
+  });
+  assert.equal(launchView.isLoading, false);
+  assert.equal(launchView.hasHydratedCache, true);
+  assert.equal(launchView.items.length, 2);
+  assert.equal(launchView.hostStates.get("srv_host_c")?.isCachedDisplay, true);
+  assert.equal(launchView.hostStates.get("srv_host_c")?.canMutate, false);
+  assert.equal(launchView.hostStates.get("srv_host_a")?.canMutate, true);
+
+  // Authoritative empty live snapshot arrives for Host A -> replaces Host A's cached item completely (no resurrection).
+  now += 200;
+  receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [], now), "subscription", now);
+  markHostConnectingTimeout("srv_host_c");
+
+  const afterM4Live = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    connectingSinceMs: getAllConnectingSinceMs(),
+    connectingTimedOut: getConnectingTimedOutHosts(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    nowMs: now + HOST_SYNC_SOFT_TIMEOUT_MS,
+  });
+  assert.equal(afterM4Live.items.length, 1);
+  assert.equal(afterM4Live.items[0]?.serverId, "srv_host_c");
+  assert.deepEqual(afterM4Live.hostIssues, [
+    { serverId: "srv_host_c", label: "Host C", reason: "connecting-timeout", showingCache: true },
+  ]);
+
+  // Late mobile AsyncStorage hydration must NEVER overwrite Host A's authoritative live empty snapshot.
+  const staleMobileCache = JSON.parse(savedRaw!);
+  hydrateDeviceInboxCache(staleMobileCache);
+  const afterLateHydrate = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    connectingSinceMs: getAllConnectingSinceMs(),
+    connectingTimedOut: getConnectingTimedOutHosts(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    nowMs: now + HOST_SYNC_SOFT_TIMEOUT_MS + 100,
+  });
+  assert.equal(
+    afterLateHydrate.items.some((item) => item.serverId === "srv_host_a"),
+    false,
+    "late cache hydration must never overwrite authoritative live snapshot",
+  );
+
+  releaseRelaunch();
+});
+
+test("settled and dismissed items never resurrect across reload or stale cache merge, while explicit History restore clears tombstones", () => {
+  let now = 500_000;
+  const webMem = makeMemoryWebCacheAdapter();
+  resetCrossHostStoreForTests({ now: () => now, webAdapter: webMem.adapter });
+  const release = attachWebInboxCacheLifecycle(webMem.adapter);
+
+  const reportItem = makeReportItem("srv_host_a", "Host A", "rep-1", now - 5_000);
+  const questionItem = makeTextQuestionItem("srv_host_a", "Host A", "q-agent", now - 4_000);
+  const initialSnapshot = makeSnapshot("srv_host_a", "Host A", [reportItem, questionItem], now);
+  receiveHostSnapshot(initialSnapshot, "subscription", now);
+  flushInboxSnapshotCache();
+  const preSettlementCache = exportDeviceInboxCache();
+
+  // Settle report and dismiss question on this device.
+  now += 500;
+  recordSettledInboxItem("srv_host_a", reportItem.fingerprint, now);
+  recordSettledInboxItem("srv_host_a", questionItem.fingerprint, now);
+  recordDismissedAgentQuestions("srv_host_a", "q-agent", now, now);
+
+  const hosts: PluginHostSummary[] = [{ serverId: "srv_host_a", label: "Host A", status: "online" }];
+  const immediatelyAfter = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    nowMs: now,
+  });
+  assert.equal(immediatelyAfter.items.length, 0);
+
+  // Even an in-flight pre-settlement live push within grace window must not resurrect them.
+  receiveHostSnapshot(initialSnapshot, "subscription", now + 100);
+  const afterInFlightPush = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    nowMs: now + 100,
+  });
+  assert.equal(afterInFlightPush.items.length, 0);
+
+  // Persist post-settlement cache and simulate app restart + stale device cache hydration.
+  const persistedAfterSettle = webMem.getRaw();
+  release();
+
+  now += 30_000;
+  const restartMem = makeMemoryWebCacheAdapter(persistedAfterSettle);
+  resetCrossHostStoreForTests({ now: () => now, webAdapter: restartMem.adapter });
+  const releaseRestart = attachWebInboxCacheLifecycle(restartMem.adapter);
+  hydrateDeviceInboxCache(preSettlementCache);
+
+  const afterRestartView = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    nowMs: now,
+  });
+  assert.equal(afterRestartView.items.length, 0, "settled/dismissed items must not resurrect after restart");
+
+  // Explicitly restoring from History clears local tombstone so the next live snapshot shows the item again.
+  clearSettledInboxItems({
+    serverId: "srv_host_a",
+    fingerprintPrefixes: ["report:srv_host_a:rep-1:"],
+  });
+  now += LIVE_SETTLEMENT_GRACE_MS + 1_000;
+  receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [reportItem], now), "subscription", now);
+  const afterRestore = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    nowMs: now,
+  });
+  assert.equal(afterRestore.items.length, 1);
+  assert.equal(afterRestore.items[0]?.fingerprint, reportItem.fingerprint);
+
+  releaseRestart();
+});
+
+test("enforces cache staleness TTL and storage byte/item bounds", () => {
+  const now = 10_000_000;
+  const staleHostSnapshot = makeSnapshot(
+    "srv_old",
+    "Old",
+    [makeErrorItem("srv_old", "Old", "stale-1", now - INBOX_CACHE_TTL_MS - 10_000)],
+    now - INBOX_CACHE_TTL_MS - 10_000,
+  );
+  const hugeBody = "x".repeat(40_000);
+  const freshHostSnapshot = makeSnapshot(
+    "srv_host_a",
+    "Host A",
+    [
+      makeErrorItem("srv_host_a", "Host A", "err-hi", now - 1_000),
+      makeReportItem("srv_host_a", "Host A", "rep-big-1", now - 2_000, hugeBody),
+      makeReportItem("srv_host_a", "Host A", "rep-big-2", now - 3_000, hugeBody),
+    ],
+    now - 1_000,
+  );
+
+  const pruned = pruneDeviceInboxCache(
+    {
+      hosts: {
+        srv_old: { snapshot: staleHostSnapshot, savedAtMs: now - INBOX_CACHE_TTL_MS - 1 },
+        srv_host_a: { snapshot: freshHostSnapshot, savedAtMs: now - 1_000 },
+      },
+      settledAt: {},
+      dismissedAgents: {},
+    },
+    now,
+    { maxBytesPerHost: 50_000 },
+  );
+
+  assert.equal(pruned.hosts.srv_old, undefined, "expired host snapshot must be dropped");
+  assert.ok(pruned.hosts.srv_host_a, "fresh host snapshot must be retained");
+  assert.equal(pruned.hosts.srv_host_a.snapshot.items[0]?.agentId, "err-hi");
+  assert.ok(
+    pruned.hosts.srv_host_a.snapshot.items.length < 3,
+    "oversized host snapshot must trim lower-priority items to stay within byte bound",
+  );
+});

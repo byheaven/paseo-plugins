@@ -1,0 +1,683 @@
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import { useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
+import { useCallback } from "react";
+import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
+import {
+  actOnAskCardRpc,
+  deleteDraftRpc,
+  draftEventsSub,
+  handoffErroredAgentRpc,
+  inboxEventsSub,
+  inboxSnapshotRpc,
+  listSchedulesMetaRpc,
+  readLinkedFileRpc,
+  restorePendingCardsRpc,
+  upsertDraftRpc,
+} from "../shared/rpc";
+import {
+  attachWebInboxCacheLifecycle,
+  getKnownHostSummary,
+  markHostSubscriptionActive,
+  markHostSubscriptionUnsupported,
+  markHostSyncFailed,
+  markHostSyncing,
+  receiveHostSnapshot,
+} from "./cross-host-store";
+import {
+  attachWebDraftLifecycle,
+  markHostDraftSyncUnsupported,
+  mergeRemoteDraftsSnapshot,
+  reconcileLocalDraftsWithActiveItems,
+  registerHostDraftTransport,
+} from "./draft-store";
+import { webDraftStorageAdapter, webInboxCacheStorageAdapter } from "./web";
+
+type ReadFileInput = RpcInput<typeof readLinkedFileRpc>;
+type ReadFileOutput = RpcOutput<typeof readLinkedFileRpc>;
+type ReadFileInvoker = (input: ReadFileInput) => Promise<ReadFileOutput>;
+
+type ListSchedulesOutput = RpcOutput<typeof listSchedulesMetaRpc>;
+type ListSchedulesInvoker = () => Promise<ListSchedulesOutput>;
+
+type CardActionInput = RpcInput<typeof actOnAskCardRpc>;
+type CardActionOutput = RpcOutput<typeof actOnAskCardRpc>;
+type CardActionInvoker = (input: CardActionInput) => Promise<CardActionOutput>;
+
+type HandoffErrorInput = RpcInput<typeof handoffErroredAgentRpc>;
+type HandoffErrorOutput = RpcOutput<typeof handoffErroredAgentRpc>;
+type HandoffErrorInvoker = (input: HandoffErrorInput) => Promise<HandoffErrorOutput>;
+
+export interface ClientScheduleMeta {
+  id: string;
+  name: string;
+  archiveOnFinish: boolean;
+}
+
+interface HostRpcBundle {
+  readFile: ReadFileInvoker;
+  listSchedules: ListSchedulesInvoker;
+  actOnCard: CardActionInvoker;
+  handoffErroredAgent: HandoffErrorInvoker;
+  fetchInboxSnapshot: (refresh?: boolean) => Promise<HostInboxSnapshot>;
+  focusAgent: (agentId: string) => Promise<boolean>;
+  reconnectSubscriptions: () => void;
+}
+
+interface SharedRpcBridgeState {
+  hosts: Map<string, HostRpcBundle>;
+  connect: Set<() => Promise<void>>;
+  scheduleCache: Map<string, { expiresAt: number; map: Map<string, ClientScheduleMeta> }>;
+  hostWaiters?: Map<string, Set<(bundle: HostRpcBundle) => void>>;
+}
+
+const BRIDGE_KEY = Symbol.for("paseo-ask-inbox.rpc-bridge.v6");
+const SCHEDULE_CACHE_TTL_MS = 30_000;
+export const DEFAULT_HOST_CONNECT_TIMEOUT_MS = 4_000;
+const SCHEDULE_CONNECT_WAIT_MS = 1_500;
+const SCHEDULE_RPC_TIMEOUT_MS = 3_000;
+const ACTION_CONNECT_WAIT_MS = 3_000;
+const FOCUS_CONNECT_WAIT_MS = 1_500;
+const FILE_READ_TIMEOUT_MS = 8_000;
+
+const sharedGlobal = globalThis as typeof globalThis & {
+  [BRIDGE_KEY]?: SharedRpcBridgeState;
+};
+
+function getSharedState(): SharedRpcBridgeState {
+  if (!sharedGlobal[BRIDGE_KEY]) {
+    sharedGlobal[BRIDGE_KEY] = {
+      hosts: new Map<string, HostRpcBundle>(),
+      connect: new Set<() => Promise<void>>(),
+      scheduleCache: new Map<string, { expiresAt: number; map: Map<string, ClientScheduleMeta> }>(),
+      hostWaiters: new Map<string, Set<(bundle: HostRpcBundle) => void>>(),
+    };
+  }
+  const state = sharedGlobal[BRIDGE_KEY]!;
+  if (!state.hostWaiters) {
+    state.hostWaiters = new Map<string, Set<(bundle: HostRpcBundle) => void>>();
+  }
+  return state;
+}
+
+function notifyHostWaiters(serverId: string, bundle: HostRpcBundle): void {
+  const waiters = getSharedState().hostWaiters?.get(serverId);
+  if (!waiters || waiters.size === 0) return;
+  getSharedState().hostWaiters?.delete(serverId);
+  for (const resolve of waiters) {
+    resolve(bundle);
+  }
+}
+
+function isUnsupportedSubscriptionError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /unknown|not found|not registered|unsupported|no handler/i.test(msg);
+}
+
+function withBoundedTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
+  if (timeoutMs <= 0) {
+    return Promise.reject(new Error(timeoutMessage));
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+type BundleWaitResult =
+  | { status: "ready"; bundle: HostRpcBundle }
+  | { status: "timeout" }
+  | { status: "missing" };
+
+/**
+ * Waits exclusively for `serverId`'s own RPC bundle up to `timeoutMs` without
+ * letting any other host's stalled `connect()` block resolution.
+ */
+function waitForHostRpcBundle(
+  serverId: string,
+  timeoutMs: number,
+): Promise<BundleWaitResult> {
+  const state = getSharedState();
+  const immediate = state.hosts.get(serverId);
+  if (immediate) {
+    return Promise.resolve({ status: "ready", bundle: immediate });
+  }
+  if (timeoutMs <= 0) {
+    return Promise.resolve({ status: "timeout" });
+  }
+
+  const connects = Array.from(state.connect);
+  if (connects.length === 0) {
+    return Promise.resolve({ status: "missing" });
+  }
+
+  return new Promise<BundleWaitResult>((resolve) => {
+    let settled = false;
+    let remaining = connects.length;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const waitersMap = state.hostWaiters!;
+    const onRegistered = (bundle: HostRpcBundle) => {
+      finish({ status: "ready", bundle });
+    };
+
+    const finish = (result: BundleWaitResult) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      const set = waitersMap.get(serverId);
+      if (set) {
+        set.delete(onRegistered);
+        if (set.size === 0) waitersMap.delete(serverId);
+      }
+      resolve(result);
+    };
+
+    let set = waitersMap.get(serverId);
+    if (!set) {
+      set = new Set<(bundle: HostRpcBundle) => void>();
+      waitersMap.set(serverId, set);
+    }
+    set.add(onRegistered);
+
+    timer = setTimeout(() => {
+      const lateFound = state.hosts.get(serverId);
+      if (lateFound) {
+        finish({ status: "ready", bundle: lateFound });
+      } else {
+        finish({ status: "timeout" });
+      }
+    }, timeoutMs);
+
+    const onOneConnectSettled = () => {
+      if (settled) return;
+      const found = state.hosts.get(serverId);
+      if (found) {
+        finish({ status: "ready", bundle: found });
+        return;
+      }
+      remaining -= 1;
+      if (remaining <= 0) {
+        finish({ status: "missing" });
+      }
+    };
+
+    for (const connectFn of connects) {
+      Promise.resolve()
+        .then(() => connectFn())
+        .then(onOneConnectSettled, onOneConnectSettled);
+    }
+  });
+}
+
+const RESUBSCRIBE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 10_000] as const;
+
+function openResilientSubscription<T>(params: {
+  start: (
+    onEvent: (event: T) => void,
+    onClosed: (info: { error?: unknown }) => void,
+  ) => { readonly ready: Promise<unknown>; release(): Promise<void> };
+  onEvent: (event: T) => void;
+  onDisconnected: (error: unknown) => void;
+  onUnsupported: () => void;
+  isDisposed: () => boolean;
+}): {
+  reconnectNow: () => void;
+  release: () => void;
+} {
+  let activeSub: { readonly ready: Promise<unknown>; release(): Promise<void> } | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let attempt = 0;
+  let unsupported = false;
+  let generation = 0;
+
+  const clearTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (params.isDisposed() || unsupported || retryTimer !== null) return;
+    const delay =
+      RESUBSCRIBE_BACKOFF_MS[Math.min(attempt, RESUBSCRIBE_BACKOFF_MS.length - 1)] ?? 10_000;
+    attempt += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!params.isDisposed() && !unsupported) {
+        open();
+      }
+    }, delay);
+  };
+
+  const handleFailure = (gen: number, error: unknown) => {
+    if (gen !== generation || params.isDisposed()) return;
+    if (activeSub) {
+      const stale = activeSub;
+      activeSub = null;
+      void stale.release().catch(() => {});
+    }
+    if (error && isUnsupportedSubscriptionError(error)) {
+      unsupported = true;
+      clearTimer();
+      params.onUnsupported();
+      return;
+    }
+    params.onDisconnected(error);
+    scheduleReconnect();
+  };
+
+  const open = () => {
+    if (params.isDisposed() || unsupported) return;
+    clearTimer();
+    if (activeSub) {
+      const prev = activeSub;
+      activeSub = null;
+      void prev.release().catch(() => {});
+    }
+    const gen = ++generation;
+    const sub = params.start(
+      (event) => {
+        if (gen !== generation || params.isDisposed()) return;
+        attempt = 0;
+        params.onEvent(event);
+      },
+      ({ error }) => {
+        handleFailure(gen, error);
+      },
+    );
+    activeSub = sub;
+    void sub.ready.catch((error) => {
+      handleFailure(gen, error);
+    });
+  };
+
+  open();
+
+  return {
+    reconnectNow: () => {
+      if (params.isDisposed() || unsupported || activeSub) return;
+      attempt = 0;
+      open();
+    },
+    release: () => {
+      generation += 1;
+      clearTimer();
+      if (activeSub) {
+        const sub = activeSub;
+        activeSub = null;
+        void sub.release().catch(() => {});
+      }
+    },
+  };
+}
+
+export function connectInboxHostRpc(
+  client: PluginClientContext,
+  options: {
+    connectTimeoutMs?: number;
+  } = {},
+): () => void {
+  const state = getSharedState();
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_HOST_CONNECT_TIMEOUT_MS;
+  let hostId: string | null = null;
+  let disposed = false;
+  let receivedInitialPush = false;
+  let inboxStreamClosed = false;
+  let inboxStreamUnsupported = false;
+  let restoredOnce = false;
+  let releaseDraftTransport: (() => void) | null = null;
+  const releaseWebDraftLifecycle = attachWebDraftLifecycle(webDraftStorageAdapter);
+  const releaseWebInboxCacheLifecycle = attachWebInboxCacheLifecycle(webInboxCacheStorageAdapter);
+
+  let inboxResilient: ReturnType<typeof openResilientSubscription<HostInboxSnapshot>> | null = null;
+  let draftsResilient: ReturnType<typeof openResilientSubscription<unknown>> | null = null;
+
+  const bundle: HostRpcBundle = {
+    readFile: (input) => client.rpc(readLinkedFileRpc, input),
+    listSchedules: () => client.rpc(listSchedulesMetaRpc, {}),
+    actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
+    handoffErroredAgent: (input) => client.rpc(handoffErroredAgentRpc, input),
+    fetchInboxSnapshot: (refresh = false) => client.rpc(inboxSnapshotRpc, { refresh }),
+    focusAgent: async (agentId) => {
+      const target = client.composers({ agentId })[0];
+      if (!target) return false;
+      try {
+        await target.focus();
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    reconnectSubscriptions: () => {
+      inboxResilient?.reconnectNow();
+      draftsResilient?.reconnectNow();
+    },
+  };
+
+  const registerHost = (resolvedId: string) => {
+    if (disposed || !resolvedId) return;
+    if (hostId !== resolvedId) {
+      hostId = resolvedId;
+      state.hosts.set(resolvedId, bundle);
+      state.scheduleCache.delete(resolvedId);
+      releaseDraftTransport?.();
+      releaseDraftTransport = registerHostDraftTransport(resolvedId, {
+        upsertDraft: (input) => client.rpc(upsertDraftRpc, input),
+        deleteDraft: (input) => client.rpc(deleteDraftRpc, input),
+      });
+      if (inboxStreamUnsupported) {
+        markHostSubscriptionUnsupported(resolvedId);
+      } else if (inboxStreamClosed) {
+        markHostSubscriptionActive(resolvedId, false);
+      }
+      notifyHostWaiters(resolvedId, bundle);
+    }
+  };
+
+  inboxResilient = openResilientSubscription<HostInboxSnapshot>({
+    start: (onEvent, onClosed) => client.subscribe(inboxEventsSub, {}, onEvent, { onClosed }),
+    onEvent: (snapshot) => {
+      receivedInitialPush = true;
+      inboxStreamClosed = false;
+      registerHost(snapshot.serverId);
+      receiveHostSnapshot(snapshot, "subscription");
+      reconcileLocalDraftsWithActiveItems(
+        snapshot.serverId,
+        new Set(snapshot.items.map((item) => item.fingerprint)),
+      );
+    },
+    onDisconnected: () => {
+      inboxStreamClosed = true;
+      if (hostId) {
+        markHostSubscriptionActive(hostId, false);
+      }
+    },
+    onUnsupported: () => {
+      inboxStreamClosed = true;
+      inboxStreamUnsupported = true;
+      if (hostId) {
+        markHostSubscriptionUnsupported(hostId);
+      }
+    },
+    isDisposed: () => disposed,
+  });
+
+  draftsResilient = openResilientSubscription({
+    start: (onEvent, onClosed) => client.subscribe(draftEventsSub, {}, onEvent, { onClosed }),
+    onEvent: (snapshot) => {
+      const typed = snapshot as Parameters<typeof mergeRemoteDraftsSnapshot>[0];
+      registerHost(typed.serverId);
+      mergeRemoteDraftsSnapshot(typed);
+    },
+    onDisconnected: () => {},
+    onUnsupported: () => {
+      if (hostId) {
+        markHostDraftSyncUnsupported(hostId);
+      }
+    },
+    isDisposed: () => disposed,
+  });
+
+  let connecting: Promise<void> | undefined;
+  function connect(): Promise<void> {
+    if (disposed || hostId || !client.paseo) return Promise.resolve();
+    if (!connecting) {
+      const attempt = client.paseo.hosts
+        .list()
+        .then(({ self }) => {
+          if (disposed || !self?.serverId) return;
+          registerHost(self.serverId);
+          if (!receivedInitialPush && !inboxStreamClosed && !inboxStreamUnsupported) {
+            markHostSubscriptionActive(self.serverId, true);
+            markHostSyncing(self.serverId, "subscription");
+          }
+          if (!restoredOnce) {
+            restoredOnce = true;
+            void client
+              .rpc(restorePendingCardsRpc, {})
+              .then(({ failed }) => {
+                if (failed) console.warn("Ask Inbox recovery incomplete", self.serverId, failed);
+              })
+              .catch((error) => console.warn("Ask Inbox recovery unavailable", self.serverId, error));
+          }
+        })
+        .catch((error) => {
+          console.warn("Ask Inbox host connection unavailable", error);
+        });
+
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const bounded = Promise.race([
+        attempt,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, connectTimeoutMs);
+        }),
+      ]).finally(() => {
+        if (timer !== null) clearTimeout(timer);
+        if (connecting === bounded) connecting = undefined;
+      });
+      connecting = bounded;
+    }
+    return connecting;
+  }
+
+  state.connect.add(connect);
+  void connect();
+
+  return () => {
+    disposed = true;
+    inboxResilient?.release();
+    draftsResilient?.release();
+    releaseDraftTransport?.();
+    releaseDraftTransport = null;
+    releaseWebDraftLifecycle();
+    releaseWebInboxCacheLifecycle();
+    state.connect.delete(connect);
+    if (hostId) {
+      markHostSubscriptionActive(hostId, false);
+      if (state.hosts.get(hostId) === bundle) {
+        state.hosts.delete(hostId);
+      }
+    }
+  };
+}
+
+export function hasHostRpcBundle(serverId: string): boolean {
+  return getSharedState().hosts.has(serverId);
+}
+
+export function ensureHostSubscription(serverId: string): void {
+  const bundle = getSharedState().hosts.get(serverId);
+  if (bundle) {
+    bundle.reconnectSubscriptions();
+    return;
+  }
+  triggerUnconnectedHostConnects();
+}
+
+export function triggerUnconnectedHostConnects(): void {
+  const state = getSharedState();
+  for (const connectFn of Array.from(state.connect)) {
+    void Promise.resolve()
+      .then(() => connectFn())
+      .catch(() => {});
+  }
+}
+
+export async function refreshHostInboxOnServer(
+  serverId: string,
+  force = true,
+  timeoutMs = 5_000,
+): Promise<HostInboxSnapshot | null> {
+  const deadline = Date.now() + timeoutMs;
+  const waited = await waitForHostRpcBundle(serverId, Math.max(0, deadline - Date.now()));
+  if (waited.status === "timeout") {
+    throw new Error("HOST_SNAPSHOT_TIMEOUT");
+  }
+  if (waited.status === "missing") {
+    return null;
+  }
+
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) {
+    throw new Error("HOST_SNAPSHOT_TIMEOUT");
+  }
+
+  try {
+    const snapshot = await withBoundedTimeout(
+      waited.bundle.fetchInboxSnapshot(force),
+      remainingMs,
+      "HOST_SNAPSHOT_TIMEOUT",
+    );
+    receiveHostSnapshot(snapshot, "subscription");
+    return snapshot;
+  } catch (error) {
+    if (isUnsupportedSubscriptionError(error)) {
+      markHostSubscriptionUnsupported(serverId);
+      return null;
+    }
+    if (error instanceof Error && error.message === "HOST_SNAPSHOT_TIMEOUT") {
+      throw error;
+    }
+    markHostSyncFailed(
+      serverId,
+      error instanceof Error ? error.message : "refresh failed",
+      "subscription",
+    );
+    return null;
+  }
+}
+
+export async function fetchHostScheduleMap(
+  serverId: string,
+  forceRefresh = false,
+  options: {
+    connectWaitMs?: number;
+    rpcTimeoutMs?: number;
+  } = {},
+): Promise<Map<string, ClientScheduleMeta>> {
+  const state = getSharedState();
+  const now = Date.now();
+  const cached = state.scheduleCache.get(serverId);
+  if (!forceRefresh && cached && cached.expiresAt > now) {
+    return cached.map;
+  }
+
+  const waited = await waitForHostRpcBundle(
+    serverId,
+    options.connectWaitMs ?? SCHEDULE_CONNECT_WAIT_MS,
+  );
+  if (waited.status !== "ready") {
+    return cached?.map ?? new Map<string, ClientScheduleMeta>();
+  }
+
+  try {
+    const result = await withBoundedTimeout(
+      waited.bundle.listSchedules(),
+      options.rpcTimeoutMs ?? SCHEDULE_RPC_TIMEOUT_MS,
+      "HOST_SCHEDULES_TIMEOUT",
+    );
+    const map = new Map<string, ClientScheduleMeta>();
+    for (const item of result.schedules) {
+      map.set(item.id, item);
+    }
+    state.scheduleCache.set(serverId, {
+      expiresAt: Date.now() + SCHEDULE_CACHE_TTL_MS,
+      map,
+    });
+    return map;
+  } catch {
+    return cached?.map ?? new Map<string, ClientScheduleMeta>();
+  }
+}
+
+export async function actOnCardOnHost(
+  serverId: string,
+  input: CardActionInput,
+  connectWaitMs = ACTION_CONNECT_WAIT_MS,
+): Promise<CardActionOutput> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (waited.status !== "ready") {
+    throw new Error("此主机的收件箱连接尚未就绪，请稍后重试");
+  }
+  return waited.bundle.actOnCard(input);
+}
+
+export async function handoffErroredAgentOnHost(
+  serverId: string,
+  input: HandoffErrorInput,
+  connectWaitMs = ACTION_CONNECT_WAIT_MS,
+): Promise<HandoffErrorOutput> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (waited.status !== "ready") {
+    throw new Error("此主机的收件箱连接尚未就绪，请稍后重试");
+  }
+  return waited.bundle.handoffErroredAgent(input);
+}
+
+export async function focusAgentOnHost(
+  serverId: string,
+  agentId: string,
+  connectWaitMs = FOCUS_CONNECT_WAIT_MS,
+): Promise<boolean> {
+  const knownHost = getKnownHostSummary(serverId);
+  if (knownHost && knownHost.status !== "online") {
+    return false;
+  }
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (waited.status !== "ready") return false;
+  return waited.bundle.focusAgent(agentId);
+}
+
+export function clearScheduleMetaCache(): void {
+  getSharedState().scheduleCache.clear();
+}
+
+export function resetRpcBridgeForTests(): void {
+  const state = getSharedState();
+  state.hosts.clear();
+  state.connect.clear();
+  state.scheduleCache.clear();
+  state.hostWaiters?.clear();
+}
+
+export function useReadLinkedFile(): (
+  serverId: string,
+  input: ReadFileInput,
+) => Promise<ReadFileOutput> {
+  const localInvoke = useRpc(readLinkedFileRpc);
+
+  return useCallback(
+    async (serverId: string, input: ReadFileInput): Promise<ReadFileOutput> => {
+      const target = getSharedState().hosts.get(serverId);
+      if (target) {
+        try {
+          const result = await withBoundedTimeout(
+            target.readFile(input),
+            FILE_READ_TIMEOUT_MS,
+            "HOST_FILE_READ_TIMEOUT",
+          );
+          if (result.ok) return result;
+          const fallback = await localInvoke(input).catch(() => null);
+          return fallback?.ok ? fallback : result;
+        } catch {
+          return localInvoke(input);
+        }
+      }
+      return localInvoke(input);
+    },
+    [localInvoke],
+  );
+}

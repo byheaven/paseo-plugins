@@ -1,0 +1,145 @@
+import { z } from "zod";
+import { askCardDataSchema } from "./ask-card";
+import { errorRetrySummarySchema } from "./error-retry";
+import type { InboxItem, InboxItemKind, PrimaryReturnTarget } from "./types";
+
+const parsedOptionSchema = z.object({
+  letter: z.string(),
+  label: z.string(),
+  description: z.string().optional(),
+  recommended: z.boolean(),
+});
+
+const parsedQuestionSchema = z.object({
+  id: z.string(),
+  number: z.number().nullable(),
+  title: z.string(),
+  options: z.array(parsedOptionSchema),
+  multiSelect: z.boolean(),
+  allowCustom: z.boolean(),
+});
+
+const reportBlockSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["heading", "paragraph", "list-item", "quote", "code", "table"]),
+  level: z.number().optional(),
+  markdown: z.string(),
+  quoteText: z.string(),
+});
+
+const inboxItemBaseShape = {
+  fingerprint: z.string(),
+  serverId: z.string(),
+  hostLabel: z.string(),
+  agentId: z.string(),
+  workspaceId: z.string().nullable(),
+  agentTitle: z.string(),
+  workspaceTitle: z.string().nullable(),
+  provider: z.string(),
+  projectKey: z.string(),
+  projectLabel: z.string(),
+  projectOrder: z.number(),
+  isBot: z.boolean(),
+  scheduleId: z.string().nullable(),
+  askedAt: z.number(),
+};
+
+const questionBaseShape = {
+  ...inboxItemBaseShape,
+  questions: z.array(parsedQuestionSchema),
+  precedingContext: z.string(),
+  replyPromptSummary: z.string(),
+};
+
+export const inboxItemSchema: z.ZodType<InboxItem> = z.discriminatedUnion("kind", [
+  z.object({
+    ...questionBaseShape,
+    kind: z.literal("structured-question"),
+    cardId: z.string(),
+    createdAtIso: z.string(),
+    cardData: askCardDataSchema,
+  }),
+  z.object({
+    ...questionBaseShape,
+    kind: z.literal("text-question"),
+    replyText: z.string(),
+  }),
+  z.object({
+    ...questionBaseShape,
+    kind: z.literal("native-question"),
+    requestId: z.string(),
+    requestName: z.string(),
+    rawInput: z.record(z.string(), z.unknown()),
+    requiresReloadBeforeRespond: z.boolean().optional(),
+  }),
+  z.object({
+    ...inboxItemBaseShape,
+    kind: z.literal("permission"),
+    requestId: z.string(),
+    requestKind: z.string(),
+    requestName: z.string(),
+    requestTitle: z.string(),
+    description: z.string(),
+    inputPreview: z.string(),
+    rawInput: z.record(z.string(), z.unknown()),
+  }),
+  z.object({
+    ...inboxItemBaseShape,
+    kind: z.literal("error"),
+    errorMessage: z.string(),
+    occurredAtIso: z.string(),
+    turnId: z.string().nullable(),
+    retrySummary: errorRetrySummarySchema.optional(),
+  }),
+  z.object({
+    ...inboxItemBaseShape,
+    kind: z.literal("report"),
+    replyText: z.string(),
+    summary: z.string(),
+    blocks: z.array(reportBlockSchema),
+    lastReplyAtIso: z.string(),
+  }),
+]);
+
+export const primaryReturnTargetSchema: z.ZodType<PrimaryReturnTarget> = z.object({
+  serverId: z.string(),
+  agentId: z.string(),
+  label: z.string(),
+});
+
+export const hostInboxSnapshotSchema = z.object({
+  serverId: z.string(),
+  hostLabel: z.string(),
+  generatedAtMs: z.number(),
+  revision: z.number().int().nonnegative(),
+  items: z.array(inboxItemSchema),
+  primaryReturnTarget: primaryReturnTargetSchema.nullable(),
+});
+
+export type HostInboxSnapshot = z.output<typeof hostInboxSnapshotSchema>;
+
+export function shortHostLabel(label: string, stripPrefix?: string): string {
+  const trimmed = label.trim();
+  const prefix = stripPrefix?.trim() ?? "";
+  if (prefix && trimmed.toLowerCase().startsWith(prefix.toLowerCase())) {
+    const rest = trimmed.slice(prefix.length).trim();
+    if (rest) return rest;
+  }
+  return trimmed || label;
+}
+
+function priorityRank(kind: InboxItemKind): number {
+  if (kind === "permission") return 0;
+  if (kind === "error") return 1;
+  if (kind === "report") return 3;
+  return 2;
+}
+
+export function sortInboxItems(items: InboxItem[]): InboxItem[] {
+  return items.sort((a, b) => {
+    const rankDiff = priorityRank(a.kind) - priorityRank(b.kind);
+    if (rankDiff !== 0) return rankDiff;
+    if (a.askedAt !== b.askedAt) return a.askedAt - b.askedAt;
+    return a.fingerprint.localeCompare(b.fingerprint);
+  });
+}

@@ -1,0 +1,266 @@
+import { defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+import { estimateUtf8Bytes } from "./drafts";
+import {
+  hostInboxSnapshotSchema,
+  sortInboxItems,
+  type HostInboxSnapshot,
+} from "./inbox-snapshot";
+import type { InboxItem, InboxItemKind } from "./types";
+
+export const INBOX_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const INBOX_CACHE_TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const INBOX_CACHE_MAX_HOSTS = 12;
+export const INBOX_CACHE_MAX_ITEMS_PER_HOST = 60;
+export const INBOX_CACHE_MAX_BYTES_PER_HOST = 192 * 1024;
+export const INBOX_CACHE_MAX_TOTAL_BYTES = 512 * 1024;
+export const INBOX_CACHE_MAX_TOMBSTONES = 300;
+export const INBOX_CACHE_MAX_DISMISSED_AGENTS = 200;
+export const LIVE_SETTLEMENT_GRACE_MS = 12_000;
+
+export const cachedHostInboxRecordSchema = z.object({
+  snapshot: hostInboxSnapshotSchema,
+  savedAtMs: z.number().int().nonnegative(),
+});
+
+export type CachedHostInboxRecord = z.output<typeof cachedHostInboxRecordSchema>;
+
+export const deviceInboxCacheSchema = z.object({
+  hosts: z.record(z.string(), cachedHostInboxRecordSchema).default({}),
+  settledAt: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  dismissedAgents: z.record(z.string(), z.number().int().nonnegative()).default({}),
+});
+
+export type DeviceInboxCache = z.output<typeof deviceInboxCacheSchema>;
+
+export const inboxSnapshotDeviceSettings = defineSettings({
+  id: "inbox-snapshots-cache",
+  scope: "device",
+  version: 1,
+  schema: deviceInboxCacheSchema,
+});
+
+export function isQuestionInboxItemKind(kind: InboxItemKind): boolean {
+  return kind === "structured-question" || kind === "text-question" || kind === "native-question";
+}
+
+export function agentDismissalKey(serverId: string, agentId: string): string {
+  return `${serverId}/${agentId}`;
+}
+
+export function extractFingerprintServerId(fingerprint: string | null | undefined): string | null {
+  if (!fingerprint) return null;
+  const first = fingerprint.indexOf(":");
+  if (first <= 0) return null;
+  const second = fingerprint.indexOf(":", first + 1);
+  if (second <= first + 1) return null;
+  const prefix = fingerprint.slice(0, first);
+  if (
+    prefix !== "card" &&
+    prefix !== "text" &&
+    prefix !== "native" &&
+    prefix !== "perm" &&
+    prefix !== "err" &&
+    prefix !== "report"
+  ) {
+    return null;
+  }
+  return fingerprint.slice(first + 1, second) || null;
+}
+
+export function isCachedHostRecordFresh(
+  record: CachedHostInboxRecord,
+  nowMs: number,
+  ttlMs = INBOX_CACHE_TTL_MS,
+): boolean {
+  if (!Number.isFinite(record.savedAtMs) || record.savedAtMs <= 0) return false;
+  return nowMs - record.savedAtMs <= ttlMs;
+}
+
+function lookupTimestamp(
+  source: ReadonlyMap<string, number> | Readonly<Record<string, number>>,
+  key: string,
+): number | undefined {
+  if ("get" in source && typeof source.get === "function") {
+    return (source as ReadonlyMap<string, number>).get(key);
+  }
+  return (source as Readonly<Record<string, number>>)[key];
+}
+
+export function isInboxItemSuppressedByLocalState(params: {
+  readonly item: InboxItem;
+  readonly isLiveSnapshot: boolean;
+  readonly settledAt: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  readonly dismissedAgents: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  readonly nowMs: number;
+  readonly liveGraceMs?: number;
+}): boolean {
+  const { item, isLiveSnapshot, settledAt, dismissedAgents, nowMs } = params;
+  const liveGraceMs = params.liveGraceMs ?? LIVE_SETTLEMENT_GRACE_MS;
+
+  const settledTs = lookupTimestamp(settledAt, item.fingerprint);
+  if (settledTs !== undefined && settledTs > 0) {
+    if (!isLiveSnapshot || nowMs - settledTs <= liveGraceMs) {
+      return true;
+    }
+  }
+
+  if (isQuestionInboxItemKind(item.kind)) {
+    const key = agentDismissalKey(item.serverId, item.agentId);
+    const dismissedUntil = lookupTimestamp(dismissedAgents, key);
+    if (dismissedUntil !== undefined && dismissedUntil > 0 && item.askedAt <= dismissedUntil) {
+      if (!isLiveSnapshot || nowMs - dismissedUntil <= liveGraceMs) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export function filterSnapshotItemsForLocalState(params: {
+  readonly snapshot: HostInboxSnapshot;
+  readonly isLiveSnapshot: boolean;
+  readonly settledAt: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  readonly dismissedAgents: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  readonly nowMs: number;
+  readonly liveGraceMs?: number;
+}): HostInboxSnapshot {
+  const filtered = params.snapshot.items.filter(
+    (item) =>
+      !isInboxItemSuppressedByLocalState({
+        item,
+        isLiveSnapshot: params.isLiveSnapshot,
+        settledAt: params.settledAt,
+        dismissedAgents: params.dismissedAgents,
+        nowMs: params.nowMs,
+        liveGraceMs: params.liveGraceMs,
+      }),
+  );
+  if (filtered.length === params.snapshot.items.length) {
+    return params.snapshot;
+  }
+  return {
+    ...params.snapshot,
+    items: filtered,
+  };
+}
+
+export function boundSnapshotForCache(
+  snapshot: HostInboxSnapshot,
+  options: {
+    maxItems?: number;
+    maxBytes?: number;
+  } = {},
+): HostInboxSnapshot {
+  const maxItems = options.maxItems ?? INBOX_CACHE_MAX_ITEMS_PER_HOST;
+  const maxBytes = options.maxBytes ?? INBOX_CACHE_MAX_BYTES_PER_HOST;
+
+  const sorted = sortInboxItems(snapshot.items.slice()).slice(0, maxItems);
+  let candidate: HostInboxSnapshot = {
+    ...snapshot,
+    items: sorted,
+  };
+  if (estimateUtf8Bytes(candidate) <= maxBytes) {
+    return candidate;
+  }
+
+  const kept: InboxItem[] = [];
+  for (const item of sorted) {
+    const next: HostInboxSnapshot = { ...candidate, items: [...kept, item] };
+    if (estimateUtf8Bytes(next) <= maxBytes) {
+      kept.push(item);
+    }
+  }
+  candidate = { ...candidate, items: kept };
+  return candidate;
+}
+
+export function pruneDeviceInboxCache(
+  input: DeviceInboxCache,
+  nowMs: number,
+  options: {
+    hostTtlMs?: number;
+    tombstoneTtlMs?: number;
+    maxHosts?: number;
+    maxItemsPerHost?: number;
+    maxBytesPerHost?: number;
+    maxTotalBytes?: number;
+    maxTombstones?: number;
+    maxDismissedAgents?: number;
+  } = {},
+): DeviceInboxCache {
+  const hostTtlMs = options.hostTtlMs ?? INBOX_CACHE_TTL_MS;
+  const tombstoneTtlMs = options.tombstoneTtlMs ?? INBOX_CACHE_TOMBSTONE_TTL_MS;
+  const maxHosts = options.maxHosts ?? INBOX_CACHE_MAX_HOSTS;
+  const maxItemsPerHost = options.maxItemsPerHost ?? INBOX_CACHE_MAX_ITEMS_PER_HOST;
+  const maxBytesPerHost = options.maxBytesPerHost ?? INBOX_CACHE_MAX_BYTES_PER_HOST;
+  const maxTotalBytes = options.maxTotalBytes ?? INBOX_CACHE_MAX_TOTAL_BYTES;
+  const maxTombstones = options.maxTombstones ?? INBOX_CACHE_MAX_TOMBSTONES;
+  const maxDismissedAgents = options.maxDismissedAgents ?? INBOX_CACHE_MAX_DISMISSED_AGENTS;
+
+  const tombstoneCutoff = nowMs - tombstoneTtlMs;
+  const settledEntries = Object.entries(input.settledAt)
+    .filter(([, ts]) => Number.isFinite(ts) && ts > 0 && ts >= tombstoneCutoff)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, maxTombstones);
+  const settledAt = Object.fromEntries(settledEntries);
+
+  const dismissedEntries = Object.entries(input.dismissedAgents)
+    .filter(([, ts]) => Number.isFinite(ts) && ts > 0 && ts >= tombstoneCutoff)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, maxDismissedAgents);
+  const dismissedAgents = Object.fromEntries(dismissedEntries);
+
+  const freshHosts = Object.entries(input.hosts)
+    .filter(([, record]) => isCachedHostRecordFresh(record, nowMs, hostTtlMs))
+    .sort((a, b) => b[1].savedAtMs - a[1].savedAtMs)
+    .slice(0, maxHosts)
+    .map(([serverId, record]) => {
+      const stripped = filterSnapshotItemsForLocalState({
+        snapshot: record.snapshot,
+        isLiveSnapshot: false,
+        settledAt,
+        dismissedAgents,
+        nowMs,
+      });
+      const bounded = boundSnapshotForCache(stripped, {
+        maxItems: maxItemsPerHost,
+        maxBytes: maxBytesPerHost,
+      });
+      return [
+        serverId,
+        {
+          snapshot: bounded,
+          savedAtMs: record.savedAtMs,
+        },
+      ] as const;
+    });
+
+  const hosts: Record<string, CachedHostInboxRecord> = {};
+  const metaOverhead = estimateUtf8Bytes({ hosts: {}, settledAt, dismissedAgents });
+  let runningBytes = metaOverhead;
+  for (const [serverId, record] of freshHosts) {
+    const entryBytes = estimateUtf8Bytes({ [serverId]: record });
+    if (runningBytes + entryBytes <= maxTotalBytes) {
+      hosts[serverId] = record;
+      runningBytes += entryBytes;
+    } else if (record.snapshot.items.length > 0) {
+      const emptyRecord: CachedHostInboxRecord = {
+        snapshot: { ...record.snapshot, items: [] },
+        savedAtMs: record.savedAtMs,
+      };
+      const emptyBytes = estimateUtf8Bytes({ [serverId]: emptyRecord });
+      if (runningBytes + emptyBytes <= maxTotalBytes) {
+        hosts[serverId] = emptyRecord;
+        runningBytes += emptyBytes;
+      }
+    }
+  }
+
+  return {
+    hosts,
+    settledAt,
+    dismissedAgents,
+  };
+}

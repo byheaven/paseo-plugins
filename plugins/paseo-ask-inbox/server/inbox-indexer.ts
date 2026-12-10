@@ -1,0 +1,1098 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir, hostname } from "node:os";
+import { dirname, join } from "node:path";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import {
+  PENDING_CARD_METADATA_KEY,
+  QUESTION_DISMISSED_AT_METADATA_KEY,
+  formatPermissionDisplayTitle,
+  formatPermissionInputPreview,
+  isQuestionReplyDismissed,
+  parseMetadataTimestampMs,
+  parsePendingCardMetadata,
+  type PermissionTitleLike,
+} from "../shared/ask-card";
+import { AUTO_RESUME_METADATA_KEY, parseAutoResumeState } from "../shared/auto-resume";
+import { isCompactionUserMessage } from "../shared/compaction";
+import { ERROR_RETRY_METADATA_KEY, parseErrorRetryState } from "../shared/error-retry";
+import { classifyInboxError } from "../shared/error-occurrence";
+import {
+  inboxItemSchema,
+  shortHostLabel,
+  sortInboxItems,
+  type HostInboxSnapshot,
+} from "../shared/inbox-snapshot";
+import {
+  buildNativeQuestionItem,
+  extractPersistedCodexAsyncQuestions,
+} from "../shared/native-questions";
+import {
+  classifyBusinessProject,
+  extractBotId,
+  extractScheduleId,
+  isHiddenHelperAgent,
+  isTruncatedPromptTitle,
+  resolveScheduledDisplayTitle,
+} from "../shared/project-classifier";
+import { fingerprintString, parseReplyQuestions } from "../shared/question-parser";
+import {
+  extractLatestAssistantReply,
+  isNoReplyText,
+  parseReportBlocks,
+  summarizeReport,
+} from "../shared/report-blocks";
+import {
+  DEFAULT_ASK_INBOX_CONFIG,
+  type AskInboxConfig,
+} from "../shared/settings";
+import {
+  ACTIVE_WINDOW_MS,
+  READ_AT_METADATA_KEY,
+  type InboxItem,
+  type PermissionInboxItem,
+  type PrimaryReturnTarget,
+  type ProjectClassification,
+  type ProjectedTimelineRow,
+  type ReportInboxItem,
+  type StructuredQuestionInboxItem,
+  type TextQuestionInboxItem,
+} from "../shared/types";
+import { listScheduleMeta, type ScheduleMetaEntry } from "./schedule-meta";
+
+type ServerPaseo = PluginHandlerContext["paseo"];
+type ListedAgent = Awaited<ReturnType<ServerPaseo["agents"]["list"]>>["entries"][number]["agent"];
+
+interface CachedAgentScan {
+  cacheKey: string;
+  item: InboxItem | null;
+}
+
+interface DiskCacheFile {
+  version: 1;
+  entries: Array<{ agentId: string; cacheKey: string; item: InboxItem | null }>;
+}
+
+interface HostIdentity {
+  serverId: string;
+  hostLabel: string;
+}
+
+export interface InboxIndexerOptions {
+  readonly cacheFilePath?: string;
+  readonly loadSchedules?: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
+  readonly reconcileIntervalMs?: number;
+  readonly getConfig?: () => AskInboxConfig;
+  readonly now?: () => number;
+}
+
+const PAGE_LIMIT = 200;
+const MAX_PAGES = 5;
+const TIMELINE_CONCURRENCY = 8;
+const TAIL_LIMIT = 15;
+const BACKFILL_LIMIT = 30;
+const CACHE_MAX_ENTRIES = 300;
+const DISK_SAVE_DEBOUNCE_MS = 1_000;
+const DEFAULT_RECONCILE_INTERVAL_MS = 20_000;
+const REFRESH_STALE_MS = 2_000;
+
+function resolvePaseoHome(): string {
+  const fromEnv = process.env.PASEO_HOME?.trim();
+  return fromEnv || join(homedir(), ".paseo");
+}
+
+function defaultCachePath(): string {
+  return join(resolvePaseoHome(), "plugin-data", "paseo-ask-inbox", "index-cache.json");
+}
+
+function parseIsoMs(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function agentActivityMs(agent: ListedAgent): number {
+  return Math.max(
+    parseIsoMs(agent.updatedAt),
+    parseIsoMs(agent.lastUserMessageAt),
+    parseIsoMs(agent.createdAt),
+  );
+}
+
+function getAgentMetadata(agent: ListedAgent | null | undefined): Record<string, unknown> | null {
+  const raw = (agent as (ListedAgent & { metadata?: unknown }) | null | undefined)?.metadata;
+  return raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
+}
+
+function readPersistedReadAtMs(
+  primaryMeta: Record<string, unknown> | null,
+  secondaryMeta: Record<string, unknown> | null,
+): number {
+  return Math.max(
+    parseIsoMs(primaryMeta?.[READ_AT_METADATA_KEY]),
+    parseIsoMs(secondaryMeta?.[READ_AT_METADATA_KEY]),
+  );
+}
+
+function readPersistedQuestionDismissedAtMs(
+  primaryMeta: Record<string, unknown> | null,
+  secondaryMeta: Record<string, unknown> | null,
+): number {
+  return Math.max(
+    parseMetadataTimestampMs(primaryMeta?.[QUESTION_DISMISSED_AT_METADATA_KEY]),
+    parseMetadataTimestampMs(secondaryMeta?.[QUESTION_DISMISSED_AT_METADATA_KEY]),
+  );
+}
+
+function rawTimestampString(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number") return String(value);
+  return "";
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const current = cursor;
+      cursor += 1;
+      results[current] = await worker(items[current]!);
+    }
+  });
+  await Promise.all(lanes);
+  return results;
+}
+
+async function listAllAgents(paseo: ServerPaseo) {
+  const entries: Awaited<ReturnType<ServerPaseo["agents"]["list"]>>["entries"] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const result = await paseo.agents.list({
+      includeBackground: true,
+      sort: [{ key: "created_at", direction: "desc" }],
+      page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+    });
+    entries.push(...result.entries);
+    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!cursor) break;
+  }
+  return entries;
+}
+
+async function listActiveWorkspaceMap(paseo: ServerPaseo): Promise<Map<string, string> | null> {
+  const map = new Map<string, string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const result = await paseo.workspaces.list({
+      includeBackground: true,
+      page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+    });
+    for (const ws of result.entries) {
+      const wsObj = ws as { id: string; title?: string | null; name?: string | null };
+      map.set(wsObj.id, wsObj.title?.trim() || wsObj.name?.trim() || "");
+    }
+    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!cursor) return map;
+  }
+  return null;
+}
+
+function snapshotSignature(snapshot: HostInboxSnapshot): string {
+  return JSON.stringify({
+    serverId: snapshot.serverId,
+    hostLabel: snapshot.hostLabel,
+    primaryReturnTarget: snapshot.primaryReturnTarget,
+    items: snapshot.items,
+  });
+}
+
+function hasAssistantMessage(rows: readonly ProjectedTimelineRow[]): boolean {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const item = rows[i]?.item;
+    if (item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findFirstPromptText(rows: readonly ProjectedTimelineRow[]): string {
+  const row = rows.find(
+    (entry) =>
+      entry.item.type === "user_message" &&
+      typeof entry.item.text === "string" &&
+      !isCompactionUserMessage(entry.item),
+  );
+  return typeof row?.item.text === "string" ? row.item.text : "";
+}
+
+export class InboxIndexer {
+  private readonly cacheFilePath: string;
+  private readonly loadSchedules: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
+  private readonly reconcileIntervalMs: number;
+  private readonly getConfig: () => AskInboxConfig;
+  private readonly now: () => number;
+  private readonly scanCache = new Map<string, CachedAgentScan>();
+  private readonly listeners = new Set<(snapshot: HostInboxSnapshot) => void>();
+
+  private cacheLoaded = false;
+  private diskDirty = false;
+  private diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconcileTimer: ReturnType<typeof setInterval> | null = null;
+  private hostIdentity: HostIdentity | null = null;
+  private lastPaseo: ServerPaseo | null = null;
+  private currentSnapshot: HostInboxSnapshot | null = null;
+  private currentSignature = "";
+  private revision = 0;
+  private inFlight: Promise<HostInboxSnapshot> | null = null;
+  private pendingRecompute = false;
+  private pendingBypassCache = false;
+  private disposed = false;
+
+  constructor(options: InboxIndexerOptions = {}) {
+    this.cacheFilePath = options.cacheFilePath ?? defaultCachePath();
+    this.loadSchedules = options.loadSchedules ?? listScheduleMeta;
+    this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS;
+    this.getConfig = options.getConfig ?? (() => DEFAULT_ASK_INBOX_CONFIG);
+    this.now = options.now ?? Date.now;
+  }
+
+  invalidateAllForSettingsChange(): void {
+    this.hostIdentity = null;
+    if (this.scanCache.size > 0) {
+      this.scanCache.clear();
+      this.markDiskDirty();
+    }
+    if (this.lastPaseo && !this.disposed) {
+      this.scheduleRefresh(this.lastPaseo, 40);
+    }
+  }
+
+  peekSnapshot(): HostInboxSnapshot | null {
+    return this.currentSnapshot;
+  }
+
+  isStale(maxAgeMs = REFRESH_STALE_MS): boolean {
+    if (!this.currentSnapshot) return true;
+    return this.now() - this.currentSnapshot.generatedAtMs >= maxAgeMs;
+  }
+
+  subscribe(listener: (snapshot: HostInboxSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    this.syncReconcileTimer();
+    return () => {
+      this.listeners.delete(listener);
+      this.syncReconcileTimer();
+    };
+  }
+
+  invalidateAgent(agentId: string): void {
+    if (this.scanCache.delete(agentId)) {
+      this.markDiskDirty();
+    }
+  }
+
+  scheduleRefresh(paseo: ServerPaseo, delayMs = 150): void {
+    if (this.disposed) return;
+    this.lastPaseo = paseo;
+    if (this.debounceTimer !== null) return;
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      if (this.disposed || !this.lastPaseo) return;
+      void this.refresh(this.lastPaseo).catch(() => {});
+    }, delayMs);
+  }
+
+  async ensureSnapshot(paseo: ServerPaseo): Promise<HostInboxSnapshot> {
+    this.lastPaseo = paseo;
+    if (this.currentSnapshot) return this.currentSnapshot;
+    return this.refresh(paseo);
+  }
+
+  async getSnapshot(
+    paseo: ServerPaseo,
+    options: { force?: boolean } = {},
+  ): Promise<HostInboxSnapshot> {
+    this.lastPaseo = paseo;
+    if (!options.force && this.currentSnapshot && !this.isStale()) {
+      return this.currentSnapshot;
+    }
+    return this.refresh(paseo, { bypassCache: options.force === true });
+  }
+
+  async refresh(
+    paseo: ServerPaseo,
+    options: { bypassCache?: boolean } = {},
+  ): Promise<HostInboxSnapshot> {
+    this.lastPaseo = paseo;
+    if (this.inFlight) {
+      this.pendingRecompute = true;
+      if (options.bypassCache) this.pendingBypassCache = true;
+      return this.inFlight;
+    }
+
+    const run = (async (): Promise<HostInboxSnapshot> => {
+      let bypass = options.bypassCache === true;
+      let latest = await this.computeSnapshot(paseo, bypass);
+      while (!this.disposed && this.pendingRecompute) {
+        this.pendingRecompute = false;
+        bypass = this.pendingBypassCache;
+        this.pendingBypassCache = false;
+        latest = await this.computeSnapshot(this.lastPaseo ?? paseo, bypass);
+      }
+      return latest;
+    })();
+
+    this.inFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.inFlight === run) {
+        this.inFlight = null;
+      }
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.reconcileTimer !== null) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+    if (this.diskSaveTimer !== null) {
+      clearTimeout(this.diskSaveTimer);
+      this.diskSaveTimer = null;
+    }
+    this.listeners.clear();
+  }
+
+  private syncReconcileTimer(): void {
+    if (this.disposed || this.listeners.size === 0) {
+      if (this.reconcileTimer !== null) {
+        clearInterval(this.reconcileTimer);
+        this.reconcileTimer = null;
+      }
+      return;
+    }
+    if (this.reconcileTimer === null && this.reconcileIntervalMs > 0) {
+      this.reconcileTimer = setInterval(() => {
+        if (!this.disposed && this.lastPaseo && this.listeners.size > 0) {
+          void this.refresh(this.lastPaseo).catch(() => {});
+        }
+      }, this.reconcileIntervalMs);
+    }
+  }
+
+  private async ensureDiskCacheLoaded(): Promise<void> {
+    if (this.cacheLoaded) return;
+    this.cacheLoaded = true;
+    try {
+      const text = await readFile(this.cacheFilePath, "utf8");
+      const parsed = JSON.parse(text) as Partial<DiskCacheFile> | null;
+      if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.entries)) return;
+      for (const entry of parsed.entries) {
+        if (
+          !entry ||
+          typeof entry.agentId !== "string" ||
+          typeof entry.cacheKey !== "string"
+        ) {
+          continue;
+        }
+        if (entry.item === null) {
+          this.setCacheEntry(entry.agentId, { cacheKey: entry.cacheKey, item: null });
+          continue;
+        }
+        const validated = inboxItemSchema.safeParse(entry.item);
+        if (validated.success) {
+          this.setCacheEntry(entry.agentId, { cacheKey: entry.cacheKey, item: validated.data });
+        }
+      }
+    } catch {
+      return;
+    }
+  }
+
+  private setCacheEntry(agentId: string, entry: CachedAgentScan): void {
+    if (!this.scanCache.has(agentId) && this.scanCache.size >= CACHE_MAX_ENTRIES) {
+      const oldest = this.scanCache.keys().next().value;
+      if (oldest !== undefined) this.scanCache.delete(oldest);
+    }
+    this.scanCache.set(agentId, entry);
+  }
+
+  private markDiskDirty(): void {
+    if (this.disposed) return;
+    this.diskDirty = true;
+    if (this.diskSaveTimer !== null) return;
+    this.diskSaveTimer = setTimeout(() => {
+      this.diskSaveTimer = null;
+      void this.flushDiskCache();
+    }, DISK_SAVE_DEBOUNCE_MS);
+  }
+
+  async flushDiskCache(): Promise<void> {
+    if (!this.diskDirty) return;
+    this.diskDirty = false;
+    const payload: DiskCacheFile = {
+      version: 1,
+      entries: Array.from(this.scanCache.entries(), ([agentId, value]) => ({
+        agentId,
+        cacheKey: value.cacheKey,
+        item: value.item,
+      })),
+    };
+    const tmpPath = `${this.cacheFilePath}.tmp.${process.pid}.${this.now()}`;
+    try {
+      await mkdir(dirname(this.cacheFilePath), { recursive: true });
+      await writeFile(tmpPath, JSON.stringify(payload), "utf8");
+      await rename(tmpPath, this.cacheFilePath);
+    } catch {
+      return;
+    }
+  }
+
+  private async resolveHostIdentity(paseo: ServerPaseo): Promise<HostIdentity> {
+    if (this.hostIdentity) return this.hostIdentity;
+    const stripPrefix = this.getConfig().hostLabelStripPrefix;
+    try {
+      const listed = await paseo.hosts?.list?.();
+      const self = listed?.self;
+      if (self?.serverId) {
+        this.hostIdentity = {
+          serverId: self.serverId,
+          hostLabel: shortHostLabel(self.label || self.serverId, stripPrefix),
+        };
+        return this.hostIdentity;
+      }
+    } catch {
+    }
+
+    let serverId = "";
+    try {
+      serverId = (await readFile(join(resolvePaseoHome(), "server-id"), "utf8")).trim();
+    } catch {
+      serverId = "";
+    }
+    const fallbackLabel = shortHostLabel(
+      hostname().replace(/\.local$/i, "") || serverId || "Host",
+      stripPrefix,
+    );
+    const identity: HostIdentity = {
+      serverId: serverId || "local",
+      hostLabel: fallbackLabel,
+    };
+    if (serverId) {
+      this.hostIdentity = identity;
+    }
+    return identity;
+  }
+
+  private async computeSnapshot(
+    paseo: ServerPaseo,
+    bypassCache: boolean,
+  ): Promise<HostInboxSnapshot> {
+    await this.ensureDiskCacheLoaded();
+    const nowMs = this.now();
+    const [identity, agentEntries, activeWorkspaces, schedules] = await Promise.all([
+      this.resolveHostIdentity(paseo),
+      listAllAgents(paseo),
+      listActiveWorkspaceMap(paseo).catch(() => null),
+      this.loadSchedules(bypassCache).catch(() => [] as readonly ScheduleMetaEntry[]),
+    ]);
+
+    const scheduleMap = new Map<string, ScheduleMetaEntry>();
+    for (const schedule of schedules) {
+      scheduleMap.set(schedule.id, schedule);
+    }
+
+    const activeAgentIds = new Set<string>();
+    const workspaceByAgentId = new Map<string, string | null>();
+    for (const entry of agentEntries) {
+      activeAgentIds.add(entry.agent.id);
+      workspaceByAgentId.set(entry.agent.id, entry.agent.workspaceId ?? null);
+    }
+
+    const items: InboxItem[] = [];
+    let primaryReturnTarget: PrimaryReturnTarget | null = null;
+    const textCandidates: Array<{
+      agent: ListedAgent;
+      agentTitle: string;
+      workspaceTitle: string | null;
+      projectName: string | null;
+      project: ProjectClassification;
+      isBot: boolean;
+      scheduleId: string | null;
+      listReadAtRaw: string;
+      listDismissedAtRaw: string;
+    }> = [];
+
+    for (const entry of agentEntries) {
+      const agent = entry.agent;
+      if (agent.archivedAt) continue;
+
+      const meta = getAgentMetadata(agent);
+      const botId = extractBotId({ metadata: meta, cwd: agent.cwd });
+      const isBot = botId !== null;
+      if (isHiddenHelperAgent(agent)) continue;
+
+      if (!isBot && activeWorkspaces && agent.workspaceId && !activeWorkspaces.has(agent.workspaceId)) {
+        continue;
+      }
+
+      const rawWsTitle =
+        (agent.workspaceId ? activeWorkspaces?.get(agent.workspaceId) : undefined) ||
+        entry.project?.workspaceName?.trim() ||
+        entry.project?.projectName?.trim() ||
+        null;
+      const wsTitle = isBot && rawWsTitle?.toLowerCase() === "bot" ? null : rawWsTitle;
+      const agentTitle = agent.title?.trim() || wsTitle || agent.id.slice(0, 8);
+      const scheduleId = extractScheduleId(agent.labels);
+
+      if (botId === "primary" && !primaryReturnTarget) {
+        primaryReturnTarget = {
+          serverId: identity.serverId,
+          agentId: agent.id,
+          label: agentTitle,
+        };
+      }
+
+      const config = this.getConfig();
+      const project = classifyBusinessProject({
+        cwd: agent.cwd,
+        projectName: entry.project?.projectName,
+        workspaceTitle: wsTitle,
+        agentTitle,
+        botId,
+        rules: config.projectRules,
+        promptTitlePathMarkers: config.promptTitlePathMarkers,
+      });
+
+      const pendingApprovals = (agent.pendingPermissions ?? []).filter(
+        (req) => req.kind !== "question",
+      );
+      let approvalCount = 0;
+      for (const req of pendingApprovals) {
+        const rawInput =
+          req.input && typeof req.input === "object" && !Array.isArray(req.input)
+            ? (req.input as Record<string, unknown>)
+            : {};
+        const requestTitle = formatPermissionDisplayTitle(req as PermissionTitleLike);
+        const permissionItem: PermissionInboxItem = {
+          fingerprint: `perm:${identity.serverId}:${agent.id}:${req.id}`,
+          kind: "permission",
+          serverId: identity.serverId,
+          hostLabel: identity.hostLabel,
+          agentId: agent.id,
+          workspaceId: agent.workspaceId ?? null,
+          agentTitle,
+          workspaceTitle: wsTitle,
+          provider: agent.provider,
+          projectKey: project.key,
+          projectLabel: project.label,
+          projectOrder: project.order,
+          isBot,
+          scheduleId,
+          askedAt: agentActivityMs(agent) || nowMs,
+          requestId: req.id,
+          requestKind: req.kind,
+          requestName: req.name,
+          requestTitle,
+          description: req.description?.trim() || "",
+          inputPreview: formatPermissionInputPreview(requestTitle, rawInput),
+          rawInput,
+        };
+        items.push(permissionItem);
+        approvalCount += 1;
+      }
+
+      const pendingQuestions = (agent.pendingPermissions ?? []).filter(
+        (req) => req.kind === "question",
+      );
+      let nativeCount = 0;
+      for (const req of pendingQuestions) {
+        const nativeItem = buildNativeQuestionItem({
+          serverId: identity.serverId,
+          hostLabel: identity.hostLabel,
+          agentId: agent.id,
+          workspaceId: agent.workspaceId ?? null,
+          agentTitle,
+          workspaceTitle: wsTitle,
+          provider: agent.provider,
+          project,
+          isBot,
+          scheduleId,
+          askedAt: agentActivityMs(agent) || nowMs,
+          request: req,
+        });
+        if (nativeItem) {
+          items.push(nativeItem);
+          nativeCount += 1;
+        }
+      }
+
+      if (nativeCount === 0 && agent.status === "closed") {
+        const persisted = extractPersistedCodexAsyncQuestions({
+          serverId: identity.serverId,
+          hostLabel: identity.hostLabel,
+          agentId: agent.id,
+          workspaceId: agent.workspaceId ?? null,
+          agentTitle,
+          workspaceTitle: wsTitle,
+          provider: agent.provider,
+          project,
+          isBot,
+          scheduleId,
+          askedAt: agentActivityMs(agent) || nowMs,
+          persistence: (agent as ListedAgent & { persistence?: unknown }).persistence,
+        });
+        for (const nativeItem of persisted) {
+          items.push(nativeItem);
+          nativeCount += 1;
+        }
+      }
+
+      const activityAt = agentActivityMs(agent);
+      const pendingCard = parsePendingCardMetadata(meta?.[PENDING_CARD_METADATA_KEY]);
+      if (pendingCard) {
+        const cardCreatedMs = parseIsoMs(pendingCard.createdAt) || activityAt || nowMs;
+        const structuredItem: StructuredQuestionInboxItem = {
+          fingerprint: `card:${identity.serverId}:${agent.id}:${pendingCard.cardId}`,
+          kind: "structured-question",
+          serverId: identity.serverId,
+          hostLabel: identity.hostLabel,
+          agentId: agent.id,
+          workspaceId: agent.workspaceId ?? null,
+          agentTitle,
+          workspaceTitle: wsTitle,
+          provider: agent.provider,
+          projectKey: project.key,
+          projectLabel: project.label,
+          projectOrder: project.order,
+          isBot,
+          scheduleId,
+          askedAt: cardCreatedMs,
+          questions: pendingCard.questions,
+          precedingContext: pendingCard.context ?? "",
+          replyPromptSummary: pendingCard.summary ?? "",
+          cardId: pendingCard.cardId,
+          createdAtIso: pendingCard.createdAt,
+          cardData: pendingCard,
+        };
+        items.push(structuredItem);
+      }
+
+      if (nativeCount > 0 || approvalCount > 0) continue;
+      if (agent.status === "running" || agent.status === "initializing") continue;
+      if (activityAt > 0 && nowMs - activityAt > ACTIVE_WINDOW_MS) continue;
+
+      const autoResumeState = parseAutoResumeState(meta?.[AUTO_RESUME_METADATA_KEY]);
+      if (autoResumeState) continue;
+      const errorRetryState = parseErrorRetryState(meta?.[ERROR_RETRY_METADATA_KEY]);
+      if (errorRetryState) continue;
+
+      const errorDisposition = await classifyInboxError({
+        agent,
+        hostServerId: identity.serverId,
+        nowMs,
+        activeWindowMs: ACTIVE_WINDOW_MS,
+        knownWorkspaceByAgentId: workspaceByAgentId,
+        lookupParentWorkspaceId: async (parentId) =>
+          (await paseo.agents.ref(parentId).refresh())?.agent.workspaceId ?? null,
+      });
+      if (errorDisposition.kind === "suppressed_same_workspace_child") {
+        continue;
+      }
+      if (errorDisposition.kind === "surface") {
+        const error = errorDisposition.error;
+        const occurredAtIso = error.occurredAt ? new Date(error.occurredAt).toISOString() : "";
+        items.push({
+          fingerprint: `err:${identity.serverId}:${agent.id}:${occurredAtIso}:${fingerprintString(error.message)}`,
+          kind: "error",
+          serverId: identity.serverId,
+          hostLabel: identity.hostLabel,
+          agentId: agent.id,
+          workspaceId: agent.workspaceId ?? null,
+          agentTitle,
+          workspaceTitle: wsTitle,
+          provider: agent.provider,
+          projectKey: project.key,
+          projectLabel: project.label,
+          projectOrder: project.order,
+          isBot,
+          scheduleId,
+          askedAt: error.occurredAt,
+          errorMessage: error.message,
+          occurredAtIso,
+          turnId: error.turnId,
+          ...(error.retrySummary ? { retrySummary: error.retrySummary } : {}),
+        });
+        continue;
+      }
+
+      if (pendingCard) continue;
+      textCandidates.push({
+        agent,
+        agentTitle,
+        workspaceTitle: wsTitle,
+        projectName: entry.project?.projectName ?? null,
+        project,
+        isBot,
+        scheduleId,
+        listReadAtRaw: rawTimestampString(meta?.[READ_AT_METADATA_KEY]),
+        listDismissedAtRaw: rawTimestampString(meta?.[QUESTION_DISMISSED_AT_METADATA_KEY]),
+      });
+    }
+
+    const textResults = await runWithConcurrency(
+      textCandidates,
+      TIMELINE_CONCURRENCY,
+      async (candidate): Promise<InboxItem | null> => {
+        const {
+          agent,
+          agentTitle,
+          workspaceTitle,
+          projectName,
+          project,
+          isBot,
+          scheduleId,
+          listReadAtRaw,
+          listDismissedAtRaw,
+        } = candidate;
+        const knownSchedule = scheduleId ? scheduleMap.get(scheduleId) : undefined;
+        const cacheKey = `${identity.serverId}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${agentTitle}|${workspaceTitle ?? ""}`;
+        if (!bypassCache) {
+          const cached = this.scanCache.get(agent.id);
+          if (cached && cached.cacheKey === cacheKey) {
+            return cached.item
+              ? {
+                  ...cached.item,
+                  hostLabel: identity.hostLabel,
+                  isBot,
+                  scheduleId: cached.item.scheduleId ?? scheduleId,
+                }
+              : null;
+          }
+        }
+
+        const scanned = await this.scanAgentTail({
+          paseo,
+          identity,
+          nowMs,
+          scheduleMap,
+          agent,
+          agentTitle,
+          workspaceTitle,
+          projectName,
+          project,
+          isBot,
+          scheduleId,
+        });
+        if (scanned.cacheable) {
+          this.setCacheEntry(agent.id, { cacheKey, item: scanned.item });
+          this.markDiskDirty();
+        }
+        return scanned.item;
+      },
+    );
+
+    for (const item of textResults) {
+      if (item) items.push(item);
+    }
+
+    let pruned = false;
+    for (const cachedId of this.scanCache.keys()) {
+      if (!activeAgentIds.has(cachedId)) {
+        this.scanCache.delete(cachedId);
+        pruned = true;
+      }
+    }
+    if (pruned) this.markDiskDirty();
+
+    sortInboxItems(items);
+
+    const draft: HostInboxSnapshot = {
+      serverId: identity.serverId,
+      hostLabel: identity.hostLabel,
+      generatedAtMs: nowMs,
+      revision: this.revision,
+      items,
+      primaryReturnTarget,
+    };
+    const nextSignature = snapshotSignature(draft);
+    const changed = !this.currentSnapshot || nextSignature !== this.currentSignature;
+    if (changed) {
+      this.revision += 1;
+      this.currentSignature = nextSignature;
+      this.currentSnapshot = { ...draft, revision: this.revision };
+      for (const listener of this.listeners) {
+        listener(this.currentSnapshot);
+      }
+    } else {
+      this.currentSnapshot = { ...this.currentSnapshot!, generatedAtMs: nowMs };
+    }
+    return this.currentSnapshot;
+  }
+
+  private async scanAgentTail(params: {
+    paseo: ServerPaseo;
+    identity: HostIdentity;
+    nowMs: number;
+    scheduleMap: Map<string, ScheduleMetaEntry>;
+    agent: ListedAgent;
+    agentTitle: string;
+    workspaceTitle: string | null;
+    projectName: string | null;
+    project: ProjectClassification;
+    isBot: boolean;
+    scheduleId: string | null;
+  }): Promise<{ cacheable: boolean; item: InboxItem | null }> {
+    const {
+      paseo,
+      identity,
+      nowMs,
+      scheduleMap,
+      agent,
+      agentTitle,
+      workspaceTitle,
+      projectName,
+      project,
+      isBot,
+      scheduleId,
+    } = params;
+
+    try {
+      const handle = paseo.agents.ref(agent.id);
+      if (
+        agent.status === "closed" &&
+        agent.provider === "codex" &&
+        (agent as ListedAgent & { persistence?: unknown }).persistence === undefined
+      ) {
+        const refreshed = await handle.refresh().catch(() => null);
+        const fullAgent = refreshed?.agent;
+        if (fullAgent && !fullAgent.archivedAt) {
+          const liveReq = (fullAgent.pendingPermissions ?? []).find(
+            (req) => req.kind === "question",
+          );
+          if (liveReq) {
+            const liveNative = buildNativeQuestionItem({
+              serverId: identity.serverId,
+              hostLabel: identity.hostLabel,
+              agentId: agent.id,
+              workspaceId: agent.workspaceId ?? null,
+              agentTitle,
+              workspaceTitle,
+              provider: agent.provider,
+              project,
+              isBot,
+              scheduleId,
+              askedAt: agentActivityMs(agent) || nowMs,
+              request: liveReq,
+            });
+            if (liveNative) return { cacheable: true, item: liveNative };
+          }
+          const persisted = extractPersistedCodexAsyncQuestions({
+            serverId: identity.serverId,
+            hostLabel: identity.hostLabel,
+            agentId: agent.id,
+            workspaceId: agent.workspaceId ?? null,
+            agentTitle,
+            workspaceTitle,
+            provider: agent.provider,
+            project,
+            isBot,
+            scheduleId,
+            askedAt: agentActivityMs(agent) || nowMs,
+            persistence: (fullAgent as ListedAgent & { persistence?: unknown }).persistence,
+          });
+          if (persisted[0]) return { cacheable: true, item: persisted[0] };
+        }
+      }
+
+      const page = await handle.timeline.refetch({
+        direction: "tail",
+        limit: TAIL_LIMIT,
+        projection: "projected",
+        wholeTurns: false,
+      });
+      if (!page || page.error || page.gap || page.staleCursor || !Array.isArray(page.entries)) {
+        return { cacheable: false, item: null };
+      }
+      if (page.agent?.archivedAt || page.agent?.status === "running") {
+        return { cacheable: true, item: null };
+      }
+
+      let timelineRows = page.entries as unknown as ProjectedTimelineRow[];
+      if (
+        !hasAssistantMessage(timelineRows) &&
+        timelineRows.length >= TAIL_LIMIT &&
+        page.hasOlder &&
+        page.startCursor
+      ) {
+        const older = await handle.timeline
+          .refetch({
+            direction: "before",
+            cursor: page.startCursor,
+            limit: BACKFILL_LIMIT,
+            projection: "projected",
+            wholeTurns: false,
+          })
+          .catch(() => null);
+        if (older && !older.error && Array.isArray(older.entries) && older.entries.length > 0) {
+          timelineRows = [
+            ...(older.entries as unknown as ProjectedTimelineRow[]),
+            ...timelineRows,
+          ];
+        }
+      }
+
+      const latestReply = extractLatestAssistantReply(
+        timelineRows,
+        parseIsoMs(page.agent?.lastUserMessageAt ?? agent.lastUserMessageAt),
+      );
+      if (!latestReply) {
+        return { cacheable: true, item: null };
+      }
+
+      const effectiveScheduleId = scheduleId ?? extractScheduleId(page.agent?.labels);
+      const effectiveSchedule = effectiveScheduleId
+        ? scheduleMap.get(effectiveScheduleId)
+        : undefined;
+      const promptString = findFirstPromptText(timelineRows);
+
+      const parsedQuestion = parseReplyQuestions(latestReply.replyText);
+      if (parsedQuestion) {
+        const dismissedAtMs = readPersistedQuestionDismissedAtMs(
+          getAgentMetadata(page.agent as ListedAgent | undefined),
+          getAgentMetadata(agent),
+        );
+        if (isQuestionReplyDismissed(latestReply.repliedAtMs, dismissedAtMs)) {
+          return { cacheable: true, item: null };
+        }
+        const config = this.getConfig();
+        const resolvedTitle = effectiveScheduleId
+          ? resolveScheduledDisplayTitle({
+              rawTitle: agentTitle,
+              scheduleName: effectiveSchedule?.name,
+              promptTitlePathMarkers: config.promptTitlePathMarkers,
+            })
+          : agentTitle;
+        const resolvedWsTitle =
+          workspaceTitle && isTruncatedPromptTitle(workspaceTitle, config.promptTitlePathMarkers)
+            ? null
+            : workspaceTitle;
+        const resolvedProject = classifyBusinessProject({
+          cwd: agent.cwd,
+          projectName,
+          workspaceTitle: resolvedWsTitle,
+          agentTitle: resolvedTitle,
+          botId: extractBotId({ metadata: getAgentMetadata(agent), cwd: agent.cwd }),
+          promptText: promptString,
+          contentPreview: latestReply.replyText,
+          rules: config.projectRules,
+          promptTitlePathMarkers: config.promptTitlePathMarkers,
+        });
+        const item: TextQuestionInboxItem = {
+          fingerprint: `text:${identity.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(latestReply.replyText)}`,
+          kind: "text-question",
+          serverId: identity.serverId,
+          hostLabel: identity.hostLabel,
+          agentId: agent.id,
+          workspaceId: agent.workspaceId ?? null,
+          agentTitle: resolvedTitle,
+          workspaceTitle: resolvedWsTitle,
+          provider: agent.provider,
+          projectKey: resolvedProject.key,
+          projectLabel: resolvedProject.label,
+          projectOrder: resolvedProject.order,
+          isBot,
+          scheduleId: effectiveScheduleId,
+          askedAt: latestReply.repliedAtMs,
+          questions: parsedQuestion.questions,
+          precedingContext: parsedQuestion.precedingContext,
+          replyPromptSummary: parsedQuestion.replyPromptSummary,
+          replyText: latestReply.replyText,
+        };
+        return { cacheable: true, item };
+      }
+
+      if (
+        effectiveScheduleId &&
+        !effectiveSchedule?.archiveOnFinish &&
+        !isNoReplyText(latestReply.replyText)
+      ) {
+        const readAtMs = readPersistedReadAtMs(
+          getAgentMetadata(page.agent as ListedAgent | undefined),
+          getAgentMetadata(agent),
+        );
+        if (readAtMs > 0 && latestReply.repliedAtMs <= readAtMs + 1000) {
+          return { cacheable: true, item: null };
+        }
+
+        const blocks = parseReportBlocks(latestReply.replyText);
+        if (blocks.length > 0) {
+          const config = this.getConfig();
+          const resolvedTitle = resolveScheduledDisplayTitle({
+            rawTitle: agentTitle,
+            scheduleName: effectiveSchedule?.name,
+            blocks,
+            promptTitlePathMarkers: config.promptTitlePathMarkers,
+          });
+          const resolvedWsTitle =
+            workspaceTitle && isTruncatedPromptTitle(workspaceTitle, config.promptTitlePathMarkers)
+              ? null
+              : workspaceTitle;
+          const resolvedProject = classifyBusinessProject({
+            cwd: agent.cwd,
+            projectName,
+            workspaceTitle: resolvedWsTitle,
+            agentTitle: resolvedTitle,
+            botId: extractBotId({ metadata: getAgentMetadata(agent), cwd: agent.cwd }),
+            promptText: promptString,
+            contentPreview: latestReply.replyText,
+            rules: config.projectRules,
+            promptTitlePathMarkers: config.promptTitlePathMarkers,
+          });
+          const reportItem: ReportInboxItem = {
+            fingerprint: `report:${identity.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(latestReply.replyText)}`,
+            kind: "report",
+            serverId: identity.serverId,
+            hostLabel: identity.hostLabel,
+            agentId: agent.id,
+            workspaceId: agent.workspaceId ?? null,
+            agentTitle: resolvedTitle,
+            workspaceTitle: resolvedWsTitle,
+            provider: agent.provider,
+            projectKey: resolvedProject.key,
+            projectLabel: resolvedProject.label,
+            projectOrder: resolvedProject.order,
+            isBot,
+            scheduleId: effectiveScheduleId,
+            askedAt: latestReply.repliedAtMs,
+            replyText: latestReply.replyText,
+            summary: summarizeReport(blocks, latestReply.replyText),
+            blocks,
+            lastReplyAtIso: latestReply.repliedAtIso,
+          };
+          return { cacheable: true, item: reportItem };
+        }
+      }
+
+      return { cacheable: true, item: null };
+    } catch {
+      return { cacheable: false, item: null };
+    }
+  }
+}
