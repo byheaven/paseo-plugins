@@ -1,44 +1,10 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import {
-  idleCompactEventsSub,
-  type StatusSnapshot,
-} from "./shared/config";
 import { createDashboardScreen } from "./client/dashboard-screen";
-import { createCacheStatusPill, type SnapshotStore } from "./client/pill";
+import { createCacheStatusPill } from "./client/pill";
 import { createAgentCompactPopover } from "./client/popover";
 import { connectIdleCompactHostBridge } from "./client/rpc-bridge";
 import { createIdleCompactSettings } from "./client/settings-screen";
-
-function createSnapshotStore(client: PluginClientContext): {
-  store: SnapshotStore;
-  dispose: () => void;
-} {
-  let latest: StatusSnapshot | null = null;
-  const listeners = new Set<() => void>();
-
-  const sub = client.subscribe(idleCompactEventsSub, {}, (snapshot) => {
-    latest = snapshot;
-    for (const listener of listeners) {
-      listener();
-    }
-  });
-
-  return {
-    store: {
-      getSnapshot: () => latest,
-      subscribe: (listener) => {
-        listeners.add(listener);
-        return () => {
-          listeners.delete(listener);
-        };
-      },
-    },
-    dispose: () => {
-      sub.release();
-      listeners.clear();
-    },
-  };
-}
+import { createSnapshotStore } from "./client/snapshot-store";
 
 export default function contribute(client: PluginClientContext) {
   const disconnectBridge = connectIdleCompactHostBridge(client);
@@ -49,6 +15,7 @@ export default function contribute(client: PluginClientContext) {
 
   const PopoverContent = createAgentCompactPopover({
     openSettings,
+    store,
   });
 
   const CacheStatusPill = createCacheStatusPill(store, PopoverContent);

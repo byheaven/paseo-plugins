@@ -22,12 +22,15 @@ function normalizeEngine(provider: string): EngineKind | null {
 
 export interface CacheSnapshotLike {
   provider: string;
+  status?: string | null;
   cwd?: string | null;
+  createdAt?: string | null;
   updatedAt?: string | null;
   lastUserMessageAt?: string | null;
   lastUsage?: {
     inputTokens?: number;
     cachedInputTokens?: number;
+    contextWindowUsedTokens?: number;
   } | null;
   runtimeInfo?: {
     sessionId?: string | null;
@@ -1235,10 +1238,23 @@ export async function observeSessionCacheStatus(
   const homeDir = options.homeDir ?? os.homedir();
   const engine = normalizeEngine(snap.provider);
   const fallbackHit = computeUsageHitPercent(snap.lastUsage, snap.sessionMetrics, snap.provider);
+  const createdAtMs = parseIsoMs(snap.createdAt);
+  const updatedAtMs = parseIsoMs(snap.updatedAt);
+  const hasUsageEvidence =
+    fallbackHit !== null ||
+    (toNonNegativeNumber(snap.lastUsage?.contextWindowUsedTokens) ?? 0) > 0 ||
+    (toNonNegativeNumber(snap.lastUsage?.inputTokens) ?? 0) > 0;
+  const looksUnturned =
+    !options.fallbackLastCallAtMs &&
+    !parseIsoMs(snap.lastUserMessageAt) &&
+    !hasUsageEvidence &&
+    snap.status !== "closed" &&
+    createdAtMs !== null &&
+    (updatedAtMs === null || Math.abs(updatedAtMs - createdAtMs) <= 2_000);
   const fallbackAt =
     options.fallbackLastCallAtMs ??
     parseIsoMs(snap.lastUserMessageAt) ??
-    parseIsoMs(snap.updatedAt);
+    (looksUnturned ? null : updatedAtMs);
 
   if (engine === "antigravity") {
     const sessionId = extractAntigravitySessionId(snap);

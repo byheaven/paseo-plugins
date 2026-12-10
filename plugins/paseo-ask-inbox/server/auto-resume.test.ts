@@ -1370,3 +1370,32 @@ test("plugin and manual /compact turns do not retire an active quota-wait or del
     await hDelegated.cleanup();
   }
 });
+
+test("idle runtime close on a persisted session keeps an active quota-wait alive and resumes on schedule", async () => {
+  const h = createHarness({
+    agent: { persistence: { sessionId: "persisted-quota-1" } },
+    reports: [AGY_5H_EXHAUSTED_REPORT],
+  });
+  try {
+    const job = await firstWait(h);
+    // Simulate Paseo 60-minute idle-runtime-cleanup closing the live process without archiving.
+    h.agentState.status = "closed";
+    h.setClock(NOW_MS + 65 * 60_000);
+    await h.coordinator.onAgentEnded(h.agentState as never, h.paseo);
+    assert.equal(h.coordinator.snapshot().entries.length, 1);
+    assert.equal(h.coordinator.snapshot().entries[0]?.state.jobId, job.jobId);
+
+    h.setClock(Date.parse(job.dueAt) + 1);
+    h.setReports([
+      {
+        ...AGY_5H_EXHAUSTED_REPORT,
+        windows: AGY_5H_EXHAUSTED_REPORT.windows.map((w) => ({ ...w, remainingPct: 100, usedPct: 0 })),
+      },
+    ]);
+    await h.coordinator.tick(h.paseo);
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.coordinator.snapshot().entries[0]?.state.status, "resuming");
+  } finally {
+    await h.cleanup();
+  }
+});

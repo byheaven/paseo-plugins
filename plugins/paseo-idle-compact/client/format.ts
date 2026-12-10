@@ -35,6 +35,21 @@ export interface PillPresentation {
   tone: PillTone;
 }
 
+export interface LiveAgentPillFallback {
+  readonly provider: string;
+  readonly status: string;
+  readonly background?: boolean;
+  readonly createdAt?: string | null;
+  readonly updatedAt?: string | null;
+  readonly lastActivityAt?: string | null;
+}
+
+function parseIsoMs(value?: string | null): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 export function engineDisplayName(engineOrProvider: string): string {
   const engine = normalizeEngine(engineOrProvider);
   switch (engine) {
@@ -378,6 +393,7 @@ export function buildPillPresentation(
   config: IdleCompactConfig,
   nowMs: number,
   liveIsRunning?: boolean,
+  liveFallbackActivityMs?: number | null,
 ): PillPresentation | null {
   if (normalizeEngine(entry.provider) === null) return null;
 
@@ -438,7 +454,21 @@ export function buildPillPresentation(
   }
 
   if (hitPercent === null && lastCallAtMs === null) {
-    return null;
+    const fallbackIdleMs =
+      entry.turnId !== null ? entry.completedAtMs : (liveFallbackActivityMs ?? null);
+    if (fallbackIdleMs !== null) {
+      const idleText = formatIdleDuration(fallbackIdleMs, nowMs);
+      return {
+        label: `-- · ${idleText}`,
+        tooltip: buildPillTooltip(entry, config, nowMs, false, fallbackIdleMs),
+        tone: "cold",
+      };
+    }
+    return {
+      label: "待首轮",
+      tooltip: `${tooltip} · 完成首轮后记录缓存命中`,
+      tone: "cold",
+    };
   }
 
   const idleText = lastCallAtMs !== null ? formatIdleDuration(lastCallAtMs, nowMs) : null;
@@ -453,6 +483,64 @@ export function buildPillPresentation(
     label,
     tooltip,
     tone: classifyIdleTone(entry.cacheStatus, lastCallAtMs, idleMinutes, nowMs),
+  };
+}
+
+export function resolvePillPresentation(params: {
+  entry: TrackedSession | null;
+  liveAgent: LiveAgentPillFallback | null;
+  config: IdleCompactConfig;
+  nowMs: number;
+}): PillPresentation | null {
+  const { entry, liveAgent, config, nowMs } = params;
+  const liveIsRunning = liveAgent ? liveAgent.status === "running" : undefined;
+  const activityMs = liveAgent
+    ? parseIsoMs(liveAgent.lastActivityAt) ?? parseIsoMs(liveAgent.updatedAt)
+    : null;
+  const createdMs = liveAgent ? parseIsoMs(liveAgent.createdAt) : null;
+  const hasPriorLiveActivity =
+    liveAgent !== null &&
+    (liveAgent.status === "closed" ||
+      (activityMs !== null && (createdMs === null || activityMs - createdMs > 2_000)));
+
+  if (entry) {
+    return buildPillPresentation(
+      entry,
+      config,
+      nowMs,
+      liveIsRunning,
+      hasPriorLiveActivity ? activityMs : null,
+    );
+  }
+
+  if (!liveAgent || liveAgent.background || normalizeEngine(liveAgent.provider) === null) {
+    return null;
+  }
+
+  if (liveAgent.status === "running") {
+    return {
+      label: "运行中",
+      tooltip: "本轮运行中 · 正在同步缓存状态",
+      tone: "running",
+    };
+  }
+
+  if (!config.showPillBelowThreshold) {
+    return null;
+  }
+
+  if (hasPriorLiveActivity && activityMs !== null) {
+    return {
+      label: `-- · ${formatIdleDuration(activityMs, nowMs)}`,
+      tooltip: `已闲置 ${formatIdleDuration(activityMs, nowMs)} · 正在同步缓存状态，点击可查看或手动压缩`,
+      tone: "cold",
+    };
+  }
+
+  return {
+    label: "待首轮",
+    tooltip: "新建会话 · 完成首轮后记录缓存命中，点击可预设自动压缩",
+    tone: "cold",
   };
 }
 

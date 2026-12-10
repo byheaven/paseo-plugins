@@ -21,8 +21,15 @@ export function agentModel(agent: ResumeAgent): string | null {
   return agent.model ?? agent.runtimeInfo?.model ?? null;
 }
 
+export function isResumableClosedSession(agent: ResumeAgent): boolean {
+  if (agent.status !== "closed" || Boolean(agent.archivedAt)) return false;
+  const sessionId = agent.persistence?.sessionId;
+  return typeof sessionId === "string" && sessionId.trim().length > 0;
+}
+
 export function isEnded(agent: ResumeAgent): boolean {
-  return agent.status === "closed" || Boolean(agent.archivedAt);
+  if (Boolean(agent.archivedAt)) return true;
+  return agent.status === "closed" && !isResumableClosedSession(agent);
 }
 
 export function dismissedStop(agent: ResumeAgent) {

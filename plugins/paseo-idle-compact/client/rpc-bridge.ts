@@ -43,9 +43,17 @@ function notifyBridgeChange(): void {
   }
 }
 
-export function connectIdleCompactHostBridge(client: PluginClientContext): () => void {
+const HOST_REGISTER_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
+
+export function connectIdleCompactHostBridge(
+  client: PluginClientContext,
+  options: { backoffMs?: readonly number[] } = {},
+): () => void {
+  const backoff = options.backoffMs ?? HOST_REGISTER_BACKOFF_MS;
   let hostId: string | null = null;
   let disposed = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let attempt = 0;
 
   const register = (id: string, label: string) => {
     if (disposed) return;
@@ -59,17 +67,41 @@ export function connectIdleCompactHostBridge(client: PluginClientContext): () =>
     notifyBridgeChange();
   };
 
-  void client.paseo.hosts
-    .list()
-    .then(({ self }) => {
-      if (self?.serverId) {
-        register(self.serverId, self.label || self.serverId);
-      }
-    })
-    .catch(() => undefined);
+  const scheduleRetry = () => {
+    if (disposed || hostId !== null || retryTimer !== null) return;
+    const delay = backoff[Math.min(attempt, backoff.length - 1)] ?? 15_000;
+    attempt += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      probeHost();
+    }, delay);
+  };
+
+  const probeHost = () => {
+    if (disposed || hostId !== null) return;
+    void client.paseo.hosts
+      .list()
+      .then(({ self }) => {
+        if (disposed) return;
+        if (self?.serverId) {
+          register(self.serverId, self.label || self.serverId);
+          return;
+        }
+        scheduleRetry();
+      })
+      .catch(() => {
+        scheduleRetry();
+      });
+  };
+
+  probeHost();
 
   return () => {
     disposed = true;
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (hostId) {
       sharedState.hosts.delete(hostId);
       notifyBridgeChange();

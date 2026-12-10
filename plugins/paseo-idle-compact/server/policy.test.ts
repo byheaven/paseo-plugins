@@ -13,6 +13,7 @@ import {
   describeCacheStatus,
   formatElapsedShort,
   formatPillLabel,
+  resolvePillPresentation,
 } from "../client/format.ts";
 import { aggregateHostDashboards } from "../client/aggregate.ts";
 import {
@@ -484,11 +485,121 @@ test("formats compact cache-hit and idle-duration pills across states and read-o
   );
   assert.equal(
     formatPillLabel(
-      makeTracked({ usedTokens: 0, cacheStatus: null }),
+      makeTracked({ usedTokens: 0, cacheStatus: null, completedAtMs: now - 12 * 60_000 }),
       defaultConfig,
       now,
     ),
+    "-- · 12m",
+  );
+  assert.equal(
+    formatPillLabel(
+      makeTracked({ turnId: null, usedTokens: 0, cacheStatus: null }),
+      defaultConfig,
+      now,
+    ),
+    "待首轮",
+  );
+
+  // Client-first zero-disappearance fallback when server snapshot is absent or reconnecting.
+  assert.equal(
+    resolvePillPresentation({
+      entry: null,
+      liveAgent: {
+        provider: "better-paseo-antigravity",
+        status: "idle",
+        background: false,
+        createdAt: new Date(now - 500).toISOString(),
+        updatedAt: new Date(now - 500).toISOString(),
+        lastActivityAt: new Date(now - 500).toISOString(),
+      },
+      config: defaultConfig,
+      nowMs: now,
+    })?.label,
+    "待首轮",
+  );
+  assert.equal(
+    resolvePillPresentation({
+      entry: null,
+      liveAgent: {
+        provider: "claude",
+        status: "running",
+        background: false,
+        createdAt: new Date(now - 60_000).toISOString(),
+        updatedAt: new Date(now).toISOString(),
+        lastActivityAt: new Date(now).toISOString(),
+      },
+      config: defaultConfig,
+      nowMs: now,
+    })?.label,
+    "运行中",
+  );
+  assert.equal(
+    resolvePillPresentation({
+      entry: null,
+      liveAgent: {
+        provider: "better-paseo-antigravity",
+        status: "closed",
+        background: false,
+        createdAt: new Date(now - 90 * 60_000).toISOString(),
+        updatedAt: new Date(now - 15 * 60_000).toISOString(),
+        lastActivityAt: new Date(now - 15 * 60_000).toISOString(),
+      },
+      config: defaultConfig,
+      nowMs: now,
+    })?.label,
+    "-- · 15m",
+  );
+  assert.equal(
+    resolvePillPresentation({
+      entry: null,
+      liveAgent: {
+        provider: "pi/openai/gpt-6.2-astra",
+        status: "idle",
+        background: false,
+      },
+      config: defaultConfig,
+      nowMs: now,
+    }),
     null,
+  );
+  assert.equal(
+    resolvePillPresentation({
+      entry: null,
+      liveAgent: {
+        provider: "claude",
+        status: "idle",
+        background: true,
+      },
+      config: defaultConfig,
+      nowMs: now,
+    }),
+    null,
+  );
+  assert.equal(
+    resolvePillPresentation({
+      entry: null,
+      liveAgent: {
+        provider: "claude",
+        status: "idle",
+        background: false,
+      },
+      config: { ...defaultConfig, showPillBelowThreshold: false },
+      nowMs: now,
+    }),
+    null,
+  );
+  assert.equal(
+    resolvePillPresentation({
+      entry: null,
+      liveAgent: {
+        provider: "claude",
+        status: "running",
+        background: false,
+      },
+      config: { ...defaultConfig, showPillBelowThreshold: false },
+      nowMs: now,
+    })?.label,
+    "运行中",
   );
 
   const multiStepView = describeCacheStatus(
