@@ -202,7 +202,9 @@ export type HostDashboardSnapshot = z.output<typeof hostDashboardSchema>;
 
 export const idleCompactStatusRpc = defineRpc({
   name: "idle-compact.status",
-  input: z.object({}),
+  input: z.object({
+    agentId: z.string().optional(),
+  }),
   output: statusSnapshotSchema,
 });
 

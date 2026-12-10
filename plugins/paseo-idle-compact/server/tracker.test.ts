@@ -23,6 +23,7 @@ interface FakeAgentState {
   activeTurn: { turnId: string } | null;
   status: string;
   usedTokens: number;
+  persistenceSessionId?: string | null;
   metadata: Record<string, unknown>;
   labels: Record<string, string>;
   tailEntries: Array<{
@@ -72,8 +73,9 @@ function createFakePaseo(agents: Map<string, FakeAgentState>): PaseoApi {
             status: a.status,
             metadata: a.metadata,
             labels: a.labels,
-            lastUsage: { contextWindowUsedTokens: a.usedTokens },
+            lastUsage: a.usedTokens > 0 ? { contextWindowUsedTokens: a.usedTokens } : null,
             runtimeInfo: { model: a.model },
+            persistence: a.persistenceSessionId ? { sessionId: a.persistenceSessionId } : null,
             updatedAt: new Date().toISOString(),
           };
         };
@@ -387,4 +389,225 @@ test("coalesces concurrent hydrateAgents calls and respects cooldown between rec
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("retains Bot chats in background workspaces during hydration while excluding background helper agents", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-bg-ws-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger, async () => []);
+    const bot = makeBotAgent("bot-primary", "better-paseo-antigravity");
+    bot.usedTokens = 120_000;
+    const helper = makeBotAgent("bot-helper", "claude");
+    helper.background = true;
+    const task = makeBotAgent("normal-task", "claude");
+    task.cwd = "/Users/demo/project";
+    task.metadata = {};
+
+    const listInputs: Array<Record<string, unknown>> = [];
+    const fakePaseo = {
+      agents: {
+        ref() {
+          throw new Error("unexpected ref");
+        },
+        async list(input: { includeBackground?: boolean }) {
+          listInputs.push(input as Record<string, unknown>);
+          // Simulate Paseo 0.20.3 directory.js admits(): background workspaces only appear when includeBackground is true.
+          const visible = input.includeBackground ? [bot, helper, task] : [task];
+          return {
+            entries: visible.map((a) => ({
+              agent: {
+                id: a.id,
+                workspaceId: a.workspaceId,
+                parentAgentId: a.parentAgentId,
+                title: a.title,
+                provider: a.provider,
+                model: a.model,
+                cwd: a.cwd,
+                background: a.background,
+                archivedAt: a.archivedAt,
+                activeTurn: a.activeTurn,
+                status: a.status,
+                metadata: a.metadata,
+                labels: a.labels,
+                lastUsage: { contextWindowUsedTokens: a.usedTokens },
+                runtimeInfo: { model: a.model },
+                updatedAt: new Date().toISOString(),
+              },
+            })),
+            pageInfo: { nextCursor: null },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    await tracker.hydrateAgents(fakePaseo, { force: true });
+    assert.equal(listInputs[0]?.includeBackground, true);
+    const trackedIds = tracker.snapshot().tracked.map((t) => t.agentId).sort();
+    assert.deepEqual(trackedIds, ["bot-primary", "normal-task"]);
+    assert.equal(
+      tracker.snapshot().tracked.find((t) => t.agentId === "bot-primary")?.sessionKind,
+      "bot",
+    );
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("keeps persisted sessions and scheduled timers across idle runtime close, while removing archived or deleted agents", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-close-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger, async () => []);
+    const bot = makeBotAgent("bot-hibernated", "better-paseo-antigravity");
+    bot.persistenceSessionId = "persisted-sess-1";
+    const agents = new Map([[bot.id, bot]]);
+    const paseo = createFakePaseo(agents);
+
+    await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, "turn-1", paseo);
+    assert.equal(tracker.snapshot().tracked[0]?.state, "scheduled");
+    assert.equal(tracker.snapshot().tracked[0]?.usedTokens, 320_000);
+
+    // Paseo 60m idle-runtime-cleanup closes the live process without archiving the chat.
+    bot.status = "closed";
+    bot.usedTokens = 0;
+    await tracker.onAgentClosed(bot.id, paseo);
+    assert.equal(tracker.snapshot().tracked.length, 1);
+    assert.equal(tracker.snapshot().tracked[0]?.state, "scheduled");
+    assert.equal(tracker.snapshot().tracked[0]?.usedTokens, 320_000);
+
+    // Subsequent hydration preserves previously known usedTokens even though closed snapshot omits lastUsage.
+    const listPaseo = {
+      ...paseo,
+      agents: {
+        ...paseo.agents,
+        async list() {
+          const snap = await paseo.agents.ref(bot.id).refresh();
+          return {
+            entries: snap ? [{ agent: snap.agent }] : [],
+            pageInfo: { nextCursor: null },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+    await tracker.hydrateAgents(listPaseo, { force: true });
+    assert.equal(tracker.snapshot().tracked.length, 1);
+    assert.equal(tracker.snapshot().tracked[0]?.usedTokens, 320_000);
+
+    // Archiving removes the session from tracking.
+    bot.archivedAt = new Date().toISOString();
+    await tracker.onAgentClosed(bot.id, paseo);
+    assert.equal(tracker.snapshot().tracked.length, 0);
+
+    // Newly created sessions enter tracked immediately and hard-deleted agents are cleaned on close.
+    const fresh = makeBotAgent("fresh-session", "claude");
+    fresh.usedTokens = 0;
+    tracker.onAgentCreated(hookAgent(fresh));
+    assert.equal(tracker.snapshot().tracked.length, 1);
+    assert.equal(tracker.snapshot().tracked[0]?.agentId, "fresh-session");
+    await tracker.onAgentClosed("fresh-session", paseo);
+    assert.equal(tracker.snapshot().tracked.length, 0);
+
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("restores recent compacted state from ledger on reload and reacts to directory watch events", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-reload-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const nowMs = Date.now();
+    const ledger = new CompactionLedger(ledgerPath);
+    await ledger.recordAttempt({
+      atMs: nowMs,
+      agentId: "bot-compacted",
+      title: "Bot",
+      engine: "antigravity",
+      provider: "better-paseo-antigravity",
+      model: "gemini-4-neon",
+      trigger: "auto",
+      outcome: "compacted",
+      preTokens: 310_000,
+    });
+
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger, async () => []);
+    const bot = makeBotAgent("bot-compacted", "better-paseo-antigravity");
+    bot.usedTokens = 14_000;
+    const agents = new Map([[bot.id, bot]]);
+    let watchCb: ((update: { kind: "upsert"; agent: unknown } | { kind: "remove"; agentId: string }) => void) | null = null;
+    const basePaseo = createFakePaseo(agents);
+    const watchPaseo = {
+      agents: {
+        ...basePaseo.agents,
+        async list() {
+          const snap = await basePaseo.agents.ref(bot.id).refresh();
+          return {
+            entries: snap ? [{ agent: snap.agent }] : [],
+            pageInfo: { nextCursor: null },
+            subscription: {
+              async release() {},
+            },
+          };
+        },
+        subscribe(cb: typeof watchCb) {
+          watchCb = cb;
+          return () => {
+            watchCb = null;
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    await tracker.ensureWatchingAgents(watchPaseo);
+    await tracker.ensureAgent(bot.id, watchPaseo);
+    assert.equal(tracker.snapshot().tracked[0]?.state, "compacted");
+    assert.equal(tracker.snapshot().tracked[0]?.compactedAtMs, nowMs);
+
+    assert.ok(watchCb);
+    watchCb({ kind: "remove", agentId: bot.id });
+    assert.equal(tracker.snapshot().tracked.length, 0);
+
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("evaluateEntry preserves last known usedTokens when idle-closed persisted session omits lastUsage", async () => {
+  const tracker = new IdleCompactTracker(
+    createFakeSettings({ antigravityIdleMinutes: 1, tokenThreshold: 200_000 }),
+    new CompactionLedger(path.join(os.tmpdir(), `idle-compact-closed-eval-${Date.now()}.json`)),
+    async () => [],
+  );
+  const bot = makeBotAgent("bot-closed-eval", "better-paseo-antigravity");
+  bot.usedTokens = 260_000;
+  bot.persistenceSessionId = "persisted-eval-1";
+  bot.tailEntries = [
+    { turnId: "turn-pre-close", item: { type: "user_message", text: "status check" } },
+    { turnId: "turn-pre-close", item: { type: "assistant_message", text: "ok" } },
+  ];
+  const agents = new Map([[bot.id, bot]]);
+  const paseo = createFakePaseo(agents);
+
+  await tracker.onTurnCompleted(bot, "turn-pre-close", paseo);
+  assert.equal(tracker.snapshot().tracked[0]?.state, "scheduled");
+
+  bot.status = "closed";
+  bot.usedTokens = 0;
+  await tracker.onAgentClosed(bot.id, paseo);
+  assert.equal(tracker.snapshot().tracked[0]?.state, "scheduled");
+
+  const entry = (tracker as unknown as { tracked: Map<string, { completedAtMs: number }> }).tracked.get(bot.id)!;
+  entry.completedAtMs = Date.now() - 120_000;
+
+  const triggered = await tracker.evaluateEntry(bot.id, paseo);
+  assert.equal(triggered, true);
+  assert.equal(bot.sentCommands.length, 1);
+  assert.equal(bot.sentCommands[0]?.text, "/compact");
+  tracker.dispose();
 });

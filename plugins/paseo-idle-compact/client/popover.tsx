@@ -28,9 +28,11 @@ import {
   formatTokensShort,
   idleMinutesFor,
 } from "./format";
+import type { SnapshotStore } from "./snapshot-store";
 
 export interface PopoverNavCallbacks {
   openSettings(): void;
+  store?: SnapshotStore;
 }
 
 type ThemeColors = PluginComposerPillPopoverProps["theme"]["colors"];
@@ -123,7 +125,11 @@ function describeStatus(
   }
   const hit = cache?.hitPercent ?? null;
   const lastCall = cache?.lastCallAtMs ?? null;
-  if (hit === null && lastCall === null) return { label: "监测中", tone: "muted" };
+  if (hit === null && lastCall === null) {
+    return entry.turnId === null && entry.usedTokens === 0
+      ? { label: "待首轮", tone: "muted" }
+      : { label: "监测中", tone: "muted" };
+  }
   const windowMin = idleMinutes !== null && idleMinutes > 0 ? idleMinutes : 30;
   const idleMin = lastCall !== null ? (nowMs - lastCall) / 60_000 : 0;
   if (idleMin >= windowMin) return { label: "可能已冷", tone: "muted" };
@@ -324,7 +330,13 @@ export function createAgentCompactPopover(nav: PopoverNavCallbacks) {
 
     const statusQuery = useQuery({
       queryKey: ["paseo-idle-compact", "popover", agentId],
-      queryFn: () => fetchStatus({}),
+      queryFn: async () => {
+        const snap = await fetchStatus({ agentId });
+        nav.store?.applySnapshot(snap);
+        return snap;
+      },
+      initialData: () => nav.store?.getSnapshot() ?? undefined,
+      initialDataUpdatedAt: 0,
       refetchInterval: 15_000,
     });
 
@@ -366,7 +378,7 @@ export function createAgentCompactPopover(nav: PopoverNavCallbacks) {
     const data = statusQuery.data;
     const entry = data?.tracked.find((item) => item.agentId === agentId);
     const config = data?.config;
-    const skew = data ? data.nowMs - statusQuery.dataUpdatedAt : 0;
+    const skew = data && statusQuery.dataUpdatedAt > 0 ? data.nowMs - statusQuery.dataUpdatedAt : 0;
     const nowMs = clientNow + skew;
     const isRunning = liveStatus !== null ? liveStatus === "running" : (entry?.isRunning ?? false);
     const idleMinutes = entry && config ? idleMinutesFor(entry.provider, config) : null;

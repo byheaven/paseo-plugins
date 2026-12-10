@@ -7,14 +7,17 @@ import {
   type PluginIconProps,
 } from "@getpaseo/plugin/client";
 import { ComposerPill } from "@getpaseo/plugin/client/ui";
-import type { StatusSnapshot } from "../shared/config";
-import { buildPillPresentation, type PillTone } from "./format";
+import {
+  idleCompactSettings,
+  normalizeEngine,
+  type IdleCompactConfig,
+} from "../shared/config";
+import { resolvePillPresentation, type PillTone } from "./format";
+import type { SnapshotStore } from "./snapshot-store";
 
-export interface SnapshotStore {
-  getSnapshot(): StatusSnapshot | null;
-  subscribe(listener: () => void): () => void;
-}
+export type { SnapshotStore } from "./snapshot-store";
 
+const DEFAULT_PILL_CONFIG: IdleCompactConfig = idleCompactSettings.schema.parse({});
 const TICK_INTERVAL_MS = 30_000;
 
 function useClockTick30s(): number {
@@ -162,7 +165,7 @@ export function createCacheStatusPill(
 ) {
   return function CacheStatusPill({ agentId, theme, openPopover }: PluginComposerPillItemProps) {
     const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-    const liveStatus = useAgent(agentId, (agent) => agent.status);
+    const liveAgent = useAgent(agentId);
     const nowMs = useClockTick30s();
 
     const entry = useMemo(
@@ -170,11 +173,29 @@ export function createCacheStatusPill(
       [snapshot, agentId],
     );
 
-    const liveIsRunning = liveStatus !== null ? liveStatus === "running" : undefined;
-    const presentation = useMemo(() => {
-      if (!entry || !snapshot) return null;
-      return buildPillPresentation(entry, snapshot.config, nowMs, liveIsRunning);
-    }, [entry, snapshot, nowMs, liveIsRunning]);
+    const missingSupportedEntry =
+      !entry &&
+      liveAgent !== null &&
+      !liveAgent.background &&
+      normalizeEngine(liveAgent.provider) !== null;
+
+    useEffect(() => {
+      if (missingSupportedEntry) {
+        store.requestSession(agentId);
+      }
+    }, [missingSupportedEntry, agentId]);
+
+    const config = snapshot?.config ?? DEFAULT_PILL_CONFIG;
+    const presentation = useMemo(
+      () =>
+        resolvePillPresentation({
+          entry,
+          liveAgent,
+          config,
+          nowMs,
+        }),
+      [entry, liveAgent, config, nowMs],
+    );
 
     const tone = presentation?.tone ?? "cold";
     const icon = useMemo(

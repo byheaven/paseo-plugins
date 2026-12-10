@@ -28,15 +28,23 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+    tracker.rememberPaseo(paseo);
+    tracker.onAgentCreated(agent);
+    void tracker.ensureWatchingAgents(paseo);
+  });
+
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
     tracker.rememberPaseo(paseo);
     tracker.onTurnStarted(agent);
+    void tracker.ensureWatchingAgents(paseo);
   });
 
   const stopTurnAfter = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
       tracker.rememberPaseo(paseo);
+      void tracker.ensureWatchingAgents(paseo);
       await tracker.onTurnEnded(agent, outcome, turnId, paseo);
     },
   );
@@ -45,11 +53,20 @@ export default function contribute(server: PluginServerContext) {
     tracker.cancelAgent(agent.id, true);
   });
 
-  const stopClose = server.addHook("agent.close.after", async ({ agent }) => {
-    tracker.cancelAgent(agent.id, true);
+  const stopWorkspaceArchive = server.addHook("workspace.archive.after", async ({ workspace }) => {
+    tracker.cancelWorkspace(workspace.id);
   });
 
-  server.handle(idleCompactStatusRpc, async (_input, { paseo }) => {
+  const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
+    tracker.rememberPaseo(paseo);
+    await tracker.onAgentClosed(agent.id, paseo);
+  });
+
+  server.handle(idleCompactStatusRpc, async ({ agentId }, { paseo }) => {
+    void tracker.ensureWatchingAgents(paseo);
+    if (agentId) {
+      await tracker.ensureAgent(agentId, paseo);
+    }
     await tracker.hydrateAgents(paseo);
     return tracker.snapshot();
   });
@@ -59,16 +76,19 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(idleCompactEventsSub, async (_input, { paseo, push, signal }) => {
-    if (tracker.isHydrated()) {
-      await push(tracker.snapshot());
-      void tracker.hydrateAgents(paseo);
-    } else {
-      await tracker.hydrateAgents(paseo);
-      await push(tracker.snapshot());
-    }
+    void tracker.ensureWatchingAgents(paseo);
+    const safePush = async (snapshot: ReturnType<typeof tracker.snapshot>) => {
+      if (signal.aborted) return;
+      await push(snapshot).catch(() => {});
+    };
     const unsubscribe = tracker.subscribe((snapshot) => {
-      void push(snapshot);
+      void safePush(snapshot);
     });
+    const current = tracker.snapshot();
+    if (tracker.isHydrated() || current.tracked.length > 0) {
+      await safePush(current);
+    }
+    void tracker.hydrateAgents(paseo);
     await new Promise<void>((resolve) => {
       if (signal.aborted) {
         resolve();
@@ -98,9 +118,11 @@ export default function contribute(server: PluginServerContext) {
   return () => {
     clearTimeout(warmupTimer);
     stopSettings();
+    stopCreateAfter();
     stopTurnBefore();
     stopTurnAfter();
     stopArchive();
+    stopWorkspaceArchive();
     stopClose();
     tracker.dispose();
   };
