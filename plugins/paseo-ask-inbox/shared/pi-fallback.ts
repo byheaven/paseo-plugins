@@ -1,0 +1,200 @@
+import { z } from "zod";
+import {
+  detectRateLimitStop,
+  evaluateUsageReadiness,
+  type NormalizedUsageReport,
+} from "./auto-resume";
+
+export const PI_FALLBACK_METADATA_KEY = "ask-inbox.piFallback";
+export const PI_FALLBACK_MESSAGE_PREFIX = "ask-inbox:pi-fallback:";
+export const PI_FALLBACK_COOLDOWN_MS = 5 * 60_000;
+
+export type PiFallbackReason = "oauth_expired" | "quota_exhausted";
+
+export const piFallbackRecordSchema = z.object({
+  at: z.string().min(1).max(64),
+  turnId: z.string().max(128).nullable(),
+  reason: z.enum(["oauth_expired", "quota_exhausted"]),
+  fromModel: z.string().min(1).max(128),
+  toProvider: z.string().min(1).max(96),
+  toModel: z.string().min(1).max(128),
+});
+
+export type PiFallbackRecord = z.output<typeof piFallbackRecordSchema>;
+
+const GOOGLE_AI_ULTRA_PREFIX = "google-ai-ultra/";
+
+const NON_FALLBACK_HARD_PATTERNS = [
+  /context[ _-](?:length|window|size)/i,
+  /(?:prompt|input) is too long/i,
+  /maximum context/i,
+  /too many (?:input )?tokens/i,
+  /invalid_request_error|model.*not supported|unknown model/i,
+  /\bENOSPC\b|no space left on device|disk full/i,
+  /canceled by (?:user|provider)|interrupted by user|\bAbortError\b/i,
+];
+
+const PI_OAUTH_EXPIRED_PATTERNS = [
+  /no credentials for provider:\s*google-ai-ultra/i,
+  /run\s+`?\/login(?:\s+google-ai-ultra)?`?/i,
+  /sign in again/i,
+  /oauth[\s_-]*(?:token\s+)?(?:expired|revoked|invalid)/i,
+  /invalid_grant/i,
+  /(?:access|refresh|auth)\s+token\s+(?:has\s+)?expired/i,
+  /authentication failed|not authenticated|login required|requires sign-in/i,
+  /\b(?:http|status|error|api error:?)\s*401\b|\bunauthorized\b/i,
+];
+
+const PI_QUOTA_EXHAUSTED_PATTERNS = [
+  /monthly google ai ultra allowance/i,
+  /allowance in third-party apps/i,
+  /quota (?:has been )?(?:reached|exceeded|exhausted)/i,
+  /resource[_ ]exhausted/i,
+  /\b(?:http|status|error|api error:?)\s*429\b/i,
+];
+
+export function parsePiFallbackRecord(raw: unknown): PiFallbackRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = piFallbackRecordSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export function isPiGoogleUltraModel(model: string | null | undefined): boolean {
+  if (typeof model !== "string") return false;
+  return model.trim().toLowerCase().startsWith(GOOGLE_AI_ULTRA_PREFIX);
+}
+
+export function isPiGoogleUltraSession(
+  provider: string | null | undefined,
+  model: string | null | undefined,
+): boolean {
+  return provider === "pi" && isPiGoogleUltraModel(model);
+}
+
+export function detectPiGoogleUltraFallback(input: {
+  outcome:
+    | { kind: "completed" }
+    | { kind: "failed"; error?: { message?: string; code?: string } | null }
+    | { kind: "canceled"; reason?: string };
+  errorMessages: readonly string[];
+  closingAssistantText?: string;
+  isCompactionTurn?: boolean;
+  nowMs: number;
+}): { reason: PiFallbackReason; message: string } | null {
+  if (input.isCompactionTurn || input.outcome.kind === "canceled") return null;
+
+  const primary = input.outcome.kind === "failed" ? (input.outcome.error?.message ?? "").trim() : "";
+  const candidates = [primary, ...input.errorMessages].filter((m) => m.length > 0);
+  const combined = candidates.join("\n").trim();
+  const display = (primary || input.errorMessages[0] || "").slice(0, 600);
+
+  if (combined && NON_FALLBACK_HARD_PATTERNS.some((pattern) => pattern.test(combined))) {
+    return null;
+  }
+
+  if (combined && PI_OAUTH_EXPIRED_PATTERNS.some((pattern) => pattern.test(combined))) {
+    return {
+      reason: "oauth_expired",
+      message: display || "Google AI Ultra OAuth session expired",
+    };
+  }
+
+  const rateLimit = detectRateLimitStop({
+    outcome: input.outcome,
+    errorMessages: input.errorMessages,
+    closingAssistantText: input.closingAssistantText ?? "",
+    nowMs: input.nowMs,
+  });
+  if (rateLimit) {
+    return { reason: "quota_exhausted", message: rateLimit.message };
+  }
+
+  if (combined && PI_QUOTA_EXHAUSTED_PATTERNS.some((pattern) => pattern.test(combined))) {
+    return {
+      reason: "quota_exhausted",
+      message: display || "Google AI Ultra monthly allowance exhausted",
+    };
+  }
+
+  return null;
+}
+
+export function mapPiGoogleUltraToAntigravity(
+  piModel: string,
+  thinkingOptionId?: string | null,
+): { model: string; thinkingOptionId: string | null } {
+  const trimmed = piModel.trim();
+  const stripped = trimmed.toLowerCase().startsWith(GOOGLE_AI_ULTRA_PREFIX)
+    ? trimmed.slice(GOOGLE_AI_ULTRA_PREFIX.length)
+    : trimmed;
+
+  const model =
+    stripped === "gemini-3.5-flash-lite"
+      ? "gemini-4-hydrogen"
+      : stripped || "gemini-4-neon";
+
+  const normalizedThinking = thinkingOptionId?.trim().toLowerCase() || null;
+  if (!normalizedThinking || normalizedThinking === "off") {
+    return { model, thinkingOptionId: null };
+  }
+
+  if (model === "gemini-4-carbon") {
+    if (normalizedThinking === "xhigh" || normalizedThinking === "max") {
+      return { model, thinkingOptionId: "high" };
+    }
+    if (normalizedThinking === "minimal") {
+      return { model, thinkingOptionId: "low" };
+    }
+    return { model, thinkingOptionId: normalizedThinking };
+  }
+
+  if (normalizedThinking === "max") {
+    return { model, thinkingOptionId: "xhigh" };
+  }
+  if (normalizedThinking === "minimal") {
+    return { model, thinkingOptionId: "low" };
+  }
+  return { model, thinkingOptionId: normalizedThinking };
+}
+
+export function selectAntigravityFallbackTarget(input: {
+  model: string;
+  reports: readonly NormalizedUsageReport[];
+  disabledProviders: ReadonlySet<string>;
+  nowMs: number;
+}): { provider: string; modeId: string | null } | null {
+  const candidates: Array<{ provider: string; modeId: string | null }> = [
+    { provider: "better-paseo-antigravity", modeId: "full-access" },
+    { provider: "antigravity", modeId: "default" },
+  ];
+
+  for (const candidate of candidates) {
+    if (input.disabledProviders.has(candidate.provider)) continue;
+    const hasReport = input.reports.some((r) => r.sourceId === candidate.provider);
+    if (hasReport) {
+      const readiness = evaluateUsageReadiness({
+        provider: candidate.provider,
+        model: input.model,
+        reports: input.reports,
+        nowMs: input.nowMs,
+      });
+      if (readiness.status === "exhausted" || readiness.status === "blocked") {
+        continue;
+      }
+    }
+    return candidate;
+  }
+
+  return null;
+}
+
+export function buildPiFallbackPrompt(params: {
+  reason: PiFallbackReason;
+  targetProvider: string;
+  targetModel: string;
+}): string {
+  if (params.reason === "oauth_expired") {
+    return `[系统自动回退] Pi 的 google-ai-ultra OAuth 登录已过期（7 天有效期），已自动原地切换至 ${params.targetProvider}/${params.targetModel} 继续执行。请先核对当前上下文与磁盘最新状态，严格继续未完成步骤，严禁重复已完成的写入或外部副作用；请在合适时机提醒用户在终端执行 \`pi /login google-ai-ultra\` 续期。请沿用当前对话语言继续。`;
+  }
+  return `[系统自动回退] Pi 的 google-ai-ultra 独立月度额度已触及上限，已自动原地切换至 ${params.targetProvider}/${params.targetModel} 继续执行。请先核对当前上下文与磁盘最新状态，严格继续未完成步骤，严禁重复已完成的写入或外部副作用。请沿用当前对话语言继续。`;
+}

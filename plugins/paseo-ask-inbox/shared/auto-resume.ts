@@ -163,6 +163,7 @@ const RENEWABLE_LIMIT_PATTERNS = [
   /rate_limit_(?:exceeded|error)/i,
   /quota (?:has been )?(?:reached|exceeded|exhausted)/i,
   /quota will reset/i,
+  /monthly google ai ultra allowance|allowance in third-party apps/i,
   /resource[_ ]exhausted/i,
   /too many requests/i,
   /\bhttp\s*429\b|\bstatus\s*429\b|\berror\s*429\b/i,
@@ -176,6 +177,7 @@ const SUBSCRIPTION_LIMIT_PATTERNS = [
   /usage_limit_(?:reached|exceeded)/i,
   /quota (?:has been )?(?:reached|exceeded|exhausted)/i,
   /quota will reset/i,
+  /monthly google ai ultra allowance|allowance in third-party apps/i,
   /resource[_ ]exhausted/i,
 ];
 

@@ -137,6 +137,8 @@ export function idleMinutesForProvider(
       return config.claudeIdleMinutes;
     case "codex":
       return config.codexIdleMinutes;
+    case "pi":
+      return config.piIdleMinutes;
     default:
       return null;
   }

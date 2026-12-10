@@ -45,7 +45,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 function isEngineKind(value: unknown): value is EngineKind {
-  return value === "antigravity" || value === "claude" || value === "codex";
+  return value === "antigravity" || value === "claude" || value === "codex" || value === "pi";
 }
 
 function isTrigger(value: unknown): value is CompactionTrigger {

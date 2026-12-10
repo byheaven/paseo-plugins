@@ -41,7 +41,7 @@ const MARKER_LANE_HEIGHT = 16;
 const VOLUME_HEIGHT = 30;
 const MAX_EVENTS = 3;
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
-const ENGINE_SHADES = [0.76, 0.46, 0.24] as const;
+const ENGINE_SHADES = [0.78, 0.56, 0.36, 0.2] as const;
 
 type ThemeColors = PluginScreenProps["theme"]["colors"];
 type Styles = ReturnType<typeof makeStyles>;

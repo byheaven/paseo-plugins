@@ -1,7 +1,7 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const engineKindSchema = z.enum(["antigravity", "claude", "codex"]);
+export const engineKindSchema = z.enum(["antigravity", "claude", "codex", "pi"]);
 export type EngineKind = z.output<typeof engineKindSchema>;
 
 export function normalizeEngine(provider: string): EngineKind | null {
@@ -13,6 +13,8 @@ export function normalizeEngine(provider: string): EngineKind | null {
       return "claude";
     case "codex":
       return "codex";
+    case "pi":
+      return "pi";
     default:
       return null;
   }
@@ -46,9 +48,11 @@ export const idleCompactSettings = defineSettings({
     antigravityIdleMinutes: z.number().int().min(0).max(240).default(30),
     claudeIdleMinutes: z.number().int().min(0).max(240).default(50),
     codexIdleMinutes: z.number().int().min(0).max(240).default(30),
+    piIdleMinutes: z.number().int().min(0).max(240).default(30),
     antigravityInputUsdPerMillion: z.number().min(0).max(100).default(2),
     claudeInputUsdPerMillion: z.number().min(0).max(100).default(5),
     codexInputUsdPerMillion: z.number().min(0).max(100).default(2.5),
+    piInputUsdPerMillion: z.number().min(0).max(100).default(2),
   }),
 });
 

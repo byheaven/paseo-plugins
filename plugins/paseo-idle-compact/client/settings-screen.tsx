@@ -23,7 +23,8 @@ type NumericField =
   | "tokenThreshold"
   | "antigravityIdleMinutes"
   | "claudeIdleMinutes"
-  | "codexIdleMinutes";
+  | "codexIdleMinutes"
+  | "piIdleMinutes";
 
 const TOKEN_PRESETS = [
   100_000, 150_000, 200_000, 250_000, 300_000, 400_000, 500_000, 750_000, 1_000_000, 1_500_000,
@@ -43,6 +44,7 @@ const ENGINE_ROWS: readonly {
     hint: "缓存 1 小时过期，赶在过期前压缩更省",
   },
   { field: "codexIdleMinutes", label: "Codex", hint: "隐式缓存，没有固定过期时间" },
+  { field: "piIdleMinutes", label: "Pi", hint: "隐式缓存，按模型供应商复用前缀" },
 ];
 
 function withCurrent(presets: readonly number[], current: number): number[] {
