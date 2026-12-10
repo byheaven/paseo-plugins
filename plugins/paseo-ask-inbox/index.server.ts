@@ -13,6 +13,7 @@ import { ServerDraftStore } from "./server/draft-store";
 import { readLinkedFile } from "./server/file-reader";
 import { InboxIndexer } from "./server/inbox-indexer";
 import { AskNotifier } from "./server/notifier";
+import { PiFallbackCoordinator } from "./server/pi-fallback";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { listScheduleMeta } from "./server/schedule-meta";
 import { createSwitchAgentProviderTool } from "./server/switch-tool";
@@ -54,6 +55,12 @@ export default function contribute(server: PluginServerContext) {
 
   const notifier = new AskNotifier(server);
   const autoResume = new AutoResumeCoordinator(notifier, { getConfig });
+  const piFallback = new PiFallbackCoordinator({
+    onFallbackApplied: (agentId, _record, paseo) => {
+      inboxIndexer.invalidateAgent(agentId);
+      inboxIndexer.scheduleRefresh(paseo, 40);
+    },
+  });
   const scheduleCleanup = new ScheduleCleanupCoordinator();
   const inboxIndexer = new InboxIndexer({ getConfig });
   const draftStore = new ServerDraftStore();
@@ -326,15 +333,24 @@ export default function contribute(server: PluginServerContext) {
       } catch (error) {
         console.warn("Ask Inbox could not reconcile turn", agent.id, turnId, error);
       }
-      let autoResumeHandled = false;
+      let piFallbackHandled = false;
       try {
-        const result = await autoResume.onTurnAfter({ agent, outcome, turnId }, paseo);
-        autoResumeHandled = result.handled;
+        const result = await piFallback.onTurnAfter({ agent, outcome, turnId }, paseo);
+        piFallbackHandled = result.handled;
       } catch (error) {
-        console.warn("Ask Inbox auto-resume hook failed", agent.id, turnId, error);
+        console.warn("Ask Inbox pi-fallback hook failed", agent.id, turnId, error);
+      }
+      let autoResumeHandled = false;
+      if (!piFallbackHandled) {
+        try {
+          const result = await autoResume.onTurnAfter({ agent, outcome, turnId }, paseo);
+          autoResumeHandled = result.handled;
+        } catch (error) {
+          console.warn("Ask Inbox auto-resume hook failed", agent.id, turnId, error);
+        }
       }
       let errorRetryHandled = false;
-      if (autoResumeHandled) {
+      if (piFallbackHandled || autoResumeHandled) {
         try {
           await errorRetry.onQuotaTakeover(agent, paseo);
         } catch (error) {
@@ -348,7 +364,7 @@ export default function contribute(server: PluginServerContext) {
           console.warn("Ask Inbox error-retry hook failed", agent.id, turnId, error);
         }
       }
-      if (!autoResumeHandled && !errorRetryHandled) {
+      if (!piFallbackHandled && !autoResumeHandled && !errorRetryHandled) {
         if (outcome.kind === "completed") {
           try {
             await notifier.onTurnCompleted(agent, turnId, paseo);

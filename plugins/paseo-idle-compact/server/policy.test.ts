@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -23,9 +23,12 @@ import {
   extractClaudeTurns,
   extractCodexSessionId,
   extractCodexTurns,
+  extractPiTurns,
+  observeSessionCacheStatus,
   parseAntigravityTranscriptTail,
   parseClaudeTranscriptTail,
   parseCodexTranscriptTail,
+  parsePiTranscriptTail,
 } from "./cache-telemetry.ts";
 import { buildHostDashboard, estimateCompactionSavingsUsd } from "./dashboard.ts";
 import { CompactionLedger } from "./ledger.ts";
@@ -52,9 +55,11 @@ const defaultConfig: IdleCompactConfig = {
   antigravityIdleMinutes: 30,
   claudeIdleMinutes: 50,
   codexIdleMinutes: 30,
+  piIdleMinutes: 30,
   antigravityInputUsdPerMillion: 2,
   claudeInputUsdPerMillion: 5,
   codexInputUsdPerMillion: 2.5,
+  piInputUsdPerMillion: 2,
 };
 
 function makeCandidate(overrides: Partial<CompactionCandidate> = {}): CompactionCandidate {
@@ -758,4 +763,85 @@ test("classifies plugin compaction message IDs and per-engine turn confirmation 
   assert.equal(requiresTurnConfirmation("antigravity"), true);
   assert.equal(requiresTurnConfirmation("claude"), true);
   assert.equal(requiresTurnConfirmation("codex"), false);
+  assert.equal(requiresTurnConfirmation("pi"), true);
+});
+
+test("supports Pi idle compaction, JSONL transcript cache telemetry, and compaction boundaries", async () => {
+  const nowMs = Date.parse("2026-12-10T08:00:00.000Z");
+  assert.deepEqual(
+    evaluateCompactionCandidate(
+      makeCandidate({
+        provider: "pi",
+        completedAtMs: nowMs - 31 * 60_000,
+      }),
+      defaultConfig,
+      nowMs,
+    ),
+    { action: "compact", messageId: "paseo-idle-compact:turn_42" },
+  );
+
+  assert.deepEqual(
+    evaluateCompactionCandidate(
+      makeCandidate({ provider: "pi" }),
+      { ...defaultConfig, piIdleMinutes: 0 },
+      nowMs,
+    ),
+    { action: "skip", reason: "provider-disabled" },
+  );
+
+  const piTranscript = [
+    JSON.stringify({ type: "session", version: 3, id: "sess-pi-9", timestamp: "2026-12-10T07:00:00.000Z", cwd: "/Users/demo/notes" }),
+    JSON.stringify({ type: "message", timestamp: "2026-12-10T07:01:00.000Z", message: { role: "user", content: [{ type: "text", text: "hi" }] } }),
+    JSON.stringify({
+      type: "message",
+      timestamp: "2026-12-10T07:01:10.000Z",
+      message: {
+        role: "assistant",
+        provider: "google-ai-ultra",
+        usage: { input: 20_000, output: 500, cacheRead: 80_000, cacheWrite: 0, totalTokens: 100_500 },
+      },
+    }),
+    JSON.stringify({ type: "compaction", timestamp: "2026-12-10T07:20:00.000Z", tokensBefore: 240_000, firstKeptEntryId: "m2" }),
+    JSON.stringify({ type: "message", timestamp: "2026-12-10T07:30:00.000Z", message: { role: "user", content: [{ type: "text", text: "next" }] } }),
+    JSON.stringify({
+      type: "message",
+      timestamp: "2026-12-10T07:30:10.000Z",
+      message: {
+        role: "assistant",
+        provider: "google-ai-ultra",
+        usage: { input: 10_000, output: 300, cacheRead: 90_000, cacheWrite: 0, totalTokens: 100_300 },
+      },
+    }),
+  ].join("\n");
+
+  const parsedTail = parsePiTranscriptTail(piTranscript);
+  assert.equal(parsedTail?.hitPercent, 90);
+  assert.equal(parsedTail?.turnCallCount, 1);
+
+  const turns = extractPiTurns(piTranscript);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0]!.engine, "pi");
+  assert.equal(turns[0]!.entryCachedTokens, 80_000);
+  assert.equal(turns[1]!.entryCachedTokens, 90_000);
+
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "paseo-pi-telemetry-"));
+  try {
+    const dir = path.join(tmpHome, ".pi", "agent", "sessions", "--Users-demo-notes--");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "2026-12-10T07-00-00-000Z_sess-pi-9.jsonl"), piTranscript, "utf8");
+
+    const observed = await observeSessionCacheStatus(
+      {
+        provider: "pi",
+        cwd: "/Users/demo/notes",
+        persistence: { sessionId: "sess-pi-9" },
+      },
+      { homeDir: tmpHome },
+    );
+    assert.equal(observed.cacheStatus.kind, "implicit");
+    assert.equal(observed.cacheStatus.hitPercent, 90);
+    assert.equal(observed.cacheStatus.lastCallAtMs, Date.parse("2026-12-10T07:30:10.000Z"));
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
+  }
 });

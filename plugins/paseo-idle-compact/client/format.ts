@@ -15,6 +15,8 @@ function normalizeEngine(provider: string): EngineKind | null {
       return "claude";
     case "codex":
       return "codex";
+    case "pi":
+      return "pi";
     default:
       return null;
   }
@@ -59,6 +61,8 @@ export function engineDisplayName(engineOrProvider: string): string {
       return "Claude Code";
     case "codex":
       return "Codex";
+    case "pi":
+      return "Pi";
     default:
       return engineOrProvider;
   }
@@ -165,6 +169,8 @@ export function idleMinutesFor(provider: string, config: IdleCompactConfig): num
       return config.claudeIdleMinutes;
     case "codex":
       return config.codexIdleMinutes;
+    case "pi":
+      return config.piIdleMinutes;
     default:
       return null;
   }
@@ -178,6 +184,8 @@ export function inputRateForEngine(engine: EngineKind, config: IdleCompactConfig
       return config.claudeInputUsdPerMillion;
     case "codex":
       return config.codexInputUsdPerMillion;
+    case "pi":
+      return config.piInputUsdPerMillion;
   }
 }
 

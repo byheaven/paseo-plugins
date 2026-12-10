@@ -15,6 +15,8 @@ function normalizeEngine(provider: string): EngineKind | null {
       return "claude";
     case "codex":
       return "codex";
+    case "pi":
+      return "pi";
     default:
       return null;
   }
@@ -120,6 +122,8 @@ const BUF_CLAUDE_API_ERR_TRUE = Buffer.from('"isApiErrorMessage":true');
 const BUF_CODEX_TOKEN = Buffer.from('"token_count"');
 const BUF_CODEX_TASK = Buffer.from('"task_started"');
 const BUF_CODEX_USER = Buffer.from('"user_message"');
+const BUF_PI_MESSAGE = Buffer.from('"message"');
+const BUF_PI_COMPACTION = Buffer.from('"compaction"');
 
 interface StreamScratch {
   chunk: Buffer;
@@ -184,6 +188,11 @@ function mayMatchEngineBufferRange(
         findBufInRange(buf, BUF_CODEX_TOKEN, start, end) !== -1 ||
         findBufInRange(buf, BUF_CODEX_TASK, start, end) !== -1 ||
         findBufInRange(buf, BUF_CODEX_USER, start, end) !== -1
+      );
+    case "pi":
+      return (
+        findBufInRange(buf, BUF_PI_MESSAGE, start, end) !== -1 ||
+        findBufInRange(buf, BUF_PI_COMPACTION, start, end) !== -1
       );
   }
 }
@@ -528,6 +537,7 @@ interface CachedFileSummary {
 }
 
 const codexPathCache = new Map<string, string>();
+const piPathCache = new Map<string, string>();
 const transcriptSummaryCache = new Map<string, CachedFileSummary>();
 const tailStatusCache = new Map<string, { stamp: string; parsed: ParsedTurnCache | null }>();
 let summaryCacheBytes = 0;
@@ -568,6 +578,18 @@ function setCodexPathCache(key: string, fullPath: string): void {
   }
 }
 
+function setPiPathCache(key: string, fullPath: string): void {
+  if (piPathCache.has(key)) {
+    piPathCache.delete(key);
+  }
+  piPathCache.set(key, fullPath);
+  while (piPathCache.size > MAX_CODEX_PATH_CACHE) {
+    const oldest = piPathCache.keys().next().value;
+    if (oldest === undefined) break;
+    piPathCache.delete(oldest);
+  }
+}
+
 function getSummaryCache(filePath: string, stamp: string): CachedFileSummary | null {
   const cached = transcriptSummaryCache.get(filePath);
   if (!cached || cached.stamp !== stamp) return null;
@@ -603,6 +625,7 @@ export function clearTelemetryCaches(): void {
   tailStatusCache.clear();
   summaryCacheBytes = 0;
   codexPathCache.clear();
+  piPathCache.clear();
 }
 
 export function getTelemetryCacheStats(): TelemetryCacheStats {
@@ -704,6 +727,21 @@ export function extractCodexSessionId(snap: CacheSnapshotLike): string | null {
 
 export function encodeClaudeProjectDir(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, "-");
+}
+
+export function encodePiProjectDir(cwd: string): string {
+  return `--${cwd.replace(/^[/\\]+/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
+export function extractPiSessionRef(snap: CacheSnapshotLike): string | null {
+  const candidate = snap.persistence?.sessionId ?? snap.runtimeInfo?.sessionId ?? null;
+  if (!candidate || typeof candidate !== "string") return null;
+  const trimmed = candidate.trim();
+  if (!trimmed) return null;
+  if (trimmed.endsWith(".jsonl") && path.isAbsolute(trimmed)) {
+    return trimmed;
+  }
+  return SAFE_SESSION_ID_PATTERN.test(trimmed) ? trimmed : null;
 }
 
 export function computeUsageHitPercent(
@@ -1004,6 +1042,78 @@ export function parseCodexTranscriptTail(tailText: string): ParsedTurnCache | nu
   return summarizeCalls(reversedCalls.reverse());
 }
 
+function parsePiEntryTimestampMs(
+  parsed: Readonly<Record<string, unknown>>,
+  message?: Readonly<Record<string, unknown>> | null,
+): number | null {
+  const iso = parseIsoMs(typeof parsed.timestamp === "string" ? parsed.timestamp : null);
+  if (iso !== null) return iso;
+  const rawNum = toNonNegativeNumber(message?.timestamp);
+  return rawNum !== null && rawNum > 0 ? rawNum : null;
+}
+
+export function parsePiTranscriptTail(tailText: string): ParsedTurnCache | null {
+  const lines = tailText.split("\n");
+  const reversedCalls: { atMs: number | null; cached: number; total: number }[] = [];
+  let latestCompactBoundary: ParsedTurnCache["latestCompactBoundary"] = null;
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]?.trim();
+    if (!line || !line.startsWith("{")) continue;
+    if (!line.includes('"message"') && !line.includes('"compaction"')) continue;
+    let parsed: Readonly<Record<string, unknown>> | null;
+    try {
+      parsed = asRecord(JSON.parse(line));
+    } catch {
+      continue;
+    }
+    if (!parsed) continue;
+    if (parsed.type === "compaction") {
+      if (!latestCompactBoundary) {
+        latestCompactBoundary = {
+          atMs: parsePiEntryTimestampMs(parsed),
+          preTokens: toNonNegativeNumber(parsed.tokensBefore),
+          postTokens: null,
+        };
+      }
+      if (reversedCalls.length > 0) break;
+      continue;
+    }
+    if (parsed.type !== "message") continue;
+    const message = asRecord(parsed.message);
+    if (!message) continue;
+    if (message.role === "user") {
+      if (reversedCalls.length > 0) break;
+      continue;
+    }
+    if (message.role !== "assistant") continue;
+    const usage = asRecord(message.usage);
+    if (!usage) continue;
+    const input = toNonNegativeNumber(usage.input) ?? 0;
+    const cacheRead = toNonNegativeNumber(usage.cacheRead) ?? 0;
+    const cacheWrite = toNonNegativeNumber(usage.cacheWrite) ?? 0;
+    const total = input + cacheRead + cacheWrite;
+    if (total <= 0) continue;
+    const atMs = parsePiEntryTimestampMs(parsed, message);
+    reversedCalls.push({ atMs, cached: cacheRead, total });
+  }
+
+  if (reversedCalls.length === 0 && !latestCompactBoundary) return null;
+  if (reversedCalls.length === 0) {
+    return {
+      lastCallAtMs: latestCompactBoundary?.atMs ?? null,
+      hitPercent: null,
+      turnHitPercent: null,
+      turnCallCount: 0,
+      latestCompactBoundary,
+    };
+  }
+  return {
+    ...summarizeCalls(reversedCalls.reverse()),
+    latestCompactBoundary,
+  };
+}
+
 function extractFilteredTailLines(buffer: Buffer, engine: EngineKind): string {
   const lines: string[] = [];
   let pos = 0;
@@ -1030,6 +1140,8 @@ function parseTailForEngine(engine: EngineKind, tailText: string): ParsedTurnCac
       return parseClaudeTranscriptTail(tailText);
     case "codex":
       return parseCodexTranscriptTail(tailText);
+    case "pi":
+      return parsePiTranscriptTail(tailText);
   }
 }
 
@@ -1231,6 +1343,77 @@ export async function findCodexTranscriptPath(
   return null;
 }
 
+export async function findPiTranscriptPath(
+  sessionRef: string,
+  cwd?: string | null,
+  homeDir = os.homedir(),
+): Promise<string | null> {
+  const sessionsRoot = path.join(homeDir, ".pi", "agent", "sessions");
+  if (sessionRef.endsWith(".jsonl") && path.isAbsolute(sessionRef)) {
+    const resolved = path.resolve(sessionRef);
+    const rootPrefix = `${path.resolve(sessionsRoot)}${path.sep}`;
+    if (resolved.startsWith(rootPrefix)) {
+      try {
+        await stat(resolved);
+        return resolved;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  const cacheKey = `${homeDir}:${sessionRef}`;
+  const cachedPath = piPathCache.get(cacheKey);
+  if (cachedPath) {
+    try {
+      await stat(cachedPath);
+      return cachedPath;
+    } catch {
+      piPathCache.delete(cacheKey);
+    }
+  }
+
+  const matchesSession = (name: string) =>
+    name.endsWith(`_${sessionRef}.jsonl`) || name === `${sessionRef}.jsonl`;
+
+  if (cwd) {
+    const directDir = path.join(sessionsRoot, encodePiProjectDir(cwd));
+    try {
+      const files = await readdir(directDir);
+      const match = files.find(matchesSession);
+      if (match) {
+        const fullPath = path.join(directDir, match);
+        setPiPathCache(cacheKey, fullPath);
+        return fullPath;
+      }
+    } catch {
+    }
+  }
+
+  try {
+    const dirs = await readdir(sessionsRoot);
+    for (const dir of dirs) {
+      const subDir = path.join(sessionsRoot, dir);
+      let files: string[];
+      try {
+        files = await readdir(subDir);
+      } catch {
+        continue;
+      }
+      const match = files.find(matchesSession);
+      if (match) {
+        const fullPath = path.join(subDir, match);
+        setPiPathCache(cacheKey, fullPath);
+        return fullPath;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export async function observeSessionCacheStatus(
   snap: CacheSnapshotLike,
   options: { fallbackLastCallAtMs?: number | null; homeDir?: string } = {},
@@ -1374,6 +1557,28 @@ export async function observeSessionCacheStatus(
             expiresAtMs: null,
           },
           latestCompactBoundary: null,
+        };
+      }
+    }
+  }
+
+  if (engine === "pi") {
+    const sessionRef = extractPiSessionRef(snap);
+    if (sessionRef) {
+      const transcriptPath = await findPiTranscriptPath(sessionRef, snap.cwd, homeDir);
+      const parsed = transcriptPath ? await readCachedTailStatus(transcriptPath, "pi") : null;
+      if (parsed) {
+        return {
+          cacheStatus: {
+            kind: "implicit",
+            lastCallAtMs: parsed.lastCallAtMs ?? fallbackAt,
+            hitPercent: parsed.hitPercent ?? fallbackHit,
+            turnHitPercent: parsed.turnHitPercent ?? parsed.hitPercent ?? fallbackHit,
+            turnCallCount: parsed.turnCallCount > 0 ? parsed.turnCallCount : null,
+            ttlMinutes: null,
+            expiresAtMs: null,
+          },
+          latestCompactBoundary: parsed.latestCompactBoundary ?? null,
         };
       }
     }
@@ -1645,6 +1850,76 @@ function createCodexTurnCollector(
   };
 }
 
+function createPiTurnCollector(
+  onTurn: (turn: ScannedTurnSample) => void,
+): StreamingTurnCollector {
+  let current: { atMs: number; cached: number; total: number }[] = [];
+
+  const flush = () => {
+    if (current.length === 0) return;
+    const first = current[0]!;
+    const last = current[current.length - 1]!;
+    let allCached = 0;
+    let allTotal = 0;
+    for (const item of current) {
+      allCached += item.cached;
+      allTotal += item.total;
+    }
+    onTurn({
+      engine: "pi",
+      atMs: last.atMs,
+      entryCachedTokens: first.cached,
+      entryTotalTokens: first.total,
+      allCachedTokens: allCached,
+      allTotalTokens: allTotal,
+      callCount: current.length,
+    });
+    current = [];
+  };
+
+  const feedLine = (raw: string) => {
+    const line = raw.trim();
+    if (!line || !line.startsWith("{")) return;
+    if (!line.includes('"message"') && !line.includes('"compaction"')) return;
+    let parsed: Readonly<Record<string, unknown>> | null;
+    try {
+      parsed = asRecord(JSON.parse(line));
+    } catch {
+      return;
+    }
+    if (!parsed) return;
+    if (parsed.type === "compaction") {
+      flush();
+      return;
+    }
+    if (parsed.type !== "message") return;
+    const message = asRecord(parsed.message);
+    if (!message) return;
+    if (message.role === "user") {
+      flush();
+      return;
+    }
+    if (message.role !== "assistant") return;
+    const usage = asRecord(message.usage);
+    if (!usage) return;
+    const input = toNonNegativeNumber(usage.input) ?? 0;
+    const cacheRead = toNonNegativeNumber(usage.cacheRead) ?? 0;
+    const cacheWrite = toNonNegativeNumber(usage.cacheWrite) ?? 0;
+    const total = input + cacheRead + cacheWrite;
+    const atMs = parsePiEntryTimestampMs(parsed, message);
+    if (total <= 0 || atMs === null) return;
+    current.push({ atMs, cached: cacheRead, total });
+  };
+
+  return {
+    feedLine,
+    feedBuffer(view: Buffer) {
+      feedLine(view.toString("utf8"));
+    },
+    finish: flush,
+  };
+}
+
 function createTurnCollector(
   engine: EngineKind,
   onTurn: (turn: ScannedTurnSample) => void,
@@ -1656,6 +1931,8 @@ function createTurnCollector(
       return createClaudeTurnCollector(onTurn);
     case "codex":
       return createCodexTurnCollector(onTurn);
+    case "pi":
+      return createPiTurnCollector(onTurn);
   }
 }
 
@@ -1682,6 +1959,16 @@ export function extractClaudeTurns(content: string): ScannedTurnSample[] {
 export function extractCodexTurns(content: string): ScannedTurnSample[] {
   const turns: ScannedTurnSample[] = [];
   const collector = createCodexTurnCollector((turn) => turns.push(turn));
+  for (const raw of content.split("\n")) {
+    collector.feedLine(raw);
+  }
+  collector.finish();
+  return turns;
+}
+
+export function extractPiTurns(content: string): ScannedTurnSample[] {
+  const turns: ScannedTurnSample[] = [];
+  const collector = createPiTurnCollector((turn) => turns.push(turn));
   for (const raw of content.split("\n")) {
     collector.feedLine(raw);
   }
@@ -1931,6 +2218,51 @@ async function listRecentCodexFiles(
   return candidates.slice(0, MAX_SCAN_FILES_PER_ENGINE);
 }
 
+async function listRecentPiFiles(
+  homeDir: string,
+  sinceMs: number,
+): Promise<CandidateTranscriptFile[]> {
+  const sessionsDir = path.join(homeDir, ".pi", "agent", "sessions");
+  const candidates: CandidateTranscriptFile[] = [];
+  try {
+    const dirs = await readdir(sessionsDir);
+    await Promise.all(
+      dirs.map(async (dir) => {
+        const subDir = path.join(sessionsDir, dir);
+        try {
+          const files = await readdir(subDir);
+          await Promise.all(
+            files
+              .filter((name) => name.endsWith(".jsonl"))
+              .map(async (name) => {
+                const filePath = path.join(subDir, name);
+                try {
+                  const info = await stat(filePath);
+                  if (info.isFile() && info.size > 0 && info.mtimeMs >= sinceMs) {
+                    candidates.push({
+                      engine: "pi",
+                      filePath,
+                      size: info.size,
+                      mtimeMs: info.mtimeMs,
+                    });
+                  }
+                } catch {
+                  return;
+                }
+              }),
+          );
+        } catch {
+          return;
+        }
+      }),
+    );
+  } catch {
+    return [];
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates.slice(0, MAX_SCAN_FILES_PER_ENGINE);
+}
+
 async function readCachedFileSummary(
   candidate: CandidateTranscriptFile,
   getScratch: () => StreamScratch,
@@ -1969,13 +2301,14 @@ export async function scanLocalTranscriptTurns(options: {
 }): Promise<ScannedTurnSample[]> {
   const run = async (): Promise<ScannedTurnSample[]> => {
     const homeDir = options.homeDir ?? os.homedir();
-    const [agyFiles, claudeFiles, codexFiles] = await Promise.all([
+    const [agyFiles, claudeFiles, codexFiles, piFiles] = await Promise.all([
       listRecentAntigravityFiles(homeDir, options.sinceMs),
       listRecentClaudeFiles(homeDir, options.sinceMs),
       listRecentCodexFiles(homeDir, options.sinceMs),
+      listRecentPiFiles(homeDir, options.sinceMs),
     ]);
 
-    const allCandidates = [...agyFiles, ...claudeFiles, ...codexFiles];
+    const allCandidates = [...agyFiles, ...claudeFiles, ...codexFiles, ...piFiles];
     let scratch: StreamScratch | null = null;
     const getScratch = () => {
       scratch ??= createStreamScratch();

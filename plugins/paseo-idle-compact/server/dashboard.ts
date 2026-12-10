@@ -10,7 +10,7 @@ import type {
 import type { ScannedTurnSample } from "./cache-telemetry";
 import type { CompactionLedgerRecord, PersistedLedgerData } from "./ledger";
 
-const ENGINES: readonly EngineKind[] = ["antigravity", "claude", "codex"];
+const ENGINES: readonly EngineKind[] = ["antigravity", "claude", "codex", "pi"];
 const CACHED_READ_RATE_MULTIPLIER = 0.1;
 const DAY_MS = 24 * 60 * 60_000;
 const MAX_RECENT_EVENTS = 50;
@@ -26,6 +26,8 @@ export function inputUsdPerMillionForEngine(
       return config.claudeInputUsdPerMillion;
     case "codex":
       return config.codexInputUsdPerMillion;
+    case "pi":
+      return config.piInputUsdPerMillion;
   }
 }
 

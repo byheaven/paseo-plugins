@@ -24,7 +24,7 @@ export interface AggregatedDashboard {
   readonly recentEvents: readonly TaggedCompactionEvent[];
 }
 
-const ENGINES: readonly EngineKind[] = ["antigravity", "claude", "codex"];
+const ENGINES: readonly EngineKind[] = ["antigravity", "claude", "codex", "pi"];
 const MAX_MERGED_EVENTS = 60;
 
 function pct(cached: number, total: number): number | null {

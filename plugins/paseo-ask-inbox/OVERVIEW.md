@@ -13,7 +13,7 @@ Additional workflows built into the plugin:
 - **Multi-question deck & cross-device drafts**: Single-choice questions can auto-send on tap; multi-question cards support per-question skips, previewing recommended defaults, supplementary notes, and persistent drafts synchronized through `<PASEO_HOME>/plugin-data/paseo-ask-inbox/drafts.json`.
 - **Report annotations & Today Dashboard**: Scheduled summaries split into annotatable Markdown blocks (`> quote` + note), recognize structured daily-brief headings as a compact dashboard card, and preview `file://` links inside registered Paseo projects in a read-only modal.
 - **Inbox-first sidebar view**: Optional cross-platform sidebar view selectable under **Settings → Sidebar → Sidebar view** that prioritizes the cross-host inbox queue above a collapsed workspaces drawer.
-- **Quota auto-resume & transient error auto-retry**: Tracks rate-limit stops and recoverable transport errors outside the inbox with a unified composer pill and header popover, retrying safely within bounded limits and skipping high-risk external side-effect tools or low-disk hosts.
+- **Quota auto-resume, Pi subscription fallback & transient error auto-retry**: Tracks rate-limit stops and recoverable transport errors (including premature Google stream endings) outside the inbox with a unified composer pill and header popover, automatically falls back `pi` `google-ai-ultra/*` sessions (tasks and Bots alike, strictly excluding metered API models) to Antigravity on monthly allowance exhaustion or 7-day OAuth expiry, and retries safely within bounded limits while skipping high-risk external side-effect tools or low-disk hosts.
 
 ## Setup
 
