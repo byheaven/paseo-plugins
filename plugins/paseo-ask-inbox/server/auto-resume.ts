@@ -385,7 +385,7 @@ export class AutoResumeCoordinator {
       const source = (await handle.refresh())?.agent;
       const target = (await paseo.agents.ref(input.replacementAgentId).refresh())?.agent;
       if (!source?.workspaceId || !target || target.id === source.id || target.workspaceId !== source.workspaceId ||
-          target.background || target.internal || isEnded(target) || await isSameWorkspaceChild(paseo, target)) {
+          target.background || target.internal || target.status === "closed" || isEnded(target) || await isSameWorkspaceChild(paseo, target)) {
         throw new Error("请选择同一工作区中实际接手的会话");
       }
     }

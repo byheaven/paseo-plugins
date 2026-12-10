@@ -539,6 +539,7 @@ export class ErrorRetryCoordinator {
         target.workspaceId !== source.workspaceId ||
         target.background ||
         target.internal ||
+        target.status === "closed" ||
         isEnded(target) ||
         (await isSameWorkspaceChild(paseo, target))
       ) {

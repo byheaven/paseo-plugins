@@ -52,6 +52,7 @@ interface MockAgentState {
   labels: Record<string, string>;
   metadata: Record<string, unknown>;
   runtimeInfo?: { model?: string | null };
+  persistence?: { sessionId?: string | null } | null;
   timeline: Array<{
     turnId?: string | null;
     timestamp: string;
@@ -102,6 +103,7 @@ function createHarness(options?: {
       labels: partial.labels ?? {},
       metadata: { ...(partial.metadata ?? {}) },
       runtimeInfo: partial.runtimeInfo ?? { model: partial.model ?? "gemini-4-neon" },
+      persistence: partial.persistence ?? null,
       timeline: partial.timeline ?? [],
     });
   }
@@ -1278,4 +1280,52 @@ test("detectUnsettledHighRiskTool identifies Paseo 0.20.3 wrapped call_mcp_tool 
     "t-mcp-1",
   );
   assert.deepEqual(result, { blocked: true, toolLabel: "paseo.send_agent_prompt" });
+});
+
+test("idle runtime close on a persisted session keeps error-retry waiting and dispatches on schedule", async () => {
+  let now = NOW_MS;
+  const h = createHarness({
+    now: () => now,
+    agents: [
+      {
+        id: "ag-persisted-retry",
+        status: "error",
+        persistence: { sessionId: "persisted-retry-1" },
+        lastError: "503 Service Unavailable",
+      },
+    ],
+  });
+  const tmpDir = await mkdtemp(join(tmpdir(), "ask-inbox-error-retry-close-"));
+  const coordinator = new ErrorRetryCoordinator(h.notifier, {
+    indexPath: join(tmpDir, "error-retry-index.json"),
+    now: () => now,
+    backoffMs: [30_000, 60_000, 120_000],
+    jitterMaxMs: 0,
+    diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+  });
+  try {
+    const agent = h.agents.get("ag-persisted-retry")!;
+    const handled = await coordinator.onTurnAfter(
+      {
+        agent: agent as never,
+        turnId: "t-err-1",
+        outcome: { kind: "failed", error: { message: "503 Service Unavailable" } },
+      },
+      h.paseo,
+    );
+    assert.equal(handled.handled, true);
+    assert.equal(coordinator.snapshot().entries.length, 1);
+
+    agent.status = "closed";
+    await coordinator.onAgentEnded(agent as never, h.paseo);
+    assert.equal(coordinator.snapshot().entries.length, 1);
+
+    const job = coordinator.snapshot().entries[0]!.state;
+    const triggered = await coordinator.triggerNow({ agentId: agent.id, jobId: job.jobId }, h.paseo);
+    assert.equal(triggered.triggered, true);
+    assert.equal(h.sent.length, 1);
+  } finally {
+    coordinator.dispose();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
