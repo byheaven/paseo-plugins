@@ -31,10 +31,6 @@ import { useInboxPreview } from "./hover-preview";
 import { useCrossHostInbox } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuickInboxPopover } from "./quick-popover";
-import {
-  formatRecoveryBadgeLabel,
-  useWorkspaceRecoveries,
-} from "./resume-store";
 import { focusAgentOnHost } from "./rpc-bridge";
 import { useRegisterInboxSidebarView } from "./sidebar-view-state";
 
@@ -108,7 +104,6 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
   onOpen,
 }: WorkspaceStatusRowProps) {
   const workspace = useWorkspace(reference);
-  const recoveries = useWorkspaceRecoveries(reference.id);
   const handlePress = useCallback(() => {
     onOpen(reference);
   }, [onOpen, reference]);
@@ -126,8 +121,6 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
     activityIso,
     nowMs,
   });
-  const activeResume = recoveries[0] ?? null;
-  const resumeLabel = activeResume ? formatRecoveryBadgeLabel(activeResume, nowMs) : "";
 
   return (
     <Pressable
@@ -172,36 +165,20 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
         ) : null}
       </View>
 
-      {metaLine || resumeLabel ? (
+      {metaLine ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {metaLine ? (
-            <Text
-              numberOfLines={1}
-              style={{
-                flexShrink: 1,
-                color: colors.foregroundMuted,
-                fontSize: 10.5,
-                lineHeight: 14,
-                fontVariant: ["tabular-nums"],
-              }}
-            >
-              {metaLine}
-            </Text>
-          ) : null}
-          {resumeLabel ? (
-            <Text
-              numberOfLines={1}
-              style={{
-                color: colors.accent,
-                fontSize: 10.5,
-                lineHeight: 14,
-                fontWeight: "600",
-                fontVariant: ["tabular-nums"],
-              }}
-            >
-              {resumeLabel}
-            </Text>
-          ) : null}
+          <Text
+            numberOfLines={1}
+            style={{
+              flexShrink: 1,
+              color: colors.foregroundMuted,
+              fontSize: 10.5,
+              lineHeight: 14,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {metaLine}
+          </Text>
         </View>
       ) : null}
     </Pressable>

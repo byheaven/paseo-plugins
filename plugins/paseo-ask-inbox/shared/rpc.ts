@@ -1,9 +1,7 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { askCardDataSchema, askCardStatusSchema } from "./ask-card";
-import { autoResumeSnapshotSchema } from "./auto-resume";
 import { hostDraftsSnapshotSchema, inboxDraftPayloadSchema } from "./drafts";
-import { errorRetrySnapshotSchema } from "./error-retry";
 import { hostInboxSnapshotSchema } from "./inbox-snapshot";
 
 export const readLinkedFileRpc = defineRpc({
@@ -81,47 +79,6 @@ export const restorePendingCardsRpc = defineRpc({
   name: "ask-inbox.restore-pending",
   input: z.object({}),
   output: z.object({ failed: z.number().int().nonnegative() }),
-});
-
-export const autoResumeEventsSub = defineSubscription({
-  name: "ask-inbox.auto-resume.events",
-  input: z.object({}),
-  event: autoResumeSnapshotSchema,
-});
-
-export const cancelAutoResumeRpc = defineRpc({
-  name: "ask-inbox.cancel-auto-resume",
-  input: z.object({
-    agentId: z.string().min(1).max(128),
-    jobId: z.string().min(1).max(96),
-    replacementAgentId: z.string().min(1).max(128).optional(),
-  }),
-  output: z.object({ canceled: z.boolean() }),
-});
-
-export const errorRetryEventsSub = defineSubscription({
-  name: "ask-inbox.error-retry.events",
-  input: z.object({}),
-  event: errorRetrySnapshotSchema,
-});
-
-export const cancelErrorRetryRpc = defineRpc({
-  name: "ask-inbox.cancel-error-retry",
-  input: z.object({
-    agentId: z.string().min(1).max(128),
-    jobId: z.string().min(1).max(96),
-    replacementAgentId: z.string().min(1).max(128).optional(),
-  }),
-  output: z.object({ canceled: z.boolean() }),
-});
-
-export const triggerErrorRetryNowRpc = defineRpc({
-  name: "ask-inbox.trigger-error-retry-now",
-  input: z.object({
-    agentId: z.string().min(1).max(128),
-    jobId: z.string().min(1).max(96),
-  }),
-  output: z.object({ triggered: z.boolean() }),
 });
 
 export const handoffErroredAgentRpc = defineRpc({

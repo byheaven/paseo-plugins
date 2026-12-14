@@ -1,0 +1,429 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  AUTO_RESUME_METADATA_KEY,
+  SMART_ROUTER_ROUTE_METADATA_KEY,
+  parseRouteProvenance,
+} from "../shared/route-metadata";
+import { parseSmartRouterConfig } from "../shared/settings";
+import type { NormalizedUsageReport } from "../shared/usage-types";
+import { AutoResumeCoordinator } from "./auto-resume";
+import { DecisionLogStore } from "./decision-log";
+import type { FailureReporter } from "./failure-reporter";
+import type { ProviderSwitchParams } from "./provider-switch";
+import { SmartRouterUsageCache } from "./usage-cache";
+
+const NOW = Date.parse("2026-12-14T12:00:00Z");
+const HOUR = 3_600_000;
+
+function createMockEnv(initialAgent: Record<string, unknown>, timelineEntries: unknown[] = []) {
+  const agent = {
+    id: "agent-1",
+    workspaceId: "ws-1",
+    provider: "better-paseo-antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    cwd: "/tmp/repo",
+    title: "Implement feature",
+    archivedAt: null,
+    background: false,
+    internal: false,
+    activeTurn: null,
+    lastUserMessageAt: new Date(NOW - 60_000).toISOString(),
+    labels: {},
+    metadata: {} as Record<string, unknown>,
+    ...initialAgent,
+  };
+
+  const failures: Array<{ message: string }> = [];
+
+  const handle = {
+    refresh: async () => ({ agent: { ...agent, metadata: { ...agent.metadata } } }),
+    setMetadata: async (patch: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === null) delete agent.metadata[k];
+        else agent.metadata[k] = v;
+      }
+    },
+    send: async () => {},
+    timeline: {
+      refetch: async () => ({
+        entries: timelineEntries,
+        hasOlder: false,
+        startCursor: null,
+      }),
+    },
+  };
+
+  const paseo = {
+    agents: {
+      ref: () => handle,
+      list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
+      subscribe: () => () => {},
+    },
+    workspaces: {
+      ref: () => ({ refresh: async () => ({ id: "ws-1", background: false }) }),
+    },
+    hosts: {
+      list: async () => ({ self: { serverId: "srv-1" }, hosts: [] }),
+    },
+    providers: {
+      snapshot: async () => ({
+        providers: [
+          { provider: "better-paseo-antigravity", label: "AGY", available: true },
+          { provider: "claude", label: "Claude", available: true },
+          { provider: "codex", label: "Codex", available: true },
+        ],
+      }),
+    },
+  };
+
+  const reporter: FailureReporter = {
+    reportFailure: async (_a, _turnId, message) => {
+      failures.push({ message });
+    },
+  };
+
+  return { agent, paseo, reporter, failures };
+}
+
+describe("AutoResumeCoordinator with in-route automatic failover", () => {
+  const config = parseSmartRouterConfig({
+    routes: [
+      {
+        id: "feature",
+        name: "Feature",
+        strategy: "expiring",
+        candidates: [
+          {
+            provider: "better-paseo-antigravity",
+            model: "gemini-4-neon",
+            modeId: "full-access",
+            thinkingOptionId: "xhigh",
+            tier: "primary",
+          },
+          {
+            provider: "claude",
+            model: "claude-opus-5-5",
+            modeId: "bypassPermissions",
+            thinkingOptionId: "xhigh",
+            tier: "primary",
+          },
+        ],
+      },
+    ],
+    recovery: {
+      enabled: true,
+      routeFailoverEnabled: true,
+      routeFailoverMinWaitMinutes: 30,
+      botHandoffThresholdMinutes: 300,
+    },
+  });
+
+  test("auto-switches routed session in-place when rate-limit wait >= 30m and peer is healthy", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-ar-"));
+    try {
+      const switches: ProviderSwitchParams[] = [];
+      let handoffCalled = false;
+
+      const reports: NormalizedUsageReport[] = [
+        {
+          sourceId: "better-paseo-antigravity",
+          status: "available",
+          planLabel: null,
+          windows: [
+            { id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 20, remainingPct: 80, resetsAt: new Date(NOW + 100 * HOUR).toISOString() },
+            { id: "gemini-5h", label: "Gemini · 5h", usedPct: 100, remainingPct: 0, resetsAt: new Date(NOW + 2 * HOUR).toISOString() },
+          ],
+          balances: [],
+        },
+        {
+          sourceId: "claude",
+          status: "available",
+          planLabel: "Pro",
+          windows: [
+            { id: "weekly", label: "Weekly", usedPct: 5, remainingPct: 95, resetsAt: new Date(NOW + 150 * HOUR).toISOString() },
+            { id: "five_hour", label: "Session", usedPct: 0, remainingPct: 100, resetsAt: new Date(NOW + 4 * HOUR).toISOString() },
+          ],
+          balances: [],
+        },
+      ];
+
+      const { agent, paseo, reporter } = createMockEnv({
+        metadata: {
+          [SMART_ROUTER_ROUTE_METADATA_KEY]: {
+            routeId: "feature",
+            routeName: "Feature",
+            decidedAt: new Date(NOW - 300_000).toISOString(),
+            provider: "better-paseo-antigravity",
+            model: "gemini-4-neon",
+            tier: "primary",
+            reason: "burn_urgency",
+            reasonSummary: "init",
+            switches: [],
+          },
+        },
+      });
+
+      const usageCache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        now: () => NOW,
+        probeUsage: async () => reports,
+        readDisabledProviders: async () => new Set(),
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+
+      const coord = new AutoResumeCoordinator(reporter, {
+        indexPath: join(dir, "index.json"),
+        legacyIndexPath: join(dir, "legacy-index.json"),
+        now: () => NOW,
+        getConfig: () => config,
+        usageCache,
+        decisionLog: log,
+        probeUsage: async () => reports,
+        handoffToBot: async () => {
+          handoffCalled = true;
+          return { botName: "LeadBot", botAgentId: "bot-1" };
+        },
+        switchProvider: async (params) => {
+          switches.push(params);
+        },
+      });
+
+      const res = await coord.onTurnAfter(
+        {
+          agent: {
+            id: agent.id,
+            workspaceId: agent.workspaceId,
+            parentAgentId: null,
+            provider: agent.provider,
+            cwd: agent.cwd,
+            title: agent.title,
+            background: false,
+            metadata: agent.metadata as never,
+          },
+          outcome: {
+            kind: "failed",
+            error: { message: "You have reached your 5-hour usage limit", code: "rate_limit_exceeded" },
+          },
+          turnId: "turn-1",
+        },
+        paseo as never,
+      );
+
+      expect(res.handled).toBe(true);
+      expect(handoffCalled).toBe(false);
+      expect(switches.length).toBe(1);
+      expect(switches[0]?.provider).toBe("claude");
+      expect(switches[0]?.model).toBe("claude-opus-5-5");
+
+      const updatedProv = parseRouteProvenance(agent.metadata[SMART_ROUTER_ROUTE_METADATA_KEY]);
+      expect(updatedProv?.provider).toBe("better-paseo-antigravity");
+      expect(updatedProv?.model).toBe("gemini-4-neon");
+      expect(updatedProv?.switches.length).toBe(1);
+      expect(updatedProv?.switches[0]?.fromProvider).toBe("better-paseo-antigravity");
+      expect(updatedProv?.switches[0]?.toProvider).toBe("claude");
+      expect(updatedProv?.switches[0]?.toModel).toBe("claude-opus-5-5");
+
+      const decisions = await log.list(5);
+      expect(decisions[0]?.kind).toBe("failover");
+      coord.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("stays on same engine to preserve prompt cache when wait < 30m", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-ar-"));
+    try {
+      const switches: ProviderSwitchParams[] = [];
+      const reports: NormalizedUsageReport[] = [
+        {
+          sourceId: "better-paseo-antigravity",
+          status: "available",
+          planLabel: null,
+          windows: [
+            { id: "gemini-5h", label: "Gemini · 5h", usedPct: 100, remainingPct: 0, resetsAt: new Date(NOW + 12 * 60_000).toISOString() },
+          ],
+          balances: [],
+        },
+        {
+          sourceId: "claude",
+          status: "available",
+          planLabel: "Pro",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 1, remainingPct: 99, resetsAt: new Date(NOW + 150 * HOUR).toISOString() }],
+          balances: [],
+        },
+      ];
+
+      const { agent, paseo, reporter } = createMockEnv({
+        metadata: {
+          [SMART_ROUTER_ROUTE_METADATA_KEY]: {
+            routeId: "feature",
+            routeName: "Feature",
+            decidedAt: new Date(NOW - 300_000).toISOString(),
+            provider: "better-paseo-antigravity",
+            model: "gemini-4-neon",
+            tier: "primary",
+            reason: "burn_urgency",
+            reasonSummary: "init",
+            switches: [],
+          },
+        },
+      });
+
+      const usageCache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        now: () => NOW,
+        probeUsage: async () => reports,
+        readDisabledProviders: async () => new Set(),
+      });
+
+      const coord = new AutoResumeCoordinator(reporter, {
+        indexPath: join(dir, "index.json"),
+        legacyIndexPath: join(dir, "legacy-index.json"),
+        now: () => NOW,
+        getConfig: () => config,
+        usageCache,
+        probeUsage: async () => reports,
+        switchProvider: async (params) => {
+          switches.push(params);
+        },
+      });
+
+      const res = await coord.onTurnAfter(
+        {
+          agent: {
+            id: agent.id,
+            workspaceId: agent.workspaceId,
+            parentAgentId: null,
+            provider: agent.provider,
+            cwd: agent.cwd,
+            title: agent.title,
+            background: false,
+            metadata: agent.metadata as never,
+          },
+          outcome: {
+            kind: "failed",
+            error: { message: "You have reached your 5-hour usage limit", code: "rate_limit_exceeded" },
+          },
+          turnId: "turn-2",
+        },
+        paseo as never,
+      );
+
+      expect(res.handled).toBe(true);
+      expect(switches.length).toBe(0);
+      expect(agent.metadata[AUTO_RESUME_METADATA_KEY]).toBeTruthy();
+      coord.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("blocks automatic route failover when turn left an unsettled high-risk tool", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-ar-"));
+    try {
+      const switches: ProviderSwitchParams[] = [];
+      const reports: NormalizedUsageReport[] = [
+        {
+          sourceId: "better-paseo-antigravity",
+          status: "available",
+          planLabel: null,
+          windows: [
+            { id: "gemini-5h", label: "Gemini · 5h", usedPct: 100, remainingPct: 0, resetsAt: new Date(NOW + 2 * HOUR).toISOString() },
+          ],
+          balances: [],
+        },
+        {
+          sourceId: "claude",
+          status: "available",
+          planLabel: "Pro",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 5, remainingPct: 95, resetsAt: new Date(NOW + 150 * HOUR).toISOString() }],
+          balances: [],
+        },
+      ];
+
+      const { agent, paseo, reporter, failures } = createMockEnv(
+        {
+          metadata: {
+            [SMART_ROUTER_ROUTE_METADATA_KEY]: {
+              routeId: "feature",
+              routeName: "Feature",
+              decidedAt: new Date(NOW - 300_000).toISOString(),
+              provider: "better-paseo-antigravity",
+              model: "gemini-4-neon",
+              tier: "primary",
+              reason: "burn_urgency",
+              reasonSummary: "init",
+              switches: [],
+            },
+          },
+        },
+        [
+          { turnId: "turn-3", item: { type: "user_message", text: "push branch" } },
+          {
+            turnId: "turn-3",
+            item: {
+              type: "tool_call",
+              callId: "c1",
+              name: "run_command",
+              status: "running",
+              detail: { command: "git push origin HEAD:main" },
+            },
+          },
+        ],
+      );
+
+      const usageCache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        now: () => NOW,
+        probeUsage: async () => reports,
+        readDisabledProviders: async () => new Set(),
+      });
+
+      const coord = new AutoResumeCoordinator(reporter, {
+        indexPath: join(dir, "index.json"),
+        legacyIndexPath: join(dir, "legacy-index.json"),
+        now: () => NOW,
+        getConfig: () => config,
+        usageCache,
+        probeUsage: async () => reports,
+        switchProvider: async (params) => {
+          switches.push(params);
+        },
+      });
+
+      const res = await coord.onTurnAfter(
+        {
+          agent: {
+            id: agent.id,
+            workspaceId: agent.workspaceId,
+            parentAgentId: null,
+            provider: agent.provider,
+            cwd: agent.cwd,
+            title: agent.title,
+            background: false,
+            metadata: agent.metadata as never,
+          },
+          outcome: {
+            kind: "failed",
+            error: { message: "You have reached your 5-hour usage limit", code: "rate_limit_exceeded" },
+          },
+          turnId: "turn-3",
+        },
+        paseo as never,
+      );
+
+      expect(res.handled).toBe(true);
+      expect(switches.length).toBe(0);
+      expect(failures.length).toBe(1);
+      expect(failures[0]?.message).toContain("高风险操作");
+      coord.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

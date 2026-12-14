@@ -1,0 +1,563 @@
+import {
+  Icon,
+  Modal,
+  SettingsAction,
+  SettingsCard,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+} from "@getpaseo/plugin/client/ui";
+import { useState, type ReactNode } from "react";
+import { Pressable, Text, View } from "react-native";
+import type {
+  BotMatchRule,
+  CodexFastPolicyConfig,
+  ExhaustionBehavior,
+  RecoveryPolicyConfig,
+  RoutingPolicyConfig,
+  SmartRouterConfig,
+} from "../shared/settings";
+import { botRuleToDraft, validateBotRuleDraft, type BotRuleDraft } from "./config-edit";
+import {
+  EXHAUSTION_HINT,
+  EXHAUSTION_OPTIONS,
+  formatDurationMinutes,
+  formatHours,
+  summarizePolicy,
+} from "./format";
+import { Button, Field, Notice, TextField } from "./primitives";
+import { typeScale, type Theme } from "./theme";
+
+type Commit = (next: SmartRouterConfig, success?: string) => Promise<boolean>;
+
+function presetOptions(
+  presets: readonly number[],
+  current: number,
+  format: (value: number) => string,
+): { value: string; label: string }[] {
+  const values = presets.includes(current) ? presets : [...presets, current].sort((a, b) => a - b);
+  return values.map((value) => ({ value: String(value), label: format(value) }));
+}
+
+const pct = (value: number) => `${value}%`;
+const pp = (value: number) => `+${value}pp`;
+
+function GroupLabel({ theme, children }: { theme: Theme; children: string }) {
+  const type = typeScale(theme);
+  return (
+    <Text
+      style={{
+        marginTop: 6,
+        paddingHorizontal: 4,
+        color: theme.colors.foregroundMuted,
+        fontSize: type.caption + 0.5,
+        fontWeight: "600",
+      }}
+    >
+      {children}
+    </Text>
+  );
+}
+
+function GuidanceEditor({
+  theme,
+  compact,
+  initial,
+  saving,
+  onSave,
+  onClose,
+}: {
+  theme: Theme;
+  compact: boolean;
+  initial: string;
+  saving: boolean;
+  onSave(text: string): Promise<boolean>;
+  onClose(): void;
+}) {
+  const { colors } = theme;
+  const type = typeScale(theme);
+  const [text, setText] = useState(initial);
+  return (
+    <Modal
+      title="交给 Bot 时的附加说明"
+      icon={<Icon name="Bot" size={16} color={colors.foreground} />}
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <Modal.Content>
+        <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, lineHeight: 21 }}>
+          会话因额度用尽交给 Bot 处理时，这段话会附在交办消息末尾，例如优先切换到哪些模型、哪些项目宁可等待。
+        </Text>
+        <TextField
+          theme={theme}
+          compact={compact}
+          multiline
+          minHeight={160}
+          value={text}
+          maxLength={2000}
+          placeholder="例如：编码任务优先切到同档次模型；评审类任务可以等待重置"
+          onChangeText={setText}
+        />
+        <Text style={{ alignSelf: "flex-end", color: colors.foregroundMuted, fontSize: type.caption, fontVariant: ["tabular-nums"] }}>
+          {text.length}/2000
+        </Text>
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+          <Button theme={theme} compact={compact} label="取消" onPress={onClose} />
+          <Button
+            theme={theme}
+            compact={compact}
+            variant="primary"
+            label="保存"
+            busy={saving}
+            busyLabel="正在保存…"
+            disabled={text === initial}
+            onPress={() => {
+              void onSave(text).then((ok) => {
+                if (ok) onClose();
+              });
+            }}
+          />
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+function BotRuleEditor({
+  theme,
+  compact,
+  rule,
+  rules,
+  saving,
+  onSave,
+  onDelete,
+  onClose,
+}: {
+  theme: Theme;
+  compact: boolean;
+  rule: BotMatchRule | null;
+  rules: readonly BotMatchRule[];
+  saving: boolean;
+  onSave(rule: BotMatchRule): Promise<boolean>;
+  onDelete(key: string): Promise<boolean>;
+  onClose(): void;
+}) {
+  const { colors } = theme;
+  const [draft, setDraft] = useState<BotRuleDraft>(() => botRuleToDraft(rule));
+  const [attempted, setAttempted] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const validation = validateBotRuleDraft(draft, rules);
+  const set = (patch: Partial<BotRuleDraft>) => setDraft((current) => ({ ...current, ...patch }));
+
+  return (
+    <Modal
+      title={rule ? `接管规则 · ${rule.label || rule.key}` : "新建接管规则"}
+      icon={<Icon name="Bot" size={16} color={colors.foreground} />}
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <Modal.Content>
+        <Field theme={theme} label="规则名称">
+          <TextField theme={theme} compact={compact} value={draft.label} maxLength={64} placeholder="例如：前端项目" onChangeText={(label) => set({ label })} />
+        </Field>
+        <Field theme={theme} label="交给哪个 Bot" hint="填写 Bot 名称里包含的文字；留空时交给发起会话的 Bot 或主 Bot">
+          <TextField theme={theme} compact={compact} value={draft.botMatch} maxLength={64} placeholder="Bot 名称" onChangeText={(botMatch) => set({ botMatch })} />
+        </Field>
+        <Text style={{ color: colors.foregroundMuted, fontSize: typeScale(theme).caption + 0.5, lineHeight: 18 }}>
+          会话满足下面任意一项就命中这条规则，多个值用逗号分隔。
+        </Text>
+        <Field theme={theme} label="仓库名" hint="工作目录最后一级的名字">
+          <TextField theme={theme} compact={compact} value={draft.repoNames} placeholder="web, api" onChangeText={(repoNames) => set({ repoNames })} />
+        </Field>
+        <Field theme={theme} label="路径片段" hint="工作目录路径里包含的片段">
+          <TextField theme={theme} compact={compact} value={draft.pathFragments} placeholder="projects/web" onChangeText={(pathFragments) => set({ pathFragments })} />
+        </Field>
+        <Field theme={theme} label="标题关键词" hint="会话标题里包含的词">
+          <TextField theme={theme} compact={compact} value={draft.keywords} placeholder="前端, UI" onChangeText={(keywords) => set({ keywords })} />
+        </Field>
+        {attempted && !validation.ok ? (
+          <Notice theme={theme} tone="danger" icon="CircleAlert">
+            {validation.message}
+          </Notice>
+        ) : null}
+        <View style={{ flexDirection: compact ? "column-reverse" : "row", gap: 8, alignItems: compact ? "stretch" : "center" }}>
+          {rule ? (
+            <Button
+              theme={theme}
+              compact={compact}
+              variant={confirmDelete ? "danger" : "ghost"}
+              icon="Trash2"
+              label={confirmDelete ? "确认删除规则" : "删除规则"}
+              disabled={saving}
+              onPress={() => {
+                if (!confirmDelete) {
+                  setConfirmDelete(true);
+                  return;
+                }
+                void onDelete(rule.key).then((ok) => {
+                  if (ok) onClose();
+                });
+              }}
+            />
+          ) : null}
+          <View style={{ flex: compact ? undefined : 1 }} />
+          <Button theme={theme} compact={compact} label="取消" onPress={onClose} />
+          <Button
+            theme={theme}
+            compact={compact}
+            variant="primary"
+            label={rule ? "保存" : "添加规则"}
+            busy={saving}
+            busyLabel="正在保存…"
+            onPress={() => {
+              setAttempted(true);
+              if (!validation.ok) return;
+              void onSave(validation.rule).then((ok) => {
+                if (ok) onClose();
+              });
+            }}
+          />
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+function describeRule(rule: BotMatchRule): string {
+  const conditions = [...rule.repoNames, ...rule.pathFragments, ...rule.keywords];
+  const when = conditions.length > 0 ? conditions.slice(0, 3).join("、") + (conditions.length > 3 ? " 等" : "") : "主 Bot 会话";
+  return `${when} → ${rule.botMatch ? `名称含「${rule.botMatch}」的 Bot` : "发起会话的 Bot"}`;
+}
+
+export function PolicySection({
+  theme,
+  compact,
+  values,
+  saving,
+  saveError,
+  commit,
+}: {
+  theme: Theme;
+  compact: boolean;
+  values: SmartRouterConfig;
+  saving: boolean;
+  saveError: string | null;
+  commit: Commit;
+}) {
+  const { colors } = theme;
+  const type = typeScale(theme);
+  const [expanded, setExpanded] = useState(false);
+  const [lastField, setLastField] = useState<string | null>(null);
+  const [guidanceOpen, setGuidanceOpen] = useState(false);
+  const [ruleEditor, setRuleEditor] = useState<{ rule: BotMatchRule | null } | null>(null);
+
+  const { policy, recovery, botHandoff } = values;
+  const errorFor = (field: string) => (lastField === field ? saveError : null);
+
+  const savePolicy = (field: string, patch: Partial<RoutingPolicyConfig>) => {
+    setLastField(field);
+    void commit({ ...values, policy: { ...policy, ...patch } });
+  };
+  const saveFast = (field: string, patch: Partial<CodexFastPolicyConfig>) => {
+    setLastField(field);
+    void commit({ ...values, policy: { ...policy, codexFast: { ...policy.codexFast, ...patch } } });
+  };
+  const saveRecovery = (field: string, patch: Partial<RecoveryPolicyConfig>) => {
+    setLastField(field);
+    void commit({ ...values, recovery: { ...recovery, ...patch } });
+  };
+
+  const toggle = expanded ? (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ expanded }}
+      accessibilityLabel="收起策略与恢复规则"
+      onPress={() => setExpanded(false)}
+      hitSlop={8}
+      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+    >
+      <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5 }}>收起</Text>
+      <Icon name="ChevronUp" size={13} color={colors.foregroundMuted} />
+    </Pressable>
+  ) : null;
+
+  let body: ReactNode;
+  if (!expanded) {
+    body = (
+      <SettingsCard>
+        <SettingsAction
+          label="当前规则"
+          hint={summarizePolicy(values)}
+          actionLabel="调整"
+          onPress={() => setExpanded(true)}
+        />
+      </SettingsCard>
+    );
+  } else {
+    const fastOn = policy.codexFast.enabled;
+    const recoveryOn = recovery.enabled;
+    const resumeAboveDisable = policy.codexFast.resumeAheadPp >= policy.codexFast.disableAheadPp;
+    body = (
+      <View style={{ gap: 8 }}>
+        <GroupLabel theme={theme}>避开快用完的订阅</GroupLabel>
+        <SettingsCard>
+          <SettingsSelect
+            label="周额度熔断线"
+            hint="订阅本周用到这条线后，新会话不再选它"
+            value={String(policy.weeklyCutoffPct)}
+            options={presetOptions([80, 85, 90, 95, 98, 100], policy.weeklyCutoffPct, pct)}
+            onValueChange={(next) => savePolicy("weeklyCutoffPct", { weeklyCutoffPct: Number(next) })}
+            disabled={saving}
+            error={errorFor("weeklyCutoffPct")}
+          />
+          <SettingsSelect
+            label="5 小时额度熔断线"
+            hint="5 小时窗口用到这条线后，暂时不选它"
+            value={String(policy.sessionCutoffPct)}
+            options={presetOptions([80, 90, 95, 100], policy.sessionCutoffPct, pct)}
+            onValueChange={(next) => savePolicy("sessionCutoffPct", { sessionCutoffPct: Number(next) })}
+            disabled={saving}
+            error={errorFor("sessionCutoffPct")}
+          />
+          <SettingsSelect
+            label="快过期的判定"
+            hint="离周重置不到这个时长、且还有余量的订阅优先用"
+            value={String(policy.expiringWindowHours)}
+            options={presetOptions([6, 12, 24, 36, 48, 72], policy.expiringWindowHours, formatHours)}
+            onValueChange={(next) => savePolicy("expiringWindowHours", { expiringWindowHours: Number(next) })}
+            disabled={saving}
+            error={errorFor("expiringWindowHours")}
+          />
+          <SettingsSelect
+            label="快过期至少还剩"
+            hint="余量低于这个比例就不算快过期，避免为零头抢优先"
+            value={String(policy.expiringMinRemainingPct)}
+            options={presetOptions([0, 5, 10, 20], policy.expiringMinRemainingPct, pct)}
+            onValueChange={(next) => savePolicy("expiringMinRemainingPct", { expiringMinRemainingPct: Number(next) })}
+            disabled={saving}
+            error={errorFor("expiringMinRemainingPct")}
+          />
+          <SettingsSwitch
+            label="隔离 Free 和付费 credits 账户"
+            hint="不选 Free 计划或还有付费 credits 余额的账户，避免产生意外费用"
+            value={policy.excludeFreePlans}
+            onValueChange={(next) => savePolicy("excludeFreePlans", { excludeFreePlans: next })}
+            disabled={saving}
+            error={errorFor("excludeFreePlans")}
+          />
+          <SettingsSelect<ExhaustionBehavior>
+            label="订阅全部用尽时"
+            hint={EXHAUSTION_HINT[policy.exhaustionBehavior]}
+            value={policy.exhaustionBehavior}
+            options={EXHAUSTION_OPTIONS}
+            onValueChange={(next) => savePolicy("exhaustionBehavior", { exhaustionBehavior: next })}
+            disabled={saving}
+            error={errorFor("exhaustionBehavior")}
+          />
+        </SettingsCard>
+
+        <GroupLabel theme={theme}>Codex Fast 节奏</GroupLabel>
+        <SettingsCard>
+          <SettingsSwitch
+            label="按本周进度自动切换 Fast"
+            hint="用得偏快时降为标准档，进度健康或临近重置时开启 Fast"
+            value={fastOn}
+            onValueChange={(next) => saveFast("codexFast.enabled", { enabled: next })}
+            disabled={saving}
+            error={errorFor("codexFast.enabled")}
+          />
+          {fastOn ? (
+            <>
+              <SettingsSelect
+                label="超前多少时降档"
+                hint="本周用量领先时间进度达到这个值时关闭 Fast"
+                value={String(policy.codexFast.disableAheadPp)}
+                options={presetOptions([10, 15, 20, 25, 30, 40], policy.codexFast.disableAheadPp, pp)}
+                onValueChange={(next) => saveFast("codexFast.disableAheadPp", { disableAheadPp: Number(next) })}
+                disabled={saving}
+                error={errorFor("codexFast.disableAheadPp")}
+              />
+              <SettingsSelect
+                label="回落到多少时恢复"
+                hint={resumeAboveDisable ? "建议低于降档线，留出缓冲，避免来回切换" : "领先幅度回落到这个值以内时重新开启 Fast"}
+                value={String(policy.codexFast.resumeAheadPp)}
+                options={presetOptions([0, 5, 10, 15, 20], policy.codexFast.resumeAheadPp, pp)}
+                onValueChange={(next) => saveFast("codexFast.resumeAheadPp", { resumeAheadPp: Number(next) })}
+                disabled={saving}
+                error={errorFor("codexFast.resumeAheadPp")}
+              />
+              <SettingsSelect
+                label="本周用量上限"
+                hint="本周已用达到这个比例时直接降为标准档"
+                value={String(policy.codexFast.disableUsedPct)}
+                options={presetOptions([70, 80, 85, 90, 95, 100], policy.codexFast.disableUsedPct, pct)}
+                onValueChange={(next) => saveFast("codexFast.disableUsedPct", { disableUsedPct: Number(next) })}
+                disabled={saving}
+                error={errorFor("codexFast.disableUsedPct")}
+              />
+              <SettingsSelect
+                label="临近重置冲刺"
+                hint="离周重置不到这个时长且余量够时，无论进度都开启 Fast"
+                value={String(policy.codexFast.sprintHours)}
+                options={presetOptions([0, 12, 24, 36, 48, 72], policy.codexFast.sprintHours, (h) => (h === 0 ? "不冲刺" : formatHours(h)))}
+                onValueChange={(next) => saveFast("codexFast.sprintHours", { sprintHours: Number(next) })}
+                disabled={saving}
+                error={errorFor("codexFast.sprintHours")}
+              />
+              {policy.codexFast.sprintHours > 0 ? (
+                <SettingsSelect
+                  label="冲刺至少还剩"
+                  hint="余量低于这个比例时不再冲刺"
+                  value={String(policy.codexFast.sprintMinRemainingPct)}
+                  options={presetOptions([0, 5, 10, 20, 30], policy.codexFast.sprintMinRemainingPct, pct)}
+                  onValueChange={(next) => saveFast("codexFast.sprintMinRemainingPct", { sprintMinRemainingPct: Number(next) })}
+                  disabled={saving}
+                  error={errorFor("codexFast.sprintMinRemainingPct")}
+                />
+              ) : null}
+            </>
+          ) : null}
+        </SettingsCard>
+
+        <GroupLabel theme={theme}>会话中断后</GroupLabel>
+        <SettingsCard>
+          <SettingsSwitch
+            label="自动恢复中断的会话"
+            hint="额度用尽、进程退出或连接中断后自动接着做"
+            value={recoveryOn}
+            onValueChange={(next) => saveRecovery("enabled", { enabled: next })}
+            disabled={saving}
+            error={errorFor("enabled")}
+          />
+          {recoveryOn ? (
+            <>
+              <SettingsSwitch
+                label="额度用尽时同路由切模"
+                hint="通过路由创建的会话，等待重置太久时切到同一路由里健康的候选继续"
+                value={recovery.routeFailoverEnabled}
+                onValueChange={(next) => saveRecovery("routeFailoverEnabled", { routeFailoverEnabled: next })}
+                disabled={saving}
+                error={errorFor("routeFailoverEnabled")}
+              />
+              {recovery.routeFailoverEnabled ? (
+                <SettingsSelect
+                  label="等待超过多久才切模"
+                  hint="更短的等待会原地等重置，保留提示缓存"
+                  value={String(recovery.routeFailoverMinWaitMinutes)}
+                  options={presetOptions([0, 15, 30, 45, 60, 90, 120, 180], recovery.routeFailoverMinWaitMinutes, formatDurationMinutes)}
+                  onValueChange={(next) =>
+                    saveRecovery("routeFailoverMinWaitMinutes", { routeFailoverMinWaitMinutes: Number(next) })
+                  }
+                  disabled={saving}
+                  error={errorFor("routeFailoverMinWaitMinutes")}
+                />
+              ) : null}
+              <SettingsSwitch
+                label="Pi 订阅失效时切回 Antigravity"
+                hint="Pi 的 Google AI Ultra 登录过期或月度额度用尽时，自动切到 Antigravity 继续"
+                value={recovery.piFallbackEnabled}
+                onValueChange={(next) => saveRecovery("piFallbackEnabled", { piFallbackEnabled: next })}
+                disabled={saving}
+                error={errorFor("piFallbackEnabled")}
+              />
+              <SettingsSwitch
+                label="瞬时故障自动重试"
+                hint="进程退出、连接断开或上游 5xx 后自动重试，最多 2 次"
+                value={recovery.errorRetryEnabled}
+                onValueChange={(next) => saveRecovery("errorRetryEnabled", { errorRetryEnabled: next })}
+                disabled={saving}
+                error={errorFor("errorRetryEnabled")}
+              />
+            </>
+          ) : null}
+        </SettingsCard>
+
+        <GroupLabel theme={theme}>交给 Bot 处理</GroupLabel>
+        <SettingsCard>
+          <SettingsSelect
+            label="等待超过多久交给 Bot"
+            hint="重置要等更久、又没有可切换的候选时，交给负责的 Bot 决定"
+            value={String(recovery.botHandoffThresholdMinutes)}
+            options={presetOptions([30, 60, 120, 180, 300, 480, 720, 1440], recovery.botHandoffThresholdMinutes, formatDurationMinutes)}
+            onValueChange={(next) =>
+              saveRecovery("botHandoffThresholdMinutes", { botHandoffThresholdMinutes: Number(next) })
+            }
+            disabled={saving || !recoveryOn}
+            error={errorFor("botHandoffThresholdMinutes")}
+          />
+          <SettingsAction
+            label="附加说明"
+            hint={botHandoff.handoffGuidance.trim() ? botHandoff.handoffGuidance.trim().slice(0, 80) : "未填写，Bot 会按实时配额自行判断"}
+            actionLabel="编辑"
+            onPress={() => setGuidanceOpen(true)}
+            disabled={saving}
+          />
+          {botHandoff.botRules.map((rule) => (
+            <SettingsAction
+              key={rule.key}
+              label={rule.label || rule.key}
+              hint={describeRule(rule)}
+              actionLabel="编辑"
+              onPress={() => setRuleEditor({ rule })}
+              disabled={saving}
+            />
+          ))}
+          <SettingsAction
+            label={botHandoff.botRules.length > 0 ? "添加接管规则" : "按项目指定 Bot"}
+            hint={botHandoff.botRules.length > 0 ? undefined : "未设置时交给发起会话的 Bot 或主 Bot"}
+            actionLabel="添加"
+            onPress={() => setRuleEditor({ rule: null })}
+            disabled={saving}
+          />
+        </SettingsCard>
+      </View>
+    );
+  }
+
+  return (
+    <>
+      <SettingsSection title="策略与恢复规则" trailing={toggle}>
+        {body}
+      </SettingsSection>
+      {guidanceOpen ? (
+        <GuidanceEditor
+          theme={theme}
+          compact={compact}
+          initial={botHandoff.handoffGuidance}
+          saving={saving}
+          onClose={() => setGuidanceOpen(false)}
+          onSave={(text) =>
+            commit({ ...values, botHandoff: { ...botHandoff, handoffGuidance: text } }, "已保存附加说明")
+          }
+        />
+      ) : null}
+      {ruleEditor ? (
+        <BotRuleEditor
+          theme={theme}
+          compact={compact}
+          rule={ruleEditor.rule}
+          rules={botHandoff.botRules}
+          saving={saving}
+          onClose={() => setRuleEditor(null)}
+          onSave={(rule) => {
+            const existing = botHandoff.botRules.some((r) => r.key === ruleEditor.rule?.key);
+            const botRules = existing
+              ? botHandoff.botRules.map((r) => (r.key === ruleEditor.rule?.key ? rule : r))
+              : [...botHandoff.botRules, rule];
+            return commit({ ...values, botHandoff: { ...botHandoff, botRules } }, "已保存接管规则");
+          }}
+          onDelete={(key) =>
+            commit(
+              { ...values, botHandoff: { ...botHandoff, botRules: botHandoff.botRules.filter((r) => r.key !== key) } },
+              "已删除接管规则",
+            )
+          }
+        />
+      ) : null}
+    </>
+  );
+}

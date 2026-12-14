@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { LAST_ERROR_METADATA_KEY } from "../shared/ask-card";
-import { ERROR_RETRY_METADATA_KEY } from "../shared/error-retry";
+import {
+  LEGACY_ERROR_RETRY_METADATA_KEY,
+  SMART_ROUTER_ERROR_RETRY_METADATA_KEY,
+} from "../shared/recovery-contract";
 import { resolveHistoryDetailFromTimeline } from "../shared/history-resolver";
 import { extractPendingReplyFromTimeline } from "../shared/question-parser";
 import { InboxIndexer } from "./inbox-indexer";
@@ -275,7 +278,7 @@ test("InboxIndexer suppresses agents actively waiting for error-retry and propag
       attentionReason: "error",
       attentionTimestamp: errIso,
       metadata: {
-        [ERROR_RETRY_METADATA_KEY]: {
+        [SMART_ROUTER_ERROR_RETRY_METADATA_KEY]: {
           jobId: "j-retry",
           provider: "better-paseo-antigravity",
           model: "gemini-4-neon",
@@ -290,6 +293,30 @@ test("InboxIndexer suppresses agents actively waiting for error-retry and propag
           status: "waiting",
           statusNote: null,
           history: [],
+        },
+      },
+    } as never,
+    {
+      id: "agent-legacy-retrying",
+      workspaceId: "wks-1",
+      title: "旧版重试中任务",
+      cwd: "/Users/demo/notes",
+      provider: "better-paseo-antigravity",
+      status: "error",
+      updatedAt: errIso,
+      lastUserMessageAt: "2026-12-09T07:28:00.000Z",
+      createdAt: "2026-12-09T07:28:00.000Z",
+      archivedAt: null,
+      labels: {},
+      pendingPermissions: [],
+      rows: [],
+      lastError: "Antigravity CLI closed output or exited (exit code 2).",
+      attentionReason: "error",
+      attentionTimestamp: errIso,
+      metadata: {
+        [LEGACY_ERROR_RETRY_METADATA_KEY]: {
+          jobId: "j-retry-legacy",
+          status: "waiting",
         },
       },
     } as never,

@@ -1,0 +1,138 @@
+import { defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const SMART_ROUTER_PROVIDER_ID = "smart-router";
+
+const jsonPrimitiveSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+type JsonLike = z.infer<typeof jsonPrimitiveSchema> | JsonLike[] | { [key: string]: JsonLike };
+const jsonValueSchema: z.ZodType<JsonLike> = z.lazy(() =>
+  z.union([jsonPrimitiveSchema, z.array(jsonValueSchema), z.record(z.string(), jsonValueSchema)]),
+);
+
+export const routeTierSchema = z.enum(["primary", "secondary", "fallback"]);
+export type RouteTier = z.output<typeof routeTierSchema>;
+
+export const routeStrategySchema = z.enum(["expiring", "priority"]);
+export type RouteStrategy = z.output<typeof routeStrategySchema>;
+
+export const exhaustionBehaviorSchema = z.enum([
+  "fail_open_subscription",
+  "allow_fallback_tier",
+  "fail_closed",
+]);
+export type ExhaustionBehavior = z.output<typeof exhaustionBehaviorSchema>;
+
+export const routeCandidateSchema = z.object({
+  id: z.string().trim().min(1).max(64).optional(),
+  provider: z.string().trim().min(1).max(96),
+  model: z.string().trim().min(1).max(128),
+  modeId: z.string().trim().min(1).max(64).optional(),
+  thinkingOptionId: z.string().trim().min(1).max(64).optional(),
+  tier: routeTierSchema.default("primary"),
+  providerOptions: z.record(z.string(), jsonValueSchema).optional(),
+  enabled: z.boolean().default(true),
+});
+
+export type RouteCandidate = z.output<typeof routeCandidateSchema>;
+
+export const smartRouteConfigSchema = z.object({
+  id: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(/^[a-z0-9][a-z0-9._-]*$/i, "Route ID must use letters, digits, ., _, or -"),
+  name: z.string().trim().min(1).max(64),
+  description: z.string().trim().max(240).default(""),
+  strategy: routeStrategySchema.default("expiring"),
+  candidates: z.array(routeCandidateSchema).max(20).default([]),
+});
+
+export type SmartRouteConfig = z.output<typeof smartRouteConfigSchema>;
+
+export const codexFastPolicySchema = z.object({
+  enabled: z.boolean().default(true),
+  disableAheadPp: z.number().min(0).max(100).default(25),
+  resumeAheadPp: z.number().min(0).max(100).default(15),
+  disableUsedPct: z.number().min(50).max(100).default(90),
+  sprintHours: z.number().min(0).max(168).default(36),
+  sprintMinRemainingPct: z.number().min(0).max(100).default(10),
+  fastValue: z.string().trim().min(1).max(32).default("priority"),
+  normalValue: z.string().trim().min(1).max(32).default("default"),
+});
+
+export type CodexFastPolicyConfig = z.output<typeof codexFastPolicySchema>;
+
+export const routingPolicySchema = z.object({
+  weeklyCutoffPct: z.number().min(50).max(100).default(95),
+  sessionCutoffPct: z.number().min(50).max(100).default(95),
+  expiringWindowHours: z.number().min(1).max(168).default(24),
+  expiringMinRemainingPct: z.number().min(0).max(100).default(5),
+  excludeFreePlans: z.boolean().default(true),
+  exhaustionBehavior: exhaustionBehaviorSchema.default("fail_open_subscription"),
+  codexFast: codexFastPolicySchema.default(() => codexFastPolicySchema.parse({})),
+});
+
+export type RoutingPolicyConfig = z.output<typeof routingPolicySchema>;
+
+export const recoveryPolicySchema = z.object({
+  enabled: z.boolean().default(true),
+  routeFailoverEnabled: z.boolean().default(true),
+  routeFailoverMinWaitMinutes: z.number().int().min(0).max(1440).default(30),
+  botHandoffThresholdMinutes: z.number().int().min(30).max(1440).default(300),
+  piFallbackEnabled: z.boolean().default(true),
+  errorRetryEnabled: z.boolean().default(true),
+});
+
+export type RecoveryPolicyConfig = z.output<typeof recoveryPolicySchema>;
+
+export const botMatchRuleSchema = z.object({
+  key: z.string().trim().min(1).max(64),
+  label: z.string().trim().max(64).default(""),
+  repoNames: z.array(z.string().trim().min(1).max(128)).default([]),
+  pathFragments: z.array(z.string().trim().min(1).max(256)).default([]),
+  keywords: z.array(z.string().trim().min(1).max(128)).default([]),
+  matchPrimaryBot: z.boolean().default(false),
+  botMatch: z.string().trim().max(64).optional(),
+});
+
+export type BotMatchRule = z.output<typeof botMatchRuleSchema>;
+
+export const botHandoffConfigSchema = z.object({
+  handoffGuidance: z.string().max(2000).default(""),
+  botRules: z.array(botMatchRuleSchema).default([]),
+});
+
+export type BotHandoffConfig = z.output<typeof botHandoffConfigSchema>;
+
+export const smartRouterSettingsSchema = z.object({
+  routes: z.array(smartRouteConfigSchema).max(32).default([]),
+  policy: routingPolicySchema.default(() => routingPolicySchema.parse({})),
+  recovery: recoveryPolicySchema.default(() => recoveryPolicySchema.parse({})),
+  botHandoff: botHandoffConfigSchema.default(() => botHandoffConfigSchema.parse({})),
+});
+
+export type SmartRouterConfig = z.output<typeof smartRouterSettingsSchema>;
+
+export const smartRouterSettings = defineSettings({
+  id: "smart-router",
+  scope: "host",
+  version: 1,
+  schema: smartRouterSettingsSchema,
+});
+
+export const DEFAULT_SMART_ROUTER_CONFIG: SmartRouterConfig = smartRouterSettingsSchema.parse({});
+
+export function parseSmartRouterConfig(raw: unknown): SmartRouterConfig {
+  const parsed = smartRouterSettingsSchema.safeParse(raw ?? {});
+  return parsed.success ? parsed.data : DEFAULT_SMART_ROUTER_CONFIG;
+}
+
+export function normalizeRouteId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+}

@@ -1,0 +1,152 @@
+import { z } from "zod";
+import { routeTierSchema } from "./settings";
+
+export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
+export const RECOVERY_CLAIM_METADATA_KEY = "smart-router.recoveryClaim";
+
+export const AUTO_RESUME_METADATA_KEY = "smart-router.autoResume";
+export const LEGACY_AUTO_RESUME_METADATA_KEY = "ask-inbox.autoResume";
+
+export const ERROR_RETRY_METADATA_KEY = "smart-router.errorRetry";
+export const LEGACY_ERROR_RETRY_METADATA_KEY = "ask-inbox.errorRetry";
+
+export const PI_FALLBACK_METADATA_KEY = "smart-router.piFallback";
+export const LEGACY_PI_FALLBACK_METADATA_KEY = "ask-inbox.piFallback";
+
+export const DISMISSED_STOP_METADATA_KEY = "smart-router.dismissedQuotaStop";
+export const LEGACY_DISMISSED_STOP_METADATA_KEY = "ask-inbox.dismissedQuotaStop";
+
+export const DISMISSED_RETRY_METADATA_KEY = "smart-router.dismissedErrorRetry";
+export const LEGACY_DISMISSED_RETRY_METADATA_KEY = "ask-inbox.dismissedErrorRetry";
+
+// Shared failure handoff contract read by paseo-ask-inbox ErrorCard and Inbox indexer.
+export const LAST_ERROR_METADATA_KEY = "ask-inbox.lastError";
+export const ERROR_ACK_AT_METADATA_KEY = "ask-inbox.errorAckAt";
+export const PENDING_CARD_METADATA_KEY = "ask-inbox.pendingCard";
+export const BOT_ID_METADATA_KEY = "personal-assistants.bot-id";
+
+export const AUTO_RESUME_MESSAGE_PREFIX = "smart-router:auto-resume:";
+export const LEGACY_AUTO_RESUME_MESSAGE_PREFIX = "ask-inbox:auto-resume:";
+
+export const ROUTE_FAILOVER_MESSAGE_PREFIX = "smart-router:route-failover:";
+
+export const BOT_SWITCH_MESSAGE_PREFIX = "smart-router:bot-switch:";
+export const LEGACY_BOT_SWITCH_MESSAGE_PREFIX = "ask-inbox:bot-switch:";
+
+export const ERROR_RETRY_MESSAGE_PREFIX = "smart-router:error-retry:";
+export const LEGACY_ERROR_RETRY_MESSAGE_PREFIX = "ask-inbox:error-retry:";
+
+export const PI_FALLBACK_MESSAGE_PREFIX = "smart-router:pi-fallback:";
+export const LEGACY_PI_FALLBACK_MESSAGE_PREFIX = "ask-inbox:pi-fallback:";
+
+export const routeReasonCodeSchema = z.enum([
+  "expiring",
+  "burn_urgency",
+  "primary_order",
+  "secondary_fallback",
+  "fallback_tier",
+  "usage_unavailable",
+  "fail_open_exhausted",
+  "mid_session_failover",
+]);
+
+export type RouteReasonCode = z.output<typeof routeReasonCodeSchema>;
+
+export const codexFastReasonSchema = z.enum([
+  "expiring_sprint",
+  "pace_throttled",
+  "used_cutoff",
+  "pace_healthy",
+  "hysteresis_hold",
+  "default_on_no_usage",
+  "disabled",
+]);
+
+export type CodexFastReason = z.output<typeof codexFastReasonSchema>;
+
+export const routeSwitchEventSchema = z.object({
+  at: z.string().min(1).max(64),
+  fromProvider: z.string().min(1).max(96),
+  fromModel: z.string().max(128).nullable(),
+  toProvider: z.string().min(1).max(96),
+  toModel: z.string().min(1).max(128),
+  reason: z.string().min(1).max(240),
+  trigger: z.enum(["quota_failover", "pi_fallback"]).default("quota_failover"),
+});
+
+export type RouteSwitchEvent = z.output<typeof routeSwitchEventSchema>;
+
+export const routeProvenanceSchema = z.object({
+  routeId: z.string().min(1).max(64),
+  routeName: z.string().min(1).max(64),
+  decidedAt: z.string().min(1).max(64),
+  provider: z.string().min(1).max(96),
+  model: z.string().min(1).max(128),
+  modeId: z.string().max(64).nullable().optional(),
+  thinkingOptionId: z.string().max(64).nullable().optional(),
+  serviceTier: z.string().max(32).nullable().optional(),
+  codexFastReason: codexFastReasonSchema.nullable().optional(),
+  tier: routeTierSchema.default("primary"),
+  reason: routeReasonCodeSchema,
+  reasonSummary: z.string().min(1).max(240),
+  quotaSummary: z.string().max(240).nullable().optional(),
+  switches: z.array(routeSwitchEventSchema).max(10).default([]),
+});
+
+export type RouteProvenance = z.output<typeof routeProvenanceSchema>;
+
+export const routeDecisionEntrySchema = z.object({
+  id: z.string().min(1).max(64),
+  at: z.string().min(1).max(64),
+  kind: z.enum(["create", "failover", "pi_fallback"]),
+  routeId: z.string().max(64).nullable(),
+  routeName: z.string().max(64).nullable(),
+  agentId: z.string().max(128).nullable().optional(),
+  agentTitle: z.string().max(160).nullable().optional(),
+  provider: z.string().min(1).max(96),
+  model: z.string().min(1).max(128),
+  thinkingOptionId: z.string().max(64).nullable().optional(),
+  serviceTier: z.string().max(32).nullable().optional(),
+  tier: routeTierSchema.nullable().optional(),
+  reason: routeReasonCodeSchema,
+  reasonSummary: z.string().min(1).max(240),
+  quotaSummary: z.string().max(240).nullable().optional(),
+  fromProvider: z.string().max(96).nullable().optional(),
+  fromModel: z.string().max(128).nullable().optional(),
+});
+
+export type RouteDecisionEntry = z.output<typeof routeDecisionEntrySchema>;
+
+export function parseRouteProvenance(raw: unknown): RouteProvenance | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = routeProvenanceSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export interface LastErrorMetadata {
+  turnId: string | null;
+  message: string;
+  occurredAt: string;
+  retrySummary?: Record<string, unknown>;
+}
+
+export function parseLastErrorMetadata(raw: unknown): LastErrorMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.message !== "string" || !obj.message.trim()) return null;
+  if (typeof obj.occurredAt !== "string" || !obj.occurredAt.trim()) return null;
+  return {
+    turnId: typeof obj.turnId === "string" && obj.turnId.trim() ? obj.turnId.trim() : null,
+    message: obj.message.trim(),
+    occurredAt: obj.occurredAt.trim(),
+    ...(obj.retrySummary && typeof obj.retrySummary === "object" && !Array.isArray(obj.retrySummary)
+      ? { retrySummary: obj.retrySummary as Record<string, unknown> }
+      : {}),
+  };
+}
+
+export function hasPendingAskCard(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  return typeof obj.cardId === "string" && obj.cardId.trim().length > 0 && obj.status === "pending";
+}

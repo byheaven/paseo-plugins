@@ -14,7 +14,9 @@ import { isCompactionTurn } from "../shared/compaction";
 import {
   extractScheduleId,
   isHiddenHelperAgent,
+  resolveSameWorkspaceChild,
   resolveScheduledDisplayTitle,
+  type SameWorkspaceChildCandidate,
 } from "../shared/project-classifier";
 import {
   fingerprintString,
@@ -29,9 +31,8 @@ import {
 import {
   formatDiskBytes,
   type ErrorRetrySummary,
-} from "../shared/error-retry";
+} from "../shared/recovery-contract";
 import { ASK_INBOX_SCREEN_ID, type ProjectedTimelineRow } from "../shared/types";
-import { isSameWorkspaceChild } from "./resume-lifecycle";
 import { getScheduleMetaById } from "./schedule-meta";
 
 type TurnAfterHandler = Parameters<PluginServerContext["addHook"]>[1];
@@ -61,6 +62,28 @@ interface PermissionRequestLike {
 }
 
 const MAX_NOTIFIED_KEYS = 400;
+
+async function isSameWorkspaceChild(
+  paseo: ServerPaseoApi,
+  agent: SameWorkspaceChildCandidate,
+): Promise<boolean> {
+  const source = agent.labels
+    ? agent
+    : ((await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent ?? agent);
+  const effectiveAgent: SameWorkspaceChildCandidate = {
+    id: source.id,
+    workspaceId: source.workspaceId ?? agent.workspaceId ?? null,
+    parentAgentId:
+      ("parentAgentId" in source ? source.parentAgentId : undefined) ?? agent.parentAgentId ?? null,
+    labels: "labels" in source ? source.labels : agent.labels,
+  };
+  return resolveSameWorkspaceChild({
+    agent: effectiveAgent,
+    hostServerId: async () => (await paseo.hosts.list()).self?.serverId ?? null,
+    lookupParentWorkspaceId: async (parentId) =>
+      (await paseo.agents.ref(parentId).refresh())?.agent.workspaceId ?? null,
+  });
+}
 
 export class AskNotifier {
   private readonly notified = new Set<string>();

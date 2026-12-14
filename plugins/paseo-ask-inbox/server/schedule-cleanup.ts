@@ -3,9 +3,11 @@ import {
   PENDING_CARD_METADATA_KEY,
   parsePendingCardMetadata,
 } from "../shared/ask-card";
-import { AUTO_RESUME_METADATA_KEY, isAutoResumeMessageId, parseAutoResumeState } from "../shared/auto-resume";
 import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
-import { ERROR_RETRY_METADATA_KEY, isErrorRetryMessageId, parseErrorRetryState } from "../shared/error-retry";
+import {
+  hasActiveRecoveryMetadata,
+  isRecoverySyntheticMessageId,
+} from "../shared/recovery-contract";
 import { unacknowledgedError } from "../shared/error-occurrence";
 import {
   extractBotId,
@@ -165,8 +167,7 @@ export function hasBlockingAgentState(
   if (!isAgentIdle(agent)) return true;
   if (agent.status === "error") return true;
   if (unacknowledgedError(agent)) return true;
-  if (parseAutoResumeState(agent.metadata?.[AUTO_RESUME_METADATA_KEY])) return true;
-  if (parseErrorRetryState(agent.metadata?.[ERROR_RETRY_METADATA_KEY])) return true;
+  if (hasActiveRecoveryMetadata(agent.metadata)) return true;
 
   const permissions = agent.pendingPermissions ?? [];
   if (options?.allowPendingQuestions) {
@@ -226,10 +227,8 @@ export function isNoReplyTimelineClean(
     if (item.type === "user_message" && typeof item.text === "string") {
       if (
         isSystemEnvelope(item.text) ||
-        isAutoResumeMessageId(item.clientMessageId) ||
-        isAutoResumeMessageId(item.messageId) ||
-        isErrorRetryMessageId(item.clientMessageId) ||
-        isErrorRetryMessageId(item.messageId) ||
+        isRecoverySyntheticMessageId(item.clientMessageId) ||
+        isRecoverySyntheticMessageId(item.messageId) ||
         isCompactionUserMessage(item)
       ) {
         continue;

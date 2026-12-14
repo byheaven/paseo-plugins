@@ -1,0 +1,17 @@
+{
+  "id": "paseo-smart-router",
+  "name": "Smart Router",
+  "description": "Quota-aware multi-provider smart routing, dynamic Codex Fast pacing, aggregated usage reporting, and automatic session recovery (quota resume, in-route failover, and transient error retry).",
+  "icon": "assets/icon.png",
+  "translations": {
+    "zh-CN": {
+      "name": "智能路由",
+      "description": "按本机可用引擎与实时配额自动选择原生模型、动态调节 Codex Fast 节奏，并统一接管配额自动续跑、同路由切模、Pi 兜底与瞬时故障自动重试。"
+    }
+  },
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.20.0",
+    "app": ">=0.19.2"
+  }
+}

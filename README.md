@@ -8,13 +8,23 @@ A monorepo of independently installable [Paseo](https://paseo.sh) plugins for mu
 
 ### Unified Inbox (`paseo-ask-inbox`)
 
-Cross-host inbox and inline chat card plugin for Paseo (currently Chinese UI copy): aggregates non-blocking `ask_user_async` question cards, plain-text reply markers, native tool permission approvals, transient error alerts, and unread scheduled reports across connected hosts—with embedded live chat, cross-device persistent drafts, block-level report annotations, an optional inbox-first sidebar view, automatic quota recovery, and transient error auto-retry.
+Cross-host inbox and inline chat card plugin for Paseo (currently Chinese UI copy): aggregates non-blocking `ask_user_async` question cards, plain-text reply markers, native tool permission approvals, terminal error alerts, and unread scheduled reports across connected hosts—with embedded live chat, cross-device persistent drafts, block-level report annotations, an optional inbox-first sidebar view, and one-tap bot handoff for terminal failures.
 
 - **Install from Git**:
   ```sh
   paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-ask-inbox
   ```
 - **Overview & capabilities**: [plugins/paseo-ask-inbox/OVERVIEW.md](plugins/paseo-ask-inbox/OVERVIEW.md)
+
+### Smart Router (`paseo-smart-router`)
+
+Native creation-time multi-provider smart routing and unified session recovery plugin for Paseo (currently Chinese UI copy): registers a virtual `smart-router` provider that rewrites new sessions in `agent.create.before` directly onto native host providers (`claude`, `codex`, `better-paseo-antigravity`, and more) with zero proxy overhead, selects tiers by live quota burn urgency and expiring-window priority, adapts Codex `service_tier` pace automatically, keeps aggregated multi-pool quotas visible inside `list_profiles`, and unifies mid-session quota failover (`>=30m` wait auto-switch), auto-resume, Pi subscription fallback, transient error auto-retry, and `switch_agent_provider`.
+
+- **Install from Git**:
+  ```sh
+  paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-smart-router
+  ```
+- **Overview & capabilities**: [plugins/paseo-smart-router/OVERVIEW.md](plugins/paseo-smart-router/OVERVIEW.md)
 
 ### Idle Compact (`paseo-idle-compact`)
 
@@ -46,16 +56,13 @@ Each plugin is self-contained with zero non-host runtime dependencies (`@getpase
 
 ```sh
 # Unified Inbox
-cd plugins/paseo-ask-inbox
-npm ci --ignore-scripts
-npm run typecheck
-npm test
+(cd plugins/paseo-ask-inbox && npm ci --ignore-scripts && npm run typecheck && npm test)
 
 # Idle Compact
-cd plugins/paseo-idle-compact
-npm ci --ignore-scripts
-npm run typecheck
-npm test
+(cd plugins/paseo-idle-compact && npm ci --ignore-scripts && npm run typecheck && npm test)
+
+# Smart Router
+(cd plugins/paseo-smart-router && npm ci --ignore-scripts && npm run typecheck && npm test)
 ```
 
 ## License

@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import contribute from "../index.server.ts";
 import { LAST_ERROR_METADATA_KEY, PENDING_CARD_METADATA_KEY } from "../shared/ask-card.ts";
-import { AUTO_RESUME_METADATA_KEY, buildAutoResumeMessageId } from "../shared/auto-resume.ts";
-import { ERROR_RETRY_METADATA_KEY, buildErrorRetryMessageId } from "../shared/error-retry.ts";
+import {
+  SMART_ROUTER_AUTO_RESUME_METADATA_KEY,
+  SMART_ROUTER_ERROR_RETRY_METADATA_KEY,
+} from "../shared/recovery-contract.ts";
 import { unacknowledgedError } from "../shared/error-occurrence.ts";
 import { isNoReplyText } from "../shared/report-blocks.ts";
 import { READ_AT_METADATA_KEY, SCHEDULE_ID_LABEL_KEY } from "../shared/types.ts";
@@ -528,7 +530,7 @@ test("never archives non-scheduled sessions, archiveOnFinish=true schedules, or 
     workspaceId: "wks_auto_resume",
     createdAt: "2026-12-08T00:26:00.000Z",
     metadata: {
-      [AUTO_RESUME_METADATA_KEY]: {
+      [SMART_ROUTER_AUTO_RESUME_METADATA_KEY]: {
         jobId: "j-1",
         mode: "wait",
         provider: "better-paseo-antigravity",
@@ -733,7 +735,7 @@ test("protects newer runs from straggler completions and guards NO_REPLY with pr
             item: {
               type: "user_message",
               text: "Continue where you left off.",
-              clientMessageId: buildAutoResumeMessageId("job-1", 1),
+              clientMessageId: "smart-router:auto-resume:job-1:1",
             },
           },
           {
@@ -938,7 +940,7 @@ test("ScheduleCleanupCoordinator protects active error-retry runs and treats syn
     workspaceId: "wks_retrying",
     createdAt: "2026-12-08T01:00:00.000Z",
     metadata: {
-      [ERROR_RETRY_METADATA_KEY]: {
+      [SMART_ROUTER_ERROR_RETRY_METADATA_KEY]: {
         jobId: "er-1",
         provider: "better-paseo-antigravity",
         model: "gemini-4-neon",
@@ -986,7 +988,7 @@ test("ScheduleCleanupCoordinator protects active error-retry runs and treats syn
           item: {
             type: "user_message",
             text: "[系统自动重试] 继续",
-            clientMessageId: buildErrorRetryMessageId("er-1", 1),
+            clientMessageId: "smart-router:error-retry:er-1:1",
           },
         },
         {

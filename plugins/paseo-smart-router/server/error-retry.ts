@@ -1,0 +1,1016 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
+import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { extractBotId } from "../shared/agent-helpers";
+import { isCompactionTurn } from "../shared/compaction";
+import {
+  ERROR_RETRY_GRACE_MS,
+  ERROR_RETRY_LOW_DISK_BYTES,
+  ERROR_RETRY_MAX_ATTEMPTS,
+  ERROR_RETRY_METADATA_KEY,
+  ERROR_RETRY_SAME_STOP_MS,
+  ERROR_RETRY_WARN_DISK_BYTES,
+  LEGACY_ERROR_RETRY_METADATA_KEY,
+  buildErrorRetryMessageId,
+  checkErrorRetryEligibility,
+  classifyErrorForRetry,
+  computeErrorRetryDueAtMs,
+  detectUnsettledHighRiskTool,
+  formatErrorRetryCategoryLabel,
+  readAgentErrorRetryState,
+  selectRetryPrompt,
+  type ErrorRetryAttemptRecord,
+  type ErrorRetrySnapshot,
+  type ErrorRetryState,
+  type ErrorRetrySummary,
+  type TimelineToolRowLike,
+  type TrackedErrorRetryEntry,
+} from "../shared/error-retry";
+import {
+  DISMISSED_RETRY_METADATA_KEY,
+  ERROR_ACK_AT_METADATA_KEY,
+  LAST_ERROR_METADATA_KEY,
+  LEGACY_DISMISSED_RETRY_METADATA_KEY,
+  LEGACY_ERROR_RETRY_MESSAGE_PREFIX,
+} from "../shared/route-metadata";
+import type { FailureReporter } from "./failure-reporter";
+import { resolveLegacyAskInboxDataDir, resolvePaseoHome, resolvePluginDataDir } from "./paths";
+import {
+  agentModel,
+  hasManualUserTakeover,
+  isEnded,
+  isSameWorkspaceChild,
+  timeMs,
+  type AgentHandle,
+  type ResumeAgent,
+} from "./resume-lifecycle";
+
+type Paseo = PluginHandlerContext["paseo"];
+
+const MAX_HISTORY_ENTRIES = 6;
+
+function resolveIndexPath(): string {
+  return join(resolvePluginDataDir(), "error-retry-index.json");
+}
+
+function resolveLegacyIndexPath(): string {
+  return join(resolveLegacyAskInboxDataDir(), "error-retry-index.json");
+}
+
+export async function checkFreeDiskBytes(targetPath?: string | null): Promise<number | null> {
+  const candidates = [targetPath?.trim(), resolvePaseoHome(), homedir()].filter(
+    (p): p is string => Boolean(p),
+  );
+  for (const path of candidates) {
+    try {
+      const info = await statfs(path);
+      const avail = Number(info.bavail) * Number(info.bsize);
+      if (Number.isFinite(avail) && avail >= 0) return avail;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function dismissedRetry(agent: ResumeAgent) {
+  const value =
+    agent.metadata?.[DISMISSED_RETRY_METADATA_KEY] ??
+    agent.metadata?.[LEGACY_DISMISSED_RETRY_METADATA_KEY];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const obj = value as Record<string, unknown>;
+  return {
+    turnId: typeof obj.turnId === "string" ? obj.turnId : null,
+    at: timeMs(obj.at),
+    stoppedAt: timeMs(obj.stoppedAt),
+    message: typeof obj.message === "string" ? obj.message : "",
+    provider: typeof obj.provider === "string" ? obj.provider : "",
+    model: obj.model === null || typeof obj.model === "string" ? obj.model : undefined,
+  };
+}
+
+function extractTurnDetails(entries: readonly unknown[], turnId: string | null): {
+  errorMessages: string[];
+  noticeMessages: string[];
+  closingAssistantText: string;
+  hasAssistantText: boolean;
+  hasToolResults: boolean;
+} {
+  const errorMessages: string[] = [];
+  const noticeMessages: string[] = [];
+  let closingAssistantText = "";
+  let hasAssistantText = false;
+  let hasToolResults = false;
+
+  for (const raw of entries) {
+    if (!raw || typeof raw !== "object") continue;
+    const row = raw as { turnId?: string | null; item?: Record<string, unknown> };
+    if (turnId && row.turnId && row.turnId !== turnId) continue;
+    const item = row.item;
+    if (!item || typeof item !== "object") continue;
+    if (item.type === "error" && typeof item.message === "string" && item.message.trim()) {
+      errorMessages.push(item.message.trim());
+    } else if (
+      item.type === "notification" &&
+      item.level !== "info" &&
+      typeof item.message === "string" &&
+      item.message.trim()
+    ) {
+      noticeMessages.push(item.message.trim());
+    } else if (
+      item.type === "assistant_message" &&
+      typeof item.text === "string" &&
+      item.text.trim() &&
+      !item.text.trim().startsWith("[System Error]")
+    ) {
+      closingAssistantText = item.text;
+      hasAssistantText = true;
+    } else if (item.type === "tool_call") {
+      hasToolResults = true;
+    }
+  }
+
+  return { errorMessages, noticeMessages, closingAssistantText, hasAssistantText, hasToolResults };
+}
+
+function appendHistory(
+  prior: readonly ErrorRetryAttemptRecord[],
+  attempt: number,
+  at: string,
+  error: string,
+): ErrorRetryAttemptRecord[] {
+  const next: ErrorRetryAttemptRecord = {
+    attempt,
+    at,
+    error: error.trim().slice(0, 400) || "执行异常中断",
+  };
+  return [...prior, next].slice(-MAX_HISTORY_ENTRIES);
+}
+
+async function isEligibleForErrorRetry(paseo: Paseo, agent: ResumeAgent): Promise<boolean> {
+  if (isEnded(agent)) return false;
+  const isBot = extractBotId({ metadata: agent.metadata, cwd: agent.cwd }) !== null;
+  let workspaceBackground = false;
+  if (!isBot && agent.workspaceId) {
+    const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh().catch(() => null);
+    if (!workspace) return false;
+    workspaceBackground = workspace.background === true;
+  }
+  const sameWorkspaceChild = await isSameWorkspaceChild(paseo, agent);
+  return checkErrorRetryEligibility({
+    agent: {
+      ...agent,
+      parentAgentId: sameWorkspaceChild ? (agent.labels?.["paseo.parent-agent-id"] ?? "child") : null,
+    },
+    workspaceBackground,
+  }).eligible;
+}
+
+async function obsoleteRetryJob(
+  handle: AgentHandle,
+  agent: ResumeAgent,
+  job: ErrorRetryState,
+): Promise<boolean> {
+  if (isEnded(agent) || agent.provider !== job.provider || agentModel(agent) !== job.model) {
+    return true;
+  }
+  if (job.runtimeModel && agent.runtimeInfo?.model && job.runtimeModel !== agent.runtimeInfo.model) {
+    return true;
+  }
+  return hasManualUserTakeover(handle, agent, job, (attempt) => [
+    buildErrorRetryMessageId(job.jobId, attempt),
+    `${LEGACY_ERROR_RETRY_MESSAGE_PREFIX}${job.jobId}:${attempt}`,
+  ]);
+}
+
+export interface ErrorRetryCoordinatorDeps {
+  indexPath?: string;
+  legacyIndexPath?: string;
+  now?: () => number;
+  isEnabled?: () => boolean;
+  backoffMs?: readonly number[];
+  jitterMaxMs?: number;
+  lowDiskThresholdBytes?: number;
+  checkDiskFreeBytes?: (targetPath?: string | null) => Promise<number | null>;
+}
+
+export class ErrorRetryCoordinator {
+  private readonly tracked = new Map<string, TrackedErrorRetryEntry>();
+  private readonly listeners = new Set<(snapshot: ErrorRetrySnapshot) => void>();
+  private readonly agentLocks = new Map<string, Promise<void>>();
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly indexed = new Set<string>();
+  private readonly canceling = new Set<string>();
+  private readonly indexPath: string;
+  private readonly legacyIndexPath: string;
+  private paseo: Paseo | null = null;
+  private loading: Promise<void> | undefined;
+  private recovering: Promise<void> | undefined;
+  private indexDirty = false;
+  private indexWrites: Promise<void> = Promise.resolve();
+  private stopWatching: (() => void) | undefined;
+  private disposed = false;
+
+  constructor(
+    private readonly reporter: FailureReporter,
+    private readonly deps?: ErrorRetryCoordinatorDeps,
+  ) {
+    this.indexPath = deps?.indexPath ?? resolveIndexPath();
+    this.legacyIndexPath = deps?.legacyIndexPath ?? resolveLegacyIndexPath();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+    this.stopWatching?.();
+    this.listeners.clear();
+  }
+
+  snapshot(): ErrorRetrySnapshot {
+    return { entries: Array.from(this.tracked.values()) };
+  }
+
+  subscribe(listener: (snapshot: ErrorRetrySnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(): void {
+    const snap = this.snapshot();
+    for (const listener of this.listeners) {
+      try {
+        listener(snap);
+      } catch {
+      }
+    }
+  }
+
+  private nowMs(): number {
+    return this.deps?.now ? this.deps.now() : Date.now();
+  }
+
+  private lowDiskThreshold(): number {
+    return this.deps?.lowDiskThresholdBytes ?? ERROR_RETRY_LOW_DISK_BYTES;
+  }
+
+  private async diskFreeBytes(cwd?: string | null): Promise<number | null> {
+    if (this.deps?.checkDiskFreeBytes) return this.deps.checkDiskFreeBytes(cwd);
+    return checkFreeDiskBytes(cwd);
+  }
+
+  private serialize<T>(agentId: string, work: () => Promise<T>): Promise<T> {
+    const result = (this.agentLocks.get(agentId) ?? Promise.resolve()).then(work);
+    const tail = result.then(
+      () => {},
+      () => {},
+    );
+    this.agentLocks.set(agentId, tail);
+    void tail.then(() => {
+      if (this.agentLocks.get(agentId) === tail) this.agentLocks.delete(agentId);
+    });
+    return result;
+  }
+
+  private clearTimer(agentId: string): void {
+    const existing = this.timers.get(agentId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.timers.delete(agentId);
+    }
+  }
+
+  private armTimer(agentId: string, jobId: string, dueAtIso: string, paseo: Paseo): void {
+    this.clearTimer(agentId);
+    if (this.disposed) return;
+    const dueMs = Date.parse(dueAtIso);
+    const delayMs = Number.isFinite(dueMs) ? Math.max(50, dueMs - this.nowMs()) : 50;
+    const timer = setTimeout(() => {
+      if (this.timers.get(agentId) === timer) this.timers.delete(agentId);
+      if (this.disposed) return;
+      void this.executeRetry(agentId, jobId, paseo).catch((error) => {
+        console.warn("[smart-router:error-retry] retry dispatch failed", agentId, error);
+      });
+    }, delayMs);
+    timer.unref?.();
+    this.timers.set(agentId, timer);
+  }
+
+  private async ensureAttached(paseo: Paseo): Promise<void> {
+    this.paseo = paseo;
+    this.loading ??= this.loadIndex(paseo).catch((error) => {
+      this.loading = undefined;
+      throw error;
+    });
+    await this.loading;
+  }
+
+  private watchAgents(paseo: Paseo): void {
+    if (this.stopWatching || this.disposed || typeof paseo.agents.subscribe !== "function") return;
+    this.stopWatching = paseo.agents.subscribe((event) => {
+      if (this.disposed) return;
+      if (event.kind === "remove") {
+        if (this.indexed.has(event.agentId)) {
+          void this.untrackAgent(event.agentId);
+        }
+        return;
+      }
+      if (event.kind !== "upsert") return;
+      const { agent } = event;
+      if (
+        !this.indexed.has(agent.id) &&
+        !readAgentErrorRetryState((agent.metadata as Record<string, unknown> | null) ?? null)
+      ) {
+        return;
+      }
+      void this.reconcile(agent.id, paseo).catch(() => {});
+    });
+  }
+
+  private async saveIndex(): Promise<void> {
+    const ids = Array.from(this.indexed).sort();
+    const run = this.indexWrites.then(async () => {
+      if (ids.length === 0) {
+        await rm(this.indexPath, { force: true });
+      } else {
+        await mkdir(dirname(this.indexPath), { recursive: true });
+        const tmp = `${this.indexPath}.${process.pid}.${Date.now()}.tmp`;
+        await writeFile(tmp, `${JSON.stringify({ version: 1, agentIds: ids }, null, 2)}\n`, "utf8");
+        await rename(tmp, this.indexPath);
+      }
+      this.indexDirty = false;
+    });
+    this.indexWrites = run.catch(() => {
+      this.indexDirty = true;
+    });
+    await run;
+  }
+
+  private async readAgentIdsFromFile(path: string): Promise<string[]> {
+    try {
+      const raw = await readFile(path, "utf8");
+      const parsed = JSON.parse(raw) as { agentIds?: unknown };
+      if (!Array.isArray(parsed.agentIds)) return [];
+      return parsed.agentIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+    } catch {
+      return [];
+    }
+  }
+
+  private async loadIndex(paseo: Paseo): Promise<void> {
+    this.watchAgents(paseo);
+    let ids = await this.readAgentIdsFromFile(this.indexPath);
+    if (ids.length === 0) {
+      ids = await this.readAgentIdsFromFile(this.legacyIndexPath);
+    }
+    if (ids.length === 0) {
+      await this.scanActiveAgents(paseo);
+      return;
+    }
+    for (const id of ids) this.indexed.add(id);
+    for (const id of ids) {
+      await this.reconcile(id, paseo).catch(() => {});
+    }
+    if (this.indexed.size > 0) {
+      await this.saveIndex().catch(() => {});
+    }
+  }
+
+  private async scanActiveAgents(paseo: Paseo): Promise<void> {
+    let cursor: string | undefined;
+    for (let pageCount = 0; pageCount < 20; pageCount += 1) {
+      const page = await paseo.agents
+        .list({
+          includeBackground: true,
+          page: { limit: 100, ...(cursor ? { cursor } : {}) },
+        })
+        .catch(() => null);
+      if (!page) break;
+      for (const { agent } of page.entries) {
+        if (readAgentErrorRetryState((agent.metadata as Record<string, unknown> | null) ?? null)) {
+          this.indexed.add(agent.id);
+          await this.reconcile(agent.id, paseo).catch(() => {});
+        }
+      }
+      if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) break;
+      cursor = page.pageInfo.nextCursor;
+    }
+    if (this.indexed.size > 0) {
+      await this.saveIndex().catch(() => {});
+    }
+  }
+
+  private async track(agent: ResumeAgent, state: ErrorRetryState, paseo: Paseo): Promise<void> {
+    const title = (agent.title?.trim() || agent.id.slice(0, 8)).slice(0, 160);
+    this.tracked.set(agent.id, {
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? null,
+      title,
+      state,
+    });
+    const added = !this.indexed.has(agent.id);
+    this.indexed.add(agent.id);
+    if (state.status === "waiting") {
+      this.armTimer(agent.id, state.jobId, state.dueAt, paseo);
+    } else {
+      this.clearTimer(agent.id);
+    }
+    this.emit();
+    if (added) await this.saveIndex().catch(() => {});
+  }
+
+  private async untrackAgent(agentId: string): Promise<void> {
+    this.clearTimer(agentId);
+    const hadTracked = this.tracked.delete(agentId);
+    const hadIndexed = this.indexed.delete(agentId);
+    if (hadTracked) this.emit();
+    if (hadIndexed) await this.saveIndex().catch(() => {});
+  }
+
+  private async retire(
+    handle: AgentHandle,
+    agent: ResumeAgent,
+    _job: ErrorRetryState,
+    options: { acknowledgeError: boolean },
+  ): Promise<void> {
+    await handle
+      .setMetadata({
+        [ERROR_RETRY_METADATA_KEY]: null,
+        [LEGACY_ERROR_RETRY_METADATA_KEY]: null,
+        ...(options.acknowledgeError
+          ? {
+              [LAST_ERROR_METADATA_KEY]: null,
+              [ERROR_ACK_AT_METADATA_KEY]: new Date(this.nowMs()).toISOString(),
+            }
+          : {}),
+      })
+      .catch(() => {});
+    await this.untrackAgent(agent.id);
+  }
+
+  private async currentJob(
+    paseo: Paseo,
+    handle: AgentHandle,
+    agent: ResumeAgent,
+  ): Promise<ErrorRetryState | null> {
+    const rawMeta = (agent.metadata as Record<string, unknown> | null | undefined) ?? null;
+    const job = readAgentErrorRetryState(rawMeta);
+    if (!job) {
+      if (this.tracked.has(agent.id) || this.indexed.has(agent.id)) {
+        await this.untrackAgent(agent.id);
+      }
+      return null;
+    }
+    if ((await obsoleteRetryJob(handle, agent, job)) || !(await isEligibleForErrorRetry(paseo, agent))) {
+      await this.retire(handle, agent, job, { acknowledgeError: false });
+      return null;
+    }
+    if (
+      job.status === "retrying" &&
+      job.lastSentAt &&
+      this.nowMs() - timeMs(job.lastSentAt) >= ERROR_RETRY_GRACE_MS
+    ) {
+      await this.retire(handle, agent, job, { acknowledgeError: false });
+      return null;
+    }
+    if (!rawMeta?.[ERROR_RETRY_METADATA_KEY] && rawMeta?.[LEGACY_ERROR_RETRY_METADATA_KEY]) {
+      await handle
+        .setMetadata({
+          [ERROR_RETRY_METADATA_KEY]: job as unknown as JsonValue,
+          [LEGACY_ERROR_RETRY_METADATA_KEY]: null,
+        })
+        .catch(() => {});
+    }
+    await this.track(agent, job, paseo);
+    return job;
+  }
+
+  private async reconcile(agentId: string, paseo: Paseo): Promise<void> {
+    await this.serialize(agentId, async () => {
+      const handle = paseo.agents.ref(agentId);
+      const snapshot = (await handle.refresh().catch(() => null))?.agent;
+      if (!snapshot) return this.untrackAgent(agentId);
+      await this.currentJob(paseo, handle, snapshot);
+    });
+  }
+
+  async recover(paseo: Paseo): Promise<void> {
+    if (this.recovering) return this.recovering;
+    const run = (async () => {
+      await this.ensureAttached(paseo);
+      await this.scanActiveAgents(paseo);
+    })().finally(() => {
+      if (this.recovering === run) this.recovering = undefined;
+    });
+    this.recovering = run;
+    return run;
+  }
+
+  async onTurnBefore(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
+    await this.ensureAttached(paseo);
+    if (
+      this.indexed.has(agent.id) ||
+      readAgentErrorRetryState((agent.metadata as Record<string, unknown> | null) ?? null)
+    ) {
+      await this.reconcile(agent.id, paseo);
+    }
+  }
+
+  async onQuotaTakeover(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
+    await this.ensureAttached(paseo);
+    if (
+      !this.indexed.has(agent.id) &&
+      !readAgentErrorRetryState((agent.metadata as Record<string, unknown> | null) ?? null)
+    ) {
+      return;
+    }
+    await this.serialize(agent.id, async () => {
+      const handle = paseo.agents.ref(agent.id);
+      const snapshot = (await handle.refresh().catch(() => null))?.agent;
+      if (!snapshot) return this.untrackAgent(agent.id);
+      const job = readAgentErrorRetryState(
+        (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+      );
+      if (!job) return this.untrackAgent(agent.id);
+      await handle.setMetadata({
+        [ERROR_RETRY_METADATA_KEY]: null,
+        [LEGACY_ERROR_RETRY_METADATA_KEY]: null,
+      });
+      await this.untrackAgent(agent.id);
+    });
+  }
+
+  async onAgentEnded(event: PluginHookAgent, paseo: Paseo): Promise<void> {
+    await this.ensureAttached(paseo);
+    if (
+      this.indexed.has(event.id) ||
+      readAgentErrorRetryState((event.metadata as Record<string, unknown> | null) ?? null)
+    ) {
+      await this.reconcile(event.id, paseo);
+    }
+  }
+
+  async onWorkspaceArchived(workspaceId: string, paseo: Paseo): Promise<void> {
+    await this.ensureAttached(paseo);
+    for (const entry of [...this.tracked.values()]) {
+      if (entry.workspaceId === workspaceId) {
+        await this.reconcile(entry.agentId, paseo);
+      }
+    }
+  }
+
+  async cancel(
+    input: { agentId: string; jobId: string; replacementAgentId?: string },
+    paseo: Paseo,
+  ): Promise<{ canceled: boolean }> {
+    await this.ensureAttached(paseo);
+    const key = `${input.agentId}/${input.jobId}`;
+    this.canceling.add(key);
+    try {
+      return await this.serialize(input.agentId, async () => {
+        const handle = paseo.agents.ref(input.agentId);
+        const snapshot = (await handle.refresh().catch(() => null))?.agent;
+        if (!snapshot) {
+          await this.untrackAgent(input.agentId);
+          return { canceled: false };
+        }
+        const job = readAgentErrorRetryState(
+          (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+        );
+        if (!job || job.jobId !== input.jobId) {
+          await this.untrackAgent(input.agentId);
+          return { canceled: false };
+        }
+        const nowIso = new Date(this.nowMs()).toISOString();
+        await handle.setMetadata({
+          [ERROR_RETRY_METADATA_KEY]: null,
+          [LEGACY_ERROR_RETRY_METADATA_KEY]: null,
+          [DISMISSED_RETRY_METADATA_KEY]: {
+            at: nowIso,
+            stoppedAt: job.stoppedAt,
+            turnId: job.stopTurnId ?? null,
+            message: job.reasonMessage.slice(0, 600),
+            provider: job.provider,
+            model: job.model,
+            ...(input.replacementAgentId ? { replacementAgentId: input.replacementAgentId } : {}),
+          },
+          [LEGACY_DISMISSED_RETRY_METADATA_KEY]: null,
+        });
+        await this.untrackAgent(input.agentId);
+        return { canceled: true };
+      });
+    } finally {
+      this.canceling.delete(key);
+    }
+  }
+
+  async triggerNow(
+    input: { agentId: string; jobId: string },
+    paseo: Paseo,
+  ): Promise<{ triggered: boolean }> {
+    await this.ensureAttached(paseo);
+    this.clearTimer(input.agentId);
+    const triggered = await this.executeRetry(input.agentId, input.jobId, paseo, { immediate: true });
+    return { triggered };
+  }
+
+  async onTurnAfter(
+    event: { agent: PluginHookAgent; outcome: PluginTurnOutcome; turnId: string | null },
+    paseo: Paseo,
+  ): Promise<{ handled: boolean }> {
+    await this.ensureAttached(paseo);
+    if (this.deps?.isEnabled && !this.deps.isEnabled()) return { handled: false };
+
+    return this.serialize(event.agent.id, async () => {
+      const handle = paseo.agents.ref(event.agent.id);
+      const snapshot = (await handle.refresh().catch(() => null))?.agent;
+      if (!snapshot) return { handled: false };
+
+      const recordedJob = readAgentErrorRetryState(
+        (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+      );
+      const priorJob = await this.currentJob(paseo, handle, snapshot);
+
+      const page = await handle.timeline
+        .refetch({ direction: "tail", limit: 1, wholeTurns: true })
+        .catch(() => null);
+      const entries = Array.isArray(page?.entries) ? page.entries : [];
+      const lastUserIndex = entries.findLastIndex((row) => row.item.type === "user_message");
+      const lastUser = entries[lastUserIndex];
+      const effectiveTurnId = event.turnId ?? lastUser?.turnId ?? null;
+
+      const { errorMessages, noticeMessages, closingAssistantText, hasAssistantText, hasToolResults } =
+        extractTurnDetails(entries, effectiveTurnId);
+      const nowMs = this.nowMs();
+      const nowIso = new Date(nowMs).toISOString();
+      const compactionTurn = isCompactionTurn(entries, effectiveTurnId);
+
+      const classified = classifyErrorForRetry({
+        outcome: event.outcome,
+        provider: snapshot.provider,
+        errorMessages,
+        noticeMessages,
+        closingAssistantText,
+        hasAssistantText,
+        hasToolResults,
+        isCompactionTurn: compactionTurn,
+        nowMs,
+      });
+
+      const dismissal = dismissedRetry(snapshot);
+      const rowTime = effectiveTurnId
+        ? entries.reduce(
+            (last, row) =>
+              row.turnId === effectiveTurnId ? Math.max(last, timeMs(row.timestamp)) : last,
+            0,
+          )
+        : 0;
+      const fromDismissedConfig =
+        dismissal &&
+        (!dismissal.provider || dismissal.provider === snapshot.provider) &&
+        (dismissal.model === undefined || dismissal.model === agentModel(snapshot));
+      const dismissedTurn =
+        Boolean(fromDismissedConfig) &&
+        Boolean(dismissal?.turnId && effectiveTurnId) &&
+        effectiveTurnId === dismissal!.turnId &&
+        (!rowTime || rowTime <= dismissal!.at) &&
+        !(
+          dismissal!.stoppedAt &&
+          lastUser?.turnId === effectiveTurnId &&
+          timeMs(lastUser.timestamp) > dismissal!.stoppedAt
+        );
+
+      if (!classified.retryable && classified.ignore) {
+        if (compactionTurn) {
+          if (priorJob && priorJob.status === "waiting" && !this.timers.has(snapshot.id)) {
+            this.armTimer(snapshot.id, priorJob.jobId, priorJob.dueAt, paseo);
+          }
+          return { handled: Boolean(priorJob) };
+        }
+        if (priorJob) {
+          await this.retire(handle, snapshot, priorJob, { acknowledgeError: true });
+        }
+        return { handled: false };
+      }
+
+      if (
+        isEnded(snapshot) ||
+        snapshot.provider !== event.agent.provider ||
+        (snapshot.activeTurn && snapshot.activeTurn.turnId !== effectiveTurnId) ||
+        dismissedTurn ||
+        (priorJob &&
+          effectiveTurnId !== priorJob.stopTurnId &&
+          rowTime &&
+          rowTime < timeMs(priorJob.stoppedAt))
+      ) {
+        return { handled: classified.retryable };
+      }
+
+      const lastTurnIndex = effectiveTurnId
+        ? entries.findLastIndex((row) => row.turnId === effectiveTurnId)
+        : -1;
+      const lastUserTurn = entries[lastUserIndex]?.turnId;
+      if (
+        classified.retryable &&
+        effectiveTurnId &&
+        lastUserIndex > lastTurnIndex &&
+        (lastTurnIndex >= 0 || (lastUserTurn && lastUserTurn !== effectiveTurnId))
+      ) {
+        return { handled: true };
+      }
+
+      if (
+        (recordedJob &&
+          !priorJob &&
+          effectiveTurnId === recordedJob.stopTurnId &&
+          snapshot.provider === recordedJob.provider &&
+          agentModel(snapshot) === recordedJob.model &&
+          (!rowTime || rowTime <= timeMs(recordedJob.stoppedAt))) ||
+        (priorJob && effectiveTurnId && effectiveTurnId === priorJob.stopTurnId)
+      ) {
+        return { handled: true };
+      }
+
+      if (!(await isEligibleForErrorRetry(paseo, snapshot))) {
+        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: true });
+        return { handled: false };
+      }
+
+      const sameStop =
+        priorJob !== null &&
+        priorJob.lastSentAt !== null &&
+        nowMs - timeMs(priorJob.lastSentAt) < ERROR_RETRY_SAME_STOP_MS;
+      const attempts = sameStop ? priorJob.attempts : 0;
+      const priorHistory = sameStop && priorJob ? priorJob.history : [];
+      const history = appendHistory(priorHistory, attempts, nowIso, classified.message);
+
+      if (!classified.retryable) {
+        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
+        if (classified.category === "low_disk") {
+          const freeBytes = await this.diskFreeBytes(snapshot.cwd);
+          const summary: ErrorRetrySummary = {
+            disposition: "low_disk",
+            category: "low_disk",
+            attempts,
+            maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+            diskFreeBytes: freeBytes,
+            history,
+          };
+          await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
+            retrySummary: summary,
+            notifyDirectly: event.outcome.kind !== "failed",
+          });
+          return { handled: true };
+        }
+        if (classified.category === "non_retryable" || attempts > 0) {
+          const summary: ErrorRetrySummary = {
+            disposition: "non_retryable",
+            category: classified.category,
+            attempts,
+            maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+            history,
+          };
+          await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
+            retrySummary: summary,
+            notifyDirectly: event.outcome.kind !== "failed",
+          });
+          return { handled: true };
+        }
+        return { handled: false };
+      }
+
+      const sideEffect = detectUnsettledHighRiskTool(
+        entries as unknown as readonly TimelineToolRowLike[],
+        effectiveTurnId,
+      );
+      if (sideEffect.blocked) {
+        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
+        const summary: ErrorRetrySummary = {
+          disposition: "side_effect_blocked",
+          category: "side_effect_blocked",
+          attempts,
+          maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+          blockedTool: sideEffect.toolLabel,
+          history,
+        };
+        await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
+          retrySummary: summary,
+          notifyDirectly: event.outcome.kind !== "failed",
+        });
+        return { handled: true };
+      }
+
+      const freeBytes = await this.diskFreeBytes(snapshot.cwd);
+      if (freeBytes !== null && freeBytes < this.lowDiskThreshold()) {
+        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
+        const summary: ErrorRetrySummary = {
+          disposition: "low_disk",
+          category: "low_disk",
+          attempts,
+          maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+          diskFreeBytes: freeBytes,
+          history,
+        };
+        await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
+          retrySummary: summary,
+          notifyDirectly: event.outcome.kind !== "failed",
+        });
+        return { handled: true };
+      }
+
+      if (attempts >= ERROR_RETRY_MAX_ATTEMPTS) {
+        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
+        const summary: ErrorRetrySummary = {
+          disposition: "exhausted",
+          category: classified.category,
+          attempts,
+          maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+          ...(freeBytes !== null && freeBytes < ERROR_RETRY_WARN_DISK_BYTES
+            ? { diskFreeBytes: freeBytes }
+            : {}),
+          history,
+        };
+        await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
+          retrySummary: summary,
+          notifyDirectly: event.outcome.kind !== "failed",
+        });
+        return { handled: true };
+      }
+
+      const dueAtMs = computeErrorRetryDueAtMs({
+        attempts,
+        agentId: snapshot.id,
+        nowMs,
+        backoffMs: this.deps?.backoffMs,
+        jitterMaxMs: this.deps?.jitterMaxMs,
+      });
+
+      const nextState: ErrorRetryState = {
+        ...(effectiveTurnId ? { stopTurnId: effectiveTurnId } : {}),
+        runtimeModel: snapshot.runtimeInfo?.model ?? null,
+        jobId: sameStop && priorJob ? priorJob.jobId : randomUUID().slice(0, 12),
+        provider: snapshot.provider,
+        model: agentModel(snapshot),
+        category: classified.category,
+        reasonMessage: classified.message,
+        stoppedAt: sameStop && priorJob ? priorJob.stoppedAt : nowIso,
+        dueAt: new Date(dueAtMs).toISOString(),
+        baseline: snapshot.lastUserMessageAt ?? nowIso,
+        attempts,
+        maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+        lastSentAt: sameStop && priorJob ? priorJob.lastSentAt : null,
+        status: "waiting",
+        statusNote: `${formatErrorRetryCategoryLabel(classified.category)}，等待第 ${attempts + 1}/${ERROR_RETRY_MAX_ATTEMPTS} 次自动重试`,
+        history,
+      };
+
+      await handle.setMetadata({
+        [ERROR_RETRY_METADATA_KEY]: nextState as unknown as JsonValue,
+        [LEGACY_ERROR_RETRY_METADATA_KEY]: null,
+        [LAST_ERROR_METADATA_KEY]: null,
+      });
+      await this.track(snapshot, nextState, paseo);
+      return { handled: true };
+    });
+  }
+
+  private async executeRetry(
+    agentId: string,
+    jobId: string,
+    paseo: Paseo,
+    options?: { immediate?: boolean },
+  ): Promise<boolean> {
+    return this.serialize(agentId, async () => {
+      if (this.disposed || this.canceling.has(`${agentId}/${jobId}`)) return false;
+      const handle = paseo.agents.ref(agentId);
+      const snapshot = (await handle.refresh().catch(() => null))?.agent;
+      if (!snapshot) {
+        await this.untrackAgent(agentId);
+        return false;
+      }
+      const job = await this.currentJob(paseo, handle, snapshot);
+      if (!job || job.jobId !== jobId || job.status !== "waiting") return false;
+      if (
+        snapshot.activeTurn ||
+        snapshot.status === "running" ||
+        snapshot.status === "initializing"
+      ) {
+        return false;
+      }
+
+      const nowMs = this.nowMs();
+      if (!options?.immediate && timeMs(job.dueAt) > nowMs + 50) {
+        this.armTimer(agentId, job.jobId, job.dueAt, paseo);
+        return false;
+      }
+
+      const freeBytes = await this.diskFreeBytes(snapshot.cwd);
+      if (freeBytes !== null && freeBytes < this.lowDiskThreshold()) {
+        await this.retire(handle, snapshot, job, { acknowledgeError: false });
+        const summary: ErrorRetrySummary = {
+          disposition: "low_disk",
+          category: "low_disk",
+          attempts: job.attempts,
+          maxAttempts: job.maxAttempts,
+          diskFreeBytes: freeBytes,
+          history: job.history,
+        };
+        await this.reporter.reportFailure(
+          {
+            id: snapshot.id,
+            workspaceId: snapshot.workspaceId,
+            title: snapshot.title,
+            cwd: snapshot.cwd,
+            archivedAt: snapshot.archivedAt,
+            labels: snapshot.labels,
+            metadata: (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+          },
+          job.stopTurnId ?? null,
+          job.reasonMessage,
+          paseo,
+          { retrySummary: summary, notifyDirectly: true },
+        );
+        return false;
+      }
+
+      const nextAttempts = job.attempts + 1;
+      const nowIso = new Date(nowMs).toISOString();
+      const retryingState: ErrorRetryState = {
+        ...job,
+        attempts: nextAttempts,
+        lastSentAt: nowIso,
+        status: "retrying",
+        statusNote: `正在发起第 ${nextAttempts}/${job.maxAttempts} 次自动重试（防重续跑）`,
+      };
+      await handle.setMetadata({
+        [ERROR_RETRY_METADATA_KEY]: retryingState as unknown as JsonValue,
+      });
+      await this.track(snapshot, retryingState, paseo);
+
+      try {
+        await handle.send(selectRetryPrompt(job.category), {
+          messageId: buildErrorRetryMessageId(job.jobId, nextAttempts),
+          activeTurnBehavior: "queue",
+        });
+        return true;
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : "自动重试发送失败";
+        const nextHistory = appendHistory(job.history, nextAttempts, nowIso, errMsg);
+        if (nextAttempts >= job.maxAttempts) {
+          await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
+          const summary: ErrorRetrySummary = {
+            disposition: "exhausted",
+            category: job.category,
+            attempts: nextAttempts,
+            maxAttempts: job.maxAttempts,
+            ...(freeBytes !== null && freeBytes < ERROR_RETRY_WARN_DISK_BYTES
+              ? { diskFreeBytes: freeBytes }
+              : {}),
+            history: nextHistory,
+          };
+          await this.reporter.reportFailure(
+            {
+              id: snapshot.id,
+              workspaceId: snapshot.workspaceId,
+              title: snapshot.title,
+              cwd: snapshot.cwd,
+              archivedAt: snapshot.archivedAt,
+              labels: snapshot.labels,
+              metadata: (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+            },
+            job.stopTurnId ?? null,
+            errMsg,
+            paseo,
+            { retrySummary: summary, notifyDirectly: true },
+          );
+          return false;
+        }
+
+        const retryDueMs = computeErrorRetryDueAtMs({
+          attempts: nextAttempts,
+          agentId: snapshot.id,
+          nowMs: this.nowMs(),
+          backoffMs: this.deps?.backoffMs,
+          jitterMaxMs: this.deps?.jitterMaxMs,
+        });
+        const rescheduled: ErrorRetryState = {
+          ...retryingState,
+          status: "waiting",
+          dueAt: new Date(retryDueMs).toISOString(),
+          statusNote: `第 ${nextAttempts} 次发送失败，准备第 ${nextAttempts + 1}/${job.maxAttempts} 次自动重试`,
+          history: nextHistory,
+        };
+        await handle.setMetadata({
+          [ERROR_RETRY_METADATA_KEY]: rescheduled as unknown as JsonValue,
+        });
+        await this.track(snapshot, rescheduled, paseo);
+        return false;
+      }
+    });
+  }
+}
