@@ -8,13 +8,13 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { formatWallClock } from "../shared/auto-resume";
 import {
   ERROR_RETRY_WARN_DISK_BYTES,
   formatDiskBytes,
   formatErrorRetryCategoryLabel,
+  formatWallClock,
   type ErrorRetrySummary,
-} from "../shared/error-retry";
+} from "../shared/recovery-contract";
 import type { ErrorInboxItem } from "../shared/types";
 import { flushDraft, upsertLocalDraft, useItemDraft } from "./draft-store";
 import {

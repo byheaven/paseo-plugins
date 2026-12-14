@@ -23,8 +23,7 @@ import {
   isCompactionTurnId,
   isCompactionUserMessage,
 } from "../shared/compaction";
-import { isAutoResumeMessageId } from "../shared/auto-resume";
-import { isErrorRetryMessageId } from "../shared/error-retry";
+import { isRecoverySyntheticMessageId } from "../shared/recovery-contract";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import type { actOnAskCardRpc, resolveAskCardRpc } from "../shared/rpc";
 import type { ProjectGroupRule } from "../shared/settings";
@@ -158,10 +157,8 @@ async function firstUserReply(
       const item = row.item;
       if (
         item.type !== "user_message" ||
-        isAutoResumeMessageId(item.clientMessageId) ||
-        isAutoResumeMessageId(item.messageId) ||
-        isErrorRetryMessageId(item.clientMessageId) ||
-        isErrorRetryMessageId(item.messageId) ||
+        isRecoverySyntheticMessageId(item.clientMessageId) ||
+        isRecoverySyntheticMessageId(item.messageId) ||
         isCompactionUserMessage(item) ||
         (!item.clientMessageId && isMachinePrompt(item.text))
       )

@@ -19,6 +19,7 @@ jobs:
         plugin:
           - paseo-ask-inbox
           - paseo-idle-compact
+          - paseo-smart-router
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

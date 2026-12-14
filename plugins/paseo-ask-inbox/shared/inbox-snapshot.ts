@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { askCardDataSchema } from "./ask-card";
-import { errorRetrySummarySchema } from "./error-retry";
+import { errorRetrySummarySchema } from "./recovery-contract";
 import type { InboxItem, InboxItemKind, PrimaryReturnTarget } from "./types";
 
 const parsedOptionSchema = z.object({

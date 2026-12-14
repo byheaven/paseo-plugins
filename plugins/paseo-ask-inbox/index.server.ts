@@ -1,7 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createAskUserAsyncTool } from "./server/ask-tool";
-import { AutoResumeCoordinator } from "./server/auto-resume";
-import { ErrorRetryCoordinator, handoffErroredAgentToBot } from "./server/error-retry";
 import {
   actOnAskCard,
   reconcileTurn,
@@ -10,13 +8,18 @@ import {
   type CardStateCallbacks,
 } from "./server/card-state";
 import { ServerDraftStore } from "./server/draft-store";
+import { handoffErroredAgentToBot } from "./server/error-handoff";
 import { readLinkedFile } from "./server/file-reader";
 import { InboxIndexer } from "./server/inbox-indexer";
 import { AskNotifier } from "./server/notifier";
-import { PiFallbackCoordinator } from "./server/pi-fallback";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { listScheduleMeta } from "./server/schedule-meta";
-import { createSwitchAgentProviderTool } from "./server/switch-tool";
+import {
+  evaluateSettledFailure,
+  FAILURE_CLAIM_POLL_INTERVAL_MS,
+  FAILURE_SETTLE_DELAY_MS,
+  MAX_FAILURE_SETTLE_WAIT_MS,
+} from "./server/turn-failure-settle";
 import { isHiddenHelperAgent } from "./shared/project-classifier";
 import {
   askInboxSettings,
@@ -26,12 +29,8 @@ import {
 } from "./shared/settings";
 import {
   actOnAskCardRpc,
-  autoResumeEventsSub,
-  cancelAutoResumeRpc,
-  cancelErrorRetryRpc,
   deleteDraftRpc,
   draftEventsSub,
-  errorRetryEventsSub,
   handoffErroredAgentRpc,
   inboxEventsSub,
   inboxSnapshotRpc,
@@ -39,7 +38,6 @@ import {
   readLinkedFileRpc,
   resolveAskCardRpc,
   restorePendingCardsRpc,
-  triggerErrorRetryNowRpc,
   upsertDraftRpc,
 } from "./shared/rpc";
 
@@ -54,22 +52,19 @@ export default function contribute(server: PluginServerContext) {
   const getConfig = () => currentConfig;
 
   const notifier = new AskNotifier(server);
-  const autoResume = new AutoResumeCoordinator(notifier, { getConfig });
-  const piFallback = new PiFallbackCoordinator({
-    onFallbackApplied: (agentId, _record, paseo) => {
-      inboxIndexer.invalidateAgent(agentId);
-      inboxIndexer.scheduleRefresh(paseo, 40);
-    },
-  });
   const scheduleCleanup = new ScheduleCleanupCoordinator();
   const inboxIndexer = new InboxIndexer({ getConfig });
   const draftStore = new ServerDraftStore();
-  const errorRetry = new ErrorRetryCoordinator(notifier, {
-    onStateChanged: (agentId, paseo) => {
-      inboxIndexer.invalidateAgent(agentId);
-      inboxIndexer.scheduleRefresh(paseo, 40);
-    },
-  });
+  const pendingFailureTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let disposed = false;
+
+  const cancelPendingFailureSettle = (agentId: string) => {
+    const existing = pendingFailureTimers.get(agentId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      pendingFailureTimers.delete(agentId);
+    }
+  };
 
   const applySettingsState = (state: { status: string; values?: AskInboxConfig }) => {
     currentConfig =
@@ -91,8 +86,6 @@ export default function contribute(server: PluginServerContext) {
         applySettingsState(state);
       })
     : () => {};
-
-  autoResume.start();
 
   const stopDraftReconcile = inboxIndexer.subscribe((snapshot) => {
     const activeFingerprints = new Set(snapshot.items.map((item) => item.fingerprint));
@@ -123,12 +116,6 @@ export default function contribute(server: PluginServerContext) {
       return lastRestoreResult;
     }
     const run = (async () => {
-      void autoResume.recover(paseo).catch((error) => {
-        console.warn("Ask Inbox auto-resume recovery failed", error);
-      });
-      void errorRetry.recover(paseo).catch((error) => {
-        console.warn("Ask Inbox error-retry recovery failed", error);
-      });
       const result = await restorePendingCards(paseo, makeCardCallbacks(paseo));
       lastRestoreAtMs = Date.now();
       lastRestoreResult = result;
@@ -151,7 +138,6 @@ export default function contribute(server: PluginServerContext) {
     },
     makeCardCallbacks,
   );
-  const switchAgentProviderTool = createSwitchAgentProviderTool();
 
   server.handle(readLinkedFileRpc, (input, { paseo }) =>
     readLinkedFile(input, { paseo, extraAllowedRoots: currentConfig.extraAllowedRoots }),
@@ -236,61 +222,8 @@ export default function contribute(server: PluginServerContext) {
     });
     unsubscribe();
   });
-  server.handle(cancelAutoResumeRpc, async (input, { paseo }) => {
-    const result = await autoResume.cancel(input, paseo);
-    inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(paseo, 50);
-    return result;
-  });
-  server.handle(autoResumeEventsSub, async (_input, { paseo, push, signal }) => {
-    await autoResume.recover(paseo).catch((error) => {
-      console.warn("Ask Inbox auto-resume recovery failed", error);
-    });
-    await push(autoResume.snapshot());
-    const unsubscribe = autoResume.subscribe((snapshot) => {
-      void push(snapshot);
-    });
-    await new Promise<void>((resolve) => {
-      if (signal.aborted) {
-        resolve();
-        return;
-      }
-      signal.addEventListener("abort", () => resolve(), { once: true });
-    });
-    unsubscribe();
-  });
-  server.handle(cancelErrorRetryRpc, async (input, { paseo }) => {
-    const result = await errorRetry.cancel(input, paseo);
-    inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(paseo, 50);
-    return result;
-  });
-  server.handle(triggerErrorRetryNowRpc, async (input, { paseo }) => {
-    const result = await errorRetry.triggerNow(input, paseo);
-    inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(paseo, 50);
-    return result;
-  });
-  server.handle(errorRetryEventsSub, async (_input, { paseo, push, signal }) => {
-    await errorRetry.recover(paseo).catch((error) => {
-      console.warn("Ask Inbox error-retry recovery failed", error);
-    });
-    await push(errorRetry.snapshot());
-    const unsubscribe = errorRetry.subscribe((snapshot) => {
-      if (!signal.aborted) {
-        void push(snapshot);
-      }
-    });
-    await new Promise<void>((resolve) => {
-      if (signal.aborted) {
-        resolve();
-        return;
-      }
-      signal.addEventListener("abort", () => resolve(), { once: true });
-    });
-    unsubscribe();
-  });
   server.handle(handoffErroredAgentRpc, async (input, { paseo }) => {
+    cancelPendingFailureSettle(input.agentId);
     const result = await handoffErroredAgentToBot(input, paseo, { getConfig });
     await draftStore.deleteForAgent(input.agentId, ["error"], paseo).catch(() => {});
     inboxIndexer.invalidateAgent(input.agentId);
@@ -302,7 +235,7 @@ export default function contribute(server: PluginServerContext) {
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
     return {
       ...request,
-      tools: [...request.tools, askUserAsyncTool, switchAgentProviderTool],
+      tools: [...request.tools, askUserAsyncTool],
     };
   });
 
@@ -315,11 +248,8 @@ export default function contribute(server: PluginServerContext) {
   const stopTurnBefore = server.addHook(
     "agent.turn.before",
     async ({ agent, turnId }, { paseo }) => {
-      await Promise.all([
-        reconcileTurn(paseo, agent, turnId, false, undefined, makeCardCallbacks(paseo)),
-        autoResume.onTurnBefore(agent, paseo),
-        errorRetry.onTurnBefore(agent, paseo),
-      ]);
+      cancelPendingFailureSettle(agent.id);
+      await reconcileTurn(paseo, agent, turnId, false, undefined, makeCardCallbacks(paseo));
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 60);
     },
@@ -333,87 +263,105 @@ export default function contribute(server: PluginServerContext) {
       } catch (error) {
         console.warn("Ask Inbox could not reconcile turn", agent.id, turnId, error);
       }
-      let piFallbackHandled = false;
-      try {
-        const result = await piFallback.onTurnAfter({ agent, outcome, turnId }, paseo);
-        piFallbackHandled = result.handled;
-      } catch (error) {
-        console.warn("Ask Inbox pi-fallback hook failed", agent.id, turnId, error);
-      }
-      let autoResumeHandled = false;
-      if (!piFallbackHandled) {
+      if (outcome.kind === "completed") {
+        cancelPendingFailureSettle(agent.id);
         try {
-          const result = await autoResume.onTurnAfter({ agent, outcome, turnId }, paseo);
-          autoResumeHandled = result.handled;
+          await notifier.onTurnCompleted(agent, turnId, paseo);
         } catch (error) {
-          console.warn("Ask Inbox auto-resume hook failed", agent.id, turnId, error);
+          console.warn("Ask Inbox notifier hook failed", agent.id, turnId, error);
         }
-      }
-      let errorRetryHandled = false;
-      if (piFallbackHandled || autoResumeHandled) {
         try {
-          await errorRetry.onQuotaTakeover(agent, paseo);
+          await scheduleCleanup.onTurnCompleted(agent, turnId, paseo);
         } catch (error) {
-          console.warn("Ask Inbox error-retry quota takeover cleanup failed", agent.id, turnId, error);
+          console.warn("Ask Inbox schedule cleanup hook failed", agent.id, turnId, error);
         }
-      } else {
-        try {
-          const result = await errorRetry.onTurnAfter({ agent, outcome, turnId }, paseo);
-          errorRetryHandled = result.handled;
-        } catch (error) {
-          console.warn("Ask Inbox error-retry hook failed", agent.id, turnId, error);
-        }
+        inboxIndexer.invalidateAgent(agent.id);
+        inboxIndexer.scheduleRefresh(paseo, 40);
+        return;
       }
-      if (!piFallbackHandled && !autoResumeHandled && !errorRetryHandled) {
-        if (outcome.kind === "completed") {
-          try {
-            await notifier.onTurnCompleted(agent, turnId, paseo);
-          } catch (error) {
-            console.warn("Ask Inbox notifier hook failed", agent.id, turnId, error);
-          }
-          try {
-            await scheduleCleanup.onTurnCompleted(agent, turnId, paseo);
-          } catch (error) {
-            console.warn("Ask Inbox schedule cleanup hook failed", agent.id, turnId, error);
-          }
-        } else if (outcome.kind === "failed") {
-          const message =
-            outcome.error && typeof outcome.error.message === "string"
-              ? outcome.error.message
-              : "执行异常中断";
-          await notifier.onTurnFailed(agent, turnId, message, paseo);
-        }
+
+      if (outcome.kind === "failed") {
+        // Yield briefly so companion recovery plugins (e.g. paseo-smart-router) can
+        // claim auto-resume/failover/retry or attach retrySummary before we notify.
+        // If a synchronous recoveryClaim is still in progress (e.g. live quota probe),
+        // continue polling cleanly up to MAX_FAILURE_SETTLE_WAIT_MS.
+        const fallbackMessage =
+          outcome.error && typeof outcome.error.message === "string"
+            ? outcome.error.message
+            : "执行异常中断";
+        const failedAtMs = Date.now();
+        cancelPendingFailureSettle(agent.id);
+
+        const scheduleCheck = (delayMs: number) => {
+          const timer = setTimeout(() => {
+            pendingFailureTimers.delete(agent.id);
+            if (disposed) return;
+            void (async () => {
+              let rescheduled = false;
+              try {
+                const nowMs = Date.now();
+                const refreshed = (await paseo.agents.ref(agent.id).refresh().catch(() => null))
+                  ?.agent ?? null;
+                const timedOut = nowMs - failedAtMs >= MAX_FAILURE_SETTLE_WAIT_MS;
+                const decision = evaluateSettledFailure({
+                  refreshed,
+                  turnId,
+                  fallbackMessage,
+                  failedAtMs,
+                  nowMs,
+                  ignorePendingClaim: timedOut,
+                });
+                if (!decision.notify && decision.reason === "claim_pending" && !timedOut) {
+                  rescheduled = true;
+                  scheduleCheck(FAILURE_CLAIM_POLL_INTERVAL_MS);
+                  return;
+                }
+                if (decision.notify) {
+                  await notifier.onTurnFailed(
+                    refreshed ?? agent,
+                    turnId,
+                    decision.message,
+                    paseo,
+                    decision.retrySummary ? { retrySummary: decision.retrySummary } : undefined,
+                  );
+                }
+              } catch (error) {
+                console.warn("Ask Inbox settled failure check failed", agent.id, turnId, error);
+              } finally {
+                if (!disposed && !rescheduled) {
+                  inboxIndexer.invalidateAgent(agent.id);
+                  inboxIndexer.scheduleRefresh(paseo, 40);
+                }
+              }
+            })();
+          }, delayMs);
+          pendingFailureTimers.set(agent.id, timer);
+        };
+
+        scheduleCheck(FAILURE_SETTLE_DELAY_MS);
+        return;
       }
+
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);
     },
   );
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
-    await Promise.all([
-      autoResume.onAgentEnded(agent, paseo),
-      errorRetry.onAgentEnded(agent, paseo),
-    ]);
+    cancelPendingFailureSettle(agent.id);
     inboxIndexer.invalidateAgent(agent.id);
     inboxIndexer.scheduleRefresh(paseo, 120);
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
-    await Promise.all([
-      autoResume.onAgentEnded(agent, paseo),
-      errorRetry.onAgentEnded(agent, paseo),
-      draftStore.deleteForAgent(agent.id, undefined, paseo),
-    ]);
+    cancelPendingFailureSettle(agent.id);
+    await draftStore.deleteForAgent(agent.id, undefined, paseo);
     inboxIndexer.invalidateAgent(agent.id);
     inboxIndexer.scheduleRefresh(paseo, 120);
   });
   const stopWorkspaceArchive = server.addHook(
     "workspace.archive.after",
     async ({ workspace }, { paseo }) => {
-      await Promise.all([
-        autoResume.onWorkspaceArchived(workspace.id, paseo),
-        errorRetry.onWorkspaceArchived(workspace.id, paseo),
-        draftStore.deleteForWorkspace(workspace.id, paseo),
-      ]);
+      await draftStore.deleteForWorkspace(workspace.id, paseo);
       inboxIndexer.scheduleRefresh(paseo, 120);
     },
   );
@@ -439,12 +387,15 @@ export default function contribute(server: PluginServerContext) {
   );
 
   return () => {
+    disposed = true;
+    for (const timer of pendingFailureTimers.values()) {
+      clearTimeout(timer);
+    }
+    pendingFailureTimers.clear();
     stopSettings();
     stopDraftReconcile();
     draftStore.dispose();
     inboxIndexer.dispose();
-    autoResume.dispose();
-    errorRetry.dispose();
     scheduleCleanup.dispose();
     stopCreateAfter();
     stopClose();

@@ -3,7 +3,7 @@ import {
   LAST_ERROR_METADATA_KEY,
   parseLastErrorMetadata,
 } from "./ask-card";
-import { parseErrorRetrySummary, type ErrorRetrySummary } from "./error-retry";
+import { parseErrorRetrySummary, type ErrorRetrySummary } from "./recovery-contract";
 import {
   resolveSameWorkspaceChild,
   type SameWorkspaceChildCandidate,

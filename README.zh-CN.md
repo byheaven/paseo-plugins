@@ -8,13 +8,23 @@
 
 ### 收件箱（`paseo-ask-inbox`）
 
-跨主机统一收件箱与对话内交互卡片插件：在同一界面聚合非阻塞 `ask_user_async` 提问卡、文本待回复、权限审批、执行报错与未读定时汇报；内置实时对话分屏、跨设备持久化草稿、汇报分块批注、可选「收件箱优先」侧栏视图、配额耗尽自动续跑以及可恢复报错自动重试；支持在插件设置中自定义项目分组、Bot 交办路由、文件预览扩展目录与主机名前缀裁剪。
+跨主机统一收件箱与对话内交互卡片插件：在同一界面聚合非阻塞 `ask_user_async` 提问卡、文本待回复、权限审批、终态执行报错与未读定时汇报；内置实时对话分屏、跨设备持久化草稿、汇报分块批注、可选「收件箱优先」侧栏视图，以及终态报错一键交办 Bot 切模；支持在插件设置中自定义项目分组、Bot 交办路由、文件预览扩展目录与主机名前缀裁剪。
 
 - **从 Git 安装**：
   ```sh
   paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-ask-inbox
   ```
 - **功能与权限说明**：[plugins/paseo-ask-inbox/OVERVIEW.md](plugins/paseo-ask-inbox/OVERVIEW.md)
+
+### 智能路由（`paseo-smart-router`）
+
+原生新建会话多引擎智能路由与统一会话恢复插件：注册虚拟 `smart-router` Provider，在 `agent.create.before` 零代理无感改写到本机真实引擎（`claude`、`codex`、`better-paseo-antigravity` 等），按实时配额临期紧迫度与分级候选自动选模并动态调节 Codex Fast 节奏，在 `list_profiles` 聚合各订阅池实时余量；同时统一承担配额限流自动切模（等待 `>=30m` 自动同路由切健康候选）与自动续跑、Pi 订阅失效兜底、瞬时报错自动重试与 `switch_agent_provider` 工具。
+
+- **从 Git 安装**：
+  ```sh
+  paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-smart-router
+  ```
+- **功能与权限说明**：[plugins/paseo-smart-router/OVERVIEW.md](plugins/paseo-smart-router/OVERVIEW.md)
 
 ### 闲置压缩（`paseo-idle-compact`）
 
@@ -51,6 +61,11 @@ npm run typecheck
 npm test
 
 cd ../paseo-idle-compact
+npm ci --ignore-scripts
+npm run typecheck
+npm test
+
+cd ../paseo-smart-router
 npm ci --ignore-scripts
 npm run typecheck
 npm test

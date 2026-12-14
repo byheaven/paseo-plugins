@@ -1,5 +1,5 @@
 import type { AskCardData } from "./ask-card";
-import type { ErrorRetrySummary } from "./error-retry";
+import type { ErrorRetrySummary } from "./recovery-contract";
 
 export const ASK_INBOX_SCREEN_ID = "ask-inbox";
 

@@ -13,9 +13,8 @@ import {
   type AskCardData,
   type PermissionTitleLike,
 } from "../shared/ask-card";
-import { AUTO_RESUME_METADATA_KEY, parseAutoResumeState } from "../shared/auto-resume";
 import { isCompactionUserMessage } from "../shared/compaction";
-import { ERROR_RETRY_METADATA_KEY, parseErrorRetryState } from "../shared/error-retry";
+import { hasActiveRecoveryMetadata } from "../shared/recovery-contract";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import {
   acknowledgmentForShownError,
@@ -616,10 +615,7 @@ async function scanHostInboxFallbackSnapshot(
     if (agent.status === "running" || agent.status === "initializing") continue;
     if (activityAt > 0 && nowMs - activityAt > ACTIVE_WINDOW_MS) continue;
 
-    const autoResumeState = parseAutoResumeState(meta?.[AUTO_RESUME_METADATA_KEY]);
-    if (autoResumeState) continue;
-    const errorRetryState = parseErrorRetryState(meta?.[ERROR_RETRY_METADATA_KEY]);
-    if (errorRetryState) continue;
+    if (hasActiveRecoveryMetadata(meta)) continue;
 
     const errorDisposition = await classifyInboxError({
       agent,
