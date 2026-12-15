@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { TrackedAutoResumeEntry } from "../shared/auto-resume";
 import type { TrackedErrorRetryEntry } from "../shared/error-retry";
-import { routeProvenanceSchema } from "../shared/route-metadata";
 import { formatMoment, formatResetIn, resolvePillPresentation } from "./format";
 import { compareRecoveryUrgency, mergeRecoveryEntries } from "./recovery-model";
 import { tint } from "./theme";
@@ -56,56 +55,23 @@ const retryEntry: TrackedErrorRetryEntry = {
   },
 };
 
-const provenance = routeProvenanceSchema.parse({
-  routeId: "feature",
-  routeName: "Feature",
-  decidedAt: new Date(NOW - 3_600_000).toISOString(),
-  provider: "codex",
-  model: "gpt-5",
-  reason: "expiring",
-  reasonSummary: "临近重置优先",
-});
-
 describe("resolvePillPresentation", () => {
-  test("an active error retry outranks a quota wait and the route", () => {
+  test("an active error retry outranks a quota wait", () => {
     const [recovery] = mergeRecoveryEntries([quotaEntry], [retryEntry]);
-    const pill = resolvePillPresentation({ recovery: recovery!, provenance, nowMs: NOW });
+    const pill = resolvePillPresentation({ recovery: recovery!, nowMs: NOW });
     expect(pill?.kind).toBe("error-retry");
     expect(pill?.label).toBe("自动重试 1/2 · 14s");
   });
 
   test("a quota wait shows its countdown", () => {
     const [recovery] = mergeRecoveryEntries([quotaEntry], []);
-    const pill = resolvePillPresentation({ recovery: recovery!, provenance, nowMs: NOW });
+    const pill = resolvePillPresentation({ recovery: recovery!, nowMs: NOW });
     expect(pill?.kind).toBe("quota");
     expect(pill?.label).toBe("等重置 42m");
   });
 
-  test("a routed session without recovery shows its route, flagging mid-session switches", () => {
-    expect(resolvePillPresentation({ recovery: null, provenance, nowMs: NOW })?.label).toBe(
-      "路由 · Feature",
-    );
-    const switched = {
-      ...provenance,
-      switches: [
-        {
-          at: new Date(NOW).toISOString(),
-          fromProvider: "codex",
-          fromModel: "gpt-5",
-          toProvider: "claude",
-          toModel: "opus",
-          reason: "quota",
-          trigger: "quota_failover" as const,
-        },
-      ],
-    };
-    expect(resolvePillPresentation({ recovery: null, provenance: switched, nowMs: NOW })?.label).toBe(
-      "路由 · Feature · 已切模",
-    );
-  });
-
-  test("an unrouted session without recovery shows nothing", () => {
-    expect(resolvePillPresentation({ recovery: null, provenance: null, nowMs: NOW })).toBeNull();
+  test("returns null when no recovery is active (zero resting route pill)", () => {
+    expect(resolvePillPresentation({ recovery: null, nowMs: NOW })).toBeNull();
   });
 });
 
