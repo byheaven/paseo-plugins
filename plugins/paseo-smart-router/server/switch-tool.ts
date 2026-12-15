@@ -2,8 +2,11 @@ import { randomBytes } from "node:crypto";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { BOT_SWITCH_MESSAGE_PREFIX } from "../shared/auto-resume";
+import { isFamilyDisabled, resolveProviderBaseFamily } from "../shared/provider-family";
+import type { SmartRouterConfig } from "../shared/settings";
 import { switchAgentProviderInPlace } from "./provider-switch";
 import { liveDelegation } from "./resume-lifecycle";
+import type { SmartRouterUsageCache } from "./usage-cache";
 
 const switchAgentProviderInputSchema = z.object({
   agentId: z.string().min(1).max(128).describe("Target agent ID to switch in-place."),
@@ -49,7 +52,10 @@ const switchAgentProviderInputSchema = z.object({
     .describe("Optional linked host serverId when switching an agent hosted on another machine."),
 });
 
-export function createSwitchAgentProviderTool(): AgentToolDefinition {
+export function createSwitchAgentProviderTool(deps?: {
+  getConfig?: () => SmartRouterConfig;
+  usageCache?: SmartRouterUsageCache;
+}): AgentToolDefinition {
   return defineAgentTool({
     name: "switch_agent_provider",
     title: "Switch an agent's provider and model in-place",
@@ -64,6 +70,19 @@ export function createSwitchAgentProviderTool(): AgentToolDefinition {
         .list()
         .then((directory) => directory.self?.serverId ?? null)
         .catch(() => null);
+      const isLocalTarget = !targetServerId || (selfServerId !== null && targetServerId === selfServerId);
+      if (isLocalTarget) {
+        const disabledFamilies = deps?.getConfig?.().cluster.disabledFamilies;
+        if (disabledFamilies && disabledFamilies.length > 0) {
+          const meta = deps?.usageCache ? await deps.usageCache.getProviderMeta().catch(() => []) : [];
+          const targetFamily = resolveProviderBaseFamily(input.provider, meta);
+          if (isFamilyDisabled(targetFamily, disabledFamilies)) {
+            throw new Error(
+              `本机策略已禁用 ${targetFamily} 引擎族，拒绝将对话切换至「${input.provider}」。`,
+            );
+          }
+        }
+      }
       if (input.expectedJobId) {
         const remote =
           targetServerId && targetServerId !== selfServerId

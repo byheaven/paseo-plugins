@@ -17,6 +17,39 @@ export type ProviderBillingMode = z.output<typeof providerBillingModeSchema>;
 export const providerAuthStatusSchema = z.enum(["authenticated", "unauthenticated", "unknown"]);
 export type ProviderAuthStatus = z.output<typeof providerAuthStatusSchema>;
 
+export const accountRefreshStateSchema = z.enum([
+  "idle",
+  "refreshing",
+  "ready",
+  "auth_only",
+  "timed_out",
+  "failed",
+]);
+export type AccountRefreshState = z.output<typeof accountRefreshStateSchema>;
+
+export const accountLifecycleStateSchema = z.enum([
+  "created_unauthenticated",
+  "logging_in",
+  "authenticated_refreshing",
+  "authenticated_ready",
+  "authenticated_refresh_degraded",
+  "disabled",
+  "deleted_dir_retained",
+  "reattached",
+]);
+export type AccountLifecycleState = z.output<typeof accountLifecycleStateSchema>;
+
+export const retainedAccountDirSchema = z.object({
+  family: z.enum(["codex", "claude", "better-paseo-antigravity"]),
+  slug: z.string().min(1).max(64),
+  suggestedId: z.string().min(1).max(96),
+  redactedPath: z.string().min(1).max(512),
+  hasCredentials: z.boolean(),
+  detectedKind: z.enum(["subscription_isolated", "api_key", "unknown"]),
+  lifecycleState: z.literal("deleted_dir_retained").default("deleted_dir_retained"),
+});
+export type RetainedAccountDir = z.output<typeof retainedAccountDirSchema>;
+
 export const providerRuntimeMetaSchema = z.object({
   id: z.string().min(1).max(96),
   label: z.string().min(1).max(128),
@@ -30,6 +63,8 @@ export const providerRuntimeMetaSchema = z.object({
   isolatedHomePath: z.string().max(512).nullable().default(null),
   authStatus: providerAuthStatusSchema.default("unknown"),
   accountLabel: z.string().max(160).nullable().default(null),
+  familyDisabledOnHost: z.boolean().optional(),
+  lifecycleState: accountLifecycleStateSchema.optional(),
 });
 
 export type ProviderRuntimeMeta = z.output<typeof providerRuntimeMetaSchema>;
@@ -192,4 +227,77 @@ export function defaultIsolatedAccountRelativePath(
   const familyDir = canonicalAccountFamilyDir(family);
   const slotSlug = deriveAccountSlotSlug(family, slotId);
   return `~/${ISOLATED_ACCOUNTS_ROOT_DIR}/${familyDir}/${slotSlug}`;
+}
+
+export function toDisabledFamilySet(
+  families: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | null | undefined,
+): ReadonlySet<ProviderBaseFamily> {
+  if (!families) return new Set<ProviderBaseFamily>();
+  return Array.isArray(families) ? new Set(families) : (families as ReadonlySet<ProviderBaseFamily>);
+}
+
+export function isFamilyDisabled(
+  family: ProviderBaseFamily,
+  disabledFamilies:
+    | ReadonlySet<ProviderBaseFamily>
+    | readonly ProviderBaseFamily[]
+    | null
+    | undefined,
+): boolean {
+  if (!disabledFamilies) return false;
+  return Array.isArray(disabledFamilies)
+    ? disabledFamilies.includes(family)
+    : (disabledFamilies as ReadonlySet<ProviderBaseFamily>).has(family);
+}
+
+export function deriveAccountLifecycleState(params: {
+  enabled: boolean;
+  familyDisabledOnHost?: boolean;
+  authStatus: ProviderAuthStatus;
+  billingMode?: ProviderBillingMode;
+  hasApiKeyEnv?: boolean;
+  isCustomProfile?: boolean;
+  hostAvailable?: boolean;
+  activeLoginStatus?: "starting" | "awaiting_user" | "verifying" | null;
+  refreshState?: AccountRefreshState | null;
+  usageReportStatus?: "available" | "unavailable" | "error" | null;
+  recentlyReattached?: boolean;
+}): AccountLifecycleState {
+  if (!params.enabled || params.familyDisabledOnHost) {
+    return "disabled";
+  }
+  if (
+    params.activeLoginStatus === "starting" ||
+    params.activeLoginStatus === "awaiting_user" ||
+    params.activeLoginStatus === "verifying"
+  ) {
+    return "logging_in";
+  }
+  if (params.refreshState === "refreshing") {
+    return "authenticated_refreshing";
+  }
+
+  const isAuthenticated =
+    params.authStatus === "authenticated" ||
+    params.hasApiKeyEnv === true ||
+    params.billingMode === "metered" ||
+    (!params.isCustomProfile &&
+      params.authStatus !== "unauthenticated" &&
+      (params.usageReportStatus === "available" || params.hostAvailable === true));
+
+  if (isAuthenticated) {
+    if (
+      params.refreshState === "timed_out" ||
+      params.refreshState === "failed" ||
+      params.usageReportStatus === "error"
+    ) {
+      return "authenticated_refresh_degraded";
+    }
+    return "authenticated_ready";
+  }
+
+  if (params.recentlyReattached) {
+    return "reattached";
+  }
+  return "created_unauthenticated";
 }

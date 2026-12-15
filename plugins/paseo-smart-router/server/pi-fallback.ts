@@ -28,6 +28,7 @@ import {
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import { resolveSafeFailoverMode } from "../shared/mode-mapping";
+import { isFamilyDisabled } from "../shared/provider-family";
 import type { SmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
@@ -206,8 +207,13 @@ export class PiFallbackCoordinator {
           : Promise.resolve([]),
       ]);
 
+      const config = this.deps?.getConfig?.();
+      if (isFamilyDisabled("better-paseo-antigravity", config?.cluster.disabledFamilies)) {
+        return { handled: false };
+      }
+
       const blockedProviders = new Set<string>(hostDisabled);
-      const controls = this.deps?.getConfig?.().providerControls ?? {};
+      const controls = config?.providerControls ?? {};
       for (const [providerId, ctrl] of Object.entries(controls)) {
         if (ctrl.paused) blockedProviders.add(providerId);
       }

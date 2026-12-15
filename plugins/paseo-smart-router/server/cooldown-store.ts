@@ -20,9 +20,49 @@ export class CooldownStore {
   private loadPromise: Promise<void> | null = null;
   private entries = new Map<string, ProviderCooldownEntry>();
   private readonly listeners = new Set<() => void>();
+  private nextExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
 
   constructor(filePath?: string) {
     this.filePath = filePath ?? join(resolvePluginDataDir(), "cooldowns.json");
+  }
+
+  private scheduleNextExpiry(nowMs = Date.now()): void {
+    if (this.nextExpiryTimer) {
+      clearTimeout(this.nextExpiryTimer);
+      this.nextExpiryTimer = null;
+    }
+    if (this.disposed) return;
+    let soonestMs = Number.POSITIVE_INFINITY;
+    for (const entry of this.entries.values()) {
+      const untilMs = Date.parse(entry.untilIso);
+      if (Number.isFinite(untilMs) && untilMs > nowMs && untilMs < soonestMs) {
+        soonestMs = untilMs;
+      }
+    }
+    if (!Number.isFinite(soonestMs)) return;
+    const delayMs = Math.max(50, Math.min(soonestMs - nowMs + 50, 2_147_483_647));
+    this.nextExpiryTimer = setTimeout(() => {
+      this.nextExpiryTimer = null;
+      if (this.disposed) return;
+      const now = Date.now();
+      const changed = this.pruneExpired(now);
+      if (changed) {
+        void this.persist().catch(() => {});
+        this.notify();
+      }
+      this.scheduleNextExpiry(now);
+    }, delayMs);
+    this.nextExpiryTimer.unref?.();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.nextExpiryTimer) {
+      clearTimeout(this.nextExpiryTimer);
+      this.nextExpiryTimer = null;
+    }
+    this.listeners.clear();
   }
 
   subscribe(listener: () => void): () => void {
@@ -89,6 +129,7 @@ export class CooldownStore {
       if (dirty) {
         void this.persist().catch(() => {});
       }
+      this.scheduleNextExpiry(nowMs);
     })();
 
     this.loadPromise = run;
@@ -126,7 +167,12 @@ export class CooldownStore {
   }
 
   peekActive(nowMs = Date.now()): ProviderCooldownEntry[] {
-    this.pruneExpired(nowMs);
+    const changed = this.pruneExpired(nowMs);
+    if (changed) {
+      void this.persist().catch(() => {});
+      this.notify();
+      this.scheduleNextExpiry(nowMs);
+    }
     return Array.from(this.entries.values());
   }
 
@@ -135,6 +181,8 @@ export class CooldownStore {
     const changed = this.pruneExpired(nowMs);
     if (changed) {
       void this.persist().catch(() => {});
+      this.notify();
+      this.scheduleNextExpiry(nowMs);
     }
     return Array.from(this.entries.values());
   }
@@ -158,6 +206,7 @@ export class CooldownStore {
     };
     this.entries.set(params.provider, entry);
     await this.persist().catch(() => {});
+    this.scheduleNextExpiry(nowMs);
     this.notify();
     return entry;
   }
@@ -167,6 +216,7 @@ export class CooldownStore {
     const existed = this.entries.delete(provider);
     if (existed) {
       await this.persist().catch(() => {});
+      this.scheduleNextExpiry(nowMs);
       this.notify();
     }
     return existed;

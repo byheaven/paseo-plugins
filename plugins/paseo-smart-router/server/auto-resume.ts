@@ -45,6 +45,7 @@ import {
 import { resolveSafeFailoverMode } from "../shared/mode-mapping";
 import {
   isCodexFamily,
+  isFamilyDisabled,
   resolveProviderBaseFamily,
   sanitizeCooldownReason,
 } from "../shared/provider-family";
@@ -673,6 +674,7 @@ export class AutoResumeCoordinator {
       reports: params.reports,
       availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
       disabledProviders: hostProviders.disabledProviders,
+      disabledFamilies: config.cluster.disabledFamilies,
       providerControls: config.providerControls,
       providerMeta,
       providerMetaUnavailable: this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false,
@@ -1295,7 +1297,14 @@ export class AutoResumeCoordinator {
           }
 
           const config = this.getConfig();
-          if (config.providerControls[snapshot.provider]?.paused) {
+          const currentProviderMeta = this.deps?.usageCache
+            ? this.deps.usageCache.peekProviderMeta()
+            : [];
+          const currentFamily = resolveProviderBaseFamily(snapshot.provider, currentProviderMeta);
+          if (
+            config.providerControls[snapshot.provider]?.paused ||
+            isFamilyDisabled(currentFamily, config.cluster.disabledFamilies)
+          ) {
             await this.retire(handle, snapshot, job);
             return;
           }

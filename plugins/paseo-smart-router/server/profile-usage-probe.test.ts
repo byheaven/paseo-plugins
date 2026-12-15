@@ -10,12 +10,14 @@ import {
 import { manageProviderProfileInputSchema } from "../shared/rpc";
 import { selectPoolWindows } from "../shared/routing-engine";
 import {
-  assertIsolatedDirUniqueAcrossProviders,
-  extractAntigravityIsolatedHome,
   inspectAntigravityIsolatedHome,
   parseAntigravityUsagePayload,
+} from "./engine-profile-probes";
+import {
+  assertIsolatedDirUniqueAcrossProviders,
+  extractAntigravityIsolatedHome,
   resolveConfinedIsolatedDir,
-} from "./profile-usage-probe";
+} from "./isolated-home-guard";
 
 describe("unified ~/.ai-accounts path derivation & H1/H2 confinement", () => {
   it("maps provider families and strips long plugin prefixes cleanly", () => {
@@ -236,6 +238,7 @@ describe("Antigravity real isolation helpers (H3/H5/M3)", () => {
         expect(await inspectAntigravityIsolatedHome(symlinkedAccount, fakeHome)).toEqual({
           hasIsolatedCredentials: false,
           authStatus: "unauthenticated",
+          unsafePath: true,
         });
       } finally {
         await rm(outside, { recursive: true, force: true });

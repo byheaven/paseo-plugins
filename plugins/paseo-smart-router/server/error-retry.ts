@@ -39,9 +39,11 @@ import {
   LEGACY_ERROR_RETRY_MESSAGE_PREFIX,
   parseLastErrorMetadata,
 } from "../shared/route-metadata";
+import { isFamilyDisabled, resolveProviderBaseFamily } from "../shared/provider-family";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
 import type { CooldownStore } from "./cooldown-store";
 import type { FailureReporter } from "./failure-reporter";
+import type { SmartRouterUsageCache } from "./usage-cache";
 import { resolveLegacyAskInboxDataDir, resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import {
   agentModel,
@@ -251,6 +253,7 @@ export interface ErrorRetryCoordinatorDeps {
   isEnabled?: () => boolean;
   handlingFailure?: (agentId: string) => boolean;
   getConfig?: () => SmartRouterConfig;
+  usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   backoffMs?: readonly number[];
   jitterMaxMs?: number;
@@ -1165,7 +1168,13 @@ export class ErrorRetryCoordinator {
         return false;
       }
 
-      if (this.deps?.getConfig?.().providerControls[snapshot.provider]?.paused) {
+      const retryConfig = this.deps?.getConfig?.();
+      const providerMeta = this.deps?.usageCache?.peekProviderMeta() ?? [];
+      const providerFamily = resolveProviderBaseFamily(snapshot.provider, providerMeta);
+      if (
+        retryConfig?.providerControls[snapshot.provider]?.paused ||
+        isFamilyDisabled(providerFamily, retryConfig?.cluster.disabledFamilies)
+      ) {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
         return false;
       }

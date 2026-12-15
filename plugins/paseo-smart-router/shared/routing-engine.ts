@@ -5,6 +5,7 @@ import {
   isCodexFamily,
   resolveEffectiveBillingMode,
   resolveProviderBaseFamily,
+  toDisabledFamilySet,
   type ProviderBaseFamily,
   type ProviderCooldownEntry,
   type ProviderRuntimeMeta,
@@ -116,6 +117,7 @@ export interface ResolveRouteInput {
   reports: readonly NormalizedUsageReport[];
   availableProviders?: ReadonlySet<string> | null;
   disabledProviders?: ReadonlySet<string> | null;
+  disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | null;
   providerControls?: Readonly<Record<string, ProviderControlConfig>> | null;
   providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
   providerMetaUnavailable?: boolean;
@@ -405,6 +407,7 @@ function evaluateCandidate(
   index: number,
   input: ResolveRouteInput,
   metaMap: ReadonlyMap<string, ProviderRuntimeMeta>,
+  disabledFamilySet: ReadonlySet<ProviderBaseFamily>,
 ): CandidateEvaluation {
   const meta = metaMap.get(candidate.provider) ?? null;
   const baseFamily = resolveProviderBaseFamily(candidate.provider, metaMap);
@@ -456,6 +459,14 @@ function evaluateCandidate(
 
   if (isExcludedCandidate(candidate, input.excludeCandidates)) {
     return { ...base, status: "excluded", skipReason: "当前限额来源，本次跳过" };
+  }
+
+  if (disabledFamilySet.has(baseFamily) || meta?.familyDisabledOnHost === true) {
+    return {
+      ...base,
+      status: "disabled_on_host",
+      skipReason: `本机策略已禁用 ${baseFamily} 引擎族`,
+    };
   }
 
   if (input.disabledProviders?.has(candidate.provider)) {
@@ -764,8 +775,9 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       ? input.providerMeta
       : buildProviderMetaMap(input.providerMeta as readonly ProviderRuntimeMeta[] | undefined);
 
+  const disabledFamilySet = toDisabledFamilySet(input.disabledFamilies);
   const evaluations = route.candidates.map((candidate, index) =>
-    evaluateCandidate(candidate, index, input, metaMap),
+    evaluateCandidate(candidate, index, input, metaMap, disabledFamilySet),
   );
 
   const hasExhaustedOrExcludedSubscription = evaluations.some(

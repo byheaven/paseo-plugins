@@ -4,8 +4,12 @@ import { autoResumeSnapshotSchema } from "./auto-resume";
 import { clusterStatusOutputSchema, hostHealthSnapshotSchema } from "./cluster";
 import { errorRetrySnapshotSchema } from "./error-retry";
 import {
+  accountLifecycleStateSchema,
+  accountRefreshStateSchema,
+  providerBaseFamilySchema,
   providerCooldownEntrySchema,
   providerRuntimeMetaSchema,
+  retainedAccountDirSchema,
 } from "./provider-family";
 import {
   codexFastReasonSchema,
@@ -102,6 +106,10 @@ export type CodexFastSummary = z.output<typeof codexFastSummarySchema>;
 export const routerPreviewOutputSchema = z.object({
   generatedAt: z.string(),
   usageFetchedAt: z.string().nullable(),
+  instanceId: z.string().min(1).max(64).optional(),
+  stateEpoch: z.number().int().min(0).optional(),
+  disabledFamilies: z.array(providerBaseFamilySchema).default([]),
+  retainedAccountDirs: z.array(retainedAccountDirSchema).default([]),
   routes: z.array(routePreviewSchema),
   usage: z.array(normalizedUsageReportSchema),
   providers: z.array(hostProviderCatalogEntrySchema),
@@ -135,7 +143,11 @@ export const clearCooldownRpc = defineRpc({
   input: z.object({
     provider: z.string().min(1).max(96),
   }),
-  output: z.object({ cleared: z.boolean() }),
+  output: z.object({
+    cleared: z.boolean(),
+    instanceId: z.string().min(1).max(64).optional(),
+    stateEpoch: z.number().int().min(0).optional(),
+  }),
 });
 
 export const manageProviderProfileInputSchema = z
@@ -155,9 +167,18 @@ export const manageProviderProfileInputSchema = z
       label: z.string().trim().min(1).max(80),
       kind: z.enum(["subscription_isolated", "api_key"]),
       isolatedHomePath: z.string().trim().max(512).optional(),
+      reattachExistingDir: z.boolean().default(false),
       apiKey: z.string().trim().max(512).optional(),
       baseUrl: z.string().trim().max(256).optional(),
       enabled: z.boolean().default(true),
+    }),
+    z.object({
+      action: z.literal("edit"),
+      id: z.string().trim().min(1).max(96),
+      label: z.string().trim().min(1).max(80).optional(),
+      enabled: z.boolean().optional(),
+      apiKey: z.string().trim().min(1).max(512).optional(),
+      baseUrl: z.string().trim().max(256).optional(),
     }),
     z.object({
       action: z.literal("set_enabled"),
@@ -181,6 +202,27 @@ export const manageProviderProfileInputSchema = z
         message: "Antigravity 仅支持隔离订阅账号，不支持按量 API Key 槽位。",
       });
     }
+    if (val.action === "edit") {
+      const hasMutation =
+        val.label !== undefined ||
+        val.enabled !== undefined ||
+        val.apiKey !== undefined ||
+        val.baseUrl !== undefined;
+      if (!hasMutation) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["label"],
+          message: "至少需要修改显示名称、启用状态或凭据配置中的一项。",
+        });
+      }
+      if (val.baseUrl !== undefined && val.apiKey === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["baseUrl"],
+          message: "修改 Base URL 时必须同时重新提供 API Key，避免将旧密钥发往新地址。",
+        });
+      }
+    }
   });
 
 export type ManageProviderProfileInput = z.input<typeof manageProviderProfileInputSchema>;
@@ -194,6 +236,10 @@ export const manageProviderProfileRpc = defineRpc({
     message: z.string(),
     loginHint: z.string().nullable().default(null),
     restartRequired: z.boolean().default(false),
+    lifecycleState: accountLifecycleStateSchema.optional(),
+    reattached: z.boolean().optional(),
+    instanceId: z.string().min(1).max(64).optional(),
+    stateEpoch: z.number().int().min(0).optional(),
   }),
 });
 
@@ -220,6 +266,8 @@ export const accountLoginSessionViewSchema = z.object({
   family: z.enum(["codex", "claude", "better-paseo-antigravity"]),
   flow: accountLoginFlowSchema,
   status: accountLoginStatusSchema,
+  refreshState: accountRefreshStateSchema.default("idle"),
+  lifecycleState: accountLifecycleStateSchema.optional(),
   verificationUrl: z.string().nullable(),
   userCode: z.string().nullable(),
   message: z.string(),
@@ -227,8 +275,45 @@ export const accountLoginSessionViewSchema = z.object({
   startedAt: z.string(),
   expiresAt: z.string(),
   accountLabel: z.string().nullable(),
+  instanceId: z.string().min(1).max(64).optional(),
+  stateEpoch: z.number().int().min(0).optional(),
 });
 export type AccountLoginSessionView = z.output<typeof accountLoginSessionViewSchema>;
+
+export const accountStateChangeReasonSchema = z.enum([
+  "snapshot",
+  "profile_created",
+  "profile_reattached",
+  "profile_edited",
+  "profile_toggled",
+  "profile_deleted",
+  "login_started",
+  "login_verified",
+  "login_refresh_completed",
+  "login_refresh_degraded",
+  "login_failed",
+  "login_canceled",
+  "cooldown_changed",
+  "settings_changed",
+  "usage_refreshed",
+  "host_providers_refreshed",
+]);
+export type AccountStateChangeReason = z.output<typeof accountStateChangeReasonSchema>;
+
+export const accountStateEventSchema = z.object({
+  instanceId: z.string().min(1).max(64),
+  stateEpoch: z.number().int().min(0),
+  reason: accountStateChangeReasonSchema,
+  providerId: z.string().max(96).nullable().default(null),
+  updatedAt: z.string().min(1).max(64),
+});
+export type AccountStateEvent = z.output<typeof accountStateEventSchema>;
+
+export const accountStateEventsSub = defineSubscription({
+  name: "smart-router.state.events",
+  input: z.object({}),
+  event: accountStateEventSchema,
+});
 
 export const accountLoginStartRpc = defineRpc({
   name: "smart-router.account-login.start",

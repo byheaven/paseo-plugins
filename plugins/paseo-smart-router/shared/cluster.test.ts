@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  clusterRecommendationSchema,
   parseBusyProcessLines,
   recommendClusterHost,
   type HostHealthSnapshot,
@@ -28,6 +29,8 @@ function makeHost(overrides: Partial<HostHealthSnapshot>): HostHealthSnapshot {
     busyProcessMatches: [],
     availableProviders: ["claude", "codex", "better-paseo-antigravity"],
     availableFamilies: ["claude", "codex", "better-paseo-antigravity"],
+    disabledFamilies: [],
+    providerFamilies: {},
     eligibleForOffload: true,
     telemetrySource: "smart_router_rpc",
     ...overrides,
@@ -176,5 +179,168 @@ describe("recommendClusterHost", () => {
     const parsed = parseBusyProcessLines("build[0-9]{1,3}\nRunner\\.Worker\n[broken");
     expect(parsed.patterns).toEqual(["build[0-9]{1,3}", "Runner\\.Worker"]);
     expect(parsed.invalid).toEqual(["[broken"]);
+  });
+
+  test("Defect 2: returns null instead of recommending a busy_process host matching requiredBaseFamily or requiredProvider", () => {
+    const selfWithoutCodex = makeHost({
+      ...interactiveSelf,
+      availableProviders: ["claude"],
+      availableFamilies: ["claude"],
+    });
+    const busyCodexPeer = makeHost({
+      ...computePeer,
+      state: "busy_process",
+      reason: "繁忙进程占用（Runner\\.Worker）",
+      busyProcessMatches: ["Runner\\.Worker"],
+      eligibleForOffload: false,
+      availableProviders: ["codex-work"],
+      availableFamilies: ["codex"],
+    });
+
+    const byFamily = recommendClusterHost({
+      hosts: [selfWithoutCodex, busyCodexPeer],
+      selfServerId: selfWithoutCodex.serverId,
+      workload: "heavy_non_claude",
+      requiredBaseFamily: "codex",
+    });
+    expect(byFamily.recommendedServerId).toBeNull();
+    expect(byFamily.recommendedLabel).toBeNull();
+    expect(byFamily.fallbackToSelf).toBe(false);
+    expect(byFamily.reason).toContain("繁忙");
+    expect(clusterRecommendationSchema.safeParse(byFamily).success).toBe(true);
+
+    const byProvider = recommendClusterHost({
+      hosts: [selfWithoutCodex, busyCodexPeer],
+      selfServerId: selfWithoutCodex.serverId,
+      workload: "heavy_non_claude",
+      requiredProvider: "codex-work",
+    });
+    expect(byProvider.recommendedServerId).toBeNull();
+    expect(byProvider.fallbackToSelf).toBe(false);
+    expect(byProvider.reason).toContain("繁忙");
+  });
+
+  test("Defect 2: returns null across all workloads when every online host is non-ready", () => {
+    const busySelf = makeHost({
+      ...interactiveSelf,
+      state: "busy_process",
+      reason: "繁忙进程占用（xcodebuild）",
+      busyProcessMatches: ["xcodebuild"],
+      eligibleForOffload: false,
+    });
+    const pressuredPeer = makeHost({
+      ...computePeer,
+      state: "resource_pressure",
+      reason: "CPU 负载 95% ≥ 75%",
+      eligibleForOffload: false,
+    });
+
+    const heavy = recommendClusterHost({
+      hosts: [busySelf, pressuredPeer],
+      selfServerId: busySelf.serverId,
+      workload: "heavy_non_claude",
+    });
+    expect(heavy.recommendedServerId).toBeNull();
+    expect(heavy.fallbackToSelf).toBe(false);
+
+    const light = recommendClusterHost({
+      hosts: [busySelf, pressuredPeer],
+      selfServerId: busySelf.serverId,
+      workload: "lightweight",
+    });
+    expect(light.recommendedServerId).toBeNull();
+    expect(light.fallbackToSelf).toBe(false);
+
+    const claude = recommendClusterHost({
+      hosts: [busySelf, pressuredPeer],
+      selfServerId: busySelf.serverId,
+      workload: "claude_only",
+    });
+    expect(claude.recommendedServerId).toBeNull();
+    expect(claude.fallbackToSelf).toBe(false);
+  });
+
+  test("Defect 1 & 2: never recommends a host whose disabledFamilies forbids the required family and bounds reason length", () => {
+    const claudeDisabledHost = makeHost({
+      ...computePeer,
+      label: "A".repeat(120),
+      availableProviders: ["claude", "codex"],
+      availableFamilies: ["claude", "codex"],
+      ...({ disabledFamilies: ["claude"] } as Partial<HostHealthSnapshot>),
+    });
+    const claudeDisabledSelf = makeHost({
+      ...interactiveSelf,
+      label: "B".repeat(120),
+      state: "busy_process",
+      reason: "R".repeat(220),
+      availableProviders: ["claude", "codex"],
+      availableFamilies: ["claude", "codex"],
+      ...({ disabledFamilies: ["claude"] } as Partial<HostHealthSnapshot>),
+    });
+
+    const recClaude = recommendClusterHost({
+      hosts: [claudeDisabledSelf, claudeDisabledHost],
+      selfServerId: claudeDisabledSelf.serverId,
+      workload: "claude_only",
+    });
+    expect(recClaude.recommendedServerId).toBeNull();
+    expect(clusterRecommendationSchema.safeParse(recClaude).success).toBe(true);
+
+    const recHeavyLong = recommendClusterHost({
+      hosts: [
+        claudeDisabledSelf,
+        {
+          ...claudeDisabledHost,
+          state: "resource_pressure",
+          reason: "P".repeat(220),
+          eligibleForOffload: false,
+        },
+      ],
+      selfServerId: claudeDisabledSelf.serverId,
+      workload: "heavy_non_claude",
+    });
+    expect(recHeavyLong.recommendedServerId).toBeNull();
+    expect(recHeavyLong.reason.length).toBeLessThanOrEqual(280);
+    expect(clusterRecommendationSchema.safeParse(recHeavyLong).success).toBe(true);
+  });
+
+  test("rejects conflicting claude_only requirement, skips claude-only host for heavy_non_claude, and uses providerFamilies map", () => {
+    const claudeOnlyReady = makeHost({
+      ...interactiveSelf,
+      availableProviders: ["claude"],
+      availableFamilies: ["claude"],
+      providerFamilies: { claude: "claude" },
+    });
+    const customAliasHost = makeHost({
+      ...computePeer,
+      availableProviders: ["corp-llm"],
+      availableFamilies: ["claude"],
+      disabledFamilies: ["claude"],
+      providerFamilies: { "corp-llm": "claude" },
+    });
+
+    const conflict = recommendClusterHost({
+      hosts: [claudeOnlyReady, computePeer],
+      selfServerId: claudeOnlyReady.serverId,
+      workload: "claude_only",
+      requiredBaseFamily: "codex",
+    });
+    expect(conflict.recommendedServerId).toBeNull();
+    expect(conflict.reason).toContain("冲突");
+
+    const heavyNoNonClaude = recommendClusterHost({
+      hosts: [claudeOnlyReady],
+      selfServerId: claudeOnlyReady.serverId,
+      workload: "heavy_non_claude",
+    });
+    expect(heavyNoNonClaude.recommendedServerId).toBeNull();
+
+    const aliasBlocked = recommendClusterHost({
+      hosts: [customAliasHost],
+      selfServerId: customAliasHost.serverId,
+      workload: "lightweight",
+      requiredProvider: "corp-llm",
+    });
+    expect(aliasBlocked.recommendedServerId).toBeNull();
   });
 });

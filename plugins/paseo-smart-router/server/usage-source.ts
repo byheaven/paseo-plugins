@@ -10,7 +10,9 @@ import { z } from "zod";
 import {
   buildProviderMetaMap,
   isCodexFamily,
+  isFamilyDisabled,
   resolveEffectiveBillingMode,
+  resolveProviderBaseFamily,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import { evaluateCodexFastDecision, resolveSmartRoute } from "../shared/routing-engine";
@@ -74,10 +76,14 @@ export function createSmartRouterUsageSource(params: {
       }
     }
 
+    const disabledFamilies = config.cluster.disabledFamilies;
     const windows: UsageWindow[] = [];
     for (const report of reports) {
       if (report.status !== "available") continue;
       if (hostProviders.disabledProviders.has(report.sourceId)) continue;
+      if (isFamilyDisabled(resolveProviderBaseFamily(report.sourceId, metaMap), disabledFamilies)) {
+        continue;
+      }
       if (config.providerControls[report.sourceId]?.paused) continue;
       if (
         referencedProviders.size > 0 &&
@@ -145,6 +151,7 @@ export function createSmartRouterUsageSource(params: {
             ? hostProviders.availableProviders
             : null,
         disabledProviders: hostProviders.disabledProviders,
+        disabledFamilies,
         providerControls: config.providerControls,
         providerMeta,
         providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
@@ -181,6 +188,7 @@ export function createSmartRouterUsageSource(params: {
       .filter((r) => {
         if (r.status !== "available") return false;
         if (!isCodexFamily(r.sourceId, metaMap)) return false;
+        if (isFamilyDisabled("codex", disabledFamilies)) return false;
         if (hostProviders.disabledProviders.has(r.sourceId)) return false;
         if (config.providerControls[r.sourceId]?.paused) return false;
         const billing = resolveEffectiveBillingMode({

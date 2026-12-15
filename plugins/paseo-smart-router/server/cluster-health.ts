@@ -9,6 +9,7 @@ import {
 } from "../shared/cluster";
 import {
   buildProviderMetaMap,
+  isFamilyDisabled,
   resolveProviderBaseFamily,
   type ProviderBaseFamily,
 } from "../shared/provider-family";
@@ -161,6 +162,7 @@ export class ClusterHealthCollector {
   private localCache: { snapshot: HostHealthSnapshot; fetchedAtMs: number } | null = null;
   private clusterCache: { status: ClusterStatusOutput; fetchedAtMs: number } | null = null;
   private inFlightCluster: Promise<ClusterStatusOutput> | null = null;
+  private inFlightClusterGen = -1;
   private localGen = 0;
   private clusterGen = 0;
 
@@ -182,6 +184,8 @@ export class ClusterHealthCollector {
     this.clusterGen += 1;
     this.localCache = null;
     this.clusterCache = null;
+    this.inFlightCluster = null;
+    this.inFlightClusterGen = -1;
   }
 
   async collectLocalHostHealth(params: {
@@ -253,6 +257,8 @@ export class ClusterHealthCollector {
 
     const availableProviders: string[] = [];
     const families = new Set<ProviderBaseFamily>();
+    const providerFamilies: Record<string, ProviderBaseFamily> = {};
+    const disabledFamilies = [...clusterCfg.disabledFamilies];
     for (const providerId of hostProviders.availableProviders) {
       if (providerId === SMART_ROUTER_PROVIDER_ID) continue;
       if (hostProviders.disabledProviders.has(providerId)) continue;
@@ -260,14 +266,21 @@ export class ClusterHealthCollector {
       if (activeCooldownSet.has(providerId)) continue;
       const meta = metaMap.get(providerId);
       const report = reports.find((r) => r.sourceId === providerId);
+      const family = resolveProviderBaseFamily(providerId, metaMap);
+      if (isFamilyDisabled(family, disabledFamilies)) {
+        continue;
+      }
       if (
         meta?.authStatus === "unauthenticated" ||
         report?.authStatus === "unauthenticated" ||
-        (meta?.isCustomProfile && !meta.hasApiKeyEnv && meta.authStatus !== "authenticated" && report?.status !== "available")
+        (meta?.isCustomProfile &&
+          !meta.hasApiKeyEnv &&
+          meta.authStatus !== "authenticated" &&
+          report?.authStatus !== "authenticated" &&
+          report?.status !== "available")
       ) {
         continue;
       }
-      const family = resolveProviderBaseFamily(providerId, metaMap);
       if (
         config.policy.excludeFreePlans &&
         family === "codex" &&
@@ -278,6 +291,7 @@ export class ClusterHealthCollector {
       }
       availableProviders.push(providerId);
       families.add(family);
+      providerFamilies[providerId] = family;
     }
 
     let state: HostHealthSnapshot["state"] = "ready";
@@ -339,6 +353,8 @@ export class ClusterHealthCollector {
       busyProcessMatches: busyProbe.matches,
       availableProviders,
       availableFamilies: Array.from(families),
+      disabledFamilies,
+      providerFamilies,
       eligibleForOffload: clusterCfg.enabled && state === "ready" && availableProviders.length > 0,
       telemetrySource: "smart_router_rpc",
     };
@@ -379,6 +395,8 @@ export class ClusterHealthCollector {
         busyProcessMatches: [],
         availableProviders: [],
         availableFamilies: [],
+        disabledFamilies: [],
+        providerFamilies: {},
         eligibleForOffload: false,
         telemetrySource: "offline",
       };
@@ -460,11 +478,14 @@ export class ClusterHealthCollector {
         : null;
       const availableProviders: string[] = [];
       const families = new Set<ProviderBaseFamily>();
+      const providerFamilies: Record<string, ProviderBaseFamily> = {};
       for (const p of snapRes?.entries ?? []) {
         const isReady = p.enabled !== false && p.status === "ready";
         if (isReady && p.provider !== SMART_ROUTER_PROVIDER_ID) {
+          const family = resolveProviderBaseFamily(p.provider);
           availableProviders.push(p.provider);
-          families.add(resolveProviderBaseFamily(p.provider));
+          families.add(family);
+          providerFamilies[p.provider] = family;
         }
       }
       return {
@@ -489,6 +510,8 @@ export class ClusterHealthCollector {
         busyProcessMatches: [],
         availableProviders,
         availableFamilies: Array.from(families),
+        disabledFamilies: [],
+        providerFamilies,
         eligibleForOffload: false,
         telemetrySource: "basic_host_api",
       };
@@ -515,6 +538,8 @@ export class ClusterHealthCollector {
         busyProcessMatches: [],
         availableProviders: [],
         availableFamilies: [],
+        disabledFamilies: [],
+        providerFamilies: {},
         eligibleForOffload: false,
         telemetrySource: "offline",
       };
@@ -534,21 +559,30 @@ export class ClusterHealthCollector {
     cooldownStore: CooldownStore;
     refresh?: boolean;
     nowMs?: number;
+    stateEpoch?: { instanceId: string; currentEpoch: () => number };
   }): Promise<ClusterStatusOutput> {
     const nowMs = params.nowMs ?? Date.now();
+    const expectedEpoch = params.stateEpoch?.currentEpoch();
     if (
       !params.refresh &&
       this.clusterCache &&
-      nowMs - this.clusterCache.fetchedAtMs < CLUSTER_STATUS_TTL_MS
+      nowMs - this.clusterCache.fetchedAtMs < CLUSTER_STATUS_TTL_MS &&
+      (expectedEpoch === undefined || this.clusterCache.status.stateEpoch === expectedEpoch)
     ) {
       return this.clusterCache.status;
     }
-    if (!params.refresh && this.inFlightCluster) {
+    if (
+      !params.refresh &&
+      this.inFlightCluster &&
+      this.inFlightClusterGen === this.clusterGen
+    ) {
       return this.inFlightCluster;
     }
 
     const gen = ++this.clusterGen;
-    const work = (async (): Promise<ClusterStatusOutput> => {
+    const startEpoch = params.stateEpoch?.currentEpoch();
+    let work: Promise<ClusterStatusOutput> | null = null;
+    work = (async (): Promise<ClusterStatusOutput> => {
       const [localHealth, directory] = await Promise.all([
         this.collectLocalHostHealth(params),
         params.paseo.hosts.list().catch(() => null),
@@ -576,9 +610,17 @@ export class ClusterHealthCollector {
       );
 
       const hosts: HostHealthSnapshot[] = [localHealth, ...peerSnapshots];
+      const endEpoch = params.stateEpoch?.currentEpoch();
+      const epochStable = startEpoch === undefined || endEpoch === startEpoch;
       const status: ClusterStatusOutput = {
         generatedAt: new Date(nowMs).toISOString(),
         selfServerId,
+        ...(params.stateEpoch
+          ? {
+              instanceId: params.stateEpoch.instanceId,
+              stateEpoch: startEpoch ?? endEpoch,
+            }
+          : {}),
         hosts,
         recommendations: {
           heavyNonClaude: recommendClusterHost({
@@ -599,19 +641,24 @@ export class ClusterHealthCollector {
         },
       };
 
-      // Reject stale out-of-order writes when a newer refresh or invalidation occurred in flight.
-      if (gen === this.clusterGen) {
+      // Reject stale out-of-order writes when a newer refresh or invalidation occurred in flight,
+      // and never stamp a newer epoch onto a snapshot gathered across a mutation boundary.
+      if (gen === this.clusterGen && epochStable) {
         this.clusterCache = { status, fetchedAtMs: nowMs };
+      } else if (this.inFlightCluster && this.inFlightCluster !== work) {
+        return this.inFlightCluster;
       }
       return status;
     })();
 
     this.inFlightCluster = work;
+    this.inFlightClusterGen = gen;
     try {
       return await work;
     } finally {
       if (this.inFlightCluster === work) {
         this.inFlightCluster = null;
+        this.inFlightClusterGen = -1;
       }
     }
   }
