@@ -29,6 +29,7 @@ import {
 import { resolveNativeAnswerValue } from "./native-questions";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { useQuestionDeck } from "./use-question-deck";
+import { typeScale } from "./theme";
 
 function formatWaitAge(askedAt: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - askedAt) / 1000));
@@ -85,6 +86,7 @@ function InboxQuestion({
 }: QuestionCardProps) {
   const toast = useToast();
   const colors = theme.colors;
+  const type = typeScale(theme, compact);
   const [contextOpen, setContextOpen] = useState(true);
   const [sending, setSending] = useState(false);
   const [dismissing, setDismissing] = useState(false);
@@ -216,9 +218,9 @@ function InboxQuestion({
           <Text
             style={{
               color: colors.foreground,
-              fontSize: compact ? 16 : 17,
+              fontSize: compact ? type.lg : type.lg + 1,
               fontWeight: "600",
-              lineHeight: 26,
+              lineHeight: type.lineHeight(compact ? type.lg : type.lg + 1, 1.5),
               flex: 1,
             }}
           >
@@ -235,7 +237,7 @@ function InboxQuestion({
                 marginTop: 2,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
                 已跳过
               </Text>
             </View>
@@ -250,7 +252,7 @@ function InboxQuestion({
                 marginTop: 2,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
                 可多选
               </Text>
             </View>
@@ -272,7 +274,7 @@ function InboxQuestion({
               <Text
                 style={{
                   color: holdBeforeSend ? colors.accent : colors.foregroundMuted,
-                  fontSize: 12,
+                  fontSize: type.caption,
                   fontWeight: "500",
                 }}
               >
@@ -333,7 +335,7 @@ function InboxQuestion({
                     <Text
                       style={{
                         color: selected ? colors.accentForeground : colors.foreground,
-                        fontSize: 13,
+                        fontSize: type.sm,
                         fontWeight: "700",
                       }}
                     >
@@ -353,9 +355,9 @@ function InboxQuestion({
                       <Text
                         style={{
                           color: colors.foreground,
-                          fontSize: 16,
+                          fontSize: type.lg,
                           fontWeight: selected ? "600" : "500",
-                          lineHeight: 24,
+                          lineHeight: type.lineHeight(type.lg, 1.5),
                           flexShrink: 1,
                         }}
                       >
@@ -373,7 +375,7 @@ function InboxQuestion({
                           <Text
                             style={{
                               color: colors.accentForeground,
-                              fontSize: 12,
+                              fontSize: type.caption,
                               fontWeight: "600",
                             }}
                           >
@@ -386,8 +388,8 @@ function InboxQuestion({
                       <Text
                         style={{
                           color: colors.foregroundMuted,
-                          fontSize: 15,
-                          lineHeight: 22,
+                          fontSize: type.content,
+                          lineHeight: type.lineHeight(type.content, 1.45),
                         }}
                       >
                         {option.description}
@@ -403,7 +405,7 @@ function InboxQuestion({
         {question.allowCustom || question.options.length === 0 ? (
           <View style={{ gap: 6 }}>
             {hasSelectedLetters ? (
-              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+              <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
                 已选 {selection.letters.join("+")} · 可继续在下方补充说明
               </Text>
             ) : null}
@@ -435,8 +437,8 @@ function InboxQuestion({
                 borderColor: selection.customText.trim().length > 0 ? colors.accent : colors.border,
                 backgroundColor: isDeck ? colors.surface0 : colors.surface1,
                 color: colors.foreground,
-                fontSize: 16,
-                lineHeight: 24,
+                fontSize: type.lg,
+                lineHeight: type.lineHeight(type.lg, 1.5),
               }}
             />
           </View>
@@ -471,7 +473,7 @@ function InboxQuestion({
               style={{
                 flexShrink: 1,
                 color: colors.foreground,
-                fontSize: compact ? 16 : 17,
+                fontSize: compact ? type.lg : type.lg + 1,
                 fontWeight: "600",
               }}
             >
@@ -496,7 +498,7 @@ function InboxQuestion({
               })}
             >
               <Icon name="ExternalLink" size={13} color={colors.foregroundMuted} />
-              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                 打开对话
               </Text>
             </Pressable>
@@ -516,7 +518,7 @@ function InboxQuestion({
                 opacity: sending || dismissing ? 0.5 : 1,
               })}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>忽略</Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>忽略</Text>
             </Pressable>
           </View>
         </View>
@@ -530,7 +532,7 @@ function InboxQuestion({
               backgroundColor: colors.surface2,
             }}
           >
-            <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
               {item.projectLabel}
             </Text>
           </View>
@@ -544,7 +546,7 @@ function InboxQuestion({
               borderColor: colors.border,
             }}
           >
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "500" }}>
               {item.hostLabel}
             </Text>
           </View>
@@ -557,11 +559,11 @@ function InboxQuestion({
                 backgroundColor: colors.surface2,
               }}
             >
-              <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>Bot</Text>
+              <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>Bot</Text>
             </View>
           ) : null}
           {item.workspaceTitle && item.workspaceTitle !== item.agentTitle ? (
-            <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: type.caption}}>
               {item.workspaceTitle}
             </Text>
           ) : null}
@@ -574,12 +576,12 @@ function InboxQuestion({
                 backgroundColor: colors.surface2,
               }}
             >
-              <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+              <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
                 原生提问
               </Text>
             </View>
           ) : null}
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>
             · {formatWaitAge(item.askedAt, nowMs)}
           </Text>
         </View>
@@ -624,7 +626,7 @@ function InboxQuestion({
                 <Icon name="FileText" size={14} color={colors.foregroundMuted} />
                 <Text
                   numberOfLines={1}
-                  style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}
+                  style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "600" }}
                 >
                   回复上下文
                 </Text>
@@ -708,7 +710,7 @@ function InboxQuestion({
                             : answered
                               ? colors.foreground
                               : colors.foregroundMuted,
-                          fontSize: 12,
+                          fontSize: type.caption,
                           fontWeight: "600",
                         }}
                       >
@@ -751,12 +753,12 @@ function InboxQuestion({
                       opacity: sending || dismissing ? 0.5 : 1,
                     })}
                   >
-                    <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+                    <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
                       {fillRecLabel}
                     </Text>
                   </Pressable>
                 ) : null}
-                <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.sm}}>
                   第 {safeActiveIndex + 1} / {item.questions.length} 题
                 </Text>
                 <Pressable
@@ -839,7 +841,7 @@ function InboxQuestion({
               backgroundColor: colors.surface1,
             }}
           >
-            <Text style={{ color: colors.statusDanger, fontSize: 14, lineHeight: 20 }}>
+            <Text style={{ color: colors.statusDanger, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45)}}>
               {errorText}
             </Text>
           </View>
@@ -867,7 +869,7 @@ function InboxQuestion({
                 deck.action.kind === "send" && deck.action.enabled && previewText
                   ? colors.foreground
                   : colors.foregroundMuted,
-              fontSize: 14,
+              fontSize: type.base,
               fontWeight:
                 deck.action.kind === "send" && deck.action.enabled && previewText ? "500" : "400",
             }}
@@ -894,7 +896,7 @@ function InboxQuestion({
                 opacity: sending || dismissing ? 0.5 : 1,
               })}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "500" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "500" }}>
                 先看下一条
               </Text>
             </Pressable>
@@ -920,7 +922,7 @@ function InboxQuestion({
               <Text
                 style={{
                   color: deck.currentSkipped ? colors.accent : colors.foregroundMuted,
-                  fontSize: 14,
+                  fontSize: type.base,
                   fontWeight: "500",
                 }}
               >
@@ -950,7 +952,7 @@ function InboxQuestion({
             <Text
               style={{
                 color: colors.accentForeground,
-                fontSize: 14,
+                fontSize: type.base,
                 fontWeight: "600",
               }}
             >

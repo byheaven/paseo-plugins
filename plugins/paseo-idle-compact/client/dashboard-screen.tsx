@@ -28,6 +28,7 @@ import {
   type TaggedCompactionEvent,
 } from "./aggregate";
 import { useRegisteredHostBridges, type RegisteredHostBridge } from "./rpc-bridge";
+import { typeScale } from "./theme";
 
 const RANGE_OPTIONS: readonly { value: DashboardRange; label: string }[] = [
   { value: "7d", label: "7 天" },
@@ -43,7 +44,8 @@ const MAX_EVENTS = 3;
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
 const ENGINE_SHADES = [0.78, 0.56, 0.36, 0.2] as const;
 
-type ThemeColors = PluginScreenProps["theme"]["colors"];
+type Theme = PluginScreenProps["theme"];
+type ThemeColors = Theme["colors"];
 type Styles = ReturnType<typeof makeStyles>;
 type HitBand = "good" | "fair" | "poor" | "none";
 type Percent = `${number}%`;
@@ -302,7 +304,7 @@ export function createDashboardScreen(openSettings: () => void) {
 
     const dark = isDarkSurface(theme.colors.surface0);
     const compact = layout.compact;
-    const s = useMemo(() => makeStyles(theme.colors, compact, dark), [theme.colors, compact, dark]);
+    const s = useMemo(() => makeStyles(theme, compact, dark), [theme, compact, dark]);
     const colors = theme.colors;
 
     const days = useMemo<readonly DailyDashboardBucket[]>(() => {
@@ -1444,7 +1446,9 @@ function Skeleton({ s }: { s: Styles }) {
   );
 }
 
-function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
+function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
+  const colors = theme.colors;
+  const type = typeScale(theme, compact);
   const tabular: ("tabular-nums")[] = ["tabular-nums"];
   const gutterWidth = compact ? 28 : 32;
   return StyleSheet.create({
@@ -1476,13 +1480,13 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     title: {
       color: colors.foreground,
-      fontSize: compact ? 19 : 22,
+      fontSize: type.title2xl,
       fontWeight: "600",
       letterSpacing: -0.3,
     },
     subtitle: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       fontVariant: tabular,
     },
     headerControls: {
@@ -1523,7 +1527,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     segmentText: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       fontWeight: "500",
     },
     segmentTextActive: {
@@ -1549,7 +1553,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     iconButtonText: {
       color: colors.foreground,
-      fontSize: 12,
+      fontSize: type.caption,
       fontWeight: "500",
     },
     syncNote: {
@@ -1573,7 +1577,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     syncText: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       flexShrink: 1,
     },
     body: {
@@ -1616,12 +1620,12 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     cardTitle: {
       color: colors.foregroundMuted,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "600",
     },
     cardMeta: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
       flexShrink: 1,
       textAlign: "right",
     },
@@ -1641,7 +1645,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     chipText: {
       color: colors.foreground,
-      fontSize: 11,
+      fontSize: type.badge,
       fontWeight: "600",
     },
     heroValueBlock: {
@@ -1654,21 +1658,21 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     heroValue: {
       color: colors.foreground,
-      fontSize: compact ? 38 : 46,
-      lineHeight: compact ? 42 : 50,
+      fontSize: type.hero,
+      lineHeight: type.lineHeight(type.hero, 1.1),
       fontWeight: "600",
       letterSpacing: -1.4,
       fontVariant: tabular,
     },
     heroUnit: {
       color: colors.foregroundMuted,
-      fontSize: compact ? 20 : 24,
-      lineHeight: compact ? 32 : 38,
+      fontSize: type.title2xl,
+      lineHeight: type.lineHeight(type.title2xl, 1.55),
       fontWeight: "500",
     },
     heroCaption: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
     },
     pairBars: {
       gap: 10,
@@ -1679,28 +1683,28 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
       gap: 10,
     },
     pairLabel: {
-      width: 52,
+      minWidth: 54,
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       fontWeight: "500",
     },
     pairLabelSpacer: {
-      width: 52,
+      minWidth: 54,
     },
     pairMeter: {
       flex: 1,
       minWidth: 0,
     },
     pairValue: {
-      width: 38,
+      minWidth: 44,
       textAlign: "right",
       color: colors.foreground,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "600",
       fontVariant: tabular,
     },
     pairValueSpacer: {
-      width: 38,
+      minWidth: 44,
     },
     pairLegendRow: {
       flexDirection: "row",
@@ -1721,7 +1725,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     pairLegendText: {
       color: colors.foregroundMuted,
-      fontSize: 10,
+      fontSize: type.badge,
       fontVariant: tabular,
     },
     meterTrack: {
@@ -1748,7 +1752,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     footText: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       fontVariant: tabular,
       flexShrink: 1,
     },
@@ -1773,7 +1777,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     linkText: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       fontWeight: "500",
     },
     compactEmpty: {
@@ -1791,13 +1795,13 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     compactEmptyTitle: {
       color: colors.foreground,
-      fontSize: 14,
+      fontSize: type.base,
       fontWeight: "600",
     },
     compactEmptyBody: {
       color: colors.foregroundMuted,
-      fontSize: 12,
-      lineHeight: 18,
+      fontSize: type.caption,
+      lineHeight: type.lineHeight(type.caption, 1.5),
     },
     eventList: {
       gap: 12,
@@ -1813,7 +1817,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     eventTitle: {
       color: colors.foreground,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "600",
       flexShrink: 1,
     },
@@ -1823,7 +1827,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     eventTime: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
       fontVariant: tabular,
     },
     shrinkBlock: {
@@ -1835,9 +1839,9 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
       gap: 8,
     },
     shrinkLabel: {
-      width: 36,
+      minWidth: 40,
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
     },
     shrinkTrack: {
       flex: 1,
@@ -1857,19 +1861,19 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
       backgroundColor: colors.foregroundMuted,
     },
     shrinkValue: {
-      width: 82,
+      minWidth: 88,
       color: colors.foreground,
-      fontSize: 12,
+      fontSize: type.caption,
       fontWeight: "600",
       fontVariant: tabular,
     },
     eventMeta: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
     },
     eventMore: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
     },
     legend: {
       flexDirection: "row",
@@ -1889,7 +1893,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     legendText: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
     },
     diamond: {
       width: 7,
@@ -1916,14 +1920,14 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     inspectorTitle: {
       color: colors.foreground,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "600",
       fontVariant: tabular,
       flexShrink: 1,
     },
     inspectorHint: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
     },
     clearPin: {
       width: 22,
@@ -1941,7 +1945,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     inspectorEmpty: {
       color: colors.foregroundMuted,
-      fontSize: 13,
+      fontSize: type.sm,
       alignSelf: "center",
     },
     cell: {
@@ -1961,18 +1965,18 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     cellLabel: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
     },
     cellValue: {
       color: colors.foreground,
-      fontSize: compact ? 16 : 18,
+      fontSize: compact ? type.lg : type.xl,
       fontWeight: "600",
       letterSpacing: -0.3,
       fontVariant: tabular,
     },
     cellSub: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
       fontVariant: tabular,
     },
     cellSubLink: {
@@ -1992,8 +1996,8 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
       position: "absolute",
       right: 0,
       color: colors.foregroundMuted,
-      fontSize: 10,
-      lineHeight: 14,
+      fontSize: type.badge,
+      lineHeight: type.lineHeight(type.badge, 1.3),
       fontVariant: tabular,
       opacity: 0.8,
     },
@@ -2073,8 +2077,8 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     barEmptyText: {
       color: colors.foregroundMuted,
-      fontSize: 10,
-      lineHeight: 14,
+      fontSize: type.badge,
+      lineHeight: type.lineHeight(type.badge, 1.3),
       marginBottom: 2,
       opacity: 0.8,
     },
@@ -2114,7 +2118,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
       top: 0,
       width: 48,
       color: colors.foregroundMuted,
-      fontSize: 10,
+      fontSize: type.badge,
       fontVariant: tabular,
     },
     axisLabelFocus: {
@@ -2174,12 +2178,12 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     engineName: {
       color: colors.foreground,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "600",
     },
     engineVolume: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
       fontVariant: tabular,
     },
     engineMeter: {
@@ -2187,9 +2191,9 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
       minWidth: 0,
     },
     enginePercent: {
-      width: 40,
+      minWidth: 46,
       textAlign: "right",
-      fontSize: 14,
+      fontSize: type.base,
       fontWeight: "600",
       fontVariant: tabular,
     },
@@ -2221,7 +2225,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     detailValue: {
       color: colors.foreground,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "600",
       fontVariant: tabular,
       flexShrink: 1,
@@ -2233,15 +2237,15 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     emptyTitle: {
       color: colors.foreground,
-      fontSize: 15,
+      fontSize: type.content,
       fontWeight: "600",
     },
     emptyBody: {
       color: colors.foregroundMuted,
-      fontSize: 13,
+      fontSize: type.sm,
       textAlign: "center",
       maxWidth: 320,
-      lineHeight: 19,
+      lineHeight: type.lineHeight(type.sm, 1.46),
     },
     ghostButton: {
       marginTop: 6,
@@ -2255,7 +2259,7 @@ function makeStyles(colors: ThemeColors, compact: boolean, dark: boolean) {
     },
     ghostButtonText: {
       color: colors.foreground,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "500",
     },
     skeletonWrap: {

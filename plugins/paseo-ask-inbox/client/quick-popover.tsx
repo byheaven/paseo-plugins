@@ -30,6 +30,7 @@ import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { useQuestionDeck } from "./use-question-deck";
 import { maximumPreviewHeight } from "./web";
+import { typeScale } from "./theme";
 
 interface QuickPreviewProps extends Pick<PluginSidebarItemProps, "theme" | "openScreen"> {
   preview: InboxPreview;
@@ -81,6 +82,7 @@ function QuickPreviewItem({
   preview,
 }: QuickPreviewProps & { currentItem: InboxItem; itemIndex: number }) {
   const colors = theme.colors;
+  const type = typeScale(theme);
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -255,19 +257,19 @@ function QuickPreviewItem({
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text
             numberOfLines={1}
-            style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}
+            style={{ color: colors.foreground, fontSize: type.base, fontWeight: "600" }}
           >
             {currentItem.agentTitle}
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-            <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
               {currentItem.projectLabel}
             </Text>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
               · {currentItem.hostLabel}
               {itemIsCached ? "（缓存）" : ""}
             </Text>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
               ·{" "}
               {currentItem.kind === "report"
                 ? "汇报"
@@ -303,7 +305,7 @@ function QuickPreviewItem({
             >
               <Icon name="ArrowLeft" size={13} color={colors.foreground} />
             </Pressable>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
               {itemIndex + 1}/{inbox.items.length}
             </Text>
             <Pressable
@@ -343,12 +345,12 @@ function QuickPreviewItem({
               gap: 6,
             }}
           >
-            <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "700" }}>
+            <Text style={{ color: colors.statusWarning, fontSize: type.caption, fontWeight: "700" }}>
               待审批 · {currentItem.requestTitle}
             </Text>
             <Text
               numberOfLines={4}
-              style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}
+              style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
             >
               {currentItem.description || currentItem.inputPreview || currentItem.requestName}
             </Text>
@@ -370,7 +372,7 @@ function QuickPreviewItem({
                 opacity: busy ? 0.5 : 1,
               })}
             >
-              <Text style={{ color: colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
+              <Text style={{ color: colors.statusDanger, fontSize: type.sm, fontWeight: "600" }}>
                 拒绝
               </Text>
             </Pressable>
@@ -388,7 +390,7 @@ function QuickPreviewItem({
                 opacity: busy ? 0.5 : pressed ? 0.85 : 1,
               })}
             >
-              <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+              <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
                 允许执行
               </Text>
             </Pressable>
@@ -406,7 +408,7 @@ function QuickPreviewItem({
               gap: 6,
             }}
           >
-            <Text style={{ color: colors.statusDanger, fontSize: 12, fontWeight: "700" }}>
+            <Text style={{ color: colors.statusDanger, fontSize: type.caption, fontWeight: "700" }}>
               {currentItem.retrySummary?.disposition === "exhausted"
                 ? `执行出错 · 已自动重试 ${currentItem.retrySummary.attempts}/${currentItem.retrySummary.maxAttempts}`
                 : currentItem.retrySummary?.disposition === "low_disk"
@@ -417,7 +419,7 @@ function QuickPreviewItem({
             </Text>
             <Text
               numberOfLines={4}
-              style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}
+              style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
             >
               {currentItem.errorMessage}
             </Text>
@@ -439,7 +441,7 @@ function QuickPreviewItem({
                 opacity: busy ? 0.5 : 1,
               })}
             >
-              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
                 知道了
               </Text>
             </Pressable>
@@ -457,7 +459,7 @@ function QuickPreviewItem({
                 opacity: busy ? 0.5 : pressed ? 0.85 : 1,
               })}
             >
-              <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+              <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
                 重试继续
               </Text>
             </Pressable>
@@ -496,7 +498,7 @@ function QuickPreviewItem({
                       <Text
                         style={{
                           color: board.needsYou.length > 0 ? colors.statusWarning : colors.foregroundMuted,
-                          fontSize: 11,
+                          fontSize: type.badge,
                           fontWeight: "600",
                         }}
                       >
@@ -513,7 +515,7 @@ function QuickPreviewItem({
                         borderColor: colors.border,
                       }}
                     >
-                      <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                      <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
                         成果 {board.yesterday.length}
                       </Text>
                     </View>
@@ -527,7 +529,7 @@ function QuickPreviewItem({
                         borderColor: colors.border,
                       }}
                     >
-                      <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+                      <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
                         在跑 {board.running.length}
                       </Text>
                     </View>
@@ -538,7 +540,7 @@ function QuickPreviewItem({
                         <Text
                           key={entry.id}
                           numberOfLines={1}
-                          style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}
+                          style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
                         >
                           · {entry.title}
                         </Text>
@@ -547,7 +549,7 @@ function QuickPreviewItem({
                   ) : board.headline ? (
                     <Text
                       numberOfLines={2}
-                      style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}
+                      style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
                     >
                       {board.headline}
                     </Text>
@@ -566,7 +568,7 @@ function QuickPreviewItem({
                 >
                   <Text
                     numberOfLines={5}
-                    style={{ color: colors.foreground, fontSize: 14, lineHeight: 21 }}
+                    style={{ color: colors.foreground, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45)}}
                   >
                     {currentItem.summary || currentItem.replyText.slice(0, 220)}
                   </Text>
@@ -592,7 +594,7 @@ function QuickPreviewItem({
                   })}
                 >
                   <Icon name="Check" size={13} color={colors.foreground} />
-                  <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                  <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
                     标为已读
                   </Text>
                 </Pressable>
@@ -612,7 +614,7 @@ function QuickPreviewItem({
                   })}
                 >
                   <Icon name="ExternalLink" size={13} color={colors.accentForeground} />
-                  <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                  <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
                     {board ? "打开看板" : "阅读与批注"}
                   </Text>
                 </Pressable>
@@ -666,7 +668,7 @@ function QuickPreviewItem({
                                   : skipped
                                     ? colors.foregroundMuted
                                     : colors.foreground,
-                                fontSize: 11,
+                                fontSize: type.badge,
                                 fontWeight: "600",
                               }}
                             >
@@ -696,7 +698,7 @@ function QuickPreviewItem({
                         opacity: busy ? 0.5 : 1,
                       })}
                     >
-                      <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+                      <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
                         {fillRecLabel}
                       </Text>
                     </Pressable>
@@ -716,18 +718,18 @@ function QuickPreviewItem({
                       opacity: busy ? 0.5 : 1,
                     })}
                   >
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>忽略</Text>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>忽略</Text>
                   </Pressable>
                 </View>
               </View>
 
               <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
-                <Text style={{ flex: 1, color: colors.foreground, fontSize: 15, fontWeight: "600", lineHeight: 22 }}>
+                <Text style={{ flex: 1, color: colors.foreground, fontSize: type.content, fontWeight: "600", lineHeight: type.lineHeight(type.content, 1.45)}}>
                   {question.number !== null ? `${question.number}. ` : ""}
                   {question.title}
                 </Text>
                 {deck.currentSkipped ? (
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600", marginTop: 4 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600", marginTop: 4 }}>
                     已跳过
                   </Text>
                 ) : null}
@@ -759,7 +761,7 @@ function QuickPreviewItem({
                         <Text
                           style={{
                             color: selected ? colors.accent : colors.foregroundMuted,
-                            fontSize: 13,
+                            fontSize: type.sm,
                             fontWeight: "700",
                             marginTop: 2,
                           }}
@@ -771,8 +773,8 @@ function QuickPreviewItem({
                             numberOfLines={2}
                             style={{
                               color: colors.foreground,
-                              fontSize: 14,
-                              lineHeight: 20,
+                              fontSize: type.base,
+                              lineHeight: type.lineHeight(type.base, 1.45),
                               fontWeight: selected ? "600" : "500",
                             }}
                           >
@@ -784,8 +786,8 @@ function QuickPreviewItem({
                               numberOfLines={2}
                               style={{
                                 color: colors.foregroundMuted,
-                                fontSize: 12,
-                                lineHeight: 17,
+                                fontSize: type.caption,
+                                lineHeight: type.lineHeight(type.caption, 1.45),
                               }}
                             >
                               {option.description}
@@ -817,7 +819,7 @@ function QuickPreviewItem({
                     borderColor: colors.border,
                     backgroundColor: colors.surface1,
                     color: colors.foreground,
-                    fontSize: 14,
+                    fontSize: type.base,
                   }}
                 />
               ) : null}
@@ -837,7 +839,7 @@ function QuickPreviewItem({
                     justifyContent: "center",
                   })}
                 >
-                  <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                  <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
                     完整上下文
                   </Text>
                 </Pressable>
@@ -862,7 +864,7 @@ function QuickPreviewItem({
                     <Text
                       style={{
                         color: deck.currentSkipped ? colors.accent : colors.foregroundMuted,
-                        fontSize: 13,
+                        fontSize: type.sm,
                         fontWeight: "500",
                       }}
                     >
@@ -886,7 +888,7 @@ function QuickPreviewItem({
                       opacity: !deck.enabled ? 0.4 : pressed ? 0.85 : 1,
                     })}
                   >
-                    <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                    <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
                       {busy ? "发送中…" : deck.action.label}
                     </Text>
                   </Pressable>

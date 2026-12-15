@@ -9,6 +9,7 @@ import type {
   WebLinkRef,
 } from "../shared/daily-board";
 import type { LinkedFileRef } from "../shared/types";
+import { typeScale } from "./theme";
 
 export interface DailyBoardViewProps {
   board: ParsedDailyBoard;
@@ -34,6 +35,7 @@ interface ItemLinksRowProps {
 function ItemLinksRow({ fileLinks, webLinks, theme, onOpenFile }: ItemLinksRowProps) {
   if (fileLinks.length === 0 && webLinks.length === 0) return null;
   const colors = theme.colors;
+  const type = typeScale(theme);
 
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
@@ -62,7 +64,7 @@ function ItemLinksRow({ fileLinks, webLinks, theme, onOpenFile }: ItemLinksRowPr
             numberOfLines={1}
             style={{
               color: colors.foreground,
-              fontSize: 12,
+              fontSize: type.caption,
               fontWeight: "500",
               flexShrink: 1,
             }}
@@ -96,7 +98,7 @@ function ItemLinksRow({ fileLinks, webLinks, theme, onOpenFile }: ItemLinksRowPr
             numberOfLines={1}
             style={{
               color: colors.foreground,
-              fontSize: 12,
+              fontSize: type.caption,
               fontWeight: "500",
               flexShrink: 1,
             }}
@@ -139,6 +141,7 @@ function BoardRow({
   onOpenFile,
 }: BoardRowProps) {
   const colors = theme.colors;
+  const type = typeScale(theme);
   const blockId = entry.blockId;
   const noteText = blockId ? (annotations[blockId] ?? "") : "";
   const hasNote = noteText.trim().length > 0;
@@ -180,8 +183,8 @@ function BoardRow({
             <Text
               style={{
                 color: muted ? colors.foregroundMuted : colors.foreground,
-                fontSize: running ? 14 : 15,
-                lineHeight: running ? 21 : 22,
+                fontSize: running ? type.base : type.content,
+                lineHeight: type.lineHeight(running ? type.base : type.content, 1.47),
                 fontWeight: muted ? "500" : "600",
               }}
             >
@@ -191,8 +194,8 @@ function BoardRow({
               <Text
                 style={{
                   color: colors.foregroundMuted,
-                  fontSize: 13,
-                  lineHeight: 20,
+                  fontSize: type.sm,
+                  lineHeight: type.lineHeight(type.sm, 1.45),
                 }}
               >
                 {entry.detail}
@@ -238,7 +241,7 @@ function BoardRow({
             <Text
               style={{
                 color: hasNote ? colors.accentForeground : colors.foregroundMuted,
-                fontSize: 11,
+                fontSize: type.badge,
                 fontWeight: "600",
               }}
             >
@@ -268,8 +271,8 @@ function BoardRow({
               borderColor: colors.accent,
               backgroundColor: colors.surface0,
               color: colors.foreground,
-              fontSize: 14,
-              lineHeight: 21,
+              fontSize: type.base,
+              lineHeight: type.lineHeight(type.base, 1.45),
             }}
           />
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
@@ -279,7 +282,7 @@ function BoardRow({
                 onPress={() => onRemoveAnnotation(blockId)}
                 style={{ minHeight: 28, paddingHorizontal: 8, justifyContent: "center" }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>移除</Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>移除</Text>
               </Pressable>
             ) : null}
             <Pressable
@@ -295,7 +298,7 @@ function BoardRow({
                 justifyContent: "center",
               }}
             >
-              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>完成</Text>
+              <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "600" }}>完成</Text>
             </Pressable>
           </View>
         </View>
@@ -313,8 +316,8 @@ function BoardRow({
             gap: 2,
           }}
         >
-          <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>批注</Text>
-          <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>{noteText}</Text>
+          <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>批注</Text>
+          <Text style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}>{noteText}</Text>
         </Pressable>
       ) : null}
     </View>
@@ -331,6 +334,7 @@ interface MetricPillProps {
 
 function MetricPill({ label, count, dotColor, highlight, theme }: MetricPillProps) {
   const colors = theme.colors;
+  const type = typeScale(theme);
   return (
     <View
       style={{
@@ -353,11 +357,11 @@ function MetricPill({ label, count, dotColor, highlight, theme }: MetricPillProp
           backgroundColor: dotColor,
         }}
       />
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{label}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>{label}</Text>
       <Text
         style={{
           color: highlight ? dotColor : colors.foreground,
-          fontSize: 14,
+          fontSize: type.base,
           fontWeight: "700",
           fontVariant: ["tabular-nums"],
         }}
@@ -382,6 +386,7 @@ export function DailyBoardView({
   onOpenFile,
 }: DailyBoardViewProps) {
   const colors = theme.colors;
+  const type = typeScale(theme, compact);
   const hasUnchangedDraft = board.unchangedReminders.some(
     (entry) =>
       Boolean(entry.blockId) &&
@@ -446,7 +451,7 @@ export function DailyBoardView({
             <Text
               style={{
                 color: colors.foregroundMuted,
-                fontSize: 12,
+                fontSize: type.caption,
                 fontWeight: "500",
                 fontVariant: ["tabular-nums"],
               }}
@@ -459,7 +464,7 @@ export function DailyBoardView({
         {hasHeadlineRow ? (
           <View style={{ gap: 2 }}>
             {board.headline ? (
-              <Text style={{ color: colors.foreground, fontSize: 14, lineHeight: 22 }}>
+              <Text style={{ color: colors.foreground, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45)}}>
                 {board.headline}
               </Text>
             ) : null}
@@ -500,7 +505,7 @@ export function DailyBoardView({
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
               <Icon name="AlertCircle" size={15} color={colors.statusWarning} />
-              <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "700" }}>
                 待你处理
               </Text>
               <View
@@ -514,7 +519,7 @@ export function DailyBoardView({
                 <Text
                   style={{
                     color: colors.statusWarning,
-                    fontSize: 11,
+                    fontSize: type.badge,
                     fontWeight: "700",
                     fontVariant: ["tabular-nums"],
                   }}
@@ -523,7 +528,7 @@ export function DailyBoardView({
                 </Text>
               </View>
             </View>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>仅新出现</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>仅新出现</Text>
           </View>
           {board.needsYou.map((entry, idx) => (
             <BoardRow
@@ -559,10 +564,10 @@ export function DailyBoardView({
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Icon name="CheckCircle2" size={16} color={colors.statusSuccess} />
-            <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>
+            <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "600" }}>
               待你处理
             </Text>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.sm}}>
               暂无需要你拍板或动手的新事项
             </Text>
           </View>
@@ -602,14 +607,14 @@ export function DailyBoardView({
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
               <Icon name="CheckCircle2" size={15} color={colors.statusSuccess} />
-              <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "700" }}>
                 昨日成果
               </Text>
             </View>
             <Text
               style={{
                 color: colors.foregroundMuted,
-                fontSize: 11,
+                fontSize: type.badge,
                 fontVariant: ["tabular-nums"],
               }}
             >
@@ -634,7 +639,7 @@ export function DailyBoardView({
             ))
           ) : (
             <View style={{ paddingHorizontal: 14, paddingVertical: 14 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.sm}}>
                 近 24 小时暂无新交付成果
               </Text>
             </View>
@@ -667,14 +672,14 @@ export function DailyBoardView({
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
               <Icon name="Activity" size={15} color={colors.accent} />
-              <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "700" }}>
                 正在跑
               </Text>
             </View>
             <Text
               style={{
                 color: colors.foregroundMuted,
-                fontSize: 11,
+                fontSize: type.badge,
                 fontVariant: ["tabular-nums"],
               }}
             >
@@ -700,7 +705,7 @@ export function DailyBoardView({
             ))
           ) : (
             <View style={{ paddingHorizontal: 14, paddingVertical: 14 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.sm}}>
                 当前无后台在跑任务
               </Text>
             </View>
@@ -737,7 +742,7 @@ export function DailyBoardView({
                 size={15}
                 color={isAlert ? colors.statusWarning : colors.foregroundMuted}
               />
-              <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "700" }}>
                 {section.title}
               </Text>
             </View>
@@ -789,12 +794,12 @@ export function DailyBoardView({
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
               <Icon name="Clock" size={14} color={colors.foregroundMuted} />
-              <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "600" }}>
                 旧备忘 · {board.unchangedReminders.length} 项无新变化
               </Text>
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>
                 {oldExpanded ? "收起" : "展开"}
               </Text>
               <Icon

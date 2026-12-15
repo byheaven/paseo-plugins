@@ -30,6 +30,7 @@ import {
   markReportAsRead,
   sendReportAnnotations,
 } from "./inbox-data";
+import { typeScale } from "./theme";
 
 function formatReportAge(timestamp: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - timestamp) / 1000));
@@ -78,6 +79,7 @@ export function ReportCard({
 }: ReportCardProps) {
   const toast = useToast();
   const colors = theme.colors;
+  const type = typeScale(theme, compact);
   const stored = useItemDraft(item.fingerprint, "report");
   const annotations = stored?.annotations ?? EMPTY_ANNOTATIONS;
   const editingBlockId = stored?.editingBlockId ?? null;
@@ -295,7 +297,7 @@ export function ReportCard({
               style={{
                 flexShrink: 1,
                 color: colors.foreground,
-                fontSize: compact ? 16 : 17,
+                fontSize: compact ? type.lg : type.lg + 1,
                 fontWeight: "600",
               }}
             >
@@ -338,7 +340,7 @@ export function ReportCard({
                   <Text
                     style={{
                       color: displayMode === "board" ? colors.foreground : colors.foregroundMuted,
-                      fontSize: 12,
+                      fontSize: type.caption,
                       fontWeight: displayMode === "board" ? "600" : "500",
                     }}
                   >
@@ -367,7 +369,7 @@ export function ReportCard({
                   <Text
                     style={{
                       color: displayMode === "raw" ? colors.foreground : colors.foregroundMuted,
-                      fontSize: 12,
+                      fontSize: type.caption,
                       fontWeight: displayMode === "raw" ? "600" : "500",
                     }}
                   >
@@ -393,7 +395,7 @@ export function ReportCard({
               })}
             >
               <Icon name="ExternalLink" size={13} color={colors.foregroundMuted} />
-              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                 打开对话
               </Text>
             </Pressable>
@@ -416,7 +418,7 @@ export function ReportCard({
               })}
             >
               <Icon name="Check" size={13} color={colors.foreground} />
-              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                 已读
               </Text>
             </Pressable>
@@ -432,7 +434,7 @@ export function ReportCard({
               backgroundColor: colors.surface2,
             }}
           >
-            <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
               {item.projectLabel}
             </Text>
           </View>
@@ -446,7 +448,7 @@ export function ReportCard({
               borderColor: colors.border,
             }}
           >
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "500" }}>
               {item.hostLabel}
             </Text>
           </View>
@@ -458,11 +460,11 @@ export function ReportCard({
               backgroundColor: colors.surface2,
             }}
           >
-            <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
               {parsedBoard ? "今日看板" : "定时汇报"}
             </Text>
           </View>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>
             · {formatReportAge(item.askedAt, nowMs)}
           </Text>
         </View>
@@ -508,7 +510,7 @@ export function ReportCard({
                   gap: 4,
                 }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "600" }}>
                   相关文件（点击直接预览）
                 </Text>
                 <FileLinksBar links={allReportLinks} theme={theme} onOpenFile={onOpenFile} />
@@ -579,7 +581,7 @@ export function ReportCard({
                       <Text
                         style={{
                           color: hasNote ? colors.accentForeground : colors.foregroundMuted,
-                          fontSize: 11,
+                          fontSize: type.badge,
                           fontWeight: "600",
                         }}
                       >
@@ -608,8 +610,8 @@ export function ReportCard({
                           borderColor: colors.accent,
                           backgroundColor: colors.surface0,
                           color: colors.foreground,
-                          fontSize: 15,
-                          lineHeight: 23,
+                          fontSize: type.content,
+                          lineHeight: type.lineHeight(type.content, 1.45),
                         }}
                       />
                       <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
@@ -624,7 +626,7 @@ export function ReportCard({
                               justifyContent: "center",
                             }}
                           >
-                            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>移除批注</Text>
+                            <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>移除批注</Text>
                           </Pressable>
                         ) : null}
                         <Pressable
@@ -638,7 +640,7 @@ export function ReportCard({
                             justifyContent: "center",
                           }}
                         >
-                          <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                          <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "600" }}>
                             完成
                           </Text>
                         </Pressable>
@@ -658,10 +660,10 @@ export function ReportCard({
                         gap: 3,
                       }}
                     >
-                      <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+                      <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
                         批注
                       </Text>
-                      <Text style={{ color: colors.foreground, fontSize: 15, lineHeight: 22 }}>
+                      <Text style={{ color: colors.foreground, fontSize: type.content, lineHeight: type.lineHeight(type.content, 1.45)}}>
                         {noteText}
                       </Text>
                     </Pressable>
@@ -694,8 +696,8 @@ export function ReportCard({
               borderColor: generalNote.trim() ? colors.accent : colors.border,
               backgroundColor: colors.surface1,
               color: colors.foreground,
-              fontSize: 16,
-              lineHeight: 24,
+              fontSize: type.lg,
+              lineHeight: type.lineHeight(type.lg, 1.5),
             }}
           />
         </View>
@@ -711,7 +713,7 @@ export function ReportCard({
               backgroundColor: colors.surface1,
             }}
           >
-            <Text style={{ color: colors.statusDanger, fontSize: 14, lineHeight: 20 }}>
+            <Text style={{ color: colors.statusDanger, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45)}}>
               {errorText}
             </Text>
           </View>
@@ -736,7 +738,7 @@ export function ReportCard({
             numberOfLines={1}
             style={{
               color: hasOutgoingContent ? colors.foreground : colors.foregroundMuted,
-              fontSize: 14,
+              fontSize: type.base,
               fontWeight: hasOutgoingContent ? "500" : "400",
             }}
           >
@@ -772,7 +774,7 @@ export function ReportCard({
                 opacity: busy !== null ? 0.5 : 1,
               })}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 14, fontWeight: "500" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.base, fontWeight: "500" }}>
                 跳过
               </Text>
             </Pressable>
@@ -797,7 +799,7 @@ export function ReportCard({
               })}
             >
               <Icon name="Send" size={14} color={colors.accentForeground} />
-              <Text style={{ color: colors.accentForeground, fontSize: 14, fontWeight: "600" }}>
+              <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
                 {annotationCount > 0 ? `发送批注 (${annotationCount})` : "发送回复"}
               </Text>
             </Pressable>
@@ -820,7 +822,7 @@ export function ReportCard({
               })}
             >
               <Icon name="Check" size={14} color={colors.accentForeground} />
-              <Text style={{ color: colors.accentForeground, fontSize: 14, fontWeight: "600" }}>
+              <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
                 {hasNext ? "已读并下一条" : "标为已读"}
               </Text>
             </Pressable>

@@ -29,13 +29,15 @@ import {
   idleMinutesFor,
 } from "./format";
 import type { SnapshotStore } from "./snapshot-store";
+import { typeScale } from "./theme";
 
 export interface PopoverNavCallbacks {
   openSettings(): void;
   store?: SnapshotStore;
 }
 
-type ThemeColors = PluginComposerPillPopoverProps["theme"]["colors"];
+type Theme = PluginComposerPillPopoverProps["theme"];
+type ThemeColors = Theme["colors"];
 type Styles = ReturnType<typeof makeStyles>;
 type Tone = "good" | "warn" | "danger" | "muted" | "accent";
 type Percent = `${number}%`;
@@ -373,7 +375,7 @@ export function createAgentCompactPopover(nav: PopoverNavCallbacks) {
       onError,
     });
 
-    const s = useMemo(() => makeStyles(colors, layout.compact), [colors, layout.compact]);
+    const s = useMemo(() => makeStyles(theme, layout.compact), [theme, layout.compact]);
 
     const data = statusQuery.data;
     const entry = data?.tracked.find((item) => item.agentId === agentId);
@@ -579,7 +581,9 @@ export function createAgentCompactPopover(nav: PopoverNavCallbacks) {
   };
 }
 
-function makeStyles(colors: ThemeColors, compact: boolean) {
+function makeStyles(theme: Theme, compact: boolean) {
+  const colors = theme.colors;
+  const type = typeScale(theme, compact);
   const tabular: ("tabular-nums")[] = ["tabular-nums"];
   return StyleSheet.create({
     shell: {
@@ -615,12 +619,12 @@ function makeStyles(colors: ThemeColors, compact: boolean) {
     },
     engine: {
       color: colors.foreground,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "600",
     },
     model: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       flexShrink: 1,
     },
     chip: {
@@ -642,7 +646,7 @@ function makeStyles(colors: ThemeColors, compact: boolean) {
     },
     chipText: {
       color: colors.foreground,
-      fontSize: 11,
+      fontSize: type.badge,
       fontWeight: "600",
       fontVariant: tabular,
     },
@@ -673,21 +677,21 @@ function makeStyles(colors: ThemeColors, compact: boolean) {
     },
     statValue: {
       color: colors.foreground,
-      fontSize: 26,
-      lineHeight: 30,
+      fontSize: type.title3xl,
+      lineHeight: type.lineHeight(type.title3xl, 1.15),
       fontWeight: "600",
       letterSpacing: -0.8,
       fontVariant: tabular,
     },
     statUnit: {
       color: colors.foregroundMuted,
-      fontSize: 14,
-      lineHeight: 24,
+      fontSize: type.base,
+      lineHeight: type.lineHeight(type.base, 1.65),
       fontWeight: "500",
     },
     statCaption: {
       color: colors.foregroundMuted,
-      fontSize: 11,
+      fontSize: type.badge,
       marginBottom: 5,
     },
     meterTrack: {
@@ -724,12 +728,12 @@ function makeStyles(colors: ThemeColors, compact: boolean) {
     },
     label: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       fontWeight: "500",
     },
     contextValue: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       fontVariant: tabular,
     },
     contextStrong: {
@@ -751,18 +755,18 @@ function makeStyles(colors: ThemeColors, compact: boolean) {
     },
     autoTitle: {
       color: colors.foreground,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "600",
     },
     autoRule: {
       color: colors.foregroundMuted,
-      fontSize: 12,
-      lineHeight: 17,
+      fontSize: type.caption,
+      lineHeight: type.lineHeight(type.caption),
     },
     feedback: {
       color: colors.foregroundMuted,
-      fontSize: 12,
-      lineHeight: 17,
+      fontSize: type.caption,
+      lineHeight: type.lineHeight(type.caption),
     },
     emptyBlock: {
       alignItems: "center",
@@ -771,12 +775,12 @@ function makeStyles(colors: ThemeColors, compact: boolean) {
     },
     emptyText: {
       color: colors.foreground,
-      fontSize: 13,
+      fontSize: type.sm,
       fontWeight: "600",
     },
     emptyHint: {
       color: colors.foregroundMuted,
-      fontSize: 12,
+      fontSize: type.caption,
       textAlign: "center",
     },
     footer: {
@@ -813,7 +817,7 @@ function makeStyles(colors: ThemeColors, compact: boolean) {
     },
     primaryButtonText: {
       color: colors.accentForeground,
-      fontSize: 12,
+      fontSize: type.caption,
       fontWeight: "600",
     },
     buttonDisabled: {
@@ -834,7 +838,7 @@ function makeStyles(colors: ThemeColors, compact: boolean) {
     },
     secondaryButtonText: {
       color: colors.foreground,
-      fontSize: 12,
+      fontSize: type.caption,
       fontWeight: "500",
     },
     iconButton: {

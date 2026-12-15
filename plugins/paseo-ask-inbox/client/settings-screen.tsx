@@ -21,6 +21,7 @@ import {
   type AskInboxConfig,
 } from "../shared/settings";
 import { z } from "zod";
+import { typeScale } from "./theme";
 
 type ReadySettings = Extract<
   SettingsState<typeof askInboxSettings.schema>,
@@ -120,6 +121,7 @@ function ReadyAskInboxSettings({
     await settings.reset();
   };
 
+  const type = typeScale(theme);
   const multilineStyle = {
     color: theme.colors.foreground,
     backgroundColor: theme.colors.surface0,
@@ -128,7 +130,7 @@ function ReadyAskInboxSettings({
     borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 8,
-    fontSize: 12,
+    fontSize: type.caption,
     minHeight: 72,
     textAlignVertical: "top" as const,
   };
@@ -229,7 +231,7 @@ function ReadyAskInboxSettings({
                     placeholder="[]"
                     placeholderTextColor={theme.colors.foregroundMuted}
                     editable={!settings.saving}
-                    style={{ ...multilineStyle, minHeight: 160, fontFamily: "monospace" }}
+                    style={{ ...multilineStyle, fontSize: type.code, minHeight: 160, fontFamily: "monospace" }}
                   />
                 </View>
               </SettingsRow>
@@ -271,15 +273,15 @@ function ReadyAskInboxSettings({
           >
             <View style={{ flex: 1 }}>
               {validationError || settings.saveError ? (
-                <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+                <Text style={{ color: theme.colors.statusDanger, fontSize: type.caption }}>
                   {validationError || settings.saveError}
                 </Text>
               ) : savedNotice ? (
-                <Text style={{ color: theme.colors.statusSuccess, fontSize: 12 }}>
+                <Text style={{ color: theme.colors.statusSuccess, fontSize: type.caption }}>
                   已保存并同步到当前主机
                 </Text>
               ) : (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: type.caption }}>
                   修改后点击保存立即生效
                 </Text>
               )}
@@ -296,7 +298,7 @@ function ReadyAskInboxSettings({
                 opacity: settings.saving ? 0.6 : 1,
               }}
             >
-              <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+              <Text style={{ color: theme.colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
                 {settings.saving ? "保存中…" : "保存设置"}
               </Text>
             </Pressable>
@@ -322,9 +324,10 @@ function ReadyAskInboxSettings({
 export function createAskInboxSettings(openInbox: () => void) {
   return function AskInboxSettings({ theme }: PluginSurfaceProps) {
     const settings = useSettings(askInboxSettings);
+    const type = typeScale(theme);
 
     if (settings.status === "loading") {
-      return <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>读取中…</Text>;
+      return <Text style={{ color: theme.colors.foregroundMuted, fontSize: type.sm }}>读取中…</Text>;
     }
 
     if (settings.status !== "ready") {
