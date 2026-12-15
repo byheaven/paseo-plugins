@@ -20,6 +20,7 @@ import {
   formatErrorRetryCategoryLabel,
   parseErrorRetrySummary,
 } from "../shared/recovery-contract";
+import { trimHistoryPreview, type HistoryLedgerRecord } from "../shared/history";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { HISTORY_METADATA_KEY } from "../shared/types";
 import { deliverPromptToOwningBot } from "./bot-handoff";
@@ -128,6 +129,7 @@ export async function handoffErroredAgentToBot(
     checkDiskFreeBytes?: (targetPath?: string | null) => Promise<number | null>;
     deliverToBot?: typeof deliverPromptToOwningBot;
     getConfig?: () => AskInboxConfig;
+    onHistoryRecorded?: (record: HistoryLedgerRecord) => unknown;
     now?: () => number;
   },
 ): Promise<{ ok: true; botName: string; botAgentId: string }> {
@@ -241,6 +243,12 @@ export async function handoffErroredAgentToBot(
     timeMs(snapshot.attentionTimestamp),
   );
 
+  const responseText = `已交由 ${handoff.botName} 评估切模接管${input.note?.trim() ? `：${input.note.trim()}` : ""}`;
+  const responsePreview = trimHistoryPreview(responseText);
+  const askedPromptText = `**执行出错**\n\n${input.errorMessage.trim()}`;
+  const replyAtIso = input.occurredAtIso || storedErr?.occurredAt || nowIso;
+  const scheduleId = extractScheduleId(snapshot.labels);
+
   await handle.setMetadata({
     [SMART_ROUTER_ERROR_RETRY_METADATA_KEY]: null,
     [LEGACY_ERROR_RETRY_METADATA_KEY]: null,
@@ -250,17 +258,41 @@ export async function handoffErroredAgentToBot(
       kind: "error",
       action: "delegated",
       handledAt: nowIso,
-      replyAtIso: input.occurredAtIso || storedErr?.occurredAt || nowIso,
+      replyAtIso,
       title: title.slice(0, 120),
       projectKey: project.key,
       projectLabel: project.label,
       isBot: false,
-      scheduleId: extractScheduleId(snapshot.labels),
+      scheduleId,
       summary: input.errorMessage.trim().slice(0, 140),
-      responsePreview: `已交由 ${handoff.botName} 评估切模接管${input.note?.trim() ? `：${input.note.trim().slice(0, 160)}` : ""}`,
-      askedPromptText: `**执行出错**\n\n${input.errorMessage.trim()}`,
+      responsePreview,
+      responseText: responseText.slice(0, 4000),
+      askedPromptText,
     },
   });
+
+  await Promise.resolve(
+    deps?.onHistoryRecorded?.({
+      id: `${snapshot.id}:${nowMs}:delegated`,
+      agentId: snapshot.id,
+      workspaceId: snapshot.workspaceId ?? null,
+      provider: snapshot.provider,
+      kind: "error",
+      action: "delegated",
+      handledAtMs: nowMs,
+      replyAtIso,
+      title: title.slice(0, 120),
+      projectKey: project.key,
+      projectLabel: project.label,
+      summary: input.errorMessage.trim().slice(0, 140),
+      responsePreview,
+      responseText: responseText.slice(0, 16_000),
+      contextText: "",
+      askedPromptText,
+      isBot: false,
+      scheduleId,
+    }),
+  ).catch(() => {});
 
   return { ok: true, botName: handoff.botName, botAgentId: handoff.botAgentId };
 }

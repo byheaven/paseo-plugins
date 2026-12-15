@@ -1,0 +1,641 @@
+import { z } from "zod";
+import { estimateUtf8Bytes } from "./drafts";
+import { CALENDAR_TIME_BUCKETS, resolveCalendarTimeBucket } from "./time-buckets";
+import {
+  HISTORY_WINDOW_MS,
+  type HistoryGroupMode,
+  type HistoryQuestionAnswer,
+  type HistoryTypeFilter,
+  type InboxAnswerDraft,
+  type InboxHistoryAction,
+  type InboxHistoryEntry,
+  type InboxItemKind,
+  type ParsedQuestion,
+} from "./types";
+
+export const HISTORY_LEDGER_MAX_ITEMS_PER_HOST = 200;
+export const HISTORY_MAX_BYTES_PER_ENTRY = 48 * 1024;
+export const HISTORY_RESPONSE_PREVIEW_LEN = 320;
+
+export const inboxItemKindSchema = z.enum([
+  "structured-question",
+  "text-question",
+  "native-question",
+  "permission",
+  "error",
+  "report",
+]);
+
+export const inboxHistoryActionSchema = z.enum([
+  "answered",
+  "dismissed",
+  "annotated",
+  "read",
+  "approved",
+  "denied",
+  "retried",
+  "delegated",
+  "acknowledged",
+]);
+
+export const historyOptionSchema = z.object({
+  letter: z.string().min(1).max(8),
+  label: z.string().min(1).max(320),
+  description: z.string().max(1200).optional(),
+  recommended: z.boolean(),
+});
+
+export const historyQuestionSchema = z.object({
+  id: z.string().min(1).max(64),
+  number: z.number().int().positive().nullable(),
+  title: z.string().min(1).max(800),
+  options: z.array(historyOptionSchema).max(16),
+  multiSelect: z.boolean(),
+  allowCustom: z.boolean(),
+});
+
+export const historyQuestionAnswerSchema = z.object({
+  letters: z.array(z.string().max(8)).max(16),
+  customText: z.string().max(8_000),
+  skipped: z.boolean().optional(),
+});
+
+export const historyLedgerRecordSchema = z.object({
+  id: z.string().min(1).max(180),
+  agentId: z.string().min(1).max(128),
+  workspaceId: z.string().max(128).nullable().default(null),
+  provider: z.string().max(64).default(""),
+  kind: inboxItemKindSchema,
+  action: inboxHistoryActionSchema,
+  handledAtMs: z.number().int().nonnegative(),
+  replyAtIso: z.string().max(64).nullable().default(null),
+  title: z.string().max(160),
+  projectKey: z.string().max(64),
+  projectLabel: z.string().max(64),
+  summary: z.string().max(240),
+  responsePreview: z.string().max(400).default(""),
+  responseText: z.string().max(16_000).default(""),
+  contextText: z.string().max(8_000).default(""),
+  askedPromptText: z.string().max(16_000).default(""),
+  questions: z.array(historyQuestionSchema).max(16).optional(),
+  answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
+  cardId: z.string().max(96).optional(),
+  isBot: z.boolean().default(false),
+  scheduleId: z.string().max(128).nullable().default(null),
+});
+
+export type HistoryLedgerRecord = z.output<typeof historyLedgerRecordSchema>;
+
+export const hostHistorySnapshotSchema = z.object({
+  serverId: z.string().min(1).max(128),
+  hostLabel: z.string().max(128),
+  generatedAtMs: z.number().int().nonnegative(),
+  entries: z.array(historyLedgerRecordSchema),
+});
+
+export type HostHistorySnapshot = z.output<typeof hostHistorySnapshotSchema>;
+
+export interface HistorySection {
+  readonly key: string;
+  readonly label: string;
+  readonly items: readonly InboxHistoryEntry[];
+}
+
+export interface HistoryTypeCounts {
+  readonly all: number;
+  readonly questions: number;
+  readonly approvals: number;
+  readonly reports: number;
+  readonly errors: number;
+  readonly dismissed: number;
+}
+
+export function trimHistoryPreview(value: string, maxLen = HISTORY_RESPONSE_PREVIEW_LEN): string {
+  const cleaned = value.replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
+export function buildHistoryAnswersFromDraft(
+  questions: readonly ParsedQuestion[],
+  draft: InboxAnswerDraft,
+): Record<string, HistoryQuestionAnswer> {
+  const result: Record<string, HistoryQuestionAnswer> = {};
+  for (const question of questions) {
+    const sel = draft[question.id];
+    if (!sel) continue;
+    const trimmedCustom = sel.customText.trim();
+    if (sel.skipped) {
+      result[question.id] = { letters: [], customText: "", skipped: true };
+      continue;
+    }
+    if (sel.letters.length === 0 && !trimmedCustom) continue;
+    result[question.id] = {
+      letters: sel.letters.slice(),
+      customText: trimmedCustom,
+    };
+  }
+  return result;
+}
+
+function normalizeLetterToken(raw: string): string {
+  const trimmed = raw.trim().toUpperCase();
+  if (!trimmed) return "";
+  const code = trimmed.charCodeAt(0);
+  if (code >= 0xff21 && code <= 0xff28) {
+    return String.fromCharCode(code - 0xff21 + 65);
+  }
+  return trimmed;
+}
+
+function normalizeTextForCompare(text: string): string {
+  return text.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function parseAnswerSegmentForQuestion(
+  question: ParsedQuestion,
+  rawSegment: string,
+): HistoryQuestionAnswer | null {
+  const trimmed = rawSegment.trim();
+  if (!trimmed) return null;
+
+  if (/^(?:跳过|skip(?:ped)?)$/i.test(trimmed)) {
+    return { letters: [], customText: "", skipped: true };
+  }
+
+  let body = trimmed;
+  let customText = "";
+
+  const inlineNote = /^(.*?)[（(]补充[：:]\s*([\s\S]+?)[）)]$/.exec(body);
+  if (inlineNote) {
+    body = inlineNote[1]!.trim();
+    customText = inlineNote[2]!.trim();
+  } else {
+    const blockNote = /^([\s\S]*?)\n+\s*补充[：:]\s*([\s\S]+)$/.exec(body);
+    if (blockNote) {
+      body = blockNote[1]!.trim();
+      customText = blockNote[2]!.trim();
+    }
+  }
+
+  const validLetters = new Set(question.options.map((opt) => opt.letter.toUpperCase()));
+  const letters: string[] = [];
+  const addLetter = (candidate: string) => {
+    const normalized = normalizeLetterToken(candidate);
+    if (validLetters.has(normalized) && !letters.includes(normalized)) {
+      letters.push(normalized);
+    }
+  };
+
+  if (question.options.length > 0) {
+    const parts = body.split(/\s*\+\s*/);
+    let allMatchedOptions = parts.length > 0;
+    for (const part of parts) {
+      const piece = part.trim();
+      if (!piece) {
+        allMatchedOptions = false;
+        break;
+      }
+      const letterOnly = /^([A-HＡ-Ｈ])$/i.exec(piece);
+      if (letterOnly) {
+        const letter = normalizeLetterToken(letterOnly[1]!);
+        if (validLetters.has(letter)) {
+          addLetter(letter);
+          continue;
+        }
+      }
+      const letterWithLabel = /^([A-HＡ-Ｈ])[.、)）:：\s]\s*(.*)$/i.exec(piece);
+      if (letterWithLabel) {
+        const letter = normalizeLetterToken(letterWithLabel[1]!);
+        if (validLetters.has(letter)) {
+          addLetter(letter);
+          continue;
+        }
+      }
+      const normPiece = normalizeTextForCompare(piece);
+      const exactLabelMatch = question.options.find(
+        (opt) => normalizeTextForCompare(opt.label) === normPiece,
+      );
+      if (exactLabelMatch) {
+        addLetter(exactLabelMatch.letter);
+        continue;
+      }
+      allMatchedOptions = false;
+    }
+
+    if (!allMatchedOptions && letters.length === 0) {
+      // Handle compact form like "A：自定义说明" or "A+B（补充）：说明" or "Label (custom)"
+      const colonNote = /^([A-HＡ-Ｈ](?:\s*\+\s*[A-HＡ-Ｈ])*)(?:[（(]补充[）)])?[：:]\s*([\s\S]+)$/i.exec(
+        body,
+      );
+      if (colonNote) {
+        for (const tok of colonNote[1]!.split(/\s*\+\s*/)) {
+          addLetter(tok);
+        }
+        if (letters.length > 0) {
+          customText = [customText, colonNote[2]!.trim()].filter(Boolean).join("\n");
+        }
+      }
+    }
+
+    if (letters.length === 0) {
+      // Native question format: "Option label (custom note)" or "Option A, Option B: custom"
+      const parenNote = /^(.*?)\s*\(([^()]+)\)$/.exec(body);
+      const candidateLabelsRaw = parenNote ? parenNote[1]!.trim() : body;
+      const matchedFromList: string[] = [];
+      for (const token of candidateLabelsRaw.split(/\s*,\s*/)) {
+        const normTok = normalizeTextForCompare(token);
+        const found = question.options.find(
+          (opt) => normalizeTextForCompare(opt.label) === normTok,
+        );
+        if (found && !matchedFromList.includes(found.letter)) {
+          matchedFromList.push(found.letter);
+        }
+      }
+      if (matchedFromList.length > 0) {
+        letters.push(...matchedFromList);
+        if (parenNote) {
+          customText = [customText, parenNote[2]!.trim()].filter(Boolean).join("\n");
+        }
+      }
+    }
+
+    if (letters.length === 0 && !customText) {
+      customText = trimmed;
+    }
+  } else {
+    customText = trimmed;
+  }
+
+  return {
+    letters,
+    customText,
+  };
+}
+
+export function inferHistoryAnswersFromResponseText(
+  questions: readonly ParsedQuestion[],
+  responseText: string,
+): Record<string, HistoryQuestionAnswer> {
+  const cleaned = responseText.trim();
+  if (!cleaned || questions.length === 0) return {};
+
+  if (questions.length === 1) {
+    const parsed = parseAnswerSegmentForQuestion(questions[0]!, cleaned);
+    return parsed ? { [questions[0]!.id]: parsed } : {};
+  }
+
+  const questionByNumber = new Map<number, ParsedQuestion>();
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i]!;
+    questionByNumber.set(q.number ?? i + 1, q);
+  }
+
+  const answers: Record<string, HistoryQuestionAnswer> = {};
+  const lines = cleaned.split(/\r?\n/);
+
+  const mergeAnswer = (q: ParsedQuestion, next: HistoryQuestionAnswer) => {
+    const existing = answers[q.id];
+    if (!existing) {
+      answers[q.id] = next;
+      return;
+    }
+    if (next.skipped && existing.letters.length === 0 && !existing.customText) {
+      answers[q.id] = { letters: [], customText: "", skipped: true };
+      return;
+    }
+    const mergedLetters = existing.letters.slice();
+    for (const letter of next.letters) {
+      if (!mergedLetters.includes(letter)) mergedLetters.push(letter);
+    }
+    const mergedCustom = [existing.customText, next.customText]
+      .map((s) => s.trim())
+      .filter((s, idx, arr) => s.length > 0 && arr.indexOf(s) === idx)
+      .join("\n");
+    answers[q.id] = {
+      letters: mergedLetters,
+      customText: mergedCustom,
+    };
+  };
+
+  let lastMatchedQuestion: ParsedQuestion | null = null;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // 1) Compact multi-token line like "1A 2B+C 3A"
+    const compactTokens = line.split(/[ \t,，;；]+/).filter(Boolean);
+    if (
+      compactTokens.length > 0 &&
+      compactTokens.every((tok) => /^([0-9]+)\s*([A-HＡ-Ｈ](?:\+[A-HＡ-Ｈ])*)$/i.test(tok))
+    ) {
+      let matchedAny = false;
+      for (const tok of compactTokens) {
+        const m = /^([0-9]+)\s*([A-HＡ-Ｈ](?:\+[A-HＡ-Ｈ])*)$/i.exec(tok);
+        if (!m) continue;
+        const q = questionByNumber.get(Number(m[1]));
+        if (!q) continue;
+        const parsed = parseAnswerSegmentForQuestion(q, m[2]!);
+        if (parsed) {
+          mergeAnswer(q, parsed);
+          matchedAny = true;
+        }
+      }
+      if (matchedAny) {
+        lastMatchedQuestion = null;
+        continue;
+      }
+    }
+
+    // 2) Compact note line like "1A：自定义说明" or "1A（补充）：说明"
+    const compactNote = /^([0-9]+)([A-HＡ-Ｈ](?:\+[A-HＡ-Ｈ])*)(?:[（(]补充[）)])?[：:]\s*(.+)$/i.exec(
+      line,
+    );
+    if (compactNote) {
+      const q = questionByNumber.get(Number(compactNote[1]));
+      if (q) {
+        const parsed = parseAnswerSegmentForQuestion(
+          q,
+          `${compactNote[2]}（补充：${compactNote[3]}）`,
+        );
+        if (parsed) {
+          mergeAnswer(q, parsed);
+          lastMatchedQuestion = q;
+          continue;
+        }
+      }
+    }
+
+    // 3) Numbered line: "1. A. Label..." or "2：跳过" or "Q1: A..."
+    const numbered = /^(?:Q)?([0-9]+)[.、)）:：]\s*(.+)$/i.exec(line);
+    if (numbered) {
+      const q = questionByNumber.get(Number(numbered[1]));
+      if (q) {
+        const parsed = parseAnswerSegmentForQuestion(q, numbered[2]!);
+        if (parsed) {
+          mergeAnswer(q, parsed);
+          lastMatchedQuestion = q;
+          continue;
+        }
+      }
+    }
+
+    // 4) Continuation supplementary line for previous numbered question
+    if (lastMatchedQuestion) {
+      const supp = /^补充[：:]\s*(.+)$/.exec(line);
+      if (supp) {
+        mergeAnswer(lastMatchedQuestion, { letters: [], customText: supp[1]!.trim() });
+      }
+    }
+  }
+
+  return answers;
+}
+
+export function fitHistoryRecordWithinByteLimit(
+  record: HistoryLedgerRecord,
+  maxBytes = HISTORY_MAX_BYTES_PER_ENTRY,
+): HistoryLedgerRecord {
+  if (estimateUtf8Bytes(record) <= maxBytes) return record;
+
+  let next: HistoryLedgerRecord = { ...record };
+  if (next.askedPromptText.length > 2_000) {
+    next = { ...next, askedPromptText: `${next.askedPromptText.slice(0, 1_999)}…` };
+    if (estimateUtf8Bytes(next) <= maxBytes) return next;
+  }
+  if (next.contextText.length > 1_200) {
+    next = { ...next, contextText: `${next.contextText.slice(0, 1_199)}…` };
+    if (estimateUtf8Bytes(next) <= maxBytes) return next;
+  }
+  if (next.askedPromptText.length > 0 && next.questions && next.questions.length > 0) {
+    next = { ...next, askedPromptText: "" };
+    if (estimateUtf8Bytes(next) <= maxBytes) return next;
+  }
+  if (next.contextText.length > 0) {
+    next = { ...next, contextText: "" };
+    if (estimateUtf8Bytes(next) <= maxBytes) return next;
+  }
+  if (next.responseText.length > 2_000) {
+    next = { ...next, responseText: `${next.responseText.slice(0, 1_999)}…` };
+  }
+  return next;
+}
+
+export function pruneHistoryRecords(
+  records: readonly HistoryLedgerRecord[],
+  nowMs: number,
+  options: {
+    maxItems?: number;
+    windowMs?: number;
+  } = {},
+): HistoryLedgerRecord[] {
+  const maxItems = options.maxItems ?? HISTORY_LEDGER_MAX_ITEMS_PER_HOST;
+  const windowMs = options.windowMs ?? HISTORY_WINDOW_MS;
+  const cutoff = nowMs - windowMs;
+
+  const byId = new Map<string, HistoryLedgerRecord>();
+  for (const raw of records) {
+    if (!Number.isFinite(raw.handledAtMs) || raw.handledAtMs <= 0) continue;
+    if (raw.handledAtMs < cutoff) continue;
+    const bounded = fitHistoryRecordWithinByteLimit(raw);
+    const prev = byId.get(bounded.id);
+    if (!prev || bounded.handledAtMs >= prev.handledAtMs) {
+      byId.set(bounded.id, bounded);
+    }
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => b.handledAtMs - a.handledAtMs || a.id.localeCompare(b.id))
+    .slice(0, maxItems);
+}
+
+const DEDUP_TIME_SLACK_MS = 15_000;
+
+function isSameHistoryEvent(a: InboxHistoryEntry, b: InboxHistoryEntry): boolean {
+  if (a.serverId !== b.serverId || a.agentId !== b.agentId) return false;
+  if (a.cardId && b.cardId && a.cardId === b.cardId && a.action === b.action) {
+    return true;
+  }
+  if (
+    a.action === b.action &&
+    a.kind === b.kind &&
+    Math.abs(a.handledAtMs - b.handledAtMs) <= DEDUP_TIME_SLACK_MS
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function mergeHostHistoryEntries(params: {
+  readonly ledgerEntries: readonly InboxHistoryEntry[];
+  readonly legacyEntries: readonly InboxHistoryEntry[];
+  readonly archivedByAgentId?: ReadonlyMap<string, boolean>;
+}): InboxHistoryEntry[] {
+  const merged: InboxHistoryEntry[] = [];
+
+  for (const ledger of params.ledgerEntries) {
+    const liveArchived = params.archivedByAgentId?.get(ledger.agentId);
+    merged.push(
+      liveArchived !== undefined ? { ...ledger, archived: liveArchived } : ledger,
+    );
+  }
+
+  for (const legacy of params.legacyEntries) {
+    const matchedIdx = merged.findIndex((candidate) => isSameHistoryEvent(candidate, legacy));
+    if (matchedIdx >= 0) {
+      const existing = merged[matchedIdx]!;
+      merged[matchedIdx] = {
+        ...existing,
+        archived: existing.archived || legacy.archived,
+        questions: existing.questions && existing.questions.length > 0 ? existing.questions : legacy.questions,
+        answers:
+          existing.answers && Object.keys(existing.answers).length > 0
+            ? existing.answers
+            : legacy.answers,
+        responseText: existing.responseText || legacy.responseText || legacy.responsePreview,
+        responsePreview: existing.responsePreview || legacy.responsePreview,
+        askedPromptText: existing.askedPromptText || legacy.askedPromptText,
+        contextText: existing.contextText || legacy.contextText,
+      };
+      continue;
+    }
+    merged.push(legacy);
+  }
+
+  return merged.sort((a, b) => b.handledAtMs - a.handledAtMs || a.id.localeCompare(b.id));
+}
+
+export function isQuestionHistoryKind(kind: InboxItemKind): boolean {
+  return (
+    kind === "structured-question" ||
+    kind === "text-question" ||
+    kind === "native-question"
+  );
+}
+
+export function matchesHistoryTypeFilter(
+  entry: Pick<InboxHistoryEntry, "kind" | "action">,
+  filter: HistoryTypeFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "questions") return isQuestionHistoryKind(entry.kind);
+  if (filter === "approvals") return entry.kind === "permission";
+  if (filter === "reports") return entry.kind === "report";
+  if (filter === "errors") return entry.kind === "error";
+  if (filter === "dismissed") return entry.action === "dismissed";
+  return true;
+}
+
+export function countHistoryTypes(entries: readonly InboxHistoryEntry[]): HistoryTypeCounts {
+  let questions = 0;
+  let approvals = 0;
+  let reports = 0;
+  let errors = 0;
+  let dismissed = 0;
+  for (const entry of entries) {
+    if (isQuestionHistoryKind(entry.kind)) questions += 1;
+    if (entry.kind === "permission") approvals += 1;
+    if (entry.kind === "report") reports += 1;
+    if (entry.kind === "error") errors += 1;
+    if (entry.action === "dismissed") dismissed += 1;
+  }
+  return {
+    all: entries.length,
+    questions,
+    approvals,
+    reports,
+    errors,
+    dismissed,
+  };
+}
+
+function buildEntrySearchHaystack(entry: InboxHistoryEntry): string {
+  const parts: string[] = [
+    entry.title,
+    entry.projectLabel,
+    entry.hostLabel,
+    entry.summary,
+    entry.responsePreview,
+    entry.responseText,
+    entry.contextText,
+    entry.askedPromptText,
+  ];
+  if (entry.questions) {
+    for (const q of entry.questions) {
+      parts.push(q.title);
+      for (const opt of q.options) {
+        parts.push(opt.letter, opt.label);
+        if (opt.description) parts.push(opt.description);
+      }
+    }
+  }
+  return parts.join("\n").toLowerCase();
+}
+
+export function filterHistoryEntries(
+  entries: readonly InboxHistoryEntry[],
+  options: {
+    readonly typeFilter: HistoryTypeFilter;
+    readonly query: string;
+  },
+): InboxHistoryEntry[] {
+  const tokens = options.query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  return entries.filter((entry) => {
+    if (!matchesHistoryTypeFilter(entry, options.typeFilter)) return false;
+    if (tokens.length === 0) return true;
+    const haystack = buildEntrySearchHaystack(entry);
+    return tokens.every((token) => haystack.includes(token));
+  });
+}
+
+export function groupHistoryEntries(
+  entries: readonly InboxHistoryEntry[],
+  groupMode: HistoryGroupMode,
+  nowMs: number,
+): HistorySection[] {
+  if (entries.length === 0) return [];
+
+  if (groupMode === "time") {
+    const byBucket = new Map<string, InboxHistoryEntry[]>();
+    for (const entry of entries) {
+      const bucket = resolveCalendarTimeBucket(entry.handledAtMs, nowMs);
+      const list = byBucket.get(bucket);
+      if (list) list.push(entry);
+      else byBucket.set(bucket, [entry]);
+    }
+    const sections: HistorySection[] = [];
+    for (const spec of CALENDAR_TIME_BUCKETS) {
+      const items = byBucket.get(spec.key);
+      if (items && items.length > 0) {
+        sections.push({ key: spec.key, label: spec.label, items });
+      }
+    }
+    return sections;
+  }
+
+  const map = new Map<string, { key: string; label: string; latestMs: number; items: InboxHistoryEntry[] }>();
+  for (const entry of entries) {
+    const key = groupMode === "project" ? entry.projectKey : entry.serverId;
+    const label = groupMode === "project" ? entry.projectLabel : entry.hostLabel;
+    const existing = map.get(key);
+    if (existing) {
+      existing.items.push(entry);
+      if (entry.handledAtMs > existing.latestMs) existing.latestMs = entry.handledAtMs;
+    } else {
+      map.set(key, { key, label, latestMs: entry.handledAtMs, items: [entry] });
+    }
+  }
+
+  return Array.from(map.values())
+    .sort((a, b) => b.latestMs - a.latestMs || a.label.localeCompare(b.label, "zh-CN"))
+    .map(({ key, label, items }) => ({ key, label, items }));
+}
+
+export function isValidHistoryAction(value: string): value is InboxHistoryAction {
+  return inboxHistoryActionSchema.safeParse(value).success;
+}

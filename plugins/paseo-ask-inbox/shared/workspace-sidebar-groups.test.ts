@@ -3,21 +3,39 @@ import {
   buildWorkspaceStatusSummary,
   compareSidebarWorkspaces,
   createInitialExpandedBuckets,
+  createInitialSidebarWorkspacesPrefs,
   formatWorkspaceMetaLine,
   isVisibleSidebarWorkspace,
+  resolveDoneWorkspaceTimeGroup,
+  resolveWorkspaceSidebarGroupKey,
   resolveWorkspaceStatusBucket,
+  sidebarWorkspacesPrefsSchema,
 } from "./workspace-sidebar-groups";
 
 describe("workspace-sidebar-groups", () => {
-  test("defaults only running bucket expanded while all other categories stay collapsed", () => {
-    const initial = createInitialExpandedBuckets();
-    expect(initial).toEqual({
+  test("defaults outer drawer expanded with only running bucket expanded and done collapsed", () => {
+    const initialBuckets = createInitialExpandedBuckets();
+    expect(initialBuckets).toEqual({
       running: true,
-      needs_input: false,
-      failed: false,
-      attention: false,
       done: false,
     });
+
+    const initialPrefs = createInitialSidebarWorkspacesPrefs();
+    expect(initialPrefs).toEqual({
+      workspacesOpen: true,
+      expandedBuckets: {
+        running: true,
+        done: false,
+      },
+      collapsedDoneTimeGroups: {
+        pinned: false,
+        today: false,
+        yesterday: false,
+        last_7_days: false,
+        earlier: false,
+      },
+    });
+    expect(sidebarWorkspacesPrefsSchema.parse({})).toEqual(initialPrefs);
   });
 
   test("excludes background and archiving workspaces from visible sidebar items", () => {
@@ -28,39 +46,96 @@ describe("workspace-sidebar-groups", () => {
     ).toBe(false);
   });
 
-  test("keeps running section visible when empty and hides empty non-running sections", () => {
+  test("collapses all non-running statuses (attention, needs_input, failed, done) into done", () => {
+    expect(resolveWorkspaceStatusBucket("running", "done")).toBe("running");
+    expect(resolveWorkspaceStatusBucket(null, "running")).toBe("running");
+    expect(resolveWorkspaceStatusBucket("attention", "attention")).toBe("done");
+    expect(resolveWorkspaceStatusBucket("needs_input", "needs_input")).toBe("done");
+    expect(resolveWorkspaceStatusBucket("failed", "failed")).toBe("done");
+    expect(resolveWorkspaceStatusBucket("done", "done")).toBe("done");
+    expect(resolveWorkspaceStatusBucket("unknown", "unknown")).toBe("done");
+  });
+
+  test("groups done workspaces cleanly by pinned and local calendar day buckets", () => {
+    const nowMs = new Date(2026, 11, 14, 18, 0, 0).getTime();
+    const todayIso = new Date(2026, 11, 14, 9, 0, 0).toISOString();
+    const yesterdayLateIso = new Date(2026, 11, 13, 23, 55, 0).toISOString();
+    const threeDaysAgoIso = new Date(2026, 11, 11, 10, 0, 0).toISOString();
+    const tenDaysAgoIso = new Date(2026, 11, 4, 10, 0, 0).toISOString();
+
+    expect(
+      resolveDoneWorkspaceTimeGroup(
+        { id: "p", name: "p", pinnedAt: tenDaysAgoIso, statusEnteredAt: tenDaysAgoIso },
+        nowMs,
+      ),
+    ).toBe("pinned");
+    expect(
+      resolveDoneWorkspaceTimeGroup({ id: "t", name: "t", statusEnteredAt: todayIso }, nowMs),
+    ).toBe("today");
+    expect(
+      resolveDoneWorkspaceTimeGroup(
+        { id: "y", name: "y", statusEnteredAt: yesterdayLateIso },
+        nowMs,
+      ),
+    ).toBe("yesterday");
+    expect(
+      resolveDoneWorkspaceTimeGroup(
+        { id: "w", name: "w", statusEnteredAt: threeDaysAgoIso },
+        nowMs,
+      ),
+    ).toBe("last_7_days");
+    expect(
+      resolveDoneWorkspaceTimeGroup(
+        { id: "e", name: "e", statusEnteredAt: tenDaysAgoIso },
+        nowMs,
+      ),
+    ).toBe("earlier");
+
+    expect(
+      resolveWorkspaceSidebarGroupKey(
+        { id: "a", name: "a", indicator: "attention", statusEnteredAt: yesterdayLateIso },
+        nowMs,
+      ),
+    ).toBe("done:yesterday");
+    expect(
+      resolveWorkspaceSidebarGroupKey(
+        { id: "r", name: "r", indicator: "running", statusEnteredAt: yesterdayLateIso },
+        nowMs,
+      ),
+    ).toBe("running");
+  });
+
+  test("builds strictly running and time-grouped done sections in deterministic order", () => {
     const summary = buildWorkspaceStatusSummary([
-      { key: "done", items: ["w1", "w2"] },
-      { key: "needs_input", items: ["w3"] },
+      { key: "done:earlier", items: ["e1"] },
+      { key: "done:today", items: ["t1", "t2"] },
+      { key: "done:pinned", items: ["p1"] },
+      { key: "running", items: ["r1"] },
+      { key: "done:yesterday", items: ["y1"] },
+      { key: "attention", items: ["legacy-a"] },
     ]);
 
-    expect(summary.runningCount).toBe(0);
-    expect(summary.totalCount).toBe(3);
+    expect(summary.runningCount).toBe(1);
+    expect(summary.totalCount).toBe(7);
     expect(summary.sections.map((section) => [section.key, section.items.length])).toEqual([
-      ["running", 0],
-      ["needs_input", 1],
-      ["done", 2],
+      ["running", 1],
+      ["done", 6],
+    ]);
+    expect(
+      summary.sections[1]!.timeGroups?.map((g) => [g.key, g.label, g.items]),
+    ).toEqual([
+      ["pinned", "置顶", ["p1"]],
+      ["today", "今天", ["t1", "t2"]],
+      ["yesterday", "昨天", ["y1"]],
+      ["earlier", "更早", ["e1", "legacy-a"]],
     ]);
   });
 
-  test("places running first ahead of other active status buckets", () => {
-    const summary = buildWorkspaceStatusSummary([
-      { key: "done", items: ["d1"] },
-      { key: "failed", items: ["f1"] },
-      { key: "running", items: ["r1", "r2"] },
-      { key: "attention", items: ["a1"] },
-      { key: "needs_input", items: ["n1"] },
-    ]);
-
-    expect(summary.runningCount).toBe(2);
-    expect(summary.totalCount).toBe(6);
-    expect(summary.sections.map((section) => section.key)).toEqual([
-      "running",
-      "needs_input",
-      "failed",
-      "attention",
-      "done",
-    ]);
+  test("keeps running section visible when empty and omits empty done section", () => {
+    const summary = buildWorkspaceStatusSummary([]);
+    expect(summary.runningCount).toBe(0);
+    expect(summary.totalCount).toBe(0);
+    expect(summary.sections.map((s) => [s.key, s.items.length])).toEqual([["running", 0]]);
   });
 
   test("sorts pinned workspaces first and then by most recent activity descending", () => {
@@ -89,11 +164,7 @@ describe("workspace-sidebar-groups", () => {
     expect(items.map((item) => item.id)).toEqual(["pinned", "newest", "older"]);
   });
 
-  test("maps unknown indicators safely to done and formats multi-host metadata cleanly", () => {
-    expect(resolveWorkspaceStatusBucket("running", "done")).toBe("running");
-    expect(resolveWorkspaceStatusBucket(null, "failed")).toBe("failed");
-    expect(resolveWorkspaceStatusBucket("unknown", "unknown")).toBe("done");
-
+  test("formats multi-host metadata cleanly", () => {
     const nowMs = Date.parse("2026-12-08T08:30:00Z");
     expect(
       formatWorkspaceMetaLine({

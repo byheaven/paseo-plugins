@@ -1,6 +1,8 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import type {
+  HistoryGroupMode,
+  HistoryTypeFilter,
   InboxAnswerDraft,
   InboxGroupMode,
   InboxTypeFilter,
@@ -88,6 +90,10 @@ export const inboxViewStateSchema = z.object({
   viewMode: z.enum(["pending", "history"]).default("pending"),
   groupMode: z.enum(["project", "host", "time"]).default("project"),
   typeFilter: z.enum(["all", "approvals", "errors", "questions", "reports"]).default("all"),
+  historyGroupMode: z.enum(["time", "project", "host"]).default("time"),
+  historyTypeFilter: z
+    .enum(["all", "questions", "approvals", "reports", "errors", "dismissed"])
+    .default("all"),
 });
 
 export interface InboxViewState {
@@ -96,6 +102,8 @@ export interface InboxViewState {
   viewMode: InboxViewMode;
   groupMode: InboxGroupMode;
   typeFilter: InboxTypeFilter;
+  historyGroupMode: HistoryGroupMode;
+  historyTypeFilter: HistoryTypeFilter;
 }
 
 export const DEFAULT_INBOX_VIEW_STATE: InboxViewState = {
@@ -104,6 +112,8 @@ export const DEFAULT_INBOX_VIEW_STATE: InboxViewState = {
   viewMode: "pending",
   groupMode: "project",
   typeFilter: "all",
+  historyGroupMode: "time",
+  historyTypeFilter: "all",
 };
 
 export const deviceDraftsCacheSchema = z.object({

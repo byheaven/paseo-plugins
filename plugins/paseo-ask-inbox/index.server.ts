@@ -10,6 +10,7 @@ import {
 import { ServerDraftStore } from "./server/draft-store";
 import { handoffErroredAgentToBot } from "./server/error-handoff";
 import { readLinkedFile } from "./server/file-reader";
+import { ServerHistoryStore } from "./server/history-store";
 import { InboxIndexer } from "./server/inbox-indexer";
 import { AskNotifier } from "./server/notifier";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
@@ -32,6 +33,9 @@ import {
   deleteDraftRpc,
   draftEventsSub,
   handoffErroredAgentRpc,
+  historyAppendRpc,
+  historyListRpc,
+  historyRemoveDismissedRpc,
   inboxEventsSub,
   inboxSnapshotRpc,
   listSchedulesMetaRpc,
@@ -55,6 +59,7 @@ export default function contribute(server: PluginServerContext) {
   const scheduleCleanup = new ScheduleCleanupCoordinator();
   const inboxIndexer = new InboxIndexer({ getConfig });
   const draftStore = new ServerDraftStore();
+  const historyStore = new ServerHistoryStore({ getConfig });
   const pendingFailureTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let disposed = false;
 
@@ -72,6 +77,7 @@ export default function contribute(server: PluginServerContext) {
         ? parseAskInboxConfig(state.values)
         : DEFAULT_ASK_INBOX_CONFIG;
     inboxIndexer.invalidateAllForSettingsChange();
+    historyStore.invalidateHostIdentity();
   };
 
   if (settings) {
@@ -101,6 +107,9 @@ export default function contribute(server: PluginServerContext) {
     onErrorCleared: (agentId) => {
       void draftStore.deleteForAgent(agentId, ["error"], paseo);
     },
+    onHistoryRecorded: (record) => historyStore.append(record),
+    onHistoryDismissedReopened: (agentId, cardId) =>
+      historyStore.removeDismissed(agentId, cardId),
     getProjectRules: () => currentConfig.projectRules,
     getPromptTitlePathMarkers: () => currentConfig.promptTitlePathMarkers,
   });
@@ -224,12 +233,20 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(handoffErroredAgentRpc, async (input, { paseo }) => {
     cancelPendingFailureSettle(input.agentId);
-    const result = await handoffErroredAgentToBot(input, paseo, { getConfig });
+    const result = await handoffErroredAgentToBot(input, paseo, {
+      getConfig,
+      onHistoryRecorded: (record) => historyStore.append(record),
+    });
     await draftStore.deleteForAgent(input.agentId, ["error"], paseo).catch(() => {});
     inboxIndexer.invalidateAgent(input.agentId);
     inboxIndexer.scheduleRefresh(paseo, 40);
     return result;
   });
+  server.handle(historyListRpc, async (_, { paseo }) => historyStore.getSnapshot(paseo));
+  server.handle(historyAppendRpc, async ({ record }) => historyStore.append(record));
+  server.handle(historyRemoveDismissedRpc, async ({ agentId, cardId }) =>
+    historyStore.removeDismissed(agentId, cardId),
+  );
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }) => {
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
@@ -395,6 +412,7 @@ export default function contribute(server: PluginServerContext) {
     stopSettings();
     stopDraftReconcile();
     draftStore.dispose();
+    historyStore.dispose();
     inboxIndexer.dispose();
     scheduleCleanup.dispose();
     stopCreateAfter();

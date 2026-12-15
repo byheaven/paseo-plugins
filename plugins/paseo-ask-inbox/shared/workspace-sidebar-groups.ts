@@ -1,4 +1,15 @@
-export type WorkspaceStatusBucketKey = "running" | "needs_input" | "failed" | "attention" | "done";
+import { defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+import { CALENDAR_TIME_BUCKETS, resolveCalendarTimeBucket } from "./time-buckets";
+
+export type WorkspaceStatusBucketKey = "running" | "done";
+
+export type DoneWorkspaceTimeGroupKey =
+  | "pinned"
+  | "today"
+  | "yesterday"
+  | "last_7_days"
+  | "earlier";
 
 export interface WorkspaceStatusBucketSpec {
   readonly key: WorkspaceStatusBucketKey;
@@ -7,17 +18,62 @@ export interface WorkspaceStatusBucketSpec {
   readonly showWhenEmpty: boolean;
 }
 
+export interface DoneWorkspaceTimeGroupSpec {
+  readonly key: DoneWorkspaceTimeGroupKey;
+  readonly label: string;
+}
+
 export const ASK_INBOX_SIDEBAR_VIEW_ID = "inbox-first";
 
 export const WORKSPACE_STATUS_BUCKETS: readonly WorkspaceStatusBucketSpec[] = [
   { key: "running", label: "运行中", defaultExpanded: true, showWhenEmpty: true },
-  { key: "needs_input", label: "待回复", defaultExpanded: false, showWhenEmpty: false },
-  { key: "failed", label: "出错", defaultExpanded: false, showWhenEmpty: false },
-  { key: "attention", label: "待查看", defaultExpanded: false, showWhenEmpty: false },
   { key: "done", label: "已完成", defaultExpanded: false, showWhenEmpty: false },
 ];
 
+export const DONE_WORKSPACE_TIME_GROUPS: readonly DoneWorkspaceTimeGroupSpec[] = [
+  { key: "pinned", label: "置顶" },
+  ...CALENDAR_TIME_BUCKETS,
+];
+
 export type ExpandedWorkspaceBuckets = Record<WorkspaceStatusBucketKey, boolean>;
+export type CollapsedDoneTimeGroups = Record<DoneWorkspaceTimeGroupKey, boolean>;
+
+export const sidebarWorkspacesPrefsSchema = z.object({
+  workspacesOpen: z.boolean().default(true),
+  expandedBuckets: z
+    .object({
+      running: z.boolean().default(true),
+      done: z.boolean().default(false),
+    })
+    .default({ running: true, done: false }),
+  collapsedDoneTimeGroups: z
+    .object({
+      pinned: z.boolean().default(false),
+      today: z.boolean().default(false),
+      yesterday: z.boolean().default(false),
+      last_7_days: z.boolean().default(false),
+      earlier: z.boolean().default(false),
+    })
+    .default({
+      pinned: false,
+      today: false,
+      yesterday: false,
+      last_7_days: false,
+      earlier: false,
+    }),
+});
+
+export type SidebarWorkspacesPrefs = z.output<typeof sidebarWorkspacesPrefsSchema>;
+
+export const DEFAULT_SIDEBAR_WORKSPACES_PREFS: SidebarWorkspacesPrefs =
+  sidebarWorkspacesPrefsSchema.parse({});
+
+export const sidebarPrefsDeviceSettings = defineSettings({
+  id: "sidebar-prefs",
+  scope: "device",
+  version: 1,
+  schema: sidebarWorkspacesPrefsSchema,
+});
 
 export interface WorkspaceVisibilityInput {
   readonly background?: boolean | null;
@@ -34,10 +90,22 @@ export interface WorkspaceSortInput {
   readonly createdAt?: string | null;
 }
 
+export interface WorkspaceGroupingInput extends WorkspaceSortInput {
+  readonly indicator?: string | null;
+  readonly status?: string | null;
+}
+
+export interface WorkspaceDoneTimeSection<T> {
+  readonly key: DoneWorkspaceTimeGroupKey;
+  readonly label: string;
+  readonly items: readonly T[];
+}
+
 export interface WorkspaceStatusSection<T> {
   readonly key: WorkspaceStatusBucketKey;
   readonly label: string;
   readonly items: readonly T[];
+  readonly timeGroups?: readonly WorkspaceDoneTimeSection<T>[];
 }
 
 export interface WorkspaceStatusSummary<T> {
@@ -46,7 +114,7 @@ export interface WorkspaceStatusSummary<T> {
   readonly totalCount: number;
 }
 
-const VALID_BUCKET_KEYS = new Set<string>(WORKSPACE_STATUS_BUCKETS.map((bucket) => bucket.key));
+const VALID_DONE_TIME_KEYS = new Set<string>(DONE_WORKSPACE_TIME_GROUPS.map((g) => g.key));
 
 export function isVisibleSidebarWorkspace(workspace: WorkspaceVisibilityInput): boolean {
   return workspace.background !== true && !workspace.archivingAt;
@@ -56,12 +124,8 @@ export function resolveWorkspaceStatusBucket(
   indicator: string | null | undefined,
   status?: string | null,
 ): WorkspaceStatusBucketKey {
-  if (indicator && VALID_BUCKET_KEYS.has(indicator)) {
-    return indicator as WorkspaceStatusBucketKey;
-  }
-  if (status && VALID_BUCKET_KEYS.has(status)) {
-    return status as WorkspaceStatusBucketKey;
-  }
+  if (indicator === "running") return "running";
+  if (!indicator && status === "running") return "running";
   return "done";
 }
 
@@ -77,6 +141,27 @@ export function workspaceActivityTimestamp(workspace: WorkspaceSortInput): numbe
     parseIsoTimestamp(workspace.lastPromptAt),
     parseIsoTimestamp(workspace.createdAt),
   );
+}
+
+export function resolveDoneWorkspaceTimeGroup(
+  workspace: WorkspaceSortInput,
+  nowMs: number,
+): DoneWorkspaceTimeGroupKey {
+  if (workspace.pinnedAt) {
+    return "pinned";
+  }
+  return resolveCalendarTimeBucket(workspaceActivityTimestamp(workspace), nowMs);
+}
+
+export function resolveWorkspaceSidebarGroupKey(
+  workspace: WorkspaceGroupingInput,
+  nowMs: number,
+): string {
+  const bucket = resolveWorkspaceStatusBucket(workspace.indicator, workspace.status);
+  if (bucket === "running") {
+    return "running";
+  }
+  return `done:${resolveDoneWorkspaceTimeGroup(workspace, nowMs)}`;
 }
 
 export function compareSidebarWorkspaces(a: WorkspaceSortInput, b: WorkspaceSortInput): number {
@@ -102,43 +187,96 @@ export function compareSidebarWorkspaces(a: WorkspaceSortInput, b: WorkspaceSort
 }
 
 export function createInitialExpandedBuckets(): ExpandedWorkspaceBuckets {
-  const state = {} as ExpandedWorkspaceBuckets;
-  for (const bucket of WORKSPACE_STATUS_BUCKETS) {
-    state[bucket.key] = bucket.defaultExpanded;
-  }
-  return state;
+  return {
+    running: true,
+    done: false,
+  };
+}
+
+export function createInitialCollapsedDoneTimeGroups(): CollapsedDoneTimeGroups {
+  return {
+    pinned: false,
+    today: false,
+    yesterday: false,
+    last_7_days: false,
+    earlier: false,
+  };
+}
+
+export function createInitialSidebarWorkspacesPrefs(): SidebarWorkspacesPrefs {
+  return {
+    workspacesOpen: true,
+    expandedBuckets: createInitialExpandedBuckets(),
+    collapsedDoneTimeGroups: createInitialCollapsedDoneTimeGroups(),
+  };
 }
 
 export function buildWorkspaceStatusSummary<T>(
   groups: readonly { readonly key: string; readonly items: readonly T[] }[],
 ): WorkspaceStatusSummary<T> {
-  const itemsByBucket = new Map<WorkspaceStatusBucketKey, readonly T[]>();
+  const runningItems: T[] = [];
+  const doneByTime = new Map<DoneWorkspaceTimeGroupKey, T[]>();
+
+  const pushDone = (timeKey: DoneWorkspaceTimeGroupKey, items: readonly T[]) => {
+    const existing = doneByTime.get(timeKey);
+    if (existing) existing.push(...items);
+    else doneByTime.set(timeKey, items.slice());
+  };
+
   for (const group of groups) {
-    if (VALID_BUCKET_KEYS.has(group.key)) {
-      itemsByBucket.set(group.key as WorkspaceStatusBucketKey, group.items);
+    if (group.items.length === 0) continue;
+    if (group.key === "running") {
+      runningItems.push(...group.items);
+      continue;
     }
+    if (group.key.startsWith("done:")) {
+      const suffix = group.key.slice("done:".length);
+      const timeKey: DoneWorkspaceTimeGroupKey = VALID_DONE_TIME_KEYS.has(suffix)
+        ? (suffix as DoneWorkspaceTimeGroupKey)
+        : "earlier";
+      pushDone(timeKey, group.items);
+      continue;
+    }
+    // Fold any legacy/plain non-running status group into done.
+    pushDone("earlier", group.items);
   }
 
-  const sections: WorkspaceStatusSection<T>[] = [];
-  let runningCount = 0;
-  let totalCount = 0;
-
-  for (const spec of WORKSPACE_STATUS_BUCKETS) {
-    const items = itemsByBucket.get(spec.key) ?? [];
-    totalCount += items.length;
-    if (spec.key === "running") {
-      runningCount = items.length;
-    }
-    if (items.length > 0 || spec.showWhenEmpty) {
-      sections.push({
+  const doneTimeGroups: WorkspaceDoneTimeSection<T>[] = [];
+  const allDoneItems: T[] = [];
+  for (const spec of DONE_WORKSPACE_TIME_GROUPS) {
+    const items = doneByTime.get(spec.key);
+    if (items && items.length > 0) {
+      doneTimeGroups.push({
         key: spec.key,
         label: spec.label,
         items,
       });
+      allDoneItems.push(...items);
     }
   }
 
-  return { sections, runningCount, totalCount };
+  const sections: WorkspaceStatusSection<T>[] = [
+    {
+      key: "running",
+      label: "运行中",
+      items: runningItems,
+    },
+  ];
+
+  if (allDoneItems.length > 0) {
+    sections.push({
+      key: "done",
+      label: "已完成",
+      items: allDoneItems,
+      timeGroups: doneTimeGroups,
+    });
+  }
+
+  return {
+    sections,
+    runningCount: runningItems.length,
+    totalCount: runningItems.length + allDoneItems.length,
+  };
 }
 
 export function formatCompactWorkspaceAge(

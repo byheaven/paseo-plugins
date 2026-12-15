@@ -1,6 +1,14 @@
 import type { AskCardData } from "./ask-card";
 import type { ErrorRetrySummary } from "./recovery-contract";
 
+export type MetadataJsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | MetadataJsonValue[]
+  | { [key: string]: MetadataJsonValue };
+
 export const ASK_INBOX_SCREEN_ID = "ask-inbox";
 
 export const READ_AT_METADATA_KEY = "ask-inbox.readAt";
@@ -15,9 +23,25 @@ export const ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const HISTORY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
-export const HISTORY_MAX_ITEMS = 50;
+export const HISTORY_MAX_ITEMS = 300;
 
 export type InboxViewMode = "pending" | "history";
+
+export type HistoryGroupMode = "time" | "project" | "host";
+
+export type HistoryTypeFilter =
+  | "all"
+  | "questions"
+  | "approvals"
+  | "reports"
+  | "errors"
+  | "dismissed";
+
+export interface HistoryQuestionAnswer {
+  letters: string[];
+  customText: string;
+  skipped?: boolean;
+}
 
 export interface LinkedFileRef {
   rawUrl: string;
@@ -48,7 +72,12 @@ export interface InboxHistoryMetadataRecord {
   projectLabel: string;
   summary: string;
   responsePreview?: string;
+  responseText?: string;
+  contextText?: string;
   askedPromptText?: string;
+  questions?: ParsedQuestion[];
+  answers?: Record<string, HistoryQuestionAnswer>;
+  cardId?: string;
   isBot?: boolean;
   scheduleId?: string | null;
 }
@@ -69,7 +98,12 @@ export interface InboxHistoryEntry {
   projectLabel: string;
   summary: string;
   responsePreview: string;
+  responseText: string;
+  contextText: string;
   askedPromptText: string;
+  questions?: ParsedQuestion[];
+  answers?: Record<string, HistoryQuestionAnswer>;
+  cardId?: string;
   isBot: boolean;
   scheduleId: string | null;
   archived: boolean;
@@ -244,6 +278,9 @@ export interface ProjectedTimelineRow {
   item: {
     type: string;
     text?: unknown;
+    name?: string;
+    mcp?: { server?: string | null; tool?: string | null };
+    detail?: unknown;
     clientMessageId?: string | null;
     messageId?: string | null;
   };

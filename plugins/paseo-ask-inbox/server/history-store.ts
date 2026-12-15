@@ -1,0 +1,235 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir, hostname } from "node:os";
+import { dirname, join } from "node:path";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import {
+  HISTORY_LEDGER_MAX_ITEMS_PER_HOST,
+  fitHistoryRecordWithinByteLimit,
+  historyLedgerRecordSchema,
+  pruneHistoryRecords,
+  type HistoryLedgerRecord,
+  type HostHistorySnapshot,
+} from "../shared/history";
+import { shortHostLabel } from "../shared/inbox-snapshot";
+import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
+import { HISTORY_WINDOW_MS } from "../shared/types";
+
+type ServerPaseo = PluginHandlerContext["paseo"];
+
+const diskFileSchema = z.object({
+  version: z.literal(1),
+  entries: z.array(historyLedgerRecordSchema).default([]),
+});
+
+type DiskFile = z.output<typeof diskFileSchema>;
+
+export interface ServerHistoryStoreOptions {
+  readonly filePath?: string;
+  readonly serverId?: string;
+  readonly hostLabel?: string;
+  readonly getConfig?: () => AskInboxConfig;
+  readonly now?: () => number;
+  readonly diskSaveDebounceMs?: number;
+  readonly maxItems?: number;
+  readonly windowMs?: number;
+}
+
+const DEFAULT_DISK_SAVE_DEBOUNCE_MS = 250;
+
+function resolvePaseoHome(): string {
+  const fromEnv = process.env.PASEO_HOME?.trim();
+  return fromEnv || join(homedir(), ".paseo");
+}
+
+function defaultHistoryPath(): string {
+  return join(resolvePaseoHome(), "plugin-data", "paseo-ask-inbox", "history.json");
+}
+
+export class ServerHistoryStore {
+  private readonly filePath: string;
+  private readonly getConfig: () => AskInboxConfig;
+  private readonly now: () => number;
+  private readonly diskSaveDebounceMs: number;
+  private readonly maxItems: number;
+  private readonly windowMs: number;
+
+  private entries: HistoryLedgerRecord[] = [];
+  private serverId: string | null;
+  private hostLabel: string | null;
+  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
+  private diskDirty = false;
+  private diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+
+  constructor(options: ServerHistoryStoreOptions = {}) {
+    this.filePath = options.filePath ?? defaultHistoryPath();
+    this.serverId = options.serverId ?? null;
+    this.hostLabel = options.hostLabel ?? null;
+    this.getConfig = options.getConfig ?? (() => DEFAULT_ASK_INBOX_CONFIG);
+    this.now = options.now ?? Date.now;
+    this.diskSaveDebounceMs = options.diskSaveDebounceMs ?? DEFAULT_DISK_SAVE_DEBOUNCE_MS;
+    this.maxItems = options.maxItems ?? HISTORY_LEDGER_MAX_ITEMS_PER_HOST;
+    this.windowMs = options.windowMs ?? HISTORY_WINDOW_MS;
+  }
+
+  invalidateHostIdentity(): void {
+    this.hostLabel = null;
+  }
+
+  private async resolveHostIdentity(
+    paseo?: ServerPaseo,
+  ): Promise<{ serverId: string; hostLabel: string }> {
+    const stripPrefix = this.getConfig().hostLabelStripPrefix;
+    if (this.serverId && this.hostLabel) {
+      return { serverId: this.serverId, hostLabel: this.hostLabel };
+    }
+    if (paseo) {
+      try {
+        const listed = await paseo.hosts?.list?.();
+        const self = listed?.self;
+        if (self?.serverId) {
+          this.serverId = self.serverId.trim();
+          this.hostLabel = shortHostLabel(self.label || self.serverId, stripPrefix);
+          return { serverId: this.serverId, hostLabel: this.hostLabel };
+        }
+      } catch {
+      }
+    }
+
+    if (!this.serverId) {
+      try {
+        const fromFile = (await readFile(join(resolvePaseoHome(), "server-id"), "utf8")).trim();
+        if (fromFile) this.serverId = fromFile;
+      } catch {
+      }
+    }
+
+    const serverId = this.serverId || "local";
+    const hostLabel =
+      this.hostLabel ||
+      shortHostLabel(hostname().replace(/\.local$/i, "") || serverId || "Host", stripPrefix);
+    this.hostLabel = hostLabel;
+    return { serverId, hostLabel };
+  }
+
+  private async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async () => {
+      try {
+        const rawText = await readFile(this.filePath, "utf8");
+        const parsedJson = JSON.parse(rawText) as unknown;
+        const parsed = diskFileSchema.safeParse(parsedJson);
+        if (parsed.success) {
+          const pruned = pruneHistoryRecords(parsed.data.entries, this.now(), {
+            maxItems: this.maxItems,
+            windowMs: this.windowMs,
+          });
+          this.entries = pruned;
+          if (pruned.length !== parsed.data.entries.length) {
+            this.markDirty();
+          }
+        }
+      } catch {
+      } finally {
+        this.loaded = true;
+        this.loadPromise = null;
+      }
+    })();
+    return this.loadPromise;
+  }
+
+  private markDirty(): void {
+    if (this.disposed) return;
+    this.diskDirty = true;
+    if (this.diskSaveTimer !== null) return;
+    this.diskSaveTimer = setTimeout(() => {
+      this.diskSaveTimer = null;
+      void this.flush();
+    }, this.diskSaveDebounceMs);
+  }
+
+  async flush(): Promise<void> {
+    if (!this.diskDirty) return;
+    this.diskDirty = false;
+    const payload: DiskFile = {
+      version: 1,
+      entries: this.entries,
+    };
+    const tmpPath = `${this.filePath}.tmp.${process.pid}.${this.now()}`;
+    try {
+      await mkdir(dirname(this.filePath), { recursive: true });
+      await writeFile(tmpPath, JSON.stringify(payload), "utf8");
+      await rename(tmpPath, this.filePath);
+    } catch {
+    }
+  }
+
+  async append(record: HistoryLedgerRecord): Promise<{ ok: true }> {
+    await this.ensureLoaded();
+    const bounded = fitHistoryRecordWithinByteLimit(record);
+    const next = this.entries.filter((entry) => entry.id !== bounded.id);
+    next.unshift(bounded);
+    this.entries = pruneHistoryRecords(next, this.now(), {
+      maxItems: this.maxItems,
+      windowMs: this.windowMs,
+    });
+    this.markDirty();
+    return { ok: true };
+  }
+
+  async removeDismissed(agentId: string, cardId?: string): Promise<{ ok: true; removed: number }> {
+    await this.ensureLoaded();
+    const before = this.entries.length;
+    if (cardId) {
+      this.entries = this.entries.filter(
+        (entry) =>
+          !(entry.agentId === agentId && entry.action === "dismissed" && entry.cardId === cardId),
+      );
+    } else {
+      const idx = this.entries.findIndex(
+        (entry) => entry.agentId === agentId && entry.action === "dismissed",
+      );
+      if (idx >= 0) {
+        this.entries = [...this.entries.slice(0, idx), ...this.entries.slice(idx + 1)];
+      }
+    }
+    const removed = before - this.entries.length;
+    if (removed > 0) {
+      this.markDirty();
+    }
+    return { ok: true, removed };
+  }
+
+  async getSnapshot(paseo?: ServerPaseo): Promise<HostHistorySnapshot> {
+    await this.ensureLoaded();
+    const identity = await this.resolveHostIdentity(paseo);
+    const before = this.entries.length;
+    this.entries = pruneHistoryRecords(this.entries, this.now(), {
+      maxItems: this.maxItems,
+      windowMs: this.windowMs,
+    });
+    if (this.entries.length !== before) {
+      this.markDirty();
+    }
+    return {
+      serverId: identity.serverId,
+      hostLabel: identity.hostLabel,
+      generatedAtMs: this.now(),
+      entries: this.entries.slice(),
+    };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.diskSaveTimer !== null) {
+      clearTimeout(this.diskSaveTimer);
+      this.diskSaveTimer = null;
+    }
+    if (this.diskDirty) {
+      void this.flush();
+    }
+  }
+}

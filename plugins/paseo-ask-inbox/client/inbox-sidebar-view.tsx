@@ -13,16 +13,17 @@ import {
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
+import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
+import { localCalendarDayKey } from "../shared/time-buckets";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import {
   buildWorkspaceStatusSummary,
   compareSidebarWorkspaces,
-  createInitialExpandedBuckets,
   formatWorkspaceMetaLine,
   isVisibleSidebarWorkspace,
-  resolveWorkspaceStatusBucket,
-  type ExpandedWorkspaceBuckets,
+  resolveWorkspaceSidebarGroupKey,
+  type DoneWorkspaceTimeGroupKey,
   type WorkspaceStatusBucketKey,
 } from "../shared/workspace-sidebar-groups";
 import { formatHostIssueLabel, formatSyncingHostNotice } from "./cross-host-store";
@@ -32,17 +33,15 @@ import { useCrossHostInbox } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuickInboxPopover } from "./quick-popover";
 import { focusAgentOnHost } from "./rpc-bridge";
+import {
+  attachWebSidebarPrefsLifecycle,
+  toggleDoneTimeGroup,
+  toggleWorkspaceBucket,
+  toggleWorkspacesDrawer,
+  useSidebarWorkspacesPrefs,
+} from "./sidebar-prefs-store";
 import { useRegisterInboxSidebarView } from "./sidebar-view-state";
-
-function groupWorkspaceByStatus(workspace: PluginWorkspaceSnapshot): WorkspaceStatusBucketKey {
-  return resolveWorkspaceStatusBucket(workspace.indicator, workspace.status);
-}
-
-const VISIBLE_WORKSPACES_QUERY = {
-  where: isVisibleSidebarWorkspace,
-  orderBy: compareSidebarWorkspaces,
-  groupBy: groupWorkspaceByStatus,
-} as const;
+import { webSidebarPrefsStorageAdapter } from "./web";
 
 function inboxRowSubtitle(item: InboxItem): string {
   if (item.kind === "report") {
@@ -66,9 +65,6 @@ function inboxDotColor(kind: InboxItem["kind"], colors: PluginTheme["colors"]): 
 
 function bucketDotColor(key: WorkspaceStatusBucketKey, colors: PluginTheme["colors"]): string {
   if (key === "running") return colors.statusSuccess;
-  if (key === "needs_input") return colors.statusWarning;
-  if (key === "failed") return colors.statusDanger;
-  if (key === "attention") return colors.accent;
   return colors.foregroundMuted;
 }
 
@@ -89,6 +85,8 @@ interface WorkspaceStatusRowProps {
   readonly showHost: boolean;
   readonly hostLabel: string | null;
   readonly nowMs: number;
+  readonly nested?: boolean;
+  readonly inPinnedGroup?: boolean;
   readonly theme: PluginTheme;
   readonly onOpen: (ref: WorkspaceRef) => void;
 }
@@ -100,6 +98,8 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
   showHost,
   hostLabel,
   nowMs,
+  nested = false,
+  inPinnedGroup = false,
   theme,
   onOpen,
 }: WorkspaceStatusRowProps) {
@@ -121,16 +121,23 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
     activityIso,
     nowMs,
   });
+  const abnormalStatus =
+    workspace.indicator === "failed" || workspace.status === "failed"
+      ? { color: colors.statusDanger, label: "出错" }
+      : workspace.indicator === "needs_input" || workspace.status === "needs_input"
+        ? { color: colors.statusWarning, label: "待回复" }
+        : null;
+  const showPinnedBadge = Boolean(workspace.pinnedAt) && !inPinnedGroup;
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`打开工作区 ${title}`}
+      accessibilityLabel={`打开工作区 ${title}${abnormalStatus ? `（${abnormalStatus.label}）` : ""}`}
       testID={`inbox-sidebar-workspace-${workspace.id}`}
       onPress={handlePress}
       style={({ pressed }) => ({
         minHeight: compact ? 42 : 34,
-        paddingLeft: 22,
+        paddingLeft: nested ? 28 : 22,
         paddingRight: 8,
         paddingVertical: compact ? 7 : 5,
         borderRadius: 7,
@@ -140,6 +147,16 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        {abnormalStatus ? (
+          <View
+            style={{
+              width: 5,
+              height: 5,
+              borderRadius: 2.5,
+              backgroundColor: abnormalStatus.color,
+            }}
+          />
+        ) : null}
         <Text
           numberOfLines={1}
           style={{
@@ -152,7 +169,18 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
         >
           {title}
         </Text>
-        {workspace.pinnedAt ? (
+        {abnormalStatus ? (
+          <Text
+            style={{
+              color: abnormalStatus.color,
+              fontSize: 10,
+              fontWeight: "600",
+            }}
+          >
+            {abnormalStatus.label}
+          </Text>
+        ) : null}
+        {showPinnedBadge ? (
           <Text
             style={{
               color: colors.foregroundMuted,
@@ -200,18 +228,15 @@ export function createInboxSidebarView(
     const compact = layout.compact;
     const inbox = useCrossHostInbox();
     useDraftStoreVersion();
+    const sidebarPrefs = useSidebarWorkspacesPrefs();
+    const { workspacesOpen, expandedBuckets, collapsedDoneTimeGroups } = sidebarPrefs;
     const { items } = inbox;
     const preview = useInboxPreview(!compact && layout.platform === "web", items);
     const { close: closePreview } = preview;
-    const workspaceGroups = useWorkspaces(VISIBLE_WORKSPACES_QUERY);
-    const agentRefs = useAgents();
-    const hosts = useHosts();
-
-    const [workspacesOpen, setWorkspacesOpen] = useState(false);
-    const [expandedBuckets, setExpandedBuckets] = useState<ExpandedWorkspaceBuckets>(
-      createInitialExpandedBuckets,
-    );
     const [nowMs, setNowMs] = useState(() => Date.now());
+    const dayKey = localCalendarDayKey(nowMs);
+
+    useEffect(() => attachWebSidebarPrefsLifecycle(webSidebarPrefsStorageAdapter), []);
 
     useEffect(() => {
       const timer = setInterval(() => {
@@ -219,6 +244,20 @@ export function createInboxSidebarView(
       }, 60_000);
       return () => clearInterval(timer);
     }, []);
+
+    const workspacesQuery = useMemo(() => {
+      const anchorNowMs = Date.now();
+      return {
+        where: isVisibleSidebarWorkspace,
+        orderBy: compareSidebarWorkspaces,
+        groupBy: (workspace: PluginWorkspaceSnapshot) =>
+          resolveWorkspaceSidebarGroupKey(workspace, anchorNowMs),
+      };
+    }, [dayKey]);
+
+    const workspaceGroups = useWorkspaces(workspacesQuery);
+    const agentRefs = useAgents();
+    const hosts = useHosts();
 
     const summary = useMemo(
       () => buildWorkspaceStatusSummary(workspaceGroups),
@@ -253,8 +292,15 @@ export function createInboxSidebarView(
     );
 
     const handleOpenFullInbox = useCallback(() => {
-      openInboxScreen({ screenId: ASK_INBOX_SCREEN_ID });
-    }, [openInboxScreen]);
+      const targetView = resolveSidebarTargetView({
+        isLoading: inbox.isLoading,
+        pendingCount: items.length,
+      });
+      openInboxScreen({
+        screenId: ASK_INBOX_SCREEN_ID,
+        params: { view: targetView, focusAt: String(Date.now()) },
+      });
+    }, [inbox.isLoading, items.length, openInboxScreen]);
 
     const handleOpenInboxItem = useCallback(
       (item: InboxItem) => {
@@ -295,19 +341,15 @@ export function createInboxSidebarView(
 
     const handleToggleWorkspaces = useCallback(() => {
       closePreview();
-      if (workspacesOpen) {
-        setWorkspacesOpen(false);
-        setExpandedBuckets(createInitialExpandedBuckets());
-      } else {
-        setWorkspacesOpen(true);
-      }
-    }, [closePreview, workspacesOpen]);
+      toggleWorkspacesDrawer();
+    }, [closePreview]);
 
     const handleToggleBucket = useCallback((key: WorkspaceStatusBucketKey) => {
-      setExpandedBuckets((prev) => ({
-        ...prev,
-        [key]: !prev[key],
-      }));
+      toggleWorkspaceBucket(key);
+    }, []);
+
+    const handleToggleDoneTimeGroup = useCallback((key: DoneWorkspaceTimeGroupKey) => {
+      toggleDoneTimeGroup(key);
     }, []);
 
     const handleOpenWorkspace = useCallback(
@@ -330,17 +372,91 @@ export function createInboxSidebarView(
         ? `正在同步 ${inbox.syncingHostLabels.join("、")}…`
         : "正在同步收件箱…";
 
+    const compactEmptyInboxWithOpenWorkspaces = workspacesOpen && count === 0;
+    const emptyOrLoadingState = inbox.isLoading ? (
+      <View style={{ paddingHorizontal: 10, paddingVertical: 10 }}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>{syncingLabel}</Text>
+      </View>
+    ) : (
+      <View
+        testID="inbox-sidebar-empty-state"
+        style={{
+          paddingHorizontal: 10,
+          paddingVertical: 10,
+          gap: 7,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Icon name="CheckCircle2" size={14} color={colors.statusSuccess} />
+          <Text
+            style={{
+              color: colors.foreground,
+              fontSize: 12.5,
+              fontWeight: "600",
+            }}
+          >
+            已全部清空
+          </Text>
+        </View>
+        <Text
+          style={{
+            color: colors.foregroundMuted,
+            fontSize: 11,
+            lineHeight: 16,
+          }}
+        >
+          暂无待回复、审批或未读汇报
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="打开收件箱和历史记录"
+          testID="inbox-sidebar-empty-open-button"
+          onPress={handleOpenFullInbox}
+          style={({ pressed }) => ({
+            alignSelf: "flex-start",
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            paddingHorizontal: 9,
+            paddingVertical: compact ? 7 : 5,
+            borderRadius: 7,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: pressed ? colors.surface2 : "transparent",
+          })}
+        >
+          <Icon name="History" size={12} color={colors.foregroundMuted} />
+          <Text
+            style={{
+              color: colors.foreground,
+              fontSize: 11.5,
+              fontWeight: "500",
+            }}
+          >
+            查看历史记录
+          </Text>
+        </Pressable>
+      </View>
+    );
+
     return (
       <View
         testID="inbox-first-sidebar-view"
         style={{
           flex: 1,
           minHeight: 0,
-          justifyContent: "space-between",
         }}
       >
         <NativeDeviceDraftBridge />
-        <View style={{ flex: 1, minHeight: 0 }}>
+        <View
+          style={
+            !workspacesOpen
+              ? { flex: 1, minHeight: 0 }
+              : compactEmptyInboxWithOpenWorkspaces
+                ? { flexGrow: 0, flexShrink: 0 }
+                : { flexGrow: 0, flexShrink: 1, maxHeight: "46%", minHeight: 0 }
+          }
+        >
           <View
             style={{
               flexDirection: "row",
@@ -485,15 +601,26 @@ export function createInboxSidebarView(
             )
           ) : null}
 
-          <ScrollView
-            testID="inbox-sidebar-items-scroll"
-            style={{ flex: 1, minHeight: 0 }}
-            contentContainerStyle={{
-              paddingHorizontal: 6,
-              paddingBottom: 8,
-              gap: 2,
-            }}
-          >
+          {compactEmptyInboxWithOpenWorkspaces ? (
+            <View
+              testID="inbox-sidebar-items-scroll"
+              style={{
+                paddingHorizontal: 6,
+                paddingBottom: 10,
+              }}
+            >
+              {emptyOrLoadingState}
+            </View>
+          ) : (
+            <ScrollView
+              testID="inbox-sidebar-items-scroll"
+              style={workspacesOpen ? { flexShrink: 1, minHeight: 0 } : { flex: 1, minHeight: 0 }}
+              contentContainerStyle={{
+                paddingHorizontal: 6,
+                paddingBottom: 8,
+                gap: 2,
+              }}
+            >
             {count > 0 ? (
               items.map((item) => {
                 const isPreviewed = preview.target?.fingerprint === item.fingerprint;
@@ -614,84 +741,29 @@ export function createInboxSidebarView(
                   </View>
                 );
               })
-            ) : inbox.isLoading ? (
-              <View style={{ paddingHorizontal: 10, paddingVertical: 14 }}>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-                  {syncingLabel}
-                </Text>
-              </View>
             ) : (
-              <View
-                testID="inbox-sidebar-empty-state"
-                style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 14,
-                  gap: 8,
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <Icon name="CheckCircle2" size={14} color={colors.statusSuccess} />
-                  <Text
-                    style={{
-                      color: colors.foreground,
-                      fontSize: 12.5,
-                      fontWeight: "600",
-                    }}
-                  >
-                    已全部清空
-                  </Text>
-                </View>
-                <Text
-                  style={{
-                    color: colors.foregroundMuted,
-                    fontSize: 11,
-                    lineHeight: 16,
-                  }}
-                >
-                  暂无待回复、审批或未读汇报
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="打开收件箱和历史记录"
-                  testID="inbox-sidebar-empty-open-button"
-                  onPress={handleOpenFullInbox}
-                  style={({ pressed }) => ({
-                    alignSelf: "flex-start",
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 5,
-                    paddingHorizontal: 9,
-                    paddingVertical: compact ? 7 : 5,
-                    borderRadius: 7,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: pressed ? colors.surface2 : "transparent",
-                  })}
-                >
-                  <Icon name="History" size={12} color={colors.foregroundMuted} />
-                  <Text
-                    style={{
-                      color: colors.foreground,
-                      fontSize: 11.5,
-                      fontWeight: "500",
-                    }}
-                  >
-                    打开收件箱 / 历史
-                  </Text>
-                </Pressable>
-              </View>
+              emptyOrLoadingState
             )}
-          </ScrollView>
+            </ScrollView>
+          )}
         </View>
 
         <View
           testID="inbox-sidebar-workspaces-drawer"
-          style={{
-            borderTopWidth: 1,
-            borderTopColor: colors.border,
-            flexShrink: workspacesOpen ? 1 : 0,
-            maxHeight: workspacesOpen ? (count === 0 ? "70%" : "56%") : undefined,
-          }}
+          style={
+            workspacesOpen
+              ? {
+                  borderTopWidth: 1,
+                  borderTopColor: colors.border,
+                  flex: 1,
+                  minHeight: 0,
+                }
+              : {
+                  borderTopWidth: 1,
+                  borderTopColor: colors.border,
+                  flexShrink: 0,
+                }
+          }
         >
           <Pressable
             accessibilityRole="button"
@@ -777,7 +849,7 @@ export function createInboxSidebarView(
           {workspacesOpen ? (
             <ScrollView
               testID="inbox-sidebar-workspaces-body"
-              style={{ flexShrink: 1 }}
+              style={{ flex: 1, minHeight: 0 }}
               contentContainerStyle={{
                 paddingHorizontal: 6,
                 paddingBottom: 8,
@@ -843,7 +915,81 @@ export function createInboxSidebarView(
                     </Pressable>
 
                     {isExpanded ? (
-                      section.items.length > 0 ? (
+                      section.key === "done" && section.timeGroups && section.timeGroups.length > 0 ? (
+                        <View style={{ gap: 4, paddingTop: 2 }}>
+                          {section.timeGroups.map((timeGroup) => {
+                            const timeExpanded = !collapsedDoneTimeGroups[timeGroup.key];
+                            return (
+                              <View key={timeGroup.key} style={{ gap: 1 }}>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`${timeExpanded ? "折叠" : "展开"}已完成中的${timeGroup.label}分组`}
+                                  accessibilityState={{ expanded: timeExpanded }}
+                                  testID={`inbox-sidebar-done-time-${timeGroup.key}`}
+                                  onPress={() => handleToggleDoneTimeGroup(timeGroup.key)}
+                                  style={({ pressed }) => ({
+                                    minHeight: compact ? 28 : 24,
+                                    paddingLeft: 18,
+                                    paddingRight: 8,
+                                    paddingVertical: 3,
+                                    borderRadius: 5,
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 5,
+                                    backgroundColor: pressed ? colors.surface2 : "transparent",
+                                  })}
+                                >
+                                  <Icon
+                                    name={timeExpanded ? "ChevronDown" : "ChevronRight"}
+                                    size={11}
+                                    color={colors.foregroundMuted}
+                                  />
+                                  <Text
+                                    style={{
+                                      flex: 1,
+                                      color: colors.foregroundMuted,
+                                      fontSize: 10.5,
+                                      fontWeight: "600",
+                                    }}
+                                  >
+                                    {timeGroup.label}
+                                  </Text>
+                                  <Text
+                                    testID={`inbox-sidebar-done-time-count-${timeGroup.key}`}
+                                    style={{
+                                      color: colors.foregroundMuted,
+                                      fontSize: 10,
+                                      fontVariant: ["tabular-nums"],
+                                    }}
+                                  >
+                                    {timeGroup.items.length}
+                                  </Text>
+                                </Pressable>
+
+                                {timeExpanded ? (
+                                  <View style={{ gap: 1 }}>
+                                    {timeGroup.items.map((ref) => (
+                                      <WorkspaceStatusRow
+                                        key={ref.key}
+                                        reference={ref}
+                                        activeKey={activeWorkspaceKey}
+                                        compact={compact}
+                                        showHost={isMultiHost}
+                                        hostLabel={hostLabelById.get(ref.hostId) ?? null}
+                                        nowMs={nowMs}
+                                        nested
+                                        inPinnedGroup={timeGroup.key === "pinned"}
+                                        theme={theme}
+                                        onOpen={handleOpenWorkspace}
+                                      />
+                                    ))}
+                                  </View>
+                                ) : null}
+                              </View>
+                            );
+                          })}
+                        </View>
+                      ) : section.items.length > 0 ? (
                         <View style={{ gap: 1 }}>
                           {section.items.map((ref) => (
                             <WorkspaceStatusRow

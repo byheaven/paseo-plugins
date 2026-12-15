@@ -253,6 +253,31 @@ test("Host C hanging connect() never blocks Host A/Host B snapshot refresh, sche
               },
               project: { projectName: "notes", workspaceName: "Nova" },
             },
+            {
+              agent: {
+                id: "hist-agent-delegated",
+                title: "报错交办任务",
+                workspaceId: "wks-2",
+                cwd: "/Users/demo/notes",
+                provider: "codex",
+                labels: {},
+                metadata: {
+                  [HISTORY_METADATA_KEY]: {
+                    kind: "error",
+                    action: "delegated",
+                    handledAt: nowIso,
+                    title: "报错交办任务",
+                    projectKey: "workflow",
+                    projectLabel: "Workspace",
+                    summary: "rate limit",
+                    responsePreview: "已交由 Bot 切模",
+                    isBot: false,
+                    scheduleId: null,
+                  },
+                },
+              },
+              project: { projectName: "notes", workspaceName: "Nova" },
+            },
           ],
           pageInfo: { hasMore: false, nextCursor: null },
         }),
@@ -264,7 +289,8 @@ test("Host C hanging connect() never blocks Host A/Host B snapshot refresh, sche
       { client: fakeM4PaseoClient as never },
     );
     assert.ok(Date.now() - historyStart < 1_000, "history fetch must not block on Host C connect");
-    assert.equal(historyEntries.length, 1);
+    assert.equal(historyEntries.length, 2);
+    assert.ok(historyEntries.some((entry) => entry.action === "delegated"));
     assert.equal(historyEntries[0]?.title, "Nova 每日开工");
 
     // History loading indicator also unblocks as soon as one online host resolves.

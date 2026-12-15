@@ -21,6 +21,16 @@ import {
   classifyInboxError,
 } from "../shared/error-occurrence";
 import {
+  buildHistoryAnswersFromDraft,
+  historyQuestionAnswerSchema,
+  historyQuestionSchema,
+  inferHistoryAnswersFromResponseText,
+  isValidHistoryAction,
+  mergeHostHistoryEntries,
+  trimHistoryPreview,
+  type HistoryLedgerRecord,
+} from "../shared/history";
+import {
   formatQuestionSnapshotMarkdown,
   resolveHistoryDetailFromTimeline,
   type ResolvedHistoryDetail,
@@ -59,6 +69,7 @@ import {
   HISTORY_WINDOW_MS,
   READ_AT_METADATA_KEY,
   type ErrorInboxItem,
+  type HistoryQuestionAnswer,
   type HostIssue,
   type InboxAnswerDraft,
   type InboxHistoryAction,
@@ -66,6 +77,7 @@ import {
   type InboxHistoryMetadataRecord,
   type InboxItem,
   type InboxItemKind,
+  type MetadataJsonValue,
   type NativeQuestionInboxItem,
   type PermissionInboxItem,
   type PrimaryReturnTarget,
@@ -120,12 +132,15 @@ import {
 } from "./native-questions";
 import {
   actOnCardOnHost,
+  appendHistoryOnHost,
   clearScheduleMetaCache,
   ensureHostSubscription,
+  fetchHostHistoryLedger,
   fetchHostScheduleMap,
   handoffErroredAgentOnHost,
   hasHostRpcBundle,
   refreshHostInboxOnServer,
+  removeDismissedHistoryOnHost,
   triggerUnconnectedHostConnects,
   type ClientScheduleMeta,
 } from "./rpc-bridge";
@@ -1326,49 +1341,120 @@ function trimText(value: string, maxLen: number): string {
   return `${cleaned.slice(0, maxLen - 1)}…`;
 }
 
-function buildHistoryRecord(params: {
+function buildHistoryRecords(params: {
   item: InboxItem;
   action: InboxHistoryAction;
+  responseText?: string;
   responsePreview?: string;
   replyAtIso?: string;
-}): Record<string, string | boolean | null> {
-  const summary =
+  answers?: Record<string, HistoryQuestionAnswer>;
+}): {
+  metadataRecord: Record<string, MetadataJsonValue>;
+  ledgerRecord: HistoryLedgerRecord;
+} {
+  const handledAtMs = Date.now();
+  const handledAt = new Date(handledAtMs).toISOString();
+  const title = trimText(params.item.agentTitle, 120);
+  const summary = trimText(
     params.item.kind === "report"
       ? params.item.summary
       : params.item.kind === "permission"
         ? params.item.description || params.item.inputPreview || params.item.requestTitle
         : params.item.kind === "error"
           ? params.item.errorMessage
-          : summarizeQuestionTitle(params.item.questions[0]?.title ?? "已回复");
-  const record: Record<string, string | boolean | null> = {
-    kind: params.item.kind,
-    action: params.action,
-    handledAt: new Date().toISOString(),
-    title: trimText(params.item.agentTitle, 120),
-    projectKey: params.item.projectKey,
-    projectLabel: params.item.projectLabel,
-    summary: trimText(summary, 180),
-    isBot: params.item.isBot,
-    scheduleId: params.item.scheduleId,
-  };
-  if (params.replyAtIso) record.replyAtIso = params.replyAtIso;
-  if (params.responsePreview) record.responsePreview = trimText(params.responsePreview, 320);
+          : summarizeQuestionTitle(params.item.questions[0]?.title ?? "已回复"),
+    180,
+  );
+
+  const responseText = (params.responseText ?? params.responsePreview ?? "").trim();
+  const responsePreview = trimHistoryPreview(params.responsePreview ?? responseText);
+
+  let contextText = "";
+  let askedPromptText = "";
+  let questions: QuestionInboxItem["questions"] | undefined;
+  let answers: Record<string, HistoryQuestionAnswer> | undefined;
+  let cardId: string | undefined;
+
   if (
     params.item.kind === "structured-question" ||
     params.item.kind === "text-question" ||
     params.item.kind === "native-question"
   ) {
-    const snapshot = formatQuestionSnapshotMarkdown(params.item);
-    if (snapshot) record.askedPromptText = snapshot;
+    questions = params.item.questions;
+    contextText = params.item.precedingContext.trim();
+    askedPromptText = formatQuestionSnapshotMarkdown(params.item);
+    if (params.item.kind === "structured-question") {
+      cardId = params.item.cardId;
+    }
+    const resolvedAnswers =
+      params.answers && Object.keys(params.answers).length > 0
+        ? params.answers
+        : responseText
+          ? inferHistoryAnswersFromResponseText(params.item.questions, responseText)
+          : undefined;
+    if (resolvedAnswers && Object.keys(resolvedAnswers).length > 0) {
+      answers = resolvedAnswers;
+    }
   } else if (params.item.kind === "permission") {
     const lines = [`**待审批：${params.item.requestTitle}**`];
     if (params.item.description) lines.push(params.item.description);
     if (params.item.inputPreview) lines.push(`\`\`\`\n${params.item.inputPreview}\n\`\`\``);
-    record.askedPromptText = lines.join("\n\n");
+    askedPromptText = lines.join("\n\n");
   } else if (params.item.kind === "error") {
-    record.askedPromptText = `**执行出错**\n\n${params.item.errorMessage}`;
+    askedPromptText = `**执行出错**\n\n${params.item.errorMessage}`;
+  } else if (params.item.kind === "report") {
+    askedPromptText = params.item.replyText.slice(0, 16_000);
   }
-  return record;
+
+  const metadataRecord: Record<string, MetadataJsonValue> = {
+    kind: params.item.kind,
+    action: params.action,
+    handledAt,
+    title,
+    projectKey: params.item.projectKey,
+    projectLabel: params.item.projectLabel,
+    summary,
+    isBot: params.item.isBot,
+    scheduleId: params.item.scheduleId,
+    ...(params.replyAtIso ? { replyAtIso: params.replyAtIso } : {}),
+    ...(responsePreview ? { responsePreview } : {}),
+    ...(responseText ? { responseText: responseText.slice(0, 4000) } : {}),
+    ...(contextText ? { contextText: contextText.slice(0, 2400) } : {}),
+    ...(askedPromptText ? { askedPromptText } : {}),
+    ...(questions && questions.length > 0
+      ? { questions: questions as unknown as MetadataJsonValue }
+      : {}),
+    ...(answers ? { answers: answers as unknown as MetadataJsonValue } : {}),
+    ...(cardId ? { cardId } : {}),
+  };
+
+  const ledgerRecord: HistoryLedgerRecord = {
+    id: cardId
+      ? `${params.item.agentId}:${cardId}:${params.action}`
+      : `${params.item.agentId}:${handledAtMs}:${params.action}`,
+    agentId: params.item.agentId,
+    workspaceId: params.item.workspaceId,
+    provider: params.item.provider,
+    kind: params.item.kind,
+    action: params.action,
+    handledAtMs,
+    replyAtIso: params.replyAtIso ?? null,
+    title,
+    projectKey: params.item.projectKey,
+    projectLabel: params.item.projectLabel,
+    summary,
+    responsePreview,
+    responseText: responseText.slice(0, 16_000),
+    contextText: contextText.slice(0, 8_000),
+    askedPromptText: askedPromptText.slice(0, 16_000),
+    ...(questions && questions.length > 0 ? { questions } : {}),
+    ...(answers ? { answers } : {}),
+    ...(cardId ? { cardId } : {}),
+    isBot: params.item.isBot,
+    scheduleId: params.item.scheduleId,
+  };
+
+  return { metadataRecord, ledgerRecord };
 }
 
 const VALID_HISTORY_KINDS = new Set<string>([
@@ -1380,29 +1466,38 @@ const VALID_HISTORY_KINDS = new Set<string>([
   "report",
 ]);
 
-const VALID_HISTORY_ACTIONS = new Set<string>([
-  "answered",
-  "dismissed",
-  "annotated",
-  "read",
-  "approved",
-  "denied",
-  "retried",
-  "acknowledged",
-]);
-
 function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const kind = typeof obj.kind === "string" ? obj.kind : "";
   const action = typeof obj.action === "string" ? obj.action : "";
   const handledAt = typeof obj.handledAt === "string" ? obj.handledAt : "";
-  if (!VALID_HISTORY_KINDS.has(kind) || !VALID_HISTORY_ACTIONS.has(action) || !handledAt) {
+  if (!VALID_HISTORY_KINDS.has(kind) || !isValidHistoryAction(action) || !handledAt) {
     return null;
   }
+
+  let questions: InboxHistoryMetadataRecord["questions"];
+  if (Array.isArray(obj.questions)) {
+    const parsedQuestions = obj.questions
+      .map((q) => historyQuestionSchema.safeParse(q))
+      .filter((r) => r.success)
+      .map((r) => r.data);
+    if (parsedQuestions.length > 0) questions = parsedQuestions;
+  }
+
+  let answers: InboxHistoryMetadataRecord["answers"];
+  if (obj.answers && typeof obj.answers === "object" && !Array.isArray(obj.answers)) {
+    const parsedAnswers: Record<string, HistoryQuestionAnswer> = {};
+    for (const [k, v] of Object.entries(obj.answers as Record<string, unknown>)) {
+      const checked = historyQuestionAnswerSchema.safeParse(v);
+      if (checked.success) parsedAnswers[k] = checked.data;
+    }
+    if (Object.keys(parsedAnswers).length > 0) answers = parsedAnswers;
+  }
+
   return {
     kind: kind as InboxItemKind,
-    action: action as InboxHistoryAction,
+    action,
     handledAt,
     ...(typeof obj.replyAtIso === "string" ? { replyAtIso: obj.replyAtIso } : {}),
     title: typeof obj.title === "string" ? obj.title : "",
@@ -1410,7 +1505,12 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
     projectLabel: typeof obj.projectLabel === "string" ? obj.projectLabel : "其他",
     summary: typeof obj.summary === "string" ? obj.summary : "",
     ...(typeof obj.responsePreview === "string" ? { responsePreview: obj.responsePreview } : {}),
+    ...(typeof obj.responseText === "string" ? { responseText: obj.responseText } : {}),
+    ...(typeof obj.contextText === "string" ? { contextText: obj.contextText } : {}),
     ...(typeof obj.askedPromptText === "string" ? { askedPromptText: obj.askedPromptText } : {}),
+    ...(questions ? { questions } : {}),
+    ...(answers ? { answers } : {}),
+    ...(typeof obj.cardId === "string" && obj.cardId.trim() ? { cardId: obj.cardId.trim() } : {}),
     isBot: obj.isBot === true,
     scheduleId: typeof obj.scheduleId === "string" ? obj.scheduleId : null,
   };
@@ -1433,22 +1533,30 @@ export async function fetchHostHistoryEntries(
   options: { client?: PaseoApi | null } = {},
 ): Promise<InboxHistoryEntry[]> {
   const client = options.client !== undefined ? options.client : borrowClient(host.serverId);
-  if (!client) return [];
   const nowMs = Date.now();
   const deadlineMs = nowMs + HISTORY_HOST_TIMEOUT_MS;
-  const [result, scheduleMap] = await withSoftTimeout(
-    Promise.all([
-      client.agents.list({
-        includeBackground: true,
-        filter: { includeArchived: true },
-        sort: [{ key: "updated_at", direction: "desc" }],
-        page: { limit: PAGE_LIMIT },
-      }),
-      fetchHostScheduleMap(host.serverId).catch(() => new Map<string, ClientScheduleMeta>()),
-    ]),
-    HISTORY_HOST_TIMEOUT_MS,
-  );
   const hostDisplay = getKnownHostDisplayLabel(host.serverId, host.label);
+
+  const [ledgerSnapshot, agentListResult, scheduleMap] = await Promise.all([
+    fetchHostHistoryLedger(host.serverId, { rpcTimeoutMs: HISTORY_HOST_TIMEOUT_MS }).catch(
+      () => null,
+    ),
+    client
+      ? withSoftTimeout(
+          client.agents.list({
+            includeBackground: true,
+            filter: { includeArchived: true },
+            sort: [{ key: "updated_at", direction: "desc" }],
+            page: { limit: PAGE_LIMIT },
+          }),
+          HISTORY_HOST_TIMEOUT_MS,
+        ).catch(() => null)
+      : Promise.resolve(null),
+    fetchHostScheduleMap(host.serverId).catch(() => new Map<string, ClientScheduleMeta>()),
+  ]);
+
+  const effectiveHostLabel = ledgerSnapshot?.hostLabel || hostDisplay;
+  const archivedByAgentId = new Map<string, boolean>();
   const rawHistoryRows: Array<{
     entry: InboxHistoryEntry;
     needsTimelineResolve: boolean;
@@ -1459,8 +1567,9 @@ export async function fetchHostHistoryEntries(
     scheduleName?: string;
   }> = [];
 
-  for (const row of result.entries) {
+  for (const row of agentListResult?.entries ?? []) {
     const agent = row.agent;
+    archivedByAgentId.set(agent.id, Boolean(agent.archivedAt));
     if (isHiddenHelperAgent(agent)) continue;
     const meta = getAgentMetadata(agent);
     const record = parseHistoryRecord(meta?.[HISTORY_METADATA_KEY]);
@@ -1499,9 +1608,11 @@ export async function fetchHostHistoryEntries(
       botId,
       scheduleName,
       entry: {
-        id: `${host.serverId}:${agent.id}:${handledAtMs}`,
+        id: record?.cardId
+          ? `${host.serverId}:${agent.id}:${record.cardId}:${record.action}`
+          : `${host.serverId}:${agent.id}:${handledAtMs}`,
         serverId: host.serverId,
-        hostLabel: hostDisplay,
+        hostLabel: effectiveHostLabel,
         agentId: agent.id,
         workspaceId: agent.workspaceId ?? null,
         provider: agent.provider,
@@ -1514,7 +1625,12 @@ export async function fetchHostHistoryEntries(
         projectLabel: record?.projectLabel || fallbackProject.label,
         summary: record?.summary || (readAtIso ? "已标为已读的定时汇报" : ""),
         responsePreview: record?.responsePreview ?? "",
+        responseText: record?.responseText ?? record?.responsePreview ?? "",
+        contextText: record?.contextText ?? "",
         askedPromptText: record?.askedPromptText ?? "",
+        ...(record?.questions ? { questions: record.questions } : {}),
+        ...(record?.answers ? { answers: record.answers } : {}),
+        ...(record?.cardId ? { cardId: record.cardId } : {}),
         isBot: record?.isBot ?? botId !== null,
         scheduleId,
         archived: Boolean(agent.archivedAt),
@@ -1522,76 +1638,111 @@ export async function fetchHostHistoryEntries(
     });
   }
 
-  return runWithConcurrency(
-    rawHistoryRows,
-    TIMELINE_CONCURRENCY,
-    async (itemRow): Promise<InboxHistoryEntry> => {
-      if (!itemRow.needsTimelineResolve) return itemRow.entry;
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 0) return itemRow.entry;
-      try {
-        const tail = await withSoftTimeout(
-          fetchSlimTailTimeline(client.agents.ref(itemRow.agent.id)),
-          remainingMs,
-        );
-        if (!tail) return itemRow.entry;
-        const rows = tail.rows;
-        const firstPrompt = rows.find(
-          (r) =>
-            r.item.type === "user_message" &&
-            typeof r.item.text === "string" &&
-            !isCompactionUserMessage(r.item),
-        )?.item.text;
-        const promptText = typeof firstPrompt === "string" ? firstPrompt : "";
-        let latestAssistant = "";
-        for (let i = rows.length - 1; i >= 0; i--) {
-          const r = rows[i]!;
-          if (
-            r.item.type === "assistant_message" &&
-            typeof r.item.text === "string" &&
-            r.item.text.trim() &&
-            !isSystemEnvelope(r.item.text)
-          ) {
-            latestAssistant = r.item.text;
-            break;
+  const legacyEntries = client
+    ? await runWithConcurrency(
+        rawHistoryRows,
+        TIMELINE_CONCURRENCY,
+        async (itemRow): Promise<InboxHistoryEntry> => {
+          if (!itemRow.needsTimelineResolve) return itemRow.entry;
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) return itemRow.entry;
+          try {
+            const tail = await withSoftTimeout(
+              fetchSlimTailTimeline(client.agents.ref(itemRow.agent.id)),
+              remainingMs,
+            );
+            if (!tail) return itemRow.entry;
+            const rows = tail.rows;
+            const firstPrompt = rows.find(
+              (r) =>
+                r.item.type === "user_message" &&
+                typeof r.item.text === "string" &&
+                !isCompactionUserMessage(r.item),
+            )?.item.text;
+            const promptText = typeof firstPrompt === "string" ? firstPrompt : "";
+            let latestAssistant = "";
+            for (let i = rows.length - 1; i >= 0; i--) {
+              const r = rows[i]!;
+              if (
+                r.item.type === "assistant_message" &&
+                typeof r.item.text === "string" &&
+                r.item.text.trim() &&
+                !isSystemEnvelope(r.item.text)
+              ) {
+                latestAssistant = r.item.text;
+                break;
+              }
+            }
+            const blocks = latestAssistant ? parseReportBlocks(latestAssistant) : [];
+            const title = resolveScheduledDisplayTitle({
+              rawTitle: itemRow.entry.title,
+              scheduleName: itemRow.scheduleName,
+              blocks,
+            });
+            const project = classifyBusinessProject({
+              cwd: itemRow.agent.cwd,
+              projectName: itemRow.projectName,
+              workspaceTitle:
+                itemRow.workspaceName && !isTruncatedPromptTitle(itemRow.workspaceName)
+                  ? itemRow.workspaceName
+                  : null,
+              agentTitle: title,
+              botId: itemRow.botId,
+              promptText,
+              contentPreview: latestAssistant,
+            });
+            const summary =
+              itemRow.entry.summary && itemRow.entry.summary !== "已标为已读的定时汇报"
+                ? itemRow.entry.summary
+                : blocks.length > 0
+                  ? summarizeReport(blocks, latestAssistant)
+                  : itemRow.entry.summary;
+            return {
+              ...itemRow.entry,
+              title,
+              projectKey: project.key,
+              projectLabel: project.label,
+              summary,
+            };
+          } catch {
+            return itemRow.entry;
           }
-        }
-        const blocks = latestAssistant ? parseReportBlocks(latestAssistant) : [];
-        const title = resolveScheduledDisplayTitle({
-          rawTitle: itemRow.entry.title,
-          scheduleName: itemRow.scheduleName,
-          blocks,
-        });
-        const project = classifyBusinessProject({
-          cwd: itemRow.agent.cwd,
-          projectName: itemRow.projectName,
-          workspaceTitle:
-            itemRow.workspaceName && !isTruncatedPromptTitle(itemRow.workspaceName)
-              ? itemRow.workspaceName
-              : null,
-          agentTitle: title,
-          botId: itemRow.botId,
-          promptText,
-          contentPreview: latestAssistant,
-        });
-        const summary =
-          itemRow.entry.summary && itemRow.entry.summary !== "已标为已读的定时汇报"
-            ? itemRow.entry.summary
-            : blocks.length > 0
-              ? summarizeReport(blocks, latestAssistant)
-              : itemRow.entry.summary;
-        return {
-          ...itemRow.entry,
-          title,
-          projectKey: project.key,
-          projectLabel: project.label,
-          summary,
-        };
-      } catch {
-        return itemRow.entry;
-      }
-    },
-  );
+        },
+      )
+    : [];
+
+  const ledgerEntries: InboxHistoryEntry[] = (ledgerSnapshot?.entries ?? []).map((rec) => ({
+    id: `${host.serverId}:${rec.id}`,
+    serverId: host.serverId,
+    hostLabel: effectiveHostLabel,
+    agentId: rec.agentId,
+    workspaceId: rec.workspaceId,
+    provider: rec.provider,
+    kind: rec.kind,
+    action: rec.action,
+    handledAtMs: rec.handledAtMs,
+    replyAtIso: rec.replyAtIso,
+    title: rec.title,
+    projectKey: rec.projectKey,
+    projectLabel: rec.projectLabel,
+    summary: rec.summary,
+    responsePreview: rec.responsePreview || trimHistoryPreview(rec.responseText),
+    responseText: rec.responseText || rec.responsePreview,
+    contextText: rec.contextText,
+    askedPromptText: rec.askedPromptText,
+    ...(rec.questions ? { questions: rec.questions } : {}),
+    ...(rec.answers ? { answers: rec.answers } : {}),
+    ...(rec.cardId ? { cardId: rec.cardId } : {}),
+    isBot: rec.isBot,
+    scheduleId: rec.scheduleId,
+    archived: archivedByAgentId.get(rec.agentId) ?? false,
+  }));
+
+  return mergeHostHistoryEntries({
+    ledgerEntries,
+    legacyEntries,
+    archivedByAgentId,
+  });
 }
 
 export interface InboxHistoryState {
@@ -1667,12 +1818,14 @@ export async function fetchAgentHistoryContent(
   entry: InboxHistoryEntry,
 ): Promise<ResolvedHistoryDetail | null> {
   const fallbackFromSnapshot = (): ResolvedHistoryDetail | null => {
-    if (!entry.askedPromptText) return null;
+    if (!entry.askedPromptText && !(entry.questions && entry.questions.length > 0)) return null;
     return {
       askedText: entry.askedPromptText,
-      userReplyText: entry.responsePreview,
+      userReplyText: entry.responseText || entry.responsePreview,
       followUpText: "",
       matchedOriginal: true,
+      ...(entry.questions ? { recoveredQuestions: entry.questions } : {}),
+      ...(entry.contextText ? { recoveredContext: entry.contextText } : {}),
     };
   };
 
@@ -1699,6 +1852,7 @@ export async function fetchAgentHistoryContent(
     replyAtIso: entry.replyAtIso,
     handledAtMs: entry.handledAtMs,
     askedPromptText: entry.askedPromptText,
+    cardId: entry.cardId,
   };
   let resolved = resolveHistoryDetailFromTimeline(combinedRows, resolveOpts);
   let cursor = firstPage.hasOlder ? firstPage.startCursor : null;
@@ -1798,12 +1952,18 @@ export async function sendInboxAnswer(
     });
     deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
     recordSettledInboxItem(item.serverId, item.fingerprint);
-    const historyRecord = buildHistoryRecord({
+    const nativeResponse = buildNativeResponsePreview(item, draft);
+    const { metadataRecord, ledgerRecord } = buildHistoryRecords({
       item,
       action: "answered",
-      responsePreview: buildNativeResponsePreview(item, draft),
+      responseText: nativeResponse,
+      responsePreview: nativeResponse,
+      answers: buildHistoryAnswersFromDraft(item.questions, draft),
     });
-    await handle.setMetadata({ [HISTORY_METADATA_KEY]: historyRecord }).catch(() => {});
+    await Promise.all([
+      handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
+      appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
+    ]);
     timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
     refreshHostById(item.serverId, true);
     return { status: "sent" };
@@ -1836,13 +1996,18 @@ export async function sendInboxAnswer(
   await handle.send(answerText);
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
-  const historyRecord = buildHistoryRecord({
+  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,
     action: "answered",
+    responseText: answerText,
     responsePreview: answerText,
     replyAtIso: latestReply.repliedAtIso,
+    answers: buildHistoryAnswersFromDraft(item.questions, draft),
   });
-  await handle.setMetadata({ [HISTORY_METADATA_KEY]: historyRecord }).catch(() => {});
+  await Promise.all([
+    handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
+    appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
+  ]);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshHostById(item.serverId, true);
   return { status: "sent" };
@@ -1891,18 +2056,22 @@ export async function sendReportAnnotations(
   await handle.send(outgoing);
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
-  const historyRecord = buildHistoryRecord({
+  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,
     action: "annotated",
+    responseText: outgoing,
     responsePreview: outgoing,
     replyAtIso: item.lastReplyAtIso,
   });
-  await handle
-    .setMetadata({
-      [READ_AT_METADATA_KEY]: item.lastReplyAtIso,
-      [HISTORY_METADATA_KEY]: historyRecord,
-    })
-    .catch(() => {});
+  await Promise.all([
+    handle
+      .setMetadata({
+        [READ_AT_METADATA_KEY]: item.lastReplyAtIso,
+        [HISTORY_METADATA_KEY]: metadataRecord,
+      })
+      .catch(() => {}),
+    appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
+  ]);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshHostById(item.serverId, true);
   return { status: "sent" };
@@ -1930,15 +2099,16 @@ export async function markReportAsRead(
     refreshHostById(item.serverId, true);
     return { status: "stale", message: "该汇报已处理，已从收件箱移除" };
   }
-  const historyRecord = buildHistoryRecord({
+  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,
     action: "read",
     replyAtIso: item.lastReplyAtIso,
   });
   await handle.setMetadata({
     [READ_AT_METADATA_KEY]: item.lastReplyAtIso,
-    [HISTORY_METADATA_KEY]: historyRecord,
+    [HISTORY_METADATA_KEY]: metadataRecord,
   });
+  void appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false);
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
@@ -1979,16 +2149,20 @@ export async function dismissNativeQuestion(item: NativeQuestionInboxItem): Prom
     recordSettledInboxItem(item.serverId, item.fingerprint);
     recordDismissedAgentQuestions(item.serverId, item.agentId, dismissedAtMs);
     const dismissedAtIso = new Date(dismissedAtMs).toISOString();
-    await handle
-      .setMetadata({
-        [QUESTION_DISMISSED_AT_METADATA_KEY]: dismissedAtIso,
-        [HISTORY_METADATA_KEY]: buildHistoryRecord({
-          item,
-          action: "dismissed",
-          replyAtIso: new Date(item.askedAt).toISOString(),
-        }),
-      })
-      .catch(() => {});
+    const { metadataRecord, ledgerRecord } = buildHistoryRecords({
+      item,
+      action: "dismissed",
+      replyAtIso: new Date(item.askedAt).toISOString(),
+    });
+    await Promise.all([
+      handle
+        .setMetadata({
+          [QUESTION_DISMISSED_AT_METADATA_KEY]: dismissedAtIso,
+          [HISTORY_METADATA_KEY]: metadataRecord,
+        })
+        .catch(() => {}),
+      appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
+    ]);
     timelineScanCache.delete(agentSuppressionKey(item.serverId, item.agentId));
     refreshHostById(item.serverId, true);
   } catch (error) {
@@ -2007,14 +2181,16 @@ export async function dismissTextQuestion(item: TextQuestionInboxItem): Promise<
   const previous = suppressAgentQuestions(item.serverId, item.agentId, dismissedAtMs);
   try {
     const handle = client.agents.ref(item.agentId);
+    const { metadataRecord, ledgerRecord } = buildHistoryRecords({
+      item,
+      action: "dismissed",
+      replyAtIso: new Date(item.askedAt).toISOString(),
+    });
     await handle.setMetadata({
       [QUESTION_DISMISSED_AT_METADATA_KEY]: new Date(dismissedAtMs).toISOString(),
-      [HISTORY_METADATA_KEY]: buildHistoryRecord({
-        item,
-        action: "dismissed",
-        replyAtIso: new Date(item.askedAt).toISOString(),
-      }),
+      [HISTORY_METADATA_KEY]: metadataRecord,
     });
+    void appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false);
     deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
     recordSettledInboxItem(item.serverId, item.fingerprint);
     recordDismissedAgentQuestions(item.serverId, item.agentId, dismissedAtMs);
@@ -2042,11 +2218,13 @@ export async function submitInlineAskCardAnswer(params: {
   const answerText = completeAnswerText(cardData.questions, draft, {
     includeOptionLabels: true,
   });
+  const structuredAnswers = buildHistoryAnswersFromDraft(cardData.questions, draft);
   const { status } = await actOnCardOnHost(serverId, {
     agentId,
     cardId: cardData.cardId,
     action: "answer",
     answerText,
+    ...(Object.keys(structuredAnswers).length > 0 ? { answers: structuredAnswers } : {}),
   });
   const cardFp = buildStructuredCardFingerprint(serverId, agentId, cardData.cardId);
   deleteLocalDraft(cardFp, { serverId, skipRemoteSync: true });
@@ -2130,6 +2308,7 @@ export async function restoreDismissedHistoryQuestion(
       [QUESTION_DISMISSED_AT_METADATA_KEY]: null,
       [HISTORY_METADATA_KEY]: null,
     });
+    void removeDismissedHistoryOnHost(entry.serverId, entry.agentId).catch(() => false);
     clearAgentQuestionClientState(entry.serverId, entry.agentId);
     refreshHostById(entry.serverId, true);
     return { status: "restored" };
@@ -2168,15 +2347,20 @@ export async function respondPermissionApproval(
   });
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
-  const historyRecord = buildHistoryRecord({
+  const permResponse =
+    behavior === "allow"
+      ? `允许 · ${item.requestTitle}`
+      : `拒绝 · ${denyReason?.trim() || item.requestTitle}`;
+  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,
     action: behavior === "allow" ? "approved" : "denied",
-    responsePreview:
-      behavior === "allow"
-        ? `允许 · ${item.requestTitle}`
-        : `拒绝 · ${denyReason?.trim() || item.requestTitle}`,
+    responseText: permResponse,
+    responsePreview: permResponse,
   });
-  await handle.setMetadata({ [HISTORY_METADATA_KEY]: historyRecord }).catch(() => {});
+  await Promise.all([
+    handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
+    appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
+  ]);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshHostById(item.serverId, true);
   return { status: "sent" };
@@ -2219,18 +2403,22 @@ export async function retryErroredAgent(
   await handle.send(promptText);
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
-  const historyRecord = buildHistoryRecord({
+  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,
     action: "retried",
+    responseText: promptText,
     responsePreview: promptText,
     replyAtIso: item.occurredAtIso,
   });
-  await handle
-    .setMetadata({
-      [ERROR_ACK_AT_METADATA_KEY]: acknowledgment,
-      [HISTORY_METADATA_KEY]: historyRecord,
-    })
-    .catch(() => {});
+  await Promise.all([
+    handle
+      .setMetadata({
+        [ERROR_ACK_AT_METADATA_KEY]: acknowledgment,
+        [HISTORY_METADATA_KEY]: metadataRecord,
+      })
+      .catch(() => {}),
+    appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
+  ]);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshHostById(item.serverId, true);
   return { status: "sent" };
@@ -2291,15 +2479,16 @@ export async function acknowledgeErrorItem(
     refreshHostById(item.serverId, true);
     return { status: "stale", message: "这条错误已处理或已更新，已从收件箱移除" };
   }
-  const historyRecord = buildHistoryRecord({
+  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,
     action: "acknowledged",
     replyAtIso: item.occurredAtIso,
   });
   await handle.setMetadata({
     [ERROR_ACK_AT_METADATA_KEY]: acknowledgment,
-    [HISTORY_METADATA_KEY]: historyRecord,
+    [HISTORY_METADATA_KEY]: metadataRecord,
   });
+  void appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false);
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
