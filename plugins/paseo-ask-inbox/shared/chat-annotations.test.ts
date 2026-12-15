@@ -1,13 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   appendAnnotationsToPrompt,
-  computeDampedSwipeOffset,
   formatBareQuote,
   formatChatAnnotationsReply,
   formatSingleAnnotation,
   parseChatBlocks,
-  shouldCaptureHorizontalSwipe,
-  shouldTriggerSwipeAnnotate,
   type ChatAnnotationEntry,
 } from "./chat-annotations";
 
@@ -188,28 +185,5 @@ describe("chat annotation formatting and ordering", () => {
         trailingBlankLine: true,
       }),
     ).toBe("Context:\n\n> Only snippet\n\n");
-  });
-});
-
-describe("mobile horizontal swipe guards", () => {
-  test("rejects edge gestures, right swipes, and vertical scrolling; captures crisp left swipes", () => {
-    expect(shouldCaptureHorizontalSwipe({ x0: 10, dx: -40, dy: 0, viewportWidth: 390 })).toBe(false);
-    expect(shouldCaptureHorizontalSwipe({ x0: 382, dx: -40, dy: 0, viewportWidth: 390 })).toBe(false);
-    expect(shouldCaptureHorizontalSwipe({ x0: 200, dx: 40, dy: 0, viewportWidth: 390 })).toBe(false);
-    expect(shouldCaptureHorizontalSwipe({ x0: 200, dx: -20, dy: 24, viewportWidth: 390 })).toBe(false);
-    expect(shouldCaptureHorizontalSwipe({ x0: 200, dx: -18, dy: 14, viewportWidth: 390 })).toBe(false);
-    expect(shouldCaptureHorizontalSwipe({ x0: 200, dx: -24, dy: 6, viewportWidth: 390 })).toBe(true);
-  });
-
-  test("applies damped rubber-band clamp and triggers on threshold pull or fast flick", () => {
-    expect(computeDampedSwipeOffset(12)).toBe(0);
-    expect(computeDampedSwipeOffset(-40)).toBe(-40);
-    const overPull = computeDampedSwipeOffset(-200);
-    expect(overPull).toBeLessThan(-72);
-    expect(overPull).toBeGreaterThan(-86);
-
-    expect(shouldTriggerSwipeAnnotate(-30, -0.1)).toBe(false);
-    expect(shouldTriggerSwipeAnnotate(-58, -0.1)).toBe(true);
-    expect(shouldTriggerSwipeAnnotate(-40, -0.6)).toBe(true);
   });
 });

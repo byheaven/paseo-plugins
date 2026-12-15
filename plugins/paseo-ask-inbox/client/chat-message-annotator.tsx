@@ -8,26 +8,18 @@ import {
 import { Icon, Markdown, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Animated,
-  Dimensions,
-  PanResponder,
   Platform,
   Pressable,
   Text,
   View,
-  type GestureResponderEvent,
   type PointerEvent,
   type TextInputProps,
 } from "react-native";
 import {
   CHAT_ANNOTATION_TRANSFORMER_ID,
-  computeDampedSwipeOffset,
   formatBareQuote,
   formatSingleAnnotation,
   parseChatBlocks,
-  shouldCaptureHorizontalSwipe,
-  shouldTriggerSwipeAnnotate,
-  SWIPE_TRIGGER_DX_PX,
   transformAssistantMessageForAnnotations,
   type ChatAnnotationEntry,
   type ChatAnnotationTimelineData,
@@ -47,6 +39,7 @@ import {
   useChatAnnotationStoreVersion,
   useInlineChatAnnotationsEnabled,
 } from "./chat-annotation-store";
+import { SwipeableProseBlock } from "./chat-annotation-swipe";
 import { typeScale } from "./theme";
 import {
   attachPreserveSelectionMouseDown,
@@ -75,160 +68,10 @@ interface EditorKeyEvent {
   keyCode?: number;
 }
 
-function isTouchResponderEvent(event: GestureResponderEvent): boolean {
-  if (Platform.OS !== "web") return true;
-  const native = event.nativeEvent as unknown as {
-    touches?: ArrayLike<unknown>;
-    changedTouches?: ArrayLike<unknown>;
-    pointerType?: string;
-  };
-  if (native?.pointerType === "touch") return true;
-  return Boolean(
-    (native?.touches && native.touches.length > 0) ||
-      (native?.changedTouches && native.changedTouches.length > 0),
-  );
-}
-
 function compactQuotePreview(text: string, maxLen = 76): string {
   const singleLine = text.replace(/\s+/g, " ").trim();
   if (singleLine.length <= maxLen) return singleLine;
   return `${singleLine.slice(0, maxLen - 1)}…`;
-}
-
-function SwipeableProseBlock({
-  enabled,
-  hasAnnotations,
-  theme,
-  compact,
-  onTrigger,
-  children,
-}: {
-  enabled: boolean;
-  hasAnnotations: boolean;
-  theme: PluginTheme;
-  compact: boolean;
-  onTrigger: () => void;
-  children: ReactNode;
-}) {
-  const translateX = useRef(new Animated.Value(0)).current;
-  const onTriggerRef = useRef(onTrigger);
-  onTriggerRef.current = onTrigger;
-  const enabledRef = useRef(enabled);
-  enabledRef.current = enabled;
-
-  const springBack = useCallback(() => {
-    Animated.spring(translateX, {
-      toValue: 0,
-      useNativeDriver: Platform.OS !== "web",
-      tension: 260,
-      friction: 24,
-    }).start();
-  }, [translateX]);
-
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
-        onMoveShouldSetPanResponder: (event, gestureState) => {
-          if (!enabledRef.current) return false;
-          if (!isTouchResponderEvent(event)) return false;
-          const viewportWidth = Dimensions.get("window").width;
-          return shouldCaptureHorizontalSwipe({
-            x0: gestureState.x0,
-            dx: gestureState.dx,
-            dy: gestureState.dy,
-            viewportWidth,
-          });
-        },
-        onPanResponderTerminationRequest: () => true,
-        onPanResponderMove: (_event, gestureState) => {
-          translateX.setValue(computeDampedSwipeOffset(gestureState.dx));
-        },
-        onPanResponderRelease: (_event, gestureState) => {
-          const triggered = shouldTriggerSwipeAnnotate(gestureState.dx, gestureState.vx);
-          springBack();
-          if (triggered) {
-            onTriggerRef.current();
-          }
-        },
-        onPanResponderTerminate: () => {
-          springBack();
-        },
-      }),
-    [springBack, translateX],
-  );
-
-  if (!enabled) {
-    return <>{children}</>;
-  }
-
-  const colors = theme.colors;
-  const type = typeScale(theme, compact);
-  const revealOpacity = translateX.interpolate({
-    inputRange: [-SWIPE_TRIGGER_DX_PX, -18, 0],
-    outputRange: [1, 0.25, 0],
-    extrapolate: "clamp",
-  });
-  const revealScale = translateX.interpolate({
-    inputRange: [-SWIPE_TRIGGER_DX_PX, -20, 0],
-    outputRange: [1, 0.88, 0.82],
-    extrapolate: "clamp",
-  });
-
-  return (
-    <View style={{ position: "relative", overflow: "hidden", borderRadius: 8 }}>
-      <Animated.View
-        pointerEvents="none"
-        style={{
-          position: "absolute",
-          top: 0,
-          bottom: 0,
-          right: 6,
-          justifyContent: "center",
-          alignItems: "flex-end",
-          opacity: revealOpacity,
-          transform: [{ scale: revealScale }],
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-            paddingHorizontal: 10,
-            paddingVertical: 5,
-            borderRadius: 999,
-            backgroundColor: colors.accent,
-          }}
-        >
-          <Icon
-            name={hasAnnotations ? "Pencil" : "MessageSquarePlus"}
-            size={12}
-            color={colors.accentForeground}
-          />
-          <Text
-            selectable={false}
-            style={{
-              color: colors.accentForeground,
-              fontSize: type.badge,
-              fontWeight: "600",
-            }}
-          >
-            {hasAnnotations ? "编辑" : "批注"}
-          </Text>
-        </View>
-      </Animated.View>
-
-      <Animated.View
-        {...panResponder.panHandlers}
-        style={{
-          transform: [{ translateX }],
-        }}
-      >
-        {children}
-      </Animated.View>
-    </View>
-  );
 }
 
 function InlineAnnotationEditor({
@@ -822,6 +665,8 @@ function AnnotatableBlockRow({
   compact,
   isPointerDragging,
   useTouchInteractions,
+  showTouchAction,
+  setTouchBlock,
   onInsertSingle,
   onSendSingle,
   onInsertBareQuote,
@@ -837,6 +682,8 @@ function AnnotatableBlockRow({
   compact: boolean;
   isPointerDragging: boolean;
   useTouchInteractions: boolean;
+  showTouchAction: boolean;
+  setTouchBlock: (id: string | null) => void;
   onInsertSingle: (entry: ChatAnnotationEntry) => Promise<void>;
   onSendSingle: (entry: ChatAnnotationEntry) => Promise<void>;
   onInsertBareQuote: (entry: ChatAnnotationEntry) => Promise<void>;
@@ -881,6 +728,7 @@ function AnnotatableBlockRow({
   }, [block.kind, prevBlock]);
 
   const openEditorForBlock = useCallback(() => {
+    setTouchBlock(null);
     const selected =
       Platform.OS === "web"
         ? readWebSelectionForBlock(blockRef.current, messageNodeRef.current)
@@ -899,7 +747,7 @@ function AnnotatableBlockRow({
       fullBlockQuoteText: block.quoteText,
       selectedQuote: selected,
     });
-  }, [agentId, block.id, block.index, block.kind, block.quoteText, messageKey, messageNodeRef, messageOrder, serverId]);
+  }, [agentId, block.id, block.index, block.kind, block.quoteText, messageKey, messageNodeRef, messageOrder, serverId, setTouchBlock]);
 
   const handlePointerEnter = (event: PointerEvent) => {
     if (Platform.OS !== "web") return;
@@ -983,7 +831,20 @@ function AnnotatableBlockRow({
       ) : null}
 
       <View style={{ width: "100%", minWidth: 0 }}>
-        <Markdown>{block.markdown}</Markdown>
+        {useTouchInteractions && block.swipeable && !isEditingBlock ? (
+          <SwipeableProseBlock
+            hasAnnotations={hasSavedNote}
+            theme={theme}
+            compact={compact}
+            showAction={showTouchAction}
+            onTap={() => setTouchBlock(showTouchAction ? null : block.id)}
+            onTrigger={openEditorForBlock}
+          >
+            <Markdown>{block.markdown}</Markdown>
+          </SwipeableProseBlock>
+        ) : (
+          <Markdown>{block.markdown}</Markdown>
+        )}
       </View>
 
       {showDesktopHoverButton ? (
@@ -1022,19 +883,7 @@ function AnnotatableBlockRow({
 
   return (
     <View style={{ marginTop: spacingTop }}>
-      {useTouchInteractions && block.swipeable ? (
-        <SwipeableProseBlock
-          enabled={!isEditingBlock}
-          hasAnnotations={hasSavedNote}
-          theme={theme}
-          compact={compact}
-          onTrigger={openEditorForBlock}
-        >
-          {blockInner}
-        </SwipeableProseBlock>
-      ) : (
-        blockInner
-      )}
+      {blockInner}
     </View>
   );
 }
@@ -1052,6 +901,13 @@ export function ChatAnnotatableMessage({
   const paseo = usePaseo();
   const toast = useToast();
   const messageRef = useRef<View>(null);
+  const [touchBlock, setTouchBlock] = useState<string | null>(null);
+  useEffect(() => {
+    if (!touchBlock) return;
+    const timer = setTimeout(() => setTouchBlock(null), 5000);
+    return () => clearTimeout(timer);
+  }, [touchBlock]);
+
   const [isPointerDragging, setIsPointerDragging] = useState(() => isWebPointerDragging());
 
   useEffect(() => {
@@ -1157,6 +1013,8 @@ export function ChatAnnotatableMessage({
           compact={layout.compact}
           isPointerDragging={isPointerDragging}
           useTouchInteractions={useTouchInteractions}
+          showTouchAction={touchBlock === block.id}
+          setTouchBlock={setTouchBlock}
           onInsertSingle={handleInsertSingle}
           onSendSingle={handleSendSingle}
           onInsertBareQuote={handleInsertBareQuote}

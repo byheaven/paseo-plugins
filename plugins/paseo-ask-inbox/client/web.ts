@@ -506,6 +506,10 @@ function isInsideAnnotationChrome(node: unknown): boolean {
   return el.closest(`[${CHAT_ANNOTATION_CHROME_ATTR}="true"]`) !== null;
 }
 
+export function isWebLinkTarget(target: unknown): boolean {
+  return Platform.OS === "web" && Boolean(asDomElement(target)?.closest?.('a, [role="link"]'));
+}
+
 export function markAnnotationChromeElement(node: unknown): void {
   if (Platform.OS !== "web") return;
   const el = asDomElement(node);
