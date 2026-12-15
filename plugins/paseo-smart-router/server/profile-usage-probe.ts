@@ -43,7 +43,28 @@ const AGY_USAGE_PROBE_SETTINGS = JSON.stringify({
 });
 // Known Antigravity CLI file-backed OAuth credential names (agy 1.5.x).
 const AGY_OAUTH_TOKEN_FILE_RE = /^antigravity-oauth-token(?:-[a-z0-9._-]+)?$/i;
-const AGY_CONFLICTING_AUTH_ENV_KEYS = [
+export const CODEX_STRIP_AUTH_ENV_KEYS = [
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "OPENAI_ACCESS_TOKEN",
+  "CODEX_API_KEY",
+  "CODEX_ACCESS_TOKEN",
+  "CHATGPT_ACCESS_TOKEN",
+] as const;
+
+export const CLAUDE_STRIP_AUTH_ENV_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+  "CLAUDE_CODE_OAUTH_SCOPES",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+] as const;
+
+export const AGY_CONFLICTING_AUTH_ENV_KEYS = [
   "AGY_ADC_AUTH",
   "GOOGLE_APPLICATION_CREDENTIALS",
   "CLOUDSDK_CONFIG",
@@ -119,7 +140,7 @@ async function writeFileAtomicExclusive(
   }
 }
 
-function buildToolEnv(
+export function buildToolEnv(
   extra?: Record<string, string>,
   stripKeys?: readonly string[],
 ): Record<string, string> {
@@ -142,14 +163,14 @@ function buildToolEnv(
   return env;
 }
 
-function normalizePathKey(absPath: string): string {
+export function normalizePathKey(absPath: string): string {
   const normalized = resolve(absPath).replace(/[\\/]+$/u, "");
   return process.platform === "darwin" || process.platform === "win32"
     ? normalized.toLowerCase()
     : normalized;
 }
 
-async function resolveCanonicalPathKey(absPath: string): Promise<string> {
+export async function resolveCanonicalPathKey(absPath: string): Promise<string> {
   try {
     return normalizePathKey(await realpath(absPath));
   } catch {
@@ -164,6 +185,42 @@ async function isSameInode(pathA: string, pathB: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function verifyExistingPrivateDirNoSymlink(
+  targetDir: string,
+  homeOverride?: string,
+): Promise<boolean> {
+  const home = resolve(homeOverride ?? homedir());
+  const abs = resolve(targetDir);
+  const rel = relative(home, abs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return false;
+  const segments = rel.split(sep).filter(Boolean);
+  const topSegment = segments[0] ?? "";
+  if (FORBIDDEN_ISOLATED_DIR_NAMES.has(topSegment.toLowerCase())) return false;
+  const topAbs = join(home, topSegment);
+  for (const forbidden of FORBIDDEN_ISOLATED_DIR_NAMES) {
+    if (await isSameInode(topAbs, join(home, forbidden))) return false;
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  let cur = home;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    const isFinal = i === segments.length - 1;
+    cur = join(cur, seg);
+    try {
+      const st = await lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      if (uid !== null && st.uid !== uid) return false;
+      if (process.platform !== "win32" && isFinal && (st.mode & 0o077) !== 0) return false;
+    } catch {
+      return false;
+    }
+  }
+  const realHome = await realpath(home).catch(() => home);
+  const realAbs = await realpath(abs).catch(() => abs);
+  const realRel = relative(realHome, realAbs);
+  return Boolean(realRel) && !realRel.startsWith("..") && !isAbsolute(realRel);
 }
 
 async function ensurePrivateDirNoSymlink(targetDir: string, homeRoot: string): Promise<void> {
@@ -341,7 +398,17 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
-async function inspectCodexIsolatedHome(isolatedHome: string): Promise<{
+async function readRegularNonSymlinkFile(filePath: string): Promise<string | null> {
+  try {
+    const st = await lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    return await readFile(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+export async function inspectCodexIsolatedHome(isolatedHome: string): Promise<{
   authStatus: ProviderRuntimeMeta["authStatus"];
   hasApiKey: boolean;
   baseUrlHost: string | null;
@@ -350,35 +417,36 @@ async function inspectCodexIsolatedHome(isolatedHome: string): Promise<{
   let hasApiKey = false;
   let baseUrlHost: string | null = null;
 
-  try {
-    const rawAuth = await readFile(join(isolatedHome, "auth.json"), "utf8");
-    const parsed = JSON.parse(rawAuth) as Record<string, unknown>;
-    if (typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim().length > 0) {
-      authStatus = "authenticated";
-      hasApiKey = true;
-    } else if (
-      (parsed.tokens && typeof parsed.tokens === "object") ||
-      (typeof parsed.access_token === "string" && parsed.access_token.trim().length > 0)
-    ) {
-      authStatus = "authenticated";
+  const rawAuth = await readRegularNonSymlinkFile(join(isolatedHome, "auth.json"));
+  if (rawAuth !== null) {
+    try {
+      const parsed = JSON.parse(rawAuth) as Record<string, unknown>;
+      if (typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim().length > 0) {
+        authStatus = "authenticated";
+        hasApiKey = true;
+      } else if (
+        (parsed.tokens && typeof parsed.tokens === "object") ||
+        (typeof parsed.access_token === "string" && parsed.access_token.trim().length > 0)
+      ) {
+        authStatus = "authenticated";
+      }
+    } catch {
+      authStatus = "unauthenticated";
     }
-  } catch {
-    authStatus = "unauthenticated";
   }
 
-  try {
-    const rawToml = await readFile(join(isolatedHome, "config.toml"), "utf8");
+  const rawToml = await readRegularNonSymlinkFile(join(isolatedHome, "config.toml"));
+  if (rawToml !== null) {
     const match = rawToml.match(/^\s*base_url\s*=\s*"([^"]+)"/m);
     if (match?.[1]) {
       baseUrlHost = extractUrlHost(match[1]);
     }
-  } catch {
   }
 
   return { authStatus, hasApiKey, baseUrlHost };
 }
 
-async function inspectClaudeIsolatedHome(isolatedHome: string): Promise<{
+export async function inspectClaudeIsolatedHome(isolatedHome: string): Promise<{
   authStatus: ProviderRuntimeMeta["authStatus"];
   hasApiKey: boolean;
   baseUrlHost: string | null;
@@ -387,34 +455,73 @@ async function inspectClaudeIsolatedHome(isolatedHome: string): Promise<{
   let baseUrlHost: string | null = null;
   let hasSettingsAuth = false;
 
-  try {
-    const rawSettings = await readFile(join(isolatedHome, "settings.json"), "utf8");
-    const parsed = JSON.parse(rawSettings) as { env?: Record<string, unknown> };
-    const env = parsed?.env;
-    if (env && typeof env === "object") {
-      if (typeof env.ANTHROPIC_API_KEY === "string" && env.ANTHROPIC_API_KEY.trim().length > 0) {
-        hasApiKey = true;
-        hasSettingsAuth = true;
+  const rawSettings = await readRegularNonSymlinkFile(join(isolatedHome, "settings.json"));
+  if (rawSettings !== null) {
+    try {
+      const parsed = JSON.parse(rawSettings) as { env?: Record<string, unknown> };
+      const env = parsed?.env;
+      if (env && typeof env === "object") {
+        if (typeof env.ANTHROPIC_API_KEY === "string" && env.ANTHROPIC_API_KEY.trim().length > 0) {
+          hasApiKey = true;
+          hasSettingsAuth = true;
+        }
+        if (typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.trim().length > 0) {
+          baseUrlHost = extractUrlHost(env.ANTHROPIC_BASE_URL);
+        }
       }
-      if (typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.trim().length > 0) {
-        baseUrlHost = extractUrlHost(env.ANTHROPIC_BASE_URL);
-      }
+    } catch {
     }
-  } catch {
   }
 
   if (hasSettingsAuth) {
     return { authStatus: "authenticated", hasApiKey, baseUrlHost };
   }
 
-  const hasCreds =
-    (await fileExists(join(isolatedHome, ".credentials.json"))) ||
-    (await fileExists(join(isolatedHome, ".claude.json")));
+  // Never treat `.claude.json` alone as proof of authentication (failed logins still create it).
+  // Require a regular non-symlink `.credentials.json` with valid JSON; macOS Keychain-backed
+  // logins without `.credentials.json` stay `unknown` until verified by `claude auth status`.
+  const rawCreds = await readRegularNonSymlinkFile(join(isolatedHome, ".credentials.json"));
+  if (rawCreds !== null && rawCreds.trim().length > 2) {
+    try {
+      const parsed = JSON.parse(rawCreds);
+      if (parsed && typeof parsed === "object") {
+        return { authStatus: "authenticated", hasApiKey: false, baseUrlHost };
+      }
+    } catch {
+    }
+  }
   return {
-    authStatus: hasCreds ? "authenticated" : "unauthenticated",
+    authStatus: "unauthenticated",
     hasApiKey: false,
     baseUrlHost,
   };
+}
+
+export async function probeIsolatedClaudeAuth(
+  claudeConfigDir: string,
+  signal?: AbortSignal,
+): Promise<{ authenticated: boolean; accountLabel: string | null }> {
+  if (signal?.aborted) return { authenticated: false, accountLabel: null };
+  try {
+    const res = await execCommand("claude", ["auth", "status", "--json"], {
+      cwd: claudeConfigDir,
+      timeout: 8_000,
+      signal,
+      env: buildToolEnv(
+        { CLAUDE_CONFIG_DIR: claudeConfigDir, NO_COLOR: "1" },
+        CLAUDE_STRIP_AUTH_ENV_KEYS,
+      ),
+    });
+    const parsed = JSON.parse(res.stdout.trim() || "{}") as Record<string, unknown>;
+    if (parsed.loggedIn === true) {
+      const email =
+        typeof parsed.email === "string" && parsed.email.trim() ? parsed.email.trim() : null;
+      return { authenticated: true, accountLabel: email };
+    }
+    return { authenticated: false, accountLabel: null };
+  } catch {
+    return { authenticated: false, accountLabel: null };
+  }
 }
 
 export function extractAntigravityIsolatedHome(
@@ -598,15 +705,20 @@ export async function readHostProviderMetaResult(): Promise<HostProviderMetaResu
       (typeof env.OPENAI_BASE_URL === "string" ? env.OPENAI_BASE_URL : undefined) ??
         (typeof env.ANTHROPIC_BASE_URL === "string" ? env.ANTHROPIC_BASE_URL : undefined),
     );
-    const isolatedHomeRaw =
-      (typeof env.CODEX_HOME === "string" ? env.CODEX_HOME : undefined) ??
-      (typeof env.CLAUDE_CONFIG_DIR === "string" ? env.CLAUDE_CONFIG_DIR : undefined);
-    const agyIsolatedHome =
-      baseFamily === "better-paseo-antigravity"
-        ? extractAntigravityIsolatedHome(entry.command, env)
-        : null;
-    const isolatedHomePath =
-      agyIsolatedHome ?? (isolatedHomeRaw ? expandHomePath(isolatedHomeRaw) : null);
+    let agyIsolatedHome: string | null = null;
+    let isolatedHomePath: string | null = null;
+    if (baseFamily === "codex") {
+      if (typeof env.CODEX_HOME === "string" && env.CODEX_HOME.trim()) {
+        isolatedHomePath = expandHomePath(env.CODEX_HOME);
+      }
+    } else if (baseFamily === "claude") {
+      if (typeof env.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim()) {
+        isolatedHomePath = expandHomePath(env.CLAUDE_CONFIG_DIR);
+      }
+    } else if (baseFamily === "better-paseo-antigravity") {
+      agyIsolatedHome = extractAntigravityIsolatedHome(entry.command, env);
+      isolatedHomePath = agyIsolatedHome;
+    }
     const isCustomProfile = Boolean(extendsProvider) || !RESERVED_PROVIDER_IDS.has(id);
     const label =
       typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : id;
@@ -711,9 +823,22 @@ function parseCodexRateLimitWindow(
 export async function probeIsolatedCodexProfile(
   providerId: string,
   codexHome: string,
+  signal?: AbortSignal,
 ): Promise<NormalizedUsageReport> {
+  if (signal?.aborted) {
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unknown",
+      windows: [],
+      balances: [],
+    };
+  }
   const authPath = join(codexHome, "auth.json");
-  if (!(await fileExists(authPath))) {
+  const authStat = await lstat(authPath).catch(() => null);
+  if (!authStat || authStat.isSymbolicLink() || !authStat.isFile()) {
     return {
       sourceId: providerId,
       status: "unavailable",
@@ -727,7 +852,7 @@ export async function probeIsolatedCodexProfile(
 
   return new Promise<NormalizedUsageReport>((resolveProbe) => {
     const child = spawn("codex", ["app-server", "--stdio"], {
-      env: buildToolEnv({ CODEX_HOME: codexHome }),
+      env: buildToolEnv({ CODEX_HOME: codexHome }, CODEX_STRIP_AUTH_ENV_KEYS),
       stdio: ["pipe", "pipe", "ignore"],
     });
 
@@ -763,13 +888,34 @@ export async function probeIsolatedCodexProfile(
       }
     };
 
+    const onAbort = () => {
+      finish({
+        sourceId: providerId,
+        status: "unavailable",
+        planLabel: null,
+        accountLabel: null,
+        authStatus: "unknown",
+        windows: [],
+        balances: [],
+      });
+    };
+
     const finish = (report: NormalizedUsageReport) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       cleanupChild();
       resolveProbe(report);
     };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       finish({
@@ -1114,11 +1260,23 @@ export function parseAntigravityUsagePayload(
 export async function probeIsolatedAntigravityProfile(
   providerId: string,
   accountDir: string,
+  signal?: AbortSignal,
 ): Promise<NormalizedUsageReport> {
+  if (signal?.aborted) {
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unknown",
+      windows: [],
+      balances: [],
+    };
+  }
   // Never invoke `agy` unless an actual isolated OAuth token file exists inside a verified
   // non-symlink `<accountDir>/.gemini/antigravity-cli`; prevents falling back to Keychain or ~/.gemini.
   const inspected = await inspectAntigravityIsolatedHome(accountDir);
-  if (!inspected.hasIsolatedCredentials) {
+  if (!inspected.hasIsolatedCredentials || signal?.aborted) {
     return {
       sourceId: providerId,
       status: "unavailable",
@@ -1147,12 +1305,14 @@ export async function probeIsolatedAntigravityProfile(
         {
           cwd: accountDir,
           timeout: AGY_PROBE_TIMEOUT_MS,
+          signal,
           env: isolatedEnv,
         },
       ),
       execCommand("agy", ["login", "--status"], {
         cwd: accountDir,
         timeout: 6_000,
+        signal,
         env: isolatedEnv,
       }),
     ]);

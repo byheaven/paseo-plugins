@@ -5,6 +5,10 @@ import { z } from "zod";
 import { isHiddenHelperAgent } from "./shared/agent-helpers";
 import { RECOVERY_CLAIM_METADATA_KEY } from "./shared/route-metadata";
 import {
+  accountLoginCancelRpc,
+  accountLoginStartRpc,
+  accountLoginStatusRpc,
+  accountLoginSubmitRpc,
   autoResumeEventsSub,
   cancelAutoResumeRpc,
   cancelErrorRetryRpc,
@@ -24,6 +28,7 @@ import {
   smartRouterSettings,
   type SmartRouterConfig,
 } from "./shared/settings";
+import { AccountLoginManager } from "./server/account-login";
 import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
@@ -65,6 +70,22 @@ export default function contribute(server: PluginServerContext) {
   const cooldownStore = new CooldownStore();
   const clusterHealth = new ClusterHealthCollector();
   const decisionLog = new DecisionLogStore();
+  const accountLogin = new AccountLoginManager({
+    onLoginSucceeded: () => {
+      usageCache.invalidateHostProviders();
+      clusterHealth.invalidate();
+      const api = lastPaseo;
+      if (api) {
+        void usageCache
+          .getHostProviders(api)
+          .catch(() => {})
+          .then(() => usageCache.refreshUsage(api, { forceRefresh: true }).catch(() => {}))
+          .finally(() => syncCatalogIfChanged());
+      } else {
+        syncCatalogIfChanged();
+      }
+    },
+  });
   const reporter = createFailureReporter(server);
   const switchAgentProviderTool = createSwitchAgentProviderTool();
   const clusterRoutingTool = createClusterRoutingTool({
@@ -305,6 +326,26 @@ export default function contribute(server: PluginServerContext) {
     return result;
   });
 
+  server.handle(accountLoginStartRpc, async (input, { paseo }) => {
+    bindPaseo(paseo);
+    return accountLogin.start(input.providerId);
+  });
+
+  server.handle(accountLoginStatusRpc, async (input, { paseo }) => {
+    bindPaseo(paseo);
+    return accountLogin.getStatus(input.sessionId);
+  });
+
+  server.handle(accountLoginSubmitRpc, async (input, { paseo }) => {
+    bindPaseo(paseo);
+    return accountLogin.submit(input.sessionId, input.code);
+  });
+
+  server.handle(accountLoginCancelRpc, async (input, { paseo }) => {
+    bindPaseo(paseo);
+    return accountLogin.cancel(input.sessionId);
+  });
+
   server.handle(routerDecisionsRpc, async (input) => ({
     decisions: await decisionLog.list(input.limit ?? 30),
   }));
@@ -489,6 +530,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     disposed = true;
+    accountLogin.dispose();
     stopCooldownSub();
     stopUsageSub();
     stopSettings();
