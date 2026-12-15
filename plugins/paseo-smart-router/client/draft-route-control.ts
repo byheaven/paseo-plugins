@@ -155,6 +155,7 @@ function compactQuota(summary: string | null): string | null {
   if (!summary) return null;
   return summary
     .replace(/\s*\/\s*/g, "/")
+    .replace(/周余\s*/g, "周")
     .replace(/\b5h\s*余\s*/g, "5h ")
     .replace(/(\d+(?:\.\d+)?)\s+天/g, "$1天")
     .replace(/(\d+(?:\.\d+)?)\s+小时/g, "$1h")
@@ -190,7 +191,7 @@ function autoChoice(
     return {
       value: AUTO_VALUE,
       label: `恢复自动（${model}）`,
-      description: ["取消本次改用", reasonLabel(winner.reason), headroom].filter(Boolean).join(" · "),
+      description: [reasonLabel(winner.reason), headroom].filter(Boolean).join(" · "),
       intent: { kind: "auto" },
     };
   }
@@ -292,7 +293,7 @@ function pendingView(
   if (override) {
     choices.push({
       value: PINNED_VALUE,
-      label: `本次改用 ${override.model}`,
+      label: `改用 ${override.model}`,
       description,
       intent: { kind: "keep" },
     });
@@ -351,7 +352,7 @@ export function resolveDraftRouteControl(input: {
   if (pinnedHere && honoredIndex === null) {
     choices.push({
       value: PINNED_VALUE,
-      label: `本次改用 ${modelLabel(providers, pinnedHere.provider, pinnedHere.model)}（已失效）`,
+      label: `改用 ${modelLabel(providers, pinnedHere.provider, pinnedHere.model)}（已失效）`,
       description: "该候选当前不可用，发送时将回退为自动选择",
       intent: { kind: "keep" },
     });
@@ -360,7 +361,7 @@ export function resolveDraftRouteControl(input: {
     const { candidate, index } = entry;
     choices.push({
       value: candidateValue(index),
-      label: `本次改用 ${entry.label}`,
+      label: `改用 ${entry.label}`,
       description: [
         TIER_LABEL[candidate.tier],
         candidateStatus(candidate),
