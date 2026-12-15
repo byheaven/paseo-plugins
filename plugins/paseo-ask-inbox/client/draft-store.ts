@@ -273,7 +273,9 @@ function applyCacheMerge(store: DraftStoreState, cache: DeviceDraftsCache): bool
       nextView.paneMode !== store.viewState.paneMode ||
       nextView.viewMode !== store.viewState.viewMode ||
       nextView.groupMode !== store.viewState.groupMode ||
-      nextView.typeFilter !== store.viewState.typeFilter
+      nextView.typeFilter !== store.viewState.typeFilter ||
+      nextView.historyGroupMode !== store.viewState.historyGroupMode ||
+      nextView.historyTypeFilter !== store.viewState.historyTypeFilter
     ) {
       store.viewState = { ...nextView };
       changed = true;
@@ -374,6 +376,14 @@ export function setInboxViewState(patch: Partial<InboxViewState>): void {
     viewMode: patch.viewMode !== undefined ? patch.viewMode : store.viewState.viewMode,
     groupMode: patch.groupMode !== undefined ? patch.groupMode : store.viewState.groupMode,
     typeFilter: patch.typeFilter !== undefined ? patch.typeFilter : store.viewState.typeFilter,
+    historyGroupMode:
+      patch.historyGroupMode !== undefined
+        ? patch.historyGroupMode
+        : store.viewState.historyGroupMode,
+    historyTypeFilter:
+      patch.historyTypeFilter !== undefined
+        ? patch.historyTypeFilter
+        : store.viewState.historyTypeFilter,
   };
   store.viewStateTouchedInSession = true;
   if (
@@ -381,7 +391,9 @@ export function setInboxViewState(patch: Partial<InboxViewState>): void {
     next.paneMode === store.viewState.paneMode &&
     next.viewMode === store.viewState.viewMode &&
     next.groupMode === store.viewState.groupMode &&
-    next.typeFilter === store.viewState.typeFilter
+    next.typeFilter === store.viewState.typeFilter &&
+    next.historyGroupMode === store.viewState.historyGroupMode &&
+    next.historyTypeFilter === store.viewState.historyTypeFilter
   ) {
     return;
   }

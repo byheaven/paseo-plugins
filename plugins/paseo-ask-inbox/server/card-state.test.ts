@@ -11,9 +11,11 @@ import { HISTORY_METADATA_KEY } from "../shared/types.ts";
 import {
   actOnAskCard,
   reconcileTurn,
+  registerAskCard,
   restorePendingCards,
   shouldClearStoredErrorOnTurn,
 } from "./card-state.ts";
+import type { HistoryLedgerRecord } from "../shared/history.ts";
 
 interface StubTimelineRow {
   seqStart: number;
@@ -52,6 +54,18 @@ function createHarness(records: StubAgent[]) {
         return {
           async refresh() {
             return { agent: record };
+          },
+          async send(text: string, options?: { messageId?: string }) {
+            record.entries.push({
+              seqStart: record.entries.length + 1,
+              turnId: `t-send-${record.entries.length + 1}`,
+              timestamp: new Date().toISOString(),
+              item: {
+                type: "user_message",
+                text,
+                ...(options?.messageId ? { clientMessageId: options.messageId } : {}),
+              },
+            });
           },
           async setMetadata(patch: Record<string, unknown>) {
             for (const [key, value] of Object.entries(patch)) {
@@ -605,4 +619,146 @@ test("plugin and manual /compact turns do not settle pending ask cards, block re
   );
   assert.deepEqual(settled, ["ask-compact-1"]);
   assert.equal(agents.get(agent.id)?.metadata[PENDING_CARD_METADATA_KEY], undefined);
+});
+
+test("multi-round structured cards on the same agent emit distinct history ledger records with full questions and structured answers", async () => {
+  const agent: StubAgent = {
+    id: "agent-multi-round",
+    status: "idle",
+    archivedAt: null,
+    metadata: {},
+    entries: [
+      {
+        seqStart: 1,
+        turnId: "t-1",
+        timestamp: "2026-12-14T10:00:00.000Z",
+        item: { type: "assistant_message", text: "第一轮分析" },
+      },
+    ],
+  };
+
+  const { paseo } = createHarness([agent]);
+  const recorded: HistoryLedgerRecord[] = [];
+  const reopenedCalls: Array<{ agentId: string; cardId?: string }> = [];
+  const callbacks = {
+    onHistoryRecorded: (rec: HistoryLedgerRecord) => recorded.push(rec),
+    onHistoryDismissedReopened: (agentId: string, cardId?: string) =>
+      reopenedCalls.push({ agentId, cardId }),
+  };
+
+  await registerAskCard(
+    paseo as never,
+    agent.id,
+    {
+      cardId: "card-round-1",
+      createdAt: "2026-12-14T10:00:01.000Z",
+      context: "第一轮背景",
+      questions: [
+        {
+          id: "q-1",
+          number: 1,
+          title: "第一轮路线？",
+          multiSelect: false,
+          allowCustom: true,
+          options: [
+            { letter: "A", label: "彻底升级", description: "包含历史账本", recommended: true },
+            { letter: "B", label: "局部补丁", description: "仅改样式", recommended: false },
+          ],
+        },
+      ],
+      status: "pending",
+    },
+    callbacks,
+  );
+
+  const ans1 = await actOnAskCard(
+    {
+      action: "answer",
+      agentId: agent.id,
+      cardId: "card-round-1",
+      answerText: "A. 彻底升级",
+      answers: { "q-1": { letters: ["A"], customText: "" } },
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(ans1.status, "answered");
+
+  await registerAskCard(
+    paseo as never,
+    agent.id,
+    {
+      cardId: "card-round-2",
+      createdAt: "2026-12-14T10:05:00.000Z",
+      context: "第二轮背景",
+      questions: [
+        {
+          id: "q-2",
+          number: 1,
+          title: "第二轮分组方式？",
+          multiSelect: false,
+          allowCustom: true,
+          options: [
+            { letter: "A", label: "按时间", recommended: true },
+            { letter: "B", label: "按项目", recommended: false },
+          ],
+        },
+      ],
+      status: "pending",
+    },
+    callbacks,
+  );
+
+  const ans2 = await actOnAskCard(
+    {
+      action: "answer",
+      agentId: agent.id,
+      cardId: "card-round-2",
+      answerText: "B. 按项目",
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(ans2.status, "answered");
+
+  assert.equal(recorded.length, 2);
+  assert.equal(recorded[0]!.id, "agent-multi-round:card-round-1:answered");
+  assert.equal(recorded[0]!.questions?.[0]!.options.length, 2);
+  assert.deepEqual(recorded[0]!.answers?.["q-1"], { letters: ["A"], customText: "" });
+  assert.equal(recorded[1]!.id, "agent-multi-round:card-round-2:answered");
+  assert.equal(recorded[1]!.questions?.[0]!.options.length, 2);
+  assert.deepEqual(recorded[1]!.answers?.["q-2"], { letters: ["B"], customText: "" });
+
+  await registerAskCard(
+    paseo as never,
+    agent.id,
+    {
+      cardId: "card-round-3",
+      createdAt: "2026-12-14T10:10:00.000Z",
+      questions: [
+        {
+          id: "q-3",
+          number: 1,
+          title: "第三轮忽略再恢复？",
+          multiSelect: false,
+          allowCustom: true,
+          options: [{ letter: "A", label: "是", recommended: true }],
+        },
+      ],
+      status: "pending",
+    },
+    callbacks,
+  );
+
+  await actOnAskCard(
+    { action: "dismiss", agentId: agent.id, cardId: "card-round-3" },
+    paseo as never,
+    callbacks,
+  );
+  await actOnAskCard(
+    { action: "reopen", agentId: agent.id, cardId: "card-round-3" },
+    paseo as never,
+    callbacks,
+  );
+  assert.deepEqual(reopenedCalls, [{ agentId: agent.id, cardId: "card-round-3" }]);
 });

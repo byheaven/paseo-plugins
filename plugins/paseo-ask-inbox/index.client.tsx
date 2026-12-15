@@ -28,7 +28,10 @@ export default function contribute(client: PluginClientContext) {
   });
 
   const AskInboxSettingsScreen = createAskInboxSettings(() =>
-    client.openScreen({ screenId: ASK_INBOX_SCREEN_ID }),
+    client.openScreen({
+      screenId: ASK_INBOX_SCREEN_ID,
+      params: { view: "auto", focusAt: String(Date.now()) },
+    }),
   );
   const removeSettings = client.addSettingsScreen({
     id: "ask-inbox",
@@ -48,8 +51,8 @@ export default function contribute(client: PluginClientContext) {
     typeof client.addSidebarView === "function"
       ? client.addSidebarView({
           id: ASK_INBOX_SIDEBAR_VIEW_ID,
-          title: "收件箱优先（Workspaces 默认折叠）",
-          description: "全高跨主机收件箱，Workspaces 默认折叠，点开默认只展开运行中。",
+          title: "收件箱优先",
+          description: "全高跨主机收件箱，底部 Workspaces 默认仅展开运行中，并记住折叠状态。",
           Component: InboxSidebarView,
         })
       : () => {};
@@ -63,7 +66,10 @@ export default function contribute(client: PluginClientContext) {
         icon: "Inbox",
         context: "global",
         run({ openScreen }) {
-          openScreen({ screenId: ASK_INBOX_SCREEN_ID });
+          openScreen({
+            screenId: ASK_INBOX_SCREEN_ID,
+            params: { view: "auto", focusAt: String(Date.now()) },
+          });
         },
       }),
       client.addAction({
@@ -128,7 +134,10 @@ export default function contribute(client: PluginClientContext) {
         icon: "Inbox",
         context: "global",
         onSelect({ openScreen }) {
-          openScreen({ screenId: ASK_INBOX_SCREEN_ID });
+          openScreen({
+            screenId: ASK_INBOX_SCREEN_ID,
+            params: { view: "auto", focusAt: String(Date.now()) },
+          });
         },
       }),
     );

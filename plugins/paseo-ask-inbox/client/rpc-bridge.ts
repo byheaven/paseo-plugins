@@ -1,12 +1,16 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
 import { useCallback } from "react";
+import type { HistoryLedgerRecord, HostHistorySnapshot } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import {
   actOnAskCardRpc,
   deleteDraftRpc,
   draftEventsSub,
   handoffErroredAgentRpc,
+  historyAppendRpc,
+  historyListRpc,
+  historyRemoveDismissedRpc,
   inboxEventsSub,
   inboxSnapshotRpc,
   listSchedulesMetaRpc,
@@ -59,6 +63,9 @@ interface HostRpcBundle {
   actOnCard: CardActionInvoker;
   handoffErroredAgent: HandoffErrorInvoker;
   fetchInboxSnapshot: (refresh?: boolean) => Promise<HostInboxSnapshot>;
+  fetchHistoryLedger: () => Promise<HostHistorySnapshot>;
+  appendHistoryRecord: (record: HistoryLedgerRecord) => Promise<{ ok: boolean }>;
+  removeDismissedHistory: (agentId: string, cardId?: string) => Promise<{ ok: boolean; removed: number }>;
   focusAgent: (agentId: string) => Promise<boolean>;
   reconnectSubscriptions: () => void;
 }
@@ -351,6 +358,10 @@ export function connectInboxHostRpc(
     actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
     handoffErroredAgent: (input) => client.rpc(handoffErroredAgentRpc, input),
     fetchInboxSnapshot: (refresh = false) => client.rpc(inboxSnapshotRpc, { refresh }),
+    fetchHistoryLedger: () => client.rpc(historyListRpc, {}),
+    appendHistoryRecord: (record) => client.rpc(historyAppendRpc, { record }),
+    removeDismissedHistory: (agentId, cardId) =>
+      client.rpc(historyRemoveDismissedRpc, { agentId, ...(cardId ? { cardId } : {}) }),
     focusAgent: async (agentId) => {
       const target = client.composers({ agentId })[0];
       if (!target) return false;
@@ -639,6 +650,68 @@ export async function focusAgentOnHost(
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
   if (waited.status !== "ready") return false;
   return waited.bundle.focusAgent(agentId);
+}
+
+export async function fetchHostHistoryLedger(
+  serverId: string,
+  options: {
+    connectWaitMs?: number;
+    rpcTimeoutMs?: number;
+  } = {},
+): Promise<HostHistorySnapshot | null> {
+  const waited = await waitForHostRpcBundle(
+    serverId,
+    options.connectWaitMs ?? SCHEDULE_CONNECT_WAIT_MS,
+  );
+  if (waited.status !== "ready") return null;
+  try {
+    return await withBoundedTimeout(
+      waited.bundle.fetchHistoryLedger(),
+      options.rpcTimeoutMs ?? 4_000,
+      "HOST_HISTORY_TIMEOUT",
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function appendHistoryOnHost(
+  serverId: string,
+  record: HistoryLedgerRecord,
+  connectWaitMs = SCHEDULE_CONNECT_WAIT_MS,
+): Promise<boolean> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (waited.status !== "ready") return false;
+  try {
+    const result = await withBoundedTimeout(
+      waited.bundle.appendHistoryRecord(record),
+      4_000,
+      "HOST_HISTORY_APPEND_TIMEOUT",
+    );
+    return result.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function removeDismissedHistoryOnHost(
+  serverId: string,
+  agentId: string,
+  cardId?: string,
+  connectWaitMs = SCHEDULE_CONNECT_WAIT_MS,
+): Promise<boolean> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (waited.status !== "ready") return false;
+  try {
+    const result = await withBoundedTimeout(
+      waited.bundle.removeDismissedHistory(agentId, cardId),
+      4_000,
+      "HOST_HISTORY_REMOVE_TIMEOUT",
+    );
+    return result.ok;
+  } catch {
+    return false;
+  }
 }
 
 export function clearScheduleMetaCache(): void {

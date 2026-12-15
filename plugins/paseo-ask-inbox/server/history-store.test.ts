@@ -1,0 +1,153 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { HistoryLedgerRecord } from "../shared/history";
+import { ServerHistoryStore } from "./history-store";
+
+function makeRecord(overrides: Partial<HistoryLedgerRecord>): HistoryLedgerRecord {
+  return {
+    id: "agent-1:card-1:answered",
+    agentId: "agent-1",
+    workspaceId: "ws-1",
+    provider: "claude",
+    kind: "structured-question",
+    action: "answered",
+    handledAtMs: 1_700_000_000_000,
+    replyAtIso: "2026-12-14T10:00:00.000Z",
+    title: "测试任务",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    summary: "路线选择",
+    responsePreview: "A. 根治版",
+    responseText: "A. 根治版",
+    contextText: "背景",
+    askedPromptText: "",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "选哪个？",
+        multiSelect: false,
+        allowCustom: true,
+        options: [
+          { letter: "A", label: "根治版", description: "一次收口", recommended: true },
+          { letter: "B", label: "局部版", description: "仅改 UI", recommended: false },
+        ],
+      },
+    ],
+    answers: {
+      "q-1": { letters: ["A"], customText: "" },
+    },
+    cardId: "card-1",
+    isBot: false,
+    scheduleId: null,
+    ...overrides,
+  };
+}
+
+describe("ServerHistoryStore", () => {
+  test("persists multi-round entries on the same agent across restarts and removes reopened dismissals", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-history-test-"));
+    const filePath = join(dir, "history.json");
+    const nowMs = 1_700_000_100_000;
+    try {
+      const store1 = new ServerHistoryStore({
+        filePath,
+        serverId: "srv-test",
+        hostLabel: "TestHost",
+        now: () => nowMs,
+        diskSaveDebounceMs: 5,
+      });
+
+      await store1.append(
+        makeRecord({
+          id: "agent-1:card-1:answered",
+          cardId: "card-1",
+          handledAtMs: nowMs - 60_000,
+          responseText: "A. 根治版",
+        }),
+      );
+      await store1.append(
+        makeRecord({
+          id: "agent-1:card-2:answered",
+          cardId: "card-2",
+          handledAtMs: nowMs - 20_000,
+          responseText: "B. 局部版",
+        }),
+      );
+      await store1.append(
+        makeRecord({
+          id: "agent-1:card-3:dismissed",
+          cardId: "card-3",
+          action: "dismissed",
+          handledAtMs: nowMs - 5_000,
+          responseText: "",
+          responsePreview: "",
+        }),
+      );
+      await store1.flush();
+      store1.dispose();
+
+      const store2 = new ServerHistoryStore({
+        filePath,
+        serverId: "srv-test",
+        hostLabel: "TestHost",
+        now: () => nowMs,
+      });
+      const loaded = await store2.getSnapshot();
+      expect(loaded.entries.map((e) => e.id)).toEqual([
+        "agent-1:card-3:dismissed",
+        "agent-1:card-2:answered",
+        "agent-1:card-1:answered",
+      ]);
+      expect(loaded.entries[2]!.questions?.[0]!.options.length).toBe(2);
+
+      const removed = await store2.removeDismissed("agent-1", "card-3");
+      expect(removed.removed).toBe(1);
+      const afterReopen = await store2.getSnapshot();
+      expect(afterReopen.entries.map((e) => e.id)).toEqual([
+        "agent-1:card-2:answered",
+        "agent-1:card-1:answered",
+      ]);
+      store2.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("prunes expired records and trims oversized context while preserving all questions and options", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-history-prune-"));
+    const filePath = join(dir, "history.json");
+    const nowMs = 1_700_000_000_000;
+    try {
+      const store = new ServerHistoryStore({
+        filePath,
+        serverId: "srv-test",
+        hostLabel: "TestHost",
+        now: () => nowMs,
+        maxItems: 2,
+        windowMs: 10_000,
+      });
+
+      await store.append(makeRecord({ id: "old", handledAtMs: nowMs - 20_000 }));
+      await store.append(makeRecord({ id: "keep-1", handledAtMs: nowMs - 5_000 }));
+      await store.append(makeRecord({ id: "keep-2", handledAtMs: nowMs - 2_000 }));
+      await store.append(
+        makeRecord({
+          id: "keep-3",
+          handledAtMs: nowMs - 1_000,
+          contextText: "背".repeat(20_000),
+          askedPromptText: "问".repeat(20_000),
+        }),
+      );
+
+      const snapshot = await store.getSnapshot();
+      expect(snapshot.entries.map((e) => e.id)).toEqual(["keep-3", "keep-2"]);
+      expect(snapshot.entries[0]!.questions?.[0]!.options.length).toBe(2);
+      store.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

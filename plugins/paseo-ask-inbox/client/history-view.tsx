@@ -5,13 +5,30 @@ import {
   Markdown,
   ProviderIcon,
   ScrollView,
+  TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { extractFileLinks } from "../shared/file-links";
-import type { InboxHistoryAction, InboxHistoryEntry, LinkedFileRef } from "../shared/types";
+import {
+  filterHistoryEntries,
+  groupHistoryEntries,
+  inferHistoryAnswersFromResponseText,
+  isQuestionHistoryKind,
+} from "../shared/history";
+import { parseQuestionsFromHistoryMarkdown } from "../shared/history-resolver";
+import { formatContextualTimestamp } from "../shared/time-buckets";
+import type {
+  HistoryGroupMode,
+  HistoryQuestionAnswer,
+  HistoryTypeFilter,
+  InboxHistoryAction,
+  InboxHistoryEntry,
+  LinkedFileRef,
+  ParsedQuestion,
+} from "../shared/types";
 import { FileLinksBar } from "./file-modal";
 import {
   fetchAgentHistoryContent,
@@ -19,15 +36,6 @@ import {
   restoreDismissedHistoryQuestion,
 } from "./inbox-data";
 import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
-
-function formatHandledAge(handledAtMs: number, nowMs: number): string {
-  const mins = Math.max(0, Math.floor((nowMs - handledAtMs) / 60_000));
-  if (mins < 1) return "刚刚";
-  if (mins < 60) return `${mins} 分钟前`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours} 小时前`;
-  return `${Math.floor(hours / 24)} 天前`;
-}
 
 function actionLabel(action: InboxHistoryAction): string {
   if (action === "answered") return "已回答";
@@ -41,11 +49,91 @@ function actionLabel(action: InboxHistoryAction): string {
   return "已读";
 }
 
+function actionColor(action: InboxHistoryAction, colors: PluginTheme["colors"]): string {
+  if (action === "dismissed" || action === "read" || action === "acknowledged") {
+    return colors.foregroundMuted;
+  }
+  if (action === "denied") return colors.statusDanger;
+  if (action === "approved") return colors.statusSuccess;
+  return colors.accent;
+}
+
+function entryDotColor(entry: InboxHistoryEntry, colors: PluginTheme["colors"]): string {
+  if (entry.action === "dismissed") return colors.foregroundMuted;
+  if (entry.kind === "permission") return colors.statusWarning;
+  if (entry.kind === "error") return colors.statusDanger;
+  if (entry.kind === "report") return colors.foregroundMuted;
+  return colors.accent;
+}
+
+function responseBannerTitle(entry: InboxHistoryEntry): string {
+  if (entry.action === "annotated") return "已发送批注";
+  if (entry.action === "approved") return "审批结果";
+  if (entry.action === "denied") return "已拒绝执行";
+  if (entry.action === "retried") return "重试指令";
+  if (entry.action === "delegated") return "交办记录";
+  return "你的回复";
+}
+
+function contentSectionTitle(entry: InboxHistoryEntry): string {
+  if (entry.kind === "report") return "原汇报内容";
+  if (entry.kind === "permission") return "原审批内容";
+  if (entry.kind === "error") return "原报错详情";
+  return "原提问与选项";
+}
+
+export interface HistoryFilterOption {
+  id: HistoryTypeFilter;
+  label: string;
+  count: number;
+}
+
+export interface HistoryGroupOption {
+  id: HistoryGroupMode;
+  label: string;
+}
+
+function buildCompactDecisionSummary(
+  questions: readonly ParsedQuestion[],
+  answers: Readonly<Record<string, HistoryQuestionAnswer>>,
+): { parts: string[]; matchedCount: number } {
+  const isMulti = questions.length > 1;
+  const parts: string[] = [];
+  let matchedCount = 0;
+
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i]!;
+    const ans = answers[q.id];
+    if (!ans) continue;
+    const prefix = isMulti ? `${q.number ?? i + 1}. ` : "";
+    if (ans.skipped) {
+      matchedCount += 1;
+      parts.push(isMulti ? `${prefix}跳过` : "已跳过");
+    } else if (ans.letters.length > 0) {
+      matchedCount += 1;
+      const joined = ans.letters.join("+");
+      parts.push(isMulti ? `${prefix}${joined}` : `已选 ${joined}`);
+    } else if (ans.customText?.trim()) {
+      matchedCount += 1;
+      parts.push(isMulti ? `${prefix}自定义` : "已填写自定义回复");
+    }
+  }
+
+  return { parts, matchedCount };
+}
+
 export interface HistoryViewProps {
   entries: readonly InboxHistoryEntry[];
   isLoading: boolean;
+  groupMode: HistoryGroupMode;
+  typeFilter: HistoryTypeFilter;
+  filterOptions?: readonly HistoryFilterOption[];
+  groupOptions?: readonly HistoryGroupOption[];
+  onChangeGroupMode?: (mode: HistoryGroupMode) => void;
+  onChangeTypeFilter?: (filter: HistoryTypeFilter) => void;
   theme: PluginTheme;
   compact: boolean;
+  onResetFilters: () => void;
   onOpenAgent: (serverId: string, agentId: string) => void;
   onOpenFile: (entry: InboxHistoryEntry, ref: LinkedFileRef) => void;
   onMarkedUnread: (entry: InboxHistoryEntry) => void;
@@ -54,43 +142,76 @@ export interface HistoryViewProps {
 export function HistoryView({
   entries,
   isLoading,
+  groupMode,
+  typeFilter,
+  filterOptions = [],
+  groupOptions = [],
+  onChangeGroupMode,
+  onChangeTypeFilter,
   theme,
   compact,
+  onResetFilters,
   onOpenAgent,
   onOpenFile,
   onMarkedUnread,
 }: HistoryViewProps) {
   const colors = theme.colors;
   const toast = useToast();
+  const [searchQuery, setSearchQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(() => entries[0]?.id ?? null);
   const [mobileListOpen, setMobileListOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [rawReplyOpen, setRawReplyOpen] = useState(false);
   const [followUpOpen, setFollowUpOpen] = useState(false);
   const [detailMode, setDetailMode] = useState<"summary" | "chat">("summary");
   const [restoring, setRestoring] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const supportsAgentChat = isAgentChatSupported();
-  const nowMs = Date.now();
 
   useEffect(() => {
-    if (entries.length === 0) return;
-    if (selectedId && entries.some((entry) => entry.id === selectedId)) return;
-    setSelectedId(entries[0]!.id);
-  }, [entries, selectedId]);
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const filteredEntries = useMemo(
+    () => filterHistoryEntries(entries, { typeFilter, query: searchQuery }),
+    [entries, typeFilter, searchQuery],
+  );
+
+  const sections = useMemo(
+    () => groupHistoryEntries(filteredEntries, groupMode, nowMs),
+    [filteredEntries, groupMode, nowMs],
+  );
+
+  const orderedEntries = useMemo(
+    () => sections.flatMap((section) => section.items),
+    [sections],
+  );
+
+  useEffect(() => {
+    if (orderedEntries.length === 0) return;
+    if (selectedId && orderedEntries.some((entry) => entry.id === selectedId)) return;
+    setSelectedId(orderedEntries[0]!.id);
+  }, [orderedEntries, selectedId]);
 
   const activeEntry = useMemo<InboxHistoryEntry | null>(() => {
-    if (entries.length === 0) return null;
+    if (orderedEntries.length === 0) return null;
     if (selectedId) {
-      const found = entries.find((entry) => entry.id === selectedId);
+      const found = orderedEntries.find((entry) => entry.id === selectedId);
       if (found) return found;
     }
-    return entries[0] ?? null;
-  }, [entries, selectedId]);
+    return orderedEntries[0] ?? null;
+  }, [orderedEntries, selectedId]);
 
   useEffect(() => {
     setFollowUpOpen(false);
+    setRawReplyOpen(false);
+    const shortContext = (activeEntry?.contextText ?? "").trim();
+    setContextOpen(shortContext.length > 0 && shortContext.length <= 360);
   }, [activeEntry?.id]);
 
   const activeIndex = activeEntry
-    ? entries.findIndex((entry) => entry.id === activeEntry.id)
+    ? orderedEntries.findIndex((entry) => entry.id === activeEntry.id)
     : -1;
 
   const contentQuery = useQuery({
@@ -108,13 +229,73 @@ export function HistoryView({
     },
   });
 
+  const parsedFromSnapshot = useMemo(() => {
+    if (!activeEntry || !isQuestionHistoryKind(activeEntry.kind)) return null;
+    if (activeEntry.questions && activeEntry.questions.length > 0) return null;
+    return parseQuestionsFromHistoryMarkdown(activeEntry.askedPromptText);
+  }, [activeEntry]);
+
+  const resolvedQuestions = useMemo<readonly ParsedQuestion[]>(() => {
+    if (!activeEntry || !isQuestionHistoryKind(activeEntry.kind)) return [];
+    if (activeEntry.questions && activeEntry.questions.length > 0) {
+      return activeEntry.questions;
+    }
+    if (contentQuery.data?.recoveredQuestions && contentQuery.data.recoveredQuestions.length > 0) {
+      return contentQuery.data.recoveredQuestions;
+    }
+    if (parsedFromSnapshot?.questions && parsedFromSnapshot.questions.length > 0) {
+      return parsedFromSnapshot.questions;
+    }
+    return [];
+  }, [activeEntry, contentQuery.data?.recoveredQuestions, parsedFromSnapshot]);
+
+  const displayedResponse = useMemo(() => {
+    if (!activeEntry) return "";
+    return (
+      activeEntry.responseText ||
+      contentQuery.data?.userReplyText ||
+      activeEntry.responsePreview ||
+      ""
+    ).trim();
+  }, [activeEntry, contentQuery.data?.userReplyText]);
+
+  const resolvedAnswers = useMemo<Readonly<Record<string, HistoryQuestionAnswer>>>(() => {
+    if (!activeEntry || resolvedQuestions.length === 0) return {};
+    if (activeEntry.answers && Object.keys(activeEntry.answers).length > 0) {
+      return activeEntry.answers;
+    }
+    if (activeEntry.action === "answered" && displayedResponse) {
+      return inferHistoryAnswersFromResponseText(resolvedQuestions, displayedResponse);
+    }
+    return {};
+  }, [activeEntry, resolvedQuestions, displayedResponse]);
+
   const askedMarkdown = contentQuery.data?.askedText || activeEntry?.askedPromptText || "";
+  const contextMarkdown = useMemo(() => {
+    if (!activeEntry) return "";
+    const fromTimeline = contentQuery.data?.recoveredContext?.trim() ?? "";
+    const fromEntry = activeEntry.contextText.trim();
+    const fromParsed = parsedFromSnapshot?.context.trim() ?? "";
+    return fromTimeline || fromEntry || fromParsed;
+  }, [activeEntry, contentQuery.data?.recoveredContext, parsedFromSnapshot]);
   const followUpMarkdown = contentQuery.data?.followUpText || "";
 
   const detailFileLinks = useMemo(() => {
-    const combined = [askedMarkdown, followUpMarkdown].filter(Boolean).join("\n\n");
+    const questionText = resolvedQuestions
+      .map((q) => [q.title, ...q.options.map((o) => `${o.label} ${o.description ?? ""}`)].join("\n"))
+      .join("\n");
+    const combined = [contextMarkdown, askedMarkdown, questionText, followUpMarkdown]
+      .filter(Boolean)
+      .join("\n\n");
     return extractFileLinks(combined);
-  }, [askedMarkdown, followUpMarkdown]);
+  }, [contextMarkdown, askedMarkdown, resolvedQuestions, followUpMarkdown]);
+
+  const hasActiveFilter = typeFilter !== "all" || searchQuery.trim().length > 0;
+
+  const handleClearAllFilters = () => {
+    setSearchQuery("");
+    onResetFilters();
+  };
 
   const handleMarkUnread = async (entry: InboxHistoryEntry) => {
     if (restoring) return;
@@ -159,6 +340,7 @@ export function HistoryView({
   if (entries.length === 0) {
     return (
       <View
+        testID="inbox-history-empty"
         style={{
           flex: 1,
           alignItems: "center",
@@ -171,35 +353,94 @@ export function HistoryView({
         <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>
           暂无历史记录
         </Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 14 }}>
-          在收件箱中回答、忽略、批注或标为已读的条目会保留最近 30 天（最多 50 条）
+        <Text style={{ color: colors.foregroundMuted, fontSize: 14, textAlign: "center" }}>
+          最近 30 天内处理过的提问、审批、汇报和错误都会保存在这里
         </Text>
       </View>
     );
   }
 
+  const renderSearchBar = () => (
+    <View
+      style={{
+        paddingHorizontal: 10,
+        paddingTop: 10,
+        paddingBottom: 6,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          paddingHorizontal: 9,
+          minHeight: compact ? 38 : 32,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: searchQuery.trim() ? colors.accent : colors.border,
+          backgroundColor: colors.surface0,
+        }}
+      >
+        <Icon name="Search" size={13} color={colors.foregroundMuted} />
+        <TextInput
+          testID="inbox-history-search-input"
+          accessibilityLabel="搜索历史记录"
+          value={searchQuery}
+          onChangeText={setSearchQuery}
+          placeholder="搜索标题、问题、选项或回复…"
+          placeholderTextColor={colors.foregroundMuted}
+          style={{
+            flex: 1,
+            color: colors.foreground,
+            fontSize: compact ? 13 : 12,
+            paddingVertical: 4,
+          }}
+        />
+        {searchQuery.length > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="清空搜索"
+            testID="inbox-history-search-clear"
+            onPress={() => setSearchQuery("")}
+            style={{
+              width: 20,
+              height: 20,
+              borderRadius: 10,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Icon name="X" size={12} color={colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
+      </View>
+    </View>
+  );
+
   const renderRow = (entry: InboxHistoryEntry) => {
     const selected = activeEntry?.id === entry.id;
+    const questionCount = entry.questions?.length ?? 0;
+    const previewLine = entry.responsePreview
+      ? `回复：${entry.responsePreview}`
+      : entry.summary;
+
     return (
       <Pressable
         key={entry.id}
         accessibilityRole="button"
         accessibilityState={{ selected }}
+        testID={`inbox-history-row-${entry.id}`}
         onPress={() => {
           setSelectedId(entry.id);
           setMobileListOpen(false);
         }}
         style={({ pressed }) => ({
-          paddingHorizontal: 11,
-          paddingVertical: 10,
-          borderRadius: 10,
+          paddingHorizontal: 10,
+          paddingVertical: 9,
+          borderRadius: 9,
           borderWidth: 1,
           borderColor: selected ? colors.accent : "transparent",
-          backgroundColor: selected
-            ? colors.surface2
-            : pressed
-              ? colors.surface2
-              : "transparent",
+          backgroundColor: selected || pressed ? colors.surface2 : "transparent",
           gap: 4,
         })}
       >
@@ -211,72 +452,465 @@ export function HistoryView({
             gap: 6,
           }}
         >
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: entryDotColor(entry, colors),
+              }}
+            />
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                color: colors.foreground,
+                fontSize: 13,
+                fontWeight: selected ? "600" : "500",
+              }}
+            >
+              {entry.title}
+            </Text>
+          </View>
           <Text
-            numberOfLines={1}
             style={{
-              flex: 1,
-              color: colors.foreground,
-              fontSize: 13,
-              fontWeight: selected ? "600" : "500",
+              color: colors.foregroundMuted,
+              fontSize: 11,
+              fontVariant: ["tabular-nums"],
             }}
           >
-            {entry.title}
-          </Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-            {formatHandledAge(entry.handledAtMs, nowMs)}
+            {formatContextualTimestamp(entry.handledAtMs, nowMs, { compact: true })}
           </Text>
         </View>
-        {entry.responsePreview || entry.summary ? (
+
+        {previewLine ? (
           <Text
             numberOfLines={1}
-            style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}
+            style={{
+              color: colors.foregroundMuted,
+              fontSize: 12,
+              lineHeight: 16,
+              paddingLeft: 12,
+            }}
           >
-            {entry.responsePreview ? `回复：${entry.responsePreview}` : entry.summary}
+            {previewLine}
           </Text>
         ) : null}
-        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 5, marginTop: 2 }}>
-          <View
-            style={{
-              paddingHorizontal: 5,
-              paddingVertical: 1,
-              borderRadius: 4,
-              backgroundColor: colors.surface0,
-            }}
-          >
-            <Text style={{ color: colors.foreground, fontSize: 10, fontWeight: "600" }}>
-              {entry.projectLabel}
-            </Text>
-          </View>
-          <View
-            style={{
-              paddingHorizontal: 5,
-              paddingVertical: 1,
-              borderRadius: 4,
-              backgroundColor: colors.surface0,
-            }}
-          >
-            <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
-              {entry.hostLabel}
-            </Text>
-          </View>
+
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 5,
+            marginTop: 1,
+            paddingLeft: 12,
+          }}
+        >
+          {groupMode !== "project" ? (
+            <View
+              style={{
+                paddingHorizontal: 5,
+                paddingVertical: 1,
+                borderRadius: 4,
+                backgroundColor: colors.surface0,
+              }}
+            >
+              <Text style={{ color: colors.foreground, fontSize: 10, fontWeight: "600" }}>
+                {entry.projectLabel}
+              </Text>
+            </View>
+          ) : null}
+          {groupMode !== "host" ? (
+            <View
+              style={{
+                paddingHorizontal: 5,
+                paddingVertical: 1,
+                borderRadius: 4,
+                backgroundColor: colors.surface0,
+              }}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+                {entry.hostLabel}
+              </Text>
+            </View>
+          ) : null}
           <Text
             style={{
-              color: entry.action === "dismissed" ? colors.foregroundMuted : colors.accent,
-              fontSize: 10,
+              color: actionColor(entry.action, colors),
+              fontSize: 10.5,
               fontWeight: "600",
             }}
           >
             {actionLabel(entry.action)}
           </Text>
+          {questionCount > 1 ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+              · {questionCount} 题
+            </Text>
+          ) : null}
         </View>
       </Pressable>
+    );
+  };
+
+  const renderGroupedList = () => {
+    if (sections.length === 0) {
+      return (
+        <View
+          testID="inbox-history-filter-empty"
+          style={{
+            paddingHorizontal: 16,
+            paddingVertical: 28,
+            alignItems: "center",
+            gap: 10,
+          }}
+        >
+          <Text style={{ color: colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>
+            没有匹配当前筛选的历史记录
+          </Text>
+          {hasActiveFilter ? (
+            <Pressable
+              accessibilityRole="button"
+              testID="inbox-history-clear-filters"
+              onPress={handleClearAllFilters}
+              style={({ pressed }) => ({
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                borderRadius: 7,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: pressed ? colors.surface2 : colors.surface0,
+              })}
+            >
+              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                清除筛选
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      );
+    }
+
+    return (
+      <>
+        {sections.map((section) => (
+          <View key={section.key} style={{ gap: 3, marginBottom: 10 }}>
+            <View
+              testID={`inbox-history-section-${section.key}`}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: 8,
+                paddingTop: 4,
+                paddingBottom: 2,
+              }}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: "700",
+                }}
+              >
+                {section.label}
+              </Text>
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: 11,
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {section.items.length}
+              </Text>
+            </View>
+            {section.items.map(renderRow)}
+          </View>
+        ))}
+      </>
+    );
+  };
+
+  const renderStructuredQuestions = (entry: InboxHistoryEntry) => {
+    const isMulti = resolvedQuestions.length > 1;
+    return (
+      <View testID="inbox-history-questions-deck" style={{ gap: 12 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+            当时问题与全部选项{isMulti ? ` · 共 ${resolvedQuestions.length} 题` : ""}
+          </Text>
+          {entry.action === "dismissed" ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>已忽略未作答</Text>
+          ) : null}
+        </View>
+
+        {resolvedQuestions.map((question, qIndex) => {
+          const answer = resolvedAnswers[question.id];
+          const chosenLetters = answer?.letters ?? [];
+          const customText = answer?.customText?.trim() ?? "";
+          const skipped = answer?.skipped === true;
+          const numLabel =
+            question.number !== null ? question.number : isMulti ? qIndex + 1 : null;
+
+          const statusTag = skipped
+            ? { label: "已跳过", accent: false }
+            : chosenLetters.length > 0
+              ? { label: `已选 ${chosenLetters.join("+")}`, accent: true }
+              : customText
+                ? { label: "自定义回复", accent: true }
+                : null;
+
+          return (
+            <View
+              key={question.id}
+              testID={`inbox-history-question-${question.id}`}
+              style={{
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface1,
+                padding: compact ? 14 : 16,
+                gap: 10,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                <Text
+                  selectable
+                  style={{
+                    flex: 1,
+                    color: colors.foreground,
+                    fontSize: compact ? 15 : 15.5,
+                    lineHeight: 23,
+                    fontWeight: "600",
+                  }}
+                >
+                  {numLabel !== null ? `${numLabel}. ` : ""}
+                  {question.title}
+                </Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 5, marginTop: 2 }}>
+                  {question.multiSelect ? (
+                    <View
+                      style={{
+                        paddingHorizontal: 6,
+                        paddingVertical: 2,
+                        borderRadius: 5,
+                        backgroundColor: colors.surface2,
+                      }}
+                    >
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                        可多选
+                      </Text>
+                    </View>
+                  ) : null}
+                  {statusTag ? (
+                    <View
+                      style={{
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: 5,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: colors.surface0,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: statusTag.accent ? colors.accent : colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {statusTag.label}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              </View>
+
+              {question.options.length > 0 ? (
+                <View style={{ gap: 7 }}>
+                  {question.options.map((opt) => {
+                    const isChosen = chosenLetters.includes(opt.letter.toUpperCase());
+                    return (
+                      <View
+                        key={opt.letter}
+                        testID={`inbox-history-option-${question.id}-${opt.letter}`}
+                        accessibilityState={{ selected: isChosen }}
+                        style={{
+                          paddingHorizontal: 12,
+                          paddingVertical: 10,
+                          borderRadius: 9,
+                          borderWidth: isChosen ? 1.5 : 1,
+                          borderColor: isChosen ? colors.accent : colors.border,
+                          backgroundColor: isChosen ? colors.surface2 : colors.surface0,
+                          flexDirection: "row",
+                          alignItems: "flex-start",
+                          gap: 10,
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: 24,
+                            height: 24,
+                            borderRadius: question.multiSelect ? 6 : 12,
+                            borderWidth: 1,
+                            borderColor: isChosen ? colors.accent : colors.border,
+                            backgroundColor: isChosen ? colors.accent : colors.surface1,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            marginTop: 1,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: isChosen ? colors.accentForeground : colors.foregroundMuted,
+                              fontSize: 12,
+                              fontWeight: "700",
+                            }}
+                          >
+                            {opt.letter}
+                          </Text>
+                        </View>
+
+                        <View style={{ flex: 1, gap: 3 }}>
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 6,
+                            }}
+                          >
+                            <Text
+                              selectable
+                              style={{
+                                flexShrink: 1,
+                                color: colors.foreground,
+                                fontSize: 14.5,
+                                lineHeight: 21,
+                                fontWeight: isChosen ? "600" : "500",
+                              }}
+                            >
+                              {opt.label}
+                            </Text>
+                            {isChosen ? (
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 3,
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 1,
+                                  borderRadius: 5,
+                                  backgroundColor: colors.accent,
+                                }}
+                              >
+                                <Icon name="Check" size={10} color={colors.accentForeground} />
+                                <Text
+                                  style={{
+                                    color: colors.accentForeground,
+                                    fontSize: 10.5,
+                                    fontWeight: "700",
+                                  }}
+                                >
+                                  已选
+                                </Text>
+                              </View>
+                            ) : null}
+                            {opt.recommended ? (
+                              <View
+                                style={{
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 1,
+                                  borderRadius: 5,
+                                  borderWidth: 1,
+                                  borderColor: colors.accent,
+                                  backgroundColor: colors.surface1,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    color: colors.accent,
+                                    fontSize: 10.5,
+                                    fontWeight: "600",
+                                  }}
+                                >
+                                  推荐
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+
+                          {opt.description ? (
+                            <Text
+                              selectable
+                              style={{
+                                color: colors.foregroundMuted,
+                                fontSize: 13.5,
+                                lineHeight: 20,
+                              }}
+                            >
+                              {opt.description}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {customText ? (
+                <View
+                  style={{
+                    borderLeftWidth: 2,
+                    borderLeftColor: colors.accent,
+                    backgroundColor: colors.surface0,
+                    paddingHorizontal: 11,
+                    paddingVertical: 8,
+                    borderRadius: 6,
+                    gap: 3,
+                  }}
+                >
+                  <Text style={{ color: colors.accent, fontSize: 11.5, fontWeight: "600" }}>
+                    {chosenLetters.length > 0 ? "补充说明" : "自定义回复"}
+                  </Text>
+                  <Text
+                    selectable
+                    style={{ color: colors.foreground, fontSize: 14, lineHeight: 20 }}
+                  >
+                    {customText}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          );
+        })}
+      </View>
     );
   };
 
   const padH = compact ? 14 : 24;
 
   const renderDetail = (entry: InboxHistoryEntry) => {
-    const displayedResponse = entry.responsePreview || contentQuery.data?.userReplyText || "";
+    const isQuestion = isQuestionHistoryKind(entry.kind);
+    const hasStructuredQuestions = isQuestion && resolvedQuestions.length > 0;
+    const decisionSummary = hasStructuredQuestions
+      ? buildCompactDecisionSummary(resolvedQuestions, resolvedAnswers)
+      : { parts: [], matchedCount: 0 };
+    const useCompactStructuredSummary = hasStructuredQuestions && decisionSummary.matchedCount > 0;
+
     return (
       <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
         <View
@@ -470,7 +1104,7 @@ export function HistoryView({
             >
               <Text
                 style={{
-                  color: entry.action === "dismissed" ? colors.foregroundMuted : colors.accent,
+                  color: actionColor(entry.action, colors),
                   fontSize: 11,
                   fontWeight: "600",
                 }}
@@ -481,8 +1115,14 @@ export function HistoryView({
             {entry.archived ? (
               <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>· 已归档</Text>
             ) : null}
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-              · {formatHandledAge(entry.handledAtMs, nowMs)}
+            <Text
+              style={{
+                color: colors.foregroundMuted,
+                fontSize: 12,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              · {formatContextualTimestamp(entry.handledAtMs, nowMs)}
             </Text>
           </View>
         </View>
@@ -500,183 +1140,514 @@ export function HistoryView({
             onOpenAgent={() => onOpenAgent(entry.serverId, entry.agentId)}
           />
         ) : (
-        <ScrollView
-          style={{ flex: 1, minHeight: 0 }}
-          contentContainerStyle={{
-            paddingHorizontal: padH,
-            paddingVertical: compact ? 14 : 20,
-            gap: 16,
-            maxWidth: 780,
-            width: "100%",
-            alignSelf: "center",
-          }}
-        >
-          {displayedResponse ? (
-            <View
-              style={{
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: colors.accent,
-                backgroundColor: colors.surface1,
-                padding: 14,
-                gap: 6,
-              }}
-            >
-              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
-                {entry.action === "annotated" ? "已发送批注" : "已发送回复"}
-              </Text>
-              <Text style={{ color: colors.foreground, fontSize: 16, lineHeight: 24 }}>
-                {displayedResponse}
-              </Text>
-            </View>
-          ) : null}
-
-          {detailFileLinks.length > 0 ? (
-            <View
-              style={{
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface1,
-                paddingHorizontal: 14,
-                paddingVertical: 10,
-                gap: 4,
-              }}
-            >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-                相关文件（点击直接预览）
-              </Text>
-              <FileLinksBar
-                links={detailFileLinks}
-                theme={theme}
-                onOpenFile={(ref) => onOpenFile(entry, ref)}
-              />
-            </View>
-          ) : null}
-
-          <View
-            style={{
-              borderRadius: 10,
-              borderWidth: 1,
-              borderColor: colors.border,
-              backgroundColor: colors.surface1,
-              padding: 16,
-              gap: 10,
+          <ScrollView
+            style={{ flex: 1, minHeight: 0 }}
+            contentContainerStyle={{
+              paddingHorizontal: padH,
+              paddingVertical: compact ? 14 : 20,
+              gap: 16,
+              maxWidth: 800,
+              width: "100%",
+              alignSelf: "center",
             }}
           >
-            <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
-              {entry.kind === "report" ? "原汇报内容" : "原提问与选项"}
-            </Text>
-            {contentQuery.isPending && !askedMarkdown ? (
-              <View style={{ paddingVertical: 20, alignItems: "center" }}>
-                <Loading />
-              </View>
-            ) : askedMarkdown ? (
-              <View style={{ alignItems: "stretch", gap: 8 }}>
-                <Markdown>{askedMarkdown}</Markdown>
-              </View>
-            ) : (
-              <Text style={{ color: colors.foregroundMuted, fontSize: 15, lineHeight: 22 }}>
-                {entry.summary || "未能加载原始消息，可点击右上角「打开对话」查看完整记录。"}
-              </Text>
-            )}
-          </View>
-
-          {followUpMarkdown ? (
-            <View
-              style={{
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface1,
-                overflow: "hidden",
-              }}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ expanded: followUpOpen }}
-                onPress={() => setFollowUpOpen((prev) => !prev)}
+            {useCompactStructuredSummary ? (
+              <View
+                testID="inbox-history-decision-summary"
                 style={{
-                  minHeight: 40,
-                  paddingHorizontal: 16,
-                  paddingVertical: 10,
+                  borderRadius: 9,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
                   flexDirection: "row",
                   alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
+                  flexWrap: "wrap",
+                  gap: 6,
+                }}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                  已选决策
+                </Text>
+                <Text
+                  selectable
+                  style={{
+                    color: colors.foreground,
+                    fontSize: 12.5,
+                    fontWeight: "600",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {decisionSummary.parts.join(" · ")}
+                </Text>
+              </View>
+            ) : displayedResponse ? (
+              <View
+                testID="inbox-history-response-card"
+                style={{
+                  borderRadius: 11,
+                  borderWidth: 1,
+                  borderColor: colors.accent,
+                  backgroundColor: colors.surface1,
+                  padding: 14,
+                  gap: 6,
+                }}
+              >
+                <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+                  {responseBannerTitle(entry)}
+                </Text>
+                <Text
+                  selectable
+                  style={{ color: colors.foreground, fontSize: 15, lineHeight: 23 }}
+                >
+                  {displayedResponse}
+                </Text>
+              </View>
+            ) : null}
+
+            {detailFileLinks.length > 0 ? (
+              <View
+                style={{
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  paddingHorizontal: 14,
+                  paddingVertical: 10,
+                  gap: 4,
+                }}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                  相关文件（点击直接预览）
+                </Text>
+                <FileLinksBar
+                  links={detailFileLinks}
+                  theme={theme}
+                  onOpenFile={(ref) => onOpenFile(entry, ref)}
+                />
+              </View>
+            ) : null}
+
+            {hasStructuredQuestions ? (
+              <>
+                {renderStructuredQuestions(entry)}
+
+                {contextMarkdown ? (
+                  <View
+                    style={{
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface1,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: contextOpen }}
+                      onPress={() => setContextOpen((prev) => !prev)}
+                      style={{
+                        minHeight: 40,
+                        paddingHorizontal: 16,
+                        paddingVertical: 10,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+                        当时背景与分析
+                      </Text>
+                      <Icon
+                        name={contextOpen ? "ChevronUp" : "ChevronDown"}
+                        size={15}
+                        color={colors.foregroundMuted}
+                      />
+                    </Pressable>
+                    {contextOpen ? (
+                      <View
+                        style={{
+                          paddingHorizontal: 16,
+                          paddingBottom: 16,
+                          paddingTop: 10,
+                          borderTopWidth: 1,
+                          borderTopColor: colors.border,
+                          alignItems: "stretch",
+                        }}
+                      >
+                        <Markdown>{contextMarkdown}</Markdown>
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+              </>
+            ) : (
+              <View
+                style={{
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  padding: 16,
+                  gap: 10,
                 }}
               >
                 <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
-                  收到回复后的后续答复
+                  {contentSectionTitle(entry)}
                 </Text>
-                <Icon
-                  name={followUpOpen ? "ChevronUp" : "ChevronDown"}
-                  size={15}
-                  color={colors.foregroundMuted}
-                />
-              </Pressable>
-              {followUpOpen ? (
-                <View
+                {contentQuery.isPending && !askedMarkdown ? (
+                  <View style={{ paddingVertical: 20, alignItems: "center" }}>
+                    <Loading />
+                  </View>
+                ) : askedMarkdown ? (
+                  <View style={{ alignItems: "stretch", gap: 8 }}>
+                    <Markdown>{askedMarkdown}</Markdown>
+                  </View>
+                ) : (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 15, lineHeight: 22 }}>
+                    {entry.summary || "未能加载原始消息，可点击右上角「打开对话」查看完整记录。"}
+                  </Text>
+                )}
+              </View>
+            )}
+
+            {useCompactStructuredSummary && displayedResponse ? (
+              <View
+                style={{
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  overflow: "hidden",
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: rawReplyOpen }}
+                  testID="inbox-history-raw-reply-toggle"
+                  onPress={() => setRawReplyOpen((prev) => !prev)}
                   style={{
+                    minHeight: 40,
                     paddingHorizontal: 16,
-                    paddingBottom: 16,
-                    paddingTop: 10,
-                    borderTopWidth: 1,
-                    borderTopColor: colors.border,
-                    alignItems: "stretch",
+                    paddingVertical: 10,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
                   }}
                 >
-                  <Markdown>{followUpMarkdown}</Markdown>
-                </View>
-              ) : null}
-            </View>
-          ) : null}
-        </ScrollView>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+                    原始回复文本
+                  </Text>
+                  <Icon
+                    name={rawReplyOpen ? "ChevronUp" : "ChevronDown"}
+                    size={15}
+                    color={colors.foregroundMuted}
+                  />
+                </Pressable>
+                {rawReplyOpen ? (
+                  <View
+                    testID="inbox-history-response-card"
+                    style={{
+                      paddingHorizontal: 16,
+                      paddingBottom: 14,
+                      paddingTop: 10,
+                      borderTopWidth: 1,
+                      borderTopColor: colors.border,
+                    }}
+                  >
+                    <Text
+                      selectable
+                      style={{ color: colors.foreground, fontSize: 13.5, lineHeight: 21 }}
+                    >
+                      {displayedResponse}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {followUpMarkdown ? (
+              <View
+                style={{
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  overflow: "hidden",
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: followUpOpen }}
+                  onPress={() => setFollowUpOpen((prev) => !prev)}
+                  style={{
+                    minHeight: 40,
+                    paddingHorizontal: 16,
+                    paddingVertical: 10,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+                    收到回复后的后续答复
+                  </Text>
+                  <Icon
+                    name={followUpOpen ? "ChevronUp" : "ChevronDown"}
+                    size={15}
+                    color={colors.foregroundMuted}
+                  />
+                </Pressable>
+                {followUpOpen ? (
+                  <View
+                    style={{
+                      paddingHorizontal: 16,
+                      paddingBottom: 16,
+                      paddingTop: 10,
+                      borderTopWidth: 1,
+                      borderTopColor: colors.border,
+                      alignItems: "stretch",
+                    }}
+                  >
+                    <Markdown>{followUpMarkdown}</Markdown>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+          </ScrollView>
         )}
       </View>
     );
   };
 
   if (compact) {
+    const mobilePanelVisible = mobileListOpen || orderedEntries.length === 0;
+    const activeFilterLabel =
+      typeFilter !== "all"
+        ? filterOptions.find((opt) => opt.id === typeFilter)?.label ?? null
+        : null;
+
     return (
       <View style={{ flex: 1, minHeight: 0 }}>
-        {entries.length > 1 ? (
-          <View
-            style={{
-              borderBottomWidth: 1,
-              borderBottomColor: colors.border,
-              backgroundColor: colors.surface1,
-            }}
-          >
+        <View
+          style={{
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+            backgroundColor: colors.surface1,
+          }}
+        >
+          <View style={{ paddingHorizontal: 12, paddingVertical: 8 }}>
             <Pressable
               accessibilityRole="button"
-              accessibilityState={{ expanded: mobileListOpen }}
+              accessibilityState={{ expanded: mobilePanelVisible }}
+              testID="inbox-history-mobile-picker-toggle"
               onPress={() => setMobileListOpen((prev) => !prev)}
-              style={{
-                minHeight: 42,
-                paddingHorizontal: 14,
+              style={({ pressed }) => ({
+                minHeight: 38,
+                paddingHorizontal: 11,
+                paddingVertical: 7,
+                borderRadius: 9,
+                borderWidth: 1,
+                borderColor: mobilePanelVisible || hasActiveFilter ? colors.accent : colors.border,
+                backgroundColor: pressed ? colors.surface2 : colors.surface0,
                 flexDirection: "row",
                 alignItems: "center",
                 justifyContent: "space-between",
+                gap: 8,
+              })}
+            >
+              <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    flexShrink: 1,
+                    color: colors.foreground,
+                    fontSize: 12.5,
+                    fontWeight: "600",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {orderedEntries.length > 0
+                    ? `历史第 ${activeIndex + 1} / ${orderedEntries.length} 条${
+                        activeEntry ? ` · ${activeEntry.projectLabel}` : ""
+                      }`
+                    : "无匹配历史记录"}
+                </Text>
+                {hasActiveFilter ? (
+                  <View
+                    style={{
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      backgroundColor: colors.surface2,
+                    }}
+                  >
+                    <Text style={{ color: colors.accent, fontSize: 10.5, fontWeight: "600" }}>
+                      {activeFilterLabel ?? "已搜索"}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "500" }}>
+                  {mobilePanelVisible ? "收起列表" : "筛选与列表"}
+                </Text>
+                <Icon
+                  name={mobilePanelVisible ? "ChevronUp" : "ChevronDown"}
+                  size={14}
+                  color={colors.foregroundMuted}
+                />
+              </View>
+            </Pressable>
+          </View>
+
+          {mobilePanelVisible ? (
+            <View
+              testID="inbox-history-mobile-panel"
+              style={{
+                borderTopWidth: 1,
+                borderTopColor: colors.border,
+                paddingBottom: 6,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "500" }}>
-                历史第 {activeIndex + 1} / {entries.length} 条
-              </Text>
-              <Icon
-                name={mobileListOpen ? "ChevronUp" : "ChevronDown"}
-                size={15}
-                color={colors.foregroundMuted}
-              />
-            </Pressable>
-            {mobileListOpen ? (
-              <ScrollView style={{ maxHeight: 240 }} contentContainerStyle={{ padding: 8, gap: 4 }}>
-                {entries.map(renderRow)}
+              {renderSearchBar()}
+
+              {filterOptions.length > 1 && onChangeTypeFilter ? (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 4,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                  }}
+                >
+                  {filterOptions.map((tab) => {
+                    const active = typeFilter === tab.id;
+                    return (
+                      <View
+                        key={tab.id}
+                        style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}
+                      >
+                        {tab.id === "dismissed" ? (
+                          <View
+                            style={{
+                              width: 1,
+                              height: 14,
+                              backgroundColor: colors.border,
+                              marginHorizontal: 2,
+                              flexShrink: 0,
+                            }}
+                          />
+                        ) : null}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          testID={`inbox-history-filter-${tab.id}`}
+                          onPress={() => onChangeTypeFilter(tab.id)}
+                          style={{
+                            paddingHorizontal: 9,
+                            paddingVertical: 4,
+                            borderRadius: 6,
+                            flexShrink: 0,
+                            backgroundColor: active ? colors.surface2 : colors.surface0,
+                            borderWidth: 1,
+                            borderColor: active ? colors.accent : colors.border,
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: active ? colors.foreground : colors.foregroundMuted,
+                              fontSize: 12,
+                              fontWeight: "600",
+                              fontVariant: ["tabular-nums"],
+                            }}
+                          >
+                            {tab.label} {tab.count}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    );
+                  })}
+                </ScrollView>
+              ) : null}
+
+              {groupOptions.length > 0 && onChangeGroupMode ? (
+                <View
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingTop: 4,
+                    paddingBottom: 6,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "500" }}>
+                    分组方式
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      borderRadius: 7,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface0,
+                      padding: 2,
+                      gap: 2,
+                    }}
+                  >
+                    {groupOptions.map((opt) => {
+                      const active = groupMode === opt.id;
+                      return (
+                        <Pressable
+                          key={opt.id}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          testID={`inbox-history-group-${opt.id}`}
+                          onPress={() => onChangeGroupMode(opt.id)}
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 5,
+                            backgroundColor: active ? colors.surface2 : "transparent",
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: active ? colors.foreground : colors.foregroundMuted,
+                              fontSize: 11.5,
+                              fontWeight: active ? "600" : "500",
+                            }}
+                          >
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+
+              <ScrollView
+                style={{ maxHeight: 280 }}
+                contentContainerStyle={{ paddingHorizontal: 8, paddingVertical: 4, gap: 4 }}
+              >
+                {renderGroupedList()}
               </ScrollView>
-            ) : null}
-          </View>
-        ) : null}
-        {activeEntry ? renderDetail(activeEntry) : null}
+            </View>
+          ) : null}
+        </View>
+        {activeEntry ? renderDetail(activeEntry) : <View style={{ flex: 1 }} />}
       </View>
     );
   }
@@ -685,18 +1656,26 @@ export function HistoryView({
     <View style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
       <View
         style={{
-          width: 280,
+          width: 300,
           borderRightWidth: 1,
           borderRightColor: colors.border,
           backgroundColor: colors.surface1,
+          minHeight: 0,
         }}
       >
-        <ScrollView contentContainerStyle={{ padding: 10, gap: 4 }}>
-          {entries.map(renderRow)}
+        {renderSearchBar()}
+        <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 10, paddingTop: 4 }}>
+          {renderGroupedList()}
         </ScrollView>
       </View>
       <View style={{ flex: 1, minHeight: 0 }}>
-        {activeEntry ? renderDetail(activeEntry) : null}
+        {activeEntry ? (
+          renderDetail(activeEntry)
+        ) : (
+          <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 32 }}>
+            {renderGroupedList()}
+          </View>
+        )}
       </View>
     </View>
   );

@@ -2,6 +2,11 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { askCardDataSchema, askCardStatusSchema } from "./ask-card";
 import { hostDraftsSnapshotSchema, inboxDraftPayloadSchema } from "./drafts";
+import {
+  historyLedgerRecordSchema,
+  historyQuestionAnswerSchema,
+  hostHistorySnapshotSchema,
+} from "./history";
 import { hostInboxSnapshotSchema } from "./inbox-snapshot";
 
 export const readLinkedFileRpc = defineRpc({
@@ -60,6 +65,7 @@ export const actOnAskCardRpc = defineRpc({
       agentId: z.string().min(1).max(128),
       cardId: z.string().min(1).max(96),
       answerText: z.string().trim().min(1).max(64000),
+      answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
     }),
     z.object({
       action: z.literal("dismiss"),
@@ -143,4 +149,32 @@ export const draftEventsSub = defineSubscription({
   name: "ask-inbox.drafts.events",
   input: z.object({}),
   event: hostDraftsSnapshotSchema,
+});
+
+export const historyListRpc = defineRpc({
+  name: "ask-inbox.history.list",
+  input: z.object({}),
+  output: hostHistorySnapshotSchema,
+});
+
+export const historyAppendRpc = defineRpc({
+  name: "ask-inbox.history.append",
+  input: z.object({
+    record: historyLedgerRecordSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
+export const historyRemoveDismissedRpc = defineRpc({
+  name: "ask-inbox.history.remove-dismissed",
+  input: z.object({
+    agentId: z.string().min(1).max(128),
+    cardId: z.string().max(96).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    removed: z.number().int().nonnegative(),
+  }),
 });

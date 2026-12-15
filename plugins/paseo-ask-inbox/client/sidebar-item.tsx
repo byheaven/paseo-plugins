@@ -2,6 +2,7 @@ import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View, type GestureResponderEvent } from "react-native";
+import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import { hasVisibleDraft, useDraftStoreVersion } from "./draft-store";
@@ -78,7 +79,14 @@ function AskInboxSidebarHeaderContent({
   const handleRowPress = () => {
     preview.close();
     if (Date.now() - trailingGuardAtRef.current < 350) return;
-    openScreen({ screenId: ASK_INBOX_SCREEN_ID });
+    const targetView = resolveSidebarTargetView({
+      isLoading: inbox.isLoading,
+      pendingCount: count,
+    });
+    openScreen({
+      screenId: ASK_INBOX_SCREEN_ID,
+      params: { view: targetView, focusAt: String(Date.now()) },
+    });
   };
 
   const toggleExpand = (event: GestureResponderEvent) => {
@@ -298,7 +306,10 @@ function AskInboxSidebarHeaderContent({
               accessibilityRole="button"
               onPress={() => {
                 preview.close();
-                openScreen({ screenId: ASK_INBOX_SCREEN_ID });
+                openScreen({
+                  screenId: ASK_INBOX_SCREEN_ID,
+                  params: { view: "pending", focusAt: String(Date.now()) },
+                });
               }}
               style={{ paddingHorizontal: 8, paddingVertical: 5 }}
             >

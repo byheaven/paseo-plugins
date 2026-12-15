@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Platform } from "react-native";
 import { draftsDeviceSettings } from "../shared/drafts";
 import { inboxSnapshotDeviceSettings } from "../shared/inbox-cache";
+import { sidebarPrefsDeviceSettings } from "../shared/workspace-sidebar-groups";
 import {
   exportDeviceInboxCache,
   getSnapshotCacheDirtyVersion,
@@ -15,6 +16,12 @@ import {
   mergeDeviceCacheSnapshot,
   subscribeDraftStore,
 } from "./draft-store";
+import {
+  exportSidebarWorkspacesPrefs,
+  getSidebarPrefsDirtyVersion,
+  hydrateDeviceSidebarWorkspacesPrefs,
+  subscribeSidebarPrefs,
+} from "./sidebar-prefs-store";
 
 const LEADER_KEY = Symbol.for("paseo-ask-inbox.native-draft-leader.v1");
 const NATIVE_SAVE_DEBOUNCE_MS = 250;
@@ -256,6 +263,100 @@ function NativeDeviceSnapshotBridgeLeader() {
   return null;
 }
 
+function NativeDeviceSidebarPrefsBridgeLeader() {
+  const settings = useSettings(sidebarPrefsDeviceSettings);
+  const hydratedRef = useRef(false);
+  const resetAttemptedRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const queuedRef = useRef(false);
+  const lastSavedVersionRef = useRef(0);
+  const latestSettingsRef = useRef(settings);
+  latestSettingsRef.current = settings;
+
+  useEffect(() => {
+    if (settings.status === "ready" && !hydratedRef.current) {
+      hydratedRef.current = true;
+      hydrateDeviceSidebarWorkspacesPrefs(settings.values);
+    } else if (settings.status === "invalid" && !resetAttemptedRef.current) {
+      resetAttemptedRef.current = true;
+      void settings.reset().catch(() => {});
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const runSave = async (allowAfterDispose = false) => {
+      if (disposed && !allowAfterDispose) return;
+      const current = latestSettingsRef.current;
+      if (current.status !== "ready") return;
+      const targetVersion = getSidebarPrefsDirtyVersion();
+      if (targetVersion === lastSavedVersionRef.current) return;
+
+      if (inFlightRef.current) {
+        queuedRef.current = true;
+        return;
+      }
+
+      inFlightRef.current = true;
+      try {
+        const snapshot = exportSidebarWorkspacesPrefs();
+        const saved = await current.save(snapshot, current.revision);
+        if (saved) {
+          lastSavedVersionRef.current = targetVersion;
+        } else {
+          await current.reload();
+          const refreshed = latestSettingsRef.current;
+          if ((!disposed || allowAfterDispose) && refreshed.status === "ready") {
+            const retried = await refreshed.save(
+              exportSidebarWorkspacesPrefs(),
+              refreshed.revision,
+            );
+            if (retried) {
+              lastSavedVersionRef.current = getSidebarPrefsDirtyVersion();
+            }
+          }
+        }
+      } catch {
+      } finally {
+        inFlightRef.current = false;
+        if (!disposed && queuedRef.current) {
+          queuedRef.current = false;
+          void runSave();
+        }
+      }
+    };
+
+    const scheduleSave = () => {
+      if (disposed) return;
+      if (getSidebarPrefsDirtyVersion() === lastSavedVersionRef.current) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void runSave();
+      }, NATIVE_SAVE_DEBOUNCE_MS);
+    };
+
+    const unsubscribe = subscribeSidebarPrefs(scheduleSave);
+    if (settings.status === "ready") {
+      scheduleSave();
+    }
+
+    return () => {
+      disposed = true;
+      unsubscribe();
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+        void runSave(true);
+      }
+    };
+  }, [settings.status]);
+
+  return null;
+}
+
 function NativeDeviceDraftBridgeGate() {
   const isLeader = useNativeDraftLeader();
   if (!isLeader) return null;
@@ -263,6 +364,7 @@ function NativeDeviceDraftBridgeGate() {
     <>
       <NativeDeviceDraftBridgeLeader />
       <NativeDeviceSnapshotBridgeLeader />
+      <NativeDeviceSidebarPrefsBridgeLeader />
     </>
   );
 }

@@ -2,8 +2,12 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { countHistoryTypes } from "../shared/history";
+import { resolveEntryParamViewMode } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import type {
+  HistoryGroupMode,
+  HistoryTypeFilter,
   InboxGroupMode,
   InboxHistoryEntry,
   InboxItem,
@@ -105,10 +109,24 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   const inbox = useCrossHostInbox();
   useDraftStoreVersion();
   const initialView = useMemo(() => getInboxViewState(), []);
-  const [viewMode, setViewModeState] = useState<InboxViewMode>(() => initialView.viewMode);
+  const [viewMode, setViewModeState] = useState<InboxViewMode>(() => {
+    const resolved = resolveEntryParamViewMode({
+      viewParam: params.view,
+      hasAgentTarget: Boolean(params.agentId || params.jumpAgentId),
+      isLoading: inbox.isLoading,
+      pendingCount: inbox.items.length,
+    });
+    return resolved.viewMode ?? initialView.viewMode;
+  });
   const history = useInboxHistory(viewMode === "history");
   const [groupMode, setGroupModeState] = useState<InboxGroupMode>(() => initialView.groupMode);
   const [typeFilter, setTypeFilterState] = useState<InboxTypeFilter>(() => initialView.typeFilter);
+  const [historyGroupMode, setHistoryGroupModeState] = useState<HistoryGroupMode>(
+    () => initialView.historyGroupMode,
+  );
+  const [historyTypeFilter, setHistoryTypeFilterState] = useState<HistoryTypeFilter>(
+    () => initialView.historyTypeFilter,
+  );
   const [selectedFingerprint, setSelectedFingerprintState] = useState<string | null>(
     () => initialView.selectedFingerprint ?? inbox.items[0]?.fingerprint ?? null,
   );
@@ -127,6 +145,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   const [nowMs, setNowMs] = useState(() => Date.now());
   const consumedParamAgentRef = useRef<string | null>(null);
   const consumedJumpRef = useRef<string | null>(null);
+  const consumedViewNavRef = useRef<string | null>(null);
 
   const setViewMode = (next: InboxViewMode) => {
     setViewModeState(next);
@@ -140,6 +159,14 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     setTypeFilterState(next);
     setInboxViewState({ typeFilter: next });
   };
+  const setHistoryGroupMode = (next: HistoryGroupMode) => {
+    setHistoryGroupModeState(next);
+    setInboxViewState({ historyGroupMode: next });
+  };
+  const setHistoryTypeFilter = (next: HistoryTypeFilter) => {
+    setHistoryTypeFilterState(next);
+    setInboxViewState({ historyTypeFilter: next });
+  };
   const setSelectedFingerprint = (next: string | null) => {
     setSelectedFingerprintState(next);
     setInboxViewState({ selectedFingerprint: next });
@@ -151,6 +178,35 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
       return resolved;
     });
   };
+
+  useEffect(() => {
+    const viewParam = typeof params.view === "string" ? params.view : null;
+    if (!viewParam) {
+      consumedViewNavRef.current = null;
+      return;
+    }
+    const focusAt = typeof params.focusAt === "string" ? params.focusAt : "";
+    const navKey = `${viewParam}:${focusAt}`;
+    if (consumedViewNavRef.current === navKey) return;
+    const resolved = resolveEntryParamViewMode({
+      viewParam,
+      hasAgentTarget: Boolean(params.agentId || params.jumpAgentId),
+      isLoading: inbox.isLoading,
+      pendingCount: inbox.items.length,
+    });
+    if (!resolved.settled) return;
+    consumedViewNavRef.current = navKey;
+    if (resolved.viewMode) {
+      setViewMode(resolved.viewMode);
+    }
+  }, [
+    params.view,
+    params.focusAt,
+    params.agentId,
+    params.jumpAgentId,
+    inbox.isLoading,
+    inbox.items.length,
+  ]);
 
   useEffect(() => {
     const jumpAgentId = typeof params.jumpAgentId === "string" ? params.jumpAgentId : null;
@@ -647,6 +703,36 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     { id: "time", label: "按时间" },
   ];
 
+  const historyGroupOptions: Array<{ id: HistoryGroupMode; label: string }> = [
+    { id: "time", label: "按时间" },
+    { id: "project", label: "按项目" },
+    { id: "host", label: "按主机" },
+  ];
+
+  const historyCounts = useMemo(
+    () => countHistoryTypes(history.entries),
+    [history.entries],
+  );
+
+  const historyFilterOptions: Array<{ id: HistoryTypeFilter; label: string; count: number }> = [
+    { id: "all", label: "全部", count: historyCounts.all },
+    ...(historyCounts.questions > 0 || historyTypeFilter === "questions"
+      ? [{ id: "questions" as const, label: "问答", count: historyCounts.questions }]
+      : []),
+    ...(historyCounts.approvals > 0 || historyTypeFilter === "approvals"
+      ? [{ id: "approvals" as const, label: "审批", count: historyCounts.approvals }]
+      : []),
+    ...(historyCounts.reports > 0 || historyTypeFilter === "reports"
+      ? [{ id: "reports" as const, label: "汇报", count: historyCounts.reports }]
+      : []),
+    ...(historyCounts.errors > 0 || historyTypeFilter === "errors"
+      ? [{ id: "errors" as const, label: "出错", count: historyCounts.errors }]
+      : []),
+    ...(historyCounts.dismissed > 0 || historyTypeFilter === "dismissed"
+      ? [{ id: "dismissed" as const, label: "已忽略", count: historyCounts.dismissed }]
+      : []),
+  ];
+
   const activeCategories = [
     approvalCount,
     errorCount,
@@ -861,7 +947,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                   fontWeight: "600",
                 }}
               >
-                历史
+                历史{history.entries.length > 0 ? ` ${history.entries.length}` : ""}
               </Text>
             </Pressable>
           </View>
@@ -895,6 +981,57 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                       {tab.label} {tab.count}
                     </Text>
                   </Pressable>
+                );
+              })}
+            </View>
+          ) : viewMode === "history" &&
+            !layout.compact &&
+            history.entries.length > 0 &&
+            historyFilterOptions.length > 1 ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+              {historyFilterOptions.map((tab) => {
+                const active = historyTypeFilter === tab.id;
+                return (
+                  <View
+                    key={tab.id}
+                    style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                  >
+                    {tab.id === "dismissed" ? (
+                      <View
+                        style={{
+                          width: 1,
+                          height: 14,
+                          backgroundColor: colors.border,
+                          marginHorizontal: 3,
+                        }}
+                      />
+                    ) : null}
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      testID={`inbox-history-filter-${tab.id}`}
+                      onPress={() => setHistoryTypeFilter(tab.id)}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: 6,
+                        backgroundColor: active ? colors.surface2 : "transparent",
+                        borderWidth: 1,
+                        borderColor: active ? colors.accent : colors.border,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: active ? colors.foreground : colors.foregroundMuted,
+                          fontSize: 12,
+                          fontWeight: "600",
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {tab.label} {tab.count}
+                      </Text>
+                    </Pressable>
+                  </View>
                 );
               })}
             </View>
@@ -974,6 +1111,48 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                     accessibilityRole="button"
                     accessibilityState={{ selected: active }}
                     onPress={() => setGroupMode(opt.id)}
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: 5,
+                      backgroundColor: active ? colors.surface2 : "transparent",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: active ? colors.foreground : colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: active ? "600" : "500",
+                      }}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : viewMode === "history" && !layout.compact && history.entries.length > 0 ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                borderRadius: 7,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface0,
+                padding: 2,
+                gap: 2,
+              }}
+            >
+              {historyGroupOptions.map((opt) => {
+                const active = historyGroupMode === opt.id;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    testID={`inbox-history-group-${opt.id}`}
+                    onPress={() => setHistoryGroupMode(opt.id)}
                     style={{
                       paddingHorizontal: 8,
                       paddingVertical: 3,
@@ -1082,8 +1261,15 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
         <HistoryView
           entries={history.entries}
           isLoading={history.isLoading}
+          groupMode={historyGroupMode}
+          typeFilter={historyTypeFilter}
+          filterOptions={historyFilterOptions}
+          groupOptions={historyGroupOptions}
+          onChangeGroupMode={setHistoryGroupMode}
+          onChangeTypeFilter={setHistoryTypeFilter}
           theme={theme}
           compact={layout.compact}
+          onResetFilters={() => setHistoryTypeFilter("all")}
           onOpenAgent={openAgentById}
           onOpenFile={handleOpenHistoryFile}
           onMarkedUnread={handleHistoryMarkedUnread}

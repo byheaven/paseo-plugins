@@ -10,6 +10,11 @@ import {
   parseLastErrorMetadata,
   type AskCardData,
 } from "../shared/ask-card";
+import {
+  inferHistoryAnswersFromResponseText,
+  trimHistoryPreview,
+  type HistoryLedgerRecord,
+} from "../shared/history";
 import { formatQuestionSnapshotMarkdown } from "../shared/history-resolver";
 import {
   classifyBusinessProject,
@@ -27,7 +32,11 @@ import { isRecoverySyntheticMessageId } from "../shared/recovery-contract";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import type { actOnAskCardRpc, resolveAskCardRpc } from "../shared/rpc";
 import type { ProjectGroupRule } from "../shared/settings";
-import { HISTORY_METADATA_KEY } from "../shared/types";
+import {
+  HISTORY_METADATA_KEY,
+  type HistoryQuestionAnswer,
+  type MetadataJsonValue,
+} from "../shared/types";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
@@ -49,6 +58,8 @@ type SettledStatus = Exclude<AskCardData["status"], "pending">;
 export interface CardStateCallbacks {
   readonly onCardSettled?: (agentId: string, cardId: string, status: SettledStatus) => void;
   readonly onErrorCleared?: (agentId: string) => void;
+  readonly onHistoryRecorded?: (record: HistoryLedgerRecord) => unknown;
+  readonly onHistoryDismissedReopened?: (agentId: string, cardId?: string) => unknown;
   readonly getProjectRules?: () => readonly ProjectGroupRule[];
   readonly getPromptTitlePathMarkers?: () => readonly string[];
 }
@@ -199,14 +210,18 @@ async function firstUserReply(
   }
 }
 
-function buildCardHistoryRecord(
+function buildCardHistoryRecords(
   agent: Agent,
   card: PendingCard,
   action: "answered" | "dismissed",
   handledAt: string,
   answer?: string,
+  explicitAnswers?: Record<string, HistoryQuestionAnswer>,
   callbacks?: CardStateCallbacks,
-) {
+): {
+  metadataRecord: Record<string, MetadataJsonValue>;
+  ledgerRecord: HistoryLedgerRecord;
+} {
   const botId = extractBotId(agent);
   const project = classifyBusinessProject({
     cwd: agent.cwd,
@@ -215,23 +230,70 @@ function buildCardHistoryRecord(
     rules: callbacks?.getProjectRules?.(),
     promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
   });
-  return {
+  const title = (agent.title?.trim() || agent.id.slice(0, 8)).slice(0, 120);
+  const summary = summarizeQuestionTitle(card.questions[0]!.title);
+  const scheduleId = extractScheduleId(agent.labels);
+  const handledAtMs = Date.parse(handledAt) || Date.now();
+  const contextText = (card.context ?? "").trim();
+  const askedPromptText = formatQuestionSnapshotMarkdown({
+    questions: card.questions,
+    precedingContext: contextText,
+  });
+  const responseText = answer?.trim() ?? "";
+  const responsePreview = responseText ? trimHistoryPreview(responseText) : "";
+  const resolvedAnswers =
+    explicitAnswers && Object.keys(explicitAnswers).length > 0
+      ? explicitAnswers
+      : responseText
+        ? inferHistoryAnswersFromResponseText(card.questions, responseText)
+        : undefined;
+  const hasAnswers = Boolean(resolvedAnswers && Object.keys(resolvedAnswers).length > 0);
+
+  const metadataRecord: Record<string, MetadataJsonValue> = {
     kind: "structured-question",
     action,
     handledAt,
     replyAtIso: card.createdAt,
-    title: (agent.title?.trim() || agent.id.slice(0, 8)).slice(0, 120),
+    title,
     projectKey: project.key,
     projectLabel: project.label,
     isBot: Boolean(botId),
-    scheduleId: extractScheduleId(agent.labels),
-    summary: summarizeQuestionTitle(card.questions[0]!.title),
-    ...(answer ? { responsePreview: answer.slice(0, 320) } : {}),
-    askedPromptText: formatQuestionSnapshotMarkdown({
-      questions: card.questions,
-      precedingContext: card.context ?? "",
-    }),
+    scheduleId,
+    summary,
+    cardId: card.cardId,
+    questions: card.questions as unknown as MetadataJsonValue,
+    ...(hasAnswers ? { answers: resolvedAnswers as unknown as MetadataJsonValue } : {}),
+    ...(contextText ? { contextText: contextText.slice(0, 2400) } : {}),
+    ...(responsePreview ? { responsePreview } : {}),
+    ...(responseText ? { responseText: responseText.slice(0, 4000) } : {}),
+    askedPromptText,
   };
+
+  const ledgerRecord: HistoryLedgerRecord = {
+    id: `${agent.id}:${card.cardId}:${action}`,
+    agentId: agent.id,
+    workspaceId: agent.workspaceId ?? null,
+    provider: agent.provider,
+    kind: "structured-question",
+    action,
+    handledAtMs,
+    replyAtIso: card.createdAt,
+    title,
+    projectKey: project.key,
+    projectLabel: project.label,
+    summary,
+    responsePreview,
+    responseText: responseText.slice(0, 16_000),
+    contextText: contextText.slice(0, 8_000),
+    askedPromptText,
+    questions: card.questions,
+    ...(hasAnswers ? { answers: resolvedAnswers } : {}),
+    cardId: card.cardId,
+    isBot: Boolean(botId),
+    scheduleId,
+  };
+
+  return { metadataRecord, ledgerRecord };
 }
 
 async function settle(
@@ -242,6 +304,7 @@ async function settle(
   answer?: string,
   reason?: "replacement",
   callbacks?: CardStateCallbacks,
+  explicitAnswers?: Record<string, HistoryQuestionAnswer>,
 ) {
   const answeredAt = new Date().toISOString();
   const settled = {
@@ -251,11 +314,22 @@ async function settle(
     ...(answer ? { answeredText: answer.slice(0, 2000) } : {}),
     ...(reason ? { reason } : {}),
   };
+  let recordedLedger: HistoryLedgerRecord | null = null;
   if (answer && (status === "answered" || status === "superseded")) {
+    const built = buildCardHistoryRecords(
+      agent,
+      card,
+      "answered",
+      answeredAt,
+      answer,
+      explicitAnswers,
+      callbacks,
+    );
+    recordedLedger = built.ledgerRecord;
     await handle.setMetadata({
       [PENDING_CARD_METADATA_KEY]: settled,
       [DISMISSED_CARD_METADATA_KEY]: null,
-      [HISTORY_METADATA_KEY]: buildCardHistoryRecord(agent, card, "answered", answeredAt, answer, callbacks),
+      [HISTORY_METADATA_KEY]: built.metadataRecord,
     });
   } else if (status === "dismissed") {
     const latestReplyMs = await latestAssistantTimestampMs(handle);
@@ -266,11 +340,21 @@ async function settle(
       latestReplyMs,
     );
     const { submission: _ignoredSubmission, ...reopenable } = card;
+    const built = buildCardHistoryRecords(
+      agent,
+      card,
+      "dismissed",
+      answeredAt,
+      undefined,
+      undefined,
+      callbacks,
+    );
+    recordedLedger = built.ledgerRecord;
     await handle.setMetadata({
       [PENDING_CARD_METADATA_KEY]: settled,
       [QUESTION_DISMISSED_AT_METADATA_KEY]: new Date(dismissedAtMs).toISOString(),
       [DISMISSED_CARD_METADATA_KEY]: { ...reopenable, status: "pending" },
-      [HISTORY_METADATA_KEY]: buildCardHistoryRecord(agent, card, "dismissed", answeredAt, undefined, callbacks),
+      [HISTORY_METADATA_KEY]: built.metadataRecord,
     });
   } else {
     await handle.setMetadata({
@@ -279,6 +363,9 @@ async function settle(
     });
   }
   await finishSettlement(handle);
+  if (recordedLedger) {
+    await Promise.resolve(callbacks?.onHistoryRecorded?.(recordedLedger)).catch(() => {});
+  }
   callbacks?.onCardSettled?.(agent.id, card.cardId, status);
 }
 
@@ -288,9 +375,10 @@ async function sendRecordedAnswer(
   card: PendingCard,
   answer: string,
   callbacks?: CardStateCallbacks,
+  explicitAnswers?: Record<string, HistoryQuestionAnswer>,
 ) {
   await handle.send(answer, { messageId: sendId(card), activeTurnBehavior: "queue" });
-  await settle(handle, agent, card, "answered", answer, undefined, callbacks);
+  await settle(handle, agent, card, "answered", answer, undefined, callbacks, explicitAnswers);
 }
 
 async function settleIfReplied(
@@ -513,6 +601,9 @@ export function actOnAskCard(
         [DISMISSED_CARD_METADATA_KEY]: null,
         [HISTORY_METADATA_KEY]: null,
       });
+      await Promise.resolve(
+        callbacks?.onHistoryDismissedReopened?.(agent.id, dismissed.cardId),
+      ).catch(() => {});
       return { status: "reopened" as const };
     }
     if (!card || card.cardId !== input.cardId || (await settleIfReplied(handle, agent, card, callbacks))) {
@@ -529,7 +620,7 @@ export function actOnAskCard(
       throw new Error("已有另一份回复等待确认，请刷新");
     if (!card.submission)
       await handle.setMetadata({ [PENDING_CARD_METADATA_KEY]: { ...card, submission: answer } });
-    await sendRecordedAnswer(handle, agent, card, answer, callbacks);
+    await sendRecordedAnswer(handle, agent, card, answer, callbacks, input.answers);
     return { status: "answered" as const };
   });
 }

@@ -3,6 +3,7 @@ import { Platform } from "react-native";
 export const maximumPreviewHeight = 480;
 export const WEB_DRAFT_STORAGE_KEY = "paseo-ask-inbox:drafts:v1";
 export const WEB_INBOX_CACHE_STORAGE_KEY = "paseo-ask-inbox:snapshots:v1";
+export const WEB_SIDEBAR_PREFS_STORAGE_KEY = "paseo-ask-inbox:sidebar-prefs:v1";
 
 interface WebStorageLike {
   getItem(key: string): string | null;
@@ -147,6 +148,28 @@ export const webInboxCacheStorageAdapter = {
   readRaw: readWebInboxCacheRaw,
   writeRaw: writeWebInboxCacheRaw,
   registerLifecycle: registerWebInboxCacheLifecycleListeners,
+};
+
+export function readWebSidebarPrefsRaw(): string | null {
+  return readWebStorageKey(WEB_SIDEBAR_PREFS_STORAGE_KEY);
+}
+
+export function writeWebSidebarPrefsRaw(serialized: string): void {
+  writeWebStorageKey(WEB_SIDEBAR_PREFS_STORAGE_KEY, serialized);
+}
+
+export function registerWebSidebarPrefsLifecycleListeners(handlers: {
+  onFlush: () => void;
+  onStorageChange: (raw: string | null) => void;
+}): () => void {
+  return registerWebStorageLifecycleListeners(WEB_SIDEBAR_PREFS_STORAGE_KEY, handlers);
+}
+
+export const webSidebarPrefsStorageAdapter = {
+  isWeb: () => Platform.OS === "web",
+  readRaw: readWebSidebarPrefsRaw,
+  writeRaw: writeWebSidebarPrefsRaw,
+  registerLifecycle: registerWebSidebarPrefsLifecycleListeners,
 };
 
 interface MousePosition {
