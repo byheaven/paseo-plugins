@@ -1,0 +1,124 @@
+import { useComposer, useRpc, type PluginComposerItemProps } from "@getpaseo/plugin/client";
+import { Select } from "@getpaseo/plugin/client/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import {
+  SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
+  parseDraftRouteOverride,
+} from "../shared/route-metadata";
+import { routerPreviewRpc } from "../shared/rpc";
+import { SMART_ROUTER_PROVIDER_ID } from "../shared/settings";
+import {
+  resolveDraftRouteControl,
+  shouldDropDraftOverride,
+  type DraftRouteIntent,
+} from "./draft-route-control";
+import { useNow } from "./recovery-store";
+
+// One cache entry per plugin installation: the toolbar, overflow sheet and mobile sheet mount
+// their own copies of this item, and all of them read and refresh the same live preview.
+const LIVE_PREVIEW_KEY = ["smart-router", "live-preview"] as const;
+const POLL_MS = 60_000;
+const STALE_MS = 45_000;
+
+function useLivePreview(enabled: boolean) {
+  const preview = useRpc(routerPreviewRpc);
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: LIVE_PREVIEW_KEY,
+    queryFn: () => preview({}),
+    enabled,
+    staleTime: STALE_MS,
+  });
+
+  // Every mounted copy ticks, but only a tick that finds the shared entry stale fetches, so the
+  // copies never poll the daemon twice for the same minute (a per-observer refetchInterval would).
+  useEffect(() => {
+    if (!enabled) return;
+    const timer = setInterval(() => {
+      void queryClient.refetchQueries({ queryKey: LIVE_PREVIEW_KEY, stale: true }, { cancelRefetch: false });
+    }, POLL_MS);
+    return () => clearInterval(timer);
+  }, [enabled, queryClient]);
+
+  const refresh = useCallback(async () => {
+    await queryClient.cancelQueries({ queryKey: LIVE_PREVIEW_KEY });
+    queryClient.setQueryData(LIVE_PREVIEW_KEY, await preview({ refreshUsage: true }));
+  }, [preview, queryClient]);
+  return { query, refresh };
+}
+
+/**
+ * The draft composer's route control: which model Smart Router will pick right now and why, live
+ * quota for every candidate, and a pin that applies to this one new session only. It stays out
+ * of running agents and of drafts on any other provider.
+ */
+export function createDraftRouteItem({ openSettings }: { openSettings(): void }) {
+  return function DraftRouteItem(_props: PluginComposerItemProps) {
+    const composer = useComposer();
+    const composerRef = useRef(composer);
+    composerRef.current = composer;
+
+    const { context, agent } = composer;
+    const active = context !== "agent" && agent.provider === SMART_ROUTER_PROVIDER_ID;
+    const rawOverride = agent.metadata[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY];
+    const override = useMemo(() => parseDraftRouteOverride(rawOverride), [rawOverride]);
+
+    const { query, refresh } = useLivePreview(active);
+    const nowMs = useNow(active ? 60_000 : 0);
+
+    const dropOverride = shouldDropDraftOverride({ context, provider: agent.provider, override });
+    useEffect(() => {
+      if (!dropOverride) return;
+      composerRef.current
+        .setMetadata({ [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: null })
+        .catch(() => {});
+    }, [dropOverride]);
+
+    const view = useMemo(
+      () =>
+        resolveDraftRouteControl({
+          status: query.data ? "ready" : query.isError ? "error" : "loading",
+          preview: query.data,
+          modelId: agent.model,
+          override,
+          nowMs,
+        }),
+      [query.data, query.isError, agent.model, override, nowMs],
+    );
+
+    const options = useMemo(
+      () => view.choices.map(({ value, label, description }) => ({ value, label, description })),
+      [view.choices],
+    );
+
+    const run = (intent: DraftRouteIntent | undefined): Promise<void> | void => {
+      switch (intent?.kind) {
+        case "auto":
+          if (!override) return;
+          return composer.setMetadata({ [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: null });
+        case "pin":
+          return composer.setMetadata({ [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: intent.pin });
+        case "refresh":
+          return refresh();
+        case "settings":
+          openSettings();
+          return;
+        default:
+          return;
+      }
+    };
+
+    if (!active) return null;
+
+    return (
+      <Select
+        title="本次模型"
+        icon={view.icon}
+        value={view.value}
+        options={options}
+        onValueChange={({ value }) => run(view.choices.find((choice) => choice.value === value)?.intent)}
+      />
+    );
+  };
+}
