@@ -1,3 +1,4 @@
+import type { PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
 import { describe, expect, test } from "bun:test";
 import {
   clearSessionAnnotations,
@@ -11,6 +12,7 @@ import {
   registerInlineChatAnnotationsController,
   removeAnnotation,
   resetChatAnnotationStoreForTests,
+  sendAnnotationsWithComposerMerge,
   setInlineChatAnnotationsEnabled,
   switchAnnotationToFullBlock,
   syncInlineChatAnnotationsEnabled,
@@ -18,6 +20,7 @@ import {
 } from "./chat-annotation-store";
 import {
   CHAT_ANNOTATION_TIMELINE_KIND,
+  formatSingleAnnotation,
   transformAssistantMessageForAnnotations,
 } from "../shared/chat-annotations";
 import { parseAskInboxConfig } from "../shared/settings";
@@ -177,5 +180,203 @@ describe("chat-annotation-store", () => {
       text: "Hello world",
       messageId: "m-42",
     });
+  });
+
+  test("sendAnnotationsWithComposerMerge merges non-empty composer text, clears on success, and preserves state on failure", async () => {
+    const storage = makeMemoryStorage();
+    resetChatAnnotationStoreForTests({ storage: storage.adapter });
+
+    const makeComposerHarness = (initialPrompt: string, options?: { throwOnSet?: boolean }) => {
+      let currentPrompt = initialPrompt;
+      const setPromptCalls: string[] = [];
+      const snapshot = (): PluginComposer =>
+        ({
+          prompt: currentPrompt,
+          setPrompt(next: string) {
+            setPromptCalls.push(next);
+            if (options?.throwOnSet) {
+              throw new Error("composer locked");
+            }
+            currentPrompt = next;
+          },
+        }) as unknown as PluginComposer;
+      return {
+        get prompt() {
+          return currentPrompt;
+        },
+        set prompt(next: string) {
+          currentPrompt = next;
+        },
+        setPromptCalls,
+        snapshot,
+      };
+    };
+
+    const makePaseoStub = (
+      handler: (text: string, opts?: { activeTurnBehavior?: string }) => Promise<void>,
+    ) =>
+      ({
+        agents: {
+          ref: () => ({ send: handler }),
+        },
+      }) as unknown as PluginPaseoApi;
+
+    // 1. Single send merges non-empty composer text and removes only the sent annotation.
+    const entryA = openBlockAnnotationEditor({
+      serverId: "srv-1",
+      agentId: "agent-1",
+      messageKey: "msg-1",
+      messageOrder: 100,
+      blockId: "blk-0",
+      blockIndex: 0,
+      blockKind: "paragraph",
+      fullBlockQuoteText: "First block",
+    });
+    updateAnnotationNote("srv-1", "agent-1", entryA.id, "Keep short");
+    closeAnnotationEditor("srv-1", "agent-1", entryA.id);
+
+    const entryB = openBlockAnnotationEditor({
+      serverId: "srv-1",
+      agentId: "agent-1",
+      messageKey: "msg-1",
+      messageOrder: 100,
+      blockId: "blk-1",
+      blockIndex: 1,
+      blockKind: "paragraph",
+      fullBlockQuoteText: "Second block",
+    });
+    updateAnnotationNote("srv-1", "agent-1", entryB.id, "Rename helper");
+
+    const sentMessages: Array<{ text: string; opts?: { activeTurnBehavior?: string } }> = [];
+    const composer1 = makeComposerHarness("Also run tests after editing");
+    const singleResult = await sendAnnotationsWithComposerMerge({
+      paseo: makePaseoStub(async (text, opts) => {
+        sentMessages.push({ text, opts });
+      }),
+      agentId: "agent-1",
+      formattedAnnotations: formatSingleAnnotation(entryB.quoteText, "Rename helper"),
+      composer: composer1.snapshot(),
+      getLatestComposer: () => composer1.snapshot(),
+      onSent: () => removeAnnotation("srv-1", "agent-1", entryB.id),
+    });
+
+    expect(singleResult.mergedComposer).toBe(true);
+    expect(sentMessages).toEqual([
+      {
+        text: "> Second block\n\nRename helper\n\nAlso run tests after editing",
+        opts: { activeTurnBehavior: "queue" },
+      },
+    ]);
+    expect(composer1.prompt).toBe("");
+    expect(listSessionAnnotations("srv-1", "agent-1").map((e) => e.id)).toEqual([entryA.id]);
+
+    // 2. Empty/whitespace composer sends annotations only without touching setPrompt.
+    const emptyComposer = makeComposerHarness("   \n ");
+    const batchBeforeEmpty = formatPendingSessionAnnotations("srv-1", "agent-1");
+    const emptyResult = await sendAnnotationsWithComposerMerge({
+      paseo: makePaseoStub(async (text, opts) => {
+        sentMessages.push({ text, opts });
+      }),
+      agentId: "agent-1",
+      formattedAnnotations: batchBeforeEmpty.formatted,
+      composer: emptyComposer.snapshot(),
+      getLatestComposer: () => emptyComposer.snapshot(),
+      onSent: () => clearSessionAnnotations("srv-1", "agent-1"),
+    });
+    expect(emptyResult.mergedComposer).toBe(false);
+    expect(sentMessages.at(-1)?.text).toBe("> First block\n\nKeep short");
+    expect(emptyComposer.setPromptCalls).toEqual([]);
+    expect(listSessionAnnotations("srv-1", "agent-1")).toHaveLength(0);
+
+    // 3. Send failure preserves both annotations and composer text.
+    const entryC = openBlockAnnotationEditor({
+      serverId: "srv-1",
+      agentId: "agent-1",
+      messageKey: "msg-2",
+      messageOrder: 200,
+      blockId: "blk-0",
+      blockIndex: 0,
+      blockKind: "paragraph",
+      fullBlockQuoteText: "Third block",
+    });
+    updateAnnotationNote("srv-1", "agent-1", entryC.id, "Check edge case");
+    const failingComposer = makeComposerHarness("Do not lose my draft");
+
+    await expect(
+      sendAnnotationsWithComposerMerge({
+        paseo: makePaseoStub(async () => {
+          throw new Error("daemon offline");
+        }),
+        agentId: "agent-1",
+        formattedAnnotations: formatPendingSessionAnnotations("srv-1", "agent-1").formatted,
+        composer: failingComposer.snapshot(),
+        getLatestComposer: () => failingComposer.snapshot(),
+        onSent: () => clearSessionAnnotations("srv-1", "agent-1"),
+      }),
+    ).rejects.toThrow("daemon offline");
+
+    expect(failingComposer.prompt).toBe("Do not lose my draft");
+    expect(failingComposer.setPromptCalls).toEqual([]);
+    expect(listSessionAnnotations("srv-1", "agent-1")).toHaveLength(1);
+
+    // 4. Text appended by the user while send is in flight is preserved after clearing the sent prefix.
+    const racingComposer = makeComposerHarness("Original draft");
+    await sendAnnotationsWithComposerMerge({
+      paseo: makePaseoStub(async () => {
+        racingComposer.prompt = "Original draft plus new sentence";
+      }),
+      agentId: "agent-1",
+      formattedAnnotations: formatPendingSessionAnnotations("srv-1", "agent-1").formatted,
+      composer: racingComposer.snapshot(),
+      getLatestComposer: () => racingComposer.snapshot(),
+      onSent: () => clearSessionAnnotations("srv-1", "agent-1"),
+    });
+    expect(racingComposer.prompt).toBe("plus new sentence");
+    expect(listSessionAnnotations("srv-1", "agent-1")).toHaveLength(0);
+
+    // 5. Completely rewritten draft during in-flight send is preserved untouched, and setPrompt failure
+    // after send succeeds still clears annotations cleanly.
+    const entryD = openBlockAnnotationEditor({
+      serverId: "srv-1",
+      agentId: "agent-1",
+      messageKey: "msg-3",
+      messageOrder: 300,
+      blockId: "blk-0",
+      blockIndex: 0,
+      blockKind: "paragraph",
+      fullBlockQuoteText: "Fourth block",
+    });
+    updateAnnotationNote("srv-1", "agent-1", entryD.id, "Note D");
+
+    const rewrittenComposer = makeComposerHarness("Draft before send");
+    await sendAnnotationsWithComposerMerge({
+      paseo: makePaseoStub(async () => {
+        rewrittenComposer.prompt = "Brand new unrelated message";
+      }),
+      agentId: "agent-1",
+      formattedAnnotations: formatSingleAnnotation(entryD.quoteText, "Note D"),
+      composer: rewrittenComposer.snapshot(),
+      getLatestComposer: () => rewrittenComposer.snapshot(),
+      onSent: () => removeAnnotation("srv-1", "agent-1", entryD.id),
+    });
+    expect(rewrittenComposer.prompt).toBe("Brand new unrelated message");
+    expect(rewrittenComposer.setPromptCalls).toEqual([]);
+    expect(listSessionAnnotations("srv-1", "agent-1")).toHaveLength(0);
+
+    const lockedComposer = makeComposerHarness("Will fail to clear", { throwOnSet: true });
+    let clearedAfterLocked = false;
+    const lockedResult = await sendAnnotationsWithComposerMerge({
+      paseo: makePaseoStub(async () => {}),
+      agentId: "agent-1",
+      formattedAnnotations: "> Quote\n\nNote",
+      composer: lockedComposer.snapshot(),
+      getLatestComposer: () => lockedComposer.snapshot(),
+      onSent: () => {
+        clearedAfterLocked = true;
+      },
+    });
+    expect(lockedResult.mergedComposer).toBe(true);
+    expect(clearedAfterLocked).toBe(true);
+    expect(lockedComposer.setPromptCalls).toEqual([""]);
   });
 });

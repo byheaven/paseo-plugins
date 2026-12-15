@@ -6,6 +6,7 @@ import {
   buildPartialAnnotationId,
   buildWholeBlockAnnotationId,
   formatChatAnnotationsReply,
+  mergeAnnotationsWithComposerText,
   sanitizeSelectedQuote,
   sortChatAnnotations,
   type ChatAnnotationEntry,
@@ -550,6 +551,49 @@ export async function sendFormattedTextToAgent(
     }
     await handle.send(formatted);
   }
+}
+
+export interface SendAnnotationsWithComposerResult {
+  readonly mergedComposer: boolean;
+  readonly sentText: string;
+}
+
+export async function sendAnnotationsWithComposerMerge(params: {
+  paseo: PluginPaseoApi;
+  agentId: string;
+  formattedAnnotations: string;
+  composer?: PluginComposer;
+  getLatestComposer?: () => PluginComposer | undefined;
+  onSent?: () => void;
+}): Promise<SendAnnotationsWithComposerResult> {
+  const capturedPrompt = params.composer?.prompt ?? "";
+  const { text, mergedComposer } = mergeAnnotationsWithComposerText(
+    params.formattedAnnotations,
+    capturedPrompt,
+  );
+  if (!text) {
+    return { mergedComposer: false, sentText: "" };
+  }
+
+  await sendFormattedTextToAgent(params.paseo, params.agentId, text);
+
+  params.onSent?.();
+
+  if (mergedComposer && params.composer) {
+    try {
+      const latest = params.getLatestComposer?.() ?? params.composer;
+      const currentPrompt = latest.prompt;
+      if (currentPrompt === capturedPrompt) {
+        latest.setPrompt("");
+      } else if (currentPrompt.startsWith(capturedPrompt)) {
+        latest.setPrompt(currentPrompt.slice(capturedPrompt.length).trimStart());
+      }
+    } catch {
+      // Message is already sent; composer cleanup is best-effort.
+    }
+  }
+
+  return { mergedComposer, sentText: text };
 }
 
 export function formatPendingSessionAnnotations(serverId: string, agentId: string): {

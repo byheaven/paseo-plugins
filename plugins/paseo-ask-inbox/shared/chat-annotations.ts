@@ -554,6 +554,24 @@ export function appendAnnotationsToPrompt(
   return `${head}\n\n${normalizedAddition}${suffix}`;
 }
 
+export function mergeAnnotationsWithComposerText(
+  formattedAnnotations: string,
+  composerPrompt: string,
+): { text: string; mergedComposer: boolean } {
+  const normalizedAnnotations = formattedAnnotations.replace(/\r\n?/g, "\n").trim();
+  const normalizedComposer = composerPrompt.replace(/\r\n?/g, "\n").trim();
+  if (!normalizedAnnotations) {
+    return { text: normalizedComposer, mergedComposer: false };
+  }
+  if (!normalizedComposer) {
+    return { text: normalizedAnnotations, mergedComposer: false };
+  }
+  return {
+    text: `${normalizedAnnotations}\n\n${normalizedComposer}`,
+    mergedComposer: true,
+  };
+}
+
 export function makeMessageContentHash(text: string): string {
   return fingerprintString(text.trim());
 }
