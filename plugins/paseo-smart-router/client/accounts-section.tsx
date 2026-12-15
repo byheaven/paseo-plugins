@@ -459,7 +459,7 @@ export function AccountsSection({
   saving: boolean;
   nowMs: number;
   commit: Commit;
-  onRefresh(): void;
+  onRefresh(options?: { forceUsage?: boolean }): void;
 }) {
   const { colors } = theme;
   const type = typeScale(theme);
@@ -807,7 +807,8 @@ export function AccountsSection({
           providerId={loginTarget.id}
           displayLabel={loginTarget.label}
           onClose={() => setLoginTarget(null)}
-          onLoggedIn={onRefresh}
+          onLoggedIn={() => onRefresh({ forceUsage: false })}
+          onFallbackClose={() => onRefresh({ forceUsage: true })}
         />
       ) : null}
     </>

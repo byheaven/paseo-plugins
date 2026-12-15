@@ -71,19 +71,17 @@ export default function contribute(server: PluginServerContext) {
   const clusterHealth = new ClusterHealthCollector();
   const decisionLog = new DecisionLogStore();
   const accountLogin = new AccountLoginManager({
-    onLoginSucceeded: () => {
-      usageCache.invalidateHostProviders();
+    onLoginSucceeded: async (providerId) => {
+      usageCache.invalidateHostProviders(providerId);
       clusterHealth.invalidate();
       const api = lastPaseo;
       if (api) {
-        void usageCache
-          .getHostProviders(api)
-          .catch(() => {})
-          .then(() => usageCache.refreshUsage(api, { forceRefresh: true }).catch(() => {}))
-          .finally(() => syncCatalogIfChanged());
-      } else {
-        syncCatalogIfChanged();
+        await Promise.all([
+          usageCache.getHostProviders(api).catch(() => {}),
+          usageCache.refreshUsage(api, { forceRefresh: true }).catch(() => {}),
+        ]);
       }
+      syncCatalogIfChanged();
     },
   });
   const reporter = createFailureReporter(server);
@@ -318,7 +316,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(manageProviderProfileRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
     const result = await manageNativeProviderProfile(input);
-    usageCache.invalidateHostProviders();
+    usageCache.invalidateHostProviders(input.id);
     clusterHealth.invalidate();
     await usageCache.getHostProviders(paseo).catch(() => {});
     void usageCache.refreshUsage(paseo, { forceRefresh: true }).catch(() => {});

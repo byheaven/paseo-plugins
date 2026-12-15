@@ -304,10 +304,14 @@ export class SmartRouterUsageCache {
   private reports: NormalizedUsageReport[] = [];
   private fetchedAtMs = 0;
   private usageEpoch = 0;
+  private invalidationSeq = 0;
   private inFlightUsage: Promise<NormalizedUsageReport[]> | null = null;
+  private inFlightUsageForce = false;
+  private inFlightUsageInvalidationSeq = -1;
   private hostProvidersCache: HostProvidersState | null = null;
   private hostProvidersFetchedAtMs = 0;
   private inFlightHostProviders: Promise<HostProvidersState> | null = null;
+  private inFlightHostProvidersInvalidationSeq = -1;
   private providerMetaCache: ProviderRuntimeMeta[] | null = null;
   private providerMetaReadError = false;
   private providerMetaFetchedAtMs = 0;
@@ -419,8 +423,12 @@ export class SmartRouterUsageCache {
   ): ProviderRuntimeMeta[] {
     const byId = new Map<string, ProviderRuntimeMeta>();
     const reportById = new Map<string, NormalizedUsageReport>();
-    for (const r of this.reports) {
-      reportById.set(r.sourceId, r);
+    // Do not let invalidated/unfetched runtime reports overwrite freshly-read disk auth status.
+    const reportsValid = this.fetchedAtMs > 0;
+    if (reportsValid) {
+      for (const r of this.reports) {
+        reportById.set(r.sourceId, r);
+      }
     }
 
     for (const item of configMeta) {
@@ -506,7 +514,8 @@ export class SmartRouterUsageCache {
     return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
   }
 
-  invalidateHostProviders(): void {
+  invalidateHostProviders(changedProviderId?: string): void {
+    this.invalidationSeq += 1;
     this.usageEpoch += 1;
     this.hostProvidersCache = null;
     this.hostProvidersFetchedAtMs = 0;
@@ -514,6 +523,9 @@ export class SmartRouterUsageCache {
     this.providerMetaReadError = false;
     this.providerMetaFetchedAtMs = 0;
     this.fetchedAtMs = 0;
+    if (changedProviderId) {
+      this.reports = this.reports.filter((r) => r.sourceId !== changedProviderId);
+    }
   }
 
   isStale(maxAgeMs = FRESH_TTL_MS): boolean {
@@ -702,14 +714,20 @@ export class SmartRouterUsageCache {
     if (!force && this.reports.length > 0 && age <= FRESH_TTL_MS) {
       return this.reports;
     }
-    if (this.inFlightUsage && !force) {
+    if (
+      this.inFlightUsage &&
+      this.inFlightUsageInvalidationSeq === this.invalidationSeq &&
+      (!force || this.inFlightUsageForce)
+    ) {
       return this.inFlightUsage;
     }
 
     const probe = this.deps?.probeUsage ?? probeLiveUsageDirect;
     const probeExtended = this.deps?.probeExtendedProfiles ?? probeExtendedProfileUsages;
+    const startInvalidationSeq = this.invalidationSeq;
     const epoch = ++this.usageEpoch;
-    const run = (async () => {
+    let run: Promise<NormalizedUsageReport[]> | null = null;
+    run = (async () => {
       const [baseReports, metaList] = await Promise.all([
         probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => []),
         this.getProviderMeta(force).catch(() => []),
@@ -720,9 +738,12 @@ export class SmartRouterUsageCache {
       );
       const extendedReports = await probeExtended(metaList, availableBaseIds).catch(() => []);
       const combined = dedupeUsageReports(filterOutSelf([...cleanedBase, ...extendedReports]));
-      // Reject stale out-of-order probe responses after invalidation or a newer force refresh.
+      // Reject stale out-of-order probe responses after invalidation or a newer force refresh,
+      // forwarding callers to the newer in-flight probe instead of returning stale pre-login data.
       if (epoch < this.usageEpoch) {
-        return this.reports;
+        return this.inFlightUsage && this.inFlightUsage !== run
+          ? this.inFlightUsage
+          : this.reports;
       }
       if (combined.length > 0) {
         this.reports = combined;
@@ -756,22 +777,36 @@ export class SmartRouterUsageCache {
       }
       return this.reports;
     })().finally(() => {
-      if (this.inFlightUsage === run) this.inFlightUsage = null;
+      if (this.inFlightUsage === run) {
+        this.inFlightUsage = null;
+        this.inFlightUsageForce = false;
+        this.inFlightUsageInvalidationSeq = -1;
+      }
     });
 
     this.inFlightUsage = run;
+    this.inFlightUsageForce = force;
+    this.inFlightUsageInvalidationSeq = startInvalidationSeq;
     return run;
   }
 
   async getHostProviders(paseo: Paseo | null): Promise<HostProvidersState> {
     if (paseo) this.paseoRef = paseo;
-    if (this.inFlightHostProviders) {
+    if (
+      this.inFlightHostProviders &&
+      this.inFlightHostProvidersInvalidationSeq === this.invalidationSeq
+    ) {
       return this.inFlightHostProviders;
     }
+    const startInvalidationSeq = this.invalidationSeq;
     const run = this.fetchHostProviders(paseo ?? this.paseoRef).finally(() => {
-      if (this.inFlightHostProviders === run) this.inFlightHostProviders = null;
+      if (this.inFlightHostProviders === run) {
+        this.inFlightHostProviders = null;
+        this.inFlightHostProvidersInvalidationSeq = -1;
+      }
     });
     this.inFlightHostProviders = run;
+    this.inFlightHostProvidersInvalidationSeq = startInvalidationSeq;
     return run;
   }
 

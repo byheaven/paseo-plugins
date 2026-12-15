@@ -10,8 +10,8 @@ export interface RouterPreviewState {
   /** True until the first answer for the current config arrives. */
   pending: boolean;
   refreshing: boolean;
-  /** Re-reads live quota from every provider, bypassing the daemon's usage cache. */
-  refresh(): Promise<void>;
+  /** Re-reads preview from the daemon; bypasses usage cache unless `forceUsage: false`. */
+  refresh(options?: { forceUsage?: boolean }): Promise<void>;
 }
 
 function messageOf(error: unknown): string {
@@ -40,6 +40,7 @@ export function useRouterPreview(
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const sequence = useRef(0);
+  const manualInFlight = useRef(0);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -49,7 +50,8 @@ export function useRouterPreview(
     };
   }, []);
 
-  const run = useCallback(async (refreshUsage: boolean) => {
+  const run = useCallback(async (refreshUsage: boolean, options?: { background?: boolean }) => {
+    if (options?.background && manualInFlight.current > 0) return;
     const draftConfig = configRef.current;
     if (!draftConfig) return;
     const requestKey = stableKey(draftConfig);
@@ -82,18 +84,23 @@ export function useRouterPreview(
 
   useEffect(() => {
     if (key === null || pollMs <= 0) return;
-    const timer = setInterval(() => void run(false), pollMs);
+    const timer = setInterval(() => void run(false, { background: true }), pollMs);
     return () => clearInterval(timer);
   }, [key, pollMs, run]);
 
-  const refresh = useCallback(async () => {
-    setRefreshing(true);
-    try {
-      await run(true);
-    } finally {
-      if (mounted.current) setRefreshing(false);
-    }
-  }, [run]);
+  const refresh = useCallback(
+    async (options?: { forceUsage?: boolean }) => {
+      manualInFlight.current += 1;
+      setRefreshing(true);
+      try {
+        await run(options?.forceUsage !== false);
+      } finally {
+        manualInFlight.current = Math.max(0, manualInFlight.current - 1);
+        if (mounted.current && manualInFlight.current === 0) setRefreshing(false);
+      }
+    },
+    [run],
+  );
 
   return {
     data,

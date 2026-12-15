@@ -351,4 +351,76 @@ describe("AccountLoginManager lifecycle, races, reaping, and error paths (H2/H3/
     }
     errMgr.dispose();
   });
+
+  it("awaits async onLoginSucceeded cache refresh before transitioning to succeeded (bounded by timeout)", async () => {
+    let cacheRefreshed = false;
+    let releaseRefresh!: () => void;
+    const fakeChild = new FakeChildProcess();
+
+    const mgr = new AccountLoginManager({
+      startupTimeoutMs: 300,
+      postLoginRefreshWaitMs: 500,
+      resolveTarget: async () => ({
+        providerId: "codex-work",
+        family: "codex",
+        isolatedHome: "/Users/example/.ai-accounts/codex/work",
+        label: "Codex · work",
+      }),
+      spawnCli: () => {
+        setTimeout(() => {
+          fakeChild.stdout.write("https://auth.openai.com/codex/device\nABCD-12345\n");
+        }, 5);
+        return fakeChild as unknown as ChildProcess;
+      },
+      verifyPostLogin: async () => ({ ok: true, accountLabel: "alice@example.com" }),
+      onLoginSucceeded: async () => {
+        await new Promise<void>((r) => {
+          releaseRefresh = r;
+        });
+        cacheRefreshed = true;
+      },
+    });
+
+    const started = await mgr.start("codex-work");
+    expect(started.status).toBe("awaiting_user");
+    fakeChild.finish(0);
+    await new Promise((r) => setTimeout(r, 20));
+    // Still verifying while post-login cache/quota refresh is running.
+    expect(mgr.getStatus(started.sessionId).status).toBe("verifying");
+    expect(cacheRefreshed).toBe(false);
+
+    releaseRefresh();
+    await new Promise((r) => setTimeout(r, 20));
+    const done = mgr.getStatus(started.sessionId);
+    expect(done.status).toBe("succeeded");
+    expect(cacheRefreshed).toBe(true);
+    expect(done.accountLabel).toBe("alice@example.com");
+    mgr.dispose();
+
+    // Even if post-login refresh stalls beyond the wait cap, login still completes cleanly.
+    const slowChild = new FakeChildProcess();
+    const slowMgr = new AccountLoginManager({
+      startupTimeoutMs: 300,
+      postLoginRefreshWaitMs: 40,
+      resolveTarget: async () => ({
+        providerId: "codex-slow",
+        family: "codex",
+        isolatedHome: "/Users/example/.ai-accounts/codex/slow",
+        label: "Codex · slow",
+      }),
+      spawnCli: () => {
+        setTimeout(() => {
+          slowChild.stdout.write("https://auth.openai.com/codex/device\nEFGH-67890\n");
+        }, 5);
+        return slowChild as unknown as ChildProcess;
+      },
+      verifyPostLogin: async () => ({ ok: true, accountLabel: "slow@example.com" }),
+      onLoginSucceeded: () => new Promise<void>(() => {}),
+    });
+    const slowStarted = await slowMgr.start("codex-slow");
+    slowChild.finish(0);
+    await new Promise((r) => setTimeout(r, 90));
+    expect(slowMgr.getStatus(slowStarted.sessionId).status).toBe("succeeded");
+    slowMgr.dispose();
+  });
 });

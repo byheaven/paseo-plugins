@@ -215,7 +215,6 @@ export class ClusterHealthCollector {
       busyProbe,
       runningAgents,
       hostProviders,
-      metaList,
       knownProtected,
       cooldowns,
     ] = await Promise.all([
@@ -242,10 +241,10 @@ export class ClusterHealthCollector {
             .catch(() => null)
         : Promise.resolve(null),
       usageCache.getHostProviders(paseo),
-      usageCache.getProviderMeta(),
       usageCache.getKnownProtectedProviders(),
       cooldownStore.listActive(nowMs),
     ]);
+    const metaList = await usageCache.getProviderMeta(params.refresh === true);
 
     const totalMemoryGiB = Math.round((totalmem() / GiB) * 10) / 10;
     const metaMap = buildProviderMetaMap(metaList);
