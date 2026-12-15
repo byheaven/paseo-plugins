@@ -20,6 +20,7 @@ import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { useQuestionDeck } from "./use-question-deck";
+import { typeScale } from "./theme";
 
 let chatFooterActiveCount = 0;
 
@@ -97,6 +98,7 @@ function InlineQuestion({
   hideSettled,
 }: InlineQuestionProps) {
   const colors = theme.colors;
+  const type = typeScale(theme);
   const toast = useToast();
 
   const [sending, setSending] = useState(false);
@@ -178,20 +180,20 @@ function InlineQuestion({
         >
           <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
             <Icon name={statusIcon} size={16} color={statusColor} />
-            <Text style={{ color: statusColor, fontSize: 13, fontWeight: "600" }}>
+            <Text style={{ color: statusColor, fontSize: type.sm, fontWeight: "600" }}>
               {statusLabel}
             </Text>
             {effectiveAnswer ? (
               <Text
                 numberOfLines={1}
-                style={{ flex: 1, color: colors.foreground, fontSize: 14, fontWeight: "500" }}
+                style={{ flex: 1, color: colors.foreground, fontSize: type.base, fontWeight: "500" }}
               >
                 {effectiveAnswer.replace(/\n+/g, " · ")}
               </Text>
             ) : (
               <Text
                 numberOfLines={1}
-                style={{ flex: 1, color: colors.foregroundMuted, fontSize: 13 }}
+                style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.sm}}
               >
                 {data.questions[0]?.title ?? data.summary ?? ""}
               </Text>
@@ -217,14 +219,14 @@ function InlineQuestion({
           >
             {data.questions.map((q) => (
               <View key={q.id} style={{ gap: 4 }}>
-                <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "600" }}>
                   {data.questions.length > 1 ? `${q.number}. ` : ""}
                   {q.title}
                 </Text>
                 {q.options.map((opt) => (
                   <Text
                     key={opt.letter}
-                    style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 }}
+                    style={{ color: colors.foregroundMuted, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
                   >
                     {opt.letter}. {opt.label}
                     {opt.recommended && !/推荐|recommended/i.test(opt.label) ? "（推荐）" : ""}
@@ -313,7 +315,7 @@ function InlineQuestion({
               backgroundColor: colors.accent,
             }}
           />
-          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+          <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
             {isDeck
               ? skippedCount > 0
                 ? `待确认 · 已答 ${answeredCount} · 跳过 ${skippedCount} / ${data.questions.length}`
@@ -321,7 +323,7 @@ function InlineQuestion({
               : "待你选择"}
           </Text>
           {currentQuestion.multiSelect ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>· 可多选</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>· 可多选</Text>
           ) : null}
         </View>
 
@@ -342,7 +344,7 @@ function InlineQuestion({
                 opacity: sending || dismissing ? 0.5 : 1,
               })}
             >
-              <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+              <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
                 {fillRecLabel}
               </Text>
             </Pressable>
@@ -363,7 +365,7 @@ function InlineQuestion({
               <Text
                 style={{
                   color: holdBeforeSend ? colors.accent : colors.foregroundMuted,
-                  fontSize: 11,
+                  fontSize: type.badge,
                   fontWeight: "600",
                 }}
               >
@@ -384,7 +386,7 @@ function InlineQuestion({
               opacity: sending || dismissing ? 0.5 : 1,
             })}
           >
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>忽略</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>忽略</Text>
           </Pressable>
         </View>
       </View>
@@ -419,7 +421,7 @@ function InlineQuestion({
                 <Text
                   style={{
                     color: active ? colors.foreground : colors.foregroundMuted,
-                    fontSize: 12,
+                    fontSize: type.caption,
                     fontWeight: active ? "700" : "500",
                   }}
                 >
@@ -441,8 +443,8 @@ function InlineQuestion({
           style={{
             flex: 1,
             color: colors.foreground,
-            fontSize: 16,
-            lineHeight: 24,
+            fontSize: type.lg,
+            lineHeight: type.lineHeight(type.lg, 1.5),
             fontWeight: "600",
           }}
         >
@@ -459,7 +461,7 @@ function InlineQuestion({
               marginTop: 3,
             }}
           >
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
               已跳过
             </Text>
           </View>
@@ -510,7 +512,7 @@ function InlineQuestion({
                   <Text
                     style={{
                       color: selected ? colors.accentForeground : colors.foreground,
-                      fontSize: 12,
+                      fontSize: type.caption,
                       fontWeight: "700",
                     }}
                   >
@@ -523,8 +525,8 @@ function InlineQuestion({
                     <Text
                       style={{
                         color: colors.foreground,
-                        fontSize: 15,
-                        lineHeight: 22,
+                        fontSize: type.content,
+                        lineHeight: type.lineHeight(type.content, 1.45),
                         fontWeight: selected ? "600" : "500",
                         flexShrink: 1,
                       }}
@@ -542,7 +544,7 @@ function InlineQuestion({
                           borderColor: colors.accent,
                         }}
                       >
-                        <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+                        <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
                           推荐
                         </Text>
                       </View>
@@ -552,8 +554,8 @@ function InlineQuestion({
                     <Text
                       style={{
                         color: colors.foregroundMuted,
-                        fontSize: 14,
-                        lineHeight: 20,
+                        fontSize: type.base,
+                        lineHeight: type.lineHeight(type.base, 1.45),
                       }}
                     >
                       {opt.description}
@@ -589,14 +591,14 @@ function InlineQuestion({
             borderColor: selection.customText.trim() ? colors.accent : colors.border,
             backgroundColor: colors.surface0,
             color: colors.foreground,
-            fontSize: 15,
-            lineHeight: 21,
+            fontSize: type.content,
+            lineHeight: type.lineHeight(type.content, 1.45),
           }}
         />
       ) : null}
 
       {errorText ? (
-        <Text style={{ color: colors.statusDanger, fontSize: 13 }}>{errorText}</Text>
+        <Text style={{ color: colors.statusDanger, fontSize: type.sm}}>{errorText}</Text>
       ) : null}
 
       {!deck.quickSend || deck.enabled ? (
@@ -613,7 +615,7 @@ function InlineQuestion({
         >
           <Text
             numberOfLines={1}
-            style={{ flex: 1, color: colors.foregroundMuted, fontSize: 13 }}
+            style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.sm}}
           >
             {deck.action.kind === "send" && deck.action.enabled && previewText
               ? `将发送：${previewText}`
@@ -647,7 +649,7 @@ function InlineQuestion({
                 <Text
                   style={{
                     color: deck.currentSkipped ? colors.accent : colors.foregroundMuted,
-                    fontSize: 13,
+                    fontSize: type.sm,
                     fontWeight: "500",
                   }}
                 >
@@ -673,7 +675,7 @@ function InlineQuestion({
               })}
             >
               <Icon name={deck.action.kind === "send" ? "Send" : "ArrowRight"} size={14} color={colors.accentForeground} />
-              <Text style={{ color: colors.accentForeground, fontSize: 14, fontWeight: "600" }}>
+              <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
                 {sending ? "发送中…" : deck.action.label}
               </Text>
             </Pressable>

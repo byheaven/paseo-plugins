@@ -24,6 +24,7 @@ import {
   markInboxItemAnswered,
   retryErroredAgent,
 } from "./inbox-data";
+import { typeScale } from "./theme";
 
 function formatAge(ts: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
@@ -113,6 +114,7 @@ export function ErrorCard({
   onSkip,
 }: ErrorCardProps) {
   const colors = theme.colors;
+  const type = typeScale(theme, compact);
   const toast = useToast();
   const stored = useItemDraft(item.fingerprint, "error");
   const followUp = stored?.followUp ?? "";
@@ -263,7 +265,7 @@ export function ErrorCard({
               style={{
                 flexShrink: 1,
                 color: colors.foreground,
-                fontSize: compact ? 16 : 17,
+                fontSize: compact ? type.lg : type.lg + 1,
                 fontWeight: "600",
               }}
             >
@@ -286,7 +288,7 @@ export function ErrorCard({
             })}
           >
             <Icon name="ExternalLink" size={13} color={colors.foregroundMuted} />
-            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+            <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
               打开对话
             </Text>
           </Pressable>
@@ -303,7 +305,7 @@ export function ErrorCard({
               borderColor: colors.statusDanger,
             }}
           >
-            <Text style={{ color: colors.statusDanger, fontSize: 11, fontWeight: "700" }}>
+            <Text style={{ color: colors.statusDanger, fontSize: type.badge, fontWeight: "700" }}>
               执行出错
             </Text>
           </View>
@@ -327,7 +329,7 @@ export function ErrorCard({
                     summary?.disposition === "exhausted"
                       ? colors.statusDanger
                       : colors.statusWarning,
-                  fontSize: 11,
+                  fontSize: type.badge,
                   fontWeight: "600",
                 }}
               >
@@ -343,11 +345,11 @@ export function ErrorCard({
               backgroundColor: colors.surface2,
             }}
           >
-            <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
               {item.projectLabel}
             </Text>
           </View>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>
             {item.hostLabel}
             {item.askedAt > 0 ? ` · ${formatAge(item.askedAt, nowMs)}` : ""}
           </Text>
@@ -385,14 +387,14 @@ export function ErrorCard({
               <Text
                 style={{
                   color: diag?.tone === "warning" ? colors.statusWarning : colors.statusDanger,
-                  fontSize: 15,
+                  fontSize: type.content,
                   fontWeight: "600",
                 }}
               >
                 {diag ? diag.title : "回合执行异常中断"}
               </Text>
               {diag?.detail ? (
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, lineHeight: 18 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: type.lineHeight(type.caption, 1.45)}}>
                   {diag.detail}
                 </Text>
               ) : null}
@@ -403,8 +405,8 @@ export function ErrorCard({
             selectable
             style={{
               color: colors.foreground,
-              fontSize: 15,
-              lineHeight: 23,
+              fontSize: type.content,
+              lineHeight: type.lineHeight(type.content, 1.45),
             }}
           >
             {item.errorMessage}
@@ -423,7 +425,7 @@ export function ErrorCard({
               }}
             >
               <Icon name="HardDrive" size={14} color={colors.statusWarning} />
-              <Text style={{ color: colors.statusWarning, fontSize: 12, flex: 1 }}>
+              <Text style={{ color: colors.statusWarning, fontSize: type.caption, flex: 1 }}>
                 主机剩余空间偏低（仅剩 {formatDiskBytes(summary.diskFreeBytes)}），可能影响后续稳定运行
               </Text>
             </View>
@@ -448,7 +450,7 @@ export function ErrorCard({
                   paddingVertical: 2,
                 }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, fontWeight: "600" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "600" }}>
                   自动重试记录（{summary.history.length} 条）
                 </Text>
                 <Icon
@@ -479,7 +481,7 @@ export function ErrorCard({
                         <Text
                           style={{
                             color: colors.foregroundMuted,
-                            fontSize: 11.5,
+                            fontSize: type.caption,
                             fontWeight: "600",
                             fontVariant: ["tabular-nums"],
                           }}
@@ -489,7 +491,7 @@ export function ErrorCard({
                         </Text>
                         <Text
                           selectable
-                          style={{ color: colors.foreground, fontSize: 12.5, lineHeight: 18 }}
+                          style={{ color: colors.foreground, fontSize: type.caption, lineHeight: type.lineHeight(type.caption, 1.45)}}
                         >
                           {entry.error}
                         </Text>
@@ -519,13 +521,13 @@ export function ErrorCard({
             borderColor: colors.border,
             backgroundColor: colors.surface1,
             color: colors.foreground,
-            fontSize: 15,
-            lineHeight: 22,
+            fontSize: type.content,
+            lineHeight: type.lineHeight(type.content, 1.45),
           }}
         />
 
         {errorText ? (
-          <Text style={{ color: colors.statusDanger, fontSize: 13 }}>{errorText}</Text>
+          <Text style={{ color: colors.statusDanger, fontSize: type.sm}}>{errorText}</Text>
         ) : null}
       </ScrollView>
 
@@ -560,7 +562,7 @@ export function ErrorCard({
                 justifyContent: "center",
               })}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "500" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "500" }}>
                 跳过
               </Text>
             </Pressable>
@@ -581,7 +583,7 @@ export function ErrorCard({
               opacity: busy !== null ? 0.5 : 1,
             })}
           >
-            <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "500" }}>
+            <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "500" }}>
               {busy === "ack" ? "处理中…" : "知道了"}
             </Text>
           </Pressable>
@@ -607,7 +609,7 @@ export function ErrorCard({
               })}
             >
               <Icon name="Shuffle" size={14} color={colors.accent} />
-              <Text style={{ color: colors.accent, fontSize: 13.5, fontWeight: "600" }}>
+              <Text style={{ color: colors.accent, fontSize: type.sm, fontWeight: "600" }}>
                 {busy === "handoff" ? "交办中…" : "交 Bot 切模"}
               </Text>
             </Pressable>
@@ -629,7 +631,7 @@ export function ErrorCard({
             })}
           >
             <Icon name="RotateCw" size={14} color={colors.accentForeground} />
-            <Text style={{ color: colors.accentForeground, fontSize: 14, fontWeight: "600" }}>
+            <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
               {busy === "retry" ? "发送中…" : "重试继续"}
             </Text>
           </Pressable>

@@ -47,6 +47,7 @@ import { PermissionCard } from "./permission-card";
 import { QuestionCard } from "./question-card";
 import { ReportCard } from "./report-card";
 import type { InboxPaneMode } from "../shared/drafts";
+import { typeScale } from "./theme";
 
 const SPLIT_MIN_WIDTH = 980;
 
@@ -105,6 +106,7 @@ function buildGroupedSections(items: readonly InboxItem[], mode: InboxGroupMode)
 
 export function AskInboxScreen({ theme, layout, navigation, params }: PluginScreenProps) {
   const colors = theme.colors;
+  const type = typeScale(theme, layout.compact);
   const toast = useToast();
   const inbox = useCrossHostInbox();
   useDraftStoreVersion();
@@ -557,21 +559,21 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
             style={{
               flex: 1,
               color: colors.foreground,
-              fontSize: 13,
+              fontSize: type.sm,
               fontWeight: selected ? "600" : "500",
             }}
           >
             {item.agentTitle}
           </Text>
           {item.askedAt > 0 ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
               {formatShortWait(item.askedAt, nowMs)}
             </Text>
           ) : null}
         </View>
         <Text
           numberOfLines={1}
-          style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}
+          style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: type.lineHeight(type.caption, 1.45)}}
         >
           {previewRowSubtitle(item)}
         </Text>
@@ -585,7 +587,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 backgroundColor: colors.surface0,
               }}
             >
-              <Text style={{ color: colors.foreground, fontSize: 10, fontWeight: "600" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
                 {item.projectLabel}
               </Text>
             </View>
@@ -599,13 +601,13 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 backgroundColor: colors.surface0,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
                 {item.hostLabel}
               </Text>
             </View>
           ) : null}
           {item.isBot ? (
-            <Text style={{ color: colors.accent, fontSize: 10, fontWeight: "600" }}>Bot</Text>
+            <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>Bot</Text>
           ) : null}
           {itemIsCached ? (
             <View
@@ -619,7 +621,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 backgroundColor: colors.surface0,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
                 缓存
               </Text>
             </View>
@@ -636,23 +638,23 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 backgroundColor: colors.surface0,
               }}
             >
-              <Text style={{ color: colors.accent, fontSize: 10, fontWeight: "700" }}>草稿</Text>
+              <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "700" }}>草稿</Text>
             </View>
           ) : null}
           {item.kind === "permission" ? (
-            <Text style={{ color: colors.statusWarning, fontSize: 10, fontWeight: "700" }}>审批</Text>
+            <Text style={{ color: colors.statusWarning, fontSize: type.badge, fontWeight: "700" }}>审批</Text>
           ) : item.kind === "error" ? (
-            <Text style={{ color: colors.statusDanger, fontSize: 10, fontWeight: "700" }}>出错</Text>
+            <Text style={{ color: colors.statusDanger, fontSize: type.badge, fontWeight: "700" }}>出错</Text>
           ) : isReport ? (
-            <Text style={{ color: colors.accent, fontSize: 10, fontWeight: "600" }}>汇报</Text>
+            <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>汇报</Text>
           ) : item.kind === "structured-question" ? (
-            <Text style={{ color: colors.accent, fontSize: 10, fontWeight: "600" }}>
+            <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
               {item.questions.length > 1 ? `卡片 ${item.questions.length} 题` : "卡片"}
             </Text>
           ) : item.kind === "native-question" ? (
-            <Text style={{ color: colors.accent, fontSize: 10, fontWeight: "600" }}>原生</Text>
+            <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>原生</Text>
           ) : item.questions.length > 1 ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
               {item.questions.length} 题
             </Text>
           ) : null}
@@ -680,13 +682,13 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 numberOfLines={1}
                 style={{
                   color: colors.foregroundMuted,
-                  fontSize: 11,
+                  fontSize: type.badge,
                   fontWeight: "700",
                 }}
               >
                 {section.label}
               </Text>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
                 {section.items.length}
               </Text>
             </View>
@@ -823,7 +825,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           }}
         >
           <Icon name="Clock" size={13} color={colors.foregroundMuted} />
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12, flex: 1, lineHeight: 17 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, flex: 1, lineHeight: type.lineHeight(type.caption, 1.45)}}>
             {activeItemOfflineNotice}
           </Text>
         </View>
@@ -914,7 +916,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
               <Text
                 style={{
                   color: viewMode === "pending" ? colors.accentForeground : colors.foregroundMuted,
-                  fontSize: 13,
+                  fontSize: type.sm,
                   fontWeight: "600",
                 }}
               >
@@ -943,7 +945,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
               <Text
                 style={{
                   color: viewMode === "history" ? colors.accentForeground : colors.foregroundMuted,
-                  fontSize: 13,
+                  fontSize: type.sm,
                   fontWeight: "600",
                 }}
               >
@@ -974,7 +976,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                     <Text
                       style={{
                         color: active ? colors.foreground : colors.foregroundMuted,
-                        fontSize: 12,
+                        fontSize: type.caption,
                         fontWeight: "600",
                       }}
                     >
@@ -1023,7 +1025,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                       <Text
                         style={{
                           color: active ? colors.foreground : colors.foregroundMuted,
-                          fontSize: 12,
+                          fontSize: type.caption,
                           fontWeight: "600",
                           fontVariant: ["tabular-nums"],
                         }}
@@ -1078,7 +1080,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                     <Text
                       style={{
                         color: active ? colors.foreground : colors.foregroundMuted,
-                        fontSize: 11,
+                        fontSize: type.badge,
                         fontWeight: active ? "600" : "500",
                       }}
                     >
@@ -1121,7 +1123,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                     <Text
                       style={{
                         color: active ? colors.foreground : colors.foregroundMuted,
-                        fontSize: 11,
+                        fontSize: type.badge,
                         fontWeight: active ? "600" : "500",
                       }}
                     >
@@ -1163,7 +1165,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                     <Text
                       style={{
                         color: active ? colors.foreground : colors.foregroundMuted,
-                        fontSize: 11,
+                        fontSize: type.badge,
                         fontWeight: active ? "600" : "500",
                       }}
                     >
@@ -1185,7 +1187,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 justifyContent: "center",
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>
                 恢复已忽略 ({dismissedCount})
               </Text>
             </Pressable>
@@ -1242,7 +1244,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
             <Text
               style={{
                 color: hasHostIssues ? colors.statusWarning : colors.foregroundMuted,
-                fontSize: 12,
+                fontSize: type.caption,
                 flex: 1,
               }}
             >
@@ -1251,7 +1253,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           </View>
           {hasHostIssues ? (
             <Pressable accessibilityRole="button" onPress={() => inbox.refetch()}>
-              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>重试</Text>
+              <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>重试</Text>
             </Pressable>
           ) : null}
         </View>
@@ -1289,10 +1291,10 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           }}
         >
           <Icon name="CheckCircle2" size={32} color={colors.statusSuccess} />
-          <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>
+          <Text style={{ color: colors.foreground, fontSize: type.lg, fontWeight: "600" }}>
             全部已处理
           </Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 14 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.base}}>
             没有等待回复的提问或未读定时汇报
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10, marginTop: 4 }}>
@@ -1312,7 +1314,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
               })}
             >
               <Icon name="History" size={14} color={colors.foreground} />
-              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
                 查看历史记录
               </Text>
             </Pressable>
@@ -1333,7 +1335,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 })}
               >
                 <Icon name="Home" size={14} color={colors.foreground} />
-                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
                   返回 {inbox.primaryReturnTarget.label}
                 </Text>
               </Pressable>
@@ -1362,7 +1364,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                   justifyContent: "space-between",
                 }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "500" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "500" }}>
                   第 {activeIndex + 1} / {orderedItems.length} 条
                   {activeItem ? ` · ${activeItem.projectLabel}` : ""}
                 </Text>
@@ -1409,7 +1411,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                       justifyContent: "center",
                     })}
                   >
-                    <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                    <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                       切回卡片
                     </Text>
                   </Pressable>
@@ -1528,7 +1530,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                             justifyContent: "center",
                           })}
                         >
-                          <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+                          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
                             跳过
                           </Text>
                         </Pressable>
@@ -1547,7 +1549,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                           justifyContent: "center",
                         })}
                       >
-                        <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                        <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                           {canSplit ? "切回分屏" : "切回卡片"}
                         </Text>
                       </Pressable>

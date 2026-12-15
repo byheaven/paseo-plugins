@@ -4,6 +4,7 @@ import { Icon, ProviderIcon, type AgentChatProps } from "@getpaseo/plugin/client
 import type { ComponentType, ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { ASK_INBOX_ACTIONS, OptionalShortcut } from "./inbox-actions";
+import { typeScale } from "./theme";
 
 const uiExports = PluginUi as unknown as {
   AgentChat?: ComponentType<AgentChatProps>;
@@ -45,6 +46,7 @@ export function LiveChatPane({
   onOpenAgent,
 }: LiveChatPaneProps) {
   const colors = theme.colors;
+  const type = typeScale(theme, compact);
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
@@ -77,7 +79,7 @@ export function LiveChatPane({
               style={{
                 flexShrink: 1,
                 color: colors.foreground,
-                fontSize: 13,
+                fontSize: type.sm,
                 fontWeight: "600",
               }}
             >
@@ -87,7 +89,7 @@ export function LiveChatPane({
               numberOfLines={1}
               style={{
                 color: colors.foregroundMuted,
-                fontSize: 11,
+                fontSize: type.badge,
               }}
             >
               · {hostLabel}
@@ -113,7 +115,7 @@ export function LiveChatPane({
               })}
             >
               <Icon name="ExternalLink" size={12} color={colors.foregroundMuted} />
-              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                 标签页
               </Text>
               {!compact ? <OptionalShortcut action={ASK_INBOX_ACTIONS.openAgent} /> : null}
@@ -142,7 +144,7 @@ export function LiveChatPane({
             gap: 12,
           }}
         >
-          <Text style={{ color: colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, textAlign: "center" }}>
             当前客户端版本不支持内嵌实时对话，请在原标签页查看。
           </Text>
           <Pressable
@@ -158,7 +160,7 @@ export function LiveChatPane({
               justifyContent: "center",
             })}
           >
-            <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+            <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
               打开原对话
             </Text>
           </Pressable>

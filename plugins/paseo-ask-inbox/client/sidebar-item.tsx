@@ -12,6 +12,7 @@ import { QuickInboxPopover } from "./quick-popover";
 import { useInboxPreview } from "./hover-preview";
 import { focusAgentOnHost } from "./rpc-bridge";
 import { useIsInboxSidebarViewActive } from "./sidebar-view-state";
+import { typeScale } from "./theme";
 
 const MAX_INLINE_ITEMS = 6;
 
@@ -48,6 +49,7 @@ function AskInboxSidebarHeaderContent({
   const preview = useInboxPreview(!layout.compact && layout.platform === "web", items);
   const count = items.length;
   const colors = theme.colors;
+  const type = typeScale(theme, layout.compact);
   const [expanded, setExpanded] = useState(() => items.length > 0);
   const seenFingerprintsRef = useRef<Set<string>>(new Set(items.map((item) => item.fingerprint)));
   const trailingGuardAtRef = useRef(0);
@@ -149,7 +151,7 @@ function AskInboxSidebarHeaderContent({
                   <Text
                     style={{
                       color: colors.accentForeground,
-                      fontSize: 11,
+                      fontSize: type.badge,
                       fontWeight: "700",
                     }}
                   >
@@ -242,7 +244,8 @@ function AskInboxSidebarHeaderContent({
                       style={{
                         flex: 1,
                         color: colors.foreground,
-                        fontSize: 12,
+                        fontSize: type.sm,
+                        lineHeight: type.lineHeight(type.sm, 1.35),
                         fontWeight: isPreviewed ? "600" : "500",
                       }}
                     >
@@ -252,7 +255,7 @@ function AskInboxSidebarHeaderContent({
                       <View
                         testID={`inbox-sidebar-cache-badge-${item.agentId}`}
                         style={{
-                          paddingHorizontal: 4,
+                          paddingHorizontal: 5,
                           paddingVertical: 1,
                           borderRadius: 4,
                           borderWidth: 1,
@@ -260,7 +263,7 @@ function AskInboxSidebarHeaderContent({
                           backgroundColor: colors.surface0,
                         }}
                       >
-                        <Text style={{ color: colors.foregroundMuted, fontSize: 9.5, fontWeight: "600" }}>
+                        <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
                           缓存
                         </Text>
                       </View>
@@ -269,7 +272,7 @@ function AskInboxSidebarHeaderContent({
                       <View
                         testID={`inbox-sidebar-draft-badge-${item.agentId}`}
                         style={{
-                          paddingHorizontal: 4,
+                          paddingHorizontal: 5,
                           paddingVertical: 1,
                           borderRadius: 4,
                           borderWidth: 1,
@@ -277,12 +280,12 @@ function AskInboxSidebarHeaderContent({
                           backgroundColor: colors.surface0,
                         }}
                       >
-                        <Text style={{ color: colors.accent, fontSize: 9.5, fontWeight: "700" }}>
+                        <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "700" }}>
                           草稿
                         </Text>
                       </View>
                     ) : null}
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: type.badge }}>
                       {item.projectLabel}
                     </Text>
                   </View>
@@ -290,7 +293,8 @@ function AskInboxSidebarHeaderContent({
                     numberOfLines={1}
                     style={{
                       color: colors.foregroundMuted,
-                      fontSize: 11,
+                      fontSize: type.caption,
+                      lineHeight: type.lineHeight(type.caption, 1.35),
                       paddingLeft: 12,
                     }}
                   >
@@ -313,7 +317,7 @@ function AskInboxSidebarHeaderContent({
               }}
               style={{ paddingHorizontal: 8, paddingVertical: 5 }}
             >
-              <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+              <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
                 查看全部 {count} 条…
               </Text>
             </Pressable>

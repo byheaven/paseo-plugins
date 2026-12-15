@@ -15,6 +15,7 @@ import {
   markInboxItemAnswered,
   respondPermissionApproval,
 } from "./inbox-data";
+import { typeScale } from "./theme";
 
 function formatWaitAge(askedAt: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - askedAt) / 1000));
@@ -46,6 +47,7 @@ export function PermissionCard({
   onSkip,
 }: PermissionCardProps) {
   const colors = theme.colors;
+  const type = typeScale(theme, compact);
   const toast = useToast();
   const stored = useItemDraft(item.fingerprint, "permission");
   const denyReason = stored?.denyReason ?? "";
@@ -137,7 +139,7 @@ export function PermissionCard({
               style={{
                 flexShrink: 1,
                 color: colors.foreground,
-                fontSize: compact ? 16 : 17,
+                fontSize: compact ? type.lg : type.lg + 1,
                 fontWeight: "600",
               }}
             >
@@ -160,7 +162,7 @@ export function PermissionCard({
             })}
           >
             <Icon name="ExternalLink" size={13} color={colors.foregroundMuted} />
-            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+            <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
               打开对话
             </Text>
           </Pressable>
@@ -177,7 +179,7 @@ export function PermissionCard({
               borderColor: colors.statusWarning,
             }}
           >
-            <Text style={{ color: colors.statusWarning, fontSize: 11, fontWeight: "700" }}>
+            <Text style={{ color: colors.statusWarning, fontSize: type.badge, fontWeight: "700" }}>
               待审批 · {item.requestKind}
             </Text>
           </View>
@@ -189,11 +191,11 @@ export function PermissionCard({
               backgroundColor: colors.surface2,
             }}
           >
-            <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+            <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
               {item.projectLabel}
             </Text>
           </View>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
             {item.hostLabel} · {formatWaitAge(item.askedAt, nowMs)}
           </Text>
         </View>
@@ -226,8 +228,8 @@ export function PermissionCard({
               style={{
                 flex: 1,
                 color: colors.foreground,
-                fontSize: 16,
-                lineHeight: 24,
+                fontSize: type.lg,
+                lineHeight: type.lineHeight(type.lg, 1.48),
                 fontWeight: "600",
               }}
             >
@@ -236,7 +238,7 @@ export function PermissionCard({
           </View>
 
           {item.description ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 15, lineHeight: 22 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.content, lineHeight: type.lineHeight(type.content) }}>
               {item.description}
             </Text>
           ) : null}
@@ -255,8 +257,8 @@ export function PermissionCard({
                 selectable
                 style={{
                   color: colors.foreground,
-                  fontSize: 13,
-                  lineHeight: 20,
+                  fontSize: type.code,
+                  lineHeight: type.lineHeight(type.code, 1.5),
                   fontFamily: "monospace",
                 }}
               >
@@ -283,13 +285,13 @@ export function PermissionCard({
             borderColor: colors.border,
             backgroundColor: colors.surface1,
             color: colors.foreground,
-            fontSize: 15,
-            lineHeight: 22,
+            fontSize: type.content,
+            lineHeight: type.lineHeight(type.content),
           }}
         />
 
         {errorText ? (
-          <Text style={{ color: colors.statusDanger, fontSize: 13 }}>{errorText}</Text>
+          <Text style={{ color: colors.statusDanger, fontSize: type.sm }}>{errorText}</Text>
         ) : null}
       </ScrollView>
 
@@ -323,7 +325,7 @@ export function PermissionCard({
                 justifyContent: "center",
               })}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "500" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "500" }}>
                 跳过
               </Text>
             </Pressable>
@@ -346,7 +348,7 @@ export function PermissionCard({
             })}
           >
             <Icon name="X" size={14} color={colors.statusDanger} />
-            <Text style={{ color: colors.statusDanger, fontSize: 14, fontWeight: "600" }}>
+            <Text style={{ color: colors.statusDanger, fontSize: type.base, fontWeight: "600" }}>
               {busy === "deny" ? "拒绝中…" : "拒绝"}
             </Text>
           </Pressable>
@@ -368,7 +370,7 @@ export function PermissionCard({
           })}
         >
           <Icon name="Check" size={15} color={colors.accentForeground} />
-          <Text style={{ color: colors.accentForeground, fontSize: 14, fontWeight: "600" }}>
+          <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
             {busy === "allow" ? "允许中…" : "允许执行"}
           </Text>
         </Pressable>

@@ -36,6 +36,7 @@ import {
   restoreDismissedHistoryQuestion,
 } from "./inbox-data";
 import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
+import { typeScale } from "./theme";
 
 function actionLabel(action: InboxHistoryAction): string {
   if (action === "answered") return "已回答";
@@ -156,6 +157,7 @@ export function HistoryView({
   onMarkedUnread,
 }: HistoryViewProps) {
   const colors = theme.colors;
+  const type = typeScale(theme, compact);
   const toast = useToast();
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(() => entries[0]?.id ?? null);
@@ -350,10 +352,10 @@ export function HistoryView({
         }}
       >
         <Icon name="History" size={30} color={colors.foregroundMuted} />
-        <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>
+        <Text style={{ color: colors.foreground, fontSize: type.lg, fontWeight: "600" }}>
           暂无历史记录
         </Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 14, textAlign: "center" }}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: type.base, textAlign: "center" }}>
           最近 30 天内处理过的提问、审批、汇报和错误都会保存在这里
         </Text>
       </View>
@@ -392,7 +394,7 @@ export function HistoryView({
           style={{
             flex: 1,
             color: colors.foreground,
-            fontSize: compact ? 13 : 12,
+            fontSize: type.sm,
             paddingVertical: 4,
           }}
         />
@@ -466,7 +468,7 @@ export function HistoryView({
               style={{
                 flex: 1,
                 color: colors.foreground,
-                fontSize: 13,
+                fontSize: type.sm,
                 fontWeight: selected ? "600" : "500",
               }}
             >
@@ -476,7 +478,7 @@ export function HistoryView({
           <Text
             style={{
               color: colors.foregroundMuted,
-              fontSize: 11,
+              fontSize: type.badge,
               fontVariant: ["tabular-nums"],
             }}
           >
@@ -489,8 +491,8 @@ export function HistoryView({
             numberOfLines={1}
             style={{
               color: colors.foregroundMuted,
-              fontSize: 12,
-              lineHeight: 16,
+              fontSize: type.caption,
+              lineHeight: type.lineHeight(type.caption, 1.45),
               paddingLeft: 12,
             }}
           >
@@ -517,7 +519,7 @@ export function HistoryView({
                 backgroundColor: colors.surface0,
               }}
             >
-              <Text style={{ color: colors.foreground, fontSize: 10, fontWeight: "600" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
                 {entry.projectLabel}
               </Text>
             </View>
@@ -531,7 +533,7 @@ export function HistoryView({
                 backgroundColor: colors.surface0,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
                 {entry.hostLabel}
               </Text>
             </View>
@@ -539,14 +541,14 @@ export function HistoryView({
           <Text
             style={{
               color: actionColor(entry.action, colors),
-              fontSize: 10.5,
+              fontSize: type.badge,
               fontWeight: "600",
             }}
           >
             {actionLabel(entry.action)}
           </Text>
           {questionCount > 1 ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
               · {questionCount} 题
             </Text>
           ) : null}
@@ -567,7 +569,7 @@ export function HistoryView({
             gap: 10,
           }}
         >
-          <Text style={{ color: colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, textAlign: "center" }}>
             没有匹配当前筛选的历史记录
           </Text>
           {hasActiveFilter ? (
@@ -584,7 +586,7 @@ export function HistoryView({
                 backgroundColor: pressed ? colors.surface2 : colors.surface0,
               })}
             >
-              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                 清除筛选
               </Text>
             </Pressable>
@@ -612,7 +614,7 @@ export function HistoryView({
                 numberOfLines={1}
                 style={{
                   color: colors.foregroundMuted,
-                  fontSize: 11,
+                  fontSize: type.badge,
                   fontWeight: "700",
                 }}
               >
@@ -621,7 +623,7 @@ export function HistoryView({
               <Text
                 style={{
                   color: colors.foregroundMuted,
-                  fontSize: 11,
+                  fontSize: type.badge,
                   fontVariant: ["tabular-nums"],
                 }}
               >
@@ -647,11 +649,11 @@ export function HistoryView({
             gap: 8,
           }}
         >
-          <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "600" }}>
             当时问题与全部选项{isMulti ? ` · 共 ${resolvedQuestions.length} 题` : ""}
           </Text>
           {entry.action === "dismissed" ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>已忽略未作答</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>已忽略未作答</Text>
           ) : null}
         </View>
 
@@ -690,8 +692,8 @@ export function HistoryView({
                   style={{
                     flex: 1,
                     color: colors.foreground,
-                    fontSize: compact ? 15 : 15.5,
-                    lineHeight: 23,
+                    fontSize: type.content,
+                    lineHeight: type.lineHeight(type.content, 1.45),
                     fontWeight: "600",
                   }}
                 >
@@ -708,7 +710,7 @@ export function HistoryView({
                         backgroundColor: colors.surface2,
                       }}
                     >
-                      <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                      <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "500" }}>
                         可多选
                       </Text>
                     </View>
@@ -727,7 +729,7 @@ export function HistoryView({
                       <Text
                         style={{
                           color: statusTag.accent ? colors.accent : colors.foregroundMuted,
-                          fontSize: 11,
+                          fontSize: type.badge,
                           fontWeight: "600",
                         }}
                       >
@@ -775,7 +777,7 @@ export function HistoryView({
                           <Text
                             style={{
                               color: isChosen ? colors.accentForeground : colors.foregroundMuted,
-                              fontSize: 12,
+                              fontSize: type.caption,
                               fontWeight: "700",
                             }}
                           >
@@ -797,8 +799,8 @@ export function HistoryView({
                               style={{
                                 flexShrink: 1,
                                 color: colors.foreground,
-                                fontSize: 14.5,
-                                lineHeight: 21,
+                                fontSize: type.base,
+                                lineHeight: type.lineHeight(type.base, 1.45),
                                 fontWeight: isChosen ? "600" : "500",
                               }}
                             >
@@ -820,7 +822,7 @@ export function HistoryView({
                                 <Text
                                   style={{
                                     color: colors.accentForeground,
-                                    fontSize: 10.5,
+                                    fontSize: type.badge,
                                     fontWeight: "700",
                                   }}
                                 >
@@ -842,7 +844,7 @@ export function HistoryView({
                                 <Text
                                   style={{
                                     color: colors.accent,
-                                    fontSize: 10.5,
+                                    fontSize: type.badge,
                                     fontWeight: "600",
                                   }}
                                 >
@@ -857,8 +859,8 @@ export function HistoryView({
                               selectable
                               style={{
                                 color: colors.foregroundMuted,
-                                fontSize: 13.5,
-                                lineHeight: 20,
+                                fontSize: type.sm,
+                                lineHeight: type.lineHeight(type.sm, 1.45),
                               }}
                             >
                               {opt.description}
@@ -883,12 +885,12 @@ export function HistoryView({
                     gap: 3,
                   }}
                 >
-                  <Text style={{ color: colors.accent, fontSize: 11.5, fontWeight: "600" }}>
+                  <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
                     {chosenLetters.length > 0 ? "补充说明" : "自定义回复"}
                   </Text>
                   <Text
                     selectable
-                    style={{ color: colors.foreground, fontSize: 14, lineHeight: 20 }}
+                    style={{ color: colors.foreground, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45)}}
                   >
                     {customText}
                   </Text>
@@ -937,7 +939,7 @@ export function HistoryView({
                 style={{
                   flexShrink: 1,
                   color: colors.foreground,
-                  fontSize: compact ? 16 : 17,
+                  fontSize: compact ? type.lg : type.lg + 1,
                   fontWeight: "600",
                 }}
               >
@@ -981,7 +983,7 @@ export function HistoryView({
                         <Text
                           style={{
                             color: active ? colors.foreground : colors.foregroundMuted,
-                            fontSize: 12,
+                            fontSize: type.caption,
                             fontWeight: active ? "600" : "500",
                           }}
                         >
@@ -1012,7 +1014,7 @@ export function HistoryView({
                   })}
                 >
                   <Icon name="RotateCcw" size={13} color={colors.foreground} />
-                  <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                  <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                     重标未读
                   </Text>
                 </Pressable>
@@ -1038,7 +1040,7 @@ export function HistoryView({
                   })}
                 >
                   <Icon name="RotateCcw" size={13} color={colors.foreground} />
-                  <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                  <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                     恢复待办
                   </Text>
                 </Pressable>
@@ -1060,7 +1062,7 @@ export function HistoryView({
                 })}
               >
                 <Icon name="ExternalLink" size={13} color={colors.foregroundMuted} />
-                <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
                   打开对话
                 </Text>
               </Pressable>
@@ -1076,7 +1078,7 @@ export function HistoryView({
                 backgroundColor: colors.surface2,
               }}
             >
-              <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
                 {entry.projectLabel}
               </Text>
             </View>
@@ -1090,7 +1092,7 @@ export function HistoryView({
                 borderColor: colors.border,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "500" }}>
                 {entry.hostLabel}
               </Text>
             </View>
@@ -1105,7 +1107,7 @@ export function HistoryView({
               <Text
                 style={{
                   color: actionColor(entry.action, colors),
-                  fontSize: 11,
+                  fontSize: type.badge,
                   fontWeight: "600",
                 }}
               >
@@ -1113,12 +1115,12 @@ export function HistoryView({
               </Text>
             </View>
             {entry.archived ? (
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>· 已归档</Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>· 已归档</Text>
             ) : null}
             <Text
               style={{
                 color: colors.foregroundMuted,
-                fontSize: 12,
+                fontSize: type.caption,
                 fontVariant: ["tabular-nums"],
               }}
             >
@@ -1167,14 +1169,14 @@ export function HistoryView({
                   gap: 6,
                 }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "600" }}>
                   已选决策
                 </Text>
                 <Text
                   selectable
                   style={{
                     color: colors.foreground,
-                    fontSize: 12.5,
+                    fontSize: type.caption,
                     fontWeight: "600",
                     fontVariant: ["tabular-nums"],
                   }}
@@ -1194,12 +1196,12 @@ export function HistoryView({
                   gap: 6,
                 }}
               >
-                <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+                <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
                   {responseBannerTitle(entry)}
                 </Text>
                 <Text
                   selectable
-                  style={{ color: colors.foreground, fontSize: 15, lineHeight: 23 }}
+                  style={{ color: colors.foreground, fontSize: type.content, lineHeight: type.lineHeight(type.content, 1.45)}}
                 >
                   {displayedResponse}
                 </Text>
@@ -1218,7 +1220,7 @@ export function HistoryView({
                   gap: 4,
                 }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "600" }}>
                   相关文件（点击直接预览）
                 </Text>
                 <FileLinksBar
@@ -1257,7 +1259,7 @@ export function HistoryView({
                         gap: 8,
                       }}
                     >
-                      <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+                      <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "600" }}>
                         当时背景与分析
                       </Text>
                       <Icon
@@ -1294,7 +1296,7 @@ export function HistoryView({
                   gap: 10,
                 }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "600" }}>
                   {contentSectionTitle(entry)}
                 </Text>
                 {contentQuery.isPending && !askedMarkdown ? (
@@ -1306,7 +1308,7 @@ export function HistoryView({
                     <Markdown>{askedMarkdown}</Markdown>
                   </View>
                 ) : (
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 15, lineHeight: 22 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: type.content, lineHeight: type.lineHeight(type.content, 1.45)}}>
                     {entry.summary || "未能加载原始消息，可点击右上角「打开对话」查看完整记录。"}
                   </Text>
                 )}
@@ -1338,7 +1340,7 @@ export function HistoryView({
                     gap: 8,
                   }}
                 >
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "600" }}>
                     原始回复文本
                   </Text>
                   <Icon
@@ -1360,7 +1362,7 @@ export function HistoryView({
                   >
                     <Text
                       selectable
-                      style={{ color: colors.foreground, fontSize: 13.5, lineHeight: 21 }}
+                      style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
                     >
                       {displayedResponse}
                     </Text>
@@ -1393,7 +1395,7 @@ export function HistoryView({
                     gap: 8,
                   }}
                 >
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "600" }}>
                     收到回复后的后续答复
                   </Text>
                   <Icon
@@ -1466,7 +1468,7 @@ export function HistoryView({
                   style={{
                     flexShrink: 1,
                     color: colors.foreground,
-                    fontSize: 12.5,
+                    fontSize: type.caption,
                     fontWeight: "600",
                     fontVariant: ["tabular-nums"],
                   }}
@@ -1486,14 +1488,14 @@ export function HistoryView({
                       backgroundColor: colors.surface2,
                     }}
                   >
-                    <Text style={{ color: colors.accent, fontSize: 10.5, fontWeight: "600" }}>
+                    <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
                       {activeFilterLabel ?? "已搜索"}
                     </Text>
                   </View>
                 ) : null}
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "500" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
                   {mobilePanelVisible ? "收起列表" : "筛选与列表"}
                 </Text>
                 <Icon
@@ -1565,7 +1567,7 @@ export function HistoryView({
                             numberOfLines={1}
                             style={{
                               color: active ? colors.foreground : colors.foregroundMuted,
-                              fontSize: 12,
+                              fontSize: type.caption,
                               fontWeight: "600",
                               fontVariant: ["tabular-nums"],
                             }}
@@ -1591,7 +1593,7 @@ export function HistoryView({
                     gap: 8,
                   }}
                 >
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "500" }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
                     分组方式
                   </Text>
                   <View
@@ -1625,7 +1627,7 @@ export function HistoryView({
                           <Text
                             style={{
                               color: active ? colors.foreground : colors.foregroundMuted,
-                              fontSize: 11.5,
+                              fontSize: type.caption,
                               fontWeight: active ? "600" : "500",
                             }}
                           >

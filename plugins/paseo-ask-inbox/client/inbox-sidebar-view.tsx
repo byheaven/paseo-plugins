@@ -41,6 +41,7 @@ import {
   useSidebarWorkspacesPrefs,
 } from "./sidebar-prefs-store";
 import { useRegisterInboxSidebarView } from "./sidebar-view-state";
+import { typeScale } from "./theme";
 import { webSidebarPrefsStorageAdapter } from "./web";
 
 function inboxRowSubtitle(item: InboxItem): string {
@@ -111,6 +112,7 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
   if (!workspace) return null;
 
   const colors = theme.colors;
+  const type = typeScale(theme, compact);
   const isActive = activeKey === reference.key;
   const title = (workspace.title ?? workspace.name).trim() || workspace.name;
   const activityIso = workspace.statusEnteredAt ?? workspace.lastPromptAt ?? workspace.createdAt;
@@ -136,10 +138,10 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
       testID={`inbox-sidebar-workspace-${workspace.id}`}
       onPress={handlePress}
       style={({ pressed }) => ({
-        minHeight: compact ? 42 : 34,
+        minHeight: Math.max(compact ? 44 : 38, type.lineHeight(type.base, 1.35) + (metaLine ? type.lineHeight(type.caption, 1.3) + 10 : 12)),
         paddingLeft: nested ? 28 : 22,
         paddingRight: 8,
-        paddingVertical: compact ? 7 : 5,
+        paddingVertical: compact ? 7 : 6,
         borderRadius: 7,
         backgroundColor: isActive || pressed ? colors.surface2 : "transparent",
         justifyContent: "center",
@@ -150,9 +152,9 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
         {abnormalStatus ? (
           <View
             style={{
-              width: 5,
-              height: 5,
-              borderRadius: 2.5,
+              width: 6,
+              height: 6,
+              borderRadius: 3,
               backgroundColor: abnormalStatus.color,
             }}
           />
@@ -162,8 +164,8 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
           style={{
             flex: 1,
             color: colors.foreground,
-            fontSize: compact ? 12.5 : 12,
-            lineHeight: compact ? 17 : 16,
+            fontSize: type.base,
+            lineHeight: type.lineHeight(type.base, 1.35),
             fontWeight: isActive ? "600" : "500",
           }}
         >
@@ -173,7 +175,7 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
           <Text
             style={{
               color: abnormalStatus.color,
-              fontSize: 10,
+              fontSize: type.badge,
               fontWeight: "600",
             }}
           >
@@ -184,7 +186,7 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
           <Text
             style={{
               color: colors.foregroundMuted,
-              fontSize: 10,
+              fontSize: type.badge,
               fontWeight: "600",
             }}
           >
@@ -200,8 +202,8 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
             style={{
               flexShrink: 1,
               color: colors.foregroundMuted,
-              fontSize: 10.5,
-              lineHeight: 14,
+              fontSize: type.caption,
+              lineHeight: type.lineHeight(type.caption, 1.3),
               fontVariant: ["tabular-nums"],
             }}
           >
@@ -226,6 +228,7 @@ export function createInboxSidebarView(
     useRegisterInboxSidebarView();
     const colors = theme.colors;
     const compact = layout.compact;
+    const type = typeScale(theme, compact);
     const inbox = useCrossHostInbox();
     useDraftStoreVersion();
     const sidebarPrefs = useSidebarWorkspacesPrefs();
@@ -374,7 +377,7 @@ export function createInboxSidebarView(
 
     const emptyOrLoadingState = inbox.isLoading ? (
       <View style={{ paddingHorizontal: 10, paddingVertical: 14 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>{syncingLabel}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>{syncingLabel}</Text>
       </View>
     ) : (
       <View
@@ -386,11 +389,11 @@ export function createInboxSidebarView(
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon name="CheckCircle2" size={14} color={colors.statusSuccess} />
+          <Icon name="CheckCircle2" size={15} color={colors.statusSuccess} />
           <Text
             style={{
               color: colors.foreground,
-              fontSize: 12.5,
+              fontSize: type.base,
               fontWeight: "600",
             }}
           >
@@ -400,8 +403,8 @@ export function createInboxSidebarView(
         <Text
           style={{
             color: colors.foregroundMuted,
-            fontSize: 11,
-            lineHeight: 16,
+            fontSize: type.caption,
+            lineHeight: type.lineHeight(type.caption, 1.45),
           }}
         >
           暂无待回复、审批或未读汇报
@@ -416,19 +419,19 @@ export function createInboxSidebarView(
             flexDirection: "row",
             alignItems: "center",
             gap: 5,
-            paddingHorizontal: 9,
-            paddingVertical: compact ? 7 : 5,
+            paddingHorizontal: 10,
+            paddingVertical: compact ? 7 : 6,
             borderRadius: 7,
             borderWidth: 1,
             borderColor: colors.border,
             backgroundColor: pressed ? colors.surface2 : "transparent",
           })}
         >
-          <Icon name="History" size={12} color={colors.foregroundMuted} />
+          <Icon name="History" size={13} color={colors.foregroundMuted} />
           <Text
             style={{
               color: colors.foreground,
-              fontSize: 11.5,
+              fontSize: type.sm,
               fontWeight: "500",
             }}
           >
@@ -476,11 +479,11 @@ export function createInboxSidebarView(
                 backgroundColor: pressed ? colors.surface2 : "transparent",
               })}
             >
-              <Icon name="Inbox" size={14} color={colors.foregroundMuted} />
+              <Icon name="Inbox" size={15} color={colors.foregroundMuted} />
               <Text
                 style={{
                   color: colors.foreground,
-                  fontSize: 12,
+                  fontSize: type.base,
                   fontWeight: "600",
                 }}
               >
@@ -490,10 +493,11 @@ export function createInboxSidebarView(
                 <View
                   testID="inbox-sidebar-count-badge"
                   style={{
-                    minWidth: 18,
-                    height: 18,
-                    paddingHorizontal: 5,
-                    borderRadius: 9,
+                    minWidth: 20,
+                    minHeight: Math.max(20, type.lineHeight(type.badge, 1.35)),
+                    paddingHorizontal: 6,
+                    paddingVertical: 1,
+                    borderRadius: 999,
                     backgroundColor: colors.accent,
                     alignItems: "center",
                     justifyContent: "center",
@@ -502,7 +506,7 @@ export function createInboxSidebarView(
                   <Text
                     style={{
                       color: colors.accentForeground,
-                      fontSize: 10.5,
+                      fontSize: type.badge,
                       fontWeight: "700",
                       fontVariant: ["tabular-nums"],
                     }}
@@ -550,18 +554,18 @@ export function createInboxSidebarView(
                   backgroundColor: pressed ? colors.surface2 : colors.surface1,
                 })}
               >
-                <Icon name="AlertTriangle" size={12} color={colors.statusWarning} />
+                <Icon name="AlertTriangle" size={13} color={colors.statusWarning} />
                 <Text
                   numberOfLines={1}
                   style={{
                     flex: 1,
                     color: colors.foregroundMuted,
-                    fontSize: 11,
+                    fontSize: type.caption,
                   }}
                 >
                   {statusNoticeLabel}
                 </Text>
-                <Icon name="RefreshCw" size={11} color={colors.foregroundMuted} />
+                <Icon name="RefreshCw" size={12} color={colors.foregroundMuted} />
               </Pressable>
             ) : (
               <View
@@ -578,13 +582,13 @@ export function createInboxSidebarView(
                   backgroundColor: colors.surface1,
                 }}
               >
-                <Icon name="Clock" size={11} color={colors.foregroundMuted} />
+                <Icon name="Clock" size={12} color={colors.foregroundMuted} />
                 <Text
                   numberOfLines={1}
                   style={{
                     flex: 1,
                     color: colors.foregroundMuted,
-                    fontSize: 11,
+                    fontSize: type.caption,
                   }}
                 >
                   {statusNoticeLabel}
@@ -623,7 +627,7 @@ export function createInboxSidebarView(
                       testID={`inbox-sidebar-item-${item.agentId}`}
                       onPress={() => handleOpenInboxItem(item)}
                       style={({ pressed }) => ({
-                        minHeight: compact ? 46 : 38,
+                        minHeight: Math.max(compact ? 48 : 42, type.lineHeight(type.base, 1.35) + type.lineHeight(type.caption, 1.35) + 12),
                         paddingHorizontal: 8,
                         paddingVertical: compact ? 8 : 6,
                         borderRadius: 8,
@@ -647,8 +651,8 @@ export function createInboxSidebarView(
                           style={{
                             flex: 1,
                             color: colors.foreground,
-                            fontSize: compact ? 13 : 12.5,
-                            lineHeight: compact ? 18 : 17,
+                            fontSize: type.base,
+                            lineHeight: type.lineHeight(type.base, 1.35),
                             fontWeight: isPreviewed || isActiveAgent ? "600" : "500",
                           }}
                         >
@@ -658,7 +662,7 @@ export function createInboxSidebarView(
                           <View
                             testID={`inbox-view-cache-badge-${item.agentId}`}
                             style={{
-                              paddingHorizontal: 4,
+                              paddingHorizontal: 5,
                               paddingVertical: 1,
                               borderRadius: 4,
                               borderWidth: 1,
@@ -669,7 +673,7 @@ export function createInboxSidebarView(
                             <Text
                               style={{
                                 color: colors.foregroundMuted,
-                                fontSize: 9.5,
+                                fontSize: type.badge,
                                 fontWeight: "600",
                               }}
                             >
@@ -681,7 +685,7 @@ export function createInboxSidebarView(
                           <View
                             testID={`inbox-view-draft-badge-${item.agentId}`}
                             style={{
-                              paddingHorizontal: 4,
+                              paddingHorizontal: 5,
                               paddingVertical: 1,
                               borderRadius: 4,
                               borderWidth: 1,
@@ -690,7 +694,7 @@ export function createInboxSidebarView(
                             }}
                           >
                             <Text
-                              style={{ color: colors.accent, fontSize: 9.5, fontWeight: "700" }}
+                              style={{ color: colors.accent, fontSize: type.badge, fontWeight: "700" }}
                             >
                               草稿
                             </Text>
@@ -700,7 +704,7 @@ export function createInboxSidebarView(
                           numberOfLines={1}
                           style={{
                             color: colors.foregroundMuted,
-                            fontSize: 10,
+                            fontSize: type.badge,
                             fontVariant: ["tabular-nums"],
                           }}
                         >
@@ -711,8 +715,8 @@ export function createInboxSidebarView(
                         numberOfLines={1}
                         style={{
                           color: colors.foregroundMuted,
-                          fontSize: compact ? 12 : 11,
-                          lineHeight: compact ? 16 : 15,
+                          fontSize: type.caption,
+                          lineHeight: type.lineHeight(type.caption, 1.35),
                           paddingLeft: 13,
                         }}
                       >
@@ -757,13 +761,13 @@ export function createInboxSidebarView(
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Icon
                 name={workspacesOpen ? "ChevronDown" : "ChevronRight"}
-                size={14}
+                size={15}
                 color={colors.foregroundMuted}
               />
               <Text
                 style={{
                   color: workspacesOpen ? colors.foreground : colors.foregroundMuted,
-                  fontSize: 12,
+                  fontSize: type.base,
                   fontWeight: "600",
                 }}
               >
@@ -779,7 +783,7 @@ export function createInboxSidebarView(
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 4,
-                    paddingHorizontal: 6,
+                    paddingHorizontal: 7,
                     paddingVertical: 2,
                     borderRadius: 999,
                     backgroundColor: colors.surface2,
@@ -796,7 +800,7 @@ export function createInboxSidebarView(
                   <Text
                     style={{
                       color: colors.foreground,
-                      fontSize: 10.5,
+                      fontSize: type.badge,
                       fontWeight: "600",
                       fontVariant: ["tabular-nums"],
                     }}
@@ -809,7 +813,7 @@ export function createInboxSidebarView(
                 testID="inbox-sidebar-workspaces-total"
                 style={{
                   color: colors.foregroundMuted,
-                  fontSize: 11,
+                  fontSize: type.caption,
                   fontVariant: ["tabular-nums"],
                 }}
               >
@@ -841,7 +845,7 @@ export function createInboxSidebarView(
                       testID={`inbox-sidebar-bucket-${section.key}`}
                       onPress={() => handleToggleBucket(section.key)}
                       style={({ pressed }) => ({
-                        minHeight: compact ? 34 : 28,
+                        minHeight: Math.max(compact ? 36 : 30, type.lineHeight(type.sm, 1.35) + 10),
                         paddingHorizontal: 8,
                         paddingVertical: 4,
                         borderRadius: 6,
@@ -853,7 +857,7 @@ export function createInboxSidebarView(
                     >
                       <Icon
                         name={isExpanded ? "ChevronDown" : "ChevronRight"}
-                        size={12}
+                        size={13}
                         color={colors.foregroundMuted}
                       />
                       <View
@@ -868,7 +872,7 @@ export function createInboxSidebarView(
                         style={{
                           flex: 1,
                           color: isRunning ? colors.foreground : colors.foregroundMuted,
-                          fontSize: 11.5,
+                          fontSize: type.sm,
                           fontWeight: "600",
                         }}
                       >
@@ -878,7 +882,7 @@ export function createInboxSidebarView(
                         testID={`inbox-sidebar-bucket-count-${section.key}`}
                         style={{
                           color: colors.foregroundMuted,
-                          fontSize: 11,
+                          fontSize: type.caption,
                           fontVariant: ["tabular-nums"],
                         }}
                       >
@@ -900,7 +904,7 @@ export function createInboxSidebarView(
                                   testID={`inbox-sidebar-done-time-${timeGroup.key}`}
                                   onPress={() => handleToggleDoneTimeGroup(timeGroup.key)}
                                   style={({ pressed }) => ({
-                                    minHeight: compact ? 28 : 24,
+                                    minHeight: Math.max(compact ? 30 : 26, type.lineHeight(type.caption, 1.35) + 8),
                                     paddingLeft: 18,
                                     paddingRight: 8,
                                     paddingVertical: 3,
@@ -913,14 +917,14 @@ export function createInboxSidebarView(
                                 >
                                   <Icon
                                     name={timeExpanded ? "ChevronDown" : "ChevronRight"}
-                                    size={11}
+                                    size={12}
                                     color={colors.foregroundMuted}
                                   />
                                   <Text
                                     style={{
                                       flex: 1,
                                       color: colors.foregroundMuted,
-                                      fontSize: 10.5,
+                                      fontSize: type.caption,
                                       fontWeight: "600",
                                     }}
                                   >
@@ -930,7 +934,7 @@ export function createInboxSidebarView(
                                     testID={`inbox-sidebar-done-time-count-${timeGroup.key}`}
                                     style={{
                                       color: colors.foregroundMuted,
-                                      fontSize: 10,
+                                      fontSize: type.badge,
                                       fontVariant: ["tabular-nums"],
                                     }}
                                   >
@@ -984,7 +988,7 @@ export function createInboxSidebarView(
                             paddingLeft: 26,
                             paddingVertical: 4,
                             color: colors.foregroundMuted,
-                            fontSize: 11,
+                            fontSize: type.caption,
                           }}
                         >
                           当前无运行中工作区

@@ -6,6 +6,7 @@ import { Pressable, Text, View } from "react-native";
 import { extractFileLinks } from "../shared/file-links";
 import type { LinkedFileRef } from "../shared/types";
 import { useReadLinkedFile } from "./rpc-bridge";
+import { typeScale } from "./theme";
 
 export interface FilePreviewTarget {
   ref: LinkedFileRef;
@@ -23,6 +24,7 @@ export interface FileLinksBarProps {
 export function FileLinksBar({ links, theme, onOpenFile }: FileLinksBarProps) {
   if (links.length === 0) return null;
   const colors = theme.colors;
+  const type = typeScale(theme);
 
   return (
     <View
@@ -58,7 +60,7 @@ export function FileLinksBar({ links, theme, onOpenFile }: FileLinksBarProps) {
             numberOfLines={1}
             style={{
               color: colors.foreground,
-              fontSize: 13,
+              fontSize: type.sm,
               fontWeight: "500",
               flexShrink: 1,
             }}
@@ -99,6 +101,7 @@ export function FilePreviewModal({
   onOpenAgent,
 }: FilePreviewModalProps) {
   const colors = theme.colors;
+  const type = typeScale(theme);
   const readLinkedFile = useReadLinkedFile();
 
   const query = useQuery({
@@ -170,20 +173,20 @@ export function FilePreviewModal({
               <Text
                 numberOfLines={1}
                 selectable
-                style={{ color: colors.foregroundMuted, fontSize: 12 }}
+                style={{ color: colors.foregroundMuted, fontSize: type.caption }}
               >
                 {query.data?.ok ? query.data.relativePath : target.ref.path}
               </Text>
               <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                 {target.ref.lineStart !== undefined ? (
-                  <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+                  <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
                     {target.ref.lineEnd && target.ref.lineEnd !== target.ref.lineStart
                       ? `引用第 ${target.ref.lineStart}–${target.ref.lineEnd} 行`
                       : `引用第 ${target.ref.lineStart} 行`}
                   </Text>
                 ) : null}
                 {query.data?.ok && query.data.truncated ? (
-                  <Text style={{ color: colors.statusWarning, fontSize: 12 }}>
+                  <Text style={{ color: colors.statusWarning, fontSize: type.caption }}>
                     内容超过 256 KB，已截断显示
                   </Text>
                 ) : null}
@@ -210,7 +213,7 @@ export function FilePreviewModal({
               })}
             >
               <Icon name="ExternalLink" size={13} color={colors.foregroundMuted} />
-              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+              <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
                 打开原对话
               </Text>
             </Pressable>
@@ -223,7 +226,7 @@ export function FilePreviewModal({
           </View>
         ) : query.isError ? (
           <View style={{ paddingVertical: 20, gap: 10 }}>
-            <Text style={{ color: colors.statusDanger, fontSize: 15, lineHeight: 22 }}>
+            <Text style={{ color: colors.statusDanger, fontSize: type.content, lineHeight: type.lineHeight(type.content) }}>
               {query.error instanceof Error ? query.error.message : "读取文件失败"}
             </Text>
             <Pressable
@@ -240,15 +243,15 @@ export function FilePreviewModal({
                 justifyContent: "center",
               }}
             >
-              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>重试</Text>
+              <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>重试</Text>
             </Pressable>
           </View>
         ) : query.data && !query.data.ok ? (
           <View style={{ paddingVertical: 20, gap: 8 }}>
-            <Text style={{ color: colors.statusWarning, fontSize: 15, lineHeight: 22 }}>
+            <Text style={{ color: colors.statusWarning, fontSize: type.content, lineHeight: type.lineHeight(type.content) }}>
               {query.data.error ?? "无法预览该文件"}
             </Text>
-            <Text selectable style={{ color: colors.foregroundMuted, fontSize: 13 }}>
+            <Text selectable style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
               {query.data.path}
             </Text>
           </View>
@@ -266,7 +269,7 @@ export function FilePreviewModal({
                   gap: 6,
                 }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "600" }}>
                   文档内文件链接
                 </Text>
                 <FileLinksBar links={nestedLinks} theme={theme} onOpenFile={onOpenFile} />

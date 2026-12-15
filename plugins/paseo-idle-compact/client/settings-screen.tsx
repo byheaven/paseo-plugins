@@ -13,6 +13,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { idleCompactSettings, type IdleCompactConfig } from "../shared/config";
 import { formatTokensShort } from "./format";
+import { typeScale } from "./theme";
 
 type ReadySettings = Extract<
   SettingsState<typeof idleCompactSettings.schema>,
@@ -143,9 +144,10 @@ function ReadyIdleCompactSettings({
 export function createIdleCompactSettings(openDashboard: () => void) {
   return function IdleCompactSettings({ theme }: PluginSurfaceProps) {
     const settings = useSettings(idleCompactSettings);
+    const type = typeScale(theme);
 
     if (settings.status === "loading") {
-      return <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>读取中…</Text>;
+      return <Text style={{ color: theme.colors.foregroundMuted, fontSize: type.sm }}>读取中…</Text>;
     }
 
     if (settings.status !== "ready") {
