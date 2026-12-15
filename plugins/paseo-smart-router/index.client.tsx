@@ -1,4 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import { createDraftRouteItem } from "./client/draft-route-item";
 import { SETTINGS_SCREEN_ID } from "./client/format";
 import { createRecoveryStore } from "./client/recovery-store";
 import { createSessionSurfaces } from "./client/session-popover";
@@ -29,6 +30,15 @@ export default function contribute(client: PluginClientContext) {
     title: "智能路由",
     Component: SessionPill,
   });
+
+  // Older apps lack composer items; the draft route control is simply absent there.
+  const removeDraftRouteItem =
+    typeof client.addComposerItem === "function"
+      ? client.addComposerItem({
+          id: "smart-router-draft-route",
+          Component: createDraftRouteItem({ openSettings }),
+        })
+      : () => {};
 
   const removeBadge = client.addWorkspaceRowBadgeItem({
     id: "smart-router-recovery",
@@ -98,6 +108,7 @@ export default function contribute(client: PluginClientContext) {
     store.clear();
     removeCommand();
     removeBadge();
+    removeDraftRouteItem();
     removePill();
     removeSettings();
   };

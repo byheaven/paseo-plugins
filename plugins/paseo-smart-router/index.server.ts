@@ -26,7 +26,10 @@ import { buildRouterPreview, handleAgentCreateBefore } from "./server/route-hook
 import { createSwitchAgentProviderTool } from "./server/switch-tool";
 import { SmartRouterUsageCache } from "./server/usage-cache";
 import { createSmartRouterUsageSource } from "./server/usage-source";
-import { createSmartRouterProvider } from "./server/virtual-provider";
+import {
+  computeSmartRouterCatalogSignature,
+  createSmartRouterProvider,
+} from "./server/virtual-provider";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -34,7 +37,9 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(smartRouterSettings);
   let currentConfig: SmartRouterConfig = DEFAULT_SMART_ROUTER_CONFIG;
   let lastPaseo: Paseo | null = null;
-  let lastRouteSig = "";
+  let publishedCatalogSig = "";
+  let catalogRefreshInFlight = false;
+  let catalogRefreshQueued = false;
 
   const getConfig = () => currentConfig;
   const usageCache = new SmartRouterUsageCache();
@@ -55,21 +60,53 @@ export default function contribute(server: PluginServerContext) {
     isEnabled: () => currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
   });
 
-  const routeSignature = (cfg: SmartRouterConfig) =>
-    JSON.stringify(cfg.routes.map((r) => [r.id, r.name, r.description, r.strategy]));
+  const triggerCatalogRefresh = () => {
+    const api = lastPaseo;
+    if (!api) return;
+    if (catalogRefreshInFlight) {
+      catalogRefreshQueued = true;
+      return;
+    }
+    catalogRefreshInFlight = true;
+    void api.providers
+      .refresh({ providers: [SMART_ROUTER_PROVIDER_ID as never] })
+      .catch(() => {})
+      .finally(() => {
+        catalogRefreshInFlight = false;
+        if (catalogRefreshQueued) {
+          catalogRefreshQueued = false;
+          triggerCatalogRefresh();
+        }
+      });
+  };
+
+  const syncCatalogIfChanged = () => {
+    const nextSig = computeSmartRouterCatalogSignature({
+      config: currentConfig,
+      reports: usageCache.peekReports(),
+      hostProviders: usageCache.peekHostProviders(),
+      codexFastPrevState: usageCache.peekCodexFastPrevState(),
+      nowMs: Date.now(),
+    });
+    if (!lastPaseo) return;
+    if (nextSig !== publishedCatalogSig) {
+      publishedCatalogSig = nextSig;
+      triggerCatalogRefresh();
+    }
+  };
+
+  const bindPaseo = (paseo: Paseo) => {
+    lastPaseo = paseo;
+    usageCache.rememberPaseo(paseo);
+    syncCatalogIfChanged();
+  };
 
   const applySettingsState = (state: { status: string; values?: SmartRouterConfig }) => {
     currentConfig =
       state.status === "ready" && state.values
         ? parseSmartRouterConfig(state.values)
         : DEFAULT_SMART_ROUTER_CONFIG;
-    const nextSig = routeSignature(currentConfig);
-    if (lastRouteSig && nextSig !== lastRouteSig && lastPaseo) {
-      void lastPaseo.providers
-        .refresh({ providers: [SMART_ROUTER_PROVIDER_ID as never] })
-        .catch(() => {});
-    }
-    lastRouteSig = nextSig;
+    syncCatalogIfChanged();
   };
 
   void settings
@@ -79,16 +116,26 @@ export default function contribute(server: PluginServerContext) {
   const stopSettings = settings.subscribe((state) => {
     applySettingsState(state);
   });
+  const stopUsageSub = usageCache.subscribe(() => {
+    syncCatalogIfChanged();
+  });
 
   usageCache.startBackgroundWarmup();
   autoResume.start();
 
-  server.registerProvider(createSmartRouterProvider(getConfig));
+  server.registerProvider(
+    createSmartRouterProvider({
+      getConfig,
+      usageCache,
+      onCatalogServed: (sig) => {
+        publishedCatalogSig = sig;
+      },
+    }),
+  );
   server.registerUsageSource(createSmartRouterUsageSource({ getConfig, usageCache }));
 
   server.handle(routerPreviewRpc, async (input, { paseo }) => {
-    lastPaseo = paseo;
-    usageCache.rememberPaseo(paseo);
+    bindPaseo(paseo);
     const effectiveConfig = input.draftConfig
       ? parseSmartRouterConfig(input.draftConfig)
       : currentConfig;
@@ -111,8 +158,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(autoResumeEventsSub, async (_input, { paseo, push, signal }) => {
-    lastPaseo = paseo;
-    usageCache.rememberPaseo(paseo);
+    bindPaseo(paseo);
     await autoResume.recover(paseo).catch((error) => {
       console.warn("[smart-router] auto-resume recovery failed", error);
     });
@@ -139,8 +185,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(errorRetryEventsSub, async (_input, { paseo, push, signal }) => {
-    lastPaseo = paseo;
-    usageCache.rememberPaseo(paseo);
+    bindPaseo(paseo);
     await errorRetry.recover(paseo).catch((error) => {
       console.warn("[smart-router] error-retry recovery failed", error);
     });
@@ -157,8 +202,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const stopCreateBefore = server.addHook("agent.create.before", async (payload, { paseo }) => {
-    lastPaseo = paseo;
-    usageCache.rememberPaseo(paseo);
+    bindPaseo(paseo);
     return handleAgentCreateBefore(payload, {
       paseo,
       getConfig,
@@ -168,8 +212,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-    lastPaseo = paseo;
-    usageCache.rememberPaseo(paseo);
+    bindPaseo(paseo);
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
     if (request.tools.some((t) => t.name === switchAgentProviderTool.name)) return;
     return {
@@ -282,6 +325,7 @@ export default function contribute(server: PluginServerContext) {
   );
 
   return () => {
+    stopUsageSub();
     stopSettings();
     usageCache.dispose();
     autoResume.dispose();

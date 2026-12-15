@@ -16,6 +16,7 @@ type Paseo = PluginHandlerContext["paseo"];
 
 const FRESH_TTL_MS = 60_000;
 const STALE_TTL_MS = 5 * 60_000;
+const HOST_PROVIDERS_TTL_MS = 5 * 60_000;
 const HOOK_WAIT_BUDGET_MS = 1_500;
 const CLI_TIMEOUT_MS = 15_000;
 const SDK_TIMEOUT_MS = 6_000;
@@ -242,6 +243,9 @@ export class SmartRouterUsageCache {
   private reports: NormalizedUsageReport[] = [];
   private fetchedAtMs = 0;
   private inFlightUsage: Promise<NormalizedUsageReport[]> | null = null;
+  private hostProvidersCache: HostProvidersState | null = null;
+  private hostProvidersFetchedAtMs = 0;
+  private inFlightHostProviders: Promise<HostProvidersState> | null = null;
   private lastCodexFastOn: boolean | undefined;
   private stateLoaded = false;
   private readonly statePath: string;
@@ -249,6 +253,7 @@ export class SmartRouterUsageCache {
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private periodicTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly listeners = new Set<() => void>();
   private disposed = false;
 
   constructor(
@@ -270,11 +275,51 @@ export class SmartRouterUsageCache {
   }
 
   rememberPaseo(paseo: Paseo): void {
+    const isNew = this.paseoRef !== paseo;
     this.paseoRef = paseo;
+    if (
+      !this.disposed &&
+      (isNew || this.hostProvidersCache === null) &&
+      !this.inFlightHostProviders &&
+      (this.hostProvidersFetchedAtMs <= 0 ||
+        this.nowMs() - this.hostProvidersFetchedAtMs > HOST_PROVIDERS_TTL_MS)
+    ) {
+      void this.getHostProviders(paseo).catch(() => {});
+    }
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notifyListeners(): void {
+    if (this.disposed) return;
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+      }
+    }
   }
 
   peekReports(): NormalizedUsageReport[] {
     return this.reports;
+  }
+
+  peekHostProviders(): HostProvidersState {
+    if (this.hostProvidersCache) return this.hostProvidersCache;
+    return {
+      availableProviders: new Set<string>(),
+      disabledProviders: new Set<string>(),
+      catalog: [],
+    };
+  }
+
+  peekCodexFastPrevState(): boolean | undefined {
+    return this.lastCodexFastOn;
   }
 
   isStale(maxAgeMs = FRESH_TTL_MS): boolean {
@@ -323,6 +368,7 @@ export class SmartRouterUsageCache {
       clearInterval(this.periodicTimer);
       this.periodicTimer = null;
     }
+    this.listeners.clear();
   }
 
   getLastFetchedAtIso(): string | null {
@@ -340,6 +386,7 @@ export class SmartRouterUsageCache {
     if (this.lastCodexFastOn === fastOn && this.stateLoaded) return;
     this.lastCodexFastOn = fastOn;
     this.stateLoaded = true;
+    this.notifyListeners();
     try {
       await mkdir(dirname(this.statePath), { recursive: true });
       const tmp = `${this.statePath}.${process.pid}.${Date.now()}.tmp`;
@@ -361,6 +408,7 @@ export class SmartRouterUsageCache {
       const parsed = routerStateSchema.safeParse(JSON.parse(raw));
       if (parsed.success && typeof parsed.data.lastCodexFastOn === "boolean") {
         this.lastCodexFastOn = parsed.data.lastCodexFastOn;
+        this.notifyListeners();
       }
     } catch {
     }
@@ -407,6 +455,7 @@ export class SmartRouterUsageCache {
         if (next.length > 0) {
           this.reports = filterOutSelf(next);
           this.fetchedAtMs = this.nowMs();
+          this.notifyListeners();
         }
         return this.reports;
       })
@@ -419,52 +468,61 @@ export class SmartRouterUsageCache {
   }
 
   async getHostProviders(paseo: Paseo | null): Promise<HostProvidersState> {
+    if (paseo) this.paseoRef = paseo;
+    if (this.inFlightHostProviders) {
+      return this.inFlightHostProviders;
+    }
+    const run = this.fetchHostProviders(paseo ?? this.paseoRef).finally(() => {
+      if (this.inFlightHostProviders === run) this.inFlightHostProviders = null;
+    });
+    this.inFlightHostProviders = run;
+    return run;
+  }
+
+  private async fetchHostProviders(api: Paseo | null): Promise<HostProvidersState> {
     const disabledProviders = await (
       this.deps?.readDisabledProviders ?? readLocalDisabledProviders
     )().catch(() => new Set<string>());
     const availableProviders = new Set<string>();
     const catalog: HostProviderCatalogEntry[] = [];
 
-    const api = paseo ?? this.paseoRef;
     if (!api?.providers) {
-      return { availableProviders, disabledProviders, catalog };
+      const state = { availableProviders, disabledProviders, catalog };
+      this.hostProvidersCache = state;
+      this.hostProvidersFetchedAtMs = this.nowMs();
+      this.notifyListeners();
+      return state;
     }
+
+    type SnapshotProviderEntry = {
+      provider?: string;
+      id?: string;
+      label?: string;
+      enabled?: boolean;
+      available?: boolean;
+      status?: string;
+      models?: Array<{
+        id: string;
+        label?: string;
+        thinkingOptions?: Array<{ id: string; label?: string }>;
+        defaultThinkingOptionId?: string | null;
+      }>;
+      modes?: Array<{
+        id: string;
+        label?: string;
+        permissionTier?: string;
+        isUnattended?: boolean;
+      }>;
+      thinkingOptions?: Array<{ id: string; label?: string }>;
+    };
 
     try {
       const snap = (await Promise.race([
         api.providers.snapshot(),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
       ])) as {
-        entries?: Array<{
-          provider?: string;
-          id?: string;
-          label?: string;
-          enabled?: boolean;
-          available?: boolean;
-          status?: string;
-          models?: Array<{
-            id: string;
-            label?: string;
-            thinkingOptions?: Array<{ id: string; label?: string }>;
-          }>;
-          modes?: Array<{ id: string; label?: string }>;
-          thinkingOptions?: Array<{ id: string; label?: string }>;
-        }>;
-        providers?: Array<{
-          provider?: string;
-          id?: string;
-          label?: string;
-          enabled?: boolean;
-          available?: boolean;
-          status?: string;
-          models?: Array<{
-            id: string;
-            label?: string;
-            thinkingOptions?: Array<{ id: string; label?: string }>;
-          }>;
-          modes?: Array<{ id: string; label?: string }>;
-          thinkingOptions?: Array<{ id: string; label?: string }>;
-        }>;
+        entries?: SnapshotProviderEntry[];
+        providers?: SnapshotProviderEntry[];
       } | null;
 
       const list = Array.isArray(snap?.entries)
@@ -503,8 +561,27 @@ export class SmartRouterUsageCache {
           label: entry.label?.trim() || id,
           available,
           disabled,
-          models: (entry.models ?? []).map((m) => ({ id: m.id, label: m.label?.trim() || m.id })),
-          modes: (entry.modes ?? []).map((m) => ({ id: m.id, label: m.label?.trim() || m.id })),
+          models: (entry.models ?? []).map((m) => ({
+            id: m.id,
+            label: m.label?.trim() || m.id,
+            ...(Array.isArray(m.thinkingOptions)
+              ? {
+                  thinkingOptions: m.thinkingOptions.map((t) => ({
+                    id: t.id,
+                    label: t.label?.trim() || t.id,
+                  })),
+                }
+              : {}),
+            ...(m.defaultThinkingOptionId !== undefined
+              ? { defaultThinkingOptionId: m.defaultThinkingOptionId }
+              : {}),
+          })),
+          modes: (entry.modes ?? []).map((m) => ({
+            id: m.id,
+            label: m.label?.trim() || m.id,
+            ...(typeof m.permissionTier === "string" ? { permissionTier: m.permissionTier } : {}),
+            ...(typeof m.isUnattended === "boolean" ? { isUnattended: m.isUnattended } : {}),
+          })),
           thinkingOptions: Array.from(thinkingSeen.entries()).map(([tid, label]) => ({
             id: tid,
             label,
@@ -519,7 +596,15 @@ export class SmartRouterUsageCache {
         const res = (await Promise.race([
           api.providers.listAvailable(),
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_000)),
-        ])) as { providers?: Array<{ provider?: string; id?: string; label?: string; available?: boolean; status?: string }> } | null;
+        ])) as {
+          providers?: Array<{
+            provider?: string;
+            id?: string;
+            label?: string;
+            available?: boolean;
+            status?: string;
+          }>;
+        } | null;
         for (const entry of res?.providers ?? []) {
           const id = (entry.provider ?? entry.id ?? "").trim();
           if (!id || id === SMART_ROUTER_PROVIDER_ID) continue;
@@ -543,6 +628,10 @@ export class SmartRouterUsageCache {
       }
     }
 
-    return { availableProviders, disabledProviders, catalog };
+    const state = { availableProviders, disabledProviders, catalog };
+    this.hostProvidersCache = state;
+    this.hostProvidersFetchedAtMs = this.nowMs();
+    this.notifyListeners();
+    return state;
   }
 }

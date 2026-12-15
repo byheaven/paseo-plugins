@@ -1,17 +1,32 @@
 import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { resolveNativeModeForProvider } from "../shared/mode-mapping";
 import {
+  SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  isDraftOverrideEligibleStatus,
+  parseDraftRouteOverride,
+  type DraftRouteOverride,
   type RouteProvenance,
 } from "../shared/route-metadata";
-import { evaluateCodexFastDecision, resolveSmartRoute } from "../shared/routing-engine";
+import {
+  evaluateCodexFastDecision,
+  resolveSmartRoute,
+  type CandidateEvaluation,
+  type CodexFastDecision,
+  type ResolvedRouteWinner,
+} from "../shared/routing-engine";
 import type { RoutePreview, RouterPreviewOutput } from "../shared/rpc";
 import {
   SMART_ROUTER_PROVIDER_ID,
   type SmartRouteConfig,
   type SmartRouterConfig,
 } from "../shared/settings";
-import { isProtectedPaidCreditsReport } from "../shared/usage-types";
+import {
+  lookupModelThinkingOptionIds,
+  resolveEffectiveThinkingOption,
+} from "../shared/thinking-mapping";
+import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
 import type { DecisionLogStore } from "./decision-log";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
@@ -32,6 +47,74 @@ export function findRouteForModel(
   if (exact) return exact;
   const byName = config.routes.find((r) => r.name.toLowerCase() === trimmed.toLowerCase());
   return byName ?? null;
+}
+
+function resolveDraftOverrideWinner(params: {
+  override: DraftRouteOverride | null;
+  route: SmartRouteConfig;
+  evaluations: readonly CandidateEvaluation[];
+  config: SmartRouterConfig;
+  reports: readonly NormalizedUsageReport[];
+  nowMs: number;
+  prevFastOn: boolean | undefined;
+}): ResolvedRouteWinner | null {
+  const { override, route, evaluations, config, reports, nowMs, prevFastOn } = params;
+  if (!override) return null;
+  if (override.routeId.toLowerCase() !== route.id.toLowerCase()) return null;
+
+  let matched: CandidateEvaluation | undefined;
+  if (typeof override.candidateIndex === "number") {
+    const byIndex = evaluations[override.candidateIndex];
+    if (
+      byIndex &&
+      byIndex.candidate.provider === override.provider &&
+      byIndex.candidate.model === override.model
+    ) {
+      matched = byIndex;
+    }
+  }
+  if (!matched) {
+    matched = evaluations.find(
+      (e) =>
+        e.candidate.provider === override.provider &&
+        e.candidate.model === override.model &&
+        isDraftOverrideEligibleStatus(e.status),
+    );
+  }
+  if (!matched || !isDraftOverrideEligibleStatus(matched.status)) {
+    return null;
+  }
+
+  const { candidate } = matched;
+  const mergedOptions: Record<string, unknown> = { ...(candidate.providerOptions ?? {}) };
+  let codexFast: CodexFastDecision | null = null;
+  if (candidate.provider === "codex") {
+    const codexReport = reports.find((r) => r.sourceId === "codex");
+    codexFast = evaluateCodexFastDecision({
+      policy: config.policy.codexFast,
+      report: codexReport,
+      nowMs,
+      prevFastOn,
+    });
+    if (config.policy.codexFast.enabled) {
+      mergedOptions.service_tier = codexFast.serviceTier;
+    }
+  }
+
+  const quotaNote = matched.quotaSummary ? `（${matched.quotaSummary}）` : "";
+  return {
+    candidate,
+    provider: candidate.provider,
+    model: candidate.model,
+    modeId: candidate.modeId?.trim() || null,
+    thinkingOptionId: candidate.thinkingOptionId?.trim() || null,
+    providerOptions: mergedOptions,
+    tier: candidate.tier,
+    reason: "manual_override",
+    reasonSummary: `本次新建会话手动指定候选${quotaNote}`,
+    quotaSummary: matched.quotaSummary,
+    codexFast,
+  };
 }
 
 export async function handleAgentCreateBefore(
@@ -75,13 +158,57 @@ export async function handleAgentCreateBefore(
     codexFastPrevState: prevFastOn,
   });
 
-  if (!resolved.ok) {
+  const draftOverride = parseDraftRouteOverride(
+    request.metadata?.[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY],
+  );
+  const manualWinner = resolveDraftOverrideWinner({
+    override: draftOverride,
+    route,
+    evaluations: resolved.evaluations,
+    config,
+    reports,
+    nowMs,
+    prevFastOn,
+  });
+
+  if (!manualWinner && !resolved.ok) {
     throw new Error(resolved.error);
   }
 
-  const { winner } = resolved;
+  const winner = manualWinner ?? (resolved.ok ? resolved.winner : null)!;
   if (winner.codexFast && winner.provider === "codex" && config.policy.codexFast.enabled) {
     void context.usageCache.setCodexFastState(winner.codexFast.fastOn);
+  }
+
+  const targetProviderCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
+  const resolvedMode = resolveNativeModeForProvider({
+    requestedModeId: request.config.modeId,
+    targetProvider: winner.provider,
+    candidateModeId: winner.modeId,
+    providerModes: targetProviderCatalog?.modes,
+  });
+
+  const supportedThinkingIds = lookupModelThinkingOptionIds(
+    hostProviders.catalog,
+    winner.provider,
+    winner.model,
+  );
+  const resolvedThinking = resolveEffectiveThinkingOption({
+    requestedThinkingOptionId: request.config.thinkingOptionId,
+    winnerDefaultThinkingOptionId: winner.thinkingOptionId,
+    supportedThinkingOptionIds: supportedThinkingIds,
+  });
+
+  const mergedProviderOptions: Record<string, unknown> = {
+    ...winner.providerOptions,
+    ...(resolvedMode.extraProviderOptions ?? {}),
+  };
+
+  let finalReasonSummary = winner.reasonSummary;
+  if (resolvedThinking.source === "clamped" && resolvedThinking.clampedFrom && resolvedThinking.thinkingOptionId) {
+    finalReasonSummary = `${finalReasonSummary} · 思考等级 ${resolvedThinking.clampedFrom} 已适配为 ${resolvedThinking.thinkingOptionId}`;
+  } else if (resolvedThinking.source === "unsupported" && resolvedThinking.clampedFrom) {
+    finalReasonSummary = `${finalReasonSummary} · 目标模型不支持思考等级 ${resolvedThinking.clampedFrom}`;
   }
 
   const decidedAt = new Date(nowMs).toISOString();
@@ -91,16 +218,16 @@ export async function handleAgentCreateBefore(
     decidedAt,
     provider: winner.provider,
     model: winner.model,
-    modeId: winner.modeId,
-    thinkingOptionId: winner.thinkingOptionId,
+    modeId: resolvedMode.modeId ?? null,
+    thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
     serviceTier:
-      typeof winner.providerOptions.service_tier === "string"
-        ? winner.providerOptions.service_tier
+      typeof mergedProviderOptions.service_tier === "string"
+        ? mergedProviderOptions.service_tier
         : null,
     codexFastReason: winner.codexFast?.reason ?? null,
     tier: winner.tier,
     reason: winner.reason,
-    reasonSummary: winner.reasonSummary,
+    reasonSummary: finalReasonSummary,
     quotaSummary: winner.quotaSummary,
     switches: [],
   };
@@ -109,22 +236,22 @@ export async function handleAgentCreateBefore(
   nextConfig.provider = winner.provider as typeof nextConfig.provider;
   nextConfig.model = winner.model;
 
-  if (winner.modeId) {
-    nextConfig.modeId = winner.modeId;
-  } else if (nextConfig.modeId === "auto") {
+  if (resolvedMode.modeId) {
+    nextConfig.modeId = resolvedMode.modeId;
+  } else {
     delete nextConfig.modeId;
   }
 
-  if (winner.thinkingOptionId) {
-    nextConfig.thinkingOptionId = winner.thinkingOptionId;
+  if (resolvedThinking.thinkingOptionId) {
+    nextConfig.thinkingOptionId = resolvedThinking.thinkingOptionId;
   } else {
     delete nextConfig.thinkingOptionId;
   }
 
-  // Strip deprecated featureValues and set clean providerOptions from resolved winner.
+  // Strip deprecated featureValues and set clean providerOptions from resolved winner + mode.
   delete nextConfig.featureValues;
-  if (Object.keys(winner.providerOptions).length > 0) {
-    nextConfig.providerOptions = { ...winner.providerOptions };
+  if (Object.keys(mergedProviderOptions).length > 0) {
+    nextConfig.providerOptions = mergedProviderOptions;
   } else {
     delete nextConfig.providerOptions;
   }
@@ -133,6 +260,7 @@ export async function handleAgentCreateBefore(
     ...(request.metadata ?? {}),
     [SMART_ROUTER_ROUTE_METADATA_KEY]: provenance as unknown as JsonValue,
   };
+  delete nextMetadata[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY];
 
   void context.decisionLog.append({
     at: decidedAt,
@@ -142,11 +270,11 @@ export async function handleAgentCreateBefore(
     agentTitle: request.config.title ?? null,
     provider: winner.provider,
     model: winner.model,
-    thinkingOptionId: winner.thinkingOptionId,
+    thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
     serviceTier: provenance.serviceTier ?? null,
     tier: winner.tier,
     reason: winner.reason,
-    reasonSummary: winner.reasonSummary,
+    reasonSummary: finalReasonSummary,
     quotaSummary: winner.quotaSummary,
   });
 
@@ -196,6 +324,7 @@ export async function buildRouterPreview(params: {
       status: e.status,
       weeklyRemainingPct: e.weeklyRemainingPct,
       sessionRemainingPct: e.sessionRemainingPct,
+      weeklyResetsAt: e.weeklyResetsAt,
       hoursToReset: e.hoursToReset,
       isExpiring: e.isExpiring,
       burnUrgency: e.burnUrgency,
