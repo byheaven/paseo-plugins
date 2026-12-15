@@ -33,7 +33,14 @@ import type { NormalizedUsageReport } from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
-import { agentModel, isEnded, isSameWorkspaceChild, timeMs, type ResumeAgent } from "./resume-lifecycle";
+import {
+  agentModel,
+  isEnded,
+  isSameWorkspaceChild,
+  refreshForRecovery,
+  timeMs,
+  type ResumeAgent,
+} from "./resume-lifecycle";
 import { readLocalDisabledProviders, type SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -125,9 +132,10 @@ export class PiFallbackCoordinator {
     event: { agent: PluginHookAgent; outcome: PluginTurnOutcome; turnId: string | null },
     paseo: Paseo,
   ): Promise<{ handled: boolean }> {
+    if (event.agent.provider !== "pi" && event.agent.provider !== "omp") return { handled: false };
     return this.serialize(event.agent.id, async () => {
       const handle = paseo.agents.ref(event.agent.id);
-      const snapshot = (await handle.refresh())?.agent;
+      const snapshot = await refreshForRecovery(handle);
       if (!snapshot) return { handled: false };
 
       const currentModel = agentModel(snapshot);

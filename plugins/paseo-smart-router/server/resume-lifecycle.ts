@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   resolveSameWorkspaceChild,
@@ -40,6 +41,38 @@ export function isResumableClosedSession(agent: ResumeAgent): boolean {
 export function isEnded(agent: ResumeAgent): boolean {
   if (Boolean(agent.archivedAt)) return true;
   return agent.status === "closed" && !isResumableClosedSession(agent);
+}
+
+// Paseo hides the persistence handle while a provider is absent from its catalog.
+// Only a settled snapshot can distinguish that projection from a permanent close.
+export async function refreshForRecovery(
+  handle: AgentHandle,
+): Promise<ResumeAgent | null | undefined> {
+  const deadline = Date.now() + 6_000;
+  let agent: ResumeAgent | undefined;
+  for (const wait of [0, 100, 250, 500, 1_000, 1_500, 2_000]) {
+    if (Date.now() + wait >= deadline) break;
+    if (wait) await delay(wait);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        handle.refresh(),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), deadline - Date.now());
+        }),
+      ]);
+      if (result === undefined) return undefined;
+      if (!result) return null;
+      agent = result.agent;
+      if (agent.archivedAt || (!agent.providerUnavailable && !isEnded(agent))) return agent;
+    } catch {
+      agent = undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  // A failed read or a still-missing provider is not evidence of deletion.
+  return agent?.providerUnavailable ? undefined : agent;
 }
 
 export function dismissedStop(agent: ResumeAgent) {
@@ -85,14 +118,15 @@ function unacknowledgedError(agent: ResumeAgent) {
   if (!fallback) return null;
   return {
     message: fallback,
-    turnId: stored && stored.message === fallback ? stored.turnId : null,
+    turnId: null,
     occurredAt,
   };
 }
 
-export function recoveryError(agent: ResumeAgent) {
+export function recoveryError(agent: ResumeAgent, source: "snapshot" | "listing" = "snapshot") {
   if (
-    isEnded(agent) ||
+    agent.archivedAt ||
+    (source === "snapshot" && isEnded(agent)) ||
     agent.activeTurn ||
     agent.status === "running" ||
     agent.status === "initializing"
@@ -279,7 +313,7 @@ export async function liveDelegation(
   now: number,
 ): Promise<boolean> {
   const handle = paseo.agents.ref(agentId);
-  const agent = (await handle.refresh())?.agent;
+  const agent = await refreshForRecovery(handle);
   const job = readAgentAutoResumeState(
     (agent?.metadata as Record<string, unknown> | null | undefined) ?? null,
   );

@@ -16,7 +16,7 @@ import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/sett
 import { isHiddenHelperAgent } from "../shared/agent-helpers";
 import { isProtectedPaidCreditsReport } from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
-import { invokeRemotePluginRpc } from "./host-rpc";
+import { invokePluginRpc } from "./host-rpc";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -387,7 +387,7 @@ export class ClusterHealthCollector {
 
     // Primary: call peer daemon's smart-router.host-health RPC over Paseo hosts.route
     try {
-      const raw = await invokeRemotePluginRpc<unknown>({
+      const raw = await invokePluginRpc<unknown>({
         serverId: host.serverId,
         pluginId: PLUGIN_ID,
         method: "smart-router.host-health",

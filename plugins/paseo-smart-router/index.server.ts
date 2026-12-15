@@ -1,4 +1,7 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { defineRpc } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
 import { isHiddenHelperAgent } from "./shared/agent-helpers";
 import { RECOVERY_CLAIM_METADATA_KEY } from "./shared/route-metadata";
 import {
@@ -28,6 +31,7 @@ import { CooldownStore } from "./server/cooldown-store";
 import { DecisionLogStore } from "./server/decision-log";
 import { ErrorRetryCoordinator } from "./server/error-retry";
 import { createFailureReporter } from "./server/failure-reporter";
+import { invokePluginRpc } from "./server/host-rpc";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
 import { manageNativeProviderProfile } from "./server/profile-usage-probe";
 import { buildRouterPreview, handleAgentCreateBefore } from "./server/route-hook";
@@ -41,10 +45,17 @@ import {
 
 type Paseo = PluginHandlerContext["paseo"];
 
+const startRecoveryRpc = defineRpc({
+  name: "smart-router.start-recovery",
+  input: z.object({}),
+  output: z.object({}),
+});
+
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(smartRouterSettings);
   let currentConfig: SmartRouterConfig = DEFAULT_SMART_ROUTER_CONFIG;
   let lastPaseo: Paseo | null = null;
+  let settingsReady = false;
   let publishedCatalogSig = "";
   let catalogRefreshInFlight = false;
   let catalogRefreshQueued = false;
@@ -75,8 +86,11 @@ export default function contribute(server: PluginServerContext) {
     cooldownStore,
     decisionLog,
   });
+  const handlingFailures = new Set<string>();
   const errorRetry = new ErrorRetryCoordinator(reporter, {
-    isEnabled: () => currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
+    handlingFailure: (id) => handlingFailures.has(id),
+    isEnabled: () =>
+      settingsReady && currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
     getConfig,
     cooldownStore,
   });
@@ -122,25 +136,85 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
+  let recoveryStarted = false;
+  let bootstrapping = false;
+  let disposed = false;
+  const startRecovery = (paseo: Paseo) => {
+    if (disposed || !settingsReady || recoveryStarted || !currentConfig.recovery.enabled) return;
+    recoveryStarted = true;
+    void Promise.all([
+      autoResume.recover(paseo),
+      currentConfig.recovery.errorRetryEnabled && errorRetry.recover(paseo),
+    ]).catch((error) => {
+      recoveryStarted = false;
+      console.warn("[smart-router] startup recovery failed", error);
+    });
+  };
+
   const bindPaseo = (paseo: Paseo) => {
     lastPaseo = paseo;
     usageCache.rememberPaseo(paseo);
     syncCatalogIfChanged();
+    startRecovery(paseo);
   };
 
   const applySettingsState = (state: { status: string; values?: SmartRouterConfig }) => {
+    const previous = currentConfig.recovery;
+    settingsReady = state.status === "ready";
     currentConfig =
       state.status === "ready" && state.values
         ? parseSmartRouterConfig(state.values)
         : DEFAULT_SMART_ROUTER_CONFIG;
     clusterHealth.invalidate();
     syncCatalogIfChanged();
+    if (
+      !previous.enabled ||
+      (!previous.errorRetryEnabled && currentConfig.recovery.errorRetryEnabled)
+    ) {
+      recoveryStarted = false;
+    }
+    if (lastPaseo) {
+      startRecovery(lastPaseo);
+    } else if (settingsReady && currentConfig.recovery.enabled && !bootstrapping) {
+      bootstrapping = true;
+      void bootstrapRecovery().finally(() => {
+        bootstrapping = false;
+      });
+    }
   };
 
+  server.handle(startRecoveryRpc, async (_, { paseo }) => {
+    bindPaseo(paseo);
+    return {};
+  });
+
+  // The SDK supplies Paseo only to handlers, even on a daemon with no UI clients.
+  const bootstrapRecovery = async () => {
+    for (const wait of [250, 750, 2_000, 5_000]) {
+      await delay(wait);
+      if (disposed || !settingsReady || recoveryStarted || !currentConfig.recovery.enabled) return;
+      if (lastPaseo) return startRecovery(lastPaseo);
+      try {
+        await invokePluginRpc({
+          serverId: null,
+          pluginId: "paseo-smart-router",
+          method: startRecoveryRpc.name,
+          input: {},
+          timeoutMs: 2_000,
+        });
+        return;
+      } catch {
+        // The daemon can still be registering plugins during cold start.
+      }
+    }
+    if (!disposed && !recoveryStarted) {
+      console.warn("[smart-router] waiting for a Paseo handler to start recovery");
+    }
+  };
   void settings
     .read()
     .then(applySettingsState)
-    .catch(() => {});
+    .catch((error) => console.warn("[smart-router] recovery initialization failed", error));
   const stopSettings = settings.subscribe((state) => {
     applySettingsState(state);
   });
@@ -242,9 +316,11 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(autoResumeEventsSub, async (_input, { paseo, push, signal }) => {
     bindPaseo(paseo);
-    await autoResume.recover(paseo).catch((error) => {
-      console.warn("[smart-router] auto-resume recovery failed", error);
-    });
+    if (settingsReady && currentConfig.recovery.enabled) {
+      await autoResume.recover(paseo).catch((error) => {
+        console.warn("[smart-router] auto-resume recovery failed", error);
+      });
+    }
     if (!signal.aborted) await push(autoResume.snapshot());
     if (signal.aborted) return;
     const unsubscribe = autoResume.subscribe((snapshot) => {
@@ -309,8 +385,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
-    lastPaseo = paseo;
-    usageCache.rememberPaseo(paseo);
+    bindPaseo(paseo);
     await Promise.all([
       autoResume.onTurnBefore(agent, paseo),
       errorRetry.onTurnBefore(agent, paseo),
@@ -320,12 +395,12 @@ export default function contribute(server: PluginServerContext) {
   const stopTurnAfter = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
-      lastPaseo = paseo;
-      usageCache.rememberPaseo(paseo);
-      if (!currentConfig.recovery.enabled) return;
+      bindPaseo(paseo);
+      if (!settingsReady || !currentConfig.recovery.enabled) return;
 
       const claimActive = outcome.kind === "failed" && !isHiddenHelperAgent(agent);
       if (claimActive) {
+        handlingFailures.add(agent.id);
         const nowMs = Date.now();
         await paseo.agents
           .ref(agent.id)
@@ -375,6 +450,7 @@ export default function contribute(server: PluginServerContext) {
         }
       } finally {
         if (claimActive) {
+          handlingFailures.delete(agent.id);
           await paseo.agents
             .ref(agent.id)
             .setMetadata({ [RECOVERY_CLAIM_METADATA_KEY]: null })
@@ -412,6 +488,7 @@ export default function contribute(server: PluginServerContext) {
   );
 
   return () => {
+    disposed = true;
     stopCooldownSub();
     stopUsageSub();
     stopSettings();

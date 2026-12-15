@@ -64,6 +64,7 @@ import {
   isEnded,
   obsoleteJob,
   recoveryError,
+  refreshForRecovery,
   timeMs,
   type AgentHandle,
   type ResumeAgent,
@@ -448,7 +449,8 @@ export class AutoResumeCoordinator {
   private async reconcile(agentId: string, paseo: Paseo): Promise<void> {
     await this.serialize(agentId, async () => {
       const handle = paseo.agents.ref(agentId);
-      const snapshot = (await handle.refresh().catch(() => null))?.agent;
+      const snapshot = await refreshForRecovery(handle);
+      if (snapshot === undefined) return;
       if (!snapshot) return this.untrackAgent(agentId);
       await this.currentJob(paseo, handle, snapshot);
     });
@@ -577,8 +579,8 @@ export class AutoResumeCoordinator {
   private async canDelegate(paseo: Paseo, agentId: string, jobId: string): Promise<boolean> {
     if (this.disposed || this.canceling.has(`${agentId}/${jobId}`)) return false;
     const handle = paseo.agents.ref(agentId);
-    const snapshot = (await handle.refresh().catch(() => null))?.agent;
-    if (!snapshot) return false;
+    const snapshot = await refreshForRecovery(handle);
+    if (!snapshot || isEnded(snapshot)) return false;
     const job = readAgentAutoResumeState(
       (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
     );
@@ -817,8 +819,8 @@ export class AutoResumeCoordinator {
 
     return this.serialize(event.agent.id, async () => {
       const handle = paseo.agents.ref(event.agent.id);
-      const snapshot = (await handle.refresh().catch(() => null))?.agent;
-      if (!snapshot) return { handled: false };
+      const snapshot = await refreshForRecovery(handle);
+      if (!snapshot || this.disposed) return { handled: false };
 
       const recordedJob = readAgentAutoResumeState(
         (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
@@ -972,7 +974,7 @@ export class AutoResumeCoordinator {
       const model = agentModel(snapshot);
       const reports = await this.runProbe(paseo, true);
       const stillStopped = async () => {
-        const fresh = (await handle.refresh().catch(() => null))?.agent;
+        const fresh = await refreshForRecovery(handle);
         const liveJob = readAgentAutoResumeState(
           (fresh?.metadata as Record<string, unknown> | null | undefined) ?? null,
         );
@@ -1250,8 +1252,8 @@ export class AutoResumeCoordinator {
       for (const agentId of agentIds) {
         await this.serialize(agentId, async () => {
           const handle = paseo.agents.ref(agentId);
-          const refreshed = await handle.refresh().catch(() => null);
-          const snapshot = refreshed?.agent;
+          const snapshot = await refreshForRecovery(handle);
+          if (snapshot === undefined || this.disposed) return;
           if (!snapshot) return this.untrackAgent(agentId);
           const job = await this.currentJob(paseo, handle, snapshot);
           if (!job || this.canceling.has(`${agentId}/${job.jobId}`)) return;
@@ -1323,7 +1325,7 @@ export class AutoResumeCoordinator {
           }
 
           const dispatchable = async () => {
-            const fresh = (await handle.refresh().catch(() => null))?.agent;
+            const fresh = await refreshForRecovery(handle);
             if (!fresh || this.disposed || this.canceling.has(`${agentId}/${job.jobId}`)) {
               return false;
             }

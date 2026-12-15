@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { extractBotId } from "../shared/agent-helpers";
+import { readAgentAutoResumeState } from "../shared/auto-resume";
 import { isCompactionTurn } from "../shared/compaction";
 import {
   ERROR_RETRY_GRACE_MS,
@@ -32,11 +33,13 @@ import {
 import {
   DISMISSED_RETRY_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
+  HANDLED_DISCONNECT_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   LEGACY_DISMISSED_RETRY_METADATA_KEY,
   LEGACY_ERROR_RETRY_MESSAGE_PREFIX,
+  parseLastErrorMetadata,
 } from "../shared/route-metadata";
-import type { SmartRouterConfig } from "../shared/settings";
+import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
 import type { CooldownStore } from "./cooldown-store";
 import type { FailureReporter } from "./failure-reporter";
 import { resolveLegacyAskInboxDataDir, resolvePaseoHome, resolvePluginDataDir } from "./paths";
@@ -45,6 +48,8 @@ import {
   hasManualUserTakeover,
   isEnded,
   isSameWorkspaceChild,
+  recoveryError,
+  refreshForRecovery,
   timeMs,
   type AgentHandle,
   type ResumeAgent,
@@ -53,6 +58,50 @@ import {
 type Paseo = PluginHandlerContext["paseo"];
 
 const MAX_HISTORY_ENTRIES = 6;
+const DISCONNECT_WINDOW_MS = 10 * 60_000;
+
+function recentDisconnect(agent: ResumeAgent, nowMs: number, source: "snapshot" | "listing") {
+  const job = readAgentErrorRetryState(agent.metadata);
+  if (
+    agent.background ||
+    agent.internal ||
+    agent.attentionReason === "finished" ||
+    readAgentAutoResumeState(agent.metadata) ||
+    (job && (job.status !== "retrying" || !job.lastSentAt))
+  )
+    return null;
+  const error = recoveryError(agent, source);
+  if (!error) return null;
+  const nativeAt = agent.attentionReason === "error" ? timeMs(agent.attentionTimestamp) : 0;
+  const occurredAt = nativeAt || error.occurredAt;
+  const stored = parseLastErrorMetadata(agent.metadata?.[LAST_ERROR_METADATA_KEY]);
+  const dismissal = dismissedRetry(agent);
+  if (
+    !occurredAt ||
+    occurredAt > nowMs ||
+    nowMs - occurredAt > DISCONNECT_WINDOW_MS ||
+    occurredAt <= timeMs(agent.lastUserMessageAt) ||
+    occurredAt <= timeMs(agent.metadata?.[ERROR_ACK_AT_METADATA_KEY]) ||
+    occurredAt <= timeMs(agent.metadata?.[HANDLED_DISCONNECT_AT_METADATA_KEY]) ||
+    (job && occurredAt <= timeMs(job.lastSentAt)) ||
+    (dismissal && dismissal.at >= occurredAt) ||
+    (stored?.retrySummary && timeMs(stored.occurredAt) >= occurredAt)
+  )
+    return null;
+  const outcome = { kind: "failed" as const, error: { message: error.message } };
+  const classified = classifyErrorForRetry({
+    outcome,
+    provider: agent.provider,
+    nowMs,
+    errorMessages: [],
+    noticeMessages: [],
+    hasAssistantText: false,
+    hasToolResults: false,
+  });
+  if (classified.category !== "transport_disconnect") return null;
+  const retryId = job ? buildErrorRetryMessageId(job.jobId, job.attempts) : null;
+  return { outcome, turnId: error.turnId, recovery: { occurredAt, model: agentModel(agent), retryId } };
+}
 
 function resolveIndexPath(): string {
   return join(resolvePluginDataDir(), "error-retry-index.json");
@@ -152,13 +201,20 @@ function appendHistory(
   return [...prior, next].slice(-MAX_HISTORY_ENTRIES);
 }
 
-async function isEligibleForErrorRetry(paseo: Paseo, agent: ResumeAgent): Promise<boolean> {
+async function isEligibleForErrorRetry(
+  paseo: Paseo,
+  agent: ResumeAgent,
+  sweeping = false,
+): Promise<boolean> {
   if (isEnded(agent)) return false;
   const isBot = extractBotId({ metadata: agent.metadata, cwd: agent.cwd }) !== null;
   let workspaceBackground = false;
-  if (!isBot && agent.workspaceId) {
-    const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh().catch(() => null);
-    if (!workspace) return false;
+  if ((!isBot || sweeping) && agent.workspaceId) {
+    const workspace = await paseo.workspaces
+      .ref(agent.workspaceId)
+      .refresh()
+      .catch(() => null);
+    if (!workspace || (sweeping && workspace.background)) return false;
     workspaceBackground = workspace.background === true;
   }
   const sameWorkspaceChild = await isSameWorkspaceChild(paseo, agent);
@@ -193,6 +249,7 @@ export interface ErrorRetryCoordinatorDeps {
   legacyIndexPath?: string;
   now?: () => number;
   isEnabled?: () => boolean;
+  handlingFailure?: (agentId: string) => boolean;
   getConfig?: () => SmartRouterConfig;
   cooldownStore?: CooldownStore;
   backoffMs?: readonly number[];
@@ -216,6 +273,8 @@ export class ErrorRetryCoordinator {
   private indexDirty = false;
   private indexWrites: Promise<void> = Promise.resolve();
   private stopWatching: (() => void) | undefined;
+  private stopProviders?: () => void;
+  private readyTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
 
   constructor(
@@ -231,6 +290,8 @@ export class ErrorRetryCoordinator {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.stopWatching?.();
+    this.stopProviders?.();
+    clearTimeout(this.readyTimer);
     this.listeners.clear();
   }
 
@@ -336,6 +397,36 @@ export class ErrorRetryCoordinator {
     });
   }
 
+  private watchProviders(paseo: Paseo): void {
+    if (this.stopProviders || this.disposed || !paseo.providers?.subscribe) return;
+    let ready = new Set<string>();
+    this.stopProviders = paseo.providers.subscribe(({ cwd, entries }) => {
+      if (this.disposed || cwd) return;
+      const next = new Set(
+        entries
+          .filter(
+            (entry) =>
+              entry.provider !== SMART_ROUTER_PROVIDER_ID &&
+              entry.enabled &&
+              entry.status === "ready",
+          )
+          .map((entry) => entry.provider),
+      );
+      const gained = [...next].some((id) => !ready.has(id));
+      ready = next;
+      if (!gained || this.readyTimer) return;
+      this.readyTimer = setTimeout(async () => {
+        await this.recovering?.catch(() => {});
+        this.readyTimer = undefined;
+        if (!this.disposed)
+          await this.recover(paseo).catch((error) => {
+            console.warn("[smart-router] provider recovery failed", error);
+          });
+      }, 200);
+      this.readyTimer.unref?.();
+    });
+  }
+
   private async saveIndex(): Promise<void> {
     const ids = Array.from(this.indexed).sort();
     const run = this.indexWrites.then(async () => {
@@ -368,14 +459,12 @@ export class ErrorRetryCoordinator {
 
   private async loadIndex(paseo: Paseo): Promise<void> {
     this.watchAgents(paseo);
+    this.watchProviders(paseo);
     let ids = await this.readAgentIdsFromFile(this.indexPath);
     if (ids.length === 0) {
       ids = await this.readAgentIdsFromFile(this.legacyIndexPath);
     }
-    if (ids.length === 0) {
-      await this.scanActiveAgents(paseo);
-      return;
-    }
+    if (ids.length === 0) return;
     for (const id of ids) this.indexed.add(id);
     for (const id of ids) {
       await this.reconcile(id, paseo).catch(() => {});
@@ -388,18 +477,38 @@ export class ErrorRetryCoordinator {
   private async scanActiveAgents(paseo: Paseo): Promise<void> {
     let cursor: string | undefined;
     for (let pageCount = 0; pageCount < 20; pageCount += 1) {
-      const page = await paseo.agents
-        .list({
-          includeBackground: true,
-          page: { limit: 100, ...(cursor ? { cursor } : {}) },
-        })
-        .catch(() => null);
-      if (!page) break;
+      const page = await paseo.agents.list({
+        includeBackground: true,
+        page: { limit: 100, ...(cursor ? { cursor } : {}) },
+      });
       for (const { agent } of page.entries) {
-        if (readAgentErrorRetryState((agent.metadata as Record<string, unknown> | null) ?? null)) {
-          this.indexed.add(agent.id);
-          await this.reconcile(agent.id, paseo).catch(() => {});
+        if (this.disposed) return;
+        const failure =
+          this.deps?.isEnabled?.() === false || this.deps?.handlingFailure?.(agent.id)
+            ? null
+            : recentDisconnect(agent, this.nowMs(), "listing");
+        if (!failure) {
+          if (readAgentErrorRetryState(agent.metadata)) {
+            this.indexed.add(agent.id);
+            await this.reconcile(agent.id, paseo).catch(() => {});
+          }
+          continue;
         }
+        await this.onTurnAfter(
+          {
+            agent: {
+              ...agent,
+              workspaceId: agent.workspaceId ?? null,
+              parentAgentId: agent.labels?.["paseo.parent-agent-id"] ?? null,
+              background: false,
+              metadata: agent.metadata ?? {},
+            },
+            ...failure,
+          },
+          paseo,
+        ).catch((error) => {
+          console.warn("[smart-router] disconnect recovery failed", agent.id, error);
+        });
       }
       if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) break;
       cursor = page.pageInfo.nextCursor;
@@ -477,7 +586,8 @@ export class ErrorRetryCoordinator {
     if (
       job.status === "retrying" &&
       job.lastSentAt &&
-      this.nowMs() - timeMs(job.lastSentAt) >= ERROR_RETRY_GRACE_MS
+      this.nowMs() - timeMs(job.lastSentAt) >= ERROR_RETRY_GRACE_MS &&
+      !recentDisconnect(agent, this.nowMs(), "snapshot")
     ) {
       await this.retire(handle, agent, job, { acknowledgeError: false });
       return null;
@@ -497,13 +607,15 @@ export class ErrorRetryCoordinator {
   private async reconcile(agentId: string, paseo: Paseo): Promise<void> {
     await this.serialize(agentId, async () => {
       const handle = paseo.agents.ref(agentId);
-      const snapshot = (await handle.refresh().catch(() => null))?.agent;
+      const snapshot = await refreshForRecovery(handle);
+      if (snapshot === undefined) return;
       if (!snapshot) return this.untrackAgent(agentId);
       await this.currentJob(paseo, handle, snapshot);
     });
   }
 
   async recover(paseo: Paseo): Promise<void> {
+    if (this.disposed || this.deps?.isEnabled?.() === false) return;
     if (this.recovering) return this.recovering;
     const run = (async () => {
       await this.ensureAttached(paseo);
@@ -624,7 +736,12 @@ export class ErrorRetryCoordinator {
   }
 
   async onTurnAfter(
-    event: { agent: PluginHookAgent; outcome: PluginTurnOutcome; turnId: string | null },
+    event: {
+      agent: PluginHookAgent;
+      outcome: PluginTurnOutcome;
+      turnId: string | null;
+      recovery?: { occurredAt: number; model: string | null; retryId: string | null };
+    },
     paseo: Paseo,
   ): Promise<{ handled: boolean }> {
     await this.ensureAttached(paseo);
@@ -632,12 +749,35 @@ export class ErrorRetryCoordinator {
 
     return this.serialize(event.agent.id, async () => {
       const handle = paseo.agents.ref(event.agent.id);
-      const snapshot = (await handle.refresh().catch(() => null))?.agent;
-      if (!snapshot) return { handled: false };
+      const snapshot = await refreshForRecovery(handle);
+      if (!snapshot || this.disposed) {
+        if (snapshot === undefined && !this.disposed) {
+          console.warn(
+            "[smart-router] recovery snapshot unavailable after settling",
+            event.agent.id,
+          );
+        }
+        return { handled: false };
+      }
 
-      const recordedJob = readAgentErrorRetryState(
-        (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-      );
+      const sweeping = Boolean(event.recovery);
+      const stillCurrent = (agent: ResumeAgent) => {
+        if (this.disposed || this.deps?.isEnabled?.() === false) return false;
+        if (!event.recovery) return true;
+        const current = recentDisconnect(agent, this.nowMs(), "snapshot");
+        return (
+          !this.deps?.handlingFailure?.(agent.id) &&
+          agent.provider === event.agent.provider &&
+          current?.recovery.occurredAt === event.recovery.occurredAt &&
+          current.recovery.model === event.recovery.model &&
+          current.recovery.retryId === event.recovery.retryId &&
+          event.outcome.kind === "failed" &&
+          current.outcome.error.message === event.outcome.error.message &&
+          current.turnId === event.turnId
+        );
+      };
+      if (!stillCurrent(snapshot)) return { handled: false };
+      const recordedJob = readAgentErrorRetryState(snapshot.metadata);
       const priorJob = await this.currentJob(paseo, handle, snapshot);
 
       const page = await handle.timeline
@@ -646,7 +786,18 @@ export class ErrorRetryCoordinator {
       const entries = Array.isArray(page?.entries) ? page.entries : [];
       const lastUserIndex = entries.findLastIndex((row) => row.item.type === "user_message");
       const lastUser = entries[lastUserIndex];
-      const effectiveTurnId = event.turnId ?? lastUser?.turnId ?? null;
+      // Native system-error rows have no turn ID. The preceding tool can be the
+      // only row identifying the interrupted turn.
+      const latestTurn = entries.findLast((row) => row.turnId)?.turnId;
+      const effectiveTurnId = event.turnId ?? latestTurn ?? null;
+      const retryId = event.recovery?.retryId;
+      if (
+        retryId &&
+        (!priorJob ||
+          lastUser?.item.type !== "user_message" ||
+          (lastUser.item.clientMessageId !== retryId && lastUser.item.messageId !== retryId))
+      )
+        return { handled: false };
 
       const { errorMessages, noticeMessages, closingAssistantText, hasAssistantText, hasToolResults } =
         extractTurnDetails(entries, effectiveTurnId);
@@ -665,6 +816,39 @@ export class ErrorRetryCoordinator {
         isCompactionTurn: compactionTurn,
         nowMs,
       });
+
+      const transport = classified.category === "transport_disconnect";
+      const reported = parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]);
+      const failedAt =
+        event.recovery?.occurredAt ??
+        (snapshot.attentionReason === "error" ? timeMs(snapshot.attentionTimestamp) : 0);
+      if (sweeping && !transport) return { handled: false };
+      if (transport) {
+        if (
+          (latestTurn && latestTurn !== effectiveTurnId) ||
+          (sweeping &&
+            entries.some(
+              (row) =>
+                (row.provider && row.provider !== snapshot.provider) ||
+                (row.item.type === "user_message" && timeMs(row.timestamp) >= failedAt),
+            )) ||
+          (failedAt &&
+            (timeMs(snapshot.lastUserMessageAt) > failedAt ||
+              timeMs(snapshot.metadata?.[ERROR_ACK_AT_METADATA_KEY]) >= failedAt ||
+              timeMs(snapshot.metadata?.[HANDLED_DISCONNECT_AT_METADATA_KEY]) >= failedAt)) ||
+          (reported?.retrySummary &&
+            ((effectiveTurnId && reported.turnId === effectiveTurnId) ||
+              (failedAt && timeMs(reported.occurredAt) >= failedAt)))
+        )
+          return { handled: true };
+        if (isEnded(snapshot) && !snapshot.archivedAt) {
+          console.warn(
+            "[smart-router] disconnect has no resumable session after settling",
+            snapshot.id,
+          );
+          return { handled: false };
+        }
+      }
 
       const dismissal = dismissedRetry(snapshot);
       const rowTime = effectiveTurnId
@@ -740,11 +924,12 @@ export class ErrorRetryCoordinator {
         return { handled: true };
       }
 
-      if (!(await isEligibleForErrorRetry(paseo, snapshot))) {
+      if (!(await isEligibleForErrorRetry(paseo, snapshot, sweeping))) {
         if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: true });
         return { handled: false };
       }
 
+      const notifyDirectly = sweeping || event.outcome.kind !== "failed";
       const sameStop =
         priorJob !== null &&
         priorJob.lastSentAt !== null &&
@@ -765,10 +950,16 @@ export class ErrorRetryCoordinator {
             diskFreeBytes: freeBytes,
             history,
           };
-          await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
-            retrySummary: summary,
-            notifyDirectly: event.outcome.kind !== "failed",
-          });
+          await this.reporter.reportFailure(
+            event.agent,
+            effectiveTurnId,
+            classified.message,
+            paseo,
+            {
+              retrySummary: summary,
+              notifyDirectly,
+            },
+          );
           return { handled: true };
         }
         if (classified.category === "non_retryable" || attempts > 0) {
@@ -779,20 +970,33 @@ export class ErrorRetryCoordinator {
             maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
             history,
           };
-          await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
-            retrySummary: summary,
-            notifyDirectly: event.outcome.kind !== "failed",
-          });
+          await this.reporter.reportFailure(
+            event.agent,
+            effectiveTurnId,
+            classified.message,
+            paseo,
+            {
+              retrySummary: summary,
+              notifyDirectly,
+            },
+          );
           return { handled: true };
         }
         return { handled: false };
       }
 
-      const sideEffect = detectUnsettledHighRiskTool(
-        entries as unknown as readonly TimelineToolRowLike[],
-        effectiveTurnId,
-      );
+      const sideEffect =
+        transport && (page?.error || page?.gap || page?.staleCursor || !entries.length)
+          ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
+          : detectUnsettledHighRiskTool(
+              entries as unknown as readonly TimelineToolRowLike[],
+              effectiveTurnId,
+            );
       if (sideEffect.blocked) {
+        if (sweeping) {
+          const fresh = await refreshForRecovery(handle);
+          if (!fresh || !stillCurrent(fresh)) return { handled: false };
+        }
         if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
         const summary: ErrorRetrySummary = {
           disposition: "side_effect_blocked",
@@ -804,7 +1008,7 @@ export class ErrorRetryCoordinator {
         };
         await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
           retrySummary: summary,
-          notifyDirectly: event.outcome.kind !== "failed",
+          notifyDirectly,
         });
         return { handled: true };
       }
@@ -834,7 +1038,7 @@ export class ErrorRetryCoordinator {
         };
         await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
           retrySummary: summary,
-          notifyDirectly: event.outcome.kind !== "failed",
+          notifyDirectly,
         });
         return { handled: true };
       }
@@ -853,9 +1057,24 @@ export class ErrorRetryCoordinator {
         };
         await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
           retrySummary: summary,
-          notifyDirectly: event.outcome.kind !== "failed",
+          notifyDirectly,
         });
         return { handled: true };
+      }
+
+      if (transport) {
+        const fresh = await refreshForRecovery(handle);
+        if (
+          !fresh ||
+          !stillCurrent(fresh) ||
+          isEnded(fresh) ||
+          fresh.provider !== snapshot.provider ||
+          agentModel(fresh) !== agentModel(snapshot) ||
+          fresh.lastUserMessageAt !== snapshot.lastUserMessageAt ||
+          (fresh.activeTurn && fresh.activeTurn.turnId !== effectiveTurnId) ||
+          !(await isEligibleForErrorRetry(paseo, fresh, sweeping))
+        )
+          return { handled: false };
       }
 
       const dueAtMs = computeErrorRetryDueAtMs({
@@ -887,6 +1106,7 @@ export class ErrorRetryCoordinator {
 
       await handle.setMetadata({
         [ERROR_RETRY_METADATA_KEY]: nextState as unknown as JsonValue,
+        ...(transport ? { [HANDLED_DISCONNECT_AT_METADATA_KEY]: nowIso } : {}),
         [LEGACY_ERROR_RETRY_METADATA_KEY]: null,
         [LAST_ERROR_METADATA_KEY]: null,
       });
@@ -902,9 +1122,29 @@ export class ErrorRetryCoordinator {
     options?: { immediate?: boolean },
   ): Promise<boolean> {
     return this.serialize(agentId, async () => {
-      if (this.disposed || this.canceling.has(`${agentId}/${jobId}`)) return false;
+      const stopped = () =>
+        this.disposed ||
+        this.canceling.has(`${agentId}/${jobId}`) ||
+        this.deps?.isEnabled?.() === false;
+      if (stopped()) return false;
       const handle = paseo.agents.ref(agentId);
-      const snapshot = (await handle.refresh().catch(() => null))?.agent;
+      // The one-shot dispatch timer has fired. A missed ready event must not
+      // strand this job. After the window only an observed recovery can wake it.
+      const waitForProvider = () => {
+        const job = this.tracked.get(agentId)?.state;
+        if (stopped() || job?.jobId !== jobId || job.status !== "waiting") return;
+        this.clearTimer(agentId);
+        const now = this.nowMs();
+        const due = timeMs(job.dueAt);
+        if (now - due >= DISCONNECT_WINDOW_MS) return;
+        this.armTimer(agentId, jobId, new Date(Math.max(due, now + 1_000)).toISOString(), paseo);
+      };
+      const snapshot = await refreshForRecovery(handle);
+      if (stopped()) return false;
+      if (snapshot === undefined) {
+        waitForProvider();
+        return false;
+      }
       if (!snapshot) {
         await this.untrackAgent(agentId);
         return false;
@@ -966,6 +1206,34 @@ export class ErrorRetryCoordinator {
         return false;
       }
 
+      if (job.category === "transport_disconnect") {
+        const latest = await refreshForRecovery(handle);
+        if (latest === undefined) {
+          waitForProvider();
+          return false;
+        }
+        if (!latest) {
+          await this.untrackAgent(agentId);
+          return false;
+        }
+        if (
+          latest.activeTurn ||
+          latest.status === "running" ||
+          latest.status === "initializing"
+        )
+          return false;
+        const live = readAgentErrorRetryState(latest.metadata);
+        if (live?.jobId !== jobId || live.status !== "waiting" || live.attempts !== job.attempts)
+          return false;
+        if (
+          (await obsoleteRetryJob(handle, latest, job)) ||
+          !(await isEligibleForErrorRetry(paseo, latest))
+        ) {
+          await this.retire(handle, latest, job, { acknowledgeError: false });
+          return false;
+        }
+      }
+      if (stopped()) return false;
       const nextAttempts = job.attempts + 1;
       const nowIso = new Date(nowMs).toISOString();
       const retryingState: ErrorRetryState = {

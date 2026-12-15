@@ -136,6 +136,7 @@ export interface TimelineToolRowLike {
   readonly seqEnd?: number;
   readonly item?: {
     readonly type?: string;
+    readonly text?: string;
     readonly callId?: string;
     readonly name?: string;
     readonly status?: string;
@@ -442,7 +443,10 @@ export function detectUnsettledHighRiskTool(
         typeof item.callId === "string" && item.callId.trim() ? item.callId.trim() : `idx:${i}`;
       latestByCall.set(key, { item, rowIndex: i });
       latestMeaningfulIndex = i;
-    } else if (item.type === "assistant_message") {
+    } else if (
+      item.type === "assistant_message" &&
+      !item.text?.trimStart().startsWith("[System Error]")
+    ) {
       latestMeaningfulIndex = i;
     }
   }

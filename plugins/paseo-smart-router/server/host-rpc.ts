@@ -82,8 +82,8 @@ export async function resolveLocalDaemonTarget(): Promise<{ wsUrl: string; crede
   return { wsUrl, credential };
 }
 
-export async function invokeRemotePluginRpc<TOutput = unknown>(params: {
-  serverId: string;
+export async function invokePluginRpc<TOutput = unknown>(params: {
+  serverId: string | null;
   pluginId: string;
   method: string;
   input: unknown;
@@ -98,7 +98,7 @@ export async function invokeRemotePluginRpc<TOutput = unknown>(params: {
 
   return new Promise<TOutput>((resolve, reject) => {
     let settled = false;
-    let stage: "init" | "opening_route" | "remote_hello" | "invoking" = "init";
+    let stage: "init" | "opening_route" | "awaiting_hello" | "invoking" = "init";
     let routeId: string | null = null;
     const ws = new WebSocket(wsUrl);
 
@@ -141,7 +141,11 @@ export async function invokeRemotePluginRpc<TOutput = unknown>(params: {
       finish(new Error(`Timed out calling ${params.method} on host ${params.serverId}`));
     }, timeoutMs);
 
-    const sendRemoteFrame = (innerPayload: Record<string, unknown>) => {
+    const sendFrame = (innerPayload: Record<string, unknown>) => {
+      if (params.serverId === null) {
+        ws.send(JSON.stringify(innerPayload));
+        return;
+      }
       if (!routeId) return;
       ws.send(
         JSON.stringify({
@@ -158,11 +162,11 @@ export async function invokeRemotePluginRpc<TOutput = unknown>(params: {
 
     const handleInnerMessage = (msg: Record<string, unknown>) => {
       const msgType = typeof msg.type === "string" ? msg.type : "";
-      if (msgType === "status" && stage === "remote_hello") {
+      if (msgType === "status" && stage === "awaiting_hello") {
         const payload = msg.payload as Record<string, unknown> | undefined;
         if (payload?.status === "server_info") {
           stage = "invoking";
-          sendRemoteFrame({
+          sendFrame({
             type: "session",
             message: {
               type: "plugin.rpc.invoke.request",
@@ -223,6 +227,12 @@ export async function invokeRemotePluginRpc<TOutput = unknown>(params: {
       const msg = envelope.message;
       const msgType = typeof msg.type === "string" ? msg.type : "";
 
+      if (params.serverId === null) {
+        if (stage === "init") stage = "awaiting_hello";
+        handleInnerMessage(msg);
+        return;
+      }
+
       if (stage === "init" && msgType === "status") {
         const payload = msg.payload as Record<string, unknown> | undefined;
         if (payload?.status !== "server_info") return;
@@ -250,8 +260,8 @@ export async function invokeRemotePluginRpc<TOutput = unknown>(params: {
             return;
           }
           routeId = payload.routeId;
-          stage = "remote_hello";
-          sendRemoteFrame({
+          stage = "awaiting_hello";
+          sendFrame({
             type: "hello",
             clientId: `${clientId}-remote`,
             clientType: "cli",
