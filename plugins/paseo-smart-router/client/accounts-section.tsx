@@ -11,6 +11,7 @@ import {
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  defaultIsolatedAccountRelativePath,
   isCodexFamily,
   resolveEffectiveBillingMode,
   type ProviderCooldownEntry,
@@ -66,8 +67,8 @@ function AddAccountModal({
 
   const [family, setFamily] = useState<BaseFamilyChoice>("codex");
   const [kind, setKind] = useState<SlotKindChoice>("subscription_isolated");
-  const [id, setId] = useState("codex-alt");
-  const [label, setLabel] = useState("Codex (Alt)");
+  const [id, setId] = useState("codex-work");
+  const [label, setLabel] = useState("Codex · work");
   const [isolatedHomePath, setIsolatedHomePath] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
@@ -80,6 +81,10 @@ function AddAccountModal({
 
   const effectiveKind: SlotKindChoice =
     family === "better-paseo-antigravity" ? "subscription_isolated" : kind;
+  const defaultIsolatedPreview = defaultIsolatedAccountRelativePath(
+    family,
+    id.trim() || (family === "better-paseo-antigravity" ? "better-paseo-antigravity-work" : `${family}-work`),
+  );
 
   const clearSensitiveFields = () => {
     setApiKey("");
@@ -95,21 +100,21 @@ function AddAccountModal({
     setKind(nextKind);
     setId(
       next === "better-paseo-antigravity"
-        ? "better-paseo-antigravity-alt"
+        ? "better-paseo-antigravity-work"
         : nextKind === "api_key"
           ? `${next}-api`
-          : `${next}-alt`,
+          : `${next}-work`,
     );
     setLabel(
       next === "better-paseo-antigravity"
-        ? "Antigravity (Alt)"
+        ? "Antigravity · work"
         : next === "claude"
           ? nextKind === "api_key"
-            ? "Claude (API)"
-            : "Claude (Alt)"
+            ? "Claude · API"
+            : "Claude · work"
           : nextKind === "api_key"
-            ? "Codex (API)"
-            : "Codex (Alt)",
+            ? "Codex · API"
+            : "Codex · work",
     );
     // Always wipe sensitive & hidden form state when switching provider family.
     clearSensitiveFields();
@@ -119,15 +124,15 @@ function AddAccountModal({
   const handleKindChange = (next: SlotKindChoice) => {
     if (submitting) return;
     setKind(next);
-    setId(defaultIdPrefix(family, next) + (next === "api_key" ? "" : "alt"));
+    setId(defaultIdPrefix(family, next) + (next === "api_key" ? "" : "work"));
     setLabel(
       family === "claude"
         ? next === "api_key"
-          ? "Claude (API)"
-          : "Claude (Alt)"
+          ? "Claude · API"
+          : "Claude · work"
         : next === "api_key"
-          ? "Codex (API)"
-          : "Codex (Alt)",
+          ? "Codex · API"
+          : "Codex · work",
     );
     // Wipe credential & hidden path fields when switching between subscription and API modes.
     clearSensitiveFields();
@@ -313,7 +318,7 @@ function AddAccountModal({
               <Field
                 theme={theme}
                 label="隔离凭据目录（可选）"
-                hint={`留空则自动创建 ~/.${id.trim() || "slot"}，必须位于用户主目录下且为空目录`}
+                hint={`留空则自动创建 ${defaultIsolatedPreview}（跨工具统一隔离目录，不散落主目录；必须位于用户主目录下且为空目录）`}
               >
                 <TextField
                   theme={theme}
@@ -323,7 +328,7 @@ function AddAccountModal({
                   accessibilityLabel="隔离凭据目录"
                   value={isolatedHomePath}
                   onChangeText={setIsolatedHomePath}
-                  placeholder={`~/.${id.trim() || "codex-alt"}`}
+                  placeholder={defaultIsolatedPreview}
                 />
               </Field>
             ) : (
