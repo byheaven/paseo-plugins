@@ -1,9 +1,10 @@
-import type {
-  CodexFastReason,
-  RouteDecisionEntry,
-  RouteProvenance,
-  RouteReasonCode,
-  RouteSwitchEvent,
+import {
+  shortProviderName,
+  type CodexFastReason,
+  type RouteDecisionEntry,
+  type RouteProvenance,
+  type RouteReasonCode,
+  type RouteSwitchEvent,
 } from "../shared/route-metadata";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import type {
@@ -141,6 +142,13 @@ export function providerLabel(
   providerId: string,
 ): string {
   return providers?.find((entry) => entry.id === providerId)?.label ?? providerId;
+}
+
+export function shortProviderLabel(
+  providers: readonly HostProviderCatalogEntry[] | undefined,
+  providerId: string,
+): string {
+  return shortProviderName(providerId) ?? providerLabel(providers, providerId);
 }
 
 export function optionLabel(

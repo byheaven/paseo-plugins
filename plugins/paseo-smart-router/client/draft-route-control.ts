@@ -16,8 +16,8 @@ import {
   formatAgo,
   modelLabel,
   optionLabel,
-  providerLabel,
   reasonLabel,
+  shortProviderLabel,
 } from "./format";
 
 /** The JSON the draft carries under `SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY`. */
@@ -43,11 +43,13 @@ export interface DraftRouteChoice {
 }
 
 export type DraftRouteIcon = "GitBranch" | "Pin" | "TriangleAlert";
+export type DraftRouteTone = "muted" | "accent" | "warning";
 
 export interface DraftRouteControlView {
   /** Always one of `choices`' values, so the host control never falls back to its title. */
   value: string;
   icon: DraftRouteIcon;
+  tone: DraftRouteTone;
   choices: DraftRouteChoice[];
 }
 
@@ -148,37 +150,58 @@ function knownQuota(candidate: CandidatePreview | null): string | null {
   return summary && summary !== "配额未知" ? summary : null;
 }
 
+/** Compact inline quota text so candidate rows fit cleanly on one line without mid-word clipping. */
+function compactQuota(summary: string | null): string | null {
+  if (!summary) return null;
+  return summary
+    .replace(/\s*\/\s*/g, "/")
+    .replace(/\b5h\s*余\s*/g, "5h ")
+    .replace(/(\d+(?:\.\d+)?)\s+天/g, "$1天")
+    .replace(/(\d+(?:\.\d+)?)\s+小时/g, "$1h")
+    .replace(/\s+·\s+/g, " · ");
+}
+
 function autoChoice(
   route: RoutePreview,
   providers: readonly HostProviderCatalogEntry[],
+  hasActivePin: boolean,
 ): DraftRouteChoice {
   const { winner } = route;
   if (!route.ok || !winner) {
     return {
       value: AUTO_VALUE,
-      label: "自动 · 无可用模型",
+      label: hasActivePin ? "恢复自动（无可用模型）" : "自动 · 无可用模型",
       description: route.error ?? "这条路由此刻选不出可用模型，发送会失败",
       intent: { kind: "auto" },
     };
   }
   const winnerCandidate = findWinnerCandidate(route);
   const model = modelLabel(providers, winner.provider, winner.model);
-  if (DEGRADED_REASONS.has(winner.reason)) {
-    return {
-      value: AUTO_VALUE,
-      label: `自动 · ${reasonLabel(winner.reason)}`,
-      description: [model, knownQuota(winnerCandidate)].filter(Boolean).join(" · "),
-      intent: { kind: "auto" },
-    };
-  }
   const weekly = winnerCandidate?.weeklyRemainingPct ?? null;
   const session = winnerCandidate?.sessionRemainingPct ?? null;
   const headroom =
     weekly !== null
       ? `周余 ${Math.round(weekly)}%`
       : session !== null
-        ? `5h 余 ${Math.round(session)}%`
+        ? `5h ${Math.round(session)}%`
         : null;
+
+  if (hasActivePin) {
+    return {
+      value: AUTO_VALUE,
+      label: `恢复自动（${model}）`,
+      description: ["取消本次改用", reasonLabel(winner.reason), headroom].filter(Boolean).join(" · "),
+      intent: { kind: "auto" },
+    };
+  }
+  if (DEGRADED_REASONS.has(winner.reason)) {
+    return {
+      value: AUTO_VALUE,
+      label: `自动 · ${reasonLabel(winner.reason)}`,
+      description: [model, compactQuota(knownQuota(winnerCandidate))].filter(Boolean).join(" · "),
+      intent: { kind: "auto" },
+    };
+  }
   return {
     value: AUTO_VALUE,
     label: headroom ? `自动 · ${headroom}` : "自动",
@@ -188,7 +211,7 @@ function autoChoice(
 }
 
 function candidateStatus(candidate: CandidatePreview): string | null {
-  const quota = knownQuota(candidate);
+  const quota = compactQuota(knownQuota(candidate));
   if (candidate.status === "healthy") return quota;
   const health = candidateHealth(candidate.status).label;
   const exhausted = candidate.status === "weekly_exhausted" || candidate.status === "session_exhausted";
@@ -230,7 +253,7 @@ function listCandidates(
       if (marksProvider) entry.showsProvider = true;
     }
   };
-  widen((entry) => providerLabel(providers, entry.candidate.provider), true);
+  widen((entry) => shortProviderLabel(providers, entry.candidate.provider), true);
   widen((entry) => {
     const catalog = providers.find((item) => item.id === entry.candidate.provider);
     return (
@@ -243,7 +266,7 @@ function listCandidates(
 }
 
 function refreshChoice(description: string): DraftRouteChoice {
-  return { value: REFRESH_VALUE, label: "刷新实时配额", description, intent: { kind: "refresh" } };
+  return { value: REFRESH_VALUE, label: "↻ 刷新实时配额", description, intent: { kind: "refresh" } };
 }
 
 function freshness(usageFetchedAt: string | null, nowMs: number): string {
@@ -269,7 +292,7 @@ function pendingView(
   if (override) {
     choices.push({
       value: PINNED_VALUE,
-      label: `指定 ${override.model}`,
+      label: `本次改用 ${override.model}`,
       description,
       intent: { kind: "keep" },
     });
@@ -277,7 +300,12 @@ function pendingView(
   if (status === "error") {
     choices.push(refreshChoice("上次读取失败"));
   }
-  return { value: override ? PINNED_VALUE : AUTO_VALUE, icon: override ? "Pin" : "GitBranch", choices };
+  return {
+    value: override ? PINNED_VALUE : AUTO_VALUE,
+    icon: override ? "Pin" : "GitBranch",
+    tone: override ? "accent" : "muted",
+    choices,
+  };
 }
 
 /**
@@ -301,6 +329,7 @@ export function resolveDraftRouteControl(input: {
     return {
       value: AUTO_VALUE,
       icon: "TriangleAlert",
+      tone: "warning",
       choices: [
         {
           value: AUTO_VALUE,
@@ -314,16 +343,16 @@ export function resolveDraftRouteControl(input: {
   }
 
   const { providers } = preview;
-  const auto = autoChoice(route, providers);
   const pinnedHere = override && sameRoute(override, route.routeId) ? override : null;
   const honoredIndex = pinnedHere ? matchOverrideCandidate(pinnedHere, route.candidates) : null;
+  const auto = autoChoice(route, providers, honoredIndex !== null);
 
   const choices: DraftRouteChoice[] = [auto];
   if (pinnedHere && honoredIndex === null) {
     choices.push({
       value: PINNED_VALUE,
-      label: `指定 ${modelLabel(providers, pinnedHere.provider, pinnedHere.model)}（不可用）`,
-      description: "发送时会改为自动选择",
+      label: `本次改用 ${modelLabel(providers, pinnedHere.provider, pinnedHere.model)}（已失效）`,
+      description: "该候选当前不可用，发送时将回退为自动选择",
       intent: { kind: "keep" },
     });
   }
@@ -331,11 +360,11 @@ export function resolveDraftRouteControl(input: {
     const { candidate, index } = entry;
     choices.push({
       value: candidateValue(index),
-      label: `指定 ${entry.label}`,
+      label: `本次改用 ${entry.label}`,
       description: [
         TIER_LABEL[candidate.tier],
         candidateStatus(candidate),
-        entry.showsProvider ? null : providerLabel(providers, candidate.provider),
+        entry.showsProvider ? null : shortProviderLabel(providers, candidate.provider),
       ]
         .filter(Boolean)
         .join(" · "),
@@ -354,10 +383,15 @@ export function resolveDraftRouteControl(input: {
   if (!route.ok) choices.push(SETTINGS_CHOICE);
 
   if (honoredIndex !== null) {
-    return { value: candidateValue(honoredIndex), icon: "Pin", choices };
+    return { value: candidateValue(honoredIndex), icon: "Pin", tone: "accent", choices };
   }
   if (pinnedHere) {
-    return { value: PINNED_VALUE, icon: "TriangleAlert", choices };
+    return { value: PINNED_VALUE, icon: "TriangleAlert", tone: "warning", choices };
   }
-  return { value: AUTO_VALUE, icon: route.ok ? "GitBranch" : "TriangleAlert", choices };
+  return {
+    value: AUTO_VALUE,
+    icon: route.ok ? "GitBranch" : "TriangleAlert",
+    tone: route.ok ? "muted" : "warning",
+    choices,
+  };
 }

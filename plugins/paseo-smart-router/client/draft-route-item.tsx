@@ -1,5 +1,5 @@
-import { useComposer, useRpc, type PluginComposerItemProps } from "@getpaseo/plugin/client";
-import { Select } from "@getpaseo/plugin/client/ui";
+import { useComposer, useRpc, type PluginComposerItemProps, type PluginIcon } from "@getpaseo/plugin/client";
+import { Icon, Select } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import {
@@ -14,6 +14,7 @@ import {
   type DraftRouteIntent,
 } from "./draft-route-control";
 import { useNow } from "./recovery-store";
+import { toneColor } from "./theme";
 
 // One cache entry per plugin installation: the toolbar, overflow sheet and mobile sheet mount
 // their own copies of this item, and all of them read and refresh the same live preview.
@@ -54,7 +55,7 @@ function useLivePreview(enabled: boolean) {
  * of running agents and of drafts on any other provider.
  */
 export function createDraftRouteItem({ openSettings }: { openSettings(): void }) {
-  return function DraftRouteItem(_props: PluginComposerItemProps) {
+  return function DraftRouteItem({ theme }: PluginComposerItemProps) {
     const composer = useComposer();
     const composerRef = useRef(composer);
     composerRef.current = composer;
@@ -92,6 +93,19 @@ export function createDraftRouteItem({ openSettings }: { openSettings(): void })
       [view.choices],
     );
 
+    // Highlight active one-shot override and degraded/warning states with theme-aware semantic color
+    // across desktop toolbar, narrow overflow sheet, and mobile drawer.
+    const iconColor =
+      view.tone === "muted" ? null : toneColor(theme.colors, view.tone);
+    const selectIcon = useMemo<PluginIcon>(() => {
+      if (!iconColor) return view.icon;
+      const iconName = view.icon;
+      const color = iconColor;
+      return function TintedDraftRouteIcon({ size }) {
+        return <Icon name={iconName} size={size} color={color} />;
+      };
+    }, [view.icon, iconColor]);
+
     const run = (intent: DraftRouteIntent | undefined): Promise<void> | void => {
       switch (intent?.kind) {
         case "auto":
@@ -114,7 +128,7 @@ export function createDraftRouteItem({ openSettings }: { openSettings(): void })
     return (
       <Select
         title="本次模型"
-        icon={view.icon}
+        icon={selectIcon}
         value={view.value}
         options={options}
         onValueChange={({ value }) => run(view.choices.find((choice) => choice.value === value)?.intent)}

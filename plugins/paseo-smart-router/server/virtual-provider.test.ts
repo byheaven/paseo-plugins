@@ -248,7 +248,7 @@ describe("buildSmartRouterCatalog & computeSmartRouterCatalogSignature", () => {
     expect(feature?.defaultThinkingOptionId).toBe("auto");
     expect(feature?.thinkingOptions?.[0]).toMatchObject({
       id: "auto",
-      label: "自动 (xhigh)",
+      label: "自动 (extra high)",
       isDefault: true,
     });
     expect(feature?.thinkingOptions?.map((t) => t.id)).toEqual([
