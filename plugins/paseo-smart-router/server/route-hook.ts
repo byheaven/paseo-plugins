@@ -244,7 +244,6 @@ export async function handleAgentCreateBefore(
   const [
     reports,
     hostProviders,
-    providerMeta,
     prevFastOn,
     prevFastOnByProvider,
     knownProtectedProviders,
@@ -252,12 +251,12 @@ export async function handleAgentCreateBefore(
   ] = await Promise.all([
     context.usageCache.getUsageForCreateHook(context.paseo),
     context.usageCache.getHostProviders(context.paseo),
-    context.usageCache.getProviderMeta(),
     context.usageCache.getCodexFastPrevState(),
     context.usageCache.getCodexFastPrevStateByProvider(),
     context.usageCache.getKnownProtectedProviders(),
     context.cooldownStore ? context.cooldownStore.listActive(nowMs) : Promise.resolve([]),
   ]);
+  const providerMeta = await context.usageCache.getProviderMeta();
 
   const resolved = resolveSmartRoute({
     route,
@@ -438,7 +437,6 @@ export async function buildRouterPreview(params: {
   const [
     reports,
     hostProviders,
-    providerMeta,
     prevFastOn,
     prevFastOnByProvider,
     knownProtectedProviders,
@@ -447,13 +445,15 @@ export async function buildRouterPreview(params: {
   ] = await Promise.all([
     params.usageCache.refreshUsage(params.paseo, { forceRefresh: params.refreshUsage === true }),
     params.usageCache.getHostProviders(params.paseo),
-    params.usageCache.getProviderMeta(params.refreshUsage === true),
     params.usageCache.getCodexFastPrevState(),
     params.usageCache.getCodexFastPrevStateByProvider(),
     params.usageCache.getKnownProtectedProviders(),
     params.cooldownStore ? params.cooldownStore.listActive(nowMs) : Promise.resolve([]),
     params.decisionLog.list(30),
   ]);
+  // Resolve providerMeta AFTER usage & host provider snapshots settle so runtime authStatus and
+  // accountLabel merge against freshly probed reports rather than pre-login cached reports.
+  const providerMeta = await params.usageCache.getProviderMeta(params.refreshUsage === true);
 
   const availableSet = hostProviders.snapshotLoaded ? hostProviders.availableProviders : null;
 

@@ -26,6 +26,7 @@ export function AccountLoginModal({
   displayLabel,
   onClose,
   onLoggedIn,
+  onFallbackClose,
 }: {
   theme: Theme;
   compact: boolean;
@@ -33,6 +34,7 @@ export function AccountLoginModal({
   displayLabel: string;
   onClose(): void;
   onLoggedIn(): void;
+  onFallbackClose?(): void;
 }) {
   const { colors } = theme;
   const type = typeScale(theme);
@@ -47,6 +49,8 @@ export function AccountLoginModal({
   // refresh or preview reload) never re-trigger session startup or cancel an in-flight login (H1).
   const onLoggedInRef = useRef(onLoggedIn);
   onLoggedInRef.current = onLoggedIn;
+  const onFallbackCloseRef = useRef(onFallbackClose);
+  onFallbackCloseRef.current = onFallbackClose;
   const startLoginRef = useRef(startLogin);
   startLoginRef.current = startLogin;
   const pollStatusRef = useRef(pollStatus);
@@ -191,6 +195,11 @@ export function AccountLoginModal({
   const handleClose = () => {
     attemptGenRef.current += 1;
     cancelActiveOnServer();
+    if (session?.status === "succeeded") {
+      notifySuccessOnce(session.sessionId);
+    } else if (showFallback) {
+      onFallbackCloseRef.current?.();
+    }
     onClose();
   };
 

@@ -32,6 +32,7 @@ const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const TERMINAL_RETENTION_MS = 5 * 60_000;
 const MAX_OUTPUT_BUFFER_CHARS = 64 * 1024;
 const DEFAULT_KILL_GRACE_MS = 1_500;
+const DEFAULT_POST_LOGIN_REFRESH_WAIT_MS = 6_000;
 
 const ALLOWED_OAUTH_ORIGINS: Record<SupportedLoginFamily, ReadonlySet<string>> = {
   codex: new Set(["https://auth.openai.com"]),
@@ -229,8 +230,9 @@ export interface AccountLoginManagerOptions {
   loginTtlMs?: number;
   startupTimeoutMs?: number;
   killGraceMs?: number;
+  postLoginRefreshWaitMs?: number;
   now?: () => number;
-  onLoginSucceeded?: (providerId: string) => void;
+  onLoginSucceeded?: (providerId: string) => void | Promise<void>;
   resolveTarget?: (providerId: string) => Promise<ResolvedLoginTarget>;
   spawnCli?: (
     cmd: string,
@@ -462,8 +464,9 @@ export class AccountLoginManager {
   private readonly loginTtlMs: number;
   private readonly startupTimeoutMs: number;
   private readonly killGraceMs: number;
+  private readonly postLoginRefreshWaitMs: number;
   private readonly now: () => number;
-  private readonly onLoginSucceeded?: (providerId: string) => void;
+  private readonly onLoginSucceeded?: (providerId: string) => void | Promise<void>;
   private readonly resolveTarget: (providerId: string) => Promise<ResolvedLoginTarget>;
   private readonly spawnCli: NonNullable<AccountLoginManagerOptions["spawnCli"]>;
   private readonly verifyPostLogin: NonNullable<AccountLoginManagerOptions["verifyPostLogin"]>;
@@ -473,6 +476,8 @@ export class AccountLoginManager {
     this.loginTtlMs = options.loginTtlMs ?? DEFAULT_LOGIN_TTL_MS;
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+    this.postLoginRefreshWaitMs =
+      options.postLoginRefreshWaitMs ?? DEFAULT_POST_LOGIN_REFRESH_WAIT_MS;
     this.now = options.now ?? (() => Date.now());
     this.onLoginSucceeded = options.onLoginSucceeded;
     this.resolveTarget = options.resolveTarget ?? defaultResolveLoginTarget;
@@ -741,7 +746,7 @@ export class AccountLoginManager {
       rec.message = "官方登录已完成，正在核验隔离凭据与账号信息…";
       const signal = rec.abortController.signal;
       void this.verifyPostLogin(target, signal)
-        .then((verified) => {
+        .then(async (verified) => {
           if (!this.isActive(rec.status) || signal.aborted) return;
           if (!verified.ok) {
             this.finalizeTerminal(
@@ -751,17 +756,43 @@ export class AccountLoginManager {
             );
             return;
           }
+          rec.message = "凭据已核验，正在刷新配额与路由状态…";
+          let postHookPromise: Promise<void> | null = null;
+          try {
+            const ret = this.onLoginSucceeded?.(target.providerId);
+            if (ret && typeof (ret as PromiseLike<void>).then === "function") {
+              postHookPromise = Promise.resolve(ret).catch(() => {});
+            }
+          } catch {
+          }
+          if (postHookPromise) {
+            await new Promise<void>((resolve) => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                signal.removeEventListener("abort", finish);
+                resolve();
+              };
+              const timer = setTimeout(finish, this.postLoginRefreshWaitMs);
+              timer.unref?.();
+              if (signal.aborted) {
+                finish();
+                return;
+              }
+              signal.addEventListener("abort", finish, { once: true });
+              void postHookPromise!.finally(finish);
+            });
+          }
+          if (!this.isActive(rec.status) || signal.aborted) return;
           const who = verified.accountLabel ? `（${verified.accountLabel}）` : "";
           this.finalizeTerminal(
             rec,
             "succeeded",
-            `登录成功${who}，配额与路由正在自动刷新。`,
+            `登录成功${who}，账号状态与配额已更新。`,
             verified.accountLabel,
           );
-          try {
-            this.onLoginSucceeded?.(target.providerId);
-          } catch {
-          }
         })
         .catch(() => {
           if (!this.isActive(rec.status) || signal.aborted) return;

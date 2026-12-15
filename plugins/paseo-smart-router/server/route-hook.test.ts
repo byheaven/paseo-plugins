@@ -651,4 +651,236 @@ describe("handleAgentCreateBefore", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("post-login buildRouterPreview returns authenticated status and fresh quota on the very first call", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-post-login-"));
+    try {
+      let loggedIn = false;
+      let extendedProbeCalls = 0;
+
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        now: () => NOW,
+        probeUsage: async () => [],
+        readDisabledProviders: async () => new Set<string>(),
+        readProviderMetaResult: async () => ({
+          readError: false,
+          meta: [
+            {
+              id: "codex-work",
+              label: "Codex · work",
+              extendsProvider: "codex",
+              baseFamily: "codex",
+              enabled: true,
+              isCustomProfile: true,
+              billingMode: "subscription",
+              hasApiKeyEnv: false,
+              baseUrlHost: null,
+              isolatedHomePath: "/Users/example/.ai-accounts/codex/work",
+              authStatus: loggedIn ? "authenticated" : "unauthenticated",
+              accountLabel: null,
+            },
+          ],
+        }),
+        probeExtendedProfiles: async () => {
+          extendedProbeCalls += 1;
+          // Simulate slow `codex app-server` probe so fast disk `getProviderMeta` would beat it
+          // if `buildRouterPreview` ran them in parallel.
+          await new Promise((r) => setTimeout(r, 35));
+          return loggedIn
+            ? [
+                {
+                  sourceId: "codex-work",
+                  status: "available",
+                  planLabel: "prolite",
+                  accountLabel: "alice@example.com",
+                  authStatus: "authenticated",
+                  windows: [
+                    {
+                      id: "weekly",
+                      label: "Weekly",
+                      usedPct: 20,
+                      remainingPct: 80,
+                      resetsAt: new Date(NOW + 120 * 3_600_000).toISOString(),
+                      durationSeconds: 604800,
+                    },
+                  ],
+                  balances: [],
+                },
+              ]
+            : [
+                {
+                  sourceId: "codex-work",
+                  status: "unavailable",
+                  planLabel: null,
+                  accountLabel: null,
+                  authStatus: "unauthenticated",
+                  windows: [],
+                  balances: [],
+                },
+              ];
+        },
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({
+        routes: [
+          {
+            id: "bug",
+            name: "Bug",
+            strategy: "priority",
+            candidates: [
+              {
+                provider: "codex-work",
+                model: "gpt-6.3-astra",
+                modeId: "full-access",
+                thinkingOptionId: "high",
+                tier: "primary",
+              },
+            ],
+          },
+        ],
+      });
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            providers: [{ provider: "codex-work", label: "Codex · work", available: true }],
+          }),
+        },
+      };
+
+      // 1. Pre-login preview caches `unauthenticated` in `usageCache.reports`.
+      const before = await buildRouterPreview({
+        paseo: fakePaseo as never,
+        config,
+        usageCache: cache,
+        decisionLog: log,
+        refreshUsage: true,
+        now: () => NOW,
+      });
+      expect(before.providerProfiles.find((p) => p.id === "codex-work")?.authStatus).toBe(
+        "unauthenticated",
+      );
+      expect(before.routes[0]?.ok).toBe(false);
+
+      // 2. Login finishes on disk; invalidate + trigger concurrent server & client force refreshes
+      //    (the exact race that previously discarded fresh reports & showed stale `未登录`).
+      loggedIn = true;
+      extendedProbeCalls = 0;
+      cache.invalidateHostProviders("codex-work");
+
+      const [bgReports, firstPreview] = await Promise.all([
+        cache.refreshUsage(fakePaseo as never, { forceRefresh: true }),
+        buildRouterPreview({
+          paseo: fakePaseo as never,
+          config,
+          usageCache: cache,
+          decisionLog: log,
+          refreshUsage: true,
+          now: () => NOW,
+        }),
+      ]);
+
+      // Forced refreshes at the same invalidation epoch must coalesce (1 probe, no epoch self-cancel).
+      expect(extendedProbeCalls).toBe(1);
+      expect(bgReports.find((r) => r.sourceId === "codex-work")?.authStatus).toBe("authenticated");
+      const profile = firstPreview.providerProfiles.find((p) => p.id === "codex-work");
+      expect(profile?.authStatus).toBe("authenticated");
+      expect(profile?.accountLabel).toBe("alice@example.com");
+      expect(firstPreview.routes[0]?.ok).toBe(true);
+      expect(firstPreview.routes[0]?.winner?.provider).toBe("codex-work");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("invalidating mid-flight forwards pre-invalidation caller to the newer post-login probe", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-midflight-"));
+    try {
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      let call = 0;
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        now: () => NOW,
+        probeUsage: async () => [],
+        readDisabledProviders: async () => new Set<string>(),
+        readProviderMetaResult: async () => ({
+          readError: false,
+          meta: [
+            {
+              id: "codex-work",
+              label: "Codex · work",
+              extendsProvider: "codex",
+              baseFamily: "codex",
+              enabled: true,
+              isCustomProfile: true,
+              billingMode: "subscription",
+              hasApiKeyEnv: false,
+              baseUrlHost: null,
+              isolatedHomePath: "/Users/example/.ai-accounts/codex/work",
+              authStatus: call >= 2 ? "authenticated" : "unauthenticated",
+              accountLabel: null,
+            },
+          ],
+        }),
+        probeExtendedProfiles: async () => {
+          const myCall = ++call;
+          if (myCall === 1) {
+            await new Promise<void>((r) => {
+              releaseFirst = r;
+            });
+            return [
+              {
+                sourceId: "codex-work",
+                status: "unavailable",
+                planLabel: null,
+                accountLabel: null,
+                authStatus: "unauthenticated",
+                windows: [],
+                balances: [],
+              },
+            ];
+          }
+          await new Promise<void>((r) => {
+            releaseSecond = r;
+          });
+          return [
+            {
+              sourceId: "codex-work",
+              status: "available",
+              planLabel: "prolite",
+              accountLabel: "bob@example.com",
+              authStatus: "authenticated",
+              windows: [],
+              balances: [],
+            },
+          ];
+        },
+      });
+
+      const firstPromise = cache.refreshUsage(null, { forceRefresh: true });
+      await new Promise((r) => setTimeout(r, 15));
+      cache.invalidateHostProviders("codex-work");
+      const secondPromise = cache.refreshUsage(null, { forceRefresh: true });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // First (stale) probe finishes BEFORE second (post-login) probe.
+      releaseFirst();
+      await new Promise((r) => setTimeout(r, 10));
+      releaseSecond();
+
+      const [firstReports, secondReports] = await Promise.all([firstPromise, secondPromise]);
+      expect(secondReports.find((r) => r.sourceId === "codex-work")?.authStatus).toBe(
+        "authenticated",
+      );
+      expect(firstReports.find((r) => r.sourceId === "codex-work")?.authStatus).toBe(
+        "authenticated",
+      );
+      expect(firstReports.find((r) => r.sourceId === "codex-work")?.accountLabel).toBe(
+        "bob@example.com",
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -238,7 +238,7 @@ function ReadySmartRouterSettings({
         saving={settings.saving}
         nowMs={nowMs}
         commit={commit}
-        onRefresh={() => void preview.refresh()}
+        onRefresh={(options) => void preview.refresh(options)}
       />
 
       <ClusterSection
