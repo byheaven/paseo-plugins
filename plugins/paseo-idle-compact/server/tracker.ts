@@ -295,7 +295,7 @@ export class IdleCompactTracker {
           return;
         }
         const snap = update.agent;
-        if (snap.archivedAt || snap.background || normalizeEngine(snap.provider) === null) {
+        if (snap.archivedAt || snap.background || !snap.provider.trim()) {
           this.cancelAgent(snap.id, true);
           return;
         }
@@ -327,7 +327,7 @@ export class IdleCompactTracker {
       try {
         const refreshed = await paseo.agents.ref(agentId).refresh();
         const snap = refreshed?.agent ?? null;
-        if (!snap || snap.archivedAt || snap.background || normalizeEngine(snap.provider) === null) {
+        if (!snap || snap.archivedAt || snap.background || !snap.provider.trim()) {
           if (this.tracked.has(agentId)) {
             this.cancelAgent(agentId, true);
           }
@@ -495,8 +495,7 @@ export class IdleCompactTracker {
         });
         for (const item of result.entries) {
           const snap = item.agent;
-          if (snap.archivedAt || snap.background) continue;
-          if (normalizeEngine(snap.provider) === null) continue;
+          if (snap.archivedAt || snap.background || !snap.provider.trim()) continue;
           if (activeIds.has(snap.id)) continue;
           activeIds.add(snap.id);
           collected.push(snap);
@@ -574,7 +573,7 @@ export class IdleCompactTracker {
       "id" | "workspaceId" | "parentAgentId" | "title" | "provider" | "cwd" | "background" | "metadata"
     >,
   ): void {
-    if (this.disposed || agent.background || normalizeEngine(agent.provider) === null) {
+    if (this.disposed || agent.background || !agent.provider.trim()) {
       return;
     }
     if (this.tracked.has(agent.id)) return;
@@ -628,7 +627,7 @@ export class IdleCompactTracker {
       return;
     }
 
-    if (!snap || snap.archivedAt || snap.background || normalizeEngine(snap.provider) === null) {
+    if (!snap || snap.archivedAt || snap.background || !snap.provider.trim()) {
       this.cancelAgent(agentId, true);
       return;
     }
@@ -682,7 +681,7 @@ export class IdleCompactTracker {
     const agentId = typeof agent === "string" ? agent : agent.id;
     const entry = this.tracked.get(agentId);
     if (!entry) {
-      if (typeof agent === "string" || agent.background || normalizeEngine(agent.provider) === null) {
+      if (typeof agent === "string" || agent.background || !agent.provider.trim()) {
         return;
       }
       const policy = resolveSessionPolicy({
@@ -946,9 +945,9 @@ export class IdleCompactTracker {
   ): Promise<void> {
     if (this.disposed || agent.background) return;
     this.lastPaseo = paseo;
+    if (!agent.provider.trim()) return;
     const config = await this.syncSettings();
     const engine = normalizeEngine(agent.provider);
-    if (engine === null) return;
     const idleMinutes = idleMinutesForProvider(agent.provider, config);
 
     const session = paseo.agents.ref(agent.id);
@@ -1044,18 +1043,20 @@ export class IdleCompactTracker {
           latestCompactBoundary?.preTokens ?? 0,
           usedTokens,
         );
-        await this.ledger.recordAttempt({
-          atMs: nowMs,
-          agentId: agent.id,
-          title: baseEntry.title,
-          engine,
-          provider: baseEntry.provider,
-          model: baseEntry.model,
-          trigger: pluginTrigger,
-          outcome: "compacted",
-          reason: pluginTrigger === "manual" ? "manual" : undefined,
-          preTokens,
-        });
+        if (engine) {
+          await this.ledger.recordAttempt({
+            atMs: nowMs,
+            agentId: agent.id,
+            title: baseEntry.title,
+            engine,
+            provider: baseEntry.provider,
+            model: baseEntry.model,
+            trigger: pluginTrigger,
+            outcome: "compacted",
+            reason: pluginTrigger === "manual" ? "manual" : undefined,
+            preTokens,
+          });
+        }
         if (measuredPost !== null) {
           await this.ledger.recordPostCompactTokens(
             agent.id,
@@ -1159,6 +1160,14 @@ export class IdleCompactTracker {
       }
       if (snap.background) {
         return { ok: false, autoEnabled: false, autoOverride: "default", message: "后台内部任务不支持闲置压缩" };
+      }
+      if (normalizeEngine(snap.provider) === null) {
+        return {
+          ok: false,
+          autoEnabled: false,
+          autoOverride: "default",
+          message: "当前引擎暂仅支持只读观测缓存，不支持自动压缩",
+        };
       }
 
       const sessionKind = classifySession(snap);
@@ -1296,6 +1305,11 @@ export class IdleCompactTracker {
       const snap = refreshed?.agent ?? session.current();
       if (snap?.archivedAt || session.archivedAt) {
         return { ok: false, message: "会话已归档" };
+      }
+      const existingBeforeSend = this.tracked.get(agentId);
+      const targetProvider = snap?.provider ?? existingBeforeSend?.provider ?? "";
+      if (normalizeEngine(targetProvider) === null) {
+        return { ok: false, message: "当前引擎暂仅支持只读观测，请直接在对话中使用原生命令" };
       }
       const { commands } = await session.commands();
       const hasCompactCommand = commands.some(

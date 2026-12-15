@@ -65,6 +65,8 @@ const DENIED_SEGMENTS = new Set([
   ".codex",
   ".claude",
   ".gemini",
+  ".omp",
+  ".pi",
   "plugin-data",
 ]);
 

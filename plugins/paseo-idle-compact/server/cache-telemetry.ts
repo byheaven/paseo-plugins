@@ -1,26 +1,11 @@
 import { open, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type {
-  CacheStatus,
-  EngineKind,
+import {
+  normalizeEngine,
+  type CacheStatus,
+  type EngineKind,
 } from "../shared/config";
-
-function normalizeEngine(provider: string): EngineKind | null {
-  switch (provider) {
-    case "antigravity":
-    case "better-paseo-antigravity":
-      return "antigravity";
-    case "claude":
-      return "claude";
-    case "codex":
-      return "codex";
-    case "pi":
-      return "pi";
-    default:
-      return null;
-  }
-}
 
 export interface CacheSnapshotLike {
   provider: string;
@@ -39,6 +24,7 @@ export interface CacheSnapshotLike {
   } | null;
   persistence?: {
     sessionId?: string | null;
+    nativeHandle?: string | null;
     metadata?: Readonly<Record<string, unknown>> | null;
   } | null;
   sessionMetrics?: readonly {
@@ -189,6 +175,7 @@ function mayMatchEngineBufferRange(
         findBufInRange(buf, BUF_CODEX_TASK, start, end) !== -1 ||
         findBufInRange(buf, BUF_CODEX_USER, start, end) !== -1
       );
+    case "omp":
     case "pi":
       return (
         findBufInRange(buf, BUF_PI_MESSAGE, start, end) !== -1 ||
@@ -734,6 +721,13 @@ export function encodePiProjectDir(cwd: string): string {
 }
 
 export function extractPiSessionRef(snap: CacheSnapshotLike): string | null {
+  const nativeHandle = snap.persistence?.nativeHandle;
+  if (typeof nativeHandle === "string") {
+    const trimmedHandle = nativeHandle.trim();
+    if (trimmedHandle.endsWith(".jsonl") && path.isAbsolute(trimmedHandle)) {
+      return trimmedHandle;
+    }
+  }
   const candidate = snap.persistence?.sessionId ?? snap.runtimeInfo?.sessionId ?? null;
   if (!candidate || typeof candidate !== "string") return null;
   const trimmed = candidate.trim();
@@ -1140,6 +1134,7 @@ function parseTailForEngine(engine: EngineKind, tailText: string): ParsedTurnCac
       return parseClaudeTranscriptTail(tailText);
     case "codex":
       return parseCodexTranscriptTail(tailText);
+    case "omp":
     case "pi":
       return parsePiTranscriptTail(tailText);
   }
@@ -1343,12 +1338,14 @@ export async function findCodexTranscriptPath(
   return null;
 }
 
-export async function findPiTranscriptPath(
+async function findPiFamilyTranscriptPath(
+  engine: "pi" | "omp",
   sessionRef: string,
   cwd?: string | null,
   homeDir = os.homedir(),
 ): Promise<string | null> {
-  const sessionsRoot = path.join(homeDir, ".pi", "agent", "sessions");
+  const dotDir = engine === "omp" ? ".omp" : ".pi";
+  const sessionsRoot = path.join(homeDir, dotDir, "agent", "sessions");
   if (sessionRef.endsWith(".jsonl") && path.isAbsolute(sessionRef)) {
     const resolved = path.resolve(sessionRef);
     const rootPrefix = `${path.resolve(sessionsRoot)}${path.sep}`;
@@ -1363,7 +1360,7 @@ export async function findPiTranscriptPath(
     return null;
   }
 
-  const cacheKey = `${homeDir}:${sessionRef}`;
+  const cacheKey = `${engine}:${homeDir}:${sessionRef}`;
   const cachedPath = piPathCache.get(cacheKey);
   if (cachedPath) {
     try {
@@ -1412,6 +1409,22 @@ export async function findPiTranscriptPath(
     return null;
   }
   return null;
+}
+
+export async function findPiTranscriptPath(
+  sessionRef: string,
+  cwd?: string | null,
+  homeDir = os.homedir(),
+): Promise<string | null> {
+  return findPiFamilyTranscriptPath("pi", sessionRef, cwd, homeDir);
+}
+
+export async function findOmpTranscriptPath(
+  sessionRef: string,
+  cwd?: string | null,
+  homeDir = os.homedir(),
+): Promise<string | null> {
+  return findPiFamilyTranscriptPath("omp", sessionRef, cwd, homeDir);
 }
 
 export async function observeSessionCacheStatus(
@@ -1562,11 +1575,11 @@ export async function observeSessionCacheStatus(
     }
   }
 
-  if (engine === "pi") {
+  if (engine === "pi" || engine === "omp") {
     const sessionRef = extractPiSessionRef(snap);
     if (sessionRef) {
-      const transcriptPath = await findPiTranscriptPath(sessionRef, snap.cwd, homeDir);
-      const parsed = transcriptPath ? await readCachedTailStatus(transcriptPath, "pi") : null;
+      const transcriptPath = await findPiFamilyTranscriptPath(engine, sessionRef, snap.cwd, homeDir);
+      const parsed = transcriptPath ? await readCachedTailStatus(transcriptPath, engine) : null;
       if (parsed) {
         return {
           cacheStatus: {
@@ -1852,6 +1865,7 @@ function createCodexTurnCollector(
 
 function createPiTurnCollector(
   onTurn: (turn: ScannedTurnSample) => void,
+  engine: "pi" | "omp" = "pi",
 ): StreamingTurnCollector {
   let current: { atMs: number; cached: number; total: number }[] = [];
 
@@ -1866,7 +1880,7 @@ function createPiTurnCollector(
       allTotal += item.total;
     }
     onTurn({
-      engine: "pi",
+      engine,
       atMs: last.atMs,
       entryCachedTokens: first.cached,
       entryTotalTokens: first.total,
@@ -1931,8 +1945,10 @@ function createTurnCollector(
       return createClaudeTurnCollector(onTurn);
     case "codex":
       return createCodexTurnCollector(onTurn);
+    case "omp":
+      return createPiTurnCollector(onTurn, "omp");
     case "pi":
-      return createPiTurnCollector(onTurn);
+      return createPiTurnCollector(onTurn, "pi");
   }
 }
 
@@ -1968,7 +1984,17 @@ export function extractCodexTurns(content: string): ScannedTurnSample[] {
 
 export function extractPiTurns(content: string): ScannedTurnSample[] {
   const turns: ScannedTurnSample[] = [];
-  const collector = createPiTurnCollector((turn) => turns.push(turn));
+  const collector = createPiTurnCollector((turn) => turns.push(turn), "pi");
+  for (const raw of content.split("\n")) {
+    collector.feedLine(raw);
+  }
+  collector.finish();
+  return turns;
+}
+
+export function extractOmpTurns(content: string): ScannedTurnSample[] {
+  const turns: ScannedTurnSample[] = [];
+  const collector = createPiTurnCollector((turn) => turns.push(turn), "omp");
   for (const raw of content.split("\n")) {
     collector.feedLine(raw);
   }
@@ -2218,11 +2244,13 @@ async function listRecentCodexFiles(
   return candidates.slice(0, MAX_SCAN_FILES_PER_ENGINE);
 }
 
-async function listRecentPiFiles(
+async function listRecentPiFamilyFiles(
   homeDir: string,
   sinceMs: number,
+  engine: "pi" | "omp",
 ): Promise<CandidateTranscriptFile[]> {
-  const sessionsDir = path.join(homeDir, ".pi", "agent", "sessions");
+  const dotDir = engine === "omp" ? ".omp" : ".pi";
+  const sessionsDir = path.join(homeDir, dotDir, "agent", "sessions");
   const candidates: CandidateTranscriptFile[] = [];
   try {
     const dirs = await readdir(sessionsDir);
@@ -2240,7 +2268,7 @@ async function listRecentPiFiles(
                   const info = await stat(filePath);
                   if (info.isFile() && info.size > 0 && info.mtimeMs >= sinceMs) {
                     candidates.push({
-                      engine: "pi",
+                      engine,
                       filePath,
                       size: info.size,
                       mtimeMs: info.mtimeMs,
@@ -2301,14 +2329,15 @@ export async function scanLocalTranscriptTurns(options: {
 }): Promise<ScannedTurnSample[]> {
   const run = async (): Promise<ScannedTurnSample[]> => {
     const homeDir = options.homeDir ?? os.homedir();
-    const [agyFiles, claudeFiles, codexFiles, piFiles] = await Promise.all([
+    const [agyFiles, claudeFiles, codexFiles, ompFiles, piFiles] = await Promise.all([
       listRecentAntigravityFiles(homeDir, options.sinceMs),
       listRecentClaudeFiles(homeDir, options.sinceMs),
       listRecentCodexFiles(homeDir, options.sinceMs),
-      listRecentPiFiles(homeDir, options.sinceMs),
+      listRecentPiFamilyFiles(homeDir, options.sinceMs, "omp"),
+      listRecentPiFamilyFiles(homeDir, options.sinceMs, "pi"),
     ]);
 
-    const allCandidates = [...agyFiles, ...claudeFiles, ...codexFiles, ...piFiles];
+    const allCandidates = [...agyFiles, ...claudeFiles, ...codexFiles, ...ompFiles, ...piFiles];
     let scratch: StreamScratch | null = null;
     const getScratch = () => {
       scratch ??= createStreamScratch();

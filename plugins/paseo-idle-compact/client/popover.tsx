@@ -20,6 +20,7 @@ import {
   idleCompactNowRpc,
   idleCompactSetSessionAutoRpc,
   idleCompactStatusRpc,
+  normalizeEngine,
   type IdleCompactConfig,
   type TrackedSession,
 } from "../shared/config";
@@ -187,7 +188,7 @@ function describeRule(
   config: IdleCompactConfig,
   idleMinutes: number | null,
 ): string {
-  if (idleMinutes === null) return "当前引擎不支持自动压缩";
+  if (idleMinutes === null) return "当前引擎仅只读观测缓存，不触发压缩";
   if (idleMinutes <= 0) {
     return `${engineDisplayName(entry.provider)} 设为仅观测，不自动压缩`;
   }
@@ -392,10 +393,13 @@ export function createAgentCompactPopover(nav: PopoverNavCallbacks) {
     const used = entry?.usedTokens ?? 0;
     const scaleMax = Math.max(threshold * 1.25, used, 1);
     const contextOver = threshold > 0 && used >= threshold;
+    const isSupportedEngine = entry ? normalizeEngine(entry.provider) !== null : true;
     const switchDisabled =
       toggleAutoMutation.isPending || !entry || idleMinutes === null || idleMinutes <= 0;
     const canCancel = entry?.state === "scheduled" && !isRunning;
-    const compactIsPrimary = !isRunning && (contextOver || entry?.state === "scheduled");
+    const compactDisabled = compactMutation.isPending || !isSupportedEngine;
+    const compactIsPrimary =
+      isSupportedEngine && !isRunning && (contextOver || entry?.state === "scheduled");
     const hasProviderIcon = typeof ProviderIcon === "function" || typeof ProviderIcon === "object";
 
     return (
@@ -519,12 +523,12 @@ export function createAgentCompactPopover(nav: PopoverNavCallbacks) {
           <View style={s.actionGroup}>
             <Tap
               accessibilityRole="button"
-              disabled={compactMutation.isPending}
+              disabled={compactDisabled}
               onPress={() => compactMutation.mutate()}
               style={[
                 compactIsPrimary ? s.primaryButton : s.secondaryButton,
                 s.compactButton,
-                compactMutation.isPending && s.buttonDisabled,
+                compactDisabled && s.buttonDisabled,
               ]}
               activeStyle={compactIsPrimary ? s.primaryButtonActive : s.secondaryButtonActive}
             >

@@ -25,6 +25,7 @@ type NumericField =
   | "antigravityIdleMinutes"
   | "claudeIdleMinutes"
   | "codexIdleMinutes"
+  | "ompIdleMinutes"
   | "piIdleMinutes";
 
 const TOKEN_PRESETS = [
@@ -45,6 +46,7 @@ const ENGINE_ROWS: readonly {
     hint: "缓存 1 小时过期，赶在过期前压缩更省",
   },
   { field: "codexIdleMinutes", label: "Codex", hint: "隐式缓存，没有固定过期时间" },
+  { field: "ompIdleMinutes", label: "OMP", hint: "OMP 内置冷启动无损压缩，默认仅观测缓存" },
   { field: "piIdleMinutes", label: "Pi", hint: "隐式缓存，按模型供应商复用前缀" },
 ];
 

@@ -19,9 +19,13 @@ const baseConfig: IdleCompactConfig = {
   antigravityIdleMinutes: 30,
   claudeIdleMinutes: 50,
   codexIdleMinutes: 0,
+  ompIdleMinutes: 0,
+  piIdleMinutes: 30,
   antigravityInputUsdPerMillion: 2,
   claudeInputUsdPerMillion: 5,
   codexInputUsdPerMillion: 2.5,
+  ompInputUsdPerMillion: 2,
+  piInputUsdPerMillion: 2,
 };
 
 async function writeTranscript(filePath: string, content: string, mtimeMs?: number): Promise<void> {

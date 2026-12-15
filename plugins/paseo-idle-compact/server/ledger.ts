@@ -1,10 +1,11 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type {
-  CompactionOutcome,
-  CompactionTrigger,
-  EngineKind,
+import {
+  ENGINE_KINDS,
+  type CompactionOutcome,
+  type CompactionTrigger,
+  type EngineKind,
 } from "../shared/config";
 
 export interface CompactionLedgerRecord {
@@ -45,7 +46,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 function isEngineKind(value: unknown): value is EngineKind {
-  return value === "antigravity" || value === "claude" || value === "codex" || value === "pi";
+  return typeof value === "string" && (ENGINE_KINDS as readonly string[]).includes(value);
 }
 
 function isTrigger(value: unknown): value is CompactionTrigger {

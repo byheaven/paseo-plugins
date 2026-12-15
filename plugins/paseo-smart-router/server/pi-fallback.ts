@@ -200,10 +200,13 @@ export class PiFallbackCoordinator {
 
       const nowIso = new Date(nowMs).toISOString();
       const messageId = `${PI_FALLBACK_MESSAGE_PREFIX}${nowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
+      const sourceProvider = snapshot.provider;
+      const sourceLabel = sourceProvider === "omp" ? "OMP" : "Pi";
       const prompt = buildPiFallbackPrompt({
         reason: detected.reason,
         targetProvider: target.provider,
         targetModel: mapped.model,
+        sourceProvider,
       });
 
       const record: PiFallbackRecord = {
@@ -246,11 +249,14 @@ export class PiFallbackCoordinator {
             ...existingRoute.switches,
             {
               at: nowIso,
-              fromProvider: "pi",
+              fromProvider: sourceProvider,
               fromModel: currentModel,
               toProvider: target.provider,
               toModel: mapped.model,
-              reason: detected.reason === "oauth_expired" ? "Pi OAuth 过期" : "Pi 月度配额耗尽",
+              reason:
+                detected.reason === "oauth_expired"
+                  ? `${sourceLabel} OAuth 过期`
+                  : `${sourceLabel} 月度配额耗尽`,
               trigger: "pi_fallback" as const,
             },
           ].slice(-10),
@@ -275,10 +281,10 @@ export class PiFallbackCoordinator {
         reason: "mid_session_failover",
         reasonSummary:
           detected.reason === "oauth_expired"
-            ? "Pi google-ai-ultra OAuth 过期，原地回退至 Antigravity"
-            : "Pi google-ai-ultra 额度耗尽，原地回退至 Antigravity",
+            ? `${sourceLabel} google-ai-ultra OAuth 过期，原地回退至 Antigravity`
+            : `${sourceLabel} google-ai-ultra 额度耗尽，原地回退至 Antigravity`,
         quotaSummary: null,
-        fromProvider: "pi",
+        fromProvider: sourceProvider,
         fromModel: currentModel,
       });
 

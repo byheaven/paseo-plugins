@@ -23,6 +23,8 @@ test("readLinkedFile allows files inside dynamically registered Paseo projects a
     await mkdir(join(projectDir, ".docker"), { recursive: true });
     await mkdir(join(fakeHome, ".codex"), { recursive: true });
     await mkdir(join(fakeHome, ".claude"), { recursive: true });
+    await mkdir(join(fakeHome, ".omp", "agent"), { recursive: true });
+    await mkdir(join(fakeHome, ".pi", "agent"), { recursive: true });
     await symlink(pluginDataDir, symlinkedPluginData);
 
     const notePath = join(projectDir, "notes.md");
@@ -54,6 +56,8 @@ test("readLinkedFile allows files inside dynamically registered Paseo projects a
       join(projectDir, ".docker", "config.json"),
       join(fakeHome, ".codex", "auth.json"),
       join(fakeHome, ".claude", ".credentials.json"),
+      join(fakeHome, ".omp", "agent", "agent.db"),
+      join(fakeHome, ".pi", "agent", "auth.json"),
     ];
     for (const filePath of sensitiveFixtures) {
       await writeFile(filePath, "SECRET_VALUE\n", "utf8");

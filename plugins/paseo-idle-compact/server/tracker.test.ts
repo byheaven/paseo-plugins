@@ -611,3 +611,33 @@ test("evaluateEntry preserves last known usedTokens when idle-closed persisted s
   assert.equal(bot.sentCommands[0]?.text, "/compact");
   tracker.dispose();
 });
+
+test("tracks unknown providers for read-only pill visibility while blocking auto-compaction and manual /compact", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-unknown-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger, async () => []);
+    const unknownBot = makeBotAgent("bot-opencode", "opencode");
+    unknownBot.usedTokens = 320_000;
+    const agents = new Map([[unknownBot.id, unknownBot]]);
+    const paseo = createFakePaseo(agents);
+
+    await tracker.onTurnEnded(hookAgent(unknownBot), { kind: "completed" }, "turn-1", paseo);
+    const tracked = tracker.snapshot().tracked.find((t) => t.agentId === unknownBot.id);
+    assert.ok(tracked);
+    assert.equal(tracked.state, "monitoring");
+    assert.equal(tracked.dueAtMs, null);
+
+    const autoRes = await tracker.setSessionAuto(unknownBot.id, true, paseo);
+    assert.equal(autoRes.ok, false);
+
+    const compactRes = await tracker.compactNow(unknownBot.id, paseo);
+    assert.equal(compactRes.ok, false);
+    assert.equal(unknownBot.sentCommands.length, 0);
+
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

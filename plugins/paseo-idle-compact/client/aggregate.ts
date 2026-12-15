@@ -1,10 +1,11 @@
-import type {
-  DailyDashboardBucket,
-  DashboardCompactionEvent,
-  DashboardRange,
-  EngineDashboardStats,
-  EngineKind,
-  HostDashboardSnapshot,
+import {
+  ENGINE_KINDS,
+  type DailyDashboardBucket,
+  type DashboardCompactionEvent,
+  type DashboardRange,
+  type EngineDashboardStats,
+  type EngineKind,
+  type HostDashboardSnapshot,
 } from "../shared/config";
 
 export interface TaggedCompactionEvent extends DashboardCompactionEvent {
@@ -24,7 +25,7 @@ export interface AggregatedDashboard {
   readonly recentEvents: readonly TaggedCompactionEvent[];
 }
 
-const ENGINES: readonly EngineKind[] = ["antigravity", "claude", "codex", "pi"];
+const ENGINES: readonly EngineKind[] = ENGINE_KINDS;
 const MAX_MERGED_EVENTS = 60;
 
 function pct(cached: number, total: number): number | null {

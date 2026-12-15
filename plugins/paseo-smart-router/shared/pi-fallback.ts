@@ -70,7 +70,7 @@ export function isPiGoogleUltraSession(
   provider: string | null | undefined,
   model: string | null | undefined,
 ): boolean {
-  return provider === "pi" && isPiGoogleUltraModel(model);
+  return (provider === "pi" || provider === "omp") && isPiGoogleUltraModel(model);
 }
 
 export function detectPiGoogleUltraFallback(input: {
@@ -186,9 +186,13 @@ export function buildPiFallbackPrompt(params: {
   reason: PiFallbackReason;
   targetProvider: string;
   targetModel: string;
+  sourceProvider?: string;
 }): string {
+  const isOmp = params.sourceProvider === "omp";
+  const label = isOmp ? "OMP" : "Pi";
+  const loginCmd = isOmp ? "omp /login google-ai-ultra" : "pi /login google-ai-ultra";
   if (params.reason === "oauth_expired") {
-    return `[系统自动回退] Pi 的 google-ai-ultra OAuth 登录已过期（7 天有效期），已自动原地切换至 ${params.targetProvider}/${params.targetModel} 继续执行。请先核对当前上下文与磁盘最新状态，严格继续未完成步骤，严禁重复已完成的写入或外部副作用；请在合适时机提醒用户在终端执行 \`pi /login google-ai-ultra\` 续期。请沿用当前对话语言继续。`;
+    return `[系统自动回退] ${label} 的 google-ai-ultra OAuth 登录已过期（7 天有效期），已自动原地切换至 ${params.targetProvider}/${params.targetModel} 继续执行。请先核对当前上下文与磁盘最新状态，严格继续未完成步骤，严禁重复已完成的写入或外部副作用；请在合适时机提醒用户在终端执行 \`${loginCmd}\` 续期。请沿用当前对话语言继续。`;
   }
-  return `[系统自动回退] Pi 的 google-ai-ultra 独立月度额度已触及上限，已自动原地切换至 ${params.targetProvider}/${params.targetModel} 继续执行。请先核对当前上下文与磁盘最新状态，严格继续未完成步骤，严禁重复已完成的写入或外部副作用。请沿用当前对话语言继续。`;
+  return `[系统自动回退] ${label} 的 google-ai-ultra 独立月度额度已触及上限，已自动原地切换至 ${params.targetProvider}/${params.targetModel} 继续执行。请先核对当前上下文与磁盘最新状态，严格继续未完成步骤，严禁重复已完成的写入或外部副作用。请沿用当前对话语言继续。`;
 }
