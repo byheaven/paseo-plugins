@@ -372,9 +372,8 @@ export function createInboxSidebarView(
         ? `正在同步 ${inbox.syncingHostLabels.join("、")}…`
         : "正在同步收件箱…";
 
-    const compactEmptyInboxWithOpenWorkspaces = workspacesOpen && count === 0;
     const emptyOrLoadingState = inbox.isLoading ? (
-      <View style={{ paddingHorizontal: 10, paddingVertical: 10 }}>
+      <View style={{ paddingHorizontal: 10, paddingVertical: 14 }}>
         <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>{syncingLabel}</Text>
       </View>
     ) : (
@@ -382,8 +381,8 @@ export function createInboxSidebarView(
         testID="inbox-sidebar-empty-state"
         style={{
           paddingHorizontal: 10,
-          paddingVertical: 10,
-          gap: 7,
+          paddingVertical: 14,
+          gap: 8,
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -445,18 +444,11 @@ export function createInboxSidebarView(
         style={{
           flex: 1,
           minHeight: 0,
+          justifyContent: "space-between",
         }}
       >
         <NativeDeviceDraftBridge />
-        <View
-          style={
-            !workspacesOpen
-              ? { flex: 1, minHeight: 0 }
-              : compactEmptyInboxWithOpenWorkspaces
-                ? { flexGrow: 0, flexShrink: 0 }
-                : { flexGrow: 0, flexShrink: 1, maxHeight: "46%", minHeight: 0 }
-          }
-        >
+        <View style={{ flex: 1, minHeight: 0 }}>
           <View
             style={{
               flexDirection: "row",
@@ -601,26 +593,15 @@ export function createInboxSidebarView(
             )
           ) : null}
 
-          {compactEmptyInboxWithOpenWorkspaces ? (
-            <View
-              testID="inbox-sidebar-items-scroll"
-              style={{
-                paddingHorizontal: 6,
-                paddingBottom: 10,
-              }}
-            >
-              {emptyOrLoadingState}
-            </View>
-          ) : (
-            <ScrollView
-              testID="inbox-sidebar-items-scroll"
-              style={workspacesOpen ? { flexShrink: 1, minHeight: 0 } : { flex: 1, minHeight: 0 }}
-              contentContainerStyle={{
-                paddingHorizontal: 6,
-                paddingBottom: 8,
-                gap: 2,
-              }}
-            >
+          <ScrollView
+            testID="inbox-sidebar-items-scroll"
+            style={{ flex: 1, minHeight: 0 }}
+            contentContainerStyle={{
+              paddingHorizontal: 6,
+              paddingBottom: 8,
+              gap: 2,
+            }}
+          >
             {count > 0 ? (
               items.map((item) => {
                 const isPreviewed = preview.target?.fingerprint === item.fingerprint;
@@ -744,26 +725,17 @@ export function createInboxSidebarView(
             ) : (
               emptyOrLoadingState
             )}
-            </ScrollView>
-          )}
+          </ScrollView>
         </View>
 
         <View
           testID="inbox-sidebar-workspaces-drawer"
-          style={
-            workspacesOpen
-              ? {
-                  borderTopWidth: 1,
-                  borderTopColor: colors.border,
-                  flex: 1,
-                  minHeight: 0,
-                }
-              : {
-                  borderTopWidth: 1,
-                  borderTopColor: colors.border,
-                  flexShrink: 0,
-                }
-          }
+          style={{
+            borderTopWidth: 1,
+            borderTopColor: colors.border,
+            flexShrink: workspacesOpen ? 1 : 0,
+            maxHeight: workspacesOpen ? (count === 0 ? "80%" : "56%") : undefined,
+          }}
         >
           <Pressable
             accessibilityRole="button"
@@ -849,7 +821,7 @@ export function createInboxSidebarView(
           {workspacesOpen ? (
             <ScrollView
               testID="inbox-sidebar-workspaces-body"
-              style={{ flex: 1, minHeight: 0 }}
+              style={{ flexShrink: 1, minHeight: 0 }}
               contentContainerStyle={{
                 paddingHorizontal: 6,
                 paddingBottom: 8,
