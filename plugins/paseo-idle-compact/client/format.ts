@@ -1,26 +1,11 @@
-import type {
-  CacheStatus,
-  EngineKind,
-  IdleCompactConfig,
-  SessionKind,
-  TrackedSession,
+import {
+  normalizeEngine,
+  type CacheStatus,
+  type EngineKind,
+  type IdleCompactConfig,
+  type SessionKind,
+  type TrackedSession,
 } from "../shared/config";
-
-function normalizeEngine(provider: string): EngineKind | null {
-  switch (provider) {
-    case "antigravity":
-    case "better-paseo-antigravity":
-      return "antigravity";
-    case "claude":
-      return "claude";
-    case "codex":
-      return "codex";
-    case "pi":
-      return "pi";
-    default:
-      return null;
-  }
-}
 
 export type PillTone =
   | "hot"
@@ -61,6 +46,8 @@ export function engineDisplayName(engineOrProvider: string): string {
       return "Claude Code";
     case "codex":
       return "Codex";
+    case "omp":
+      return "OMP";
     case "pi":
       return "Pi";
     default:
@@ -169,6 +156,8 @@ export function idleMinutesFor(provider: string, config: IdleCompactConfig): num
       return config.claudeIdleMinutes;
     case "codex":
       return config.codexIdleMinutes;
+    case "omp":
+      return config.ompIdleMinutes;
     case "pi":
       return config.piIdleMinutes;
     default:
@@ -184,6 +173,8 @@ export function inputRateForEngine(engine: EngineKind, config: IdleCompactConfig
       return config.claudeInputUsdPerMillion;
     case "codex":
       return config.codexInputUsdPerMillion;
+    case "omp":
+      return config.ompInputUsdPerMillion;
     case "pi":
       return config.piInputUsdPerMillion;
   }
@@ -385,7 +376,7 @@ function buildPillTooltip(
     parts.push(`上次压缩 ${formatElapsedShort(entry.compactedAtMs, nowMs)}`);
   } else if (entry.state === "failed") {
     parts.push(`压缩失败：${entry.reason ?? "未知错误"}`);
-  } else if (idleMinutes !== null && idleMinutes <= 0) {
+  } else if (idleMinutes === null || idleMinutes <= 0) {
     parts.push("仅观测缓存");
   } else if (entry.autoEnabled) {
     parts.push("自动压缩开");
@@ -403,7 +394,7 @@ export function buildPillPresentation(
   liveIsRunning?: boolean,
   liveFallbackActivityMs?: number | null,
 ): PillPresentation | null {
-  if (normalizeEngine(entry.provider) === null) return null;
+  if (!entry.provider.trim()) return null;
 
   const isRunning = liveIsRunning ?? entry.isRunning;
   const idleMinutes = idleMinutesFor(entry.provider, config);
@@ -521,7 +512,7 @@ export function resolvePillPresentation(params: {
     );
   }
 
-  if (!liveAgent || liveAgent.background || normalizeEngine(liveAgent.provider) === null) {
+  if (!liveAgent || liveAgent.background || !liveAgent.provider.trim()) {
     return null;
   }
 
@@ -537,17 +528,22 @@ export function resolvePillPresentation(params: {
     return null;
   }
 
+  const isSupportedEngine = normalizeEngine(liveAgent.provider) !== null;
   if (hasPriorLiveActivity && activityMs !== null) {
     return {
       label: `-- · ${formatIdleDuration(activityMs, nowMs)}`,
-      tooltip: `已闲置 ${formatIdleDuration(activityMs, nowMs)} · 正在同步缓存状态，点击可查看或手动压缩`,
+      tooltip: isSupportedEngine
+        ? `已闲置 ${formatIdleDuration(activityMs, nowMs)} · 正在同步缓存状态，点击可查看或手动压缩`
+        : `已闲置 ${formatIdleDuration(activityMs, nowMs)} · 正在同步缓存状态（仅只读观测）`,
       tone: "cold",
     };
   }
 
   return {
     label: "待首轮",
-    tooltip: "新建会话 · 完成首轮后记录缓存命中，点击可预设自动压缩",
+    tooltip: isSupportedEngine
+      ? "新建会话 · 完成首轮后记录缓存命中，点击可预设自动压缩"
+      : "新建会话 · 仅只读观测缓存",
     tone: "cold",
   };
 }

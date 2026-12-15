@@ -128,6 +128,7 @@ export function resolveNativeModeForProvider(input: {
       }
       return { modeId: "auto-review" };
     }
+    if (targetProvider === "omp") return { modeId: "write" };
     if (targetProvider === "pi") return { modeId: undefined };
     if (hasMode(providerModes, "accept-edits")) return { modeId: "accept-edits" };
     if (hasMode(providerModes, "acceptEdits")) return { modeId: "acceptEdits" };
@@ -139,6 +140,7 @@ export function resolveNativeModeForProvider(input: {
     if (targetProvider === "claude") return { modeId: "default" };
     if (isAntigravityProvider(targetProvider)) return { modeId: "default" };
     if (targetProvider === "codex") return { modeId: "auto" };
+    if (targetProvider === "omp") return { modeId: "ask" };
     if (targetProvider === "pi") return { modeId: undefined };
     if (!providerModes || providerModes.length === 0 || hasMode(providerModes, "default")) {
       return { modeId: "default" };
@@ -152,6 +154,7 @@ export function resolveNativeModeForProvider(input: {
     if (targetProvider === "codex") {
       return { modeId: "auto", extraProviderOptions: { plan_mode: true } };
     }
+    if (targetProvider === "omp") return { modeId: "ask" };
     if (targetProvider === "pi") return { modeId: undefined };
     if (hasMode(providerModes, "plan")) return { modeId: "plan" };
     if (hasMode(providerModes, "default")) return { modeId: "default" };

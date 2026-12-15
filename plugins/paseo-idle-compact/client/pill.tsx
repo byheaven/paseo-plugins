@@ -9,7 +9,6 @@ import {
 import { ComposerPill } from "@getpaseo/plugin/client/ui";
 import {
   idleCompactSettings,
-  normalizeEngine,
   type IdleCompactConfig,
 } from "../shared/config";
 import { resolvePillPresentation, type PillTone } from "./format";
@@ -177,7 +176,7 @@ export function createCacheStatusPill(
       !entry &&
       liveAgent !== null &&
       !liveAgent.background &&
-      normalizeEngine(liveAgent.provider) !== null;
+      liveAgent.provider.trim().length > 0;
 
     useEffect(() => {
       if (missingSupportedEntry) {

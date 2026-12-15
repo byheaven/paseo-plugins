@@ -23,8 +23,10 @@ import {
   extractClaudeTurns,
   extractCodexSessionId,
   extractCodexTurns,
+  extractOmpTurns,
   extractPiTurns,
   observeSessionCacheStatus,
+  scanLocalTranscriptTurns,
   parseAntigravityTranscriptTail,
   parseClaudeTranscriptTail,
   parseCodexTranscriptTail,
@@ -55,10 +57,12 @@ const defaultConfig: IdleCompactConfig = {
   antigravityIdleMinutes: 30,
   claudeIdleMinutes: 50,
   codexIdleMinutes: 30,
+  ompIdleMinutes: 0,
   piIdleMinutes: 30,
   antigravityInputUsdPerMillion: 2,
   claudeInputUsdPerMillion: 5,
   codexInputUsdPerMillion: 2.5,
+  ompInputUsdPerMillion: 2,
   piInputUsdPerMillion: 2,
 };
 
@@ -554,11 +558,23 @@ test("formats compact cache-hit and idle-duration pills across states and read-o
     })?.label,
     "-- · 15m",
   );
+  const unknownFresh = resolvePillPresentation({
+    entry: null,
+    liveAgent: {
+      provider: "opencode",
+      status: "idle",
+      background: false,
+    },
+    config: defaultConfig,
+    nowMs: now,
+  });
+  assert.equal(unknownFresh?.label, "待首轮");
+  assert.match(unknownFresh?.tooltip ?? "", /仅只读观测/);
   assert.equal(
     resolvePillPresentation({
       entry: null,
       liveAgent: {
-        provider: "pi/openai/gpt-6.2-astra",
+        provider: "",
         status: "idle",
         background: false,
       },
@@ -763,6 +779,7 @@ test("classifies plugin compaction message IDs and per-engine turn confirmation 
   assert.equal(requiresTurnConfirmation("antigravity"), true);
   assert.equal(requiresTurnConfirmation("claude"), true);
   assert.equal(requiresTurnConfirmation("codex"), false);
+  assert.equal(requiresTurnConfirmation("omp"), true);
   assert.equal(requiresTurnConfirmation("pi"), true);
 });
 
@@ -844,4 +861,126 @@ test("supports Pi idle compaction, JSONL transcript cache telemetry, and compact
   } finally {
     await rm(tmpHome, { recursive: true, force: true });
   }
+});
+
+test("supports OMP telemetry via nativeHandle and ~/.omp/agent/sessions, defaults to observation-only, and renders read-only pill for unknown providers", async () => {
+  const nowMs = Date.parse("2026-12-15T08:40:00.000Z");
+  assert.deepEqual(
+    evaluateCompactionCandidate(
+      makeCandidate({ provider: "omp", completedAtMs: nowMs - 40 * 60_000 }),
+      defaultConfig,
+      nowMs,
+    ),
+    { action: "skip", reason: "provider-disabled" },
+  );
+  assert.deepEqual(
+    evaluateCompactionCandidate(
+      makeCandidate({ provider: "omp", completedAtMs: nowMs - 40 * 60_000 }),
+      { ...defaultConfig, ompIdleMinutes: 30 },
+      nowMs,
+    ),
+    { action: "compact", messageId: "paseo-idle-compact:turn_42" },
+  );
+  assert.deepEqual(
+    evaluateCompactionCandidate(
+      makeCandidate({ provider: "opencode", completedAtMs: nowMs - 40 * 60_000 }),
+      defaultConfig,
+      nowMs,
+    ),
+    { action: "skip", reason: "unsupported-provider" },
+  );
+
+  const ompTranscript = [
+    JSON.stringify({ type: "session", version: 3, id: "sess-omp-1", timestamp: "2026-12-15T08:00:00.000Z", cwd: "/Users/demo/ws" }),
+    JSON.stringify({ type: "message", timestamp: "2026-12-15T08:10:00.000Z", message: { role: "user", content: [{ type: "text", text: "check" }] } }),
+    JSON.stringify({
+      type: "message",
+      timestamp: "2026-12-15T08:10:12.000Z",
+      message: {
+        role: "assistant",
+        provider: "google-ai-ultra",
+        usage: { input: 12_000, output: 400, cacheRead: 108_000, cacheWrite: 0, totalTokens: 120_400 },
+      },
+    }),
+  ].join("\n");
+
+  const ompTurns = extractOmpTurns(ompTranscript);
+  assert.equal(ompTurns.length, 1);
+  assert.equal(ompTurns[0]!.engine, "omp");
+  assert.equal(ompTurns[0]!.entryCachedTokens, 108_000);
+
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "paseo-omp-telemetry-"));
+  try {
+    const dir = path.join(tmpHome, ".omp", "agent", "sessions", "-demo-ws");
+    await mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, "2026-12-15T08-00-00-000Z_sess-omp-1.jsonl");
+    await writeFile(filePath, ompTranscript, "utf8");
+
+    const observed = await observeSessionCacheStatus(
+      {
+        provider: "omp",
+        cwd: "/Users/demo/ws",
+        persistence: { sessionId: "sess-omp-1", nativeHandle: filePath },
+      },
+      { homeDir: tmpHome },
+    );
+    assert.equal(observed.cacheStatus.kind, "implicit");
+    assert.equal(observed.cacheStatus.hitPercent, 90);
+    assert.equal(observed.cacheStatus.lastCallAtMs, Date.parse("2026-12-15T08:10:12.000Z"));
+
+    const scanned = await scanLocalTranscriptTurns({
+      homeDir: tmpHome,
+      sinceMs: Date.parse("2026-12-15T00:00:00.000Z"),
+    });
+    assert.equal(scanned.some((t) => t.engine === "omp" && t.entryCachedTokens === 108_000), true);
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+
+  const unknownFallback = resolvePillPresentation({
+    entry: null,
+    liveAgent: {
+      provider: "opencode",
+      status: "idle",
+      background: false,
+      createdAt: "2026-12-15T08:00:00.000Z",
+      updatedAt: "2026-12-15T08:35:00.000Z",
+    },
+    config: defaultConfig,
+    nowMs,
+  });
+  assert.equal(unknownFallback?.label, "-- · 5m");
+
+  const unknownTracked = buildPillPresentation(
+    {
+      agentId: "agent-unknown",
+      workspaceId: "wks-1",
+      title: "OpenCode",
+      provider: "opencode",
+      model: "gpt-x",
+      sessionKind: "task",
+      autoOverride: "default",
+      autoEnabled: false,
+      isRunning: false,
+      turnId: "t1",
+      usedTokens: 50_000,
+      completedAtMs: nowMs - 5 * 60_000,
+      dueAtMs: null,
+      compactedAtMs: null,
+      cacheStatus: {
+        kind: "implicit",
+        lastCallAtMs: nowMs - 5 * 60_000,
+        hitPercent: 82,
+        turnHitPercent: 82,
+        turnCallCount: 1,
+        ttlMinutes: null,
+        expiresAtMs: null,
+      },
+      state: "monitoring",
+    },
+    defaultConfig,
+    nowMs,
+  );
+  assert.equal(unknownTracked?.label, "82% · 5m");
+  assert.match(unknownTracked?.tooltip ?? "", /仅观测缓存/);
 });

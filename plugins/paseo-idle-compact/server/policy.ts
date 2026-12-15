@@ -1,9 +1,10 @@
-import type {
-  AutoOverride,
-  CompactionTrigger,
-  EngineKind,
-  IdleCompactConfig,
-  SessionKind,
+import {
+  normalizeEngine,
+  type AutoOverride,
+  type CompactionTrigger,
+  type EngineKind,
+  type IdleCompactConfig,
+  type SessionKind,
 } from "../shared/config";
 
 export const AUTO_COMPACT_OVERRIDE_METADATA_KEY = "idle-compact.auto";
@@ -129,14 +130,15 @@ export function idleMinutesForProvider(
   provider: string,
   config: IdleCompactConfig,
 ): number | null {
-  switch (provider) {
+  switch (normalizeEngine(provider)) {
     case "antigravity":
-    case "better-paseo-antigravity":
       return config.antigravityIdleMinutes;
     case "claude":
       return config.claudeIdleMinutes;
     case "codex":
       return config.codexIdleMinutes;
+    case "omp":
+      return config.ompIdleMinutes;
     case "pi":
       return config.piIdleMinutes;
     default:

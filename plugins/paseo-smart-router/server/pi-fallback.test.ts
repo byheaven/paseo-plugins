@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { resolveNativeModeForProvider } from "../shared/mode-mapping";
 import {
   buildPiFallbackPrompt,
   detectPiGoogleUltraFallback,
+  isPiGoogleUltraSession,
   mapPiGoogleUltraToAntigravity,
   selectAntigravityFallbackTarget,
 } from "../shared/pi-fallback";
@@ -52,5 +54,31 @@ describe("pi-fallback", () => {
         targetModel: "gemini-4-neon",
       }),
     ).toContain("pi /login google-ai-ultra");
+
+    expect(isPiGoogleUltraSession("omp", "google-ai-ultra/gemini-4-neon")).toBe(true);
+    expect(isPiGoogleUltraSession("omp", "anthropic/claude-opus-5-5")).toBe(false);
+    expect(
+      buildPiFallbackPrompt({
+        reason: "oauth_expired",
+        targetProvider: "better-paseo-antigravity",
+        targetModel: "gemini-4-neon",
+        sourceProvider: "omp",
+      }),
+    ).toContain("omp /login google-ai-ultra");
+  });
+
+  test("maps standard permission modes onto native OMP modes", () => {
+    expect(resolveNativeModeForProvider({ requestedModeId: "full-access", targetProvider: "omp" })).toEqual({
+      modeId: "full",
+    });
+    expect(resolveNativeModeForProvider({ requestedModeId: "accept-edits", targetProvider: "omp" })).toEqual({
+      modeId: "write",
+    });
+    expect(resolveNativeModeForProvider({ requestedModeId: "default", targetProvider: "omp" })).toEqual({
+      modeId: "ask",
+    });
+    expect(resolveNativeModeForProvider({ requestedModeId: "plan", targetProvider: "omp" })).toEqual({
+      modeId: "ask",
+    });
   });
 });
