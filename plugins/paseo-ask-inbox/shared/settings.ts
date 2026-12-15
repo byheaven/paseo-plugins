@@ -15,6 +15,7 @@ export const projectGroupRuleSchema = z.object({
 export type ProjectGroupRule = z.output<typeof projectGroupRuleSchema>;
 
 export const askInboxSettingsSchema = z.object({
+  inlineChatAnnotations: z.boolean().default(true),
   hostLabelStripPrefix: z.string().max(64).default(""),
   extraAllowedRoots: z.array(z.string().trim().min(1).max(512)).default([]),
   projectRules: z.array(projectGroupRuleSchema).default([]),

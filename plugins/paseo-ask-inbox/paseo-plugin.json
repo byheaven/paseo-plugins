@@ -1,12 +1,12 @@
 {
   "id": "paseo-ask-inbox",
   "name": "Unified Inbox",
-  "description": "Cross-host inbox and inline chat cards for non-blocking agent questions, permission approvals, terminal errors, and scheduled summaries.",
+  "description": "Cross-host inbox, inline chat cards, and per-paragraph chat annotations for agent questions, approvals, errors, and scheduled summaries.",
   "icon": "assets/icon.png",
   "translations": {
     "zh-CN": {
       "name": "收件箱",
-      "description": "跨主机聚合待答提问、权限审批、终态报错与定时汇报，支持对话内点选、分块批注与跨设备草稿。"
+      "description": "跨主机聚合待答提问、权限审批、终态报错与定时汇报，支持对话内按段批注、点选回复与跨设备草稿。"
     }
   },
   "media": [],
