@@ -1,21 +1,25 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import type { ProviderRuntimeMeta } from "../shared/provider-family";
+import { join, sep } from "node:path";
 import type {
   AccountLoginFlow,
   AccountLoginSessionView,
   AccountLoginStatus,
 } from "../shared/rpc";
 import {
+  AGY_CONFLICTING_AUTH_ENV_KEYS,
+  CLAUDE_STRIP_AUTH_ENV_KEYS,
+  CODEX_STRIP_AUTH_ENV_KEYS,
   buildToolEnv,
   inspectAntigravityIsolatedHome,
   inspectClaudeIsolatedHome,
   inspectCodexIsolatedHome,
   probeIsolatedAntigravityProfile,
+  probeIsolatedClaudeAuth,
   probeIsolatedCodexProfile,
   readHostProviderMetaResult,
+  resolveCanonicalPathKey,
   shellQuote,
   verifyExistingPrivateDirNoSymlink,
 } from "./profile-usage-probe";
@@ -27,7 +31,7 @@ const DEFAULT_LOGIN_TTL_MS = 10 * 60_000;
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const TERMINAL_RETENTION_MS = 5 * 60_000;
 const MAX_OUTPUT_BUFFER_CHARS = 64 * 1024;
-const KILL_GRACE_MS = 1_500;
+const DEFAULT_KILL_GRACE_MS = 1_500;
 
 const ALLOWED_OAUTH_ORIGINS: Record<SupportedLoginFamily, ReadonlySet<string>> = {
   codex: new Set(["https://auth.openai.com"]),
@@ -35,26 +39,7 @@ const ALLOWED_OAUTH_ORIGINS: Record<SupportedLoginFamily, ReadonlySet<string>> =
   claude: new Set(["https://claude.ai", "https://console.anthropic.com"]),
 };
 
-const CODEX_STRIP_ENV_KEYS = ["OPENAI_API_KEY", "OPENAI_BASE_URL"] as const;
-const CLAUDE_STRIP_ENV_KEYS = [
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_BASE_URL",
-  "ANTHROPIC_AUTH_TOKEN",
-] as const;
-const AGY_STRIP_ENV_KEYS = [
-  "AGY_ADC_AUTH",
-  "GOOGLE_APPLICATION_CREDENTIALS",
-  "CLOUDSDK_CONFIG",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "GOOGLE_GEMINI_BASE_URL",
-  "GEMINI_HOME",
-  "GEMINI_CLI_HOME",
-  "ANTIGRAVITY_HOME",
-] as const;
-
 export function stripAnsiEscapes(raw: string): string {
-  // Strip CSI (`\x1b[...m`) and OSC (`\x1b]...\x07` / `\x1b\\`) escape sequences.
   return raw
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "");
@@ -83,27 +68,36 @@ export function validateOAuthUrl(
   return parsed.href;
 }
 
+/**
+ * Only inspects newline-terminated lines so chunked stdout never caches a truncated URL.
+ */
+export function extractCompleteLines(rawOutput: string): string[] {
+  const clean = stripAnsiEscapes(rawOutput);
+  const lastNl = clean.lastIndexOf("\n");
+  if (lastNl < 0) return [];
+  return clean.slice(0, lastNl).split(/\r?\n/);
+}
+
 export function extractVerificationUrl(
   family: SupportedLoginFamily,
   rawOutput: string,
 ): string | null {
-  const clean = stripAnsiEscapes(rawOutput);
-  const matches = clean.match(/https:\/\/[^\s"'<>]+/g);
-  if (!matches) return null;
-  for (const candidate of matches) {
-    const valid = validateOAuthUrl(family, candidate);
-    if (valid) return valid;
+  const lines = extractCompleteLines(rawOutput);
+  for (const line of lines) {
+    const matches = line.match(/https:\/\/[^\s"'<>]+/g);
+    if (!matches) continue;
+    for (const candidate of matches) {
+      const valid = validateOAuthUrl(family, candidate);
+      if (valid) return valid;
+    }
   }
   return null;
 }
 
 export function extractCodexDeviceCode(rawOutput: string): string | null {
-  const clean = stripAnsiEscapes(rawOutput);
-  const lines = clean.split(/\r?\n/);
+  const lines = extractCompleteLines(rawOutput);
   for (const line of lines) {
     const trimmed = line.trim();
-    // Codex device codes are short uppercase alphanumeric pairs separated by a hyphen
-    // (e.g. "33DK-HOZ4P"); require at least one digit to avoid matching plain prose.
     if (/^[A-Z0-9]{3,6}-[A-Z0-9]{4,8}$/.test(trimmed) && /\d/.test(trimmed)) {
       return trimmed;
     }
@@ -119,21 +113,31 @@ export function sanitizeSubmittedAuthCode(rawCode: string): string {
   return stripped;
 }
 
-function redactFallbackPath(absPath: string): string {
-  const home = homedir().replace(/[\\/]+$/u, "");
+/**
+ * Produces a shell-safe path expression that expands `$HOME` cleanly in bash/zsh without exposing
+ * the local username (never single-quoting a literal `~` which shells do not expand).
+ */
+export function formatShellHomePath(absPath: string, homeOverride?: string): string {
+  const home = (homeOverride ?? homedir()).replace(/[\\/]+$/u, "");
   if (absPath.startsWith(`${home}/`)) {
-    return `~${absPath.slice(home.length)}`;
+    const suffix = absPath.slice(home.length);
+    const escaped = suffix.replace(/(["\\$`])/g, "\\$1");
+    return `"$HOME${escaped}"`;
   }
-  return absPath;
+  return shellQuote(absPath);
 }
 
-function buildFallbackCommand(family: SupportedLoginFamily, isolatedHome: string): string {
-  const quoted = shellQuote(redactFallbackPath(isolatedHome));
+export function buildFallbackCommand(
+  family: SupportedLoginFamily,
+  isolatedHome: string,
+  homeOverride?: string,
+): string {
+  const quoted = formatShellHomePath(isolatedHome, homeOverride);
   if (family === "codex") {
     return `CODEX_HOME=${quoted} codex login --device-auth`;
   }
   if (family === "claude") {
-    return `CLAUDE_CONFIG_DIR=${quoted} claude auth login --claudeai`;
+    return `env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CODE_OAUTH_REFRESH_TOKEN -u ANTHROPIC_API_KEY CLAUDE_CONFIG_DIR=${quoted} claude auth login --claudeai`;
   }
   return `env -u AGY_ADC_AUTH -u GOOGLE_APPLICATION_CREDENTIALS HOME=${quoted} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login --no-browser`;
 }
@@ -144,23 +148,31 @@ function flowForFamily(family: SupportedLoginFamily): AccountLoginFlow {
   return "url_with_optional_code";
 }
 
-function classifySanitizedLoginFailure(
-  rawOutput: string,
+export function classifySanitizedLoginFailure(
+  stderrOutput: string,
+  stdoutOutput: string,
   exitCode: number | null,
   spawnErrCode?: string,
 ): string {
   if (spawnErrCode === "ENOENT") {
     return "本机未找到对应官方 CLI，请确认已安装并在 PATH 中可用。";
   }
-  const clean = stripAnsiEscapes(rawOutput);
-  if (/expired|invalid[_ -]?code|invalid[_ -]?grant|bad verification/i.test(clean)) {
+  const cleanErr = stripAnsiEscapes(stderrOutput);
+  // Strip known Codex instructional prose ("If a website or another person gave you this code, cancel.")
+  // before inspecting stdout for error keywords.
+  const cleanOut = stripAnsiEscapes(stdoutOutput).replace(
+    /Continue only if you started this login in Codex\.[^\n]*/gi,
+    "",
+  );
+  const combined = `${cleanErr}\n${cleanOut}`;
+  if (/expired|invalid[_ -]?code|invalid[_ -]?grant|bad verification/i.test(combined)) {
     return "授权码无效或已过期，请重新发起登录。";
   }
-  if (/cancel|denied|access_denied/i.test(clean)) {
-    return "登录已在浏览器或终端中被取消。";
-  }
-  if (/network|enotfound|econnrefused|timed?\s*out|tls|certificate/i.test(clean)) {
+  if (/network|enotfound|econnrefused|econnreset|etimedout|timed?\s*out|tls|certificate|fetch failed/i.test(combined)) {
     return "连接官方登录服务失败，请检查本机网络或代理后重试。";
+  }
+  if (/login cancelled|cancelled by user|access_denied|authorization denied|user denied/i.test(combined)) {
+    return "登录已在浏览器或终端中被取消。";
   }
   return exitCode !== null
     ? `官方登录进程异常退出（code ${exitCode}），可重试或展开下方终端命令排查。`
@@ -192,6 +204,7 @@ export interface ResolvedLoginTarget {
 interface LoginSessionRecord {
   sessionId: string;
   providerId: string;
+  homeKey: string;
   family: SupportedLoginFamily;
   flow: AccountLoginFlow;
   status: AccountLoginStatus;
@@ -206,14 +219,16 @@ interface LoginSessionRecord {
   isolatedHome: string;
   child: ChildProcess | null;
   ttlTimer: ReturnType<typeof setTimeout> | null;
-  killTimer: ReturnType<typeof setTimeout> | null;
-  outputBuf: string;
+  abortController: AbortController;
+  stdoutBuf: string;
+  stderrBuf: string;
   readyResolvers: Array<() => void>;
 }
 
 export interface AccountLoginManagerOptions {
   loginTtlMs?: number;
   startupTimeoutMs?: number;
+  killGraceMs?: number;
   now?: () => number;
   onLoginSucceeded?: (providerId: string) => void;
   resolveTarget?: (providerId: string) => Promise<ResolvedLoginTarget>;
@@ -224,6 +239,7 @@ export interface AccountLoginManagerOptions {
   ) => ChildProcess;
   verifyPostLogin?: (
     target: ResolvedLoginTarget,
+    signal: AbortSignal,
   ) => Promise<{ ok: boolean; accountLabel: string | null; error?: string }>;
 }
 
@@ -256,13 +272,30 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
     throw new Error(
       entry.baseFamily === "better-paseo-antigravity"
         ? `槽位「${providerId}」缺少受支持的隔离目录配置（需含 --gemini-dir 与文件凭据隔离），请先重建槽位。`
-        : `槽位「${providerId}」未配置独立隔离目录，已拒绝登录以防覆盖默认主账号。`,
+        : `槽位「${providerId}」未配置对应引擎的独立隔离目录，已拒绝登录以防覆盖默认主账号。`,
     );
   }
   const dirOk = await verifyExistingPrivateDirNoSymlink(entry.isolatedHomePath);
   if (!dirOk) {
-    throw new Error(`槽位「${providerId}」的隔离目录校验未通过（不存在、含符号链接或权限异常）。`);
+    throw new Error(`槽位「${providerId}」的隔离目录校验未通过（不存在、含符号链接或权限非 0700）。`);
   }
+
+  // Ensure no other registered slot shares or overlaps this isolated directory (H5).
+  const targetKey = await resolveCanonicalPathKey(entry.isolatedHomePath);
+  for (const other of meta) {
+    if (other.id === entry.id || !other.isolatedHomePath) continue;
+    const otherKey = await resolveCanonicalPathKey(other.isolatedHomePath);
+    if (
+      otherKey === targetKey ||
+      targetKey.startsWith(`${otherKey}${sep}`) ||
+      otherKey.startsWith(`${targetKey}${sep}`)
+    ) {
+      throw new Error(
+        `槽位「${providerId}」与另一槽位「${other.id}」的隔离目录重叠，已拒绝登录以防凭据串用。`,
+      );
+    }
+  }
+
   if (entry.baseFamily === "better-paseo-antigravity") {
     const appDataOk = await verifyExistingPrivateDirNoSymlink(
       join(entry.isolatedHomePath, ".gemini", "antigravity-cli"),
@@ -279,9 +312,25 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
   };
 }
 
-async function defaultVerifyPostLogin(
+export async function defaultVerifyPostLogin(
   target: ResolvedLoginTarget,
+  signal: AbortSignal,
 ): Promise<{ ok: boolean; accountLabel: string | null; error?: string }> {
+  if (signal.aborted) {
+    return { ok: false, accountLabel: null, error: "登录核验已取消。" };
+  }
+  const dirOk = await verifyExistingPrivateDirNoSymlink(target.isolatedHome);
+  if (!dirOk) {
+    return {
+      ok: false,
+      accountLabel: null,
+      error: "隔离目录安全边界校验失败（路径、符号链接或权限异常）。",
+    };
+  }
+  if (signal.aborted) {
+    return { ok: false, accountLabel: null, error: "登录核验已取消。" };
+  }
+
   if (target.family === "codex") {
     const inspected = await inspectCodexIsolatedHome(target.isolatedHome);
     if (inspected.authStatus !== "authenticated" || inspected.hasApiKey) {
@@ -291,10 +340,18 @@ async function defaultVerifyPostLogin(
         error: "未在隔离目录检测到有效的 Codex 订阅凭据文件，请重试。",
       };
     }
-    const probe = await probeIsolatedCodexProfile(target.providerId, target.isolatedHome).catch(
-      () => null,
-    );
-    return { ok: true, accountLabel: probe?.accountLabel ?? null };
+    if (signal.aborted) {
+      return { ok: false, accountLabel: null, error: "登录核验已取消。" };
+    }
+    const probe = await probeIsolatedCodexProfile(target.providerId, target.isolatedHome, signal);
+    if (probe.authStatus !== "authenticated" || probe.billingHint === "metered") {
+      return {
+        ok: false,
+        accountLabel: null,
+        error: "Codex 官方探针未确认该隔离目录处于有效订阅登录态，请重试登录。",
+      };
+    }
+    return { ok: true, accountLabel: probe.accountLabel ?? null };
   }
 
   if (target.family === "better-paseo-antigravity") {
@@ -306,25 +363,44 @@ async function defaultVerifyPostLogin(
         error: "未在隔离目录检测到 Antigravity 文件凭据（已拒绝回落系统钥匙串或默认主账号）。",
       };
     }
+    if (signal.aborted) {
+      return { ok: false, accountLabel: null, error: "登录核验已取消。" };
+    }
     const probe = await probeIsolatedAntigravityProfile(
       target.providerId,
       target.isolatedHome,
-    ).catch(() => null);
-    return {
-      ok: true,
-      accountLabel: probe?.accountLabel ?? null,
-    };
+      signal,
+    );
+    if (probe.authStatus !== "authenticated") {
+      return {
+        ok: false,
+        accountLabel: null,
+        error: "Antigravity 官方 CLI 未确认该隔离目录登录有效，请重试。",
+      };
+    }
+    return { ok: true, accountLabel: probe.accountLabel ?? null };
   }
 
   const inspected = await inspectClaudeIsolatedHome(target.isolatedHome);
-  if (inspected.authStatus !== "authenticated") {
+  if (inspected.hasApiKey) {
     return {
       ok: false,
       accountLabel: null,
-      error: "未在隔离目录检测到有效的 Claude 凭据文件，请重试。",
+      error: "检测到该目录为按量 API 配置而非 Claude 订阅登录。",
     };
   }
-  return { ok: true, accountLabel: null };
+  if (signal.aborted) {
+    return { ok: false, accountLabel: null, error: "登录核验已取消。" };
+  }
+  const claudeProbe = await probeIsolatedClaudeAuth(target.isolatedHome, signal);
+  if (!claudeProbe.authenticated) {
+    return {
+      ok: false,
+      accountLabel: null,
+      error: "Claude 官方状态校验未确认登录成功（忽略了普通配置文件 .claude.json），请重试。",
+    };
+  }
+  return { ok: true, accountLabel: claudeProbe.accountLabel };
 }
 
 function buildCliSpec(target: ResolvedLoginTarget): {
@@ -343,7 +419,7 @@ function buildCliSpec(target: ResolvedLoginTarget): {
           CODEX_HOME: target.isolatedHome,
           NO_COLOR: "1",
         },
-        CODEX_STRIP_ENV_KEYS,
+        CODEX_STRIP_AUTH_ENV_KEYS,
       ),
     };
   }
@@ -359,7 +435,7 @@ function buildCliSpec(target: ResolvedLoginTarget): {
           AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
           NO_COLOR: "1",
         },
-        AGY_STRIP_ENV_KEYS,
+        AGY_CONFLICTING_AUTH_ENV_KEYS,
       ),
     };
   }
@@ -373,15 +449,19 @@ function buildCliSpec(target: ResolvedLoginTarget): {
         BROWSER: "/usr/bin/true",
         NO_COLOR: "1",
       },
-      CLAUDE_STRIP_ENV_KEYS,
+      CLAUDE_STRIP_AUTH_ENV_KEYS,
     ),
   };
 }
 
 export class AccountLoginManager {
   private readonly sessions = new Map<string, LoginSessionRecord>();
+  private readonly latestStartSeqByProvider = new Map<string, number>();
+  private readonly reapingChildren = new Map<ChildProcess, ReturnType<typeof setTimeout>>();
+  private startSeqCounter = 0;
   private readonly loginTtlMs: number;
   private readonly startupTimeoutMs: number;
+  private readonly killGraceMs: number;
   private readonly now: () => number;
   private readonly onLoginSucceeded?: (providerId: string) => void;
   private readonly resolveTarget: (providerId: string) => Promise<ResolvedLoginTarget>;
@@ -392,6 +472,7 @@ export class AccountLoginManager {
   constructor(options: AccountLoginManagerOptions = {}) {
     this.loginTtlMs = options.loginTtlMs ?? DEFAULT_LOGIN_TTL_MS;
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    this.killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.now = options.now ?? (() => Date.now());
     this.onLoginSucceeded = options.onLoginSucceeded;
     this.resolveTarget = options.resolveTarget ?? defaultResolveLoginTarget;
@@ -446,21 +527,38 @@ export class AccountLoginManager {
     for (const fn of list) fn();
   }
 
-  private stopChild(rec: LoginSessionRecord): void {
-    if (rec.ttlTimer) {
-      clearTimeout(rec.ttlTimer);
-      rec.ttlTimer = null;
-    }
-    const child = rec.child;
-    if (!child || child.exitCode !== null || child.killed) return;
+  /**
+   * Decoupled child reaping (H3): SIGKILL escalation lives independently from session business
+   * finalization and is cleared ONLY once the child actually emits `exit` or `close`.
+   */
+  private reapChild(child: ChildProcess | null): void {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    if (this.reapingChildren.has(child)) return;
+
+    const clearReap = () => {
+      const t = this.reapingChildren.get(child);
+      if (t) {
+        clearTimeout(t);
+        this.reapingChildren.delete(child);
+      }
+    };
+    child.once("exit", clearReap);
+    child.once("close", clearReap);
+
     killChildTree(child, "SIGTERM");
-    if (rec.killTimer) clearTimeout(rec.killTimer);
-    rec.killTimer = setTimeout(() => {
-      rec.killTimer = null;
-      if (child.exitCode === null) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      clearReap();
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      this.reapingChildren.delete(child);
+      if (child.exitCode === null && child.signalCode === null) {
         killChildTree(child, "SIGKILL");
       }
-    }, KILL_GRACE_MS);
+    }, this.killGraceMs);
+    timer.unref?.();
+    this.reapingChildren.set(child, timer);
   }
 
   private finalizeTerminal(
@@ -474,9 +572,8 @@ export class AccountLoginManager {
       clearTimeout(rec.ttlTimer);
       rec.ttlTimer = null;
     }
-    if (rec.killTimer) {
-      clearTimeout(rec.killTimer);
-      rec.killTimer = null;
+    if (status !== "succeeded" && !rec.abortController.signal.aborted) {
+      rec.abortController.abort();
     }
     rec.status = status;
     rec.message = message;
@@ -492,11 +589,31 @@ export class AccountLoginManager {
     }
     this.pruneExpiredRecords();
 
+    // Assign monotonic start sequence BEFORE the first await (H2).
+    const startSeq = ++this.startSeqCounter;
+    this.latestStartSeqByProvider.set(providerId, startSeq);
+
     const target = await this.resolveTarget(providerId);
 
-    // Cancel any existing active login session for this exact providerId first.
+    // Re-check disposed & newer competing start after async resolution (H2).
+    if (this.disposed) {
+      throw new Error("插件正在重载，已中止本次登录启动。");
+    }
+    if (this.latestStartSeqByProvider.get(providerId) !== startSeq) {
+      throw new Error("已有更新的登录请求取代了本次启动，请使用最新会话。");
+    }
+
+    const homeKey = await resolveCanonicalPathKey(target.isolatedHome);
+    if (this.disposed || this.latestStartSeqByProvider.get(providerId) !== startSeq) {
+      throw new Error("登录启动已被取消或被新请求替代。");
+    }
+
+    // Mutually exclude by BOTH providerId and canonical isolated home directory (H5).
     for (const existing of this.sessions.values()) {
-      if (existing.providerId === target.providerId && this.isActive(existing.status)) {
+      if (
+        this.isActive(existing.status) &&
+        (existing.providerId === target.providerId || existing.homeKey === homeKey)
+      ) {
         this.cancelRecord(existing, "已由新的登录会话替代。");
       }
     }
@@ -515,6 +632,7 @@ export class AccountLoginManager {
     const rec: LoginSessionRecord = {
       sessionId,
       providerId: target.providerId,
+      homeKey,
       family: target.family,
       flow,
       status: "starting",
@@ -529,32 +647,43 @@ export class AccountLoginManager {
       isolatedHome: target.isolatedHome,
       child: null,
       ttlTimer: null,
-      killTimer: null,
-      outputBuf: "",
+      abortController: new AbortController(),
+      stdoutBuf: "",
+      stderrBuf: "",
       readyResolvers: [],
     };
     this.sessions.set(sessionId, rec);
 
     const spec = buildCliSpec(target);
-    const child = this.spawnCli(spec.cmd, spec.args, {
-      cwd: spec.cwd,
-      env: spec.env,
-      detached: process.platform !== "win32",
-    });
+    let child: ChildProcess;
+    try {
+      child = this.spawnCli(spec.cmd, spec.args, {
+        cwd: spec.cwd,
+        env: spec.env,
+        detached: process.platform !== "win32",
+      });
+    } catch (err) {
+      // Never leak an active session record if synchronous spawn throws (M6).
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      this.finalizeTerminal(rec, "failed", classifySanitizedLoginFailure("", "", null, code));
+      return this.toView(rec);
+    }
+
     rec.child = child;
     child.stdin?.on("error", () => {});
 
-    const onChunk = (chunk: Buffer | string) => {
+    const parseBufferedOutput = () => {
       if (!this.isActive(rec.status)) return;
-      const piece = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      if (rec.outputBuf.length < MAX_OUTPUT_BUFFER_CHARS) {
-        rec.outputBuf += piece.slice(0, MAX_OUTPUT_BUFFER_CHARS - rec.outputBuf.length);
-      }
+      // Parse stdout and stderr independently without injecting synthetic newlines between them
+      // so incomplete trailing chunks never look newline-terminated (M2).
       if (!rec.verificationUrl) {
-        rec.verificationUrl = extractVerificationUrl(rec.family, rec.outputBuf);
+        rec.verificationUrl =
+          extractVerificationUrl(rec.family, rec.stdoutBuf) ??
+          extractVerificationUrl(rec.family, rec.stderrBuf);
       }
       if (rec.family === "codex" && !rec.userCode) {
-        rec.userCode = extractCodexDeviceCode(rec.outputBuf);
+        rec.userCode =
+          extractCodexDeviceCode(rec.stdoutBuf) ?? extractCodexDeviceCode(rec.stderrBuf);
       }
       const promptReady =
         rec.flow === "device_code"
@@ -572,32 +701,48 @@ export class AccountLoginManager {
       }
     };
 
-    child.stdout?.on("data", onChunk);
-    child.stderr?.on("data", onChunk);
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (!this.isActive(rec.status)) return;
+      const piece = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (rec.stdoutBuf.length < MAX_OUTPUT_BUFFER_CHARS) {
+        rec.stdoutBuf += piece.slice(0, MAX_OUTPUT_BUFFER_CHARS - rec.stdoutBuf.length);
+      }
+      parseBufferedOutput();
+    });
+
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (!this.isActive(rec.status)) return;
+      const piece = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (rec.stderrBuf.length < MAX_OUTPUT_BUFFER_CHARS) {
+        rec.stderrBuf += piece.slice(0, MAX_OUTPUT_BUFFER_CHARS - rec.stderrBuf.length);
+      }
+      parseBufferedOutput();
+    });
 
     child.once("error", (err: NodeJS.ErrnoException) => {
       this.finalizeTerminal(
         rec,
         "failed",
-        classifySanitizedLoginFailure(rec.outputBuf, null, err.code),
+        classifySanitizedLoginFailure(rec.stderrBuf, rec.stdoutBuf, null, err.code),
       );
     });
 
     child.once("close", (code) => {
-      if (!this.isActive(rec.status)) return;
+      if (!this.isActive(rec.status) || rec.abortController.signal.aborted) return;
       if (code !== 0) {
         this.finalizeTerminal(
           rec,
           "failed",
-          classifySanitizedLoginFailure(rec.outputBuf, code),
+          classifySanitizedLoginFailure(rec.stderrBuf, rec.stdoutBuf, code),
         );
         return;
       }
       rec.status = "verifying";
       rec.message = "官方登录已完成，正在核验隔离凭据与账号信息…";
-      void this.verifyPostLogin(target)
+      const signal = rec.abortController.signal;
+      void this.verifyPostLogin(target, signal)
         .then((verified) => {
-          if (!this.isActive(rec.status)) return;
+          if (!this.isActive(rec.status) || signal.aborted) return;
           if (!verified.ok) {
             this.finalizeTerminal(
               rec,
@@ -619,17 +764,19 @@ export class AccountLoginManager {
           }
         })
         .catch(() => {
+          if (!this.isActive(rec.status) || signal.aborted) return;
           this.finalizeTerminal(rec, "failed", "核验隔离凭据时出错，请刷新账号列表确认状态。");
         });
     });
 
     rec.ttlTimer = setTimeout(() => {
       if (!this.isActive(rec.status)) return;
-      this.stopChild(rec);
+      const c = rec.child;
       this.finalizeTerminal(rec, "failed", "登录超时（超过 10 分钟），已自动取消，请重试。");
+      this.reapChild(c);
     }, this.loginTtlMs);
+    rec.ttlTimer.unref?.();
 
-    // Wait briefly until the CLI prints the OAuth URL / device code (or finishes/fails early).
     if (rec.status === "starting") {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
@@ -646,12 +793,13 @@ export class AccountLoginManager {
     }
 
     if (rec.status === "starting") {
-      this.stopChild(rec);
+      const c = rec.child;
       this.finalizeTerminal(
         rec,
         "failed",
         "官方 CLI 未在限定时间内输出有效的登录链接，请稍后重试或展开下方终端命令手动登录。",
       );
+      this.reapChild(c);
     }
 
     return this.toView(rec);
@@ -666,7 +814,7 @@ export class AccountLoginManager {
     return this.toView(rec);
   }
 
-  submit(sessionId: string, rawCode: string): AccountLoginSessionView {
+  async submit(sessionId: string, rawCode: string): Promise<AccountLoginSessionView> {
     const rec = this.sessions.get(sessionId);
     if (!rec) {
       throw new Error("登录会话不存在或已过期，请重新发起登录。");
@@ -674,24 +822,57 @@ export class AccountLoginManager {
     if (rec.flow === "device_code") {
       throw new Error("Codex 设备码登录无需回传授权码，请在浏览器输入页面上的验证码即可。");
     }
-    if (rec.status !== "awaiting_user" || !rec.child?.stdin) {
-      throw new Error("当前登录会话不在等待输入授权码的状态。");
+    const stdin = rec.child?.stdin;
+    if (
+      rec.status !== "awaiting_user" ||
+      !rec.child ||
+      rec.child.exitCode !== null ||
+      !stdin ||
+      stdin.destroyed ||
+      stdin.writableEnded
+    ) {
+      throw new Error("当前登录会话已结束或未在等待输入授权码，请重新发起登录。");
     }
     const cleanCode = sanitizeSubmittedAuthCode(rawCode);
-    try {
-      rec.child.stdin.write(`${cleanCode}\n`);
-    } catch {
-      throw new Error("无法将授权码发送给登录进程，请重新发起登录。");
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const onError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      stdin.once("error", onError);
+      try {
+        stdin.write(`${cleanCode}\n`, (err) => {
+          stdin.removeListener("error", onError);
+          if (settled) return;
+          settled = true;
+          if (err) reject(err);
+          else resolve();
+        });
+      } catch (err) {
+        stdin.removeListener("error", onError);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
+    }).catch(() => {
+      throw new Error("登录进程输入通道已关闭，无法提交授权码，请重新发起登录。");
+    });
+
+    if (rec.status === "awaiting_user") {
+      rec.status = "verifying";
+      rec.message = "已提交授权码，正在等待官方 CLI 验证完成…";
     }
-    rec.status = "verifying";
-    rec.message = "已提交授权码，正在等待官方 CLI 验证完成…";
     return this.toView(rec);
   }
 
   private cancelRecord(rec: LoginSessionRecord, message: string): boolean {
     if (!this.isActive(rec.status)) return false;
-    this.stopChild(rec);
+    const child = rec.child;
     this.finalizeTerminal(rec, "canceled", message);
+    this.reapChild(child);
     return true;
   }
 
@@ -706,9 +887,9 @@ export class AccountLoginManager {
     for (const rec of this.sessions.values()) {
       if (this.isActive(rec.status)) {
         this.cancelRecord(rec, "插件重载，登录会话已终止。");
-      } else {
-        if (rec.ttlTimer) clearTimeout(rec.ttlTimer);
-        if (rec.killTimer) clearTimeout(rec.killTimer);
+      } else if (rec.ttlTimer) {
+        clearTimeout(rec.ttlTimer);
+        rec.ttlTimer = null;
       }
     }
     this.sessions.clear();

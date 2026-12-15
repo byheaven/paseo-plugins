@@ -13,6 +13,7 @@ import { Button, Field, Notice, TextField } from "./primitives";
 import { typeScale, type Theme } from "./theme";
 
 const POLL_INTERVAL_MS = 1_500;
+const MAX_CONSECUTIVE_POLL_FAILURES = 3;
 
 function isActiveStatus(status: AccountLoginSessionView["status"] | undefined): boolean {
   return status === "starting" || status === "awaiting_user" || status === "verifying";
@@ -42,37 +43,63 @@ export function AccountLoginModal({
   const submitCode = useRpc(accountLoginSubmitRpc);
   const cancelLogin = useRpc(accountLoginCancelRpc);
 
+  // Store parent callbacks & RPC handles in refs so periodic parent ticks (e.g. 30s clock
+  // refresh or preview reload) never re-trigger session startup or cancel an in-flight login (H1).
+  const onLoggedInRef = useRef(onLoggedIn);
+  onLoggedInRef.current = onLoggedIn;
+  const startLoginRef = useRef(startLogin);
+  startLoginRef.current = startLogin;
+  const pollStatusRef = useRef(pollStatus);
+  pollStatusRef.current = pollStatus;
+  const submitCodeRef = useRef(submitCode);
+  submitCodeRef.current = submitCode;
+  const cancelLoginRef = useRef(cancelLogin);
+  cancelLoginRef.current = cancelLogin;
+
   const [session, setSession] = useState<AccountLoginSessionView | null>(null);
-  const [startError, setStartError] = useState<string | null>(null);
+  const [fatalError, setFatalError] = useState<string | null>(null);
   const [starting, setStarting] = useState(true);
   const [authCode, setAuthCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [showFallback, setShowFallback] = useState(false);
 
+  const attemptGenRef = useRef(0);
   const activeSessionIdRef = useRef<string | null>(null);
   const activeRef = useRef(false);
   const mountedRef = useRef(true);
-  const notifiedSuccessRef = useRef(false);
+  const notifiedSessionIdRef = useRef<string | null>(null);
 
-  const handleSuccessOnce = useCallback(() => {
-    if (notifiedSuccessRef.current) return;
-    notifiedSuccessRef.current = true;
-    onLoggedIn();
-  }, [onLoggedIn]);
+  const notifySuccessOnce = useCallback((sessionId: string) => {
+    if (notifiedSessionIdRef.current === sessionId) return;
+    notifiedSessionIdRef.current = sessionId;
+    onLoggedInRef.current();
+  }, []);
+
+  const cancelActiveOnServer = useCallback(() => {
+    const sid = activeSessionIdRef.current;
+    if (sid && activeRef.current) {
+      activeRef.current = false;
+      activeSessionIdRef.current = null;
+      void cancelLoginRef.current({ sessionId: sid }).catch(() => {});
+    }
+  }, []);
 
   const beginSession = useCallback(async () => {
+    cancelActiveOnServer();
+    const gen = ++attemptGenRef.current;
     setStarting(true);
-    setStartError(null);
+    setFatalError(null);
     setSubmitError(null);
+    setSubmitting(false);
     setAuthCode("");
     setSession(null);
-    notifiedSuccessRef.current = false;
+
     try {
-      const next = await startLogin({ providerId });
-      if (!mountedRef.current) {
+      const next = await startLoginRef.current({ providerId });
+      if (!mountedRef.current || attemptGenRef.current !== gen) {
         if (isActiveStatus(next.status)) {
-          void cancelLogin({ sessionId: next.sessionId }).catch(() => {});
+          void cancelLoginRef.current({ sessionId: next.sessionId }).catch(() => {});
         }
         return;
       }
@@ -80,59 +107,90 @@ export function AccountLoginModal({
       activeSessionIdRef.current = next.sessionId;
       activeRef.current = isActiveStatus(next.status);
       if (next.status === "succeeded") {
-        handleSuccessOnce();
+        notifySuccessOnce(next.sessionId);
       }
     } catch (err) {
-      if (!mountedRef.current) return;
-      setStartError(err instanceof Error ? err.message : "启动登录流程失败，请重试。");
+      if (!mountedRef.current || attemptGenRef.current !== gen) return;
+      setFatalError(err instanceof Error ? err.message : "启动登录流程失败，请重试。");
     } finally {
-      if (mountedRef.current) setStarting(false);
+      if (mountedRef.current && attemptGenRef.current === gen) {
+        setStarting(false);
+      }
     }
-  }, [cancelLogin, handleSuccessOnce, providerId, startLogin]);
+  }, [cancelActiveOnServer, notifySuccessOnce, providerId]);
 
+  // Bind login session lifecycle strictly to `providerId` mount/unmount (H1).
   useEffect(() => {
     mountedRef.current = true;
     void beginSession();
     return () => {
       mountedRef.current = false;
-      const sid = activeSessionIdRef.current;
-      if (sid && activeRef.current) {
-        activeRef.current = false;
-        void cancelLogin({ sessionId: sid }).catch(() => {});
-      }
+      attemptGenRef.current += 1;
+      cancelActiveOnServer();
     };
-  }, [beginSession, cancelLogin]);
+  }, [beginSession, cancelActiveOnServer]);
 
   useEffect(() => {
     const sid = session?.sessionId;
     if (!sid || !isActiveStatus(session.status)) return;
+    const gen = attemptGenRef.current;
     let cancelled = false;
+    let consecutiveFailures = 0;
+
     const timer = setInterval(() => {
-      void pollStatus({ sessionId: sid })
+      if (cancelled || !mountedRef.current || attemptGenRef.current !== gen) return;
+      void pollStatusRef
+        .current({ sessionId: sid })
         .then((next) => {
-          if (cancelled || !mountedRef.current) return;
+          if (
+            cancelled ||
+            !mountedRef.current ||
+            attemptGenRef.current !== gen ||
+            activeSessionIdRef.current !== sid
+          ) {
+            return;
+          }
+          consecutiveFailures = 0;
           setSession(next);
           activeRef.current = isActiveStatus(next.status);
           if (next.status === "succeeded") {
-            handleSuccessOnce();
+            notifySuccessOnce(next.sessionId);
           }
         })
-        .catch(() => {
-          // Transient polling errors recover on the next tick.
+        .catch((err) => {
+          if (
+            cancelled ||
+            !mountedRef.current ||
+            attemptGenRef.current !== gen ||
+            activeSessionIdRef.current !== sid
+          ) {
+            return;
+          }
+          consecutiveFailures += 1;
+          const msg = err instanceof Error ? err.message : "";
+          const expired = /不存在|已过期/.test(msg);
+          if (expired || consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+            cancelled = true;
+            clearInterval(timer);
+            activeRef.current = false;
+            setFatalError(
+              expired
+                ? msg
+                : "与目标主机登录会话失去同步（会话可能已过期或插件已重载），请重新发起登录。",
+            );
+          }
         });
     }, POLL_INTERVAL_MS);
+
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [handleSuccessOnce, pollStatus, session?.sessionId, session?.status]);
+  }, [notifySuccessOnce, session?.sessionId, session?.status]);
 
   const handleClose = () => {
-    const sid = activeSessionIdRef.current;
-    if (sid && activeRef.current) {
-      activeRef.current = false;
-      void cancelLogin({ sessionId: sid }).catch(() => {});
-    }
+    attemptGenRef.current += 1;
+    cancelActiveOnServer();
     onClose();
   };
 
@@ -157,29 +215,47 @@ export function AccountLoginModal({
       setSubmitError("请先粘贴浏览器给出的授权码或完整回调链接。");
       return;
     }
+    const targetSessionId = session.sessionId;
+    const gen = attemptGenRef.current;
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const next = await submitCode({ sessionId: session.sessionId, code: trimmed });
-      if (!mountedRef.current) return;
+      const next = await submitCodeRef.current({ sessionId: targetSessionId, code: trimmed });
+      // Ignore stale submit responses if user retried or closed the modal (H2).
+      if (
+        !mountedRef.current ||
+        attemptGenRef.current !== gen ||
+        activeSessionIdRef.current !== targetSessionId
+      ) {
+        return;
+      }
       setSession(next);
       activeRef.current = isActiveStatus(next.status);
       setAuthCode("");
       if (next.status === "succeeded") {
-        handleSuccessOnce();
+        notifySuccessOnce(next.sessionId);
       }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        attemptGenRef.current !== gen ||
+        activeSessionIdRef.current !== targetSessionId
+      ) {
+        return;
+      }
       setSubmitError(err instanceof Error ? err.message : "提交授权码失败，请检查后重试。");
     } finally {
-      if (mountedRef.current) setSubmitting(false);
+      if (mountedRef.current && attemptGenRef.current === gen) {
+        setSubmitting(false);
+      }
     }
   };
 
-  const isSucceeded = session?.status === "succeeded";
-  const isFailed = session?.status === "failed" || session?.status === "canceled" || Boolean(startError);
-  const isWaiting = session?.status === "awaiting_user";
-  const isVerifying = session?.status === "verifying";
+  const isSucceeded = !fatalError && session?.status === "succeeded";
+  const isFailed =
+    Boolean(fatalError) || session?.status === "failed" || session?.status === "canceled";
+  const isWaiting = !fatalError && session?.status === "awaiting_user";
+  const isVerifying = !fatalError && session?.status === "verifying";
 
   return (
     <Modal
@@ -212,7 +288,7 @@ export function AccountLoginModal({
             </View>
           ) : isFailed ? (
             <Notice theme={theme} tone="danger" icon="TriangleAlert">
-              {startError ?? session?.message ?? "登录未完成，请重试。"}
+              {fatalError ?? session?.message ?? "登录未完成，请重试。"}
             </Notice>
           ) : session ? (
             <View style={{ gap: 14 }}>
