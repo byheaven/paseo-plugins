@@ -1,5 +1,15 @@
 import {
-  isAntigravityProvider,
+  buildProviderMetaMap,
+  isAntigravityFamily,
+  isClaudeFamily,
+  isCodexFamily,
+  resolveEffectiveBillingMode,
+  resolveProviderBaseFamily,
+  type ProviderBaseFamily,
+  type ProviderCooldownEntry,
+  type ProviderRuntimeMeta,
+} from "./provider-family";
+import {
   isPartnerModel,
   isProtectedPaidCreditsReport,
   type NormalizedUsageReport,
@@ -8,6 +18,7 @@ import {
 import type { CodexFastReason, RouteReasonCode } from "./route-metadata";
 import type {
   CodexFastPolicyConfig,
+  ProviderControlConfig,
   RouteCandidate,
   RouteTier,
   RoutingPolicyConfig,
@@ -27,12 +38,18 @@ export type CandidateHealthStatus =
   | "unavailable_on_host"
   | "protected_free_plan"
   | "candidate_disabled"
+  | "paused_globally"
+  | "in_cooldown"
+  | "unauthenticated"
+  | "metered_gated"
   | "excluded";
 
 export interface CandidateEvaluation {
   candidate: RouteCandidate;
   index: number;
   status: CandidateHealthStatus;
+  baseFamily?: ProviderBaseFamily;
+  isMetered?: boolean;
   weeklyUsedPct: number | null;
   weeklyRemainingPct: number | null;
   weeklyResetsAt: string | null;
@@ -91,8 +108,13 @@ export interface ResolveRouteInput {
   reports: readonly NormalizedUsageReport[];
   availableProviders?: ReadonlySet<string> | null;
   disabledProviders?: ReadonlySet<string> | null;
+  providerControls?: Readonly<Record<string, ProviderControlConfig>> | null;
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  cooldowns?: readonly ProviderCooldownEntry[] | null;
+  preferSameFamily?: ProviderBaseFamily | null;
   nowMs: number;
   codexFastPrevState?: boolean;
+  codexFastPrevStateByProvider?: Readonly<Record<string, boolean>> | null;
   excludeCandidates?: ReadonlyArray<{ provider: string; model?: string | null }>;
   requireHealthy?: boolean;
 }
@@ -115,8 +137,10 @@ function resolveRemainingPct(window: NormalizedUsageWindow): number | null {
   if (typeof window.remainingPct === "number" && Number.isFinite(window.remainingPct)) {
     return clamp(window.remainingPct, 0, 100);
   }
-  const used = resolveUsedPct(window);
-  return used !== null ? clamp(100 - used, 0, 100) : null;
+  if (typeof window.usedPct === "number" && Number.isFinite(window.usedPct)) {
+    return clamp(100 - window.usedPct, 0, 100);
+  }
+  return null;
 }
 
 function parseFutureMs(iso: string | null | undefined, nowMs: number): number | null {
@@ -137,13 +161,15 @@ export function selectPoolWindows(
   provider: string,
   model: string,
   windows: readonly NormalizedUsageWindow[],
+  baseFamily?: ProviderBaseFamily,
 ): {
   weekly: NormalizedUsageWindow | null;
   session: NormalizedUsageWindow | null;
 } {
   if (windows.length === 0) return { weekly: null, session: null };
+  const family = baseFamily ?? resolveProviderBaseFamily(provider);
 
-  if (isAntigravityProvider(provider)) {
+  if (family === "better-paseo-antigravity" || isAntigravityFamily(provider)) {
     const prefix = isPartnerModel(model) ? "3p-" : "gemini-";
     const scoped = windows.filter((w) => w.id.toLowerCase().startsWith(prefix));
     const pool = scoped.length > 0 ? scoped : windows;
@@ -161,7 +187,7 @@ export function selectPoolWindows(
     return { weekly, session };
   }
 
-  if (provider === "claude") {
+  if (family === "claude" || isClaudeFamily(provider)) {
     const lowerModel = model.toLowerCase();
     const specificWeekly = windows.find((w) => {
       const id = w.id.toLowerCase();
@@ -186,13 +212,19 @@ export function selectPoolWindows(
 
   const weekly =
     windows.find((w) => /weekly|seven_day|week/i.test(w.id)) ??
-    windows.find((w) => (w.durationSeconds ?? 0) >= 3 * 86_400 && (w.durationSeconds ?? 0) <= 14 * 86_400) ??
+    windows.find(
+      (w) => (w.durationSeconds ?? 0) >= 3 * 86_400 && (w.durationSeconds ?? 0) <= 14 * 86_400,
+    ) ??
     windows.find((w) => (w.durationSeconds ?? 0) >= 86_400) ??
     windows[0] ??
     null;
   const session =
-    windows.find((w) => w !== weekly && (/5h|five_hour|session/i.test(w.id) || ((w.durationSeconds ?? 0) > 0 && (w.durationSeconds ?? 0) < 86_400))) ??
-    null;
+    windows.find(
+      (w) =>
+        w !== weekly &&
+        (/5h|five_hour|session/i.test(w.id) ||
+          ((w.durationSeconds ?? 0) > 0 && (w.durationSeconds ?? 0) < 86_400)),
+    ) ?? null;
 
   return { weekly, session };
 }
@@ -230,7 +262,7 @@ export function evaluateCodexFastDecision(input: {
     };
   }
 
-  const { weekly } = selectPoolWindows("codex", "", report.windows);
+  const { weekly } = selectPoolWindows("codex", "", report.windows, "codex");
   const usedPct = weekly ? resolveUsedPct(weekly) : null;
   const remainingPct = weekly ? resolveRemainingPct(weekly) : null;
   const resetMs = weekly ? parseFutureMs(weekly.resetsAt, nowMs) : null;
@@ -334,15 +366,45 @@ function isExcludedCandidate(
   });
 }
 
+function findActiveCooldown(
+  providerId: string,
+  cooldowns: readonly ProviderCooldownEntry[] | null | undefined,
+  nowMs: number,
+): { entry: ProviderCooldownEntry; remainingHours: number } | null {
+  if (!cooldowns || cooldowns.length === 0) return null;
+  for (const entry of cooldowns) {
+    if (entry.provider !== providerId) continue;
+    const untilMs = parseFutureMs(entry.untilIso, nowMs);
+    if (untilMs !== null) {
+      return { entry, remainingHours: (untilMs - nowMs) / 3_600_000 };
+    }
+  }
+  return null;
+}
+
 function evaluateCandidate(
   candidate: RouteCandidate,
   index: number,
   input: ResolveRouteInput,
+  metaMap: ReadonlyMap<string, ProviderRuntimeMeta>,
+  routeHasSubscriptionCandidate: boolean,
 ): CandidateEvaluation {
+  const meta = metaMap.get(candidate.provider) ?? null;
+  const baseFamily = resolveProviderBaseFamily(candidate.provider, metaMap);
+  const control = input.providerControls?.[candidate.provider];
+  const billingMode = resolveEffectiveBillingMode({
+    providerId: candidate.provider,
+    controlBillingMode: control?.billingMode,
+    meta,
+  });
+  const isMetered = billingMode === "metered";
+
   const base: CandidateEvaluation = {
     candidate,
     index,
     status: "usage_unknown",
+    baseFamily,
+    isMetered,
     weeklyUsedPct: null,
     weeklyRemainingPct: null,
     weeklyResetsAt: null,
@@ -359,6 +421,21 @@ function evaluateCandidate(
     return { ...base, status: "candidate_disabled", skipReason: "候选已停用" };
   }
 
+  if (control?.paused === true) {
+    return { ...base, status: "paused_globally", skipReason: "该账号已全局临时停用" };
+  }
+
+  const activeCooldown = findActiveCooldown(candidate.provider, input.cooldowns, input.nowMs);
+  if (activeCooldown) {
+    const rem = formatDurationCompact(activeCooldown.remainingHours);
+    return {
+      ...base,
+      status: "in_cooldown",
+      skipReason: `冷却中（剩 ${rem}）${activeCooldown.entry.reason ? ` · ${activeCooldown.entry.reason}` : ""}`,
+      quotaSummary: `冷却中 · 剩 ${rem}`,
+    };
+  }
+
   if (isExcludedCandidate(candidate, input.excludeCandidates)) {
     return { ...base, status: "excluded", skipReason: "当前限额来源，本次跳过" };
   }
@@ -372,9 +449,20 @@ function evaluateCandidate(
   }
 
   const report = input.reports.find((r) => r.sourceId === candidate.provider);
+  const authStatus = report?.authStatus ?? meta?.authStatus ?? "unknown";
+  if (authStatus === "unauthenticated") {
+    return {
+      ...base,
+      status: "unauthenticated",
+      skipReason: `账号 ${candidate.provider} 尚未登录`,
+      quotaSummary: "未登录",
+    };
+  }
+
   if (
     input.policy.excludeFreePlans &&
-    candidate.provider === "codex" &&
+    baseFamily === "codex" &&
+    !isMetered &&
     report &&
     isProtectedPaidCreditsReport(report)
   ) {
@@ -382,6 +470,24 @@ function evaluateCandidate(
       ...base,
       status: "protected_free_plan",
       skipReason: "检测到 Free 计划或付费 credits 账户，已隔离保护",
+    };
+  }
+
+  if (isMetered) {
+    const allowedAuto =
+      input.policy.exhaustionBehavior === "allow_fallback_tier" || !routeHasSubscriptionCandidate;
+    if (!allowedAuto) {
+      return {
+        ...base,
+        status: "metered_gated",
+        skipReason: "按量 API 未开启自动兜底（可在策略开启或本次手动指定）",
+        quotaSummary: "按量 API",
+      };
+    }
+    return {
+      ...base,
+      status: "healthy",
+      quotaSummary: "按量 API",
     };
   }
 
@@ -394,7 +500,12 @@ function evaluateCandidate(
     };
   }
 
-  const { weekly, session } = selectPoolWindows(candidate.provider, candidate.model, report.windows);
+  const { weekly, session } = selectPoolWindows(
+    candidate.provider,
+    candidate.model,
+    report.windows,
+    baseFamily,
+  );
   const weeklyUsedPct = weekly ? resolveUsedPct(weekly) : null;
   const weeklyRemainingPct = weekly ? resolveRemainingPct(weekly) : null;
   const weeklyResetMs = weekly ? parseFutureMs(weekly.resetsAt, input.nowMs) : null;
@@ -484,18 +595,24 @@ function buildWinner(
   reason: RouteReasonCode,
   reasonSummary: string,
   input: ResolveRouteInput,
+  metaMap: ReadonlyMap<string, ProviderRuntimeMeta>,
 ): ResolvedRouteWinner {
   const { candidate } = chosen;
   const mergedOptions: Record<string, unknown> = { ...(candidate.providerOptions ?? {}) };
   let codexFast: CodexFastDecision | null = null;
 
-  if (candidate.provider === "codex") {
-    const codexReport = input.reports.find((r) => r.sourceId === "codex");
+  if (isCodexFamily(candidate.provider, metaMap) && !chosen.isMetered) {
+    const codexReport = input.reports.find((r) => r.sourceId === candidate.provider);
+    const prevFastOn =
+      input.codexFastPrevStateByProvider &&
+      Object.hasOwn(input.codexFastPrevStateByProvider, candidate.provider)
+        ? input.codexFastPrevStateByProvider[candidate.provider]
+        : input.codexFastPrevState;
     codexFast = evaluateCodexFastDecision({
       policy: input.policy.codexFast,
       report: codexReport,
       nowMs: input.nowMs,
-      prevFastOn: input.codexFastPrevState,
+      prevFastOn,
     });
     if (input.policy.codexFast.enabled) {
       mergedOptions.service_tier = codexFast.serviceTier;
@@ -520,9 +637,22 @@ function buildWinner(
 function pickFromHealthy(
   healthy: CandidateEvaluation[],
   strategy: SmartRouteConfig["strategy"],
+  preferSameFamily?: ProviderBaseFamily | null,
 ): { chosen: CandidateEvaluation; reason: RouteReasonCode; summary: string } {
-  if (strategy === "priority" || healthy.length === 1) {
-    const chosen = healthy[0]!;
+  // Always prioritize non-metered subscriptions over metered API candidates in the same tier.
+  const subscriptions = healthy.filter((e) => !e.isMetered);
+  let pool = subscriptions.length > 0 ? subscriptions : healthy;
+
+  // During mid-session failover, prefer switching to another healthy account of the same provider family first.
+  if (preferSameFamily) {
+    const sameFamily = pool.filter((e) => e.baseFamily === preferSameFamily);
+    if (sameFamily.length > 0) {
+      pool = sameFamily;
+    }
+  }
+
+  if (strategy === "priority" || pool.length === 1) {
+    const chosen = pool[0]!;
     const reason: RouteReasonCode =
       chosen.candidate.tier === "primary"
         ? "primary_order"
@@ -538,7 +668,7 @@ function pickFromHealthy(
     return { chosen, reason, summary };
   }
 
-  const sorted = healthy.slice().sort((a, b) => {
+  const sorted = pool.slice().sort((a, b) => {
     if (a.isExpiring !== b.isExpiring) return a.isExpiring ? -1 : 1;
     const urgA = a.burnUrgency ?? -1;
     const urgB = b.burnUrgency ?? -1;
@@ -571,15 +701,32 @@ function pickFromHealthy(
 
 export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResult {
   const { route, policy } = input;
+  const metaMap =
+    input.providerMeta instanceof Map
+      ? input.providerMeta
+      : buildProviderMetaMap(input.providerMeta as readonly ProviderRuntimeMeta[] | undefined);
+
+  const routeHasSubscriptionCandidate = route.candidates.some((c) => {
+    if (c.enabled === false) return false;
+    const billing = resolveEffectiveBillingMode({
+      providerId: c.provider,
+      controlBillingMode: input.providerControls?.[c.provider]?.billingMode,
+      meta: metaMap.get(c.provider) ?? null,
+    });
+    return billing !== "metered";
+  });
+
   const evaluations = route.candidates.map((candidate, index) =>
-    evaluateCandidate(candidate, index, input),
+    evaluateCandidate(candidate, index, input, metaMap, routeHasSubscriptionCandidate),
   );
 
   const hasExhaustedOrExcludedSubscription = evaluations.some(
     (e) =>
+      !e.isMetered &&
       (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
       (e.status === "weekly_exhausted" ||
         e.status === "session_exhausted" ||
+        e.status === "in_cooldown" ||
         e.status === "excluded"),
   );
 
@@ -599,11 +746,15 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
 
     const healthy = tierEvals.filter((e) => e.status === "healthy");
     if (healthy.length > 0) {
-      const { chosen, reason, summary } = pickFromHealthy(healthy, route.strategy);
+      const { chosen, reason, summary } = pickFromHealthy(
+        healthy,
+        route.strategy,
+        input.preferSameFamily,
+      );
       return {
         ok: true,
         route,
-        winner: buildWinner(chosen, reason, summary, input),
+        winner: buildWinner(chosen, reason, summary, input, metaMap),
         evaluations,
         warning: null,
       };
@@ -613,7 +764,10 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
 
     const unknownAvailable = tierEvals.filter((e) => e.status === "usage_unknown");
     const exhaustedInTier = tierEvals.filter(
-      (e) => e.status === "weekly_exhausted" || e.status === "session_exhausted",
+      (e) =>
+        e.status === "weekly_exhausted" ||
+        e.status === "session_exhausted" ||
+        e.status === "in_cooldown",
     );
 
     if (unknownAvailable.length > 0 && exhaustedInTier.length === 0) {
@@ -626,6 +780,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
           "usage_unavailable",
           "配额读数暂不可用，按主顺位无延迟启动",
           input,
+          metaMap,
         ),
         evaluations,
         warning: null,
@@ -638,55 +793,62 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       (e) =>
         e.status === "weekly_exhausted" ||
         e.status === "session_exhausted" ||
+        e.status === "in_cooldown" ||
         e.status === "usage_unknown",
     );
     return {
       ok: false,
       route,
       error: hasAnyHostCandidate
-        ? `路由「${route.name}」所有可用订阅池均已达熔断阈值（≥${policy.weeklyCutoffPct}%）或 5h 耗尽`
+        ? `路由「${route.name}」所有可用订阅池均已达熔断阈值（≥${policy.weeklyCutoffPct}%）、5h 耗尽或冷却中`
         : `路由「${route.name}」在本机没有可用的候选引擎`,
       evaluations,
     };
   }
 
-  // Fail-open strictly within host-available non-free subscription candidates (primary -> secondary),
+  // Fail-open strictly within host-available non-free, unpaused, authenticated subscription candidates,
   // preferring unknown-usage subscription candidates over known-exhausted ones, and never
   // auto-escalating into metered fallback tier when a subscription candidate exists on this host.
   const subscriptionFailOpen =
     evaluations.find(
       (e) =>
+        !e.isMetered &&
         (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
         e.status === "usage_unknown",
     ) ??
     evaluations.find(
       (e) =>
+        !e.isMetered &&
         (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
-        (e.status === "weekly_exhausted" || e.status === "session_exhausted"),
+        (e.status === "weekly_exhausted" ||
+          e.status === "session_exhausted" ||
+          e.status === "in_cooldown"),
     );
   const anyFailOpen =
     subscriptionFailOpen ??
     evaluations.find(
       (e) =>
-        e.status === "weekly_exhausted" ||
-        e.status === "session_exhausted" ||
-        e.status === "usage_unknown",
+        !e.isMetered &&
+        (e.status === "weekly_exhausted" ||
+          e.status === "session_exhausted" ||
+          e.status === "in_cooldown" ||
+          e.status === "usage_unknown"),
     );
 
   if (!anyFailOpen) {
     return {
       ok: false,
       route,
-      error: `路由「${route.name}」在本机没有任何可用的候选引擎（请检查本机启用的 Provider）`,
+      error: `路由「${route.name}」在本机没有任何可用的候选引擎（请检查本机启用的 Provider 或账号停用/登录状态）`,
       evaluations,
     };
   }
 
-  const warning = `所有订阅池均已达 ${policy.weeklyCutoffPct}% 熔断或 5h 耗尽，已按主顺位降级启动（未切入按量付费 API）`;
+  const warning = `所有订阅池均已达 ${policy.weeklyCutoffPct}% 熔断、5h 耗尽或冷却中，已按主顺位降级启动（未切入按量付费 API）`;
   return {
     ok: true,
     route,
-    winner: buildWinner(anyFailOpen, "fail_open_exhausted", warning, input),
+    winner: buildWinner(anyFailOpen, "fail_open_exhausted", warning, input, metaMap),
     evaluations,
     warning,
   };

@@ -1,5 +1,7 @@
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
+import { isCodexFamily } from "../shared/provider-family";
+import { evaluateCodexFastDecision } from "../shared/routing-engine";
 import type { RouterPreviewOutput } from "../shared/rpc";
 import type { SmartRouterConfig } from "../shared/settings";
 import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
@@ -42,8 +44,22 @@ function ReportBlock({
   const { colors } = theme;
   const type = typeScale(theme);
   const label = providerLabel(data.providers, report.sourceId);
-  const isolated = config.policy.excludeFreePlans && isProtectedPaidCreditsReport(report);
-  const codexFast = report.sourceId === "codex" ? data.codexFast : null;
+  const isolated =
+    config.policy.excludeFreePlans &&
+    isCodexFamily(report.sourceId, data.providerProfiles) &&
+    isProtectedPaidCreditsReport(report);
+  const codexFast =
+    !isolated &&
+    report.status === "available" &&
+    isCodexFamily(report.sourceId, data.providerProfiles)
+      ? report.sourceId === "codex" && data.codexFast
+        ? data.codexFast
+        : evaluateCodexFastDecision({
+            policy: config.policy.codexFast,
+            report,
+            nowMs,
+          })
+      : null;
   const windows = report.windows.filter((quotaWindow) => windowUsedPct(quotaWindow) !== null);
 
   return (
@@ -53,10 +69,15 @@ function ReportBlock({
         <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600", flexShrink: 1 }}>
           {label}
         </Text>
+        {report.accountLabel ? (
+          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: type.caption, flexShrink: 2 }}>
+            {report.accountLabel}
+          </Text>
+        ) : null}
         {report.planLabel ? <Badge theme={theme} label={report.planLabel} /> : null}
         {report.status !== "available" ? (
           <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, marginLeft: "auto" }}>
-            暂时读不到配额
+            {report.authStatus === "unauthenticated" ? "尚未登录" : "暂时读不到配额"}
           </Text>
         ) : null}
       </View>

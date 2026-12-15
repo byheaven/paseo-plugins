@@ -42,10 +42,12 @@ import {
   parseLastErrorMetadata,
   parseRouteProvenance,
 } from "../shared/route-metadata";
+import { isCodexFamily, resolveProviderBaseFamily } from "../shared/provider-family";
 import { resolveSmartRoute } from "../shared/routing-engine";
 import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { deliverPromptToOwningBot } from "./bot-handoff";
+import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import type { FailureReporter } from "./failure-reporter";
 import { resolveLegacyAskInboxDataDir, resolvePluginDataDir } from "./paths";
@@ -168,6 +170,7 @@ export interface AutoResumeCoordinatorDeps {
   now?: () => number;
   getConfig?: () => SmartRouterConfig;
   usageCache?: SmartRouterUsageCache;
+  cooldownStore?: CooldownStore;
   decisionLog?: DecisionLogStore;
   probeUsage?: (paseo: Paseo, options?: { forceRefresh?: boolean }) => Promise<NormalizedUsageReport[]>;
   handoffToBot?: (
@@ -634,10 +637,18 @@ export class AutoResumeCoordinator {
     const hostProviders = this.deps?.usageCache
       ? await this.deps.usageCache.getHostProviders(params.paseo)
       : { availableProviders: new Set<string>(), disabledProviders: new Set<string>(), catalog: [] };
-    const prevFastOn = this.deps?.usageCache
-      ? await this.deps.usageCache.getCodexFastPrevState()
-      : undefined;
+    const [providerMeta, prevFastOn, prevFastOnByProvider, cooldowns] = await Promise.all([
+      this.deps?.usageCache ? this.deps.usageCache.getProviderMeta() : Promise.resolve([]),
+      this.deps?.usageCache ? this.deps.usageCache.getCodexFastPrevState() : Promise.resolve(undefined),
+      this.deps?.usageCache
+        ? this.deps.usageCache.getCodexFastPrevStateByProvider()
+        : Promise.resolve({}),
+      this.deps?.cooldownStore
+        ? this.deps.cooldownStore.listActive(params.nowMs)
+        : Promise.resolve([]),
+    ]);
 
+    const sourceFamily = resolveProviderBaseFamily(params.snapshot.provider, providerMeta);
     const resolved = resolveSmartRoute({
       route,
       policy: config.policy,
@@ -645,8 +656,13 @@ export class AutoResumeCoordinator {
       availableProviders:
         hostProviders.availableProviders.size > 0 ? hostProviders.availableProviders : null,
       disabledProviders: hostProviders.disabledProviders,
+      providerControls: config.providerControls,
+      providerMeta,
+      cooldowns,
+      preferSameFamily: sourceFamily !== "other" ? sourceFamily : null,
       nowMs: params.nowMs,
       codexFastPrevState: prevFastOn,
+      codexFastPrevStateByProvider: prevFastOnByProvider,
       excludeCandidates,
       requireHealthy: true,
     });
@@ -682,8 +698,12 @@ export class AutoResumeCoordinator {
       return { switched: false };
     }
 
-    if (winner.codexFast && winner.provider === "codex" && config.policy.codexFast.enabled) {
-      void this.deps?.usageCache?.setCodexFastState(winner.codexFast.fastOn);
+    if (
+      winner.codexFast &&
+      isCodexFamily(winner.provider, providerMeta) &&
+      config.policy.codexFast.enabled
+    ) {
+      void this.deps?.usageCache?.setCodexFastState(winner.codexFast.fastOn, winner.provider);
     }
 
     // Preserve creation-time provenance fields immutably; append failover event to switches.
@@ -953,6 +973,30 @@ export class AutoResumeCoordinator {
           : readiness.status === "exhausted"
             ? Number.POSITIVE_INFINITY
             : 0;
+
+      // Record runtime auto-cooldown on the exhausted slot so new sessions & sibling failovers
+      // immediately bypass this account until reset (capped at 6h; live quota handles weekly cutoffs).
+      if (
+        this.deps?.cooldownStore &&
+        (readiness.status === "exhausted" || (resetAtMs !== null && !detected.transient))
+      ) {
+        const maxAutoCooldownMs = 6 * 3_600_000;
+        const untilMs =
+          resetAtMs !== null && resetAtMs > nowMs
+            ? Math.min(resetAtMs, nowMs + maxAutoCooldownMs)
+            : nowMs + 30 * 60_000;
+        await this.deps.cooldownStore
+          .setCooldown({
+            provider: snapshot.provider,
+            untilMs,
+            reason:
+              readiness.status === "exhausted"
+                ? `${readiness.windowLabel} 已用满`
+                : detected.message.slice(0, 140),
+            nowMs,
+          })
+          .catch(() => {});
+      }
 
       // Routed session mid-session automatic failover when wait >= threshold (default 30m)
       // and another healthy subscription candidate exists in the same route.

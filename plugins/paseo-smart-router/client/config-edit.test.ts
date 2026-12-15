@@ -33,7 +33,7 @@ describe("parseConfigImport", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.config).toEqual(config);
-    expect(result.replaced).toEqual(["路由", "路由策略", "会话恢复", "Bot 接管"]);
+    expect(result.replaced).toEqual(["路由", "路由策略", "会话恢复", "Bot 接管", "账号控制", "多机集群"]);
     expect(result.routeCount).toBe(2);
     expect(result.candidateCount).toBe(2);
   });

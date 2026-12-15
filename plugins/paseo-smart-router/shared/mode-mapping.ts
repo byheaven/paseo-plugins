@@ -1,3 +1,8 @@
+import {
+  resolveProviderBaseFamily,
+  type ProviderBaseFamily,
+  type ProviderRuntimeMeta,
+} from "./provider-family";
 import { isAntigravityProvider } from "./usage-types";
 
 export const SMART_ROUTER_DEFAULT_MODE_ID = "full-access";
@@ -81,10 +86,16 @@ function hasMode(
 
 function resolveUnattendedMode(
   targetProvider: string,
+  baseFamily: ProviderBaseFamily,
   candidateModeId: string | null | undefined,
   providerModes: readonly ProviderModeEntryLike[] | undefined,
 ): string | undefined {
-  if (isAntigravityProvider(targetProvider)) return "full-access";
+  if (baseFamily === "better-paseo-antigravity" || isAntigravityProvider(targetProvider)) {
+    return "full-access";
+  }
+  if (Object.hasOwn(UNATTENDED_MODE_BY_PROVIDER, baseFamily)) {
+    return UNATTENDED_MODE_BY_PROVIDER[baseFamily];
+  }
   if (Object.hasOwn(UNATTENDED_MODE_BY_PROVIDER, targetProvider)) {
     return UNATTENDED_MODE_BY_PROVIDER[targetProvider];
   }
@@ -100,36 +111,42 @@ export function resolveNativeModeForProvider(input: {
   targetProvider: string;
   candidateModeId?: string | null;
   providerModes?: readonly ProviderModeEntryLike[];
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
 }): ResolvedNativeMode {
-  const { targetProvider, providerModes } = input;
+  const { targetProvider, providerModes, providerMeta } = input;
+  const baseFamily = resolveProviderBaseFamily(targetProvider, providerMeta);
   const requested = input.requestedModeId?.trim() || "";
   const candidateMode = input.candidateModeId?.trim() || null;
 
   // Legacy `auto` or omitted mode preserves candidate default, falling back to unattended access.
   if (!requested || requested === "auto") {
-    if (targetProvider === "pi") return { modeId: undefined };
+    if (baseFamily === "pi") return { modeId: undefined };
     return {
-      modeId: candidateMode ?? resolveUnattendedMode(targetProvider, candidateMode, providerModes),
+      modeId:
+        candidateMode ??
+        resolveUnattendedMode(targetProvider, baseFamily, candidateMode, providerModes),
     };
   }
 
   if (requested === "full-access") {
     return {
-      modeId: resolveUnattendedMode(targetProvider, candidateMode, providerModes),
+      modeId: resolveUnattendedMode(targetProvider, baseFamily, candidateMode, providerModes),
     };
   }
 
   if (requested === "accept-edits") {
-    if (targetProvider === "claude") return { modeId: "acceptEdits" };
-    if (isAntigravityProvider(targetProvider)) return { modeId: "accept-edits" };
-    if (targetProvider === "codex") {
+    if (baseFamily === "claude") return { modeId: "acceptEdits" };
+    if (baseFamily === "better-paseo-antigravity" || isAntigravityProvider(targetProvider)) {
+      return { modeId: "accept-edits" };
+    }
+    if (baseFamily === "codex") {
       if (providerModes && providerModes.length > 0 && !hasMode(providerModes, "auto-review")) {
         return { modeId: "auto" };
       }
       return { modeId: "auto-review" };
     }
-    if (targetProvider === "omp") return { modeId: "write" };
-    if (targetProvider === "pi") return { modeId: undefined };
+    if (baseFamily === "omp") return { modeId: "write" };
+    if (baseFamily === "pi") return { modeId: undefined };
     if (hasMode(providerModes, "accept-edits")) return { modeId: "accept-edits" };
     if (hasMode(providerModes, "acceptEdits")) return { modeId: "acceptEdits" };
     if (hasMode(providerModes, "default")) return { modeId: "default" };
@@ -137,11 +154,13 @@ export function resolveNativeModeForProvider(input: {
   }
 
   if (requested === "default") {
-    if (targetProvider === "claude") return { modeId: "default" };
-    if (isAntigravityProvider(targetProvider)) return { modeId: "default" };
-    if (targetProvider === "codex") return { modeId: "auto" };
-    if (targetProvider === "omp") return { modeId: "ask" };
-    if (targetProvider === "pi") return { modeId: undefined };
+    if (baseFamily === "claude") return { modeId: "default" };
+    if (baseFamily === "better-paseo-antigravity" || isAntigravityProvider(targetProvider)) {
+      return { modeId: "default" };
+    }
+    if (baseFamily === "codex") return { modeId: "auto" };
+    if (baseFamily === "omp") return { modeId: "ask" };
+    if (baseFamily === "pi") return { modeId: undefined };
     if (!providerModes || providerModes.length === 0 || hasMode(providerModes, "default")) {
       return { modeId: "default" };
     }
@@ -149,24 +168,28 @@ export function resolveNativeModeForProvider(input: {
   }
 
   if (requested === "plan") {
-    if (targetProvider === "claude") return { modeId: "plan" };
-    if (isAntigravityProvider(targetProvider)) return { modeId: "plan" };
-    if (targetProvider === "codex") {
+    if (baseFamily === "claude") return { modeId: "plan" };
+    if (baseFamily === "better-paseo-antigravity" || isAntigravityProvider(targetProvider)) {
+      return { modeId: "plan" };
+    }
+    if (baseFamily === "codex") {
       return { modeId: "auto", extraProviderOptions: { plan_mode: true } };
     }
-    if (targetProvider === "omp") return { modeId: "ask" };
-    if (targetProvider === "pi") return { modeId: undefined };
+    if (baseFamily === "omp") return { modeId: "ask" };
+    if (baseFamily === "pi") return { modeId: undefined };
     if (hasMode(providerModes, "plan")) return { modeId: "plan" };
     if (hasMode(providerModes, "default")) return { modeId: "default" };
     return { modeId: undefined };
   }
 
   // Non-standard explicit mode: pass through if target supports it or catalog is unknown.
-  if (targetProvider === "pi") return { modeId: undefined };
+  if (baseFamily === "pi") return { modeId: undefined };
   if (!providerModes || providerModes.length === 0 || hasMode(providerModes, requested)) {
     return { modeId: requested };
   }
   return {
-    modeId: candidateMode ?? resolveUnattendedMode(targetProvider, candidateMode, providerModes),
+    modeId:
+      candidateMode ??
+      resolveUnattendedMode(targetProvider, baseFamily, candidateMode, providerModes),
   };
 }

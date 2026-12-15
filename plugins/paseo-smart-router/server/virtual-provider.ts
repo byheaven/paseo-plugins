@@ -10,6 +10,11 @@ import {
   type ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { SMART_ROUTER_DEFAULT_MODE_ID, SMART_ROUTER_MODES } from "../shared/mode-mapping";
+import {
+  isCodexFamily,
+  type ProviderCooldownEntry,
+  type ProviderRuntimeMeta,
+} from "../shared/provider-family";
 import { shortProviderName } from "../shared/route-metadata";
 import { resolveSmartRoute } from "../shared/routing-engine";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
@@ -19,6 +24,7 @@ import {
   buildRouteThinkingOptions,
 } from "../shared/thinking-mapping";
 import type { NormalizedUsageReport } from "../shared/usage-types";
+import type { CooldownStore } from "./cooldown-store";
 import type { HostProvidersState, SmartRouterUsageCache } from "./usage-cache";
 
 const SUPPORTED_CAPABILITIES = ["prompt.message", "session.configure"] as const;
@@ -27,7 +33,10 @@ export interface SmartRouterCatalogInput {
   config: SmartRouterConfig;
   reports: readonly NormalizedUsageReport[];
   hostProviders: HostProvidersState;
+  providerMeta?: readonly ProviderRuntimeMeta[];
+  cooldowns?: readonly ProviderCooldownEntry[];
   codexFastPrevState?: boolean;
+  codexFastPrevStateByProvider?: Readonly<Record<string, boolean>>;
   nowMs: number;
 }
 
@@ -95,7 +104,16 @@ interface RouteCatalogSnapshot {
 }
 
 function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalogSnapshot[] {
-  const { config, reports, hostProviders, codexFastPrevState, nowMs } = input;
+  const {
+    config,
+    reports,
+    hostProviders,
+    providerMeta,
+    cooldowns,
+    codexFastPrevState,
+    codexFastPrevStateByProvider,
+    nowMs,
+  } = input;
   const availableProviders =
     hostProviders.availableProviders.size > 0 ? hostProviders.availableProviders : null;
 
@@ -106,8 +124,12 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
       reports,
       availableProviders,
       disabledProviders: hostProviders.disabledProviders,
+      providerControls: config.providerControls,
+      providerMeta,
+      cooldowns,
       nowMs,
       codexFastPrevState,
+      codexFastPrevStateByProvider,
     });
 
     const winnerThinking = resolved.ok ? resolved.winner.thinkingOptionId : null;
@@ -132,7 +154,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
           ? winner.providerOptions.service_tier
           : null;
       const fastTag =
-        winner.provider === "codex" && serviceTier
+        isCodexFamily(winner.provider, providerMeta) && serviceTier
           ? serviceTier === config.policy.codexFast.fastValue
             ? "Fast"
             : "标准"
@@ -226,9 +248,18 @@ export function buildSmartRouterCatalog(input: SmartRouterCatalogInput): Provide
 
 export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInput): string {
   const snapshots = buildRouteCatalogSnapshots(input);
+  const pausedProviders = Object.entries(input.config.providerControls)
+    .filter(([, ctrl]) => ctrl.paused)
+    .map(([id]) => id)
+    .sort();
+  const activeCooldowns = (input.cooldowns ?? [])
+    .map((c) => `${c.provider}:${c.untilIso}`)
+    .sort();
   const payload = {
     modes: SMART_ROUTER_MODES.map((m) => m.id),
     defaultMode: SMART_ROUTER_DEFAULT_MODE_ID,
+    pausedProviders,
+    activeCooldowns,
     routes: snapshots.map((s) => s.signaturePart),
   };
   return createHash("sha1").update(JSON.stringify(payload)).digest("hex").slice(0, 12);
@@ -237,19 +268,26 @@ export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInpu
 export function createSmartRouterProvider(params: {
   getConfig: () => SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
+  cooldownStore?: CooldownStore;
   now?: () => number;
   onCatalogServed?: (signature: string) => void;
 }): ProviderRegistration {
-  const { getConfig, usageCache, onCatalogServed } = params;
+  const { getConfig, usageCache, cooldownStore, onCatalogServed } = params;
   const now = params.now ?? Date.now;
 
-  const snapshotInput = (): SmartRouterCatalogInput => ({
-    config: getConfig(),
-    reports: usageCache.peekReports(),
-    hostProviders: usageCache.peekHostProviders(),
-    codexFastPrevState: usageCache.peekCodexFastPrevState(),
-    nowMs: now(),
-  });
+  const snapshotInput = (): SmartRouterCatalogInput => {
+    const nowMs = now();
+    return {
+      config: getConfig(),
+      reports: usageCache.peekReports(),
+      hostProviders: usageCache.peekHostProviders(),
+      providerMeta: usageCache.peekProviderMeta(),
+      cooldowns: cooldownStore?.peekActive(nowMs) ?? [],
+      codexFastPrevState: usageCache.peekCodexFastPrevState(),
+      codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
+      nowMs,
+    };
+  };
 
   return {
     id: SMART_ROUTER_PROVIDER_ID,

@@ -1,7 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { resolvePaseoHome } from "./paths";
+import { resolveLocalDaemonTarget } from "./host-rpc";
 
 export interface ProviderSwitchParams {
   agentId: string;
@@ -16,35 +14,6 @@ export interface ProviderSwitchParams {
 }
 
 const SWITCH_TIMEOUT_MS = 20_000;
-
-async function resolveLocalDaemonTarget(): Promise<{ wsUrl: string; credential: string }> {
-  const home = resolvePaseoHome();
-  const [rawCred, rawConfig] = await Promise.all([
-    readFile(join(home, "local-credential"), "utf8"),
-    readFile(join(home, "config.json"), "utf8").catch(() => "{}"),
-  ]);
-  const credential = rawCred.trim();
-  if (!credential) {
-    throw new Error("Local daemon credential missing");
-  }
-
-  let endpoint = "127.0.0.1:6767";
-  try {
-    const parsed = JSON.parse(rawConfig) as { daemon?: { listen?: unknown } };
-    const listen = typeof parsed.daemon?.listen === "string" ? parsed.daemon.listen : "";
-    const parts = listen
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const loopback = parts.find((p) => p.startsWith("127.0.0.1:") || p.startsWith("localhost:"));
-    if (loopback) endpoint = loopback;
-    else if (parts[0]) endpoint = parts[0];
-  } catch {
-  }
-
-  const wsUrl = /^wss?:\/\//i.test(endpoint) ? endpoint : `ws://${endpoint}/ws`;
-  return { wsUrl, credential };
-}
 
 function buildSwitchMessage(params: ProviderSwitchParams, requestId: string): Record<string, unknown> {
   return {

@@ -2,6 +2,12 @@ import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { resolveNativeModeForProvider } from "../shared/mode-mapping";
 import {
+  buildProviderMetaMap,
+  isCodexFamily,
+  resolveEffectiveBillingMode,
+  type ProviderRuntimeMeta,
+} from "../shared/provider-family";
+import {
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   isDraftOverrideEligibleStatus,
@@ -27,6 +33,7 @@ import {
   resolveEffectiveThinkingOption,
 } from "../shared/thinking-mapping";
 import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
+import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
@@ -55,10 +62,22 @@ function resolveDraftOverrideWinner(params: {
   evaluations: readonly CandidateEvaluation[];
   config: SmartRouterConfig;
   reports: readonly NormalizedUsageReport[];
+  providerMeta: readonly ProviderRuntimeMeta[];
   nowMs: number;
   prevFastOn: boolean | undefined;
+  prevFastOnByProvider?: Readonly<Record<string, boolean>>;
 }): ResolvedRouteWinner | null {
-  const { override, route, evaluations, config, reports, nowMs, prevFastOn } = params;
+  const {
+    override,
+    route,
+    evaluations,
+    config,
+    reports,
+    providerMeta,
+    nowMs,
+    prevFastOn,
+    prevFastOnByProvider,
+  } = params;
   if (!override) return null;
   if (override.routeId.toLowerCase() !== route.id.toLowerCase()) return null;
 
@@ -88,13 +107,23 @@ function resolveDraftOverrideWinner(params: {
   const { candidate } = matched;
   const mergedOptions: Record<string, unknown> = { ...(candidate.providerOptions ?? {}) };
   let codexFast: CodexFastDecision | null = null;
-  if (candidate.provider === "codex") {
-    const codexReport = reports.find((r) => r.sourceId === "codex");
+  const metaMap = buildProviderMetaMap(providerMeta);
+  const billingMode = resolveEffectiveBillingMode({
+    providerId: candidate.provider,
+    controlBillingMode: config.providerControls[candidate.provider]?.billingMode,
+    meta: metaMap.get(candidate.provider) ?? null,
+  });
+  if (isCodexFamily(candidate.provider, metaMap) && billingMode !== "metered") {
+    const codexReport = reports.find((r) => r.sourceId === candidate.provider);
+    const providerPrevFast =
+      prevFastOnByProvider && Object.hasOwn(prevFastOnByProvider, candidate.provider)
+        ? prevFastOnByProvider[candidate.provider]
+        : prevFastOn;
     codexFast = evaluateCodexFastDecision({
       policy: config.policy.codexFast,
       report: codexReport,
       nowMs,
-      prevFastOn,
+      prevFastOn: providerPrevFast,
     });
     if (config.policy.codexFast.enabled) {
       mergedOptions.service_tier = codexFast.serviceTier;
@@ -124,6 +153,7 @@ export async function handleAgentCreateBefore(
     getConfig: () => SmartRouterConfig;
     usageCache: SmartRouterUsageCache;
     decisionLog: DecisionLogStore;
+    cooldownStore?: CooldownStore;
     now?: () => number;
   },
 ): Promise<AgentCreateResult> {
@@ -141,11 +171,15 @@ export async function handleAgentCreateBefore(
     );
   }
 
-  const [reports, hostProviders, prevFastOn] = await Promise.all([
-    context.usageCache.getUsageForCreateHook(context.paseo),
-    context.usageCache.getHostProviders(context.paseo),
-    context.usageCache.getCodexFastPrevState(),
-  ]);
+  const [reports, hostProviders, providerMeta, prevFastOn, prevFastOnByProvider, cooldowns] =
+    await Promise.all([
+      context.usageCache.getUsageForCreateHook(context.paseo),
+      context.usageCache.getHostProviders(context.paseo),
+      context.usageCache.getProviderMeta(),
+      context.usageCache.getCodexFastPrevState(),
+      context.usageCache.getCodexFastPrevStateByProvider(),
+      context.cooldownStore ? context.cooldownStore.listActive(nowMs) : Promise.resolve([]),
+    ]);
 
   const resolved = resolveSmartRoute({
     route,
@@ -154,8 +188,12 @@ export async function handleAgentCreateBefore(
     availableProviders:
       hostProviders.availableProviders.size > 0 ? hostProviders.availableProviders : null,
     disabledProviders: hostProviders.disabledProviders,
+    providerControls: config.providerControls,
+    providerMeta,
+    cooldowns,
     nowMs,
     codexFastPrevState: prevFastOn,
+    codexFastPrevStateByProvider: prevFastOnByProvider,
   });
 
   const draftOverride = parseDraftRouteOverride(
@@ -167,8 +205,10 @@ export async function handleAgentCreateBefore(
     evaluations: resolved.evaluations,
     config,
     reports,
+    providerMeta,
     nowMs,
     prevFastOn,
+    prevFastOnByProvider,
   });
 
   if (!manualWinner && !resolved.ok) {
@@ -176,8 +216,12 @@ export async function handleAgentCreateBefore(
   }
 
   const winner = manualWinner ?? (resolved.ok ? resolved.winner : null)!;
-  if (winner.codexFast && winner.provider === "codex" && config.policy.codexFast.enabled) {
-    void context.usageCache.setCodexFastState(winner.codexFast.fastOn);
+  if (
+    winner.codexFast &&
+    isCodexFamily(winner.provider, providerMeta) &&
+    config.policy.codexFast.enabled
+  ) {
+    void context.usageCache.setCodexFastState(winner.codexFast.fastOn, winner.provider);
   }
 
   const targetProviderCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
@@ -186,6 +230,7 @@ export async function handleAgentCreateBefore(
     targetProvider: winner.provider,
     candidateModeId: winner.modeId,
     providerModes: targetProviderCatalog?.modes,
+    providerMeta,
   });
 
   const supportedThinkingIds = lookupModelThinkingOptionIds(
@@ -290,14 +335,26 @@ export async function buildRouterPreview(params: {
   config: SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
   decisionLog: DecisionLogStore;
+  cooldownStore?: CooldownStore;
   refreshUsage?: boolean;
   now?: () => number;
 }): Promise<RouterPreviewOutput> {
   const nowMs = params.now ? params.now() : Date.now();
-  const [reports, hostProviders, prevFastOn, recentDecisions] = await Promise.all([
+  const [
+    reports,
+    hostProviders,
+    providerMeta,
+    prevFastOn,
+    prevFastOnByProvider,
+    cooldowns,
+    recentDecisions,
+  ] = await Promise.all([
     params.usageCache.refreshUsage(params.paseo, { forceRefresh: params.refreshUsage === true }),
     params.usageCache.getHostProviders(params.paseo),
+    params.usageCache.getProviderMeta(params.refreshUsage === true),
     params.usageCache.getCodexFastPrevState(),
+    params.usageCache.getCodexFastPrevStateByProvider(),
+    params.cooldownStore ? params.cooldownStore.listActive(nowMs) : Promise.resolve([]),
     params.decisionLog.list(30),
   ]);
 
@@ -311,8 +368,12 @@ export async function buildRouterPreview(params: {
       reports,
       availableProviders: availableSet,
       disabledProviders: hostProviders.disabledProviders,
+      providerControls: params.config.providerControls,
+      providerMeta,
+      cooldowns,
       nowMs,
       codexFastPrevState: prevFastOn,
+      codexFastPrevStateByProvider: prevFastOnByProvider,
     });
 
     const candidates = resolved.evaluations.map((e) => ({
@@ -375,19 +436,35 @@ export async function buildRouterPreview(params: {
     };
   });
 
-  const codexReport = reports.find((r) => r.sourceId === "codex");
-  const codexEligible =
-    codexReport &&
-    codexReport.status === "available" &&
-    !hostProviders.disabledProviders.has("codex") &&
-    !(params.config.policy.excludeFreePlans && isProtectedPaidCreditsReport(codexReport));
-  const codexFast = codexEligible
+  const metaMap = buildProviderMetaMap(providerMeta);
+  const codexCandidates = reports
+    .filter((r) => {
+      if (r.status !== "available") return false;
+      if (!isCodexFamily(r.sourceId, metaMap)) return false;
+      if (hostProviders.disabledProviders.has(r.sourceId)) return false;
+      if (params.config.providerControls[r.sourceId]?.paused) return false;
+      const billing = resolveEffectiveBillingMode({
+        providerId: r.sourceId,
+        controlBillingMode: params.config.providerControls[r.sourceId]?.billingMode,
+        meta: metaMap.get(r.sourceId) ?? null,
+      });
+      if (billing === "metered") return false;
+      if (params.config.policy.excludeFreePlans && isProtectedPaidCreditsReport(r)) return false;
+      return true;
+    })
+    .sort((a, b) => (a.sourceId === "codex" ? -1 : b.sourceId === "codex" ? 1 : 0));
+
+  const codexReport = codexCandidates[0];
+  const codexFast = codexReport
     ? (() => {
+        const providerPrevFast = Object.hasOwn(prevFastOnByProvider, codexReport.sourceId)
+          ? prevFastOnByProvider[codexReport.sourceId]
+          : prevFastOn;
         const d = evaluateCodexFastDecision({
           policy: params.config.policy.codexFast,
           report: codexReport,
           nowMs,
-          prevFastOn,
+          prevFastOn: providerPrevFast,
         });
         return {
           fastOn: d.fastOn,
@@ -406,6 +483,8 @@ export async function buildRouterPreview(params: {
     routes,
     usage: reports,
     providers: hostProviders.catalog,
+    providerProfiles: providerMeta,
+    cooldowns,
     recentDecisions,
     codexFast,
   };

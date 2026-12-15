@@ -1,0 +1,188 @@
+import {
+  useNewWorkspace,
+  useRpc,
+  type PluginNewWorkspaceItemProps,
+} from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import type { HostHealthSnapshot } from "../shared/cluster";
+import { clusterStatusRpc } from "../shared/rpc";
+import { CLUSTER_STATUS_QUERY_KEY } from "./cluster-section";
+import { clusterHostBadge } from "./format";
+import { tint, toneColor, typeScale } from "./theme";
+
+function formatCompactHostStatus(host: HostHealthSnapshot): string {
+  if (host.state === "offline") return "离线";
+  if (host.state === "busy_process") return "繁忙中";
+  if (host.state === "resource_pressure") {
+    return typeof host.cpuBusyPct === "number" ? `负载 ${host.cpuBusyPct}%` : "负载偏高";
+  }
+  const parts: string[] = [];
+  if (typeof host.cpuBusyPct === "number") parts.push(`${host.cpuBusyPct}%`);
+  if (typeof host.availableMemoryGiB === "number") parts.push(`${Math.round(host.availableMemoryGiB)}G`);
+  if (typeof host.runningAgents === "number") {
+    parts.push(`${host.runningAgents}/${host.maxRunningAgents}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : "可用";
+}
+
+export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) {
+  const { colors } = theme;
+  const type = typeScale(theme);
+  const newWorkspace = useNewWorkspace();
+  const fetchClusterStatus = useRpc(clusterStatusRpc);
+  const queryClient = useQueryClient();
+  const [refreshing, setRefreshing] = useState(false);
+
+  const query = useQuery({
+    queryKey: CLUSTER_STATUS_QUERY_KEY,
+    queryFn: () => fetchClusterStatus({ refresh: false }),
+    staleTime: 20_000,
+    refetchOnWindowFocus: false,
+  });
+
+  const data = query.data;
+  if (!data || data.hosts.length === 0) return null;
+
+  // Stay completely silent for single-host users when the local host is ready.
+  if (data.hosts.length === 1 && data.hosts[0]?.state === "ready") {
+    return null;
+  }
+
+  const selectedHost = data.hosts.find((h) => h.serverId === newWorkspace.host.id) ?? null;
+  const heavyRec = data.recommendations.heavyNonClaude;
+  const recommendedHost = heavyRec.recommendedServerId
+    ? data.hosts.find((h) => h.serverId === heavyRec.recommendedServerId) ?? null
+    : null;
+
+  let hintText: string | null = null;
+  let hintTone: "muted" | "warning" | "success" = "muted";
+
+  if (selectedHost && (selectedHost.state === "busy_process" || selectedHost.state === "resource_pressure")) {
+    const alternative =
+      recommendedHost && recommendedHost.serverId !== selectedHost.serverId
+        ? `，建议改选 ${recommendedHost.label}`
+        : "";
+    hintText = `当前所选 ${selectedHost.label} ${selectedHost.reason}${alternative}`;
+    hintTone = "warning";
+  } else if (
+    recommendedHost &&
+    recommendedHost.serverId !== newWorkspace.host.id &&
+    recommendedHost.preferredForHeavy &&
+    recommendedHost.state === "ready"
+  ) {
+    const mem =
+      typeof recommendedHost.availableMemoryGiB === "number"
+        ? `（可用内存 ${Math.round(recommendedHost.availableMemoryGiB)} GiB）`
+        : "";
+    hintText = `非 Claude 重型构建或模拟器任务可在上方切换至 ${recommendedHost.label}${mem}`;
+    hintTone = "muted";
+  } else if (selectedHost?.preferredForHeavy && selectedHost.state === "ready") {
+    hintText = `${selectedHost.label} 当前空闲可用（Claude Code 任务请切回主交互机）`;
+    hintTone = "success";
+  }
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      const fresh = await fetchClusterStatus({ refresh: true });
+      queryClient.setQueryData(CLUSTER_STATUS_QUERY_KEY, fresh);
+    } catch {
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  return (
+    <View
+      style={{
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+        gap: 7,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1 }}>
+          <Icon name="Server" size={13} color={colors.foregroundMuted} />
+          {data.hosts.map((host) => {
+            const isSelected = host.serverId === newWorkspace.host.id;
+            const badge = clusterHostBadge(host.state);
+            const dotColor = toneColor(colors, badge.tone);
+            return (
+              <View
+                key={host.serverId}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 7,
+                  paddingVertical: 3,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: isSelected ? colors.accent : colors.border,
+                  backgroundColor: isSelected
+                    ? tint(colors.accent, 0.1, colors.surface0)
+                    : colors.surface0,
+                }}
+              >
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 3,
+                    backgroundColor: dotColor,
+                  }}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foreground,
+                    fontSize: type.caption,
+                    fontWeight: isSelected ? "600" : "500",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {`${host.label} · ${formatCompactHostStatus(host)}`}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="刷新集群负载"
+          disabled={refreshing}
+          hitSlop={6}
+          onPress={() => void handleRefresh()}
+          style={({ pressed }) => ({ opacity: pressed || refreshing ? 0.5 : 0.85, padding: 2 })}
+        >
+          <Icon name="RotateCw" size={13} color={colors.foregroundMuted} />
+        </Pressable>
+      </View>
+
+      {hintText ? (
+        <Text
+          style={{
+            color:
+              hintTone === "warning"
+                ? colors.statusWarning
+                : hintTone === "success"
+                  ? colors.statusSuccess
+                  : colors.foregroundMuted,
+            fontSize: type.caption,
+            lineHeight: 16,
+          }}
+        >
+          {hintText}
+        </Text>
+      ) : null}
+    </View>
+  );
+}

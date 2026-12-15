@@ -11,6 +11,7 @@ import {
   ROUTE_FAILOVER_MESSAGE_PREFIX,
   hasPendingAskCard,
 } from "./route-metadata";
+import { isClaudeFamily, isCodexFamily } from "./provider-family";
 import {
   isAntigravityProvider,
   isPartnerModel,
@@ -436,7 +437,7 @@ export function selectApplicableWindows(
     return matched.length > 0 ? matched : windows.slice();
   }
 
-  if (provider === "claude") {
+  if (isClaudeFamily(provider)) {
     const modelLower = (model ?? "").toLowerCase();
     const matched = windows.filter((w) => {
       const id = w.id.toLowerCase();
@@ -489,7 +490,7 @@ export function evaluateUsageReadiness(input: {
     };
   }
 
-  if (provider === "codex" && isProtectedPaidCreditsReport(report)) {
+  if (isCodexFamily(provider) && isProtectedPaidCreditsReport(report)) {
     return {
       status: "blocked",
       reason: "protected_credits",

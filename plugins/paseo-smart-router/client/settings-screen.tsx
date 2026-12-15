@@ -9,7 +9,9 @@ import {
 import { useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { smartRouterSettings, type SmartRouteConfig, type SmartRouterConfig } from "../shared/settings";
+import { AccountsSection } from "./accounts-section";
 import { BackupSection, ImportEditor } from "./backup-section";
+import { ClusterSection } from "./cluster-section";
 import { newRouteDraft, removeRoute, routeToDraft, type RouteDraft } from "./config-edit";
 import { DecisionRow } from "./decision-list";
 import { formatAgo } from "./format";
@@ -223,6 +225,25 @@ function ReadySmartRouterSettings({
           </SettingsCard>
         </SettingsSection>
       ) : null}
+
+      <AccountsSection
+        theme={theme}
+        compact={compact}
+        data={data}
+        values={values}
+        saving={settings.saving}
+        nowMs={nowMs}
+        commit={commit}
+        onRefresh={() => void preview.refresh()}
+      />
+
+      <ClusterSection
+        theme={theme}
+        compact={compact}
+        values={values}
+        saving={settings.saving}
+        commit={commit}
+      />
 
       <SettingsSection title="近期决策记录">
         <SettingsCard>

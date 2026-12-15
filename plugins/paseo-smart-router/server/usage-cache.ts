@@ -4,6 +4,10 @@ import { dirname, join } from "node:path";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { SMART_ROUTER_PROVIDER_ID } from "../shared/settings";
+import {
+  inferBaseFamilyFromId,
+  type ProviderRuntimeMeta,
+} from "../shared/provider-family";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import type {
   NormalizedUsageBalance,
@@ -11,6 +15,7 @@ import type {
   NormalizedUsageWindow,
 } from "../shared/usage-types";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
+import { probeExtendedProfileUsages, readHostProviderMeta } from "./profile-usage-probe";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -39,6 +44,12 @@ const usageBalanceSchema = z.object({
 
 const cliUsageEntrySchema = z.object({
   sourceId: z.string(),
+  account: z
+    .object({
+      label: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
   report: z
     .object({
       status: z.string(),
@@ -53,6 +64,7 @@ const cliUsageOutputSchema = z.array(cliUsageEntrySchema);
 
 const routerStateSchema = z.object({
   lastCodexFastOn: z.boolean().optional(),
+  lastCodexFastOnByProvider: z.record(z.string(), z.boolean()).optional(),
   updatedAt: z.string().optional(),
 });
 
@@ -99,13 +111,18 @@ function parseCliUsageJson(stdout: string): NormalizedUsageReport[] | null {
     const parsed = cliUsageOutputSchema.safeParse(JSON.parse(stdout));
     if (!parsed.success) return null;
     return filterOutSelf(
-      parsed.data.map((entry) => ({
-        sourceId: entry.sourceId,
-        status: normalizeStatus(entry.report?.status),
-        planLabel: entry.report?.planLabel?.trim() || null,
-        windows: normalizeWindows(entry.report?.windows),
-        balances: normalizeBalances(entry.report?.balances),
-      })),
+      parsed.data.map((entry) => {
+        const status = normalizeStatus(entry.report?.status);
+        return {
+          sourceId: entry.sourceId,
+          status,
+          planLabel: entry.report?.planLabel?.trim() || null,
+          accountLabel: entry.account?.label?.trim() || null,
+          authStatus: status === "available" ? ("authenticated" as const) : ("unknown" as const),
+          windows: normalizeWindows(entry.report?.windows),
+          balances: normalizeBalances(entry.report?.balances),
+        };
+      }),
     );
   } catch {
     return null;
@@ -246,7 +263,10 @@ export class SmartRouterUsageCache {
   private hostProvidersCache: HostProvidersState | null = null;
   private hostProvidersFetchedAtMs = 0;
   private inFlightHostProviders: Promise<HostProvidersState> | null = null;
+  private providerMetaCache: ProviderRuntimeMeta[] | null = null;
+  private providerMetaFetchedAtMs = 0;
   private lastCodexFastOn: boolean | undefined;
+  private lastCodexFastOnByProvider: Record<string, boolean> = {};
   private stateLoaded = false;
   private readonly statePath: string;
   private paseoRef: Paseo | null = null;
@@ -265,6 +285,11 @@ export class SmartRouterUsageCache {
         options?: { forceRefresh?: boolean },
       ) => Promise<NormalizedUsageReport[]>;
       readDisabledProviders?: () => Promise<Set<string>>;
+      readProviderMeta?: () => Promise<ProviderRuntimeMeta[]>;
+      probeExtendedProfiles?: (
+        metaList: readonly ProviderRuntimeMeta[],
+        existingSourceIds: ReadonlySet<string>,
+      ) => Promise<NormalizedUsageReport[]>;
     },
   ) {
     this.statePath = deps?.statePath ?? join(resolvePluginDataDir(), "router-state.json");
@@ -320,6 +345,81 @@ export class SmartRouterUsageCache {
 
   peekCodexFastPrevState(): boolean | undefined {
     return this.lastCodexFastOn;
+  }
+
+  peekCodexFastPrevStateByProvider(): Record<string, boolean> {
+    return { ...this.lastCodexFastOnByProvider };
+  }
+
+  private mergeProviderMetaWithRuntime(
+    configMeta: readonly ProviderRuntimeMeta[],
+  ): ProviderRuntimeMeta[] {
+    const byId = new Map<string, ProviderRuntimeMeta>();
+    const reportById = new Map<string, NormalizedUsageReport>();
+    for (const r of this.reports) {
+      reportById.set(r.sourceId, r);
+    }
+
+    for (const item of configMeta) {
+      const report = reportById.get(item.id);
+      byId.set(item.id, {
+        ...item,
+        accountLabel: report?.accountLabel ?? item.accountLabel ?? null,
+        authStatus:
+          report?.authStatus && report.authStatus !== "unknown"
+            ? report.authStatus
+            : item.authStatus,
+      });
+    }
+
+    for (const cat of this.hostProvidersCache?.catalog ?? []) {
+      if (cat.id === SMART_ROUTER_PROVIDER_ID || byId.has(cat.id)) continue;
+      const report = reportById.get(cat.id);
+      byId.set(cat.id, {
+        id: cat.id,
+        label: cat.label || cat.id,
+        extendsProvider: null,
+        baseFamily: inferBaseFamilyFromId(cat.id),
+        enabled: !cat.disabled,
+        isCustomProfile: false,
+        billingMode: "subscription",
+        hasApiKeyEnv: false,
+        baseUrlHost: null,
+        isolatedHomePath: null,
+        authStatus: report?.authStatus ?? (cat.available ? "authenticated" : "unknown"),
+        accountLabel: report?.accountLabel ?? null,
+      });
+    }
+
+    return Array.from(byId.values());
+  }
+
+  peekProviderMeta(): ProviderRuntimeMeta[] {
+    return this.mergeProviderMetaWithRuntime(this.providerMetaCache ?? []);
+  }
+
+  async getProviderMeta(forceRefresh = false): Promise<ProviderRuntimeMeta[]> {
+    const now = this.nowMs();
+    if (
+      !forceRefresh &&
+      this.providerMetaCache !== null &&
+      now - this.providerMetaFetchedAtMs <= HOST_PROVIDERS_TTL_MS
+    ) {
+      return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
+    }
+    const reader = this.deps?.readProviderMeta ?? readHostProviderMeta;
+    const raw = await reader().catch(() => []);
+    this.providerMetaCache = raw;
+    this.providerMetaFetchedAtMs = this.nowMs();
+    return this.mergeProviderMetaWithRuntime(raw);
+  }
+
+  invalidateHostProviders(): void {
+    this.hostProvidersCache = null;
+    this.hostProvidersFetchedAtMs = 0;
+    this.providerMetaCache = null;
+    this.providerMetaFetchedAtMs = 0;
+    this.fetchedAtMs = 0;
   }
 
   isStale(maxAgeMs = FRESH_TTL_MS): boolean {
@@ -382,16 +482,32 @@ export class SmartRouterUsageCache {
     return this.lastCodexFastOn;
   }
 
-  async setCodexFastState(fastOn: boolean): Promise<void> {
-    if (this.lastCodexFastOn === fastOn && this.stateLoaded) return;
-    this.lastCodexFastOn = fastOn;
+  async getCodexFastPrevStateByProvider(): Promise<Record<string, boolean>> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    return { ...this.lastCodexFastOnByProvider };
+  }
+
+  async setCodexFastState(fastOn: boolean, providerId = "codex"): Promise<void> {
+    const sameLegacy = providerId !== "codex" || this.lastCodexFastOn === fastOn;
+    const sameProvider = this.lastCodexFastOnByProvider[providerId] === fastOn;
+    if (sameLegacy && sameProvider && this.stateLoaded) return;
+    if (providerId === "codex" || this.lastCodexFastOn === undefined) {
+      this.lastCodexFastOn = fastOn;
+    }
+    this.lastCodexFastOnByProvider[providerId] = fastOn;
     this.stateLoaded = true;
     this.notifyListeners();
     try {
       await mkdir(dirname(this.statePath), { recursive: true });
       const tmp = `${this.statePath}.${process.pid}.${Date.now()}.tmp`;
       const payload = JSON.stringify(
-        { lastCodexFastOn: fastOn, updatedAt: new Date(this.nowMs()).toISOString() },
+        {
+          lastCodexFastOn: this.lastCodexFastOn ?? fastOn,
+          lastCodexFastOnByProvider: this.lastCodexFastOnByProvider,
+          updatedAt: new Date(this.nowMs()).toISOString(),
+        },
         null,
         2,
       );
@@ -406,9 +522,23 @@ export class SmartRouterUsageCache {
     try {
       const raw = await readFile(this.statePath, "utf8");
       const parsed = routerStateSchema.safeParse(JSON.parse(raw));
-      if (parsed.success && typeof parsed.data.lastCodexFastOn === "boolean") {
-        this.lastCodexFastOn = parsed.data.lastCodexFastOn;
-        this.notifyListeners();
+      if (parsed.success) {
+        let changed = false;
+        if (typeof parsed.data.lastCodexFastOn === "boolean") {
+          this.lastCodexFastOn = parsed.data.lastCodexFastOn;
+          this.lastCodexFastOnByProvider.codex ??= parsed.data.lastCodexFastOn;
+          changed = true;
+        }
+        if (parsed.data.lastCodexFastOnByProvider) {
+          this.lastCodexFastOnByProvider = {
+            ...this.lastCodexFastOnByProvider,
+            ...parsed.data.lastCodexFastOnByProvider,
+          };
+          changed = true;
+        }
+        if (changed) {
+          this.notifyListeners();
+        }
       }
     } catch {
     }
@@ -450,18 +580,25 @@ export class SmartRouterUsageCache {
     }
 
     const probe = this.deps?.probeUsage ?? probeLiveUsageDirect;
-    const run = probe(paseo ?? this.paseoRef, { forceRefresh: force })
-      .then((next) => {
-        if (next.length > 0) {
-          this.reports = filterOutSelf(next);
-          this.fetchedAtMs = this.nowMs();
-          this.notifyListeners();
-        }
-        return this.reports;
-      })
-      .finally(() => {
-        if (this.inFlightUsage === run) this.inFlightUsage = null;
-      });
+    const probeExtended = this.deps?.probeExtendedProfiles ?? probeExtendedProfileUsages;
+    const run = (async () => {
+      const [baseReports, metaList] = await Promise.all([
+        probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => []),
+        this.getProviderMeta(force).catch(() => []),
+      ]);
+      const cleanedBase = filterOutSelf(baseReports);
+      const existingIds = new Set(cleanedBase.map((r) => r.sourceId));
+      const extendedReports = await probeExtended(metaList, existingIds).catch(() => []);
+      const combined = filterOutSelf([...cleanedBase, ...extendedReports]);
+      if (combined.length > 0) {
+        this.reports = combined;
+        this.fetchedAtMs = this.nowMs();
+        this.notifyListeners();
+      }
+      return this.reports;
+    })().finally(() => {
+      if (this.inFlightUsage === run) this.inFlightUsage = null;
+    });
 
     this.inFlightUsage = run;
     return run;

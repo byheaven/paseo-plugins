@@ -24,6 +24,8 @@ export const normalizedUsageReportSchema = z.object({
   sourceId: z.string(),
   status: z.enum(["available", "unavailable", "error"]),
   planLabel: z.string().nullable(),
+  accountLabel: z.string().nullable().optional(),
+  authStatus: z.enum(["authenticated", "unauthenticated", "unknown"]).optional(),
   windows: z.array(normalizedUsageWindowSchema),
   balances: z.array(normalizedUsageBalanceSchema),
 });
@@ -31,7 +33,13 @@ export const normalizedUsageReportSchema = z.object({
 export type NormalizedUsageReport = z.output<typeof normalizedUsageReportSchema>;
 
 export function isAntigravityProvider(provider: string): boolean {
-  return provider === "better-paseo-antigravity" || provider === "antigravity";
+  const lower = provider.trim().toLowerCase();
+  return (
+    lower === "better-paseo-antigravity" ||
+    lower.startsWith("better-paseo-antigravity-") ||
+    lower === "antigravity" ||
+    lower.startsWith("antigravity-")
+  );
 }
 
 export function isPartnerModel(model: string | null | undefined): boolean {

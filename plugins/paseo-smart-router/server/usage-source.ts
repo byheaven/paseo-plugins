@@ -1,3 +1,4 @@
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   toneFromUsedPct,
   type UsageDetail,
@@ -6,27 +7,45 @@ import {
   type UsageWindow,
 } from "@getpaseo/plugin/server/usage";
 import { z } from "zod";
+import {
+  buildProviderMetaMap,
+  isCodexFamily,
+  resolveEffectiveBillingMode,
+  type ProviderRuntimeMeta,
+} from "../shared/provider-family";
 import { evaluateCodexFastDecision, resolveSmartRoute } from "../shared/routing-engine";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
 import { isProtectedPaidCreditsReport } from "../shared/usage-types";
+import type { ClusterHealthCollector } from "./cluster-health";
+import type { CooldownStore } from "./cooldown-store";
 import type { SmartRouterUsageCache } from "./usage-cache";
+
+type Paseo = PluginHandlerContext["paseo"];
 
 const summaryInputSchema = z.object({
   kind: z.literal("host-summary"),
 });
 
-function shortProviderTag(sourceId: string): string {
+function shortProviderTag(
+  sourceId: string,
+  metaMap?: ReadonlyMap<string, ProviderRuntimeMeta>,
+): string {
   if (sourceId === "better-paseo-antigravity" || sourceId === "antigravity") return "AGY";
   if (sourceId === "claude") return "Claude";
   if (sourceId === "codex") return "Codex";
+  const label = metaMap?.get(sourceId)?.label?.trim();
+  if (label && label !== sourceId) return label;
   return sourceId;
 }
 
 export function createSmartRouterUsageSource(params: {
   getConfig: () => SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
+  cooldownStore?: CooldownStore;
+  clusterHealth?: ClusterHealthCollector;
+  getPaseo?: () => Paseo | null;
 }): UsageSourceRegistration {
-  const { getConfig, usageCache } = params;
+  const { getConfig, usageCache, cooldownStore, clusterHealth, getPaseo } = params;
 
   const buildReport = async (): Promise<UsageReport> => {
     const config = getConfig();
@@ -37,10 +56,15 @@ export function createSmartRouterUsageSource(params: {
     if (usageCache.isStale()) {
       usageCache.scheduleBackgroundRefresh(200);
     }
-    const [hostProviders, prevFastOn] = await Promise.all([
-      usageCache.getHostProviders(null),
-      usageCache.getCodexFastPrevState(),
-    ]);
+    const [hostProviders, providerMeta, prevFastOn, prevFastOnByProvider, cooldowns] =
+      await Promise.all([
+        usageCache.getHostProviders(null),
+        usageCache.getProviderMeta(),
+        usageCache.getCodexFastPrevState(),
+        usageCache.getCodexFastPrevStateByProvider(),
+        cooldownStore ? cooldownStore.listActive(nowMs) : Promise.resolve([]),
+      ]);
+    const metaMap = buildProviderMetaMap(providerMeta);
 
     const referencedProviders = new Set<string>();
     for (const route of config.routes) {
@@ -53,6 +77,7 @@ export function createSmartRouterUsageSource(params: {
     for (const report of reports) {
       if (report.status !== "available") continue;
       if (hostProviders.disabledProviders.has(report.sourceId)) continue;
+      if (config.providerControls[report.sourceId]?.paused) continue;
       if (
         referencedProviders.size > 0 &&
         !referencedProviders.has(report.sourceId) &&
@@ -69,13 +94,13 @@ export function createSmartRouterUsageSource(params: {
       }
       if (
         config.policy.excludeFreePlans &&
-        report.sourceId === "codex" &&
+        isCodexFamily(report.sourceId, metaMap) &&
         isProtectedPaidCreditsReport(report)
       ) {
         continue;
       }
 
-      const tag = shortProviderTag(report.sourceId);
+      const tag = shortProviderTag(report.sourceId, metaMap);
       for (const w of report.windows) {
         const usedPct =
           typeof w.usedPct === "number" && Number.isFinite(w.usedPct)
@@ -116,14 +141,20 @@ export function createSmartRouterUsageSource(params: {
         availableProviders:
           hostProviders.availableProviders.size > 0 ? hostProviders.availableProviders : null,
         disabledProviders: hostProviders.disabledProviders,
+        providerControls: config.providerControls,
+        providerMeta,
+        cooldowns,
         nowMs,
         codexFastPrevState: prevFastOn,
+        codexFastPrevStateByProvider: prevFastOnByProvider,
       });
       if (resolved.ok) {
         const w = resolved.winner;
         const thinking = w.thinkingOptionId ? ` (${w.thinkingOptionId})` : "";
         const tier =
-          w.codexFast && w.provider === "codex" ? ` · ${w.codexFast.serviceTier}` : "";
+          w.codexFast && isCodexFamily(w.provider, metaMap)
+            ? ` · ${w.codexFast.serviceTier}`
+            : "";
         details.push({
           id: `route:${route.id}`,
           label: `Route · ${route.name}`,
@@ -140,25 +171,93 @@ export function createSmartRouterUsageSource(params: {
       }
     }
 
-    const codexReport = reports.find((r) => r.sourceId === "codex");
-    if (
-      codexReport &&
-      codexReport.status === "available" &&
-      !hostProviders.disabledProviders.has("codex") &&
-      !(config.policy.excludeFreePlans && isProtectedPaidCreditsReport(codexReport))
-    ) {
+    const codexCandidates = reports
+      .filter((r) => {
+        if (r.status !== "available") return false;
+        if (!isCodexFamily(r.sourceId, metaMap)) return false;
+        if (hostProviders.disabledProviders.has(r.sourceId)) return false;
+        if (config.providerControls[r.sourceId]?.paused) return false;
+        const billing = resolveEffectiveBillingMode({
+          providerId: r.sourceId,
+          controlBillingMode: config.providerControls[r.sourceId]?.billingMode,
+          meta: metaMap.get(r.sourceId) ?? null,
+        });
+        if (billing === "metered") return false;
+        if (config.policy.excludeFreePlans && isProtectedPaidCreditsReport(r)) return false;
+        return true;
+      })
+      .sort((a, b) => (a.sourceId === "codex" ? -1 : b.sourceId === "codex" ? 1 : 0));
+
+    const codexReport = codexCandidates[0];
+    if (codexReport) {
+      const providerPrevFast = Object.hasOwn(prevFastOnByProvider, codexReport.sourceId)
+        ? prevFastOnByProvider[codexReport.sourceId]
+        : prevFastOn;
       const fast = evaluateCodexFastDecision({
         policy: config.policy.codexFast,
         report: codexReport,
         nowMs,
-        prevFastOn,
+        prevFastOn: providerPrevFast,
       });
       details.push({
         id: "codex-fast",
-        label: "Codex Fast",
+        label:
+          codexReport.sourceId === "codex"
+            ? "Codex Fast"
+            : `Codex Fast (${shortProviderTag(codexReport.sourceId, metaMap)})`,
         value: `${fast.serviceTier} (${fast.summary})`,
         tone: fast.fastOn ? "ok" : "warning",
       });
+    }
+
+    if (clusterHealth) {
+      const cluster = clusterHealth.peekClusterStatus();
+      const paseo = getPaseo?.() ?? null;
+      if (paseo && cooldownStore && clusterHealth.isClusterStale(nowMs)) {
+        void clusterHealth
+          .collectClusterStatus({
+            paseo,
+            config,
+            usageCache,
+            cooldownStore,
+            refresh: false,
+            nowMs,
+          })
+          .catch(() => {});
+      }
+      if (cluster && cluster.hosts.length > 0) {
+        for (const h of cluster.hosts) {
+          const cpu = typeof h.cpuBusyPct === "number" ? `CPU ${h.cpuBusyPct}%` : "CPU ?";
+          const mem =
+            typeof h.availableMemoryGiB === "number"
+              ? `${h.availableMemoryGiB.toFixed(1)}GiB free`
+              : "mem ?";
+          const agents =
+            typeof h.runningAgents === "number"
+              ? `${h.runningAgents}/${h.maxRunningAgents} agents`
+              : "? agents";
+          details.push({
+            id: `cluster-host:${h.serverId}`,
+            label: `Cluster · ${h.label}`,
+            value: `${h.state} (${cpu}, ${mem}, ${agents})${h.busyProcessMatches.length > 0 ? ` [${h.busyProcessMatches.join(",")}]` : ""}`,
+            tone:
+              h.state === "ready"
+                ? "ok"
+                : h.state === "offline"
+                  ? "danger"
+                  : "warning",
+          });
+        }
+        const heavyRec = cluster.recommendations.heavyNonClaude;
+        if (heavyRec.recommendedServerId) {
+          details.push({
+            id: "cluster-heavy-rec",
+            label: "Cluster · Heavy Offload",
+            value: `${heavyRec.recommendedLabel ?? heavyRec.recommendedServerId} (${heavyRec.recommendedServerId}) — ${heavyRec.reason}`,
+            tone: heavyRec.fallbackToSelf ? "warning" : "ok",
+          });
+        }
+      }
     }
 
     return {
