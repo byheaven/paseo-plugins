@@ -316,9 +316,11 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(autoResumeEventsSub, async (_input, { paseo, push, signal }) => {
     bindPaseo(paseo);
-    await autoResume.recover(paseo).catch((error) => {
-      console.warn("[smart-router] auto-resume recovery failed", error);
-    });
+    if (settingsReady && currentConfig.recovery.enabled) {
+      await autoResume.recover(paseo).catch((error) => {
+        console.warn("[smart-router] auto-resume recovery failed", error);
+      });
+    }
     if (!signal.aborted) await push(autoResume.snapshot());
     if (signal.aborted) return;
     const unsubscribe = autoResume.subscribe((snapshot) => {

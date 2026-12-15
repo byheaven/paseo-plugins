@@ -24,7 +24,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function setup() {
+async function setup(options: { isEnabled?: () => boolean; backoffMs?: number[] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "router-reload-"));
   const metadata: Record<string, unknown> = {};
   const agent = {
@@ -68,6 +68,9 @@ async function setup() {
       },
     });
   let unavailable = 0;
+  let providerMissing = false;
+  let latencyMs = 0;
+  let lists = 0;
   let duringRead: (() => void) | undefined;
   let onRefresh: (() => void) | undefined;
   let providers: ((event: unknown) => void) | undefined;
@@ -75,7 +78,10 @@ async function setup() {
   const sends: string[] = [];
   const handle = {
     async refresh() {
-      if (unavailable-- > 0) return { agent: { ...agent, persistence: null } };
+      if (unavailable-- > 0) {
+        if (latencyMs) await Bun.sleep(latencyMs);
+        return { agent: { ...agent, persistence: null, providerUnavailable: providerMissing } };
+      }
       onRefresh?.();
       return { agent: { ...agent, metadata: { ...metadata } } };
     },
@@ -99,7 +105,10 @@ async function setup() {
   const paseo = {
     agents: {
       ref: () => handle,
-      list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
+      list: async () => {
+        lists++;
+        return { entries: [{ agent }], pageInfo: { hasMore: false } };
+      },
       subscribe: () => () => {},
     },
     providers: {
@@ -115,6 +124,8 @@ async function setup() {
   } as never;
   const reporter = createFailureReporter({ notifications: { send: async () => {} } } as never);
   const deps = {
+    ...options,
+    jitterMaxMs: 0,
     now: () => NOW,
     legacyIndexPath: join(dir, "legacy"),
     indexPath: join(dir, "retry"),
@@ -147,12 +158,15 @@ async function setup() {
     sends,
     addRisk,
     reports: () => reports,
+    lists: () => lists,
     duringRead: (run: () => void) => {
       duringRead = run;
     },
-    reload: (count = 1, ready?: () => void) => {
+    reload: (count = 1, ready?: () => void, missing = false, latency = 0) => {
       unavailable = count;
       onRefresh = ready;
+      providerMissing = missing;
+      latencyMs = latency;
     },
     providerStatus: (status: string) =>
       providers?.({ entries: [{ provider: agent.provider, enabled: true, status }] }),
@@ -160,6 +174,31 @@ async function setup() {
 }
 
 describe("provider reload recovery", () => {
+  test("an early subscription cannot consume the first enabled recovery scan", async () => {
+    let enabled = false;
+    const f = await setup({ isEnabled: () => enabled });
+    await f.retry.recover(f.paseo);
+    expect(f.lists()).toBe(0);
+    enabled = true;
+    await f.retry.recover(f.paseo);
+    expect(f.lists()).toBe(1);
+    expect(f.retry.snapshot().entries[0]?.state.status).toBe("waiting");
+  });
+
+  test("a due retry survives a full provider outage even without a ready event", async () => {
+    const f = await setup({ backoffMs: [5] });
+    await f.retry.onTurnAfter(f.event, f.paseo);
+    const original = f.retry.snapshot().entries[0]!.state.jobId;
+    f.reload(7, undefined, true);
+    for (let i = 0; i < 165 && !f.sends.length; i++) await Bun.sleep(50);
+    expect(f.sends).toHaveLength(1);
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toMatchObject({
+      jobId: original,
+      status: "retrying",
+      attempts: 1,
+    });
+  }, 10_000);
+
   test("a failed hook waits for session persistence and dispatches once", async () => {
     const f = await setup();
     f.reload(2);
@@ -221,11 +260,11 @@ describe("provider reload recovery", () => {
   });
 
   test("only a new disconnect on the actual retry can continue its remaining budget", async () => {
-    for (const attempts of [1, 2]) {
+    for (const [attempts, age] of [[1, 10_000], [1, 120_000], [2, 120_000]] as const) {
       const f = await setup();
       await f.retry.onTurnAfter(f.event, f.paseo);
       const job = f.retry.snapshot().entries[0]!.state;
-      const sent = at(-120_000);
+      const sent = at(-age);
       f.metadata[ERROR_RETRY_METADATA_KEY] = {
         ...job,
         attempts,
@@ -362,7 +401,7 @@ describe("provider reload recovery", () => {
     const f = await setup();
     await f.retry.onTurnAfter(f.event, f.paseo);
     const job = f.retry.snapshot().entries[0]!.state;
-    f.reload(100);
+    f.reload(100, undefined, false, 115);
     await f.retry.triggerNow({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
     expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
     expect(f.sends).toHaveLength(0);

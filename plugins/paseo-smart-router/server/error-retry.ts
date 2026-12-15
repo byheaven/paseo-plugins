@@ -615,6 +615,7 @@ export class ErrorRetryCoordinator {
   }
 
   async recover(paseo: Paseo): Promise<void> {
+    if (this.disposed || this.deps?.isEnabled?.() === false) return;
     if (this.recovering) return this.recovering;
     const run = (async () => {
       await this.ensureAttached(paseo);
@@ -1121,11 +1122,29 @@ export class ErrorRetryCoordinator {
     options?: { immediate?: boolean },
   ): Promise<boolean> {
     return this.serialize(agentId, async () => {
-      if (this.disposed || this.canceling.has(`${agentId}/${jobId}`)) return false;
+      const stopped = () =>
+        this.disposed ||
+        this.canceling.has(`${agentId}/${jobId}`) ||
+        this.deps?.isEnabled?.() === false;
+      if (stopped()) return false;
       const handle = paseo.agents.ref(agentId);
+      // The one-shot dispatch timer has fired. A missed ready event must not
+      // strand this job. After the window only an observed recovery can wake it.
+      const waitForProvider = () => {
+        const job = this.tracked.get(agentId)?.state;
+        if (stopped() || job?.jobId !== jobId || job.status !== "waiting") return;
+        this.clearTimer(agentId);
+        const now = this.nowMs();
+        const due = timeMs(job.dueAt);
+        if (now - due >= DISCONNECT_WINDOW_MS) return;
+        this.armTimer(agentId, jobId, new Date(Math.max(due, now + 1_000)).toISOString(), paseo);
+      };
       const snapshot = await refreshForRecovery(handle);
-      if (snapshot === undefined || this.disposed || this.canceling.has(`${agentId}/${jobId}`))
+      if (stopped()) return false;
+      if (snapshot === undefined) {
+        waitForProvider();
         return false;
+      }
       if (!snapshot) {
         await this.untrackAgent(agentId);
         return false;
@@ -1189,8 +1208,15 @@ export class ErrorRetryCoordinator {
 
       if (job.category === "transport_disconnect") {
         const latest = await refreshForRecovery(handle);
+        if (latest === undefined) {
+          waitForProvider();
+          return false;
+        }
+        if (!latest) {
+          await this.untrackAgent(agentId);
+          return false;
+        }
         if (
-          !latest ||
           latest.activeTurn ||
           latest.status === "running" ||
           latest.status === "initializing"
@@ -1207,12 +1233,7 @@ export class ErrorRetryCoordinator {
           return false;
         }
       }
-      if (
-        this.disposed ||
-        this.canceling.has(`${agentId}/${jobId}`) ||
-        this.deps?.isEnabled?.() === false
-      )
-        return false;
+      if (stopped()) return false;
       const nextAttempts = job.attempts + 1;
       const nowIso = new Date(nowMs).toISOString();
       const retryingState: ErrorRetryState = {

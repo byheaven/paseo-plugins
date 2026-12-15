@@ -51,7 +51,7 @@ export async function refreshForRecovery(
   const deadline = Date.now() + 6_000;
   let agent: ResumeAgent | undefined;
   for (const wait of [0, 100, 250, 500, 1_000, 1_500, 2_000]) {
-    if (Date.now() + wait >= deadline) return undefined;
+    if (Date.now() + wait >= deadline) break;
     if (wait) await delay(wait);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
