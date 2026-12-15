@@ -137,6 +137,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   let recoveryStarted = false;
+  let bootstrapping = false;
   let disposed = false;
   const startRecovery = (paseo: Paseo) => {
     if (disposed || !settingsReady || recoveryStarted || !currentConfig.recovery.enabled) return;
@@ -172,7 +173,14 @@ export default function contribute(server: PluginServerContext) {
     ) {
       recoveryStarted = false;
     }
-    if (lastPaseo) startRecovery(lastPaseo);
+    if (lastPaseo) {
+      startRecovery(lastPaseo);
+    } else if (settingsReady && currentConfig.recovery.enabled && !bootstrapping) {
+      bootstrapping = true;
+      void bootstrapRecovery().finally(() => {
+        bootstrapping = false;
+      });
+    }
   };
 
   server.handle(startRecoveryRpc, async (_, { paseo }) => {
@@ -205,10 +213,7 @@ export default function contribute(server: PluginServerContext) {
   };
   void settings
     .read()
-    .then((state) => {
-      applySettingsState(state);
-      if (settingsReady) return bootstrapRecovery();
-    })
+    .then(applySettingsState)
     .catch((error) => console.warn("[smart-router] recovery initialization failed", error));
   const stopSettings = settings.subscribe((state) => {
     applySettingsState(state);
@@ -378,8 +383,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
-    lastPaseo = paseo;
-    usageCache.rememberPaseo(paseo);
+    bindPaseo(paseo);
     await Promise.all([
       autoResume.onTurnBefore(agent, paseo),
       errorRetry.onTurnBefore(agent, paseo),
@@ -389,9 +393,8 @@ export default function contribute(server: PluginServerContext) {
   const stopTurnAfter = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
-      lastPaseo = paseo;
-      usageCache.rememberPaseo(paseo);
-      if (!currentConfig.recovery.enabled) return;
+      bindPaseo(paseo);
+      if (!settingsReady || !currentConfig.recovery.enabled) return;
 
       const claimActive = outcome.kind === "failed" && !isHiddenHelperAgent(agent);
       if (claimActive) {

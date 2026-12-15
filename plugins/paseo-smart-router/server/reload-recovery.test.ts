@@ -2,11 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buildErrorRetryMessageId } from "../shared/error-retry";
 import {
   AUTO_RESUME_METADATA_KEY,
   DISMISSED_RETRY_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   ERROR_RETRY_METADATA_KEY,
+  HANDLED_DISCONNECT_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
 } from "../shared/route-metadata";
 import { AutoResumeCoordinator } from "./auto-resume";
@@ -216,6 +218,46 @@ describe("provider reload recovery", () => {
     await f.retry.cancel({ agentId: f.agent.id, jobId: job!.jobId }, f.paseo);
     await f.retry.recover(f.paseo);
     expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+  });
+
+  test("only a new disconnect on the actual retry can continue its remaining budget", async () => {
+    for (const attempts of [1, 2]) {
+      const f = await setup();
+      await f.retry.onTurnAfter(f.event, f.paseo);
+      const job = f.retry.snapshot().entries[0]!.state;
+      const sent = at(-120_000);
+      f.metadata[ERROR_RETRY_METADATA_KEY] = {
+        ...job,
+        attempts,
+        status: "retrying",
+        stoppedAt: at(-140_000),
+        baseline: at(-160_000),
+        lastSentAt: sent,
+      };
+      f.metadata[HANDLED_DISCONNECT_AT_METADATA_KEY] = at(-140_000);
+      f.agent.lastUserMessageAt = sent;
+      f.timeline[0] = {
+        turnId: "retry",
+        timestamp: sent,
+        item: { type: "user_message", clientMessageId: buildErrorRetryMessageId(job.jobId, attempts) },
+      };
+      await f.retry.recover(f.paseo);
+      await f.retry.recover(f.paseo);
+      if (attempts === 1) {
+        expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toMatchObject({
+          jobId: job.jobId,
+          status: "waiting",
+          stopTurnId: "retry",
+          attempts,
+        });
+      } else {
+        expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+        expect(f.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+          retrySummary: { disposition: "exhausted", attempts },
+        });
+        expect(f.reports()).toBe(1);
+      }
+    }
   });
 
   test("a provider becoming ready sweeps a missed transport error and respects the risk guard", async () => {

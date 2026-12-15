@@ -61,12 +61,13 @@ const MAX_HISTORY_ENTRIES = 6;
 const DISCONNECT_WINDOW_MS = 10 * 60_000;
 
 function recentDisconnect(agent: ResumeAgent, nowMs: number, source: "snapshot" | "listing") {
+  const job = readAgentErrorRetryState(agent.metadata);
   if (
     agent.background ||
     agent.internal ||
     agent.attentionReason === "finished" ||
     readAgentAutoResumeState(agent.metadata) ||
-    readAgentErrorRetryState(agent.metadata)
+    (job && (job.status !== "retrying" || !job.lastSentAt))
   )
     return null;
   const error = recoveryError(agent, source);
@@ -82,6 +83,7 @@ function recentDisconnect(agent: ResumeAgent, nowMs: number, source: "snapshot" 
     occurredAt <= timeMs(agent.lastUserMessageAt) ||
     occurredAt <= timeMs(agent.metadata?.[ERROR_ACK_AT_METADATA_KEY]) ||
     occurredAt <= timeMs(agent.metadata?.[HANDLED_DISCONNECT_AT_METADATA_KEY]) ||
+    (job && occurredAt <= timeMs(job.lastSentAt)) ||
     (dismissal && dismissal.at >= occurredAt) ||
     (stored?.retrySummary && timeMs(stored.occurredAt) >= occurredAt)
   )
@@ -97,7 +99,8 @@ function recentDisconnect(agent: ResumeAgent, nowMs: number, source: "snapshot" 
     hasToolResults: false,
   });
   if (classified.category !== "transport_disconnect") return null;
-  return { outcome, turnId: error.turnId, recovery: { occurredAt, model: agentModel(agent) } };
+  const retryId = job ? buildErrorRetryMessageId(job.jobId, job.attempts) : null;
+  return { outcome, turnId: error.turnId, recovery: { occurredAt, model: agentModel(agent), retryId } };
 }
 
 function resolveIndexPath(): string {
@@ -480,14 +483,17 @@ export class ErrorRetryCoordinator {
       });
       for (const { agent } of page.entries) {
         if (this.disposed) return;
-        if (readAgentErrorRetryState(agent.metadata)) {
-          this.indexed.add(agent.id);
-          await this.reconcile(agent.id, paseo).catch(() => {});
+        const failure =
+          this.deps?.isEnabled?.() === false || this.deps?.handlingFailure?.(agent.id)
+            ? null
+            : recentDisconnect(agent, this.nowMs(), "listing");
+        if (!failure) {
+          if (readAgentErrorRetryState(agent.metadata)) {
+            this.indexed.add(agent.id);
+            await this.reconcile(agent.id, paseo).catch(() => {});
+          }
           continue;
         }
-        if (this.deps?.isEnabled?.() === false || this.deps?.handlingFailure?.(agent.id)) continue;
-        const failure = recentDisconnect(agent, this.nowMs(), "listing");
-        if (!failure) continue;
         await this.onTurnAfter(
           {
             agent: {
@@ -580,7 +586,8 @@ export class ErrorRetryCoordinator {
     if (
       job.status === "retrying" &&
       job.lastSentAt &&
-      this.nowMs() - timeMs(job.lastSentAt) >= ERROR_RETRY_GRACE_MS
+      this.nowMs() - timeMs(job.lastSentAt) >= ERROR_RETRY_GRACE_MS &&
+      !recentDisconnect(agent, this.nowMs(), "snapshot")
     ) {
       await this.retire(handle, agent, job, { acknowledgeError: false });
       return null;
@@ -732,7 +739,7 @@ export class ErrorRetryCoordinator {
       agent: PluginHookAgent;
       outcome: PluginTurnOutcome;
       turnId: string | null;
-      recovery?: { occurredAt: number; model: string | null };
+      recovery?: { occurredAt: number; model: string | null; retryId: string | null };
     },
     paseo: Paseo,
   ): Promise<{ handled: boolean }> {
@@ -762,6 +769,7 @@ export class ErrorRetryCoordinator {
           agent.provider === event.agent.provider &&
           current?.recovery.occurredAt === event.recovery.occurredAt &&
           current.recovery.model === event.recovery.model &&
+          current.recovery.retryId === event.recovery.retryId &&
           event.outcome.kind === "failed" &&
           current.outcome.error.message === event.outcome.error.message &&
           current.turnId === event.turnId
@@ -781,6 +789,14 @@ export class ErrorRetryCoordinator {
       // only row identifying the interrupted turn.
       const latestTurn = entries.findLast((row) => row.turnId)?.turnId;
       const effectiveTurnId = event.turnId ?? latestTurn ?? null;
+      const retryId = event.recovery?.retryId;
+      if (
+        retryId &&
+        (!priorJob ||
+          lastUser?.item.type !== "user_message" ||
+          (lastUser.item.clientMessageId !== retryId && lastUser.item.messageId !== retryId))
+      )
+        return { handled: false };
 
       const { errorMessages, noticeMessages, closingAssistantText, hasAssistantText, hasToolResults } =
         extractTurnDetails(entries, effectiveTurnId);
