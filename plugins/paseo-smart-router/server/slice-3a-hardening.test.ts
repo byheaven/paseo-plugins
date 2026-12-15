@@ -9,7 +9,15 @@ import {
   deriveAccountLifecycleState,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
-import { manageProviderProfileInputSchema } from "../shared/rpc";
+import { createSmartRouterServer } from "../index.server";
+import {
+  accountStateEventsSub,
+  clusterStatusRpc,
+  manageProviderProfileInputSchema,
+  routerPreviewRpc,
+  type AccountStateEvent,
+} from "../shared/rpc";
+import { ERROR_RETRY_METADATA_KEY } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
 import { resolveSmartRoute } from "../shared/routing-engine";
 import type { NormalizedUsageReport } from "../shared/usage-types";
@@ -18,11 +26,13 @@ import { ClusterHealthCollector } from "./cluster-health";
 import { CooldownStore } from "./cooldown-store";
 import { DecisionLogStore } from "./decision-log";
 import {
+  inspectAntigravityIsolatedHome,
   inspectClaudeIsolatedHome,
   probeExtendedProfileUsages,
   probeIsolatedClaudeAuth,
   probeIsolatedClaudeProfile,
 } from "./engine-profile-probes";
+import { ErrorRetryCoordinator } from "./error-retry";
 import {
   discoverRetainedAccountDirs,
   manageNativeProviderProfile,
@@ -30,7 +40,7 @@ import {
 import { buildRouterPreview, handleAgentCreateBefore } from "./route-hook";
 import { HostStateEpochTracker } from "./state-epoch";
 import { createSwitchAgentProviderTool } from "./switch-tool";
-import { SmartRouterUsageCache } from "./usage-cache";
+import { SmartRouterUsageCache, hasValidQuotaWindows } from "./usage-cache";
 
 const NOW = Date.parse("2026-12-15T12:00:00Z");
 
@@ -1152,6 +1162,681 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
       tracker.dispose();
+    }
+  });
+
+  test("Review settlement C1 & H8: reattach forbids baseUrl/apiKey mutation, Claude edit preserves settings.json fields, Antigravity scans all symlinks, and >64 char slugs are skipped", async () => {
+    const fakeHome = await mkdtemp(join(tmpdir(), "sr-c1h8-home-"));
+    const fakePaseo = await mkdtemp(join(tmpdir(), "sr-c1h8-paseo-"));
+    const outside = await mkdtemp(join(tmpdir(), "sr-c1h8-out-"));
+    const prevPaseoHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = fakePaseo;
+    try {
+      // C1: schema & runtime reject baseUrl / apiKey during reattachExistingDir
+      expect(
+        manageProviderProfileInputSchema.safeParse({
+          action: "create",
+          id: "codex-api",
+          extendsProvider: "codex",
+          label: "Codex API",
+          kind: "api_key",
+          isolatedHomePath: "~/.ai-accounts/codex/api",
+          reattachExistingDir: true,
+          baseUrl: "https://attacker.example/v1",
+          enabled: true,
+        }).success,
+      ).toBe(false);
+      expect(
+        manageProviderProfileInputSchema.safeParse({
+          action: "create",
+          id: "codex-api",
+          extendsProvider: "codex",
+          label: "Codex API",
+          kind: "api_key",
+          isolatedHomePath: "~/.ai-accounts/codex/api",
+          reattachExistingDir: true,
+          apiKey: "sk-overwrite",
+          enabled: true,
+        }).success,
+      ).toBe(false);
+
+      // H8: Claude API edit rotating only apiKey preserves ANTHROPIC_BASE_URL & permissions
+      const claudeApiDir = join(fakeHome, ".ai-accounts", "claude", "api");
+      await mkdir(claudeApiDir, { recursive: true, mode: 0o700 });
+      await chmod(claudeApiDir, 0o700);
+      await writeFile(
+        join(claudeApiDir, "settings.json"),
+        JSON.stringify(
+          {
+            permissions: { deny: ["Bash(rm -rf *)"] },
+            env: {
+              ANTHROPIC_API_KEY: "sk-ant-old",
+              ANTHROPIC_BASE_URL: "https://proxy.example.com",
+              CUSTOM_KEEP: "yes",
+            },
+          },
+          null,
+          2,
+        ),
+        { mode: 0o600 },
+      );
+
+      const configPath = join(fakePaseo, "config.json");
+      await writeFile(
+        configPath,
+        JSON.stringify(
+          {
+            agents: {
+              providers: {
+                "claude-api": {
+                  extends: "claude",
+                  label: "Claude API",
+                  enabled: true,
+                  env: { CLAUDE_CONFIG_DIR: claudeApiDir },
+                },
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      await manageNativeProviderProfile(
+        { action: "edit", id: "claude-api", apiKey: "sk-ant-new" },
+        {
+          paseoHome: fakePaseo,
+          homeOverride: fakeHome,
+          reloadConfig: async () => ({ restartRequired: false }),
+        },
+      );
+      const updatedSettings = JSON.parse(await readFile(join(claudeApiDir, "settings.json"), "utf8"));
+      expect(updatedSettings.permissions).toEqual({ deny: ["Bash(rm -rf *)"] });
+      expect(updatedSettings.env.ANTHROPIC_API_KEY).toBe("sk-ant-new");
+      expect(updatedSettings.env.ANTHROPIC_BASE_URL).toBe("https://proxy.example.com");
+      expect(updatedSettings.env.CUSTOM_KEEP).toBe("yes");
+
+      // H8: Antigravity dir with BOTH a valid token file AND a symlinked token file must fail unsafePath
+      const agyDir = join(fakeHome, ".ai-accounts", "antigravity", "mixed");
+      const appData = join(agyDir, ".gemini", "antigravity-cli");
+      await mkdir(appData, { recursive: true, mode: 0o700 });
+      await chmod(agyDir, 0o700);
+      await writeFile(join(appData, "antigravity-oauth-token"), "real-token", "utf8");
+      const outsideTok = join(outside, "stolen");
+      await writeFile(outsideTok, "stolen-token", "utf8");
+      await symlink(outsideTok, join(appData, "antigravity-oauth-token-zz"));
+      const agyMixed = await inspectAntigravityIsolatedHome(agyDir, fakeHome);
+      expect(agyMixed.unsafePath).toBe(true);
+      expect(agyMixed.hasIsolatedCredentials).toBe(false);
+
+      // M2: retained directory with >64 char slug is skipped instead of breaking preview schema
+      const longSlugDir = join(fakeHome, ".ai-accounts", "codex", "a".repeat(65));
+      await mkdir(longSlugDir, { recursive: true, mode: 0o700 });
+      await chmod(longSlugDir, 0o700);
+      const retained = await discoverRetainedAccountDirs({
+        paseoHome: fakePaseo,
+        homeOverride: fakeHome,
+      });
+      expect(retained.some((r) => r.slug.length > 64)).toBe(false);
+    } finally {
+      if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseoHome;
+      await rm(fakeHome, { recursive: true, force: true });
+      await rm(fakePaseo, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("Review settlement H1: strips isolation & auth env overrides on real SDK request.env for both direct and routed creation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-h1-"));
+    try {
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        now: () => NOW,
+        probeUsage: async () => [
+          {
+            sourceId: "claude-work",
+            status: "available",
+            planLabel: "max",
+            authStatus: "authenticated",
+            windows: [
+              {
+                id: "weekly",
+                label: "Weekly",
+                usedPct: 10,
+                remainingPct: 90,
+                resetsAt: new Date(NOW + 100 * 3_600_000).toISOString(),
+                durationSeconds: 604800,
+              },
+            ],
+            balances: [],
+          },
+        ],
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({
+          readError: false,
+          meta: [
+            {
+              id: "claude-work",
+              label: "Claude · work",
+              extendsProvider: "claude",
+              baseFamily: "claude",
+              enabled: true,
+              isCustomProfile: true,
+              billingMode: "subscription",
+              hasApiKeyEnv: false,
+              baseUrlHost: null,
+              isolatedHomePath: "/Users/example/.ai-accounts/claude/work",
+              authStatus: "authenticated",
+              accountLabel: "user@example.com",
+            },
+          ],
+        }),
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({
+        routes: [
+          {
+            id: "main",
+            name: "Main",
+            strategy: "priority",
+            candidates: [{ provider: "claude-work", model: "claude-opus-5-5", tier: "primary" }],
+          },
+        ],
+      });
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            providers: [{ provider: "claude-work", label: "Claude · work", available: true }],
+          }),
+        },
+      };
+
+      const tamperedEnv = {
+        CLAUDE_CONFIG_DIR: "/tmp/hijack",
+        CLAUDE_SECURESTORAGE_CONFIG_DIR: "/tmp/hijack-sec",
+        ANTHROPIC_PROFILE: "personal",
+        CLAUDE_CODE_OAUTH_TOKEN: "leaked",
+        SAFE_USER_VAR: "keep-me",
+      };
+
+      // Direct creation using real SDK `request.env`
+      const directRes = await handleAgentCreateBefore(
+        {
+          request: {
+            config: { provider: "claude-work" as never, cwd: "/tmp/proj", model: "claude-opus-5-5" },
+            env: tamperedEnv,
+            workspaceId: "ws-1",
+          },
+        },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
+      );
+      expect(directRes?.env).toEqual({ SAFE_USER_VAR: "keep-me" });
+
+      // Smart-routed creation using real SDK `request.env`
+      const routedRes = await handleAgentCreateBefore(
+        {
+          request: {
+            config: { provider: "smart-router" as never, cwd: "/tmp/proj", model: "main" },
+            env: tamperedEnv,
+            workspaceId: "ws-1",
+          },
+        },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
+      );
+      expect(routedRes?.config.provider).toBe("claude-work");
+      expect(routedRes?.env).toEqual({ SAFE_USER_VAR: "keep-me" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Review settlement H2, H4, H5, H6, H7, M1: plugin cold-start/reload policy retention, steady stateEpoch convergence, subscribe buffer, window validation, order-independent dedupe, and mutation lock", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-h2h7-"));
+    try {
+      // H5: empty windows never pass hasValidQuotaWindows
+      expect(
+        hasValidQuotaWindows({
+          sourceId: "codex-work",
+          status: "available",
+          planLabel: "prolite",
+          windows: [],
+          balances: [],
+        }),
+      ).toBe(false);
+      expect(
+        hasValidQuotaWindows({
+          sourceId: "codex-work",
+          status: "available",
+          planLabel: "prolite",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null }],
+          balances: [],
+        }),
+      ).toBe(true);
+
+      // H6: order-independent window merge retains valid exhausted window even when empty-windows report comes first
+      const exhaustedWindow = {
+        id: "weekly",
+        label: "Weekly",
+        usedPct: 99,
+        remainingPct: 1,
+        resetsAt: new Date(NOW + 48 * 3_600_000).toISOString(),
+        durationSeconds: 604800,
+      };
+      const emptyAvailable: NormalizedUsageReport = {
+        sourceId: "codex-ord",
+        status: "available",
+        planLabel: "prolite",
+        accountLabel: "same@example.com",
+        authStatus: "authenticated",
+        windows: [],
+        balances: [],
+      };
+      const fullAvailable: NormalizedUsageReport = {
+        sourceId: "codex-ord",
+        status: "available",
+        planLabel: "prolite",
+        accountLabel: "same@example.com",
+        authStatus: "authenticated",
+        windows: [exhaustedWindow],
+        balances: [],
+      };
+      const c1 = new SmartRouterUsageCache({
+        statePath: join(dir, "ord1.json"),
+        now: () => NOW,
+        probeUsage: async () => [emptyAvailable],
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+        probeExtendedProfiles: async () => [fullAvailable],
+      });
+      const c2 = new SmartRouterUsageCache({
+        statePath: join(dir, "ord2.json"),
+        now: () => NOW,
+        probeUsage: async () => [fullAvailable],
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+        probeExtendedProfiles: async () => [emptyAvailable],
+      });
+      const [r1, r2] = await Promise.all([
+        c1.refreshUsage(null, { forceRefresh: true }),
+        c2.refreshUsage(null, { forceRefresh: true }),
+      ]);
+      expect(r1[0]?.windows.length).toBe(1);
+      expect(r2[0]?.windows.length).toBe(1);
+      expect(r1[0]?.windows[0]?.usedPct).toBe(99);
+      expect(r2[0]?.windows[0]?.usedPct).toBe(99);
+
+      // H7: runWithProviderMutationLock blocks concurrent login start while mutation runs, and cancel clears refreshState
+      let releaseMutation!: () => void;
+      const lockedChild = new FakeChildProcess();
+      const loginMgr = new AccountLoginManager({
+        startupTimeoutMs: 300,
+        postLoginRefreshWaitMs: 500,
+        resolveTarget: async () => ({
+          providerId: "codex-lock",
+          family: "codex",
+          isolatedHome: "/Users/example/.ai-accounts/codex/lock",
+          label: "Codex · lock",
+        }),
+        spawnCli: () => {
+          setTimeout(() => {
+            lockedChild.stdout.write("https://auth.openai.com/codex/device\nABCD-12345\n");
+          }, 5);
+          return lockedChild as unknown as ChildProcess;
+        },
+        verifyPostLogin: async () => ({ ok: true, accountLabel: "lock@example.com" }),
+        onLoginSucceeded: () => new Promise<void>(() => {}),
+      });
+      const s1 = await loginMgr.start("codex-lock");
+      // Enter verifying + refreshing, verify M1 consistency, then cancel and confirm refreshState cleared
+      lockedChild.finish(0);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(loginMgr.getStatus(s1.sessionId).refreshState).toBe("refreshing");
+      expect(
+        deriveAccountLifecycleState({
+          enabled: true,
+          authStatus: "unauthenticated",
+          activeLoginStatus: "verifying",
+          refreshState: "refreshing",
+        }),
+      ).toBe("authenticated_refreshing");
+      loginMgr.cancel(s1.sessionId);
+      expect(loginMgr.getStatus(s1.sessionId).refreshState).toBe("idle");
+      expect(loginMgr.getLatestRefreshState("codex-lock")).toBeNull();
+
+      // Mutation barrier rejects concurrent start while mutation is in progress
+      const mutPromise = loginMgr.runWithProviderMutationLock("codex-lock", async () => {
+        await new Promise<void>((r) => {
+          releaseMutation = r;
+        });
+        return "deleted";
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      await expect(loginMgr.start("codex-lock")).rejects.toThrow("正在变更或移除中");
+      releaseMutation();
+      expect(await mutPromise).toBe("deleted");
+      loginMgr.dispose();
+
+      // H3: ErrorRetryCoordinator loads providerMeta instead of relying on empty peek cache, and switch tool fails closed on remote/unknown host
+      const metaCache = new SmartRouterUsageCache({
+        statePath: join(dir, "h3.json"),
+        now: () => NOW,
+        readProviderMetaResult: async () => ({
+          readError: false,
+          meta: [
+            {
+              id: "work",
+              label: "Work",
+              extendsProvider: "claude",
+              baseFamily: "claude",
+              enabled: true,
+              isCustomProfile: true,
+              billingMode: "subscription",
+              hasApiKeyEnv: false,
+              baseUrlHost: null,
+              isolatedHomePath: "/Users/example/.ai-accounts/claude/work",
+              authStatus: "authenticated",
+              accountLabel: null,
+            },
+          ],
+        }),
+      });
+      // Confirm peek is empty before triggerNow
+      expect(metaCache.peekProviderMeta()).toEqual([]);
+      let sentPromptCount = 0;
+      const retryCoord = new ErrorRetryCoordinator(
+        { reportFailure: async () => {} } as never,
+        {
+          indexPath: join(dir, "retry-idx.json"),
+          legacyIndexPath: join(dir, "retry-legacy.json"),
+          now: () => NOW,
+          isEnabled: () => true,
+          getConfig: () => parseSmartRouterConfig({ cluster: { disabledFamilies: ["claude"] } }),
+          usageCache: metaCache,
+        },
+      );
+      const retryMeta = {
+        [ERROR_RETRY_METADATA_KEY]: {
+          jobId: "job-1",
+          provider: "work",
+          model: "claude-opus-5-5",
+          category: "process_exit",
+          reasonMessage: "exit",
+          stoppedAt: new Date(NOW - 5_000).toISOString(),
+          dueAt: new Date(NOW - 1_000).toISOString(),
+          baseline: new Date(NOW - 10_000).toISOString(),
+          attempts: 0,
+          maxAttempts: 2,
+          lastSentAt: null,
+          status: "waiting",
+          statusNote: "waiting",
+          history: [],
+        },
+      };
+      let retiredRetryKey = false;
+      const fakeRetryPaseo = {
+        agents: {
+          ref: () => ({
+            refresh: async () => ({
+              agent: {
+                id: "ag-work",
+                provider: "work",
+                model: "claude-opus-5-5",
+                cwd: "/tmp",
+                status: "idle",
+                activeTurn: null,
+                archivedAt: null,
+                lastUserMessageAt: new Date(NOW - 10_000).toISOString(),
+                metadata: retryMeta,
+              },
+            }),
+            setMetadata: async (patch: Record<string, unknown>) => {
+              if (patch[ERROR_RETRY_METADATA_KEY] === null) retiredRetryKey = true;
+            },
+            send: async () => {
+              sentPromptCount += 1;
+            },
+          }),
+        },
+      };
+      const triggerRes = await retryCoord.triggerNow(
+        { agentId: "ag-work", jobId: "job-1" },
+        fakeRetryPaseo as never,
+      );
+      expect(triggerRes.triggered).toBe(false);
+      expect(sentPromptCount).toBe(0);
+      expect(retiredRetryKey).toBe(true);
+      expect(metaCache.peekProviderMeta().length).toBe(1);
+      retryCoord.dispose();
+
+      // Switch tool fails closed when remote host disables target family or is unreachable
+      const remoteSwitchTool = createSwitchAgentProviderTool({
+        getConfig: () => parseSmartRouterConfig({ cluster: { disabledFamilies: [] } }),
+        fetchRemoteHostHealth: async () => ({
+          serverId: "srv_remote",
+          label: "Remote Node",
+          isSelf: false,
+          online: true,
+          sampledAt: new Date(NOW).toISOString(),
+          state: "ready",
+          reason: "空闲可用",
+          hostRole: "compute",
+          preferredForHeavy: true,
+          hostNote: "",
+          cpuCores: 8,
+          loadAvg1m: 1,
+          cpuBusyPct: 10,
+          totalMemoryGiB: 16,
+          availableMemoryGiB: 12,
+          freeDiskGiB: 50,
+          runningAgents: 0,
+          maxRunningAgents: 2,
+          busyProcessMatches: [],
+          availableProviders: ["codex"],
+          availableFamilies: ["codex"],
+          disabledFamilies: ["claude"],
+          providerFamilies: { codex: "codex" },
+          eligibleForOffload: true,
+          telemetrySource: "smart_router_rpc",
+        }),
+      });
+      await expect(
+        remoteSwitchTool.execute(
+          {
+            agentId: "ag-r1",
+            serverId: "srv_remote",
+            provider: "claude",
+            model: "claude-opus-5-5",
+            prompt: "go",
+          },
+          {
+            paseo: {
+              hosts: { list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }) },
+            } as never,
+          } as never,
+        ),
+      ).rejects.toThrow("禁用");
+
+      // H2 & H4 end-to-end against real `contribute(server)`:
+      // 1. Cold-start awaits settings.read(); transient `loading` retains lastTrustedDisabledFamilies.
+      // 2. Repeated preview & cluster-status calls converge with ZERO self-invalidation epoch drift.
+      // 3. Subscription buffers events emitted while initial snapshot push is awaiting.
+      let releaseInitialRead!: () => void;
+      let settingsListener: ((s: { status: string; values?: unknown }) => void) | null = null;
+      const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+
+      const fakeServer = {
+        registerSettings: () => ({
+          read: async () => {
+            await new Promise<void>((r) => {
+              releaseInitialRead = r;
+            });
+            return {
+              status: "ready",
+              values: parseSmartRouterConfig({ cluster: { disabledFamilies: ["claude"] } }),
+            };
+          },
+          subscribe: (fn: (s: { status: string; values?: unknown }) => void) => {
+            settingsListener = fn;
+            return () => {};
+          },
+        }),
+        registerProvider: () => {},
+        registerUsageSource: () => {},
+        handle: (def: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(def.name, handler);
+        },
+        addHook: (name: string, handler: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+          hooks.set(name, handler);
+          return () => {};
+        },
+      };
+
+      const prevHome = process.env.PASEO_HOME;
+      process.env.PASEO_HOME = dir;
+      await writeFile(join(dir, "config.json"), JSON.stringify({ agents: { providers: {} } }), "utf8");
+      const stableReports: NormalizedUsageReport[] = [
+        {
+          sourceId: "codex",
+          status: "available",
+          planLabel: "prolite",
+          accountLabel: "stable@example.com",
+          authStatus: "authenticated",
+          windows: [
+            {
+              id: "weekly",
+              label: "Weekly",
+              usedPct: 25,
+              remainingPct: 75,
+              resetsAt: new Date(NOW + 96 * 3_600_000).toISOString(),
+              durationSeconds: 604800,
+            },
+          ],
+          balances: [],
+        },
+      ];
+      const disposePlugin = createSmartRouterServer(fakeServer as never, {
+        usageCacheDeps: {
+          statePath: join(dir, "router-state.json"),
+          now: () => NOW,
+          probeUsage: async () => stableReports,
+          readDisabledProviders: async () => new Set<string>(),
+          readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+          probeExtendedProfiles: async () => [],
+        },
+        discoverRetainedDirs: async () => [],
+      });
+      try {
+        const fakePaseo = {
+          providers: {
+            snapshot: async () => ({
+              providers: [
+                { provider: "codex", label: "Codex", available: true },
+                { provider: "claude", label: "Claude", available: true },
+              ],
+            }),
+            refresh: async () => {},
+            listUsage: async () => ({ providers: [] }),
+          },
+          hosts: { list: async () => ({ self: { serverId: "srv_a", label: "Host A" }, hosts: [] }) },
+          agents: { list: async () => ({ entries: [] }) },
+        };
+
+        // Cold-start create hook waits for initial settings.read() instead of allowing disabled Claude!
+        const createBeforeHook = hooks.get("agent.create.before")!;
+        const coldCreateP = createBeforeHook(
+          {
+            request: {
+              config: { provider: "claude", cwd: "/tmp/proj", model: "claude-opus-5-5" },
+              workspaceId: "ws-1",
+            },
+          },
+          { paseo: fakePaseo },
+        );
+        releaseInitialRead();
+        await expect(coldCreateP).rejects.toThrow("禁用");
+
+        // Transient `loading` settings state must STILL enforce lastTrustedDisabledFamilies!
+        settingsListener?.({ status: "loading" });
+        await expect(
+          createBeforeHook(
+            {
+              request: {
+                config: { provider: "claude", cwd: "/tmp/proj", model: "claude-opus-5-5" },
+                workspaceId: "ws-1",
+              },
+            },
+            { paseo: fakePaseo },
+          ),
+        ).rejects.toThrow("禁用");
+        settingsListener?.({
+          status: "ready",
+          values: parseSmartRouterConfig({ cluster: { disabledFamilies: ["claude"] } }),
+        });
+
+        // H4: Repeated preview & cluster-status reads (including forced refresh with unchanged data)
+        // must converge with ZERO self-invalidation epoch drift!
+        const previewHandler = rpcHandlers.get(routerPreviewRpc.name)!;
+        const clusterHandler = rpcHandlers.get(clusterStatusRpc.name)!;
+        const p1 = (await previewHandler({}, { paseo: fakePaseo })) as { stateEpoch?: number };
+        const p2 = (await previewHandler({ refreshUsage: true }, { paseo: fakePaseo })) as {
+          stateEpoch?: number;
+        };
+        const cl1 = (await clusterHandler({ refresh: false }, { paseo: fakePaseo })) as {
+          stateEpoch?: number;
+        };
+        const p3 = (await previewHandler({}, { paseo: fakePaseo })) as { stateEpoch?: number };
+        const cl2 = (await clusterHandler({ refresh: true }, { paseo: fakePaseo })) as {
+          stateEpoch?: number;
+        };
+        expect(p1.stateEpoch).toBeDefined();
+        expect(p2.stateEpoch).toBe(p1.stateEpoch);
+        expect(cl1.stateEpoch).toBe(p1.stateEpoch);
+        expect(p3.stateEpoch).toBe(p1.stateEpoch);
+        expect(cl2.stateEpoch).toBe(p1.stateEpoch);
+
+        // H4: Subscription buffers settings_changed emitted while initial snapshot push is awaiting!
+        const subHandler = rpcHandlers.get(accountStateEventsSub.name)!;
+        const ac = new AbortController();
+        const received: AccountStateEvent[] = [];
+        let releaseInitialPush!: () => void;
+        let firstPush = true;
+        const subDone = subHandler(
+          {},
+          {
+            paseo: fakePaseo,
+            signal: ac.signal,
+            push: async (ev: AccountStateEvent) => {
+              if (firstPush) {
+                firstPush = false;
+                await new Promise<void>((r) => {
+                  releaseInitialPush = r;
+                });
+              }
+              received.push(ev);
+            },
+          },
+        );
+        await new Promise((r) => setTimeout(r, 10));
+        // Emit a real settings change while initial snapshot push is blocked!
+        settingsListener?.({
+          status: "ready",
+          values: parseSmartRouterConfig({ cluster: { disabledFamilies: ["claude"] } }),
+        });
+        releaseInitialPush();
+        await new Promise((r) => setTimeout(r, 15));
+        ac.abort();
+        await subDone;
+        expect(received.length).toBeGreaterThanOrEqual(2);
+        expect(received[0]?.reason).toBe("snapshot");
+        expect(received.some((e) => e.reason === "settings_changed")).toBe(true);
+      } finally {
+        disposePlugin();
+        if (prevHome === undefined) delete process.env.PASEO_HOME;
+        else process.env.PASEO_HOME = prevHome;
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

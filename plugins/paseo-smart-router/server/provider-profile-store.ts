@@ -240,7 +240,7 @@ export async function discoverRetainedAccountDirs(options?: {
     }
 
     for (const slug of entries.sort()) {
-      if (!/^[a-z0-9][a-z0-9._-]*$/i.test(slug)) continue;
+      if (slug.length > 64 || !/^[a-z0-9][a-z0-9._-]*$/i.test(slug)) continue;
       const absDir = join(familyDir, slug);
       if (!(await verifyExistingPrivateDirNoSymlink(absDir, home))) continue;
       try {
@@ -360,7 +360,12 @@ async function prepareIsolatedCodexHome(
 async function prepareIsolatedClaudeHome(
   targetDir: string,
   homeRoot: string,
-  options?: { apiKey?: string; baseUrl?: string; reattach?: boolean },
+  options?: {
+    apiKey?: string;
+    baseUrl?: string;
+    reattach?: boolean;
+    preserveExistingSettings?: boolean;
+  },
 ): Promise<void> {
   if (!options?.reattach) {
     await ensurePrivateDirNoSymlink(targetDir, homeRoot);
@@ -369,17 +374,42 @@ async function prepareIsolatedClaudeHome(
     return;
   }
   if (options?.apiKey) {
-    const env: Record<string, string> = {
+    const settingsPath = join(targetDir, "settings.json");
+    let rootObj: Record<string, unknown> = {};
+    let existingEnv: Record<string, unknown> = {};
+    if (options.preserveExistingSettings) {
+      const prev = await readRegularNonSymlinkFileDetailed(settingsPath);
+      if (prev.kind === "unsafe_symlink") {
+        throw new Error("目标 settings.json 为不安全符号链接，拒绝写入。");
+      }
+      if (prev.kind === "ok") {
+        try {
+          const parsed = JSON.parse(prev.content);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            rootObj = { ...(parsed as Record<string, unknown>) };
+            if (rootObj.env && typeof rootObj.env === "object" && !Array.isArray(rootObj.env)) {
+              existingEnv = { ...(rootObj.env as Record<string, unknown>) };
+            }
+          }
+        } catch {
+          throw new Error("现有 settings.json 格式损坏，已中止编辑以避免覆盖其他配置。");
+        }
+      }
+    }
+
+    const nextEnv: Record<string, unknown> = {
+      ...existingEnv,
       ANTHROPIC_API_KEY: options.apiKey,
     };
-    if (options.baseUrl?.trim()) {
-      env.ANTHROPIC_BASE_URL = normalizeHttpBaseUrl(options.baseUrl);
+    if (options.baseUrl !== undefined) {
+      if (options.baseUrl.trim()) {
+        nextEnv.ANTHROPIC_BASE_URL = normalizeHttpBaseUrl(options.baseUrl);
+      } else {
+        delete nextEnv.ANTHROPIC_BASE_URL;
+      }
     }
-    await writeFileAtomicExclusive(
-      join(targetDir, "settings.json"),
-      `${JSON.stringify({ env }, null, 2)}\n`,
-      0o600,
-    );
+    rootObj.env = nextEnv;
+    await writeFileAtomicExclusive(settingsPath, `${JSON.stringify(rootObj, null, 2)}\n`, 0o600);
   }
 }
 
@@ -415,11 +445,10 @@ async function validateReattachDirCompatibility(params: {
   targetDir: string;
   family: "codex" | "claude" | "better-paseo-antigravity";
   kind: "subscription_isolated" | "api_key";
-  hasApiKeyInput: boolean;
   homeRoot: string;
   platform?: NodeJS.Platform;
 }): Promise<void> {
-  const { targetDir, family, kind, hasApiKeyInput, homeRoot, platform } = params;
+  const { targetDir, family, kind, homeRoot, platform } = params;
   const hasCodexAuth = (await readRegularNonSymlinkFileDetailed(join(targetDir, "auth.json"))).kind !== "missing";
   const hasClaudeCreds =
     (await readRegularNonSymlinkFileDetailed(join(targetDir, ".credentials.json"))).kind !== "missing";
@@ -436,8 +465,8 @@ async function validateReattachDirCompatibility(params: {
     if (kind === "subscription_isolated" && inspected.hasApiKey) {
       throw new Error("该保留目录为按量 API 槽位目录，请改用「按量 API Key」模式重新挂载。");
     }
-    if (kind === "api_key" && !hasApiKeyInput && !inspected.hasApiKey) {
-      throw new Error("重新挂载按量 API 槽位需填写 API Key 或指向已有有效 API 凭据目录。");
+    if (kind === "api_key" && !inspected.hasApiKey) {
+      throw new Error("重新挂载按量 API 槽位仅支持指向已有有效 API 凭据目录；如需新写密钥请新建槽位或挂载后编辑。");
     }
     return;
   }
@@ -453,8 +482,8 @@ async function validateReattachDirCompatibility(params: {
     if (kind === "subscription_isolated" && inspected.hasApiKey) {
       throw new Error("该保留目录为按量 API 槽位目录，请改用「按量 API Key」模式重新挂载。");
     }
-    if (kind === "api_key" && !hasApiKeyInput && !inspected.hasApiKey) {
-      throw new Error("重新挂载按量 API 槽位需填写 API Key 或指向已有有效 API 凭据目录。");
+    if (kind === "api_key" && !inspected.hasApiKey) {
+      throw new Error("重新挂载按量 API 槽位仅支持指向已有有效 API 凭据目录；如需新写密钥请新建槽位或挂载后编辑。");
     }
     return;
   }
@@ -594,6 +623,7 @@ async function resolveMutatedSlotLifecycle(params: {
 export interface ManageNativeProviderProfileOptions {
   disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
   onBeforeMutateProvider?: (providerId: string) => void | Promise<void>;
+  withProviderMutationLock?: <T>(providerId: string, work: () => Promise<T>) => Promise<T>;
   paseoHome?: string;
   homeOverride?: string;
   platform?: NodeJS.Platform;
@@ -618,6 +648,17 @@ export async function manageNativeProviderProfile(
   const paseoHome = options?.paseoHome ?? resolvePaseoHome();
   const homeRoot = resolve(options?.homeOverride ?? homedir());
   const reloadConfig = options?.reloadConfig ?? defaultReloadPaseoConfig;
+
+  const runUnderMutationGuard = async <T>(
+    providerId: string,
+    work: () => Promise<T>,
+  ): Promise<T> => {
+    if (options?.withProviderMutationLock) {
+      return options.withProviderMutationLock(providerId, work);
+    }
+    await options?.onBeforeMutateProvider?.(providerId);
+    return work();
+  };
 
   return withConfigWriteLock(async () => {
     const { configPath, raw: previousRaw, parsed: config } = await readLocalPaseoConfigRaw(paseoHome);
@@ -647,18 +688,15 @@ export async function manageNativeProviderProfile(
       if (input.enabled && isFamilyDisabled(baseFamily, options?.disabledFamilies)) {
         throw new Error(`本机策略已禁用 ${baseFamily} 引擎族，不能启用槽位「${input.id}」。`);
       }
-      if (!input.enabled) {
-        await options?.onBeforeMutateProvider?.(input.id);
-      }
-      existing.enabled = input.enabled;
-      providers[input.id] = existing;
-      config.agents = { ...agents, providers };
-      const { restartRequired } = await writeLocalPaseoConfigAndReload(
-        configPath,
-        config,
-        previousRaw,
-        reloadConfig,
-      );
+      const applyToggle = async () => {
+        existing.enabled = input.enabled;
+        providers[input.id] = existing;
+        config.agents = { ...agents, providers };
+        return writeLocalPaseoConfigAndReload(configPath, config, previousRaw, reloadConfig);
+      };
+      const { restartRequired } = input.enabled
+        ? await applyToggle()
+        : await runUnderMutationGuard(input.id, applyToggle);
       const lifecycleState = await resolveMutatedSlotLifecycle({
         id: input.id,
         providers,
@@ -692,15 +730,11 @@ export async function manageNativeProviderProfile(
           lifecycleState: "deleted_dir_retained",
         };
       }
-      await options?.onBeforeMutateProvider?.(input.id);
-      delete providers[input.id];
-      config.agents = { ...agents, providers };
-      const { restartRequired } = await writeLocalPaseoConfigAndReload(
-        configPath,
-        config,
-        previousRaw,
-        reloadConfig,
-      );
+      const { restartRequired } = await runUnderMutationGuard(input.id, async () => {
+        delete providers[input.id];
+        config.agents = { ...agents, providers };
+        return writeLocalPaseoConfigAndReload(configPath, config, previousRaw, reloadConfig);
+      });
       return {
         ok: true,
         id: input.id,
@@ -738,117 +772,118 @@ export async function manageNativeProviderProfile(
         throw new Error(`本机策略已禁用 ${baseFamily} 引擎族，不允许修改或启用槽位「${input.id}」。`);
       }
 
-      if (input.enabled === false || input.apiKey !== undefined) {
-        await options?.onBeforeMutateProvider?.(input.id);
-      }
-
-      const fileBackups: Array<{ path: string; previous: string | null }> = [];
-      if (input.apiKey !== undefined) {
-        if (baseFamily !== "codex" && baseFamily !== "claude") {
-          throw new Error(`槽位「${input.id}」所属引擎不支持按量 API 凭据编辑。`);
-        }
-        const mergedEnv = resolveMergedProviderEnv(providers, input.id);
-        const rawHome =
-          baseFamily === "codex"
-            ? typeof mergedEnv.CODEX_HOME === "string"
-              ? mergedEnv.CODEX_HOME
-              : null
-            : typeof mergedEnv.CLAUDE_CONFIG_DIR === "string"
-              ? mergedEnv.CLAUDE_CONFIG_DIR
-              : null;
-        if (!rawHome?.trim()) {
-          throw new Error(`槽位「${input.id}」缺少隔离目录，无法安全更新 API 凭据。`);
-        }
-        const targetHome = expandHomePath(rawHome, homeRoot);
-        const dirOk = await verifyExistingPrivateDirNoSymlink(targetHome, homeRoot);
-        if (!dirOk) {
-          throw new Error(`槽位「${input.id}」的隔离目录安全校验未通过，拒绝写入凭据。`);
-        }
-        await assertIsolatedDirUniqueAcrossProviders(providers, targetHome, {
-          ignoreProviderId: input.id,
-          homeOverride: homeRoot,
-        });
-
-        if (baseFamily === "codex") {
-          const inspected = await inspectCodexIsolatedHome(targetHome);
-          if (inspected.unsafePath) {
-            throw new Error(`槽位「${input.id}」的隔离目录包含不安全的符号链接。`);
-          }
-          if (!inspected.hasApiKey && !detectApiKeyEnv(mergedEnv)) {
-            throw new Error(`槽位「${input.id}」为订阅槽位，不允许通过编辑直接覆盖为按量 API 槽位。`);
-          }
-          const authPath = join(targetHome, "auth.json");
-          const tomlPath = join(targetHome, "config.toml");
-          const prevAuth = await readRegularNonSymlinkFileDetailed(authPath);
-          const prevToml = await readRegularNonSymlinkFileDetailed(tomlPath);
-          fileBackups.push({
-            path: authPath,
-            previous: prevAuth.kind === "ok" ? prevAuth.content : null,
-          });
-          if (input.baseUrl !== undefined) {
-            fileBackups.push({
-              path: tomlPath,
-              previous: prevToml.kind === "ok" ? prevToml.content : null,
+      const executeEdit = async () => {
+        const fileBackups: Array<{ path: string; previous: string | null }> = [];
+        try {
+          if (input.apiKey !== undefined) {
+            if (baseFamily !== "codex" && baseFamily !== "claude") {
+              throw new Error(`槽位「${input.id}」所属引擎不支持按量 API 凭据编辑。`);
+            }
+            const mergedEnv = resolveMergedProviderEnv(providers, input.id);
+            const rawHome =
+              baseFamily === "codex"
+                ? typeof mergedEnv.CODEX_HOME === "string"
+                  ? mergedEnv.CODEX_HOME
+                  : null
+                : typeof mergedEnv.CLAUDE_CONFIG_DIR === "string"
+                  ? mergedEnv.CLAUDE_CONFIG_DIR
+                  : null;
+            if (!rawHome?.trim()) {
+              throw new Error(`槽位「${input.id}」缺少隔离目录，无法安全更新 API 凭据。`);
+            }
+            const targetHome = expandHomePath(rawHome, homeRoot);
+            const dirOk = await verifyExistingPrivateDirNoSymlink(targetHome, homeRoot);
+            if (!dirOk) {
+              throw new Error(`槽位「${input.id}」的隔离目录安全校验未通过，拒绝写入凭据。`);
+            }
+            await assertIsolatedDirUniqueAcrossProviders(providers, targetHome, {
+              ignoreProviderId: input.id,
+              homeOverride: homeRoot,
             });
-          }
-          await prepareIsolatedCodexHome(targetHome, homeRoot, {
-            apiKey: input.apiKey,
-            ...(input.baseUrl !== undefined ? { baseUrl: input.baseUrl } : {}),
-            reattach: true,
-          });
-        } else {
-          const inspected = await inspectClaudeIsolatedHome(targetHome, {
-            platform: options?.platform,
-          });
-          if (inspected.unsafePath) {
-            throw new Error(`槽位「${input.id}」的隔离目录包含不安全的符号链接。`);
-          }
-          if (!inspected.hasApiKey && !detectApiKeyEnv(mergedEnv)) {
-            throw new Error(`槽位「${input.id}」为订阅槽位，不允许通过编辑直接覆盖为按量 API 槽位。`);
-          }
-          const settingsPath = join(targetHome, "settings.json");
-          const prevSettings = await readRegularNonSymlinkFileDetailed(settingsPath);
-          fileBackups.push({
-            path: settingsPath,
-            previous: prevSettings.kind === "ok" ? prevSettings.content : null,
-          });
-          await prepareIsolatedClaudeHome(targetHome, homeRoot, {
-            apiKey: input.apiKey,
-            ...(input.baseUrl !== undefined ? { baseUrl: input.baseUrl } : {}),
-            reattach: true,
-          });
-        }
-      }
 
-      // Preserve ALL existing non-credential keys (`extends`, `command`, `env`, `disallowedTools`, `models`, etc.).
-      if (input.label !== undefined) {
-        existing.label = input.label;
-      }
-      if (input.enabled !== undefined) {
-        existing.enabled = input.enabled;
-      }
-
-      providers[input.id] = existing;
-      config.agents = { ...agents, providers };
-      let restartRequired = false;
-      try {
-        const res = await writeLocalPaseoConfigAndReload(
-          configPath,
-          config,
-          previousRaw,
-          reloadConfig,
-        );
-        restartRequired = res.restartRequired;
-      } catch (err) {
-        for (const backup of fileBackups) {
-          if (backup.previous !== null) {
-            await writeFileAtomicExclusive(backup.path, backup.previous, 0o600).catch(() => {});
-          } else {
-            await rm(backup.path, { force: true }).catch(() => {});
+            if (baseFamily === "codex") {
+              const inspected = await inspectCodexIsolatedHome(targetHome);
+              if (inspected.unsafePath) {
+                throw new Error(`槽位「${input.id}」的隔离目录包含不安全的符号链接。`);
+              }
+              if (!inspected.hasApiKey && !detectApiKeyEnv(mergedEnv)) {
+                throw new Error(`槽位「${input.id}」为订阅槽位，不允许通过编辑直接覆盖为按量 API 槽位。`);
+              }
+              const authPath = join(targetHome, "auth.json");
+              const tomlPath = join(targetHome, "config.toml");
+              const prevAuth = await readRegularNonSymlinkFileDetailed(authPath);
+              const prevToml = await readRegularNonSymlinkFileDetailed(tomlPath);
+              fileBackups.push({
+                path: authPath,
+                previous: prevAuth.kind === "ok" ? prevAuth.content : null,
+              });
+              if (input.baseUrl !== undefined) {
+                fileBackups.push({
+                  path: tomlPath,
+                  previous: prevToml.kind === "ok" ? prevToml.content : null,
+                });
+              }
+              await prepareIsolatedCodexHome(targetHome, homeRoot, {
+                apiKey: input.apiKey,
+                ...(input.baseUrl !== undefined ? { baseUrl: input.baseUrl } : {}),
+                reattach: true,
+              });
+            } else {
+              const inspected = await inspectClaudeIsolatedHome(targetHome, {
+                platform: options?.platform,
+              });
+              if (inspected.unsafePath) {
+                throw new Error(`槽位「${input.id}」的隔离目录包含不安全的符号链接。`);
+              }
+              if (!inspected.hasApiKey && !detectApiKeyEnv(mergedEnv)) {
+                throw new Error(`槽位「${input.id}」为订阅槽位，不允许通过编辑直接覆盖为按量 API 槽位。`);
+              }
+              const settingsPath = join(targetHome, "settings.json");
+              const prevSettings = await readRegularNonSymlinkFileDetailed(settingsPath);
+              fileBackups.push({
+                path: settingsPath,
+                previous: prevSettings.kind === "ok" ? prevSettings.content : null,
+              });
+              await prepareIsolatedClaudeHome(targetHome, homeRoot, {
+                apiKey: input.apiKey,
+                ...(input.baseUrl !== undefined ? { baseUrl: input.baseUrl } : {}),
+                reattach: true,
+                preserveExistingSettings: true,
+              });
+            }
           }
+
+          if (input.label !== undefined) {
+            existing.label = input.label;
+          }
+          if (input.enabled !== undefined) {
+            existing.enabled = input.enabled;
+          }
+
+          providers[input.id] = existing;
+          config.agents = { ...agents, providers };
+          return await writeLocalPaseoConfigAndReload(
+            configPath,
+            config,
+            previousRaw,
+            reloadConfig,
+          );
+        } catch (err) {
+          for (const backup of fileBackups) {
+            if (backup.previous !== null) {
+              await writeFileAtomicExclusive(backup.path, backup.previous, 0o600).catch(() => {});
+            } else {
+              await rm(backup.path, { force: true }).catch(() => {});
+            }
+          }
+          throw err;
         }
-        throw err;
-      }
+      };
+
+      const needsLock = input.enabled === false || input.apiKey !== undefined;
+      const { restartRequired } = needsLock
+        ? await runUnderMutationGuard(input.id, executeEdit)
+        : await executeEdit();
 
       const lifecycleState = await resolveMutatedSlotLifecycle({
         id: input.id,
@@ -886,6 +921,12 @@ export async function manageNativeProviderProfile(
     }
 
     const reattach = input.reattachExistingDir === true;
+    if (reattach && (input.apiKey?.trim() || input.baseUrl?.trim())) {
+      throw new Error(
+        "重新挂载仅恢复绑定已有隔离目录并原样保留原凭据与端点；如需修改 API Key 或 Base URL，请挂载后使用编辑功能。",
+      );
+    }
+
     const env: Record<string, string> = {};
     let command: string[] | null = null;
     let loginHint: string | null = null;
@@ -906,21 +947,19 @@ export async function manageNativeProviderProfile(
           targetDir: targetHome,
           family: "codex",
           kind: input.kind,
-          hasApiKeyInput: Boolean(input.apiKey?.trim()),
           homeRoot,
           platform: options?.platform,
         });
-      }
-      if (input.kind === "api_key") {
+        await prepareIsolatedCodexHome(targetHome, homeRoot, { reattach: true });
+      } else if (input.kind === "api_key") {
         const key = input.apiKey?.trim();
-        if (!key && !reattach) throw new Error("请填写 OpenAI / 兼容接口 API Key。");
+        if (!key) throw new Error("请填写 OpenAI / 兼容接口 API Key。");
         await prepareIsolatedCodexHome(targetHome, homeRoot, {
-          ...(key ? { apiKey: key } : {}),
+          apiKey: key,
           ...(input.baseUrl?.trim() ? { baseUrl: input.baseUrl.trim() } : {}),
-          reattach,
         });
       } else {
-        await prepareIsolatedCodexHome(targetHome, homeRoot, { reattach });
+        await prepareIsolatedCodexHome(targetHome, homeRoot);
         loginHint = `CODEX_HOME=${shellQuote(targetHome)} codex login`;
       }
       if (!existedBefore && !reattach) createdFreshDir = targetHome;
@@ -939,21 +978,19 @@ export async function manageNativeProviderProfile(
           targetDir: targetHome,
           family: "claude",
           kind: input.kind,
-          hasApiKeyInput: Boolean(input.apiKey?.trim()),
           homeRoot,
           platform: options?.platform,
         });
-      }
-      if (input.kind === "api_key") {
+        await prepareIsolatedClaudeHome(targetHome, homeRoot, { reattach: true });
+      } else if (input.kind === "api_key") {
         const key = input.apiKey?.trim();
-        if (!key && !reattach) throw new Error("请填写 Anthropic / 兼容接口 API Key。");
+        if (!key) throw new Error("请填写 Anthropic / 兼容接口 API Key。");
         await prepareIsolatedClaudeHome(targetHome, homeRoot, {
-          ...(key ? { apiKey: key } : {}),
+          apiKey: key,
           ...(input.baseUrl?.trim() ? { baseUrl: input.baseUrl.trim() } : {}),
-          reattach,
         });
       } else {
-        await prepareIsolatedClaudeHome(targetHome, homeRoot, { reattach });
+        await prepareIsolatedClaudeHome(targetHome, homeRoot);
         loginHint = `CLAUDE_CONFIG_DIR=${shellQuote(targetHome)} claude`;
       }
       if (!existedBefore && !reattach) createdFreshDir = targetHome;
@@ -986,7 +1023,6 @@ export async function manageNativeProviderProfile(
           targetDir: targetHome,
           family: "better-paseo-antigravity",
           kind: input.kind,
-          hasApiKeyInput: false,
           homeRoot,
           platform: options?.platform,
         });

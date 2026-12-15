@@ -10,6 +10,7 @@ import {
 import {
   buildProviderMetaMap,
   isFamilyDisabled,
+  resolveKnownFamilyOrFailClosed,
   resolveProviderBaseFamily,
   type ProviderBaseFamily,
 } from "../shared/provider-family";
@@ -259,6 +260,7 @@ export class ClusterHealthCollector {
     const families = new Set<ProviderBaseFamily>();
     const providerFamilies: Record<string, ProviderBaseFamily> = {};
     const disabledFamilies = [...clusterCfg.disabledFamilies];
+    const metaUnavailable = usageCache.peekProviderMetaUnavailable();
     for (const providerId of hostProviders.availableProviders) {
       if (providerId === SMART_ROUTER_PROVIDER_ID) continue;
       if (hostProviders.disabledProviders.has(providerId)) continue;
@@ -266,8 +268,12 @@ export class ClusterHealthCollector {
       if (activeCooldownSet.has(providerId)) continue;
       const meta = metaMap.get(providerId);
       const report = reports.find((r) => r.sourceId === providerId);
-      const family = resolveProviderBaseFamily(providerId, metaMap);
-      if (isFamilyDisabled(family, disabledFamilies)) {
+      const family = resolveKnownFamilyOrFailClosed(providerId, metaMap, metaUnavailable);
+      if (family === null && disabledFamilies.length > 0) {
+        continue;
+      }
+      const effectiveFamily = family ?? "other";
+      if (isFamilyDisabled(effectiveFamily, disabledFamilies)) {
         continue;
       }
       if (
@@ -283,15 +289,15 @@ export class ClusterHealthCollector {
       }
       if (
         config.policy.excludeFreePlans &&
-        family === "codex" &&
+        effectiveFamily === "codex" &&
         !meta?.hasApiKeyEnv &&
         (knownProtected.has(providerId) || Boolean(report && isProtectedPaidCreditsReport(report)))
       ) {
         continue;
       }
       availableProviders.push(providerId);
-      families.add(family);
-      providerFamilies[providerId] = family;
+      families.add(effectiveFamily);
+      providerFamilies[providerId] = effectiveFamily;
     }
 
     let state: HostHealthSnapshot["state"] = "ready";

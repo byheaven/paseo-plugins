@@ -250,6 +250,27 @@ export function isFamilyDisabled(
     : (disabledFamilies as ReadonlySet<ProviderBaseFamily>).has(family);
 }
 
+export function isBuiltinOrPrefixedProviderId(providerId: string): boolean {
+  return inferBaseFamilyFromId(providerId) !== "other";
+}
+
+export function resolveKnownFamilyOrFailClosed(
+  providerId: string,
+  metaMap?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null,
+  metaUnavailable = false,
+): ProviderBaseFamily | null {
+  if (metaMap) {
+    const entry =
+      metaMap instanceof Map
+        ? metaMap.get(providerId)
+        : (metaMap as readonly ProviderRuntimeMeta[]).find((item) => item.id === providerId);
+    if (entry) return entry.baseFamily;
+  }
+  const inferred = inferBaseFamilyFromId(providerId);
+  if (inferred !== "other") return inferred;
+  return metaUnavailable ? null : "other";
+}
+
 export function deriveAccountLifecycleState(params: {
   enabled: boolean;
   familyDisabledOnHost?: boolean;
@@ -266,15 +287,17 @@ export function deriveAccountLifecycleState(params: {
   if (!params.enabled || params.familyDisabledOnHost) {
     return "disabled";
   }
+  // Once credentials are verified and post-login refresh is active, both login view and preview
+  // surface `authenticated_refreshing` consistently (even while login status is still `verifying`).
+  if (params.refreshState === "refreshing") {
+    return "authenticated_refreshing";
+  }
   if (
     params.activeLoginStatus === "starting" ||
     params.activeLoginStatus === "awaiting_user" ||
     params.activeLoginStatus === "verifying"
   ) {
     return "logging_in";
-  }
-  if (params.refreshState === "refreshing") {
-    return "authenticated_refreshing";
   }
 
   const isAuthenticated =

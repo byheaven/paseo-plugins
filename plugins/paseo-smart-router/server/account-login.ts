@@ -251,6 +251,7 @@ export interface AccountLoginManagerOptions {
   onLifecycleEvent?: (reason: AccountStateChangeReason, providerId: string) => void;
   onLoginSucceeded?: (
     providerId: string,
+    verified: { accountLabel: string | null },
   ) => PostLoginRefreshOutcome | void | Promise<PostLoginRefreshOutcome | void>;
   resolveTarget?: (providerId: string) => Promise<ResolvedLoginTarget>;
   spawnCli?: (
@@ -324,6 +325,20 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
     );
     if (!appDataOk) {
       throw new Error(`Antigravity 槽位「${providerId}」的隔离应用目录校验未通过，请重新创建槽位。`);
+    }
+    const agyInspect = await inspectAntigravityIsolatedHome(entry.isolatedHomePath);
+    if (agyInspect.unsafePath) {
+      throw new Error(`槽位「${providerId}」的隔离目录包含不安全的符号链接凭据文件，已拒绝发起登录。`);
+    }
+  } else if (entry.baseFamily === "claude") {
+    const claudeInspect = await inspectClaudeIsolatedHome(entry.isolatedHomePath);
+    if (claudeInspect.unsafePath) {
+      throw new Error(`槽位「${providerId}」的隔离目录包含不安全的符号链接凭据文件，已拒绝发起登录。`);
+    }
+  } else if (entry.baseFamily === "codex") {
+    const codexInspect = await inspectCodexIsolatedHome(entry.isolatedHomePath);
+    if (codexInspect.unsafePath) {
+      throw new Error(`槽位「${providerId}」的隔离目录包含不安全的符号链接凭据文件，已拒绝发起登录。`);
     }
   }
   return {
@@ -520,7 +535,7 @@ function formatPostLoginSuccessMessage(
     return `登录成功${who}，账号状态与配额已更新。`;
   }
   if (refreshState === "auth_only") {
-    return `登录成功${who}，账号认证状态已更新（该引擎暂未提供实时配额窗口）。`;
+    return `登录成功${who}，账号认证状态已更新（暂未获取到实时配额窗口）。`;
   }
   if (refreshState === "timed_out") {
     return `登录已验证${who}，后台仍在刷新状态与配额，请稍候或手动刷新。`;
@@ -535,6 +550,7 @@ export class AccountLoginManager {
   private readonly sessions = new Map<string, LoginSessionRecord>();
   private readonly latestStartSeqByProvider = new Map<string, number>();
   private readonly providerInstanceGen = new Map<string, number>();
+  private readonly mutatingProviders = new Set<string>();
   private readonly latestRefreshStateByProvider = new Map<string, AccountRefreshState>();
   private readonly reapingChildren = new Map<ChildProcess, ReturnType<typeof setTimeout>>();
   private startSeqCounter = 0;
@@ -712,7 +728,11 @@ export class AccountLoginManager {
     rec.message = message;
     rec.finishedAtMs = this.now();
     if (accountLabel !== undefined) rec.accountLabel = accountLabel;
-    if (refreshState !== undefined) rec.refreshState = refreshState;
+    if (refreshState !== undefined) {
+      rec.refreshState = refreshState;
+    } else if (status === "canceled" || status === "failed") {
+      rec.refreshState = "idle";
+    }
     rec.child = null;
     this.flushReady(rec);
 
@@ -726,8 +746,10 @@ export class AccountLoginManager {
           rec.providerId,
         );
       } else if (status === "failed") {
+        this.latestRefreshStateByProvider.delete(rec.providerId);
         this.onLifecycleEvent?.("login_failed", rec.providerId);
       } else {
+        this.latestRefreshStateByProvider.delete(rec.providerId);
         this.onLifecycleEvent?.("login_canceled", rec.providerId);
       }
     }
@@ -737,6 +759,9 @@ export class AccountLoginManager {
     if (this.disposed) {
       throw new Error("插件正在重载，请稍后重试登录。");
     }
+    if (this.mutatingProviders.has(providerId)) {
+      throw new Error(`槽位「${providerId}」正在变更或移除中，请稍后重试登录。`);
+    }
     this.pruneExpiredRecords();
 
     const startSeq = ++this.startSeqCounter;
@@ -745,6 +770,9 @@ export class AccountLoginManager {
 
     const target = await this.resolveTarget(providerId);
 
+    if (this.mutatingProviders.has(providerId)) {
+      throw new Error(`槽位「${providerId}」正在变更或移除中，已中止本次登录启动。`);
+    }
     if (isFamilyDisabled(target.family, this.getDisabledFamilies?.())) {
       throw new Error(`本机策略已禁用 ${target.family} 引擎族，禁止发起登录。`);
     }
@@ -762,6 +790,7 @@ export class AccountLoginManager {
     const homeKey = await resolveCanonicalPathKey(target.isolatedHome);
     if (
       this.disposed ||
+      this.mutatingProviders.has(providerId) ||
       this.latestStartSeqByProvider.get(providerId) !== startSeq ||
       this.currentProviderGen(providerId) !== providerGen
     ) {
@@ -932,7 +961,9 @@ export class AccountLoginManager {
             let syncError = false;
             let hookOutcome: Promise<PostLoginRefreshOutcome | void> | null = null;
             try {
-              const ret = this.onLoginSucceeded(target.providerId);
+              const ret = this.onLoginSucceeded(target.providerId, {
+                accountLabel: verified.accountLabel,
+              });
               if (ret && typeof (ret as PromiseLike<PostLoginRefreshOutcome | void>).then === "function") {
                 hookOutcome = Promise.resolve(ret);
               } else {
@@ -1184,6 +1215,20 @@ export class AccountLoginManager {
     if (!rec) return { canceled: false };
     const wait = this.cancelRecord(rec, "已取消登录。");
     return { canceled: wait !== null };
+  }
+
+  async runWithProviderMutationLock<T>(
+    providerId: string,
+    work: () => Promise<T>,
+    message = "槽位配置已变更或移除，登录会话已取消。",
+  ): Promise<T> {
+    this.mutatingProviders.add(providerId);
+    try {
+      await this.cancelAndWaitForProvider(providerId, message);
+      return await work();
+    } finally {
+      this.mutatingProviders.delete(providerId);
+    }
   }
 
   async cancelAndWaitForProvider(

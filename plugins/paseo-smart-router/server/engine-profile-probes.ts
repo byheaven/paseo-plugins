@@ -450,18 +450,23 @@ export async function inspectAntigravityIsolatedHome(
   } catch {
     return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
   }
+  let foundValidToken = false;
   for (const name of names) {
     if (!AGY_OAUTH_TOKEN_FILE_RE.test(name)) continue;
     try {
       const st = await lstat(join(appDataDir, name));
-      if (st.isSymbolicLink()) {
+      if (st.isSymbolicLink() || !st.isFile()) {
         return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
       }
-      if (st.isFile() && st.size > 0) {
-        return { hasIsolatedCredentials: true, authStatus: "unknown" };
+      if (st.size > 0) {
+        foundValidToken = true;
       }
     } catch {
+      return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
     }
+  }
+  if (foundValidToken) {
+    return { hasIsolatedCredentials: true, authStatus: "unknown" };
   }
   return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
 }

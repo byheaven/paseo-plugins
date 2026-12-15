@@ -202,6 +202,22 @@ export const manageProviderProfileInputSchema = z
         message: "Antigravity 仅支持隔离订阅账号，不支持按量 API Key 槽位。",
       });
     }
+    if (val.action === "create" && val.reattachExistingDir === true) {
+      if (val.apiKey && val.apiKey.trim().length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["apiKey"],
+          message: "重新挂载仅恢复绑定已有隔离目录并原样保留原凭据；如需轮换 API Key，请挂载后使用编辑功能。",
+        });
+      }
+      if (val.baseUrl && val.baseUrl.trim().length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["baseUrl"],
+          message: "重新挂载禁止改写端点地址以防旧密钥被重定向；如需修改 Base URL，请挂载后配合新 API Key 使用编辑功能。",
+        });
+      }
+    }
     if (val.action === "edit") {
       const hasMutation =
         val.label !== undefined ||

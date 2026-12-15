@@ -46,6 +46,7 @@ import { resolveSafeFailoverMode } from "../shared/mode-mapping";
 import {
   isCodexFamily,
   isFamilyDisabled,
+  resolveKnownFamilyOrFailClosed,
   resolveProviderBaseFamily,
   sanitizeCooldownReason,
 } from "../shared/provider-family";
@@ -1296,15 +1297,20 @@ export class AutoResumeCoordinator {
             return;
           }
 
-          const config = this.getConfig();
-          const currentProviderMeta = this.deps?.usageCache
-            ? this.deps.usageCache.peekProviderMeta()
-            : [];
-          const currentFamily = resolveProviderBaseFamily(snapshot.provider, currentProviderMeta);
-          if (
-            config.providerControls[snapshot.provider]?.paused ||
-            isFamilyDisabled(currentFamily, config.cluster.disabledFamilies)
-          ) {
+          const isProviderBlockedByPolicy = async (providerId: string): Promise<boolean> => {
+            const cfg = this.getConfig();
+            if (cfg.providerControls[providerId]?.paused) return true;
+            const disabledFamilies = cfg.cluster.disabledFamilies;
+            if (disabledFamilies.length === 0) return false;
+            const meta = this.deps?.usageCache
+              ? await this.deps.usageCache.getProviderMeta().catch(() => [])
+              : [];
+            const metaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
+            const family = resolveKnownFamilyOrFailClosed(providerId, meta, metaUnavailable);
+            return family === null || isFamilyDisabled(family, disabledFamilies);
+          };
+
+          if (await isProviderBlockedByPolicy(snapshot.provider)) {
             await this.retire(handle, snapshot, job);
             return;
           }
@@ -1467,6 +1473,10 @@ export class AutoResumeCoordinator {
           await this.track(snapshot, resumingState);
 
           if (!(await dispatchable())) return;
+          if (await isProviderBlockedByPolicy(snapshot.provider)) {
+            await this.retire(handle, snapshot, job);
+            return;
+          }
           try {
             await handle.send(AUTO_RESUME_DEFAULT_PROMPT, {
               messageId: buildAutoResumeMessageId(job.jobId, nextAttempts),

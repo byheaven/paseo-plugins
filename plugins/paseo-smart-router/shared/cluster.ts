@@ -276,8 +276,35 @@ export function recommendClusterHost(input: {
       recommendedServerId: chosen.serverId,
       recommendedLabel: chosen.label,
       fallbackToSelf: chosen.isSelf,
-      reason: truncateRecommendationReason(`Claude 仅在 ${chosen.label} 空闲可用，固定落在该主机`),
+      reason: truncateRecommendationReason(
+        claudeReady.length > 1
+          ? `优先选用空闲 Claude 主机 ${chosen.label}`
+          : `Claude 仅在 ${chosen.label} 空闲可用，固定落在该主机`,
+      ),
     };
+  }
+
+  if (workload === "heavy_non_claude") {
+    if (requiredBaseFamily === "claude") {
+      return unavailableRecommendation(
+        workload,
+        "要求冲突：heavy_non_claude 任务不能指定 Claude 引擎族，请改用 claude_only",
+      );
+    }
+    if (requiredProvider) {
+      const resolvesOnlyClaude =
+        onlineHosts.some(
+          (h) =>
+            h.availableProviders.includes(requiredProvider) &&
+            resolveHostProviderFamily(h, requiredProvider) === "claude",
+        ) || inferBaseFamilyFromId(requiredProvider) === "claude";
+      if (resolvesOnlyClaude) {
+        return unavailableRecommendation(
+          workload,
+          `要求冲突：heavy_non_claude 任务不能指定 Claude 引擎（${requiredProvider}），请改用 claude_only`,
+        );
+      }
+    }
   }
 
   const hasExplicitRequirement = Boolean(requiredBaseFamily || requiredProvider);

@@ -342,5 +342,30 @@ describe("recommendClusterHost", () => {
       requiredProvider: "corp-llm",
     });
     expect(aliasBlocked.recommendedServerId).toBeNull();
+
+    // M3: heavy_non_claude rejects explicit Claude family or Claude alias requirement
+    const heavyClaudeConflict = recommendClusterHost({
+      hosts: [claudeOnlyReady, computePeer],
+      selfServerId: claudeOnlyReady.serverId,
+      workload: "heavy_non_claude",
+      requiredBaseFamily: "claude",
+    });
+    expect(heavyClaudeConflict.recommendedServerId).toBeNull();
+    expect(heavyClaudeConflict.reason).toContain("冲突");
+
+    // L1: multiple ready Claude hosts do not falsely claim Claude is only on one host
+    const secondClaudeReady = makeHost({
+      ...computePeer,
+      availableProviders: ["claude", "codex"],
+      availableFamilies: ["claude", "codex"],
+      providerFamilies: { claude: "claude", codex: "codex" },
+    });
+    const multiClaude = recommendClusterHost({
+      hosts: [claudeOnlyReady, secondClaudeReady],
+      selfServerId: claudeOnlyReady.serverId,
+      workload: "claude_only",
+    });
+    expect(multiClaude.recommendedServerId).toBe(claudeOnlyReady.serverId);
+    expect(multiClaude.reason).not.toContain("仅在");
   });
 });

@@ -7,7 +7,7 @@ import {
   isCodexFamily,
   isFamilyDisabled,
   resolveEffectiveBillingMode,
-  resolveProviderBaseFamily,
+  resolveKnownFamilyOrFailClosed,
   type AccountRefreshState,
   type ProviderBaseFamily,
   type ProviderRuntimeMeta,
@@ -41,32 +41,27 @@ import {
 import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
-import { redactHostHomePrefix } from "./isolated-home-guard";
+import {
+  AGY_CONFLICTING_AUTH_ENV_KEYS,
+  CLAUDE_STRIP_AUTH_ENV_KEYS,
+  CODEX_STRIP_AUTH_ENV_KEYS,
+  redactHostHomePrefix,
+} from "./isolated-home-guard";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentCreatePayload = PluginHookPayload<"agent.create.before">;
 type AgentCreateResult = PluginHookResult<"agent.create.before">;
 
-const ISOLATION_PROTECTED_ENV_KEYS = new Set([
+const ISOLATION_PROTECTED_ENV_KEYS = new Set<string>([
   "CODEX_HOME",
   "CLAUDE_CONFIG_DIR",
-  "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-  "ANTHROPIC_PROFILE",
   "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
-  "AGY_ADC_AUTH",
   "HOME",
   "USERPROFILE",
-  "GOOGLE_APPLICATION_CREDENTIALS",
-  "CLOUDSDK_CONFIG",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "GOOGLE_GEMINI_BASE_URL",
-  "OPENAI_API_KEY",
-  "ANTHROPIC_API_KEY",
-  "GEMINI_HOME",
-  "GEMINI_CLI_HOME",
-  "ANTIGRAVITY_HOME",
+  ...CODEX_STRIP_AUTH_ENV_KEYS,
+  ...CLAUDE_STRIP_AUTH_ENV_KEYS,
+  ...AGY_CONFLICTING_AUTH_ENV_KEYS,
 ]);
 
 function stripIsolationOverrideEnv(
@@ -209,12 +204,26 @@ export async function handleAgentCreateBefore(
   const disabledFamilies = config.cluster.disabledFamilies;
 
   if (request.config.provider !== SMART_ROUTER_PROVIDER_ID) {
-    const rawEnv = (request.config as { env?: Record<string, string> }).env;
-    const needMeta = disabledFamilies.length > 0 || Boolean(rawEnv && Object.keys(rawEnv).length > 0);
+    const rawRequestEnv = request.env;
+    const rawLegacyConfigEnv = (request.config as { env?: Record<string, string> }).env;
+    const hasAnyEnv =
+      Boolean(rawRequestEnv && Object.keys(rawRequestEnv).length > 0) ||
+      Boolean(rawLegacyConfigEnv && Object.keys(rawLegacyConfigEnv).length > 0);
+    const needMeta = disabledFamilies.length > 0 || hasAnyEnv;
     const providerMeta = needMeta ? await context.usageCache.getProviderMeta() : [];
 
     if (disabledFamilies.length > 0) {
-      const directFamily = resolveProviderBaseFamily(request.config.provider, providerMeta);
+      const metaUnavailable = context.usageCache.peekProviderMetaUnavailable();
+      const directFamily = resolveKnownFamilyOrFailClosed(
+        request.config.provider,
+        providerMeta,
+        metaUnavailable,
+      );
+      if (directFamily === null) {
+        throw new Error(
+          `主机配置元数据暂不可读，无法确认自定义槽位「${request.config.provider}」是否属于本机禁用引擎族，已拒绝直接启动。`,
+        );
+      }
       if (isFamilyDisabled(directFamily, disabledFamilies)) {
         throw new Error(
           `本机策略已禁用 ${directFamily} 引擎族，禁止直接启动「${request.config.provider}」会话。`,
@@ -222,22 +231,33 @@ export async function handleAgentCreateBefore(
       }
     }
 
-    // Also protect direct sessions targeting an isolated custom provider from session-env overrides
-    // that could disable file-backed isolation or swap credentials.
-    if (rawEnv && Object.keys(rawEnv).length > 0) {
+    // Protect direct sessions targeting an isolated custom provider from session-env overrides
+    // on BOTH the official SDK `request.env` and any legacy `request.config.env`.
+    if (hasAnyEnv) {
       const targetMeta = providerMeta.find((m) => m.id === request.config.provider);
       if (targetMeta?.isCustomProfile && targetMeta.isolatedHomePath) {
-        const stripped = stripIsolationOverrideEnv(rawEnv);
-        if (stripped.changed) {
+        const strippedReq = stripIsolationOverrideEnv(rawRequestEnv);
+        const strippedCfg = stripIsolationOverrideEnv(rawLegacyConfigEnv);
+        if (strippedReq.changed || strippedCfg.changed) {
           const nextConfig = { ...request.config } as typeof request.config & {
             env?: Record<string, string>;
           };
-          if (stripped.nextEnv) {
-            nextConfig.env = stripped.nextEnv;
-          } else {
-            delete nextConfig.env;
+          if (strippedCfg.changed) {
+            if (strippedCfg.nextEnv) nextConfig.env = strippedCfg.nextEnv;
+            else delete nextConfig.env;
           }
-          return { ...request, config: nextConfig };
+          const nextRequest: AgentCreateResult = {
+            ...request,
+            config: nextConfig,
+          };
+          if (strippedReq.changed) {
+            if (strippedReq.nextEnv) {
+              nextRequest.env = strippedReq.nextEnv;
+            } else {
+              nextRequest.env = {};
+            }
+          }
+          return nextRequest;
         }
       }
     }
@@ -373,16 +393,27 @@ export async function handleAgentCreateBefore(
   nextConfig.provider = winner.provider as typeof nextConfig.provider;
   nextConfig.model = winner.model;
 
-  // Strip session-level isolation env overrides so caller env cannot flip AGY_CLI_FORCE_FILE_TOKEN_STORAGE
-  // or redirect CODEX_HOME / CLAUDE_CONFIG_DIR on isolated provider slots.
+  // Strip session-level isolation env overrides on BOTH official SDK `request.env` and legacy `config.env`
+  // so caller env cannot flip AGY_CLI_FORCE_FILE_TOKEN_STORAGE or redirect CODEX_HOME / CLAUDE_CONFIG_DIR.
   const winnerMeta = providerMeta.find((m) => m.id === winner.provider);
-  if (winnerMeta?.isCustomProfile && winnerMeta.isolatedHomePath && nextConfig.env) {
-    const stripped = stripIsolationOverrideEnv(nextConfig.env);
-    if (stripped.changed) {
-      if (stripped.nextEnv) {
-        nextConfig.env = stripped.nextEnv;
-      } else {
-        delete nextConfig.env;
+  let nextEnv = request.env;
+  let envChanged = false;
+  if (winnerMeta?.isCustomProfile && winnerMeta.isolatedHomePath) {
+    if (request.env) {
+      const strippedReq = stripIsolationOverrideEnv(request.env);
+      if (strippedReq.changed) {
+        nextEnv = strippedReq.nextEnv ?? {};
+        envChanged = true;
+      }
+    }
+    if (nextConfig.env) {
+      const strippedCfg = stripIsolationOverrideEnv(nextConfig.env);
+      if (strippedCfg.changed) {
+        if (strippedCfg.nextEnv) {
+          nextConfig.env = strippedCfg.nextEnv;
+        } else {
+          delete nextConfig.env;
+        }
       }
     }
   }
@@ -432,6 +463,7 @@ export async function handleAgentCreateBefore(
   return {
     ...request,
     config: nextConfig,
+    ...(envChanged ? { env: nextEnv } : {}),
     metadata: nextMetadata,
   };
 }
@@ -445,6 +477,7 @@ export async function buildRouterPreview(params: {
   refreshUsage?: boolean;
   now?: () => number;
   authoritativeDisabledFamilies?: readonly ProviderBaseFamily[];
+  getAuthoritativeDisabledFamilies?: () => readonly ProviderBaseFamily[];
   accountLogin?: {
     getActiveLoginStatus(providerId: string): "starting" | "awaiting_user" | "verifying" | null;
     getLatestRefreshState(providerId: string): AccountRefreshState | null;
@@ -453,8 +486,10 @@ export async function buildRouterPreview(params: {
   recentlyReattachedIds?: ReadonlySet<string>;
   discoverRetainedDirs?: () => Promise<RetainedAccountDir[]>;
 }): Promise<RouterPreviewOutput> {
-  const effectiveDisabledFamilies = [
-    ...(params.authoritativeDisabledFamilies ?? params.config.cluster.disabledFamilies),
+  const resolveDisabledFamilies = (): ProviderBaseFamily[] => [
+    ...(params.getAuthoritativeDisabledFamilies
+      ? params.getAuthoritativeDisabledFamilies()
+      : params.authoritativeDisabledFamilies ?? params.config.cluster.disabledFamilies),
   ];
 
   const gatherOnce = async (forceUsage: boolean) => {
@@ -485,6 +520,7 @@ export async function buildRouterPreview(params: {
     // accountLabel merge against freshly probed reports rather than pre-login cached reports.
     const providerMeta = await params.usageCache.getProviderMeta(forceUsage);
     const endEpoch = params.stateEpoch?.currentEpoch();
+    const effectiveDisabledFamilies = resolveDisabledFamilies();
     return {
       startEpoch,
       endEpoch,
@@ -498,11 +534,12 @@ export async function buildRouterPreview(params: {
       recentDecisions,
       retainedAccountDirs,
       providerMeta,
+      effectiveDisabledFamilies,
     };
   };
 
   let snap = await gatherOnce(params.refreshUsage === true);
-  // Bounded single retry when a mutation landed mid-read so preview never stamps a fresh epoch onto mixed state.
+  // Bounded single retry when a real mutation landed mid-read so preview never stamps a fresh epoch onto mixed state.
   if (
     params.stateEpoch &&
     snap.startEpoch !== undefined &&
@@ -524,6 +561,7 @@ export async function buildRouterPreview(params: {
     recentDecisions,
     retainedAccountDirs,
     providerMeta,
+    effectiveDisabledFamilies,
   } = snap;
 
   const availableSet = hostProviders.snapshotLoaded ? hostProviders.availableProviders : null;
