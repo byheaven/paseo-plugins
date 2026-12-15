@@ -1,10 +1,13 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
 import { useCallback } from "react";
+import type { AnnotationSessionEvent } from "../shared/chat-annotation-record";
 import type { HistoryLedgerRecord, HostHistorySnapshot } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import {
   actOnAskCardRpc,
+  annotationSessionEventsSub,
+  applyAnnotationOpsRpc,
   deleteDraftRpc,
   draftEventsSub,
   handoffErroredAgentRpc,
@@ -18,6 +21,7 @@ import {
   restorePendingCardsRpc,
   upsertDraftRpc,
 } from "../shared/rpc";
+import { registerAnnotationTransport, type AnnotationTransport } from "./chat-annotation-store";
 import {
   attachWebInboxCacheLifecycle,
   getKnownHostSummary,
@@ -66,6 +70,7 @@ interface HostRpcBundle {
   fetchHistoryLedger: () => Promise<HostHistorySnapshot>;
   appendHistoryRecord: (record: HistoryLedgerRecord) => Promise<{ ok: boolean }>;
   removeDismissedHistory: (agentId: string, cardId?: string) => Promise<{ ok: boolean; removed: number }>;
+  getComposer: (agentId: string) => ReturnType<PluginClientContext["composers"]>[number] | undefined;
   focusAgent: (agentId: string) => Promise<boolean>;
   reconnectSubscriptions: () => void;
 }
@@ -346,6 +351,8 @@ export function connectInboxHostRpc(
   let inboxStreamUnsupported = false;
   let restoredOnce = false;
   let releaseDraftTransport: (() => void) | null = null;
+  let releaseAnnotationTransport: (() => void) | null = null;
+  const annotationWatches = new Set<{ reconnectNow: () => void }>();
   const releaseWebDraftLifecycle = attachWebDraftLifecycle(webDraftStorageAdapter);
   const releaseWebInboxCacheLifecycle = attachWebInboxCacheLifecycle(webInboxCacheStorageAdapter);
 
@@ -362,6 +369,8 @@ export function connectInboxHostRpc(
     appendHistoryRecord: (record) => client.rpc(historyAppendRpc, { record }),
     removeDismissedHistory: (agentId, cardId) =>
       client.rpc(historyRemoveDismissedRpc, { agentId, ...(cardId ? { cardId } : {}) }),
+    getComposer: (agentId) =>
+      typeof client.composers === "function" ? client.composers({ agentId })[0] : undefined,
     focusAgent: async (agentId) => {
       const target = client.composers({ agentId })[0];
       if (!target) return false;
@@ -375,7 +384,29 @@ export function connectInboxHostRpc(
     reconnectSubscriptions: () => {
       inboxResilient?.reconnectNow();
       draftsResilient?.reconnectNow();
+      for (const watch of annotationWatches) watch.reconnectNow();
     },
+  };
+
+  const annotationTransport: AnnotationTransport = {
+    watch: (agentId, onEvent) => {
+      const watch = openResilientSubscription<AnnotationSessionEvent>({
+        start: (push, onClosed) =>
+          client.subscribe(annotationSessionEventsSub, { agentId }, push, { onClosed }),
+        onEvent,
+        onDisconnected: () => {},
+        onUnsupported: () => {},
+        isDisposed: () => disposed,
+      });
+      annotationWatches.add(watch);
+      return {
+        release: () => {
+          annotationWatches.delete(watch);
+          watch.release();
+        },
+      };
+    },
+    apply: (agentId, ops) => client.rpc(applyAnnotationOpsRpc, { agentId, ...ops }),
   };
 
   const registerHost = (resolvedId: string) => {
@@ -389,6 +420,8 @@ export function connectInboxHostRpc(
         upsertDraft: (input) => client.rpc(upsertDraftRpc, input),
         deleteDraft: (input) => client.rpc(deleteDraftRpc, input),
       });
+      releaseAnnotationTransport?.();
+      releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
       if (inboxStreamUnsupported) {
         markHostSubscriptionUnsupported(resolvedId);
       } else if (inboxStreamClosed) {
@@ -488,6 +521,8 @@ export function connectInboxHostRpc(
   void connect();
 
   return () => {
+    releaseAnnotationTransport?.();
+    releaseAnnotationTransport = null;
     disposed = true;
     inboxResilient?.release();
     draftsResilient?.release();
@@ -507,6 +542,14 @@ export function connectInboxHostRpc(
 
 export function hasHostRpcBundle(serverId: string): boolean {
   return getSharedState().hosts.has(serverId);
+}
+
+/** Reads the host's live composer snapshot without relying on a possibly unmounted component ref. */
+export function resolveLiveComposerOnHost(
+  serverId: string,
+  agentId: string,
+): ReturnType<PluginClientContext["composers"]>[number] | undefined {
+  return getSharedState().hosts.get(serverId)?.getComposer(agentId);
 }
 
 export function ensureHostSubscription(serverId: string): void {

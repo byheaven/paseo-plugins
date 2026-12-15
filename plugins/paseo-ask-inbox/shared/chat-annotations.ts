@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CHAT_BLOCK_KINDS, type ChatAnnotationEntry } from "./chat-annotation-record";
 import { fingerprintString, isSystemEnvelope } from "./question-parser";
 
 export const CHAT_ANNOTATION_TIMELINE_KIND = "ask-inbox-chat-message";
@@ -12,15 +13,7 @@ export const chatAnnotationTimelineDataSchema = z.object({
 
 export type ChatAnnotationTimelineData = z.output<typeof chatAnnotationTimelineDataSchema>;
 
-export type ChatBlockKind =
-  | "heading"
-  | "paragraph"
-  | "list-item"
-  | "quote"
-  | "code"
-  | "table"
-  | "math"
-  | "hr";
+export type ChatBlockKind = (typeof CHAT_BLOCK_KINDS)[number];
 
 export interface ChatBlock {
   readonly id: string;
@@ -35,27 +28,12 @@ export interface ChatBlock {
   readonly listNumber?: number;
 }
 
-export interface ChatAnnotationEntry {
-  readonly id: string;
-  readonly serverId: string;
-  readonly agentId: string;
-  readonly messageKey: string;
-  readonly messageOrder: number;
-  readonly blockId: string;
-  readonly blockIndex: number;
-  readonly blockKind: ChatBlockKind;
-  readonly quoteText: string;
-  readonly fullBlockQuoteText: string;
-  readonly isPartialQuote: boolean;
-  readonly note: string;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
-
 const MAX_BLOCK_QUOTE_LEN = 260;
 const MAX_SELECTION_QUOTE_LEN = 600;
 const MAX_CODE_QUOTE_LINES = 10;
 const MAX_TABLE_QUOTE_LINES = 5;
+const MAX_QUOTE_LINE_LEN = 240;
+const MAX_MESSAGE_ID_KEY_LEN = 180;
 
 function isFenceOpen(line: string): { indent: number; marker: string; length: number } | null {
   const match = /^( *)((`{3,}|~{3,}))/.exec(line);
@@ -182,10 +160,14 @@ function isIndentedContinuation(line: string, parentIndent: number): boolean {
   return leadingSpaces(line) >= parentIndent + 2;
 }
 
+function clipQuoteLine(line: string): string {
+  return line.length <= MAX_QUOTE_LINE_LEN ? line : `${line.slice(0, MAX_QUOTE_LINE_LEN - 1)}…`;
+}
+
 function buildCodeQuote(markdown: string): string {
-  const lines = markdown.trim().split(/\r?\n/);
+  const lines = markdown.trim().split(/\r?\n/).map(clipQuoteLine);
   if (lines.length <= MAX_CODE_QUOTE_LINES + 2) {
-    return markdown.trim();
+    return lines.join("\n");
   }
   const open = lines[0] ?? "```";
   const last = lines[lines.length - 1] ?? "";
@@ -200,7 +182,7 @@ function buildTableQuote(markdown: string): string {
   const lines = markdown
     .trim()
     .split(/\r?\n/)
-    .map((line) => line.trim())
+    .map((line) => clipQuoteLine(line.trim()))
     .filter(Boolean);
   if (lines.length <= MAX_TABLE_QUOTE_LINES) {
     return lines.join("\n");
@@ -555,20 +537,14 @@ export function appendAnnotationsToPrompt(
 }
 
 export function mergeAnnotationsWithComposerText(
-  formattedAnnotations: string,
+  entries: readonly ChatAnnotationEntry[],
   composerPrompt: string,
 ): { text: string; mergedComposer: boolean } {
-  const normalizedAnnotations = formattedAnnotations.replace(/\r\n?/g, "\n").trim();
-  const normalizedComposer = composerPrompt.replace(/\r\n?/g, "\n").trim();
-  if (!normalizedAnnotations) {
-    return { text: normalizedComposer, mergedComposer: false };
-  }
-  if (!normalizedComposer) {
-    return { text: normalizedAnnotations, mergedComposer: false };
-  }
+  const annotations = formatChatAnnotationsReply(entries).replace(/\r\n?/g, "\n").trim();
+  const composerText = composerPrompt.replace(/\r\n?/g, "\n").trim();
   return {
-    text: `${normalizedAnnotations}\n\n${normalizedComposer}`,
-    mergedComposer: true,
+    text: [annotations, composerText].filter(Boolean).join("\n\n"),
+    mergedComposer: composerText.length > 0,
   };
 }
 
@@ -576,16 +552,39 @@ export function makeMessageContentHash(text: string): string {
   return fingerprintString(text.trim());
 }
 
-export function buildWholeBlockAnnotationId(messageKey: string, blockId: string): string {
-  return `${messageKey}::${blockId}`;
+/**
+ * Uses the provider message id when present, else anchors by the persisted message timestamp plus
+ * content hash so two identical replies in the same conversation do not share one key.
+ */
+export function buildChatMessageKey(
+  data: ChatAnnotationTimelineData,
+  timestampMs?: number,
+): string {
+  if (data.messageId && data.messageId.length <= MAX_MESSAGE_ID_KEY_LEN) {
+    return `msg:${data.messageId}`;
+  }
+  if (typeof timestampMs === "number" && Number.isFinite(timestampMs) && timestampMs > 0) {
+    return `msg:ts:${Math.trunc(timestampMs)}:${data.contentHash}`;
+  }
+  return `msg:hash:${data.contentHash}`;
 }
 
-export function buildPartialAnnotationId(
+/** Matches an annotation to a message, including legacy hash-only keys by original timestamp. */
+export function annotationMatchesMessage(
+  entry: Pick<ChatAnnotationEntry, "messageKey" | "messageOrder">,
   messageKey: string,
-  blockId: string,
-  selectedQuote: string,
-): string {
-  return `${messageKey}::${blockId}::sel-${fingerprintString(selectedQuote.trim())}`;
+  contentHash: string,
+  messageOrder: number,
+): boolean {
+  if (entry.messageKey === messageKey) return true;
+  return entry.messageKey === `msg:hash:${contentHash}` && entry.messageOrder === messageOrder;
+}
+
+const LEGACY_TIMESTAMP_MESSAGE_KEY = /^msg:(\d{12,14}):([0-9a-z]+)$/;
+
+export function normalizeLegacyMessageKey(messageKey: string): string {
+  const match = LEGACY_TIMESTAMP_MESSAGE_KEY.exec(messageKey);
+  return match ? `msg:ts:${match[1]}:${match[2]}` : messageKey;
 }
 
 export const CHAT_ANNOTATION_TRANSFORMER_ID = "ask-inbox-chat-annotations";

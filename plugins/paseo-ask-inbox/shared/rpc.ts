@@ -1,6 +1,11 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { askCardDataSchema, askCardStatusSchema } from "./ask-card";
+import {
+  annotationApplyResultSchema,
+  annotationOpsSchema,
+  annotationSessionEventSchema,
+} from "./chat-annotation-record";
 import { hostDraftsSnapshotSchema, inboxDraftPayloadSchema } from "./drafts";
 import {
   historyLedgerRecordSchema,
@@ -177,4 +182,22 @@ export const historyRemoveDismissedRpc = defineRpc({
     ok: z.boolean(),
     removed: z.number().int().nonnegative(),
   }),
+});
+
+/** Agent ids name files on the host, so only characters that are safe in a file name pass. */
+const annotationAgentIdSchema = z
+  .string()
+  .max(128)
+  .regex(/^[A-Za-z0-9_-]+$/);
+
+export const annotationSessionEventsSub = defineSubscription({
+  name: "ask-inbox.annotations.events",
+  input: z.object({ agentId: annotationAgentIdSchema }),
+  event: annotationSessionEventSchema,
+});
+
+export const applyAnnotationOpsRpc = defineRpc({
+  name: "ask-inbox.annotations.apply",
+  input: annotationOpsSchema.extend({ agentId: annotationAgentIdSchema }),
+  output: annotationApplyResultSchema,
 });

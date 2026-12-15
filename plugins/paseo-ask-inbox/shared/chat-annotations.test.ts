@@ -6,8 +6,8 @@ import {
   formatSingleAnnotation,
   mergeAnnotationsWithComposerText,
   parseChatBlocks,
-  type ChatAnnotationEntry,
 } from "./chat-annotations";
+import type { ChatAnnotationEntry } from "./chat-annotation-record";
 
 describe("parseChatBlocks", () => {
   test("splits headings, paragraphs, unordered lists, blockquotes, code, tables, and hr cleanly", () => {
@@ -188,18 +188,29 @@ describe("chat annotation formatting and ordering", () => {
     ).toBe("Context:\n\n> Only snippet\n\n");
   });
 
-  test("merges formatted annotations with non-empty composer text and leaves empty composer untouched", () => {
-    const single = formatSingleAnnotation("Paragraph 1", "Tighten wording");
-    expect(mergeAnnotationsWithComposerText(single, "")).toEqual({
-      text: single,
+  test("puts the composer's text after the annotations and ignores a blank composer", () => {
+    const entry: ChatAnnotationEntry = {
+      id: "note-1",
+      serverId: "srv-a",
+      agentId: "agent-1",
+      messageKey: "msg-1",
+      messageOrder: 1,
+      blockId: "b0",
+      blockIndex: 0,
+      blockKind: "paragraph",
+      quoteText: "Paragraph 1",
+      fullBlockQuoteText: "Paragraph 1",
+      isPartialQuote: false,
+      note: "Tighten wording",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    expect(mergeAnnotationsWithComposerText([entry], "   \r\n\t  ")).toEqual({
+      text: "> Paragraph 1\n\nTighten wording",
       mergedComposer: false,
     });
-    expect(mergeAnnotationsWithComposerText(single, "   \r\n\t  ")).toEqual({
-      text: single,
-      mergedComposer: false,
-    });
-    expect(mergeAnnotationsWithComposerText(single, "  Also update tests\r\n")).toEqual({
-      text: `${single}\n\nAlso update tests`,
+    expect(mergeAnnotationsWithComposerText([entry], "  Also update tests\r\n")).toEqual({
+      text: "> Paragraph 1\n\nTighten wording\n\nAlso update tests",
       mergedComposer: true,
     });
   });

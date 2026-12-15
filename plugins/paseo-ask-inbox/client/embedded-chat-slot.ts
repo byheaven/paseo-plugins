@@ -1,0 +1,32 @@
+import type { PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
+import { createContext, useContext, type Context } from "react";
+
+/** What only a component inside the conversation can reach: the host that owns it. */
+export interface EmbeddedChatConnection {
+  readonly paseo: PluginPaseoApi;
+  readonly getComposer: () => PluginComposer | undefined;
+  readonly hasComposerText: boolean;
+  readonly canSend: boolean;
+}
+
+export interface EmbeddedChatSlot {
+  /** False where the pane cannot place a bar over the chat; the chat then shows its own. */
+  readonly pinsBar: boolean;
+  readonly connect: (connection: EmbeddedChatConnection | null) => void;
+  /** Focuses this pane's own embedded composer in place without navigating to an agent tab. */
+  readonly focusComposer?: () => boolean;
+}
+
+const SLOT_CONTEXT_KEY = Symbol.for("paseo-ask-inbox.embedded-chat-slot.v1");
+
+// The pane comes from the Inbox's host and the chat footer from the conversation's host, which are
+// separate copies of this bundle. They meet through one shared context.
+const shared = globalThis as typeof globalThis & {
+  [SLOT_CONTEXT_KEY]?: Context<EmbeddedChatSlot | null>;
+};
+shared[SLOT_CONTEXT_KEY] ??= createContext<EmbeddedChatSlot | null>(null);
+export const EmbeddedChatSlotContext = shared[SLOT_CONTEXT_KEY];
+
+export function useEmbeddedChatSlot(): EmbeddedChatSlot | null {
+  return useContext(EmbeddedChatSlotContext);
+}
