@@ -5,36 +5,52 @@ import {
   ProviderIcon,
   SettingsCard,
   SettingsSection,
+  SettingsSwitch,
   copyText,
   useToast,
 } from "@getpaseo/plugin/client/ui";
+import { useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   defaultIsolatedAccountRelativePath,
+  inferBaseFamilyFromId,
   isCodexFamily,
   resolveEffectiveBillingMode,
+  type ProviderBaseFamily,
   type ProviderCooldownEntry,
   type ProviderRuntimeMeta,
+  type RetainedAccountDir,
 } from "../shared/provider-family";
 import {
   clearCooldownRpc,
   manageProviderProfileRpc,
+  type AccountLoginSessionView,
   type RouterPreviewOutput,
 } from "../shared/rpc";
 import type { SmartRouterConfig } from "../shared/settings";
-import { isProtectedPaidCreditsReport } from "../shared/usage-types";
+import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
 import { AccountLoginModal } from "./account-login-modal";
-import { formatCooldownRemaining, providerLabel } from "./format";
-import { Badge, Button, Field, IconButton, Notice, Segmented, TextField } from "./primitives";
-import { typeScale, type Theme } from "./theme";
+import {
+  accountLifecycleBadge,
+  familyDisplayLabel,
+  formatAccountSlotName,
+  formatCooldownRemaining,
+  formatResetIn,
+  providerLabel,
+  usageTone,
+  windowUsedPct,
+} from "./format";
+import { Badge, Button, Field, IconButton, Meter, Notice, Segmented, TextField } from "./primitives";
+import { invalidateSmartRouterCaches } from "./state-sync";
+import { toneColor, typeScale, type Theme } from "./theme";
 
 type Commit = (next: SmartRouterConfig, success?: string) => Promise<boolean>;
 
 type BaseFamilyChoice = "codex" | "claude" | "better-paseo-antigravity";
 type SlotKindChoice = "subscription_isolated" | "api_key";
 
-const FAMILY_OPTIONS: readonly { value: BaseFamilyChoice; label: string }[] = [
+const ALL_CREATABLE_FAMILIES: readonly { value: BaseFamilyChoice; label: string }[] = [
   { value: "codex", label: "Codex" },
   { value: "claude", label: "Claude" },
   { value: "better-paseo-antigravity", label: "Antigravity" },
@@ -45,22 +61,30 @@ const KIND_OPTIONS: readonly { value: SlotKindChoice; label: string }[] = [
   { value: "api_key", label: "按量 API Key" },
 ];
 
-function defaultIdPrefix(family: BaseFamilyChoice, kind: SlotKindChoice): string {
-  if (family === "better-paseo-antigravity") return "better-paseo-antigravity-";
-  return kind === "api_key" ? `${family}-api` : `${family}-`;
+function defaultIdFor(family: BaseFamilyChoice, kind: SlotKindChoice): string {
+  if (family === "better-paseo-antigravity") return "better-paseo-antigravity-work";
+  return kind === "api_key" ? `${family}-api` : `${family}-work`;
+}
+
+function defaultLabelFor(family: BaseFamilyChoice, kind: SlotKindChoice, slug = "work"): string {
+  const fam = familyDisplayLabel(family);
+  if (family === "better-paseo-antigravity") return `${fam} · ${slug}`;
+  return kind === "api_key" ? `${fam} · API` : `${fam} · ${slug}`;
 }
 
 function AddAccountModal({
   theme,
   compact,
+  disabledFamilies,
   onClose,
   onChanged,
   onStartLogin,
 }: {
   theme: Theme;
   compact: boolean;
+  disabledFamilies: ReadonlySet<ProviderBaseFamily>;
   onClose(): void;
-  onChanged(): void;
+  onChanged(stamp?: { instanceId?: string; stateEpoch?: number }): void;
   onStartLogin(providerId: string, label: string): void;
 }) {
   const { colors } = theme;
@@ -68,15 +92,22 @@ function AddAccountModal({
   const toast = useToast();
   const manageProfile = useRpc(manageProviderProfileRpc);
 
-  const [family, setFamily] = useState<BaseFamilyChoice>("codex");
+  const allowedFamilies = useMemo(
+    () => ALL_CREATABLE_FAMILIES.filter((opt) => !disabledFamilies.has(opt.value)),
+    [disabledFamilies],
+  );
+  const initialFamily: BaseFamilyChoice = allowedFamilies[0]?.value ?? "codex";
+
+  const [family, setFamily] = useState<BaseFamilyChoice>(initialFamily);
   const [kind, setKind] = useState<SlotKindChoice>("subscription_isolated");
-  const [id, setId] = useState("codex-work");
-  const [label, setLabel] = useState("Codex · work");
+  const [id, setId] = useState(() => defaultIdFor(initialFamily, "subscription_isolated"));
+  const [label, setLabel] = useState(() => defaultLabelFor(initialFamily, "subscription_isolated"));
   const [isolatedHomePath, setIsolatedHomePath] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showCliFallback, setShowCliFallback] = useState(false);
   const [createdResult, setCreatedResult] = useState<{
     id: string;
     label: string;
@@ -88,7 +119,7 @@ function AddAccountModal({
     family === "better-paseo-antigravity" ? "subscription_isolated" : kind;
   const defaultIsolatedPreview = defaultIsolatedAccountRelativePath(
     family,
-    id.trim() || (family === "better-paseo-antigravity" ? "better-paseo-antigravity-work" : `${family}-work`),
+    id.trim() || defaultIdFor(family, "subscription_isolated"),
   );
 
   const clearSensitiveFields = () => {
@@ -103,25 +134,8 @@ function AddAccountModal({
     const nextKind: SlotKindChoice =
       next === "better-paseo-antigravity" ? "subscription_isolated" : kind;
     setKind(nextKind);
-    setId(
-      next === "better-paseo-antigravity"
-        ? "better-paseo-antigravity-work"
-        : nextKind === "api_key"
-          ? `${next}-api`
-          : `${next}-work`,
-    );
-    setLabel(
-      next === "better-paseo-antigravity"
-        ? "Antigravity · work"
-        : next === "claude"
-          ? nextKind === "api_key"
-            ? "Claude · API"
-            : "Claude · work"
-          : nextKind === "api_key"
-            ? "Codex · API"
-            : "Codex · work",
-    );
-    // Always wipe sensitive & hidden form state when switching provider family.
+    setId(defaultIdFor(next, nextKind));
+    setLabel(defaultLabelFor(next, nextKind));
     clearSensitiveFields();
     setError(null);
   };
@@ -129,23 +143,14 @@ function AddAccountModal({
   const handleKindChange = (next: SlotKindChoice) => {
     if (submitting) return;
     setKind(next);
-    setId(defaultIdPrefix(family, next) + (next === "api_key" ? "" : "work"));
-    setLabel(
-      family === "claude"
-        ? next === "api_key"
-          ? "Claude · API"
-          : "Claude · work"
-        : next === "api_key"
-          ? "Codex · API"
-          : "Codex · work",
-    );
-    // Wipe credential & hidden path fields when switching between subscription and API modes.
+    setId(defaultIdFor(family, next));
+    setLabel(defaultLabelFor(family, next));
     clearSensitiveFields();
     setError(null);
   };
 
   const handleSubmit = async () => {
-    if (submitting) return;
+    if (submitting || allowedFamilies.length === 0) return;
     const trimmedId = id.trim().toLowerCase();
     const trimmedLabel = label.trim();
     if (!/^[a-z](?:[a-z0-9-]*[a-z0-9])?$/.test(trimmedId)) {
@@ -178,7 +183,7 @@ function AddAccountModal({
         enabled: true,
       });
       setApiKey("");
-      onChanged();
+      onChanged({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
       if (res.loginHint) {
         setCreatedResult({
           id: trimmedId,
@@ -197,6 +202,10 @@ function AddAccountModal({
     }
   };
 
+  const disabledLabels = ALL_CREATABLE_FAMILIES.filter((f) => disabledFamilies.has(f.value)).map(
+    (f) => f.label,
+  );
+
   return (
     <Modal
       title="添加账号或 API 槽位"
@@ -214,48 +223,64 @@ function AddAccountModal({
             </Notice>
             <View style={{ gap: 6 }}>
               <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
-                最后一步：完成一次账号授权登录
+                完成一次账号授权登录
               </Text>
-              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, lineHeight: 18 }}>
-                可直接点「立即在插件内登录」（跨机与手机均免终端），或复制下方命令在终端手动登录；未登录前智能路由会自动跳过该槽位。
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, lineHeight: 19 }}>
+                推荐直接在插件内完成登录（跨机与手机均免终端）；未登录前智能路由会自动跳过该槽位。
               </Text>
-              {createdResult.loginHint ? (
-                <View
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: colors.surface1,
-                  }}
+            </View>
+
+            {createdResult.loginHint ? (
+              <View style={{ gap: 6 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="展开或收起终端备选命令"
+                  accessibilityState={{ expanded: showCliFallback }}
+                  onPress={() => setShowCliFallback((v) => !v)}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
                 >
-                  <Text
-                    selectable
+                  <Icon
+                    name={showCliFallback ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={colors.foregroundMuted}
+                  />
+                  <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+                    终端备选命令
+                  </Text>
+                </Pressable>
+                {showCliFallback ? (
+                  <View
                     style={{
-                      color: colors.foreground,
-                      fontSize: type.caption + 0.5,
-                      fontWeight: "500",
+                      gap: 8,
+                      padding: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface1,
                     }}
                   >
-                    {createdResult.loginHint}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
+                    <Text selectable style={{ color: colors.foreground, fontSize: type.caption }}>
+                      {createdResult.loginHint}
+                    </Text>
+                    <View style={{ flexDirection: "row" }}>
+                      <Button
+                        theme={theme}
+                        compact={false}
+                        icon="Copy"
+                        label="复制命令"
+                        onPress={() => {
+                          void copyText(createdResult.loginHint!)
+                            .then(() => toast.show("已复制登录命令", { variant: "success" }))
+                            .catch(() => toast.error("复制失败，请长按手动复制"));
+                        }}
+                      />
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
             <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
-              {createdResult.loginHint ? (
-                <Button
-                  theme={theme}
-                  compact={compact}
-                  icon="Copy"
-                  label="复制命令"
-                  onPress={() => {
-                    void copyText(createdResult.loginHint!)
-                      .then(() => toast.show("已复制登录命令", { variant: "success" }))
-                      .catch(() => toast.error("复制失败，请长按手动复制"));
-                  }}
-                />
-              ) : null}
               <Button
                 theme={theme}
                 compact={compact}
@@ -278,14 +303,29 @@ function AddAccountModal({
               />
             </View>
           </View>
+        ) : allowedFamilies.length === 0 ? (
+          <View style={{ gap: 14 }}>
+            <Notice theme={theme} tone="warning" icon="ShieldAlert">
+              本机策略已禁用所有可新增引擎族，如需新增请先在「多机协同、策略与备份」中开放对应引擎。
+            </Notice>
+            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+              <Button theme={theme} compact={compact} label="关闭" onPress={onClose} />
+            </View>
+          </View>
         ) : (
           <View style={{ gap: 14 }}>
+            {disabledLabels.length > 0 ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: 17 }}>
+                {`本机已按策略禁用 ${disabledLabels.join("、")}，以下仅列出允许新增的引擎。`}
+              </Text>
+            ) : null}
+
             <Field theme={theme} label="底层引擎">
               <Segmented
                 theme={theme}
                 compact={compact}
                 value={family}
-                options={FAMILY_OPTIONS}
+                options={allowedFamilies}
                 onChange={handleFamilyChange}
                 accessibilityLabel="选择底层引擎"
               />
@@ -304,13 +344,25 @@ function AddAccountModal({
               </Field>
             ) : null}
 
+            <Field theme={theme} label="显示名称">
+              <TextField
+                theme={theme}
+                compact={compact}
+                editable={!submitting}
+                accessibilityLabel="槽位显示名称"
+                value={label}
+                onChangeText={setLabel}
+                placeholder={`例如 ${defaultLabelFor(family, effectiveKind)}`}
+              />
+            </Field>
+
             <Field
               theme={theme}
               label="槽位 ID"
               hint={
                 family === "better-paseo-antigravity"
-                  ? "必须以 better-paseo-antigravity- 开头，保存后需重载 Antigravity 插件生效"
-                  : "写入 Paseo 原生 extends 槽位，之后可在各路由的候选列表里直接选择"
+                  ? "须以 better-paseo-antigravity- 开头，保存后自动隔离凭据目录"
+                  : "写入 Paseo 原生 extends 槽位，保存后可在路由候选里直接选择"
               }
             >
               <TextField
@@ -321,35 +373,7 @@ function AddAccountModal({
                 accessibilityLabel="槽位 ID"
                 value={id}
                 onChangeText={setId}
-                placeholder={
-                  family === "better-paseo-antigravity"
-                    ? "例如 better-paseo-antigravity-work"
-                    : effectiveKind === "api_key"
-                      ? `例如 ${family}-api`
-                      : `例如 ${family}-work`
-                }
-              />
-            </Field>
-
-            <Field theme={theme} label="显示名称">
-              <TextField
-                theme={theme}
-                compact={compact}
-                editable={!submitting}
-                accessibilityLabel="槽位显示名称"
-                value={label}
-                onChangeText={setLabel}
-                placeholder={
-                  family === "better-paseo-antigravity"
-                    ? "例如 Antigravity · work"
-                    : family === "claude"
-                      ? effectiveKind === "api_key"
-                        ? "例如 Claude · API"
-                        : "例如 Claude · work"
-                      : effectiveKind === "api_key"
-                        ? "例如 Codex · API"
-                        : "例如 Codex · work"
-                }
+                placeholder={`例如 ${defaultIdFor(family, effectiveKind)}`}
               />
             </Field>
 
@@ -357,7 +381,7 @@ function AddAccountModal({
               <Field
                 theme={theme}
                 label="隔离凭据目录（可选）"
-                hint={`留空则自动创建 ${defaultIsolatedPreview}（跨工具统一隔离目录，不散落主目录；必须位于用户主目录下且为空目录）`}
+                hint={`留空则自动创建 ${defaultIsolatedPreview}`}
               >
                 <TextField
                   theme={theme}
@@ -375,7 +399,7 @@ function AddAccountModal({
                 <Field
                   theme={theme}
                   label="API Key"
-                  hint="仅写入本机私有隔离目录 (0600 auth.json/settings.json)，绝不写入 Paseo config.json、插件设置或 JSON 备份"
+                  hint="仅写入本机私有隔离目录 (0600)，不进入 Paseo 配置传输或 JSON 备份"
                 >
                   <TextField
                     theme={theme}
@@ -402,7 +426,7 @@ function AddAccountModal({
                   />
                 </Field>
                 <Notice theme={theme} tone="accent" icon="ShieldCheck">
-                  按量 API 默认严格受控：不会在订阅耗尽或会话自动切模时自动扣费，仅在策略显式开启「改用兜底层」或草稿箱手动指定时生效。
+                  按量 API 默认严格受控，仅在策略显式开启「改用兜底层」或草稿箱手动指定时才会扣费。
                 </Notice>
               </>
             )}
@@ -438,9 +462,462 @@ function AddAccountModal({
   );
 }
 
+function EditAccountModal({
+  theme,
+  compact,
+  profile,
+  displayName,
+  onClose,
+  onChanged,
+}: {
+  theme: Theme;
+  compact: boolean;
+  profile: ProviderRuntimeMeta;
+  displayName: string;
+  onClose(): void;
+  onChanged(stamp?: { instanceId?: string; stateEpoch?: number }): void;
+}) {
+  const { colors } = theme;
+  const type = typeScale(theme);
+  const toast = useToast();
+  const manageProfile = useRpc(manageProviderProfileRpc);
+
+  const supportsApiKeyEdit =
+    (profile.billingMode === "metered" || profile.hasApiKeyEnv) &&
+    (profile.baseFamily === "codex" || profile.baseFamily === "claude");
+
+  const [label, setLabel] = useState(profile.label);
+  const [enabled, setEnabled] = useState(profile.enabled);
+  const [apiKey, setApiKey] = useState("");
+  const [changeBaseUrl, setChangeBaseUrl] = useState(false);
+  const [baseUrl, setBaseUrl] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const labelChanged = label.trim() !== profile.label.trim();
+  const enabledChanged = enabled !== profile.enabled;
+  const hasApiKey = apiKey.trim().length > 0;
+  const hasMutation = labelChanged || enabledChanged || hasApiKey || changeBaseUrl;
+  const baseUrlNeedsKey = changeBaseUrl && !hasApiKey;
+
+  const handleSubmit = async () => {
+    if (submitting) return;
+    if (!label.trim()) {
+      setError("显示名称不能为空。");
+      return;
+    }
+    if (baseUrlNeedsKey) {
+      setError("修改 Base URL 时必须同时重新提供 API Key，避免将旧密钥发往新地址。");
+      return;
+    }
+    if (!hasMutation) {
+      onClose();
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await manageProfile({
+        action: "edit",
+        id: profile.id,
+        ...(labelChanged ? { label: label.trim() } : {}),
+        ...(enabledChanged ? { enabled } : {}),
+        ...(hasApiKey ? { apiKey: apiKey.trim() } : {}),
+        ...(changeBaseUrl ? { baseUrl: baseUrl.trim() } : {}),
+      });
+      setApiKey("");
+      toast.show(res.message, { variant: "success" });
+      onChanged({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存修改失败，请重试。");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`编辑账号 · ${displayName}`}
+      icon={<Icon name="Pencil" size={16} color={colors.foreground} />}
+      open
+      onOpenChange={(open) => {
+        if (!open && !submitting) onClose();
+      }}
+    >
+      <Modal.Content>
+        <View style={{ gap: 14 }}>
+          <Field theme={theme} label="显示名称">
+            <TextField
+              theme={theme}
+              compact={compact}
+              editable={!submitting}
+              accessibilityLabel="编辑显示名称"
+              value={label}
+              onChangeText={(next) => {
+                setLabel(next);
+                setError(null);
+              }}
+            />
+          </Field>
+
+          <SettingsCard>
+            <SettingsSwitch
+              label="在 Paseo 主机中启用此槽位"
+              hint="关闭后会从本机配置禁用，保留目录与其余自定义参数"
+              value={enabled}
+              disabled={submitting}
+              onValueChange={(next) => {
+                setEnabled(next);
+                setError(null);
+              }}
+            />
+          </SettingsCard>
+
+          {supportsApiKeyEdit ? (
+            <View style={{ gap: 12 }}>
+              <Field
+                theme={theme}
+                label="轮换 API Key（可选）"
+                hint={
+                  profile.baseUrlHost
+                    ? `留空保持现有密钥；当前端点 ${profile.baseUrlHost}`
+                    : "留空保持现有密钥；仅更新密钥会保留原有端点及其他配置"
+                }
+              >
+                <TextField
+                  theme={theme}
+                  compact={compact}
+                  monospace
+                  secureTextEntry
+                  editable={!submitting}
+                  accessibilityLabel="新 API Key"
+                  value={apiKey}
+                  onChangeText={(next) => {
+                    setApiKey(next);
+                    setError(null);
+                  }}
+                  placeholder={profile.baseFamily === "claude" ? "sk-ant-..." : "sk-..."}
+                />
+              </Field>
+
+              <SettingsCard>
+                <SettingsSwitch
+                  label="同时修改 Base URL"
+                  hint="修改端点地址时须重新提供 API Key，避免旧密钥被发送到新地址"
+                  value={changeBaseUrl}
+                  disabled={submitting}
+                  onValueChange={(next) => {
+                    setChangeBaseUrl(next);
+                    if (!next) setBaseUrl("");
+                    setError(null);
+                  }}
+                />
+              </SettingsCard>
+
+              {changeBaseUrl ? (
+                <Field
+                  theme={theme}
+                  label="新的 Base URL"
+                  hint="留空将恢复为官方默认端点；需同时填写上方的新 API Key"
+                  error={
+                    baseUrlNeedsKey
+                      ? "请同时在上方填写 API Key 后再保存新的 Base URL"
+                      : null
+                  }
+                >
+                  <TextField
+                    theme={theme}
+                    compact={compact}
+                    monospace
+                    editable={!submitting}
+                    invalid={baseUrlNeedsKey}
+                    accessibilityLabel="新的 Base URL"
+                    value={baseUrl}
+                    onChangeText={(next) => {
+                      setBaseUrl(next);
+                      setError(null);
+                    }}
+                    placeholder="https://...（留空恢复官方地址）"
+                  />
+                </Field>
+              ) : null}
+            </View>
+          ) : (
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: 17 }}>
+              安全编辑仅修改名称与启停状态，保留原有隔离目录与全部原生字段。
+            </Text>
+          )}
+
+          {error ? (
+            <Notice theme={theme} tone="danger" icon="TriangleAlert">
+              {error}
+            </Notice>
+          ) : null}
+
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+            <Button
+              theme={theme}
+              compact={compact}
+              label="取消"
+              disabled={submitting}
+              onPress={onClose}
+            />
+            <Button
+              theme={theme}
+              compact={compact}
+              variant="primary"
+              label="保存修改"
+              disabled={!hasMutation || baseUrlNeedsKey}
+              busy={submitting}
+              busyLabel="正在保存…"
+              onPress={() => void handleSubmit()}
+            />
+          </View>
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+function ReattachAccountModal({
+  theme,
+  compact,
+  dir,
+  onClose,
+  onChanged,
+}: {
+  theme: Theme;
+  compact: boolean;
+  dir: RetainedAccountDir;
+  onClose(): void;
+  onChanged(stamp?: { instanceId?: string; stateEpoch?: number }): void;
+}) {
+  const { colors } = theme;
+  const type = typeScale(theme);
+  const toast = useToast();
+  const manageProfile = useRpc(manageProviderProfileRpc);
+
+  const kind: SlotKindChoice =
+    dir.family === "better-paseo-antigravity"
+      ? "subscription_isolated"
+      : dir.detectedKind === "api_key"
+        ? "api_key"
+        : "subscription_isolated";
+
+  const [id, setId] = useState(dir.suggestedId);
+  const [label, setLabel] = useState(() => defaultLabelFor(dir.family, kind, dir.slug));
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async () => {
+    if (submitting) return;
+    const trimmedId = id.trim().toLowerCase();
+    const trimmedLabel = label.trim();
+    if (!/^[a-z](?:[a-z0-9-]*[a-z0-9])?$/.test(trimmedId)) {
+      setError("槽位 ID 仅支持小写字母、数字和连字符，且须以字母开头、以字母或数字结尾。");
+      return;
+    }
+    if (!trimmedLabel) {
+      setError("请填写显示名称。");
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      // Strictly read-only rebind: omit apiKey and baseUrl so existing isolated credentials stay untouched.
+      const res = await manageProfile({
+        action: "create",
+        id: trimmedId,
+        extendsProvider: dir.family,
+        label: trimmedLabel,
+        kind,
+        isolatedHomePath: dir.redactedPath,
+        reattachExistingDir: true,
+        enabled: true,
+      });
+      toast.show(res.message, { variant: "success" });
+      onChanged({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "重新挂载失败，请检查槽位 ID 是否冲突。");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`重新挂载 · ${familyDisplayLabel(dir.family)} · ${dir.slug}`}
+      icon={<Icon name="FolderSync" size={16} color={colors.foreground} />}
+      open
+      onOpenChange={(open) => {
+        if (!open && !submitting) onClose();
+      }}
+    >
+      <Modal.Content>
+        <View style={{ gap: 14 }}>
+          <Notice theme={theme} tone="accent" icon="ShieldCheck">
+            只读安全重绑：将恢复绑定原隔离目录并原样保留已有凭据，不会覆盖密钥或端点地址。
+          </Notice>
+
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.surface1,
+              gap: 4,
+            }}
+          >
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>保留目录</Text>
+            <Text style={{ color: colors.foreground, fontSize: type.caption + 0.5, fontWeight: "500" }}>
+              {dir.redactedPath}
+            </Text>
+          </View>
+
+          <Field theme={theme} label="显示名称">
+            <TextField
+              theme={theme}
+              compact={compact}
+              editable={!submitting}
+              accessibilityLabel="重新挂载显示名称"
+              value={label}
+              onChangeText={setLabel}
+            />
+          </Field>
+
+          <Field theme={theme} label="槽位 ID">
+            <TextField
+              theme={theme}
+              compact={compact}
+              monospace
+              editable={!submitting}
+              accessibilityLabel="重新挂载槽位 ID"
+              value={id}
+              onChangeText={setId}
+            />
+          </Field>
+
+          {error ? (
+            <Notice theme={theme} tone="danger" icon="TriangleAlert">
+              {error}
+            </Notice>
+          ) : null}
+
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+            <Button
+              theme={theme}
+              compact={compact}
+              label="取消"
+              disabled={submitting}
+              onPress={onClose}
+            />
+            <Button
+              theme={theme}
+              compact={compact}
+              variant="primary"
+              label="确认重新挂载"
+              accessibilityLabel="确认重新挂载"
+              busy={submitting}
+              busyLabel="正在挂载…"
+              onPress={() => void handleSubmit()}
+            />
+          </View>
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+function QuotaBarsInline({
+  theme,
+  compact,
+  report,
+  config,
+  nowMs,
+}: {
+  theme: Theme;
+  compact: boolean;
+  report: NormalizedUsageReport;
+  config: SmartRouterConfig;
+  nowMs: number;
+}) {
+  const { colors } = theme;
+  const type = typeScale(theme);
+  const windows = report.windows.filter((w) => windowUsedPct(w) !== null);
+  if (windows.length === 0) return null;
+
+  return (
+    <View
+      style={{
+        flexDirection: compact ? "column" : "row",
+        flexWrap: compact ? "nowrap" : "wrap",
+        gap: compact ? 8 : 14,
+        paddingTop: 2,
+      }}
+    >
+      {windows.map((quotaWindow) => {
+        const used = windowUsedPct(quotaWindow);
+        const remaining = used === null ? null : Math.max(0, Math.min(100, 100 - used));
+        const isWeekly = /week|seven_day|周/i.test(`${quotaWindow.id} ${quotaWindow.label}`);
+        const cutoff = isWeekly ? config.policy.weeklyCutoffPct : config.policy.sessionCutoffPct;
+        const tone = usageTone(used, cutoff);
+        const reset = formatResetIn(quotaWindow.resetsAt, nowMs);
+        return (
+          <View
+            key={quotaWindow.id}
+            accessible
+            accessibilityLabel={`${quotaWindow.label} 剩余 ${remaining === null ? "未知" : `${Math.round(remaining)}%`}${reset ? `，${reset}` : ""}`}
+            style={{
+              flex: compact ? undefined : 1,
+              minWidth: compact ? undefined : 180,
+              gap: 4,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
+              <Text
+                numberOfLines={1}
+                style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.caption }}
+              >
+                {quotaWindow.label}
+              </Text>
+              {reset ? (
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption - 0.5 }}>
+                  {reset}
+                </Text>
+              ) : null}
+              <Text
+                style={{
+                  minWidth: 52,
+                  textAlign: "right",
+                  color:
+                    tone === "success" || tone === "muted"
+                      ? colors.foreground
+                      : toneColor(colors, tone),
+                  fontSize: type.caption,
+                  fontWeight: "600",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {remaining === null ? "—" : `剩 ${Math.round(remaining)}%`}
+              </Text>
+            </View>
+            <Meter theme={theme} pct={remaining} tone={tone} />
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
 export function AccountsSection({
   theme,
   compact,
+  hostId = "local",
   data,
   previewPending,
   previewError,
@@ -452,6 +929,7 @@ export function AccountsSection({
 }: {
   theme: Theme;
   compact: boolean;
+  hostId?: string;
   data: RouterPreviewOutput | null | undefined;
   previewPending: boolean;
   previewError: string | null;
@@ -464,37 +942,72 @@ export function AccountsSection({
   const { colors } = theme;
   const type = typeScale(theme);
   const toast = useToast();
+  const queryClient = useQueryClient();
   const clearCooldown = useRpc(clearCooldownRpc);
   const manageProfile = useRpc(manageProviderProfileRpc);
 
   const [addOpen, setAddOpen] = useState(false);
+  const [editTarget, setEditTarget] = useState<{
+    profile: ProviderRuntimeMeta;
+    displayName: string;
+  } | null>(null);
+  const [reattachTarget, setReattachTarget] = useState<RetainedAccountDir | null>(null);
   const [loginTarget, setLoginTarget] = useState<{ id: string; label: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [expandedMenuId, setExpandedMenuId] = useState<string | null>(null);
+
+  const disabledFamiliesSet = useMemo(() => {
+    const set = new Set<ProviderBaseFamily>(values.cluster.disabledFamilies);
+    for (const f of data?.disabledFamilies ?? []) set.add(f);
+    return set;
+  }, [data?.disabledFamilies, values.cluster.disabledFamilies]);
+
+  const disabledFamilyNames = useMemo(
+    () => Array.from(disabledFamiliesSet).map(familyDisplayLabel),
+    [disabledFamiliesSet],
+  );
+
+  const canAddAnyFamily = useMemo(
+    () => ALL_CREATABLE_FAMILIES.some((opt) => !disabledFamiliesSet.has(opt.value)),
+    [disabledFamiliesSet],
+  );
 
   const profiles = useMemo<ProviderRuntimeMeta[]>(() => {
     const raw = data?.providerProfiles ?? [];
-    if (raw.length > 0) {
-      return raw.slice().sort((a, b) => {
-        if (a.isCustomProfile !== b.isCustomProfile) return a.isCustomProfile ? 1 : -1;
-        return a.id.localeCompare(b.id);
-      });
-    }
-    return (data?.providers ?? []).map((p) => ({
-      id: p.id,
-      label: p.label,
-      extendsProvider: null,
-      baseFamily: "other",
-      enabled: !p.disabled,
-      isCustomProfile: false,
-      billingMode: "subscription",
-      hasApiKeyEnv: false,
-      baseUrlHost: null,
-      isolatedHomePath: null,
-      authStatus: p.available ? "authenticated" : "unknown",
-      accountLabel: null,
-    }));
-  }, [data?.providerProfiles, data?.providers]);
+    const list: ProviderRuntimeMeta[] =
+      raw.length > 0
+        ? raw.slice()
+        : (data?.providers ?? []).map((p) => ({
+            id: p.id,
+            label: p.label,
+            extendsProvider: null,
+            baseFamily: inferBaseFamilyFromId(p.id),
+            enabled: !p.disabled,
+            isCustomProfile: false,
+            billingMode: "subscription",
+            hasApiKeyEnv: false,
+            baseUrlHost: null,
+            isolatedHomePath: null,
+            authStatus: p.available ? "authenticated" : "unknown",
+            accountLabel: null,
+            familyDisabledOnHost: disabledFamiliesSet.has(inferBaseFamilyFromId(p.id)),
+          }));
+
+    return list.sort((a, b) => {
+      const aDisabled = Boolean(a.familyDisabledOnHost || disabledFamiliesSet.has(a.baseFamily));
+      const bDisabled = Boolean(b.familyDisabledOnHost || disabledFamiliesSet.has(b.baseFamily));
+      if (aDisabled !== bDisabled) return aDisabled ? 1 : -1;
+      if (a.baseFamily !== b.baseFamily) return a.baseFamily.localeCompare(b.baseFamily);
+      if (a.isCustomProfile !== b.isCustomProfile) return a.isCustomProfile ? 1 : -1;
+      return a.id.localeCompare(b.id);
+    });
+  }, [data?.providerProfiles, data?.providers, disabledFamiliesSet]);
+
+  const retainedDirs = useMemo(
+    () => (data?.retainedAccountDirs ?? []).filter((dir) => !disabledFamiliesSet.has(dir.family)),
+    [data?.retainedAccountDirs, disabledFamiliesSet],
+  );
 
   const cooldownMap = useMemo(() => {
     const map = new Map<string, ProviderCooldownEntry>();
@@ -504,11 +1017,20 @@ export function AccountsSection({
     return map;
   }, [data?.cooldowns]);
 
-  const togglePaused = async (profile: ProviderRuntimeMeta) => {
+  const syncAfterMutation = (stamp?: { instanceId?: string; stateEpoch?: number }) => {
+    invalidateSmartRouterCaches(queryClient, hostId, stamp);
+    onRefresh({ forceUsage: false });
+  };
+
+  const togglePaused = async (profile: ProviderRuntimeMeta, cleanName: string) => {
     const currentCtrl = values.providerControls[profile.id];
     const nextPaused = !(currentCtrl?.paused === true);
     const nextControls = { ...values.providerControls };
-    if (!nextPaused && (!currentCtrl?.billingMode || currentCtrl.billingMode === "auto") && !currentCtrl?.note) {
+    if (
+      !nextPaused &&
+      (!currentCtrl?.billingMode || currentCtrl.billingMode === "auto") &&
+      !currentCtrl?.note
+    ) {
       delete nextControls[profile.id];
     } else {
       nextControls[profile.id] = {
@@ -517,18 +1039,36 @@ export function AccountsSection({
         note: currentCtrl?.note ?? "",
       };
     }
-    await commit(
+    const ok = await commit(
       { ...values, providerControls: nextControls },
-      nextPaused ? `已临时停用「${profile.label}」` : `已恢复「${profile.label}」参与路由`,
+      nextPaused ? `已停用「${cleanName}」` : `已启用「${cleanName}」参与路由`,
     );
+    if (ok) invalidateSmartRouterCaches(queryClient, hostId);
   };
 
-  const handleClearCooldown = async (providerId: string) => {
+  const handleEnableHostProfile = async (profile: ProviderRuntimeMeta, cleanName: string) => {
+    setBusyId(profile.id);
+    try {
+      const res = await manageProfile({
+        action: "set_enabled",
+        id: profile.id,
+        enabled: true,
+      });
+      toast.show(`已启用「${cleanName}」`, { variant: "success" });
+      syncAfterMutation({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "启用槽位失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClearCooldown = async (providerId: string, cleanName: string) => {
     setBusyId(providerId);
     try {
-      await clearCooldown({ provider: providerId });
-      toast.show(`已解除 ${providerId} 冷却`, { variant: "success" });
-      onRefresh();
+      const res = await clearCooldown({ provider: providerId });
+      toast.show(`已解除「${cleanName}」冷却`, { variant: "success" });
+      syncAfterMutation({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
     } catch {
       toast.error("解除冷却失败");
     } finally {
@@ -542,9 +1082,9 @@ export function AccountsSection({
       const res = await manageProfile({ action: "delete", id: profile.id });
       toast.show(res.message, { variant: "success" });
       setConfirmDeleteId(null);
-      onRefresh();
+      syncAfterMutation({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除槽位失败");
+      toast.error(err instanceof Error ? err.message : "移除槽位失败");
     } finally {
       setBusyId(null);
     }
@@ -553,250 +1093,588 @@ export function AccountsSection({
   return (
     <>
       <SettingsSection
-        title="账号与 API 槽位"
+        title="账号与额度"
         trailing={
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="添加账号或 API 槽位"
-            hitSlop={8}
-            onPress={() => setAddOpen(true)}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              opacity: pressed ? 0.6 : 1,
-            })}
-          >
-            <Icon name="Plus" size={14} color={colors.accent} />
-            <Text style={{ color: colors.accent, fontSize: type.caption + 0.5, fontWeight: "600" }}>
-              添加槽位
-            </Text>
-          </Pressable>
+          canAddAnyFamily ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="添加账号或 API 槽位"
+              hitSlop={8}
+              onPress={() => setAddOpen(true)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                opacity: pressed ? 0.6 : 1,
+              })}
+            >
+              <Icon name="Plus" size={14} color={colors.accent} />
+              <Text style={{ color: colors.accent, fontSize: type.caption + 0.5, fontWeight: "600" }}>
+                添加账号
+              </Text>
+            </Pressable>
+          ) : undefined
         }
       >
-        <SettingsCard>
-          {profiles.length === 0 ? (
-            <View style={{ paddingHorizontal: 16, paddingVertical: 14, gap: 8 }}>
-              {previewError ? (
-                <Notice
-                  theme={theme}
-                  tone="warning"
-                  icon="TriangleAlert"
-                  action={
-                    <View style={{ flexDirection: "row" }}>
-                      <Button theme={theme} compact={compact} label="重试读取" onPress={onRefresh} />
-                    </View>
-                  }
-                >
-                  {`读取本机槽位失败：${previewError}`}
-                </Notice>
-              ) : previewPending ? (
-                <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
-                  正在读取本机引擎槽位…
-                </Text>
-              ) : (
-                <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
-                  未发现已注册的本机引擎槽位，可点右上角「添加槽位」新增隔离账号或 API。
-                </Text>
-              )}
-            </View>
-          ) : (
-            profiles.map((profile, idx) => {
-              const ctrl = values.providerControls[profile.id];
-              const paused = ctrl?.paused === true;
-              const report = data?.usage.find((r) => r.sourceId === profile.id);
-              const billing = resolveEffectiveBillingMode({
-                providerId: profile.id,
-                controlBillingMode: ctrl?.billingMode,
-                meta: profile,
-                reportBillingHint: report?.billingHint ?? null,
-              });
-              const cooldown = cooldownMap.get(profile.id);
-              const protectedFree =
-                values.policy.excludeFreePlans &&
-                isCodexFamily(profile.id, data?.providerProfiles) &&
-                !profile.hasApiKeyEnv &&
-                Boolean(report && isProtectedPaidCreditsReport(report));
-              const displayLabel = providerLabel(data?.providers, profile.id) || profile.label;
-              const canInPluginLogin =
-                profile.enabled &&
-                profile.isCustomProfile &&
-                billing !== "metered" &&
-                !profile.hasApiKeyEnv &&
-                Boolean(profile.isolatedHomePath) &&
-                (profile.baseFamily === "codex" ||
-                  profile.baseFamily === "claude" ||
-                  profile.baseFamily === "better-paseo-antigravity");
+        <View style={{ gap: 10 }}>
+          {disabledFamilyNames.length > 0 ? (
+            <Text
+              style={{
+                color: colors.foregroundMuted,
+                fontSize: type.caption + 0.5,
+                lineHeight: 18,
+                paddingHorizontal: 2,
+              }}
+            >
+              {`本机策略已禁用 ${disabledFamilyNames.join("、")}，仅展示状态，不提供新增与登录。`}
+            </Text>
+          ) : null}
 
-              const detailParts: string[] = [];
-              if (profile.accountLabel) detailParts.push(profile.accountLabel);
-              if (report?.planLabel) detailParts.push(report.planLabel);
-              if (profile.extendsProvider) detailParts.push(`extends ${profile.extendsProvider}`);
-              if (profile.baseUrlHost) detailParts.push(profile.baseUrlHost);
-              if (cooldown) {
-                detailParts.push(
-                  `冷却 ${formatCooldownRemaining(cooldown.untilIso, nowMs)}${cooldown.reason ? ` · ${cooldown.reason}` : ""}`,
+          <SettingsCard>
+            {profiles.length === 0 ? (
+              <View style={{ paddingHorizontal: 16, paddingVertical: 14, gap: 8 }}>
+                {previewError ? (
+                  <Notice
+                    theme={theme}
+                    tone="warning"
+                    icon="TriangleAlert"
+                    action={
+                      <View style={{ flexDirection: "row" }}>
+                        <Button
+                          theme={theme}
+                          compact={compact}
+                          label="重试读取"
+                          onPress={() => onRefresh()}
+                        />
+                      </View>
+                    }
+                  >
+                    {`读取本机账号失败：${previewError}`}
+                  </Notice>
+                ) : previewPending ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
+                    正在读取本机账号与实时配额…
+                  </Text>
+                ) : (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
+                    未发现已注册的本机账号，可点右上角「添加账号」新增隔离订阅或 API 槽位。
+                  </Text>
+                )}
+              </View>
+            ) : (
+              profiles.map((profile, idx) => {
+                const familyDisabled = Boolean(
+                  profile.familyDisabledOnHost || disabledFamiliesSet.has(profile.baseFamily),
                 );
-              }
-              const subtitle = detailParts.join(" · ") || profile.id;
+                const effectiveProfile: ProviderRuntimeMeta = {
+                  ...profile,
+                  familyDisabledOnHost: familyDisabled,
+                };
+                const ctrl = values.providerControls[profile.id];
+                const paused = ctrl?.paused === true;
+                const report = data?.usage.find((r) => r.sourceId === profile.id);
+                const billing = resolveEffectiveBillingMode({
+                  providerId: profile.id,
+                  controlBillingMode: ctrl?.billingMode,
+                  meta: effectiveProfile,
+                  reportBillingHint: report?.billingHint ?? null,
+                });
+                const cooldown = cooldownMap.get(profile.id);
+                const protectedFree =
+                  values.policy.excludeFreePlans &&
+                  isCodexFamily(profile.id, data?.providerProfiles) &&
+                  !profile.hasApiKeyEnv &&
+                  Boolean(report && isProtectedPaidCreditsReport(report));
 
-              return (
-                <View
-                  key={profile.id}
-                  style={{
-                    paddingHorizontal: compact ? 14 : 16,
-                    paddingVertical: 11,
-                    gap: 6,
-                    borderTopWidth: idx === 0 ? 0 : 1,
-                    borderTopColor: colors.border,
-                    opacity: !profile.enabled || paused ? 0.72 : 1,
-                  }}
-                >
+                const catalogLabel = data?.providers.find((p) => p.id === profile.id)?.label ?? null;
+                const slotName = formatAccountSlotName(effectiveProfile, catalogLabel);
+                const fullName = providerLabel(data?.providers, profile.id);
+                const familyLabel = familyDisplayLabel(profile.baseFamily);
+                const statusBadge = accountLifecycleBadge({
+                  profile: effectiveProfile,
+                  paused,
+                  hasCooldown: Boolean(cooldown),
+                  protectedFree,
+                  billing,
+                });
+
+                const canInPluginLogin =
+                  !familyDisabled &&
+                  profile.enabled &&
+                  profile.isCustomProfile &&
+                  billing !== "metered" &&
+                  !profile.hasApiKeyEnv &&
+                  Boolean(profile.isolatedHomePath) &&
+                  (profile.baseFamily === "codex" ||
+                    profile.baseFamily === "claude" ||
+                    profile.baseFamily === "better-paseo-antigravity");
+
+                const isUnauthenticated =
+                  profile.lifecycleState === "created_unauthenticated" ||
+                  (profile.lifecycleState === "reattached" &&
+                    profile.authStatus !== "authenticated") ||
+                  (!profile.lifecycleState && profile.authStatus === "unauthenticated");
+
+                const codexFast =
+                  !familyDisabled &&
+                  !protectedFree &&
+                  report?.status === "available" &&
+                  isCodexFamily(profile.id, data?.providerProfiles)
+                    ? (data?.codexFastByProvider?.[profile.id] ??
+                        (profile.id === "codex" ? data?.codexFast : null))
+                    : null;
+
+                const subParts: string[] = [];
+                const acctLabel = profile.accountLabel ?? report?.accountLabel ?? null;
+                if (acctLabel) subParts.push(acctLabel);
+                if (report?.planLabel) subParts.push(report.planLabel);
+                if (profile.baseUrlHost) subParts.push(profile.baseUrlHost);
+                if (cooldown) {
+                  subParts.push(
+                    `冷却 ${formatCooldownRemaining(cooldown.untilIso, nowMs)}${cooldown.reason ? ` · ${cooldown.reason}` : ""}`,
+                  );
+                }
+                const subtitle = subParts.join(" · ");
+
+                const showQuota =
+                  !familyDisabled &&
+                  profile.enabled &&
+                  billing !== "metered" &&
+                  report?.status === "available" &&
+                  report.windows.some((w) => windowUsedPct(w) !== null);
+
+                // Keep resting row density calm (1 primary contextual action + overflow toggle for
+                // custom slots) while keeping all secondary management actions 1 tap away.
+                const primaryKind: "login" | "cooldown" | "enable_host" | "resume" | "edit" | "pause" | null =
+                  familyDisabled
+                    ? null
+                    : canInPluginLogin && isUnauthenticated
+                      ? "login"
+                      : cooldown
+                        ? "cooldown"
+                        : !profile.enabled && profile.isCustomProfile
+                          ? "enable_host"
+                          : paused
+                            ? "resume"
+                            : profile.isCustomProfile
+                              ? "edit"
+                              : profile.enabled
+                                ? "pause"
+                                : null;
+
+                const hasSecondaryActions =
+                  !familyDisabled &&
+                  (profile.isCustomProfile ||
+                    (primaryKind !== "pause" && primaryKind !== "resume" && profile.enabled));
+                const menuOpen = expandedMenuId === profile.id;
+
+                const primaryActions = !familyDisabled ? (
                   <View
                     style={{
                       flexDirection: "row",
                       alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
+                      justifyContent: "flex-end",
+                      gap: 4,
                     }}
                   >
-                    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                    {primaryKind === "login" ? (
+                      <Button
+                        theme={theme}
+                        compact={false}
+                        variant="primary"
+                        label="登录"
+                        accessibilityLabel={`登录 ${fullName}`}
+                        disabled={busyId === profile.id}
+                        onPress={() => setLoginTarget({ id: profile.id, label: fullName })}
+                      />
+                    ) : primaryKind === "cooldown" ? (
+                      <Button
+                        theme={theme}
+                        compact={false}
+                        variant="secondary"
+                        label="解除冷却"
+                        accessibilityLabel={`解除 ${fullName} 冷却`}
+                        busy={busyId === profile.id}
+                        onPress={() => void handleClearCooldown(profile.id, fullName)}
+                      />
+                    ) : primaryKind === "enable_host" ? (
+                      <Button
+                        theme={theme}
+                        compact={false}
+                        variant="secondary"
+                        label="启用"
+                        accessibilityLabel={`启用 ${fullName}`}
+                        busy={busyId === profile.id}
+                        onPress={() => void handleEnableHostProfile(effectiveProfile, fullName)}
+                      />
+                    ) : primaryKind === "resume" ? (
+                      <Button
+                        theme={theme}
+                        compact={false}
+                        variant="secondary"
+                        label="启用"
+                        accessibilityLabel={`启用 ${fullName}`}
+                        disabled={saving}
+                        onPress={() => void togglePaused(effectiveProfile, fullName)}
+                      />
+                    ) : primaryKind === "edit" ? (
+                      <Button
+                        theme={theme}
+                        compact={false}
+                        variant="ghost"
+                        label="编辑"
+                        accessibilityLabel={`编辑 ${fullName}`}
+                        disabled={busyId === profile.id}
+                        onPress={() =>
+                          setEditTarget({ profile: effectiveProfile, displayName: fullName })
+                        }
+                      />
+                    ) : primaryKind === "pause" ? (
+                      <Button
+                        theme={theme}
+                        compact={false}
+                        variant="ghost"
+                        label="停用"
+                        accessibilityLabel={`停用 ${fullName}`}
+                        disabled={saving}
+                        onPress={() => void togglePaused(effectiveProfile, fullName)}
+                      />
+                    ) : null}
+
+                    {hasSecondaryActions ? (
+                      <IconButton
+                        theme={theme}
+                        compact={false}
+                        icon="MoreHorizontal"
+                        label={`更多操作 ${fullName}`}
+                        disabled={busyId === profile.id}
+                        onPress={() =>
+                          setExpandedMenuId((cur) => (cur === profile.id ? null : profile.id))
+                        }
+                      />
+                    ) : null}
+                  </View>
+                ) : null;
+
+                return (
+                  <View
+                    key={profile.id}
+                    style={{
+                      paddingHorizontal: compact ? 14 : 16,
+                      paddingVertical: 12,
+                      gap: 8,
+                      borderTopWidth: idx === 0 ? 0 : 1,
+                      borderTopColor: colors.border,
+                      opacity: familyDisabled || !profile.enabled || paused ? 0.78 : 1,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            gap: 6,
+                          }}
+                        >
+                          <ProviderIcon provider={profile.id} size={15} color={colors.foreground} />
+                          <Badge theme={theme} label={familyLabel} tone="muted" />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: colors.foreground,
+                              fontSize: type.sm + 0.5,
+                              fontWeight: "600",
+                              flexShrink: 1,
+                            }}
+                          >
+                            {slotName}
+                          </Text>
+                          <Badge theme={theme} label={statusBadge.label} tone={statusBadge.tone} />
+                          {billing === "metered" ? (
+                            <Badge theme={theme} label="按量 API" tone="warning" />
+                          ) : null}
+                        </View>
+
+                        {subtitle ? (
+                          <Text
+                            numberOfLines={1}
+                            style={{ color: colors.foregroundMuted, fontSize: type.caption }}
+                          >
+                            {subtitle}
+                          </Text>
+                        ) : null}
+                      </View>
+
+                      {primaryActions}
+                    </View>
+
+                    {showQuota && report ? (
+                      <QuotaBarsInline
+                        theme={theme}
+                        compact={compact}
+                        report={report}
+                        config={values}
+                        nowMs={nowMs}
+                      />
+                    ) : null}
+
+                    {codexFast ? (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Icon
+                          name="Zap"
+                          size={12}
+                          color={codexFast.fastOn ? colors.accent : colors.foregroundMuted}
+                        />
+                        <Text
+                          style={{
+                            flex: 1,
+                            color: colors.foregroundMuted,
+                            fontSize: type.caption,
+                            lineHeight: 17,
+                          }}
+                        >
+                          {`Fast ${codexFast.fastOn ? "开启" : "暂停"} · ${codexFast.summary}`}
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    {!familyDisabled &&
+                    profile.lifecycleState === "authenticated_refresh_degraded" ? (
+                      <Text style={{ color: colors.statusWarning, fontSize: type.caption }}>
+                        已登录，实时配额刷新暂未完成，可点顶部「刷新」重试
+                      </Text>
+                    ) : null}
+
+                    {!familyDisabled && protectedFree ? (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Icon name="ShieldCheck" size={12} color={colors.statusWarning} />
+                        <Text style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.caption }}>
+                          检测到 Free 计划或付费 credits，路由已自动隔离
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    {menuOpen && !familyDisabled ? (
                       <View
                         style={{
                           flexDirection: "row",
-                          alignItems: "center",
                           flexWrap: "wrap",
+                          alignItems: "center",
                           gap: 6,
+                          paddingTop: 6,
+                          borderTopWidth: 1,
+                          borderTopColor: colors.border,
                         }}
                       >
-                        <ProviderIcon provider={profile.id} size={15} color={colors.foreground} />
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            color: colors.foreground,
-                            fontSize: type.sm,
-                            fontWeight: "600",
-                            flexShrink: 1,
-                          }}
-                        >
-                          {displayLabel}
-                        </Text>
-                        {billing === "metered" ? (
-                          <Badge theme={theme} label="按量 API" tone="warning" />
-                        ) : null}
-                        {!profile.enabled ? (
-                          <Badge theme={theme} label="本机禁用" tone="muted" />
-                        ) : paused ? (
-                          <Badge theme={theme} label="已临时停用" tone="muted" />
-                        ) : cooldown ? (
-                          <Badge theme={theme} label="冷却中" tone="warning" />
-                        ) : profile.authStatus === "unauthenticated" ? (
-                          <Badge theme={theme} label="未登录" tone="warning" />
-                        ) : protectedFree ? (
-                          <Badge theme={theme} label="免费保护" tone="warning" />
-                        ) : null}
-                      </View>
-                      <Text
-                        numberOfLines={1}
-                        style={{ color: colors.foregroundMuted, fontSize: type.caption }}
-                      >
-                        {subtitle}
-                      </Text>
-                    </View>
-
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                      {canInPluginLogin ? (
-                        <Button
-                          theme={theme}
-                          compact={false}
-                          variant={profile.authStatus === "authenticated" ? "ghost" : "primary"}
-                          label={profile.authStatus === "authenticated" ? "重登" : "登录"}
-                          accessibilityLabel={`在插件内登录 ${displayLabel}`}
-                          disabled={busyId === profile.id}
-                          onPress={() => setLoginTarget({ id: profile.id, label: displayLabel })}
-                        />
-                      ) : null}
-                      {cooldown ? (
-                        <Button
-                          theme={theme}
-                          compact={false}
-                          variant="ghost"
-                          label="解除冷却"
-                          accessibilityLabel={`解除 ${displayLabel} 冷却`}
-                          busy={busyId === profile.id}
-                          onPress={() => void handleClearCooldown(profile.id)}
-                        />
-                      ) : null}
-                      {profile.enabled ? (
-                        <Button
-                          theme={theme}
-                          compact={false}
-                          variant={paused ? "secondary" : "ghost"}
-                          label={paused ? "恢复" : "停用"}
-                          accessibilityLabel={paused ? `恢复 ${displayLabel} 参与路由` : `临时停用 ${displayLabel}`}
-                          disabled={saving}
-                          onPress={() => void togglePaused(profile)}
-                        />
-                      ) : null}
-                      {profile.isCustomProfile ? (
-                        <IconButton
-                          theme={theme}
-                          compact={compact}
-                          icon="Trash2"
-                          label={`移除槽位 ${displayLabel}`}
-                          tone="danger"
-                          disabled={busyId === profile.id}
-                          onPress={() =>
-                            setConfirmDeleteId((cur) => (cur === profile.id ? null : profile.id))
-                          }
-                        />
-                      ) : null}
-                    </View>
-                  </View>
-
-                  {confirmDeleteId === profile.id ? (
-                    <Notice
-                      theme={theme}
-                      tone="danger"
-                      icon="TriangleAlert"
-                      action={
-                        <View style={{ flexDirection: "row", gap: 8 }}>
+                        {canInPluginLogin && primaryKind !== "login" ? (
                           <Button
                             theme={theme}
                             compact={false}
-                            label="取消"
-                            onPress={() => setConfirmDeleteId(null)}
+                            variant="ghost"
+                            icon="KeyRound"
+                            label={isUnauthenticated ? "登录" : "重登"}
+                            accessibilityLabel={`登录 ${fullName}`}
+                            disabled={busyId === profile.id}
+                            onPress={() => {
+                              setExpandedMenuId(null);
+                              setLoginTarget({ id: profile.id, label: fullName });
+                            }}
                           />
+                        ) : null}
+                        {profile.isCustomProfile && primaryKind !== "edit" ? (
+                          <Button
+                            theme={theme}
+                            compact={false}
+                            variant="ghost"
+                            icon="Pencil"
+                            label="编辑"
+                            accessibilityLabel={`编辑 ${fullName}`}
+                            disabled={busyId === profile.id}
+                            onPress={() => {
+                              setExpandedMenuId(null);
+                              setEditTarget({ profile: effectiveProfile, displayName: fullName });
+                            }}
+                          />
+                        ) : null}
+                        {profile.enabled && primaryKind !== "pause" && primaryKind !== "resume" ? (
+                          <Button
+                            theme={theme}
+                            compact={false}
+                            variant="ghost"
+                            label={paused ? "启用" : "停用"}
+                            accessibilityLabel={paused ? `启用 ${fullName}` : `停用 ${fullName}`}
+                            disabled={saving}
+                            onPress={() => {
+                              setExpandedMenuId(null);
+                              void togglePaused(effectiveProfile, fullName);
+                            }}
+                          />
+                        ) : null}
+                        {profile.isCustomProfile ? (
                           <Button
                             theme={theme}
                             compact={false}
                             variant="danger"
-                            label="确认移除"
-                            busy={busyId === profile.id}
-                            onPress={() => void handleDeleteProfile(profile)}
+                            icon="Trash2"
+                            label="移除"
+                            accessibilityLabel={`移除槽位 ${fullName}`}
+                            disabled={busyId === profile.id}
+                            onPress={() => {
+                              setExpandedMenuId(null);
+                              setConfirmDeleteId(profile.id);
+                            }}
                           />
-                        </View>
-                      }
+                        ) : null}
+                      </View>
+                    ) : null}
+
+                    {confirmDeleteId === profile.id ? (
+                      <Notice
+                        theme={theme}
+                        tone="danger"
+                        icon="TriangleAlert"
+                        action={
+                          <View style={{ flexDirection: "row", gap: 8 }}>
+                            <Button
+                              theme={theme}
+                              compact={false}
+                              label="取消"
+                              onPress={() => setConfirmDeleteId(null)}
+                            />
+                            <Button
+                              theme={theme}
+                              compact={false}
+                              variant="danger"
+                              label="确认移除"
+                              busy={busyId === profile.id}
+                              onPress={() => void handleDeleteProfile(effectiveProfile)}
+                            />
+                          </View>
+                        }
+                      >
+                        {`从本机 Paseo 配置中移除「${fullName}」？（本机隔离凭据目录会保留，稍后可重新挂载）`}
+                      </Notice>
+                    ) : null}
+                  </View>
+                );
+              })
+            )}
+          </SettingsCard>
+
+          {retainedDirs.length > 0 ? (
+            <SettingsCard>
+              <View
+                style={{
+                  paddingHorizontal: compact ? 14 : 16,
+                  paddingTop: 11,
+                  paddingBottom: 8,
+                  gap: 2,
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
+                  可恢复的账号目录
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+                  移除槽位后保留的本机目录，可只读重绑并保留原凭据
+                </Text>
+              </View>
+              {retainedDirs.map((dir) => (
+                <View
+                  key={`${dir.family}:${dir.slug}`}
+                  style={{
+                    flexDirection: compact ? "column" : "row",
+                    alignItems: compact ? "stretch" : "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    paddingHorizontal: compact ? 14 : 16,
+                    paddingVertical: 10,
+                    borderTopWidth: 1,
+                    borderTopColor: colors.border,
+                  }}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                      <Badge theme={theme} label={familyDisplayLabel(dir.family)} tone="muted" />
+                      <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
+                        {dir.slug}
+                      </Text>
+                      <Badge
+                        theme={theme}
+                        label={
+                          dir.detectedKind === "api_key"
+                            ? "按量 API 凭据"
+                            : dir.hasCredentials
+                              ? "含已有凭据"
+                              : "待登录"
+                        }
+                        tone={dir.hasCredentials ? "accent" : "muted"}
+                      />
+                    </View>
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: colors.foregroundMuted, fontSize: type.caption }}
                     >
-                      {`从本机 Paseo 配置中移除「${displayLabel}」？（已保存的隔离凭据目录不会删除）`}
-                    </Notice>
-                  ) : null}
+                      {dir.redactedPath}
+                    </Text>
+                  </View>
+                  <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                    <Button
+                      theme={theme}
+                      compact={false}
+                      variant="secondary"
+                      icon="FolderSync"
+                      label="重新挂载"
+                      accessibilityLabel={`重新挂载 ${familyDisplayLabel(dir.family)} ${dir.slug}`}
+                      onPress={() => setReattachTarget(dir)}
+                    />
+                  </View>
                 </View>
-              );
-            })
-          )}
-        </SettingsCard>
+              ))}
+            </SettingsCard>
+          ) : null}
+        </View>
       </SettingsSection>
 
       {addOpen ? (
         <AddAccountModal
           theme={theme}
           compact={compact}
+          disabledFamilies={disabledFamiliesSet}
           onClose={() => setAddOpen(false)}
-          onChanged={onRefresh}
+          onChanged={syncAfterMutation}
           onStartLogin={(targetId, targetLabel) =>
             setLoginTarget({ id: targetId, label: targetLabel })
           }
+        />
+      ) : null}
+
+      {editTarget ? (
+        <EditAccountModal
+          theme={theme}
+          compact={compact}
+          profile={editTarget.profile}
+          displayName={editTarget.displayName}
+          onClose={() => setEditTarget(null)}
+          onChanged={syncAfterMutation}
+        />
+      ) : null}
+
+      {reattachTarget ? (
+        <ReattachAccountModal
+          theme={theme}
+          compact={compact}
+          dir={reattachTarget}
+          onClose={() => setReattachTarget(null)}
+          onChanged={syncAfterMutation}
         />
       ) : null}
 
@@ -807,7 +1685,13 @@ export function AccountsSection({
           providerId={loginTarget.id}
           displayLabel={loginTarget.label}
           onClose={() => setLoginTarget(null)}
-          onLoggedIn={() => onRefresh({ forceUsage: false })}
+          onLoggedIn={(settled?: AccountLoginSessionView) =>
+            syncAfterMutation({
+              instanceId: settled?.instanceId,
+              stateEpoch: settled?.stateEpoch,
+            })
+          }
+          onManualRefresh={() => onRefresh({ forceUsage: true })}
           onFallbackClose={() => onRefresh({ forceUsage: true })}
         />
       ) : null}

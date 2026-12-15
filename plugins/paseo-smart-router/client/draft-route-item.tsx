@@ -14,11 +14,12 @@ import {
   type DraftRouteIntent,
 } from "./draft-route-control";
 import { useNow } from "./recovery-store";
+import { LIVE_PREVIEW_QUERY_KEY } from "./state-sync";
 import { toneColor } from "./theme";
 
 // One cache entry per plugin installation: the toolbar, overflow sheet and mobile sheet mount
 // their own copies of this item, and all of them read and refresh the same live preview.
-const LIVE_PREVIEW_KEY = ["smart-router", "live-preview"] as const;
+const LIVE_PREVIEW_KEY = LIVE_PREVIEW_QUERY_KEY;
 const POLL_MS = 60_000;
 const STALE_MS = 45_000;
 

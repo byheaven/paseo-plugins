@@ -34,13 +34,39 @@ export function Badge({
 }) {
   const { colors } = theme;
   const type = typeScale(theme);
+  const isLight = (theme as Theme & { mode?: string }).mode === "light";
   const color = toneColor(colors, tone);
-  const foreground = solid ? colors.accentForeground : tone === "muted" ? colors.foregroundMuted : color;
+  const lightTonedFg =
+    tone === "success"
+      ? "#15803d"
+      : tone === "warning"
+        ? "#b45309"
+        : tone === "danger"
+          ? "#b91c1c"
+          : tone === "accent"
+            ? "#1d4ed8"
+            : colors.foreground;
+  const foreground = solid
+    ? colors.accentForeground
+    : tone === "muted"
+      ? isLight
+        ? colors.foreground
+        : colors.foregroundMuted
+      : isLight
+        ? lightTonedFg
+        : color;
   const background = solid
     ? color
     : tone === "muted"
       ? colors.surface2
-      : tint(color, 0.14, colors.surface2);
+      : tint(color, isLight ? 0.12 : 0.14, colors.surface2);
+  const borderColor = solid
+    ? "transparent"
+    : tone === "muted"
+      ? isLight
+        ? colors.border
+        : "transparent"
+      : tint(color, isLight ? 0.24 : 0.18, colors.border);
   return (
     <View
       style={{
@@ -51,6 +77,8 @@ export function Badge({
         paddingHorizontal: 7,
         paddingVertical: 2,
         borderRadius: 999,
+        borderWidth: borderColor === "transparent" ? 0 : 1,
+        borderColor,
         backgroundColor: background,
       }}
     >

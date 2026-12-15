@@ -1,5 +1,11 @@
 import type { HostHealthState } from "../shared/cluster";
 import {
+  inferBaseFamilyFromId,
+  type ProviderBaseFamily,
+  type ProviderBillingMode,
+  type ProviderRuntimeMeta,
+} from "../shared/provider-family";
+import {
   shortProviderName,
   type RouteDecisionEntry,
   type RouteReasonCode,
@@ -102,7 +108,7 @@ export const HOST_ROLE_LABEL: Record<ClusterHostRole, string> = {
 export function clusterHostBadge(state: HostHealthState): HealthBadge {
   switch (state) {
     case "ready":
-      return { label: "空闲可用", tone: "success" };
+      return { label: "可接任务", tone: "success" };
     case "busy_process":
       return { label: "繁忙任务中", tone: "warning" };
     case "resource_pressure":
@@ -153,11 +159,153 @@ export const DECISION_KIND: Record<RouteDecisionEntry["kind"], HealthBadge> = {
   pi_fallback: { label: "Pi 兜底", tone: "warning" },
 };
 
+export const FAMILY_BADGE_LABEL: Record<ProviderBaseFamily, string> = {
+  codex: "Codex",
+  claude: "Claude",
+  "better-paseo-antigravity": "Antigravity",
+  omp: "OMP",
+  pi: "Pi",
+  other: "其他",
+};
+
+export function familyDisplayLabel(family: ProviderBaseFamily): string {
+  return FAMILY_BADGE_LABEL[family] ?? family;
+}
+
+const RAW_INTERNAL_PREFIXES = [
+  "better-paseo-antigravity-",
+  "antigravity-",
+  "codex-",
+  "claude-",
+  "omp-",
+  "pi-",
+];
+
+/**
+ * Strip noisy internal plugin prefixes (especially `better-paseo-antigravity-`) from a raw
+ * provider ID or unedited label into a human-readable full display name (`Antigravity · work`).
+ */
+export function cleanProviderDisplayName(rawLabel: string, providerId: string): string {
+  const trimmed = rawLabel.trim();
+  const idLower = providerId.trim().toLowerCase();
+  const rawLower = trimmed.toLowerCase();
+
+  const knownShort = shortProviderName(providerId);
+  if (knownShort && (!trimmed || rawLower === idLower || rawLower === "better-paseo-antigravity")) {
+    return knownShort;
+  }
+
+  // Strip noisy internal prefix when label is empty or mirrors the raw prefixed provider ID.
+  const source = trimmed || providerId.trim();
+  const sourceLower = source.toLowerCase();
+  if (sourceLower.startsWith("better-paseo-antigravity-")) {
+    const slug = source.slice("better-paseo-antigravity-".length).trim();
+    return slug ? `Antigravity · ${slug}` : "Antigravity";
+  }
+  if (sourceLower === "better-paseo-antigravity") {
+    return "Antigravity";
+  }
+  if (sourceLower === idLower) {
+    const family = inferBaseFamilyFromId(providerId);
+    for (const prefix of RAW_INTERNAL_PREFIXES) {
+      if (sourceLower.startsWith(prefix)) {
+        const slug = source.slice(prefix.length).trim();
+        if (slug) return `${familyDisplayLabel(family)} · ${slug}`;
+      }
+    }
+  }
+  return source;
+}
+
+/**
+ * Short slot display name rendered alongside a concise family badge (`[Codex]` / `[Antigravity]`).
+ * Strips raw prefixes and leading redundant family words so rows never repeat `Codex [Codex]`.
+ */
+export function formatAccountSlotName(
+  profile: Pick<ProviderRuntimeMeta, "id" | "label" | "baseFamily" | "isCustomProfile">,
+  catalogLabel?: string | null,
+): string {
+  const familyName = familyDisplayLabel(profile.baseFamily);
+  const preferredRaw = (profile.label?.trim() || catalogLabel?.trim() || profile.id).trim();
+  const cleanedFull = cleanProviderDisplayName(preferredRaw, profile.id);
+  const low = cleanedFull.toLowerCase();
+
+  if (!profile.isCustomProfile) {
+    const defaultAliases = new Set([
+      profile.id.toLowerCase(),
+      familyName.toLowerCase(),
+      "openai codex",
+      "claude code",
+      "better-paseo-antigravity",
+    ]);
+    if (defaultAliases.has(low)) return "默认账号";
+  }
+
+  const strippedPrefix = cleanedFull
+    .replace(new RegExp(`^${familyName}\\s*[·\\-:/|]\\s*`, "i"), "")
+    .replace(/^better-paseo-antigravity-/i, "")
+    .trim();
+  if (strippedPrefix && strippedPrefix.toLowerCase() !== familyName.toLowerCase()) {
+    return strippedPrefix;
+  }
+  return profile.isCustomProfile ? cleanedFull : "默认账号";
+}
+
+/**
+ * Unified lifecycle status badge for an account row. Returns one clear primary status pill
+ * following host-policy → enabled/paused → login/refresh lifecycle → cooldown → healthy priority.
+ */
+export function accountLifecycleBadge(params: {
+  profile: Pick<
+    ProviderRuntimeMeta,
+    "enabled" | "familyDisabledOnHost" | "lifecycleState" | "authStatus"
+  >;
+  paused: boolean;
+  hasCooldown: boolean;
+  protectedFree: boolean;
+  billing: ProviderBillingMode;
+}): HealthBadge {
+  const { profile, paused, hasCooldown, protectedFree, billing } = params;
+  if (profile.familyDisabledOnHost) {
+    return { label: "本机已禁用", tone: "muted" };
+  }
+  if (!profile.enabled || paused) {
+    return { label: "已停用", tone: "muted" };
+  }
+  if (profile.lifecycleState === "logging_in") {
+    return { label: "登录中", tone: "accent" };
+  }
+  if (profile.lifecycleState === "authenticated_refreshing") {
+    return { label: "配额刷新中", tone: "accent" };
+  }
+  if (profile.lifecycleState === "authenticated_refresh_degraded") {
+    return { label: "已登录·配额待刷新", tone: "warning" };
+  }
+  if (
+    profile.lifecycleState === "created_unauthenticated" ||
+    (profile.lifecycleState === "reattached" && profile.authStatus !== "authenticated") ||
+    (!profile.lifecycleState && profile.authStatus === "unauthenticated" && billing !== "metered")
+  ) {
+    return { label: "未登录", tone: "warning" };
+  }
+  if (hasCooldown) {
+    return { label: "限额冷却", tone: "warning" };
+  }
+  if (protectedFree) {
+    return { label: "免费保护", tone: "warning" };
+  }
+  if (profile.lifecycleState === "deleted_dir_retained") {
+    return { label: "目录已保留", tone: "muted" };
+  }
+  return { label: "正常", tone: "success" };
+}
+
 export function providerLabel(
   providers: readonly HostProviderCatalogEntry[] | undefined,
   providerId: string,
 ): string {
-  return providers?.find((entry) => entry.id === providerId)?.label ?? providerId;
+  const raw = providers?.find((entry) => entry.id === providerId)?.label ?? providerId;
+  return cleanProviderDisplayName(raw, providerId);
 }
 
 export function shortProviderLabel(
@@ -276,21 +424,21 @@ export function formatCooldownRemaining(untilIso: string, nowMs: number): string
   return `剩 ${hours < 10 ? hours.toFixed(1).replace(/\.0$/, "") : Math.round(hours)} 小时`;
 }
 
-/** One plain sentence describing the active routing and recovery rules. */
+/** One concise sentence describing the active routing and recovery rules. */
 export function summarizePolicy(config: SmartRouterConfig): string {
   const { policy, recovery } = config;
-  const parts = [`订阅用到 ${policy.weeklyCutoffPct}% 自动避开`];
-  if (policy.codexFast.enabled) parts.push("Codex Fast 按进度调节");
+  const parts = [`${policy.weeklyCutoffPct}% 熔断`];
+  if (policy.codexFast.enabled) parts.push("Fast 自动");
   const pausedCount = Object.values(config.providerControls).filter((c) => c.paused).length;
-  if (pausedCount > 0) parts.push(`${pausedCount} 个槽位已临时停用`);
+  if (pausedCount > 0) parts.push(`${pausedCount} 个已停用`);
   if (!recovery.enabled) {
-    parts.push("会话恢复已关闭");
+    parts.push("恢复关闭");
   } else {
     const on: string[] = [];
-    if (recovery.routeFailoverEnabled) on.push("同路由切模");
-    on.push("自动续跑");
-    if (recovery.errorRetryEnabled) on.push("故障重试");
-    parts.push(on.join("、"));
+    if (recovery.routeFailoverEnabled) on.push("切模");
+    on.push("续跑");
+    if (recovery.errorRetryEnabled) on.push("重试");
+    parts.push(`自动${on.join("/")}`);
   }
   return parts.join(" · ");
 }

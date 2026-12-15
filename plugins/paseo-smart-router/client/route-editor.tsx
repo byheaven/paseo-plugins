@@ -43,16 +43,19 @@ const ENGINE_DEFAULT = "__default__";
 type Option = { value: string; label: string };
 
 function providerOptions(providers: readonly HostProviderCatalogEntry[], current: string): Option[] {
-  const options: Option[] = providers.map((entry) => ({
-    value: entry.id,
-    label: entry.disabled
-      ? `${entry.label}（本机已禁用）`
-      : entry.available
-        ? entry.label
-        : `${entry.label}（不可用）`,
-  }));
+  const options: Option[] = providers.map((entry) => {
+    const clean = providerLabel(providers, entry.id);
+    return {
+      value: entry.id,
+      label: entry.disabled
+        ? `${clean}（本机已禁用）`
+        : entry.available
+          ? clean
+          : `${clean}（不可用）`,
+    };
+  });
   if (current && !providers.some((entry) => entry.id === current)) {
-    options.push({ value: current, label: `${current}（本机未安装）` });
+    options.push({ value: current, label: `${providerLabel(providers, current)}（本机未安装）` });
   }
   options.push({ value: CUSTOM, label: "手动输入…" });
   return options;
@@ -298,6 +301,7 @@ function CandidateEditor({
 export function RouteEditor({
   theme,
   compact,
+  hostId = "local",
   initialDraft,
   config,
   providers,
@@ -309,6 +313,7 @@ export function RouteEditor({
 }: {
   theme: Theme;
   compact: boolean;
+  hostId?: string;
   initialDraft: RouteDraft;
   config: SmartRouterConfig;
   providers: readonly HostProviderCatalogEntry[];
@@ -340,7 +345,7 @@ export function RouteEditor({
     const next = upsertRoute(config, draft.originalId, validation.route);
     return makeDefault ? moveRouteToFront(next, validation.route.id) : next;
   }, [validation, config, draft.originalId, makeDefault]);
-  const preview = useRouterPreview(draftConfig, { debounceMs: 450 });
+  const preview = useRouterPreview(draftConfig, { hostId, debounceMs: 450 });
   const routePreview =
     validation.ok && preview.data
       ? (preview.data.routes.find((route) => route.routeId === validation.route.id) ?? null)

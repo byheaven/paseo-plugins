@@ -267,6 +267,7 @@ export type ConfigImport =
       replaced: string[];
       routeCount: number;
       candidateCount: number;
+      preservedLocalCluster: boolean;
     }
   | { ok: false; message: string };
 
@@ -279,7 +280,9 @@ function firstIssueMessage(error: z.ZodError): string {
 
 /**
  * Reads pasted JSON. A whole settings document, any subset of its sections, or a bare route array
- * is accepted; sections the JSON leaves out keep their current values.
+ * is accepted; sections the JSON leaves out keep their current values. Host-local cluster policy
+ * (`disabledFamilies`) and host identity/role (`hostRole`, `preferredForHeavy`, `hostNote`) are
+ * always preserved from the local host across cross-host imports.
  */
 export function parseConfigImport(text: string, current: SmartRouterConfig): ConfigImport {
   const trimmed = text.trim();
@@ -318,12 +321,35 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
     routeIds.add(key);
   }
 
+  let finalConfig = parsed.data;
+  let preservedLocalCluster = false;
+  if ("cluster" in patch) {
+    const importedCluster = parsed.data.cluster;
+    const localCluster = current.cluster;
+    preservedLocalCluster =
+      !sameValue(importedCluster.disabledFamilies, localCluster.disabledFamilies) ||
+      importedCluster.hostRole !== localCluster.hostRole ||
+      importedCluster.preferredForHeavy !== localCluster.preferredForHeavy ||
+      importedCluster.hostNote !== localCluster.hostNote;
+    finalConfig = {
+      ...parsed.data,
+      cluster: {
+        ...importedCluster,
+        disabledFamilies: [...localCluster.disabledFamilies],
+        hostRole: localCluster.hostRole,
+        preferredForHeavy: localCluster.preferredForHeavy,
+        hostNote: localCluster.hostNote,
+      },
+    };
+  }
+
   return {
     ok: true,
-    config: parsed.data,
+    config: finalConfig,
     replaced: SECTION_KEYS.filter((key) => key in patch).map((key) => SECTION_LABEL[key]),
-    routeCount: parsed.data.routes.length,
-    candidateCount: parsed.data.routes.reduce((sum, route) => sum + route.candidates.length, 0),
+    routeCount: finalConfig.routes.length,
+    candidateCount: finalConfig.routes.reduce((sum, route) => sum + route.candidates.length, 0),
+    preservedLocalCluster,
   };
 }
 

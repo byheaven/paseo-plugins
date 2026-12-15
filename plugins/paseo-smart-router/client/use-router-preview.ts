@@ -1,8 +1,10 @@
 import { useRpc } from "@getpaseo/plugin/client";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { routerPreviewRpc, type RouterPreviewOutput } from "../shared/rpc";
 import type { SmartRouterConfig } from "../shared/settings";
 import { stableKey } from "./config-edit";
+import { routerPreviewQueryKey, shouldAcceptFreshSnapshot } from "./state-sync";
 
 export interface RouterPreviewState {
   data: RouterPreviewOutput | null;
@@ -14,32 +16,71 @@ export interface RouterPreviewState {
   refresh(options?: { forceUsage?: boolean }): Promise<void>;
 }
 
+const DEFAULT_HOST_ID = "local";
+const PREVIEW_STALE_MS = 15_000;
+
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 /**
- * Dry-runs `config` on the daemon: every route's live winner, the host's engines, live quota, and
- * recent decisions. Passing null pauses it. Answers to superseded configs are dropped.
+ * Dry-runs `config` on the daemon backed by `@tanstack/react-query`: every route's live winner,
+ * the host's engines, live quota, accounts, retained dirs, and recent decisions. Passing null
+ * pauses it. Participates in `smart-router.state.events` atomic epoch invalidation.
  */
 export function useRouterPreview(
   config: SmartRouterConfig | null,
-  options: { debounceMs?: number; pollMs?: number } = {},
+  options: { hostId?: string; debounceMs?: number; pollMs?: number } = {},
 ): RouterPreviewState {
-  const { debounceMs = 0, pollMs = 0 } = options;
+  const { hostId = DEFAULT_HOST_ID, debounceMs = 0, pollMs = 0 } = options;
   const preview = useRpc(routerPreviewRpc);
   const previewRef = useRef(preview);
   previewRef.current = preview;
+  const queryClient = useQueryClient();
 
-  const key = useMemo(() => (config ? stableKey(config) : null), [config]);
-  const configRef = useRef(config);
-  configRef.current = config;
+  const rawKey = useMemo(() => (config ? stableKey(config) : null), [config]);
+  const [debounced, setDebounced] = useState<{ key: string | null; config: SmartRouterConfig | null }>(
+    () => ({ key: rawKey, config }),
+  );
 
-  const [data, setData] = useState<RouterPreviewOutput | null>(null);
-  const [answeredKey, setAnsweredKey] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (rawKey === null || config === null) {
+      setDebounced({ key: null, config: null });
+      return;
+    }
+    if (debounceMs <= 0) {
+      setDebounced({ key: rawKey, config });
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebounced({ key: rawKey, config });
+    }, debounceMs);
+    return () => clearTimeout(timer);
+  }, [rawKey, config, debounceMs]);
+
+  const activeKey = debounced.key;
+  const activeConfig = debounced.config;
+  const queryKey = useMemo(
+    () => routerPreviewQueryKey(hostId, activeKey ?? "__disabled__"),
+    [hostId, activeKey],
+  );
+
+  const query = useQuery({
+    queryKey,
+    queryFn: async () => {
+      if (!activeConfig) {
+        throw new Error("Preview disabled");
+      }
+      return previewRef.current({ draftConfig: activeConfig });
+    },
+    enabled: activeKey !== null && activeConfig !== null,
+    placeholderData: keepPreviousData,
+    staleTime: PREVIEW_STALE_MS,
+    refetchOnWindowFocus: false,
+  });
+
   const [refreshing, setRefreshing] = useState(false);
-  const sequence = useRef(0);
+  const [manualError, setManualError] = useState<string | null>(null);
   const manualInFlight = useRef(0);
   const mounted = useRef(true);
 
@@ -50,62 +91,56 @@ export function useRouterPreview(
     };
   }, []);
 
-  const run = useCallback(async (refreshUsage: boolean, options?: { background?: boolean }) => {
-    if (options?.background && manualInFlight.current > 0) return;
-    const draftConfig = configRef.current;
-    if (!draftConfig) return;
-    const requestKey = stableKey(draftConfig);
-    const id = ++sequence.current;
-    try {
-      const result = await previewRef.current({
-        draftConfig,
-        ...(refreshUsage ? { refreshUsage: true } : {}),
-      });
-      if (!mounted.current || id !== sequence.current) return;
-      setData(result);
-      setAnsweredKey(requestKey);
-      setError(null);
-    } catch (cause) {
-      if (!mounted.current || id !== sequence.current) return;
-      setAnsweredKey(requestKey);
-      setError(messageOf(cause));
-    }
-  }, []);
-
   useEffect(() => {
-    if (key === null) return;
-    if (debounceMs <= 0) {
-      void run(false);
-      return;
-    }
-    const timer = setTimeout(() => void run(false), debounceMs);
-    return () => clearTimeout(timer);
-  }, [key, debounceMs, run]);
-
-  useEffect(() => {
-    if (key === null || pollMs <= 0) return;
-    const timer = setInterval(() => void run(false, { background: true }), pollMs);
+    if (activeKey === null || pollMs <= 0) return;
+    const timer = setInterval(() => {
+      if (manualInFlight.current > 0) return;
+      void queryClient.refetchQueries({ queryKey, stale: true }, { cancelRefetch: false });
+    }, pollMs);
     return () => clearInterval(timer);
-  }, [key, pollMs, run]);
+  }, [activeKey, pollMs, queryClient, queryKey]);
+
+  const activeConfigRef = useRef(activeConfig);
+  activeConfigRef.current = activeConfig;
+  const queryKeyRef = useRef(queryKey);
+  queryKeyRef.current = queryKey;
 
   const refresh = useCallback(
-    async (options?: { forceUsage?: boolean }) => {
+    async (opts?: { forceUsage?: boolean }) => {
+      const draftConfig = activeConfigRef.current;
+      if (!draftConfig) return;
+      const targetKey = queryKeyRef.current;
       manualInFlight.current += 1;
       setRefreshing(true);
+      setManualError(null);
       try {
-        await run(options?.forceUsage !== false);
+        await queryClient.cancelQueries({ queryKey: targetKey });
+        const fresh = await previewRef.current({
+          draftConfig,
+          ...(opts?.forceUsage !== false ? { refreshUsage: true } : {}),
+        });
+        queryClient.setQueryData<RouterPreviewOutput>(targetKey, (prev) =>
+          shouldAcceptFreshSnapshot(prev, fresh) ? fresh : prev!,
+        );
+      } catch (cause) {
+        if (mounted.current) setManualError(messageOf(cause));
       } finally {
         manualInFlight.current = Math.max(0, manualInFlight.current - 1);
         if (mounted.current && manualInFlight.current === 0) setRefreshing(false);
       }
     },
-    [run],
+    [queryClient],
   );
 
+  const error = manualError ?? (query.isError ? messageOf(query.error) : null);
+  const pending =
+    rawKey !== null &&
+    (rawKey !== activeKey || query.isPlaceholderData || (query.isPending && !query.data));
+
   return {
-    data,
+    data: query.data ?? null,
     error,
-    pending: key !== null && answeredKey !== key,
+    pending,
     refreshing,
     refresh,
   };
