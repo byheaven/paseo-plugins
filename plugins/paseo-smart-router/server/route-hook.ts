@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { resolveNativeModeForProvider } from "../shared/mode-mapping";
@@ -40,6 +41,52 @@ import type { SmartRouterUsageCache } from "./usage-cache";
 type Paseo = PluginHandlerContext["paseo"];
 type AgentCreatePayload = PluginHookPayload<"agent.create.before">;
 type AgentCreateResult = PluginHookResult<"agent.create.before">;
+
+const ISOLATION_PROTECTED_ENV_KEYS = new Set([
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+  "AGY_ADC_AUTH",
+  "HOME",
+  "USERPROFILE",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "CLOUDSDK_CONFIG",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_GEMINI_BASE_URL",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_HOME",
+  "GEMINI_CLI_HOME",
+  "ANTIGRAVITY_HOME",
+]);
+
+function stripIsolationOverrideEnv(
+  env: Record<string, string> | undefined,
+): { changed: boolean; nextEnv: Record<string, string> | undefined } {
+  if (!env || typeof env !== "object") return { changed: false, nextEnv: env };
+  const next: Record<string, string> = {};
+  let changed = false;
+  for (const [k, v] of Object.entries(env)) {
+    if (ISOLATION_PROTECTED_ENV_KEYS.has(k.toUpperCase())) {
+      changed = true;
+      continue;
+    }
+    next[k] = v;
+  }
+  if (!changed) return { changed: false, nextEnv: env };
+  return { changed: true, nextEnv: Object.keys(next).length > 0 ? next : undefined };
+}
+
+function redactHostHomePrefix(pathValue: string | null): string | null {
+  if (!pathValue) return null;
+  const home = homedir().replace(/[\\/]+$/u, "");
+  if (pathValue === home) return "~";
+  if (pathValue.startsWith(`${home}/`) || pathValue.startsWith(`${home}\\`)) {
+    return `~${pathValue.slice(home.length)}`;
+  }
+  return pathValue;
+}
 
 export function findRouteForModel(
   config: SmartRouterConfig,
@@ -161,6 +208,27 @@ export async function handleAgentCreateBefore(
 ): Promise<AgentCreateResult> {
   const { request } = payload;
   if (request.config.provider !== SMART_ROUTER_PROVIDER_ID) {
+    // Also protect direct sessions targeting an isolated custom provider from session-env overrides
+    // that could disable file-backed isolation or swap credentials.
+    const rawEnv = (request.config as { env?: Record<string, string> }).env;
+    if (rawEnv && Object.keys(rawEnv).length > 0) {
+      const providerMeta = await context.usageCache.getProviderMeta();
+      const targetMeta = providerMeta.find((m) => m.id === request.config.provider);
+      if (targetMeta?.isCustomProfile && targetMeta.isolatedHomePath) {
+        const stripped = stripIsolationOverrideEnv(rawEnv);
+        if (stripped.changed) {
+          const nextConfig = { ...request.config } as typeof request.config & {
+            env?: Record<string, string>;
+          };
+          if (stripped.nextEnv) {
+            nextConfig.env = stripped.nextEnv;
+          } else {
+            delete nextConfig.env;
+          }
+          return { ...request, config: nextConfig };
+        }
+      }
+    }
     return undefined;
   }
 
@@ -288,9 +356,25 @@ export async function handleAgentCreateBefore(
     switches: [],
   };
 
-  const nextConfig = { ...request.config };
+  const nextConfig = { ...request.config } as typeof request.config & {
+    env?: Record<string, string>;
+  };
   nextConfig.provider = winner.provider as typeof nextConfig.provider;
   nextConfig.model = winner.model;
+
+  // Strip session-level isolation env overrides so caller env cannot flip AGY_CLI_FORCE_FILE_TOKEN_STORAGE
+  // or redirect CODEX_HOME / CLAUDE_CONFIG_DIR on isolated provider slots.
+  const winnerMeta = providerMeta.find((m) => m.id === winner.provider);
+  if (winnerMeta?.isCustomProfile && winnerMeta.isolatedHomePath && nextConfig.env) {
+    const stripped = stripIsolationOverrideEnv(nextConfig.env);
+    if (stripped.changed) {
+      if (stripped.nextEnv) {
+        nextConfig.env = stripped.nextEnv;
+      } else {
+        delete nextConfig.env;
+      }
+    }
+  }
 
   if (resolvedMode.modeId) {
     nextConfig.modeId = resolvedMode.modeId;
@@ -500,7 +584,10 @@ export async function buildRouterPreview(params: {
     routes,
     usage: reports,
     providers: hostProviders.catalog,
-    providerProfiles: providerMeta,
+    providerProfiles: providerMeta.map((m) => ({
+      ...m,
+      isolatedHomePath: redactHostHomePrefix(m.isolatedHomePath),
+    })),
     cooldowns,
     recentDecisions,
     codexFast,

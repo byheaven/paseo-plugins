@@ -153,3 +153,43 @@ export function sanitizeCooldownReason(raw: string | null | undefined): string {
   }
   return "临时配额受限";
 }
+
+export const ISOLATED_ACCOUNTS_ROOT_DIR = ".ai-accounts";
+
+export function canonicalAccountFamilyDir(family: ProviderBaseFamily | string): string {
+  const low = family.trim().toLowerCase();
+  if (low === "better-paseo-antigravity" || low.startsWith("better-paseo-antigravity-") || low === "antigravity") {
+    return "antigravity";
+  }
+  if (low === "codex" || low.startsWith("codex-")) return "codex";
+  if (low === "claude" || low.startsWith("claude-")) return "claude";
+  if (low === "omp" || low.startsWith("omp-")) return "omp";
+  if (low === "pi" || low.startsWith("pi-")) return "pi";
+  return low.replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "other";
+}
+
+export function deriveAccountSlotSlug(family: ProviderBaseFamily | string, slotId: string): string {
+  const familyDir = canonicalAccountFamilyDir(family);
+  let raw = slotId.trim().toLowerCase();
+  const prefixes =
+    familyDir === "antigravity"
+      ? ["better-paseo-antigravity-", "antigravity-"]
+      : [`${familyDir}-`];
+  for (const prefix of prefixes) {
+    if (raw.startsWith(prefix)) {
+      raw = raw.slice(prefix.length);
+      break;
+    }
+  }
+  const clean = raw.replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return clean || "alt";
+}
+
+export function defaultIsolatedAccountRelativePath(
+  family: ProviderBaseFamily | string,
+  slotId: string,
+): string {
+  const familyDir = canonicalAccountFamilyDir(family);
+  const slotSlug = deriveAccountSlotSlug(family, slotId);
+  return `~/${ISOLATED_ACCOUNTS_ROOT_DIR}/${familyDir}/${slotSlug}`;
+}
