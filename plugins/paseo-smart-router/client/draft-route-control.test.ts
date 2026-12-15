@@ -201,13 +201,13 @@ describe("draft route control against the live create hook", () => {
   });
 
   test("a pinned candidate round-trips to the session it creates and shows as the selection", async () => {
-    const pin = pinFor(view("coding"), "本次改用 Claude Opus 4.7 · Claude");
+    const pin = pinFor(view("coding"), "改用 Claude Opus 4.7 · Claude");
     expect(parseDraftRouteOverride(pin)).toEqual(pin);
 
     const pinned = view("coding", pin);
     expect(pinned.icon).toBe("Pin");
     expect(pinned.tone).toBe("accent");
-    expect(selected(pinned).label).toBe("本次改用 Claude Opus 4.7 · Claude");
+    expect(selected(pinned).label).toBe("改用 Claude Opus 4.7 · Claude");
     expect(pinned.choices[0]!.label).toBe("恢复自动（GPT-5.5）");
 
     const created = await createWith("coding", { [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: pin });
@@ -257,9 +257,9 @@ describe("draft route control presentation", () => {
       .choices.filter((choice) => choice.intent.kind === "pin")
       .map((choice) => `${choice.label} | ${choice.description}`);
     expect(labels).toHaveLength(3);
-    expect(labels[0]).toStartWith("本次改用 GPT-5.5 | 主力 · 周余 62%");
-    expect(labels[1]).toStartWith("本次改用 Claude Opus 4.7 · Claude | 主力 · 5h 已满");
-    expect(labels[2]).toStartWith("本次改用 Claude Opus 4.7 · Pi | 兜底 · 无配额读数");
+    expect(labels[0]).toStartWith("改用 GPT-5.5 | 主力 · 周62%");
+    expect(labels[1]).toStartWith("改用 Claude Opus 4.7 · Claude | 主力 · 5h 已满");
+    expect(labels[2]).toStartWith("改用 Claude Opus 4.7 · Pi | 兜底 · 无配额读数");
     expect(labels.join("\n")).not.toContain("Gemini");
     expect(labels.join("\n")).not.toContain("Sonnet");
 
@@ -324,7 +324,7 @@ describe("draft route control presentation", () => {
       nowMs: NOW,
     });
     const agyCandidate = agyControl.choices.find((choice) => choice.intent.kind === "pin")!;
-    expect(agyCandidate.description).toBe("主力 · 周余 81%/4.9天 · 5h 93% · Antigravity");
+    expect(agyCandidate.description).toBe("主力 · 周81%/4.9天 · 5h 93% · Antigravity");
     expect(agyCandidate.description).not.toContain("Better Paseo");
   });
 
@@ -335,7 +335,7 @@ describe("draft route control presentation", () => {
   });
 
   test("a pin made on another route leaves this route automatic", () => {
-    const pin = pinFor(view("coding"), "本次改用 GPT-5.5");
+    const pin = pinFor(view("coding"), "改用 GPT-5.5");
     expect(view("review", pin).value).toBe("auto");
   });
 

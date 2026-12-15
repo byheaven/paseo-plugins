@@ -52,17 +52,12 @@ function thinkingRank(id: string): number {
   return index === -1 ? Number.POSITIVE_INFINITY : index;
 }
 
-const AUTO_THINKING_DISPLAY: Readonly<Record<string, string>> = {
-  xhigh: "extra high",
-};
-
 export function formatAutoThinkingLabel(winnerThinkingOptionId: string | null | undefined): string {
   const tier = winnerThinkingOptionId?.trim().toLowerCase();
   if (!tier || tier === SMART_ROUTER_AUTO_THINKING_ID) {
     return "自动";
   }
-  const display = AUTO_THINKING_DISPLAY[tier] ?? tier;
-  return `自动 (${display})`;
+  return `自动 (${tier})`;
 }
 
 export function lookupModelThinkingOptionIds(
