@@ -66,6 +66,7 @@ const REASON_LABEL: Record<RouteReasonCode, string> = {
   usage_unavailable: "暂无配额读数",
   fail_open_exhausted: "额度全满降级",
   mid_session_failover: "会话中切模",
+  manual_override: "本次手动指定",
 };
 
 export function reasonLabel(reason: RouteReasonCode): string {

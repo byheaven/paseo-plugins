@@ -9,51 +9,256 @@ import {
   type ProviderModel,
   type ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
+import { SMART_ROUTER_DEFAULT_MODE_ID, SMART_ROUTER_MODES } from "../shared/mode-mapping";
+import { resolveSmartRoute } from "../shared/routing-engine";
+import type { HostProviderCatalogEntry } from "../shared/rpc";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
+import {
+  SMART_ROUTER_AUTO_THINKING_ID,
+  buildRouteThinkingOptions,
+} from "../shared/thinking-mapping";
+import type { NormalizedUsageReport } from "../shared/usage-types";
+import type { HostProvidersState, SmartRouterUsageCache } from "./usage-cache";
 
 const SUPPORTED_CAPABILITIES = ["prompt.message", "session.configure"] as const;
 
-function buildCatalog(config: SmartRouterConfig): ProviderCatalog {
-  const models: ProviderModel[] =
-    config.routes.length > 0
-      ? config.routes.map((route) => ({
+const PROVIDER_SHORT_LABELS: Readonly<Record<string, string>> = {
+  "better-paseo-antigravity": "Antigravity",
+  antigravity: "Antigravity",
+  claude: "Claude",
+  codex: "Codex",
+  pi: "Pi",
+  omp: "Oh My Pi",
+};
+
+export interface SmartRouterCatalogInput {
+  config: SmartRouterConfig;
+  reports: readonly NormalizedUsageReport[];
+  hostProviders: HostProvidersState;
+  codexFastPrevState?: boolean;
+  nowMs: number;
+}
+
+export function formatFallbackModelLabel(modelId: string): string {
+  const stripped = modelId.replace(/^[^/]+\//, "").trim();
+  if (!stripped) return modelId;
+  if (/^gpt-/i.test(stripped)) {
+    const parts = stripped.split("-");
+    return parts
+      .map((part, index) => {
+        if (index === 0) return "GPT";
+        if (/^[0-9]/.test(part)) return part;
+        return part.charAt(0).toUpperCase() + part.slice(1);
+      })
+      .join("-");
+  }
+  const tokens = stripped.split("-");
+  const formatted: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (
+      /^[0-9]+$/.test(token) &&
+      i > 0 &&
+      /^[0-9]+$/.test(tokens[i - 1]!) &&
+      tokens[0]?.toLowerCase() === "claude"
+    ) {
+      formatted[formatted.length - 1] = `${formatted[formatted.length - 1]}.${token}`;
+      continue;
+    }
+    if (/^[0-9]/.test(token)) {
+      formatted.push(token);
+    } else if (/^(?:ai|pro|max|mini|nano)$/i.test(token)) {
+      formatted.push(token.toUpperCase() === "AI" ? "AI" : token.charAt(0).toUpperCase() + token.slice(1));
+    } else {
+      formatted.push(token.charAt(0).toUpperCase() + token.slice(1));
+    }
+  }
+  return formatted.join(" ");
+}
+
+function resolveDisplayModelLabel(
+  catalog: readonly HostProviderCatalogEntry[],
+  providerId: string,
+  modelId: string,
+): string {
+  const entry = catalog.find((item) => item.id === providerId);
+  const discovered = entry?.models.find((m) => m.id === modelId)?.label?.trim();
+  if (discovered && discovered !== modelId) return discovered;
+  return formatFallbackModelLabel(modelId);
+}
+
+function resolveDisplayProviderLabel(
+  catalog: readonly HostProviderCatalogEntry[],
+  providerId: string,
+): string {
+  if (Object.hasOwn(PROVIDER_SHORT_LABELS, providerId)) {
+    return PROVIDER_SHORT_LABELS[providerId]!;
+  }
+  return catalog.find((item) => item.id === providerId)?.label?.trim() || providerId;
+}
+
+interface RouteCatalogSnapshot {
+  model: ProviderModel;
+  signaturePart: Record<string, unknown>;
+}
+
+function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalogSnapshot[] {
+  const { config, reports, hostProviders, codexFastPrevState, nowMs } = input;
+  const availableProviders =
+    hostProviders.availableProviders.size > 0 ? hostProviders.availableProviders : null;
+
+  return config.routes.map((route) => {
+    const resolved = resolveSmartRoute({
+      route,
+      policy: config.policy,
+      reports,
+      availableProviders,
+      disabledProviders: hostProviders.disabledProviders,
+      nowMs,
+      codexFastPrevState,
+    });
+
+    const winnerThinking = resolved.ok ? resolved.winner.thinkingOptionId : null;
+    const thinking = buildRouteThinkingOptions({
+      route,
+      winnerThinkingOptionId: winnerThinking,
+      hostCatalog: hostProviders.catalog,
+      availableProviders,
+      disabledProviders: hostProviders.disabledProviders,
+    });
+
+    if (resolved.ok) {
+      const { winner } = resolved;
+      const modelDisplay = resolveDisplayModelLabel(
+        hostProviders.catalog,
+        winner.provider,
+        winner.model,
+      );
+      const providerDisplay = resolveDisplayProviderLabel(hostProviders.catalog, winner.provider);
+      const serviceTier =
+        typeof winner.providerOptions.service_tier === "string"
+          ? winner.providerOptions.service_tier
+          : null;
+      const fastTag =
+        winner.provider === "codex" && serviceTier
+          ? serviceTier === config.policy.codexFast.fastValue
+            ? "Fast"
+            : "标准"
+          : null;
+      const descParts = [
+        providerDisplay,
+        winner.thinkingOptionId,
+        fastTag,
+        route.description || null,
+      ].filter((part): part is string => Boolean(part && part.trim()));
+
+      return {
+        model: {
           id: route.id,
-          label: route.name,
-          description:
-            route.description ||
-            `${route.strategy === "expiring" ? "快过期优先" : "顺位优先"} · ${route.candidates.filter((c) => c.enabled !== false).length} 个候选`,
-        }))
+          label: `${route.name} · ${modelDisplay}`,
+          description: descParts.join(" · "),
+          thinkingOptions: thinking.options,
+          defaultThinkingOptionId: thinking.defaultOptionId,
+        },
+        signaturePart: {
+          id: route.id,
+          name: route.name,
+          description: route.description,
+          strategy: route.strategy,
+          winnerProvider: winner.provider,
+          winnerModel: winner.model,
+          winnerDisplay: modelDisplay,
+          winnerThinking: winner.thinkingOptionId,
+          serviceTier,
+          thinkingOptions: thinking.options.map((t) => [t.id, t.label]),
+        },
+      };
+    }
+
+    const unavailableLabel =
+      route.candidates.length === 0 ? `${route.name} · 未配置候选` : `${route.name} · 不可用`;
+    return {
+      model: {
+        id: route.id,
+        label: unavailableLabel,
+        description: resolved.error,
+        thinkingOptions: thinking.options,
+        defaultThinkingOptionId: thinking.defaultOptionId,
+      },
+      signaturePart: {
+        id: route.id,
+        name: route.name,
+        description: route.description,
+        strategy: route.strategy,
+        winnerProvider: null,
+        winnerModel: null,
+        error: resolved.error,
+        thinkingOptions: thinking.options.map((t) => [t.id, t.label]),
+      },
+    };
+  });
+}
+
+export function buildSmartRouterCatalog(input: SmartRouterCatalogInput): ProviderCatalog {
+  const snapshots = buildRouteCatalogSnapshots(input);
+  const models: ProviderModel[] =
+    snapshots.length > 0
+      ? snapshots.map((s) => s.model)
       : [
           {
             id: "default",
             label: "未配置路由（请在设置中添加）",
             description: "前往 Settings → Plugins → 智能路由 配置你的模型路由",
+            thinkingOptions: [
+              {
+                id: SMART_ROUTER_AUTO_THINKING_ID,
+                label: "自动",
+                description: "跟随发送时实际命中模型的默认思考等级",
+                isDefault: true,
+              },
+            ],
+            defaultThinkingOptionId: SMART_ROUTER_AUTO_THINKING_ID,
           },
         ];
 
+  const defaultModel = models[0];
   return {
     models,
-    modes: [{ id: "auto", label: "Auto" }],
-    thinkingOptions: [],
-    defaultModel: models[0]?.id,
-    defaultMode: "auto",
+    modes: [...SMART_ROUTER_MODES],
+    thinkingOptions: defaultModel?.thinkingOptions ?? [],
+    defaultModel: defaultModel?.id,
+    defaultMode: SMART_ROUTER_DEFAULT_MODE_ID,
+    defaultThinkingOption: defaultModel?.defaultThinkingOptionId ?? SMART_ROUTER_AUTO_THINKING_ID,
   };
 }
 
-function catalogHash(config: SmartRouterConfig): string {
-  const signature = config.routes.map((r) => ({
-    id: r.id,
-    name: r.name,
-    description: r.description,
-    strategy: r.strategy,
-    count: r.candidates.filter((c) => c.enabled !== false).length,
-  }));
-  return createHash("sha1").update(JSON.stringify(signature)).digest("hex").slice(0, 12);
+export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInput): string {
+  const snapshots = buildRouteCatalogSnapshots(input);
+  const payload = {
+    modes: SMART_ROUTER_MODES.map((m) => m.id),
+    defaultMode: SMART_ROUTER_DEFAULT_MODE_ID,
+    routes: snapshots.map((s) => s.signaturePart),
+  };
+  return createHash("sha1").update(JSON.stringify(payload)).digest("hex").slice(0, 12);
 }
 
-export function createSmartRouterProvider(
-  getConfig: () => SmartRouterConfig,
-): ProviderRegistration {
+export function createSmartRouterProvider(params: {
+  getConfig: () => SmartRouterConfig;
+  usageCache: SmartRouterUsageCache;
+  now?: () => number;
+  onCatalogServed?: (signature: string) => void;
+}): ProviderRegistration {
+  const { getConfig, usageCache, onCatalogServed } = params;
+  const now = params.now ?? Date.now;
+
+  const snapshotInput = (): SmartRouterCatalogInput => ({
+    config: getConfig(),
+    reports: usageCache.peekReports(),
+    hostProviders: usageCache.peekHostProviders(),
+    codexFastPrevState: usageCache.peekCodexFastPrevState(),
+    nowMs: now(),
+  });
+
   return {
     id: SMART_ROUTER_PROVIDER_ID,
     label: "Smart Router",
@@ -62,7 +267,7 @@ export function createSmartRouterProvider(
       "Virtual routing provider: rewrites new sessions into the best available native provider and model based on live quota and host policy.",
     catalogRefresh: "on_demand",
     async getCatalogCacheKey() {
-      return `smart-router:${catalogHash(getConfig())}`;
+      return `smart-router:${computeSmartRouterCatalogSignature(snapshotInput())}`;
     },
     async status() {
       return { available: true };
@@ -95,10 +300,13 @@ export function createSmartRouterProvider(
         },
         async send(input: ProviderInput) {
           if (input.type === "catalog") {
+            const snap = snapshotInput();
+            const catalog = buildSmartRouterCatalog(snap);
+            onCatalogServed?.(computeSmartRouterCatalogSignature(snap));
             emit({
               type: "catalog",
               requestId: input.requestId,
-              catalog: buildCatalog(getConfig()),
+              catalog,
             });
             return;
           }
@@ -109,7 +317,26 @@ export function createSmartRouterProvider(
               Object.keys(input.config.mcpServers ?? {}).length === 0;
             if (isDraftControlsProbe) {
               const sessionId = `smart-router-probe-${++sessionCounter}`;
-              const catalog = buildCatalog(getConfig());
+              const catalog = buildSmartRouterCatalog(snapshotInput());
+              const requestedModelId = input.config.model ?? catalog.defaultModel;
+              const selectedModel =
+                catalog.models.find((m) => m.id === requestedModelId) ?? catalog.models[0];
+              const thinkingOptions = selectedModel?.thinkingOptions ?? catalog.thinkingOptions ?? [];
+              const defaultThinking =
+                selectedModel?.defaultThinkingOptionId ??
+                catalog.defaultThinkingOption ??
+                SMART_ROUTER_AUTO_THINKING_ID;
+              const requestedThinking = input.config.thinkingOption;
+              const activeThinking =
+                requestedThinking && thinkingOptions.some((t) => t.id === requestedThinking)
+                  ? requestedThinking
+                  : defaultThinking;
+              const requestedMode = input.config.mode;
+              const activeMode =
+                requestedMode && catalog.modes.some((m) => m.id === requestedMode)
+                  ? requestedMode
+                  : catalog.defaultMode ?? SMART_ROUTER_DEFAULT_MODE_ID;
+
               emit({
                 type: "session.opened",
                 requestId: input.requestId,
@@ -122,11 +349,12 @@ export function createSmartRouterProvider(
                 type: "session.config",
                 sessionId,
                 config: {
-                  model: input.config.model ?? catalog.defaultModel,
-                  mode: input.config.mode ?? catalog.defaultMode,
+                  model: selectedModel?.id ?? catalog.defaultModel,
+                  mode: activeMode,
+                  thinkingOption: activeThinking,
                   models: catalog.models,
                   modes: catalog.modes,
-                  thinkingOptions: [],
+                  thinkingOptions,
                   controls: [],
                   providerOptions: {},
                 },

@@ -179,7 +179,12 @@ export function createSmartRouterUsageSource(params: {
     input: summaryInputSchema,
     refresh: "automatic",
     cacheTtlMs: 30_000,
-    async discover() {
+    async discover(scope) {
+      // Return host-summary only for target/session discovery (`list_profiles`), keeping Paseo's
+      // global sidebar Usage panel and `paseo usage ls` free of duplicate Smart Router rows.
+      if (scope.kind !== "session" || scope.provider !== SMART_ROUTER_PROVIDER_ID) {
+        return [];
+      }
       const hasCached = usageCache.peekReports().length > 0;
       const report = hasCached ? await buildReport() : undefined;
       if (!hasCached) {

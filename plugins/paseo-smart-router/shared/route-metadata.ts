@@ -2,6 +2,7 @@ import { z } from "zod";
 import { routeTierSchema } from "./settings";
 
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
+export const SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY = "smart-router.draftOverride";
 export const RECOVERY_CLAIM_METADATA_KEY = "smart-router.recoveryClaim";
 
 export const AUTO_RESUME_METADATA_KEY = "smart-router.autoResume";
@@ -48,6 +49,7 @@ export const routeReasonCodeSchema = z.enum([
   "usage_unavailable",
   "fail_open_exhausted",
   "mid_session_failover",
+  "manual_override",
 ]);
 
 export type RouteReasonCode = z.output<typeof routeReasonCodeSchema>;
@@ -116,6 +118,32 @@ export const routeDecisionEntrySchema = z.object({
 });
 
 export type RouteDecisionEntry = z.output<typeof routeDecisionEntrySchema>;
+
+export const draftRouteOverrideSchema = z.object({
+  routeId: z.string().trim().min(1).max(64),
+  candidateIndex: z.number().int().min(0).max(50).optional(),
+  provider: z.string().trim().min(1).max(96),
+  model: z.string().trim().min(1).max(128),
+});
+
+export type DraftRouteOverride = z.output<typeof draftRouteOverrideSchema>;
+
+export const DRAFT_OVERRIDE_INELIGIBLE_STATUSES: ReadonlySet<string> = new Set([
+  "disabled_on_host",
+  "unavailable_on_host",
+  "protected_free_plan",
+  "candidate_disabled",
+]);
+
+export function isDraftOverrideEligibleStatus(status: string): boolean {
+  return !DRAFT_OVERRIDE_INELIGIBLE_STATUSES.has(status);
+}
+
+export function parseDraftRouteOverride(raw: unknown): DraftRouteOverride | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = draftRouteOverrideSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
 
 export function parseRouteProvenance(raw: unknown): RouteProvenance | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;

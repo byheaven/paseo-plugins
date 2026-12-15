@@ -19,6 +19,7 @@ export const candidatePreviewSchema = z.object({
   status: z.string(),
   weeklyRemainingPct: z.number().nullable(),
   sessionRemainingPct: z.number().nullable(),
+  weeklyResetsAt: z.string().nullable().optional(),
   hoursToReset: z.number().nullable(),
   isExpiring: z.boolean(),
   burnUrgency: z.number().nullable(),
@@ -61,8 +62,22 @@ export const hostProviderCatalogEntrySchema = z.object({
   label: z.string(),
   available: z.boolean(),
   disabled: z.boolean(),
-  models: z.array(z.object({ id: z.string(), label: z.string() })),
-  modes: z.array(z.object({ id: z.string(), label: z.string() })),
+  models: z.array(
+    z.object({
+      id: z.string(),
+      label: z.string(),
+      thinkingOptions: z.array(z.object({ id: z.string(), label: z.string() })).optional(),
+      defaultThinkingOptionId: z.string().nullable().optional(),
+    }),
+  ),
+  modes: z.array(
+    z.object({
+      id: z.string(),
+      label: z.string(),
+      permissionTier: z.string().optional(),
+      isUnattended: z.boolean().optional(),
+    }),
+  ),
   thinkingOptions: z.array(z.object({ id: z.string(), label: z.string() })),
 });
 
