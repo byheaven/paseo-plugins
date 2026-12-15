@@ -5,17 +5,16 @@ import {
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState } from "react";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   clearSessionAnnotations,
   formatPendingSessionAnnotations,
   getEditingAnnotationId,
-  insertFormattedTextIntoComposer,
   listSessionAnnotations,
   removeAnnotation,
-  sendFormattedTextToAgent,
+  sendAnnotationsWithComposerMerge,
   useChatAnnotationStoreVersion,
   useInlineChatAnnotationsEnabled,
 } from "./chat-annotation-store";
@@ -67,9 +66,12 @@ function ChatAnnotationsSummaryPopover({
   const colors = theme.colors;
   const type = typeScale(theme, layout.compact);
   const composers = useComposers({ agentId });
+  const composersRef = useRef(composers);
+  composersRef.current = composers;
+  const hasComposerText = (composers[0]?.prompt.trim().length ?? 0) > 0;
   const paseo = usePaseo();
   const toast = useToast();
-  const [busy, setBusy] = useState<"insert" | "send" | null>(null);
+  const [sending, setSending] = useState(false);
   const sessionKey = `${host.id}::${agentId}`;
 
   useEffect(() => {
@@ -91,51 +93,34 @@ function ChatAnnotationsSummaryPopover({
   }, [entries]);
   const isCrossMessage = messageRank.size > 1;
 
-  const handleInsertAll = async () => {
-    if (busy !== null) return;
-    const { entries: pending, formatted } = formatPendingSessionAnnotations(host.id, agentId);
-    if (!formatted) {
-      close();
-      return;
-    }
-    setBusy("insert");
-    try {
-      const composer = composers[0];
-      if (composer) {
-        await insertFormattedTextIntoComposer(composer, formatted);
-        clearSessionAnnotations(host.id, agentId);
-        toast.show(`已填入 ${pending.length} 条批注到输入框`, { variant: "success" });
-        close();
-        return;
-      }
-      await copyText(formatted);
-      clearSessionAnnotations(host.id, agentId);
-      toast.show(`未找到当前输入框，已复制 ${pending.length} 条批注到剪贴板`, { variant: "info" });
-      close();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "填入批注失败");
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const handleSendAll = async () => {
-    if (busy !== null) return;
+    if (sending) return;
     const { entries: pending, formatted } = formatPendingSessionAnnotations(host.id, agentId);
     if (!formatted) {
       close();
       return;
     }
-    setBusy("send");
+    setSending(true);
     try {
-      await sendFormattedTextToAgent(paseo, agentId, formatted);
-      clearSessionAnnotations(host.id, agentId);
-      toast.show(`已发送 ${pending.length} 条批注`, { variant: "success" });
+      const { mergedComposer } = await sendAnnotationsWithComposerMerge({
+        paseo,
+        agentId,
+        formattedAnnotations: formatted,
+        composer: composersRef.current[0],
+        getLatestComposer: () => composersRef.current[0],
+        onSent: () => clearSessionAnnotations(host.id, agentId),
+      });
+      toast.show(
+        mergedComposer
+          ? `已合并输入框内容并发送 ${pending.length} 条批注`
+          : `已发送 ${pending.length} 条批注`,
+        { variant: "success" },
+      );
       close();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "发送批注失败");
     } finally {
-      setBusy(null);
+      setSending(false);
     }
   };
 
@@ -178,7 +163,7 @@ function ChatAnnotationsSummaryPopover({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="清空全部待发批注"
-          disabled={busy !== null}
+          disabled={sending}
           onPress={() => {
             clearSessionAnnotations(host.id, agentId);
             close();
@@ -188,7 +173,7 @@ function ChatAnnotationsSummaryPopover({
             paddingVertical: 4,
             borderRadius: 6,
             backgroundColor: pressed ? colors.surface2 : "transparent",
-            opacity: busy !== null ? 0.5 : 1,
+            opacity: sending ? 0.5 : 1,
           })}
         >
           <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>清空</Text>
@@ -236,7 +221,7 @@ function ChatAnnotationsSummaryPopover({
                 accessibilityRole="button"
                 accessibilityLabel="移除此条批注"
                 hitSlop={6}
-                disabled={busy !== null}
+                disabled={sending}
                 onPress={() => {
                   removeAnnotation(entry.serverId, entry.agentId, entry.id);
                   if (entries.length <= 1) close();
@@ -273,38 +258,25 @@ function ChatAnnotationsSummaryPopover({
           backgroundColor: colors.surface1,
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: "flex-end",
+          justifyContent: hasComposerText ? "space-between" : "flex-end",
           gap: 8,
         }}
       >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="将全部批注填入输入框"
-          disabled={busy !== null}
-          onPress={() => void handleInsertAll()}
-          style={({ pressed }) => ({
-            minHeight: 34,
-            paddingHorizontal: 12,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: colors.border,
-            backgroundColor: pressed ? colors.surface2 : colors.surface0,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            opacity: busy !== null ? 0.5 : 1,
-          })}
-        >
-          <Icon name="CornerDownLeft" size={13} color={colors.foregroundMuted} />
-          <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
-            填入输入框
+        {hasComposerText ? (
+          <Text
+            numberOfLines={1}
+            style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.caption }}
+          >
+            将合并输入框文字
           </Text>
-        </Pressable>
+        ) : null}
 
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="直接发送全部批注"
-          disabled={busy !== null}
+          accessibilityLabel={
+            hasComposerText ? "直接发送全部批注（将合并输入框文字）" : "直接发送全部批注"
+          }
+          disabled={sending}
           onPress={() => void handleSendAll()}
           style={({ pressed }) => ({
             minHeight: 34,
@@ -314,12 +286,12 @@ function ChatAnnotationsSummaryPopover({
             flexDirection: "row",
             alignItems: "center",
             gap: 5,
-            opacity: busy !== null ? 0.55 : pressed ? 0.85 : 1,
+            opacity: sending ? 0.55 : pressed ? 0.85 : 1,
           })}
         >
           <Icon name="Send" size={13} color={colors.accentForeground} />
           <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
-            {busy === "send" ? "发送中…" : "直接发送"}
+            {sending ? "发送中…" : "直接发送"}
           </Text>
         </Pressable>
       </View>
@@ -337,9 +309,12 @@ function ChatAnnotationsSummaryBar({
   useChatAnnotationStoreVersion();
   const enabled = useInlineChatAnnotationsEnabled(host.id);
   const composers = useComposers({ agentId });
+  const composersRef = useRef(composers);
+  composersRef.current = composers;
+  const hasComposerText = (composers[0]?.prompt.trim().length ?? 0) > 0;
   const paseo = usePaseo();
   const toast = useToast();
-  const [busy, setBusy] = useState<"insert" | "send" | null>(null);
+  const [sending, setSending] = useState(false);
   const sessionKey = `${host.id}::${agentId ?? ""}`;
   const popoverOpen = useIsSummaryPopoverOpen(sessionKey);
 
@@ -355,42 +330,30 @@ function ChatAnnotationsSummaryBar({
   const type = typeScale(theme, layout.compact);
   const count = entries.length;
 
-  const handleInsertAll = async () => {
-    if (busy !== null) return;
-    const { entries: pending, formatted } = formatPendingSessionAnnotations(host.id, agentId);
-    if (!formatted) return;
-    setBusy("insert");
-    try {
-      const composer = composers[0];
-      if (composer) {
-        await insertFormattedTextIntoComposer(composer, formatted);
-        clearSessionAnnotations(host.id, agentId);
-        toast.show(`已填入 ${pending.length} 条批注到输入框`, { variant: "success" });
-        return;
-      }
-      await copyText(formatted);
-      clearSessionAnnotations(host.id, agentId);
-      toast.show(`未找到当前输入框，已复制 ${pending.length} 条批注到剪贴板`, { variant: "info" });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "填入批注失败");
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const handleSendAll = async () => {
-    if (busy !== null) return;
+    if (sending) return;
     const { entries: pending, formatted } = formatPendingSessionAnnotations(host.id, agentId);
     if (!formatted) return;
-    setBusy("send");
+    setSending(true);
     try {
-      await sendFormattedTextToAgent(paseo, agentId, formatted);
-      clearSessionAnnotations(host.id, agentId);
-      toast.show(`已发送 ${pending.length} 条批注`, { variant: "success" });
+      const { mergedComposer } = await sendAnnotationsWithComposerMerge({
+        paseo,
+        agentId,
+        formattedAnnotations: formatted,
+        composer: composersRef.current[0],
+        getLatestComposer: () => composersRef.current[0],
+        onSent: () => clearSessionAnnotations(host.id, agentId),
+      });
+      toast.show(
+        mergedComposer
+          ? `已合并输入框内容并发送 ${pending.length} 条批注`
+          : `已发送 ${pending.length} 条批注`,
+        { variant: "success" },
+      );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "发送批注失败");
     } finally {
-      setBusy(null);
+      setSending(false);
     }
   };
 
@@ -417,7 +380,7 @@ function ChatAnnotationsSummaryBar({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`查看并管理 ${count} 条待发批注`}
-        disabled={busy !== null}
+        disabled={sending}
         onPress={() => openPopover(ChatAnnotationsSummaryPopover)}
         style={({ pressed }) => ({
           height: 24,
@@ -427,7 +390,7 @@ function ChatAnnotationsSummaryBar({
           flexDirection: "row",
           alignItems: "center",
           gap: 5,
-          opacity: busy !== null ? 0.5 : 1,
+          opacity: sending ? 0.5 : 1,
         })}
       >
         <Icon name="MessageSquareText" size={13} color={colors.accent} />
@@ -455,37 +418,12 @@ function ChatAnnotationsSummaryBar({
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`将 ${count} 条批注填入输入框`}
-        disabled={busy !== null}
-        onPress={() => void handleInsertAll()}
-        style={({ pressed }) => ({
-          height: 24,
-          paddingHorizontal: layout.compact ? 8 : 10,
-          borderRadius: 999,
-          backgroundColor: pressed ? colors.surface2 : "transparent",
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          opacity: busy !== null ? 0.5 : 1,
-        })}
-      >
-        <Icon name="CornerDownLeft" size={12} color={colors.foregroundMuted} />
-        <Text
-          selectable={false}
-          style={{
-            color: colors.foreground,
-            fontSize: type.caption,
-            fontWeight: "500",
-          }}
-        >
-          {layout.compact ? "填入" : "填入输入框"}
-        </Text>
-      </Pressable>
-
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`直接发送 ${count} 条批注`}
-        disabled={busy !== null}
+        accessibilityLabel={
+          hasComposerText
+            ? `直接发送 ${count} 条批注（将合并输入框文字）`
+            : `直接发送 ${count} 条批注`
+        }
+        disabled={sending}
         onPress={() => void handleSendAll()}
         style={({ pressed }) => ({
           height: 24,
@@ -495,7 +433,7 @@ function ChatAnnotationsSummaryBar({
           flexDirection: "row",
           alignItems: "center",
           gap: 4,
-          opacity: busy !== null ? 0.55 : pressed ? 0.85 : 1,
+          opacity: sending ? 0.55 : pressed ? 0.85 : 1,
         })}
       >
         <Icon name="Send" size={12} color={colors.accentForeground} />
@@ -507,7 +445,7 @@ function ChatAnnotationsSummaryBar({
             fontWeight: "600",
           }}
         >
-          {busy === "send" ? "发送中…" : layout.compact ? "发送" : "直接发送"}
+          {sending ? "发送中…" : layout.compact ? "发送" : "直接发送"}
         </Text>
       </Pressable>
     </View>

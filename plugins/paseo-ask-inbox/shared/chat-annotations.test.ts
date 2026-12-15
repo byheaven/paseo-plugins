@@ -4,6 +4,7 @@ import {
   formatBareQuote,
   formatChatAnnotationsReply,
   formatSingleAnnotation,
+  mergeAnnotationsWithComposerText,
   parseChatBlocks,
   type ChatAnnotationEntry,
 } from "./chat-annotations";
@@ -185,5 +186,21 @@ describe("chat annotation formatting and ordering", () => {
         trailingBlankLine: true,
       }),
     ).toBe("Context:\n\n> Only snippet\n\n");
+  });
+
+  test("merges formatted annotations with non-empty composer text and leaves empty composer untouched", () => {
+    const single = formatSingleAnnotation("Paragraph 1", "Tighten wording");
+    expect(mergeAnnotationsWithComposerText(single, "")).toEqual({
+      text: single,
+      mergedComposer: false,
+    });
+    expect(mergeAnnotationsWithComposerText(single, "   \r\n\t  ")).toEqual({
+      text: single,
+      mergedComposer: false,
+    });
+    expect(mergeAnnotationsWithComposerText(single, "  Also update tests\r\n")).toEqual({
+      text: `${single}\n\nAlso update tests`,
+      mergedComposer: true,
+    });
   });
 });

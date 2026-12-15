@@ -33,7 +33,7 @@ import {
   listBlockAnnotations,
   openBlockAnnotationEditor,
   removeAnnotation,
-  sendFormattedTextToAgent,
+  sendAnnotationsWithComposerMerge,
   switchAnnotationToFullBlock,
   updateAnnotationNote,
   useChatAnnotationStoreVersion,
@@ -78,21 +78,21 @@ function InlineAnnotationEditor({
   entry,
   theme,
   compact,
-  onInsertSingle,
+  hasComposerText,
   onSendSingle,
   onInsertBareQuote,
 }: {
   entry: ChatAnnotationEntry;
   theme: PluginTheme;
   compact: boolean;
-  onInsertSingle: (entry: ChatAnnotationEntry) => Promise<void>;
+  hasComposerText: boolean;
   onSendSingle: (entry: ChatAnnotationEntry) => Promise<void>;
   onInsertBareQuote: (entry: ChatAnnotationEntry) => Promise<void>;
 }) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
   const chromeRef = useRef<View>(null);
-  const [busy, setBusy] = useState<"insert" | "send" | null>(null);
+  const [busy, setBusy] = useState<"quote" | "send" | null>(null);
   const hasNote = entry.note.trim().length > 0;
 
   useEffect(() => {
@@ -113,7 +113,7 @@ function InlineAnnotationEditor({
     }
   };
 
-  const runAction = async (kind: "insert" | "send", fn: () => Promise<void>) => {
+  const runAction = async (kind: "quote" | "send", fn: () => Promise<void>) => {
     if (busy !== null) return;
     setBusy(kind);
     try {
@@ -275,34 +275,9 @@ function InlineAnnotationEditor({
 
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="将此条批注填入输入框"
-                disabled={busy !== null}
-                onPress={() => void runAction("insert", () => onInsertSingle(entry))}
-                style={({ pressed }) => ({
-                  minHeight: 30,
-                  paddingHorizontal: 10,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  opacity: busy !== null ? 0.5 : 1,
-                })}
-              >
-                <Icon name="CornerDownLeft" size={12} color={colors.foregroundMuted} />
-                <Text
-                  selectable={false}
-                  style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}
-                >
-                  填入输入框
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="直接发送此条批注"
+                accessibilityLabel={
+                  hasComposerText ? "直接发送此条批注（将合并输入框文字）" : "直接发送此条批注"
+                }
                 disabled={busy !== null}
                 onPress={() => void runAction("send", () => onSendSingle(entry))}
                 style={({ pressed }) => ({
@@ -334,7 +309,7 @@ function InlineAnnotationEditor({
               accessibilityRole="button"
               accessibilityLabel="仅引用该内容到输入框"
               disabled={busy !== null}
-              onPress={() => void runAction("insert", () => onInsertBareQuote(entry))}
+              onPress={() => void runAction("quote", () => onInsertBareQuote(entry))}
               style={({ pressed }) => ({
                 minHeight: 30,
                 paddingHorizontal: 10,
@@ -667,7 +642,7 @@ function AnnotatableBlockRow({
   useTouchInteractions,
   showTouchAction,
   setTouchBlock,
-  onInsertSingle,
+  hasComposerText,
   onSendSingle,
   onInsertBareQuote,
 }: {
@@ -684,7 +659,7 @@ function AnnotatableBlockRow({
   useTouchInteractions: boolean;
   showTouchAction: boolean;
   setTouchBlock: (id: string | null) => void;
-  onInsertSingle: (entry: ChatAnnotationEntry) => Promise<void>;
+  hasComposerText: boolean;
   onSendSingle: (entry: ChatAnnotationEntry) => Promise<void>;
   onInsertBareQuote: (entry: ChatAnnotationEntry) => Promise<void>;
 }) {
@@ -865,7 +840,7 @@ function AnnotatableBlockRow({
             entry={entry}
             theme={theme}
             compact={compact}
-            onInsertSingle={onInsertSingle}
+            hasComposerText={hasComposerText}
             onSendSingle={onSendSingle}
             onInsertBareQuote={onInsertBareQuote}
           />
@@ -898,6 +873,9 @@ export function ChatAnnotatableMessage({
 }: PluginTimelineItemProps<ChatAnnotationTimelineData>) {
   const enabled = useInlineChatAnnotationsEnabled(host.id);
   const composers = useComposers({ agentId });
+  const composersRef = useRef(composers);
+  composersRef.current = composers;
+  const hasComposerText = (composers[0]?.prompt.trim().length ?? 0) > 0;
   const paseo = usePaseo();
   const toast = useToast();
   const messageRef = useRef<View>(null);
@@ -924,33 +902,11 @@ export function ChatAnnotatableMessage({
   const useTouchInteractions =
     layout.platform !== "web" || (layout.compact && isTouchPointerWeb());
 
-  const handleInsertSingle = useCallback(
-    async (entry: ChatAnnotationEntry) => {
-      const formatted = formatSingleAnnotation(entry.quoteText, entry.note);
-      if (!formatted) return;
-      const composer = composers[0];
-      if (composer) {
-        await insertFormattedTextIntoComposer(composer, formatted);
-        removeAnnotation(entry.serverId, entry.agentId, entry.id);
-        toast.show("已填入批注到输入框", { variant: "success" });
-        return;
-      }
-      try {
-        await copyText(formatted);
-        removeAnnotation(entry.serverId, entry.agentId, entry.id);
-        toast.show("未找到当前输入框，已复制批注到剪贴板", { variant: "info" });
-      } catch {
-        toast.error("无法填入输入框，请重试");
-      }
-    },
-    [composers, toast],
-  );
-
   const handleInsertBareQuote = useCallback(
     async (entry: ChatAnnotationEntry) => {
       const formatted = formatBareQuote(entry.quoteText);
       if (!formatted) return;
-      const composer = composers[0];
+      const composer = composersRef.current[0];
       if (composer) {
         await insertFormattedTextIntoComposer(composer, formatted, { trailingBlankLine: true });
         removeAnnotation(entry.serverId, entry.agentId, entry.id);
@@ -965,7 +921,7 @@ export function ChatAnnotatableMessage({
         toast.error("无法插入引用，请重试");
       }
     },
-    [composers, toast],
+    [toast],
   );
 
   const handleSendSingle = useCallback(
@@ -973,9 +929,18 @@ export function ChatAnnotatableMessage({
       const formatted = formatSingleAnnotation(entry.quoteText, entry.note);
       if (!formatted) return;
       try {
-        await sendFormattedTextToAgent(paseo, entry.agentId, formatted);
-        removeAnnotation(entry.serverId, entry.agentId, entry.id);
-        toast.show("已发送批注", { variant: "success" });
+        const { mergedComposer } = await sendAnnotationsWithComposerMerge({
+          paseo,
+          agentId: entry.agentId,
+          formattedAnnotations: formatted,
+          composer: composersRef.current[0],
+          getLatestComposer: () => composersRef.current[0],
+          onSent: () => removeAnnotation(entry.serverId, entry.agentId, entry.id),
+        });
+        toast.show(
+          mergedComposer ? "已合并输入框内容并发送批注" : "已发送批注",
+          { variant: "success" },
+        );
       } catch (error) {
         toast.error(error instanceof Error ? error.message : "发送批注失败");
       }
@@ -1015,7 +980,7 @@ export function ChatAnnotatableMessage({
           useTouchInteractions={useTouchInteractions}
           showTouchAction={touchBlock === block.id}
           setTouchBlock={setTouchBlock}
-          onInsertSingle={handleInsertSingle}
+          hasComposerText={hasComposerText}
           onSendSingle={handleSendSingle}
           onInsertBareQuote={handleInsertBareQuote}
         />
