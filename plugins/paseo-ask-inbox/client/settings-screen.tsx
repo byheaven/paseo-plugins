@@ -11,6 +11,7 @@ import {
   SettingsInput,
   SettingsRow,
   SettingsSection,
+  SettingsSwitch,
   TextInput,
   type SettingsInputHandle,
 } from "@getpaseo/plugin/client/ui";
@@ -21,6 +22,7 @@ import {
   type AskInboxConfig,
 } from "../shared/settings";
 import { z } from "zod";
+import { setInlineChatAnnotationsEnabled } from "./chat-annotation-store";
 import { typeScale } from "./theme";
 
 type ReadySettings = Extract<
@@ -43,14 +45,19 @@ function parseLines(raw: string): string[] {
 
 function ReadyAskInboxSettings({
   settings,
+  hostId,
   theme,
   openInbox,
 }: {
   settings: ReadySettings;
+  hostId: string;
   theme: PluginSurfaceProps["theme"];
   openInbox: () => void;
 }) {
   const prefixInputRef = useRef<SettingsInputHandle>(null);
+  const [inlineChatAnnotations, setInlineChatAnnotations] = useState(
+    settings.values.inlineChatAnnotations,
+  );
   const [stripPrefix, setStripPrefix] = useState(settings.values.hostLabelStripPrefix);
   const [extraRootsText, setExtraRootsText] = useState(
     formatLines(settings.values.extraAllowedRoots),
@@ -67,6 +74,7 @@ function ReadyAskInboxSettings({
   const [savedNotice, setSavedNotice] = useState(false);
 
   useEffect(() => {
+    setInlineChatAnnotations(settings.values.inlineChatAnnotations);
     setStripPrefix(settings.values.hostLabelStripPrefix);
     prefixInputRef.current?.replaceText(settings.values.hostLabelStripPrefix);
     setExtraRootsText(formatLines(settings.values.extraAllowedRoots));
@@ -74,6 +82,26 @@ function ReadyAskInboxSettings({
     setMarkersText(formatLines(settings.values.promptTitlePathMarkers));
     setRulesJson(JSON.stringify(settings.values.projectRules, null, 2));
   }, [settings.revision, settings.values]);
+
+  const handleToggleInlineAnnotations = async (nextValue: boolean) => {
+    setValidationError(null);
+    setSavedNotice(false);
+    setInlineChatAnnotations(nextValue);
+    setInlineChatAnnotationsEnabled(hostId, nextValue);
+    const saved = await settings.save(
+      {
+        ...settings.values,
+        inlineChatAnnotations: nextValue,
+      },
+      settings.revision,
+    );
+    if (saved) {
+      setSavedNotice(true);
+    } else {
+      setInlineChatAnnotations(settings.values.inlineChatAnnotations);
+      setInlineChatAnnotationsEnabled(hostId, settings.values.inlineChatAnnotations);
+    }
+  };
 
   const handleSave = async () => {
     setValidationError(null);
@@ -102,6 +130,7 @@ function ReadyAskInboxSettings({
     }
 
     const next: AskInboxConfig = {
+      inlineChatAnnotations,
       hostLabelStripPrefix: stripPrefix,
       extraAllowedRoots: parseLines(extraRootsText),
       projectRules: parsedRules,
@@ -111,6 +140,7 @@ function ReadyAskInboxSettings({
 
     const saved = await settings.save(next, settings.revision);
     if (saved) {
+      setInlineChatAnnotationsEnabled(hostId, next.inlineChatAnnotations);
       setSavedNotice(true);
     }
   };
@@ -118,7 +148,10 @@ function ReadyAskInboxSettings({
   const handleReset = async () => {
     setValidationError(null);
     setSavedNotice(false);
-    await settings.reset();
+    const ok = await settings.reset();
+    if (ok) {
+      setInlineChatAnnotationsEnabled(hostId, DEFAULT_ASK_INBOX_CONFIG.inlineChatAnnotations);
+    }
   };
 
   const type = typeScale(theme);
@@ -137,6 +170,19 @@ function ReadyAskInboxSettings({
 
   return (
     <>
+      <SettingsSection title="对话内按段批注">
+        <SettingsCard>
+          <SettingsSwitch
+            label="启用对话内按段批注"
+            hint="在已完成的助手回复中按段落直接批注（桌面端悬停，移动端左滑；代码块与宽表格用右上角角标）。关闭后立即恢复 Paseo 原生消息渲染并清空未发批注。"
+            value={inlineChatAnnotations}
+            disabled={settings.saving}
+            onValueChange={(nextValue) => void handleToggleInlineAnnotations(nextValue)}
+            testID="ask-inbox-inline-annotations-switch"
+          />
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title="显示">
         <SettingsCard>
           <SettingsInput
@@ -322,7 +368,7 @@ function ReadyAskInboxSettings({
 }
 
 export function createAskInboxSettings(openInbox: () => void) {
-  return function AskInboxSettings({ theme }: PluginSurfaceProps) {
+  return function AskInboxSettings({ theme, host }: PluginSurfaceProps) {
     const settings = useSettings(askInboxSettings);
     const type = typeScale(theme);
 
@@ -355,6 +401,7 @@ export function createAskInboxSettings(openInbox: () => void) {
     return (
       <ReadyAskInboxSettings
         settings={settings}
+        hostId={host.id}
         theme={theme}
         openInbox={openInbox}
       />

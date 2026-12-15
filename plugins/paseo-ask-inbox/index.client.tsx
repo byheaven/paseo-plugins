@@ -1,4 +1,19 @@
+import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { registerChatAnnotationPills } from "./client/chat-annotation-pills";
+import {
+  attachChatAnnotationStorage,
+  registerInlineChatAnnotationsController,
+  syncInlineChatAnnotationsEnabled,
+} from "./client/chat-annotation-store";
+import {
+  readWebChatAnnotationsRaw,
+  writeWebChatAnnotationsRaw,
+} from "./client/web";
+import {
+  ChatAnnotatableMessage,
+  createChatMessageTransformer,
+} from "./client/chat-message-annotator";
 import { ASK_INBOX_ACTIONS } from "./client/inbox-actions";
 import { AskInboxScreen } from "./client/inbox-screen";
 import { createInboxSidebarView } from "./client/inbox-sidebar-view";
@@ -15,10 +30,20 @@ import {
   ASK_CARD_TIMELINE_VERSION,
   askCardDataSchema,
 } from "./shared/ask-card";
+import {
+  CHAT_ANNOTATION_TIMELINE_KIND,
+  CHAT_ANNOTATION_TIMELINE_VERSION,
+  chatAnnotationTimelineDataSchema,
+} from "./shared/chat-annotations";
+import { askInboxSettings, parseAskInboxConfig } from "./shared/settings";
 import { ASK_INBOX_SCREEN_ID } from "./shared/types";
 import { ASK_INBOX_SIDEBAR_VIEW_ID } from "./shared/workspace-sidebar-groups";
 
 export default function contribute(client: PluginClientContext) {
+  attachChatAnnotationStorage({
+    readRaw: readWebChatAnnotationsRaw,
+    writeRaw: writeWebChatAnnotationsRaw,
+  });
   const disconnectRpc = connectInboxHostRpc(client);
 
   const removeScreen = client.addScreen({
@@ -166,6 +191,76 @@ export default function contribute(client: PluginClientContext) {
     Component: InlineAskCard,
   });
 
+  const removeChatAnnotationRenderer = client.addTimelineRenderer({
+    kind: CHAT_ANNOTATION_TIMELINE_KIND,
+    version: CHAT_ANNOTATION_TIMELINE_VERSION,
+    schema: chatAnnotationTimelineDataSchema,
+    Component: ChatAnnotatableMessage,
+  });
+
+  let disposed = false;
+  let syncedEnabled = true;
+  let userToggledInSession = false;
+  let resolvedHostId: string | null = null;
+  let removeChatTransformer: (() => void) | null = null;
+  let removeChatPills: (() => void) | null = null;
+  let unregisterHostController: (() => void) | null = null;
+
+  const applyInlineAnnotationsRegistration = (enabled: boolean) => {
+    if (disposed) return;
+    if (enabled) {
+      if (!removeChatTransformer && typeof client.addTimelineTransformer === "function") {
+        removeChatTransformer = client.addTimelineTransformer(createChatMessageTransformer());
+      }
+      if (!removeChatPills) {
+        removeChatPills = registerChatAnnotationPills(client);
+      }
+    } else {
+      removeChatTransformer?.();
+      removeChatTransformer = null;
+      removeChatPills?.();
+      removeChatPills = null;
+    }
+  };
+
+  applyInlineAnnotationsRegistration(true);
+
+  if (client.paseo?.hosts?.list) {
+    void client.paseo.hosts
+      .list()
+      .then(({ self }) => {
+        if (disposed || !self?.serverId) return;
+        resolvedHostId = self.serverId;
+        unregisterHostController = registerInlineChatAnnotationsController(
+          self.serverId,
+          (enabled, source) => {
+            if (source === "user") {
+              userToggledInSession = true;
+            }
+            applyInlineAnnotationsRegistration(enabled);
+          },
+        );
+        if (!userToggledInSession) {
+          syncInlineChatAnnotationsEnabled(self.serverId, syncedEnabled);
+        }
+      })
+      .catch(() => {});
+  }
+
+  void client
+    .rpc(settingsRpc(askInboxSettings.id).read, {})
+    .then((result) => {
+      if (disposed || userToggledInSession || result.status !== "ready") return;
+      const config = parseAskInboxConfig(result.values);
+      syncedEnabled = config.inlineChatAnnotations;
+      if (resolvedHostId) {
+        syncInlineChatAnnotationsEnabled(resolvedHostId, syncedEnabled);
+      } else {
+        applyInlineAnnotationsRegistration(syncedEnabled);
+      }
+    })
+    .catch(() => {});
+
   const removeNotificationOpen = client.onNotificationOpen(({ event, openScreen }) => {
     const agentId = typeof event.data?.agentId === "string" ? event.data.agentId : undefined;
     openScreen({
@@ -175,6 +270,14 @@ export default function contribute(client: PluginClientContext) {
   });
 
   return () => {
+    disposed = true;
+    unregisterHostController?.();
+    unregisterHostController = null;
+    removeChatTransformer?.();
+    removeChatTransformer = null;
+    removeChatPills?.();
+    removeChatPills = null;
+    removeChatAnnotationRenderer();
     disconnectRpc();
     removeNotificationOpen();
     removeTimelineCard();
