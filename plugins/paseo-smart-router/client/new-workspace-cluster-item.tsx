@@ -7,25 +7,26 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { HostHealthSnapshot } from "../shared/cluster";
+import type { ClusterStatusOutput, HostHealthSnapshot } from "../shared/cluster";
 import { clusterStatusRpc } from "../shared/rpc";
-import { CLUSTER_STATUS_QUERY_KEY } from "./cluster-section";
+import { clusterStatusQueryKey } from "./cluster-section";
 import { clusterHostBadge } from "./format";
 import { tint, toneColor, typeScale } from "./theme";
 
 function formatCompactHostStatus(host: HostHealthSnapshot): string {
   if (host.state === "offline") return "离线";
   if (host.state === "busy_process") return "繁忙中";
+  if (host.state === "degraded") return "读数降级";
   if (host.state === "resource_pressure") {
     return typeof host.cpuBusyPct === "number" ? `负载 ${host.cpuBusyPct}%` : "负载偏高";
   }
   const parts: string[] = [];
   if (typeof host.cpuBusyPct === "number") parts.push(`${host.cpuBusyPct}%`);
-  if (typeof host.availableMemoryGiB === "number") parts.push(`${Math.round(host.availableMemoryGiB)}G`);
+  if (typeof host.availableMemoryGiB === "number") parts.push(`~${Math.round(host.availableMemoryGiB)}G`);
   if (typeof host.runningAgents === "number") {
     parts.push(`${host.runningAgents}/${host.maxRunningAgents}`);
   }
-  return parts.length > 0 ? parts.join(" · ") : "可用";
+  return parts.length > 0 ? parts.join(" · ") : "已连通";
 }
 
 export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) {
@@ -34,10 +35,12 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
   const newWorkspace = useNewWorkspace();
   const fetchClusterStatus = useRpc(clusterStatusRpc);
   const queryClient = useQueryClient();
+  const queryKey = clusterStatusQueryKey(newWorkspace.host.id);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const query = useQuery({
-    queryKey: CLUSTER_STATUS_QUERY_KEY,
+    queryKey,
     queryFn: () => fetchClusterStatus({ refresh: false }),
     staleTime: 20_000,
     refetchOnWindowFocus: false,
@@ -60,7 +63,15 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
   let hintText: string | null = null;
   let hintTone: "muted" | "warning" | "success" = "muted";
 
-  if (selectedHost && (selectedHost.state === "busy_process" || selectedHost.state === "resource_pressure")) {
+  if (refreshError) {
+    hintText = refreshError;
+    hintTone = "warning";
+  } else if (
+    selectedHost &&
+    (selectedHost.state === "busy_process" ||
+      selectedHost.state === "resource_pressure" ||
+      selectedHost.state === "degraded")
+  ) {
     const alternative =
       recommendedHost && recommendedHost.serverId !== selectedHost.serverId
         ? `，建议改选 ${recommendedHost.label}`
@@ -75,7 +86,7 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
   ) {
     const mem =
       typeof recommendedHost.availableMemoryGiB === "number"
-        ? `（可用内存 ${Math.round(recommendedHost.availableMemoryGiB)} GiB）`
+        ? `（可用内存约 ${Math.round(recommendedHost.availableMemoryGiB)} GiB）`
         : "";
     hintText = `非 Claude 重型构建或模拟器任务可在上方切换至 ${recommendedHost.label}${mem}`;
     hintTone = "muted";
@@ -86,10 +97,18 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
 
   const handleRefresh = async () => {
     setRefreshing(true);
+    setRefreshError(null);
     try {
+      await queryClient.cancelQueries({ queryKey });
       const fresh = await fetchClusterStatus({ refresh: true });
-      queryClient.setQueryData(CLUSTER_STATUS_QUERY_KEY, fresh);
+      queryClient.setQueryData<ClusterStatusOutput>(queryKey, (prev) => {
+        if (prev && Date.parse(prev.generatedAt) > Date.parse(fresh.generatedAt)) {
+          return prev;
+        }
+        return fresh;
+      });
     } catch {
+      setRefreshError("刷新集群负载失败，当前显示上次快照");
     } finally {
       setRefreshing(false);
     }
@@ -114,9 +133,13 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
             const isSelected = host.serverId === newWorkspace.host.id;
             const badge = clusterHostBadge(host.state);
             const dotColor = toneColor(colors, badge.tone);
+            const compactStatus = formatCompactHostStatus(host);
             return (
               <View
                 key={host.serverId}
+                accessible
+                accessibilityLabel={`${host.label}${isSelected ? "（当前已选）" : ""}：${badge.label}，${compactStatus}`}
+                accessibilityState={{ selected: isSelected }}
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
@@ -148,7 +171,7 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
                     fontVariant: ["tabular-nums"],
                   }}
                 >
-                  {`${host.label} · ${formatCompactHostStatus(host)}`}
+                  {`${isSelected ? "当前 · " : ""}${host.label} · ${compactStatus}`}
                 </Text>
               </View>
             );
@@ -158,6 +181,7 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="刷新集群负载"
+          accessibilityState={{ busy: refreshing, disabled: refreshing }}
           disabled={refreshing}
           hitSlop={6}
           onPress={() => void handleRefresh()}

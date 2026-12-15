@@ -3,6 +3,56 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resolvePaseoHome } from "./paths";
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function decodeRpcErrorMessage(
+  payload: Record<string, unknown> | undefined,
+  fallback: string,
+): string {
+  if (!payload) return fallback;
+  const err =
+    (typeof payload.error === "string" && payload.error.trim()) ||
+    (typeof payload.message === "string" && payload.message.trim()) ||
+    "";
+  const code = typeof payload.code === "string" && payload.code.trim() ? payload.code.trim() : "";
+  if (err && code && !err.includes(code)) return `${err} (${code})`;
+  if (err) return err;
+  if (code) return `${fallback} (${code})`;
+  return fallback;
+}
+
+export function parseLoopbackDaemonWsUrl(listen: string): string {
+  const parts = listen
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const part of parts) {
+    // Skip Unix domain sockets, named pipes, and non-TCP paths.
+    if (
+      part.startsWith("/") ||
+      part.startsWith("~") ||
+      part.startsWith("unix:") ||
+      part.startsWith("\\\\.\\")
+    ) {
+      continue;
+    }
+    const candidate = /^wss?:\/\//i.test(part) ? part : `ws://${part}/ws`;
+    let parsed: URL;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") continue;
+    if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) continue;
+    if (!parsed.port || !/^\d+$/.test(parsed.port)) continue;
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "/ws" : parsed.pathname}`;
+  }
+
+  return "ws://127.0.0.1:6767/ws";
+}
+
 export async function resolveLocalDaemonTarget(): Promise<{ wsUrl: string; credential: string }> {
   const home = resolvePaseoHome();
   const [rawCred, rawConfig] = await Promise.all([
@@ -14,21 +64,21 @@ export async function resolveLocalDaemonTarget(): Promise<{ wsUrl: string; crede
     throw new Error("Local daemon credential missing");
   }
 
-  let endpoint = "127.0.0.1:6767";
+  let listen = "";
   try {
-    const parsed = JSON.parse(rawConfig) as { daemon?: { listen?: unknown } };
-    const listen = typeof parsed.daemon?.listen === "string" ? parsed.daemon.listen : "";
-    const parts = listen
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const loopback = parts.find((p) => p.startsWith("127.0.0.1:") || p.startsWith("localhost:"));
-    if (loopback) endpoint = loopback;
-    else if (parts[0]) endpoint = parts[0];
+    const parsed = JSON.parse(rawConfig.replace(/^\uFEFF/, "")) as { daemon?: { listen?: unknown } };
+    if (typeof parsed.daemon?.listen === "string") {
+      listen = parsed.daemon.listen;
+    }
   } catch {
   }
 
-  const wsUrl = /^wss?:\/\//i.test(endpoint) ? endpoint : `ws://${endpoint}/ws`;
+  const wsUrl = parseLoopbackDaemonWsUrl(listen);
+  // Final guard: never transmit localCredential to a non-loopback host.
+  const verify = new URL(wsUrl);
+  if (!LOOPBACK_HOSTS.has(verify.hostname.toLowerCase())) {
+    throw new Error(`Refusing to send local daemon credential to non-loopback host ${verify.hostname}`);
+  }
   return { wsUrl, credential };
 }
 
@@ -56,15 +106,30 @@ export async function invokeRemotePluginRpc<TOutput = unknown>(params: {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try {
-        if (routeId && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: "session",
-              message: { type: "hosts.route.close.request", routeId },
-            }),
-          );
+      if (ws.readyState === WebSocket.OPEN) {
+        if (routeId) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                message: { type: "hosts.route.close.request", routeId },
+              }),
+            );
+          } catch {
+          }
+        } else if (stage === "opening_route") {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                message: { type: "hosts.route.cancel.request", scopeId },
+              }),
+            );
+          } catch {
+          }
         }
+      }
+      try {
         ws.close();
       } catch {
       }
@@ -125,9 +190,9 @@ export async function invokeRemotePluginRpc<TOutput = unknown>(params: {
       }
 
       if (msgType === "rpc_error") {
-        const payload = msg.payload as { requestId?: string; message?: string } | undefined;
+        const payload = msg.payload as Record<string, unknown> | undefined;
         if (payload?.requestId && payload.requestId !== rpcRequestId) return;
-        finish(new Error(payload?.message || `Remote RPC error on ${params.serverId}`));
+        finish(new Error(decodeRpcErrorMessage(payload, `Remote RPC error on ${params.serverId}`)));
       }
     };
 
@@ -196,18 +261,20 @@ export async function invokeRemotePluginRpc<TOutput = unknown>(params: {
           return;
         }
         if (msgType === "rpc_error") {
-          const payload = msg.payload as { requestId?: string; message?: string } | undefined;
+          const payload = msg.payload as Record<string, unknown> | undefined;
           if (payload?.requestId && payload.requestId !== routeRequestId) return;
-          finish(new Error(payload?.message || `Failed to open route to ${params.serverId}`));
+          finish(new Error(decodeRpcErrorMessage(payload, `Failed to open route to ${params.serverId}`)));
         }
         return;
       }
 
       if (routeId) {
         if (msgType === "hosts.route.closed") {
-          const payload = msg.payload as { subscriptionId?: string; message?: string } | undefined;
+          const payload = msg.payload as { subscriptionId?: string; message?: string; error?: string } | undefined;
           if (payload?.subscriptionId === routeId) {
-            finish(new Error(payload.message || `Remote route to ${params.serverId} closed`));
+            finish(
+              new Error(payload.error || payload.message || `Remote route to ${params.serverId} closed`),
+            );
           }
           return;
         }

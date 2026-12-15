@@ -24,9 +24,20 @@ type Paseo = PluginHandlerContext["paseo"];
 const LOCAL_HEALTH_TTL_MS = 15_000;
 const CLUSTER_STATUS_TTL_MS = 18_000;
 const REMOTE_HEALTH_TIMEOUT_MS = 4_500;
+const CPU_SAMPLE_DELAY_MS = 120;
 const PLUGIN_ID = "paseo-smart-router";
 const GiB = 1024 ** 3;
+const MAX_REASON_CHARS = 240;
 
+function truncateReason(text: string, maxLen = MAX_REASON_CHARS): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 1)}…`;
+}
+
+/**
+ * Conservative macOS available-memory estimate from `vm_stat`: sums `free + inactive + speculative`
+ * and deliberately excludes `purgeable` to avoid overlapping XNU page counts.
+ */
 export function parseMacVmStatAvailableBytes(stdout: string): number | null {
   const pageSizeMatch = stdout.match(/page size of (\d+) bytes/i);
   const pageSize = pageSizeMatch ? Number(pageSizeMatch[1]) : 16384;
@@ -41,8 +52,7 @@ export function parseMacVmStatAvailableBytes(stdout: string): number | null {
   const freePages = readPages("Pages free");
   const inactivePages = readPages("Pages inactive");
   const speculativePages = readPages("Pages speculative");
-  const purgeablePages = readPages("Pages purgeable");
-  const totalPages = freePages + inactivePages + speculativePages + purgeablePages;
+  const totalPages = freePages + inactivePages + speculativePages;
   if (totalPages <= 0) return null;
   return totalPages * pageSize;
 }
@@ -61,6 +71,33 @@ async function sampleAvailableMemoryGiB(): Promise<number> {
   return Math.round((freemem() / GiB) * 10) / 10;
 }
 
+function readCpuTotals(): { idle: number; total: number } {
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus()) {
+    const t = cpu.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  return { idle, total };
+}
+
+async function sampleCpuBusyPct(cpuCores: number, load1m: number): Promise<number> {
+  try {
+    const before = readCpuTotals();
+    await new Promise((resolve) => setTimeout(resolve, CPU_SAMPLE_DELAY_MS));
+    const after = readCpuTotals();
+    const totalDelta = after.total - before.total;
+    const idleDelta = after.idle - before.idle;
+    if (totalDelta > 0) {
+      const busy = ((totalDelta - idleDelta) / totalDelta) * 100;
+      return Math.max(0, Math.min(100, Math.round(busy)));
+    }
+  } catch {
+  }
+  return Math.max(0, Math.min(100, Math.round((load1m / Math.max(1, cpuCores)) * 100)));
+}
+
 async function sampleFreeDiskGiB(): Promise<number | null> {
   try {
     const st = await statfs(homedir());
@@ -72,12 +109,13 @@ async function sampleFreeDiskGiB(): Promise<number | null> {
   }
 }
 
-export function matchBusyProcessPatterns(
+export function matchBusyProcessPatternsDetailed(
   processArgsLines: readonly string[],
   patterns: readonly string[],
-): string[] {
-  if (patterns.length === 0 || processArgsLines.length === 0) return [];
+): { matches: string[]; invalidPatterns: string[] } {
+  if (patterns.length === 0) return { matches: [], invalidPatterns: [] };
   const matches: string[] = [];
+  const invalidPatterns: string[] = [];
   for (const raw of patterns) {
     const trimmed = raw.trim();
     if (!trimmed || trimmed.length > 120) continue;
@@ -85,26 +123,37 @@ export function matchBusyProcessPatterns(
     try {
       re = new RegExp(trimmed, "i");
     } catch {
+      invalidPatterns.push(trimmed);
       continue;
     }
     if (processArgsLines.some((line) => re.test(line))) {
       matches.push(trimmed);
     }
   }
-  return matches;
+  return { matches, invalidPatterns };
 }
 
-async function sampleBusyProcesses(patterns: readonly string[]): Promise<string[]> {
-  if (patterns.length === 0) return [];
+export function matchBusyProcessPatterns(
+  processArgsLines: readonly string[],
+  patterns: readonly string[],
+): string[] {
+  return matchBusyProcessPatternsDetailed(processArgsLines, patterns).matches;
+}
+
+async function sampleBusyProcesses(
+  patterns: readonly string[],
+): Promise<{ ok: boolean; matches: string[]; invalidPatterns: string[] }> {
+  if (patterns.length === 0) return { ok: true, matches: [], invalidPatterns: [] };
   try {
     const res = await execCommand("/bin/ps", ["-Aww", "-o", "args="], { timeout: 2_500 });
     const lines = res.stdout
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => l.length > 0 && !l.includes("/bin/ps -Aww"));
-    return matchBusyProcessPatterns(lines, patterns);
+    const { matches, invalidPatterns } = matchBusyProcessPatternsDetailed(lines, patterns);
+    return { ok: true, matches, invalidPatterns };
   } catch {
-    return [];
+    return { ok: false, matches: [], invalidPatterns: [] };
   }
 }
 
@@ -112,13 +161,27 @@ export class ClusterHealthCollector {
   private localCache: { snapshot: HostHealthSnapshot; fetchedAtMs: number } | null = null;
   private clusterCache: { status: ClusterStatusOutput; fetchedAtMs: number } | null = null;
   private inFlightCluster: Promise<ClusterStatusOutput> | null = null;
+  private localGen = 0;
+  private clusterGen = 0;
 
   peekClusterStatus(): ClusterStatusOutput | null {
     return this.clusterCache?.status ?? null;
   }
 
+  peekClusterAgeMs(nowMs = Date.now()): number | null {
+    if (!this.clusterCache) return null;
+    return Math.max(0, nowMs - this.clusterCache.fetchedAtMs);
+  }
+
   isClusterStale(nowMs = Date.now()): boolean {
     return !this.clusterCache || nowMs - this.clusterCache.fetchedAtMs > CLUSTER_STATUS_TTL_MS;
+  }
+
+  invalidate(): void {
+    this.localGen += 1;
+    this.clusterGen += 1;
+    this.localCache = null;
+    this.clusterCache = null;
   }
 
   async collectLocalHostHealth(params: {
@@ -138,42 +201,53 @@ export class ClusterHealthCollector {
       return this.localCache.snapshot;
     }
 
+    const gen = ++this.localGen;
     const { paseo, config, usageCache, cooldownStore } = params;
     const clusterCfg = config.cluster;
-
-    const [directory, availableMemoryGiB, freeDiskGiB, busyMatches, runningAgents, hostProviders, cooldowns] =
-      await Promise.all([
-        paseo?.hosts.list().catch(() => null) ?? Promise.resolve(null),
-        sampleAvailableMemoryGiB(),
-        sampleFreeDiskGiB(),
-        sampleBusyProcesses(clusterCfg.busyProcessPatterns),
-        paseo
-          ? paseo.agents
-              .list({
-                includeBackground: false,
-                page: { limit: 100 },
-              })
-              .then((res) =>
-                (res.entries ?? []).filter(
-                  (entry) =>
-                    !isHiddenHelperAgent(entry.agent) &&
-                    (entry.agent.status === "running" ||
-                      entry.agent.status === "initializing" ||
-                      Boolean(entry.agent.activeTurn)),
-                ).length,
-              )
-              .catch(() => null)
-          : Promise.resolve(null),
-        usageCache.getHostProviders(paseo),
-        cooldownStore.listActive(nowMs),
-      ]);
-
     const cpuCores = Math.max(1, cpus().length);
     const load1m = Math.round((loadavg()[0] ?? 0) * 100) / 100;
-    const cpuBusyPct = Math.min(100, Math.round((load1m / cpuCores) * 100));
-    const totalMemoryGiB = Math.round((totalmem() / GiB) * 10) / 10;
 
-    const metaList = await usageCache.getProviderMeta();
+    const [
+      directory,
+      cpuBusyPct,
+      availableMemoryGiB,
+      freeDiskGiB,
+      busyProbe,
+      runningAgents,
+      hostProviders,
+      metaList,
+      knownProtected,
+      cooldowns,
+    ] = await Promise.all([
+      paseo?.hosts.list().catch(() => null) ?? Promise.resolve(null),
+      sampleCpuBusyPct(cpuCores, load1m),
+      sampleAvailableMemoryGiB(),
+      sampleFreeDiskGiB(),
+      sampleBusyProcesses(clusterCfg.busyProcessPatterns),
+      paseo
+        ? paseo.agents
+            .list({
+              includeBackground: false,
+              page: { limit: 100 },
+            })
+            .then((res) =>
+              (res.entries ?? []).filter(
+                (entry) =>
+                  !isHiddenHelperAgent(entry.agent) &&
+                  (entry.agent.status === "running" ||
+                    entry.agent.status === "initializing" ||
+                    Boolean(entry.agent.activeTurn)),
+              ).length,
+            )
+            .catch(() => null)
+        : Promise.resolve(null),
+      usageCache.getHostProviders(paseo),
+      usageCache.getProviderMeta(),
+      usageCache.getKnownProtectedProviders(),
+      cooldownStore.listActive(nowMs),
+    ]);
+
+    const totalMemoryGiB = Math.round((totalmem() / GiB) * 10) / 10;
     const metaMap = buildProviderMetaMap(metaList);
     const reports = usageCache.peekReports();
     const activeCooldownSet = new Set(cooldowns.map((c) => c.provider));
@@ -187,15 +261,19 @@ export class ClusterHealthCollector {
       if (activeCooldownSet.has(providerId)) continue;
       const meta = metaMap.get(providerId);
       const report = reports.find((r) => r.sourceId === providerId);
-      const authStatus = report?.authStatus ?? meta?.authStatus ?? "unknown";
-      if (authStatus === "unauthenticated") continue;
+      if (
+        meta?.authStatus === "unauthenticated" ||
+        report?.authStatus === "unauthenticated" ||
+        (meta?.isCustomProfile && !meta.hasApiKeyEnv && meta.authStatus !== "authenticated" && report?.status !== "available")
+      ) {
+        continue;
+      }
       const family = resolveProviderBaseFamily(providerId, metaMap);
       if (
         config.policy.excludeFreePlans &&
         family === "codex" &&
-        meta?.billingMode !== "metered" &&
-        report &&
-        isProtectedPaidCreditsReport(report)
+        !meta?.hasApiKeyEnv &&
+        (knownProtected.has(providerId) || Boolean(report && isProtectedPaidCreditsReport(report)))
       ) {
         continue;
       }
@@ -205,9 +283,22 @@ export class ClusterHealthCollector {
 
     let state: HostHealthSnapshot["state"] = "ready";
     const reasons: string[] = [];
-    if (busyMatches.length > 0) {
+    if (busyProbe.matches.length > 0) {
       state = "busy_process";
-      reasons.push(`繁忙进程占用（${busyMatches.join(", ")}）`);
+      const displayMatches = busyProbe.matches.map((m) => (m.length > 40 ? `${m.slice(0, 39)}…` : m));
+      reasons.push(`繁忙进程占用（${displayMatches.join(", ")}）`);
+    } else if (
+      (clusterCfg.busyProcessPatterns.length > 0 && (!busyProbe.ok || busyProbe.invalidPatterns.length > 0)) ||
+      (paseo !== null && runningAgents === null)
+    ) {
+      state = "degraded";
+      if (!busyProbe.ok) reasons.push("进程巡检失败，暂不确认空闲");
+      if (busyProbe.invalidPatterns.length > 0) {
+        reasons.push(`含无效繁忙规则正则（${busyProbe.invalidPatterns.length} 条）`);
+      }
+      if (paseo !== null && runningAgents === null) {
+        reasons.push("运行中任务计数不可读");
+      }
     } else {
       if (cpuBusyPct >= clusterCfg.maxCpuBusyPct) {
         state = "resource_pressure";
@@ -215,7 +306,7 @@ export class ClusterHealthCollector {
       }
       if (availableMemoryGiB < clusterCfg.minAvailableMemoryGiB) {
         state = "resource_pressure";
-        reasons.push(`可用内存 ${availableMemoryGiB} GiB < ${clusterCfg.minAvailableMemoryGiB} GiB`);
+        reasons.push(`可用内存约 ${availableMemoryGiB} GiB < ${clusterCfg.minAvailableMemoryGiB} GiB`);
       }
       if (freeDiskGiB !== null && freeDiskGiB < clusterCfg.minFreeDiskGiB) {
         state = "resource_pressure";
@@ -234,7 +325,7 @@ export class ClusterHealthCollector {
       online: true,
       sampledAt: new Date(nowMs).toISOString(),
       state,
-      reason: reasons.length > 0 ? reasons.join(" · ") : "空闲可用",
+      reason: truncateReason(reasons.length > 0 ? reasons.join(" · ") : "空闲可用"),
       hostRole: clusterCfg.hostRole,
       preferredForHeavy: clusterCfg.preferredForHeavy,
       hostNote: clusterCfg.hostNote,
@@ -246,14 +337,16 @@ export class ClusterHealthCollector {
       freeDiskGiB,
       runningAgents,
       maxRunningAgents: clusterCfg.maxRunningAgents,
-      busyProcessMatches: busyMatches,
+      busyProcessMatches: busyProbe.matches,
       availableProviders,
       availableFamilies: Array.from(families),
       eligibleForOffload: clusterCfg.enabled && state === "ready" && availableProviders.length > 0,
       telemetrySource: "smart_router_rpc",
     };
 
-    this.localCache = { snapshot, fetchedAtMs: nowMs };
+    if (gen === this.localGen) {
+      this.localCache = { snapshot, fetchedAtMs: nowMs };
+    }
     return snapshot;
   }
 
@@ -315,22 +408,48 @@ export class ClusterHealthCollector {
     } catch {
     }
 
-    // Fallback: basic host API when peer has not upgraded smart-router yet
+    // Fallback: basic host API bounded by a single shared deadline with late-client disposal.
+    const deadlineAt = Date.now() + REMOTE_HEALTH_TIMEOUT_MS;
+    let timedOut = false;
     let remote: Paseo | null = null;
     try {
-      remote = await Promise.race([
-        paseo.hosts.client(host.serverId),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), REMOTE_HEALTH_TIMEOUT_MS)),
+      const clientPromise = paseo.hosts.client(host.serverId).then((client) => {
+        if (timedOut) {
+          void client.dispose().catch(() => {});
+          return null;
+        }
+        remote = client;
+        return client;
+      });
+      const remainingConnect = Math.max(100, deadlineAt - Date.now());
+      const connected = await Promise.race([
+        clientPromise,
+        new Promise<null>((resolve) =>
+          setTimeout(() => {
+            timedOut = true;
+            resolve(null);
+          }, remainingConnect),
+        ),
       ]);
-      if (!remote) {
+      if (!connected) {
         throw new Error("remote client timeout");
       }
-      const [agentsRes, snapRes] = await Promise.all([
-        remote.agents
-          .list({ includeBackground: false, page: { limit: 100 } })
-          .catch(() => null),
-        remote.providers.snapshot().catch(() => null),
+
+      const remainingOps = Math.max(100, deadlineAt - Date.now());
+      const opsResult = await Promise.race([
+        Promise.all([
+          connected.agents
+            .list({ includeBackground: false, page: { limit: 100 } })
+            .catch(() => null),
+          connected.providers.snapshot().catch(() => null),
+        ]),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), remainingOps)),
       ]);
+      if (!opsResult) {
+        throw new Error("remote fallback query timeout");
+      }
+
+      const [agentsRes, snapRes] = opsResult;
       const runningAgents = agentsRes
         ? (agentsRes.entries ?? []).filter(
             (e) =>
@@ -356,7 +475,7 @@ export class ClusterHealthCollector {
         online: true,
         sampledAt: new Date(nowMs).toISOString(),
         state: "degraded",
-        reason: "远程主机在线（未升级智能路由遥测，缺 CPU/CI 读数）",
+        reason: "远程主机在线（未升级智能路由遥测，缺 CPU/繁忙进程读数）",
         hostRole: "auto",
         preferredForHeavy: false,
         hostNote: "",
@@ -401,8 +520,10 @@ export class ClusterHealthCollector {
         telemetrySource: "offline",
       };
     } finally {
+      timedOut = true;
       if (remote) {
-        void remote.dispose().catch(() => {});
+        const toDispose: Paseo = remote;
+        void toDispose.dispose().catch(() => {});
       }
     }
   }
@@ -427,6 +548,7 @@ export class ClusterHealthCollector {
       return this.inFlightCluster;
     }
 
+    const gen = ++this.clusterGen;
     const work = (async (): Promise<ClusterStatusOutput> => {
       const [localHealth, directory] = await Promise.all([
         this.collectLocalHostHealth(params),
@@ -478,7 +600,10 @@ export class ClusterHealthCollector {
         },
       };
 
-      this.clusterCache = { status, fetchedAtMs: nowMs };
+      // Reject stale out-of-order writes when a newer refresh or invalidation occurred in flight.
+      if (gen === this.clusterGen) {
+        this.clusterCache = { status, fetchedAtMs: nowMs };
+      }
       return status;
     })();
 

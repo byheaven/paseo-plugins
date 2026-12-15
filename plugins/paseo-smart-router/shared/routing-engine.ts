@@ -28,6 +28,14 @@ import type {
 const DEFAULT_WEEKLY_WINDOW_MS = 7 * 24 * 3_600_000;
 const MIN_HOURS_TO_RESET = 0.25;
 const TIER_ORDER: readonly RouteTier[] = ["primary", "secondary", "fallback"];
+const BUILTIN_SUBSCRIPTION_PROVIDERS = new Set([
+  "codex",
+  "claude",
+  "better-paseo-antigravity",
+  "antigravity",
+  "omp",
+  "pi",
+]);
 
 export type CandidateHealthStatus =
   | "healthy"
@@ -110,8 +118,11 @@ export interface ResolveRouteInput {
   disabledProviders?: ReadonlySet<string> | null;
   providerControls?: Readonly<Record<string, ProviderControlConfig>> | null;
   providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  providerMetaUnavailable?: boolean;
+  knownProtectedProviders?: ReadonlySet<string> | null;
   cooldowns?: readonly ProviderCooldownEntry[] | null;
   preferSameFamily?: ProviderBaseFamily | null;
+  forbidMetered?: boolean;
   nowMs: number;
   codexFastPrevState?: boolean;
   codexFastPrevStateByProvider?: Readonly<Record<string, boolean>> | null;
@@ -387,15 +398,26 @@ function evaluateCandidate(
   index: number,
   input: ResolveRouteInput,
   metaMap: ReadonlyMap<string, ProviderRuntimeMeta>,
-  routeHasSubscriptionCandidate: boolean,
 ): CandidateEvaluation {
   const meta = metaMap.get(candidate.provider) ?? null;
   const baseFamily = resolveProviderBaseFamily(candidate.provider, metaMap);
   const control = input.providerControls?.[candidate.provider];
+  const matchingReports = input.reports.filter((r) => r.sourceId === candidate.provider);
+  const hasConflictingDuplicateReports =
+    matchingReports.length > 1 &&
+    new Set(
+      matchingReports.map(
+        (r) =>
+          `${r.planLabel ?? ""}|${r.accountLabel ?? ""}|${isProtectedPaidCreditsReport(r) ? "1" : "0"}`,
+      ),
+    ).size > 1;
+  const report = hasConflictingDuplicateReports ? undefined : matchingReports[0];
+  const anyReportMetered = matchingReports.some((r) => r.billingHint === "metered");
   const billingMode = resolveEffectiveBillingMode({
     providerId: candidate.provider,
     controlBillingMode: control?.billingMode,
     meta,
+    reportBillingHint: anyReportMetered ? "metered" : null,
   });
   const isMetered = billingMode === "metered";
 
@@ -425,17 +447,6 @@ function evaluateCandidate(
     return { ...base, status: "paused_globally", skipReason: "该账号已全局临时停用" };
   }
 
-  const activeCooldown = findActiveCooldown(candidate.provider, input.cooldowns, input.nowMs);
-  if (activeCooldown) {
-    const rem = formatDurationCompact(activeCooldown.remainingHours);
-    return {
-      ...base,
-      status: "in_cooldown",
-      skipReason: `冷却中（剩 ${rem}）${activeCooldown.entry.reason ? ` · ${activeCooldown.entry.reason}` : ""}`,
-      quotaSummary: `冷却中 · 剩 ${rem}`,
-    };
-  }
-
   if (isExcludedCandidate(candidate, input.excludeCandidates)) {
     return { ...base, status: "excluded", skipReason: "当前限额来源，本次跳过" };
   }
@@ -448,23 +459,41 @@ function evaluateCandidate(
     return { ...base, status: "unavailable_on_host", skipReason: `本机不可用 ${candidate.provider}` };
   }
 
-  const report = input.reports.find((r) => r.sourceId === candidate.provider);
-  const authStatus = report?.authStatus ?? meta?.authStatus ?? "unknown";
-  if (authStatus === "unauthenticated") {
+  if (input.providerMetaUnavailable && !BUILTIN_SUBSCRIPTION_PROVIDERS.has(candidate.provider)) {
+    return {
+      ...base,
+      status: "unavailable_on_host",
+      skipReason: `主机配置元数据暂不可读，跳过自定义槽位 ${candidate.provider}`,
+      quotaSummary: "配置未读",
+    };
+  }
+
+  const explicitUnauthenticated =
+    meta?.authStatus === "unauthenticated" ||
+    matchingReports.some((r) => r.authStatus === "unauthenticated");
+  const unverifiedCustomIsolated =
+    Boolean(meta?.isCustomProfile && !meta.hasApiKeyEnv && !isMetered) &&
+    meta?.authStatus !== "authenticated" &&
+    report?.authStatus !== "authenticated" &&
+    report?.status !== "available";
+  if (explicitUnauthenticated || unverifiedCustomIsolated) {
     return {
       ...base,
       status: "unauthenticated",
-      skipReason: `账号 ${candidate.provider} 尚未登录`,
+      skipReason: `账号 ${candidate.provider} 尚未登录或缺少认证凭据`,
       quotaSummary: "未登录",
     };
   }
 
+  // Always enforce Free / paid-credits protection for Codex-family accounts before cooldown or metered checks
+  // so neither cooldown nor a manual billing override can expose a protected free/credits account.
   if (
     input.policy.excludeFreePlans &&
     baseFamily === "codex" &&
-    !isMetered &&
-    report &&
-    isProtectedPaidCreditsReport(report)
+    !meta?.hasApiKeyEnv &&
+    !anyReportMetered &&
+    (matchingReports.some((r) => isProtectedPaidCreditsReport(r)) ||
+      Boolean(input.knownProtectedProviders?.has(candidate.provider)))
   ) {
     return {
       ...base,
@@ -473,14 +502,36 @@ function evaluateCandidate(
     };
   }
 
+  if (hasConflictingDuplicateReports) {
+    return {
+      ...base,
+      status: "unavailable_on_host",
+      skipReason: `检测到多条冲突的 ${candidate.provider} 配额来源，已暂停自动选择`,
+      quotaSummary: "来源冲突",
+    };
+  }
+
+  const activeCooldown = findActiveCooldown(candidate.provider, input.cooldowns, input.nowMs);
+  if (activeCooldown) {
+    const rem = formatDurationCompact(activeCooldown.remainingHours);
+    return {
+      ...base,
+      status: "in_cooldown",
+      skipReason: `冷却中（剩 ${rem}）${activeCooldown.entry.reason ? ` · ${activeCooldown.entry.reason}` : ""}`,
+      quotaSummary: `冷却中 · 剩 ${rem}`,
+    };
+  }
+
   if (isMetered) {
     const allowedAuto =
-      input.policy.exhaustionBehavior === "allow_fallback_tier" || !routeHasSubscriptionCandidate;
+      !input.forbidMetered && input.policy.exhaustionBehavior === "allow_fallback_tier";
     if (!allowedAuto) {
       return {
         ...base,
         status: "metered_gated",
-        skipReason: "按量 API 未开启自动兜底（可在策略开启或本次手动指定）",
+        skipReason: input.forbidMetered
+          ? "会话自动切模不自动启用按量 API"
+          : "按量 API 未开启自动兜底（可在策略开启或本次手动指定）",
         quotaSummary: "按量 API",
       };
     }
@@ -706,18 +757,8 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       ? input.providerMeta
       : buildProviderMetaMap(input.providerMeta as readonly ProviderRuntimeMeta[] | undefined);
 
-  const routeHasSubscriptionCandidate = route.candidates.some((c) => {
-    if (c.enabled === false) return false;
-    const billing = resolveEffectiveBillingMode({
-      providerId: c.provider,
-      controlBillingMode: input.providerControls?.[c.provider]?.billingMode,
-      meta: metaMap.get(c.provider) ?? null,
-    });
-    return billing !== "metered";
-  });
-
   const evaluations = route.candidates.map((candidate, index) =>
-    evaluateCandidate(candidate, index, input, metaMap, routeHasSubscriptionCandidate),
+    evaluateCandidate(candidate, index, input, metaMap),
   );
 
   const hasExhaustedOrExcludedSubscription = evaluations.some(
@@ -730,24 +771,24 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
         e.status === "excluded"),
   );
 
+  // Pass 1: Always exhaust qualifying subscription candidates across ALL tiers (primary -> secondary -> fallback)
+  // before ever considering any metered API candidate.
   for (const tier of TIER_ORDER) {
     if (
       tier === "fallback" &&
       (hasExhaustedOrExcludedSubscription || input.requireHealthy === true) &&
       policy.exhaustionBehavior !== "allow_fallback_tier"
     ) {
-      // Never auto-escalate from exhausted/excluded subscription pools or mid-session failover
-      // into metered fallback tier unless the user explicitly opted into allow_fallback_tier.
       continue;
     }
 
-    const tierEvals = evaluations.filter((e) => e.candidate.tier === tier);
-    if (tierEvals.length === 0) continue;
+    const tierSubs = evaluations.filter((e) => e.candidate.tier === tier && !e.isMetered);
+    if (tierSubs.length === 0) continue;
 
-    const healthy = tierEvals.filter((e) => e.status === "healthy");
-    if (healthy.length > 0) {
+    const healthySubs = tierSubs.filter((e) => e.status === "healthy");
+    if (healthySubs.length > 0) {
       const { chosen, reason, summary } = pickFromHealthy(
-        healthy,
+        healthySubs,
         route.strategy,
         input.preferSameFamily,
       );
@@ -762,8 +803,8 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
 
     if (input.requireHealthy) continue;
 
-    const unknownAvailable = tierEvals.filter((e) => e.status === "usage_unknown");
-    const exhaustedInTier = tierEvals.filter(
+    const unknownAvailable = tierSubs.filter((e) => e.status === "usage_unknown");
+    const exhaustedInTier = tierSubs.filter(
       (e) =>
         e.status === "weekly_exhausted" ||
         e.status === "session_exhausted" ||
@@ -788,27 +829,51 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
     }
   }
 
+  // Pass 2: Approved metered API slots only when explicitly opted in via allow_fallback_tier
+  // and never during automatic mid-session failover (`forbidMetered`).
+  if (!input.forbidMetered && policy.exhaustionBehavior === "allow_fallback_tier") {
+    for (const tier of TIER_ORDER) {
+      const healthyMetered = evaluations.filter(
+        (e) => e.candidate.tier === tier && e.isMetered && e.status === "healthy",
+      );
+      if (healthyMetered.length > 0) {
+        const { chosen, reason, summary } = pickFromHealthy(
+          healthyMetered,
+          route.strategy,
+          input.preferSameFamily,
+        );
+        return {
+          ok: true,
+          route,
+          winner: buildWinner(chosen, reason, summary, input, metaMap),
+          evaluations,
+          warning: null,
+        };
+      }
+    }
+  }
+
   if (input.requireHealthy || policy.exhaustionBehavior === "fail_closed") {
     const hasAnyHostCandidate = evaluations.some(
       (e) =>
         e.status === "weekly_exhausted" ||
         e.status === "session_exhausted" ||
         e.status === "in_cooldown" ||
-        e.status === "usage_unknown",
+        e.status === "usage_unknown" ||
+        e.status === "metered_gated",
     );
     return {
       ok: false,
       route,
       error: hasAnyHostCandidate
-        ? `路由「${route.name}」所有可用订阅池均已达熔断阈值（≥${policy.weeklyCutoffPct}%）、5h 耗尽或冷却中`
+        ? `路由「${route.name}」所有可用订阅池均已达熔断阈值（≥${policy.weeklyCutoffPct}%）、5h 耗尽、冷却中或按量未授权`
         : `路由「${route.name}」在本机没有可用的候选引擎`,
       evaluations,
     };
   }
 
-  // Fail-open strictly within host-available non-free, unpaused, authenticated subscription candidates,
-  // preferring unknown-usage subscription candidates over known-exhausted ones, and never
-  // auto-escalating into metered fallback tier when a subscription candidate exists on this host.
+  // Fail-open strictly within host-available non-free, unpaused, uncooled, authenticated subscription candidates,
+  // never entering cooldown slots and never auto-escalating into metered API slots.
   const subscriptionFailOpen =
     evaluations.find(
       (e) =>
@@ -820,9 +885,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       (e) =>
         !e.isMetered &&
         (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
-        (e.status === "weekly_exhausted" ||
-          e.status === "session_exhausted" ||
-          e.status === "in_cooldown"),
+        (e.status === "weekly_exhausted" || e.status === "session_exhausted"),
     );
   const anyFailOpen =
     subscriptionFailOpen ??
@@ -831,7 +894,6 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
         !e.isMetered &&
         (e.status === "weekly_exhausted" ||
           e.status === "session_exhausted" ||
-          e.status === "in_cooldown" ||
           e.status === "usage_unknown"),
     );
 
@@ -839,12 +901,12 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
     return {
       ok: false,
       route,
-      error: `路由「${route.name}」在本机没有任何可用的候选引擎（请检查本机启用的 Provider 或账号停用/登录状态）`,
+      error: `路由「${route.name}」在本机没有任何可用的订阅候选（请检查账号冷却、停用、登录状态或按量兜底策略）`,
       evaluations,
     };
   }
 
-  const warning = `所有订阅池均已达 ${policy.weeklyCutoffPct}% 熔断、5h 耗尽或冷却中，已按主顺位降级启动（未切入按量付费 API）`;
+  const warning = `所有订阅池均已达 ${policy.weeklyCutoffPct}% 熔断或 5h 耗尽，已按主顺位降级启动（未切入按量付费 API）`;
   return {
     ok: true,
     route,

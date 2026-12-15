@@ -39,4 +39,35 @@ describe("CooldownStore", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("sanitizes raw upstream secrets from cooldown reasons and serializes cold-start load", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-cooldown-sec-"));
+    try {
+      const filePath = join(dir, "cooldowns.json");
+      const now = Date.parse("2026-12-15T00:00:00Z");
+      const writer = new CooldownStore(filePath);
+
+      const saved = await writer.setCooldown({
+        provider: "codex",
+        untilMs: now + 3_600_000,
+        reason: "HTTP 429 rate limit exceeded for Bearer sk-live-secret-999 at https://api.example.com?token=abc",
+        nowMs: now,
+      });
+      expect(saved?.reason).not.toContain("sk-live-secret");
+      expect(saved?.reason).not.toContain("https://");
+
+      // Concurrent cold-start readers must all await the same disk load (never return empty []).
+      const coldReader = new CooldownStore(filePath);
+      const [r1, r2, r3] = await Promise.all([
+        coldReader.listActive(now + 1_000),
+        coldReader.listActive(now + 1_000),
+        coldReader.listActive(now + 1_000),
+      ]);
+      expect(r1).toHaveLength(1);
+      expect(r2).toHaveLength(1);
+      expect(r3).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

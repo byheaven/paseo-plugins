@@ -88,6 +88,17 @@ export const hostProviderCatalogEntrySchema = z.object({
 
 export type HostProviderCatalogEntry = z.output<typeof hostProviderCatalogEntrySchema>;
 
+export const codexFastSummarySchema = z.object({
+  fastOn: z.boolean(),
+  serviceTier: z.string(),
+  reason: codexFastReasonSchema,
+  aheadPp: z.number().nullable(),
+  usedPct: z.number().nullable(),
+  summary: z.string(),
+});
+
+export type CodexFastSummary = z.output<typeof codexFastSummarySchema>;
+
 export const routerPreviewOutputSchema = z.object({
   generatedAt: z.string(),
   usageFetchedAt: z.string().nullable(),
@@ -97,16 +108,8 @@ export const routerPreviewOutputSchema = z.object({
   providerProfiles: z.array(providerRuntimeMetaSchema).default([]),
   cooldowns: z.array(providerCooldownEntrySchema).default([]),
   recentDecisions: z.array(routeDecisionEntrySchema),
-  codexFast: z
-    .object({
-      fastOn: z.boolean(),
-      serviceTier: z.string(),
-      reason: codexFastReasonSchema,
-      aheadPp: z.number().nullable(),
-      usedPct: z.number().nullable(),
-      summary: z.string(),
-    })
-    .nullable(),
+  codexFast: codexFastSummarySchema.nullable(),
+  codexFastByProvider: z.record(z.string(), codexFastSummarySchema).default({}),
 });
 
 export type RouterPreviewOutput = z.output<typeof routerPreviewOutputSchema>;
@@ -137,7 +140,7 @@ export const clearCooldownRpc = defineRpc({
 
 export const manageProviderProfileInputSchema = z.discriminatedUnion("action", [
   z.object({
-    action: z.literal("upsert"),
+    action: z.literal("create"),
     id: z
       .string()
       .trim()
@@ -173,6 +176,7 @@ export const manageProviderProfileRpc = defineRpc({
     id: z.string(),
     message: z.string(),
     loginHint: z.string().nullable().default(null),
+    restartRequired: z.boolean().default(false),
   }),
 });
 

@@ -117,9 +117,39 @@ export function resolveEffectiveBillingMode(params: {
   providerId: string;
   controlBillingMode?: "auto" | "subscription" | "metered";
   meta?: ProviderRuntimeMeta | null;
+  reportBillingHint?: ProviderBillingMode | null;
 }): ProviderBillingMode {
+  // Detected API-key / metered credentials cannot be weakened to "subscription" by user overrides.
+  if (
+    params.meta?.billingMode === "metered" ||
+    params.meta?.hasApiKeyEnv ||
+    params.reportBillingHint === "metered"
+  ) {
+    return "metered";
+  }
   if (params.controlBillingMode === "metered") return "metered";
-  if (params.controlBillingMode === "subscription") return "subscription";
-  if (params.meta?.billingMode === "metered" || params.meta?.hasApiKeyEnv) return "metered";
   return "subscription";
+}
+
+/**
+ * Convert upstream rate-limit or error text into a short safe category string so raw provider
+ * responses (which can embed bearer tokens, API keys, URLs, or account info) never persist to
+ * cooldown files, RPC previews, decision logs, or failover prompts.
+ */
+export function sanitizeCooldownReason(raw: string | null | undefined): string {
+  const text = (raw ?? "").trim();
+  if (!text) return "触发限额冷却";
+  if (/5h|five[_ -]?hour|session/i.test(text) && /已用满|exhausted|limit|quota|100%/i.test(text)) {
+    return "5h 窗口已用满";
+  }
+  if (/week|7d|seven[_ -]?day|周/i.test(text) && /已用满|exhausted|limit|quota|100%/i.test(text)) {
+    return "周额度已用满";
+  }
+  if (/429|rate[_ -]?limit|too many requests|throttl|quota|usage[_ -]?limit|resource[_ -]?exhausted/i.test(text)) {
+    return "触发上游限额或速率限制";
+  }
+  if (/已用满/.test(text) && text.length <= 48 && !/https?:\/\/|sk-|bearer|token|key|@/i.test(text)) {
+    return text;
+  }
+  return "临时配额受限";
 }

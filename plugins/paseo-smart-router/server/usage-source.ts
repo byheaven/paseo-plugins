@@ -50,20 +50,21 @@ export function createSmartRouterUsageSource(params: {
   const buildReport = async (): Promise<UsageReport> => {
     const config = getConfig();
     const nowMs = Date.now();
-    // Read cached reports without spawning `paseo usage ls` synchronously inside discover/fetch
-    // so the daemon's own usage collector never deadlocks on itself.
+    // Read cached reports and host provider snapshots synchronously without blocking inside
+    // discover/fetch so the daemon's usage collector never stalls or deadlocks on itself.
     const reports = usageCache.peekReports();
     if (usageCache.isStale()) {
       usageCache.scheduleBackgroundRefresh(200);
     }
-    const [hostProviders, providerMeta, prevFastOn, prevFastOnByProvider, cooldowns] =
-      await Promise.all([
-        usageCache.getHostProviders(null),
-        usageCache.getProviderMeta(),
-        usageCache.getCodexFastPrevState(),
-        usageCache.getCodexFastPrevStateByProvider(),
-        cooldownStore ? cooldownStore.listActive(nowMs) : Promise.resolve([]),
-      ]);
+    const hostProviders = usageCache.peekHostProviders();
+    if (usageCache.isHostProvidersStale()) {
+      usageCache.scheduleBackgroundHostProvidersRefresh();
+    }
+    const providerMeta = usageCache.peekProviderMeta();
+    const prevFastOn = usageCache.peekCodexFastPrevState();
+    const prevFastOnByProvider = usageCache.peekCodexFastPrevStateByProvider();
+    const knownProtectedProviders = usageCache.peekKnownProtectedProviders();
+    const cooldowns = cooldownStore ? cooldownStore.peekActive(nowMs) : [];
     const metaMap = buildProviderMetaMap(providerMeta);
 
     const referencedProviders = new Set<string>();
@@ -138,11 +139,16 @@ export function createSmartRouterUsageSource(params: {
         route,
         policy: config.policy,
         reports,
-        availableProviders:
-          hostProviders.availableProviders.size > 0 ? hostProviders.availableProviders : null,
+        availableProviders: hostProviders.snapshotLoaded
+          ? hostProviders.availableProviders
+          : hostProviders.availableProviders.size > 0
+            ? hostProviders.availableProviders
+            : null,
         disabledProviders: hostProviders.disabledProviders,
         providerControls: config.providerControls,
         providerMeta,
+        providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
+        knownProtectedProviders,
         cooldowns,
         nowMs,
         codexFastPrevState: prevFastOn,
@@ -212,6 +218,8 @@ export function createSmartRouterUsageSource(params: {
 
     if (clusterHealth) {
       const cluster = clusterHealth.peekClusterStatus();
+      const clusterAgeMs = clusterHealth.peekClusterAgeMs(nowMs);
+      const isClusterExpired = clusterAgeMs !== null && clusterAgeMs > 60_000;
       const paseo = getPaseo?.() ?? null;
       if (paseo && cooldownStore && clusterHealth.isClusterStale(nowMs)) {
         void clusterHealth
@@ -226,11 +234,12 @@ export function createSmartRouterUsageSource(params: {
           .catch(() => {});
       }
       if (cluster && cluster.hosts.length > 0) {
+        const staleTag = isClusterExpired ? " [stale]" : "";
         for (const h of cluster.hosts) {
           const cpu = typeof h.cpuBusyPct === "number" ? `CPU ${h.cpuBusyPct}%` : "CPU ?";
           const mem =
             typeof h.availableMemoryGiB === "number"
-              ? `${h.availableMemoryGiB.toFixed(1)}GiB free`
+              ? `~${h.availableMemoryGiB.toFixed(1)}GiB free`
               : "mem ?";
           const agents =
             typeof h.runningAgents === "number"
@@ -239,9 +248,10 @@ export function createSmartRouterUsageSource(params: {
           details.push({
             id: `cluster-host:${h.serverId}`,
             label: `Cluster · ${h.label}`,
-            value: `${h.state} (${cpu}, ${mem}, ${agents})${h.busyProcessMatches.length > 0 ? ` [${h.busyProcessMatches.join(",")}]` : ""}`,
-            tone:
-              h.state === "ready"
+            value: `${h.state} (${cpu}, ${mem}, ${agents})${h.busyProcessMatches.length > 0 ? ` [${h.busyProcessMatches.join(",")}]` : ""}${staleTag}`,
+            tone: isClusterExpired
+              ? "warning"
+              : h.state === "ready"
                 ? "ok"
                 : h.state === "offline"
                   ? "danger"
@@ -253,8 +263,8 @@ export function createSmartRouterUsageSource(params: {
           details.push({
             id: "cluster-heavy-rec",
             label: "Cluster · Heavy Offload",
-            value: `${heavyRec.recommendedLabel ?? heavyRec.recommendedServerId} (${heavyRec.recommendedServerId}) — ${heavyRec.reason}`,
-            tone: heavyRec.fallbackToSelf ? "warning" : "ok",
+            value: `${heavyRec.recommendedLabel ?? heavyRec.recommendedServerId} (${heavyRec.recommendedServerId}) — ${heavyRec.reason}${staleTag}`,
+            tone: isClusterExpired || heavyRec.fallbackToSelf ? "warning" : "ok",
           });
         }
       }

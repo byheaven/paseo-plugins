@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { resolveLocalDaemonTarget } from "./host-rpc";
+import { decodeRpcErrorMessage, resolveLocalDaemonTarget } from "./host-rpc";
 
 export interface ProviderSwitchParams {
   agentId: string;
@@ -51,15 +51,30 @@ export async function switchAgentProviderInPlace(params: ProviderSwitchParams): 
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try {
-        if (routeId && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: "session",
-              message: { type: "hosts.route.close.request", routeId },
-            }),
-          );
+      if (ws.readyState === WebSocket.OPEN) {
+        if (routeId) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                message: { type: "hosts.route.close.request", routeId },
+              }),
+            );
+          } catch {
+          }
+        } else if (stage === "opening_route") {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                message: { type: "hosts.route.cancel.request", scopeId },
+              }),
+            );
+          } catch {
+          }
         }
+      }
+      try {
         ws.close();
       } catch {
       }
@@ -111,9 +126,9 @@ export async function switchAgentProviderInPlace(params: ProviderSwitchParams): 
       }
 
       if (msgType === "rpc_error") {
-        const payload = msg.payload as { requestId?: string; message?: string } | undefined;
+        const payload = msg.payload as Record<string, unknown> | undefined;
         if (payload?.requestId && payload.requestId !== requestId) return;
-        finish(new Error(payload?.message || "Daemon RPC error during provider switch"));
+        finish(new Error(decodeRpcErrorMessage(payload, "Daemon RPC error during provider switch")));
       }
     };
 
@@ -197,9 +212,9 @@ export async function switchAgentProviderInPlace(params: ProviderSwitchParams): 
           return;
         }
         if (msgType === "rpc_error") {
-          const payload = msg.payload as { requestId?: string; message?: string } | undefined;
+          const payload = msg.payload as Record<string, unknown> | undefined;
           if (payload?.requestId && payload.requestId !== routeRequestId) return;
-          finish(new Error(payload?.message || `Failed to route to host ${targetServerId}`));
+          finish(new Error(decodeRpcErrorMessage(payload, `Failed to route to host ${targetServerId}`)));
         }
         return;
       }

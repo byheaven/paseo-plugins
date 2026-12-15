@@ -134,6 +134,7 @@ export const DRAFT_OVERRIDE_INELIGIBLE_STATUSES: ReadonlySet<string> = new Set([
   "protected_free_plan",
   "candidate_disabled",
   "paused_globally",
+  "in_cooldown",
   "unauthenticated",
 ]);
 

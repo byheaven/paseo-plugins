@@ -856,4 +856,182 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
     expect(res.winner.provider).toBe("better-paseo-antigravity");
     expect(res.evaluations[1]?.status).toBe("protected_free_plan");
   });
+
+  test("never auto-selects metered API on API-only route without allow_fallback_tier, and prefers secondary subscription over primary metered API", () => {
+    const apiOnlyRoute = smartRouteConfigSchema.parse({
+      id: "api-only",
+      name: "API Only",
+      strategy: "priority",
+      candidates: [{ provider: "codex-api", model: "gpt-6.3-astra", tier: "primary" }],
+    });
+
+    const failOpen = resolveSmartRoute({
+      route: apiOnlyRoute,
+      policy: defaultPolicy,
+      reports: [],
+      availableProviders: new Set(["codex-api"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(failOpen.ok).toBe(false);
+
+    const failClosed = resolveSmartRoute({
+      route: apiOnlyRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "fail_closed" },
+      reports: [],
+      availableProviders: new Set(["codex-api"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(failClosed.ok).toBe(false);
+
+    // Primary metered API must still lose to a healthy secondary subscription even with allow_fallback_tier.
+    const mixedTierRoute = smartRouteConfigSchema.parse({
+      id: "mixed-tier",
+      name: "Mixed Tier",
+      strategy: "priority",
+      candidates: [
+        { provider: "codex-api", model: "gpt-6.3-astra", tier: "primary" },
+        { provider: "codex-alt", model: "gpt-6.3-astra", tier: "secondary" },
+      ],
+    });
+    const res = resolveSmartRoute({
+      route: mixedTierRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "allow_fallback_tier" },
+      reports: [
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "pro",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 30, remainingPct: 70, resetsAt: isoAfterHours(80) }],
+          balances: [],
+        },
+      ],
+      availableProviders: new Set(["codex-api", "codex-alt"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.winner.provider).toBe("codex-alt");
+  });
+
+  test("forbidMetered blocks metered API even when allow_fallback_tier is on, and billingMode overrides cannot weaken protection", () => {
+    const res = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "allow_fallback_tier" },
+      reports: [],
+      availableProviders: new Set(["codex-api"]),
+      providerMeta: multiMeta,
+      providerControls: {
+        // Attempt to weaken metered API into subscription must be ignored.
+        "codex-api": { paused: false, billingMode: "subscription", note: "" },
+      },
+      forbidMetered: true,
+      nowMs: NOW,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.evaluations[3]?.status).toBe("metered_gated");
+
+    // Attempt to bypass Codex Free protection via billingMode="metered" must also fail.
+    const freeRes = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "allow_fallback_tier" },
+      reports: [
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "free",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 0, remainingPct: 100, resetsAt: isoAfterHours(120) }],
+          balances: [{ id: "credits", label: "Credits", remaining: null, unit: "credits" }],
+          hasUnknownCredits: true,
+        },
+      ],
+      availableProviders: new Set(["codex-alt"]),
+      providerMeta: multiMeta,
+      providerControls: {
+        "codex-alt": { paused: false, billingMode: "metered", note: "" },
+      },
+      nowMs: NOW,
+    });
+    expect(freeRes.ok).toBe(false);
+    expect(freeRes.evaluations[1]?.status).toBe("protected_free_plan");
+  });
+
+  test("in_cooldown never enters fail-open and never masks protected_free_plan or disabled_on_host", () => {
+    const res = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports: [
+        {
+          sourceId: "codex",
+          status: "available",
+          planLabel: "pro",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 99, remainingPct: 1, resetsAt: isoAfterHours(48) }],
+          balances: [],
+        },
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "free",
+          windows: [],
+          balances: [{ id: "credits", label: "Credits", remaining: 100, unit: "credits" }],
+        },
+      ],
+      availableProviders: new Set(["codex", "codex-alt"]),
+      disabledProviders: new Set(["better-paseo-antigravity"]),
+      providerMeta: multiMeta,
+      cooldowns: [
+        { provider: "codex", untilIso: isoAfterHours(1), reason: "5h exhausted", setAt: new Date(NOW).toISOString() },
+        { provider: "codex-alt", untilIso: isoAfterHours(1), reason: "5h exhausted", setAt: new Date(NOW).toISOString() },
+        { provider: "better-paseo-antigravity", untilIso: isoAfterHours(1), reason: "5h exhausted", setAt: new Date(NOW).toISOString() },
+      ],
+      nowMs: NOW,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.evaluations[0]?.status).toBe("in_cooldown");
+    expect(res.evaluations[1]?.status).toBe("protected_free_plan");
+    expect(res.evaluations[2]?.status).toBe("disabled_on_host");
+  });
+
+  test("cold-start knownProtectedProviders and conflicting duplicate reports fail safely", () => {
+    const coldRes = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports: [],
+      availableProviders: new Set(["codex-alt"]),
+      providerMeta: multiMeta,
+      knownProtectedProviders: new Set(["codex-alt"]),
+      nowMs: NOW,
+    });
+    expect(coldRes.ok).toBe(false);
+    expect(coldRes.evaluations[1]?.status).toBe("protected_free_plan");
+
+    const dupRes = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports: [
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "pro",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(80) }],
+          balances: [],
+        },
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "free",
+          windows: [],
+          balances: [{ id: "credits", label: "Credits", remaining: 100, unit: "credits" }],
+        },
+      ],
+      availableProviders: new Set(["codex-alt"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(dupRes.ok).toBe(false);
+    expect(dupRes.evaluations[1]?.status).toBe("protected_free_plan");
+  });
 });

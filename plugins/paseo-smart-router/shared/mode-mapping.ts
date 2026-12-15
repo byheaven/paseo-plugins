@@ -193,3 +193,94 @@ export function resolveNativeModeForProvider(input: {
       resolveUnattendedMode(targetProvider, baseFamily, candidateMode, providerModes),
   };
 }
+
+const MODE_PERMISSIVENESS: Readonly<Record<StandardModeId, number>> = {
+  plan: 0,
+  default: 1,
+  "accept-edits": 2,
+  "full-access": 3,
+};
+
+/**
+ * Infer canonical permission intent from an existing agent session's native mode so in-place
+ * failover preserves the user's permission boundary and never escalates a restrictive session.
+ */
+export function inferCanonicalModeIntent(input: {
+  modeId: string | null | undefined;
+  provider: string;
+  providerOptions?: Record<string, unknown> | null;
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+}): StandardModeId | null {
+  const raw = input.modeId?.trim() || "";
+  const baseFamily = resolveProviderBaseFamily(input.provider, input.providerMeta);
+  if (input.providerOptions?.plan_mode === true) return "plan";
+  if (!raw) return null;
+
+  if (raw === "plan") return "plan";
+  if (raw === "full-access" || raw === "bypassPermissions" || raw === "full") {
+    return "full-access";
+  }
+  if (raw === "accept-edits" || raw === "acceptEdits" || raw === "auto-review" || raw === "write") {
+    return "accept-edits";
+  }
+  if (raw === "default" || raw === "ask") return "default";
+  if (raw === "auto" && baseFamily === "codex") return "default";
+  return null;
+}
+
+/**
+ * Safely translate a source session's permission mode onto a target provider during automatic
+ * mid-session failover. Returns `null` when translation would escalate permissions or cannot
+ * preserve a restrictive mode (`plan`, `default`, `accept-edits`).
+ */
+export function resolveSafeFailoverMode(input: {
+  sourceModeId: string | null | undefined;
+  sourceProvider: string;
+  sourceProviderOptions?: Record<string, unknown> | null;
+  targetProvider: string;
+  targetCandidateModeId?: string | null;
+  targetProviderModes?: readonly ProviderModeEntryLike[];
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+}): ResolvedNativeMode | null {
+  const sourceIntent = inferCanonicalModeIntent({
+    modeId: input.sourceModeId,
+    provider: input.sourceProvider,
+    providerOptions: input.sourceProviderOptions,
+    providerMeta: input.providerMeta,
+  });
+
+  if (!sourceIntent) {
+    // Unknown restrictive or custom mode: do not blindly switch to full-access.
+    if (input.sourceModeId?.trim()) return null;
+    return resolveNativeModeForProvider({
+      requestedModeId: "full-access",
+      targetProvider: input.targetProvider,
+      candidateModeId: input.targetCandidateModeId,
+      providerModes: input.targetProviderModes,
+      providerMeta: input.providerMeta,
+    });
+  }
+
+  const mapped = resolveNativeModeForProvider({
+    requestedModeId: sourceIntent,
+    targetProvider: input.targetProvider,
+    candidateModeId: input.targetCandidateModeId,
+    providerModes: input.targetProviderModes,
+    providerMeta: input.providerMeta,
+  });
+
+  const targetIntent = inferCanonicalModeIntent({
+    modeId: mapped.modeId,
+    provider: input.targetProvider,
+    providerOptions: mapped.extraProviderOptions,
+    providerMeta: input.providerMeta,
+  });
+
+  // Never permit automatic failover to escalate permission level above the source session's mode.
+  if (sourceIntent !== "full-access") {
+    if (!targetIntent || MODE_PERMISSIVENESS[targetIntent] > MODE_PERMISSIVENESS[sourceIntent]) {
+      return null;
+    }
+  }
+  return mapped;
+}

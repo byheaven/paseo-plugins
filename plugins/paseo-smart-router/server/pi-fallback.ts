@@ -27,7 +27,10 @@ import {
   SMART_ROUTER_ROUTE_METADATA_KEY,
   parseRouteProvenance,
 } from "../shared/route-metadata";
+import { resolveSafeFailoverMode } from "../shared/mode-mapping";
+import type { SmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
+import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import { agentModel, isEnded, isSameWorkspaceChild, timeMs, type ResumeAgent } from "./resume-lifecycle";
@@ -86,7 +89,9 @@ async function isEligibleForPiFallback(paseo: Paseo, agent: ResumeAgent): Promis
 
 export interface PiFallbackCoordinatorDeps {
   now?: () => number;
+  getConfig?: () => SmartRouterConfig;
   usageCache?: SmartRouterUsageCache;
+  cooldownStore?: CooldownStore;
   decisionLog?: DecisionLogStore;
   probeUsage?: (paseo: Paseo, options?: { forceRefresh?: boolean }) => Promise<NormalizedUsageReport[]>;
   readDisabledProviders?: () => Promise<ReadonlySet<string>>;
@@ -183,20 +188,46 @@ export class PiFallbackCoordinator {
           ? this.deps.usageCache.refreshUsage(paseo, { forceRefresh: false })
           : Promise.resolve([]);
 
-      const [reports, disabledProviders] = await Promise.all([
+      const [reports, hostDisabled, cooldowns] = await Promise.all([
         probeReports.catch(() => []),
         (this.deps?.readDisabledProviders ?? readLocalDisabledProviders)().catch(
           () => new Set<string>(),
         ),
+        this.deps?.cooldownStore
+          ? this.deps.cooldownStore.listActive(nowMs).catch(() => [])
+          : Promise.resolve([]),
       ]);
+
+      const blockedProviders = new Set<string>(hostDisabled);
+      const controls = this.deps?.getConfig?.().providerControls ?? {};
+      for (const [providerId, ctrl] of Object.entries(controls)) {
+        if (ctrl.paused) blockedProviders.add(providerId);
+      }
+      for (const c of cooldowns) {
+        blockedProviders.add(c.provider);
+      }
 
       const target = selectAntigravityFallbackTarget({
         model: mapped.model,
         reports,
-        disabledProviders,
+        disabledProviders: blockedProviders,
         nowMs,
       });
       if (!target) return { handled: false };
+
+      const targetReport = reports.find((r) => r.sourceId === target.provider);
+      if (targetReport && targetReport.status !== "available") {
+        return { handled: false };
+      }
+
+      const currentModeId = (snapshot as { currentModeId?: string | null }).currentModeId ?? null;
+      const safeMode = resolveSafeFailoverMode({
+        sourceModeId: currentModeId,
+        sourceProvider: snapshot.provider,
+        targetProvider: target.provider,
+        targetCandidateModeId: target.modeId,
+      });
+      if (!safeMode) return { handled: false };
 
       const nowIso = new Date(nowMs).toISOString();
       const messageId = `${PI_FALLBACK_MESSAGE_PREFIX}${nowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -223,8 +254,11 @@ export class PiFallbackCoordinator {
           agentId: snapshot.id,
           provider: target.provider,
           model: mapped.model,
-          modeId: target.modeId,
+          modeId: safeMode.modeId ?? target.modeId,
           thinkingOptionId: mapped.thinkingOptionId,
+          ...(safeMode.extraProviderOptions && Object.keys(safeMode.extraProviderOptions).length > 0
+            ? { providerOptions: safeMode.extraProviderOptions }
+            : {}),
           text: prompt,
           messageId,
         });

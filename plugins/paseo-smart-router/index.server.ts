@@ -64,7 +64,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const piFallback = new PiFallbackCoordinator({
+    getConfig,
     usageCache,
+    cooldownStore,
     decisionLog,
   });
   const autoResume = new AutoResumeCoordinator(reporter, {
@@ -75,6 +77,8 @@ export default function contribute(server: PluginServerContext) {
   });
   const errorRetry = new ErrorRetryCoordinator(reporter, {
     isEnabled: () => currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
+    getConfig,
+    cooldownStore,
   });
 
   const triggerCatalogRefresh = () => {
@@ -104,6 +108,8 @@ export default function contribute(server: PluginServerContext) {
       reports: usageCache.peekReports(),
       hostProviders: usageCache.peekHostProviders(),
       providerMeta: usageCache.peekProviderMeta(),
+      providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
+      knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
       cooldowns: cooldownStore.peekActive(nowMs),
       codexFastPrevState: usageCache.peekCodexFastPrevState(),
       codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
@@ -127,6 +133,7 @@ export default function contribute(server: PluginServerContext) {
       state.status === "ready" && state.values
         ? parseSmartRouterConfig(state.values)
         : DEFAULT_SMART_ROUTER_CONFIG;
+    clusterHealth.invalidate();
     syncCatalogIfChanged();
   };
 
@@ -141,6 +148,7 @@ export default function contribute(server: PluginServerContext) {
     syncCatalogIfChanged();
   });
   const stopCooldownSub = cooldownStore.subscribe(() => {
+    clusterHealth.invalidate();
     syncCatalogIfChanged();
   });
 
@@ -216,6 +224,7 @@ export default function contribute(server: PluginServerContext) {
     bindPaseo(paseo);
     const result = await manageNativeProviderProfile(input);
     usageCache.invalidateHostProviders();
+    clusterHealth.invalidate();
     await usageCache.getHostProviders(paseo).catch(() => {});
     void usageCache.refreshUsage(paseo, { forceRefresh: true }).catch(() => {});
     syncCatalogIfChanged();

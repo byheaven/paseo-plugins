@@ -34,6 +34,8 @@ export interface SmartRouterCatalogInput {
   reports: readonly NormalizedUsageReport[];
   hostProviders: HostProvidersState;
   providerMeta?: readonly ProviderRuntimeMeta[];
+  providerMetaUnavailable?: boolean;
+  knownProtectedProviders?: ReadonlySet<string>;
   cooldowns?: readonly ProviderCooldownEntry[];
   codexFastPrevState?: boolean;
   codexFastPrevStateByProvider?: Readonly<Record<string, boolean>>;
@@ -109,13 +111,18 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
     reports,
     hostProviders,
     providerMeta,
+    providerMetaUnavailable,
+    knownProtectedProviders,
     cooldowns,
     codexFastPrevState,
     codexFastPrevStateByProvider,
     nowMs,
   } = input;
-  const availableProviders =
-    hostProviders.availableProviders.size > 0 ? hostProviders.availableProviders : null;
+  const availableProviders = hostProviders.snapshotLoaded
+    ? hostProviders.availableProviders
+    : hostProviders.availableProviders.size > 0
+      ? hostProviders.availableProviders
+      : null;
 
   return config.routes.map((route) => {
     const resolved = resolveSmartRoute({
@@ -126,6 +133,8 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
       disabledProviders: hostProviders.disabledProviders,
       providerControls: config.providerControls,
       providerMeta,
+      providerMetaUnavailable,
+      knownProtectedProviders,
       cooldowns,
       nowMs,
       codexFastPrevState,
@@ -282,6 +291,8 @@ export function createSmartRouterProvider(params: {
       reports: usageCache.peekReports(),
       hostProviders: usageCache.peekHostProviders(),
       providerMeta: usageCache.peekProviderMeta(),
+      providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
+      knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
       cooldowns: cooldownStore?.peekActive(nowMs) ?? [],
       codexFastPrevState: usageCache.peekCodexFastPrevState(),
       codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),

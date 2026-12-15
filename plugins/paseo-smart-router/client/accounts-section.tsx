@@ -81,7 +81,14 @@ function AddAccountModal({
   const effectiveKind: SlotKindChoice =
     family === "better-paseo-antigravity" ? "subscription_isolated" : kind;
 
+  const clearSensitiveFields = () => {
+    setApiKey("");
+    setBaseUrl("");
+    setIsolatedHomePath("");
+  };
+
   const handleFamilyChange = (next: BaseFamilyChoice) => {
+    if (submitting) return;
     setFamily(next);
     const nextKind: SlotKindChoice =
       next === "better-paseo-antigravity" ? "subscription_isolated" : kind;
@@ -104,10 +111,13 @@ function AddAccountModal({
             ? "Codex (API)"
             : "Codex (Alt)",
     );
+    // Always wipe sensitive & hidden form state when switching provider family.
+    clearSensitiveFields();
     setError(null);
   };
 
   const handleKindChange = (next: SlotKindChoice) => {
+    if (submitting) return;
     setKind(next);
     setId(defaultIdPrefix(family, next) + (next === "api_key" ? "" : "alt"));
     setLabel(
@@ -119,10 +129,13 @@ function AddAccountModal({
           ? "Codex (API)"
           : "Codex (Alt)",
     );
+    // Wipe credential & hidden path fields when switching between subscription and API modes.
+    clearSensitiveFields();
     setError(null);
   };
 
   const handleSubmit = async () => {
+    if (submitting) return;
     const trimmedId = id.trim().toLowerCase();
     const trimmedLabel = label.trim();
     if (!/^[a-z][a-z0-9-]*$/.test(trimmedId)) {
@@ -142,16 +155,19 @@ function AddAccountModal({
     setError(null);
     try {
       const res = await manageProfile({
-        action: "upsert",
+        action: "create",
         id: trimmedId,
         extendsProvider: family,
         label: trimmedLabel,
         kind: effectiveKind,
-        ...(isolatedHomePath.trim() ? { isolatedHomePath: isolatedHomePath.trim() } : {}),
+        ...(effectiveKind === "subscription_isolated" && isolatedHomePath.trim()
+          ? { isolatedHomePath: isolatedHomePath.trim() }
+          : {}),
         ...(effectiveKind === "api_key" ? { apiKey: apiKey.trim() } : {}),
         ...(effectiveKind === "api_key" && baseUrl.trim() ? { baseUrl: baseUrl.trim() } : {}),
         enabled: true,
       });
+      setApiKey("");
       onChanged();
       if (res.loginHint) {
         setCreatedResult({ message: res.message, loginHint: res.loginHint });
@@ -172,7 +188,7 @@ function AddAccountModal({
       icon={<Icon name="KeyRound" size={16} color={colors.foreground} />}
       open
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open && !submitting) onClose();
       }}
     >
       <Modal.Content>
@@ -273,6 +289,8 @@ function AddAccountModal({
                 theme={theme}
                 compact={compact}
                 monospace
+                editable={!submitting}
+                accessibilityLabel="槽位 ID"
                 value={id}
                 onChangeText={setId}
                 placeholder="例如 codex-work"
@@ -283,6 +301,8 @@ function AddAccountModal({
               <TextField
                 theme={theme}
                 compact={compact}
+                editable={!submitting}
+                accessibilityLabel="槽位显示名称"
                 value={label}
                 onChangeText={setLabel}
                 placeholder="例如 Codex (Work)"
@@ -293,12 +313,14 @@ function AddAccountModal({
               <Field
                 theme={theme}
                 label="隔离凭据目录（可选）"
-                hint={`留空则自动使用 ~/.${id.trim() || "slot"}，与主账号完全隔离`}
+                hint={`留空则自动创建 ~/.${id.trim() || "slot"}，必须位于用户主目录下且为空目录`}
               >
                 <TextField
                   theme={theme}
                   compact={compact}
                   monospace
+                  editable={!submitting}
+                  accessibilityLabel="隔离凭据目录"
                   value={isolatedHomePath}
                   onChangeText={setIsolatedHomePath}
                   placeholder={`~/.${id.trim() || "codex-alt"}`}
@@ -309,13 +331,15 @@ function AddAccountModal({
                 <Field
                   theme={theme}
                   label="API Key"
-                  hint="仅写入本机 ~/.paseo/config.json (0600)，绝不进入插件设置或 JSON 备份导出"
+                  hint="仅写入本机私有隔离目录 (0600 auth.json/settings.json)，绝不写入 Paseo config.json、插件设置或 JSON 备份"
                 >
                   <TextField
                     theme={theme}
                     compact={compact}
                     monospace
                     secureTextEntry
+                    editable={!submitting}
+                    accessibilityLabel="API Key"
                     value={apiKey}
                     onChangeText={setApiKey}
                     placeholder={family === "claude" ? "sk-ant-..." : "sk-..."}
@@ -326,13 +350,15 @@ function AddAccountModal({
                     theme={theme}
                     compact={compact}
                     monospace
+                    editable={!submitting}
+                    accessibilityLabel="自定义 Base URL"
                     value={baseUrl}
                     onChangeText={setBaseUrl}
                     placeholder="https://..."
                   />
                 </Field>
                 <Notice theme={theme} tone="accent" icon="ShieldCheck">
-                  按量 API 默认严格受控：不会在订阅耗尽时自动触发扣费，仅在策略开启「改用兜底层」或草稿箱手动指定时生效。
+                  按量 API 默认严格受控：不会在订阅耗尽或会话自动切模时自动扣费，仅在策略显式开启「改用兜底层」或草稿箱手动指定时生效。
                 </Notice>
               </>
             )}
@@ -344,7 +370,13 @@ function AddAccountModal({
             ) : null}
 
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-              <Button theme={theme} compact={compact} label="取消" onPress={onClose} />
+              <Button
+                theme={theme}
+                compact={compact}
+                label="取消"
+                disabled={submitting}
+                onPress={onClose}
+              />
               <Button
                 theme={theme}
                 compact={compact}
@@ -366,6 +398,8 @@ export function AccountsSection({
   theme,
   compact,
   data,
+  previewPending,
+  previewError,
   values,
   saving,
   nowMs,
@@ -375,6 +409,8 @@ export function AccountsSection({
   theme: Theme;
   compact: boolean;
   data: RouterPreviewOutput | null | undefined;
+  previewPending: boolean;
+  previewError: string | null;
   values: SmartRouterConfig;
   saving: boolean;
   nowMs: number;
@@ -427,7 +463,7 @@ export function AccountsSection({
     const currentCtrl = values.providerControls[profile.id];
     const nextPaused = !(currentCtrl?.paused === true);
     const nextControls = { ...values.providerControls };
-    if (!nextPaused && !currentCtrl?.billingMode && !currentCtrl?.note) {
+    if (!nextPaused && (!currentCtrl?.billingMode || currentCtrl.billingMode === "auto") && !currentCtrl?.note) {
       delete nextControls[profile.id];
     } else {
       nextControls[profile.id] = {
@@ -495,26 +531,46 @@ export function AccountsSection({
       >
         <SettingsCard>
           {profiles.length === 0 ? (
-            <View style={{ paddingHorizontal: 16, paddingVertical: 14 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
-                正在读取本机引擎槽位…
-              </Text>
+            <View style={{ paddingHorizontal: 16, paddingVertical: 14, gap: 8 }}>
+              {previewError ? (
+                <Notice
+                  theme={theme}
+                  tone="warning"
+                  icon="TriangleAlert"
+                  action={
+                    <View style={{ flexDirection: "row" }}>
+                      <Button theme={theme} compact={compact} label="重试读取" onPress={onRefresh} />
+                    </View>
+                  }
+                >
+                  {`读取本机槽位失败：${previewError}`}
+                </Notice>
+              ) : previewPending ? (
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
+                  正在读取本机引擎槽位…
+                </Text>
+              ) : (
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
+                  未发现已注册的本机引擎槽位，可点右上角「添加槽位」新增隔离账号或 API。
+                </Text>
+              )}
             </View>
           ) : (
             profiles.map((profile, idx) => {
               const ctrl = values.providerControls[profile.id];
               const paused = ctrl?.paused === true;
+              const report = data?.usage.find((r) => r.sourceId === profile.id);
               const billing = resolveEffectiveBillingMode({
                 providerId: profile.id,
                 controlBillingMode: ctrl?.billingMode,
                 meta: profile,
+                reportBillingHint: report?.billingHint ?? null,
               });
               const cooldown = cooldownMap.get(profile.id);
-              const report = data?.usage.find((r) => r.sourceId === profile.id);
               const protectedFree =
                 values.policy.excludeFreePlans &&
                 isCodexFamily(profile.id, data?.providerProfiles) &&
-                billing !== "metered" &&
+                !profile.hasApiKeyEnv &&
                 Boolean(report && isProtectedPaidCreditsReport(report));
               const displayLabel = providerLabel(data?.providers, profile.id) || profile.label;
 
@@ -601,6 +657,7 @@ export function AccountsSection({
                           compact={false}
                           variant="ghost"
                           label="解除冷却"
+                          accessibilityLabel={`解除 ${displayLabel} 冷却`}
                           busy={busyId === profile.id}
                           onPress={() => void handleClearCooldown(profile.id)}
                         />
@@ -611,6 +668,7 @@ export function AccountsSection({
                           compact={false}
                           variant={paused ? "secondary" : "ghost"}
                           label={paused ? "恢复" : "停用"}
+                          accessibilityLabel={paused ? `恢复 ${displayLabel} 参与路由` : `临时停用 ${displayLabel}`}
                           disabled={saving}
                           onPress={() => void togglePaused(profile)}
                         />

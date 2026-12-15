@@ -11,7 +11,12 @@ import {
   ROUTE_FAILOVER_MESSAGE_PREFIX,
   hasPendingAskCard,
 } from "./route-metadata";
-import { isClaudeFamily, isCodexFamily } from "./provider-family";
+import {
+  isAntigravityFamily,
+  isClaudeFamily,
+  isCodexFamily,
+  type ProviderRuntimeMeta,
+} from "./provider-family";
 import {
   isAntigravityProvider,
   isPartnerModel,
@@ -428,16 +433,17 @@ export function selectApplicableWindows(
   provider: string,
   model: string | null | undefined,
   windows: readonly NormalizedUsageWindow[],
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null,
 ): NormalizedUsageWindow[] {
   if (windows.length === 0) return [];
 
-  if (isAntigravityProvider(provider)) {
+  if (isAntigravityProvider(provider) || isAntigravityFamily(provider, providerMeta)) {
     const targetPrefix = isPartnerModel(model) ? "3p-" : "gemini-";
     const matched = windows.filter((w) => w.id.toLowerCase().startsWith(targetPrefix));
     return matched.length > 0 ? matched : windows.slice();
   }
 
-  if (isClaudeFamily(provider)) {
+  if (isClaudeFamily(provider, providerMeta)) {
     const modelLower = (model ?? "").toLowerCase();
     const matched = windows.filter((w) => {
       const id = w.id.toLowerCase();
@@ -479,10 +485,12 @@ export function evaluateUsageReadiness(input: {
   model: string | null | undefined;
   reports: readonly NormalizedUsageReport[];
   nowMs: number;
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
 }): UsageReadiness {
-  const { provider, model, reports, nowMs } = input;
+  const { provider, model, reports, nowMs, providerMeta } = input;
 
-  const report = reports.find((r) => r.sourceId === provider);
+  const matching = reports.filter((r) => r.sourceId === provider);
+  const report = matching[0];
   if (!report || report.status !== "available") {
     return {
       status: "unverifiable",
@@ -490,7 +498,10 @@ export function evaluateUsageReadiness(input: {
     };
   }
 
-  if (isCodexFamily(provider) && isProtectedPaidCreditsReport(report)) {
+  if (
+    isCodexFamily(provider, providerMeta) &&
+    matching.some((r) => isProtectedPaidCreditsReport(r))
+  ) {
     return {
       status: "blocked",
       reason: "protected_credits",
@@ -498,7 +509,7 @@ export function evaluateUsageReadiness(input: {
     };
   }
 
-  const applicable = selectApplicableWindows(provider, model, report.windows);
+  const applicable = selectApplicableWindows(provider, model, report.windows, providerMeta);
   const measured = applicable
     .map((window) => ({ window, usedPct: resolveUsedPct(window) }))
     .filter((entry): entry is { window: NormalizedUsageWindow; usedPct: number } => entry.usedPct !== null);

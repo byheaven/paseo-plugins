@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveSafeFailoverMode } from "../shared/mode-mapping";
 import {
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  isDraftOverrideEligibleStatus,
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
@@ -575,6 +577,27 @@ describe("handleAgentCreateBefore", () => {
       });
       expect(preview.providerProfiles.map((p) => p.id)).toEqual(["codex-alt", "codex-api"]);
       expect(preview.codexFast?.fastOn).toBe(true);
+      expect(preview.codexFastByProvider["codex-alt"]?.fastOn).toBe(true);
+
+      // 4. Draft override rejects in_cooldown candidates, and safe failover preserves restrictive `plan` mode.
+      expect(isDraftOverrideEligibleStatus("in_cooldown")).toBe(false);
+      expect(
+        resolveSafeFailoverMode({
+          sourceModeId: "plan",
+          sourceProvider: "claude",
+          targetProvider: "codex-alt",
+          targetCandidateModeId: "full-access",
+          providerMeta,
+        }),
+      ).toEqual({ modeId: "auto", extraProviderOptions: { plan_mode: true } });
+      expect(
+        resolveSafeFailoverMode({
+          sourceModeId: "plan",
+          sourceProvider: "claude",
+          targetProvider: "pi",
+          targetCandidateModeId: "full-access",
+        }),
+      ).toBeNull();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

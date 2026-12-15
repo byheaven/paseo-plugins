@@ -8,19 +8,24 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { HostHealthSnapshot } from "../shared/cluster";
+import {
+  parseBusyProcessLines,
+  type ClusterStatusOutput,
+  type HostHealthSnapshot,
+} from "../shared/cluster";
 import { clusterStatusRpc } from "../shared/rpc";
 import type { ClusterHostRole, SmartRouterConfig } from "../shared/settings";
-import { splitList } from "./config-edit";
 import { HOST_ROLE_LABEL, HOST_ROLE_OPTIONS, clusterHostBadge } from "./format";
 import { Badge, Button, Field, Notice, TextField } from "./primitives";
 import { typeScale, type Theme } from "./theme";
 
 type Commit = (next: SmartRouterConfig, success?: string) => Promise<boolean>;
 
-export const CLUSTER_STATUS_QUERY_KEY = ["smart-router", "cluster-status"] as const;
+export function clusterStatusQueryKey(hostId: string) {
+  return ["smart-router", "cluster-status", hostId] as const;
+}
 
 const CPU_OPTIONS = [60, 70, 75, 80, 85, 90].map((v) => ({ value: String(v), label: `${v}%` }));
 const MEM_OPTIONS = [2, 3, 4, 6, 8].map((v) => ({ value: String(v), label: `${v} GiB` }));
@@ -47,7 +52,7 @@ function HostRow({
   if (typeof host.availableMemoryGiB === "number") {
     const total =
       typeof host.totalMemoryGiB === "number" ? `/${Math.round(host.totalMemoryGiB)}` : "";
-    metrics.push(`可用内存 ${host.availableMemoryGiB.toFixed(1)}${total} GiB`);
+    metrics.push(`可用内存约 ${host.availableMemoryGiB.toFixed(1)}${total} GiB`);
   }
   if (typeof host.freeDiskGiB === "number") metrics.push(`空闲磁盘 ${Math.round(host.freeDiskGiB)} GiB`);
   if (typeof host.runningAgents === "number") {
@@ -114,12 +119,14 @@ function HostRow({
 export function ClusterSection({
   theme,
   compact,
+  hostId,
   values,
   saving,
   commit,
 }: {
   theme: Theme;
   compact: boolean;
+  hostId: string;
   values: SmartRouterConfig;
   saving: boolean;
   commit: Commit;
@@ -129,9 +136,10 @@ export function ClusterSection({
   const toast = useToast();
   const fetchClusterStatus = useRpc(clusterStatusRpc);
   const queryClient = useQueryClient();
+  const queryKey = clusterStatusQueryKey(hostId);
 
   const query = useQuery({
-    queryKey: CLUSTER_STATUS_QUERY_KEY,
+    queryKey,
     queryFn: () => fetchClusterStatus({ refresh: false }),
     staleTime: 20_000,
     refetchOnWindowFocus: false,
@@ -139,19 +147,33 @@ export function ClusterSection({
 
   const [refreshing, setRefreshing] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
-  const [patternsText, setPatternsText] = useState(values.cluster.busyProcessPatterns.join(", "));
+  const [patternsText, setPatternsText] = useState(values.cluster.busyProcessPatterns.join("\n"));
   const [noteText, setNoteText] = useState(values.cluster.hostNote);
+  const [draftDirty, setDraftDirty] = useState(false);
+  const [patternError, setPatternError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setPatternsText(values.cluster.busyProcessPatterns.join(", "));
-    setNoteText(values.cluster.hostNote);
-  }, [values.cluster.busyProcessPatterns, values.cluster.hostNote]);
+  const toggleRulesOpen = () => {
+    setRulesOpen((wasOpen) => {
+      if (!wasOpen && !draftDirty) {
+        setPatternsText(values.cluster.busyProcessPatterns.join("\n"));
+        setNoteText(values.cluster.hostNote);
+        setPatternError(null);
+      }
+      return !wasOpen;
+    });
+  };
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
+      await queryClient.cancelQueries({ queryKey });
       const fresh = await fetchClusterStatus({ refresh: true });
-      queryClient.setQueryData(CLUSTER_STATUS_QUERY_KEY, fresh);
+      queryClient.setQueryData<ClusterStatusOutput>(queryKey, (prev) => {
+        if (prev && Date.parse(prev.generatedAt) > Date.parse(fresh.generatedAt)) {
+          return prev;
+        }
+        return fresh;
+      });
     } catch {
       toast.error("探测集群状态失败");
     } finally {
@@ -159,8 +181,16 @@ export function ClusterSection({
     }
   };
 
-  const updateCluster = (patch: Partial<SmartRouterConfig["cluster"]>, success?: string) =>
-    commit({ ...values, cluster: { ...values.cluster, ...patch } }, success);
+  const updateCluster = async (
+    patch: Partial<SmartRouterConfig["cluster"]>,
+    success?: string,
+  ): Promise<boolean> => {
+    const ok = await commit({ ...values, cluster: { ...values.cluster, ...patch } }, success);
+    if (ok) {
+      void queryClient.invalidateQueries({ queryKey });
+    }
+    return ok;
+  };
 
   const clusterData = query.data;
   const heavyRec = clusterData?.recommendations.heavyNonClaude ?? null;
@@ -172,6 +202,7 @@ export function ClusterSection({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="刷新集群负载"
+          accessibilityState={{ busy: refreshing, disabled: refreshing }}
           disabled={refreshing}
           hitSlop={8}
           onPress={() => void handleRefresh()}
@@ -219,8 +250,28 @@ export function ClusterSection({
             </View>
           ) : query.isError && !clusterData ? (
             <View style={{ paddingHorizontal: 16, paddingVertical: 14 }}>
+              <Notice
+                theme={theme}
+                tone="warning"
+                icon="TriangleAlert"
+                action={
+                  <View style={{ flexDirection: "row" }}>
+                    <Button
+                      theme={theme}
+                      compact={compact}
+                      label="重新探测"
+                      onPress={() => void handleRefresh()}
+                    />
+                  </View>
+                }
+              >
+                暂时无法获取集群负载，请重试探测。
+              </Notice>
+            </View>
+          ) : (clusterData?.hosts ?? []).length === 0 ? (
+            <View style={{ paddingHorizontal: 16, paddingVertical: 14 }}>
               <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
-                暂时无法获取集群负载，请点右上角重新探测。
+                当前未发现可用主机快照。
               </Text>
             </View>
           ) : (
@@ -239,7 +290,9 @@ export function ClusterSection({
         <SettingsCard>
           <Pressable
             accessibilityRole="button"
-            onPress={() => setRulesOpen((v) => !v)}
+            accessibilityLabel="展开或收起本机分流规则与繁忙进程守护"
+            accessibilityState={{ expanded: rulesOpen }}
+            onPress={toggleRulesOpen}
             style={({ pressed }) => ({
               flexDirection: "row",
               alignItems: "center",
@@ -328,24 +381,36 @@ export function ClusterSection({
               >
                 <Field
                   theme={theme}
-                  label="繁忙进程匹配正则（逗号或换行分隔）"
-                  hint="命中任一运行中进程命令行时标记本机为繁忙，新重型任务自动回落至其他可用主机"
+                  label="繁忙进程匹配正则（每行一条）"
+                  hint="按行分隔以保留正则量词（如 {1,3}）；命中任一进程命令行时标记本机繁忙并自动回落"
+                  error={patternError}
                 >
                   <TextField
                     theme={theme}
                     compact={compact}
+                    multiline
+                    minHeight={72}
                     monospace
+                    accessibilityLabel="繁忙进程匹配正则"
                     value={patternsText}
-                    onChangeText={setPatternsText}
-                    placeholder="例如 Runner\\.Worker, xcodebuild.*archive"
+                    onChangeText={(next) => {
+                      setPatternsText(next);
+                      setDraftDirty(true);
+                      setPatternError(null);
+                    }}
+                    placeholder={"Runner\\.Worker\nxcodebuild.*archive"}
                   />
                 </Field>
                 <Field theme={theme} label="本机说明（可选）">
                   <TextField
                     theme={theme}
                     compact={compact}
+                    accessibilityLabel="本机说明"
                     value={noteText}
-                    onChangeText={setNoteText}
+                    onChangeText={(next) => {
+                      setNoteText(next);
+                      setDraftDirty(true);
+                    }}
                     placeholder="例如：重型构建与模拟器节点"
                   />
                 </Field>
@@ -357,11 +422,22 @@ export function ClusterSection({
                     label="保存规则"
                     busy={saving}
                     onPress={() => {
-                      const busyProcessPatterns = splitList(patternsText).slice(0, 16);
+                      const { patterns, invalid } = parseBusyProcessLines(patternsText);
+                      if (invalid.length > 0) {
+                        setPatternError(`以下正则语法无效：${invalid.join(" / ")}`);
+                        return;
+                      }
                       void updateCluster(
-                        { busyProcessPatterns, hostNote: noteText.trim() },
+                        { busyProcessPatterns: patterns, hostNote: noteText.trim() },
                         "已保存本机分流规则",
-                      );
+                      ).then((ok) => {
+                        if (ok) {
+                          setPatternsText(patterns.join("\n"));
+                          setNoteText(noteText.trim());
+                          setDraftDirty(false);
+                          setPatternError(null);
+                        }
+                      });
                     }}
                   />
                 </View>

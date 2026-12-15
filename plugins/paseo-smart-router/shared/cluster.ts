@@ -64,18 +64,38 @@ export const clusterStatusOutputSchema = z.object({
 
 export type ClusterStatusOutput = z.output<typeof clusterStatusOutputSchema>;
 
+/** Split regex patterns strictly by newline so quantifiers containing commas (e.g. `{1,3}`) stay intact. */
+export function parseBusyProcessLines(raw: string): {
+  patterns: string[];
+  invalid: string[];
+} {
+  const patterns: string[] = [];
+  const invalid: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      new RegExp(trimmed, "i");
+      patterns.push(trimmed);
+    } catch {
+      invalid.push(trimmed);
+    }
+  }
+  return { patterns: patterns.slice(0, 16), invalid };
+}
+
 function hostSupportsRequirement(
   host: HostHealthSnapshot,
   requiredBaseFamily?: z.output<typeof providerBaseFamilySchema> | null,
   requiredProvider?: string | null,
 ): boolean {
   if (requiredProvider) {
-    if (host.availableProviders.length > 0 && !host.availableProviders.includes(requiredProvider)) {
+    if (!host.availableProviders.includes(requiredProvider)) {
       return false;
     }
   }
   if (requiredBaseFamily) {
-    if (host.availableFamilies.length > 0 && !host.availableFamilies.includes(requiredBaseFamily)) {
+    if (!host.availableFamilies.includes(requiredBaseFamily)) {
       return false;
     }
   }
@@ -116,10 +136,10 @@ export function recommendClusterHost(input: {
     if (!chosen) {
       return {
         workload,
-        recommendedServerId: selfHost?.serverId ?? null,
-        recommendedLabel: selfHost?.label ?? null,
-        fallbackToSelf: true,
-        reason: "未检测到支持 Claude 的在线主机，保持在当前主机处理",
+        recommendedServerId: null,
+        recommendedLabel: null,
+        fallbackToSelf: false,
+        reason: "未检测到支持 Claude 的在线主机",
       };
     }
     return {
@@ -160,6 +180,16 @@ export function recommendClusterHost(input: {
         reason: `当前主机负载偏高，轻量任务可分流至空闲主机 ${readyPeer.label}`,
       };
     }
+    const hasHardRequirement = Boolean(requiredBaseFamily || requiredProvider);
+    if (hasHardRequirement) {
+      return {
+        workload,
+        recommendedServerId: null,
+        recommendedLabel: null,
+        fallbackToSelf: false,
+        reason: `当前无在线主机满足引擎要求（${requiredProvider ?? requiredBaseFamily}）`,
+      };
+    }
     return {
       workload,
       recommendedServerId: selfHost?.serverId ?? null,
@@ -179,16 +209,18 @@ export function recommendClusterHost(input: {
     const target = readyCompute[0]!;
     const memText =
       typeof target.availableMemoryGiB === "number"
-        ? `可用内存 ${target.availableMemoryGiB.toFixed(1)} GiB`
+        ? `可用内存约 ${target.availableMemoryGiB.toFixed(1)} GiB`
         : "状态空闲";
     const agentsText =
       typeof target.runningAgents === "number" ? `，运行中 ${target.runningAgents} 任务` : "";
+    const telemetryNote =
+      target.telemetrySource === "smart_router_rpc" ? "，无繁忙进程冲突" : "";
     return {
       workload,
       recommendedServerId: target.serverId,
       recommendedLabel: target.label,
       fallbackToSelf: target.isSelf,
-      reason: `优先分流至算力节点 ${target.label}（${memText}${agentsText}，无 CI 冲突）`,
+      reason: `优先分流至算力节点 ${target.label}（${memText}${agentsText}${telemetryNote}）`,
     };
   }
 
@@ -224,6 +256,28 @@ export function recommendClusterHost(input: {
       reason: busyNote
         ? `${busyNote}，自动回落至 ${selfHost.label}`
         : `当前仅 ${selfHost.label} 可用，留在本机执行`,
+    };
+  }
+
+  if (requiredBaseFamily || requiredProvider) {
+    const matchingOnline = eligible[0] ?? null;
+    if (!matchingOnline) {
+      return {
+        workload,
+        recommendedServerId: null,
+        recommendedLabel: null,
+        fallbackToSelf: false,
+        reason: `当前无在线主机满足引擎要求（${requiredProvider ?? requiredBaseFamily}）`,
+      };
+    }
+    return {
+      workload,
+      recommendedServerId: matchingOnline.serverId,
+      recommendedLabel: matchingOnline.label,
+      fallbackToSelf: matchingOnline.isSelf,
+      reason: busyNote
+        ? `${busyNote}，改由支持所需引擎的 ${matchingOnline.label} 执行`
+        : `使用支持所需引擎的主机 ${matchingOnline.label}`,
     };
   }
 

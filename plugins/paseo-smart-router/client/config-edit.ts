@@ -3,6 +3,7 @@ import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   botMatchRuleSchema,
   normalizeRouteId,
+  parseSmartRouterConfig,
   smartRouteConfigSchema,
   smartRouterSettingsSchema,
   type BotMatchRule,
@@ -244,7 +245,8 @@ export function sameValue(a: unknown, b: unknown): boolean {
 }
 
 export function exportConfigJson(config: SmartRouterConfig): string {
-  return `${JSON.stringify(config, null, 2)}\n`;
+  // Re-sanitize through parseSmartRouterConfig so disallowed providerOptions keys can never be exported.
+  return `${JSON.stringify(parseSmartRouterConfig(config), null, 2)}\n`;
 }
 
 const SECTION_LABEL: Record<keyof SmartRouterConfig, string> = {

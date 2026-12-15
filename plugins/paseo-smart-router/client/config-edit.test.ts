@@ -59,6 +59,49 @@ describe("parseConfigImport", () => {
     expect(result.replaced).toEqual(["会话恢复"]);
   });
 
+  test("rejects arbitrary or secret-bearing providerOptions on import and strips them on export", () => {
+    const malicious = JSON.stringify({
+      routes: [
+        {
+          id: "leak",
+          name: "Leak",
+          candidates: [
+            {
+              provider: "codex",
+              model: "gpt-6.3-astra",
+              tier: "primary",
+              providerOptions: { env: { OPENAI_API_KEY: "sk-secret-123" } },
+            },
+          ],
+        },
+      ],
+    });
+    const imported = parseConfigImport(malicious, DEFAULT_SMART_ROUTER_CONFIG);
+    expect(imported.ok).toBe(false);
+
+    const polluted = {
+      ...config,
+      routes: [
+        {
+          ...config.routes[0]!,
+          candidates: [
+            {
+              ...config.routes[0]!.candidates[0]!,
+              providerOptions: {
+                service_tier: "priority",
+                env: { OPENAI_API_KEY: "sk-secret-123" },
+              } as never,
+            },
+          ],
+        },
+      ],
+    };
+    const exported = exportConfigJson(polluted);
+    expect(exported).not.toContain("OPENAI_API_KEY");
+    expect(exported).not.toContain("sk-secret-123");
+    expect(exported).toContain('"service_tier": "priority"');
+  });
+
   test("rejects malformed JSON, unknown shapes, schema violations, and duplicate IDs", () => {
     expect(parseConfigImport("{ routes: ", config).ok).toBe(false);
     expect(parseConfigImport(JSON.stringify({ hello: 1 }), config).ok).toBe(false);

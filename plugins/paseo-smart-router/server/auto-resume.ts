@@ -42,7 +42,12 @@ import {
   parseLastErrorMetadata,
   parseRouteProvenance,
 } from "../shared/route-metadata";
-import { isCodexFamily, resolveProviderBaseFamily } from "../shared/provider-family";
+import { resolveSafeFailoverMode } from "../shared/mode-mapping";
+import {
+  isCodexFamily,
+  resolveProviderBaseFamily,
+  sanitizeCooldownReason,
+} from "../shared/provider-family";
 import { resolveSmartRoute } from "../shared/routing-engine";
 import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
@@ -636,30 +641,43 @@ export class AutoResumeCoordinator {
 
     const hostProviders = this.deps?.usageCache
       ? await this.deps.usageCache.getHostProviders(params.paseo)
-      : { availableProviders: new Set<string>(), disabledProviders: new Set<string>(), catalog: [] };
-    const [providerMeta, prevFastOn, prevFastOnByProvider, cooldowns] = await Promise.all([
-      this.deps?.usageCache ? this.deps.usageCache.getProviderMeta() : Promise.resolve([]),
-      this.deps?.usageCache ? this.deps.usageCache.getCodexFastPrevState() : Promise.resolve(undefined),
-      this.deps?.usageCache
-        ? this.deps.usageCache.getCodexFastPrevStateByProvider()
-        : Promise.resolve({}),
-      this.deps?.cooldownStore
-        ? this.deps.cooldownStore.listActive(params.nowMs)
-        : Promise.resolve([]),
-    ]);
+      : {
+          availableProviders: new Set<string>(),
+          disabledProviders: new Set<string>(),
+          catalog: [],
+          snapshotLoaded: false,
+        };
+    const [providerMeta, prevFastOn, prevFastOnByProvider, knownProtectedProviders, cooldowns] =
+      await Promise.all([
+        this.deps?.usageCache ? this.deps.usageCache.getProviderMeta() : Promise.resolve([]),
+        this.deps?.usageCache
+          ? this.deps.usageCache.getCodexFastPrevState()
+          : Promise.resolve(undefined),
+        this.deps?.usageCache
+          ? this.deps.usageCache.getCodexFastPrevStateByProvider()
+          : Promise.resolve({}),
+        this.deps?.usageCache
+          ? this.deps.usageCache.getKnownProtectedProviders()
+          : Promise.resolve(new Set<string>()),
+        this.deps?.cooldownStore
+          ? this.deps.cooldownStore.listActive(params.nowMs)
+          : Promise.resolve([]),
+      ]);
 
     const sourceFamily = resolveProviderBaseFamily(params.snapshot.provider, providerMeta);
     const resolved = resolveSmartRoute({
       route,
       policy: config.policy,
       reports: params.reports,
-      availableProviders:
-        hostProviders.availableProviders.size > 0 ? hostProviders.availableProviders : null,
+      availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
       disabledProviders: hostProviders.disabledProviders,
       providerControls: config.providerControls,
       providerMeta,
+      providerMetaUnavailable: this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false,
+      knownProtectedProviders,
       cooldowns,
       preferSameFamily: sourceFamily !== "other" ? sourceFamily : null,
+      forbidMetered: true,
       nowMs: params.nowMs,
       codexFastPrevState: prevFastOn,
       codexFastPrevStateByProvider: prevFastOnByProvider,
@@ -670,15 +688,40 @@ export class AutoResumeCoordinator {
     if (!resolved.ok) return { switched: false };
 
     const { winner } = resolved;
+
+    // Preserve the source session's permission intent so mid-session failover can NEVER
+    // escalate a restrictive (`plan` / `default` / `accept-edits`) session to `full-access`.
+    const currentModeId =
+      (params.snapshot as { currentModeId?: string | null }).currentModeId ??
+      routeMeta.modeId ??
+      null;
+    const targetCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
+    const safeMode = resolveSafeFailoverMode({
+      sourceModeId: currentModeId,
+      sourceProvider: params.snapshot.provider,
+      targetProvider: winner.provider,
+      targetCandidateModeId: winner.modeId,
+      targetProviderModes: targetCatalog?.modes,
+      providerMeta,
+    });
+    if (!safeMode) {
+      return { switched: false };
+    }
+    const mergedOptions: Record<string, unknown> = {
+      ...winner.providerOptions,
+      ...(safeMode.extraProviderOptions ?? {}),
+    };
+
     const nowIso = new Date(params.nowMs).toISOString();
     const messageId = `${ROUTE_FAILOVER_MESSAGE_PREFIX}${params.nowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
+    const safeReason = sanitizeCooldownReason(params.reasonText);
     const prompt = buildRouteFailoverPrompt({
       routeName: route.name,
       fromProvider: params.snapshot.provider,
       fromModel: params.model,
       toProvider: winner.provider,
       toModel: winner.model,
-      reason: params.reasonText.slice(0, 180),
+      reason: safeReason,
     });
 
     try {
@@ -686,10 +729,9 @@ export class AutoResumeCoordinator {
         agentId: params.snapshot.id,
         provider: winner.provider,
         model: winner.model,
-        modeId: winner.modeId,
+        modeId: safeMode.modeId ?? null,
         thinkingOptionId: winner.thinkingOptionId,
-        providerOptions:
-          Object.keys(winner.providerOptions).length > 0 ? winner.providerOptions : null,
+        providerOptions: Object.keys(mergedOptions).length > 0 ? mergedOptions : null,
         text: prompt,
         messageId,
       });
@@ -950,11 +992,15 @@ export class AutoResumeCoordinator {
       };
       if (!(await stillStopped())) return { handled: true };
 
+      const providerMeta = this.deps?.usageCache
+        ? await this.deps.usageCache.getProviderMeta().catch(() => [])
+        : [];
       const readiness = evaluateUsageReadiness({
         provider: snapshot.provider,
         model,
         reports,
         nowMs,
+        providerMeta,
       });
 
       if (readiness.status === "blocked") {
@@ -989,10 +1035,11 @@ export class AutoResumeCoordinator {
           .setCooldown({
             provider: snapshot.provider,
             untilMs,
-            reason:
+            reason: sanitizeCooldownReason(
               readiness.status === "exhausted"
                 ? `${readiness.windowLabel} 已用满`
-                : detected.message.slice(0, 140),
+                : detected.message,
+            ),
             nowMs,
           })
           .catch(() => {});
@@ -1245,6 +1292,32 @@ export class AutoResumeCoordinator {
             return;
           }
 
+          const config = this.getConfig();
+          if (config.providerControls[snapshot.provider]?.paused) {
+            await this.retire(handle, snapshot, job);
+            return;
+          }
+          const activeCooldowns = this.deps?.cooldownStore
+            ? await this.deps.cooldownStore.listActive(nowMs).catch(() => [])
+            : [];
+          const activeCooldown = activeCooldowns.find((c) => c.provider === snapshot.provider);
+          if (activeCooldown) {
+            const untilMs = Date.parse(activeCooldown.untilIso);
+            if (Number.isFinite(untilMs) && untilMs > nowMs) {
+              const deferred: AutoResumeState = {
+                ...job,
+                dueAt: new Date(untilMs).toISOString(),
+                status: "waiting",
+                statusNote: `账号 ${snapshot.provider} 仍在冷却中，顺延至冷却结束后复查`,
+              };
+              await handle.setMetadata({
+                [AUTO_RESUME_METADATA_KEY]: deferred as unknown as JsonValue,
+              });
+              await this.track(snapshot, deferred);
+              return;
+            }
+          }
+
           if (cachedReports === null) {
             cachedReports = await this.runProbe(paseo, true);
           }
@@ -1264,11 +1337,15 @@ export class AutoResumeCoordinator {
           };
           if (!(await dispatchable())) return;
           const model = agentModel(snapshot);
+          const providerMeta = this.deps?.usageCache
+            ? await this.deps.usageCache.getProviderMeta().catch(() => [])
+            : [];
           const readiness = evaluateUsageReadiness({
             provider: snapshot.provider,
             model,
             reports: cachedReports,
             nowMs,
+            providerMeta,
           });
 
           if (readiness.status === "blocked") {

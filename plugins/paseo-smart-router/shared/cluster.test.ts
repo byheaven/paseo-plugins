@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { recommendClusterHost, type HostHealthSnapshot } from "./cluster";
+import {
+  parseBusyProcessLines,
+  recommendClusterHost,
+  type HostHealthSnapshot,
+} from "./cluster";
 
 function makeHost(overrides: Partial<HostHealthSnapshot>): HostHealthSnapshot {
   return {
@@ -141,5 +145,36 @@ describe("recommendClusterHost", () => {
     });
 
     expect(rec.recommendedServerId).toBe("srv_interactive");
+  });
+
+  test("returns null when no online host has required family or capabilities are empty", () => {
+    const emptyHost = makeHost({
+      serverId: "srv_empty",
+      label: "Empty Host",
+      isSelf: true,
+      availableProviders: [],
+      availableFamilies: [],
+    });
+
+    const claudeRec = recommendClusterHost({
+      hosts: [emptyHost, computePeer],
+      selfServerId: emptyHost.serverId,
+      workload: "claude_only",
+    });
+    expect(claudeRec.recommendedServerId).toBeNull();
+
+    const codexRec = recommendClusterHost({
+      hosts: [emptyHost],
+      selfServerId: emptyHost.serverId,
+      workload: "heavy_non_claude",
+      requiredBaseFamily: "codex",
+    });
+    expect(codexRec.recommendedServerId).toBeNull();
+  });
+
+  test("parseBusyProcessLines preserves regex quantifiers with commas and flags invalid regexes", () => {
+    const parsed = parseBusyProcessLines("build[0-9]{1,3}\nRunner\\.Worker\n[broken");
+    expect(parsed.patterns).toEqual(["build[0-9]{1,3}", "Runner\\.Worker"]);
+    expect(parsed.invalid).toEqual(["[broken"]);
   });
 });

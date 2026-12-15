@@ -1,8 +1,10 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import {
   providerCooldownEntrySchema,
+  sanitizeCooldownReason,
   type ProviderCooldownEntry,
 } from "../shared/provider-family";
 import { resolvePluginDataDir } from "./paths";
@@ -15,6 +17,7 @@ const cooldownFileSchema = z.object({
 export class CooldownStore {
   private readonly filePath: string;
   private loaded = false;
+  private loadPromise: Promise<void> | null = null;
   private entries = new Map<string, ProviderCooldownEntry>();
   private readonly listeners = new Set<() => void>();
 
@@ -52,17 +55,49 @@ export class CooldownStore {
 
   async ensureLoaded(nowMs = Date.now()): Promise<void> {
     if (this.loaded) return;
-    this.loaded = true;
-    try {
-      const raw = await readFile(this.filePath, "utf8");
-      const parsed = cooldownFileSchema.safeParse(JSON.parse(raw));
-      if (parsed.success) {
-        for (const entry of parsed.data.entries) {
-          this.entries.set(entry.provider, entry);
+    if (this.loadPromise) {
+      await this.loadPromise;
+      return;
+    }
+
+    const run = (async () => {
+      let dirty = false;
+      try {
+        const raw = await readFile(this.filePath, "utf8");
+        const parsed = cooldownFileSchema.safeParse(JSON.parse(raw));
+        if (parsed.success) {
+          for (const entry of parsed.data.entries) {
+            const safeReason = sanitizeCooldownReason(entry.reason);
+            if (safeReason !== entry.reason) dirty = true;
+            this.entries.set(entry.provider, {
+              ...entry,
+              reason: safeReason,
+            });
+          }
+          if (this.pruneExpired(nowMs)) dirty = true;
         }
-        this.pruneExpired(nowMs);
+        this.loaded = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code === "ENOENT") {
+          this.loaded = true;
+        } else {
+          console.warn("[smart-router:cooldown] failed to read cooldown file", err);
+          this.loaded = true;
+        }
       }
-    } catch {
+      if (dirty) {
+        void this.persist().catch(() => {});
+      }
+    })();
+
+    this.loadPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.loadPromise === run) {
+        this.loadPromise = null;
+      }
     }
   }
 
@@ -73,9 +108,21 @@ export class CooldownStore {
     };
     const dir = dirname(this.filePath);
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-    await rename(tmp, this.filePath);
+    const tmp = `${this.filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    let handle: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      handle = await open(tmp, "wx", 0o600);
+      await handle.writeFile(`${JSON.stringify(payload, null, 2)}\n`, "utf8");
+      await handle.close();
+      handle = null;
+      await rename(tmp, this.filePath);
+    } catch (err) {
+      if (handle) {
+        await handle.close().catch(() => {});
+      }
+      await rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   peekActive(nowMs = Date.now()): ProviderCooldownEntry[] {
@@ -106,7 +153,7 @@ export class CooldownStore {
     const entry: ProviderCooldownEntry = {
       provider: params.provider,
       untilIso: new Date(params.untilMs).toISOString(),
-      reason: params.reason.slice(0, 240),
+      reason: sanitizeCooldownReason(params.reason),
       setAt: new Date(nowMs).toISOString(),
     };
     this.entries.set(params.provider, entry);
