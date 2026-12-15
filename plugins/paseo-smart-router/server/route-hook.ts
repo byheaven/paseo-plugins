@@ -471,6 +471,7 @@ export async function handleAgentCreateBefore(
 export async function buildRouterPreview(params: {
   paseo: Paseo;
   config: SmartRouterConfig;
+  getConfig?: () => SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
   decisionLog: DecisionLogStore;
   cooldownStore?: CooldownStore;
@@ -481,19 +482,22 @@ export async function buildRouterPreview(params: {
   accountLogin?: {
     getActiveLoginStatus(providerId: string): "starting" | "awaiting_user" | "verifying" | null;
     getLatestRefreshState(providerId: string): AccountRefreshState | null;
+    getLatestRefreshStateUpdatedAt?(providerId: string): number | null;
+    clearProviderRefreshState?(providerId: string): void;
   };
   stateEpoch?: { instanceId: string; currentEpoch: () => number };
   recentlyReattachedIds?: ReadonlySet<string>;
   discoverRetainedDirs?: () => Promise<RetainedAccountDir[]>;
 }): Promise<RouterPreviewOutput> {
-  const resolveDisabledFamilies = (): ProviderBaseFamily[] => [
+  const resolveDisabledFamilies = (activeConfig: SmartRouterConfig): ProviderBaseFamily[] => [
     ...(params.getAuthoritativeDisabledFamilies
       ? params.getAuthoritativeDisabledFamilies()
-      : params.authoritativeDisabledFamilies ?? params.config.cluster.disabledFamilies),
+      : params.authoritativeDisabledFamilies ?? activeConfig.cluster.disabledFamilies),
   ];
 
   const gatherOnce = async (forceUsage: boolean) => {
     const startEpoch = params.stateEpoch?.currentEpoch();
+    const activeConfig = params.getConfig ? params.getConfig() : params.config;
     const nowMs = params.now ? params.now() : Date.now();
     const [
       reports,
@@ -520,10 +524,11 @@ export async function buildRouterPreview(params: {
     // accountLabel merge against freshly probed reports rather than pre-login cached reports.
     const providerMeta = await params.usageCache.getProviderMeta(forceUsage);
     const endEpoch = params.stateEpoch?.currentEpoch();
-    const effectiveDisabledFamilies = resolveDisabledFamilies();
+    const effectiveDisabledFamilies = resolveDisabledFamilies(activeConfig);
     return {
       startEpoch,
       endEpoch,
+      activeConfig,
       nowMs,
       reports,
       hostProviders,
@@ -539,7 +544,8 @@ export async function buildRouterPreview(params: {
   };
 
   let snap = await gatherOnce(params.refreshUsage === true);
-  // Bounded single retry when a real mutation landed mid-read so preview never stamps a fresh epoch onto mixed state.
+  // Bounded single retry when a real mutation landed mid-read so live preview re-reads current
+  // config together with matching epoch instead of stamping a new epoch onto stale routes (H8).
   if (
     params.stateEpoch &&
     snap.startEpoch !== undefined &&
@@ -551,6 +557,7 @@ export async function buildRouterPreview(params: {
 
   const {
     startEpoch,
+    activeConfig,
     nowMs,
     reports,
     hostProviders,
@@ -564,17 +571,47 @@ export async function buildRouterPreview(params: {
     effectiveDisabledFamilies,
   } = snap;
 
+  // Clear stale post-login refresh degradation once a subsequent verified refresh returns valid
+  // finite quota windows (guarding against stale pre-login cache entries via timestamp).
+  if (params.accountLogin?.clearProviderRefreshState) {
+    const metaById = new Map(providerMeta.map((m) => [m.id, m]));
+    const usageFetchedAtIso = params.usageCache.getLastFetchedAtIso();
+    const usageFetchedAtMs = usageFetchedAtIso ? Date.parse(usageFetchedAtIso) : Number.NaN;
+    for (const r of reports) {
+      if (r.status !== "available") continue;
+      const meta = metaById.get(r.sourceId);
+      if (meta && meta.authStatus !== "authenticated") continue;
+      const hasFiniteWindow = r.windows.some(
+        (w) =>
+          (typeof w.usedPct === "number" && Number.isFinite(w.usedPct)) ||
+          (typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)),
+      );
+      if (!hasFiniteWindow) continue;
+      const latest = params.accountLogin.getLatestRefreshState(r.sourceId);
+      if (latest !== "timed_out" && latest !== "failed") continue;
+      const degradedAtMs = params.accountLogin.getLatestRefreshStateUpdatedAt?.(r.sourceId) ?? null;
+      if (
+        degradedAtMs !== null &&
+        params.refreshUsage !== true &&
+        (!Number.isFinite(usageFetchedAtMs) || usageFetchedAtMs < degradedAtMs)
+      ) {
+        continue;
+      }
+      params.accountLogin.clearProviderRefreshState(r.sourceId);
+    }
+  }
+
   const availableSet = hostProviders.snapshotLoaded ? hostProviders.availableProviders : null;
 
-  const routes: RoutePreview[] = params.config.routes.map((route) => {
+  const routes: RoutePreview[] = activeConfig.routes.map((route) => {
     const resolved = resolveSmartRoute({
       route,
-      policy: params.config.policy,
+      policy: activeConfig.policy,
       reports,
       availableProviders: availableSet,
       disabledProviders: hostProviders.disabledProviders,
       disabledFamilies: effectiveDisabledFamilies,
-      providerControls: params.config.providerControls,
+      providerControls: activeConfig.providerControls,
       providerMeta,
       providerMetaUnavailable: params.usageCache.peekProviderMetaUnavailable(),
       knownProtectedProviders,
@@ -651,15 +688,15 @@ export async function buildRouterPreview(params: {
       if (!isCodexFamily(r.sourceId, metaMap)) return false;
       if (isFamilyDisabled("codex", effectiveDisabledFamilies)) return false;
       if (hostProviders.disabledProviders.has(r.sourceId)) return false;
-      if (params.config.providerControls[r.sourceId]?.paused) return false;
+      if (activeConfig.providerControls[r.sourceId]?.paused) return false;
       const billing = resolveEffectiveBillingMode({
         providerId: r.sourceId,
-        controlBillingMode: params.config.providerControls[r.sourceId]?.billingMode,
+        controlBillingMode: activeConfig.providerControls[r.sourceId]?.billingMode,
         meta: metaMap.get(r.sourceId) ?? null,
         reportBillingHint: r.billingHint ?? null,
       });
       if (billing === "metered") return false;
-      if (params.config.policy.excludeFreePlans && isProtectedPaidCreditsReport(r)) return false;
+      if (activeConfig.policy.excludeFreePlans && isProtectedPaidCreditsReport(r)) return false;
       return true;
     })
     .sort((a, b) => (a.sourceId === "codex" ? -1 : b.sourceId === "codex" ? 1 : 0));
@@ -671,7 +708,7 @@ export async function buildRouterPreview(params: {
       ? prevFastOnByProvider[r.sourceId]
       : prevFastOn;
     const d = evaluateCodexFastDecision({
-      policy: params.config.policy.codexFast,
+      policy: activeConfig.policy.codexFast,
       report: r,
       nowMs,
       prevFastOn: providerPrevFast,

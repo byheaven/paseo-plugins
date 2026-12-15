@@ -471,7 +471,7 @@ export function AccountLoginModal({
                       ? session.refreshState === "refreshing"
                         ? "凭据已核验，正在同步账号状态与实时配额…"
                         : "正在核验隔离凭据与账号信息…"
-                      : "正在等待浏览器授权完成（自动监听，无需手动刷新）"}
+                      : "等待浏览器授权，无需刷新"}
                   </Text>
                 </View>
               ) : null}

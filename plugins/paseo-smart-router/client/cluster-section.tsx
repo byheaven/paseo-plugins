@@ -7,7 +7,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   parseBusyProcessLines,
@@ -25,9 +25,9 @@ import {
 } from "./format";
 import { Badge, Button, Field, Notice, TextField } from "./primitives";
 import {
+  acceptHostSnapshot,
   clusterStatusQueryKey,
   invalidateSmartRouterCaches,
-  shouldAcceptFreshSnapshot,
 } from "./state-sync";
 import { typeScale, type Theme } from "./theme";
 
@@ -50,30 +50,43 @@ export function useClusterStatusController(hostId: string) {
   const toast = useToast();
   const fetchClusterStatus = useRpc(clusterStatusRpc);
   const queryClient = useQueryClient();
-  const queryKey = clusterStatusQueryKey(hostId);
+  const queryKey = useMemo(() => clusterStatusQueryKey(hostId), [hostId]);
   const [refreshing, setRefreshing] = useState(false);
+  const refreshSeqRef = useRef(0);
+  const hostIdRef = useRef(hostId);
+  hostIdRef.current = hostId;
 
   const query = useQuery({
     queryKey,
-    queryFn: () => fetchClusterStatus({ refresh: false }),
+    queryFn: async () => {
+      const fresh = await fetchClusterStatus({ refresh: false });
+      const prev = queryClient.getQueryData<ClusterStatusOutput>(queryKey);
+      return acceptHostSnapshot(queryClient, hostId, prev, fresh);
+    },
     staleTime: 20_000,
     refetchOnWindowFocus: false,
   });
 
   const refresh = useCallback(async () => {
+    const targetHostId = hostIdRef.current;
+    const targetKey = clusterStatusQueryKey(targetHostId);
+    const seq = ++refreshSeqRef.current;
     setRefreshing(true);
     try {
-      await queryClient.cancelQueries({ queryKey });
+      await queryClient.cancelQueries({ queryKey: targetKey });
       const fresh = await fetchClusterStatus({ refresh: true });
-      queryClient.setQueryData<ClusterStatusOutput>(queryKey, (prev) =>
-        shouldAcceptFreshSnapshot(prev, fresh) ? fresh : prev!,
+      if (seq !== refreshSeqRef.current || hostIdRef.current !== targetHostId) return;
+      queryClient.setQueryData<ClusterStatusOutput>(targetKey, (prev) =>
+        acceptHostSnapshot(queryClient, targetHostId, prev, fresh),
       );
     } catch {
-      toast.error("探测集群状态失败");
+      if (seq === refreshSeqRef.current && hostIdRef.current === targetHostId) {
+        toast.error("探测集群状态失败");
+      }
     } finally {
-      setRefreshing(false);
+      if (seq === refreshSeqRef.current) setRefreshing(false);
     }
-  }, [fetchClusterStatus, queryClient, queryKey, toast]);
+  }, [fetchClusterStatus, queryClient, toast]);
 
   return { query, refreshing, refresh };
 }

@@ -551,7 +551,10 @@ export class AccountLoginManager {
   private readonly latestStartSeqByProvider = new Map<string, number>();
   private readonly providerInstanceGen = new Map<string, number>();
   private readonly mutatingProviders = new Set<string>();
-  private readonly latestRefreshStateByProvider = new Map<string, AccountRefreshState>();
+  private readonly latestRefreshStateByProvider = new Map<
+    string,
+    { state: AccountRefreshState; updatedAtMs: number }
+  >();
   private readonly reapingChildren = new Map<ChildProcess, ReturnType<typeof setTimeout>>();
   private startSeqCounter = 0;
   private readonly loginTtlMs: number;
@@ -611,7 +614,11 @@ export class AccountLoginManager {
   }
 
   getLatestRefreshState(providerId: string): AccountRefreshState | null {
-    return this.latestRefreshStateByProvider.get(providerId) ?? null;
+    return this.latestRefreshStateByProvider.get(providerId)?.state ?? null;
+  }
+
+  getLatestRefreshStateUpdatedAt(providerId: string): number | null {
+    return this.latestRefreshStateByProvider.get(providerId)?.updatedAtMs ?? null;
   }
 
   clearProviderRefreshState(providerId: string): void {
@@ -738,7 +745,10 @@ export class AccountLoginManager {
 
     if (this.currentProviderGen(rec.providerId) === rec.providerInstanceGen) {
       if (status === "succeeded") {
-        this.latestRefreshStateByProvider.set(rec.providerId, rec.refreshState);
+        this.latestRefreshStateByProvider.set(rec.providerId, {
+          state: rec.refreshState,
+          updatedAtMs: this.now(),
+        });
         this.onLifecycleEvent?.(
           rec.refreshState === "timed_out" || rec.refreshState === "failed"
             ? "login_refresh_degraded"
@@ -788,6 +798,9 @@ export class AccountLoginManager {
     }
 
     const homeKey = await resolveCanonicalPathKey(target.isolatedHome);
+    if (isFamilyDisabled(target.family, this.getDisabledFamilies?.())) {
+      throw new Error(`本机策略已禁用 ${target.family} 引擎族，禁止发起登录。`);
+    }
     if (
       this.disposed ||
       this.mutatingProviders.has(providerId) ||
@@ -953,7 +966,10 @@ export class AccountLoginManager {
           rec.accountLabel = verified.accountLabel;
           rec.refreshState = "refreshing";
           rec.message = "凭据已核验，正在刷新配额与路由状态…";
-          this.latestRefreshStateByProvider.set(rec.providerId, "refreshing");
+          this.latestRefreshStateByProvider.set(rec.providerId, {
+            state: "refreshing",
+            updatedAtMs: this.now(),
+          });
           this.onLifecycleEvent?.("login_verified", target.providerId);
 
           let finalRefreshState: AccountRefreshState = "auth_only";
@@ -1045,7 +1061,10 @@ export class AccountLoginManager {
                       rec.refreshState = nextState;
                       rec.message = formatPostLoginSuccessMessage(rec.accountLabel, nextState);
                     }
-                    this.latestRefreshStateByProvider.set(rec.providerId, nextState);
+                    this.latestRefreshStateByProvider.set(rec.providerId, {
+                      state: nextState,
+                      updatedAtMs: this.now(),
+                    });
                     this.onLifecycleEvent?.(
                       nextState === "failed" ? "login_refresh_degraded" : "login_refresh_completed",
                       rec.providerId,
@@ -1062,7 +1081,10 @@ export class AccountLoginManager {
                       rec.refreshState = "failed";
                       rec.message = formatPostLoginSuccessMessage(rec.accountLabel, "failed");
                     }
-                    this.latestRefreshStateByProvider.set(rec.providerId, "failed");
+                    this.latestRefreshStateByProvider.set(rec.providerId, {
+                      state: "failed",
+                      updatedAtMs: this.now(),
+                    });
                     this.onLifecycleEvent?.("login_refresh_degraded", rec.providerId);
                   },
                 );

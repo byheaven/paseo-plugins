@@ -5,12 +5,13 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { ClusterStatusOutput, HostHealthSnapshot } from "../shared/cluster";
 import { clusterStatusRpc } from "../shared/rpc";
 import { clusterStatusQueryKey } from "./cluster-section";
 import { clusterHostBadge } from "./format";
+import { AccountStateSyncBridge, acceptHostSnapshot } from "./state-sync";
 import { tint, toneColor, typeScale } from "./theme";
 
 function formatCompactHostStatus(host: HostHealthSnapshot): string {
@@ -35,23 +36,33 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
   const newWorkspace = useNewWorkspace();
   const fetchClusterStatus = useRpc(clusterStatusRpc);
   const queryClient = useQueryClient();
-  const queryKey = clusterStatusQueryKey(newWorkspace.host.id);
+  const hostId = newWorkspace.host.id;
+  const queryKey = clusterStatusQueryKey(hostId);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const refreshSeqRef = useRef(0);
+  const hostIdRef = useRef(hostId);
+  hostIdRef.current = hostId;
 
   const query = useQuery({
     queryKey,
-    queryFn: () => fetchClusterStatus({ refresh: false }),
+    queryFn: async () => {
+      const fresh = await fetchClusterStatus({ refresh: false });
+      const prev = queryClient.getQueryData<ClusterStatusOutput>(queryKey);
+      return acceptHostSnapshot(queryClient, hostId, prev, fresh);
+    },
     staleTime: 20_000,
     refetchOnWindowFocus: false,
   });
 
   const data = query.data;
-  if (!data || data.hosts.length === 0) return null;
+  if (!data || data.hosts.length === 0) {
+    return <AccountStateSyncBridge hostId={hostId} />;
+  }
 
   // Stay completely silent for single-host users when the local host is ready.
   if (data.hosts.length === 1 && data.hosts[0]?.state === "ready") {
-    return null;
+    return <AccountStateSyncBridge hostId={hostId} />;
   }
 
   const selectedHost = data.hosts.find((h) => h.serverId === newWorkspace.host.id) ?? null;
@@ -96,26 +107,31 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
   }
 
   const handleRefresh = async () => {
+    const targetHostId = hostIdRef.current;
+    const targetKey = clusterStatusQueryKey(targetHostId);
+    const seq = ++refreshSeqRef.current;
     setRefreshing(true);
     setRefreshError(null);
     try {
-      await queryClient.cancelQueries({ queryKey });
+      await queryClient.cancelQueries({ queryKey: targetKey });
       const fresh = await fetchClusterStatus({ refresh: true });
-      queryClient.setQueryData<ClusterStatusOutput>(queryKey, (prev) => {
-        if (prev && Date.parse(prev.generatedAt) > Date.parse(fresh.generatedAt)) {
-          return prev;
-        }
-        return fresh;
-      });
+      if (seq !== refreshSeqRef.current || hostIdRef.current !== targetHostId) return;
+      queryClient.setQueryData<ClusterStatusOutput>(targetKey, (prev) =>
+        acceptHostSnapshot(queryClient, targetHostId, prev, fresh),
+      );
     } catch {
-      setRefreshError("刷新集群负载失败，当前显示上次快照");
+      if (seq === refreshSeqRef.current && hostIdRef.current === targetHostId) {
+        setRefreshError("刷新集群负载失败，当前显示上次快照");
+      }
     } finally {
-      setRefreshing(false);
+      if (seq === refreshSeqRef.current) setRefreshing(false);
     }
   };
 
   return (
-    <View
+    <>
+      <AccountStateSyncBridge hostId={hostId} />
+      <View
       style={{
         paddingHorizontal: 12,
         paddingVertical: 10,
@@ -208,5 +224,6 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
         </Text>
       ) : null}
     </View>
+    </>
   );
 }

@@ -10,7 +10,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   defaultIsolatedAccountRelativePath,
@@ -33,6 +33,7 @@ import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../sha
 import { AccountLoginModal } from "./account-login-modal";
 import {
   accountLifecycleBadge,
+  cleanProviderDisplayName,
   familyDisplayLabel,
   formatAccountSlotName,
   formatCooldownRemaining,
@@ -128,6 +129,26 @@ function AddAccountModal({
     setIsolatedHomePath("");
   };
 
+  // If host policy disables the currently selected family while this modal is open,
+  // wipe sensitive inputs immediately and fall back to an allowed family so a stale
+  // selection can never be submitted.
+  useEffect(() => {
+    if (createdResult || !disabledFamilies.has(family)) return;
+    clearSensitiveFields();
+    const fallback = allowedFamilies[0]?.value;
+    if (fallback && fallback !== family) {
+      setFamily(fallback);
+      const nextKind: SlotKindChoice =
+        fallback === "better-paseo-antigravity" ? "subscription_isolated" : kind;
+      setKind(nextKind);
+      setId(defaultIdFor(fallback, nextKind));
+      setLabel(defaultLabelFor(fallback, nextKind));
+      setError(`本机策略已禁用 ${familyDisplayLabel(family)}，已清空输入并切换至 ${familyDisplayLabel(fallback)}。`);
+    } else {
+      setError(`本机策略已禁用 ${familyDisplayLabel(family)}，无法新增该引擎槽位。`);
+    }
+  }, [allowedFamilies, createdResult, disabledFamilies, family, kind]);
+
   const handleFamilyChange = (next: BaseFamilyChoice) => {
     if (submitting) return;
     setFamily(next);
@@ -151,6 +172,11 @@ function AddAccountModal({
 
   const handleSubmit = async () => {
     if (submitting || allowedFamilies.length === 0) return;
+    if (disabledFamilies.has(family)) {
+      clearSensitiveFields();
+      setError(`本机策略已禁用 ${familyDisplayLabel(family)}，无法新增该引擎槽位。`);
+      return;
+    }
     const trimmedId = id.trim().toLowerCase();
     const trimmedLabel = label.trim();
     if (!/^[a-z](?:[a-z0-9-]*[a-z0-9])?$/.test(trimmedId)) {
@@ -188,11 +214,11 @@ function AddAccountModal({
         setCreatedResult({
           id: trimmedId,
           label: trimmedLabel,
-          message: res.message,
+          message: `已添加「${trimmedLabel}」，请完成登录授权`,
           loginHint: res.loginHint,
         });
       } else {
-        toast.show(res.message, { variant: "success" });
+        toast.show(`已添加「${trimmedLabel}」并重载配置`, { variant: "success" });
         onClose();
       }
     } catch (err) {
@@ -285,22 +311,24 @@ function AddAccountModal({
                 theme={theme}
                 compact={compact}
                 variant="ghost"
-                label="稍后登录"
+                label={disabledFamilies.has(family) ? "关闭" : "稍后登录"}
                 onPress={onClose}
               />
-              <Button
-                theme={theme}
-                compact={compact}
-                variant="primary"
-                icon="KeyRound"
-                label="立即在插件内登录"
-                onPress={() => {
-                  const targetId = createdResult.id;
-                  const targetLabel = createdResult.label;
-                  onClose();
-                  onStartLogin(targetId, targetLabel);
-                }}
-              />
+              {!disabledFamilies.has(family) ? (
+                <Button
+                  theme={theme}
+                  compact={compact}
+                  variant="primary"
+                  icon="KeyRound"
+                  label="立即在插件内登录"
+                  onPress={() => {
+                    const targetId = createdResult.id;
+                    const targetLabel = createdResult.label;
+                    onClose();
+                    onStartLogin(targetId, targetLabel);
+                  }}
+                />
+              ) : null}
             </View>
           </View>
         ) : allowedFamilies.length === 0 ? (
@@ -361,7 +389,7 @@ function AddAccountModal({
               label="槽位 ID"
               hint={
                 family === "better-paseo-antigravity"
-                  ? "须以 better-paseo-antigravity- 开头，保存后自动隔离凭据目录"
+                  ? "用于内部协议识别（保留默认前缀即可），保存后自动隔离凭据目录"
                   : "写入 Paseo 原生 extends 槽位，保存后可在路由候选里直接选择"
               }
             >
@@ -486,7 +514,8 @@ function EditAccountModal({
     (profile.billingMode === "metered" || profile.hasApiKeyEnv) &&
     (profile.baseFamily === "codex" || profile.baseFamily === "claude");
 
-  const [label, setLabel] = useState(profile.label);
+  const initialLabel = cleanProviderDisplayName(profile.label, profile.id);
+  const [label, setLabel] = useState(initialLabel);
   const [enabled, setEnabled] = useState(profile.enabled);
   const [apiKey, setApiKey] = useState("");
   const [changeBaseUrl, setChangeBaseUrl] = useState(false);
@@ -494,7 +523,7 @@ function EditAccountModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const labelChanged = label.trim() !== profile.label.trim();
+  const labelChanged = label.trim() !== initialLabel.trim();
   const enabledChanged = enabled !== profile.enabled;
   const hasApiKey = apiKey.trim().length > 0;
   const hasMutation = labelChanged || enabledChanged || hasApiKey || changeBaseUrl;
@@ -527,7 +556,7 @@ function EditAccountModal({
         ...(changeBaseUrl ? { baseUrl: baseUrl.trim() } : {}),
       });
       setApiKey("");
-      toast.show(res.message, { variant: "success" });
+      toast.show(`已保存「${label.trim()}」的修改`, { variant: "success" });
       onChanged({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
       onClose();
     } catch (err) {
@@ -738,7 +767,7 @@ function ReattachAccountModal({
         reattachExistingDir: true,
         enabled: true,
       });
-      toast.show(res.message, { variant: "success" });
+      toast.show(`已重新关联「${trimmedLabel}」`, { variant: "success" });
       onChanged({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
       onClose();
     } catch (err) {
@@ -760,7 +789,7 @@ function ReattachAccountModal({
       <Modal.Content>
         <View style={{ gap: 14 }}>
           <Notice theme={theme} tone="accent" icon="ShieldCheck">
-            只读安全重绑：将恢复绑定原隔离目录并原样保留已有凭据，不会覆盖密钥或端点地址。
+            将恢复关联该本机目录并沿用原有凭据，不会写入或覆盖已有密钥与配置。
           </Notice>
 
           <View
@@ -1067,7 +1096,10 @@ export function AccountsSection({
     setBusyId(providerId);
     try {
       const res = await clearCooldown({ provider: providerId });
-      toast.show(`已解除「${cleanName}」冷却`, { variant: "success" });
+      toast.show(
+        res.cleared ? `已解除「${cleanName}」冷却` : `「${cleanName}」冷却此前已恢复`,
+        { variant: res.cleared ? "success" : "info" },
+      );
       syncAfterMutation({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
     } catch {
       toast.error("解除冷却失败");
@@ -1076,11 +1108,11 @@ export function AccountsSection({
     }
   };
 
-  const handleDeleteProfile = async (profile: ProviderRuntimeMeta) => {
+  const handleDeleteProfile = async (profile: ProviderRuntimeMeta, cleanName: string) => {
     setBusyId(profile.id);
     try {
       const res = await manageProfile({ action: "delete", id: profile.id });
-      toast.show(res.message, { variant: "success" });
+      toast.show(`已从本机配置移除「${cleanName}」，原有凭据目录已保留`, { variant: "success" });
       setConfirmDeleteId(null);
       syncAfterMutation({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
     } catch (err) {
@@ -1229,12 +1261,11 @@ export function AccountsSection({
                 if (acctLabel) subParts.push(acctLabel);
                 if (report?.planLabel) subParts.push(report.planLabel);
                 if (profile.baseUrlHost) subParts.push(profile.baseUrlHost);
-                if (cooldown) {
-                  subParts.push(
-                    `冷却 ${formatCooldownRemaining(cooldown.untilIso, nowMs)}${cooldown.reason ? ` · ${cooldown.reason}` : ""}`,
-                  );
-                }
                 const subtitle = subParts.join(" · ");
+                const cooldownSummary = cooldown
+                  ? `冷却 ${formatCooldownRemaining(cooldown.untilIso, nowMs)}${cooldown.reason ? ` · ${cooldown.reason}` : ""}`
+                  : null;
+                const isLightTheme = (theme as Theme & { mode?: string }).mode === "light";
 
                 const showQuota =
                   !familyDisabled &&
@@ -1412,6 +1443,18 @@ export function AccountsSection({
                             {subtitle}
                           </Text>
                         ) : null}
+
+                        {cooldownSummary ? (
+                          <Text
+                            style={{
+                              color: isLightTheme ? "#b45309" : colors.statusWarning,
+                              fontSize: type.caption,
+                              lineHeight: 16,
+                            }}
+                          >
+                            {cooldownSummary}
+                          </Text>
+                        ) : null}
                       </View>
 
                       {primaryActions}
@@ -1556,7 +1599,7 @@ export function AccountsSection({
                               variant="danger"
                               label="确认移除"
                               busy={busyId === profile.id}
-                              onPress={() => void handleDeleteProfile(effectiveProfile)}
+                              onPress={() => void handleDeleteProfile(effectiveProfile, fullName)}
                             />
                           </View>
                         }
@@ -1584,7 +1627,7 @@ export function AccountsSection({
                   可恢复的账号目录
                 </Text>
                 <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
-                  移除槽位后保留的本机目录，可只读重绑并保留原凭据
+                  已移除的账号仍保留在本机，可重新关联并沿用原凭据
                 </Text>
               </View>
               {retainedDirs.map((dir) => (

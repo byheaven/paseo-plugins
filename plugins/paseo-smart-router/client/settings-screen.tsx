@@ -158,6 +158,26 @@ export function summarizeActiveAnomalies(
           tone: "danger",
           text: `路由「${route.routeName}」当前无可用候选`,
         });
+      } else if (route.winner?.reason === "fail_open_exhausted") {
+        items.push({
+          key: `route-exhausted:${route.routeId}`,
+          tone: "warning",
+          text: `路由「${route.routeName}」主力订阅均达熔断线，当前降级顺位启动`,
+          action: { kind: "refresh_usage" },
+        });
+      } else if (route.winner?.reason === "usage_unavailable") {
+        items.push({
+          key: `route-usage-unknown:${route.routeId}`,
+          tone: "warning",
+          text: `路由「${route.routeName}」暂缺实时配额读数`,
+          action: { kind: "refresh_usage" },
+        });
+      } else if (route.warning) {
+        items.push({
+          key: `route-warn:${route.routeId}`,
+          tone: "warning",
+          text: `路由「${route.routeName}」：${route.warning}`,
+        });
       }
     }
 
@@ -345,6 +365,7 @@ function ReadySmartRouterSettings({
 
   const data = preview.data;
   const providers = data?.providers ?? [];
+  const effectiveDisabledFamilies = data?.disabledFamilies ?? values.cluster.disabledFamilies;
   const fastValue = values.policy.codexFast.fastValue;
 
   const commit = useCallback(
@@ -391,7 +412,12 @@ function ReadySmartRouterSettings({
         setClearingCooldownId(action.providerId);
         void clearCooldown({ provider: action.providerId })
           .then((res) => {
-            toast.show(`已解除「${action.displayLabel}」冷却`, { variant: "success" });
+            toast.show(
+              res.cleared
+                ? `已解除「${action.displayLabel}」冷却`
+                : `「${action.displayLabel}」冷却此前已恢复`,
+              { variant: "success" },
+            );
             invalidateSmartRouterCaches(queryClient, hostId, {
               instanceId: res.instanceId,
               stateEpoch: res.stateEpoch,
@@ -452,7 +478,7 @@ function ReadySmartRouterSettings({
               <EmptyRoutes
                 theme={theme}
                 compact={compact}
-                onAdd={() => openEditor(newRouteDraft(providers))}
+                onAdd={() => openEditor(newRouteDraft(providers, effectiveDisabledFamilies))}
                 onImport={() => setImportOpen(true)}
               />
             </SettingsCard>
@@ -491,7 +517,7 @@ function ReadySmartRouterSettings({
                   icon="Plus"
                   label="添加路由"
                   disabled={values.routes.length >= 32}
-                  onPress={() => openEditor(newRouteDraft(providers))}
+                  onPress={() => openEditor(newRouteDraft(providers, effectiveDisabledFamilies))}
                 />
 
                 <Pressable
@@ -766,8 +792,11 @@ export function SmartRouterSettings({ theme, layout, host }: PluginSurfaceProps)
     );
   }
 
+  // Key the ready subtree by `host.id` so host switches strictly isolate preview state,
+  // open modals, credential drafts, and pending delete confirmations (H1).
   return (
     <ReadySmartRouterSettings
+      key={host.id}
       theme={theme}
       compact={layout.compact}
       hostId={host.id}

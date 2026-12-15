@@ -300,60 +300,339 @@ export async function discoverRetainedAccountDirs(options?: {
   return retained;
 }
 
+function parseTomlTableHeader(trimmed: string): string[] | null {
+  const isArrayTable = trimmed.startsWith("[[");
+  let pos = isArrayTable ? 2 : 1;
+  const segments: string[] = [];
+
+  const skipWs = () => {
+    while (pos < trimmed.length && (trimmed[pos] === " " || trimmed[pos] === "\t")) pos += 1;
+  };
+
+  while (true) {
+    skipWs();
+    if (pos >= trimmed.length) return null;
+    const ch = trimmed[pos]!;
+    if (ch === '"') {
+      pos += 1;
+      let val = "";
+      let closed = false;
+      while (pos < trimmed.length) {
+        const c = trimmed[pos]!;
+        if (c === "\\") {
+          if (pos + 1 >= trimmed.length) return null;
+          val += trimmed[pos + 1]!;
+          pos += 2;
+          continue;
+        }
+        if (c === '"') {
+          pos += 1;
+          closed = true;
+          break;
+        }
+        val += c;
+        pos += 1;
+      }
+      if (!closed) return null;
+      segments.push(val);
+    } else if (ch === "'") {
+      pos += 1;
+      const end = trimmed.indexOf("'", pos);
+      if (end === -1) return null;
+      segments.push(trimmed.slice(pos, end));
+      pos = end + 1;
+    } else {
+      const start = pos;
+      while (pos < trimmed.length && /[A-Za-z0-9_-]/.test(trimmed[pos]!)) pos += 1;
+      if (pos === start) return null;
+      segments.push(trimmed.slice(start, pos));
+    }
+
+    skipWs();
+    if (trimmed[pos] === ".") {
+      pos += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (segments.length === 0) return null;
+  if (isArrayTable) {
+    if (trimmed.slice(pos, pos + 2) !== "]]") return null;
+    pos += 2;
+  } else {
+    if (trimmed[pos] !== "]") return null;
+    pos += 1;
+  }
+  skipWs();
+  if (pos < trimmed.length && trimmed[pos] !== "#") return null;
+  return segments;
+}
+
+function advanceTomlLineState(
+  line: string,
+  state: { multilineDelim: '"""' | "'''" | null; bracketDepth: number },
+): void {
+  let pos = 0;
+  let singleQuote: '"' | "'" | null = null;
+  while (pos < line.length) {
+    if (state.multilineDelim) {
+      if (state.multilineDelim === '"""' && line[pos] === "\\") {
+        pos += 2;
+        continue;
+      }
+      if (line.startsWith(state.multilineDelim, pos)) {
+        pos += 3;
+        state.multilineDelim = null;
+        continue;
+      }
+      pos += 1;
+      continue;
+    }
+
+    if (singleQuote) {
+      if (singleQuote === '"' && line[pos] === "\\") {
+        pos += 2;
+        continue;
+      }
+      if (line[pos] === singleQuote) {
+        singleQuote = null;
+      }
+      pos += 1;
+      continue;
+    }
+
+    const ch = line[pos]!;
+    if (ch === "#") break;
+    if (line.startsWith('"""', pos)) {
+      state.multilineDelim = '"""';
+      pos += 3;
+      continue;
+    }
+    if (line.startsWith("'''", pos)) {
+      state.multilineDelim = "'''";
+      pos += 3;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      singleQuote = ch;
+      pos += 1;
+      continue;
+    }
+    if (ch === "[") {
+      state.bracketDepth += 1;
+    } else if (ch === "]") {
+      state.bracketDepth -= 1;
+      if (state.bracketDepth < 0) {
+        throw new Error("现有 config.toml 包含未匹配的方括号，已中止编辑以避免覆盖其他配置。");
+      }
+    }
+    pos += 1;
+  }
+  if (singleQuote) {
+    throw new Error("现有 config.toml 包含未闭合的字符串，已中止编辑以避免覆盖其他配置。");
+  }
+}
+
+/**
+ * Section-aware field patcher for Codex `config.toml` used during safe edits. Preserves all
+ * unrelated top-level keys, comments, and `[sections]` (including quoted headers such as
+ * `[projects."/path"]`, `[profiles.*]`, and `[mcp_servers.*]`) while updating/removing only
+ * top-level `model_provider` and `[model_providers.custom]`.
+ * Rejects malformed headers or unclosed strings/arrays so corrupt TOML files are never overwritten.
+ */
+export function patchCodexConfigToml(existingToml: string, rawBaseUrl: string): string {
+  const normalizedBaseUrl = rawBaseUrl.trim() ? normalizeOpenAIBaseUrl(rawBaseUrl) : "";
+  const lines = existingToml.replace(/\r\n/g, "\n").split("\n");
+
+  interface TomlBlock {
+    header: string | null;
+    segments: string[] | null;
+    lines: Array<{ text: string; topLevelReady: boolean }>;
+  }
+  const blocks: TomlBlock[] = [{ header: null, segments: null, lines: [] }];
+  const scanState: { multilineDelim: '"""' | "'''" | null; bracketDepth: number } = {
+    multilineDelim: null,
+    bracketDepth: 0,
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const atTopLevel = scanState.multilineDelim === null && scanState.bracketDepth === 0;
+    if (atTopLevel && trimmed.startsWith("[") && !trimmed.startsWith("#")) {
+      const segments = parseTomlTableHeader(trimmed);
+      if (!segments) {
+        throw new Error("现有 config.toml 包含无法安全解析的节标题，已中止编辑以避免覆盖其他配置。");
+      }
+      blocks.push({ header: line, segments, lines: [] });
+      continue;
+    }
+    blocks[blocks.length - 1]!.lines.push({ text: line, topLevelReady: atTopLevel });
+    advanceTomlLineState(line, scanState);
+  }
+
+  if (scanState.multilineDelim !== null || scanState.bracketDepth !== 0) {
+    throw new Error("现有 config.toml 存在未闭合的多行字符串或数组，已中止编辑以避免覆盖其他配置。");
+  }
+
+  // Update top-level preamble: preserve everything except managed `model_provider` line.
+  const top = blocks[0]!;
+  let replacedModelProvider = false;
+  const nextTopLines: Array<{ text: string; topLevelReady: boolean }> = [];
+  for (const entry of top.lines) {
+    const mpMatch = entry.topLevelReady ? /^(\s*)model_provider\s*=\s*(.+)$/.exec(entry.text) : null;
+    if (mpMatch) {
+      if (normalizedBaseUrl) {
+        if (!replacedModelProvider) {
+          nextTopLines.push({ text: 'model_provider = "custom"', topLevelReady: true });
+          replacedModelProvider = true;
+        }
+      } else {
+        // When reverting custom base URL to official default, remove `model_provider = "custom"`;
+        // keep any other user-configured provider intact.
+        const val = mpMatch[2]!.replace(/\s+#.*$/, "").trim();
+        if (val !== '"custom"' && val !== "'custom'") {
+          nextTopLines.push(entry);
+        }
+      }
+      continue;
+    }
+    nextTopLines.push(entry);
+  }
+  if (normalizedBaseUrl && !replacedModelProvider) {
+    while (nextTopLines.length > 0 && nextTopLines[nextTopLines.length - 1]!.text.trim() === "") {
+      nextTopLines.pop();
+    }
+    nextTopLines.push({ text: 'model_provider = "custom"', topLevelReady: true });
+  }
+  top.lines = nextTopLines;
+
+  const isManagedCustomProvider = (segments: string[] | null): boolean =>
+    segments !== null &&
+    segments.length >= 2 &&
+    segments[0] === "model_providers" &&
+    segments[1] === "custom";
+
+  // Drop existing `[model_providers.custom]` (and any subtables) while keeping every other section verbatim.
+  const keptBlocks = blocks.filter((b) => !isManagedCustomProvider(b.segments));
+  if (normalizedBaseUrl) {
+    keptBlocks.push({
+      header: "[model_providers.custom]",
+      segments: ["model_providers", "custom"],
+      lines: [
+        { text: 'name = "Custom OpenAI-Compatible API"', topLevelReady: true },
+        { text: `base_url = ${JSON.stringify(normalizedBaseUrl)}`, topLevelReady: true },
+        { text: 'wire_api = "responses"', topLevelReady: true },
+        { text: "requires_openai_auth = true", topLevelReady: true },
+      ],
+    });
+  }
+
+  const rendered: string[] = [];
+  for (let i = 0; i < keptBlocks.length; i += 1) {
+    const block = keptBlocks[i]!;
+    if (block.header !== null) {
+      if (rendered.length > 0 && rendered[rendered.length - 1]!.trim() !== "") {
+        rendered.push("");
+      }
+      rendered.push(block.header);
+    }
+    for (const entry of block.lines) rendered.push(entry.text);
+  }
+  while (rendered.length > 0 && rendered[rendered.length - 1]!.trim() === "") {
+    rendered.pop();
+  }
+  return `${rendered.join("\n")}\n`;
+}
+
 async function prepareIsolatedCodexHome(
   targetDir: string,
   homeRoot: string,
-  options?: { apiKey?: string; baseUrl?: string; reattach?: boolean },
+  options?: {
+    apiKey?: string;
+    baseUrl?: string;
+    reattach?: boolean;
+    preserveExistingConfig?: boolean;
+  },
 ): Promise<void> {
   if (!options?.reattach) {
     await ensurePrivateDirNoSymlink(targetDir, homeRoot);
-  }
-  const defaultCodexHome = join(homeRoot, ".codex");
-  for (const name of ["AGENTS.md", "agents", "skills", "plugins", "rules"]) {
-    const src = join(defaultCodexHome, name);
-    const dst = join(targetDir, name);
-    if ((await fileExists(src)) && !(await fileExists(dst))) {
-      try {
-        await lstat(dst);
-      } catch {
-        await symlink(src, dst).catch(() => {});
+    const defaultCodexHome = join(homeRoot, ".codex");
+    for (const name of ["AGENTS.md", "agents", "skills", "plugins", "rules"]) {
+      const src = join(defaultCodexHome, name);
+      const dst = join(targetDir, name);
+      if ((await fileExists(src)) && !(await fileExists(dst))) {
+        try {
+          await lstat(dst);
+        } catch {
+          await symlink(src, dst).catch(() => {});
+        }
       }
     }
   }
 
-  // On re-attach without explicit credential writes, preserve existing config.toml & auth.json byte-for-byte.
-  if (options?.reattach && !options.apiKey && !options.baseUrl) {
+  // On re-attach without explicit credential writes, leave existing files/dir completely untouched.
+  if (options?.reattach && !options.apiKey && options.baseUrl === undefined) {
     return;
   }
 
   const configTomlPath = join(targetDir, "config.toml");
   if (!options?.reattach || options.baseUrl !== undefined) {
-    const lines = [
-      "project_doc_max_bytes = 65536",
-      "check_for_update_on_startup = false",
-    ];
-    if (options?.baseUrl?.trim()) {
-      const normalized = normalizeOpenAIBaseUrl(options.baseUrl);
-      lines.push(
-        'model_provider = "custom"',
-        "",
-        "[model_providers.custom]",
-        'name = "Custom OpenAI-Compatible API"',
-        `base_url = ${JSON.stringify(normalized)}`,
-        'wire_api = "responses"',
-        "requires_openai_auth = true",
-      );
+    if (options?.preserveExistingConfig) {
+      const prev = await readRegularNonSymlinkFileDetailed(configTomlPath);
+      if (prev.kind === "unsafe_symlink") {
+        throw new Error("目标 config.toml 为不安全符号链接，拒绝写入。");
+      }
+      const existingContent =
+        prev.kind === "ok"
+          ? prev.content
+          : "project_doc_max_bytes = 65536\ncheck_for_update_on_startup = false\n";
+      const patched = patchCodexConfigToml(existingContent, options.baseUrl ?? "");
+      await writeFileAtomicExclusive(configTomlPath, patched, 0o600);
+    } else {
+      const lines = [
+        "project_doc_max_bytes = 65536",
+        "check_for_update_on_startup = false",
+      ];
+      if (options?.baseUrl?.trim()) {
+        const normalized = normalizeOpenAIBaseUrl(options.baseUrl);
+        lines.push(
+          'model_provider = "custom"',
+          "",
+          "[model_providers.custom]",
+          'name = "Custom OpenAI-Compatible API"',
+          `base_url = ${JSON.stringify(normalized)}`,
+          'wire_api = "responses"',
+          "requires_openai_auth = true",
+        );
+      }
+      lines.push("");
+      await writeFileAtomicExclusive(configTomlPath, lines.join("\n"), 0o600);
     }
-    lines.push("");
-    await writeFileAtomicExclusive(configTomlPath, lines.join("\n"), 0o600);
   }
 
   if (options?.apiKey) {
-    await writeFileAtomicExclusive(
-      join(targetDir, "auth.json"),
-      `${JSON.stringify({ OPENAI_API_KEY: options.apiKey }, null, 2)}\n`,
-      0o600,
-    );
+    const authPath = join(targetDir, "auth.json");
+    let authObj: Record<string, unknown> = {};
+    if (options.preserveExistingConfig) {
+      const prev = await readRegularNonSymlinkFileDetailed(authPath);
+      if (prev.kind === "unsafe_symlink") {
+        throw new Error("目标 auth.json 为不安全符号链接，拒绝写入。");
+      }
+      if (prev.kind === "ok") {
+        try {
+          const parsed = JSON.parse(prev.content);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("invalid");
+          }
+          authObj = { ...(parsed as Record<string, unknown>) };
+        } catch {
+          throw new Error("现有 auth.json 格式损坏，已中止编辑以避免覆盖其他凭据字段。");
+        }
+      }
+    }
+    authObj.OPENAI_API_KEY = options.apiKey;
+    await writeFileAtomicExclusive(authPath, `${JSON.stringify(authObj, null, 2)}\n`, 0o600);
   }
 }
 
@@ -622,6 +901,7 @@ async function resolveMutatedSlotLifecycle(params: {
 
 export interface ManageNativeProviderProfileOptions {
   disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
+  getDisabledFamilies?: () => ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
   onBeforeMutateProvider?: (providerId: string) => void | Promise<void>;
   withProviderMutationLock?: <T>(providerId: string, work: () => Promise<T>) => Promise<T>;
   paseoHome?: string;
@@ -660,6 +940,9 @@ export async function manageNativeProviderProfile(
     return work();
   };
 
+  const readCurrentDisabledFamilies = () =>
+    options?.getDisabledFamilies ? options.getDisabledFamilies() : options?.disabledFamilies;
+
   return withConfigWriteLock(async () => {
     const { configPath, raw: previousRaw, parsed: config } = await readLocalPaseoConfigRaw(paseoHome);
     const agents =
@@ -685,10 +968,13 @@ export async function manageNativeProviderProfile(
           ? existing.extends.trim()
           : null;
       const baseFamily = inferBaseFamilyFromId(input.id, extendsProvider);
-      if (input.enabled && isFamilyDisabled(baseFamily, options?.disabledFamilies)) {
+      if (input.enabled && isFamilyDisabled(baseFamily, readCurrentDisabledFamilies())) {
         throw new Error(`本机策略已禁用 ${baseFamily} 引擎族，不能启用槽位「${input.id}」。`);
       }
       const applyToggle = async () => {
+        if (input.enabled && isFamilyDisabled(baseFamily, readCurrentDisabledFamilies())) {
+          throw new Error(`本机策略已禁用 ${baseFamily} 引擎族，不能启用槽位「${input.id}」。`);
+        }
         existing.enabled = input.enabled;
         providers[input.id] = existing;
         config.agents = { ...agents, providers };
@@ -702,7 +988,7 @@ export async function manageNativeProviderProfile(
         providers,
         entry: existing,
         baseFamily,
-        disabledFamilies: options?.disabledFamilies,
+        disabledFamilies: readCurrentDisabledFamilies(),
         homeRoot,
         platform: options?.platform,
       });
@@ -768,11 +1054,14 @@ export async function manageNativeProviderProfile(
         input.label === undefined &&
         input.apiKey === undefined &&
         input.baseUrl === undefined;
-      if (isFamilyDisabled(baseFamily, options?.disabledFamilies) && !isOnlyDisabling) {
+      if (isFamilyDisabled(baseFamily, readCurrentDisabledFamilies()) && !isOnlyDisabling) {
         throw new Error(`本机策略已禁用 ${baseFamily} 引擎族，不允许修改或启用槽位「${input.id}」。`);
       }
 
       const executeEdit = async () => {
+        if (isFamilyDisabled(baseFamily, readCurrentDisabledFamilies()) && !isOnlyDisabling) {
+          throw new Error(`本机策略已禁用 ${baseFamily} 引擎族，不允许修改或启用槽位「${input.id}」。`);
+        }
         const fileBackups: Array<{ path: string; previous: string | null }> = [];
         try {
           if (input.apiKey !== undefined) {
@@ -827,6 +1116,7 @@ export async function manageNativeProviderProfile(
                 apiKey: input.apiKey,
                 ...(input.baseUrl !== undefined ? { baseUrl: input.baseUrl } : {}),
                 reattach: true,
+                preserveExistingConfig: true,
               });
             } else {
               const inspected = await inspectClaudeIsolatedHome(targetHome, {
@@ -890,7 +1180,7 @@ export async function manageNativeProviderProfile(
         providers,
         entry: existing,
         baseFamily,
-        disabledFamilies: options?.disabledFamilies,
+        disabledFamilies: readCurrentDisabledFamilies(),
         homeRoot,
         platform: options?.platform,
       });
@@ -906,7 +1196,7 @@ export async function manageNativeProviderProfile(
 
     // create (fresh or opt-in reattachExistingDir)
     const targetFamily = inferBaseFamilyFromId(input.id, input.extendsProvider);
-    if (isFamilyDisabled(targetFamily, options?.disabledFamilies)) {
+    if (isFamilyDisabled(targetFamily, readCurrentDisabledFamilies())) {
       throw new Error(`本机策略已禁用 ${targetFamily} 引擎族，不允许创建或挂载该引擎槽位。`);
     }
     if (RESERVED_PROVIDER_IDS.has(input.id)) {
@@ -943,6 +1233,10 @@ export async function manageNativeProviderProfile(
       });
       const existedBefore = await fileExists(targetHome);
       if (reattach) {
+        // Strictly read-only re-attach: validate directory security & compatibility with zero writes or symlinks.
+        if (!(await verifyExistingPrivateDirNoSymlink(targetHome, homeRoot))) {
+          throw new Error("待重新挂载的 Codex 目录安全校验未通过。");
+        }
         await validateReattachDirCompatibility({
           targetDir: targetHome,
           family: "codex",
@@ -950,7 +1244,6 @@ export async function manageNativeProviderProfile(
           homeRoot,
           platform: options?.platform,
         });
-        await prepareIsolatedCodexHome(targetHome, homeRoot, { reattach: true });
       } else if (input.kind === "api_key") {
         const key = input.apiKey?.trim();
         if (!key) throw new Error("请填写 OpenAI / 兼容接口 API Key。");
@@ -974,6 +1267,9 @@ export async function manageNativeProviderProfile(
       });
       const existedBefore = await fileExists(targetHome);
       if (reattach) {
+        if (!(await verifyExistingPrivateDirNoSymlink(targetHome, homeRoot))) {
+          throw new Error("待重新挂载的 Claude 目录安全校验未通过。");
+        }
         await validateReattachDirCompatibility({
           targetDir: targetHome,
           family: "claude",
@@ -981,7 +1277,6 @@ export async function manageNativeProviderProfile(
           homeRoot,
           platform: options?.platform,
         });
-        await prepareIsolatedClaudeHome(targetHome, homeRoot, { reattach: true });
       } else if (input.kind === "api_key") {
         const key = input.apiKey?.trim();
         if (!key) throw new Error("请填写 Anthropic / 兼容接口 API Key。");
@@ -1019,6 +1314,17 @@ export async function manageNativeProviderProfile(
       });
       const existedBefore = await fileExists(targetHome);
       if (reattach) {
+        // Strictly read-only re-attach: verify security & compatibility without mkdir, chmod, or symlinks.
+        if (!(await verifyExistingPrivateDirNoSymlink(targetHome, homeRoot))) {
+          throw new Error("待重新挂载的 Antigravity 目录安全校验未通过。");
+        }
+        const appDataDir = join(targetHome, ".gemini", AGY_APP_DATA_DIR_NAME);
+        if (await fileExists(appDataDir)) {
+          const ok = await verifyExistingPrivateDirNoSymlink(appDataDir, homeRoot);
+          if (!ok) {
+            throw new Error("Antigravity 隔离目录内的应用凭据目录安全校验未通过。");
+          }
+        }
         await validateReattachDirCompatibility({
           targetDir: targetHome,
           family: "better-paseo-antigravity",
@@ -1026,8 +1332,9 @@ export async function manageNativeProviderProfile(
           homeRoot,
           platform: options?.platform,
         });
+      } else {
+        await prepareIsolatedAntigravityHome(targetHome, homeRoot);
       }
-      await prepareIsolatedAntigravityHome(targetHome, homeRoot, { reattach });
       if (!existedBefore && !reattach) createdFreshDir = targetHome;
       command = [
         "agy",
@@ -1044,6 +1351,14 @@ export async function manageNativeProviderProfile(
       env.AGY_ADC_AUTH = "";
       loginHint = `env -u AGY_ADC_AUTH -u GOOGLE_APPLICATION_CREDENTIALS HOME=${shellQuote(targetHome)} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login`;
       extraRestartRequired = true;
+    }
+
+    // Re-check host policy right before persisting Paseo config in case settings changed while probing dirs.
+    if (isFamilyDisabled(targetFamily, readCurrentDisabledFamilies())) {
+      if (createdFreshDir) {
+        await rm(createdFreshDir, { recursive: true, force: true }).catch(() => {});
+      }
+      throw new Error(`本机策略已禁用 ${targetFamily} 引擎族，不允许创建或挂载该引擎槽位。`);
     }
 
     const nextEntry: Record<string, unknown> = {

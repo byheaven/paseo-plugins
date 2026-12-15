@@ -1,10 +1,10 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { routerPreviewRpc, type RouterPreviewOutput } from "../shared/rpc";
 import type { SmartRouterConfig } from "../shared/settings";
 import { stableKey } from "./config-edit";
-import { routerPreviewQueryKey, shouldAcceptFreshSnapshot } from "./state-sync";
+import { acceptHostSnapshot, routerPreviewQueryKey } from "./state-sync";
 
 export interface RouterPreviewState {
   data: RouterPreviewOutput | null;
@@ -25,8 +25,8 @@ function messageOf(error: unknown): string {
 
 /**
  * Dry-runs `config` on the daemon backed by `@tanstack/react-query`: every route's live winner,
- * the host's engines, live quota, accounts, retained dirs, and recent decisions. Passing null
- * pauses it. Participates in `smart-router.state.events` atomic epoch invalidation.
+ * the host's engines, live quota, accounts, retained dirs, and recent decisions. Strictly scoped
+ * per `hostId` so switching hosts never carries stale config or placeholder data across hosts.
  */
 export function useRouterPreview(
   config: SmartRouterConfig | null,
@@ -39,27 +39,34 @@ export function useRouterPreview(
   const queryClient = useQueryClient();
 
   const rawKey = useMemo(() => (config ? stableKey(config) : null), [config]);
-  const [debounced, setDebounced] = useState<{ key: string | null; config: SmartRouterConfig | null }>(
-    () => ({ key: rawKey, config }),
-  );
+  const latestConfigRef = useRef(config);
+  latestConfigRef.current = config;
+
+  const [debounced, setDebounced] = useState<{
+    hostId: string;
+    key: string | null;
+    config: SmartRouterConfig | null;
+  }>(() => ({ hostId, key: rawKey, config }));
 
   useEffect(() => {
-    if (rawKey === null || config === null) {
-      setDebounced({ key: null, config: null });
+    if (rawKey === null || latestConfigRef.current === null) {
+      setDebounced({ hostId, key: null, config: null });
       return;
     }
-    if (debounceMs <= 0) {
-      setDebounced({ key: rawKey, config });
+    const nextConfig = latestConfigRef.current;
+    // Immediately flush when hostId changes or debounceMs is 0 so host B never queries host A's config.
+    if (debounceMs <= 0 || debounced.hostId !== hostId) {
+      setDebounced({ hostId, key: rawKey, config: nextConfig });
       return;
     }
     const timer = setTimeout(() => {
-      setDebounced({ key: rawKey, config });
+      setDebounced({ hostId, key: rawKey, config: latestConfigRef.current });
     }, debounceMs);
     return () => clearTimeout(timer);
-  }, [rawKey, config, debounceMs]);
+  }, [hostId, rawKey, debounceMs, debounced.hostId]);
 
-  const activeKey = debounced.key;
-  const activeConfig = debounced.config;
+  const activeKey = debounced.hostId === hostId ? debounced.key : null;
+  const activeConfig = debounced.hostId === hostId ? debounced.config : null;
   const queryKey = useMemo(
     () => routerPreviewQueryKey(hostId, activeKey ?? "__disabled__"),
     [hostId, activeKey],
@@ -71,10 +78,14 @@ export function useRouterPreview(
       if (!activeConfig) {
         throw new Error("Preview disabled");
       }
-      return previewRef.current({ draftConfig: activeConfig });
+      const fresh = await previewRef.current({ draftConfig: activeConfig });
+      const prev = queryClient.getQueryData<RouterPreviewOutput>(queryKey);
+      return acceptHostSnapshot(queryClient, hostId, prev, fresh);
     },
     enabled: activeKey !== null && activeConfig !== null,
-    placeholderData: keepPreviousData,
+    // Keep previous data ONLY within the exact same hostId (H1).
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey?.[2] === hostId ? previousData : undefined,
     staleTime: PREVIEW_STALE_MS,
     refetchOnWindowFocus: false,
   });
@@ -82,6 +93,7 @@ export function useRouterPreview(
   const [refreshing, setRefreshing] = useState(false);
   const [manualError, setManualError] = useState<string | null>(null);
   const manualInFlight = useRef(0);
+  const manualSeq = useRef(0);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -90,6 +102,11 @@ export function useRouterPreview(
       mounted.current = false;
     };
   }, []);
+
+  // Clear stale manual refresh errors when switching host/config or after a fresh query succeeds.
+  useEffect(() => {
+    setManualError(null);
+  }, [hostId, activeKey, query.dataUpdatedAt]);
 
   useEffect(() => {
     if (activeKey === null || pollMs <= 0) return;
@@ -104,12 +121,16 @@ export function useRouterPreview(
   activeConfigRef.current = activeConfig;
   const queryKeyRef = useRef(queryKey);
   queryKeyRef.current = queryKey;
+  const hostIdRef = useRef(hostId);
+  hostIdRef.current = hostId;
 
   const refresh = useCallback(
     async (opts?: { forceUsage?: boolean }) => {
       const draftConfig = activeConfigRef.current;
       if (!draftConfig) return;
       const targetKey = queryKeyRef.current;
+      const targetHostId = hostIdRef.current;
+      const seq = ++manualSeq.current;
       manualInFlight.current += 1;
       setRefreshing(true);
       setManualError(null);
@@ -119,11 +140,14 @@ export function useRouterPreview(
           draftConfig,
           ...(opts?.forceUsage !== false ? { refreshUsage: true } : {}),
         });
+        if (seq !== manualSeq.current || hostIdRef.current !== targetHostId) return;
         queryClient.setQueryData<RouterPreviewOutput>(targetKey, (prev) =>
-          shouldAcceptFreshSnapshot(prev, fresh) ? fresh : prev!,
+          acceptHostSnapshot(queryClient, targetHostId, prev, fresh),
         );
       } catch (cause) {
-        if (mounted.current) setManualError(messageOf(cause));
+        if (mounted.current && seq === manualSeq.current && hostIdRef.current === targetHostId) {
+          setManualError(messageOf(cause));
+        }
       } finally {
         manualInFlight.current = Math.max(0, manualInFlight.current - 1);
         if (mounted.current && manualInFlight.current === 0) setRefreshing(false);

@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  inferBaseFamilyFromId,
+  isFamilyDisabled,
+  type ProviderBaseFamily,
+} from "../shared/provider-family";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   botMatchRuleSchema,
@@ -71,14 +76,19 @@ export function routeToDraft(route: SmartRouteConfig): RouteDraft {
   };
 }
 
-/** A sensible first candidate: the first installed engine and its first listed model. */
+/** A sensible first candidate: the first allowed, installed engine and its first listed model. */
 export function suggestCandidate(
   providers: readonly HostProviderCatalogEntry[],
   tier: RouteTier = "primary",
+  disabledFamilies?: readonly ProviderBaseFamily[] | ReadonlySet<ProviderBaseFamily>,
 ): CandidateDraft {
+  const allowed = providers.filter(
+    (entry) =>
+      !entry.disabled && !isFamilyDisabled(inferBaseFamilyFromId(entry.id), disabledFamilies),
+  );
   const provider =
-    providers.find((entry) => entry.available && entry.models.length > 0) ??
-    providers.find((entry) => entry.available) ??
+    allowed.find((entry) => entry.available && entry.models.length > 0) ??
+    allowed.find((entry) => entry.available) ??
     null;
   return {
     key: nextDraftKey(),
@@ -91,7 +101,10 @@ export function suggestCandidate(
   };
 }
 
-export function newRouteDraft(providers: readonly HostProviderCatalogEntry[]): RouteDraft {
+export function newRouteDraft(
+  providers: readonly HostProviderCatalogEntry[],
+  disabledFamilies?: readonly ProviderBaseFamily[] | ReadonlySet<ProviderBaseFamily>,
+): RouteDraft {
   return {
     originalId: null,
     id: "",
@@ -99,7 +112,7 @@ export function newRouteDraft(providers: readonly HostProviderCatalogEntry[]): R
     name: "",
     description: "",
     strategy: "expiring",
-    candidates: [suggestCandidate(providers)],
+    candidates: [suggestCandidate(providers, "primary", disabledFamilies)],
   };
 }
 

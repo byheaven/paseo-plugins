@@ -10,6 +10,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { inferBaseFamilyFromId, isFamilyDisabled } from "../shared/provider-family";
 import type { CandidatePreview, HostProviderCatalogEntry } from "../shared/rpc";
 import type { RouteTier, SmartRouteConfig, SmartRouterConfig } from "../shared/settings";
 import {
@@ -337,7 +338,10 @@ export function RouteEditor({
   const isNew = draft.originalId === null;
   const isDefault = !isNew && config.routes[0]?.id === draft.originalId;
   const otherIds = config.routes.filter((r) => r.id !== draft.originalId).map((r) => r.id);
-  const validation = validateRouteDraft(draft, config.routes);
+  const validation = useMemo(
+    () => validateRouteDraft(draft, config.routes),
+    [draft, config.routes],
+  );
   const dirty = !sameValue(comparableDraft(draft, makeDefault), comparableDraft(initialDraft, false));
 
   const draftConfig = useMemo(() => {
@@ -350,7 +354,17 @@ export function RouteEditor({
     validation.ok && preview.data
       ? (preview.data.routes.find((route) => route.routeId === validation.route.id) ?? null)
       : null;
-  const catalog = preview.data?.providers.length ? preview.data.providers : providers;
+  const effectiveDisabledFamilies = preview.data?.disabledFamilies ?? config.cluster.disabledFamilies;
+  const rawCatalog = preview.data?.providers.length ? preview.data.providers : providers;
+  const catalog = useMemo(
+    () =>
+      rawCatalog.map((entry) =>
+        isFamilyDisabled(inferBaseFamilyFromId(entry.id), effectiveDisabledFamilies)
+          ? { ...entry, disabled: true, available: false }
+          : entry,
+      ),
+    [rawCatalog, effectiveDisabledFamilies],
+  );
 
   const update = (patch: Partial<RouteDraft>) => {
     setConfirmDiscard(false);
@@ -375,7 +389,11 @@ export function RouteEditor({
     const used = new Set(draft.candidates.map((c) => c.provider));
     const fresh = catalog.filter((entry) => !used.has(entry.id));
     const last = draft.candidates[draft.candidates.length - 1];
-    const candidate = suggestCandidate(fresh.length > 0 ? fresh : catalog, last?.tier ?? "primary");
+    const candidate = suggestCandidate(
+      fresh.length > 0 ? fresh : catalog,
+      last?.tier ?? "primary",
+      effectiveDisabledFamilies,
+    );
     setDraft((current) => ({ ...current, candidates: [...current.candidates, candidate] }));
     setExpandedKey(candidate.key);
   };

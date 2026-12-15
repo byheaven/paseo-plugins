@@ -6,7 +6,7 @@ import {
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   parseDraftRouteOverride,
 } from "../shared/route-metadata";
-import { routerPreviewRpc } from "../shared/rpc";
+import { routerPreviewRpc, type RouterPreviewOutput } from "../shared/rpc";
 import { SMART_ROUTER_PROVIDER_ID } from "../shared/settings";
 import {
   resolveDraftRouteControl,
@@ -14,21 +14,31 @@ import {
   type DraftRouteIntent,
 } from "./draft-route-control";
 import { useNow } from "./recovery-store";
-import { LIVE_PREVIEW_QUERY_KEY } from "./state-sync";
+import {
+  AccountStateSyncBridge,
+  acceptHostSnapshot,
+  livePreviewQueryKey,
+} from "./state-sync";
 import { toneColor } from "./theme";
 
-// One cache entry per plugin installation: the toolbar, overflow sheet and mobile sheet mount
-// their own copies of this item, and all of them read and refresh the same live preview.
-const LIVE_PREVIEW_KEY = LIVE_PREVIEW_QUERY_KEY;
 const POLL_MS = 60_000;
 const STALE_MS = 45_000;
 
-function useLivePreview(enabled: boolean) {
+function useLivePreview(hostId: string, enabled: boolean) {
   const preview = useRpc(routerPreviewRpc);
   const queryClient = useQueryClient();
+  const queryKey = useMemo(() => livePreviewQueryKey(hostId), [hostId]);
+  const refreshSeqRef = useRef(0);
+  const hostIdRef = useRef(hostId);
+  hostIdRef.current = hostId;
+
   const query = useQuery({
-    queryKey: LIVE_PREVIEW_KEY,
-    queryFn: () => preview({}),
+    queryKey,
+    queryFn: async () => {
+      const fresh = await preview({});
+      const prev = queryClient.getQueryData<RouterPreviewOutput>(queryKey);
+      return acceptHostSnapshot(queryClient, hostId, prev, fresh);
+    },
     enabled,
     staleTime: STALE_MS,
   });
@@ -38,14 +48,21 @@ function useLivePreview(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     const timer = setInterval(() => {
-      void queryClient.refetchQueries({ queryKey: LIVE_PREVIEW_KEY, stale: true }, { cancelRefetch: false });
+      void queryClient.refetchQueries({ queryKey, stale: true }, { cancelRefetch: false });
     }, POLL_MS);
     return () => clearInterval(timer);
-  }, [enabled, queryClient]);
+  }, [enabled, queryClient, queryKey]);
 
   const refresh = useCallback(async () => {
-    await queryClient.cancelQueries({ queryKey: LIVE_PREVIEW_KEY });
-    queryClient.setQueryData(LIVE_PREVIEW_KEY, await preview({ refreshUsage: true }));
+    const targetHostId = hostIdRef.current;
+    const targetKey = livePreviewQueryKey(targetHostId);
+    const seq = ++refreshSeqRef.current;
+    await queryClient.cancelQueries({ queryKey: targetKey });
+    const fresh = await preview({ refreshUsage: true });
+    if (seq !== refreshSeqRef.current || hostIdRef.current !== targetHostId) return;
+    queryClient.setQueryData<RouterPreviewOutput>(targetKey, (prev) =>
+      acceptHostSnapshot(queryClient, targetHostId, prev, fresh),
+    );
   }, [preview, queryClient]);
   return { query, refresh };
 }
@@ -56,17 +73,18 @@ function useLivePreview(enabled: boolean) {
  * of running agents and of drafts on any other provider.
  */
 export function createDraftRouteItem({ openSettings }: { openSettings(): void }) {
-  return function DraftRouteItem({ theme }: PluginComposerItemProps) {
+  return function DraftRouteItem({ theme, host }: PluginComposerItemProps) {
     const composer = useComposer();
     const composerRef = useRef(composer);
     composerRef.current = composer;
 
+    const hostId = host?.id || "local";
     const { context, agent } = composer;
     const active = context !== "agent" && agent.provider === SMART_ROUTER_PROVIDER_ID;
     const rawOverride = agent.metadata[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY];
     const override = useMemo(() => parseDraftRouteOverride(rawOverride), [rawOverride]);
 
-    const { query, refresh } = useLivePreview(active);
+    const { query, refresh } = useLivePreview(hostId, active);
     const nowMs = useNow(active ? 60_000 : 0);
 
     const dropOverride = shouldDropDraftOverride({ context, provider: agent.provider, override });
@@ -127,13 +145,16 @@ export function createDraftRouteItem({ openSettings }: { openSettings(): void })
     if (!active) return null;
 
     return (
-      <Select
-        title="本次模型"
-        icon={selectIcon}
-        value={view.value}
-        options={options}
-        onValueChange={({ value }) => run(view.choices.find((choice) => choice.value === value)?.intent)}
-      />
+      <>
+        <AccountStateSyncBridge hostId={hostId} />
+        <Select
+          title="本次模型"
+          icon={selectIcon}
+          value={view.value}
+          options={options}
+          onValueChange={({ value }) => run(view.choices.find((choice) => choice.value === value)?.intent)}
+        />
+      </>
     );
   };
 }

@@ -128,9 +128,7 @@ export function Button({
       ? colors.accentForeground
       : variant === "danger"
         ? colors.statusDanger
-        : variant === "ghost"
-          ? colors.foregroundMuted
-          : colors.foreground;
+        : colors.foreground;
   return (
     <Pressable
       accessibilityRole="button"
@@ -155,7 +153,13 @@ export function Button({
           return { ...base, backgroundColor: colors.accent, opacity: inert ? 0.5 : state.pressed ? 0.85 : 1 };
         }
         if (variant === "ghost") {
-          return { ...base, backgroundColor: hot ? colors.surface2 : "transparent" };
+          return {
+            ...base,
+            paddingHorizontal: 10,
+            backgroundColor: hot
+              ? colors.surface2
+              : tint(colors.foreground, 0.06, "transparent"),
+          };
         }
         return {
           ...base,

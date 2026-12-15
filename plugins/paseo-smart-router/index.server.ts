@@ -396,12 +396,11 @@ export function createSmartRouterServer(
   server.handle(routerPreviewRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
     await ensureSettingsReady();
-    const effectiveConfig = input.draftConfig
-      ? parseSmartRouterConfig(input.draftConfig)
-      : currentConfig;
+    const draftConfig = input.draftConfig ? parseSmartRouterConfig(input.draftConfig) : null;
     return buildRouterPreview({
       paseo,
-      config: effectiveConfig,
+      config: draftConfig ?? currentConfig,
+      ...(draftConfig ? {} : { getConfig }),
       usageCache,
       decisionLog,
       cooldownStore,
@@ -466,7 +465,7 @@ export function createSmartRouterServer(
       throw new Error("本机智能路由配置尚未就绪，暂不允许创建、修改或启用引擎槽位。");
     }
     const result = await manageNativeProviderProfile(input, {
-      disabledFamilies: getAuthoritativeDisabledFamilies(),
+      getDisabledFamilies: getAuthoritativeDisabledFamilies,
       withProviderMutationLock: (id, work) => accountLogin.runWithProviderMutationLock(id, work),
     });
     if (input.action === "create") {
