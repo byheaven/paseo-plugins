@@ -139,6 +139,20 @@ export function isDraftOverrideEligibleStatus(status: string): boolean {
   return !DRAFT_OVERRIDE_INELIGIBLE_STATUSES.has(status);
 }
 
+const SHORT_PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  "better-paseo-antigravity": "Antigravity",
+  antigravity: "Antigravity",
+  claude: "Claude",
+  codex: "Codex",
+  pi: "Pi",
+  omp: "Oh My Pi",
+};
+
+/** Compact display label for known engines where the host catalog name is verbose. */
+export function shortProviderName(providerId: string): string | null {
+  return Object.hasOwn(SHORT_PROVIDER_LABELS, providerId) ? SHORT_PROVIDER_LABELS[providerId]! : null;
+}
+
 export function parseDraftRouteOverride(raw: unknown): DraftRouteOverride | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const parsed = draftRouteOverrideSchema.safeParse(raw);

@@ -10,6 +10,7 @@ import {
   type ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { SMART_ROUTER_DEFAULT_MODE_ID, SMART_ROUTER_MODES } from "../shared/mode-mapping";
+import { shortProviderName } from "../shared/route-metadata";
 import { resolveSmartRoute } from "../shared/routing-engine";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
@@ -21,15 +22,6 @@ import type { NormalizedUsageReport } from "../shared/usage-types";
 import type { HostProvidersState, SmartRouterUsageCache } from "./usage-cache";
 
 const SUPPORTED_CAPABILITIES = ["prompt.message", "session.configure"] as const;
-
-const PROVIDER_SHORT_LABELS: Readonly<Record<string, string>> = {
-  "better-paseo-antigravity": "Antigravity",
-  antigravity: "Antigravity",
-  claude: "Claude",
-  codex: "Codex",
-  pi: "Pi",
-  omp: "Oh My Pi",
-};
 
 export interface SmartRouterCatalogInput {
   config: SmartRouterConfig;
@@ -91,10 +83,10 @@ function resolveDisplayProviderLabel(
   catalog: readonly HostProviderCatalogEntry[],
   providerId: string,
 ): string {
-  if (Object.hasOwn(PROVIDER_SHORT_LABELS, providerId)) {
-    return PROVIDER_SHORT_LABELS[providerId]!;
-  }
-  return catalog.find((item) => item.id === providerId)?.label?.trim() || providerId;
+  return (
+    shortProviderName(providerId) ??
+    (catalog.find((item) => item.id === providerId)?.label?.trim() || providerId)
+  );
 }
 
 interface RouteCatalogSnapshot {

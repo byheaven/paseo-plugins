@@ -201,12 +201,14 @@ describe("draft route control against the live create hook", () => {
   });
 
   test("a pinned candidate round-trips to the session it creates and shows as the selection", async () => {
-    const pin = pinFor(view("coding"), "指定 Claude Opus 4.7 · Claude");
+    const pin = pinFor(view("coding"), "本次改用 Claude Opus 4.7 · Claude");
     expect(parseDraftRouteOverride(pin)).toEqual(pin);
 
     const pinned = view("coding", pin);
     expect(pinned.icon).toBe("Pin");
-    expect(selected(pinned).label).toBe("指定 Claude Opus 4.7 · Claude");
+    expect(pinned.tone).toBe("accent");
+    expect(selected(pinned).label).toBe("本次改用 Claude Opus 4.7 · Claude");
+    expect(pinned.choices[0]!.label).toBe("恢复自动（GPT-5.5）");
 
     const created = await createWith("coding", { [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: pin });
     expect(created).toEqual({ provider: "claude", model: "claude-opus-4-7", reason: "manual_override" });
@@ -221,7 +223,8 @@ describe("draft route control against the live create hook", () => {
     };
     const control = view("coding", pin);
     expect(control.icon).toBe("TriangleAlert");
-    expect(selected(control).label).toContain("不可用");
+    expect(control.tone).toBe("warning");
+    expect(selected(control).label).toContain("已失效");
     expect(selected(control).intent.kind).toBe("keep");
 
     const created = await createWith("coding", { [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: pin });
@@ -242,20 +245,87 @@ describe("draft route control presentation", () => {
     const control = view("coding");
     expect(control.value).toBe(control.choices[0]!.value);
     expect(control.icon).toBe("GitBranch");
+    expect(control.tone).toBe("muted");
     expect(control.choices[0]!.label).toBe("自动 · 周余 62%");
     expect(control.choices[0]!.description).toStartWith("GPT-5.5 · ");
+    const refresh = control.choices.find((choice) => choice.intent.kind === "refresh");
+    expect(refresh?.label).toBe("↻ 刷新实时配额");
   });
 
-  test("candidates list in tier order with live health, skipping ones the host cannot run", () => {
+  test("candidates list in tier order with live health, compact quotas, and short provider labels", () => {
     const labels = view("coding")
       .choices.filter((choice) => choice.intent.kind === "pin")
       .map((choice) => `${choice.label} | ${choice.description}`);
     expect(labels).toHaveLength(3);
-    expect(labels[0]).toStartWith("指定 GPT-5.5 | 主力 · 周余 62%");
-    expect(labels[1]).toStartWith("指定 Claude Opus 4.7 · Claude | 主力 · 5h 已满");
-    expect(labels[2]).toStartWith("指定 Claude Opus 4.7 · Pi | 兜底 · 无配额读数");
+    expect(labels[0]).toStartWith("本次改用 GPT-5.5 | 主力 · 周余 62%");
+    expect(labels[1]).toStartWith("本次改用 Claude Opus 4.7 · Claude | 主力 · 5h 已满");
+    expect(labels[2]).toStartWith("本次改用 Claude Opus 4.7 · Pi | 兜底 · 无配额读数");
     expect(labels.join("\n")).not.toContain("Gemini");
     expect(labels.join("\n")).not.toContain("Sonnet");
+
+    // Verify verbose Antigravity catalog name is shortened to "Antigravity" (no mid-word clipping).
+    const agyPreview: RouterPreviewOutput = {
+      ...preview,
+      providers: [
+        ...preview.providers,
+        {
+          id: "better-paseo-antigravity",
+          label: "Better Paseo Antigravity",
+          available: true,
+          disabled: false,
+          models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
+          modes: [],
+          thinkingOptions: [],
+        },
+      ],
+      routes: [
+        {
+          routeId: "feature",
+          routeName: "Feature",
+          strategy: "expiring",
+          ok: true,
+          error: null,
+          winner: {
+            provider: "better-paseo-antigravity",
+            model: "gemini-4-neon",
+            modeId: "full-access",
+            thinkingOptionId: "xhigh",
+            serviceTier: null,
+            codexFastReason: null,
+            tier: "primary",
+            reason: "burn_urgency",
+            reasonSummary: "余量消耗最急",
+            quotaSummary: "周余 81% / 4.9 天 · 5h 余 93%",
+          },
+          candidates: [
+            {
+              provider: "better-paseo-antigravity",
+              model: "gemini-4-neon",
+              modeId: "full-access",
+              thinkingOptionId: "xhigh",
+              tier: "primary",
+              status: "healthy",
+              quotaSummary: "周余 81% / 4.9 天 · 5h 余 93%",
+              weeklyRemainingPct: 81,
+              weeklyResetsAt: null,
+              sessionRemainingPct: 93,
+              hoursToReset: 117.6,
+              burnUrgency: 0.69,
+            },
+          ],
+        },
+      ],
+    };
+    const agyControl = resolveDraftRouteControl({
+      status: "ready",
+      preview: agyPreview,
+      modelId: "feature",
+      override: null,
+      nowMs: NOW,
+    });
+    const agyCandidate = agyControl.choices.find((choice) => choice.intent.kind === "pin")!;
+    expect(agyCandidate.description).toBe("主力 · 周余 81%/4.9天 · 5h 93% · Antigravity");
+    expect(agyCandidate.description).not.toContain("Better Paseo");
   });
 
   test("a degraded automatic pick says so at a glance instead of showing headroom", () => {
@@ -265,7 +335,7 @@ describe("draft route control presentation", () => {
   });
 
   test("a pin made on another route leaves this route automatic", () => {
-    const pin = pinFor(view("coding"), "指定 GPT-5.5");
+    const pin = pinFor(view("coding"), "本次改用 GPT-5.5");
     expect(view("review", pin).value).toBe("auto");
   });
 
