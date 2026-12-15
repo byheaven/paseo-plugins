@@ -16,16 +16,14 @@ import {
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   TIER_LABEL,
-  codexFastReasonLabel,
   formatMoment,
   modelLabel,
   optionLabel,
   providerLabel,
   resolvePillPresentation,
   serviceTierLabel,
-  switchTriggerLabel,
 } from "./format";
-import { Badge, Button, KeyValue } from "./primitives";
+import { Badge, KeyValue } from "./primitives";
 import { CancelRecoveryButton, RetryNowButton } from "./recovery-actions";
 import {
   recoveryHeadline,
@@ -371,171 +369,6 @@ function RecoveryDetails({
   );
 }
 
-function ProvenanceDetails({
-  theme,
-  compact,
-  agentId,
-  provenance,
-  catalog,
-  onOpenSettings,
-}: {
-  theme: Theme;
-  compact: boolean;
-  agentId: string;
-  provenance: RouteProvenance;
-  catalog: readonly HostProviderCatalogEntry[];
-  onOpenSettings(): void;
-}) {
-  const { colors } = theme;
-  const type = typeScale(theme);
-  const nowMs = useNow(60_000);
-  const liveProvider = useAgent(agentId, (agent) => agent.provider);
-  const liveModel = useAgent(agentId, (agent) => agent.model);
-  const liveThinking = useAgent(agentId, (agent) => agent.thinkingOptionId);
-  const switched = provenance.switches.length > 0;
-  const firstSwitch = provenance.switches[0];
-  const lastSwitch = provenance.switches[provenance.switches.length - 1];
-  const originProvider =
-    switched &&
-    firstSwitch &&
-    provenance.provider === lastSwitch?.toProvider &&
-    provenance.model === lastSwitch?.toModel &&
-    firstSwitch.fromProvider !== provenance.provider
-      ? firstSwitch.fromProvider
-      : provenance.provider;
-  const originModel =
-    originProvider === firstSwitch?.fromProvider && firstSwitch?.fromModel
-      ? firstSwitch.fromModel
-      : provenance.model;
-  const currentProvider = liveProvider ?? lastSwitch?.toProvider ?? provenance.provider;
-  const currentModel = liveModel ?? lastSwitch?.toModel ?? provenance.model;
-  const showQuotaLine =
-    Boolean(provenance.quotaSummary) &&
-    !provenance.reasonSummary.includes(provenance.quotaSummary!);
-
-  return (
-    <PopoverFrame
-      theme={theme}
-      compact={compact}
-      footer={
-        <View style={{ flexDirection: "row" }}>
-          <Button
-            theme={theme}
-            compact={compact}
-            variant="ghost"
-            icon="Settings2"
-            label="路由设置"
-            onPress={onOpenSettings}
-          />
-        </View>
-      }
-    >
-      <PopoverHeader
-        theme={theme}
-        icon="GitBranch"
-        iconColor={colors.accent}
-        title={`路由 · ${provenance.routeName}`}
-        subtitle={`${formatMoment(provenance.decidedAt, nowMs)} 新建时选定`}
-        trailing={<Badge theme={theme} label={TIER_LABEL[provenance.tier]} />}
-      />
-
-      <View
-        style={{
-          gap: 8,
-          padding: 12,
-          borderRadius: 10,
-          backgroundColor: tint(colors.accent, 0.08, colors.surface1),
-        }}
-      >
-        <EngineLine
-          theme={theme}
-          provider={switched ? currentProvider : provenance.provider}
-          model={switched ? currentModel : provenance.model}
-          catalog={catalog}
-          thinkingOptionId={switched ? liveThinking : provenance.thinkingOptionId}
-          serviceTier={switched ? null : provenance.serviceTier}
-        />
-        <Text style={{ color: colors.foreground, fontSize: type.caption + 0.5, lineHeight: 18 }}>
-          {switched && lastSwitch ? lastSwitch.reason : provenance.reasonSummary}
-        </Text>
-        {lastSwitch ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Badge theme={theme} label={switchTriggerLabel(lastSwitch.trigger)} tone="warning" />
-            <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontVariant: ["tabular-nums"] }}>
-              {`${formatMoment(lastSwitch.at, nowMs)} 中途切换`}
-            </Text>
-          </View>
-        ) : null}
-      </View>
-
-      <View style={{ gap: 8 }}>
-        {switched ? (
-          <KeyValue theme={theme} label="新建时">
-            <EngineLine
-              theme={theme}
-              provider={originProvider}
-              model={originModel}
-              catalog={catalog}
-              serviceTier={provenance.serviceTier}
-              emphasis={false}
-            />
-          </KeyValue>
-        ) : null}
-        {switched ? <KeyValue theme={theme} label="选择原因">{provenance.reasonSummary}</KeyValue> : null}
-        {showQuotaLine && provenance.quotaSummary ? (
-          <KeyValue theme={theme} label="当时额度">{provenance.quotaSummary}</KeyValue>
-        ) : null}
-        {provenance.codexFastReason ? (
-          <KeyValue theme={theme} label="Fast">{codexFastReasonLabel(provenance.codexFastReason)}</KeyValue>
-        ) : null}
-      </View>
-
-      {provenance.switches.length > 1 ? (
-        <View style={{ gap: 10 }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, fontWeight: "600" }}>
-            {`中途切换 ${provenance.switches.length} 次`}
-          </Text>
-          {provenance.switches.map((event, index) => (
-            <View key={`${event.at}:${index}`} style={{ flexDirection: "row", gap: 10 }}>
-              <View style={{ alignItems: "center", paddingTop: 5 }}>
-                <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: colors.statusWarning }} />
-                {index < provenance.switches.length - 1 ? (
-                  <View style={{ width: 1, flex: 1, marginTop: 3, backgroundColor: colors.border }} />
-                ) : null}
-              </View>
-              <View style={{ flex: 1, minWidth: 0, gap: 3, paddingBottom: 2 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontVariant: ["tabular-nums"] }}>
-                    {formatMoment(event.at, nowMs)}
-                  </Text>
-                  <Badge theme={theme} label={switchTriggerLabel(event.trigger)} tone="warning" />
-                </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                  <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, flexShrink: 1 }}>
-                    {event.fromModel
-                      ? modelLabel(catalog, event.fromProvider, event.fromModel)
-                      : providerLabel(catalog, event.fromProvider)}
-                  </Text>
-                  <Icon name="ArrowRight" size={11} color={colors.foregroundMuted} />
-                  <ProviderIcon provider={event.toProvider} size={12} color={colors.foreground} />
-                  <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: type.caption + 0.5, flexShrink: 1 }}>
-                    {modelLabel(catalog, event.toProvider, event.toModel)}
-                  </Text>
-                </View>
-                {index < provenance.switches.length - 1 ? (
-                  <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: 16 }}>
-                    {event.reason}
-                  </Text>
-                ) : null}
-              </View>
-            </View>
-          ))}
-        </View>
-      ) : null}
-    </PopoverFrame>
-  );
-}
-
 function EndedNotice({ theme, compact, provenance, onOpenSettings }: {
   theme: Theme;
   compact: boolean;
@@ -567,10 +400,7 @@ export function createSessionSurfaces({ store, openSettings }: SessionSurfaceDep
       openSettings();
     };
 
-    if (openedKey !== null) {
-      if (!recovery || recoveryKey(recovery) !== openedKey) {
-        return <EndedNotice theme={theme} compact={layout.compact} provenance={provenance} onOpenSettings={goToSettings} />;
-      }
+    if (openedKey !== null && recovery && recoveryKey(recovery) === openedKey) {
       return (
         <RecoveryDetails
           theme={theme}
@@ -583,26 +413,13 @@ export function createSessionSurfaces({ store, openSettings }: SessionSurfaceDep
         />
       );
     }
-    if (provenance) {
-      return (
-        <ProvenanceDetails
-          theme={theme}
-          compact={layout.compact}
-          agentId={agentId}
-          provenance={provenance}
-          catalog={catalog}
-          onOpenSettings={goToSettings}
-        />
-      );
-    }
-    return <EndedNotice theme={theme} compact={layout.compact} provenance={null} onOpenSettings={goToSettings} />;
+    return <EndedNotice theme={theme} compact={layout.compact} provenance={provenance} onOpenSettings={goToSettings} />;
   }
 
   function SessionPill({ agentId, openPopover }: PluginComposerPillItemProps) {
     const recovery = useAgentRecovery(store, agentId);
-    const provenance = useRouteProvenance(agentId);
     const nowMs = useNow(recoveryTickMs(recovery));
-    const pill = resolvePillPresentation({ recovery, provenance, nowMs });
+    const pill = resolvePillPresentation({ recovery, nowMs });
     if (!pill) return null;
     return (
       <ComposerPill

@@ -17,7 +17,7 @@ Smart Router registers a virtual `smart-router` provider whose model list mirror
 
 - **Settings (`Settings → Plugins → Smart Router`):** live route cards with real-time dry-run winners, Codex Fast pace status, structured route/candidate editor backed by discovered host providers, progressive-disclosure policy & recovery tuning, JSON import/export, and recent routing decision log.
 - **Draft composer route decision preview & one-shot override:** appears inline in draft and new-workspace composers only while `smart-router` is selected (rendering nothing on native or running sessions), surfacing live headroom/reason, per-candidate quotas, manual refresh, and a single-session candidate pin without altering global route config.
-- **Unified composer pill, workspace badge, and header popover:** shows active retry/resume countdowns and actions (or a calm route provenance pill for routed sessions) with zero dual-pill clutter.
+- **Recovery composer pill, workspace badge, and header popover:** appears only while a quota auto-resume or error retry is actively pending (zero resting route pill on calm sessions), surfacing live countdowns and retry/cancel actions.
 
 ## Upgrading alongside Unified Inbox
 

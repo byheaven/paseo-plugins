@@ -1,10 +1,7 @@
 import {
   shortProviderName,
-  type CodexFastReason,
   type RouteDecisionEntry,
-  type RouteProvenance,
   type RouteReasonCode,
-  type RouteSwitchEvent,
 } from "../shared/route-metadata";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import type {
@@ -74,20 +71,6 @@ export function reasonLabel(reason: RouteReasonCode): string {
   return REASON_LABEL[reason];
 }
 
-const CODEX_FAST_REASON_LABEL: Record<CodexFastReason, string> = {
-  expiring_sprint: "临近重置，冲刺用完",
-  pace_throttled: "本周用得偏快，先降档",
-  used_cutoff: "本周已用太多，先降档",
-  pace_healthy: "本周进度健康",
-  hysteresis_hold: "处于缓冲区，维持原档",
-  default_on_no_usage: "没有读数，默认开启",
-  disabled: "动态调节已关闭",
-};
-
-export function codexFastReasonLabel(reason: CodexFastReason): string {
-  return CODEX_FAST_REASON_LABEL[reason];
-}
-
 /** "Fast" or "标准" for a Codex service tier, null when the session carries none. */
 export function serviceTierLabel(
   serviceTier: string | null | undefined,
@@ -132,10 +115,6 @@ export const DECISION_KIND: Record<RouteDecisionEntry["kind"], HealthBadge> = {
   failover: { label: "切模", tone: "warning" },
   pi_fallback: { label: "Pi 兜底", tone: "warning" },
 };
-
-export function switchTriggerLabel(trigger: RouteSwitchEvent["trigger"]): string {
-  return trigger === "pi_fallback" ? "Pi 兜底" : "额度切模";
-}
 
 export function providerLabel(
   providers: readonly HostProviderCatalogEntry[] | undefined,
@@ -266,44 +245,25 @@ export function summarizePolicy(config: SmartRouterConfig): string {
   return parts.join(" · ");
 }
 
-export type PillPresentation =
-  | {
-      kind: "error-retry" | "quota";
-      icon: "RotateCw" | "Clock" | "Shuffle";
-      label: string;
-      title: string;
-    }
-  | {
-      kind: "route";
-      icon: "GitBranch";
-      label: string;
-      title: string;
-    };
+export interface PillPresentation {
+  kind: "error-retry" | "quota";
+  icon: "RotateCw" | "Clock" | "Shuffle";
+  label: string;
+  title: string;
+}
 
-/** The single pill a session shows: an active recovery first, then its route, else nothing. */
+/** Show a composer pill only while quota auto-resume or error retry is active; stay silent at rest. */
 export function resolvePillPresentation(input: {
   recovery: TrackedRecoveryEntry | null;
-  provenance: RouteProvenance | null;
   nowMs: number;
 }): PillPresentation | null {
-  const { recovery, provenance, nowMs } = input;
-  if (recovery) {
-    const visual = recoveryVisual(recovery);
-    return {
-      kind: recovery.kind,
-      icon: visual.icon,
-      label: recoveryLabel(recovery, nowMs),
-      title: visual.title,
-    };
-  }
-  if (provenance) {
-    const switched = provenance.switches.length > 0;
-    return {
-      kind: "route",
-      icon: "GitBranch",
-      label: switched ? `路由 · ${provenance.routeName} · 已切模` : `路由 · ${provenance.routeName}`,
-      title: `智能路由：${provenance.routeName}`,
-    };
-  }
-  return null;
+  const { recovery, nowMs } = input;
+  if (!recovery) return null;
+  const visual = recoveryVisual(recovery);
+  return {
+    kind: recovery.kind,
+    icon: visual.icon,
+    label: recoveryLabel(recovery, nowMs),
+    title: visual.title,
+  };
 }
