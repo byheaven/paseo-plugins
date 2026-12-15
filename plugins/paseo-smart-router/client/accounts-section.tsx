@@ -143,8 +143,8 @@ function AddAccountModal({
     if (submitting) return;
     const trimmedId = id.trim().toLowerCase();
     const trimmedLabel = label.trim();
-    if (!/^[a-z][a-z0-9-]*$/.test(trimmedId)) {
-      setError("槽位 ID 仅支持小写字母、数字和连字符，且以字母开头。");
+    if (!/^[a-z](?:[a-z0-9-]*[a-z0-9])?$/.test(trimmedId)) {
+      setError("槽位 ID 仅支持小写字母、数字和连字符，且须以字母开头、以字母或数字结尾。");
       return;
     }
     if (!trimmedLabel) {
@@ -298,7 +298,13 @@ function AddAccountModal({
                 accessibilityLabel="槽位 ID"
                 value={id}
                 onChangeText={setId}
-                placeholder="例如 codex-work"
+                placeholder={
+                  family === "better-paseo-antigravity"
+                    ? "例如 better-paseo-antigravity-work"
+                    : effectiveKind === "api_key"
+                      ? `例如 ${family}-api`
+                      : `例如 ${family}-work`
+                }
               />
             </Field>
 
@@ -310,7 +316,17 @@ function AddAccountModal({
                 accessibilityLabel="槽位显示名称"
                 value={label}
                 onChangeText={setLabel}
-                placeholder="例如 Codex (Work)"
+                placeholder={
+                  family === "better-paseo-antigravity"
+                    ? "例如 Antigravity · work"
+                    : family === "claude"
+                      ? effectiveKind === "api_key"
+                        ? "例如 Claude · API"
+                        : "例如 Claude · work"
+                      : effectiveKind === "api_key"
+                        ? "例如 Codex · API"
+                        : "例如 Codex · work"
+                }
               />
             </Field>
 
