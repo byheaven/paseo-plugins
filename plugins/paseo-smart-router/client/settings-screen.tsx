@@ -9,7 +9,9 @@ import {
 import { useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { smartRouterSettings, type SmartRouteConfig, type SmartRouterConfig } from "../shared/settings";
+import { AccountsSection } from "./accounts-section";
 import { BackupSection, ImportEditor } from "./backup-section";
+import { ClusterSection } from "./cluster-section";
 import { newRouteDraft, removeRoute, routeToDraft, type RouteDraft } from "./config-edit";
 import { DecisionRow } from "./decision-list";
 import { formatAgo } from "./format";
@@ -76,10 +78,12 @@ function RefreshControl({
 function ReadySmartRouterSettings({
   theme,
   compact,
+  hostId,
   settings,
 }: {
   theme: Theme;
   compact: boolean;
+  hostId: string;
   settings: ReadySettings;
 }) {
   const { colors } = theme;
@@ -136,7 +140,7 @@ function ReadySmartRouterSettings({
         }
       >
         <View style={{ gap: 10 }}>
-          {preview.error && values.routes.length > 0 ? (
+          {preview.error ? (
             <Notice
               theme={theme}
               tone="warning"
@@ -223,6 +227,28 @@ function ReadySmartRouterSettings({
           </SettingsCard>
         </SettingsSection>
       ) : null}
+
+      <AccountsSection
+        theme={theme}
+        compact={compact}
+        data={data}
+        previewPending={preview.pending}
+        previewError={preview.error}
+        values={values}
+        saving={settings.saving}
+        nowMs={nowMs}
+        commit={commit}
+        onRefresh={() => void preview.refresh()}
+      />
+
+      <ClusterSection
+        theme={theme}
+        compact={compact}
+        hostId={hostId}
+        values={values}
+        saving={settings.saving}
+        commit={commit}
+      />
 
       <SettingsSection title="近期决策记录">
         <SettingsCard>
@@ -319,7 +345,7 @@ function ReadySmartRouterSettings({
   );
 }
 
-export function SmartRouterSettings({ theme, layout }: PluginSurfaceProps) {
+export function SmartRouterSettings({ theme, layout, host }: PluginSurfaceProps) {
   const settings = useSettings(smartRouterSettings);
 
   if (settings.status === "loading") {
@@ -351,5 +377,12 @@ export function SmartRouterSettings({ theme, layout }: PluginSurfaceProps) {
     );
   }
 
-  return <ReadySmartRouterSettings theme={theme} compact={layout.compact} settings={settings} />;
+  return (
+    <ReadySmartRouterSettings
+      theme={theme}
+      compact={layout.compact}
+      hostId={host.id}
+      settings={settings}
+    />
+  );
 }

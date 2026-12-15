@@ -36,6 +36,8 @@ import {
   LEGACY_DISMISSED_RETRY_METADATA_KEY,
   LEGACY_ERROR_RETRY_MESSAGE_PREFIX,
 } from "../shared/route-metadata";
+import type { SmartRouterConfig } from "../shared/settings";
+import type { CooldownStore } from "./cooldown-store";
 import type { FailureReporter } from "./failure-reporter";
 import { resolveLegacyAskInboxDataDir, resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import {
@@ -191,6 +193,8 @@ export interface ErrorRetryCoordinatorDeps {
   legacyIndexPath?: string;
   now?: () => number;
   isEnabled?: () => boolean;
+  getConfig?: () => SmartRouterConfig;
+  cooldownStore?: CooldownStore;
   backoffMs?: readonly number[];
   jitterMaxMs?: number;
   lowDiskThresholdBytes?: number;
@@ -805,6 +809,18 @@ export class ErrorRetryCoordinator {
         return { handled: true };
       }
 
+      if (this.deps?.getConfig?.().providerControls[snapshot.provider]?.paused) {
+        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
+        return { handled: false };
+      }
+      if (this.deps?.cooldownStore) {
+        const activeCooldowns = await this.deps.cooldownStore.listActive(nowMs).catch(() => []);
+        if (activeCooldowns.some((c) => c.provider === snapshot.provider)) {
+          if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
+          return { handled: false };
+        }
+      }
+
       const freeBytes = await this.diskFreeBytes(snapshot.cwd);
       if (freeBytes !== null && freeBytes < this.lowDiskThreshold()) {
         if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
@@ -907,6 +923,18 @@ export class ErrorRetryCoordinator {
       if (!options?.immediate && timeMs(job.dueAt) > nowMs + 50) {
         this.armTimer(agentId, job.jobId, job.dueAt, paseo);
         return false;
+      }
+
+      if (this.deps?.getConfig?.().providerControls[snapshot.provider]?.paused) {
+        await this.retire(handle, snapshot, job, { acknowledgeError: false });
+        return false;
+      }
+      if (this.deps?.cooldownStore) {
+        const activeCooldowns = await this.deps.cooldownStore.listActive(nowMs).catch(() => []);
+        if (activeCooldowns.some((c) => c.provider === snapshot.provider)) {
+          await this.retire(handle, snapshot, job, { acknowledgeError: false });
+          return false;
+        }
       }
 
       const freeBytes = await this.diskFreeBytes(snapshot.cwd);

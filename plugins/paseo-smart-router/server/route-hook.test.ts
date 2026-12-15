@@ -2,15 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveSafeFailoverMode } from "../shared/mode-mapping";
 import {
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  isDraftOverrideEligibleStatus,
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { DecisionLogStore } from "./decision-log";
-import { handleAgentCreateBefore } from "./route-hook";
+import { buildRouterPreview, handleAgentCreateBefore } from "./route-hook";
 import { SmartRouterUsageCache } from "./usage-cache";
 
 const NOW = Date.parse("2026-12-14T12:00:00Z");
@@ -428,6 +430,174 @@ describe("handleAgentCreateBefore", () => {
       expect(staleOverrideRes!.config.modeId).toBe("auto-review");
       expect(staleOverrideRes!.config.thinkingOptionId).toBe("max");
       expect(staleOverrideRes!.metadata?.[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("supports extended codex-alt mode mapping, Codex Fast, and manual one-shot pin of metered API slot", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-ext-hook-"));
+    try {
+      const providerMeta = [
+        {
+          id: "codex-alt",
+          label: "Codex (Alt)",
+          extendsProvider: "codex",
+          baseFamily: "codex" as const,
+          enabled: true,
+          isCustomProfile: true,
+          billingMode: "subscription" as const,
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: "/tmp/codex-alt",
+          authStatus: "authenticated" as const,
+          accountLabel: "alt@example.com",
+        },
+        {
+          id: "codex-api",
+          label: "Codex (API)",
+          extendsProvider: "codex",
+          baseFamily: "codex" as const,
+          enabled: true,
+          isCustomProfile: true,
+          billingMode: "metered" as const,
+          hasApiKeyEnv: true,
+          baseUrlHost: "api.openai.com",
+          isolatedHomePath: "/tmp/codex-api",
+          authStatus: "authenticated" as const,
+          accountLabel: null,
+        },
+      ];
+      const reports: NormalizedUsageReport[] = [
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "prolite",
+          accountLabel: "alt@example.com",
+          authStatus: "authenticated",
+          windows: [
+            {
+              id: "weekly",
+              label: "Weekly",
+              usedPct: 20,
+              remainingPct: 80,
+              resetsAt: new Date(NOW + 120 * 3_600_000).toISOString(),
+              durationSeconds: 604800,
+            },
+          ],
+          balances: [],
+        },
+      ];
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        now: () => NOW,
+        probeUsage: async () => reports,
+        readDisabledProviders: async () => new Set(["codex"]),
+        readProviderMeta: async () => providerMeta,
+        probeExtendedProfiles: async () => [],
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({
+        routes: [
+          {
+            id: "bug",
+            name: "Bug",
+            strategy: "expiring",
+            candidates: [
+              { provider: "codex-alt", model: "gpt-6.3-astra", tier: "primary", thinkingOptionId: "max" },
+              { provider: "codex-api", model: "gpt-6.3-astra", tier: "fallback", thinkingOptionId: "high" },
+            ],
+          },
+        ],
+      });
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            providers: [
+              { provider: "codex-alt", label: "Codex (Alt)", available: true },
+              { provider: "codex-api", label: "Codex (API)", available: true },
+            ],
+          }),
+        },
+      };
+
+      // 1. Default auto pick resolves extended codex-alt with plan mode mapping & Codex Fast.
+      const extRes = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "smart-router" as never,
+              cwd: "/tmp/proj",
+              model: "bug",
+              modeId: "plan",
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
+      );
+      expect(extRes!.config.provider).toBe("codex-alt");
+      expect(extRes!.config.modeId).toBe("auto");
+      expect(extRes!.config.providerOptions).toEqual({ service_tier: "priority", plan_mode: true });
+
+      // 2. Manual draft override can explicitly pin a metered_gated API slot (with zero service_tier).
+      const pinApiRes = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "smart-router" as never,
+              cwd: "/tmp/proj",
+              model: "bug",
+              modeId: "full-access",
+            },
+            metadata: {
+              [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: {
+                routeId: "bug",
+                candidateIndex: 1,
+                provider: "codex-api",
+                model: "gpt-6.3-astra",
+              },
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
+      );
+      expect(pinApiRes!.config.provider).toBe("codex-api");
+      expect(pinApiRes!.config.modeId).toBe("full-access");
+      expect(pinApiRes!.config.providerOptions).toBeUndefined();
+
+      // 3. buildRouterPreview exposes providerProfiles and evaluates codexFast on extended codex-alt.
+      const preview = await buildRouterPreview({
+        paseo: fakePaseo as never,
+        config,
+        usageCache: cache,
+        decisionLog: log,
+        now: () => NOW,
+      });
+      expect(preview.providerProfiles.map((p) => p.id)).toEqual(["codex-alt", "codex-api"]);
+      expect(preview.codexFast?.fastOn).toBe(true);
+      expect(preview.codexFastByProvider["codex-alt"]?.fastOn).toBe(true);
+
+      // 4. Draft override rejects in_cooldown candidates, and safe failover preserves restrictive `plan` mode.
+      expect(isDraftOverrideEligibleStatus("in_cooldown")).toBe(false);
+      expect(
+        resolveSafeFailoverMode({
+          sourceModeId: "plan",
+          sourceProvider: "claude",
+          targetProvider: "codex-alt",
+          targetCandidateModeId: "full-access",
+          providerMeta,
+        }),
+      ).toEqual({ modeId: "auto", extraProviderOptions: { plan_mode: true } });
+      expect(
+        resolveSafeFailoverMode({
+          sourceModeId: "plan",
+          sourceProvider: "claude",
+          targetProvider: "pi",
+          targetCandidateModeId: "full-access",
+        }),
+      ).toBeNull();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

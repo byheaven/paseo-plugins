@@ -1,3 +1,4 @@
+import type { HostHealthState } from "../shared/cluster";
 import {
   shortProviderName,
   type RouteDecisionEntry,
@@ -5,6 +6,7 @@ import {
 } from "../shared/route-metadata";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import type {
+  ClusterHostRole,
   ExhaustionBehavior,
   RouteStrategy,
   RouteTier,
@@ -85,6 +87,33 @@ export interface HealthBadge {
   tone: Tone;
 }
 
+export const HOST_ROLE_OPTIONS: readonly { value: ClusterHostRole; label: string }[] = [
+  { value: "auto", label: "自动" },
+  { value: "interactive", label: "交互主机" },
+  { value: "compute", label: "算力节点" },
+];
+
+export const HOST_ROLE_LABEL: Record<ClusterHostRole, string> = {
+  auto: "自动",
+  interactive: "交互主机",
+  compute: "算力节点",
+};
+
+export function clusterHostBadge(state: HostHealthState): HealthBadge {
+  switch (state) {
+    case "ready":
+      return { label: "空闲可用", tone: "success" };
+    case "busy_process":
+      return { label: "繁忙任务中", tone: "warning" };
+    case "resource_pressure":
+      return { label: "负载偏高", tone: "warning" };
+    case "degraded":
+      return { label: "基础连通", tone: "muted" };
+    case "offline":
+      return { label: "离线", tone: "danger" };
+  }
+}
+
 export function candidateHealth(status: string): HealthBadge {
   switch (status) {
     case "healthy":
@@ -103,6 +132,14 @@ export function candidateHealth(status: string): HealthBadge {
       return { label: "付费账户已隔离", tone: "warning" };
     case "candidate_disabled":
       return { label: "已停用", tone: "muted" };
+    case "paused_globally":
+      return { label: "已全局停用", tone: "muted" };
+    case "in_cooldown":
+      return { label: "冷却中", tone: "warning" };
+    case "unauthenticated":
+      return { label: "未登录", tone: "warning" };
+    case "metered_gated":
+      return { label: "按量待开启", tone: "muted" };
     case "excluded":
       return { label: "本次跳过", tone: "muted" };
     default:
@@ -228,11 +265,24 @@ export function usageTone(usedPct: number | null, cutoffPct: number): Tone {
   return "success";
 }
 
+export function formatCooldownRemaining(untilIso: string, nowMs: number): string {
+  const ms = Date.parse(untilIso);
+  if (!Number.isFinite(ms)) return "冷却中";
+  const diff = ms - nowMs;
+  if (diff <= 60_000) return "即将恢复";
+  const mins = Math.round(diff / 60_000);
+  if (mins < 60) return `剩 ${mins} 分钟`;
+  const hours = mins / 60;
+  return `剩 ${hours < 10 ? hours.toFixed(1).replace(/\.0$/, "") : Math.round(hours)} 小时`;
+}
+
 /** One plain sentence describing the active routing and recovery rules. */
 export function summarizePolicy(config: SmartRouterConfig): string {
   const { policy, recovery } = config;
   const parts = [`订阅用到 ${policy.weeklyCutoffPct}% 自动避开`];
   if (policy.codexFast.enabled) parts.push("Codex Fast 按进度调节");
+  const pausedCount = Object.values(config.providerControls).filter((c) => c.paused).length;
+  if (pausedCount > 0) parts.push(`${pausedCount} 个槽位已临时停用`);
   if (!recovery.enabled) {
     parts.push("会话恢复已关闭");
   } else {

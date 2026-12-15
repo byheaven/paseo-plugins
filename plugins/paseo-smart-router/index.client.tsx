@@ -1,6 +1,7 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
 import { createDraftRouteItem } from "./client/draft-route-item";
 import { SETTINGS_SCREEN_ID } from "./client/format";
+import { NewWorkspaceClusterItem } from "./client/new-workspace-cluster-item";
 import { createRecoveryStore } from "./client/recovery-store";
 import { createSessionSurfaces } from "./client/session-popover";
 import { SmartRouterSettings } from "./client/settings-screen";
@@ -31,12 +32,20 @@ export default function contribute(client: PluginClientContext) {
     Component: SessionPill,
   });
 
-  // Older apps lack composer items; the draft route control is simply absent there.
+  // Older apps lack composer or new-workspace items; those controls stay absent there.
   const removeDraftRouteItem =
     typeof client.addComposerItem === "function"
       ? client.addComposerItem({
           id: "smart-router-draft-route",
           Component: createDraftRouteItem({ openSettings }),
+        })
+      : () => {};
+
+  const removeNewWorkspaceClusterItem =
+    typeof client.addNewWorkspaceItem === "function"
+      ? client.addNewWorkspaceItem({
+          id: "smart-router-cluster-hint",
+          Component: NewWorkspaceClusterItem,
         })
       : () => {};
 
@@ -108,6 +117,7 @@ export default function contribute(client: PluginClientContext) {
     store.clear();
     removeCommand();
     removeBadge();
+    removeNewWorkspaceClusterItem();
     removeDraftRouteItem();
     removePill();
     removeSettings();

@@ -5,7 +5,11 @@ import {
   autoResumeEventsSub,
   cancelAutoResumeRpc,
   cancelErrorRetryRpc,
+  clearCooldownRpc,
+  clusterStatusRpc,
   errorRetryEventsSub,
+  hostHealthRpc,
+  manageProviderProfileRpc,
   routerDecisionsRpc,
   routerPreviewRpc,
   triggerErrorRetryNowRpc,
@@ -18,10 +22,14 @@ import {
   type SmartRouterConfig,
 } from "./shared/settings";
 import { AutoResumeCoordinator } from "./server/auto-resume";
+import { ClusterHealthCollector } from "./server/cluster-health";
+import { createClusterRoutingTool } from "./server/cluster-tool";
+import { CooldownStore } from "./server/cooldown-store";
 import { DecisionLogStore } from "./server/decision-log";
 import { ErrorRetryCoordinator } from "./server/error-retry";
 import { createFailureReporter } from "./server/failure-reporter";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
+import { manageNativeProviderProfile } from "./server/profile-usage-probe";
 import { buildRouterPreview, handleAgentCreateBefore } from "./server/route-hook";
 import { createSwitchAgentProviderTool } from "./server/switch-tool";
 import { SmartRouterUsageCache } from "./server/usage-cache";
@@ -43,21 +51,34 @@ export default function contribute(server: PluginServerContext) {
 
   const getConfig = () => currentConfig;
   const usageCache = new SmartRouterUsageCache();
+  const cooldownStore = new CooldownStore();
+  const clusterHealth = new ClusterHealthCollector();
   const decisionLog = new DecisionLogStore();
   const reporter = createFailureReporter(server);
   const switchAgentProviderTool = createSwitchAgentProviderTool();
+  const clusterRoutingTool = createClusterRoutingTool({
+    getConfig,
+    usageCache,
+    cooldownStore,
+    clusterHealth,
+  });
 
   const piFallback = new PiFallbackCoordinator({
+    getConfig,
     usageCache,
+    cooldownStore,
     decisionLog,
   });
   const autoResume = new AutoResumeCoordinator(reporter, {
     getConfig,
     usageCache,
+    cooldownStore,
     decisionLog,
   });
   const errorRetry = new ErrorRetryCoordinator(reporter, {
     isEnabled: () => currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
+    getConfig,
+    cooldownStore,
   });
 
   const triggerCatalogRefresh = () => {
@@ -81,12 +102,18 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const syncCatalogIfChanged = () => {
+    const nowMs = Date.now();
     const nextSig = computeSmartRouterCatalogSignature({
       config: currentConfig,
       reports: usageCache.peekReports(),
       hostProviders: usageCache.peekHostProviders(),
+      providerMeta: usageCache.peekProviderMeta(),
+      providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
+      knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
+      cooldowns: cooldownStore.peekActive(nowMs),
       codexFastPrevState: usageCache.peekCodexFastPrevState(),
-      nowMs: Date.now(),
+      codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
+      nowMs,
     });
     if (!lastPaseo) return;
     if (nextSig !== publishedCatalogSig) {
@@ -106,6 +133,7 @@ export default function contribute(server: PluginServerContext) {
       state.status === "ready" && state.values
         ? parseSmartRouterConfig(state.values)
         : DEFAULT_SMART_ROUTER_CONFIG;
+    clusterHealth.invalidate();
     syncCatalogIfChanged();
   };
 
@@ -119,7 +147,12 @@ export default function contribute(server: PluginServerContext) {
   const stopUsageSub = usageCache.subscribe(() => {
     syncCatalogIfChanged();
   });
+  const stopCooldownSub = cooldownStore.subscribe(() => {
+    clusterHealth.invalidate();
+    syncCatalogIfChanged();
+  });
 
+  void cooldownStore.ensureLoaded().catch(() => {});
   usageCache.startBackgroundWarmup();
   autoResume.start();
 
@@ -127,12 +160,21 @@ export default function contribute(server: PluginServerContext) {
     createSmartRouterProvider({
       getConfig,
       usageCache,
+      cooldownStore,
       onCatalogServed: (sig) => {
         publishedCatalogSig = sig;
       },
     }),
   );
-  server.registerUsageSource(createSmartRouterUsageSource({ getConfig, usageCache }));
+  server.registerUsageSource(
+    createSmartRouterUsageSource({
+      getConfig,
+      usageCache,
+      cooldownStore,
+      clusterHealth,
+      getPaseo: () => lastPaseo,
+    }),
+  );
 
   server.handle(routerPreviewRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
@@ -144,8 +186,49 @@ export default function contribute(server: PluginServerContext) {
       config: effectiveConfig,
       usageCache,
       decisionLog,
+      cooldownStore,
       refreshUsage: input.refreshUsage,
     });
+  });
+
+  server.handle(hostHealthRpc, async (input, { paseo }) => {
+    bindPaseo(paseo);
+    return clusterHealth.collectLocalHostHealth({
+      paseo,
+      config: currentConfig,
+      usageCache,
+      cooldownStore,
+      refresh: input.refresh === true,
+    });
+  });
+
+  server.handle(clusterStatusRpc, async (input, { paseo }) => {
+    bindPaseo(paseo);
+    return clusterHealth.collectClusterStatus({
+      paseo,
+      config: currentConfig,
+      usageCache,
+      cooldownStore,
+      refresh: input.refresh === true,
+    });
+  });
+
+  server.handle(clearCooldownRpc, async (input, { paseo }) => {
+    bindPaseo(paseo);
+    const cleared = await cooldownStore.clearCooldown(input.provider);
+    if (cleared) syncCatalogIfChanged();
+    return { cleared };
+  });
+
+  server.handle(manageProviderProfileRpc, async (input, { paseo }) => {
+    bindPaseo(paseo);
+    const result = await manageNativeProviderProfile(input);
+    usageCache.invalidateHostProviders();
+    clusterHealth.invalidate();
+    await usageCache.getHostProviders(paseo).catch(() => {});
+    void usageCache.refreshUsage(paseo, { forceRefresh: true }).catch(() => {});
+    syncCatalogIfChanged();
+    return result;
   });
 
   server.handle(routerDecisionsRpc, async (input) => ({
@@ -208,16 +291,20 @@ export default function contribute(server: PluginServerContext) {
       getConfig,
       usageCache,
       decisionLog,
+      cooldownStore,
     });
   });
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     bindPaseo(paseo);
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
-    if (request.tools.some((t) => t.name === switchAgentProviderTool.name)) return;
+    const extras = [switchAgentProviderTool, clusterRoutingTool].filter(
+      (tool) => !request.tools.some((existing) => existing.name === tool.name),
+    );
+    if (extras.length === 0) return;
     return {
       ...request,
-      tools: [...request.tools, switchAgentProviderTool],
+      tools: [...request.tools, ...extras],
     };
   });
 
@@ -325,6 +412,7 @@ export default function contribute(server: PluginServerContext) {
   );
 
   return () => {
+    stopCooldownSub();
     stopUsageSub();
     stopSettings();
     usageCache.dispose();

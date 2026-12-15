@@ -548,3 +548,490 @@ describe("smartRouterSettingsSchema round-trip", () => {
     expect(secondPass.botHandoff.botRules[0]?.label).toBe("");
   });
 });
+
+describe("multi-account, API billing guardrail, pause & cooldown", () => {
+  const multiAccountRoute = smartRouteConfigSchema.parse({
+    id: "bug-multi",
+    name: "Bug Multi",
+    strategy: "expiring",
+    candidates: [
+      { provider: "codex", model: "gpt-6.3-astra", tier: "primary" },
+      { provider: "codex-alt", model: "gpt-6.3-astra", tier: "primary" },
+      { provider: "better-paseo-antigravity", model: "gemini-4-neon", tier: "primary" },
+      { provider: "codex-api", model: "gpt-6.3-astra", tier: "fallback" },
+    ],
+  });
+
+  const multiMeta = [
+    {
+      id: "codex",
+      label: "Codex",
+      extendsProvider: null,
+      baseFamily: "codex" as const,
+      enabled: true,
+      isCustomProfile: false,
+      billingMode: "subscription" as const,
+      hasApiKeyEnv: false,
+      baseUrlHost: null,
+      isolatedHomePath: null,
+      authStatus: "authenticated" as const,
+      accountLabel: "main@example.com",
+    },
+    {
+      id: "codex-alt",
+      label: "Codex (Alt)",
+      extendsProvider: "codex",
+      baseFamily: "codex" as const,
+      enabled: true,
+      isCustomProfile: true,
+      billingMode: "subscription" as const,
+      hasApiKeyEnv: false,
+      baseUrlHost: null,
+      isolatedHomePath: "/tmp/codex-alt",
+      authStatus: "authenticated" as const,
+      accountLabel: "alt@example.com",
+    },
+    {
+      id: "codex-api",
+      label: "Codex (API)",
+      extendsProvider: "codex",
+      baseFamily: "codex" as const,
+      enabled: true,
+      isCustomProfile: true,
+      billingMode: "metered" as const,
+      hasApiKeyEnv: true,
+      baseUrlHost: "api.openai.com",
+      isolatedHomePath: "/tmp/codex-api",
+      authStatus: "authenticated" as const,
+      accountLabel: null,
+    },
+  ];
+
+  test("global temporary pause skips the paused slot and fails over to same-family sibling", () => {
+    const reports: NormalizedUsageReport[] = [
+      {
+        sourceId: "codex",
+        status: "available",
+        planLabel: "pro",
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(20), durationSeconds: 604800 }],
+        balances: [],
+      },
+      {
+        sourceId: "codex-alt",
+        status: "available",
+        planLabel: "pro",
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: isoAfterHours(100), durationSeconds: 604800 }],
+        balances: [],
+      },
+    ];
+
+    const res = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports,
+      availableProviders: new Set(["codex", "codex-alt", "codex-api"]),
+      providerMeta: multiMeta,
+      providerControls: {
+        codex: { paused: true, billingMode: "auto", note: "maintenance" },
+      },
+      nowMs: NOW,
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.winner.provider).toBe("codex-alt");
+    expect(res.winner.providerOptions.service_tier).toBe("priority");
+    expect(res.evaluations[0]?.status).toBe("paused_globally");
+  });
+
+  test("runtime cooldown skips a cooled-down slot until expiry and admits it after expiry", () => {
+    const reports: NormalizedUsageReport[] = [
+      {
+        sourceId: "codex",
+        status: "available",
+        planLabel: "pro",
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(10), durationSeconds: 604800 }],
+        balances: [],
+      },
+      {
+        sourceId: "codex-alt",
+        status: "available",
+        planLabel: "pro",
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 30, remainingPct: 70, resetsAt: isoAfterHours(120), durationSeconds: 604800 }],
+        balances: [],
+      },
+    ];
+
+    const duringCooldown = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports,
+      availableProviders: new Set(["codex", "codex-alt"]),
+      providerMeta: multiMeta,
+      cooldowns: [
+        {
+          provider: "codex",
+          untilIso: isoAfterHours(2),
+          reason: "5h exhausted",
+          setAt: new Date(NOW - 60_000).toISOString(),
+        },
+      ],
+      nowMs: NOW,
+    });
+
+    expect(duringCooldown.ok).toBe(true);
+    if (!duringCooldown.ok) return;
+    expect(duringCooldown.winner.provider).toBe("codex-alt");
+    expect(duringCooldown.evaluations[0]?.status).toBe("in_cooldown");
+
+    const afterCooldown = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports,
+      availableProviders: new Set(["codex", "codex-alt"]),
+      providerMeta: multiMeta,
+      cooldowns: [
+        {
+          provider: "codex",
+          untilIso: new Date(NOW - 1_000).toISOString(),
+          reason: "expired",
+          setAt: new Date(NOW - 3_600_000).toISOString(),
+        },
+      ],
+      nowMs: NOW,
+    });
+
+    expect(afterCooldown.ok).toBe(true);
+    if (!afterCooldown.ok) return;
+    expect(afterCooldown.winner.provider).toBe("codex");
+  });
+
+  test("unauthenticated isolated profile is skipped even when host lists it available", () => {
+    const unauthMeta = multiMeta.map((m) =>
+      m.id === "codex-alt" ? { ...m, authStatus: "unauthenticated" as const } : m,
+    );
+    const reports: NormalizedUsageReport[] = [
+      {
+        sourceId: "codex-alt",
+        status: "unavailable",
+        planLabel: null,
+        authStatus: "unauthenticated",
+        windows: [],
+        balances: [],
+      },
+      {
+        sourceId: "better-paseo-antigravity",
+        status: "available",
+        planLabel: "Ultra",
+        windows: [{ id: "gemini-weekly", label: "Gemini Weekly", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(80) }],
+        balances: [],
+      },
+    ];
+
+    const res = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports,
+      availableProviders: new Set(["codex-alt", "better-paseo-antigravity"]),
+      providerMeta: unauthMeta,
+      nowMs: NOW,
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.winner.provider).toBe("better-paseo-antigravity");
+    expect(res.evaluations[1]?.status).toBe("unauthenticated");
+  });
+
+  test("strict API billing guardrail blocks metered API by default and allows it only when allow_fallback_tier is enabled", () => {
+    const exhaustedReports: NormalizedUsageReport[] = [
+      {
+        sourceId: "codex",
+        status: "available",
+        planLabel: "pro",
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 98, remainingPct: 2, resetsAt: isoAfterHours(48), durationSeconds: 604800 }],
+        balances: [],
+      },
+      {
+        sourceId: "codex-alt",
+        status: "available",
+        planLabel: "pro",
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 97, remainingPct: 3, resetsAt: isoAfterHours(48), durationSeconds: 604800 }],
+        balances: [],
+      },
+    ];
+
+    const guarded = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports: exhaustedReports,
+      availableProviders: new Set(["codex", "codex-alt", "codex-api"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(guarded.ok).toBe(true);
+    if (!guarded.ok) return;
+    expect(guarded.winner.provider).toBe("codex");
+    expect(guarded.evaluations[3]?.status).toBe("metered_gated");
+
+    const optedIn = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "allow_fallback_tier" },
+      reports: exhaustedReports,
+      availableProviders: new Set(["codex", "codex-alt", "codex-api"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(optedIn.ok).toBe(true);
+    if (!optedIn.ok) return;
+    expect(optedIn.winner.provider).toBe("codex-api");
+    expect(optedIn.winner.codexFast).toBeNull();
+    expect(optedIn.winner.providerOptions.service_tier).toBeUndefined();
+  });
+
+  test("preferSameFamily switches to healthy sibling Codex account before crossing to Antigravity", () => {
+    const reports: NormalizedUsageReport[] = [
+      {
+        sourceId: "codex-alt",
+        status: "available",
+        planLabel: "pro",
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: isoAfterHours(120), durationSeconds: 604800 }],
+        balances: [],
+      },
+      {
+        sourceId: "better-paseo-antigravity",
+        status: "available",
+        planLabel: "Ultra",
+        windows: [{ id: "gemini-weekly", label: "Gemini Weekly", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(12), durationSeconds: 604800 }],
+        balances: [],
+      },
+    ];
+
+    const res = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports,
+      availableProviders: new Set(["codex", "codex-alt", "better-paseo-antigravity"]),
+      providerMeta: multiMeta,
+      excludeCandidates: [{ provider: "codex", model: "gpt-6.3-astra" }],
+      preferSameFamily: "codex",
+      requireHealthy: true,
+      nowMs: NOW,
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.winner.provider).toBe("codex-alt");
+  });
+
+  test("protects free/paid-credits balance on extended codex-alt profile too", () => {
+    const reports: NormalizedUsageReport[] = [
+      {
+        sourceId: "codex-alt",
+        status: "available",
+        planLabel: "free",
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 0, remainingPct: 100, resetsAt: isoAfterHours(120) }],
+        balances: [{ id: "credits", label: "Credits", remaining: 1000, unit: "credits" }],
+      },
+      {
+        sourceId: "better-paseo-antigravity",
+        status: "available",
+        planLabel: "Ultra",
+        windows: [{ id: "gemini-weekly", label: "Gemini Weekly", usedPct: 25, remainingPct: 75, resetsAt: isoAfterHours(90) }],
+        balances: [],
+      },
+    ];
+
+    const res = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports,
+      availableProviders: new Set(["codex-alt", "better-paseo-antigravity"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.winner.provider).toBe("better-paseo-antigravity");
+    expect(res.evaluations[1]?.status).toBe("protected_free_plan");
+  });
+
+  test("never auto-selects metered API on API-only route without allow_fallback_tier, and prefers secondary subscription over primary metered API", () => {
+    const apiOnlyRoute = smartRouteConfigSchema.parse({
+      id: "api-only",
+      name: "API Only",
+      strategy: "priority",
+      candidates: [{ provider: "codex-api", model: "gpt-6.3-astra", tier: "primary" }],
+    });
+
+    const failOpen = resolveSmartRoute({
+      route: apiOnlyRoute,
+      policy: defaultPolicy,
+      reports: [],
+      availableProviders: new Set(["codex-api"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(failOpen.ok).toBe(false);
+
+    const failClosed = resolveSmartRoute({
+      route: apiOnlyRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "fail_closed" },
+      reports: [],
+      availableProviders: new Set(["codex-api"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(failClosed.ok).toBe(false);
+
+    // Primary metered API must still lose to a healthy secondary subscription even with allow_fallback_tier.
+    const mixedTierRoute = smartRouteConfigSchema.parse({
+      id: "mixed-tier",
+      name: "Mixed Tier",
+      strategy: "priority",
+      candidates: [
+        { provider: "codex-api", model: "gpt-6.3-astra", tier: "primary" },
+        { provider: "codex-alt", model: "gpt-6.3-astra", tier: "secondary" },
+      ],
+    });
+    const res = resolveSmartRoute({
+      route: mixedTierRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "allow_fallback_tier" },
+      reports: [
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "pro",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 30, remainingPct: 70, resetsAt: isoAfterHours(80) }],
+          balances: [],
+        },
+      ],
+      availableProviders: new Set(["codex-api", "codex-alt"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.winner.provider).toBe("codex-alt");
+  });
+
+  test("forbidMetered blocks metered API even when allow_fallback_tier is on, and billingMode overrides cannot weaken protection", () => {
+    const res = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "allow_fallback_tier" },
+      reports: [],
+      availableProviders: new Set(["codex-api"]),
+      providerMeta: multiMeta,
+      providerControls: {
+        // Attempt to weaken metered API into subscription must be ignored.
+        "codex-api": { paused: false, billingMode: "subscription", note: "" },
+      },
+      forbidMetered: true,
+      nowMs: NOW,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.evaluations[3]?.status).toBe("metered_gated");
+
+    // Attempt to bypass Codex Free protection via billingMode="metered" must also fail.
+    const freeRes = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "allow_fallback_tier" },
+      reports: [
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "free",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 0, remainingPct: 100, resetsAt: isoAfterHours(120) }],
+          balances: [{ id: "credits", label: "Credits", remaining: null, unit: "credits" }],
+          hasUnknownCredits: true,
+        },
+      ],
+      availableProviders: new Set(["codex-alt"]),
+      providerMeta: multiMeta,
+      providerControls: {
+        "codex-alt": { paused: false, billingMode: "metered", note: "" },
+      },
+      nowMs: NOW,
+    });
+    expect(freeRes.ok).toBe(false);
+    expect(freeRes.evaluations[1]?.status).toBe("protected_free_plan");
+  });
+
+  test("in_cooldown never enters fail-open and never masks protected_free_plan or disabled_on_host", () => {
+    const res = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports: [
+        {
+          sourceId: "codex",
+          status: "available",
+          planLabel: "pro",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 99, remainingPct: 1, resetsAt: isoAfterHours(48) }],
+          balances: [],
+        },
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "free",
+          windows: [],
+          balances: [{ id: "credits", label: "Credits", remaining: 100, unit: "credits" }],
+        },
+      ],
+      availableProviders: new Set(["codex", "codex-alt"]),
+      disabledProviders: new Set(["better-paseo-antigravity"]),
+      providerMeta: multiMeta,
+      cooldowns: [
+        { provider: "codex", untilIso: isoAfterHours(1), reason: "5h exhausted", setAt: new Date(NOW).toISOString() },
+        { provider: "codex-alt", untilIso: isoAfterHours(1), reason: "5h exhausted", setAt: new Date(NOW).toISOString() },
+        { provider: "better-paseo-antigravity", untilIso: isoAfterHours(1), reason: "5h exhausted", setAt: new Date(NOW).toISOString() },
+      ],
+      nowMs: NOW,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.evaluations[0]?.status).toBe("in_cooldown");
+    expect(res.evaluations[1]?.status).toBe("protected_free_plan");
+    expect(res.evaluations[2]?.status).toBe("disabled_on_host");
+  });
+
+  test("cold-start knownProtectedProviders and conflicting duplicate reports fail safely", () => {
+    const coldRes = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports: [],
+      availableProviders: new Set(["codex-alt"]),
+      providerMeta: multiMeta,
+      knownProtectedProviders: new Set(["codex-alt"]),
+      nowMs: NOW,
+    });
+    expect(coldRes.ok).toBe(false);
+    expect(coldRes.evaluations[1]?.status).toBe("protected_free_plan");
+
+    const dupRes = resolveSmartRoute({
+      route: multiAccountRoute,
+      policy: defaultPolicy,
+      reports: [
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "pro",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(80) }],
+          balances: [],
+        },
+        {
+          sourceId: "codex-alt",
+          status: "available",
+          planLabel: "free",
+          windows: [],
+          balances: [{ id: "credits", label: "Credits", remaining: 100, unit: "credits" }],
+        },
+      ],
+      availableProviders: new Set(["codex-alt"]),
+      providerMeta: multiMeta,
+      nowMs: NOW,
+    });
+    expect(dupRes.ok).toBe(false);
+    expect(dupRes.evaluations[1]?.status).toBe("protected_free_plan");
+  });
+});

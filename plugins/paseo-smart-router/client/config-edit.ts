@@ -3,6 +3,7 @@ import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   botMatchRuleSchema,
   normalizeRouteId,
+  parseSmartRouterConfig,
   smartRouteConfigSchema,
   smartRouterSettingsSchema,
   type BotMatchRule,
@@ -244,7 +245,8 @@ export function sameValue(a: unknown, b: unknown): boolean {
 }
 
 export function exportConfigJson(config: SmartRouterConfig): string {
-  return `${JSON.stringify(config, null, 2)}\n`;
+  // Re-sanitize through parseSmartRouterConfig so disallowed providerOptions keys can never be exported.
+  return `${JSON.stringify(parseSmartRouterConfig(config), null, 2)}\n`;
 }
 
 const SECTION_LABEL: Record<keyof SmartRouterConfig, string> = {
@@ -252,6 +254,8 @@ const SECTION_LABEL: Record<keyof SmartRouterConfig, string> = {
   policy: "路由策略",
   recovery: "会话恢复",
   botHandoff: "Bot 接管",
+  providerControls: "账号控制",
+  cluster: "多机集群",
 };
 
 const SECTION_KEYS = Object.keys(SECTION_LABEL) as (keyof SmartRouterConfig)[];
@@ -294,7 +298,10 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
     const record = raw as Record<string, unknown>;
     const known = SECTION_KEYS.filter((key) => key in record);
     if (known.length === 0) {
-      return { ok: false, message: "没有找到 routes、policy、recovery 或 botHandoff" };
+      return {
+        ok: false,
+        message: "没有找到 routes、policy、recovery、botHandoff、providerControls 或 cluster",
+      };
     }
     patch = Object.fromEntries(known.map((key) => [key, record[key]]));
   } else {

@@ -133,6 +133,9 @@ export const DRAFT_OVERRIDE_INELIGIBLE_STATUSES: ReadonlySet<string> = new Set([
   "unavailable_on_host",
   "protected_free_plan",
   "candidate_disabled",
+  "paused_globally",
+  "in_cooldown",
+  "unauthenticated",
 ]);
 
 export function isDraftOverrideEligibleStatus(status: string): boolean {

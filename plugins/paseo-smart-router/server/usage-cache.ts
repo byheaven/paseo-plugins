@@ -1,16 +1,29 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { SMART_ROUTER_PROVIDER_ID } from "../shared/settings";
+import {
+  buildProviderMetaMap,
+  inferBaseFamilyFromId,
+  isCodexFamily,
+  type ProviderRuntimeMeta,
+} from "../shared/provider-family";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
-import type {
-  NormalizedUsageBalance,
-  NormalizedUsageReport,
-  NormalizedUsageWindow,
+import {
+  isProtectedPaidCreditsReport,
+  type NormalizedUsageBalance,
+  type NormalizedUsageReport,
+  type NormalizedUsageWindow,
 } from "../shared/usage-types";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
+import {
+  probeExtendedProfileUsages,
+  readHostProviderMetaResult,
+  type HostProviderMetaResult,
+} from "./profile-usage-probe";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -39,6 +52,12 @@ const usageBalanceSchema = z.object({
 
 const cliUsageEntrySchema = z.object({
   sourceId: z.string(),
+  account: z
+    .object({
+      label: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
   report: z
     .object({
       status: z.string(),
@@ -53,6 +72,8 @@ const cliUsageOutputSchema = z.array(cliUsageEntrySchema);
 
 const routerStateSchema = z.object({
   lastCodexFastOn: z.boolean().optional(),
+  lastCodexFastOnByProvider: z.record(z.string(), z.boolean()).optional(),
+  protectedProviders: z.array(z.string()).optional(),
   updatedAt: z.string().optional(),
 });
 
@@ -99,13 +120,18 @@ function parseCliUsageJson(stdout: string): NormalizedUsageReport[] | null {
     const parsed = cliUsageOutputSchema.safeParse(JSON.parse(stdout));
     if (!parsed.success) return null;
     return filterOutSelf(
-      parsed.data.map((entry) => ({
-        sourceId: entry.sourceId,
-        status: normalizeStatus(entry.report?.status),
-        planLabel: entry.report?.planLabel?.trim() || null,
-        windows: normalizeWindows(entry.report?.windows),
-        balances: normalizeBalances(entry.report?.balances),
-      })),
+      parsed.data.map((entry) => {
+        const status = normalizeStatus(entry.report?.status);
+        return {
+          sourceId: entry.sourceId,
+          status,
+          planLabel: entry.report?.planLabel?.trim() || null,
+          accountLabel: entry.account?.label?.trim() || null,
+          authStatus: status === "available" ? ("authenticated" as const) : ("unknown" as const),
+          windows: normalizeWindows(entry.report?.windows),
+          balances: normalizeBalances(entry.report?.balances),
+        };
+      }),
     );
   } catch {
     return null;
@@ -237,17 +263,59 @@ export interface HostProvidersState {
   availableProviders: Set<string>;
   disabledProviders: Set<string>;
   catalog: HostProviderCatalogEntry[];
+  snapshotLoaded: boolean;
+}
+
+function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageReport[] {
+  const grouped = new Map<string, NormalizedUsageReport[]>();
+  for (const r of reports) {
+    const list = grouped.get(r.sourceId) ?? [];
+    list.push(r);
+    grouped.set(r.sourceId, list);
+  }
+  const result: NormalizedUsageReport[] = [];
+  for (const [sourceId, list] of grouped) {
+    if (list.length === 1) {
+      result.push(list[0]!);
+      continue;
+    }
+    // Preserve conflicting duplicate reports if any is protected or differs in identity so
+    // routing can fail-closed rather than mixing healthy/free reports under the same sourceId.
+    const signatures = new Set(
+      list.map(
+        (r) =>
+          `${r.planLabel ?? ""}|${r.accountLabel ?? ""}|${isProtectedPaidCreditsReport(r) ? "1" : "0"}`,
+      ),
+    );
+    if (signatures.size === 1) {
+      const preferred = list.find((r) => r.status === "available") ?? list[0]!;
+      result.push(preferred);
+    } else {
+      // Keep both so routing detects ambiguity and never lets a protected free account hide behind a paid report.
+      for (const r of list) {
+        if (r.sourceId === sourceId) result.push(r);
+      }
+    }
+  }
+  return result;
 }
 
 export class SmartRouterUsageCache {
   private reports: NormalizedUsageReport[] = [];
   private fetchedAtMs = 0;
+  private usageEpoch = 0;
   private inFlightUsage: Promise<NormalizedUsageReport[]> | null = null;
   private hostProvidersCache: HostProvidersState | null = null;
   private hostProvidersFetchedAtMs = 0;
   private inFlightHostProviders: Promise<HostProvidersState> | null = null;
+  private providerMetaCache: ProviderRuntimeMeta[] | null = null;
+  private providerMetaReadError = false;
+  private providerMetaFetchedAtMs = 0;
   private lastCodexFastOn: boolean | undefined;
+  private lastCodexFastOnByProvider: Record<string, boolean> = {};
+  private knownProtectedProviders = new Set<string>();
   private stateLoaded = false;
+  private stateLoadPromise: Promise<void> | null = null;
   private readonly statePath: string;
   private paseoRef: Paseo | null = null;
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -265,6 +333,12 @@ export class SmartRouterUsageCache {
         options?: { forceRefresh?: boolean },
       ) => Promise<NormalizedUsageReport[]>;
       readDisabledProviders?: () => Promise<Set<string>>;
+      readProviderMeta?: () => Promise<ProviderRuntimeMeta[]>;
+      readProviderMetaResult?: () => Promise<HostProviderMetaResult>;
+      probeExtendedProfiles?: (
+        metaList: readonly ProviderRuntimeMeta[],
+        availableSourceIds: ReadonlySet<string>,
+      ) => Promise<NormalizedUsageReport[]>;
     },
   ) {
     this.statePath = deps?.statePath ?? join(resolvePluginDataDir(), "router-state.json");
@@ -315,11 +389,131 @@ export class SmartRouterUsageCache {
       availableProviders: new Set<string>(),
       disabledProviders: new Set<string>(),
       catalog: [],
+      snapshotLoaded: false,
     };
+  }
+
+  isHostProvidersStale(maxAgeMs = HOST_PROVIDERS_TTL_MS): boolean {
+    return (
+      !this.hostProvidersCache ||
+      this.hostProvidersFetchedAtMs <= 0 ||
+      this.nowMs() - this.hostProvidersFetchedAtMs > maxAgeMs
+    );
+  }
+
+  scheduleBackgroundHostProvidersRefresh(): void {
+    if (this.disposed || this.inFlightHostProviders || !this.paseoRef) return;
+    void this.getHostProviders(this.paseoRef).catch(() => {});
   }
 
   peekCodexFastPrevState(): boolean | undefined {
     return this.lastCodexFastOn;
+  }
+
+  peekCodexFastPrevStateByProvider(): Record<string, boolean> {
+    return { ...this.lastCodexFastOnByProvider };
+  }
+
+  private mergeProviderMetaWithRuntime(
+    configMeta: readonly ProviderRuntimeMeta[],
+  ): ProviderRuntimeMeta[] {
+    const byId = new Map<string, ProviderRuntimeMeta>();
+    const reportById = new Map<string, NormalizedUsageReport>();
+    for (const r of this.reports) {
+      reportById.set(r.sourceId, r);
+    }
+
+    for (const item of configMeta) {
+      const report = reportById.get(item.id);
+      byId.set(item.id, {
+        ...item,
+        accountLabel: report?.accountLabel ?? item.accountLabel ?? null,
+        authStatus:
+          report?.authStatus && report.authStatus !== "unknown"
+            ? report.authStatus
+            : item.authStatus,
+      });
+    }
+
+    for (const cat of this.hostProvidersCache?.catalog ?? []) {
+      if (cat.id === SMART_ROUTER_PROVIDER_ID || byId.has(cat.id)) continue;
+      const report = reportById.get(cat.id);
+      byId.set(cat.id, {
+        id: cat.id,
+        label: cat.label || cat.id,
+        extendsProvider: null,
+        baseFamily: inferBaseFamilyFromId(cat.id),
+        enabled: !cat.disabled,
+        isCustomProfile: false,
+        billingMode: "subscription",
+        hasApiKeyEnv: false,
+        baseUrlHost: null,
+        isolatedHomePath: null,
+        authStatus: report?.authStatus ?? (cat.available ? "authenticated" : "unknown"),
+        accountLabel: report?.accountLabel ?? null,
+      });
+    }
+
+    return Array.from(byId.values());
+  }
+
+  peekProviderMeta(): ProviderRuntimeMeta[] {
+    return this.mergeProviderMetaWithRuntime(this.providerMetaCache ?? []);
+  }
+
+  peekProviderMetaUnavailable(): boolean {
+    return this.providerMetaReadError;
+  }
+
+  peekKnownProtectedProviders(): Set<string> {
+    return new Set(this.knownProtectedProviders);
+  }
+
+  async getKnownProtectedProviders(): Promise<Set<string>> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    return new Set(this.knownProtectedProviders);
+  }
+
+  async getProviderMeta(forceRefresh = false): Promise<ProviderRuntimeMeta[]> {
+    const now = this.nowMs();
+    if (
+      !forceRefresh &&
+      this.providerMetaCache !== null &&
+      now - this.providerMetaFetchedAtMs <= HOST_PROVIDERS_TTL_MS
+    ) {
+      return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
+    }
+    if (this.deps?.readProviderMetaResult) {
+      const res = await this.deps.readProviderMetaResult().catch(() => ({ meta: [], readError: true }));
+      this.providerMetaCache = res.meta;
+      this.providerMetaReadError = res.readError;
+    } else if (this.deps?.readProviderMeta) {
+      try {
+        this.providerMetaCache = await this.deps.readProviderMeta();
+        this.providerMetaReadError = false;
+      } catch {
+        this.providerMetaCache = [];
+        this.providerMetaReadError = true;
+      }
+    } else {
+      const res = await readHostProviderMetaResult().catch(() => ({ meta: [], readError: true }));
+      this.providerMetaCache = res.meta;
+      this.providerMetaReadError = res.readError;
+    }
+    this.providerMetaFetchedAtMs = this.nowMs();
+    return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
+  }
+
+  invalidateHostProviders(): void {
+    this.usageEpoch += 1;
+    this.hostProvidersCache = null;
+    this.hostProvidersFetchedAtMs = 0;
+    this.providerMetaCache = null;
+    this.providerMetaReadError = false;
+    this.providerMetaFetchedAtMs = 0;
+    this.fetchedAtMs = 0;
   }
 
   isStale(maxAgeMs = FRESH_TTL_MS): boolean {
@@ -382,35 +576,98 @@ export class SmartRouterUsageCache {
     return this.lastCodexFastOn;
   }
 
-  async setCodexFastState(fastOn: boolean): Promise<void> {
-    if (this.lastCodexFastOn === fastOn && this.stateLoaded) return;
-    this.lastCodexFastOn = fastOn;
-    this.stateLoaded = true;
-    this.notifyListeners();
+  async getCodexFastPrevStateByProvider(): Promise<Record<string, boolean>> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    return { ...this.lastCodexFastOnByProvider };
+  }
+
+  private async persistState(): Promise<void> {
     try {
-      await mkdir(dirname(this.statePath), { recursive: true });
-      const tmp = `${this.statePath}.${process.pid}.${Date.now()}.tmp`;
+      await mkdir(dirname(this.statePath), { recursive: true, mode: 0o700 });
+      const tmp = `${this.statePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
       const payload = JSON.stringify(
-        { lastCodexFastOn: fastOn, updatedAt: new Date(this.nowMs()).toISOString() },
+        {
+          lastCodexFastOn: this.lastCodexFastOn,
+          lastCodexFastOnByProvider: this.lastCodexFastOnByProvider,
+          protectedProviders: Array.from(this.knownProtectedProviders).sort(),
+          updatedAt: new Date(this.nowMs()).toISOString(),
+        },
         null,
         2,
       );
-      await writeFile(tmp, payload, "utf8");
-      await rename(tmp, this.statePath);
+      let handle: Awaited<ReturnType<typeof open>> | null = null;
+      try {
+        handle = await open(tmp, "wx", 0o600);
+        await handle.writeFile(payload, "utf8");
+        await handle.close();
+        handle = null;
+        await rename(tmp, this.statePath);
+      } catch {
+        if (handle) await handle.close().catch(() => {});
+        await rm(tmp, { force: true }).catch(() => {});
+      }
     } catch {
     }
   }
 
-  private async loadState(): Promise<void> {
+  async setCodexFastState(fastOn: boolean, providerId = "codex"): Promise<void> {
+    const sameLegacy = providerId !== "codex" || this.lastCodexFastOn === fastOn;
+    const sameProvider = this.lastCodexFastOnByProvider[providerId] === fastOn;
+    if (sameLegacy && sameProvider && this.stateLoaded) return;
+    if (providerId === "codex" || this.lastCodexFastOn === undefined) {
+      this.lastCodexFastOn = fastOn;
+    }
+    this.lastCodexFastOnByProvider[providerId] = fastOn;
     this.stateLoaded = true;
-    try {
-      const raw = await readFile(this.statePath, "utf8");
-      const parsed = routerStateSchema.safeParse(JSON.parse(raw));
-      if (parsed.success && typeof parsed.data.lastCodexFastOn === "boolean") {
-        this.lastCodexFastOn = parsed.data.lastCodexFastOn;
-        this.notifyListeners();
+    this.notifyListeners();
+    await this.persistState();
+  }
+
+  private async loadState(): Promise<void> {
+    if (this.stateLoaded) return;
+    if (this.stateLoadPromise) {
+      await this.stateLoadPromise;
+      return;
+    }
+    const run = (async () => {
+      try {
+        const raw = await readFile(this.statePath, "utf8");
+        const parsed = routerStateSchema.safeParse(JSON.parse(raw));
+        if (parsed.success) {
+          let changed = false;
+          if (typeof parsed.data.lastCodexFastOn === "boolean") {
+            this.lastCodexFastOn = parsed.data.lastCodexFastOn;
+            this.lastCodexFastOnByProvider.codex ??= parsed.data.lastCodexFastOn;
+            changed = true;
+          }
+          if (parsed.data.lastCodexFastOnByProvider) {
+            this.lastCodexFastOnByProvider = {
+              ...this.lastCodexFastOnByProvider,
+              ...parsed.data.lastCodexFastOnByProvider,
+            };
+            changed = true;
+          }
+          if (Array.isArray(parsed.data.protectedProviders)) {
+            for (const p of parsed.data.protectedProviders) {
+              this.knownProtectedProviders.add(p);
+            }
+          }
+          if (changed) {
+            this.notifyListeners();
+          }
+        }
+      } catch {
+      } finally {
+        this.stateLoaded = true;
       }
-    } catch {
+    })();
+    this.stateLoadPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.stateLoadPromise === run) this.stateLoadPromise = null;
     }
   }
 
@@ -450,18 +707,57 @@ export class SmartRouterUsageCache {
     }
 
     const probe = this.deps?.probeUsage ?? probeLiveUsageDirect;
-    const run = probe(paseo ?? this.paseoRef, { forceRefresh: force })
-      .then((next) => {
-        if (next.length > 0) {
-          this.reports = filterOutSelf(next);
-          this.fetchedAtMs = this.nowMs();
-          this.notifyListeners();
-        }
+    const probeExtended = this.deps?.probeExtendedProfiles ?? probeExtendedProfileUsages;
+    const epoch = ++this.usageEpoch;
+    const run = (async () => {
+      const [baseReports, metaList] = await Promise.all([
+        probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => []),
+        this.getProviderMeta(force).catch(() => []),
+      ]);
+      const cleanedBase = filterOutSelf(baseReports);
+      const availableBaseIds = new Set(
+        cleanedBase.filter((r) => r.status === "available").map((r) => r.sourceId),
+      );
+      const extendedReports = await probeExtended(metaList, availableBaseIds).catch(() => []);
+      const combined = dedupeUsageReports(filterOutSelf([...cleanedBase, ...extendedReports]));
+      // Reject stale out-of-order probe responses after invalidation or a newer force refresh.
+      if (epoch < this.usageEpoch) {
         return this.reports;
-      })
-      .finally(() => {
-        if (this.inFlightUsage === run) this.inFlightUsage = null;
-      });
+      }
+      if (combined.length > 0) {
+        this.reports = combined;
+        this.fetchedAtMs = this.nowMs();
+        // Update persisted Codex Free/credits protection state so cold starts stay protected.
+        const metaMap = buildProviderMetaMap(metaList);
+        let protectedChanged = false;
+        const reportsById = new Map<string, NormalizedUsageReport[]>();
+        for (const r of combined) {
+          const list = reportsById.get(r.sourceId) ?? [];
+          list.push(r);
+          reportsById.set(r.sourceId, list);
+        }
+        for (const [sourceId, list] of reportsById) {
+          if (!isCodexFamily(sourceId, metaMap)) continue;
+          const anyProtected = list.some((r) => isProtectedPaidCreditsReport(r));
+          const allAvailableSafe =
+            list.length === 1 && list[0]!.status === "available" && !anyProtected;
+          if (anyProtected && !this.knownProtectedProviders.has(sourceId)) {
+            this.knownProtectedProviders.add(sourceId);
+            protectedChanged = true;
+          } else if (allAvailableSafe && this.knownProtectedProviders.has(sourceId)) {
+            this.knownProtectedProviders.delete(sourceId);
+            protectedChanged = true;
+          }
+        }
+        if (protectedChanged) {
+          void this.persistState();
+        }
+        this.notifyListeners();
+      }
+      return this.reports;
+    })().finally(() => {
+      if (this.inFlightUsage === run) this.inFlightUsage = null;
+    });
 
     this.inFlightUsage = run;
     return run;
@@ -487,12 +783,19 @@ export class SmartRouterUsageCache {
     const catalog: HostProviderCatalogEntry[] = [];
 
     if (!api?.providers) {
-      const state = { availableProviders, disabledProviders, catalog };
+      const state: HostProvidersState = {
+        availableProviders,
+        disabledProviders,
+        catalog,
+        snapshotLoaded: false,
+      };
       this.hostProvidersCache = state;
       this.hostProvidersFetchedAtMs = this.nowMs();
       this.notifyListeners();
       return state;
     }
+
+    let snapshotLoaded = false;
 
     type SnapshotProviderEntry = {
       provider?: string;
@@ -529,8 +832,11 @@ export class SmartRouterUsageCache {
         ? snap.entries
         : Array.isArray(snap?.providers)
           ? snap.providers
-          : [];
-      for (const entry of list) {
+          : null;
+      if (list !== null) {
+        snapshotLoaded = true;
+      }
+      for (const entry of list ?? []) {
         const id = (entry.provider ?? entry.id ?? "").trim();
         if (!id || id === SMART_ROUTER_PROVIDER_ID) continue;
         const disabled = disabledProviders.has(id) || entry.enabled === false;
@@ -605,6 +911,9 @@ export class SmartRouterUsageCache {
             status?: string;
           }>;
         } | null;
+        if (Array.isArray(res?.providers)) {
+          snapshotLoaded = true;
+        }
         for (const entry of res?.providers ?? []) {
           const id = (entry.provider ?? entry.id ?? "").trim();
           if (!id || id === SMART_ROUTER_PROVIDER_ID) continue;
@@ -628,7 +937,12 @@ export class SmartRouterUsageCache {
       }
     }
 
-    const state = { availableProviders, disabledProviders, catalog };
+    const state: HostProvidersState = {
+      availableProviders,
+      disabledProviders,
+      catalog,
+      snapshotLoaded,
+    };
     this.hostProvidersCache = state;
     this.hostProvidersFetchedAtMs = this.nowMs();
     this.notifyListeners();

@@ -1,7 +1,12 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { autoResumeSnapshotSchema } from "./auto-resume";
+import { clusterStatusOutputSchema, hostHealthSnapshotSchema } from "./cluster";
 import { errorRetrySnapshotSchema } from "./error-retry";
+import {
+  providerCooldownEntrySchema,
+  providerRuntimeMetaSchema,
+} from "./provider-family";
 import {
   codexFastReasonSchema,
   routeDecisionEntrySchema,
@@ -83,26 +88,97 @@ export const hostProviderCatalogEntrySchema = z.object({
 
 export type HostProviderCatalogEntry = z.output<typeof hostProviderCatalogEntrySchema>;
 
+export const codexFastSummarySchema = z.object({
+  fastOn: z.boolean(),
+  serviceTier: z.string(),
+  reason: codexFastReasonSchema,
+  aheadPp: z.number().nullable(),
+  usedPct: z.number().nullable(),
+  summary: z.string(),
+});
+
+export type CodexFastSummary = z.output<typeof codexFastSummarySchema>;
+
 export const routerPreviewOutputSchema = z.object({
   generatedAt: z.string(),
   usageFetchedAt: z.string().nullable(),
   routes: z.array(routePreviewSchema),
   usage: z.array(normalizedUsageReportSchema),
   providers: z.array(hostProviderCatalogEntrySchema),
+  providerProfiles: z.array(providerRuntimeMetaSchema).default([]),
+  cooldowns: z.array(providerCooldownEntrySchema).default([]),
   recentDecisions: z.array(routeDecisionEntrySchema),
-  codexFast: z
-    .object({
-      fastOn: z.boolean(),
-      serviceTier: z.string(),
-      reason: codexFastReasonSchema,
-      aheadPp: z.number().nullable(),
-      usedPct: z.number().nullable(),
-      summary: z.string(),
-    })
-    .nullable(),
+  codexFast: codexFastSummarySchema.nullable(),
+  codexFastByProvider: z.record(z.string(), codexFastSummarySchema).default({}),
 });
 
 export type RouterPreviewOutput = z.output<typeof routerPreviewOutputSchema>;
+
+export const hostHealthRpc = defineRpc({
+  name: "smart-router.host-health",
+  input: z.object({
+    refresh: z.boolean().optional(),
+  }),
+  output: hostHealthSnapshotSchema,
+});
+
+export const clusterStatusRpc = defineRpc({
+  name: "smart-router.cluster-status",
+  input: z.object({
+    refresh: z.boolean().optional(),
+  }),
+  output: clusterStatusOutputSchema,
+});
+
+export const clearCooldownRpc = defineRpc({
+  name: "smart-router.clear-cooldown",
+  input: z.object({
+    provider: z.string().min(1).max(96),
+  }),
+  output: z.object({ cleared: z.boolean() }),
+});
+
+export const manageProviderProfileInputSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("create"),
+    id: z
+      .string()
+      .trim()
+      .min(2)
+      .max(64)
+      .regex(/^[a-z][a-z0-9-]*$/, "Provider ID must use lowercase letters, digits, or hyphens"),
+    extendsProvider: z.enum(["codex", "claude", "better-paseo-antigravity"]),
+    label: z.string().trim().min(1).max(80),
+    kind: z.enum(["subscription_isolated", "api_key"]),
+    isolatedHomePath: z.string().trim().max(512).optional(),
+    apiKey: z.string().trim().max(512).optional(),
+    baseUrl: z.string().trim().max(256).optional(),
+    enabled: z.boolean().default(true),
+  }),
+  z.object({
+    action: z.literal("set_enabled"),
+    id: z.string().trim().min(1).max(96),
+    enabled: z.boolean(),
+  }),
+  z.object({
+    action: z.literal("delete"),
+    id: z.string().trim().min(1).max(96),
+  }),
+]);
+
+export type ManageProviderProfileInput = z.input<typeof manageProviderProfileInputSchema>;
+
+export const manageProviderProfileRpc = defineRpc({
+  name: "smart-router.manage-provider-profile",
+  input: manageProviderProfileInputSchema,
+  output: z.object({
+    ok: z.boolean(),
+    id: z.string(),
+    message: z.string(),
+    loginHint: z.string().nullable().default(null),
+    restartRequired: z.boolean().default(false),
+  }),
+});
 
 export const routerPreviewRpc = defineRpc({
   name: "smart-router.preview",

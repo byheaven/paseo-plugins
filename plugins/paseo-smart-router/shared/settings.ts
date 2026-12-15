@@ -3,11 +3,17 @@ import { z } from "zod";
 
 export const SMART_ROUTER_PROVIDER_ID = "smart-router";
 
-const jsonPrimitiveSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
-type JsonLike = z.infer<typeof jsonPrimitiveSchema> | JsonLike[] | { [key: string]: JsonLike };
-const jsonValueSchema: z.ZodType<JsonLike> = z.lazy(() =>
-  z.union([jsonPrimitiveSchema, z.array(jsonValueSchema), z.record(z.string(), jsonValueSchema)]),
-);
+export const safeProviderOptionsSchema = z
+  .object({
+    service_tier: z.string().trim().min(1).max(32).optional(),
+    plan_mode: z.boolean().optional(),
+    reasoning_effort: z.string().trim().min(1).max(32).optional(),
+    effort: z.string().trim().min(1).max(32).optional(),
+    fast_mode: z.boolean().optional(),
+  })
+  .strict();
+
+export type SafeProviderOptions = z.output<typeof safeProviderOptionsSchema>;
 
 export const routeTierSchema = z.enum(["primary", "secondary", "fallback"]);
 export type RouteTier = z.output<typeof routeTierSchema>;
@@ -29,7 +35,7 @@ export const routeCandidateSchema = z.object({
   modeId: z.string().trim().min(1).max(64).optional(),
   thinkingOptionId: z.string().trim().min(1).max(64).optional(),
   tier: routeTierSchema.default("primary"),
-  providerOptions: z.record(z.string(), jsonValueSchema).optional(),
+  providerOptions: safeProviderOptionsSchema.optional(),
   enabled: z.boolean().default(true),
 });
 
@@ -105,11 +111,38 @@ export const botHandoffConfigSchema = z.object({
 
 export type BotHandoffConfig = z.output<typeof botHandoffConfigSchema>;
 
+export const providerControlSchema = z.object({
+  paused: z.boolean().default(false),
+  billingMode: z.enum(["auto", "subscription", "metered"]).default("auto"),
+  note: z.string().trim().max(160).default(""),
+});
+
+export type ProviderControlConfig = z.output<typeof providerControlSchema>;
+
+export const clusterHostRoleSchema = z.enum(["auto", "interactive", "compute"]);
+export type ClusterHostRole = z.output<typeof clusterHostRoleSchema>;
+
+export const clusterConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  hostRole: clusterHostRoleSchema.default("auto"),
+  preferredForHeavy: z.boolean().default(false),
+  busyProcessPatterns: z.array(z.string().trim().min(1).max(120)).max(16).default([]),
+  maxCpuBusyPct: z.number().min(20).max(100).default(75),
+  minAvailableMemoryGiB: z.number().min(0.5).max(128).default(4),
+  minFreeDiskGiB: z.number().min(1).max(1024).default(15),
+  maxRunningAgents: z.number().int().min(1).max(32).default(2),
+  hostNote: z.string().trim().max(200).default(""),
+});
+
+export type ClusterConfig = z.output<typeof clusterConfigSchema>;
+
 export const smartRouterSettingsSchema = z.object({
   routes: z.array(smartRouteConfigSchema).max(32).default([]),
   policy: routingPolicySchema.default(() => routingPolicySchema.parse({})),
   recovery: recoveryPolicySchema.default(() => recoveryPolicySchema.parse({})),
   botHandoff: botHandoffConfigSchema.default(() => botHandoffConfigSchema.parse({})),
+  providerControls: z.record(z.string().min(1).max(96), providerControlSchema).default({}),
+  cluster: clusterConfigSchema.default(() => clusterConfigSchema.parse({})),
 });
 
 export type SmartRouterConfig = z.output<typeof smartRouterSettingsSchema>;
@@ -123,8 +156,50 @@ export const smartRouterSettings = defineSettings({
 
 export const DEFAULT_SMART_ROUTER_CONFIG: SmartRouterConfig = smartRouterSettingsSchema.parse({});
 
+const SAFE_PROVIDER_OPTION_KEYS = new Set([
+  "service_tier",
+  "plan_mode",
+  "reasoning_effort",
+  "effort",
+  "fast_mode",
+]);
+
+function stripDisallowedProviderOptions(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.routes)) return raw;
+  return {
+    ...obj,
+    routes: obj.routes.map((route) => {
+      if (!route || typeof route !== "object" || Array.isArray(route)) return route;
+      const r = route as Record<string, unknown>;
+      if (!Array.isArray(r.candidates)) return route;
+      return {
+        ...r,
+        candidates: r.candidates.map((cand) => {
+          if (!cand || typeof cand !== "object" || Array.isArray(cand)) return cand;
+          const c = cand as Record<string, unknown>;
+          if (!c.providerOptions || typeof c.providerOptions !== "object" || Array.isArray(c.providerOptions)) {
+            return cand;
+          }
+          const clean: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(c.providerOptions as Record<string, unknown>)) {
+            if (SAFE_PROVIDER_OPTION_KEYS.has(k)) clean[k] = v;
+          }
+          if (Object.keys(clean).length === 0) {
+            const { providerOptions: _dropped, ...rest } = c;
+            return rest;
+          }
+          return { ...c, providerOptions: clean };
+        }),
+      };
+    }),
+  };
+}
+
 export function parseSmartRouterConfig(raw: unknown): SmartRouterConfig {
-  const parsed = smartRouterSettingsSchema.safeParse(raw ?? {});
+  const sanitized = stripDisallowedProviderOptions(raw ?? {});
+  const parsed = smartRouterSettingsSchema.safeParse(sanitized);
   return parsed.success ? parsed.data : DEFAULT_SMART_ROUTER_CONFIG;
 }
 
