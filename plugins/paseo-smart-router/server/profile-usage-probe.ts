@@ -119,7 +119,7 @@ async function writeFileAtomicExclusive(
   }
 }
 
-function buildToolEnv(
+export function buildToolEnv(
   extra?: Record<string, string>,
   stripKeys?: readonly string[],
 ): Record<string, string> {
@@ -164,6 +164,39 @@ async function isSameInode(pathA: string, pathB: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function verifyExistingPrivateDirNoSymlink(
+  targetDir: string,
+  homeOverride?: string,
+): Promise<boolean> {
+  const home = resolve(homeOverride ?? homedir());
+  const abs = resolve(targetDir);
+  const rel = relative(home, abs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return false;
+  const segments = rel.split(sep).filter(Boolean);
+  const topSegment = segments[0] ?? "";
+  if (FORBIDDEN_ISOLATED_DIR_NAMES.has(topSegment.toLowerCase())) return false;
+  const topAbs = join(home, topSegment);
+  for (const forbidden of FORBIDDEN_ISOLATED_DIR_NAMES) {
+    if (await isSameInode(topAbs, join(home, forbidden))) return false;
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  let cur = home;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    try {
+      const st = await lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+      if (uid !== null && st.uid !== uid) return false;
+    } catch {
+      return false;
+    }
+  }
+  const realHome = await realpath(home).catch(() => home);
+  const realAbs = await realpath(abs).catch(() => abs);
+  const realRel = relative(realHome, realAbs);
+  return Boolean(realRel) && !realRel.startsWith("..") && !isAbsolute(realRel);
 }
 
 async function ensurePrivateDirNoSymlink(targetDir: string, homeRoot: string): Promise<void> {
@@ -341,7 +374,7 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
-async function inspectCodexIsolatedHome(isolatedHome: string): Promise<{
+export async function inspectCodexIsolatedHome(isolatedHome: string): Promise<{
   authStatus: ProviderRuntimeMeta["authStatus"];
   hasApiKey: boolean;
   baseUrlHost: string | null;
@@ -378,7 +411,7 @@ async function inspectCodexIsolatedHome(isolatedHome: string): Promise<{
   return { authStatus, hasApiKey, baseUrlHost };
 }
 
-async function inspectClaudeIsolatedHome(isolatedHome: string): Promise<{
+export async function inspectClaudeIsolatedHome(isolatedHome: string): Promise<{
   authStatus: ProviderRuntimeMeta["authStatus"];
   hasApiKey: boolean;
   baseUrlHost: string | null;

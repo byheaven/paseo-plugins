@@ -24,6 +24,7 @@ import {
 } from "../shared/rpc";
 import type { SmartRouterConfig } from "../shared/settings";
 import { isProtectedPaidCreditsReport } from "../shared/usage-types";
+import { AccountLoginModal } from "./account-login-modal";
 import { formatCooldownRemaining, providerLabel } from "./format";
 import { Badge, Button, Field, IconButton, Notice, Segmented, TextField } from "./primitives";
 import { typeScale, type Theme } from "./theme";
@@ -54,11 +55,13 @@ function AddAccountModal({
   compact,
   onClose,
   onChanged,
+  onStartLogin,
 }: {
   theme: Theme;
   compact: boolean;
   onClose(): void;
   onChanged(): void;
+  onStartLogin(providerId: string, label: string): void;
 }) {
   const { colors } = theme;
   const type = typeScale(theme);
@@ -75,6 +78,8 @@ function AddAccountModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createdResult, setCreatedResult] = useState<{
+    id: string;
+    label: string;
     message: string;
     loginHint: string | null;
   } | null>(null);
@@ -175,7 +180,12 @@ function AddAccountModal({
       setApiKey("");
       onChanged();
       if (res.loginHint) {
-        setCreatedResult({ message: res.message, loginHint: res.loginHint });
+        setCreatedResult({
+          id: trimmedId,
+          label: trimmedLabel,
+          message: res.message,
+          loginHint: res.loginHint,
+        });
       } else {
         toast.show(res.message, { variant: "success" });
         onClose();
@@ -204,10 +214,10 @@ function AddAccountModal({
             </Notice>
             <View style={{ gap: 6 }}>
               <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
-                最后一步：在本机终端完成一次登录
+                最后一步：完成一次账号授权登录
               </Text>
               <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, lineHeight: 18 }}>
-                未登录前，智能路由会自动跳过该槽位；登录完成后配额会自动探测生效。
+                可直接点「立即在插件内登录」（跨机与手机均免终端），或复制下方命令在终端手动登录；未登录前智能路由会自动跳过该槽位。
               </Text>
               {createdResult.loginHint ? (
                 <View
@@ -232,13 +242,13 @@ function AddAccountModal({
                 </View>
               ) : null}
             </View>
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
               {createdResult.loginHint ? (
                 <Button
                   theme={theme}
                   compact={compact}
                   icon="Copy"
-                  label="复制登录命令"
+                  label="复制命令"
                   onPress={() => {
                     void copyText(createdResult.loginHint!)
                       .then(() => toast.show("已复制登录命令", { variant: "success" }))
@@ -249,9 +259,22 @@ function AddAccountModal({
               <Button
                 theme={theme}
                 compact={compact}
-                variant="primary"
-                label="完成"
+                variant="ghost"
+                label="稍后登录"
                 onPress={onClose}
+              />
+              <Button
+                theme={theme}
+                compact={compact}
+                variant="primary"
+                icon="KeyRound"
+                label="立即在插件内登录"
+                onPress={() => {
+                  const targetId = createdResult.id;
+                  const targetLabel = createdResult.label;
+                  onClose();
+                  onStartLogin(targetId, targetLabel);
+                }}
               />
             </View>
           </View>
@@ -445,6 +468,7 @@ export function AccountsSection({
   const manageProfile = useRpc(manageProviderProfileRpc);
 
   const [addOpen, setAddOpen] = useState(false);
+  const [loginTarget, setLoginTarget] = useState<{ id: string; label: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -594,6 +618,15 @@ export function AccountsSection({
                 !profile.hasApiKeyEnv &&
                 Boolean(report && isProtectedPaidCreditsReport(report));
               const displayLabel = providerLabel(data?.providers, profile.id) || profile.label;
+              const canInPluginLogin =
+                profile.enabled &&
+                profile.isCustomProfile &&
+                billing !== "metered" &&
+                !profile.hasApiKeyEnv &&
+                Boolean(profile.isolatedHomePath) &&
+                (profile.baseFamily === "codex" ||
+                  profile.baseFamily === "claude" ||
+                  profile.baseFamily === "better-paseo-antigravity");
 
               const detailParts: string[] = [];
               if (profile.accountLabel) detailParts.push(profile.accountLabel);
@@ -672,6 +705,17 @@ export function AccountsSection({
                     </View>
 
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                      {canInPluginLogin ? (
+                        <Button
+                          theme={theme}
+                          compact={false}
+                          variant={profile.authStatus === "authenticated" ? "ghost" : "primary"}
+                          label={profile.authStatus === "authenticated" ? "重登" : "登录"}
+                          accessibilityLabel={`在插件内登录 ${displayLabel}`}
+                          disabled={busyId === profile.id}
+                          onPress={() => setLoginTarget({ id: profile.id, label: displayLabel })}
+                        />
+                      ) : null}
                       {cooldown ? (
                         <Button
                           theme={theme}
@@ -750,6 +794,20 @@ export function AccountsSection({
           compact={compact}
           onClose={() => setAddOpen(false)}
           onChanged={onRefresh}
+          onStartLogin={(targetId, targetLabel) =>
+            setLoginTarget({ id: targetId, label: targetLabel })
+          }
+        />
+      ) : null}
+
+      {loginTarget ? (
+        <AccountLoginModal
+          theme={theme}
+          compact={compact}
+          providerId={loginTarget.id}
+          displayLabel={loginTarget.label}
+          onClose={() => setLoginTarget(null)}
+          onLoggedIn={onRefresh}
         />
       ) : null}
     </>

@@ -197,6 +197,74 @@ export const manageProviderProfileRpc = defineRpc({
   }),
 });
 
+export const accountLoginFlowSchema = z.enum([
+  "device_code",
+  "url_and_code",
+  "url_with_optional_code",
+]);
+export type AccountLoginFlow = z.output<typeof accountLoginFlowSchema>;
+
+export const accountLoginStatusSchema = z.enum([
+  "starting",
+  "awaiting_user",
+  "verifying",
+  "succeeded",
+  "failed",
+  "canceled",
+]);
+export type AccountLoginStatus = z.output<typeof accountLoginStatusSchema>;
+
+export const accountLoginSessionViewSchema = z.object({
+  sessionId: z.string(),
+  providerId: z.string(),
+  family: z.enum(["codex", "claude", "better-paseo-antigravity"]),
+  flow: accountLoginFlowSchema,
+  status: accountLoginStatusSchema,
+  verificationUrl: z.string().nullable(),
+  userCode: z.string().nullable(),
+  message: z.string(),
+  fallbackCommand: z.string().nullable(),
+  startedAt: z.string(),
+  expiresAt: z.string(),
+  accountLabel: z.string().nullable(),
+});
+export type AccountLoginSessionView = z.output<typeof accountLoginSessionViewSchema>;
+
+export const accountLoginStartRpc = defineRpc({
+  name: "smart-router.account-login.start",
+  input: z.object({
+    providerId: z.string().trim().min(1).max(96),
+  }),
+  output: accountLoginSessionViewSchema,
+});
+
+export const accountLoginStatusRpc = defineRpc({
+  name: "smart-router.account-login.status",
+  input: z.object({
+    sessionId: z.string().trim().min(1).max(128),
+  }),
+  output: accountLoginSessionViewSchema,
+});
+
+export const accountLoginSubmitRpc = defineRpc({
+  name: "smart-router.account-login.submit",
+  input: z.object({
+    sessionId: z.string().trim().min(1).max(128),
+    code: z.string().trim().min(1).max(2048),
+  }),
+  output: accountLoginSessionViewSchema,
+});
+
+export const accountLoginCancelRpc = defineRpc({
+  name: "smart-router.account-login.cancel",
+  input: z.object({
+    sessionId: z.string().trim().min(1).max(128),
+  }),
+  output: z.object({
+    canceled: z.boolean(),
+  }),
+});
+
 export const routerPreviewRpc = defineRpc({
   name: "smart-router.preview",
   input: z.object({
