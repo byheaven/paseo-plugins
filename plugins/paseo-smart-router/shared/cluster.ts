@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { providerBaseFamilySchema } from "./provider-family";
+import {
+  inferBaseFamilyFromId,
+  providerBaseFamilySchema,
+  type ProviderBaseFamily,
+} from "./provider-family";
 
 export const clusterWorkloadSchema = z.enum(["heavy_non_claude", "lightweight", "claude_only"]);
 export type ClusterWorkload = z.output<typeof clusterWorkloadSchema>;
@@ -35,6 +39,8 @@ export const hostHealthSnapshotSchema = z.object({
   busyProcessMatches: z.array(z.string().max(120)).default([]),
   availableProviders: z.array(z.string().max(96)).default([]),
   availableFamilies: z.array(providerBaseFamilySchema).default([]),
+  disabledFamilies: z.array(providerBaseFamilySchema).default([]),
+  providerFamilies: z.record(z.string(), providerBaseFamilySchema).default({}),
   eligibleForOffload: z.boolean().default(false),
   telemetrySource: z.enum(["smart_router_rpc", "basic_host_api", "offline"]).default("smart_router_rpc"),
 });
@@ -54,6 +60,8 @@ export type ClusterRecommendation = z.output<typeof clusterRecommendationSchema>
 export const clusterStatusOutputSchema = z.object({
   generatedAt: z.string().min(1).max(64),
   selfServerId: z.string().nullable(),
+  instanceId: z.string().min(1).max(64).optional(),
+  stateEpoch: z.number().int().min(0).optional(),
   hosts: z.array(hostHealthSnapshotSchema),
   recommendations: z.object({
     heavyNonClaude: clusterRecommendationSchema,
@@ -84,22 +92,118 @@ export function parseBusyProcessLines(raw: string): {
   return { patterns: patterns.slice(0, 16), invalid };
 }
 
+const MAX_RECOMMENDATION_REASON_CHARS = 280;
+
+function truncateRecommendationReason(text: string): string {
+  if (text.length <= MAX_RECOMMENDATION_REASON_CHARS) return text;
+  return `${text.slice(0, MAX_RECOMMENDATION_REASON_CHARS - 1)}…`;
+}
+
+function resolveHostProviderFamily(
+  host: HostHealthSnapshot,
+  providerId: string,
+): ProviderBaseFamily {
+  return host.providerFamilies?.[providerId] ?? inferBaseFamilyFromId(providerId);
+}
+
+function isHostFamilyDisabled(host: HostHealthSnapshot, family: ProviderBaseFamily): boolean {
+  return Array.isArray(host.disabledFamilies) && host.disabledFamilies.includes(family);
+}
+
+function isHostReady(host: HostHealthSnapshot): boolean {
+  return host.online && host.state === "ready";
+}
+
+function hostHasAnyAllowedProvider(host: HostHealthSnapshot): boolean {
+  if (host.availableProviders.length > 0) {
+    return host.availableProviders.some(
+      (providerId) => !isHostFamilyDisabled(host, resolveHostProviderFamily(host, providerId)),
+    );
+  }
+  return host.availableFamilies.some((family) => !isHostFamilyDisabled(host, family));
+}
+
+function hostHasNonClaudeCapability(host: HostHealthSnapshot): boolean {
+  if (host.availableProviders.length > 0) {
+    return host.availableProviders.some((providerId) => {
+      const family = resolveHostProviderFamily(host, providerId);
+      return family !== "claude" && !isHostFamilyDisabled(host, family);
+    });
+  }
+  return host.availableFamilies.some(
+    (family) => family !== "claude" && !isHostFamilyDisabled(host, family),
+  );
+}
+
 function hostSupportsRequirement(
   host: HostHealthSnapshot,
-  requiredBaseFamily?: z.output<typeof providerBaseFamilySchema> | null,
+  requiredBaseFamily?: ProviderBaseFamily | null,
   requiredProvider?: string | null,
 ): boolean {
   if (requiredProvider) {
     if (!host.availableProviders.includes(requiredProvider)) {
       return false;
     }
+    const providerFamily = resolveHostProviderFamily(host, requiredProvider);
+    if (isHostFamilyDisabled(host, providerFamily)) {
+      return false;
+    }
+    if (requiredBaseFamily && providerFamily !== requiredBaseFamily) {
+      return false;
+    }
   }
   if (requiredBaseFamily) {
+    if (isHostFamilyDisabled(host, requiredBaseFamily)) {
+      return false;
+    }
     if (!host.availableFamilies.includes(requiredBaseFamily)) {
       return false;
     }
   }
   return true;
+}
+
+function formatCompactHostIssue(host: HostHealthSnapshot): string {
+  const shortLabel = host.label.length > 36 ? `${host.label.slice(0, 35)}…` : host.label;
+  const rawReason = host.online ? host.reason || host.state : "离线";
+  const shortReason = rawReason.length > 72 ? `${rawReason.slice(0, 71)}…` : rawReason;
+  return `${shortLabel}（${shortReason}）`;
+}
+
+function unavailableRecommendation(
+  workload: ClusterWorkload,
+  reason: string,
+): ClusterRecommendation {
+  return {
+    workload,
+    recommendedServerId: null,
+    recommendedLabel: null,
+    fallbackToSelf: false,
+    reason: truncateRecommendationReason(reason),
+  };
+}
+
+function summarizeNonReadyReason(params: {
+  nonReadyMatching: readonly HostHealthSnapshot[];
+  disabledByPolicy: readonly HostHealthSnapshot[];
+  requirementLabel?: string | null;
+  emptyFallback: string;
+}): string {
+  const { nonReadyMatching, disabledByPolicy, requirementLabel, emptyFallback } = params;
+  if (nonReadyMatching.length > 0) {
+    const details = nonReadyMatching.slice(0, 3).map(formatCompactHostIssue).join("、");
+    const suffix = nonReadyMatching.length > 3 ? `等 ${nonReadyMatching.length} 台主机` : "";
+    const reqNote = requirementLabel ? `支持 ${requirementLabel} 的` : "";
+    return `${reqNote}在线主机当前均非空闲可用：${details}${suffix}`;
+  }
+  if (disabledByPolicy.length > 0 && requirementLabel) {
+    const labels = disabledByPolicy
+      .slice(0, 3)
+      .map((h) => (h.label.length > 36 ? `${h.label.slice(0, 35)}…` : h.label))
+      .join("、");
+    return `${labels} 已按主机策略禁用 ${requirementLabel}，当前无可用主机`;
+  }
+  return emptyFallback;
 }
 
 function scoreHostCapacity(host: HostHealthSnapshot): number {
@@ -115,94 +219,162 @@ export function recommendClusterHost(input: {
   hosts: readonly HostHealthSnapshot[];
   selfServerId: string | null;
   workload: ClusterWorkload;
-  requiredBaseFamily?: z.output<typeof providerBaseFamilySchema> | null;
+  requiredBaseFamily?: ProviderBaseFamily | null;
   requiredProvider?: string | null;
 }): ClusterRecommendation {
   const { hosts, selfServerId, workload, requiredBaseFamily, requiredProvider } = input;
-  const selfHost = hosts.find((h) => h.isSelf || (selfServerId && h.serverId === selfServerId)) ?? hosts[0] ?? null;
+  const selfHost =
+    hosts.find((h) => h.isSelf || (selfServerId && h.serverId === selfServerId)) ??
+    hosts[0] ??
+    null;
   const onlineHosts = hosts.filter((h) => h.online);
+  const requirementLabel = requiredProvider ?? requiredBaseFamily ?? null;
 
   if (workload === "claude_only") {
-    const claudeReady = onlineHosts.filter(
-      (h) =>
-        h.availableFamilies.includes("claude") &&
-        hostSupportsRequirement(h, requiredBaseFamily ?? "claude", requiredProvider),
-    );
-    const chosen =
-      claudeReady.find((h) => h.isSelf) ??
-      claudeReady.find((h) => h.state === "ready") ??
-      claudeReady[0] ??
-      null;
-    if (!chosen) {
-      return {
+    if (requiredBaseFamily && requiredBaseFamily !== "claude") {
+      return unavailableRecommendation(
         workload,
-        recommendedServerId: null,
-        recommendedLabel: null,
-        fallbackToSelf: false,
-        reason: "未检测到支持 Claude 的在线主机",
-      };
+        `要求冲突：claude_only 任务不能指定非 Claude 引擎族（${requiredBaseFamily}）`,
+      );
+    }
+    if (requiredProvider) {
+      const anyMatchesClaude = onlineHosts.some(
+        (h) =>
+          h.availableProviders.includes(requiredProvider) &&
+          resolveHostProviderFamily(h, requiredProvider) === "claude",
+      );
+      if (!anyMatchesClaude && inferBaseFamilyFromId(requiredProvider) !== "claude") {
+        return unavailableRecommendation(
+          workload,
+          `要求冲突：claude_only 任务不能指定非 Claude 引擎（${requiredProvider}）`,
+        );
+      }
+    }
+
+    const claudeMatching = onlineHosts.filter((h) =>
+      hostSupportsRequirement(h, "claude", requiredProvider),
+    );
+    const claudeReady = claudeMatching
+      .filter(isHostReady)
+      .sort((a, b) => scoreHostCapacity(b) - scoreHostCapacity(a));
+    const chosen = claudeReady.find((h) => h.isSelf) ?? claudeReady[0] ?? null;
+
+    if (!chosen) {
+      const disabledByPolicy = onlineHosts.filter((h) => isHostFamilyDisabled(h, "claude"));
+      return unavailableRecommendation(
+        workload,
+        summarizeNonReadyReason({
+          nonReadyMatching: claudeMatching.filter((h) => !isHostReady(h)),
+          disabledByPolicy,
+          requirementLabel: requiredProvider ?? "claude",
+          emptyFallback: "未检测到支持 Claude 的空闲在线主机",
+        }),
+      );
     }
     return {
       workload,
       recommendedServerId: chosen.serverId,
       recommendedLabel: chosen.label,
       fallbackToSelf: chosen.isSelf,
-      reason: `Claude 仅在 ${chosen.label} 可用，固定落在该主机`,
+      reason: truncateRecommendationReason(
+        claudeReady.length > 1
+          ? `优先选用空闲 Claude 主机 ${chosen.label}`
+          : `Claude 仅在 ${chosen.label} 空闲可用，固定落在该主机`,
+      ),
     };
   }
 
-  const eligible = onlineHosts.filter((h) =>
-    hostSupportsRequirement(h, requiredBaseFamily, requiredProvider),
-  );
+  if (workload === "heavy_non_claude") {
+    if (requiredBaseFamily === "claude") {
+      return unavailableRecommendation(
+        workload,
+        "要求冲突：heavy_non_claude 任务不能指定 Claude 引擎族，请改用 claude_only",
+      );
+    }
+    if (requiredProvider) {
+      const resolvesOnlyClaude =
+        onlineHosts.some(
+          (h) =>
+            h.availableProviders.includes(requiredProvider) &&
+            resolveHostProviderFamily(h, requiredProvider) === "claude",
+        ) || inferBaseFamilyFromId(requiredProvider) === "claude";
+      if (resolvesOnlyClaude) {
+        return unavailableRecommendation(
+          workload,
+          `要求冲突：heavy_non_claude 任务不能指定 Claude 引擎（${requiredProvider}），请改用 claude_only`,
+        );
+      }
+    }
+  }
+
+  const hasExplicitRequirement = Boolean(requiredBaseFamily || requiredProvider);
+  const matchingOnline = onlineHosts.filter((h) => {
+    if (!hostSupportsRequirement(h, requiredBaseFamily, requiredProvider)) {
+      return false;
+    }
+    if (!hasExplicitRequirement) {
+      return workload === "heavy_non_claude"
+        ? hostHasNonClaudeCapability(h)
+        : hostHasAnyAllowedProvider(h);
+    }
+    return true;
+  });
+  const matchingReady = matchingOnline.filter(isHostReady);
+  const matchingNonReady = matchingOnline.filter((h) => !isHostReady(h));
+  const disabledByPolicy =
+    requiredBaseFamily || requiredProvider
+      ? onlineHosts.filter((h) => {
+          const family =
+            requiredBaseFamily ??
+            (requiredProvider ? resolveHostProviderFamily(h, requiredProvider) : null);
+          return family ? isHostFamilyDisabled(h, family) : false;
+        })
+      : [];
 
   if (workload === "lightweight") {
     const interactiveReady =
-      eligible.find((h) => h.isSelf && h.state === "ready") ??
-      eligible.find((h) => h.hostRole === "interactive" && h.state === "ready");
+      matchingReady.find((h) => h.isSelf) ??
+      matchingReady.find((h) => h.hostRole === "interactive");
     if (interactiveReady) {
       return {
         workload,
         recommendedServerId: interactiveReady.serverId,
         recommendedLabel: interactiveReady.label,
         fallbackToSelf: interactiveReady.isSelf,
-        reason: `轻量任务优先留在当前交互主机 ${interactiveReady.label}`,
+        reason: truncateRecommendationReason(
+          `轻量任务优先留在空闲交互主机 ${interactiveReady.label}`,
+        ),
       };
     }
-    const readyPeer = eligible
-      .filter((h) => h.state === "ready")
-      .sort((a, b) => scoreHostCapacity(b) - scoreHostCapacity(a))[0];
+    const readyPeer = matchingReady.slice().sort((a, b) => scoreHostCapacity(b) - scoreHostCapacity(a))[0];
     if (readyPeer) {
       return {
         workload,
         recommendedServerId: readyPeer.serverId,
         recommendedLabel: readyPeer.label,
         fallbackToSelf: readyPeer.isSelf,
-        reason: `当前主机负载偏高，轻量任务可分流至空闲主机 ${readyPeer.label}`,
+        reason: truncateRecommendationReason(
+          `当前主机非空闲，轻量任务可分流至空闲主机 ${readyPeer.label}`,
+        ),
       };
     }
-    const hasHardRequirement = Boolean(requiredBaseFamily || requiredProvider);
-    if (hasHardRequirement) {
-      return {
-        workload,
-        recommendedServerId: null,
-        recommendedLabel: null,
-        fallbackToSelf: false,
-        reason: `当前无在线主机满足引擎要求（${requiredProvider ?? requiredBaseFamily}）`,
-      };
-    }
-    return {
+    return unavailableRecommendation(
       workload,
-      recommendedServerId: selfHost?.serverId ?? null,
-      recommendedLabel: selfHost?.label ?? null,
-      fallbackToSelf: true,
-      reason: selfHost ? `无更空闲节点，留在 ${selfHost.label}` : "未发现可用主机",
-    };
+      summarizeNonReadyReason({
+        nonReadyMatching: matchingNonReady,
+        disabledByPolicy,
+        requirementLabel,
+        emptyFallback: hasExplicitRequirement
+          ? `当前无空闲在线主机满足引擎要求（${requirementLabel}）`
+          : "当前无空闲可用主机",
+      }),
+    );
   }
 
-  // heavy_non_claude: prefer a healthy preferredForHeavy compute peer,
-  // automatically falling back to self when busy or under resource pressure.
-  const readyCompute = eligible
-    .filter((h) => h.state === "ready" && h.eligibleForOffload && (h.preferredForHeavy || h.hostRole === "compute"))
+  // heavy_non_claude: prefer a ready offload-eligible compute peer, then any ready offload peer,
+  // then a ready selfHost; never fall back to a busy/pressured/degraded/offline host.
+  const readyCompute = matchingReady
+    .filter((h) => h.eligibleForOffload && (h.preferredForHeavy || h.hostRole === "compute"))
     .sort((a, b) => scoreHostCapacity(b) - scoreHostCapacity(a));
 
   if (readyCompute.length > 0) {
@@ -220,15 +392,19 @@ export function recommendClusterHost(input: {
       recommendedServerId: target.serverId,
       recommendedLabel: target.label,
       fallbackToSelf: target.isSelf,
-      reason: `优先分流至算力节点 ${target.label}（${memText}${agentsText}${telemetryNote}）`,
+      reason: truncateRecommendationReason(
+        `优先分流至算力节点 ${target.label}（${memText}${agentsText}${telemetryNote}）`,
+      ),
     };
   }
 
   const busyCompute = hosts.filter(
-    (h) => (h.preferredForHeavy || h.hostRole === "compute") && (!h.online || h.state !== "ready" || !h.eligibleForOffload),
+    (h) =>
+      (h.preferredForHeavy || h.hostRole === "compute") &&
+      (!isHostReady(h) || !h.eligibleForOffload),
   );
-  const readyPeers = eligible
-    .filter((h) => !h.isSelf && h.state === "ready" && h.eligibleForOffload)
+  const readyPeers = matchingReady
+    .filter((h) => !h.isSelf && h.eligibleForOffload)
     .sort((a, b) => scoreHostCapacity(b) - scoreHostCapacity(a));
 
   if (readyPeers.length > 0) {
@@ -238,57 +414,56 @@ export function recommendClusterHost(input: {
       recommendedServerId: target.serverId,
       recommendedLabel: target.label,
       fallbackToSelf: false,
-      reason: `其他算力节点 ${target.label} 空闲可用，推荐分流执行`,
+      reason: truncateRecommendationReason(`其他算力节点 ${target.label} 空闲可用，推荐分流执行`),
     };
   }
 
   const busyNote =
     busyCompute.length > 0
-      ? busyCompute.map((h) => `${h.label}（${h.online ? h.reason : "离线"}）`).join("、")
+      ? busyCompute.slice(0, 3).map(formatCompactHostIssue).join("、")
       : null;
 
-  if (selfHost && hostSupportsRequirement(selfHost, requiredBaseFamily, requiredProvider)) {
+  if (
+    selfHost &&
+    isHostReady(selfHost) &&
+    hostSupportsRequirement(selfHost, requiredBaseFamily, requiredProvider) &&
+    (hasExplicitRequirement || hostHasNonClaudeCapability(selfHost))
+  ) {
     return {
       workload,
       recommendedServerId: selfHost.serverId,
       recommendedLabel: selfHost.label,
       fallbackToSelf: true,
-      reason: busyNote
-        ? `${busyNote}，自动回落至 ${selfHost.label}`
-        : `当前仅 ${selfHost.label} 可用，留在本机执行`,
+      reason: truncateRecommendationReason(
+        busyNote
+          ? `${busyNote}，自动回落至 ${selfHost.label}`
+          : `当前仅 ${selfHost.label} 空闲可用，留在本机执行`,
+      ),
     };
   }
 
-  if (requiredBaseFamily || requiredProvider) {
-    const matchingOnline = eligible[0] ?? null;
-    if (!matchingOnline) {
-      return {
-        workload,
-        recommendedServerId: null,
-        recommendedLabel: null,
-        fallbackToSelf: false,
-        reason: `当前无在线主机满足引擎要求（${requiredProvider ?? requiredBaseFamily}）`,
-      };
-    }
-    return {
-      workload,
-      recommendedServerId: matchingOnline.serverId,
-      recommendedLabel: matchingOnline.label,
-      fallbackToSelf: matchingOnline.isSelf,
-      reason: busyNote
-        ? `${busyNote}，改由支持所需引擎的 ${matchingOnline.label} 执行`
-        : `使用支持所需引擎的主机 ${matchingOnline.label}`,
-    };
-  }
+  // Remaining ready peer that isn't marked eligibleForOffload cannot take heavy offload; report honestly.
+  const nonReadyForReport =
+    matchingNonReady.length > 0
+      ? matchingNonReady
+      : onlineHosts.filter((h) => !isHostReady(h));
 
-  const anyOnline = eligible[0] ?? onlineHosts[0] ?? selfHost;
-  return {
+  return unavailableRecommendation(
     workload,
-    recommendedServerId: anyOnline?.serverId ?? null,
-    recommendedLabel: anyOnline?.label ?? null,
-    fallbackToSelf: Boolean(anyOnline?.isSelf),
-    reason: busyNote
-      ? `${busyNote}，回落至 ${anyOnline?.label ?? "当前主机"}`
-      : `使用可用主机 ${anyOnline?.label ?? "当前主机"}`,
-  };
+    summarizeNonReadyReason({
+      nonReadyMatching:
+        matchingNonReady.length > 0
+          ? matchingNonReady
+          : hasExplicitRequirement
+            ? []
+            : nonReadyForReport,
+      disabledByPolicy,
+      requirementLabel,
+      emptyFallback: hasExplicitRequirement
+        ? `当前无空闲在线主机满足引擎要求（${requirementLabel}）`
+        : busyNote
+          ? `${busyNote}，且当前无空闲可用替代主机`
+          : "当前无空闲可用主机",
+    }),
+  );
 }

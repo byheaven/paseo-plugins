@@ -1,9 +1,7 @@
 import {
   Icon,
   Modal,
-  SettingsAction,
   SettingsCard,
-  SettingsSection,
   copyText,
   useToast,
 } from "@getpaseo/plugin/client/ui";
@@ -47,7 +45,7 @@ export function ImportEditor({
     >
       <Modal.Content>
         <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, lineHeight: 21 }}>
-          粘贴从另一台主机导出的配置。只包含部分内容时（例如只有 routes），其余设置保持不变。
+          粘贴从另一台主机导出的配置。只包含部分内容时（例如只有 routes），其余设置保持不变；本机角色与本机禁用引擎策略始终保留。
         </Text>
         <TextField
           theme={theme}
@@ -62,7 +60,7 @@ export function ImportEditor({
         {result ? (
           result.ok ? (
             <Notice theme={theme} tone="success" icon="CircleCheck">
-              {`可以导入：将替换${result.replaced.join("、")}（${result.routeCount} 条路由，${result.candidateCount} 个候选）。`}
+              {`可以导入：将替换${result.replaced.join("、")}（${result.routeCount} 条路由，${result.candidateCount} 个候选）${result.preservedLocalCluster ? "，并保留本机角色与禁用引擎策略" : ""}。`}
             </Notice>
           ) : (
             <Notice theme={theme} tone="danger" icon="CircleAlert">
@@ -93,17 +91,23 @@ export function ImportEditor({
   );
 }
 
-export function BackupSection({
+export function BackupPanel({
+  theme,
+  compact,
   values,
   saving,
   onOpenImport,
   onReset,
 }: {
+  theme: Theme;
+  compact: boolean;
   values: SmartRouterConfig;
   saving: boolean;
   onOpenImport(): void;
   onReset(): Promise<boolean>;
 }) {
+  const { colors } = theme;
+  const type = typeScale(theme);
   const toast = useToast();
   const [confirmReset, setConfirmReset] = useState(false);
 
@@ -123,36 +127,60 @@ export function BackupSection({
   };
 
   return (
-    <SettingsSection title="JSON 导入 / 导出">
-      <SettingsCard>
-        <SettingsAction
-          label="导出配置"
-          hint="复制全部路由和规则，可在另一台主机导入或留作备份"
-          actionLabel="复制"
-          onPress={() => void exportJson()}
-        />
-        <SettingsAction
-          label="导入配置"
-          hint="粘贴 JSON，先检查再覆盖"
-          actionLabel="导入"
-          onPress={onOpenImport}
-          disabled={saving}
-        />
-        <SettingsAction
-          label="恢复默认设置"
-          hint={confirmReset ? "会清空全部路由并还原所有规则，再点一次确认" : "清空全部路由并还原所有规则"}
-          actionLabel={confirmReset ? "确认恢复" : "恢复"}
-          disabled={saving}
-          onPress={() => {
-            if (!confirmReset) {
-              setConfirmReset(true);
-              return;
-            }
-            setConfirmReset(false);
-            void onReset();
-          }}
-        />
-      </SettingsCard>
-    </SettingsSection>
+    <SettingsCard>
+      <View
+        style={{
+          flexDirection: compact ? "column" : "row",
+          alignItems: compact ? "stretch" : "center",
+          justifyContent: "space-between",
+          gap: 10,
+          paddingHorizontal: compact ? 14 : 16,
+          paddingVertical: 11,
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
+            配置备份与迁移
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: 17 }}>
+            {confirmReset
+              ? "将清空全部路由并还原默认规则，再点一次「确认恢复」生效"
+              : "不含 API 密钥；跨机导入自动保留本机角色与禁用策略"}
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: compact ? "flex-start" : "flex-end", gap: 6 }}>
+          <Button
+            theme={theme}
+            compact={false}
+            icon="Copy"
+            label="导出 JSON"
+            onPress={() => void exportJson()}
+          />
+          <Button
+            theme={theme}
+            compact={false}
+            icon="FileInput"
+            label="导入 JSON"
+            disabled={saving}
+            onPress={onOpenImport}
+          />
+          <Button
+            theme={theme}
+            compact={false}
+            variant={confirmReset ? "danger" : "ghost"}
+            label={confirmReset ? "确认恢复" : "恢复默认"}
+            disabled={saving}
+            onPress={() => {
+              if (!confirmReset) {
+                setConfirmReset(true);
+                return;
+              }
+              setConfirmReset(false);
+              void onReset();
+            }}
+          />
+        </View>
+      </View>
+    </SettingsCard>
   );
 }

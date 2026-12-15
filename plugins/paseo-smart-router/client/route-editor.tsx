@@ -10,6 +10,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { inferBaseFamilyFromId, isFamilyDisabled } from "../shared/provider-family";
 import type { CandidatePreview, HostProviderCatalogEntry } from "../shared/rpc";
 import type { RouteTier, SmartRouteConfig, SmartRouterConfig } from "../shared/settings";
 import {
@@ -43,16 +44,19 @@ const ENGINE_DEFAULT = "__default__";
 type Option = { value: string; label: string };
 
 function providerOptions(providers: readonly HostProviderCatalogEntry[], current: string): Option[] {
-  const options: Option[] = providers.map((entry) => ({
-    value: entry.id,
-    label: entry.disabled
-      ? `${entry.label}（本机已禁用）`
-      : entry.available
-        ? entry.label
-        : `${entry.label}（不可用）`,
-  }));
+  const options: Option[] = providers.map((entry) => {
+    const clean = providerLabel(providers, entry.id);
+    return {
+      value: entry.id,
+      label: entry.disabled
+        ? `${clean}（本机已禁用）`
+        : entry.available
+          ? clean
+          : `${clean}（不可用）`,
+    };
+  });
   if (current && !providers.some((entry) => entry.id === current)) {
-    options.push({ value: current, label: `${current}（本机未安装）` });
+    options.push({ value: current, label: `${providerLabel(providers, current)}（本机未安装）` });
   }
   options.push({ value: CUSTOM, label: "手动输入…" });
   return options;
@@ -298,6 +302,7 @@ function CandidateEditor({
 export function RouteEditor({
   theme,
   compact,
+  hostId = "local",
   initialDraft,
   config,
   providers,
@@ -309,6 +314,7 @@ export function RouteEditor({
 }: {
   theme: Theme;
   compact: boolean;
+  hostId?: string;
   initialDraft: RouteDraft;
   config: SmartRouterConfig;
   providers: readonly HostProviderCatalogEntry[];
@@ -332,7 +338,10 @@ export function RouteEditor({
   const isNew = draft.originalId === null;
   const isDefault = !isNew && config.routes[0]?.id === draft.originalId;
   const otherIds = config.routes.filter((r) => r.id !== draft.originalId).map((r) => r.id);
-  const validation = validateRouteDraft(draft, config.routes);
+  const validation = useMemo(
+    () => validateRouteDraft(draft, config.routes),
+    [draft, config.routes],
+  );
   const dirty = !sameValue(comparableDraft(draft, makeDefault), comparableDraft(initialDraft, false));
 
   const draftConfig = useMemo(() => {
@@ -340,12 +349,22 @@ export function RouteEditor({
     const next = upsertRoute(config, draft.originalId, validation.route);
     return makeDefault ? moveRouteToFront(next, validation.route.id) : next;
   }, [validation, config, draft.originalId, makeDefault]);
-  const preview = useRouterPreview(draftConfig, { debounceMs: 450 });
+  const preview = useRouterPreview(draftConfig, { hostId, debounceMs: 450 });
   const routePreview =
     validation.ok && preview.data
       ? (preview.data.routes.find((route) => route.routeId === validation.route.id) ?? null)
       : null;
-  const catalog = preview.data?.providers.length ? preview.data.providers : providers;
+  const effectiveDisabledFamilies = preview.data?.disabledFamilies ?? config.cluster.disabledFamilies;
+  const rawCatalog = preview.data?.providers.length ? preview.data.providers : providers;
+  const catalog = useMemo(
+    () =>
+      rawCatalog.map((entry) =>
+        isFamilyDisabled(inferBaseFamilyFromId(entry.id), effectiveDisabledFamilies)
+          ? { ...entry, disabled: true, available: false }
+          : entry,
+      ),
+    [rawCatalog, effectiveDisabledFamilies],
+  );
 
   const update = (patch: Partial<RouteDraft>) => {
     setConfirmDiscard(false);
@@ -370,7 +389,11 @@ export function RouteEditor({
     const used = new Set(draft.candidates.map((c) => c.provider));
     const fresh = catalog.filter((entry) => !used.has(entry.id));
     const last = draft.candidates[draft.candidates.length - 1];
-    const candidate = suggestCandidate(fresh.length > 0 ? fresh : catalog, last?.tier ?? "primary");
+    const candidate = suggestCandidate(
+      fresh.length > 0 ? fresh : catalog,
+      last?.tier ?? "primary",
+      effectiveDisabledFamilies,
+    );
     setDraft((current) => ({ ...current, candidates: [...current.candidates, candidate] }));
     setExpandedKey(candidate.key);
   };

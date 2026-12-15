@@ -10,13 +10,73 @@ import {
   type AccountLoginSessionView,
 } from "../shared/rpc";
 import { Button, Field, Notice, TextField } from "./primitives";
-import { typeScale, type Theme } from "./theme";
+import { typeScale, type Theme, type Tone } from "./theme";
 
 const POLL_INTERVAL_MS = 1_500;
 const MAX_CONSECUTIVE_POLL_FAILURES = 3;
 
 function isActiveStatus(status: AccountLoginSessionView["status"] | undefined): boolean {
   return status === "starting" || status === "awaiting_user" || status === "verifying";
+}
+
+export interface LoginCompletionPresentation {
+  tone: Tone;
+  icon: string;
+  message: string;
+  needsManualRefresh: boolean;
+}
+
+/**
+ * Derive truthful completion copy strictly from `refreshState` — never claim quota has updated
+ * unless `refreshState === "ready"`.
+ */
+export function resolveLoginCompletionView(
+  session: Pick<AccountLoginSessionView, "refreshState">,
+): LoginCompletionPresentation {
+  switch (session.refreshState) {
+    case "ready":
+      return {
+        tone: "success",
+        icon: "CheckCircle2",
+        message: "登录成功，账号状态与实时配额已更新。",
+        needsManualRefresh: false,
+      };
+    case "auth_only":
+      return {
+        tone: "success",
+        icon: "CheckCircle2",
+        message: "登录成功，账号认证已更新；暂未读到实时配额窗口，路由将先按候选顺位使用。",
+        needsManualRefresh: false,
+      };
+    case "timed_out":
+      return {
+        tone: "warning",
+        icon: "Clock",
+        message: "登录已验证，但实时配额刷新超时。后台仍在同步，可点下方「立即刷新」或稍后重试。",
+        needsManualRefresh: true,
+      };
+    case "failed":
+      return {
+        tone: "warning",
+        icon: "TriangleAlert",
+        message: "登录已验证，但配额与状态自动刷新失败，请点击「立即刷新」手动同步。",
+        needsManualRefresh: true,
+      };
+    case "refreshing":
+      return {
+        tone: "accent",
+        icon: "CheckCircle2",
+        message: "登录已验证，正在同步账号状态与实时配额。",
+        needsManualRefresh: false,
+      };
+    default:
+      return {
+        tone: "accent",
+        icon: "CheckCircle2",
+        message: "登录已验证，账号状态正在同步中。",
+        needsManualRefresh: false,
+      };
+  }
 }
 
 export function AccountLoginModal({
@@ -26,6 +86,7 @@ export function AccountLoginModal({
   displayLabel,
   onClose,
   onLoggedIn,
+  onManualRefresh,
   onFallbackClose,
 }: {
   theme: Theme;
@@ -33,7 +94,8 @@ export function AccountLoginModal({
   providerId: string;
   displayLabel: string;
   onClose(): void;
-  onLoggedIn(): void;
+  onLoggedIn(session?: AccountLoginSessionView): void;
+  onManualRefresh?(): void;
   onFallbackClose?(): void;
 }) {
   const { colors } = theme;
@@ -45,10 +107,11 @@ export function AccountLoginModal({
   const submitCode = useRpc(accountLoginSubmitRpc);
   const cancelLogin = useRpc(accountLoginCancelRpc);
 
-  // Store parent callbacks & RPC handles in refs so periodic parent ticks (e.g. 30s clock
-  // refresh or preview reload) never re-trigger session startup or cancel an in-flight login (H1).
+  // Keep parent callbacks & RPC handles in refs so parent clock ticks never restart login.
   const onLoggedInRef = useRef(onLoggedIn);
   onLoggedInRef.current = onLoggedIn;
+  const onManualRefreshRef = useRef(onManualRefresh);
+  onManualRefreshRef.current = onManualRefresh;
   const onFallbackCloseRef = useRef(onFallbackClose);
   onFallbackCloseRef.current = onFallbackClose;
   const startLoginRef = useRef(startLogin);
@@ -74,10 +137,10 @@ export function AccountLoginModal({
   const mountedRef = useRef(true);
   const notifiedSessionIdRef = useRef<string | null>(null);
 
-  const notifySuccessOnce = useCallback((sessionId: string) => {
-    if (notifiedSessionIdRef.current === sessionId) return;
-    notifiedSessionIdRef.current = sessionId;
-    onLoggedInRef.current();
+  const notifySuccessOnce = useCallback((settled: AccountLoginSessionView) => {
+    if (notifiedSessionIdRef.current === settled.sessionId) return;
+    notifiedSessionIdRef.current = settled.sessionId;
+    onLoggedInRef.current(settled);
   }, []);
 
   const cancelActiveOnServer = useCallback(() => {
@@ -111,7 +174,7 @@ export function AccountLoginModal({
       activeSessionIdRef.current = next.sessionId;
       activeRef.current = isActiveStatus(next.status);
       if (next.status === "succeeded") {
-        notifySuccessOnce(next.sessionId);
+        notifySuccessOnce(next);
       }
     } catch (err) {
       if (!mountedRef.current || attemptGenRef.current !== gen) return;
@@ -123,7 +186,6 @@ export function AccountLoginModal({
     }
   }, [cancelActiveOnServer, notifySuccessOnce, providerId]);
 
-  // Bind login session lifecycle strictly to `providerId` mount/unmount (H1).
   useEffect(() => {
     mountedRef.current = true;
     void beginSession();
@@ -158,7 +220,7 @@ export function AccountLoginModal({
           setSession(next);
           activeRef.current = isActiveStatus(next.status);
           if (next.status === "succeeded") {
-            notifySuccessOnce(next.sessionId);
+            notifySuccessOnce(next);
           }
         })
         .catch((err) => {
@@ -196,7 +258,7 @@ export function AccountLoginModal({
     attemptGenRef.current += 1;
     cancelActiveOnServer();
     if (session?.status === "succeeded") {
-      notifySuccessOnce(session.sessionId);
+      notifySuccessOnce(session);
     } else if (showFallback) {
       onFallbackCloseRef.current?.();
     }
@@ -230,7 +292,6 @@ export function AccountLoginModal({
     setSubmitError(null);
     try {
       const next = await submitCodeRef.current({ sessionId: targetSessionId, code: trimmed });
-      // Ignore stale submit responses if user retried or closed the modal (H2).
       if (
         !mountedRef.current ||
         attemptGenRef.current !== gen ||
@@ -242,7 +303,7 @@ export function AccountLoginModal({
       activeRef.current = isActiveStatus(next.status);
       setAuthCode("");
       if (next.status === "succeeded") {
-        notifySuccessOnce(next.sessionId);
+        notifySuccessOnce(next);
       }
     } catch (err) {
       if (
@@ -265,6 +326,7 @@ export function AccountLoginModal({
     Boolean(fatalError) || session?.status === "failed" || session?.status === "canceled";
   const isWaiting = !fatalError && session?.status === "awaiting_user";
   const isVerifying = !fatalError && session?.status === "verifying";
+  const completion = isSucceeded && session ? resolveLoginCompletionView(session) : null;
 
   return (
     <Modal
@@ -284,10 +346,10 @@ export function AccountLoginModal({
                 正在目标主机启动官方 CLI 登录流程…
               </Text>
             </View>
-          ) : isSucceeded && session ? (
+          ) : isSucceeded && session && completion ? (
             <View style={{ gap: 12 }}>
-              <Notice theme={theme} tone="success" icon="CheckCircle2">
-                {session.message}
+              <Notice theme={theme} tone={completion.tone} icon={completion.icon}>
+                {completion.message}
               </Notice>
               {session.accountLabel ? (
                 <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5 }}>
@@ -301,7 +363,7 @@ export function AccountLoginModal({
             </Notice>
           ) : session ? (
             <View style={{ gap: 14 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, lineHeight: 18 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, lineHeight: 19 }}>
                 {session.message}
               </Text>
 
@@ -406,8 +468,10 @@ export function AccountLoginModal({
                   <ActivityIndicator size="small" color={colors.accent} />
                   <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
                     {isVerifying
-                      ? "正在核验隔离凭据与账号配额…"
-                      : "正在等待浏览器授权完成（自动监听，无需手动刷新）"}
+                      ? session.refreshState === "refreshing"
+                        ? "凭据已核验，正在同步账号状态与实时配额…"
+                        : "正在核验隔离凭据与账号信息…"
+                      : "等待浏览器授权，无需刷新"}
                   </Text>
                 </View>
               ) : null}
@@ -418,7 +482,8 @@ export function AccountLoginModal({
             <View style={{ gap: 6 }}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="展开或收起终端手动登录命令"
+                accessibilityLabel="展开或收起终端备选命令"
+                accessibilityState={{ expanded: showFallback }}
                 onPress={() => setShowFallback((v) => !v)}
                 style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
               >
@@ -428,7 +493,7 @@ export function AccountLoginModal({
                   color={colors.foregroundMuted}
                 />
                 <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
-                  需要改用终端手动登录？
+                  终端备选命令
                 </Text>
               </Pressable>
               {showFallback ? (
@@ -464,6 +529,19 @@ export function AccountLoginModal({
           ) : null}
 
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+            {completion?.needsManualRefresh ? (
+              <Button
+                theme={theme}
+                compact={compact}
+                variant="secondary"
+                icon="RotateCw"
+                label="立即刷新"
+                onPress={() => {
+                  onManualRefreshRef.current?.();
+                  handleClose();
+                }}
+              />
+            ) : null}
             {isFailed ? (
               <Button
                 theme={theme}

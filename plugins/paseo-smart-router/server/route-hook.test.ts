@@ -74,6 +74,8 @@ describe("handleAgentCreateBefore", () => {
         now: () => NOW,
         probeUsage: async () => reports,
         readDisabledProviders: async () => new Set<string>(),
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+        probeExtendedProfiles: async () => [],
       });
       const log = new DecisionLogStore(join(dir, "decisions.json"));
       const config = parseSmartRouterConfig({
@@ -210,6 +212,8 @@ describe("handleAgentCreateBefore", () => {
         now: () => NOW,
         probeUsage: async () => reports,
         readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+        probeExtendedProfiles: async () => [],
       });
       const log = new DecisionLogStore(join(dir, "decisions.json"));
       const config = parseSmartRouterConfig({

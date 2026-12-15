@@ -131,6 +131,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
       reports,
       availableProviders,
       disabledProviders: hostProviders.disabledProviders,
+      disabledFamilies: config.cluster.disabledFamilies,
       providerControls: config.providerControls,
       providerMeta,
       providerMetaUnavailable,
@@ -264,10 +265,12 @@ export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInpu
   const activeCooldowns = (input.cooldowns ?? [])
     .map((c) => `${c.provider}:${c.untilIso}`)
     .sort();
+  const disabledFamilies = [...input.config.cluster.disabledFamilies].sort();
   const payload = {
     modes: SMART_ROUTER_MODES.map((m) => m.id),
     defaultMode: SMART_ROUTER_DEFAULT_MODE_ID,
     pausedProviders,
+    disabledFamilies,
     activeCooldowns,
     routes: snapshots.map((s) => s.signaturePart),
   };

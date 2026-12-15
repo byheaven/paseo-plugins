@@ -2,29 +2,44 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
+import {
+  isFamilyDisabled,
+  type AccountLifecycleState,
+  type AccountRefreshState,
+  type ProviderBaseFamily,
+} from "../shared/provider-family";
 import type {
   AccountLoginFlow,
   AccountLoginSessionView,
   AccountLoginStatus,
+  AccountStateChangeReason,
 } from "../shared/rpc";
 import {
-  AGY_CONFLICTING_AUTH_ENV_KEYS,
-  CLAUDE_STRIP_AUTH_ENV_KEYS,
-  CODEX_STRIP_AUTH_ENV_KEYS,
-  buildToolEnv,
   inspectAntigravityIsolatedHome,
   inspectClaudeIsolatedHome,
   inspectCodexIsolatedHome,
   probeIsolatedAntigravityProfile,
   probeIsolatedClaudeAuth,
   probeIsolatedCodexProfile,
-  readHostProviderMetaResult,
+} from "./engine-profile-probes";
+import {
+  AGY_CONFLICTING_AUTH_ENV_KEYS,
+  CLAUDE_STRIP_AUTH_ENV_KEYS,
+  CODEX_STRIP_AUTH_ENV_KEYS,
+  buildToolEnv,
   resolveCanonicalPathKey,
   shellQuote,
   verifyExistingPrivateDirNoSymlink,
-} from "./profile-usage-probe";
+} from "./isolated-home-guard";
+import { readHostProviderMetaResult } from "./provider-profile-store";
 
 export type SupportedLoginFamily = "codex" | "claude" | "better-paseo-antigravity";
+
+export interface PostLoginRefreshOutcome {
+  ok: boolean;
+  refreshedUsage: boolean;
+  error?: string;
+}
 
 const MAX_ACTIVE_LOGIN_SESSIONS = 4;
 const DEFAULT_LOGIN_TTL_MS = 10 * 60_000;
@@ -69,9 +84,6 @@ export function validateOAuthUrl(
   return parsed.href;
 }
 
-/**
- * Only inspects newline-terminated lines so chunked stdout never caches a truncated URL.
- */
 export function extractCompleteLines(rawOutput: string): string[] {
   const clean = stripAnsiEscapes(rawOutput);
   const lastNl = clean.lastIndexOf("\n");
@@ -114,10 +126,6 @@ export function sanitizeSubmittedAuthCode(rawCode: string): string {
   return stripped;
 }
 
-/**
- * Produces a shell-safe path expression that expands `$HOME` cleanly in bash/zsh without exposing
- * the local username (never single-quoting a literal `~` which shells do not expand).
- */
 export function formatShellHomePath(absPath: string, homeOverride?: string): string {
   const home = (homeOverride ?? homedir()).replace(/[\\/]+$/u, "");
   if (absPath.startsWith(`${home}/`)) {
@@ -138,7 +146,7 @@ export function buildFallbackCommand(
     return `CODEX_HOME=${quoted} codex login --device-auth`;
   }
   if (family === "claude") {
-    return `env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CODE_OAUTH_REFRESH_TOKEN -u ANTHROPIC_API_KEY CLAUDE_CONFIG_DIR=${quoted} claude auth login --claudeai`;
+    return `env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CODE_OAUTH_REFRESH_TOKEN -u CLAUDE_SECURESTORAGE_CONFIG_DIR -u ANTHROPIC_PROFILE -u ANTHROPIC_API_KEY CLAUDE_CONFIG_DIR=${quoted} claude auth login --claudeai`;
   }
   return `env -u AGY_ADC_AUTH -u GOOGLE_APPLICATION_CREDENTIALS HOME=${quoted} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login --no-browser`;
 }
@@ -159,8 +167,6 @@ export function classifySanitizedLoginFailure(
     return "本机未找到对应官方 CLI，请确认已安装并在 PATH 中可用。";
   }
   const cleanErr = stripAnsiEscapes(stderrOutput);
-  // Strip known Codex instructional prose ("If a website or another person gave you this code, cancel.")
-  // before inspecting stdout for error keywords.
   const cleanOut = stripAnsiEscapes(stdoutOutput).replace(
     /Continue only if you started this login in Codex\.[^\n]*/gi,
     "",
@@ -169,7 +175,11 @@ export function classifySanitizedLoginFailure(
   if (/expired|invalid[_ -]?code|invalid[_ -]?grant|bad verification/i.test(combined)) {
     return "授权码无效或已过期，请重新发起登录。";
   }
-  if (/network|enotfound|econnrefused|econnreset|etimedout|timed?\s*out|tls|certificate|fetch failed/i.test(combined)) {
+  if (
+    /network|enotfound|econnrefused|econnreset|etimedout|timed?\s*out|tls|certificate|fetch failed/i.test(
+      combined,
+    )
+  ) {
     return "连接官方登录服务失败，请检查本机网络或代理后重试。";
   }
   if (/login cancelled|cancelled by user|access_denied|authorization denied|user denied/i.test(combined)) {
@@ -205,10 +215,12 @@ export interface ResolvedLoginTarget {
 interface LoginSessionRecord {
   sessionId: string;
   providerId: string;
+  providerInstanceGen: number;
   homeKey: string;
   family: SupportedLoginFamily;
   flow: AccountLoginFlow;
   status: AccountLoginStatus;
+  refreshState: AccountRefreshState;
   verificationUrl: string | null;
   userCode: string | null;
   message: string;
@@ -232,7 +244,15 @@ export interface AccountLoginManagerOptions {
   killGraceMs?: number;
   postLoginRefreshWaitMs?: number;
   now?: () => number;
-  onLoginSucceeded?: (providerId: string) => void | Promise<void>;
+  getDisabledFamilies?: () =>
+    | ReadonlySet<ProviderBaseFamily>
+    | readonly ProviderBaseFamily[];
+  getStateEpoch?: () => { instanceId: string; stateEpoch: number };
+  onLifecycleEvent?: (reason: AccountStateChangeReason, providerId: string) => void;
+  onLoginSucceeded?: (
+    providerId: string,
+    verified: { accountLabel: string | null },
+  ) => PostLoginRefreshOutcome | void | Promise<PostLoginRefreshOutcome | void>;
   resolveTarget?: (providerId: string) => Promise<ResolvedLoginTarget>;
   spawnCli?: (
     cmd: string,
@@ -258,7 +278,9 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
     throw new Error(`槽位「${providerId}」在本机已禁用，请勿对禁用槽位发起登录。`);
   }
   if (!entry.isCustomProfile) {
-    throw new Error(`内置主槽位「${providerId}」请继续使用本机默认 CLI 登录，插件内登录仅用于隔离账号槽位。`);
+    throw new Error(
+      `内置主槽位「${providerId}」请继续使用本机默认 CLI 登录，插件内登录仅用于隔离账号槽位。`,
+    );
   }
   if (entry.hasApiKeyEnv || entry.billingMode === "metered") {
     throw new Error(`槽位「${providerId}」为按量 API 槽位，无需 OAuth 登录。`);
@@ -282,7 +304,6 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
     throw new Error(`槽位「${providerId}」的隔离目录校验未通过（不存在、含符号链接或权限非 0700）。`);
   }
 
-  // Ensure no other registered slot shares or overlaps this isolated directory (H5).
   const targetKey = await resolveCanonicalPathKey(entry.isolatedHomePath);
   for (const other of meta) {
     if (other.id === entry.id || !other.isolatedHomePath) continue;
@@ -304,6 +325,20 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
     );
     if (!appDataOk) {
       throw new Error(`Antigravity 槽位「${providerId}」的隔离应用目录校验未通过，请重新创建槽位。`);
+    }
+    const agyInspect = await inspectAntigravityIsolatedHome(entry.isolatedHomePath);
+    if (agyInspect.unsafePath) {
+      throw new Error(`槽位「${providerId}」的隔离目录包含不安全的符号链接凭据文件，已拒绝发起登录。`);
+    }
+  } else if (entry.baseFamily === "claude") {
+    const claudeInspect = await inspectClaudeIsolatedHome(entry.isolatedHomePath);
+    if (claudeInspect.unsafePath) {
+      throw new Error(`槽位「${providerId}」的隔离目录包含不安全的符号链接凭据文件，已拒绝发起登录。`);
+    }
+  } else if (entry.baseFamily === "codex") {
+    const codexInspect = await inspectCodexIsolatedHome(entry.isolatedHomePath);
+    if (codexInspect.unsafePath) {
+      throw new Error(`槽位「${providerId}」的隔离目录包含不安全的符号链接凭据文件，已拒绝发起登录。`);
     }
   }
   return {
@@ -335,7 +370,7 @@ export async function defaultVerifyPostLogin(
 
   if (target.family === "codex") {
     const inspected = await inspectCodexIsolatedHome(target.isolatedHome);
-    if (inspected.authStatus !== "authenticated" || inspected.hasApiKey) {
+    if (inspected.unsafePath || inspected.authStatus !== "authenticated" || inspected.hasApiKey) {
       return {
         ok: false,
         accountLabel: null,
@@ -358,7 +393,7 @@ export async function defaultVerifyPostLogin(
 
   if (target.family === "better-paseo-antigravity") {
     const inspected = await inspectAntigravityIsolatedHome(target.isolatedHome);
-    if (!inspected.hasIsolatedCredentials) {
+    if (inspected.unsafePath || !inspected.hasIsolatedCredentials) {
       return {
         ok: false,
         accountLabel: null,
@@ -384,6 +419,13 @@ export async function defaultVerifyPostLogin(
   }
 
   const inspected = await inspectClaudeIsolatedHome(target.isolatedHome);
+  if (inspected.unsafePath) {
+    return {
+      ok: false,
+      accountLabel: null,
+      error: "隔离目录包含不安全的符号链接凭据文件，核验已拒绝。",
+    };
+  }
   if (inspected.hasApiKey) {
     return {
       ok: false,
@@ -395,11 +437,20 @@ export async function defaultVerifyPostLogin(
     return { ok: false, accountLabel: null, error: "登录核验已取消。" };
   }
   const claudeProbe = await probeIsolatedClaudeAuth(target.isolatedHome, signal);
-  if (!claudeProbe.authenticated) {
+  if (claudeProbe.outcome === "error") {
     return {
       ok: false,
       accountLabel: null,
-      error: "Claude 官方状态校验未确认登录成功（忽略了普通配置文件 .claude.json），请重试。",
+      error: "Claude 官方状态校验调用失败或返回异常，无法确认隔离登录状态，请重试。",
+    };
+  }
+  if (!claudeProbe.authenticated || claudeProbe.isMetered) {
+    return {
+      ok: false,
+      accountLabel: null,
+      error: claudeProbe.isMetered
+        ? "检测到 Claude 登录为 API Key/第三方计费凭据，而非订阅账号。"
+        : "Claude 官方状态校验未确认登录成功（忽略了普通配置文件 .claude.json），请重试。",
     };
   }
   return { ok: true, accountLabel: claudeProbe.accountLabel };
@@ -456,9 +507,54 @@ function buildCliSpec(target: ResolvedLoginTarget): {
   };
 }
 
+function deriveLoginSessionLifecycle(rec: LoginSessionRecord): AccountLifecycleState {
+  if (rec.status === "starting" || rec.status === "awaiting_user") {
+    return "logging_in";
+  }
+  if (rec.status === "verifying") {
+    return rec.refreshState === "refreshing" ? "authenticated_refreshing" : "logging_in";
+  }
+  if (rec.status === "succeeded") {
+    if (rec.refreshState === "timed_out" || rec.refreshState === "failed") {
+      return "authenticated_refresh_degraded";
+    }
+    if (rec.refreshState === "refreshing") {
+      return "authenticated_refreshing";
+    }
+    return "authenticated_ready";
+  }
+  return "created_unauthenticated";
+}
+
+function formatPostLoginSuccessMessage(
+  accountLabel: string | null,
+  refreshState: AccountRefreshState,
+): string {
+  const who = accountLabel ? `（${accountLabel}）` : "";
+  if (refreshState === "ready") {
+    return `登录成功${who}，账号状态与配额已更新。`;
+  }
+  if (refreshState === "auth_only") {
+    return `登录成功${who}，账号认证状态已更新（暂未获取到实时配额窗口）。`;
+  }
+  if (refreshState === "timed_out") {
+    return `登录已验证${who}，后台仍在刷新状态与配额，请稍候或手动刷新。`;
+  }
+  if (refreshState === "failed") {
+    return `登录已验证${who}，但状态与配额刷新失败，请稍后手动刷新。`;
+  }
+  return `登录已验证${who}。`;
+}
+
 export class AccountLoginManager {
   private readonly sessions = new Map<string, LoginSessionRecord>();
   private readonly latestStartSeqByProvider = new Map<string, number>();
+  private readonly providerInstanceGen = new Map<string, number>();
+  private readonly mutatingProviders = new Set<string>();
+  private readonly latestRefreshStateByProvider = new Map<
+    string,
+    { state: AccountRefreshState; updatedAtMs: number }
+  >();
   private readonly reapingChildren = new Map<ChildProcess, ReturnType<typeof setTimeout>>();
   private startSeqCounter = 0;
   private readonly loginTtlMs: number;
@@ -466,7 +562,10 @@ export class AccountLoginManager {
   private readonly killGraceMs: number;
   private readonly postLoginRefreshWaitMs: number;
   private readonly now: () => number;
-  private readonly onLoginSucceeded?: (providerId: string) => void | Promise<void>;
+  private readonly getDisabledFamilies?: AccountLoginManagerOptions["getDisabledFamilies"];
+  private readonly getStateEpoch?: AccountLoginManagerOptions["getStateEpoch"];
+  private readonly onLifecycleEvent?: AccountLoginManagerOptions["onLifecycleEvent"];
+  private readonly onLoginSucceeded?: AccountLoginManagerOptions["onLoginSucceeded"];
   private readonly resolveTarget: (providerId: string) => Promise<ResolvedLoginTarget>;
   private readonly spawnCli: NonNullable<AccountLoginManagerOptions["spawnCli"]>;
   private readonly verifyPostLogin: NonNullable<AccountLoginManagerOptions["verifyPostLogin"]>;
@@ -479,6 +578,9 @@ export class AccountLoginManager {
     this.postLoginRefreshWaitMs =
       options.postLoginRefreshWaitMs ?? DEFAULT_POST_LOGIN_REFRESH_WAIT_MS;
     this.now = options.now ?? (() => Date.now());
+    this.getDisabledFamilies = options.getDisabledFamilies;
+    this.getStateEpoch = options.getStateEpoch;
+    this.onLifecycleEvent = options.onLifecycleEvent;
     this.onLoginSucceeded = options.onLoginSucceeded;
     this.resolveTarget = options.resolveTarget ?? defaultResolveLoginTarget;
     this.spawnCli =
@@ -493,8 +595,34 @@ export class AccountLoginManager {
     this.verifyPostLogin = options.verifyPostLogin ?? defaultVerifyPostLogin;
   }
 
+  private currentProviderGen(providerId: string): number {
+    return this.providerInstanceGen.get(providerId) ?? 0;
+  }
+
   private isActive(status: AccountLoginStatus): boolean {
     return status === "starting" || status === "awaiting_user" || status === "verifying";
+  }
+
+  getActiveLoginStatus(providerId: string): "starting" | "awaiting_user" | "verifying" | null {
+    this.pruneExpiredRecords();
+    for (const rec of this.sessions.values()) {
+      if (rec.providerId === providerId && this.isActive(rec.status)) {
+        return rec.status as "starting" | "awaiting_user" | "verifying";
+      }
+    }
+    return null;
+  }
+
+  getLatestRefreshState(providerId: string): AccountRefreshState | null {
+    return this.latestRefreshStateByProvider.get(providerId)?.state ?? null;
+  }
+
+  getLatestRefreshStateUpdatedAt(providerId: string): number | null {
+    return this.latestRefreshStateByProvider.get(providerId)?.updatedAtMs ?? null;
+  }
+
+  clearProviderRefreshState(providerId: string): void {
+    this.latestRefreshStateByProvider.delete(providerId);
   }
 
   private pruneExpiredRecords(): void {
@@ -511,12 +639,15 @@ export class AccountLoginManager {
   }
 
   private toView(rec: LoginSessionRecord): AccountLoginSessionView {
+    const epochInfo = this.getStateEpoch?.();
     return {
       sessionId: rec.sessionId,
       providerId: rec.providerId,
       family: rec.family,
       flow: rec.flow,
       status: rec.status,
+      refreshState: rec.refreshState,
+      lifecycleState: deriveLoginSessionLifecycle(rec),
       verificationUrl: rec.verificationUrl,
       userCode: rec.userCode,
       message: rec.message,
@@ -524,6 +655,9 @@ export class AccountLoginManager {
       startedAt: new Date(rec.startedAtMs).toISOString(),
       expiresAt: new Date(rec.expiresAtMs).toISOString(),
       accountLabel: rec.accountLabel,
+      ...(epochInfo
+        ? { instanceId: epochInfo.instanceId, stateEpoch: epochInfo.stateEpoch }
+        : {}),
     };
   }
 
@@ -532,38 +666,54 @@ export class AccountLoginManager {
     for (const fn of list) fn();
   }
 
-  /**
-   * Decoupled child reaping (H3): SIGKILL escalation lives independently from session business
-   * finalization and is cleared ONLY once the child actually emits `exit` or `close`.
-   */
-  private reapChild(child: ChildProcess | null): void {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    if (this.reapingChildren.has(child)) return;
+  private reapChild(child: ChildProcess | null): Promise<void> {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      return Promise.resolve();
+    }
+    const waitExit = new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(guard);
+        child.removeListener("exit", finish);
+        child.removeListener("close", finish);
+        resolve();
+      };
+      const guard = setTimeout(finish, this.killGraceMs + 300);
+      guard.unref?.();
+      child.once("exit", finish);
+      child.once("close", finish);
+    });
 
-    const clearReap = () => {
-      const t = this.reapingChildren.get(child);
-      if (t) {
-        clearTimeout(t);
-        this.reapingChildren.delete(child);
+    if (!this.reapingChildren.has(child)) {
+      const clearReap = () => {
+        const t = this.reapingChildren.get(child);
+        if (t) {
+          clearTimeout(t);
+          this.reapingChildren.delete(child);
+        }
+      };
+      child.once("exit", clearReap);
+      child.once("close", clearReap);
+
+      killChildTree(child, "SIGTERM");
+      if (child.exitCode !== null || child.signalCode !== null) {
+        clearReap();
+        return Promise.resolve();
       }
-    };
-    child.once("exit", clearReap);
-    child.once("close", clearReap);
 
-    killChildTree(child, "SIGTERM");
-    if (child.exitCode !== null || child.signalCode !== null) {
-      clearReap();
-      return;
+      const timer = setTimeout(() => {
+        this.reapingChildren.delete(child);
+        if (child.exitCode === null && child.signalCode === null) {
+          killChildTree(child, "SIGKILL");
+        }
+      }, this.killGraceMs);
+      timer.unref?.();
+      this.reapingChildren.set(child, timer);
     }
 
-    const timer = setTimeout(() => {
-      this.reapingChildren.delete(child);
-      if (child.exitCode === null && child.signalCode === null) {
-        killChildTree(child, "SIGKILL");
-      }
-    }, this.killGraceMs);
-    timer.unref?.();
-    this.reapingChildren.set(child, timer);
+    return waitExit;
   }
 
   private finalizeTerminal(
@@ -571,6 +721,7 @@ export class AccountLoginManager {
     status: "succeeded" | "failed" | "canceled",
     message: string,
     accountLabel?: string | null,
+    refreshState?: AccountRefreshState,
   ): void {
     if (!this.isActive(rec.status)) return;
     if (rec.ttlTimer) {
@@ -584,36 +735,81 @@ export class AccountLoginManager {
     rec.message = message;
     rec.finishedAtMs = this.now();
     if (accountLabel !== undefined) rec.accountLabel = accountLabel;
+    if (refreshState !== undefined) {
+      rec.refreshState = refreshState;
+    } else if (status === "canceled" || status === "failed") {
+      rec.refreshState = "idle";
+    }
     rec.child = null;
     this.flushReady(rec);
+
+    if (this.currentProviderGen(rec.providerId) === rec.providerInstanceGen) {
+      if (status === "succeeded") {
+        this.latestRefreshStateByProvider.set(rec.providerId, {
+          state: rec.refreshState,
+          updatedAtMs: this.now(),
+        });
+        this.onLifecycleEvent?.(
+          rec.refreshState === "timed_out" || rec.refreshState === "failed"
+            ? "login_refresh_degraded"
+            : "login_refresh_completed",
+          rec.providerId,
+        );
+      } else if (status === "failed") {
+        this.latestRefreshStateByProvider.delete(rec.providerId);
+        this.onLifecycleEvent?.("login_failed", rec.providerId);
+      } else {
+        this.latestRefreshStateByProvider.delete(rec.providerId);
+        this.onLifecycleEvent?.("login_canceled", rec.providerId);
+      }
+    }
   }
 
   async start(providerId: string): Promise<AccountLoginSessionView> {
     if (this.disposed) {
       throw new Error("插件正在重载，请稍后重试登录。");
     }
+    if (this.mutatingProviders.has(providerId)) {
+      throw new Error(`槽位「${providerId}」正在变更或移除中，请稍后重试登录。`);
+    }
     this.pruneExpiredRecords();
 
-    // Assign monotonic start sequence BEFORE the first await (H2).
     const startSeq = ++this.startSeqCounter;
     this.latestStartSeqByProvider.set(providerId, startSeq);
+    const providerGen = this.currentProviderGen(providerId);
 
     const target = await this.resolveTarget(providerId);
 
-    // Re-check disposed & newer competing start after async resolution (H2).
+    if (this.mutatingProviders.has(providerId)) {
+      throw new Error(`槽位「${providerId}」正在变更或移除中，已中止本次登录启动。`);
+    }
+    if (isFamilyDisabled(target.family, this.getDisabledFamilies?.())) {
+      throw new Error(`本机策略已禁用 ${target.family} 引擎族，禁止发起登录。`);
+    }
+
     if (this.disposed) {
       throw new Error("插件正在重载，已中止本次登录启动。");
     }
-    if (this.latestStartSeqByProvider.get(providerId) !== startSeq) {
-      throw new Error("已有更新的登录请求取代了本次启动，请使用最新会话。");
+    if (
+      this.latestStartSeqByProvider.get(providerId) !== startSeq ||
+      this.currentProviderGen(providerId) !== providerGen
+    ) {
+      throw new Error("已有更新的登录请求或槽位变更取代了本次启动，请重试。");
     }
 
     const homeKey = await resolveCanonicalPathKey(target.isolatedHome);
-    if (this.disposed || this.latestStartSeqByProvider.get(providerId) !== startSeq) {
+    if (isFamilyDisabled(target.family, this.getDisabledFamilies?.())) {
+      throw new Error(`本机策略已禁用 ${target.family} 引擎族，禁止发起登录。`);
+    }
+    if (
+      this.disposed ||
+      this.mutatingProviders.has(providerId) ||
+      this.latestStartSeqByProvider.get(providerId) !== startSeq ||
+      this.currentProviderGen(providerId) !== providerGen
+    ) {
       throw new Error("登录启动已被取消或被新请求替代。");
     }
 
-    // Mutually exclude by BOTH providerId and canonical isolated home directory (H5).
     for (const existing of this.sessions.values()) {
       if (
         this.isActive(existing.status) &&
@@ -637,10 +833,12 @@ export class AccountLoginManager {
     const rec: LoginSessionRecord = {
       sessionId,
       providerId: target.providerId,
+      providerInstanceGen: providerGen,
       homeKey,
       family: target.family,
       flow,
       status: "starting",
+      refreshState: "idle",
       verificationUrl: null,
       userCode: null,
       message: "正在启动官方 CLI 登录流程…",
@@ -658,6 +856,7 @@ export class AccountLoginManager {
       readyResolvers: [],
     };
     this.sessions.set(sessionId, rec);
+    this.onLifecycleEvent?.("login_started", target.providerId);
 
     const spec = buildCliSpec(target);
     let child: ChildProcess;
@@ -668,7 +867,6 @@ export class AccountLoginManager {
         detached: process.platform !== "win32",
       });
     } catch (err) {
-      // Never leak an active session record if synchronous spawn throws (M6).
       const code = (err as NodeJS.ErrnoException | null)?.code;
       this.finalizeTerminal(rec, "failed", classifySanitizedLoginFailure("", "", null, code));
       return this.toView(rec);
@@ -679,8 +877,6 @@ export class AccountLoginManager {
 
     const parseBufferedOutput = () => {
       if (!this.isActive(rec.status)) return;
-      // Parse stdout and stderr independently without injecting synthetic newlines between them
-      // so incomplete trailing chunks never look newline-terminated (M2).
       if (!rec.verificationUrl) {
         rec.verificationUrl =
           extractVerificationUrl(rec.family, rec.stdoutBuf) ??
@@ -734,6 +930,10 @@ export class AccountLoginManager {
 
     child.once("close", (code) => {
       if (!this.isActive(rec.status) || rec.abortController.signal.aborted) return;
+      if (this.currentProviderGen(rec.providerId) !== rec.providerInstanceGen) {
+        this.finalizeTerminal(rec, "canceled", "槽位已变更或被移除，本次登录已终止。");
+        return;
+      }
       if (code !== 0) {
         this.finalizeTerminal(
           rec,
@@ -747,7 +947,13 @@ export class AccountLoginManager {
       const signal = rec.abortController.signal;
       void this.verifyPostLogin(target, signal)
         .then(async (verified) => {
-          if (!this.isActive(rec.status) || signal.aborted) return;
+          if (
+            !this.isActive(rec.status) ||
+            signal.aborted ||
+            this.currentProviderGen(rec.providerId) !== rec.providerInstanceGen
+          ) {
+            return;
+          }
           if (!verified.ok) {
             this.finalizeTerminal(
               rec,
@@ -756,42 +962,162 @@ export class AccountLoginManager {
             );
             return;
           }
+
+          rec.accountLabel = verified.accountLabel;
+          rec.refreshState = "refreshing";
           rec.message = "凭据已核验，正在刷新配额与路由状态…";
-          let postHookPromise: Promise<void> | null = null;
-          try {
-            const ret = this.onLoginSucceeded?.(target.providerId);
-            if (ret && typeof (ret as PromiseLike<void>).then === "function") {
-              postHookPromise = Promise.resolve(ret).catch(() => {});
-            }
-          } catch {
-          }
-          if (postHookPromise) {
-            await new Promise<void>((resolve) => {
-              let done = false;
-              const finish = () => {
-                if (done) return;
-                done = true;
-                clearTimeout(timer);
-                signal.removeEventListener("abort", finish);
-                resolve();
-              };
-              const timer = setTimeout(finish, this.postLoginRefreshWaitMs);
-              timer.unref?.();
-              if (signal.aborted) {
-                finish();
-                return;
+          this.latestRefreshStateByProvider.set(rec.providerId, {
+            state: "refreshing",
+            updatedAtMs: this.now(),
+          });
+          this.onLifecycleEvent?.("login_verified", target.providerId);
+
+          let finalRefreshState: AccountRefreshState = "auth_only";
+          if (this.onLoginSucceeded) {
+            let syncError = false;
+            let hookOutcome: Promise<PostLoginRefreshOutcome | void> | null = null;
+            try {
+              const ret = this.onLoginSucceeded(target.providerId, {
+                accountLabel: verified.accountLabel,
+              });
+              if (ret && typeof (ret as PromiseLike<PostLoginRefreshOutcome | void>).then === "function") {
+                hookOutcome = Promise.resolve(ret);
+              } else {
+                const resolved = ret as PostLoginRefreshOutcome | void;
+                if (resolved && typeof resolved === "object") {
+                  finalRefreshState = !resolved.ok
+                    ? "failed"
+                    : resolved.refreshedUsage
+                      ? "ready"
+                      : "auth_only";
+                } else {
+                  finalRefreshState = "ready";
+                }
               }
-              signal.addEventListener("abort", finish, { once: true });
-              void postHookPromise!.finally(finish);
-            });
+            } catch {
+              syncError = true;
+              finalRefreshState = "failed";
+            }
+
+            if (!syncError && hookOutcome) {
+              const settledOutcome = await new Promise<
+                | { kind: "resolved"; value: PostLoginRefreshOutcome | void }
+                | { kind: "rejected" }
+                | { kind: "timed_out" }
+                | { kind: "aborted" }
+              >((resolve) => {
+                let done = false;
+                const finish = (
+                  result:
+                    | { kind: "resolved"; value: PostLoginRefreshOutcome | void }
+                    | { kind: "rejected" }
+                    | { kind: "timed_out" }
+                    | { kind: "aborted" },
+                ) => {
+                  if (done) return;
+                  done = true;
+                  clearTimeout(timer);
+                  signal.removeEventListener("abort", onAbort);
+                  resolve(result);
+                };
+                const onAbort = () => finish({ kind: "aborted" });
+                const timer = setTimeout(
+                  () => finish({ kind: "timed_out" }),
+                  this.postLoginRefreshWaitMs,
+                );
+                timer.unref?.();
+                if (signal.aborted) {
+                  finish({ kind: "aborted" });
+                  return;
+                }
+                signal.addEventListener("abort", onAbort, { once: true });
+                void hookOutcome!.then(
+                  (value) => finish({ kind: "resolved", value }),
+                  () => finish({ kind: "rejected" }),
+                );
+              });
+
+              if (settledOutcome.kind === "aborted") return;
+              if (settledOutcome.kind === "timed_out") {
+                finalRefreshState = "timed_out";
+                // Reflect late completion truthfully if background refresh eventually settles.
+                void hookOutcome.then(
+                  (lateVal) => {
+                    if (
+                      this.disposed ||
+                      this.currentProviderGen(rec.providerId) !== rec.providerInstanceGen
+                    ) {
+                      return;
+                    }
+                    const nextState: AccountRefreshState =
+                      lateVal && typeof lateVal === "object"
+                        ? !lateVal.ok
+                          ? "failed"
+                          : lateVal.refreshedUsage
+                            ? "ready"
+                            : "auth_only"
+                        : "ready";
+                    if (rec.status === "succeeded" && rec.refreshState === "timed_out") {
+                      rec.refreshState = nextState;
+                      rec.message = formatPostLoginSuccessMessage(rec.accountLabel, nextState);
+                    }
+                    this.latestRefreshStateByProvider.set(rec.providerId, {
+                      state: nextState,
+                      updatedAtMs: this.now(),
+                    });
+                    this.onLifecycleEvent?.(
+                      nextState === "failed" ? "login_refresh_degraded" : "login_refresh_completed",
+                      rec.providerId,
+                    );
+                  },
+                  () => {
+                    if (
+                      this.disposed ||
+                      this.currentProviderGen(rec.providerId) !== rec.providerInstanceGen
+                    ) {
+                      return;
+                    }
+                    if (rec.status === "succeeded" && rec.refreshState === "timed_out") {
+                      rec.refreshState = "failed";
+                      rec.message = formatPostLoginSuccessMessage(rec.accountLabel, "failed");
+                    }
+                    this.latestRefreshStateByProvider.set(rec.providerId, {
+                      state: "failed",
+                      updatedAtMs: this.now(),
+                    });
+                    this.onLifecycleEvent?.("login_refresh_degraded", rec.providerId);
+                  },
+                );
+              } else if (settledOutcome.kind === "rejected") {
+                finalRefreshState = "failed";
+              } else {
+                const val = settledOutcome.value;
+                if (val && typeof val === "object") {
+                  finalRefreshState = !val.ok
+                    ? "failed"
+                    : val.refreshedUsage
+                      ? "ready"
+                      : "auth_only";
+                } else {
+                  finalRefreshState = "ready";
+                }
+              }
+            }
           }
-          if (!this.isActive(rec.status) || signal.aborted) return;
-          const who = verified.accountLabel ? `（${verified.accountLabel}）` : "";
+
+          if (
+            !this.isActive(rec.status) ||
+            signal.aborted ||
+            this.currentProviderGen(rec.providerId) !== rec.providerInstanceGen
+          ) {
+            return;
+          }
           this.finalizeTerminal(
             rec,
             "succeeded",
-            `登录成功${who}，账号状态与配额已更新。`,
+            formatPostLoginSuccessMessage(verified.accountLabel, finalRefreshState),
             verified.accountLabel,
+            finalRefreshState,
           );
         })
         .catch(() => {
@@ -804,7 +1130,7 @@ export class AccountLoginManager {
       if (!this.isActive(rec.status)) return;
       const c = rec.child;
       this.finalizeTerminal(rec, "failed", "登录超时（超过 10 分钟），已自动取消，请重试。");
-      this.reapChild(c);
+      void this.reapChild(c);
     }, this.loginTtlMs);
     rec.ttlTimer.unref?.();
 
@@ -830,7 +1156,7 @@ export class AccountLoginManager {
         "failed",
         "官方 CLI 未在限定时间内输出有效的登录链接，请稍后重试或展开下方终端命令手动登录。",
       );
-      this.reapChild(c);
+      void this.reapChild(c);
     }
 
     return this.toView(rec);
@@ -899,30 +1225,73 @@ export class AccountLoginManager {
     return this.toView(rec);
   }
 
-  private cancelRecord(rec: LoginSessionRecord, message: string): boolean {
-    if (!this.isActive(rec.status)) return false;
+  private cancelRecord(rec: LoginSessionRecord, message: string): Promise<void> | null {
+    if (!this.isActive(rec.status)) return null;
     const child = rec.child;
     this.finalizeTerminal(rec, "canceled", message);
-    this.reapChild(child);
-    return true;
+    return this.reapChild(child);
   }
 
   cancel(sessionId: string): { canceled: boolean } {
     const rec = this.sessions.get(sessionId);
     if (!rec) return { canceled: false };
-    return { canceled: this.cancelRecord(rec, "已取消登录。") };
+    const wait = this.cancelRecord(rec, "已取消登录。");
+    return { canceled: wait !== null };
+  }
+
+  async runWithProviderMutationLock<T>(
+    providerId: string,
+    work: () => Promise<T>,
+    message = "槽位配置已变更或移除，登录会话已取消。",
+  ): Promise<T> {
+    this.mutatingProviders.add(providerId);
+    try {
+      await this.cancelAndWaitForProvider(providerId, message);
+      return await work();
+    } finally {
+      this.mutatingProviders.delete(providerId);
+    }
+  }
+
+  async cancelAndWaitForProvider(
+    providerId: string,
+    message = "槽位配置已变更或移除，登录会话已取消。",
+  ): Promise<void> {
+    this.providerInstanceGen.set(providerId, this.currentProviderGen(providerId) + 1);
+    this.latestRefreshStateByProvider.delete(providerId);
+    const waits: Promise<void>[] = [];
+    for (const rec of this.sessions.values()) {
+      if (rec.providerId === providerId && this.isActive(rec.status)) {
+        const w = this.cancelRecord(rec, message);
+        if (w) waits.push(w);
+      }
+    }
+    if (waits.length > 0) {
+      await Promise.all(waits);
+    }
+  }
+
+  cancelByFamily(family: ProviderBaseFamily): void {
+    for (const rec of this.sessions.values()) {
+      if (rec.family === family && this.isActive(rec.status)) {
+        this.providerInstanceGen.set(rec.providerId, this.currentProviderGen(rec.providerId) + 1);
+        this.latestRefreshStateByProvider.delete(rec.providerId);
+        void this.cancelRecord(rec, `本机策略已禁用 ${family} 引擎族，登录会话已终止。`);
+      }
+    }
   }
 
   dispose(): void {
     this.disposed = true;
     for (const rec of this.sessions.values()) {
       if (this.isActive(rec.status)) {
-        this.cancelRecord(rec, "插件重载，登录会话已终止。");
+        void this.cancelRecord(rec, "插件重载，登录会话已终止。");
       } else if (rec.ttlTimer) {
         clearTimeout(rec.ttlTimer);
         rec.ttlTimer = null;
       }
     }
     this.sessions.clear();
+    this.latestRefreshStateByProvider.clear();
   }
 }

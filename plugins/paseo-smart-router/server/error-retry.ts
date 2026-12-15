@@ -39,9 +39,14 @@ import {
   LEGACY_ERROR_RETRY_MESSAGE_PREFIX,
   parseLastErrorMetadata,
 } from "../shared/route-metadata";
+import {
+  isFamilyDisabled,
+  resolveKnownFamilyOrFailClosed,
+} from "../shared/provider-family";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
 import type { CooldownStore } from "./cooldown-store";
 import type { FailureReporter } from "./failure-reporter";
+import type { SmartRouterUsageCache } from "./usage-cache";
 import { resolveLegacyAskInboxDataDir, resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import {
   agentModel,
@@ -251,6 +256,7 @@ export interface ErrorRetryCoordinatorDeps {
   isEnabled?: () => boolean;
   handlingFailure?: (agentId: string) => boolean;
   getConfig?: () => SmartRouterConfig;
+  usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   backoffMs?: readonly number[];
   jitterMaxMs?: number;
@@ -1165,7 +1171,20 @@ export class ErrorRetryCoordinator {
         return false;
       }
 
-      if (this.deps?.getConfig?.().providerControls[snapshot.provider]?.paused) {
+      const isProviderBlockedByPolicy = async (providerId: string): Promise<boolean> => {
+        const retryConfig = this.deps?.getConfig?.();
+        if (retryConfig?.providerControls[providerId]?.paused) return true;
+        const disabledFamilies = retryConfig?.cluster.disabledFamilies;
+        if (!disabledFamilies || disabledFamilies.length === 0) return false;
+        const providerMeta = this.deps?.usageCache
+          ? await this.deps.usageCache.getProviderMeta().catch(() => [])
+          : [];
+        const metaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
+        const family = resolveKnownFamilyOrFailClosed(providerId, providerMeta, metaUnavailable);
+        return family === null || isFamilyDisabled(family, disabledFamilies);
+      };
+
+      if (await isProviderBlockedByPolicy(snapshot.provider)) {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
         return false;
       }
@@ -1234,6 +1253,10 @@ export class ErrorRetryCoordinator {
         }
       }
       if (stopped()) return false;
+      if (await isProviderBlockedByPolicy(snapshot.provider)) {
+        await this.retire(handle, snapshot, job, { acknowledgeError: false });
+        return false;
+      }
       const nextAttempts = job.attempts + 1;
       const nowIso = new Date(nowMs).toISOString();
       const retryingState: ErrorRetryState = {

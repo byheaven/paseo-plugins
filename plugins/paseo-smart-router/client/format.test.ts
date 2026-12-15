@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { TrackedAutoResumeEntry } from "../shared/auto-resume";
 import type { TrackedErrorRetryEntry } from "../shared/error-retry";
-import { formatMoment, formatResetIn, resolvePillPresentation } from "./format";
+import {
+  accountLifecycleBadge,
+  cleanProviderDisplayName,
+  formatAccountSlotName,
+  formatMoment,
+  formatResetIn,
+  resolvePillPresentation,
+} from "./format";
 import { compareRecoveryUrgency, mergeRecoveryEntries } from "./recovery-model";
 import { tint } from "./theme";
 
@@ -106,5 +113,112 @@ describe("tint", () => {
     expect(tint("#fff", 0.1, "x")).toBe("rgba(255, 255, 255, 0.1)");
     expect(tint("rgb(10, 20, 30)", 0.5, "x")).toBe("rgba(10, 20, 30, 0.5)");
     expect(tint("hsl(10 20% 30%)", 0.5, "fallback")).toBe("fallback");
+  });
+});
+
+describe("clean account display names and unified lifecycle badges", () => {
+  test("strips raw better-paseo-antigravity- prefixes and avoids repeating family names", () => {
+    expect(cleanProviderDisplayName("better-paseo-antigravity-work", "better-paseo-antigravity-work")).toBe(
+      "Antigravity · work",
+    );
+    expect(cleanProviderDisplayName("better-paseo-antigravity", "better-paseo-antigravity")).toBe(
+      "Antigravity",
+    );
+    expect(
+      formatAccountSlotName({
+        id: "better-paseo-antigravity-work",
+        label: "better-paseo-antigravity-work",
+        baseFamily: "better-paseo-antigravity",
+        isCustomProfile: true,
+      }),
+    ).toBe("work");
+    expect(
+      formatAccountSlotName({
+        id: "codex",
+        label: "Codex",
+        baseFamily: "codex",
+        isCustomProfile: false,
+      }),
+    ).toBe("默认账号");
+    expect(
+      formatAccountSlotName({
+        id: "codex-work",
+        label: "Codex · 主力工作号",
+        baseFamily: "codex",
+        isCustomProfile: true,
+      }),
+    ).toBe("主力工作号");
+  });
+
+  test("maps AccountLifecycleState, host disabledFamilies, pause, and cooldown to unified badges", () => {
+    const base = {
+      enabled: true,
+      familyDisabledOnHost: false,
+      authStatus: "authenticated" as const,
+      lifecycleState: "authenticated_ready" as const,
+    };
+    expect(
+      accountLifecycleBadge({
+        profile: { ...base, familyDisabledOnHost: true, lifecycleState: "disabled" },
+        paused: false,
+        hasCooldown: false,
+        protectedFree: false,
+        billing: "subscription",
+      }).label,
+    ).toBe("本机已禁用");
+    expect(
+      accountLifecycleBadge({
+        profile: { ...base, lifecycleState: "created_unauthenticated", authStatus: "unauthenticated" },
+        paused: false,
+        hasCooldown: false,
+        protectedFree: false,
+        billing: "subscription",
+      }).label,
+    ).toBe("未登录");
+    expect(
+      accountLifecycleBadge({
+        profile: { ...base, lifecycleState: "logging_in" },
+        paused: false,
+        hasCooldown: false,
+        protectedFree: false,
+        billing: "subscription",
+      }).label,
+    ).toBe("登录中");
+    expect(
+      accountLifecycleBadge({
+        profile: { ...base, lifecycleState: "authenticated_refresh_degraded" },
+        paused: false,
+        hasCooldown: false,
+        protectedFree: false,
+        billing: "subscription",
+      }).label,
+    ).toBe("已登录·配额待刷新");
+    expect(
+      accountLifecycleBadge({
+        profile: base,
+        paused: false,
+        hasCooldown: true,
+        protectedFree: false,
+        billing: "subscription",
+      }).label,
+    ).toBe("限额冷却");
+    expect(
+      accountLifecycleBadge({
+        profile: base,
+        paused: true,
+        hasCooldown: false,
+        protectedFree: false,
+        billing: "subscription",
+      }).label,
+    ).toBe("已停用");
+    expect(
+      accountLifecycleBadge({
+        profile: base,
+        paused: false,
+        hasCooldown: false,
+        protectedFree: false,
+        billing: "subscription",
+      }).label,
+    ).toBe("正常");
   });
 });

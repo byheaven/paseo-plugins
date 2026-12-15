@@ -3,11 +3,10 @@ import {
   Modal,
   SettingsAction,
   SettingsCard,
-  SettingsSection,
   SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type {
   BotMatchRule,
@@ -25,7 +24,7 @@ import {
   formatHours,
   summarizePolicy,
 } from "./format";
-import { Button, Field, Notice, TextField } from "./primitives";
+import { Badge, Button, Field, Notice, TextField } from "./primitives";
 import { typeScale, type Theme } from "./theme";
 
 type Commit = (next: SmartRouterConfig, success?: string) => Promise<boolean>;
@@ -233,7 +232,7 @@ function describeRule(rule: BotMatchRule): string {
   return `${when} → ${rule.botMatch ? `名称含「${rule.botMatch}」的 Bot` : "发起会话的 Bot"}`;
 }
 
-export function PolicySection({
+export function PolicyPanel({
   theme,
   compact,
   values,
@@ -257,6 +256,7 @@ export function PolicySection({
 
   const { policy, recovery, botHandoff } = values;
   const errorFor = (field: string) => (lastField === field ? saveError : null);
+  const meteredFallbackEnabled = policy.exhaustionBehavior === "allow_fallback_tier";
 
   const savePolicy = (field: string, patch: Partial<RoutingPolicyConfig>) => {
     setLastField(field);
@@ -271,258 +271,277 @@ export function PolicySection({
     void commit({ ...values, recovery: { ...recovery, ...patch } });
   };
 
-  const toggle = expanded ? (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ expanded }}
-      accessibilityLabel="收起策略与恢复规则"
-      onPress={() => setExpanded(false)}
-      hitSlop={8}
-      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-    >
-      <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5 }}>收起</Text>
-      <Icon name="ChevronUp" size={13} color={colors.foregroundMuted} />
-    </Pressable>
-  ) : null;
-
-  let body: ReactNode;
-  if (!expanded) {
-    body = (
-      <SettingsCard>
-        <SettingsAction
-          label="当前规则"
-          hint={summarizePolicy(values)}
-          actionLabel="调整"
-          onPress={() => setExpanded(true)}
-        />
-      </SettingsCard>
-    );
-  } else {
-    const fastOn = policy.codexFast.enabled;
-    const recoveryOn = recovery.enabled;
-    const resumeAboveDisable = policy.codexFast.resumeAheadPp >= policy.codexFast.disableAheadPp;
-    body = (
-      <View style={{ gap: 8 }}>
-        <GroupLabel theme={theme}>避开快用完的订阅</GroupLabel>
-        <SettingsCard>
-          <SettingsSelect
-            label="周额度熔断线"
-            hint="订阅本周用到这条线后，新会话不再选它"
-            value={String(policy.weeklyCutoffPct)}
-            options={presetOptions([80, 85, 90, 95, 98, 100], policy.weeklyCutoffPct, pct)}
-            onValueChange={(next) => savePolicy("weeklyCutoffPct", { weeklyCutoffPct: Number(next) })}
-            disabled={saving}
-            error={errorFor("weeklyCutoffPct")}
-          />
-          <SettingsSelect
-            label="5 小时额度熔断线"
-            hint="5 小时窗口用到这条线后，暂时不选它"
-            value={String(policy.sessionCutoffPct)}
-            options={presetOptions([80, 90, 95, 100], policy.sessionCutoffPct, pct)}
-            onValueChange={(next) => savePolicy("sessionCutoffPct", { sessionCutoffPct: Number(next) })}
-            disabled={saving}
-            error={errorFor("sessionCutoffPct")}
-          />
-          <SettingsSelect
-            label="快过期的判定"
-            hint="离周重置不到这个时长、且还有余量的订阅优先用"
-            value={String(policy.expiringWindowHours)}
-            options={presetOptions([6, 12, 24, 36, 48, 72], policy.expiringWindowHours, formatHours)}
-            onValueChange={(next) => savePolicy("expiringWindowHours", { expiringWindowHours: Number(next) })}
-            disabled={saving}
-            error={errorFor("expiringWindowHours")}
-          />
-          <SettingsSelect
-            label="快过期至少还剩"
-            hint="余量低于这个比例就不算快过期，避免为零头抢优先"
-            value={String(policy.expiringMinRemainingPct)}
-            options={presetOptions([0, 5, 10, 20], policy.expiringMinRemainingPct, pct)}
-            onValueChange={(next) => savePolicy("expiringMinRemainingPct", { expiringMinRemainingPct: Number(next) })}
-            disabled={saving}
-            error={errorFor("expiringMinRemainingPct")}
-          />
-          <SettingsSwitch
-            label="隔离 Free 和付费 credits 账户"
-            hint="不选 Free 计划或还有付费 credits 余额的账户，避免产生意外费用"
-            value={policy.excludeFreePlans}
-            onValueChange={(next) => savePolicy("excludeFreePlans", { excludeFreePlans: next })}
-            disabled={saving}
-            error={errorFor("excludeFreePlans")}
-          />
-          <SettingsSelect<ExhaustionBehavior>
-            label="订阅全部用尽时"
-            hint={EXHAUSTION_HINT[policy.exhaustionBehavior]}
-            value={policy.exhaustionBehavior}
-            options={EXHAUSTION_OPTIONS}
-            onValueChange={(next) => savePolicy("exhaustionBehavior", { exhaustionBehavior: next })}
-            disabled={saving}
-            error={errorFor("exhaustionBehavior")}
-          />
-        </SettingsCard>
-
-        <GroupLabel theme={theme}>Codex Fast 节奏</GroupLabel>
-        <SettingsCard>
-          <SettingsSwitch
-            label="按本周进度自动切换 Fast"
-            hint="用得偏快时降为标准档，进度健康或临近重置时开启 Fast"
-            value={fastOn}
-            onValueChange={(next) => saveFast("codexFast.enabled", { enabled: next })}
-            disabled={saving}
-            error={errorFor("codexFast.enabled")}
-          />
-          {fastOn ? (
-            <>
-              <SettingsSelect
-                label="超前多少时降档"
-                hint="本周用量领先时间进度达到这个值时关闭 Fast"
-                value={String(policy.codexFast.disableAheadPp)}
-                options={presetOptions([10, 15, 20, 25, 30, 40], policy.codexFast.disableAheadPp, pp)}
-                onValueChange={(next) => saveFast("codexFast.disableAheadPp", { disableAheadPp: Number(next) })}
-                disabled={saving}
-                error={errorFor("codexFast.disableAheadPp")}
-              />
-              <SettingsSelect
-                label="回落到多少时恢复"
-                hint={resumeAboveDisable ? "建议低于降档线，留出缓冲，避免来回切换" : "领先幅度回落到这个值以内时重新开启 Fast"}
-                value={String(policy.codexFast.resumeAheadPp)}
-                options={presetOptions([0, 5, 10, 15, 20], policy.codexFast.resumeAheadPp, pp)}
-                onValueChange={(next) => saveFast("codexFast.resumeAheadPp", { resumeAheadPp: Number(next) })}
-                disabled={saving}
-                error={errorFor("codexFast.resumeAheadPp")}
-              />
-              <SettingsSelect
-                label="本周用量上限"
-                hint="本周已用达到这个比例时直接降为标准档"
-                value={String(policy.codexFast.disableUsedPct)}
-                options={presetOptions([70, 80, 85, 90, 95, 100], policy.codexFast.disableUsedPct, pct)}
-                onValueChange={(next) => saveFast("codexFast.disableUsedPct", { disableUsedPct: Number(next) })}
-                disabled={saving}
-                error={errorFor("codexFast.disableUsedPct")}
-              />
-              <SettingsSelect
-                label="临近重置冲刺"
-                hint="离周重置不到这个时长且余量够时，无论进度都开启 Fast"
-                value={String(policy.codexFast.sprintHours)}
-                options={presetOptions([0, 12, 24, 36, 48, 72], policy.codexFast.sprintHours, (h) => (h === 0 ? "不冲刺" : formatHours(h)))}
-                onValueChange={(next) => saveFast("codexFast.sprintHours", { sprintHours: Number(next) })}
-                disabled={saving}
-                error={errorFor("codexFast.sprintHours")}
-              />
-              {policy.codexFast.sprintHours > 0 ? (
-                <SettingsSelect
-                  label="冲刺至少还剩"
-                  hint="余量低于这个比例时不再冲刺"
-                  value={String(policy.codexFast.sprintMinRemainingPct)}
-                  options={presetOptions([0, 5, 10, 20, 30], policy.codexFast.sprintMinRemainingPct, pct)}
-                  onValueChange={(next) => saveFast("codexFast.sprintMinRemainingPct", { sprintMinRemainingPct: Number(next) })}
-                  disabled={saving}
-                  error={errorFor("codexFast.sprintMinRemainingPct")}
-                />
-              ) : null}
-            </>
-          ) : null}
-        </SettingsCard>
-
-        <GroupLabel theme={theme}>会话中断后</GroupLabel>
-        <SettingsCard>
-          <SettingsSwitch
-            label="自动恢复中断的会话"
-            hint="额度用尽、进程退出或连接中断后自动接着做"
-            value={recoveryOn}
-            onValueChange={(next) => saveRecovery("enabled", { enabled: next })}
-            disabled={saving}
-            error={errorFor("enabled")}
-          />
-          {recoveryOn ? (
-            <>
-              <SettingsSwitch
-                label="额度用尽时同路由切模"
-                hint="通过路由创建的会话，等待重置太久时切到同一路由里健康的候选继续"
-                value={recovery.routeFailoverEnabled}
-                onValueChange={(next) => saveRecovery("routeFailoverEnabled", { routeFailoverEnabled: next })}
-                disabled={saving}
-                error={errorFor("routeFailoverEnabled")}
-              />
-              {recovery.routeFailoverEnabled ? (
-                <SettingsSelect
-                  label="等待超过多久才切模"
-                  hint="更短的等待会原地等重置，保留提示缓存"
-                  value={String(recovery.routeFailoverMinWaitMinutes)}
-                  options={presetOptions([0, 15, 30, 45, 60, 90, 120, 180], recovery.routeFailoverMinWaitMinutes, formatDurationMinutes)}
-                  onValueChange={(next) =>
-                    saveRecovery("routeFailoverMinWaitMinutes", { routeFailoverMinWaitMinutes: Number(next) })
-                  }
-                  disabled={saving}
-                  error={errorFor("routeFailoverMinWaitMinutes")}
-                />
-              ) : null}
-              <SettingsSwitch
-                label="Pi 订阅失效时切回 Antigravity"
-                hint="Pi 的 Google AI Ultra 登录过期或月度额度用尽时，自动切到 Antigravity 继续"
-                value={recovery.piFallbackEnabled}
-                onValueChange={(next) => saveRecovery("piFallbackEnabled", { piFallbackEnabled: next })}
-                disabled={saving}
-                error={errorFor("piFallbackEnabled")}
-              />
-              <SettingsSwitch
-                label="瞬时故障自动重试"
-                hint="进程退出、连接断开或上游 5xx 后自动重试，最多 2 次"
-                value={recovery.errorRetryEnabled}
-                onValueChange={(next) => saveRecovery("errorRetryEnabled", { errorRetryEnabled: next })}
-                disabled={saving}
-                error={errorFor("errorRetryEnabled")}
-              />
-            </>
-          ) : null}
-        </SettingsCard>
-
-        <GroupLabel theme={theme}>交给 Bot 处理</GroupLabel>
-        <SettingsCard>
-          <SettingsSelect
-            label="等待超过多久交给 Bot"
-            hint="重置要等更久、又没有可切换的候选时，交给负责的 Bot 决定"
-            value={String(recovery.botHandoffThresholdMinutes)}
-            options={presetOptions([30, 60, 120, 180, 300, 480, 720, 1440], recovery.botHandoffThresholdMinutes, formatDurationMinutes)}
-            onValueChange={(next) =>
-              saveRecovery("botHandoffThresholdMinutes", { botHandoffThresholdMinutes: Number(next) })
-            }
-            disabled={saving || !recoveryOn}
-            error={errorFor("botHandoffThresholdMinutes")}
-          />
-          <SettingsAction
-            label="附加说明"
-            hint={botHandoff.handoffGuidance.trim() ? botHandoff.handoffGuidance.trim().slice(0, 80) : "未填写，Bot 会按实时配额自行判断"}
-            actionLabel="编辑"
-            onPress={() => setGuidanceOpen(true)}
-            disabled={saving}
-          />
-          {botHandoff.botRules.map((rule) => (
-            <SettingsAction
-              key={rule.key}
-              label={rule.label || rule.key}
-              hint={describeRule(rule)}
-              actionLabel="编辑"
-              onPress={() => setRuleEditor({ rule })}
-              disabled={saving}
-            />
-          ))}
-          <SettingsAction
-            label={botHandoff.botRules.length > 0 ? "添加接管规则" : "按项目指定 Bot"}
-            hint={botHandoff.botRules.length > 0 ? undefined : "未设置时交给发起会话的 Bot 或主 Bot"}
-            actionLabel="添加"
-            onPress={() => setRuleEditor({ rule: null })}
-            disabled={saving}
-          />
-        </SettingsCard>
-      </View>
-    );
-  }
+  const fastOn = policy.codexFast.enabled;
+  const recoveryOn = recovery.enabled;
+  const resumeAboveDisable = policy.codexFast.resumeAheadPp >= policy.codexFast.disableAheadPp;
 
   return (
     <>
-      <SettingsSection title="策略与恢复规则" trailing={toggle}>
-        {body}
-      </SettingsSection>
+      <View style={{ gap: 8 }}>
+        <SettingsCard>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="展开或收起配额与恢复策略"
+            accessibilityState={{ expanded }}
+            onPress={() => setExpanded((v) => !v)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: compact ? 14 : 16,
+              paddingVertical: 10,
+              minHeight: compact ? 48 : 42,
+              gap: 10,
+              opacity: pressed ? 0.7 : 1,
+            })}
+          >
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
+                  配额与恢复策略
+                </Text>
+                {meteredFallbackEnabled ? (
+                  <Badge theme={theme} label="已开启按量兜底" tone="warning" />
+                ) : (
+                  <Badge theme={theme} label="严格订阅优先" tone="muted" />
+                )}
+              </View>
+              <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+                {summarizePolicy(values)}
+              </Text>
+            </View>
+            <Icon
+              name={expanded ? "ChevronUp" : "ChevronDown"}
+              size={15}
+              color={colors.foregroundMuted}
+            />
+          </Pressable>
+        </SettingsCard>
+
+        {expanded ? (
+          <View style={{ gap: 8 }}>
+            <GroupLabel theme={theme}>订阅熔断与兜底保护</GroupLabel>
+            <SettingsCard>
+              <SettingsSelect
+                label="周额度熔断线"
+                hint="订阅本周用到这条线后，新会话不再选它"
+                value={String(policy.weeklyCutoffPct)}
+                options={presetOptions([80, 85, 90, 95, 98, 100], policy.weeklyCutoffPct, pct)}
+                onValueChange={(next) => savePolicy("weeklyCutoffPct", { weeklyCutoffPct: Number(next) })}
+                disabled={saving}
+                error={errorFor("weeklyCutoffPct")}
+              />
+              <SettingsSelect
+                label="5 小时额度熔断线"
+                hint="5 小时窗口用到这条线后，暂时不选它"
+                value={String(policy.sessionCutoffPct)}
+                options={presetOptions([80, 90, 95, 100], policy.sessionCutoffPct, pct)}
+                onValueChange={(next) => savePolicy("sessionCutoffPct", { sessionCutoffPct: Number(next) })}
+                disabled={saving}
+                error={errorFor("sessionCutoffPct")}
+              />
+              <SettingsSelect
+                label="快过期的判定"
+                hint="离周重置不到这个时长、且还有余量的订阅优先用"
+                value={String(policy.expiringWindowHours)}
+                options={presetOptions([6, 12, 24, 36, 48, 72], policy.expiringWindowHours, formatHours)}
+                onValueChange={(next) => savePolicy("expiringWindowHours", { expiringWindowHours: Number(next) })}
+                disabled={saving}
+                error={errorFor("expiringWindowHours")}
+              />
+              <SettingsSelect
+                label="快过期至少还剩"
+                hint="余量低于这个比例就不算快过期，避免为零头抢优先"
+                value={String(policy.expiringMinRemainingPct)}
+                options={presetOptions([0, 5, 10, 20], policy.expiringMinRemainingPct, pct)}
+                onValueChange={(next) => savePolicy("expiringMinRemainingPct", { expiringMinRemainingPct: Number(next) })}
+                disabled={saving}
+                error={errorFor("expiringMinRemainingPct")}
+              />
+              <SettingsSwitch
+                label="隔离 Free 和付费 credits 账户"
+                hint="不选 Free 计划或还有付费 credits 余额的账户，避免产生意外费用"
+                value={policy.excludeFreePlans}
+                onValueChange={(next) => savePolicy("excludeFreePlans", { excludeFreePlans: next })}
+                disabled={saving}
+                error={errorFor("excludeFreePlans")}
+              />
+              <SettingsSelect<ExhaustionBehavior>
+                label="订阅全部用尽时"
+                hint={EXHAUSTION_HINT[policy.exhaustionBehavior]}
+                value={policy.exhaustionBehavior}
+                options={EXHAUSTION_OPTIONS}
+                onValueChange={(next) => savePolicy("exhaustionBehavior", { exhaustionBehavior: next })}
+                disabled={saving}
+                error={errorFor("exhaustionBehavior")}
+              />
+              {meteredFallbackEnabled ? (
+                <View style={{ paddingHorizontal: compact ? 14 : 16, paddingBottom: 12 }}>
+                  <Notice theme={theme} tone="warning" icon="TriangleAlert">
+                    当前已开启「改用兜底层」：所有订阅触达熔断线后，新建会话可能自动路由至按量 API 槽位并产生按量费用（会话中途自动切模仍受严格保护）。
+                  </Notice>
+                </View>
+              ) : null}
+            </SettingsCard>
+
+            <GroupLabel theme={theme}>Codex Fast 节奏</GroupLabel>
+            <SettingsCard>
+              <SettingsSwitch
+                label="按本周进度自动切换 Fast"
+                hint="用得偏快时降为标准档，进度健康或临近重置时开启 Fast"
+                value={fastOn}
+                onValueChange={(next) => saveFast("codexFast.enabled", { enabled: next })}
+                disabled={saving}
+                error={errorFor("codexFast.enabled")}
+              />
+              {fastOn ? (
+                <>
+                  <SettingsSelect
+                    label="超前多少时降档"
+                    hint="本周用量领先时间进度达到这个值时关闭 Fast"
+                    value={String(policy.codexFast.disableAheadPp)}
+                    options={presetOptions([10, 15, 20, 25, 30, 40], policy.codexFast.disableAheadPp, pp)}
+                    onValueChange={(next) => saveFast("codexFast.disableAheadPp", { disableAheadPp: Number(next) })}
+                    disabled={saving}
+                    error={errorFor("codexFast.disableAheadPp")}
+                  />
+                  <SettingsSelect
+                    label="回落到多少时恢复"
+                    hint={resumeAboveDisable ? "建议低于降档线，留出缓冲，避免来回切换" : "领先幅度回落到这个值以内时重新开启 Fast"}
+                    value={String(policy.codexFast.resumeAheadPp)}
+                    options={presetOptions([0, 5, 10, 15, 20], policy.codexFast.resumeAheadPp, pp)}
+                    onValueChange={(next) => saveFast("codexFast.resumeAheadPp", { resumeAheadPp: Number(next) })}
+                    disabled={saving}
+                    error={errorFor("codexFast.resumeAheadPp")}
+                  />
+                  <SettingsSelect
+                    label="本周用量上限"
+                    hint="本周已用达到这个比例时直接降为标准档"
+                    value={String(policy.codexFast.disableUsedPct)}
+                    options={presetOptions([70, 80, 85, 90, 95, 100], policy.codexFast.disableUsedPct, pct)}
+                    onValueChange={(next) => saveFast("codexFast.disableUsedPct", { disableUsedPct: Number(next) })}
+                    disabled={saving}
+                    error={errorFor("codexFast.disableUsedPct")}
+                  />
+                  <SettingsSelect
+                    label="临近重置冲刺"
+                    hint="离周重置不到这个时长且余量够时，无论进度都开启 Fast"
+                    value={String(policy.codexFast.sprintHours)}
+                    options={presetOptions([0, 12, 24, 36, 48, 72], policy.codexFast.sprintHours, (h) => (h === 0 ? "不冲刺" : formatHours(h)))}
+                    onValueChange={(next) => saveFast("codexFast.sprintHours", { sprintHours: Number(next) })}
+                    disabled={saving}
+                    error={errorFor("codexFast.sprintHours")}
+                  />
+                  {policy.codexFast.sprintHours > 0 ? (
+                    <SettingsSelect
+                      label="冲刺至少还剩"
+                      hint="余量低于这个比例时不再冲刺"
+                      value={String(policy.codexFast.sprintMinRemainingPct)}
+                      options={presetOptions([0, 5, 10, 20, 30], policy.codexFast.sprintMinRemainingPct, pct)}
+                      onValueChange={(next) => saveFast("codexFast.sprintMinRemainingPct", { sprintMinRemainingPct: Number(next) })}
+                      disabled={saving}
+                      error={errorFor("codexFast.sprintMinRemainingPct")}
+                    />
+                  ) : null}
+                </>
+              ) : null}
+            </SettingsCard>
+
+            <GroupLabel theme={theme}>会话中断后</GroupLabel>
+            <SettingsCard>
+              <SettingsSwitch
+                label="自动恢复中断的会话"
+                hint="额度用尽、进程退出或连接中断后自动接着做"
+                value={recoveryOn}
+                onValueChange={(next) => saveRecovery("enabled", { enabled: next })}
+                disabled={saving}
+                error={errorFor("enabled")}
+              />
+              {recoveryOn ? (
+                <>
+                  <SettingsSwitch
+                    label="额度用尽时同路由切模"
+                    hint="通过路由创建的会话，等待重置太久时切到同一路由里健康的候选继续"
+                    value={recovery.routeFailoverEnabled}
+                    onValueChange={(next) => saveRecovery("routeFailoverEnabled", { routeFailoverEnabled: next })}
+                    disabled={saving}
+                    error={errorFor("routeFailoverEnabled")}
+                  />
+                  {recovery.routeFailoverEnabled ? (
+                    <SettingsSelect
+                      label="等待超过多久才切模"
+                      hint="更短的等待会原地等重置，保留提示缓存"
+                      value={String(recovery.routeFailoverMinWaitMinutes)}
+                      options={presetOptions([0, 15, 30, 45, 60, 90, 120, 180], recovery.routeFailoverMinWaitMinutes, formatDurationMinutes)}
+                      onValueChange={(next) =>
+                        saveRecovery("routeFailoverMinWaitMinutes", { routeFailoverMinWaitMinutes: Number(next) })
+                      }
+                      disabled={saving}
+                      error={errorFor("routeFailoverMinWaitMinutes")}
+                    />
+                  ) : null}
+                  <SettingsSwitch
+                    label="Pi 订阅失效时切回 Antigravity"
+                    hint="Pi 的 Google AI Ultra 登录过期或月度额度用尽时，自动切到 Antigravity 继续"
+                    value={recovery.piFallbackEnabled}
+                    onValueChange={(next) => saveRecovery("piFallbackEnabled", { piFallbackEnabled: next })}
+                    disabled={saving}
+                    error={errorFor("piFallbackEnabled")}
+                  />
+                  <SettingsSwitch
+                    label="瞬时故障自动重试"
+                    hint="进程退出、连接断开或上游 5xx 后自动重试，最多 2 次"
+                    value={recovery.errorRetryEnabled}
+                    onValueChange={(next) => saveRecovery("errorRetryEnabled", { errorRetryEnabled: next })}
+                    disabled={saving}
+                    error={errorFor("errorRetryEnabled")}
+                  />
+                </>
+              ) : null}
+            </SettingsCard>
+
+            <GroupLabel theme={theme}>交给 Bot 处理</GroupLabel>
+            <SettingsCard>
+              <SettingsSelect
+                label="等待超过多久交给 Bot"
+                hint="重置要等更久、又没有可切换的候选时，交给负责的 Bot 决定"
+                value={String(recovery.botHandoffThresholdMinutes)}
+                options={presetOptions([30, 60, 120, 180, 300, 480, 720, 1440], recovery.botHandoffThresholdMinutes, formatDurationMinutes)}
+                onValueChange={(next) =>
+                  saveRecovery("botHandoffThresholdMinutes", { botHandoffThresholdMinutes: Number(next) })
+                }
+                disabled={saving || !recoveryOn}
+                error={errorFor("botHandoffThresholdMinutes")}
+              />
+              <SettingsAction
+                label="附加说明"
+                hint={botHandoff.handoffGuidance.trim() ? botHandoff.handoffGuidance.trim().slice(0, 80) : "未填写，Bot 会按实时配额自行判断"}
+                actionLabel="编辑"
+                onPress={() => setGuidanceOpen(true)}
+                disabled={saving}
+              />
+              {botHandoff.botRules.map((rule) => (
+                <SettingsAction
+                  key={rule.key}
+                  label={rule.label || rule.key}
+                  hint={describeRule(rule)}
+                  actionLabel="编辑"
+                  onPress={() => setRuleEditor({ rule })}
+                  disabled={saving}
+                />
+              ))}
+              <SettingsAction
+                label={botHandoff.botRules.length > 0 ? "添加接管规则" : "按项目指定 Bot"}
+                hint={botHandoff.botRules.length > 0 ? undefined : "未设置时交给发起会话的 Bot 或主 Bot"}
+                actionLabel="添加"
+                onPress={() => setRuleEditor({ rule: null })}
+                disabled={saving}
+              />
+            </SettingsCard>
+          </View>
+        ) : null}
+      </View>
+
       {guidanceOpen ? (
         <GuidanceEditor
           theme={theme}

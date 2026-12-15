@@ -18,8 +18,8 @@ import {
 import {
   inspectClaudeIsolatedHome,
   inspectCodexIsolatedHome,
-  verifyExistingPrivateDirNoSymlink,
-} from "./profile-usage-probe";
+} from "./engine-profile-probes";
+import { verifyExistingPrivateDirNoSymlink } from "./isolated-home-guard";
 
 class FakeChildProcess extends EventEmitter {
   pid = 99999;
@@ -133,13 +133,17 @@ describe("H4 & H7 credential file boundaries and Claude .claude.json safety", ()
       await mkdir(tightClaude, { recursive: true, mode: 0o700 });
       await chmod(tightClaude, 0o700);
       await writeFile(join(tightClaude, ".claude.json"), '{"installMethod":"native"}', "utf8");
-      expect((await inspectClaudeIsolatedHome(tightClaude)).authStatus).toBe("unauthenticated");
+      const strayClaude = await inspectClaudeIsolatedHome(tightClaude);
+      expect(strayClaude.authStatus).not.toBe("authenticated");
+      expect(strayClaude.authStatus).toBe(process.platform === "darwin" ? "unknown" : "unauthenticated");
 
       // Symlinked .credentials.json must also be rejected (H4).
       const outsideCreds = join(outside, ".credentials.json");
-      await writeFile(outsideCreds, '{"claudeAiOauth":{}}', "utf8");
+      await writeFile(outsideCreds, '{"claudeAiOauth":{"accessToken":"tok"}}', "utf8");
       await symlink(outsideCreds, join(tightClaude, ".credentials.json"));
-      expect((await inspectClaudeIsolatedHome(tightClaude)).authStatus).toBe("unauthenticated");
+      const linkedClaude = await inspectClaudeIsolatedHome(tightClaude);
+      expect(linkedClaude.authStatus).toBe("unauthenticated");
+      expect(linkedClaude.unsafePath).toBe(true);
     } finally {
       await rm(fakeHome, { recursive: true, force: true });
       await rm(outside, { recursive: true, force: true });

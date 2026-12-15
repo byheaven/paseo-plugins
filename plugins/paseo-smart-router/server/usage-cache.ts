@@ -9,6 +9,8 @@ import {
   buildProviderMetaMap,
   inferBaseFamilyFromId,
   isCodexFamily,
+  isFamilyDisabled,
+  type ProviderBaseFamily,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
@@ -18,12 +20,12 @@ import {
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "../shared/usage-types";
+import { probeExtendedProfileUsages } from "./engine-profile-probes";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import {
-  probeExtendedProfileUsages,
   readHostProviderMetaResult,
   type HostProviderMetaResult,
-} from "./profile-usage-probe";
+} from "./provider-profile-store";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -266,6 +268,81 @@ export interface HostProvidersState {
   snapshotLoaded: boolean;
 }
 
+export function hasValidQuotaWindows(report: NormalizedUsageReport): boolean {
+  if (report.status !== "available") return false;
+  return report.windows.some(
+    (w) =>
+      (typeof w.usedPct === "number" && Number.isFinite(w.usedPct)) ||
+      (typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)),
+  );
+}
+
+function mergeAuthStatus(
+  list: readonly NormalizedUsageReport[],
+): NormalizedUsageReport["authStatus"] | undefined {
+  if (list.some((r) => r.authStatus === "unauthenticated")) return "unauthenticated";
+  if (list.some((r) => r.authStatus === "authenticated")) return "authenticated";
+  if (list.some((r) => r.authStatus === "unknown")) return "unknown";
+  return undefined;
+}
+
+function mergeOrderIndependentWindows(
+  list: readonly NormalizedUsageReport[],
+): NormalizedUsageWindow[] {
+  const byId = new Map<string, NormalizedUsageWindow>();
+  const ordered = list
+    .slice()
+    .sort((a, b) => {
+      const aValid = hasValidQuotaWindows(a) ? 1 : 0;
+      const bValid = hasValidQuotaWindows(b) ? 1 : 0;
+      if (aValid !== bValid) return bValid - aValid;
+      return b.windows.length - a.windows.length;
+    });
+  for (const report of ordered) {
+    for (const w of report.windows) {
+      const existing = byId.get(w.id);
+      if (!existing) {
+        byId.set(w.id, w);
+        continue;
+      }
+      // Prefer the entry with concrete finite readings, and if both have readings prefer the
+      // more conservative (higher usedPct / lower remainingPct) so report order never weakens guards.
+      const existingUsed =
+        typeof existing.usedPct === "number" && Number.isFinite(existing.usedPct)
+          ? existing.usedPct
+          : typeof existing.remainingPct === "number" && Number.isFinite(existing.remainingPct)
+            ? 100 - existing.remainingPct
+            : null;
+      const nextUsed =
+        typeof w.usedPct === "number" && Number.isFinite(w.usedPct)
+          ? w.usedPct
+          : typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)
+            ? 100 - w.remainingPct
+            : null;
+      if (existingUsed === null && nextUsed !== null) {
+        byId.set(w.id, w);
+      } else if (existingUsed !== null && nextUsed !== null && nextUsed > existingUsed) {
+        byId.set(w.id, w);
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
+function mergeOrderIndependentBalances(
+  list: readonly NormalizedUsageReport[],
+): NormalizedUsageBalance[] {
+  const byId = new Map<string, NormalizedUsageBalance>();
+  for (const report of list) {
+    for (const b of report.balances) {
+      if (!byId.has(b.id)) {
+        byId.set(b.id, b);
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
 function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageReport[] {
   const grouped = new Map<string, NormalizedUsageReport[]>();
   for (const r of reports) {
@@ -274,36 +351,136 @@ function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageRe
     grouped.set(r.sourceId, list);
   }
   const result: NormalizedUsageReport[] = [];
-  for (const [sourceId, list] of grouped) {
+  for (const [, list] of grouped) {
     if (list.length === 1) {
       result.push(list[0]!);
       continue;
     }
-    // Preserve conflicting duplicate reports if any is protected or differs in identity so
-    // routing can fail-closed rather than mixing healthy/free reports under the same sourceId.
-    const signatures = new Set(
-      list.map(
-        (r) =>
-          `${r.planLabel ?? ""}|${r.accountLabel ?? ""}|${isProtectedPaidCreditsReport(r) ? "1" : "0"}`,
-      ),
+
+    // Detect REAL identity or billing/protection conflicts (never treating empty base metadata vs
+    // enriched extended auth probe metadata as a conflict).
+    const nonEmptyAccounts = new Set(
+      list
+        .map((r) => r.accountLabel?.trim().toLowerCase() ?? "")
+        .filter((val) => val.length > 0),
     );
-    if (signatures.size === 1) {
-      const preferred = list.find((r) => r.status === "available") ?? list[0]!;
-      result.push(preferred);
-    } else {
-      // Keep both so routing detects ambiguity and never lets a protected free account hide behind a paid report.
+    const nonEmptyPlans = new Set(
+      list.map((r) => r.planLabel?.trim().toLowerCase() ?? "").filter((val) => val.length > 0),
+    );
+    const hasProtected = list.some((r) => isProtectedPaidCreditsReport(r));
+    const hasAvailableNonProtected = list.some(
+      (r) => r.status === "available" && !isProtectedPaidCreditsReport(r),
+    );
+    const hasMetered = list.some((r) => r.billingHint === "metered");
+    const hasSubscriptionWindows = list.some(
+      (r) => r.billingHint !== "metered" && hasValidQuotaWindows(r),
+    );
+
+    const hasRealConflict =
+      nonEmptyAccounts.size > 1 ||
+      nonEmptyPlans.size > 1 ||
+      (hasProtected && hasAvailableNonProtected) ||
+      (hasMetered && hasSubscriptionWindows);
+
+    if (hasRealConflict) {
       for (const r of list) {
-        if (r.sourceId === sourceId) result.push(r);
+        result.push(r);
       }
+      continue;
     }
+
+    // Merge complementary reports deterministically regardless of input order.
+    const availableWithWindows = list.find(hasValidQuotaWindows);
+    const available = availableWithWindows ?? list.find((r) => r.status === "available");
+    const errored = list.find((r) => r.status === "error");
+    const base =
+      available ?? list.find((r) => r.authStatus === "authenticated") ?? errored ?? list[0]!;
+    const mergedAuth = mergeAuthStatus(list);
+    const mergedAccount =
+      list.find((r) => Boolean(r.accountLabel?.trim()))?.accountLabel?.trim() ?? null;
+    const mergedPlan =
+      list.find((r) => Boolean(r.planLabel?.trim()))?.planLabel?.trim() ?? null;
+    const mergedWindows = mergeOrderIndependentWindows(list);
+    const mergedBalances = mergeOrderIndependentBalances(list);
+    const status: NormalizedUsageReport["status"] = available
+      ? "available"
+      : errored && mergedAuth !== "unauthenticated"
+        ? "error"
+        : base.status;
+
+    result.push({
+      sourceId: base.sourceId,
+      status,
+      planLabel: mergedPlan,
+      ...(mergedAccount !== null ? { accountLabel: mergedAccount } : { accountLabel: null }),
+      ...(mergedAuth !== undefined ? { authStatus: mergedAuth } : {}),
+      ...(hasMetered
+        ? { billingHint: "metered" as const }
+        : base.billingHint
+          ? { billingHint: base.billingHint }
+          : {}),
+      ...(list.some((r) => r.hasUnknownCredits === true) ? { hasUnknownCredits: true } : {}),
+      windows: mergedWindows,
+      balances: mergedBalances,
+    });
   }
   return result;
+}
+
+function fingerprintUsageReports(reports: readonly NormalizedUsageReport[]): string {
+  const normalized = reports
+    .slice()
+    .sort((a, b) => a.sourceId.localeCompare(b.sourceId))
+    .map((r) => ({
+      s: r.sourceId,
+      st: r.status,
+      a: r.authStatus ?? null,
+      acct: r.accountLabel ?? null,
+      p: r.planLabel ?? null,
+      b: r.billingHint ?? null,
+      w: r.windows
+        .slice()
+        .sort((x, y) => x.id.localeCompare(y.id))
+        .map((w) => [w.id, w.usedPct, w.remainingPct, w.resetsAt]),
+      bal: r.balances
+        .slice()
+        .sort((x, y) => x.id.localeCompare(y.id))
+        .map((bal) => [bal.id, bal.remaining, bal.unit]),
+    }));
+  return JSON.stringify(normalized);
+}
+
+function fingerprintHostProviders(state: HostProvidersState): string {
+  return JSON.stringify({
+    loaded: state.snapshotLoaded,
+    avail: Array.from(state.availableProviders).sort(),
+    dis: Array.from(state.disabledProviders).sort(),
+    cat: state.catalog
+      .slice()
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((c) => ({
+        id: c.id,
+        label: c.label,
+        avail: c.available,
+        dis: c.disabled,
+        models: c.models.map((m) => m.id),
+        modes: c.modes.map((m) => m.id),
+      })),
+  });
+}
+
+export type UsageCacheChangeKind = "usage" | "host_providers" | "codex_fast";
+export interface UsageCacheChangeEvent {
+  kind: UsageCacheChangeKind;
+  initialHydration: boolean;
 }
 
 export class SmartRouterUsageCache {
   private reports: NormalizedUsageReport[] = [];
   private fetchedAtMs = 0;
   private usageEpoch = 0;
+  private providerMetaEpoch = 0;
+  private hostProvidersEpoch = 0;
   private invalidationSeq = 0;
   private inFlightUsage: Promise<NormalizedUsageReport[]> | null = null;
   private inFlightUsageForce = false;
@@ -315,6 +492,9 @@ export class SmartRouterUsageCache {
   private providerMetaCache: ProviderRuntimeMeta[] | null = null;
   private providerMetaReadError = false;
   private providerMetaFetchedAtMs = 0;
+  private inFlightProviderMeta: Promise<ProviderRuntimeMeta[]> | null = null;
+  private inFlightProviderMetaForce = false;
+  private inFlightProviderMetaInvalidationSeq = -1;
   private lastCodexFastOn: boolean | undefined;
   private lastCodexFastOnByProvider: Record<string, boolean> = {};
   private knownProtectedProviders = new Set<string>();
@@ -325,13 +505,18 @@ export class SmartRouterUsageCache {
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private periodicTimer: ReturnType<typeof setInterval> | null = null;
-  private readonly listeners = new Set<() => void>();
+  private lastReportsFingerprint: string | null = null;
+  private lastHostProvidersFingerprint: string | null = null;
+  private readonly listeners = new Set<(event: UsageCacheChangeEvent) => void>();
   private disposed = false;
 
   constructor(
     private readonly deps?: {
       statePath?: string;
       now?: () => number;
+      getDisabledFamilies?: () =>
+        | ReadonlySet<ProviderBaseFamily>
+        | readonly ProviderBaseFamily[];
       probeUsage?: (
         paseo: UsageProbeLike | null,
         options?: { forceRefresh?: boolean },
@@ -342,6 +527,9 @@ export class SmartRouterUsageCache {
       probeExtendedProfiles?: (
         metaList: readonly ProviderRuntimeMeta[],
         availableSourceIds: ReadonlySet<string>,
+        options?: {
+          disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
+        },
       ) => Promise<NormalizedUsageReport[]>;
     },
   ) {
@@ -366,18 +554,19 @@ export class SmartRouterUsageCache {
     }
   }
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (event: UsageCacheChangeEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   }
 
-  private notifyListeners(): void {
+  private notifyListeners(kind: UsageCacheChangeKind, initialHydration = false): void {
     if (this.disposed) return;
+    const event: UsageCacheChangeEvent = { kind, initialHydration };
     for (const listener of this.listeners) {
       try {
-        listener();
+        listener(event);
       } catch {
       }
     }
@@ -431,6 +620,7 @@ export class SmartRouterUsageCache {
       }
     }
 
+    const disabledFamilies = this.deps?.getDisabledFamilies?.();
     for (const item of configMeta) {
       const report = reportById.get(item.id);
       byId.set(item.id, {
@@ -440,17 +630,20 @@ export class SmartRouterUsageCache {
           report?.authStatus && report.authStatus !== "unknown"
             ? report.authStatus
             : item.authStatus,
+        familyDisabledOnHost:
+          item.familyDisabledOnHost ?? isFamilyDisabled(item.baseFamily, disabledFamilies),
       });
     }
 
     for (const cat of this.hostProvidersCache?.catalog ?? []) {
       if (cat.id === SMART_ROUTER_PROVIDER_ID || byId.has(cat.id)) continue;
       const report = reportById.get(cat.id);
+      const baseFamily = inferBaseFamilyFromId(cat.id);
       byId.set(cat.id, {
         id: cat.id,
         label: cat.label || cat.id,
         extendsProvider: null,
-        baseFamily: inferBaseFamilyFromId(cat.id),
+        baseFamily,
         enabled: !cat.disabled,
         isCustomProfile: false,
         billingMode: "subscription",
@@ -459,6 +652,7 @@ export class SmartRouterUsageCache {
         isolatedHomePath: null,
         authStatus: report?.authStatus ?? (cat.available ? "authenticated" : "unknown"),
         accountLabel: report?.accountLabel ?? null,
+        familyDisabledOnHost: isFamilyDisabled(baseFamily, disabledFamilies),
       });
     }
 
@@ -493,36 +687,83 @@ export class SmartRouterUsageCache {
     ) {
       return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
     }
-    if (this.deps?.readProviderMetaResult) {
-      const res = await this.deps.readProviderMetaResult().catch(() => ({ meta: [], readError: true }));
-      this.providerMetaCache = res.meta;
-      this.providerMetaReadError = res.readError;
-    } else if (this.deps?.readProviderMeta) {
-      try {
-        this.providerMetaCache = await this.deps.readProviderMeta();
-        this.providerMetaReadError = false;
-      } catch {
-        this.providerMetaCache = [];
-        this.providerMetaReadError = true;
-      }
-    } else {
-      const res = await readHostProviderMetaResult().catch(() => ({ meta: [], readError: true }));
-      this.providerMetaCache = res.meta;
-      this.providerMetaReadError = res.readError;
+    if (
+      this.inFlightProviderMeta &&
+      this.inFlightProviderMetaInvalidationSeq === this.invalidationSeq &&
+      (!forceRefresh || this.inFlightProviderMetaForce)
+    ) {
+      return this.inFlightProviderMeta;
     }
-    this.providerMetaFetchedAtMs = this.nowMs();
-    return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
+
+    const startInvalidationSeq = this.invalidationSeq;
+    const epoch = ++this.providerMetaEpoch;
+    const disabledFamilies = this.deps?.getDisabledFamilies?.();
+    let run: Promise<ProviderRuntimeMeta[]> | null = null;
+    run = (async () => {
+      let nextMeta: ProviderRuntimeMeta[];
+      let nextReadError: boolean;
+      if (this.deps?.readProviderMetaResult) {
+        const res = await this.deps
+          .readProviderMetaResult()
+          .catch(() => ({ meta: [], readError: true }));
+        nextMeta = res.meta;
+        nextReadError = res.readError;
+      } else if (this.deps?.readProviderMeta) {
+        try {
+          nextMeta = await this.deps.readProviderMeta();
+          nextReadError = false;
+        } catch {
+          nextMeta = [];
+          nextReadError = true;
+        }
+      } else {
+        const res = await readHostProviderMetaResult({ disabledFamilies }).catch(() => ({
+          meta: [],
+          readError: true,
+        }));
+        nextMeta = res.meta;
+        nextReadError = res.readError;
+      }
+
+      // Guard against stale/error reads resolving after invalidation or a newer force refresh.
+      if (epoch < this.providerMetaEpoch || startInvalidationSeq !== this.invalidationSeq) {
+        if (this.inFlightProviderMeta && this.inFlightProviderMeta !== run) {
+          return this.inFlightProviderMeta;
+        }
+        return this.mergeProviderMetaWithRuntime(this.providerMetaCache ?? []);
+      }
+
+      this.providerMetaCache = nextMeta;
+      this.providerMetaReadError = nextReadError;
+      this.providerMetaFetchedAtMs = this.nowMs();
+      return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
+    })().finally(() => {
+      if (this.inFlightProviderMeta === run) {
+        this.inFlightProviderMeta = null;
+        this.inFlightProviderMetaForce = false;
+        this.inFlightProviderMetaInvalidationSeq = -1;
+      }
+    });
+
+    this.inFlightProviderMeta = run;
+    this.inFlightProviderMetaForce = forceRefresh;
+    this.inFlightProviderMetaInvalidationSeq = startInvalidationSeq;
+    return run;
   }
 
   invalidateHostProviders(changedProviderId?: string): void {
     this.invalidationSeq += 1;
     this.usageEpoch += 1;
+    this.providerMetaEpoch += 1;
+    this.hostProvidersEpoch += 1;
     this.hostProvidersCache = null;
     this.hostProvidersFetchedAtMs = 0;
+    this.lastHostProvidersFingerprint = null;
     this.providerMetaCache = null;
     this.providerMetaReadError = false;
     this.providerMetaFetchedAtMs = 0;
     this.fetchedAtMs = 0;
+    this.lastReportsFingerprint = null;
     if (changedProviderId) {
       this.reports = this.reports.filter((r) => r.sourceId !== changedProviderId);
     }
@@ -633,7 +874,7 @@ export class SmartRouterUsageCache {
     }
     this.lastCodexFastOnByProvider[providerId] = fastOn;
     this.stateLoaded = true;
-    this.notifyListeners();
+    this.notifyListeners("codex_fast", false);
     await this.persistState();
   }
 
@@ -667,7 +908,7 @@ export class SmartRouterUsageCache {
             }
           }
           if (changed) {
-            this.notifyListeners();
+            this.notifyListeners("codex_fast", true);
           }
         }
       } catch {
@@ -732,22 +973,36 @@ export class SmartRouterUsageCache {
         probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => []),
         this.getProviderMeta(force).catch(() => []),
       ]);
+      // Re-check epoch and live host disabledFamilies BEFORE spawning any extended CLI probes (H2).
+      if (epoch < this.usageEpoch || startInvalidationSeq !== this.invalidationSeq) {
+        return this.inFlightUsage && this.inFlightUsage !== run
+          ? this.inFlightUsage
+          : this.reports;
+      }
+      const liveDisabledFamilies = this.deps?.getDisabledFamilies?.();
       const cleanedBase = filterOutSelf(baseReports);
-      const availableBaseIds = new Set(
-        cleanedBase.filter((r) => r.status === "available").map((r) => r.sourceId),
-      );
-      const extendedReports = await probeExtended(metaList, availableBaseIds).catch(() => []);
+      // On forced refresh (e.g. post-login), always probe isolated custom slots directly instead of
+      // skipping them when a stale base report claims `available` (H6).
+      const availableBaseIds = force
+        ? new Set<string>()
+        : new Set(cleanedBase.filter((r) => r.status === "available").map((r) => r.sourceId));
+      const extendedReports = await probeExtended(metaList, availableBaseIds, {
+        disabledFamilies: liveDisabledFamilies,
+      }).catch(() => []);
       const combined = dedupeUsageReports(filterOutSelf([...cleanedBase, ...extendedReports]));
       // Reject stale out-of-order probe responses after invalidation or a newer force refresh,
       // forwarding callers to the newer in-flight probe instead of returning stale pre-login data.
-      if (epoch < this.usageEpoch) {
+      if (epoch < this.usageEpoch || startInvalidationSeq !== this.invalidationSeq) {
         return this.inFlightUsage && this.inFlightUsage !== run
           ? this.inFlightUsage
           : this.reports;
       }
       if (combined.length > 0) {
+        const prevFingerprint = this.lastReportsFingerprint;
+        const nextFingerprint = fingerprintUsageReports(combined);
         this.reports = combined;
         this.fetchedAtMs = this.nowMs();
+        this.lastReportsFingerprint = nextFingerprint;
         // Update persisted Codex Free/credits protection state so cold starts stay protected.
         const metaMap = buildProviderMetaMap(metaList);
         let protectedChanged = false;
@@ -773,7 +1028,11 @@ export class SmartRouterUsageCache {
         if (protectedChanged) {
           void this.persistState();
         }
-        this.notifyListeners();
+        if (prevFingerprint === null) {
+          this.notifyListeners("usage", true);
+        } else if (nextFingerprint !== prevFingerprint) {
+          this.notifyListeners("usage", false);
+        }
       }
       return this.reports;
     })().finally(() => {
@@ -790,8 +1049,20 @@ export class SmartRouterUsageCache {
     return run;
   }
 
-  async getHostProviders(paseo: Paseo | null): Promise<HostProvidersState> {
+  async getHostProviders(
+    paseo: Paseo | null,
+    options?: { forceRefresh?: boolean },
+  ): Promise<HostProvidersState> {
     if (paseo) this.paseoRef = paseo;
+    const force = options?.forceRefresh === true;
+    if (
+      !force &&
+      this.hostProvidersCache &&
+      this.hostProvidersFetchedAtMs > 0 &&
+      this.nowMs() - this.hostProvidersFetchedAtMs <= HOST_PROVIDERS_TTL_MS
+    ) {
+      return this.hostProvidersCache;
+    }
     if (
       this.inFlightHostProviders &&
       this.inFlightHostProvidersInvalidationSeq === this.invalidationSeq
@@ -799,7 +1070,14 @@ export class SmartRouterUsageCache {
       return this.inFlightHostProviders;
     }
     const startInvalidationSeq = this.invalidationSeq;
-    const run = this.fetchHostProviders(paseo ?? this.paseoRef).finally(() => {
+    const epoch = ++this.hostProvidersEpoch;
+    let run: Promise<HostProvidersState> | null = null;
+    run = this.fetchHostProviders(
+      paseo ?? this.paseoRef,
+      epoch,
+      startInvalidationSeq,
+      () => run,
+    ).finally(() => {
       if (this.inFlightHostProviders === run) {
         this.inFlightHostProviders = null;
         this.inFlightHostProvidersInvalidationSeq = -1;
@@ -810,24 +1088,48 @@ export class SmartRouterUsageCache {
     return run;
   }
 
-  private async fetchHostProviders(api: Paseo | null): Promise<HostProvidersState> {
+  private async fetchHostProviders(
+    api: Paseo | null,
+    epoch: number,
+    startInvalidationSeq: number,
+    getSelfPromise: () => Promise<HostProvidersState> | null,
+  ): Promise<HostProvidersState> {
     const disabledProviders = await (
       this.deps?.readDisabledProviders ?? readLocalDisabledProviders
     )().catch(() => new Set<string>());
     const availableProviders = new Set<string>();
     const catalog: HostProviderCatalogEntry[] = [];
 
+    const commitOrForward = (
+      state: HostProvidersState,
+    ): HostProvidersState | Promise<HostProvidersState> => {
+      if (epoch < this.hostProvidersEpoch || startInvalidationSeq !== this.invalidationSeq) {
+        const selfPromise = getSelfPromise();
+        if (this.inFlightHostProviders && this.inFlightHostProviders !== selfPromise) {
+          return this.inFlightHostProviders;
+        }
+        return this.hostProvidersCache ?? state;
+      }
+      const prevFingerprint = this.lastHostProvidersFingerprint;
+      const nextFingerprint = fingerprintHostProviders(state);
+      this.hostProvidersCache = state;
+      this.hostProvidersFetchedAtMs = this.nowMs();
+      this.lastHostProvidersFingerprint = nextFingerprint;
+      if (prevFingerprint === null) {
+        this.notifyListeners("host_providers", true);
+      } else if (nextFingerprint !== prevFingerprint) {
+        this.notifyListeners("host_providers", false);
+      }
+      return state;
+    };
+
     if (!api?.providers) {
-      const state: HostProvidersState = {
+      return commitOrForward({
         availableProviders,
         disabledProviders,
         catalog,
         snapshotLoaded: false,
-      };
-      this.hostProvidersCache = state;
-      this.hostProvidersFetchedAtMs = this.nowMs();
-      this.notifyListeners();
-      return state;
+      });
     }
 
     let snapshotLoaded = false;
@@ -972,15 +1274,11 @@ export class SmartRouterUsageCache {
       }
     }
 
-    const state: HostProvidersState = {
+    return commitOrForward({
       availableProviders,
       disabledProviders,
       catalog,
       snapshotLoaded,
-    };
-    this.hostProvidersCache = state;
-    this.hostProvidersFetchedAtMs = this.nowMs();
-    this.notifyListeners();
-    return state;
+    });
   }
 }

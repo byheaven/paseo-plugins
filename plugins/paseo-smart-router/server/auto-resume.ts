@@ -45,6 +45,8 @@ import {
 import { resolveSafeFailoverMode } from "../shared/mode-mapping";
 import {
   isCodexFamily,
+  isFamilyDisabled,
+  resolveKnownFamilyOrFailClosed,
   resolveProviderBaseFamily,
   sanitizeCooldownReason,
 } from "../shared/provider-family";
@@ -673,6 +675,7 @@ export class AutoResumeCoordinator {
       reports: params.reports,
       availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
       disabledProviders: hostProviders.disabledProviders,
+      disabledFamilies: config.cluster.disabledFamilies,
       providerControls: config.providerControls,
       providerMeta,
       providerMetaUnavailable: this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false,
@@ -1294,8 +1297,20 @@ export class AutoResumeCoordinator {
             return;
           }
 
-          const config = this.getConfig();
-          if (config.providerControls[snapshot.provider]?.paused) {
+          const isProviderBlockedByPolicy = async (providerId: string): Promise<boolean> => {
+            const cfg = this.getConfig();
+            if (cfg.providerControls[providerId]?.paused) return true;
+            const disabledFamilies = cfg.cluster.disabledFamilies;
+            if (disabledFamilies.length === 0) return false;
+            const meta = this.deps?.usageCache
+              ? await this.deps.usageCache.getProviderMeta().catch(() => [])
+              : [];
+            const metaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
+            const family = resolveKnownFamilyOrFailClosed(providerId, meta, metaUnavailable);
+            return family === null || isFamilyDisabled(family, disabledFamilies);
+          };
+
+          if (await isProviderBlockedByPolicy(snapshot.provider)) {
             await this.retire(handle, snapshot, job);
             return;
           }
@@ -1458,6 +1473,10 @@ export class AutoResumeCoordinator {
           await this.track(snapshot, resumingState);
 
           if (!(await dispatchable())) return;
+          if (await isProviderBlockedByPolicy(snapshot.provider)) {
+            await this.retire(handle, snapshot, job);
+            return;
+          }
           try {
             await handle.send(AUTO_RESUME_DEFAULT_PROMPT, {
               messageId: buildAutoResumeMessageId(job.jobId, nextAttempts),

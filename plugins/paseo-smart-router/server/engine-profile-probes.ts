@@ -1,0 +1,1142 @@
+import { spawn } from "node:child_process";
+import { lstat, readdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { execCommand } from "@getpaseo/plugin/server";
+import {
+  isFamilyDisabled,
+  type ProviderBaseFamily,
+  type ProviderRuntimeMeta,
+} from "../shared/provider-family";
+import type {
+  NormalizedUsageBalance,
+  NormalizedUsageReport,
+  NormalizedUsageWindow,
+} from "../shared/usage-types";
+import {
+  AGY_APP_DATA_DIR_NAME,
+  AGY_CONFLICTING_AUTH_ENV_KEYS,
+  AGY_USAGE_PROBE_SETTINGS,
+  CLAUDE_STRIP_AUTH_ENV_KEYS,
+  CODEX_STRIP_AUTH_ENV_KEYS,
+  buildToolEnv,
+  isSameInode,
+  readRegularNonSymlinkFileDetailed,
+  resolveCanonicalPathKey,
+  verifyExistingPrivateDirNoSymlink,
+  extractUrlHost,
+} from "./isolated-home-guard";
+
+const CODEX_PROBE_TIMEOUT_MS = 7_000;
+const CODEX_SIGKILL_GRACE_MS = 1_500;
+const MAX_PROBE_STDOUT_BYTES = 256 * 1024;
+const AGY_PROBE_TIMEOUT_MS = 12_000;
+const CLAUDE_AUTH_PROBE_TIMEOUT_MS = 8_000;
+// Known Antigravity CLI file-backed OAuth credential names (agy 1.5.x).
+const AGY_OAUTH_TOKEN_FILE_RE = /^antigravity-oauth-token(?:-[a-z0-9._-]+)?$/i;
+
+export interface IsolatedHomeInspection {
+  authStatus: ProviderRuntimeMeta["authStatus"];
+  hasApiKey: boolean;
+  baseUrlHost: string | null;
+  unsafePath: boolean;
+  hasCredentialsFile?: boolean;
+}
+
+export async function inspectCodexIsolatedHome(
+  isolatedHome: string,
+): Promise<IsolatedHomeInspection> {
+  let authStatus: ProviderRuntimeMeta["authStatus"] = "unauthenticated";
+  let hasApiKey = false;
+  let baseUrlHost: string | null = null;
+  let unsafePath = false;
+
+  const authRead = await readRegularNonSymlinkFileDetailed(join(isolatedHome, "auth.json"));
+  if (authRead.kind === "unsafe_symlink") {
+    unsafePath = true;
+    authStatus = "unauthenticated";
+  } else if (authRead.kind === "ok") {
+    try {
+      const parsed = JSON.parse(authRead.content) as Record<string, unknown>;
+      if (typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim().length > 0) {
+        authStatus = "authenticated";
+        hasApiKey = true;
+      } else if (
+        (parsed.tokens && typeof parsed.tokens === "object") ||
+        (typeof parsed.access_token === "string" && parsed.access_token.trim().length > 0)
+      ) {
+        authStatus = "authenticated";
+      }
+    } catch {
+      authStatus = "unauthenticated";
+    }
+  }
+
+  const tomlRead = await readRegularNonSymlinkFileDetailed(join(isolatedHome, "config.toml"));
+  if (tomlRead.kind === "unsafe_symlink") {
+    unsafePath = true;
+  } else if (tomlRead.kind === "ok") {
+    const match = tomlRead.content.match(/^\s*base_url\s*=\s*"([^"]+)"/m);
+    if (match?.[1]) {
+      baseUrlHost = extractUrlHost(match[1]);
+    }
+  }
+
+  return {
+    authStatus: unsafePath ? "unauthenticated" : authStatus,
+    hasApiKey: unsafePath ? false : hasApiKey,
+    baseUrlHost,
+    unsafePath,
+    hasCredentialsFile: authRead.kind === "ok",
+  };
+}
+
+function isValidClaudeCredentialsJson(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const obj = parsed as Record<string, unknown>;
+  const oauth =
+    obj.claudeAiOauth && typeof obj.claudeAiOauth === "object" && !Array.isArray(obj.claudeAiOauth)
+      ? (obj.claudeAiOauth as Record<string, unknown>)
+      : null;
+  if (oauth) {
+    if (
+      (typeof oauth.accessToken === "string" && oauth.accessToken.trim().length > 0) ||
+      (typeof oauth.refreshToken === "string" && oauth.refreshToken.trim().length > 0)
+    ) {
+      return true;
+    }
+  }
+  if (
+    (typeof obj.accessToken === "string" && obj.accessToken.trim().length > 0) ||
+    (typeof obj.oauthToken === "string" && obj.oauthToken.trim().length > 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export async function inspectClaudeIsolatedHome(
+  isolatedHome: string,
+  options?: { platform?: NodeJS.Platform },
+): Promise<IsolatedHomeInspection> {
+  const effectivePlatform = options?.platform ?? process.platform;
+  let hasApiKey = false;
+  let baseUrlHost: string | null = null;
+  let hasSettingsAuth = false;
+
+  const settingsRead = await readRegularNonSymlinkFileDetailed(join(isolatedHome, "settings.json"));
+  if (settingsRead.kind === "unsafe_symlink") {
+    return {
+      authStatus: "unauthenticated",
+      hasApiKey: false,
+      baseUrlHost: null,
+      unsafePath: true,
+      hasCredentialsFile: false,
+    };
+  }
+  if (settingsRead.kind === "ok") {
+    try {
+      const parsed = JSON.parse(settingsRead.content) as { env?: Record<string, unknown> };
+      const env = parsed?.env;
+      if (env && typeof env === "object") {
+        if (typeof env.ANTHROPIC_API_KEY === "string" && env.ANTHROPIC_API_KEY.trim().length > 0) {
+          hasApiKey = true;
+          hasSettingsAuth = true;
+        }
+        if (typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.trim().length > 0) {
+          baseUrlHost = extractUrlHost(env.ANTHROPIC_BASE_URL);
+        }
+      }
+    } catch {
+    }
+  }
+
+  const credsRead = await readRegularNonSymlinkFileDetailed(
+    join(isolatedHome, ".credentials.json"),
+  );
+  if (credsRead.kind === "unsafe_symlink") {
+    return {
+      authStatus: "unauthenticated",
+      hasApiKey: false,
+      baseUrlHost,
+      unsafePath: true,
+      hasCredentialsFile: false,
+    };
+  }
+
+  if (hasSettingsAuth) {
+    return {
+      authStatus: "authenticated",
+      hasApiKey,
+      baseUrlHost,
+      unsafePath: false,
+      hasCredentialsFile: true,
+    };
+  }
+
+  // Never treat `.claude.json` alone as proof of authentication (failed logins still create it).
+  // Require a regular non-symlink `.credentials.json` with real OAuth token fields.
+  if (credsRead.kind === "ok") {
+    try {
+      const parsed = JSON.parse(credsRead.content);
+      if (isValidClaudeCredentialsJson(parsed)) {
+        return {
+          authStatus: "authenticated",
+          hasApiKey: false,
+          baseUrlHost,
+          unsafePath: false,
+          hasCredentialsFile: true,
+        };
+      }
+    } catch {
+    }
+    return {
+      authStatus: "unauthenticated",
+      hasApiKey: false,
+      baseUrlHost,
+      unsafePath: false,
+      hasCredentialsFile: false,
+    };
+  }
+
+  // On macOS, Claude Code stores per-CLAUDE_CONFIG_DIR credentials in Keychain without writing
+  // `.credentials.json`, so missing file stays `unknown` until verified by `claude auth status`.
+  return {
+    authStatus:
+      credsRead.kind === "unreadable" || effectivePlatform === "darwin"
+        ? "unknown"
+        : "unauthenticated",
+    hasApiKey: false,
+    baseUrlHost,
+    unsafePath: false,
+    hasCredentialsFile: false,
+  };
+}
+
+export interface ClaudeAuthProbeResult {
+  outcome: "authenticated" | "unauthenticated" | "error";
+  authenticated: boolean;
+  accountLabel: string | null;
+  authMethod: string | null;
+  subscriptionType: string | null;
+  isMetered: boolean;
+}
+
+export type ExecClaudeAuthFn = (
+  cmd: string,
+  args: string[],
+  options: { cwd: string; timeout: number; signal?: AbortSignal; env: Record<string, string> },
+) => Promise<{ stdout: string; stderr: string }>;
+
+export async function probeIsolatedClaudeAuth(
+  claudeConfigDir: string,
+  signal?: AbortSignal,
+  options?: {
+    homeOverride?: string;
+    platform?: NodeJS.Platform;
+    execClaude?: ExecClaudeAuthFn;
+    skipDirCheck?: boolean;
+  },
+): Promise<ClaudeAuthProbeResult> {
+  const emptyError: ClaudeAuthProbeResult = {
+    outcome: "error",
+    authenticated: false,
+    accountLabel: null,
+    authMethod: null,
+    subscriptionType: null,
+    isMetered: false,
+  };
+  const emptyUnauth: ClaudeAuthProbeResult = {
+    outcome: "unauthenticated",
+    authenticated: false,
+    accountLabel: null,
+    authMethod: null,
+    subscriptionType: null,
+    isMetered: false,
+  };
+
+  if (signal?.aborted) return emptyError;
+
+  if (!options?.skipDirCheck) {
+    const dirOk = await verifyExistingPrivateDirNoSymlink(claudeConfigDir, options?.homeOverride);
+    if (!dirOk) return emptyUnauth;
+  }
+  const inspected = await inspectClaudeIsolatedHome(claudeConfigDir, {
+    platform: options?.platform,
+  });
+  if (inspected.unsafePath) return emptyUnauth;
+
+  const runner: ExecClaudeAuthFn =
+    options?.execClaude ??
+    ((cmd, args, opts) => execCommand(cmd, args, opts));
+
+  let stdout = "";
+  try {
+    const res = await runner("claude", ["auth", "status", "--json"], {
+      cwd: claudeConfigDir,
+      timeout: CLAUDE_AUTH_PROBE_TIMEOUT_MS,
+      signal,
+      env: buildToolEnv(
+        { CLAUDE_CONFIG_DIR: claudeConfigDir, NO_COLOR: "1" },
+        CLAUDE_STRIP_AUTH_ENV_KEYS,
+      ),
+    });
+    stdout = res.stdout ?? "";
+  } catch (err) {
+    if (signal?.aborted) return emptyError;
+    const errStdout =
+      err && typeof err === "object" && typeof (err as { stdout?: unknown }).stdout === "string"
+        ? (err as { stdout: string }).stdout
+        : "";
+    if (!errStdout.trim()) {
+      return emptyError;
+    }
+    stdout = errStdout;
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(stdout.trim());
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return emptyError;
+    }
+    parsed = raw as Record<string, unknown>;
+  } catch {
+    return emptyError;
+  }
+
+  if (parsed.loggedIn === false) {
+    return emptyUnauth;
+  }
+  if (parsed.loggedIn !== true) {
+    return emptyError;
+  }
+
+  // If the CLI reports the active configDirectory, verify it matches this isolated dir
+  // so leaked default-account credentials can never pass verification.
+  if (typeof parsed.configDirectory === "string" && parsed.configDirectory.trim()) {
+    const [expectedKey, reportedKey] = await Promise.all([
+      resolveCanonicalPathKey(claudeConfigDir),
+      resolveCanonicalPathKey(parsed.configDirectory.trim()),
+    ]);
+    if (expectedKey !== reportedKey) {
+      return emptyError;
+    }
+  }
+
+  const authMethod =
+    typeof parsed.authMethod === "string" && parsed.authMethod.trim()
+      ? parsed.authMethod.trim()
+      : null;
+  const isMetered = Boolean(
+    authMethod && /api[_-]?key|bedrock|vertex|foundry|third[_-]?party/i.test(authMethod),
+  );
+  const email =
+    typeof parsed.email === "string" && parsed.email.trim() ? parsed.email.trim() : null;
+  const subscriptionType =
+    (typeof parsed.subscriptionType === "string" && parsed.subscriptionType.trim()) ||
+    (typeof parsed.planType === "string" && parsed.planType.trim()) ||
+    null;
+
+  return {
+    outcome: "authenticated",
+    authenticated: true,
+    accountLabel: isMetered ? null : email,
+    authMethod,
+    subscriptionType,
+    isMetered,
+  };
+}
+
+export async function probeIsolatedClaudeProfile(
+  providerId: string,
+  claudeConfigDir: string,
+  signal?: AbortSignal,
+  options?: {
+    homeOverride?: string;
+    platform?: NodeJS.Platform;
+    execClaude?: ExecClaudeAuthFn;
+    skipDirCheck?: boolean;
+  },
+): Promise<NormalizedUsageReport> {
+  const probe = await probeIsolatedClaudeAuth(claudeConfigDir, signal, options);
+  if (probe.outcome === "authenticated") {
+    if (probe.isMetered) {
+      return {
+        sourceId: providerId,
+        status: "available",
+        planLabel: probe.authMethod ?? "apiKey",
+        accountLabel: null,
+        authStatus: "authenticated",
+        billingHint: "metered",
+        windows: [],
+        balances: [],
+      };
+    }
+    // Auth verified cleanly without live quota windows: keep authStatus="authenticated" separate from
+    // quota availability (`status: "unavailable"`) so UI/login never falsely claims quota windows exist.
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: probe.subscriptionType,
+      accountLabel: probe.accountLabel,
+      authStatus: "authenticated",
+      windows: [],
+      balances: [],
+    };
+  }
+  if (probe.outcome === "unauthenticated") {
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unauthenticated",
+      windows: [],
+      balances: [],
+    };
+  }
+  return {
+    sourceId: providerId,
+    status: "error",
+    planLabel: null,
+    accountLabel: null,
+    authStatus: "unknown",
+    windows: [],
+    balances: [],
+  };
+}
+
+export async function inspectAntigravityIsolatedHome(
+  accountDir: string,
+  homeOverride?: string,
+): Promise<{
+  hasIsolatedCredentials: boolean;
+  authStatus: ProviderRuntimeMeta["authStatus"];
+  unsafePath?: boolean;
+}> {
+  const home = resolve(homeOverride ?? homedir());
+  const absAccount = resolve(accountDir);
+  const rel = relative(home, absAccount);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
+  }
+
+  const geminiDir = join(absAccount, ".gemini");
+  const appDataDir = join(geminiDir, AGY_APP_DATA_DIR_NAME);
+  if (await isSameInode(geminiDir, join(home, ".gemini"))) {
+    return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
+  }
+  const fullRel = relative(home, appDataDir);
+  let cur = home;
+  for (const seg of fullRel.split(sep).filter(Boolean)) {
+    cur = join(cur, seg);
+    try {
+      const st = await lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      return code !== "ENOENT"
+        ? { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true }
+        : { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+    }
+  }
+
+  let names: string[];
+  try {
+    names = await readdir(appDataDir);
+  } catch {
+    return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+  }
+  let foundValidToken = false;
+  for (const name of names) {
+    if (!AGY_OAUTH_TOKEN_FILE_RE.test(name)) continue;
+    try {
+      const st = await lstat(join(appDataDir, name));
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
+      }
+      if (st.size > 0) {
+        foundValidToken = true;
+      }
+    } catch {
+      return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
+    }
+  }
+  if (foundValidToken) {
+    return { hasIsolatedCredentials: true, authStatus: "unknown" };
+  }
+  return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+}
+
+function parseCodexRateLimitWindow(
+  raw: Record<string, unknown> | null | undefined,
+  fallbackId: string,
+): NormalizedUsageWindow | null {
+  if (!raw || typeof raw !== "object") return null;
+  const usedPct =
+    typeof raw.usedPercent === "number" && Number.isFinite(raw.usedPercent)
+      ? raw.usedPercent
+      : null;
+  if (usedPct === null) return null;
+  const mins =
+    typeof raw.windowDurationMins === "number" && Number.isFinite(raw.windowDurationMins)
+      ? raw.windowDurationMins
+      : null;
+  const durationSeconds = mins !== null ? mins * 60 : null;
+  let id = fallbackId;
+  let label = fallbackId;
+  if (mins === 10080) {
+    id = "weekly";
+    label = "Weekly";
+  } else if (mins === 300) {
+    id = "5h";
+    label = "5h";
+  } else if (mins === 43200) {
+    id = "2592000s";
+    label = "30-day";
+  } else if (mins !== null && mins > 0) {
+    id = `${mins * 60}s`;
+    label = `${mins}m`;
+  }
+  const resetsAtNum =
+    typeof raw.resetsAt === "number" && Number.isFinite(raw.resetsAt) ? raw.resetsAt : null;
+  const resetsAt =
+    resetsAtNum !== null
+      ? new Date(resetsAtNum > 1e12 ? resetsAtNum : resetsAtNum * 1000).toISOString()
+      : typeof raw.resetsAt === "string" && raw.resetsAt.trim()
+        ? raw.resetsAt.trim()
+        : null;
+
+  return {
+    id,
+    label,
+    usedPct,
+    remainingPct: Math.max(0, Math.min(100, 100 - usedPct)),
+    resetsAt,
+    ...(durationSeconds !== null ? { durationSeconds } : {}),
+  };
+}
+
+export async function probeIsolatedCodexProfile(
+  providerId: string,
+  codexHome: string,
+  signal?: AbortSignal,
+  options?: { homeOverride?: string },
+): Promise<NormalizedUsageReport> {
+  if (signal?.aborted) {
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unknown",
+      windows: [],
+      balances: [],
+    };
+  }
+  const dirOk = await verifyExistingPrivateDirNoSymlink(codexHome, options?.homeOverride);
+  if (!dirOk) {
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unauthenticated",
+      windows: [],
+      balances: [],
+    };
+  }
+  const authPath = join(codexHome, "auth.json");
+  const authStat = await lstat(authPath).catch(() => null);
+  if (!authStat || authStat.isSymbolicLink() || !authStat.isFile()) {
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unauthenticated",
+      windows: [],
+      balances: [],
+    };
+  }
+
+  return new Promise<NormalizedUsageReport>((resolveProbe) => {
+    const child = spawn("codex", ["app-server", "--stdio"], {
+      env: buildToolEnv({ CODEX_HOME: codexHome }, CODEX_STRIP_AUTH_ENV_KEYS),
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+
+    let settled = false;
+    let buf = "";
+    let accountResult: Record<string, unknown> | null = null;
+    let limitsResult: Record<string, unknown> | null = null;
+    let accountError = false;
+    let limitsError = false;
+    let gotAccount = false;
+    let gotLimits = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanupChild = () => {
+      try {
+        child.stdin?.end();
+      } catch {
+      }
+      if (child.exitCode === null && !child.killed) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+        }
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+            }
+          }
+        }, CODEX_SIGKILL_GRACE_MS);
+        killTimer.unref?.();
+      }
+    };
+
+    const onAbort = () => {
+      finish({
+        sourceId: providerId,
+        status: "unavailable",
+        planLabel: null,
+        accountLabel: null,
+        authStatus: "unknown",
+        windows: [],
+        balances: [],
+      });
+    };
+
+    const finish = (report: NormalizedUsageReport) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      cleanupChild();
+      resolveProbe(report);
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      finish({
+        sourceId: providerId,
+        status: "error",
+        planLabel: null,
+        accountLabel: null,
+        authStatus: "unknown",
+        windows: [],
+        balances: [],
+      });
+    }, CODEX_PROBE_TIMEOUT_MS);
+
+    child.stdin?.on("error", () => {});
+
+    const finalizeIfReady = () => {
+      if (!gotAccount || !gotLimits) return;
+      if (accountError) {
+        finish({
+          sourceId: providerId,
+          status: "error",
+          planLabel: null,
+          accountLabel: null,
+          authStatus: "unknown",
+          windows: [],
+          balances: [],
+        });
+        return;
+      }
+
+      const acct =
+        accountResult?.account && typeof accountResult.account === "object"
+          ? (accountResult.account as Record<string, unknown>)
+          : null;
+      if (!acct) {
+        finish({
+          sourceId: providerId,
+          status: "unavailable",
+          planLabel: null,
+          accountLabel: null,
+          authStatus: "unauthenticated",
+          windows: [],
+          balances: [],
+        });
+        return;
+      }
+
+      if (acct.type === "apiKey") {
+        finish({
+          sourceId: providerId,
+          status: "available",
+          planLabel: "apiKey",
+          accountLabel: null,
+          authStatus: "authenticated",
+          billingHint: "metered",
+          windows: [],
+          balances: [],
+        });
+        return;
+      }
+
+      if (limitsError) {
+        finish({
+          sourceId: providerId,
+          status: "error",
+          planLabel: typeof acct.planType === "string" ? acct.planType.trim() || null : null,
+          accountLabel: typeof acct.email === "string" ? acct.email.trim() || null : null,
+          authStatus: "authenticated",
+          windows: [],
+          balances: [],
+        });
+        return;
+      }
+
+      const email = typeof acct.email === "string" && acct.email.trim() ? acct.email.trim() : null;
+      const planType =
+        typeof acct.planType === "string" && acct.planType.trim() ? acct.planType.trim() : null;
+      const rateLimits =
+        limitsResult?.rateLimits && typeof limitsResult.rateLimits === "object"
+          ? (limitsResult.rateLimits as Record<string, unknown>)
+          : null;
+
+      const windows: NormalizedUsageWindow[] = [];
+      const primary = parseCodexRateLimitWindow(
+        rateLimits?.primary as Record<string, unknown> | undefined,
+        "primary",
+      );
+      const secondary = parseCodexRateLimitWindow(
+        rateLimits?.secondary as Record<string, unknown> | undefined,
+        "secondary",
+      );
+      if (primary) windows.push(primary);
+      if (secondary && !windows.some((w) => w.id === secondary.id)) windows.push(secondary);
+
+      const balances: NormalizedUsageBalance[] = [];
+      let hasUnknownCredits = false;
+      const credits =
+        rateLimits?.credits && typeof rateLimits.credits === "object"
+          ? (rateLimits.credits as Record<string, unknown>)
+          : null;
+      if (credits) {
+        const rawBal = credits.balance;
+        const balNum =
+          typeof rawBal === "number"
+            ? rawBal
+            : typeof rawBal === "string" && rawBal.trim()
+              ? Number(rawBal)
+              : null;
+        if (balNum !== null && Number.isFinite(balNum)) {
+          balances.push({
+            id: "credits",
+            label: "Credits",
+            remaining: balNum,
+            unit: "credits",
+          });
+        } else if (credits.hasCredits === true && credits.unlimited !== true) {
+          hasUnknownCredits = true;
+          balances.push({
+            id: "credits",
+            label: "Credits",
+            remaining: null,
+            unit: "credits",
+          });
+        }
+      }
+
+      const planLabel =
+        (typeof rateLimits?.planType === "string" && rateLimits.planType.trim()) || planType;
+
+      finish({
+        sourceId: providerId,
+        status: "available",
+        planLabel: planLabel || null,
+        accountLabel: email,
+        authStatus: "authenticated",
+        ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
+        windows,
+        balances,
+      });
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      buf += chunk.toString("utf8");
+      if (buf.length > MAX_PROBE_STDOUT_BYTES) {
+        finish({
+          sourceId: providerId,
+          status: "error",
+          planLabel: null,
+          accountLabel: null,
+          authStatus: "unknown",
+          windows: [],
+          balances: [],
+        });
+        return;
+      }
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (msg.id === 1) {
+          try {
+            child.stdin?.write(
+              `${JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} })}\n` +
+                `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/read", params: {} })}\n` +
+                `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "account/rateLimits/read", params: {} })}\n`,
+            );
+          } catch {
+          }
+        } else if (msg.id === 2) {
+          gotAccount = true;
+          if (msg.error) {
+            accountError = true;
+          } else {
+            accountResult =
+              msg.result && typeof msg.result === "object"
+                ? (msg.result as Record<string, unknown>)
+                : null;
+          }
+          finalizeIfReady();
+        } else if (msg.id === 3) {
+          gotLimits = true;
+          if (msg.error) {
+            limitsError = true;
+          } else {
+            limitsResult =
+              msg.result && typeof msg.result === "object"
+                ? (msg.result as Record<string, unknown>)
+                : null;
+          }
+          finalizeIfReady();
+        }
+      }
+    });
+
+    child.on("error", () => {
+      finish({
+        sourceId: providerId,
+        status: "error",
+        planLabel: null,
+        accountLabel: null,
+        authStatus: "unknown",
+        windows: [],
+        balances: [],
+      });
+    });
+
+    child.on("close", () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (!settled) {
+        finish({
+          sourceId: providerId,
+          status: "error",
+          planLabel: null,
+          accountLabel: null,
+          authStatus: "unknown",
+          windows: [],
+          balances: [],
+        });
+      }
+    });
+
+    try {
+      child.stdin?.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            clientInfo: { name: "paseo-smart-router", version: "1.0.0" },
+            capabilities: {},
+          },
+        })}\n`,
+      );
+    } catch {
+      finish({
+        sourceId: providerId,
+        status: "error",
+        planLabel: null,
+        accountLabel: null,
+        authStatus: "unknown",
+        windows: [],
+        balances: [],
+      });
+    }
+  });
+}
+
+export function parseAntigravityUsagePayload(
+  raw: unknown,
+): { windows: NormalizedUsageWindow[]; accountLabel: string | null } {
+  if (!raw || typeof raw !== "object") return { windows: [], accountLabel: null };
+  const parsed = raw as Record<string, unknown>;
+  const windows: NormalizedUsageWindow[] = [];
+
+  const appendBucket = (bucket: Record<string, unknown>, groupName?: string) => {
+    if (bucket.disabled === true) return;
+    const remFrac =
+      typeof bucket.remaining_fraction === "number" && Number.isFinite(bucket.remaining_fraction)
+        ? bucket.remaining_fraction
+        : null;
+    if (remFrac === null || remFrac < 0 || remFrac > 1) return;
+    const rawId = typeof bucket.id === "string" ? bucket.id.trim().toLowerCase() : "";
+    const poolHint = `${groupName ?? ""} ${String(bucket.pool ?? bucket.label ?? bucket.name ?? rawId)}`.toLowerCase();
+    const is3p = rawId.startsWith("3p-") || /claude|gpt|3p|non.?gemini/i.test(poolHint);
+    const windowHint = `${String(bucket.window ?? "")} ${String(bucket.name ?? "")} ${rawId}`.toLowerCase();
+    const isWeekly = /week|7d/i.test(windowHint);
+    const isFiveHour = /\b5h\b|five[_ -]?hour|5[_ -]?hour|5h$/i.test(windowHint);
+    if (!isWeekly && !isFiveHour) return;
+    const id = `${is3p ? "3p" : "gemini"}-${isWeekly ? "weekly" : "5h"}`;
+    if (windows.some((w) => w.id === id)) return;
+    const remainingPct = Math.max(0, Math.min(100, remFrac * 100));
+    windows.push({
+      id,
+      label: groupName
+        ? `${groupName} · ${String(bucket.window ?? bucket.name ?? (isWeekly ? "weekly" : "5h"))}`
+        : String(bucket.label ?? bucket.name ?? id),
+      usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
+      remainingPct,
+      resetsAt: typeof bucket.reset_time === "string" && bucket.reset_time ? bucket.reset_time : null,
+      durationSeconds: isWeekly ? 604800 : 18000,
+    });
+  };
+
+  const command =
+    parsed.command && typeof parsed.command === "object"
+      ? (parsed.command as Record<string, unknown>)
+      : null;
+  if (
+    parsed.status === "SUCCESS" &&
+    parsed.num_turns === 0 &&
+    command?.name === "usage"
+  ) {
+    const cmdData =
+      command.data && typeof command.data === "object"
+        ? (command.data as Record<string, unknown>)
+        : null;
+    if (Array.isArray(cmdData?.groups)) {
+      for (const rawGroup of cmdData.groups) {
+        if (!rawGroup || typeof rawGroup !== "object") continue;
+        const g = rawGroup as Record<string, unknown>;
+        const groupName = typeof g.name === "string" ? g.name.trim() : undefined;
+        if (!Array.isArray(g.buckets)) continue;
+        for (const b of g.buckets) {
+          if (b && typeof b === "object") appendBucket(b as Record<string, unknown>, groupName);
+        }
+      }
+    }
+  }
+
+  if (
+    windows.length === 0 &&
+    parsed.status !== "ERROR" &&
+    !command &&
+    Array.isArray(parsed.buckets)
+  ) {
+    for (const b of parsed.buckets) {
+      if (b && typeof b === "object") appendBucket(b as Record<string, unknown>);
+    }
+  }
+
+  const accountLabel =
+    typeof parsed.email === "string" && parsed.email.trim() ? parsed.email.trim() : null;
+  return { windows, accountLabel };
+}
+
+export async function probeIsolatedAntigravityProfile(
+  providerId: string,
+  accountDir: string,
+  signal?: AbortSignal,
+  options?: { homeOverride?: string },
+): Promise<NormalizedUsageReport> {
+  if (signal?.aborted) {
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unknown",
+      windows: [],
+      balances: [],
+    };
+  }
+  const inspected = await inspectAntigravityIsolatedHome(accountDir, options?.homeOverride);
+  if (!inspected.hasIsolatedCredentials || signal?.aborted) {
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unauthenticated",
+      windows: [],
+      balances: [],
+    };
+  }
+
+  const isolatedEnv = buildToolEnv(
+    {
+      HOME: accountDir,
+      USERPROFILE: accountDir,
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+    },
+    AGY_CONFLICTING_AUTH_ENV_KEYS,
+  );
+
+  try {
+    const [usageRes, loginRes] = await Promise.allSettled([
+      execCommand(
+        "agy",
+        ["--settings", AGY_USAGE_PROBE_SETTINGS, "--output-format", "json", "--print", "/usage"],
+        {
+          cwd: accountDir,
+          timeout: AGY_PROBE_TIMEOUT_MS,
+          signal,
+          env: isolatedEnv,
+        },
+      ),
+      execCommand("agy", ["login", "--status"], {
+        cwd: accountDir,
+        timeout: 6_000,
+        signal,
+        env: isolatedEnv,
+      }),
+    ]);
+
+    let accountLabel: string | null = null;
+    if (loginRes.status === "fulfilled") {
+      const match = /Signed in as\s+([^\s(]+)/i.exec(loginRes.value.stdout);
+      if (match?.[1]) accountLabel = match[1].trim();
+    }
+
+    if (usageRes.status !== "fulfilled" || !usageRes.value.stdout.trim()) {
+      return {
+        sourceId: providerId,
+        status: accountLabel ? "error" : "unavailable",
+        planLabel: null,
+        accountLabel,
+        authStatus: accountLabel ? "authenticated" : "unauthenticated",
+        windows: [],
+        balances: [],
+      };
+    }
+
+    const parsed = JSON.parse(usageRes.value.stdout) as Record<string, unknown>;
+    const { windows, accountLabel: usageEmail } = parseAntigravityUsagePayload(parsed);
+    const resolvedEmail = accountLabel ?? usageEmail;
+    return {
+      sourceId: providerId,
+      status: windows.length > 0 ? "available" : "unavailable",
+      planLabel: null,
+      accountLabel: resolvedEmail,
+      authStatus: windows.length > 0 || resolvedEmail ? "authenticated" : "unauthenticated",
+      windows,
+      balances: [],
+    };
+  } catch {
+    return {
+      sourceId: providerId,
+      status: "error",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unknown",
+      windows: [],
+      balances: [],
+    };
+  }
+}
+
+export async function probeExtendedProfileUsages(
+  metaList: readonly ProviderRuntimeMeta[],
+  availableSourceIds: ReadonlySet<string>,
+  options?: {
+    disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
+    signal?: AbortSignal;
+    homeOverride?: string;
+    probeCodex?: (
+      providerId: string,
+      codexHome: string,
+      signal?: AbortSignal,
+    ) => Promise<NormalizedUsageReport>;
+    probeAntigravity?: (
+      providerId: string,
+      accountDir: string,
+      signal?: AbortSignal,
+    ) => Promise<NormalizedUsageReport>;
+    probeClaude?: (
+      providerId: string,
+      claudeConfigDir: string,
+      signal?: AbortSignal,
+    ) => Promise<NormalizedUsageReport>;
+  },
+): Promise<NormalizedUsageReport[]> {
+  const targets = metaList.filter(
+    (m) =>
+      m.enabled &&
+      !m.familyDisabledOnHost &&
+      !isFamilyDisabled(m.baseFamily, options?.disabledFamilies) &&
+      m.isCustomProfile &&
+      !m.hasApiKeyEnv &&
+      m.billingMode !== "metered" &&
+      Boolean(m.isolatedHomePath) &&
+      !availableSourceIds.has(m.id),
+  );
+  if (targets.length === 0) return [];
+
+  const runCodex =
+    options?.probeCodex ??
+    ((id, dir, sig) =>
+      probeIsolatedCodexProfile(id, dir, sig, { homeOverride: options?.homeOverride }));
+  const runAgy =
+    options?.probeAntigravity ??
+    ((id, dir, sig) =>
+      probeIsolatedAntigravityProfile(id, dir, sig, { homeOverride: options?.homeOverride }));
+  const runClaude =
+    options?.probeClaude ??
+    ((id, dir, sig) =>
+      probeIsolatedClaudeProfile(id, dir, sig, { homeOverride: options?.homeOverride }));
+
+  const settled = await Promise.allSettled(
+    targets.map((meta) => {
+      if (meta.baseFamily === "codex" && meta.isolatedHomePath) {
+        return runCodex(meta.id, meta.isolatedHomePath, options?.signal);
+      }
+      if (meta.baseFamily === "better-paseo-antigravity" && meta.isolatedHomePath) {
+        return runAgy(meta.id, meta.isolatedHomePath, options?.signal);
+      }
+      if (meta.baseFamily === "claude" && meta.isolatedHomePath) {
+        return runClaude(meta.id, meta.isolatedHomePath, options?.signal);
+      }
+      return Promise.resolve(null);
+    }),
+  );
+
+  const reports: NormalizedUsageReport[] = [];
+  for (const item of settled) {
+    if (item.status === "fulfilled" && item.value) {
+      reports.push(item.value);
+    }
+  }
+  return reports;
+}

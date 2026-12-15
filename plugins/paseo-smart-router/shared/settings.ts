@@ -1,5 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { providerBaseFamilySchema } from "./provider-family";
 
 export const SMART_ROUTER_PROVIDER_ID = "smart-router";
 
@@ -126,6 +127,11 @@ export const clusterConfigSchema = z.object({
   enabled: z.boolean().default(true),
   hostRole: clusterHostRoleSchema.default("auto"),
   preferredForHeavy: z.boolean().default(false),
+  disabledFamilies: z
+    .array(providerBaseFamilySchema)
+    .max(8)
+    .default([])
+    .transform((items) => Array.from(new Set(items))),
   busyProcessPatterns: z.array(z.string().trim().min(1).max(120)).max(16).default([]),
   maxCpuBusyPct: z.number().min(20).max(100).default(75),
   minAvailableMemoryGiB: z.number().min(0.5).max(128).default(4),

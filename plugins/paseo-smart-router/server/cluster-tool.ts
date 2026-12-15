@@ -33,6 +33,7 @@ export function createClusterRoutingTool(deps: {
   usageCache: SmartRouterUsageCache;
   cooldownStore: CooldownStore;
   clusterHealth: ClusterHealthCollector;
+  stateEpoch?: { instanceId: string; currentEpoch: () => number };
 }): AgentToolDefinition {
   return defineAgentTool({
     name: "get_cluster_routing_status",
@@ -47,6 +48,7 @@ export function createClusterRoutingTool(deps: {
         usageCache: deps.usageCache,
         cooldownStore: deps.cooldownStore,
         refresh: input.refresh ?? true,
+        stateEpoch: deps.stateEpoch,
       });
 
       const recommendation = recommendClusterHost({

@@ -1,12 +1,17 @@
-import { homedir } from "node:os";
 import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { resolveNativeModeForProvider } from "../shared/mode-mapping";
 import {
   buildProviderMetaMap,
+  deriveAccountLifecycleState,
   isCodexFamily,
+  isFamilyDisabled,
   resolveEffectiveBillingMode,
+  resolveKnownFamilyOrFailClosed,
+  type AccountRefreshState,
+  type ProviderBaseFamily,
   type ProviderRuntimeMeta,
+  type RetainedAccountDir,
 } from "../shared/provider-family";
 import {
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
@@ -36,29 +41,27 @@ import {
 import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
+import {
+  AGY_CONFLICTING_AUTH_ENV_KEYS,
+  CLAUDE_STRIP_AUTH_ENV_KEYS,
+  CODEX_STRIP_AUTH_ENV_KEYS,
+  redactHostHomePrefix,
+} from "./isolated-home-guard";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentCreatePayload = PluginHookPayload<"agent.create.before">;
 type AgentCreateResult = PluginHookResult<"agent.create.before">;
 
-const ISOLATION_PROTECTED_ENV_KEYS = new Set([
+const ISOLATION_PROTECTED_ENV_KEYS = new Set<string>([
   "CODEX_HOME",
   "CLAUDE_CONFIG_DIR",
   "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
-  "AGY_ADC_AUTH",
   "HOME",
   "USERPROFILE",
-  "GOOGLE_APPLICATION_CREDENTIALS",
-  "CLOUDSDK_CONFIG",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "GOOGLE_GEMINI_BASE_URL",
-  "OPENAI_API_KEY",
-  "ANTHROPIC_API_KEY",
-  "GEMINI_HOME",
-  "GEMINI_CLI_HOME",
-  "ANTIGRAVITY_HOME",
+  ...CODEX_STRIP_AUTH_ENV_KEYS,
+  ...CLAUDE_STRIP_AUTH_ENV_KEYS,
+  ...AGY_CONFLICTING_AUTH_ENV_KEYS,
 ]);
 
 function stripIsolationOverrideEnv(
@@ -76,16 +79,6 @@ function stripIsolationOverrideEnv(
   }
   if (!changed) return { changed: false, nextEnv: env };
   return { changed: true, nextEnv: Object.keys(next).length > 0 ? next : undefined };
-}
-
-function redactHostHomePrefix(pathValue: string | null): string | null {
-  if (!pathValue) return null;
-  const home = homedir().replace(/[\\/]+$/u, "");
-  if (pathValue === home) return "~";
-  if (pathValue.startsWith(`${home}/`) || pathValue.startsWith(`${home}\\`)) {
-    return `~${pathValue.slice(home.length)}`;
-  }
-  return pathValue;
 }
 
 export function findRouteForModel(
@@ -207,25 +200,64 @@ export async function handleAgentCreateBefore(
   },
 ): Promise<AgentCreateResult> {
   const { request } = payload;
+  const config = context.getConfig();
+  const disabledFamilies = config.cluster.disabledFamilies;
+
   if (request.config.provider !== SMART_ROUTER_PROVIDER_ID) {
-    // Also protect direct sessions targeting an isolated custom provider from session-env overrides
-    // that could disable file-backed isolation or swap credentials.
-    const rawEnv = (request.config as { env?: Record<string, string> }).env;
-    if (rawEnv && Object.keys(rawEnv).length > 0) {
-      const providerMeta = await context.usageCache.getProviderMeta();
+    const rawRequestEnv = request.env;
+    const rawLegacyConfigEnv = (request.config as { env?: Record<string, string> }).env;
+    const hasAnyEnv =
+      Boolean(rawRequestEnv && Object.keys(rawRequestEnv).length > 0) ||
+      Boolean(rawLegacyConfigEnv && Object.keys(rawLegacyConfigEnv).length > 0);
+    const needMeta = disabledFamilies.length > 0 || hasAnyEnv;
+    const providerMeta = needMeta ? await context.usageCache.getProviderMeta() : [];
+
+    if (disabledFamilies.length > 0) {
+      const metaUnavailable = context.usageCache.peekProviderMetaUnavailable();
+      const directFamily = resolveKnownFamilyOrFailClosed(
+        request.config.provider,
+        providerMeta,
+        metaUnavailable,
+      );
+      if (directFamily === null) {
+        throw new Error(
+          `主机配置元数据暂不可读，无法确认自定义槽位「${request.config.provider}」是否属于本机禁用引擎族，已拒绝直接启动。`,
+        );
+      }
+      if (isFamilyDisabled(directFamily, disabledFamilies)) {
+        throw new Error(
+          `本机策略已禁用 ${directFamily} 引擎族，禁止直接启动「${request.config.provider}」会话。`,
+        );
+      }
+    }
+
+    // Protect direct sessions targeting an isolated custom provider from session-env overrides
+    // on BOTH the official SDK `request.env` and any legacy `request.config.env`.
+    if (hasAnyEnv) {
       const targetMeta = providerMeta.find((m) => m.id === request.config.provider);
       if (targetMeta?.isCustomProfile && targetMeta.isolatedHomePath) {
-        const stripped = stripIsolationOverrideEnv(rawEnv);
-        if (stripped.changed) {
+        const strippedReq = stripIsolationOverrideEnv(rawRequestEnv);
+        const strippedCfg = stripIsolationOverrideEnv(rawLegacyConfigEnv);
+        if (strippedReq.changed || strippedCfg.changed) {
           const nextConfig = { ...request.config } as typeof request.config & {
             env?: Record<string, string>;
           };
-          if (stripped.nextEnv) {
-            nextConfig.env = stripped.nextEnv;
-          } else {
-            delete nextConfig.env;
+          if (strippedCfg.changed) {
+            if (strippedCfg.nextEnv) nextConfig.env = strippedCfg.nextEnv;
+            else delete nextConfig.env;
           }
-          return { ...request, config: nextConfig };
+          const nextRequest: AgentCreateResult = {
+            ...request,
+            config: nextConfig,
+          };
+          if (strippedReq.changed) {
+            if (strippedReq.nextEnv) {
+              nextRequest.env = strippedReq.nextEnv;
+            } else {
+              nextRequest.env = {};
+            }
+          }
+          return nextRequest;
         }
       }
     }
@@ -233,7 +265,6 @@ export async function handleAgentCreateBefore(
   }
 
   const nowMs = context.now ? context.now() : Date.now();
-  const config = context.getConfig();
   const route = findRouteForModel(config, request.config.model);
   if (!route) {
     throw new Error(
@@ -264,6 +295,7 @@ export async function handleAgentCreateBefore(
     reports,
     availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
     disabledProviders: hostProviders.disabledProviders,
+    disabledFamilies,
     providerControls: config.providerControls,
     providerMeta,
     providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
@@ -361,16 +393,27 @@ export async function handleAgentCreateBefore(
   nextConfig.provider = winner.provider as typeof nextConfig.provider;
   nextConfig.model = winner.model;
 
-  // Strip session-level isolation env overrides so caller env cannot flip AGY_CLI_FORCE_FILE_TOKEN_STORAGE
-  // or redirect CODEX_HOME / CLAUDE_CONFIG_DIR on isolated provider slots.
+  // Strip session-level isolation env overrides on BOTH official SDK `request.env` and legacy `config.env`
+  // so caller env cannot flip AGY_CLI_FORCE_FILE_TOKEN_STORAGE or redirect CODEX_HOME / CLAUDE_CONFIG_DIR.
   const winnerMeta = providerMeta.find((m) => m.id === winner.provider);
-  if (winnerMeta?.isCustomProfile && winnerMeta.isolatedHomePath && nextConfig.env) {
-    const stripped = stripIsolationOverrideEnv(nextConfig.env);
-    if (stripped.changed) {
-      if (stripped.nextEnv) {
-        nextConfig.env = stripped.nextEnv;
-      } else {
-        delete nextConfig.env;
+  let nextEnv = request.env;
+  let envChanged = false;
+  if (winnerMeta?.isCustomProfile && winnerMeta.isolatedHomePath) {
+    if (request.env) {
+      const strippedReq = stripIsolationOverrideEnv(request.env);
+      if (strippedReq.changed) {
+        nextEnv = strippedReq.nextEnv ?? {};
+        envChanged = true;
+      }
+    }
+    if (nextConfig.env) {
+      const strippedCfg = stripIsolationOverrideEnv(nextConfig.env);
+      if (strippedCfg.changed) {
+        if (strippedCfg.nextEnv) {
+          nextConfig.env = strippedCfg.nextEnv;
+        } else {
+          delete nextConfig.env;
+        }
       }
     }
   }
@@ -420,6 +463,7 @@ export async function handleAgentCreateBefore(
   return {
     ...request,
     config: nextConfig,
+    ...(envChanged ? { env: nextEnv } : {}),
     metadata: nextMetadata,
   };
 }
@@ -427,14 +471,94 @@ export async function handleAgentCreateBefore(
 export async function buildRouterPreview(params: {
   paseo: Paseo;
   config: SmartRouterConfig;
+  getConfig?: () => SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
   decisionLog: DecisionLogStore;
   cooldownStore?: CooldownStore;
   refreshUsage?: boolean;
   now?: () => number;
+  authoritativeDisabledFamilies?: readonly ProviderBaseFamily[];
+  getAuthoritativeDisabledFamilies?: () => readonly ProviderBaseFamily[];
+  accountLogin?: {
+    getActiveLoginStatus(providerId: string): "starting" | "awaiting_user" | "verifying" | null;
+    getLatestRefreshState(providerId: string): AccountRefreshState | null;
+    getLatestRefreshStateUpdatedAt?(providerId: string): number | null;
+    clearProviderRefreshState?(providerId: string): void;
+  };
+  stateEpoch?: { instanceId: string; currentEpoch: () => number };
+  recentlyReattachedIds?: ReadonlySet<string>;
+  discoverRetainedDirs?: () => Promise<RetainedAccountDir[]>;
 }): Promise<RouterPreviewOutput> {
-  const nowMs = params.now ? params.now() : Date.now();
-  const [
+  const resolveDisabledFamilies = (activeConfig: SmartRouterConfig): ProviderBaseFamily[] => [
+    ...(params.getAuthoritativeDisabledFamilies
+      ? params.getAuthoritativeDisabledFamilies()
+      : params.authoritativeDisabledFamilies ?? activeConfig.cluster.disabledFamilies),
+  ];
+
+  const gatherOnce = async (forceUsage: boolean) => {
+    const startEpoch = params.stateEpoch?.currentEpoch();
+    const activeConfig = params.getConfig ? params.getConfig() : params.config;
+    const nowMs = params.now ? params.now() : Date.now();
+    const [
+      reports,
+      hostProviders,
+      prevFastOn,
+      prevFastOnByProvider,
+      knownProtectedProviders,
+      cooldowns,
+      recentDecisions,
+      retainedAccountDirs,
+    ] = await Promise.all([
+      params.usageCache.refreshUsage(params.paseo, { forceRefresh: forceUsage }),
+      params.usageCache.getHostProviders(params.paseo),
+      params.usageCache.getCodexFastPrevState(),
+      params.usageCache.getCodexFastPrevStateByProvider(),
+      params.usageCache.getKnownProtectedProviders(),
+      params.cooldownStore ? params.cooldownStore.listActive(nowMs) : Promise.resolve([]),
+      params.decisionLog.list(30),
+      params.discoverRetainedDirs
+        ? params.discoverRetainedDirs().catch(() => [] as RetainedAccountDir[])
+        : Promise.resolve([] as RetainedAccountDir[]),
+    ]);
+    // Resolve providerMeta AFTER usage & host provider snapshots settle so runtime authStatus and
+    // accountLabel merge against freshly probed reports rather than pre-login cached reports.
+    const providerMeta = await params.usageCache.getProviderMeta(forceUsage);
+    const endEpoch = params.stateEpoch?.currentEpoch();
+    const effectiveDisabledFamilies = resolveDisabledFamilies(activeConfig);
+    return {
+      startEpoch,
+      endEpoch,
+      activeConfig,
+      nowMs,
+      reports,
+      hostProviders,
+      prevFastOn,
+      prevFastOnByProvider,
+      knownProtectedProviders,
+      cooldowns,
+      recentDecisions,
+      retainedAccountDirs,
+      providerMeta,
+      effectiveDisabledFamilies,
+    };
+  };
+
+  let snap = await gatherOnce(params.refreshUsage === true);
+  // Bounded single retry when a real mutation landed mid-read so live preview re-reads current
+  // config together with matching epoch instead of stamping a new epoch onto stale routes (H8).
+  if (
+    params.stateEpoch &&
+    snap.startEpoch !== undefined &&
+    snap.endEpoch !== undefined &&
+    snap.endEpoch !== snap.startEpoch
+  ) {
+    snap = await gatherOnce(false);
+  }
+
+  const {
+    startEpoch,
+    activeConfig,
+    nowMs,
     reports,
     hostProviders,
     prevFastOn,
@@ -442,29 +566,52 @@ export async function buildRouterPreview(params: {
     knownProtectedProviders,
     cooldowns,
     recentDecisions,
-  ] = await Promise.all([
-    params.usageCache.refreshUsage(params.paseo, { forceRefresh: params.refreshUsage === true }),
-    params.usageCache.getHostProviders(params.paseo),
-    params.usageCache.getCodexFastPrevState(),
-    params.usageCache.getCodexFastPrevStateByProvider(),
-    params.usageCache.getKnownProtectedProviders(),
-    params.cooldownStore ? params.cooldownStore.listActive(nowMs) : Promise.resolve([]),
-    params.decisionLog.list(30),
-  ]);
-  // Resolve providerMeta AFTER usage & host provider snapshots settle so runtime authStatus and
-  // accountLabel merge against freshly probed reports rather than pre-login cached reports.
-  const providerMeta = await params.usageCache.getProviderMeta(params.refreshUsage === true);
+    retainedAccountDirs,
+    providerMeta,
+    effectiveDisabledFamilies,
+  } = snap;
+
+  // Clear stale post-login refresh degradation once a subsequent verified refresh returns valid
+  // finite quota windows (guarding against stale pre-login cache entries via timestamp).
+  if (params.accountLogin?.clearProviderRefreshState) {
+    const metaById = new Map(providerMeta.map((m) => [m.id, m]));
+    const usageFetchedAtIso = params.usageCache.getLastFetchedAtIso();
+    const usageFetchedAtMs = usageFetchedAtIso ? Date.parse(usageFetchedAtIso) : Number.NaN;
+    for (const r of reports) {
+      if (r.status !== "available") continue;
+      const meta = metaById.get(r.sourceId);
+      if (meta && meta.authStatus !== "authenticated") continue;
+      const hasFiniteWindow = r.windows.some(
+        (w) =>
+          (typeof w.usedPct === "number" && Number.isFinite(w.usedPct)) ||
+          (typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)),
+      );
+      if (!hasFiniteWindow) continue;
+      const latest = params.accountLogin.getLatestRefreshState(r.sourceId);
+      if (latest !== "timed_out" && latest !== "failed") continue;
+      const degradedAtMs = params.accountLogin.getLatestRefreshStateUpdatedAt?.(r.sourceId) ?? null;
+      if (
+        degradedAtMs !== null &&
+        params.refreshUsage !== true &&
+        (!Number.isFinite(usageFetchedAtMs) || usageFetchedAtMs < degradedAtMs)
+      ) {
+        continue;
+      }
+      params.accountLogin.clearProviderRefreshState(r.sourceId);
+    }
+  }
 
   const availableSet = hostProviders.snapshotLoaded ? hostProviders.availableProviders : null;
 
-  const routes: RoutePreview[] = params.config.routes.map((route) => {
+  const routes: RoutePreview[] = activeConfig.routes.map((route) => {
     const resolved = resolveSmartRoute({
       route,
-      policy: params.config.policy,
+      policy: activeConfig.policy,
       reports,
       availableProviders: availableSet,
       disabledProviders: hostProviders.disabledProviders,
-      providerControls: params.config.providerControls,
+      disabledFamilies: effectiveDisabledFamilies,
+      providerControls: activeConfig.providerControls,
       providerMeta,
       providerMetaUnavailable: params.usageCache.peekProviderMetaUnavailable(),
       knownProtectedProviders,
@@ -539,16 +686,17 @@ export async function buildRouterPreview(params: {
     .filter((r) => {
       if (r.status !== "available") return false;
       if (!isCodexFamily(r.sourceId, metaMap)) return false;
+      if (isFamilyDisabled("codex", effectiveDisabledFamilies)) return false;
       if (hostProviders.disabledProviders.has(r.sourceId)) return false;
-      if (params.config.providerControls[r.sourceId]?.paused) return false;
+      if (activeConfig.providerControls[r.sourceId]?.paused) return false;
       const billing = resolveEffectiveBillingMode({
         providerId: r.sourceId,
-        controlBillingMode: params.config.providerControls[r.sourceId]?.billingMode,
+        controlBillingMode: activeConfig.providerControls[r.sourceId]?.billingMode,
         meta: metaMap.get(r.sourceId) ?? null,
         reportBillingHint: r.billingHint ?? null,
       });
       if (billing === "metered") return false;
-      if (params.config.policy.excludeFreePlans && isProtectedPaidCreditsReport(r)) return false;
+      if (activeConfig.policy.excludeFreePlans && isProtectedPaidCreditsReport(r)) return false;
       return true;
     })
     .sort((a, b) => (a.sourceId === "codex" ? -1 : b.sourceId === "codex" ? 1 : 0));
@@ -560,7 +708,7 @@ export async function buildRouterPreview(params: {
       ? prevFastOnByProvider[r.sourceId]
       : prevFastOn;
     const d = evaluateCodexFastDecision({
-      policy: params.config.policy.codexFast,
+      policy: activeConfig.policy.codexFast,
       report: r,
       nowMs,
       prevFastOn: providerPrevFast,
@@ -578,16 +726,48 @@ export async function buildRouterPreview(params: {
   const primaryCodexId = codexCandidates[0]?.sourceId;
   const codexFast = primaryCodexId ? codexFastByProvider[primaryCodexId] ?? null : null;
 
+  const reportById = new Map<string, NormalizedUsageReport>();
+  for (const r of reports) {
+    if (!reportById.has(r.sourceId)) reportById.set(r.sourceId, r);
+  }
+
   return {
     generatedAt: new Date(nowMs).toISOString(),
     usageFetchedAt: params.usageCache.getLastFetchedAtIso(),
+    ...(params.stateEpoch
+      ? {
+          instanceId: params.stateEpoch.instanceId,
+          stateEpoch: startEpoch ?? params.stateEpoch.currentEpoch(),
+        }
+      : {}),
+    disabledFamilies: effectiveDisabledFamilies,
+    retainedAccountDirs,
     routes,
     usage: reports,
     providers: hostProviders.catalog,
-    providerProfiles: providerMeta.map((m) => ({
-      ...m,
-      isolatedHomePath: redactHostHomePrefix(m.isolatedHomePath),
-    })),
+    providerProfiles: providerMeta.map((m) => {
+      const familyDisabledOnHost = isFamilyDisabled(m.baseFamily, effectiveDisabledFamilies);
+      const report = reportById.get(m.id);
+      const lifecycleState = deriveAccountLifecycleState({
+        enabled: m.enabled,
+        familyDisabledOnHost,
+        authStatus: m.authStatus,
+        billingMode: m.billingMode,
+        hasApiKeyEnv: m.hasApiKeyEnv,
+        isCustomProfile: m.isCustomProfile,
+        hostAvailable: hostProviders.availableProviders.has(m.id),
+        activeLoginStatus: params.accountLogin?.getActiveLoginStatus(m.id) ?? null,
+        refreshState: params.accountLogin?.getLatestRefreshState(m.id) ?? null,
+        usageReportStatus: report?.status ?? null,
+        recentlyReattached: params.recentlyReattachedIds?.has(m.id) ?? false,
+      });
+      return {
+        ...m,
+        familyDisabledOnHost,
+        lifecycleState,
+        isolatedHomePath: redactHostHomePrefix(m.isolatedHomePath),
+      };
+    }),
     cooldowns,
     recentDecisions,
     codexFast,

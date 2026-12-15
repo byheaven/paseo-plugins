@@ -9,6 +9,7 @@ import {
   accountLoginStartRpc,
   accountLoginStatusRpc,
   accountLoginSubmitRpc,
+  accountStateEventsSub,
   autoResumeEventsSub,
   cancelAutoResumeRpc,
   cancelErrorRetryRpc,
@@ -20,6 +21,7 @@ import {
   routerDecisionsRpc,
   routerPreviewRpc,
   triggerErrorRetryNowRpc,
+  type AccountStateChangeReason,
 } from "./shared/rpc";
 import {
   DEFAULT_SMART_ROUTER_CONFIG,
@@ -28,7 +30,8 @@ import {
   smartRouterSettings,
   type SmartRouterConfig,
 } from "./shared/settings";
-import { AccountLoginManager } from "./server/account-login";
+import type { ProviderBaseFamily } from "./shared/provider-family";
+import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/account-login";
 import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
@@ -38,10 +41,14 @@ import { ErrorRetryCoordinator } from "./server/error-retry";
 import { createFailureReporter } from "./server/failure-reporter";
 import { invokePluginRpc } from "./server/host-rpc";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
-import { manageNativeProviderProfile } from "./server/profile-usage-probe";
+import {
+  discoverRetainedAccountDirs,
+  manageNativeProviderProfile,
+} from "./server/provider-profile-store";
 import { buildRouterPreview, handleAgentCreateBefore } from "./server/route-hook";
+import { HostStateEpochTracker } from "./server/state-epoch";
 import { createSwitchAgentProviderTool } from "./server/switch-tool";
-import { SmartRouterUsageCache } from "./server/usage-cache";
+import { SmartRouterUsageCache, hasValidQuotaWindows } from "./server/usage-cache";
 import { createSmartRouterUsageSource } from "./server/usage-source";
 import {
   computeSmartRouterCatalogSignature,
@@ -56,41 +63,117 @@ const startRecoveryRpc = defineRpc({
   output: z.object({}),
 });
 
-export default function contribute(server: PluginServerContext) {
+export interface SmartRouterServerOverrides {
+  usageCacheDeps?: ConstructorParameters<typeof SmartRouterUsageCache>[0];
+  discoverRetainedDirs?: () => ReturnType<typeof discoverRetainedAccountDirs>;
+}
+
+export function createSmartRouterServer(
+  server: PluginServerContext,
+  overrides?: SmartRouterServerOverrides,
+) {
   const settings = server.registerSettings(smartRouterSettings);
   let currentConfig: SmartRouterConfig = DEFAULT_SMART_ROUTER_CONFIG;
   let lastPaseo: Paseo | null = null;
   let settingsReady = false;
+  let hasLoadedSettingsOnce = false;
+  let lastTrustedDisabledFamilies: ProviderBaseFamily[] = [];
+  let warmupStarted = false;
   let publishedCatalogSig = "";
   let catalogRefreshInFlight = false;
   let catalogRefreshQueued = false;
+  const recentlyReattachedIds = new Set<string>();
 
   const getConfig = () => currentConfig;
-  const usageCache = new SmartRouterUsageCache();
+  const getAuthoritativeDisabledFamilies = (): readonly ProviderBaseFamily[] =>
+    currentConfig.cluster.disabledFamilies;
+  const stateEpoch = new HostStateEpochTracker();
+  const usageCache = new SmartRouterUsageCache({
+    ...overrides?.usageCacheDeps,
+    getDisabledFamilies:
+      overrides?.usageCacheDeps?.getDisabledFamilies ?? getAuthoritativeDisabledFamilies,
+  });
   const cooldownStore = new CooldownStore();
   const clusterHealth = new ClusterHealthCollector();
   const decisionLog = new DecisionLogStore();
   const accountLogin = new AccountLoginManager({
-    onLoginSucceeded: async (providerId) => {
+    getDisabledFamilies: getAuthoritativeDisabledFamilies,
+    getStateEpoch: () => ({
+      instanceId: stateEpoch.instanceId,
+      stateEpoch: stateEpoch.currentEpoch(),
+    }),
+    onLifecycleEvent: (reason, providerId) => {
+      clusterHealth.invalidate();
+      stateEpoch.bump(reason, providerId);
+    },
+    onLoginSucceeded: async (providerId, verified): Promise<PostLoginRefreshOutcome> => {
+      recentlyReattachedIds.delete(providerId);
       usageCache.invalidateHostProviders(providerId);
       clusterHealth.invalidate();
       const api = lastPaseo;
-      if (api) {
-        await Promise.all([
-          usageCache.getHostProviders(api).catch(() => {}),
-          usageCache.refreshUsage(api, { forceRefresh: true }).catch(() => {}),
-        ]);
+      if (!api) {
+        return { ok: false, refreshedUsage: false, error: "host_api_unavailable" };
       }
+      const [providersRes, reportsRes] = await Promise.allSettled([
+        usageCache.getHostProviders(api, { forceRefresh: true }),
+        usageCache.refreshUsage(api, { forceRefresh: true }),
+      ]);
+      const meta = await usageCache.getProviderMeta(false).catch(() => []);
       syncCatalogIfChanged();
+      if (providersRes.status === "rejected" || reportsRes.status === "rejected") {
+        return { ok: false, refreshedUsage: false, error: "refresh_failed" };
+      }
+      const targetReports = reportsRes.value.filter((r) => r.sourceId === providerId);
+      const targetMeta = meta.find((m) => m.id === providerId);
+      if (targetReports.length > 1) {
+        return { ok: false, refreshedUsage: false, error: "conflicting_identity_reports" };
+      }
+      if (verified.accountLabel) {
+        const expectedAcct = verified.accountLabel.trim().toLowerCase();
+        const mismatched = targetReports.some(
+          (r) =>
+            typeof r.accountLabel === "string" &&
+            r.accountLabel.trim().length > 0 &&
+            r.accountLabel.trim().toLowerCase() !== expectedAcct,
+        );
+        if (mismatched) {
+          return { ok: false, refreshedUsage: false, error: "identity_mismatch" };
+        }
+      }
+      if (targetReports.some((r) => r.status === "error")) {
+        return { ok: false, refreshedUsage: false, error: "probe_error" };
+      }
+      if (targetReports.some(hasValidQuotaWindows)) {
+        return { ok: true, refreshedUsage: true };
+      }
+      if (
+        targetReports.some((r) => r.authStatus === "authenticated") ||
+        targetMeta?.authStatus === "authenticated"
+      ) {
+        return { ok: true, refreshedUsage: false };
+      }
+      return { ok: false, refreshedUsage: false, error: "target_unconfirmed" };
     },
   });
   const reporter = createFailureReporter(server);
-  const switchAgentProviderTool = createSwitchAgentProviderTool();
+  let initialSettingsReadPromise: Promise<void> = Promise.resolve();
+  const ensureSettingsReady = async (): Promise<boolean> => {
+    if (!hasLoadedSettingsOnce) {
+      await initialSettingsReadPromise.catch(() => {});
+    }
+    return hasLoadedSettingsOnce;
+  };
+  const switchAgentProviderTool = createSwitchAgentProviderTool({
+    getConfig,
+    ensureSettingsReady,
+    usageCache,
+  });
   const clusterRoutingTool = createClusterRoutingTool({
     getConfig,
     usageCache,
     cooldownStore,
     clusterHealth,
+    stateEpoch,
   });
 
   const piFallback = new PiFallbackCoordinator({
@@ -111,6 +194,7 @@ export default function contribute(server: PluginServerContext) {
     isEnabled: () =>
       settingsReady && currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
     getConfig,
+    usageCache,
     cooldownStore,
   });
 
@@ -179,13 +263,45 @@ export default function contribute(server: PluginServerContext) {
 
   const applySettingsState = (state: { status: string; values?: SmartRouterConfig }) => {
     const previous = currentConfig.recovery;
+    const prevDisabledFamilies = new Set(currentConfig.cluster.disabledFamilies);
     settingsReady = state.status === "ready";
-    currentConfig =
-      state.status === "ready" && state.values
-        ? parseSmartRouterConfig(state.values)
-        : DEFAULT_SMART_ROUTER_CONFIG;
+    if (state.status === "ready" && state.values) {
+      currentConfig = parseSmartRouterConfig(state.values);
+      hasLoadedSettingsOnce = true;
+      lastTrustedDisabledFamilies = [...currentConfig.cluster.disabledFamilies];
+    } else if (state.status === "ready") {
+      currentConfig = DEFAULT_SMART_ROUTER_CONFIG;
+      hasLoadedSettingsOnce = true;
+      lastTrustedDisabledFamilies = [];
+    } else {
+      // Preserve last trusted host disabledFamilies during transient loading/reload states (H2).
+      currentConfig = {
+        ...DEFAULT_SMART_ROUTER_CONFIG,
+        cluster: {
+          ...DEFAULT_SMART_ROUTER_CONFIG.cluster,
+          disabledFamilies: [...lastTrustedDisabledFamilies],
+        },
+      };
+    }
+
+    const nextDisabledFamilies = new Set(currentConfig.cluster.disabledFamilies);
+    let disabledFamiliesChanged = prevDisabledFamilies.size !== nextDisabledFamilies.size;
+    for (const family of nextDisabledFamilies) {
+      if (!prevDisabledFamilies.has(family)) {
+        disabledFamiliesChanged = true;
+        accountLogin.cancelByFamily(family);
+      }
+    }
+    if (disabledFamiliesChanged) {
+      usageCache.invalidateHostProviders();
+    }
     clusterHealth.invalidate();
+    stateEpoch.bump("settings_changed");
     syncCatalogIfChanged();
+    if (settingsReady && !warmupStarted && !disposed) {
+      warmupStarted = true;
+      usageCache.startBackgroundWarmup();
+    }
     if (
       !previous.enabled ||
       (!previous.errorRetryEnabled && currentConfig.recovery.errorRetryEnabled)
@@ -230,23 +346,31 @@ export default function contribute(server: PluginServerContext) {
       console.warn("[smart-router] waiting for a Paseo handler to start recovery");
     }
   };
-  void settings
+  initialSettingsReadPromise = settings
     .read()
     .then(applySettingsState)
     .catch((error) => console.warn("[smart-router] recovery initialization failed", error));
   const stopSettings = settings.subscribe((state) => {
     applySettingsState(state);
   });
-  const stopUsageSub = usageCache.subscribe(() => {
+  const stopUsageSub = usageCache.subscribe((event) => {
     syncCatalogIfChanged();
+    // Only invalidate cluster & advance stateEpoch when cached data actually changed from a
+    // previously observed snapshot—never on cold read-only hydration inside preview/cluster RPCs (H4).
+    if (!event.initialHydration) {
+      clusterHealth.invalidate();
+      stateEpoch.bump(
+        event.kind === "host_providers" ? "host_providers_refreshed" : "usage_refreshed",
+      );
+    }
   });
   const stopCooldownSub = cooldownStore.subscribe(() => {
     clusterHealth.invalidate();
+    stateEpoch.bump("cooldown_changed");
     syncCatalogIfChanged();
   });
 
   void cooldownStore.ensureLoaded().catch(() => {});
-  usageCache.startBackgroundWarmup();
   autoResume.start();
 
   server.registerProvider(
@@ -271,21 +395,32 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(routerPreviewRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
-    const effectiveConfig = input.draftConfig
-      ? parseSmartRouterConfig(input.draftConfig)
-      : currentConfig;
+    await ensureSettingsReady();
+    const draftConfig = input.draftConfig ? parseSmartRouterConfig(input.draftConfig) : null;
     return buildRouterPreview({
       paseo,
-      config: effectiveConfig,
+      config: draftConfig ?? currentConfig,
+      ...(draftConfig ? {} : { getConfig }),
       usageCache,
       decisionLog,
       cooldownStore,
       refreshUsage: input.refreshUsage,
+      getAuthoritativeDisabledFamilies,
+      accountLogin,
+      stateEpoch,
+      recentlyReattachedIds,
+      discoverRetainedDirs:
+        overrides?.discoverRetainedDirs ??
+        (() =>
+          discoverRetainedAccountDirs({
+            disabledFamilies: getAuthoritativeDisabledFamilies(),
+          })),
     });
   });
 
   server.handle(hostHealthRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
+    await ensureSettingsReady();
     return clusterHealth.collectLocalHostHealth({
       paseo,
       config: currentConfig,
@@ -297,12 +432,14 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(clusterStatusRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
+    await ensureSettingsReady();
     return clusterHealth.collectClusterStatus({
       paseo,
       config: currentConfig,
       usageCache,
       cooldownStore,
       refresh: input.refresh === true,
+      stateEpoch,
     });
   });
 
@@ -310,23 +447,100 @@ export default function contribute(server: PluginServerContext) {
     bindPaseo(paseo);
     const cleared = await cooldownStore.clearCooldown(input.provider);
     if (cleared) syncCatalogIfChanged();
-    return { cleared };
+    return {
+      cleared,
+      instanceId: stateEpoch.instanceId,
+      stateEpoch: stateEpoch.currentEpoch(),
+    };
   });
 
   server.handle(manageProviderProfileRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
-    const result = await manageNativeProviderProfile(input);
+    const ready = await ensureSettingsReady();
+    const requiresReadySettings =
+      input.action === "create" ||
+      input.action === "edit" ||
+      (input.action === "set_enabled" && input.enabled);
+    if ((!ready || !settingsReady) && requiresReadySettings) {
+      throw new Error("本机智能路由配置尚未就绪，暂不允许创建、修改或启用引擎槽位。");
+    }
+    const result = await manageNativeProviderProfile(input, {
+      getDisabledFamilies: getAuthoritativeDisabledFamilies,
+      withProviderMutationLock: (id, work) => accountLogin.runWithProviderMutationLock(id, work),
+    });
+    if (input.action === "create") {
+      accountLogin.clearProviderRefreshState(input.id);
+    }
+    if (result.reattached) {
+      recentlyReattachedIds.add(input.id);
+    } else {
+      recentlyReattachedIds.delete(input.id);
+    }
     usageCache.invalidateHostProviders(input.id);
     clusterHealth.invalidate();
-    await usageCache.getHostProviders(paseo).catch(() => {});
+    const changeReason: AccountStateChangeReason =
+      input.action === "create"
+        ? result.reattached
+          ? "profile_reattached"
+          : "profile_created"
+        : input.action === "edit"
+          ? "profile_edited"
+          : input.action === "set_enabled"
+            ? "profile_toggled"
+            : "profile_deleted";
+    stateEpoch.bump(changeReason, input.id);
+    await usageCache.getHostProviders(paseo, { forceRefresh: true }).catch(() => {});
     void usageCache.refreshUsage(paseo, { forceRefresh: true }).catch(() => {});
     syncCatalogIfChanged();
-    return result;
+    return {
+      ...result,
+      instanceId: stateEpoch.instanceId,
+      stateEpoch: stateEpoch.currentEpoch(),
+    };
   });
 
   server.handle(accountLoginStartRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
+    const ready = await ensureSettingsReady();
+    if (!ready || !settingsReady) {
+      throw new Error("本机智能路由配置尚未就绪，暂不允许发起插件内登录。");
+    }
     return accountLogin.start(input.providerId);
+  });
+
+  server.handle(accountStateEventsSub, async (_input, { paseo, push, signal }) => {
+    bindPaseo(paseo);
+    if (signal.aborted) return;
+    // Subscribe BEFORE pushing the initial snapshot so events emitted while `push(snapshot)` awaits
+    // are buffered and flushed in order rather than dropped (H4).
+    let pushingInitial = true;
+    const buffered: ReturnType<typeof stateEpoch.snapshot>[] = [];
+    const initialSnapshot = stateEpoch.snapshot();
+    const unsubscribe = stateEpoch.subscribe((event) => {
+      if (signal.aborted) return;
+      if (pushingInitial) {
+        if (event.stateEpoch > initialSnapshot.stateEpoch) {
+          buffered.push(event);
+        }
+        return;
+      }
+      void push(event).catch(() => {});
+    });
+    try {
+      await push(initialSnapshot);
+      pushingInitial = false;
+      for (const queued of buffered.splice(0, buffered.length)) {
+        if (signal.aborted) break;
+        await push(queued);
+      }
+      if (signal.aborted) return;
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve();
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    } finally {
+      unsubscribe();
+    }
   });
 
   server.handle(accountLoginStatusRpc, async (input, { paseo }) => {
@@ -401,6 +615,10 @@ export default function contribute(server: PluginServerContext) {
 
   const stopCreateBefore = server.addHook("agent.create.before", async (payload, { paseo }) => {
     bindPaseo(paseo);
+    const ready = await ensureSettingsReady();
+    if (!ready) {
+      throw new Error("本机智能路由配置尚未就绪，暂不允许启动新会话。");
+    }
     return handleAgentCreateBefore(payload, {
       paseo,
       getConfig,
@@ -532,6 +750,8 @@ export default function contribute(server: PluginServerContext) {
     stopCooldownSub();
     stopUsageSub();
     stopSettings();
+    cooldownStore.dispose();
+    stateEpoch.dispose();
     usageCache.dispose();
     autoResume.dispose();
     errorRetry.dispose();
@@ -543,4 +763,8 @@ export default function contribute(server: PluginServerContext) {
     stopArchive();
     stopWorkspaceArchive();
   };
+}
+
+export default function contribute(server: PluginServerContext) {
+  return createSmartRouterServer(server);
 }

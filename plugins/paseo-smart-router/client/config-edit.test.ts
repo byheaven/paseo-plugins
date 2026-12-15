@@ -121,6 +121,73 @@ describe("parseConfigImport", () => {
     );
     expect(duplicate.ok).toBe(false);
   });
+
+  test("preserves local host cluster.disabledFamilies and local host identity/role across cross-host JSON imports", () => {
+    const computeHostLocal = smartRouterSettingsSchema.parse({
+      ...config,
+      cluster: {
+        enabled: true,
+        hostRole: "compute",
+        preferredForHeavy: true,
+        disabledFamilies: ["claude"],
+        maxCpuBusyPct: 75,
+        maxRunningAgents: 2,
+        hostNote: "Compute node",
+      },
+    });
+    const interactiveExport = exportConfigJson(
+      smartRouterSettingsSchema.parse({
+        routes: [{ id: "bug", name: "Bug", candidates: [{ provider: "codex", model: "gpt-5", tier: "primary" }] }],
+        cluster: {
+          enabled: true,
+          hostRole: "interactive",
+          preferredForHeavy: false,
+          disabledFamilies: [],
+          maxCpuBusyPct: 85,
+          maxRunningAgents: 4,
+          hostNote: "Primary workstation",
+        },
+      }),
+    );
+
+    const imported = parseConfigImport(interactiveExport, computeHostLocal);
+    expect(imported.ok).toBe(true);
+    if (!imported.ok) return;
+    expect(imported.config.routes.map((r) => r.id)).toEqual(["bug"]);
+    expect(imported.config.cluster.disabledFamilies).toEqual(["claude"]);
+    expect(imported.config.cluster.hostRole).toBe("compute");
+    expect(imported.config.cluster.preferredForHeavy).toBe(true);
+    expect(imported.config.cluster.hostNote).toBe("Compute node");
+    expect(imported.config.cluster.maxCpuBusyPct).toBe(85);
+    expect(imported.config.cluster.maxRunningAgents).toBe(4);
+    expect(imported.preservedLocalCluster).toBe(true);
+
+    // Reverse direction: importing a compute backup onto an interactive host must not inject disabledFamilies.
+    const interactiveLocal = smartRouterSettingsSchema.parse({
+      ...config,
+      cluster: {
+        enabled: true,
+        hostRole: "interactive",
+        preferredForHeavy: false,
+        disabledFamilies: [],
+        hostNote: "Interactive host",
+      },
+    });
+    const reverseImport = parseConfigImport(exportConfigJson(computeHostLocal), interactiveLocal);
+    expect(reverseImport.ok).toBe(true);
+    if (!reverseImport.ok) return;
+    expect(reverseImport.config.cluster.disabledFamilies).toEqual([]);
+    expect(reverseImport.config.cluster.hostRole).toBe("interactive");
+    expect(reverseImport.config.cluster.preferredForHeavy).toBe(false);
+    expect(reverseImport.config.cluster.hostNote).toBe("Interactive host");
+
+    // Schema validation still rejects invalid imported cluster values even when local fields are preserved.
+    const invalidCluster = parseConfigImport(
+      JSON.stringify({ cluster: { disabledFamilies: ["not-a-family"] } }),
+      computeHostLocal,
+    );
+    expect(invalidCluster.ok).toBe(false);
+  });
 });
 
 describe("validateRouteDraft", () => {

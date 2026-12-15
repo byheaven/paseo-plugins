@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  inferBaseFamilyFromId,
+  isFamilyDisabled,
+  type ProviderBaseFamily,
+} from "../shared/provider-family";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   botMatchRuleSchema,
@@ -71,14 +76,19 @@ export function routeToDraft(route: SmartRouteConfig): RouteDraft {
   };
 }
 
-/** A sensible first candidate: the first installed engine and its first listed model. */
+/** A sensible first candidate: the first allowed, installed engine and its first listed model. */
 export function suggestCandidate(
   providers: readonly HostProviderCatalogEntry[],
   tier: RouteTier = "primary",
+  disabledFamilies?: readonly ProviderBaseFamily[] | ReadonlySet<ProviderBaseFamily>,
 ): CandidateDraft {
+  const allowed = providers.filter(
+    (entry) =>
+      !entry.disabled && !isFamilyDisabled(inferBaseFamilyFromId(entry.id), disabledFamilies),
+  );
   const provider =
-    providers.find((entry) => entry.available && entry.models.length > 0) ??
-    providers.find((entry) => entry.available) ??
+    allowed.find((entry) => entry.available && entry.models.length > 0) ??
+    allowed.find((entry) => entry.available) ??
     null;
   return {
     key: nextDraftKey(),
@@ -91,7 +101,10 @@ export function suggestCandidate(
   };
 }
 
-export function newRouteDraft(providers: readonly HostProviderCatalogEntry[]): RouteDraft {
+export function newRouteDraft(
+  providers: readonly HostProviderCatalogEntry[],
+  disabledFamilies?: readonly ProviderBaseFamily[] | ReadonlySet<ProviderBaseFamily>,
+): RouteDraft {
   return {
     originalId: null,
     id: "",
@@ -99,7 +112,7 @@ export function newRouteDraft(providers: readonly HostProviderCatalogEntry[]): R
     name: "",
     description: "",
     strategy: "expiring",
-    candidates: [suggestCandidate(providers)],
+    candidates: [suggestCandidate(providers, "primary", disabledFamilies)],
   };
 }
 
@@ -267,6 +280,7 @@ export type ConfigImport =
       replaced: string[];
       routeCount: number;
       candidateCount: number;
+      preservedLocalCluster: boolean;
     }
   | { ok: false; message: string };
 
@@ -279,7 +293,9 @@ function firstIssueMessage(error: z.ZodError): string {
 
 /**
  * Reads pasted JSON. A whole settings document, any subset of its sections, or a bare route array
- * is accepted; sections the JSON leaves out keep their current values.
+ * is accepted; sections the JSON leaves out keep their current values. Host-local cluster policy
+ * (`disabledFamilies`) and host identity/role (`hostRole`, `preferredForHeavy`, `hostNote`) are
+ * always preserved from the local host across cross-host imports.
  */
 export function parseConfigImport(text: string, current: SmartRouterConfig): ConfigImport {
   const trimmed = text.trim();
@@ -318,12 +334,35 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
     routeIds.add(key);
   }
 
+  let finalConfig = parsed.data;
+  let preservedLocalCluster = false;
+  if ("cluster" in patch) {
+    const importedCluster = parsed.data.cluster;
+    const localCluster = current.cluster;
+    preservedLocalCluster =
+      !sameValue(importedCluster.disabledFamilies, localCluster.disabledFamilies) ||
+      importedCluster.hostRole !== localCluster.hostRole ||
+      importedCluster.preferredForHeavy !== localCluster.preferredForHeavy ||
+      importedCluster.hostNote !== localCluster.hostNote;
+    finalConfig = {
+      ...parsed.data,
+      cluster: {
+        ...importedCluster,
+        disabledFamilies: [...localCluster.disabledFamilies],
+        hostRole: localCluster.hostRole,
+        preferredForHeavy: localCluster.preferredForHeavy,
+        hostNote: localCluster.hostNote,
+      },
+    };
+  }
+
   return {
     ok: true,
-    config: parsed.data,
+    config: finalConfig,
     replaced: SECTION_KEYS.filter((key) => key in patch).map((key) => SECTION_LABEL[key]),
-    routeCount: parsed.data.routes.length,
-    candidateCount: parsed.data.routes.reduce((sum, route) => sum + route.candidates.length, 0),
+    routeCount: finalConfig.routes.length,
+    candidateCount: finalConfig.routes.reduce((sum, route) => sum + route.candidates.length, 0),
+    preservedLocalCluster,
   };
 }
 
