@@ -1,0 +1,351 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  AUTO_RESUME_METADATA_KEY,
+  DISMISSED_RETRY_METADATA_KEY,
+  ERROR_ACK_AT_METADATA_KEY,
+  ERROR_RETRY_METADATA_KEY,
+  LAST_ERROR_METADATA_KEY,
+} from "../shared/route-metadata";
+import { AutoResumeCoordinator } from "./auto-resume";
+import { ErrorRetryCoordinator } from "./error-retry";
+import { createFailureReporter } from "./failure-reporter";
+
+const NOW = Date.parse("2026-12-14T12:00:00Z");
+const at = (offset: number) => new Date(NOW + offset).toISOString();
+const message = "Provider connection closed";
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+});
+
+async function setup() {
+  const dir = await mkdtemp(join(tmpdir(), "router-reload-"));
+  const metadata: Record<string, unknown> = {};
+  const agent = {
+    id: "agent",
+    provider: "example",
+    model: "basic",
+    workspaceId: "workspace",
+    cwd: dir,
+    parentAgentId: null,
+    title: "Task",
+    labels: {} as Record<string, string>,
+    metadata,
+    status: "closed",
+    archivedAt: null as string | null,
+    background: false,
+    activeTurn: null as { turnId: string } | null,
+    persistence: { sessionId: "session" },
+    attentionReason: "error",
+    attentionTimestamp: at(-1000),
+    lastUserMessageAt: at(-30_000),
+    lastError: message,
+  };
+  const timeline = [
+    { turnId: "turn", timestamp: at(-30_000), item: { type: "user_message", text: "work" } },
+    {
+      turnId: null,
+      timestamp: at(-1001),
+      item: { type: "assistant_message", text: "[System Error] " + message },
+    },
+  ] as { turnId: string | null; timestamp: string; item: Record<string, unknown> }[];
+  const addRisk = () =>
+    timeline.splice(1, 0, {
+      turnId: "turn",
+      timestamp: at(-2000),
+      item: {
+        type: "tool_call",
+        name: "shell",
+        callId: "call",
+        status: "running",
+        detail: { type: "shell", command: "ssh example.invalid deploy" },
+      },
+    });
+  let unavailable = 0;
+  let duringRead: (() => void) | undefined;
+  let onRefresh: (() => void) | undefined;
+  let providers: ((event: unknown) => void) | undefined;
+  let reports = 0;
+  const sends: string[] = [];
+  const handle = {
+    async refresh() {
+      if (unavailable-- > 0) return { agent: { ...agent, persistence: null } };
+      onRefresh?.();
+      return { agent: { ...agent, metadata: { ...metadata } } };
+    },
+    async setMetadata(patch: Record<string, unknown>) {
+      if (patch[LAST_ERROR_METADATA_KEY]) reports++;
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) delete metadata[key];
+        else metadata[key] = value;
+      }
+    },
+    async send(text: string) {
+      sends.push(text);
+    },
+    timeline: {
+      refetch: async () => {
+        duringRead?.();
+        return { entries: timeline, error: null, hasOlder: false };
+      },
+    },
+  };
+  const paseo = {
+    agents: {
+      ref: () => handle,
+      list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
+      subscribe: () => () => {},
+    },
+    providers: {
+      subscribe(fn: typeof providers) {
+        providers = fn;
+        return () => {
+          providers = undefined;
+        };
+      },
+    },
+    workspaces: { ref: () => ({ refresh: async () => ({ background: false }) }) },
+    hosts: { list: async () => ({ self: { serverId: "host" } }) },
+  } as never;
+  const reporter = createFailureReporter({ notifications: { send: async () => {} } } as never);
+  const deps = {
+    now: () => NOW,
+    legacyIndexPath: join(dir, "legacy"),
+    indexPath: join(dir, "retry"),
+    checkDiskFreeBytes: async () => 16 * 1024 ** 3,
+  };
+  const retry = new ErrorRetryCoordinator(reporter, deps);
+  const resume = new AutoResumeCoordinator(reporter, {
+    ...deps,
+    indexPath: join(dir, "resume"),
+    probeUsage: async () => [],
+  });
+  const event = {
+    agent: { ...agent, metadata: {} },
+    turnId: "turn",
+    outcome: { kind: "failed" as const, error: { message } },
+  };
+  cleanups.push(async () => {
+    retry.dispose();
+    resume.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return {
+    agent,
+    timeline,
+    metadata,
+    retry,
+    resume,
+    event,
+    paseo,
+    sends,
+    addRisk,
+    reports: () => reports,
+    duringRead: (run: () => void) => {
+      duringRead = run;
+    },
+    reload: (count = 1, ready?: () => void) => {
+      unavailable = count;
+      onRefresh = ready;
+    },
+    providerStatus: (status: string) =>
+      providers?.({ entries: [{ provider: agent.provider, enabled: true, status }] }),
+  };
+}
+
+describe("provider reload recovery", () => {
+  test("a failed hook waits for session persistence and dispatches once", async () => {
+    const f = await setup();
+    f.reload(2);
+    await f.retry.onTurnAfter(f.event, f.paseo);
+    const job = f.retry.snapshot().entries[0]?.state;
+    expect(job?.category).toBe("transport_disconnect");
+    f.reload();
+    await f.retry.triggerNow({ agentId: f.agent.id, jobId: job!.jobId }, f.paseo);
+    f.reload();
+    await f.retry.onAgentEnded(f.event.agent, f.paseo);
+    expect(f.retry.snapshot().entries[0]?.state.status).toBe("retrying");
+    expect(f.sends).toHaveLength(1);
+  });
+
+  test("a pending ssh blocks both live retry and a racing sweep", async () => {
+    const f = await setup();
+    f.addRisk();
+    f.reload();
+    await Promise.all([f.retry.onTurnAfter(f.event, f.paseo), f.retry.recover(f.paseo)]);
+    await f.retry.recover(f.paseo);
+    expect(f.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+      turnId: "turn",
+      retrySummary: { disposition: "side_effect_blocked" },
+    });
+    expect(f.reports()).toBe(1);
+    expect(f.retry.snapshot().entries).toHaveLength(0);
+  });
+
+  test("reconciliation preserves both waiting jobs across a transient close", async () => {
+    const f = await setup();
+    await f.retry.onTurnAfter(f.event, f.paseo);
+    const job = f.retry.snapshot().entries[0]!.state;
+    f.reload();
+    await f.retry.onAgentEnded(f.event.agent, f.paseo);
+    expect(f.retry.snapshot().entries[0]?.state.jobId).toBe(job.jobId);
+    f.metadata[AUTO_RESUME_METADATA_KEY] = {
+      ...job,
+      jobId: "resume",
+      windowId: null,
+      windowLabel: null,
+      resetAt: null,
+      verifyChecks: 0,
+    };
+    f.reload();
+    await f.resume.recover(f.paseo);
+    expect(f.resume.snapshot().entries[0]?.state.jobId).toBe("resume");
+  });
+
+  test("startup catches a native failure without a turn ID on its system row exactly once", async () => {
+    const f = await setup();
+    await f.retry.recover(f.paseo);
+    const job = f.retry.snapshot().entries[0]?.state;
+    expect(job?.stopTurnId).toBe("turn");
+    await f.retry.recover(f.paseo);
+    expect(f.retry.snapshot().entries[0]?.state.jobId).toBe(job!.jobId);
+    await f.retry.cancel({ agentId: f.agent.id, jobId: job!.jobId }, f.paseo);
+    await f.retry.recover(f.paseo);
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+  });
+
+  test("a provider becoming ready sweeps a missed transport error and respects the risk guard", async () => {
+    const f = await setup();
+    f.agent.lastError = "";
+    await f.retry.recover(f.paseo);
+    f.providerStatus("loading");
+    f.agent.lastError = "ACP transport closed";
+    f.timeline[1]!.item.text = "[System Error] " + f.agent.lastError;
+    f.addRisk();
+    f.providerStatus("ready");
+    f.providerStatus("ready");
+    for (let i = 0; i < 30 && !f.reports(); i++) await Bun.sleep(25);
+    expect(f.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+      retrySummary: { disposition: "side_effect_blocked" },
+    });
+    expect(f.reports()).toBe(1);
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+  });
+
+  test("manual takeover while persistence is missing wins over a delayed hook", async () => {
+    const f = await setup();
+    f.reload(1, () => {
+      f.agent.lastUserMessageAt = at(100);
+    });
+    await f.retry.onTurnAfter(f.event, f.paseo);
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+    expect(f.reports()).toBe(0);
+  });
+
+  test("a stale list projection is settled before declaring a missed session ended", async () => {
+    const f = await setup();
+    Object.assign(f.agent, { persistence: null, providerUnavailable: true });
+    f.reload(1, () =>
+      Object.assign(f.agent, {
+        persistence: { sessionId: "session" },
+        providerUnavailable: false,
+      }),
+    );
+    await f.retry.recover(f.paseo);
+    expect(f.retry.snapshot().entries[0]?.state.category).toBe("transport_disconnect");
+  });
+
+  test("a manual reply during the timeline read prevents recovery", async () => {
+    const f = await setup();
+    f.duringRead(() => {
+      f.agent.lastUserMessageAt = at(-20);
+    });
+    await f.retry.recover(f.paseo);
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+    expect(f.reports()).toBe(0);
+  });
+
+  test("a system error footer cannot settle an interrupted high-risk call", async () => {
+    const f = await setup();
+    f.addRisk();
+    f.timeline[1]!.item.status = "canceled";
+    await f.retry.recover(f.paseo);
+    expect(f.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+      retrySummary: { disposition: "side_effect_blocked" },
+    });
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+  });
+
+  test("recovery never repeats a pending push, merge or outgoing message", async () => {
+    for (const tool of [
+      { name: "shell", detail: { command: "git push" } },
+      { name: "shell", detail: { command: "gh pr merge" } },
+      { name: "send_agent_prompt" },
+    ]) {
+      const f = await setup();
+      f.addRisk();
+      Object.assign(f.timeline[1]!.item, tool);
+      await f.retry.recover(f.paseo);
+      expect(f.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+        retrySummary: { disposition: "side_effect_blocked" },
+      });
+      expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+    }
+  });
+
+  test("cannot infer a clean turn from missing tool history", async () => {
+    const f = await setup();
+    f.timeline.length = 0;
+    await f.retry.recover(f.paseo);
+    expect(f.reports()).toBe(1);
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+  });
+
+  test("an archived session is retired even during reload", async () => {
+    const f = await setup();
+    await f.retry.onTurnAfter(f.event, f.paseo);
+    expect(f.retry.snapshot().entries).toHaveLength(1);
+    f.agent.archivedAt = at(1);
+    f.reload(5);
+    await f.retry.onAgentEnded(f.event.agent, f.paseo);
+    expect(f.retry.snapshot().entries).toHaveLength(0);
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+  });
+
+  test("a permanently closed session without persistence cannot be dispatched", async () => {
+    const f = await setup();
+    await f.retry.onTurnAfter(f.event, f.paseo);
+    const job = f.retry.snapshot().entries[0]!.state;
+    f.reload(100);
+    await f.retry.triggerNow({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+    expect(f.sends).toHaveLength(0);
+  }, 8_000);
+
+  test("sweep excludes stale, taken-over, dismissed, acknowledged and ineligible failures", async () => {
+    const cases = [
+      { status: "running" },
+      { activeTurn: { turnId: "other" } },
+      { attentionReason: "finished" },
+      { lastUserMessageAt: at(-500) },
+      { attentionTimestamp: at(-3600_000) },
+      { archivedAt: at(-100) },
+      { background: true },
+      { labels: { "paseo.parent-agent-id": "parent" } },
+      { lastError: "503 Service Unavailable" },
+      { metadata: { [ERROR_ACK_AT_METADATA_KEY]: at(-200) } },
+      { metadata: { [DISMISSED_RETRY_METADATA_KEY]: { at: at(-100), message } } },
+    ];
+    for (const example of cases) {
+      const f = await setup();
+      Object.assign(f.agent, example);
+      await f.retry.recover(f.paseo);
+      expect(f.retry.snapshot().entries).toHaveLength(0);
+      expect(f.reports()).toBe(0);
+    }
+  });
+});
