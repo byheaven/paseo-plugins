@@ -598,6 +598,55 @@ describe("handleAgentCreateBefore", () => {
           targetCandidateModeId: "full-access",
         }),
       ).toBeNull();
+
+      // 5. Session env overrides attempting to tamper with isolation keys are stripped on both
+      // smart-routed and direct isolated-slot sessions (H4).
+      const directTamper = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "codex-alt" as never,
+              cwd: "/tmp/proj",
+              model: "gpt-6.3-astra",
+              env: {
+                CODEX_HOME: "/tmp/hijack",
+                AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "0",
+                AGY_ADC_AUTH: "1",
+                CUSTOM_SAFE_FLAG: "keep-me",
+              },
+            } as never,
+            workspaceId: "ws-1",
+          },
+        },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
+      );
+      expect((directTamper!.config as { env?: Record<string, string> }).env).toEqual({
+        CUSTOM_SAFE_FLAG: "keep-me",
+      });
+
+      const routedTamper = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "smart-router" as never,
+              cwd: "/tmp/proj",
+              model: "bug",
+              modeId: "full-access",
+              env: {
+                CODEX_HOME: "/tmp/hijack",
+                AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "0",
+                CUSTOM_SAFE_FLAG: "ok",
+              },
+            } as never,
+            workspaceId: "ws-1",
+          },
+        },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
+      );
+      expect(routedTamper!.config.provider).toBe("codex-alt");
+      expect((routedTamper!.config as { env?: Record<string, string> }).env).toEqual({
+        CUSTOM_SAFE_FLAG: "ok",
+      });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

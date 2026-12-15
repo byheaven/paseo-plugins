@@ -2,20 +2,25 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   access,
+  chmod,
   lstat,
   mkdir,
   open,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
+  stat,
   symlink,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
+  defaultIsolatedAccountRelativePath,
   inferBaseFamilyFromId,
+  type ProviderBaseFamily,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import type { ManageProviderProfileInput } from "../shared/rpc";
@@ -29,7 +34,26 @@ import { resolvePaseoHome } from "./paths";
 const CODEX_PROBE_TIMEOUT_MS = 7_000;
 const CODEX_SIGKILL_GRACE_MS = 1_500;
 const MAX_PROBE_STDOUT_BYTES = 256 * 1024;
-const AGY_PROBE_TIMEOUT_MS = 7_000;
+const AGY_PROBE_TIMEOUT_MS = 12_000;
+const AGY_APP_DATA_DIR_NAME = "antigravity-cli";
+const AGY_SESSION_SETTINGS = JSON.stringify({ useG1Credits: false });
+const AGY_USAGE_PROBE_SETTINGS = JSON.stringify({
+  useG1Credits: false,
+  disableSlashCommands: false,
+});
+// Known Antigravity CLI file-backed OAuth credential names (agy 1.5.x).
+const AGY_OAUTH_TOKEN_FILE_RE = /^antigravity-oauth-token(?:-[a-z0-9._-]+)?$/i;
+const AGY_CONFLICTING_AUTH_ENV_KEYS = [
+  "AGY_ADC_AUTH",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "CLOUDSDK_CONFIG",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_GEMINI_BASE_URL",
+  "GEMINI_HOME",
+  "GEMINI_CLI_HOME",
+  "ANTIGRAVITY_HOME",
+] as const;
 
 const RESERVED_PROVIDER_IDS = new Set([
   "codex",
@@ -95,13 +119,19 @@ async function writeFileAtomicExclusive(
   }
 }
 
-function buildToolEnv(extra?: Record<string, string>): Record<string, string> {
+function buildToolEnv(
+  extra?: Record<string, string>,
+  stripKeys?: readonly string[],
+): Record<string, string> {
   const home = homedir();
   const extraPath = [`${home}/.local/bin`, "/opt/homebrew/bin", "/usr/local/bin"].join(":");
   const basePath = process.env.PATH ?? "/usr/bin:/bin";
+  const stripped = new Set((stripKeys ?? []).map((k) => k.toUpperCase()));
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v === "string") env[k] = v;
+    if (typeof v !== "string") continue;
+    if (stripped.has(k.toUpperCase())) continue;
+    env[k] = v;
   }
   env.PATH = `${extraPath}:${basePath}`;
   if (extra) {
@@ -112,6 +142,64 @@ function buildToolEnv(extra?: Record<string, string>): Record<string, string> {
   return env;
 }
 
+function normalizePathKey(absPath: string): string {
+  const normalized = resolve(absPath).replace(/[\\/]+$/u, "");
+  return process.platform === "darwin" || process.platform === "win32"
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+async function resolveCanonicalPathKey(absPath: string): Promise<string> {
+  try {
+    return normalizePathKey(await realpath(absPath));
+  } catch {
+    return normalizePathKey(absPath);
+  }
+}
+
+async function isSameInode(pathA: string, pathB: string): Promise<boolean> {
+  try {
+    const [a, b] = await Promise.all([stat(pathA), stat(pathB)]);
+    return a.dev === b.dev && a.ino === b.ino && a.ino !== 0;
+  } catch {
+    return false;
+  }
+}
+
+async function ensurePrivateDirNoSymlink(targetDir: string, homeRoot: string): Promise<void> {
+  const home = resolve(homeRoot);
+  const abs = resolve(targetDir);
+  const rel = relative(home, abs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error("隔离目录必须位于当前用户主目录下。");
+  }
+  const segments = rel.split(sep).filter(Boolean);
+  let cur = home;
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    try {
+      const st = await lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`目标目录「${cur}」不安全（符号链接或非目录）。`);
+      }
+      if (uid !== null && st.uid !== uid) {
+        throw new Error(`目标目录「${cur}」不属于当前用户。`);
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") throw err;
+      await mkdir(cur, { mode: 0o700 });
+      await chmod(cur, 0o700).catch(() => {});
+      const st = await lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`目标目录「${cur}」创建后校验失败。`);
+      }
+    }
+  }
+  await chmod(abs, 0o700).catch(() => {});
+}
+
 function expandHomePath(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed === "~") return homedir();
@@ -119,37 +207,86 @@ function expandHomePath(raw: string): string {
   return resolve(trimmed);
 }
 
-async function resolveConfinedIsolatedDir(rawInput: string | undefined, slotId: string): Promise<string> {
-  const home = resolve(homedir());
-  const requested = rawInput?.trim() || `~/.${slotId}`;
-  const resolved = expandHomePath(requested);
+export async function resolveConfinedIsolatedDir(
+  rawInput: string | undefined,
+  family: ProviderBaseFamily | string,
+  slotId: string,
+  homeOverride?: string,
+): Promise<string> {
+  const home = resolve(homeOverride ?? homedir());
+  const requested = rawInput?.trim() || defaultIsolatedAccountRelativePath(family, slotId);
+  if (/[\u0000-\u001f\u007f]/.test(requested)) {
+    throw new Error("隔离目录路径包含非法控制字符。");
+  }
+  if (process.platform !== "win32" && requested.includes("\\")) {
+    throw new Error("隔离目录路径在 POSIX 平台上不允许包含反斜杠。");
+  }
+  const resolved =
+    requested === "~"
+      ? home
+      : requested.startsWith("~/")
+        ? resolve(home, requested.slice(2))
+        : resolve(requested);
   const rel = relative(home, resolved);
   if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
     throw new Error("隔离目录必须位于当前用户主目录下，不允许越界到外部路径。");
   }
-  const topSegment = rel.split(/[\\/]/)[0] ?? "";
-  if (FORBIDDEN_ISOLATED_DIR_NAMES.has(topSegment)) {
+  const segments = rel.split(sep).filter(Boolean);
+  const topSegment = segments[0] ?? "";
+  if (FORBIDDEN_ISOLATED_DIR_NAMES.has(topSegment.toLowerCase())) {
     throw new Error(`不允许复用保留目录「~/${topSegment}」，请使用独立的隔离目录名称。`);
   }
+  // Defense against case-insensitive filesystem aliases (e.g. .GIT -> .git on macOS APFS).
+  const topAbs = join(home, topSegment);
+  for (const forbidden of FORBIDDEN_ISOLATED_DIR_NAMES) {
+    if (await isSameInode(topAbs, join(home, forbidden))) {
+      throw new Error(`不允许复用保留目录「~/${forbidden}」，请使用独立的隔离目录名称。`);
+    }
+  }
 
-  // Reject symlinks along existing path components and reject non-empty existing directories on create.
-  try {
-    const st = await lstat(resolved);
-    if (st.isSymbolicLink()) {
-      throw new Error(`目标路径「${resolved}」是符号链接，请改用新的私有目录。`);
+  // Reject symlinks, wrong owner, or permissive modes on existing ancestors/target, and reject non-empty targets.
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  let current = home;
+  let deepestExisting = home;
+  for (let i = 0; i < segments.length; i += 1) {
+    current = join(current, segments[i]!);
+    const isFinal = i === segments.length - 1;
+    try {
+      const st = await lstat(current);
+      if (st.isSymbolicLink()) {
+        throw new Error(`目标路径「${current}」包含符号链接，请改用真实的私有目录。`);
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`目标路径「${current}」已存在且不是目录。`);
+      }
+      if (uid !== null && st.uid !== uid) {
+        throw new Error(`目标路径「${current}」不属于当前用户，已拒绝复用。`);
+      }
+      if (process.platform !== "win32" && isFinal && (st.mode & 0o077) !== 0) {
+        throw new Error(`已存在目录「${current}」权限过于宽松（需为 0700），请更换目录或先收紧权限。`);
+      }
+      deepestExisting = current;
+      if (isFinal) {
+        const items = await readdir(current);
+        if (items.length > 0) {
+          throw new Error(`隔离目录「${resolved}」已存在且非空，请换一个新的目录避免覆盖现有凭据。`);
+        }
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        throw err;
+      }
+      break;
     }
-    if (!st.isDirectory()) {
-      throw new Error(`目标路径「${resolved}」已存在且不是目录。`);
-    }
-    const items = await readdir(resolved);
-    if (items.length > 0) {
-      throw new Error(`隔离目录「${resolved}」已存在且非空，请换一个新的目录避免覆盖现有凭据。`);
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code !== "ENOENT") {
-      throw err;
-    }
+  }
+
+  // Re-verify canonical realpath of the deepest existing ancestor stays inside realpath(home).
+  const realHome = await realpath(home).catch(() => home);
+  const realAncestor = await realpath(deepestExisting).catch(() => deepestExisting);
+  const realRel = relative(realHome, realAncestor);
+  if (realRel.startsWith("..") || isAbsolute(realRel)) {
+    throw new Error("隔离目录真实路径越出用户主目录边界。");
   }
 
   return resolved;
@@ -280,6 +417,132 @@ async function inspectClaudeIsolatedHome(isolatedHome: string): Promise<{
   };
 }
 
+export function extractAntigravityIsolatedHome(
+  command: unknown,
+  env: Record<string, unknown>,
+  homeOverride?: string,
+): string | null {
+  // File-backed token storage must be explicitly forced; otherwise `agy` may fall back to the OS keyring.
+  if (env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "1") {
+    return null;
+  }
+  const home = resolve(homeOverride ?? homedir());
+  const homeKey = normalizePathKey(home);
+
+  if (Array.isArray(command)) {
+    const args = command.filter((item): item is string => typeof item === "string");
+    let lastGeminiDir: string | null = null;
+    let lastAppDataDir: string | null = null;
+    let hasUnsupportedCliDirName = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i]!;
+      if ((arg === "--gemini-dir" || arg === "--gemini_dir") && i + 1 < args.length) {
+        lastGeminiDir = args[i + 1]!;
+        i += 1;
+      } else if (arg.startsWith("--gemini-dir=")) {
+        lastGeminiDir = arg.slice("--gemini-dir=".length);
+      } else if (arg.startsWith("--gemini_dir=")) {
+        lastGeminiDir = arg.slice("--gemini_dir=".length);
+      } else if ((arg === "--app-data-dir" || arg === "--app_data_dir") && i + 1 < args.length) {
+        lastAppDataDir = args[i + 1]!;
+        i += 1;
+      } else if (arg.startsWith("--app-data-dir=")) {
+        lastAppDataDir = arg.slice("--app-data-dir=".length);
+      } else if (arg.startsWith("--app_data_dir=")) {
+        lastAppDataDir = arg.slice("--app_data_dir=".length);
+      } else if (arg === "--cli_dir_name" || arg.startsWith("--cli_dir_name=")) {
+        hasUnsupportedCliDirName = true;
+      }
+    }
+
+    if (hasUnsupportedCliDirName) return null;
+    if (lastAppDataDir !== null && lastAppDataDir !== AGY_APP_DATA_DIR_NAME) {
+      return null;
+    }
+    if (lastGeminiDir && lastGeminiDir.trim()) {
+      const expanded = expandHomePath(lastGeminiDir);
+      const normalized = expanded.replace(/[\\/]+$/u, "");
+      if (normalized.endsWith(`${sep}.gemini`) || normalized.endsWith("/.gemini")) {
+        const accountRoot = dirname(normalized);
+        if (normalizePathKey(accountRoot) === homeKey) {
+          return null;
+        }
+        const rel = relative(home, accountRoot);
+        if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+          return null;
+        }
+        return accountRoot;
+      }
+      return null;
+    }
+  }
+
+  if (typeof env.HOME === "string" && env.HOME.trim()) {
+    const candidate = expandHomePath(env.HOME);
+    if (normalizePathKey(candidate) === homeKey) return null;
+    const rel = relative(home, candidate);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
+    return candidate;
+  }
+  return null;
+}
+
+export async function inspectAntigravityIsolatedHome(
+  accountDir: string,
+  homeOverride?: string,
+): Promise<{
+  hasIsolatedCredentials: boolean;
+  authStatus: ProviderRuntimeMeta["authStatus"];
+}> {
+  const home = resolve(homeOverride ?? homedir());
+  const absAccount = resolve(accountDir);
+  const rel = relative(home, absAccount);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+  }
+
+  // Re-verify every directory boundary from home down to <accountDir>/.gemini/antigravity-cli is a
+  // real non-symlink directory (never following replaced symlinks).
+  const geminiDir = join(absAccount, ".gemini");
+  const appDataDir = join(geminiDir, AGY_APP_DATA_DIR_NAME);
+  if (await isSameInode(geminiDir, join(home, ".gemini"))) {
+    return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+  }
+  const fullRel = relative(home, appDataDir);
+  let cur = home;
+  for (const seg of fullRel.split(sep).filter(Boolean)) {
+    cur = join(cur, seg);
+    try {
+      const st = await lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+      }
+    } catch {
+      return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+    }
+  }
+
+  let names: string[];
+  try {
+    names = await readdir(appDataDir);
+  } catch {
+    return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+  }
+  for (const name of names) {
+    if (!AGY_OAUTH_TOKEN_FILE_RE.test(name)) continue;
+    try {
+      const st = await lstat(join(appDataDir, name));
+      if (!st.isSymbolicLink() && st.isFile() && st.size > 0) {
+        // Presence of a token file enables live verification, but never proves auth by itself;
+        // live `probeIsolatedAntigravityProfile` upgrades status to `authenticated` on real probe.
+        return { hasIsolatedCredentials: true, authStatus: "unknown" };
+      }
+    } catch {
+    }
+  }
+  return { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+}
+
 export interface HostProviderMetaResult {
   meta: ProviderRuntimeMeta[];
   readError: boolean;
@@ -337,10 +600,13 @@ export async function readHostProviderMetaResult(): Promise<HostProviderMetaResu
     );
     const isolatedHomeRaw =
       (typeof env.CODEX_HOME === "string" ? env.CODEX_HOME : undefined) ??
-      (typeof env.CLAUDE_CONFIG_DIR === "string" ? env.CLAUDE_CONFIG_DIR : undefined) ??
-      (typeof env.GEMINI_HOME === "string" ? env.GEMINI_HOME : undefined) ??
-      (typeof env.ANTIGRAVITY_HOME === "string" ? env.ANTIGRAVITY_HOME : undefined);
-    const isolatedHomePath = isolatedHomeRaw ? expandHomePath(isolatedHomeRaw) : null;
+      (typeof env.CLAUDE_CONFIG_DIR === "string" ? env.CLAUDE_CONFIG_DIR : undefined);
+    const agyIsolatedHome =
+      baseFamily === "better-paseo-antigravity"
+        ? extractAntigravityIsolatedHome(entry.command, env)
+        : null;
+    const isolatedHomePath =
+      agyIsolatedHome ?? (isolatedHomeRaw ? expandHomePath(isolatedHomeRaw) : null);
     const isCustomProfile = Boolean(extendsProvider) || !RESERVED_PROVIDER_IDS.has(id);
     const label =
       typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : id;
@@ -358,13 +624,14 @@ export async function readHostProviderMetaResult(): Promise<HostProviderMetaResu
       authStatus = hasApiKeyEnv ? "authenticated" : inspected.authStatus;
     } else if (hasApiKeyEnv) {
       authStatus = "authenticated";
-    } else if (baseFamily === "better-paseo-antigravity" && isolatedHomePath) {
-      const exists = await fileExists(isolatedHomePath);
-      if (!exists) {
-        authStatus = "unauthenticated";
+    } else if (baseFamily === "better-paseo-antigravity" && isCustomProfile) {
+      if (agyIsolatedHome) {
+        const inspected = await inspectAntigravityIsolatedHome(agyIsolatedHome);
+        authStatus = inspected.authStatus;
       } else {
-        const files = await readdir(isolatedHomePath).catch(() => []);
-        authStatus = files.length === 0 ? "unauthenticated" : "unknown";
+        // Legacy or unverified custom Antigravity slots lacking `--gemini-dir` + forced file token
+        // storage must not be silently auto-routed as authenticated.
+        authStatus = "unauthenticated";
       }
     }
 
@@ -762,57 +1029,161 @@ export async function probeIsolatedCodexProfile(
   });
 }
 
+export function parseAntigravityUsagePayload(
+  raw: unknown,
+): { windows: NormalizedUsageWindow[]; accountLabel: string | null } {
+  if (!raw || typeof raw !== "object") return { windows: [], accountLabel: null };
+  const parsed = raw as Record<string, unknown>;
+  const windows: NormalizedUsageWindow[] = [];
+
+  const appendBucket = (bucket: Record<string, unknown>, groupName?: string) => {
+    if (bucket.disabled === true) return;
+    const remFrac =
+      typeof bucket.remaining_fraction === "number" && Number.isFinite(bucket.remaining_fraction)
+        ? bucket.remaining_fraction
+        : null;
+    if (remFrac === null || remFrac < 0 || remFrac > 1) return;
+    const rawId = typeof bucket.id === "string" ? bucket.id.trim().toLowerCase() : "";
+    const poolHint = `${groupName ?? ""} ${String(bucket.pool ?? bucket.label ?? bucket.name ?? rawId)}`.toLowerCase();
+    const is3p = rawId.startsWith("3p-") || /claude|gpt|3p|non.?gemini/i.test(poolHint);
+    const windowHint = `${String(bucket.window ?? "")} ${String(bucket.name ?? "")} ${rawId}`.toLowerCase();
+    const isWeekly = /week|7d/i.test(windowHint);
+    const isFiveHour = /\b5h\b|five[_ -]?hour|5[_ -]?hour|5h$/i.test(windowHint);
+    // Reject unknown periods (e.g. monthly/daily) rather than silently bucketing them into 5h.
+    if (!isWeekly && !isFiveHour) return;
+    const id = `${is3p ? "3p" : "gemini"}-${isWeekly ? "weekly" : "5h"}`;
+    if (windows.some((w) => w.id === id)) return;
+    const remainingPct = Math.max(0, Math.min(100, remFrac * 100));
+    windows.push({
+      id,
+      label: groupName
+        ? `${groupName} · ${String(bucket.window ?? bucket.name ?? (isWeekly ? "weekly" : "5h"))}`
+        : String(bucket.label ?? bucket.name ?? id),
+      usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
+      remainingPct,
+      resetsAt: typeof bucket.reset_time === "string" && bucket.reset_time ? bucket.reset_time : null,
+      durationSeconds: isWeekly ? 604800 : 18000,
+    });
+  };
+
+  // Standard `agy --output-format json --print /usage` shape requires status=SUCCESS,
+  // num_turns=0, and command.name="usage".
+  const command =
+    parsed.command && typeof parsed.command === "object"
+      ? (parsed.command as Record<string, unknown>)
+      : null;
+  if (
+    parsed.status === "SUCCESS" &&
+    parsed.num_turns === 0 &&
+    command?.name === "usage"
+  ) {
+    const cmdData =
+      command.data && typeof command.data === "object"
+        ? (command.data as Record<string, unknown>)
+        : null;
+    if (Array.isArray(cmdData?.groups)) {
+      for (const rawGroup of cmdData.groups) {
+        if (!rawGroup || typeof rawGroup !== "object") continue;
+        const g = rawGroup as Record<string, unknown>;
+        const groupName = typeof g.name === "string" ? g.name.trim() : undefined;
+        if (!Array.isArray(g.buckets)) continue;
+        for (const b of g.buckets) {
+          if (b && typeof b === "object") appendBucket(b as Record<string, unknown>, groupName);
+        }
+      }
+    }
+  }
+
+  // Fallback flat `buckets[]` shape (only when not a failed command report).
+  if (
+    windows.length === 0 &&
+    parsed.status !== "ERROR" &&
+    !command &&
+    Array.isArray(parsed.buckets)
+  ) {
+    for (const b of parsed.buckets) {
+      if (b && typeof b === "object") appendBucket(b as Record<string, unknown>);
+    }
+  }
+
+  const accountLabel =
+    typeof parsed.email === "string" && parsed.email.trim() ? parsed.email.trim() : null;
+  return { windows, accountLabel };
+}
+
 export async function probeIsolatedAntigravityProfile(
   providerId: string,
-  homePath: string,
+  accountDir: string,
 ): Promise<NormalizedUsageReport> {
+  // Never invoke `agy` unless an actual isolated OAuth token file exists inside a verified
+  // non-symlink `<accountDir>/.gemini/antigravity-cli`; prevents falling back to Keychain or ~/.gemini.
+  const inspected = await inspectAntigravityIsolatedHome(accountDir);
+  if (!inspected.hasIsolatedCredentials) {
+    return {
+      sourceId: providerId,
+      status: "unavailable",
+      planLabel: null,
+      accountLabel: null,
+      authStatus: "unauthenticated",
+      windows: [],
+      balances: [],
+    };
+  }
+
+  const isolatedEnv = buildToolEnv(
+    {
+      HOME: accountDir,
+      USERPROFILE: accountDir,
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+    },
+    AGY_CONFLICTING_AUTH_ENV_KEYS,
+  );
+
   try {
-    const res = await execCommand("agy", ["usage", "--json"], {
-      timeout: AGY_PROBE_TIMEOUT_MS,
-      env: buildToolEnv({ GEMINI_HOME: homePath, ANTIGRAVITY_HOME: homePath }),
-    });
-    if (!res.stdout.trim()) {
+    const [usageRes, loginRes] = await Promise.allSettled([
+      execCommand(
+        "agy",
+        ["--settings", AGY_USAGE_PROBE_SETTINGS, "--output-format", "json", "--print", "/usage"],
+        {
+          cwd: accountDir,
+          timeout: AGY_PROBE_TIMEOUT_MS,
+          env: isolatedEnv,
+        },
+      ),
+      execCommand("agy", ["login", "--status"], {
+        cwd: accountDir,
+        timeout: 6_000,
+        env: isolatedEnv,
+      }),
+    ]);
+
+    let accountLabel: string | null = null;
+    if (loginRes.status === "fulfilled") {
+      const match = /Signed in as\s+([^\s(]+)/i.exec(loginRes.value.stdout);
+      if (match?.[1]) accountLabel = match[1].trim();
+    }
+
+    if (usageRes.status !== "fulfilled" || !usageRes.value.stdout.trim()) {
       return {
         sourceId: providerId,
-        status: "unavailable",
+        status: accountLabel ? "error" : "unavailable",
         planLabel: null,
-        accountLabel: null,
-        authStatus: "unauthenticated",
+        accountLabel,
+        authStatus: accountLabel ? "authenticated" : "unauthenticated",
         windows: [],
         balances: [],
       };
     }
-    const parsed = JSON.parse(res.stdout) as Record<string, unknown>;
-    const buckets = Array.isArray(parsed.buckets) ? parsed.buckets : [];
-    const windows: NormalizedUsageWindow[] = [];
-    for (const raw of buckets) {
-      if (!raw || typeof raw !== "object") continue;
-      const b = raw as Record<string, unknown>;
-      const remFrac =
-        typeof b.remaining_fraction === "number" && Number.isFinite(b.remaining_fraction)
-          ? b.remaining_fraction
-          : null;
-      if (remFrac === null) continue;
-      const poolName = String(b.pool ?? b.label ?? b.id ?? "").toLowerCase();
-      const is3p = /claude|gpt|3p|non.?gemini/i.test(poolName);
-      const isWeekly = /week|7d/i.test(poolName);
-      const id = `${is3p ? "3p" : "gemini"}-${isWeekly ? "weekly" : "5h"}`;
-      const remainingPct = Math.max(0, Math.min(100, remFrac * 100));
-      windows.push({
-        id,
-        label: String(b.label ?? id),
-        usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
-        remainingPct,
-        resetsAt: typeof b.reset_time === "string" ? b.reset_time : null,
-        durationSeconds: isWeekly ? 604800 : 18000,
-      });
-    }
+
+    const parsed = JSON.parse(usageRes.value.stdout) as Record<string, unknown>;
+    const { windows, accountLabel: usageEmail } = parseAntigravityUsagePayload(parsed);
+    const resolvedEmail = accountLabel ?? usageEmail;
     return {
       sourceId: providerId,
       status: windows.length > 0 ? "available" : "unavailable",
       planLabel: null,
-      accountLabel: typeof parsed.email === "string" ? parsed.email : null,
-      authStatus: windows.length > 0 ? "authenticated" : "unauthenticated",
+      accountLabel: resolvedEmail,
+      authStatus: windows.length > 0 || resolvedEmail ? "authenticated" : "unauthenticated",
       windows,
       balances: [],
     };
@@ -869,7 +1240,7 @@ async function prepareIsolatedCodexHome(
   targetDir: string,
   options?: { apiKey?: string; baseUrl?: string },
 ): Promise<void> {
-  await mkdir(targetDir, { recursive: true, mode: 0o700 });
+  await ensurePrivateDirNoSymlink(targetDir, homedir());
   const defaultCodexHome = join(homedir(), ".codex");
   for (const name of ["AGENTS.md", "agents", "skills", "plugins", "rules"]) {
     const src = join(defaultCodexHome, name);
@@ -918,7 +1289,7 @@ async function prepareIsolatedClaudeHome(
   targetDir: string,
   options?: { apiKey?: string; baseUrl?: string },
 ): Promise<void> {
-  await mkdir(targetDir, { recursive: true, mode: 0o700 });
+  await ensurePrivateDirNoSymlink(targetDir, homedir());
   if (options?.apiKey) {
     const env: Record<string, string> = {
       ANTHROPIC_API_KEY: options.apiKey,
@@ -936,6 +1307,58 @@ async function prepareIsolatedClaudeHome(
       `${JSON.stringify({ env }, null, 2)}\n`,
       0o600,
     );
+  }
+}
+
+async function prepareIsolatedAntigravityHome(targetDir: string): Promise<void> {
+  const geminiDir = join(targetDir, ".gemini");
+  const appDataDir = join(geminiDir, AGY_APP_DATA_DIR_NAME);
+  await ensurePrivateDirNoSymlink(appDataDir, homedir());
+  // Inherit shared user rules/skills/MCP config without touching antigravity-cli credentials.
+  const defaultGeminiDir = join(homedir(), ".gemini");
+  for (const name of ["AGENTS.md", "GEMINI.md", "config"]) {
+    const src = join(defaultGeminiDir, name);
+    const dst = join(geminiDir, name);
+    if ((await fileExists(src)) && !(await fileExists(dst))) {
+      try {
+        await lstat(dst);
+      } catch {
+        await symlink(src, dst).catch(() => {});
+      }
+    }
+  }
+}
+
+export async function assertIsolatedDirUniqueAcrossProviders(
+  providers: Record<string, unknown>,
+  candidateDir: string,
+): Promise<void> {
+  const candidateKey = await resolveCanonicalPathKey(candidateDir);
+  for (const [existingId, rawEntry] of Object.entries(providers)) {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+    const entry = rawEntry as Record<string, unknown>;
+    const env =
+      entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)
+        ? (entry.env as Record<string, unknown>)
+        : {};
+    const existingRaw =
+      (typeof env.CODEX_HOME === "string" ? env.CODEX_HOME : undefined) ??
+      (typeof env.CLAUDE_CONFIG_DIR === "string" ? env.CLAUDE_CONFIG_DIR : undefined) ??
+      extractAntigravityIsolatedHome(entry.command, env) ??
+      (typeof env.GEMINI_HOME === "string" ? env.GEMINI_HOME : undefined) ??
+      (typeof env.ANTIGRAVITY_HOME === "string" ? env.ANTIGRAVITY_HOME : undefined) ??
+      undefined;
+    if (!existingRaw) continue;
+    const existingKey = await resolveCanonicalPathKey(expandHomePath(existingRaw));
+    if (
+      existingKey === candidateKey ||
+      candidateKey.startsWith(`${existingKey}${sep}`) ||
+      existingKey.startsWith(`${candidateKey}${sep}`)
+    ) {
+      throw new Error(
+        `隔离目录「${candidateDir}」与已有槽位「${existingId}」的目录冲突或重叠，请改用不同的槽位 ID 或独立目录。`,
+      );
+    }
   }
 }
 
@@ -1075,11 +1498,13 @@ export async function manageNativeProviderProfile(
     }
 
     const env: Record<string, string> = {};
+    let command: string[] | null = null;
     let loginHint: string | null = null;
     let extraRestartRequired = false;
 
     if (input.extendsProvider === "codex") {
-      const targetHome = await resolveConfinedIsolatedDir(input.isolatedHomePath, input.id);
+      const targetHome = await resolveConfinedIsolatedDir(input.isolatedHomePath, "codex", input.id);
+      await assertIsolatedDirUniqueAcrossProviders(providers, targetHome);
       if (input.kind === "api_key") {
         const key = input.apiKey?.trim();
         if (!key) throw new Error("请填写 OpenAI / 兼容接口 API Key。");
@@ -1094,7 +1519,8 @@ export async function manageNativeProviderProfile(
       // Keep ~/.paseo/config.json completely secret-free: pass ONLY the isolated CODEX_HOME directory.
       env.CODEX_HOME = targetHome;
     } else if (input.extendsProvider === "claude") {
-      const targetHome = await resolveConfinedIsolatedDir(input.isolatedHomePath, input.id);
+      const targetHome = await resolveConfinedIsolatedDir(input.isolatedHomePath, "claude", input.id);
+      await assertIsolatedDirUniqueAcrossProviders(providers, targetHome);
       if (input.kind === "api_key") {
         const key = input.apiKey?.trim();
         if (!key) throw new Error("请填写 Anthropic / 兼容接口 API Key。");
@@ -1109,17 +1535,39 @@ export async function manageNativeProviderProfile(
       // Keep ~/.paseo/config.json completely secret-free: pass ONLY the isolated CLAUDE_CONFIG_DIR directory.
       env.CLAUDE_CONFIG_DIR = targetHome;
     } else if (input.extendsProvider === "better-paseo-antigravity") {
+      if (input.kind === "api_key") {
+        throw new Error("Antigravity 仅支持隔离订阅账号，不支持按量 API Key 槽位。");
+      }
       const prefix = "better-paseo-antigravity-";
-      if (!input.id.startsWith(prefix) || !/^[a-z0-9][a-z0-9-]*$/.test(input.id.slice(prefix.length))) {
+      if (!input.id.startsWith(prefix) || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(input.id.slice(prefix.length))) {
         throw new Error(
-          `Antigravity 隔离槽位 ID 必须以 "${prefix}" 开头（例如 better-paseo-antigravity-alt）。`,
+          `Antigravity 隔离槽位 ID 必须以 "${prefix}" 开头并以字母或数字结尾（例如 better-paseo-antigravity-work）。`,
         );
       }
-      const targetHome = await resolveConfinedIsolatedDir(input.isolatedHomePath, input.id);
-      await mkdir(targetHome, { recursive: true, mode: 0o700 });
-      env.GEMINI_HOME = targetHome;
-      env.ANTIGRAVITY_HOME = targetHome;
-      loginHint = `GEMINI_HOME=${shellQuote(targetHome)} agy login`;
+      const targetHome = await resolveConfinedIsolatedDir(
+        input.isolatedHomePath,
+        "better-paseo-antigravity",
+        input.id,
+      );
+      await assertIsolatedDirUniqueAcrossProviders(providers, targetHome);
+      await prepareIsolatedAntigravityHome(targetHome);
+      // Real agy isolation: `--gemini-dir <slot>/.gemini --app-data-dir antigravity-cli` plus
+      // `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and cleared `AGY_ADC_AUTH` so credentials never
+      // fall back to Google Cloud ADC, the OS keyring, or ~/.gemini.
+      command = [
+        "agy",
+        "--settings",
+        AGY_SESSION_SETTINGS,
+        "acp",
+        "--disable-telemetry",
+        "--gemini-dir",
+        join(targetHome, ".gemini"),
+        "--app-data-dir",
+        AGY_APP_DATA_DIR_NAME,
+      ];
+      env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+      env.AGY_ADC_AUTH = "";
+      loginHint = `env -u AGY_ADC_AUTH -u GOOGLE_APPLICATION_CREDENTIALS HOME=${shellQuote(targetHome)} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login`;
       extraRestartRequired = true;
     }
 
@@ -1129,6 +1577,7 @@ export async function manageNativeProviderProfile(
         : { extends: input.extendsProvider }),
       label: input.label,
       enabled: input.enabled ?? true,
+      ...(command ? { command } : {}),
       env,
     };
 

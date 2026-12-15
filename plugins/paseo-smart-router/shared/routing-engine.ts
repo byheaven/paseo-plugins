@@ -182,8 +182,15 @@ export function selectPoolWindows(
 
   if (family === "better-paseo-antigravity" || isAntigravityFamily(provider)) {
     const prefix = isPartnerModel(model) ? "3p-" : "gemini-";
+    const hasScopedPools = windows.some((w) => {
+      const low = w.id.toLowerCase();
+      return low.startsWith("3p-") || low.startsWith("gemini-");
+    });
     const scoped = windows.filter((w) => w.id.toLowerCase().startsWith(prefix));
-    const pool = scoped.length > 0 ? scoped : windows;
+    // Never cross-borrow Gemini quota for Claude/GPT (3p) candidates (or vice versa) when
+    // pool-scoped windows are present.
+    const pool = hasScopedPools ? scoped : windows;
+    if (pool.length === 0) return { weekly: null, session: null };
     const weekly =
       pool.find((w) => /weekly|7d|week/i.test(w.id)) ??
       pool.find((w) => (w.durationSeconds ?? 0) >= 86_400) ??
