@@ -1,10 +1,29 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
 import { Icon, ProviderIcon, type AgentChatProps } from "@getpaseo/plugin/client/ui";
-import type { ComponentType, ReactNode } from "react";
-import { Pressable, Text, View } from "react-native";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
+import { Platform, Pressable, Text, View } from "react-native";
+import { PinnedAnnotationBar } from "./annotation-surfaces";
+import {
+  EmbeddedChatSlotContext,
+  type EmbeddedChatConnection,
+  type EmbeddedChatSlot,
+} from "./embedded-chat-slot";
 import { ASK_INBOX_ACTIONS, OptionalShortcut } from "./inbox-actions";
 import { typeScale } from "./theme";
+import {
+  focusEmbeddedComposerInPane,
+  observeEmbeddedChatAnchor,
+  type EmbeddedChatAnchor,
+} from "./web";
 
 const uiExports = PluginUi as unknown as {
   AgentChat?: ComponentType<AgentChatProps>;
@@ -29,6 +48,56 @@ export interface LiveChatPaneProps {
   placeholder?: string;
   headerActions?: ReactNode;
   onOpenAgent: () => void;
+}
+
+/** Adds the annotation bar that Paseo's own tabs show above the composer but embeds leave out. */
+function AnnotatedAgentChat({
+  serverId,
+  agentId,
+  theme,
+  children,
+}: {
+  serverId: string;
+  agentId: string;
+  theme: PluginTheme;
+  children: ReactNode;
+}) {
+  const paneRef = useRef<View>(null);
+  const [connection, setConnection] = useState<EmbeddedChatConnection | null>(null);
+  const [anchor, setAnchor] = useState<EmbeddedChatAnchor | null>(null);
+  const [pinsBar, setPinsBar] = useState(Platform.OS === "web");
+
+  // The transcript exists once its footer connects, and a remounted one connects again.
+  useEffect(() => {
+    if (Platform.OS !== "web" || !connection) return;
+    return observeEmbeddedChatAnchor(paneRef.current, (next) => {
+      setAnchor(next);
+      setPinsBar(next !== null);
+    });
+  }, [connection]);
+
+  const connect = useCallback((next: EmbeddedChatConnection | null) => setConnection(next), []);
+  const focusComposer = useCallback(() => focusEmbeddedComposerInPane(paneRef.current), []);
+  const slot = useMemo<EmbeddedChatSlot>(
+    () => ({ pinsBar, connect, focusComposer }),
+    [connect, focusComposer, pinsBar],
+  );
+
+  return (
+    <View ref={paneRef} style={{ flex: 1, minHeight: 0 }}>
+      <EmbeddedChatSlotContext.Provider value={slot}>{children}</EmbeddedChatSlotContext.Provider>
+      {connection && anchor ? (
+        <PinnedAnnotationBar
+          serverId={serverId}
+          agentId={agentId}
+          connection={connection}
+          anchor={anchor}
+          paneNode={paneRef.current}
+          theme={theme}
+        />
+      ) : null}
+    </View>
+  );
 }
 
 export function LiveChatPane({
@@ -65,15 +134,18 @@ export function LiveChatPane({
           }}
         >
           <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 7, minWidth: 0 }}>
-            <View
-              style={{
-                width: 7,
-                height: 7,
-                borderRadius: 4,
-                backgroundColor: colors.statusSuccess,
-              }}
-            />
-            {provider && title ? <ProviderIcon provider={provider} size={15} /> : null}
+            {provider && title ? (
+              <ProviderIcon provider={provider} size={15} />
+            ) : (
+              <View
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 4,
+                  backgroundColor: colors.statusSuccess,
+                }}
+              />
+            )}
             <Text
               numberOfLines={1}
               style={{
@@ -125,15 +197,14 @@ export function LiveChatPane({
       ) : null}
 
       {HostAgentChat ? (
-        <View style={{ flex: 1, minHeight: 0 }}>
+        <AnnotatedAgentChat key={`${serverId}:${agentId}`} serverId={serverId} agentId={agentId} theme={theme}>
           <HostAgentChat
-            key={`${serverId}:${agentId}`}
             agentId={agentId}
             hostId={serverId}
             composer={{ controls: composerMode, placeholder }}
             testID="ask-inbox-agent-chat"
           />
-        </View>
+        </AnnotatedAgentChat>
       ) : (
         <View
           style={{

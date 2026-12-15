@@ -4,7 +4,8 @@ export const maximumPreviewHeight = 480;
 export const WEB_DRAFT_STORAGE_KEY = "paseo-ask-inbox:drafts:v1";
 export const WEB_INBOX_CACHE_STORAGE_KEY = "paseo-ask-inbox:snapshots:v1";
 export const WEB_SIDEBAR_PREFS_STORAGE_KEY = "paseo-ask-inbox:sidebar-prefs:v1";
-export const WEB_CHAT_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:chat-annotations:v1";
+const WEB_UNSYNCED_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:unsynced-annotations:v1";
+const WEB_LEGACY_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:chat-annotations:v1";
 const CHAT_ANNOTATION_CHROME_ATTR = "data-ask-inbox-annotation-chrome";
 
 interface WebStorageLike {
@@ -35,6 +36,7 @@ interface WebDomElementLike extends WebDomNodeLike {
   querySelectorAll?(selector: string): ArrayLike<WebDomElementLike>;
   getAttribute?(name: string): string | null;
   setAttribute?(name: string, value: string): void;
+  removeAttribute?(name: string): void;
   remove?(): void;
   addEventListener?(
     type: string,
@@ -106,21 +108,31 @@ function getWebWindow(): WebWindowLike | null {
   return g.window ?? null;
 }
 
-function readWebStorageKey(storageKey: string): string | null {
+function getWebStorage(): WebStorageLike | null {
   const win = getWebWindow();
-  if (!win?.localStorage) return null;
+  if (!win) return null;
   try {
-    return win.localStorage.getItem(storageKey);
+    return win.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readWebStorageKey(storageKey: string): string | null {
+  const storage = getWebStorage();
+  if (!storage) return null;
+  try {
+    return storage.getItem(storageKey);
   } catch {
     return null;
   }
 }
 
 function writeWebStorageKey(storageKey: string, serialized: string): void {
-  const win = getWebWindow();
-  if (!win?.localStorage) return;
+  const storage = getWebStorage();
+  if (!storage) return;
   try {
-    win.localStorage.setItem(storageKey, serialized);
+    storage.setItem(storageKey, serialized);
   } catch {
   }
 }
@@ -451,22 +463,31 @@ export function showHoverPreview(
   };
 }
 
-export function readWebChatAnnotationsRaw(): string | null {
-  return readWebStorageKey(WEB_CHAT_ANNOTATIONS_STORAGE_KEY);
-}
-
-export function writeWebChatAnnotationsRaw(serialized: string | null): void {
-  const win = getWebWindow();
-  if (!win?.localStorage) return;
+function writeOrRemoveWebStorageKey(key: string, serialized: string | null): boolean {
+  const storage = getWebStorage();
+  if (!storage) return false;
   try {
-    if (serialized === null) {
-      win.localStorage.removeItem(WEB_CHAT_ANNOTATIONS_STORAGE_KEY);
-    } else {
-      win.localStorage.setItem(WEB_CHAT_ANNOTATIONS_STORAGE_KEY, serialized);
-    }
+    if (serialized === null) storage.removeItem(key);
+    else storage.setItem(key, serialized);
+    return true;
   } catch {
+    return false;
   }
 }
+
+export const webChatAnnotationStorageAdapter = {
+  readUnsynced: () => readWebStorageKey(WEB_UNSYNCED_ANNOTATIONS_STORAGE_KEY),
+  writeUnsynced: (serialized: string | null) =>
+    writeOrRemoveWebStorageKey(WEB_UNSYNCED_ANNOTATIONS_STORAGE_KEY, serialized),
+  readLegacyDrafts: () => readWebStorageKey(WEB_LEGACY_ANNOTATIONS_STORAGE_KEY),
+  writeLegacyDrafts: (serialized: string | null) =>
+    writeOrRemoveWebStorageKey(WEB_LEGACY_ANNOTATIONS_STORAGE_KEY, serialized),
+  subscribeUnsynced: (onChange: () => void) =>
+    registerWebStorageLifecycleListeners(WEB_UNSYNCED_ANNOTATIONS_STORAGE_KEY, {
+      onFlush: () => {},
+      onStorageChange: () => onChange(),
+    }),
+};
 
 export function isTouchPointerWeb(): boolean {
   const win = getWebWindow();
@@ -845,4 +866,147 @@ export function subscribeWebPointerDrag(listener: (dragging: boolean) => void): 
       tracker.detach = null;
     }
   };
+}
+
+const ANNOTATION_BAR_VISIBLE_ATTR = "data-ask-inbox-annotation-bar";
+const EMBEDDED_CHAT_STYLE_ID = "ask-inbox-embedded-chat-style";
+
+/** Dedicated height reserved below the embedded transcript so the bar never covers text or buttons. */
+export const EMBEDDED_ANNOTATION_BAR_HEIGHT_PX = 44;
+/** Left inset where an archived session shows no composer to line up with. */
+const FALLBACK_BAR_INSET_PX = 16;
+
+interface EmbeddedChatElement extends WebDomElementLike {
+  hasAttribute?(name: string): boolean;
+  getBoundingClientRect(): {
+    top: number;
+    left: number;
+    bottom: number;
+    width: number;
+    height: number;
+  };
+}
+
+interface EmbeddedChatWindow {
+  ResizeObserver?: new (callback: () => void) => {
+    observe(node: unknown): void;
+    disconnect(): void;
+  };
+  document?: {
+    getElementById(id: string): unknown;
+    createElement(tag: string): { id: string; textContent: string | null };
+    head: { appendChild(node: unknown): void };
+  };
+}
+
+export interface EmbeddedChatAnchor {
+  /** Distances from the pane's own edges to the composer's left and top edges. */
+  readonly left: number;
+  readonly bottom: number;
+  /** Width of the composer the bar lines up with. */
+  readonly width: number;
+}
+
+function ensureEmbeddedChatStyle(doc: NonNullable<EmbeddedChatWindow["document"]>): void {
+  if (doc.getElementById(EMBEDDED_CHAT_STYLE_ID)) return;
+  const style = doc.createElement("style");
+  style.id = EMBEDDED_CHAT_STYLE_ID;
+  style.textContent =
+    `[${ANNOTATION_BAR_VISIBLE_ATTR}] [data-chat-rail-lane="true"]:has([data-testid="message-input-root"])` +
+    `{margin-top:${EMBEDDED_ANNOTATION_BAR_HEIGHT_PX}px !important}` +
+    `[${ANNOTATION_BAR_VISIBLE_ATTR}]:not(:has([data-testid="message-input-root"])) [data-testid="agent-chat-scroll"]` +
+    `{height:calc(100% - ${EMBEDDED_ANNOTATION_BAR_HEIGHT_PX}px) !important}`;
+  doc.head.appendChild(style);
+}
+
+/**
+ * Paseo's embedded chat gives plugins no slot above its composer. While the bar is visible, the
+ * composer dock (queued messages + input) reserves a 44px band directly above itself via
+ * `margin-top`, shrinking the transcript and its scroll-to-bottom button cleanly above the bar.
+ */
+export function observeEmbeddedChatAnchor(
+  paneNode: unknown,
+  onChange: (anchor: EmbeddedChatAnchor | null) => void,
+): () => void {
+  const win = getWebWindow() as EmbeddedChatWindow | null;
+  const pane = paneNode as EmbeddedChatElement | null;
+  const find = (selector: string) =>
+    (pane?.querySelector?.(selector) ?? null) as EmbeddedChatElement | null;
+  const transcript = find('[data-testid="agent-chat-scroll"]');
+  if (!win?.ResizeObserver || !win.document || !pane || !transcript) {
+    onChange(null);
+    return () => {};
+  }
+  ensureEmbeddedChatStyle(win.document);
+  let observedDock: EmbeddedChatElement | null = null;
+  const measure = () => {
+    const paneRect = pane.getBoundingClientRect();
+    const transcriptRect = transcript.getBoundingClientRect();
+    if (paneRect.height === 0 || transcriptRect.height === 0) return;
+    const composer = find('[data-testid="message-input-root"]');
+    const dock = (composer?.closest?.('[data-chat-rail-lane="true"]') ??
+      composer) as EmbeddedChatElement | null;
+    if (dock && dock !== observedDock) {
+      observedDock = dock;
+      observer.observe(dock);
+    }
+    const composerRect = composer?.getBoundingClientRect();
+    const dockRect = dock?.getBoundingClientRect();
+    const bottom = dockRect ? Math.max(0, Math.round(paneRect.bottom - dockRect.top)) : 0;
+    onChange({
+      left: composerRect ? Math.max(0, composerRect.left - paneRect.left) : FALLBACK_BAR_INSET_PX,
+      bottom,
+      width: composerRect?.width ?? Math.max(0, paneRect.width - 2 * FALLBACK_BAR_INSET_PX),
+    });
+  };
+  const observer = new win.ResizeObserver(measure);
+  observer.observe(pane);
+  observer.observe(transcript);
+  const composerNode = find('[data-testid="message-input-root"]');
+  if (composerNode) observer.observe(composerNode);
+  measure();
+  return () => observer.disconnect();
+}
+
+export function setEmbeddedChatBarVisible(paneNode: unknown, visible: boolean): void {
+  if (Platform.OS !== "web") return;
+  const pane = paneNode as WebDomElementLike | null;
+  if (visible) pane?.setAttribute?.(ANNOTATION_BAR_VISIBLE_ATTR, "");
+  else pane?.removeAttribute?.(ANNOTATION_BAR_VISIBLE_ATTR);
+}
+
+interface FocusableInputElement extends WebDomElementLike {
+  value?: string;
+  focus?: () => void;
+  setSelectionRange?: (start: number, end: number) => void;
+}
+
+/** Focuses the textarea/input inside an embedded pane's composer without navigating tabs. */
+export function focusEmbeddedComposerInPane(paneNode: unknown): boolean {
+  if (Platform.OS !== "web") return false;
+  const pane = asDomElement(paneNode);
+  const root = pane?.querySelector?.('[data-testid="message-input-root"]') ?? pane;
+  const input = root?.querySelector?.("textarea, input") as FocusableInputElement | null;
+  if (!input?.focus) return false;
+  try {
+    input.focus();
+    const len = typeof input.value === "string" ? input.value.length : 0;
+    input.setSelectionRange?.(len, len);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Moves the text caret to the end of the first textarea/input inside a container on web. */
+export function placeWebCaretAtEnd(containerNode: unknown): void {
+  if (Platform.OS !== "web") return;
+  const root = asDomElement(containerNode);
+  const input = root?.querySelector?.("textarea, input") as FocusableInputElement | null;
+  if (!input?.setSelectionRange) return;
+  try {
+    const len = typeof input.value === "string" ? input.value.length : 0;
+    input.setSelectionRange(len, len);
+  } catch {
+  }
 }

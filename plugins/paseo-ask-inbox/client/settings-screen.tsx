@@ -174,7 +174,7 @@ function ReadyAskInboxSettings({
         <SettingsCard>
           <SettingsSwitch
             label="启用对话内按段批注"
-            hint="在已完成的助手回复中按段落直接批注（桌面端悬停，移动端左滑；代码块与宽表格用右上角角标）。关闭后立即恢复 Paseo 原生消息渲染并清空未发批注。"
+            hint="在已完成的助手回复中按段落直接批注（桌面端悬停，移动端左滑；代码块与宽表格用右上角角标）。批注保存在会话所在主机，换设备也能看到。关闭后恢复 Paseo 原生消息渲染，已有批注会保留，重新开启即恢复显示。"
             value={inlineChatAnnotations}
             disabled={settings.saving}
             onValueChange={(nextValue) => void handleToggleInlineAnnotations(nextValue)}

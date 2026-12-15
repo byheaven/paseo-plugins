@@ -1,4 +1,5 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import { ServerAnnotationStore } from "./server/annotation-store";
 import { createAskUserAsyncTool } from "./server/ask-tool";
 import {
   actOnAskCard,
@@ -21,6 +22,7 @@ import {
   FAILURE_SETTLE_DELAY_MS,
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
+import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
 import { isHiddenHelperAgent } from "./shared/project-classifier";
 import {
   askInboxSettings,
@@ -30,6 +32,8 @@ import {
 } from "./shared/settings";
 import {
   actOnAskCardRpc,
+  annotationSessionEventsSub,
+  applyAnnotationOpsRpc,
   deleteDraftRpc,
   draftEventsSub,
   handoffErroredAgentRpc,
@@ -47,6 +51,13 @@ import {
 
 const RESTORE_COOLDOWN_MS = 30_000;
 
+function untilAborted(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) resolve();
+    else signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
 export default function contribute(server: PluginServerContext) {
   const settings =
     typeof server.registerSettings === "function"
@@ -60,6 +71,16 @@ export default function contribute(server: PluginServerContext) {
   const inboxIndexer = new InboxIndexer({ getConfig });
   const draftStore = new ServerDraftStore();
   const historyStore = new ServerHistoryStore({ getConfig });
+  let hostServerId: string | undefined;
+  const resolveHostServerId = async (paseo: PluginHandlerContext["paseo"]) => {
+    if (hostServerId) return hostServerId;
+    const listed = await paseo.hosts.list().catch(() => null);
+    if (listed?.self?.serverId) hostServerId = listed.self.serverId;
+    return hostServerId;
+  };
+  const annotationStore = new ServerAnnotationStore({
+    getServerId: () => hostServerId,
+  });
   const pendingFailureTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let disposed = false;
 
@@ -94,6 +115,7 @@ export default function contribute(server: PluginServerContext) {
     : () => {};
 
   const stopDraftReconcile = inboxIndexer.subscribe((snapshot) => {
+    if (snapshot.serverId) hostServerId = snapshot.serverId;
     const activeFingerprints = new Set(snapshot.items.map((item) => item.fingerprint));
     void draftStore.reconcileWithActiveFingerprints(activeFingerprints, snapshot.serverId);
   });
@@ -177,13 +199,7 @@ export default function contribute(server: PluginServerContext) {
         void push(snapshot);
       }
     });
-    await new Promise<void>((resolve) => {
-      if (signal.aborted) {
-        resolve();
-        return;
-      }
-      signal.addEventListener("abort", () => resolve(), { once: true });
-    });
+    await untilAborted(signal);
     unsubscribe();
   });
   server.handle(actOnAskCardRpc, async (input, { paseo }) => {
@@ -222,14 +238,33 @@ export default function contribute(server: PluginServerContext) {
         void push(snapshot);
       }
     });
-    await new Promise<void>((resolve) => {
-      if (signal.aborted) {
-        resolve();
-        return;
-      }
-      signal.addEventListener("abort", () => resolve(), { once: true });
-    });
+    await untilAborted(signal);
     unsubscribe();
+  });
+  server.handle(applyAnnotationOpsRpc, async ({ agentId, upserts, deletes }, { paseo }) => {
+    await resolveHostServerId(paseo);
+    return annotationStore.apply(agentId, { upserts, deletes });
+  });
+  server.handle(annotationSessionEventsSub, async ({ agentId }, { paseo, push, signal }) => {
+    await resolveHostServerId(paseo);
+    // Subscribe before reading so a note saved in between arrives after the snapshot, not never.
+    const queued: AnnotationSessionEvent[] = [];
+    let ready = false;
+    const unsubscribe = annotationStore.subscribe(agentId, (event) => {
+      if (ready) void push(event);
+      else queued.push(event);
+    });
+    try {
+      await push(await annotationStore.snapshot(agentId));
+      while (queued.length > 0) {
+        const next = queued.shift()!;
+        await push(next);
+      }
+      ready = true;
+      await untilAborted(signal);
+    } finally {
+      unsubscribe();
+    }
   });
   server.handle(handoffErroredAgentRpc, async (input, { paseo }) => {
     cancelPendingFailureSettle(input.agentId);

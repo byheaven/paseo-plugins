@@ -1,15 +1,11 @@
 import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { registerChatAnnotationPills } from "./client/chat-annotation-pills";
+import { registerAnnotationSurfaces } from "./client/annotation-surfaces";
 import {
   attachChatAnnotationStorage,
   registerInlineChatAnnotationsController,
   syncInlineChatAnnotationsEnabled,
 } from "./client/chat-annotation-store";
-import {
-  readWebChatAnnotationsRaw,
-  writeWebChatAnnotationsRaw,
-} from "./client/web";
 import {
   ChatAnnotatableMessage,
   createChatMessageTransformer,
@@ -25,6 +21,7 @@ import {
 import { connectInboxHostRpc } from "./client/rpc-bridge";
 import { createAskInboxSettings } from "./client/settings-screen";
 import { AskInboxSidebarItem } from "./client/sidebar-item";
+import { webChatAnnotationStorageAdapter } from "./client/web";
 import {
   ASK_CARD_TIMELINE_KIND,
   ASK_CARD_TIMELINE_VERSION,
@@ -40,10 +37,7 @@ import { ASK_INBOX_SCREEN_ID } from "./shared/types";
 import { ASK_INBOX_SIDEBAR_VIEW_ID } from "./shared/workspace-sidebar-groups";
 
 export default function contribute(client: PluginClientContext) {
-  attachChatAnnotationStorage({
-    readRaw: readWebChatAnnotationsRaw,
-    writeRaw: writeWebChatAnnotationsRaw,
-  });
+  attachChatAnnotationStorage(webChatAnnotationStorageAdapter);
   const disconnectRpc = connectInboxHostRpc(client);
 
   const removeScreen = client.addScreen({
@@ -203,7 +197,7 @@ export default function contribute(client: PluginClientContext) {
   let userToggledInSession = false;
   let resolvedHostId: string | null = null;
   let removeChatTransformer: (() => void) | null = null;
-  let removeChatPills: (() => void) | null = null;
+  let removeAnnotationSurfaces: (() => void) | null = null;
   let unregisterHostController: (() => void) | null = null;
 
   const applyInlineAnnotationsRegistration = (enabled: boolean) => {
@@ -212,14 +206,14 @@ export default function contribute(client: PluginClientContext) {
       if (!removeChatTransformer && typeof client.addTimelineTransformer === "function") {
         removeChatTransformer = client.addTimelineTransformer(createChatMessageTransformer());
       }
-      if (!removeChatPills) {
-        removeChatPills = registerChatAnnotationPills(client);
+      if (!removeAnnotationSurfaces) {
+        removeAnnotationSurfaces = registerAnnotationSurfaces(client);
       }
     } else {
       removeChatTransformer?.();
       removeChatTransformer = null;
-      removeChatPills?.();
-      removeChatPills = null;
+      removeAnnotationSurfaces?.();
+      removeAnnotationSurfaces = null;
     }
   };
 
@@ -275,8 +269,8 @@ export default function contribute(client: PluginClientContext) {
     unregisterHostController = null;
     removeChatTransformer?.();
     removeChatTransformer = null;
-    removeChatPills?.();
-    removeChatPills = null;
+    removeAnnotationSurfaces?.();
+    removeAnnotationSurfaces = null;
     removeChatAnnotationRenderer();
     disconnectRpc();
     removeNotificationOpen();

@@ -6,7 +6,7 @@ import {
   type PluginTimelineTransformerContribution,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Platform,
   Pressable,
@@ -16,30 +16,38 @@ import {
   type TextInputProps,
 } from "react-native";
 import {
+  ANNOTATION_NOTE_MAX_LENGTH,
+  isSentAnnotation,
+  placeAnnotationsOnBlocks,
+  type ChatAnnotationEntry,
+} from "../shared/chat-annotation-record";
+import {
+  annotationMatchesMessage,
+  buildChatMessageKey,
   CHAT_ANNOTATION_TRANSFORMER_ID,
   formatBareQuote,
-  formatSingleAnnotation,
   parseChatBlocks,
   transformAssistantMessageForAnnotations,
-  type ChatAnnotationEntry,
   type ChatAnnotationTimelineData,
   type ChatBlock,
 } from "../shared/chat-annotations";
+import { formatContextualTimestamp } from "../shared/time-buckets";
+import { useSendAnnotations } from "./annotation-bar";
 import {
+  cancelAnnotationEditor,
   closeAnnotationEditor,
   editExistingAnnotation,
-  getEditingAnnotationId,
   insertFormattedTextIntoComposer,
-  listBlockAnnotations,
   openBlockAnnotationEditor,
-  removeAnnotation,
-  sendAnnotationsWithComposerMerge,
+  removeAnnotations,
   switchAnnotationToFullBlock,
   updateAnnotationNote,
-  useChatAnnotationStoreVersion,
+  useAnnotationSession,
   useInlineChatAnnotationsEnabled,
 } from "./chat-annotation-store";
 import { SwipeableProseBlock } from "./chat-annotation-swipe";
+import { useEmbeddedChatSlot } from "./embedded-chat-slot";
+import { resolveLiveComposerOnHost } from "./rpc-bridge";
 import { typeScale } from "./theme";
 import {
   attachPreserveSelectionMouseDown,
@@ -48,6 +56,7 @@ import {
   isWebPointerDragging,
   markAnnotationChromeElement,
   measureHorizontalGutters,
+  placeWebCaretAtEnd,
   readWebSelectionForBlock,
   subscribeWebPointerDrag,
 } from "./web";
@@ -75,28 +84,42 @@ function compactQuotePreview(text: string, maxLen = 76): string {
 }
 
 function InlineAnnotationEditor({
+  serverId,
+  agentId,
   entry,
   theme,
   compact,
+  canSend,
   hasComposerText,
-  onSendSingle,
+  sending,
+  onSend,
   onInsertBareQuote,
 }: {
+  serverId: string;
+  agentId: string;
   entry: ChatAnnotationEntry;
   theme: PluginTheme;
   compact: boolean;
+  canSend: boolean;
   hasComposerText: boolean;
-  onSendSingle: (entry: ChatAnnotationEntry) => Promise<void>;
+  sending: boolean;
+  onSend: (entries: readonly ChatAnnotationEntry[]) => Promise<boolean>;
   onInsertBareQuote: (entry: ChatAnnotationEntry) => Promise<void>;
 }) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
   const chromeRef = useRef<View>(null);
-  const [busy, setBusy] = useState<"quote" | "send" | null>(null);
+  const initialNoteLen = useRef(entry.note.length);
+  const [quoting, setQuoting] = useState(false);
+  const busy = quoting || sending;
   const hasNote = entry.note.trim().length > 0;
 
   useEffect(() => {
     markAnnotationChromeElement(chromeRef.current);
+    if (initialNoteLen.current > 0) {
+      const timer = setTimeout(() => placeWebCaretAtEnd(chromeRef.current), 0);
+      return () => clearTimeout(timer);
+    }
   }, []);
 
   const handleKeyPress: TextInputProps["onKeyPress"] = (event) => {
@@ -104,22 +127,21 @@ function InlineAnnotationEditor({
     if (key.isComposing || key.keyCode === 229) return;
     if (key.key === "Escape") {
       event.preventDefault();
-      closeAnnotationEditor(entry.serverId, entry.agentId, entry.id);
+      cancelAnnotationEditor(serverId, agentId, entry.id);
       return;
     }
     if (key.key === "Enter" && (key.metaKey || key.ctrlKey)) {
       event.preventDefault();
-      closeAnnotationEditor(entry.serverId, entry.agentId, entry.id);
+      closeAnnotationEditor(serverId, agentId, entry.id);
     }
   };
 
-  const runAction = async (kind: "quote" | "send", fn: () => Promise<void>) => {
-    if (busy !== null) return;
-    setBusy(kind);
+  const insertBareQuote = async () => {
+    setQuoting(true);
     try {
-      await fn();
+      await onInsertBareQuote(entry);
     } finally {
-      setBusy(null);
+      setQuoting(false);
     }
   };
 
@@ -161,7 +183,7 @@ function InlineAnnotationEditor({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="改为引用整段"
-            onPress={() => switchAnnotationToFullBlock(entry.serverId, entry.agentId, entry.id)}
+            onPress={() => switchAnnotationToFullBlock(serverId, agentId, entry.id)}
             style={({ pressed }) => ({
               paddingHorizontal: 6,
               paddingVertical: 2,
@@ -186,13 +208,14 @@ function InlineAnnotationEditor({
       <TextInput
         accessibilityLabel="段落批注内容"
         value={entry.note}
-        onChangeText={(text) => updateAnnotationNote(entry.serverId, entry.agentId, entry.id, text)}
+        onChangeText={(text) => updateAnnotationNote(serverId, agentId, entry.id, text)}
         onKeyPress={Platform.OS === "web" ? handleKeyPress : undefined}
         placeholder="对这段写下批注、追问或行动要求…"
         placeholderTextColor={colors.foregroundMuted}
+        maxLength={ANNOTATION_NOTE_MAX_LENGTH}
         multiline
         autoFocus
-        editable={busy === null}
+        editable={!busy}
         style={{
           minHeight: 56,
           maxHeight: 160,
@@ -220,15 +243,15 @@ function InlineAnnotationEditor({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={hasNote ? "移除此条批注" : "取消批注"}
-          disabled={busy !== null}
-          onPress={() => removeAnnotation(entry.serverId, entry.agentId, entry.id)}
+          disabled={busy}
+          onPress={() => removeAnnotations(serverId, agentId, [entry.id])}
           style={({ pressed }) => ({
             minHeight: 30,
             paddingHorizontal: 8,
             borderRadius: 6,
             justifyContent: "center",
             backgroundColor: pressed ? colors.surface2 : "transparent",
-            opacity: busy !== null ? 0.5 : 1,
+            opacity: busy ? 0.5 : 1,
           })}
         >
           <Text
@@ -252,8 +275,8 @@ function InlineAnnotationEditor({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="完成编辑并保留批注卡片"
-                disabled={busy !== null}
-                onPress={() => closeAnnotationEditor(entry.serverId, entry.agentId, entry.id)}
+                disabled={busy}
+                onPress={() => closeAnnotationEditor(serverId, agentId, entry.id)}
                 style={({ pressed }) => ({
                   minHeight: 30,
                   paddingHorizontal: 10,
@@ -262,7 +285,7 @@ function InlineAnnotationEditor({
                   borderColor: colors.border,
                   backgroundColor: pressed ? colors.surface2 : colors.surface0,
                   justifyContent: "center",
-                  opacity: busy !== null ? 0.5 : 1,
+                  opacity: busy ? 0.5 : 1,
                 })}
               >
                 <Text
@@ -273,43 +296,45 @@ function InlineAnnotationEditor({
                 </Text>
               </Pressable>
 
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={
-                  hasComposerText ? "直接发送此条批注（将合并输入框文字）" : "直接发送此条批注"
-                }
-                disabled={busy !== null}
-                onPress={() => void runAction("send", () => onSendSingle(entry))}
-                style={({ pressed }) => ({
-                  minHeight: 30,
-                  paddingHorizontal: 11,
-                  borderRadius: 6,
-                  backgroundColor: colors.accent,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  opacity: busy !== null ? 0.55 : pressed ? 0.85 : 1,
-                })}
-              >
-                <Icon name="Send" size={12} color={colors.accentForeground} />
-                <Text
-                  selectable={false}
-                  style={{
-                    color: colors.accentForeground,
-                    fontSize: type.caption,
-                    fontWeight: "600",
-                  }}
+              {canSend ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    hasComposerText ? "直接发送此条批注（将合并输入框文字）" : "直接发送此条批注"
+                  }
+                  disabled={busy}
+                  onPress={() => void onSend([entry])}
+                  style={({ pressed }) => ({
+                    minHeight: 30,
+                    paddingHorizontal: 11,
+                    borderRadius: 6,
+                    backgroundColor: colors.accent,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    opacity: busy ? 0.55 : pressed ? 0.85 : 1,
+                  })}
                 >
-                  {busy === "send" ? "发送中…" : "直接发送"}
-                </Text>
-              </Pressable>
+                  <Icon name="Send" size={12} color={colors.accentForeground} />
+                  <Text
+                    selectable={false}
+                    style={{
+                      color: colors.accentForeground,
+                      fontSize: type.caption,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {sending ? "发送中…" : "直接发送"}
+                  </Text>
+                </Pressable>
+              ) : null}
             </>
           ) : (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="仅引用该内容到输入框"
-              disabled={busy !== null}
-              onPress={() => void runAction("quote", () => onInsertBareQuote(entry))}
+              disabled={busy}
+              onPress={() => void insertBareQuote()}
               style={({ pressed }) => ({
                 minHeight: 30,
                 paddingHorizontal: 10,
@@ -320,7 +345,7 @@ function InlineAnnotationEditor({
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 4,
-                opacity: busy !== null ? 0.5 : 1,
+                opacity: busy ? 0.5 : 1,
               })}
             >
               <Icon name="Quote" size={12} color={colors.foregroundMuted} />
@@ -339,10 +364,14 @@ function InlineAnnotationEditor({
 }
 
 function SavedAnnotationCard({
+  serverId,
+  agentId,
   entry,
   theme,
   compact,
 }: {
+  serverId: string;
+  agentId: string;
   entry: ChatAnnotationEntry;
   theme: PluginTheme;
   compact: boolean;
@@ -369,7 +398,7 @@ function SavedAnnotationCard({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel="点击编辑此条批注"
-        onPress={() => editExistingAnnotation(entry.serverId, entry.agentId, entry.id)}
+        onPress={() => editExistingAnnotation(serverId, agentId, entry.id)}
         style={({ pressed }) => ({
           paddingHorizontal: 12,
           paddingVertical: 8,
@@ -418,7 +447,7 @@ function SavedAnnotationCard({
               hitSlop={6}
               onPress={(event) => {
                 event.stopPropagation();
-                editExistingAnnotation(entry.serverId, entry.agentId, entry.id);
+                editExistingAnnotation(serverId, agentId, entry.id);
               }}
               style={({ pressed }) => ({
                 paddingHorizontal: 6,
@@ -441,7 +470,7 @@ function SavedAnnotationCard({
               hitSlop={6}
               onPress={(event) => {
                 event.stopPropagation();
-                removeAnnotation(entry.serverId, entry.agentId, entry.id);
+                removeAnnotations(serverId, agentId, [entry.id]);
               }}
               style={({ pressed }) => ({
                 paddingHorizontal: 6,
@@ -470,6 +499,104 @@ function SavedAnnotationCard({
           {entry.note}
         </Text>
       </Pressable>
+    </View>
+  );
+}
+
+function SentAnnotationRow({
+  serverId,
+  agentId,
+  blockQuoteText,
+  entry,
+  theme,
+  compact,
+}: {
+  serverId: string;
+  agentId: string;
+  blockQuoteText: string;
+  entry: ChatAnnotationEntry & { readonly sentAt: number };
+  theme: PluginTheme;
+  compact: boolean;
+}) {
+  const colors = theme.colors;
+  const type = typeScale(theme, compact);
+  const chromeRef = useRef<View>(null);
+  const [expanded, setExpanded] = useState(false);
+  const mutedCaption = { color: colors.foregroundMuted, fontSize: type.caption } as const;
+  const showQuoteOnExpand =
+    entry.quoteText.trim().length > 0 &&
+    (entry.isPartialQuote || entry.quoteText.trim() !== blockQuoteText.trim());
+
+  useEffect(() => {
+    markAnnotationChromeElement(chromeRef.current);
+  }, []);
+
+  return (
+    <View ref={chromeRef} testID="chat-block-sent-annotation" style={{ width: "100%", minWidth: 0 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`已发送批注：${entry.note}`}
+        accessibilityState={{ expanded }}
+        hitSlop={{ top: 6, bottom: 6 }}
+        onPress={() => setExpanded((value) => !value)}
+        style={({ pressed }) => ({
+          maxWidth: "100%",
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingVertical: 3,
+          opacity: pressed ? 0.7 : 1,
+        })}
+      >
+        <Text
+          numberOfLines={1}
+          selectable={false}
+          style={[mutedCaption, { flexShrink: 1, minWidth: 0 }]}
+        >
+          {expanded
+            ? `已发送 · ${formatContextualTimestamp(entry.sentAt, Date.now())}`
+            : `已发送 · ${entry.note.replace(/\s+/g, " ").trim()}`}
+        </Text>
+        <View style={{ flexShrink: 0 }}>
+          <Icon
+            name={expanded ? "ChevronUp" : "ChevronDown"}
+            size={12}
+            color={colors.foregroundMuted}
+          />
+        </View>
+      </Pressable>
+
+      {expanded ? (
+        <View style={{ gap: 4, paddingBottom: 4 }}>
+          {showQuoteOnExpand ? (
+            <Text style={mutedCaption}>「{entry.quoteText}」</Text>
+          ) : null}
+          <Text
+            style={{
+              color: colors.foreground,
+              fontSize: type.sm,
+              lineHeight: type.lineHeight(type.sm, 1.45),
+            }}
+          >
+            {entry.note}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="移除这条批注记录"
+            hitSlop={8}
+            onPress={() => removeAnnotations(serverId, agentId, [entry.id])}
+            style={({ pressed }) => ({
+              alignSelf: "flex-start",
+              paddingVertical: 2,
+              opacity: pressed ? 0.6 : 1,
+            })}
+          >
+            <Text selectable={false} style={mutedCaption}>
+              移除记录
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -628,7 +755,7 @@ function MobileCornerBadge({
   );
 }
 
-function AnnotatableBlockRow({
+const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
   block,
   prevBlock,
   serverId,
@@ -636,14 +763,18 @@ function AnnotatableBlockRow({
   messageKey,
   messageOrder,
   messageNodeRef,
+  annotations,
+  editingId,
+  sending,
   theme,
   compact,
   isPointerDragging,
   useTouchInteractions,
   showTouchAction,
   setTouchBlock,
+  canSend,
   hasComposerText,
-  onSendSingle,
+  onSend,
   onInsertBareQuote,
 }: {
   block: ChatBlock;
@@ -653,17 +784,20 @@ function AnnotatableBlockRow({
   messageKey: string;
   messageOrder: number;
   messageNodeRef: { readonly current: View | null };
+  annotations: readonly ChatAnnotationEntry[];
+  editingId: string | null;
+  sending: boolean;
   theme: PluginTheme;
   compact: boolean;
   isPointerDragging: boolean;
   useTouchInteractions: boolean;
   showTouchAction: boolean;
   setTouchBlock: (id: string | null) => void;
+  canSend: boolean;
   hasComposerText: boolean;
-  onSendSingle: (entry: ChatAnnotationEntry) => Promise<void>;
+  onSend: (entries: readonly ChatAnnotationEntry[]) => Promise<boolean>;
   onInsertBareQuote: (entry: ChatAnnotationEntry) => Promise<void>;
 }) {
-  useChatAnnotationStoreVersion();
   const colors = theme.colors;
   const blockRef = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
@@ -672,11 +806,12 @@ function AnnotatableBlockRow({
     right: 0,
   });
 
-  const editingId = getEditingAnnotationId(serverId, agentId);
-  const blockAnnotations = listBlockAnnotations(serverId, agentId, messageKey, block.id);
-  const hasSavedNote = blockAnnotations.some((entry) => entry.note.trim().length > 0);
-  const isEditingBlock = blockAnnotations.some((entry) => entry.id === editingId);
-  const highlighted = hasSavedNote || isEditingBlock;
+  const drafts = annotations.filter((entry) => !isSentAnnotation(entry));
+  const sentAnnotations = annotations.filter(isSentAnnotation);
+  const hasDraftNote = drafts.some((entry) => entry.note.trim().length > 0);
+  const isEditingBlock = drafts.some((entry) => entry.id === editingId);
+  const highlighted = hasDraftNote || isEditingBlock;
+  const onlySent = sentAnnotations.length > 0 && !highlighted;
 
   const refreshGutters = useCallback(() => {
     if (Platform.OS !== "web") return;
@@ -751,17 +886,17 @@ function AnnotatableBlockRow({
 
   const canFloatInRightGutter = Platform.OS === "web" && !compact && gutterSpace.right >= 72;
   const canOutdentHighlight = Platform.OS === "web" && !compact && gutterSpace.left >= 18;
-  // Already-annotated blocks expose 编辑/删除 directly on the inline card below; hide the hover
-  // trigger once saved so there is no ambiguity about duplicating an existing note.
+  // A draft exposes 编辑/删除 on its own card below; hide the hover trigger so there is no
+  // ambiguity about duplicating it. A paragraph whose notes are all sent can take a new one.
   const showDesktopHoverButton =
     Platform.OS === "web" &&
     !useTouchInteractions &&
     hovered &&
     !isPointerDragging &&
     !isEditingBlock &&
-    !hasSavedNote;
+    !hasDraftNote;
   const showTouchCornerBadge =
-    useTouchInteractions && !block.swipeable && !isEditingBlock && !hasSavedNote;
+    useTouchInteractions && !block.swipeable && !isEditingBlock && !hasDraftNote;
 
   const blockInner = (
     <View
@@ -779,7 +914,8 @@ function AnnotatableBlockRow({
         marginRight: highlighted && canOutdentHighlight ? -9 : 0,
         paddingLeft: highlighted ? 13 : 0,
         paddingRight: highlighted ? 8 : 0,
-        paddingVertical: highlighted ? 6 : 0,
+        paddingTop: highlighted ? 6 : 0,
+        paddingBottom: highlighted || onlySent ? 6 : 0,
         gap: highlighted ? 8 : 0,
       }}
     >
@@ -796,9 +932,24 @@ function AnnotatableBlockRow({
           }}
         />
       ) : null}
+      {onlySent ? (
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: -10,
+            top: 2,
+            bottom: 2,
+            width: 2,
+            borderRadius: 1,
+            backgroundColor: colors.foregroundMuted,
+            opacity: 0.45,
+          }}
+        />
+      ) : null}
       {showTouchCornerBadge ? (
         <MobileCornerBadge
-          hasAnnotations={hasSavedNote}
+          hasAnnotations={hasDraftNote}
           isCodeBlock={block.kind === "code"}
           theme={theme}
           onPress={openEditorForBlock}
@@ -808,7 +959,7 @@ function AnnotatableBlockRow({
       <View style={{ width: "100%", minWidth: 0 }}>
         {useTouchInteractions && block.swipeable && !isEditingBlock ? (
           <SwipeableProseBlock
-            hasAnnotations={hasSavedNote}
+            hasAnnotations={hasDraftNote}
             theme={theme}
             compact={compact}
             showAction={showTouchAction}
@@ -824,7 +975,7 @@ function AnnotatableBlockRow({
 
       {showDesktopHoverButton ? (
         <DesktopHoverTrigger
-          hasAnnotations={hasSavedNote}
+          hasAnnotations={hasDraftNote}
           inRightGutter={canFloatInRightGutter}
           elevatedTopEdge={block.kind === "code" || block.kind === "table"}
           theme={theme}
@@ -833,20 +984,37 @@ function AnnotatableBlockRow({
         />
       ) : null}
 
-      {blockAnnotations.map((entry) =>
+      {sentAnnotations.map((entry) => (
+        <SentAnnotationRow
+          key={entry.id}
+          serverId={serverId}
+          agentId={agentId}
+          blockQuoteText={block.quoteText}
+          entry={entry}
+          theme={theme}
+          compact={compact}
+        />
+      ))}
+      {drafts.map((entry) =>
         entry.id === editingId ? (
           <InlineAnnotationEditor
             key={entry.id}
+            serverId={serverId}
+            agentId={agentId}
             entry={entry}
             theme={theme}
             compact={compact}
+            canSend={canSend}
             hasComposerText={hasComposerText}
-            onSendSingle={onSendSingle}
+            sending={sending}
+            onSend={onSend}
             onInsertBareQuote={onInsertBareQuote}
           />
         ) : (
           <SavedAnnotationCard
             key={entry.id}
+            serverId={serverId}
+            agentId={agentId}
             entry={entry}
             theme={theme}
             compact={compact}
@@ -856,12 +1024,10 @@ function AnnotatableBlockRow({
     </View>
   );
 
-  return (
-    <View style={{ marginTop: spacingTop }}>
-      {blockInner}
-    </View>
-  );
-}
+  return <View style={{ marginTop: spacingTop }}>{blockInner}</View>;
+});
+
+const NO_ANNOTATIONS: readonly ChatAnnotationEntry[] = [];
 
 export function ChatAnnotatableMessage({
   agentId,
@@ -872,11 +1038,27 @@ export function ChatAnnotatableMessage({
   layout,
 }: PluginTimelineItemProps<ChatAnnotationTimelineData>) {
   const enabled = useInlineChatAnnotationsEnabled(host.id);
+  const session = useAnnotationSession(host.id, agentId);
   const composers = useComposers({ agentId });
+  const embeddedSlot = useEmbeddedChatSlot();
   const composersRef = useRef(composers);
   composersRef.current = composers;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const getComposer = useCallback(
+    () =>
+      resolveLiveComposerOnHost(host.id, agentId) ??
+      (mountedRef.current ? composersRef.current[0] : undefined),
+    [agentId, host.id],
+  );
+  const canSend = composers.length > 0;
   const hasComposerText = (composers[0]?.prompt.trim().length ?? 0) > 0;
-  const paseo = usePaseo();
+  const send = useSendAnnotations(host.id, agentId, { paseo: usePaseo(), getComposer });
   const toast = useToast();
   const messageRef = useRef<View>(null);
   const [touchBlock, setTouchBlock] = useState<string | null>(null);
@@ -895,9 +1077,19 @@ export function ChatAnnotatableMessage({
 
   const blocks = useMemo(() => parseChatBlocks(item.data.text), [item.data.text]);
   const messageOrder = timestamp.getTime();
-  const messageKey = item.data.messageId
-    ? `msg:${item.data.messageId}`
-    : `msg:${messageOrder}:${item.data.contentHash}`;
+  const messageKey = buildChatMessageKey(item.data, messageOrder);
+  const editingId = session.editing?.id ?? null;
+  const annotationsByBlock = useMemo(() => {
+    const { sent, pending, editing } = session;
+    const entries = [...sent, ...pending];
+    if (editing && !pending.includes(editing)) entries.push(editing);
+    return placeAnnotationsOnBlocks(
+      blocks,
+      entries.filter((entry) =>
+        annotationMatchesMessage(entry, messageKey, item.data.contentHash, messageOrder),
+      ),
+    );
+  }, [blocks, item.data.contentHash, messageKey, messageOrder, session]);
 
   const useTouchInteractions =
     layout.platform !== "web" || (layout.compact && isTouchPointerWeb());
@@ -906,46 +1098,32 @@ export function ChatAnnotatableMessage({
     async (entry: ChatAnnotationEntry) => {
       const formatted = formatBareQuote(entry.quoteText);
       if (!formatted) return;
-      const composer = composersRef.current[0];
+      const composer = getComposer();
       if (composer) {
-        await insertFormattedTextIntoComposer(composer, formatted, { trailingBlankLine: true });
-        removeAnnotation(entry.serverId, entry.agentId, entry.id);
+        if (embeddedSlot) {
+          // Never call composer.focus() inside an embedded chat: Paseo routes focus() to the
+          // standalone workspace tab, kicking the user out of Inbox.
+          await insertFormattedTextIntoComposer(composer, formatted, {
+            trailingBlankLine: true,
+            focus: false,
+          });
+          embeddedSlot.focusComposer?.();
+        } else {
+          await insertFormattedTextIntoComposer(composer, formatted, { trailingBlankLine: true });
+        }
+        removeAnnotations(host.id, agentId, [entry.id]);
         toast.show("已插入引用到输入框", { variant: "success" });
         return;
       }
       try {
         await copyText(formatted);
-        removeAnnotation(entry.serverId, entry.agentId, entry.id);
+        removeAnnotations(host.id, agentId, [entry.id]);
         toast.show("未找到当前输入框，已复制引用到剪贴板", { variant: "info" });
       } catch {
         toast.error("无法插入引用，请重试");
       }
     },
-    [toast],
-  );
-
-  const handleSendSingle = useCallback(
-    async (entry: ChatAnnotationEntry) => {
-      const formatted = formatSingleAnnotation(entry.quoteText, entry.note);
-      if (!formatted) return;
-      try {
-        const { mergedComposer } = await sendAnnotationsWithComposerMerge({
-          paseo,
-          agentId: entry.agentId,
-          formattedAnnotations: formatted,
-          composer: composersRef.current[0],
-          getLatestComposer: () => composersRef.current[0],
-          onSent: () => removeAnnotation(entry.serverId, entry.agentId, entry.id),
-        });
-        toast.show(
-          mergedComposer ? "已合并输入框内容并发送批注" : "已发送批注",
-          { variant: "success" },
-        );
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "发送批注失败");
-      }
-    },
-    [paseo, toast],
+    [agentId, embeddedSlot, getComposer, host.id, toast],
   );
 
   if (!enabled || blocks.length === 0) {
@@ -974,14 +1152,18 @@ export function ChatAnnotatableMessage({
           messageKey={messageKey}
           messageOrder={messageOrder}
           messageNodeRef={messageRef}
+          annotations={annotationsByBlock.get(block.id) ?? NO_ANNOTATIONS}
+          editingId={editingId}
+          sending={session.sending}
           theme={theme}
           compact={layout.compact}
           isPointerDragging={isPointerDragging}
           useTouchInteractions={useTouchInteractions}
           showTouchAction={touchBlock === block.id}
           setTouchBlock={setTouchBlock}
+          canSend={canSend}
           hasComposerText={hasComposerText}
-          onSendSingle={handleSendSingle}
+          onSend={send}
           onInsertBareQuote={handleInsertBareQuote}
         />
       ))}

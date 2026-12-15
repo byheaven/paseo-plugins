@@ -1092,7 +1092,9 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
             </View>
           ) : null}
 
-          {viewMode === "pending" && inbox.items.length > 0 ? (
+          {viewMode === "pending" &&
+          inbox.items.length > 0 &&
+          !(layout.compact && effectivePaneMode === "chat") ? (
             <View
               style={{
                 flexDirection: "row",
