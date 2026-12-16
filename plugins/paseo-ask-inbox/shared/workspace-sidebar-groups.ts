@@ -80,7 +80,15 @@ export interface WorkspaceVisibilityInput {
   readonly archivingAt?: string | null;
 }
 
+export interface HostWorkspaceActivity {
+  readonly generatedAtMs: number;
+  readonly byWorkspace: Readonly<Record<string, number>>;
+}
+
+export type WorkspaceActivityByHost = ReadonlyMap<string, HostWorkspaceActivity>;
+
 export interface WorkspaceSortInput {
+  readonly hostId?: string;
   readonly id: string;
   readonly name: string;
   readonly title?: string | null;
@@ -88,9 +96,6 @@ export interface WorkspaceSortInput {
   readonly statusEnteredAt?: string | null;
   readonly lastPromptAt?: string | null;
   readonly createdAt?: string | null;
-}
-
-export interface WorkspaceGroupingInput extends WorkspaceSortInput {
   readonly indicator?: string | null;
   readonly status?: string | null;
 }
@@ -135,10 +140,22 @@ function parseIsoTimestamp(value: string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export function workspaceActivityTimestamp(workspace: WorkspaceSortInput): number {
+export function workspaceActivityTimestamp(
+  workspace: WorkspaceSortInput,
+  activity?: WorkspaceActivityByHost,
+): number {
+  const host = activity?.get(workspace.hostId ?? "");
+  const timeline = host?.byWorkspace[workspace.id] ?? 0;
+  const prompt = parseIsoTimestamp(workspace.lastPromptAt);
+  const status = workspace.indicator || workspace.status;
+  // Only active work and pending input have a status clock unaffected by a read.
+  const live = status === "running" || status === "needs_input";
+  // The native prompt can include maintenance turns or a tab that has since been archived.
+  if (!live && timeline > 0 && host && prompt <= host.generatedAtMs) return timeline;
   return Math.max(
-    parseIsoTimestamp(workspace.statusEnteredAt),
-    parseIsoTimestamp(workspace.lastPromptAt),
+    live ? parseIsoTimestamp(workspace.statusEnteredAt) : 0,
+    timeline,
+    prompt,
     parseIsoTimestamp(workspace.createdAt),
   );
 }
@@ -146,32 +163,38 @@ export function workspaceActivityTimestamp(workspace: WorkspaceSortInput): numbe
 export function resolveDoneWorkspaceTimeGroup(
   workspace: WorkspaceSortInput,
   nowMs: number,
+  activity?: WorkspaceActivityByHost,
 ): DoneWorkspaceTimeGroupKey {
   if (workspace.pinnedAt) {
     return "pinned";
   }
-  return resolveCalendarTimeBucket(workspaceActivityTimestamp(workspace), nowMs);
+  return resolveCalendarTimeBucket(workspaceActivityTimestamp(workspace, activity), nowMs);
 }
 
 export function resolveWorkspaceSidebarGroupKey(
-  workspace: WorkspaceGroupingInput,
+  workspace: WorkspaceSortInput,
   nowMs: number,
+  activity?: WorkspaceActivityByHost,
 ): string {
   const bucket = resolveWorkspaceStatusBucket(workspace.indicator, workspace.status);
   if (bucket === "running") {
     return "running";
   }
-  return `done:${resolveDoneWorkspaceTimeGroup(workspace, nowMs)}`;
+  return `done:${resolveDoneWorkspaceTimeGroup(workspace, nowMs, activity)}`;
 }
 
-export function compareSidebarWorkspaces(a: WorkspaceSortInput, b: WorkspaceSortInput): number {
+export function compareSidebarWorkspaces(
+  a: WorkspaceSortInput,
+  b: WorkspaceSortInput,
+  activity?: WorkspaceActivityByHost,
+): number {
   const aPinned = Boolean(a.pinnedAt);
   const bPinned = Boolean(b.pinnedAt);
   if (aPinned !== bPinned) {
     return aPinned ? -1 : 1;
   }
 
-  const timeDiff = workspaceActivityTimestamp(b) - workspaceActivityTimestamp(a);
+  const timeDiff = workspaceActivityTimestamp(b, activity) - workspaceActivityTimestamp(a, activity);
   if (timeDiff !== 0) {
     return timeDiff;
   }
@@ -279,11 +302,7 @@ export function buildWorkspaceStatusSummary<T>(
   };
 }
 
-export function formatCompactWorkspaceAge(
-  iso: string | null | undefined,
-  nowMs: number,
-): string {
-  const ts = parseIsoTimestamp(iso);
+export function formatCompactWorkspaceAge(ts: number, nowMs: number): string {
   if (ts <= 0) return "";
   const mins = Math.max(0, Math.floor((nowMs - ts) / 60_000));
   if (mins < 1) return "刚刚";
@@ -297,7 +316,7 @@ export function formatWorkspaceMetaLine(input: {
   readonly projectDisplayName?: string | null;
   readonly hostLabel?: string | null;
   readonly showHost: boolean;
-  readonly activityIso?: string | null;
+  readonly activityMs: number;
   readonly nowMs: number;
 }): string {
   const parts: string[] = [];
@@ -309,7 +328,7 @@ export function formatWorkspaceMetaLine(input: {
   if (host) {
     parts.push(host);
   }
-  const age = formatCompactWorkspaceAge(input.activityIso, input.nowMs);
+  const age = formatCompactWorkspaceAge(input.activityMs, input.nowMs);
   if (age) {
     parts.push(age);
   }

@@ -165,6 +165,11 @@ export function boundSnapshotForCache(
     return candidate;
   }
 
+  // Preserve inbox cards first when workspace timestamps exceed the device budget.
+  if (candidate.workspaceActivityAtMs) {
+    delete candidate.workspaceActivityAtMs;
+    if (estimateUtf8Bytes(candidate) <= maxBytes) return candidate;
+  }
   const kept: InboxItem[] = [];
   for (const item of sorted) {
     const next: HostInboxSnapshot = { ...candidate, items: [...kept, item] };

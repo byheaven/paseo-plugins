@@ -12,7 +12,7 @@ import {
   parsePendingCardMetadata,
   type PermissionTitleLike,
 } from "../shared/ask-card";
-import { isCompactionUserMessage } from "../shared/compaction";
+import { collectCompactionTurnIds, isCompactionUserMessage } from "../shared/compaction";
 import { hasActiveRecoveryMetadata } from "../shared/recovery-contract";
 import { classifyInboxError } from "../shared/error-occurrence";
 import {
@@ -28,8 +28,10 @@ import {
 import {
   classifyBusinessProject,
   extractBotId,
+  extractParentAgentLink,
   extractScheduleId,
   isHiddenHelperAgent,
+  isSameWorkspaceParentMatch,
   isTruncatedPromptTitle,
   resolveScheduledDisplayTitle,
 } from "../shared/project-classifier";
@@ -66,9 +68,16 @@ interface CachedAgentScan {
   item: InboxItem | null;
 }
 
+interface CachedActivity {
+  cacheKey: string;
+  atMs: number;
+  retryAfterMs?: number;
+}
+
 interface DiskCacheFile {
   version: 1;
   entries: Array<{ agentId: string; cacheKey: string; item: InboxItem | null }>;
+  activity?: Array<CachedActivity & { agentId: string }>;
 }
 
 interface HostIdentity {
@@ -77,6 +86,7 @@ interface HostIdentity {
 }
 
 export interface InboxIndexerOptions {
+  readonly paseoHome?: string;
   readonly cacheFilePath?: string;
   readonly loadSchedules?: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
   readonly reconcileIntervalMs?: number;
@@ -87,6 +97,7 @@ export interface InboxIndexerOptions {
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 5;
 const TIMELINE_CONCURRENCY = 8;
+const ACTIVITY_RETRY_MS = 5 * 60_000;
 const TAIL_LIMIT = 15;
 const BACKFILL_LIMIT = 30;
 const CACHE_MAX_ENTRIES = 300;
@@ -99,8 +110,29 @@ function resolvePaseoHome(): string {
   return fromEnv || join(homedir(), ".paseo");
 }
 
-function defaultCachePath(): string {
-  return join(resolvePaseoHome(), "plugin-data", "paseo-ask-inbox", "index-cache.json");
+function storedHistories(home: string, agents: readonly ListedAgent[]): Set<string> {
+  const stored = new Set<string>();
+  const closed = agents.filter((agent) => agent.status === "closed");
+  if (!closed.length) return stored;
+  // A history request for a closed agent without a stored timeline can start its provider.
+  // Only check for a local scope. All conversation data still comes through the SDK.
+  try {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(join(home, "paseo.db"), { readOnly: true });
+    try {
+      const scope = db.prepare(
+        "SELECT 1 FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL LIMIT 1",
+      );
+      for (const agent of closed) {
+        if (scope.get(agent.id)) stored.add(agent.id);
+      }
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Older runtimes or incompatible schemas use the prompt fallback for closed agents.
+  }
+  return stored;
 }
 
 function parseIsoMs(value: unknown): number {
@@ -204,13 +236,35 @@ async function listActiveWorkspaceMap(paseo: ServerPaseo): Promise<Map<string, s
   return null;
 }
 
-function snapshotSignature(snapshot: HostInboxSnapshot): string {
+function snapshotSignature(snapshot: HostInboxSnapshot, latestPromptMs: number): string {
   return JSON.stringify({
+    latestPromptMs,
     serverId: snapshot.serverId,
     hostLabel: snapshot.hostLabel,
     primaryReturnTarget: snapshot.primaryReturnTarget,
+    workspaceActivityAtMs: snapshot.workspaceActivityAtMs,
     items: snapshot.items,
   });
+}
+
+function activityCacheKey(agent: ListedAgent): string {
+  // Metadata writes can invalidate a scan without advancing the conversation.
+  return `${agent.updatedAt}|${agent.lastUserMessageAt}|${agent.status}`;
+}
+
+const ACTIVITY_TYPES = new Set([
+  "user_message", "assistant_message", "tool_call", "reasoning", "todo", "error",
+]);
+
+function latestActivityMs(rows: readonly ProjectedTimelineRow[]): number {
+  const compactionTurns = collectCompactionTurnIds(rows);
+  let latest = 0;
+  for (const row of rows) {
+    if (!ACTIVITY_TYPES.has(row.item.type) || isCompactionUserMessage(row.item)) continue;
+    if (row.turnId && compactionTurns.has(row.turnId)) continue;
+    latest = Math.max(latest, parseIsoMs(row.timestamp));
+  }
+  return latest;
 }
 
 function hasAssistantMessage(rows: readonly ProjectedTimelineRow[]): boolean {
@@ -234,12 +288,14 @@ function findFirstPromptText(rows: readonly ProjectedTimelineRow[]): string {
 }
 
 export class InboxIndexer {
+  private readonly paseoHome: string;
   private readonly cacheFilePath: string;
   private readonly loadSchedules: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
   private readonly reconcileIntervalMs: number;
   private readonly getConfig: () => AskInboxConfig;
   private readonly now: () => number;
   private readonly scanCache = new Map<string, CachedAgentScan>();
+  private readonly activityByAgent = new Map<string, CachedActivity>();
   private readonly listeners = new Set<(snapshot: HostInboxSnapshot) => void>();
 
   private cacheLoaded = false;
@@ -258,7 +314,9 @@ export class InboxIndexer {
   private disposed = false;
 
   constructor(options: InboxIndexerOptions = {}) {
-    this.cacheFilePath = options.cacheFilePath ?? defaultCachePath();
+    this.paseoHome = options.paseoHome ?? resolvePaseoHome();
+    this.cacheFilePath = options.cacheFilePath ??
+      join(this.paseoHome, "plugin-data", "paseo-ask-inbox", "index-cache.json");
     this.loadSchedules = options.loadSchedules ?? listScheduleMeta;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS;
     this.getConfig = options.getConfig ?? (() => DEFAULT_ASK_INBOX_CONFIG);
@@ -295,6 +353,8 @@ export class InboxIndexer {
   }
 
   invalidateAgent(agentId: string): void {
+    const activity = this.activityByAgent.get(agentId);
+    if (activity) activity.cacheKey = "";
     if (this.scanCache.delete(agentId)) {
       this.markDiskDirty();
     }
@@ -402,6 +462,21 @@ export class InboxIndexer {
       const text = await readFile(this.cacheFilePath, "utf8");
       const parsed = JSON.parse(text) as Partial<DiskCacheFile> | null;
       if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.entries)) return;
+      if (Array.isArray(parsed.activity)) {
+        for (const entry of parsed.activity) {
+          if (
+            typeof entry?.agentId === "string" &&
+            typeof entry.cacheKey === "string" &&
+            Number.isSafeInteger(entry.atMs) && entry.atMs >= 0
+          ) {
+            this.activityByAgent.set(entry.agentId, {
+              cacheKey: entry.cacheKey,
+              atMs: entry.atMs,
+              retryAfterMs: typeof entry.retryAfterMs === "number" ? entry.retryAfterMs : undefined,
+            });
+          }
+        }
+      }
       for (const entry of parsed.entries) {
         if (
           !entry ||
@@ -447,6 +522,7 @@ export class InboxIndexer {
     this.diskDirty = false;
     const payload: DiskCacheFile = {
       version: 1,
+      activity: Array.from(this.activityByAgent, ([agentId, value]) => ({ agentId, ...value })),
       entries: Array.from(this.scanCache.entries(), ([agentId, value]) => ({
         agentId,
         cacheKey: value.cacheKey,
@@ -525,6 +601,7 @@ export class InboxIndexer {
     }
 
     const items: InboxItem[] = [];
+    const workspaceAgents: ListedAgent[] = [];
     let primaryReturnTarget: PrimaryReturnTarget | null = null;
     const textCandidates: Array<{
       agent: ListedAgent;
@@ -549,6 +626,18 @@ export class InboxIndexer {
 
       if (!isBot && activeWorkspaces && agent.workspaceId && !activeWorkspaces.has(agent.workspaceId)) {
         continue;
+      }
+
+      const parentLink = extractParentAgentLink(agent);
+      const sameWorkspaceChild = isSameWorkspaceParentMatch({
+        agentId: agent.id,
+        workspaceId: agent.workspaceId,
+        hostServerId: identity.serverId,
+        parentLink,
+        parentWorkspaceId: parentLink && workspaceByAgentId.get(parentLink.parentAgentId),
+      });
+      if (agent.workspaceId && !agent.background && !sameWorkspaceChild) {
+        workspaceAgents.push(agent);
       }
 
       const rawWsTitle =
@@ -752,6 +841,7 @@ export class InboxIndexer {
       });
     }
 
+    const failedScans = new Set<string>();
     const textResults = await runWithConcurrency(
       textCandidates,
       TIMELINE_CONCURRENCY,
@@ -799,6 +889,8 @@ export class InboxIndexer {
         if (scanned.cacheable) {
           this.setCacheEntry(agent.id, { cacheKey, item: scanned.item });
           this.markDiskDirty();
+        } else {
+          failedScans.add(agent.id);
         }
         return scanned.item;
       },
@@ -808,7 +900,24 @@ export class InboxIndexer {
       if (item) items.push(item);
     }
 
+    await this.backfillActivity(paseo, workspaceAgents, failedScans, nowMs);
+    const activity = new Map<string, number>();
+    let latestPromptMs = 0;
+    for (const agent of workspaceAgents) {
+      latestPromptMs = Math.max(latestPromptMs, parseIsoMs(agent.lastUserMessageAt));
+      const atMs = this.activityByAgent.get(agent.id)?.atMs ?? 0;
+      if (agent.workspaceId && atMs > (activity.get(agent.workspaceId) ?? 0)) {
+        activity.set(agent.workspaceId, atMs);
+      }
+    }
+
     let pruned = false;
+    for (const cachedId of this.activityByAgent.keys()) {
+      if (!activeAgentIds.has(cachedId)) {
+        this.activityByAgent.delete(cachedId);
+        pruned = true;
+      }
+    }
     for (const cachedId of this.scanCache.keys()) {
       if (!activeAgentIds.has(cachedId)) {
         this.scanCache.delete(cachedId);
@@ -824,10 +933,11 @@ export class InboxIndexer {
       hostLabel: identity.hostLabel,
       generatedAtMs: nowMs,
       revision: this.revision,
+      workspaceActivityAtMs: Object.fromEntries([...activity].sort(([a], [b]) => a.localeCompare(b))),
       items,
       primaryReturnTarget,
     };
-    const nextSignature = snapshotSignature(draft);
+    const nextSignature = snapshotSignature(draft, latestPromptMs);
     const changed = !this.currentSnapshot || nextSignature !== this.currentSignature;
     if (changed) {
       this.revision += 1;
@@ -840,6 +950,79 @@ export class InboxIndexer {
       this.currentSnapshot = { ...this.currentSnapshot!, generatedAtMs: nowMs };
     }
     return this.currentSnapshot;
+  }
+
+  private async backfillActivity(
+    paseo: ServerPaseo,
+    agents: readonly ListedAgent[],
+    failedScans: ReadonlySet<string>,
+    nowMs: number,
+  ): Promise<void> {
+    // Cover old conversations, approvals and errors without making first sync wait for all history.
+    const missing = agents.filter((agent) => {
+      if (agent.status === "running" || agent.status === "initializing" || failedScans.has(agent.id)) {
+        return false;
+      }
+      const prior = this.activityByAgent.get(agent.id);
+      return prior?.cacheKey !== activityCacheKey(agent) || (prior.retryAfterMs ?? Infinity) <= nowMs;
+    });
+    const batch = missing.slice(0, TIMELINE_CONCURRENCY);
+    const stored = storedHistories(this.paseoHome, batch);
+    await Promise.all(batch.map(async (agent) => {
+      if (agent.status !== "closed" || stored.has(agent.id)) {
+        const tail = await this.readAgentTail(paseo, agent).catch(() => null);
+        if (tail) return;
+      }
+      this.activityByAgent.set(agent.id, {
+        cacheKey: activityCacheKey(agent),
+        atMs: this.activityByAgent.get(agent.id)?.atMs ?? 0,
+        retryAfterMs: nowMs + ACTIVITY_RETRY_MS,
+      });
+      this.markDiskDirty();
+    }));
+    if (missing.length > batch.length) this.scheduleRefresh(paseo, 250);
+  }
+
+  private async readAgentTail(paseo: ServerPaseo, agent: ListedAgent) {
+    const handle = paseo.agents.ref(agent.id);
+    const page = await handle.timeline.refetch({
+      direction: "tail",
+      limit: TAIL_LIMIT,
+      projection: "projected",
+      wholeTurns: false,
+    });
+    if (!page || page.error || page.gap || page.staleCursor || !Array.isArray(page.entries)) {
+      return null;
+    }
+    if (page.agent?.archivedAt || page.agent?.status === "running") return null;
+
+    let timelineRows = page.entries as unknown as ProjectedTimelineRow[];
+    if (
+      !hasAssistantMessage(timelineRows) &&
+      timelineRows.length >= TAIL_LIMIT &&
+      page.hasOlder &&
+      page.startCursor
+    ) {
+      const older = await handle.timeline
+        .refetch({
+          direction: "before",
+          cursor: page.startCursor,
+          limit: BACKFILL_LIMIT,
+          projection: "projected",
+          wholeTurns: false,
+        })
+        .catch(() => null);
+      if (older && !older.error && Array.isArray(older.entries) && older.entries.length > 0) {
+        timelineRows = [...(older.entries as unknown as ProjectedTimelineRow[]), ...timelineRows];
+      }
+    }
+
+    if (agent.workspaceId) {
+      const atMs = latestActivityMs(timelineRows) || this.activityByAgent.get(agent.id)?.atMs || 0;
+      this.activityByAgent.set(agent.id, { cacheKey: activityCacheKey(agent), atMs });
+      this.markDiskDirty();
+    }
+    return { page, timelineRows };
   }
 
   private async scanAgentTail(params: {
@@ -917,43 +1100,9 @@ export class InboxIndexer {
         }
       }
 
-      const page = await handle.timeline.refetch({
-        direction: "tail",
-        limit: TAIL_LIMIT,
-        projection: "projected",
-        wholeTurns: false,
-      });
-      if (!page || page.error || page.gap || page.staleCursor || !Array.isArray(page.entries)) {
-        return { cacheable: false, item: null };
-      }
-      if (page.agent?.archivedAt || page.agent?.status === "running") {
-        return { cacheable: true, item: null };
-      }
-
-      let timelineRows = page.entries as unknown as ProjectedTimelineRow[];
-      if (
-        !hasAssistantMessage(timelineRows) &&
-        timelineRows.length >= TAIL_LIMIT &&
-        page.hasOlder &&
-        page.startCursor
-      ) {
-        const older = await handle.timeline
-          .refetch({
-            direction: "before",
-            cursor: page.startCursor,
-            limit: BACKFILL_LIMIT,
-            projection: "projected",
-            wholeTurns: false,
-          })
-          .catch(() => null);
-        if (older && !older.error && Array.isArray(older.entries) && older.entries.length > 0) {
-          timelineRows = [
-            ...(older.entries as unknown as ProjectedTimelineRow[]),
-            ...timelineRows,
-          ];
-        }
-      }
-
+      const tail = await this.readAgentTail(paseo, agent);
+      if (!tail) return { cacheable: false, item: null };
+      const { page, timelineRows } = tail;
       const latestReply = extractLatestAssistantReply(
         timelineRows,
         parseIsoMs(page.agent?.lastUserMessageAt ?? agent.lastUserMessageAt),

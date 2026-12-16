@@ -120,6 +120,7 @@ import {
   subscribeCrossHostStore,
   syncKnownHostSummaries,
   type DerivedHostState,
+  type DerivedCrossHostInbox,
 } from "./cross-host-store";
 import { desktopDockBadge } from "./dock-badge";
 import { deleteLocalDraft, reconcileLocalDraftsWithActiveItems } from "./draft-store";
@@ -1012,6 +1013,7 @@ function refreshHostById(serverId: string, force = true): void {
 }
 
 export interface CrossHostInboxState {
+  workspaceActivityByHost: DerivedCrossHostInbox["workspaceActivityByHost"];
   items: InboxItem[];
   primaryReturnTarget: PrimaryReturnTarget | null;
   onlineHostLabels: Array<{ serverId: string; label: string }>;
@@ -1328,6 +1330,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
     syncingHosts: derived.syncingHosts,
     hostIssues: derived.hostIssues,
     hostStates: derived.hostStates,
+    workspaceActivityByHost: derived.workspaceActivityByHost,
     isLoading: derived.isLoading && visibleItems.length === 0,
     isFetching: derived.isFetching,
     canRefreshOnlineHosts: derived.canRefreshOnlineHosts,

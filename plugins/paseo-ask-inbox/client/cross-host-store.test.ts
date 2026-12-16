@@ -4,6 +4,7 @@ import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import {
   INBOX_CACHE_TTL_MS,
   LIVE_SETTLEMENT_GRACE_MS,
+  boundSnapshotForCache,
   pruneDeviceInboxCache,
 } from "../shared/inbox-cache";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
@@ -523,6 +524,47 @@ test("settled and dismissed items never resurrect across reload or stale cache m
   assert.equal(afterRestore.items[0]?.fingerprint, reportItem.fingerprint);
 
   releaseRestart();
+});
+
+test("workspace activity survives a cold start and follows each host independently", () => {
+  const now = 10_000;
+  const hosts: PluginHostSummary[] = [
+    { serverId: "a", label: "A", status: "online" },
+    { serverId: "b", label: "B", status: "online" },
+  ];
+  const snapshot = (host: string, time: number) => ({
+    ...makeSnapshot(host, host, [], now),
+    workspaceActivityAtMs: { common: time },
+  });
+  const read = () => deriveCrossHostInboxView({
+    hosts, slots: getAllHostInboxSlots(), nowMs: now,
+  }).workspaceActivityByHost;
+  resetCrossHostStoreForTests({ now: () => now });
+  receiveHostSnapshot(snapshot("a", 600), "subscription");
+  receiveHostSnapshot(snapshot("b", 900), "subscription");
+  const cache = exportDeviceInboxCache();
+  resetCrossHostStoreForTests({ now: () => now });
+  hydrateDeviceInboxCache(cache);
+  markHostSyncing("a", "subscription");
+  assert.equal(read().get("a")?.byWorkspace.common, 600);
+  assert.equal(read().get("b")?.byWorkspace.common, 900);
+  receiveHostSnapshot(snapshot("a", 950), "subscription");
+  assert.equal(read().get("a")?.byWorkspace.common, 950);
+  receiveHostSnapshot(makeSnapshot("a", "A", [], now), "fallback");
+  assert.equal(read().get("a")?.byWorkspace.common, 950);
+  receiveHostSnapshot(makeSnapshot("b", "B", [], now), "subscription");
+  assert.equal(read().has("b"), false);
+  assert.equal(read().get("a")?.byWorkspace.common, 950);
+  resetCrossHostStoreForTests();
+});
+
+test("the device cache keeps cards ahead of optional workspace activity", () => {
+  const snapshot = makeSnapshot("a", "A", [makeErrorItem("a", "A", "one", 500)]);
+  const bounded = boundSnapshotForCache({
+    ...snapshot,
+    workspaceActivityAtMs: { ["w".repeat(2048)]: 400 },
+  }, { maxBytes: 1024 });
+  assert.deepEqual(bounded, snapshot);
 });
 
 test("enforces cache staleness TTL and storage byte/item bounds", () => {
