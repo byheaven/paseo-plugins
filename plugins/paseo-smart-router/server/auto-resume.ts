@@ -982,7 +982,9 @@ export class AutoResumeCoordinator {
         if (effectiveTurnId && reported?.turnId === effectiveTurnId && reported.retrySummary) {
           return { handled: true };
         }
-        const risk = detectUnsettledHighRiskTool(entries, effectiveTurnId, closingAssistantText);
+        const risk = page?.error || page?.gap || page?.staleCursor
+          ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
+          : detectUnsettledHighRiskTool(entries, effectiveTurnId, closingAssistantText);
         if (risk.blocked) {
           if (priorJob) await this.retire(handle, snapshot, priorJob);
           await this.reporter.reportFailure(event.agent, effectiveTurnId, detected.message, paseo, {

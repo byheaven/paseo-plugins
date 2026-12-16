@@ -206,25 +206,31 @@ const ANTIGRAVITY_PERMANENT_PATTERNS = [
 
 const ANTIGRAVITY_TRANSPORT_PATTERN = /\bnetwork issue\b|\bconnecting to the server\b/i;
 
+const ANTIGRAVITY_ENTITY_LOSS =
+  /\bNOT_FOUND\s*\(code\s*404\)\s*:\s*Requested entity was not found\b/i;
+
 const ANTIGRAVITY_TRANSIENT_PATTERNS = [
-  /\bNOT_FOUND\s*\(code\s*404\)\s*:\s*Requested entity was not found\b/i,
-  /^(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\s*\(code\s*5\d\d\)\s*:/i,
-  /^(?:agent executor error|failed to construct executor)\s*:/i,
+  /^(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\s*\(code\s*5\d\d\)\s*:/im,
+  /^(?:agent executor error|failed to construct executor)\s*:/im,
   /model output must contain either output text or tool calls/i,
-  /\bplease try again(?: in a minute)?[.!]?$/i,
+  /\bplease try again(?: in a minute)?[.!]?$/im,
 ];
 
-// Assistant text has no separate CLI error tag. Exclude quoted examples, advice
-// and explanations before applying the less restrictive failed-turn patterns.
-const WARNING_PROSE_PATTERNS = [
-  /^(?:if|when|unless|check|remember|note|example|tip|no error|the error (?:is|message))\b/i,
-  /\b(?:issue|error|failure|you) (?:can|may|might|should|would|could)\b/i,
-  /\b(?:has been|was|is|now) (?:resolved|fixed|recovered)\b/i,
-  /[`“”「」『』]|\*\*/,
+// The provider supplies no separate error tag. Require diagnostic syntax before
+// using substring matches intended for structured failures on assistant text.
+const DIAGNOSTIC_FORMS = [
+  /^(?:[A-Z][A-Z_0-9]+(?:\s*\(code \d+\))?:|[A-Z]+_[A-Z_]+$|E[A-Z]{3,}\b)/,
+  /^(?:HTTP|Status|API error|Error)[: ]+\d{3}\b/i,
+  /^(?:[\w-]+ ){0,6}(?:error|failure|failed|denied|expired|rejected|blocked):/i,
+  /^(?:auth(?:entication|orization)?|access|login|request|connection|network|transport|session|token|fetch|stream|service|server|upstream|policy|billing|model) (?:error|failure|failed|denied|expired|timed out|unavailable|disconnected|aborted|rejected|blocked|required|exhausted|violation)(?:$|[:.!,])/i,
+  /^(?:error|failed to|unable to|cannot|could not|invalid|unauthorized|unauthenticated|forbidden|permission denied|request blocked|something went wrong)\b/i,
+  /^(?:network issue|connecting to the server|there was a network (?:issue|error)|model output must contain|agent executor error|antigravity cli|internal server error|bad gateway|gateway timeout|no space left|disk full|too many requests|sign in with agy|please sign in|out of ai credits)\b/i,
+  /^(?:you(?:'ve| have) (?:hit|reached|exhausted)|(?:rate|usage) limit|quota (?:exceeded|exhausted)|no credits remaining)\b/i,
+  /(?:^|[.,;:] )please try again(?: later| shortly| in a (?:moment|minute))?[.!]?$/i,
 ];
 
-const UNKNOWN_DIAGNOSTIC_PATTERN =
-  /\b(?:error|failure|failed|denied|invalid|unable|cannot|blocked|rejected|went wrong|not supported)\b|\b[A-Z_]+ \(code \d+\)/i;
+const QUOTE_INTRODUCTION =
+  /(?:\b(?:example|sample|output|printed|error message|quote)|示例|例子|原文|报错如下|原文如下)\s*[:：]$/i;
 
 function insideCodeFence(prefix: string): boolean {
   let fence = "";
@@ -241,16 +247,18 @@ export function trailingAntigravityWarning(text: string): string | null {
   // agy appends a column-zero line. Preserve indentation and never span lines.
   const closing = text.trimEnd();
   const start = closing.lastIndexOf("\n") + 1;
-  const match = /^⚠\ufe0f?[ \t]+(\[?[a-zA-Z0-9][^\r\n]*)$/.exec(closing.slice(start));
+  const match = /^⚠\ufe0f?[ \t]+([a-zA-Z0-9][^\r\n]*)$/.exec(closing.slice(start));
   if (!match) return null;
   const message = match[1]!;
   const prefix = closing.slice(0, start).trimEnd();
   if (
-    /[:：]$/.test(prefix) ||
+    QUOTE_INTRODUCTION.test(prefix) ||
     insideCodeFence(prefix) ||
-    WARNING_PROSE_PATTERNS.some((pattern) => pattern.test(message))
+    /[`“”「」『』]|\*\*|\]\(/.test(message) ||
+    /^(?:if|when|unless|check|remember|note|example|tip|no error|the error (?:is|message))\b/i.test(message) ||
+    /\b(?:has been|was|is|now) (?:resolved|fixed|recovered)\b/i.test(message)
   ) return null;
-  return message;
+  return DIAGNOSTIC_FORMS.some((pattern) => pattern.test(message)) ? message : null;
 }
 
 const HIGH_RISK_TOOL_NAME_PATTERN =
@@ -391,6 +399,15 @@ export function classifyErrorForRetry(input: {
   }
 
   if (
+    antigravity &&
+    ANTIGRAVITY_ENTITY_LOSS.test(combined) &&
+    (!NON_RETRYABLE_CODES.test(code) || /^not_found_error$/i.test(code)) &&
+    !/model_not_found|unknown model|permission denied|unauthorized|authentication failed/i.test(combined)
+  ) {
+    return { retryable: true, category: "upstream_transient", message: display };
+  }
+
+  if (
     (code && NON_RETRYABLE_CODES.test(code)) ||
     (antigravity &&
       ANTIGRAVITY_PERMANENT_PATTERNS.some((pattern) => pattern.test(combined) || pattern.test(code))) ||
@@ -417,10 +434,6 @@ export function classifyErrorForRetry(input: {
     return { retryable: true, category: "upstream_transient", message: display };
   }
 
-  // A warning symbol alone is also common in ordinary assistant advice.
-  if (input.outcome.kind === "completed" && !UNKNOWN_DIAGNOSTIC_PATTERN.test(combined)) {
-    return { retryable: false, ignore: true, category: "non_retryable", message: "" };
-  }
   return { retryable: false, category: "unknown", message: display };
 }
 

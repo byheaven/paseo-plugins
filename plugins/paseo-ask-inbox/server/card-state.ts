@@ -442,7 +442,7 @@ export function shouldClearStoredErrorOnTurn(params: {
 }): boolean {
   // A recovery plugin can report a CLI failure before this same turn's completed hook.
   if (params.storedTurnId && params.turnId === params.storedTurnId) return false;
-  return !params.finished || params.outcomeKind === "completed";
+  return !params.finished || (params.outcomeKind === "completed" && Boolean(params.turnId && params.storedTurnId));
 }
 
 async function isCurrentCompactionTurn(
@@ -487,6 +487,8 @@ export function reconcileTurn(
         finished,
         outcomeKind,
       }) ||
+        (finished && outcomeKind === "completed" && (!turnId || !lastError.turnId) &&
+          (await hasLaterRecoveredReply(handle, lastError))) ||
         (await firstUserReply(handle, { createdAt: lastError.occurredAt })))
     ) {
       await handle.setMetadata({ [LAST_ERROR_METADATA_KEY]: null });

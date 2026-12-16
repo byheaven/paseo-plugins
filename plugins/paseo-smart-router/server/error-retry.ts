@@ -578,6 +578,7 @@ export class ErrorRetryCoordinator {
     paseo: Paseo,
     handle: AgentHandle,
     agent: ResumeAgent,
+    settlingTurn = false,
   ): Promise<ErrorRetryState | null> {
     const rawMeta = (agent.metadata as Record<string, unknown> | null | undefined) ?? null;
     const job = readAgentErrorRetryState(rawMeta);
@@ -591,10 +592,15 @@ export class ErrorRetryCoordinator {
       await this.retire(handle, agent, job, { acknowledgeError: false });
       return null;
     }
+    // Expire abandoned sends, never an active retry or its just-finished turn.
     if (
+      !settlingTurn &&
+      !agent.activeTurn &&
+      agent.status !== "running" &&
+      agent.status !== "initializing" &&
       job.status === "retrying" &&
       job.lastSentAt &&
-      this.nowMs() - timeMs(job.lastSentAt) >= ERROR_RETRY_GRACE_MS &&
+      this.nowMs() - Math.max(timeMs(job.lastSentAt), timeMs(agent.attentionTimestamp)) >= ERROR_RETRY_GRACE_MS &&
       !recentDisconnect(agent, this.nowMs(), "snapshot")
     ) {
       await this.retire(handle, agent, job, { acknowledgeError: false });
@@ -786,7 +792,7 @@ export class ErrorRetryCoordinator {
       };
       if (!stillCurrent(snapshot)) return { handled: false };
       const recordedJob = readAgentErrorRetryState(snapshot.metadata);
-      const priorJob = await this.currentJob(paseo, handle, snapshot);
+      const priorJob = await this.currentJob(paseo, handle, snapshot, true);
 
       const page = await handle.timeline
         .refetch({ direction: "tail", limit: 1, wholeTurns: true })
@@ -946,7 +952,11 @@ export class ErrorRetryCoordinator {
       const sameStop =
         priorJob !== null &&
         priorJob.lastSentAt !== null &&
-        nowMs - timeMs(priorJob.lastSentAt) < ERROR_RETRY_SAME_STOP_MS;
+        (nowMs - timeMs(priorJob.lastSentAt) < ERROR_RETRY_SAME_STOP_MS ||
+          (lastUser?.item.type === "user_message" &&
+            [lastUser.item.clientMessageId, lastUser.item.messageId].includes(
+              buildErrorRetryMessageId(priorJob.jobId, priorJob.attempts),
+            )));
       const attempts = sameStop ? priorJob.attempts : 0;
       const priorHistory = sameStop && priorJob ? priorJob.history : [];
       const history = appendHistory(priorHistory, attempts, nowIso, classified.message);
