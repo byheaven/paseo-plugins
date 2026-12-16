@@ -440,10 +440,9 @@ export function shouldClearStoredErrorOnTurn(params: {
   readonly finished: boolean;
   readonly outcomeKind?: string;
 }): boolean {
-  if (!params.finished) {
-    return !(params.storedTurnId && params.turnId === params.storedTurnId);
-  }
-  return params.outcomeKind === "completed";
+  // A recovery plugin can report a CLI failure before this same turn's completed hook.
+  if (params.storedTurnId && params.turnId === params.storedTurnId) return false;
+  return !params.finished || params.outcomeKind === "completed";
 }
 
 async function isCurrentCompactionTurn(

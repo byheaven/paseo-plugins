@@ -185,7 +185,10 @@ function extractTurnDetails(entries: readonly unknown[], turnId: string | null):
       closingAssistantText = item.text;
       hasAssistantText = true;
     } else if (item.type === "tool_call") {
+      closingAssistantText = "";
       hasToolResults = true;
+    } else if (item.type === "user_message") {
+      closingAssistantText = "";
     }
   }
 
@@ -892,6 +895,11 @@ export class ErrorRetryCoordinator {
         return { handled: false };
       }
 
+      const completed = event.outcome.kind === "completed";
+      if (completed && effectiveTurnId && reported?.turnId === effectiveTurnId && reported.retrySummary) {
+        return { handled: true };
+      }
+
       if (
         isEnded(snapshot) ||
         snapshot.provider !== event.agent.provider ||
@@ -910,7 +918,7 @@ export class ErrorRetryCoordinator {
         : -1;
       const lastUserTurn = entries[lastUserIndex]?.turnId;
       if (
-        classified.retryable &&
+        (classified.retryable || completed) &&
         effectiveTurnId &&
         lastUserIndex > lastTurnIndex &&
         (lastTurnIndex >= 0 || (lastUserTurn && lastUserTurn !== effectiveTurnId))
@@ -968,7 +976,7 @@ export class ErrorRetryCoordinator {
           );
           return { handled: true };
         }
-        if (classified.category === "non_retryable" || attempts > 0) {
+        if (completed || classified.category === "non_retryable" || attempts > 0) {
           const summary: ErrorRetrySummary = {
             disposition: "non_retryable",
             category: classified.category,
@@ -992,11 +1000,12 @@ export class ErrorRetryCoordinator {
       }
 
       const sideEffect =
-        transport && (page?.error || page?.gap || page?.staleCursor || !entries.length)
+        (transport || completed) && (page?.error || page?.gap || page?.staleCursor || !entries.length)
           ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
           : detectUnsettledHighRiskTool(
               entries as unknown as readonly TimelineToolRowLike[],
               effectiveTurnId,
+              completed ? closingAssistantText : undefined,
             );
       if (sideEffect.blocked) {
         if (sweeping) {
