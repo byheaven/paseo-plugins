@@ -10,6 +10,7 @@ import {
   resolveWorkspaceSidebarGroupKey,
   resolveWorkspaceStatusBucket,
   sidebarWorkspacesPrefsSchema,
+  workspaceActivityTimestamp,
 } from "./workspace-sidebar-groups";
 
 describe("workspace-sidebar-groups", () => {
@@ -56,6 +57,36 @@ describe("workspace-sidebar-groups", () => {
     expect(resolveWorkspaceStatusBucket("unknown", "unknown")).toBe("done");
   });
 
+  test("reading a finished or failed chat cannot move its row, day or age", () => {
+    const now = new Date(2026, 11, 14, 0, 20).getTime();
+    const minutesAgo = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+    const older = {
+      hostId: "first", id: "same", name: "A", lastPromptAt: minutesAgo(90),
+      statusEnteredAt: minutesAgo(35),
+    };
+    const newer = { ...older, hostId: "second", name: "B", statusEnteredAt: minutesAgo(8) };
+    const activity = new Map([
+      ["first", { same: Date.parse(minutesAgo(35)) }],
+      ["second", { same: Date.parse(minutesAgo(8)) }],
+    ]);
+    for (const status of ["attention", "failed", "done"]) {
+      const row = { ...older, status, statusEnteredAt: status === "done" ? minutesAgo(0) : minutesAgo(35) };
+      expect(compareSidebarWorkspaces(row, newer, activity)).toBeGreaterThan(0);
+      expect(resolveWorkspaceSidebarGroupKey(row, now, activity)).toBe("done:yesterday");
+      expect(formatWorkspaceMetaLine({
+        showHost: false, nowMs: now, activityMs: workspaceActivityTimestamp(row, activity),
+      })).toBe("35m");
+    }
+    const read = { ...older, status: "done", statusEnteredAt: minutesAgo(0) };
+    expect(workspaceActivityTimestamp(read)).toBe(Date.parse(minutesAgo(90)));
+    expect(workspaceActivityTimestamp({ ...read, lastPromptAt: null, createdAt: minutesAgo(120) }))
+      .toBe(Date.parse(minutesAgo(120)));
+    const sent = { ...read, lastPromptAt: minutesAgo(2) };
+    expect(compareSidebarWorkspaces(sent, newer, activity)).toBeLessThan(0);
+    expect(resolveWorkspaceSidebarGroupKey(sent, now, activity)).toBe("done:today");
+    expect(workspaceActivityTimestamp({ ...sent, status: "running" }, activity)).toBe(now);
+  });
+
   test("groups done workspaces cleanly by pinned and local calendar day buckets", () => {
     const nowMs = new Date(2026, 11, 14, 18, 0, 0).getTime();
     const todayIso = new Date(2026, 11, 14, 9, 0, 0).toISOString();
@@ -65,35 +96,35 @@ describe("workspace-sidebar-groups", () => {
 
     expect(
       resolveDoneWorkspaceTimeGroup(
-        { id: "p", name: "p", pinnedAt: tenDaysAgoIso, statusEnteredAt: tenDaysAgoIso },
+        { id: "p", name: "p", pinnedAt: tenDaysAgoIso, lastPromptAt: tenDaysAgoIso },
         nowMs,
       ),
     ).toBe("pinned");
     expect(
-      resolveDoneWorkspaceTimeGroup({ id: "t", name: "t", statusEnteredAt: todayIso }, nowMs),
+      resolveDoneWorkspaceTimeGroup({ id: "t", name: "t", lastPromptAt: todayIso }, nowMs),
     ).toBe("today");
     expect(
       resolveDoneWorkspaceTimeGroup(
-        { id: "y", name: "y", statusEnteredAt: yesterdayLateIso },
+        { id: "y", name: "y", lastPromptAt: yesterdayLateIso },
         nowMs,
       ),
     ).toBe("yesterday");
     expect(
       resolveDoneWorkspaceTimeGroup(
-        { id: "w", name: "w", statusEnteredAt: threeDaysAgoIso },
+        { id: "w", name: "w", lastPromptAt: threeDaysAgoIso },
         nowMs,
       ),
     ).toBe("last_7_days");
     expect(
       resolveDoneWorkspaceTimeGroup(
-        { id: "e", name: "e", statusEnteredAt: tenDaysAgoIso },
+        { id: "e", name: "e", lastPromptAt: tenDaysAgoIso },
         nowMs,
       ),
     ).toBe("earlier");
 
     expect(
       resolveWorkspaceSidebarGroupKey(
-        { id: "a", name: "a", indicator: "attention", statusEnteredAt: yesterdayLateIso },
+        { id: "a", name: "a", indicator: "attention", lastPromptAt: yesterdayLateIso },
         nowMs,
       ),
     ).toBe("done:yesterday");
@@ -150,7 +181,7 @@ describe("workspace-sidebar-groups", () => {
         id: "newest",
         name: "newest",
         pinnedAt: null,
-        statusEnteredAt: "2026-12-08T08:00:00Z",
+        lastPromptAt: "2026-12-08T08:00:00Z",
       },
       {
         id: "pinned",
@@ -171,7 +202,7 @@ describe("workspace-sidebar-groups", () => {
         projectDisplayName: "notes",
         hostLabel: "Host B",
         showHost: true,
-        activityIso: "2026-12-08T08:15:00Z",
+        activityMs: Date.parse("2026-12-08T08:15:00Z"),
         nowMs,
       }),
     ).toBe("notes · Host B · 15m");
@@ -180,7 +211,7 @@ describe("workspace-sidebar-groups", () => {
         projectDisplayName: "alpha",
         hostLabel: "Host A",
         showHost: false,
-        activityIso: "2026-12-08T08:29:40Z",
+        activityMs: Date.parse("2026-12-08T08:29:40Z"),
         nowMs,
       }),
     ).toBe("alpha · 刚刚");

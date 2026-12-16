@@ -23,6 +23,8 @@ import {
   formatWorkspaceMetaLine,
   isVisibleSidebarWorkspace,
   resolveWorkspaceSidebarGroupKey,
+  workspaceActivityTimestamp,
+  type WorkspaceActivityByHost,
   type DoneWorkspaceTimeGroupKey,
   type WorkspaceStatusBucketKey,
 } from "../shared/workspace-sidebar-groups";
@@ -80,6 +82,7 @@ function formatInboxWaitAge(askedAt: number, nowMs: number): string {
 }
 
 interface WorkspaceStatusRowProps {
+  readonly workspaceActivityByHost: WorkspaceActivityByHost;
   readonly reference: WorkspaceRef;
   readonly activeKey: string | null;
   readonly compact: boolean;
@@ -93,6 +96,7 @@ interface WorkspaceStatusRowProps {
 }
 
 const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
+  workspaceActivityByHost,
   reference,
   activeKey,
   compact,
@@ -115,12 +119,11 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
   const type = typeScale(theme, compact);
   const isActive = activeKey === reference.key;
   const title = (workspace.title ?? workspace.name).trim() || workspace.name;
-  const activityIso = workspace.statusEnteredAt ?? workspace.lastPromptAt ?? workspace.createdAt;
   const metaLine = formatWorkspaceMetaLine({
     projectDisplayName: workspace.projectDisplayName,
     hostLabel,
     showHost,
-    activityIso,
+    activityMs: workspaceActivityTimestamp(workspace, workspaceActivityByHost),
     nowMs,
   });
   const abnormalStatus =
@@ -233,7 +236,7 @@ export function createInboxSidebarView(
     useDraftStoreVersion();
     const sidebarPrefs = useSidebarWorkspacesPrefs();
     const { workspacesOpen, expandedBuckets, collapsedDoneTimeGroups } = sidebarPrefs;
-    const { items } = inbox;
+    const { items, workspaceActivityByHost } = inbox;
     const preview = useInboxPreview(!compact && layout.platform === "web", items);
     const { close: closePreview } = preview;
     const [nowMs, setNowMs] = useState(() => Date.now());
@@ -252,11 +255,12 @@ export function createInboxSidebarView(
       const anchorNowMs = Date.now();
       return {
         where: isVisibleSidebarWorkspace,
-        orderBy: compareSidebarWorkspaces,
+        orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) =>
+          compareSidebarWorkspaces(a, b, workspaceActivityByHost),
         groupBy: (workspace: PluginWorkspaceSnapshot) =>
-          resolveWorkspaceSidebarGroupKey(workspace, anchorNowMs),
+          resolveWorkspaceSidebarGroupKey(workspace, anchorNowMs, workspaceActivityByHost),
       };
-    }, [dayKey]);
+    }, [dayKey, workspaceActivityByHost]);
 
     const workspaceGroups = useWorkspaces(workspacesQuery);
     const agentRefs = useAgents();
@@ -946,6 +950,7 @@ export function createInboxSidebarView(
                                   <View style={{ gap: 1 }}>
                                     {timeGroup.items.map((ref) => (
                                       <WorkspaceStatusRow
+                                        workspaceActivityByHost={workspaceActivityByHost}
                                         key={ref.key}
                                         reference={ref}
                                         activeKey={activeWorkspaceKey}
@@ -969,6 +974,7 @@ export function createInboxSidebarView(
                         <View style={{ gap: 1 }}>
                           {section.items.map((ref) => (
                             <WorkspaceStatusRow
+                              workspaceActivityByHost={workspaceActivityByHost}
                               key={ref.key}
                               reference={ref}
                               activeKey={activeWorkspaceKey}

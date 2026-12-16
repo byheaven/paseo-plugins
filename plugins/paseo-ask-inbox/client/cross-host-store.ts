@@ -23,6 +23,7 @@ import type {
   PrimaryReturnTarget,
   SyncingHostNotice,
 } from "../shared/types";
+import type { WorkspaceActivityByHost } from "../shared/workspace-sidebar-groups";
 
 export const HOST_SYNC_SOFT_TIMEOUT_MS = 5_000;
 
@@ -53,6 +54,7 @@ export interface DerivedHostState {
 }
 
 export interface DerivedCrossHostInbox {
+  readonly workspaceActivityByHost: WorkspaceActivityByHost;
   readonly items: InboxItem[];
   readonly primaryReturnTarget: PrimaryReturnTarget | null;
   readonly onlineHostLabels: Array<{ serverId: string; label: string }>;
@@ -687,6 +689,11 @@ export function receiveHostSnapshot(
     }
   }
 
+  // A local fallback scans inbox cards only. Retain the last host-provided activity.
+  if (source === "fallback" && !snapshot.workspaceActivityAtMs) {
+    const previous = store.slots.get(snapshot.serverId)?.snapshot?.workspaceActivityAtMs;
+    if (previous) snapshot = { ...snapshot, workspaceActivityAtMs: previous };
+  }
   store.slots.set(snapshot.serverId, {
     serverId: snapshot.serverId,
     phase: "ready",
@@ -799,6 +806,7 @@ export function deriveCrossHostInboxView(params: {
   const syncingHosts: SyncingHostNotice[] = [];
   const hostIssues: HostIssue[] = [];
   const hostStates = new Map<string, DerivedHostState>();
+  const workspaceActivityByHost = new Map<string, Record<string, number>>();
   let livePrimaryReturnTarget: PrimaryReturnTarget | null = null;
   let cachedPrimaryReturnTarget: PrimaryReturnTarget | null = null;
   let hasReadyOnlineHost = false;
@@ -838,6 +846,9 @@ export function deriveCrossHostInboxView(params: {
   for (const host of sortedHosts) {
     const slot = params.slots.get(host.serverId);
     const usable = extractUsableSnapshot(slot);
+    if (usable.snapshot?.workspaceActivityAtMs) {
+      workspaceActivityByHost.set(host.serverId, usable.snapshot.workspaceActivityAtMs);
+    }
     const label = usable.snapshot?.hostLabel?.trim() || shortHostLabel(host.label);
     if (usable.snapshot && usable.freshness === "cached") {
       hasHydratedCache = true;
@@ -999,6 +1010,7 @@ export function deriveCrossHostInboxView(params: {
     syncingHosts,
     hostIssues,
     hostStates,
+    workspaceActivityByHost,
     hasReadyOnlineHost,
     hasHydratedCache,
     isLoading,

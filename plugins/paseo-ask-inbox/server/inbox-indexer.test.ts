@@ -3,7 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { LAST_ERROR_METADATA_KEY } from "../shared/ask-card";
+import { LAST_ERROR_METADATA_KEY, PENDING_CARD_METADATA_KEY } from "../shared/ask-card";
+import { hostInboxSnapshotSchema } from "../shared/inbox-snapshot";
 import {
   LEGACY_ERROR_RETRY_METADATA_KEY,
   SMART_ROUTER_ERROR_RETRY_METADATA_KEY,
@@ -34,6 +35,8 @@ interface MockAgentRecord {
   metadata: Record<string, unknown>;
   pendingPermissions: Array<Record<string, unknown>>;
   rows: MockRow[];
+  background?: boolean;
+  unavailable?: boolean;
 }
 
 function createIndexerHarness(records: MockAgentRecord[]) {
@@ -79,6 +82,7 @@ function createIndexerHarness(records: MockAgentRecord[]) {
               cursor?: string;
             }) {
               timelineCalls += 1;
+              if (record.unavailable) throw new Error("timeline temporarily unavailable");
               const rows = record.rows;
               if (opts.direction === "before" && opts.cursor) {
                 const endIdx = Number(opts.cursor);
@@ -121,6 +125,72 @@ function createIndexerHarness(records: MockAgentRecord[]) {
     },
   };
 }
+
+test("workspace time follows real turns across reads, missed scans, restarts and agent changes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "workspace-activity-"));
+  const now = Date.parse("2026-12-18T00:20:00Z");
+  const ago = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+  const makeAgent = (id: string, minutes: number): MockAgentRecord => ({
+    id, workspaceId: "wks-1", title: id, cwd: "/project", provider: "mock", status: "idle",
+    updatedAt: ago(minutes), lastUserMessageAt: ago(minutes + 30), createdAt: ago(minutes + 60),
+    archivedAt: null, labels: {}, metadata: {}, pendingPermissions: [],
+    rows: [{ timestamp: ago(minutes), item: { type: "assistant_message", text: "Done." } }],
+  });
+  const old = makeAgent("old", 14_000);
+  const recent = makeAgent("recent", 35);
+  const harness = createIndexerHarness([
+    old, recent, { ...makeAgent("helper", 1), background: true },
+    { ...makeAgent("archived", 2), archivedAt: ago(1) },
+    { ...makeAgent("child", 1), labels: { "paseo.parent-agent-id": recent.id } },
+  ]);
+  const create = () => new InboxIndexer({
+    cacheFilePath: join(dir, "index-cache.json"), loadSchedules: async () => [], now: () => now,
+    reconcileIntervalMs: 0,
+  });
+  let indexer = create();
+  const read = async () => hostInboxSnapshotSchema.parse(await indexer.refresh(harness.paseo as never));
+  try {
+    const first = await read();
+    assert.equal(first.workspaceActivityAtMs?.["wks-1"], Date.parse(ago(35)));
+    assert.deepEqual(first.items, []);
+    await indexer.flushDiskCache();
+    indexer.dispose();
+    indexer = create();
+    recent.updatedAt = ago(9);
+    recent.unavailable = true;
+    harness.resetTimelineCalls();
+    assert.equal((await read()).workspaceActivityAtMs?.["wks-1"], Date.parse(ago(35)));
+    assert.equal(harness.getTimelineCalls(), 1);
+    recent.unavailable = false;
+    recent.rows.push({ timestamp: ago(9), item: { type: "notification" } });
+    const settled = await read();
+    assert.equal(settled.workspaceActivityAtMs?.["wks-1"], Date.parse(ago(35)));
+    const updates: number[] = [];
+    indexer.subscribe(snapshot => updates.push(snapshot.workspaceActivityAtMs!["wks-1"]));
+    recent.updatedAt = ago(7);
+    await read();
+    assert.deepEqual(updates, []);
+    recent.updatedAt = ago(5);
+    recent.rows.push({ timestamp: ago(5), item: { type: "assistant_message", text: "Revised." } });
+    await read();
+    assert.deepEqual(updates, [Date.parse(ago(5))]);
+    recent.archivedAt = ago(4);
+    assert.equal((await read()).workspaceActivityAtMs?.["wks-1"], Date.parse(ago(14_000)));
+    old.lastUserMessageAt = ago(3);
+    old.updatedAt = ago(2);
+    old.metadata[PENDING_CARD_METADATA_KEY] = {
+      cardId: "choice", createdAt: ago(2), status: "pending",
+      questions: [{ id: "q", number: 1, title: "Continue?", options: [], allowCustom: true, multiSelect: false }],
+    };
+    old.rows.push({ timestamp: ago(2), item: { type: "tool_call" } });
+    const withCard = await read();
+    assert.equal(withCard.items[0]?.kind, "structured-question");
+    assert.equal(withCard.workspaceActivityAtMs?.["wks-1"], Date.parse(ago(2)));
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("InboxIndexer reuses memory and persisted disk cache across reloads and backfills assistant replies beyond tail 15", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ask-inbox-indexer-"));
@@ -445,6 +515,7 @@ test("InboxIndexer, pending question parser, and history resolver preserve unans
     assert.equal(snap.items.length, 1);
     assert.equal(snap.items[0]?.kind, "text-question");
     assert.equal(snap.items[0]?.agentId, "agent-question-compacted");
+    assert.equal(snap.workspaceActivityAtMs?.["wks-1"], Date.parse(rowsAfterCompact[1]!.timestamp));
 
     const pending = extractPendingReplyFromTimeline(
       rowsAfterCompact,
