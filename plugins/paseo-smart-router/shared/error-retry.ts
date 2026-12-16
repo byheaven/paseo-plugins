@@ -196,11 +196,87 @@ const UPSTREAM_TRANSIENT_PATTERNS = [
 
 const EMPTY_TURN_NOTICE_PATTERN = /turn ended without returning text or tool results/i;
 
-const ANTIGRAVITY_TRANSIENT_NOT_FOUND_PATTERN =
+const ANTIGRAVITY_PERMANENT_PATTERNS = [
+  NON_RETRYABLE_CODES,
+  /\b(?:unauthenticated|permission_denied|invalid[_ ]argument|invalid[_ ]request|bad request)\b/i,
+  /\b(?:auth(?:entication|orization)?[_ ](?:error|failure|failed|required)|(?:invalid|expired) (?:token|credentials)|token expired)\b/i,
+  /\b(?:policy(?:_violation)?|safety filter|quota|credits?|sign[ -]in|log[ -]in|login required)\b/i,
+  /(?:^|\b(?:code|status|http)[: ]+)(?:400|401|402|403|422|429)\b/i,
+];
+
+const ANTIGRAVITY_TRANSPORT_PATTERN = /\bnetwork issue\b|\bconnecting to the server\b/i;
+
+const ANTIGRAVITY_ENTITY_LOSS =
   /\bNOT_FOUND\s*\(code\s*404\)\s*:\s*Requested entity was not found\b/i;
 
-const ANTIGRAVITY_TRAILING_WARNING_PATTERN =
-  /(?:^|\n)⚠\ufe0f?\s*(NOT_FOUND\s*\(code\s*404\)\s*:\s*Requested entity was not found\.?|(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\s*\(code\s*5\d\d\)\s*:[^\r\n]+|(?:agent executor error|failed to construct executor)\s*:[^\r\n]+)\s*$/i;
+const ANTIGRAVITY_TRANSIENT_PATTERNS = [
+  /^(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\s*\(code\s*5\d\d\)\s*:/im,
+  /^(?:agent executor error|failed to construct executor)\s*:/im,
+  /model output must contain either output text or tool calls/i,
+  /\bplease try again(?: in a minute)?[.!]?$/im,
+];
+
+// The provider supplies no separate error tag. Require diagnostic syntax before
+// using substring matches intended for structured failures on assistant text.
+const DIAGNOSTIC_FORMS = [
+  /^(?:[A-Z][A-Z_0-9]+(?:\s*\(code \d+\))?:|[A-Z]+_[A-Z_]+$|E[A-Z]{3,}\b)/,
+  /^(?:HTTP|Status|API error|Error)[: ]+\d{3}\b/i,
+  /^(?:[\w-]+ ){0,6}(?:error|failure|failed|denied|expired|rejected|blocked):/i,
+  /^(?:(?:unexpected|permanent|temporary|fatal|your|the|this) )?(?:auth(?:entication|orization)?|access|login|request|connection|network|transport|session|token|fetch|stream|backend|service|server|upstream|policy|billing|model) (?:was |is |has )?(?:error|failure|failed|denied|expired|timed out|unavailable|disconnected|aborted|rejected|blocked|required|exhausted|violation)(?=$|[:.!,]| (?:by|due to|while|for)\b)/i,
+  /^(?:(?:your|the|this) )?(?:request|input|prompt|content) violates .*policy\b/i,
+  /^(?:error|failed to|unable to|cannot|could not|invalid|unauthorized|unauthenticated|forbidden|permission denied|something went wrong)\b/i,
+  /^(?:there was an? (?:network )?(?:issue|error)|sign in with agy|please sign in|out of ai credits)\b/i,
+  /^(?:you(?:'ve| have) (?:hit|reached|exhausted)|(?:rate|usage) limit|quota (?:exceeded|exhausted)|no credits remaining|too many requests)\b/i,
+  /(?:^|[.,;:] )please try again(?: later| shortly| in a (?:moment|minute))?[.!]?$/i,
+];
+
+const RETRY_SIGNALS = [
+  ...LOW_DISK_PATTERNS,
+  ...PROCESS_EXIT_PATTERNS,
+  ...TRANSPORT_DISCONNECT_PATTERNS,
+  ...UPSTREAM_TRANSIENT_PATTERNS,
+  ANTIGRAVITY_ENTITY_LOSS,
+  ANTIGRAVITY_TRANSPORT_PATTERN,
+  ...ANTIGRAVITY_TRANSIENT_PATTERNS,
+];
+
+const QUOTE_INTRODUCTION =
+  /(?:\b(?:example|sample|output|printed|error message|quote)|示例|例子|原文|报错如下|原文如下)\s*[:：]$/i;
+
+function insideCodeFence(prefix: string): boolean {
+  let fence = "";
+  for (const line of prefix.split("\n")) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.trimEnd());
+    if (!marker) continue;
+    if (!fence) fence = marker[1]!;
+    else if (marker[1]!.startsWith(fence) && !marker[2]) fence = "";
+  }
+  return Boolean(fence);
+}
+
+export function trailingAntigravityWarning(text: string): string | null {
+  // agy appends a column-zero line. Preserve indentation and never span lines.
+  const closing = text.trimEnd();
+  const start = closing.lastIndexOf("\n") + 1;
+  const match = /^⚠\ufe0f?[ \t]+([a-zA-Z0-9][^\r\n]*)$/.exec(closing.slice(start));
+  if (!match) return null;
+  const message = match[1]!;
+  const prefix = closing.slice(0, start).trimEnd();
+  if (
+    QUOTE_INTRODUCTION.test(prefix) ||
+    insideCodeFence(prefix) ||
+    /[`“”「」『』]|\*\*|\]\(/.test(message) ||
+    /^(?:if|when|unless|check|remember|note|example|tip|no error|the error (?:is|message))\b/i.test(message) ||
+    /\b(?:issue|error|failure) (?:can|may|might|should|would|could)\b/i.test(message) ||
+    /\b(?:has been|was|is|now|issue|error) (?:resolved|fixed|recovered|tracked|documented|expected|an example)\b/i.test(message) ||
+    /[,.;] (?:but|however)\b|已(?:解决|修复|恢复|处理|记录)/i.test(message)
+  ) return null;
+  // Reuse the classifier's signals only at the start of a diagnostic, never
+  // when the assistant merely mentions a failure in a longer sentence.
+  const diagnostic = RETRY_SIGNALS.some((pattern) => message.search(pattern) === 0) ||
+    DIAGNOSTIC_FORMS.some((pattern) => pattern.test(message));
+  return diagnostic ? message : null;
+}
 
 const HIGH_RISK_TOOL_NAME_PATTERN =
   /(?:send_agent_prompt|bot_delegate|send_message|slack|feishu|lark|telegram|discord|whatsapp|email|gmail|mail|tweet|publish|webhook|submit_order|place_order|cancel_order|modify_order|create_order|trade|transfer|payment|payout|delete_repo|delete_project|drop_table)/i;
@@ -297,36 +373,28 @@ export function classifyErrorForRetry(input: {
     };
   }
 
-  if (input.outcome.kind === "completed") {
-    if (!input.isCompactionTurn && isAntigravityProvider(input.provider)) {
-      const closing = input.closingAssistantText ?? "";
-      const warningMatch = closing ? ANTIGRAVITY_TRAILING_WARNING_PATTERN.exec(closing) : null;
-      if (warningMatch?.[1]) {
-        return {
-          retryable: true,
-          category: "upstream_transient",
-          message: warningMatch[1].trim().slice(0, 600),
-        };
-      }
-      if (!input.hasAssistantText && !input.hasToolResults) {
-        const emptyNotice = input.noticeMessages.find((msg) => EMPTY_TURN_NOTICE_PATTERN.test(msg));
-        if (emptyNotice) {
-          return {
-            retryable: true,
-            category: "empty_turn",
-            message: emptyNotice.trim().slice(0, 600),
-          };
-        }
-      }
+  const antigravity = isAntigravityProvider(input.provider);
+  let { outcome, errorMessages } = input;
+  if (outcome.kind === "completed") {
+    const ignored = { retryable: false, ignore: true, category: "non_retryable", message: "" } as const;
+    if (!antigravity || input.isCompactionTurn) return ignored;
+    const warning = trailingAntigravityWarning(input.closingAssistantText ?? "");
+    if (!warning) {
+      if (input.hasAssistantText || input.hasToolResults) return ignored;
+      const notice = input.noticeMessages.find((msg) => EMPTY_TURN_NOTICE_PATTERN.test(msg));
+      return notice
+        ? { retryable: true, category: "empty_turn", message: notice.trim().slice(0, 600) }
+        : ignored;
     }
-    return { retryable: false, ignore: true, category: "non_retryable", message: "" };
+    outcome = { kind: "failed", error: { message: warning } };
+    errorMessages = [];
   }
 
-  const code = (input.outcome.error?.code ?? "").trim();
-  const primaryMessage = (input.outcome.error?.message ?? "").trim();
-  const candidates = [primaryMessage, ...input.errorMessages].filter((m) => m.length > 0);
+  const code = (outcome.error?.code ?? "").trim();
+  const primaryMessage = (outcome.error?.message ?? "").trim();
+  const candidates = [primaryMessage, ...errorMessages].filter((m) => m.length > 0);
   const combined = candidates.join("\n").trim();
-  const display = (primaryMessage || input.errorMessages[0] || "执行异常中断").slice(0, 600);
+  const display = (primaryMessage || errorMessages[0] || "执行异常中断").slice(0, 600);
 
   if (input.isCompactionTurn) {
     return { retryable: false, ignore: true, category: "non_retryable", message: display };
@@ -334,8 +402,8 @@ export function classifyErrorForRetry(input: {
 
   if (
     detectRateLimitStop({
-      outcome: input.outcome,
-      errorMessages: input.errorMessages,
+      outcome,
+      errorMessages,
       closingAssistantText: "",
       nowMs: input.nowMs,
     })
@@ -348,15 +416,18 @@ export function classifyErrorForRetry(input: {
   }
 
   if (
-    isAntigravityProvider(input.provider) &&
-    ANTIGRAVITY_TRANSIENT_NOT_FOUND_PATTERN.test(combined) &&
-    !/model_not_found|unknown model/i.test(combined)
+    antigravity &&
+    ANTIGRAVITY_ENTITY_LOSS.test(combined) &&
+    (!NON_RETRYABLE_CODES.test(code) || /^not_found_error$/i.test(code)) &&
+    !/model_not_found|unknown model|permission denied|unauthorized|authentication failed/i.test(combined)
   ) {
     return { retryable: true, category: "upstream_transient", message: display };
   }
 
   if (
     (code && NON_RETRYABLE_CODES.test(code)) ||
+    (antigravity &&
+      ANTIGRAVITY_PERMANENT_PATTERNS.some((pattern) => pattern.test(combined) || pattern.test(code))) ||
     NON_RETRYABLE_PATTERNS.some((pattern) => pattern.test(combined))
   ) {
     return { retryable: false, category: "non_retryable", message: display };
@@ -366,11 +437,17 @@ export function classifyErrorForRetry(input: {
     return { retryable: true, category: "process_exit", message: display };
   }
 
-  if (TRANSPORT_DISCONNECT_PATTERNS.some((pattern) => pattern.test(combined))) {
+  if (
+    TRANSPORT_DISCONNECT_PATTERNS.some((pattern) => pattern.test(combined)) ||
+    (antigravity && ANTIGRAVITY_TRANSPORT_PATTERN.test(combined))
+  ) {
     return { retryable: true, category: "transport_disconnect", message: display };
   }
 
-  if (UPSTREAM_TRANSIENT_PATTERNS.some((pattern) => pattern.test(combined))) {
+  if (
+    UPSTREAM_TRANSIENT_PATTERNS.some((pattern) => pattern.test(combined)) ||
+    (antigravity && ANTIGRAVITY_TRANSIENT_PATTERNS.some((pattern) => pattern.test(combined)))
+  ) {
     return { retryable: true, category: "upstream_transient", message: display };
   }
 
@@ -415,6 +492,7 @@ function hasKnownShellExitCode(item: NonNullable<TimelineToolRowLike["item"]>): 
 export function detectUnsettledHighRiskTool(
   entries: readonly TimelineToolRowLike[],
   turnId: string | null,
+  closingWarning?: string,
 ): { blocked: true; toolLabel: string } | { blocked: false } {
   const scoped = turnId
     ? entries.filter((row) => !row.turnId || row.turnId === turnId)
@@ -445,6 +523,7 @@ export function detectUnsettledHighRiskTool(
       latestMeaningfulIndex = i;
     } else if (
       item.type === "assistant_message" &&
+      !(closingWarning && item.text === closingWarning) &&
       !item.text?.trimStart().startsWith("[System Error]")
     ) {
       latestMeaningfulIndex = i;

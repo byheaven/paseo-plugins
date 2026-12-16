@@ -318,7 +318,17 @@ export default function contribute(server: PluginServerContext) {
       if (outcome.kind === "completed") {
         cancelPendingFailureSettle(agent.id);
         try {
-          await notifier.onTurnCompleted(agent, turnId, paseo);
+          await notifier.onTurnCompleted(agent, turnId, paseo, (check) => {
+            // Completed turns have no recovery claim to poll during a slow provider probe.
+            const timer = setTimeout(() => {
+              pendingFailureTimers.delete(agent.id);
+              if (disposed) return;
+              void check().catch((error) => {
+                console.warn("Ask Inbox warning check failed", agent.id, turnId, error);
+              });
+            }, MAX_FAILURE_SETTLE_WAIT_MS);
+            pendingFailureTimers.set(agent.id, timer);
+          });
         } catch (error) {
           console.warn("Ask Inbox notifier hook failed", agent.id, turnId, error);
         }

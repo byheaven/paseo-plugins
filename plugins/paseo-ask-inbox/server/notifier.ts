@@ -6,6 +6,7 @@ import {
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
   isQuestionReplyDismissed,
+  parseLastErrorMetadata,
   parsePendingCardMetadata,
   type AskCardData,
   type PermissionMcpIdentity,
@@ -30,6 +31,7 @@ import {
 } from "../shared/report-blocks";
 import {
   formatDiskBytes,
+  hasActiveRecoveryMetadata,
   type ErrorRetrySummary,
 } from "../shared/recovery-contract";
 import { ASK_INBOX_SCREEN_ID, type ProjectedTimelineRow } from "../shared/types";
@@ -41,6 +43,7 @@ type ServerPaseoApi = HookContext extends { paseo: infer P } ? P : never;
 
 interface HookAgentLike {
   id: string;
+  provider?: string | null;
   workspaceId?: string | null;
   parentAgentId?: string | null;
   title?: string | null;
@@ -138,6 +141,7 @@ export class AskNotifier {
     agent: HookAgentLike,
     turnId: string | null,
     paseo: ServerPaseoApi,
+    deferWarning?: (check: () => Promise<void>) => void,
   ): Promise<void> {
     if (!turnId || this.shouldSkipAgent(agent)) return;
 
@@ -175,9 +179,19 @@ export class AskNotifier {
     if (!replyText.trim()) return;
 
     const scheduleId = extractScheduleId(page.agent?.labels);
+    const parsed = parseReplyQuestions(replyText);
+    if (
+      (scheduleId || parsed) &&
+      /^(?:better-paseo-)?antigravity(?:-|$)/i.test(page.agent?.provider ?? agent.provider ?? "") &&
+      /(?:^|\n)⚠\ufe0f?[ \t]+[^\r\n]+$/.test(replyText.trimEnd())
+    ) {
+      const stored = parseLastErrorMetadata(agentMeta?.[LAST_ERROR_METADATA_KEY]);
+      if (stored?.turnId === turnId || hasActiveRecoveryMetadata(agentMeta)) return;
+      // Let the router finish its hook before treating the warning as a report.
+      if (deferWarning) return deferWarning(() => this.onTurnCompleted(agent, turnId, paseo));
+    }
     const scheduleMeta = scheduleId ? await getScheduleMetaById(scheduleId) : null;
 
-    const parsed = parseReplyQuestions(replyText);
     if (parsed) {
       if (isQuestionReplyDismissed(replyAtMs, agentMeta?.[QUESTION_DISMISSED_AT_METADATA_KEY])) {
         return;

@@ -18,7 +18,7 @@ import { SmartRouterUsageCache } from "./usage-cache";
 const NOW = Date.parse("2026-12-14T12:00:00Z");
 const HOUR = 3_600_000;
 
-function createMockEnv(initialAgent: Record<string, unknown>, timelineEntries: unknown[] = []) {
+function createMockEnv(initialAgent: Record<string, unknown>, timelineEntries: unknown[] = [], gap = false) {
   const agent = {
     id: "agent-1",
     workspaceId: "ws-1",
@@ -51,6 +51,7 @@ function createMockEnv(initialAgent: Record<string, unknown>, timelineEntries: u
     timeline: {
       refetch: async () => ({
         entries: timelineEntries,
+        gap,
         hasOlder: false,
         startCursor: null,
       }),
@@ -423,6 +424,45 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       expect(failures[0]?.message).toContain("高风险操作");
       coord.dispose();
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Antigravity warning lines before error retry", () => {
+  const quota = "⚠ HTTP 429: too many requests";
+  test.each([
+    { text: `Example of a previous warning: ${quota}. Already recovered.`, expected: "ignore" },
+    { text: `    ${quota}`, expected: "ignore" },
+    { text: `\n${quota}\n`, expected: "resume" },
+    { text: `\n${quota}\n`, gap: true, expected: "escalate" },
+    { text: `\n${quota}\n`, failedSend: true, expected: "escalate" },
+  ])("$expected for $text", async ({ text, failedSend, gap, expected }) => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-ar-"));
+    const turnId = "turn";
+    const { agent, reporter, paseo, failures } = createMockEnv({}, [
+      { turnId, item: { type: "user_message", text: "work" } },
+      ...(failedSend
+        ? [{ turnId, item: { type: "tool_call", name: "send_message", status: "failed" } }]
+        : []),
+      { turnId, item: { type: "assistant_message", text } },
+    ], gap);
+    const coord = new AutoResumeCoordinator(reporter, {
+      indexPath: join(dir, "index.json"),
+      legacyIndexPath: join(dir, "legacy-index.json"),
+      now: () => NOW,
+      probeUsage: async () => [],
+    });
+    try {
+      const result = await coord.onTurnAfter(
+        { agent: { ...agent, parentAgentId: null, metadata: {} }, turnId, outcome: { kind: "completed" } },
+        paseo as never,
+      );
+      expect(result.handled).toBe(expected !== "ignore");
+      expect(Boolean(agent.metadata[AUTO_RESUME_METADATA_KEY])).toBe(expected === "resume");
+      expect(failures).toHaveLength(expected === "escalate" ? 1 : 0);
+    } finally {
+      coord.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });
