@@ -66,8 +66,8 @@ describe("workspace-sidebar-groups", () => {
     };
     const newer = { ...older, hostId: "second", name: "B", statusEnteredAt: minutesAgo(8) };
     const activity = new Map([
-      ["first", { same: Date.parse(minutesAgo(35)) }],
-      ["second", { same: Date.parse(minutesAgo(8)) }],
+      ["first", { generatedAtMs: Date.parse(minutesAgo(6)), byWorkspace: { same: Date.parse(minutesAgo(35)) } }],
+      ["second", { generatedAtMs: Date.parse(minutesAgo(6)), byWorkspace: { same: Date.parse(minutesAgo(8)) } }],
     ]);
     for (const status of ["attention", "failed", "done"]) {
       const row = { ...older, status, statusEnteredAt: status === "done" ? minutesAgo(0) : minutesAgo(35) };
@@ -85,6 +85,22 @@ describe("workspace-sidebar-groups", () => {
     expect(compareSidebarWorkspaces(sent, newer, activity)).toBeLessThan(0);
     expect(resolveWorkspaceSidebarGroupKey(sent, now, activity)).toBe("done:today");
     expect(workspaceActivityTimestamp({ ...sent, status: "running" }, activity)).toBe(now);
+  });
+
+  test("pending input keeps its live time and a settled scan supersedes non-conversation prompts", () => {
+    const row = {
+      hostId: "first", id: "a", name: "A", lastPromptAt: "2026-12-19T12:00:00Z",
+      statusEnteredAt: "2026-12-19T13:00:00Z",
+    };
+    const lastReply = Date.parse("2026-12-18T19:00:00Z");
+    const activity = new Map([["first", {
+      generatedAtMs: Date.parse("2026-12-19T12:10:00Z"), byWorkspace: { a: lastReply },
+    }]]);
+    expect(workspaceActivityTimestamp({ ...row, indicator: "needs_input" }, activity))
+      .toBe(Date.parse(row.statusEnteredAt));
+    expect(workspaceActivityTimestamp({ ...row, indicator: "done" }, activity)).toBe(lastReply);
+    expect(workspaceActivityTimestamp({ ...row, indicator: "done", id: "b" }, activity))
+      .toBe(Date.parse(row.lastPromptAt));
   });
 
   test("groups done workspaces cleanly by pinned and local calendar day buckets", () => {

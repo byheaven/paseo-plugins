@@ -546,15 +546,15 @@ test("workspace activity survives a cold start and follows each host independent
   resetCrossHostStoreForTests({ now: () => now });
   hydrateDeviceInboxCache(cache);
   markHostSyncing("a", "subscription");
-  assert.equal(read().get("a")?.common, 600);
-  assert.equal(read().get("b")?.common, 900);
+  assert.equal(read().get("a")?.byWorkspace.common, 600);
+  assert.equal(read().get("b")?.byWorkspace.common, 900);
   receiveHostSnapshot(snapshot("a", 950), "subscription");
-  assert.equal(read().get("a")?.common, 950);
+  assert.equal(read().get("a")?.byWorkspace.common, 950);
   receiveHostSnapshot(makeSnapshot("a", "A", [], now), "fallback");
-  assert.equal(read().get("a")?.common, 950);
+  assert.equal(read().get("a")?.byWorkspace.common, 950);
   receiveHostSnapshot(makeSnapshot("b", "B", [], now), "subscription");
   assert.equal(read().has("b"), false);
-  assert.equal(read().get("a")?.common, 950);
+  assert.equal(read().get("a")?.byWorkspace.common, 950);
   resetCrossHostStoreForTests();
 });
 

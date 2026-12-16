@@ -23,7 +23,7 @@ import type {
   PrimaryReturnTarget,
   SyncingHostNotice,
 } from "../shared/types";
-import type { WorkspaceActivityByHost } from "../shared/workspace-sidebar-groups";
+import type { HostWorkspaceActivity, WorkspaceActivityByHost } from "../shared/workspace-sidebar-groups";
 
 export const HOST_SYNC_SOFT_TIMEOUT_MS = 5_000;
 
@@ -806,7 +806,7 @@ export function deriveCrossHostInboxView(params: {
   const syncingHosts: SyncingHostNotice[] = [];
   const hostIssues: HostIssue[] = [];
   const hostStates = new Map<string, DerivedHostState>();
-  const workspaceActivityByHost = new Map<string, Record<string, number>>();
+  const workspaceActivityByHost = new Map<string, HostWorkspaceActivity>();
   let livePrimaryReturnTarget: PrimaryReturnTarget | null = null;
   let cachedPrimaryReturnTarget: PrimaryReturnTarget | null = null;
   let hasReadyOnlineHost = false;
@@ -847,7 +847,10 @@ export function deriveCrossHostInboxView(params: {
     const slot = params.slots.get(host.serverId);
     const usable = extractUsableSnapshot(slot);
     if (usable.snapshot?.workspaceActivityAtMs) {
-      workspaceActivityByHost.set(host.serverId, usable.snapshot.workspaceActivityAtMs);
+      workspaceActivityByHost.set(host.serverId, {
+        generatedAtMs: slot?.source === "fallback" ? 0 : usable.snapshot.generatedAtMs,
+        byWorkspace: usable.snapshot.workspaceActivityAtMs,
+      });
     }
     const label = usable.snapshot?.hostLabel?.trim() || shortHostLabel(host.label);
     if (usable.snapshot && usable.freshness === "cached") {

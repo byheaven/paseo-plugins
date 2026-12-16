@@ -71,6 +71,7 @@ interface CachedAgentScan {
 interface CachedActivity {
   cacheKey: string;
   atMs: number;
+  retryAfterMs?: number;
 }
 
 interface DiskCacheFile {
@@ -85,6 +86,7 @@ interface HostIdentity {
 }
 
 export interface InboxIndexerOptions {
+  readonly paseoHome?: string;
   readonly cacheFilePath?: string;
   readonly loadSchedules?: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
   readonly reconcileIntervalMs?: number;
@@ -95,6 +97,7 @@ export interface InboxIndexerOptions {
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 5;
 const TIMELINE_CONCURRENCY = 8;
+const ACTIVITY_RETRY_MS = 5 * 60_000;
 const TAIL_LIMIT = 15;
 const BACKFILL_LIMIT = 30;
 const CACHE_MAX_ENTRIES = 300;
@@ -107,8 +110,29 @@ function resolvePaseoHome(): string {
   return fromEnv || join(homedir(), ".paseo");
 }
 
-function defaultCachePath(): string {
-  return join(resolvePaseoHome(), "plugin-data", "paseo-ask-inbox", "index-cache.json");
+function storedHistories(home: string, agents: readonly ListedAgent[]): Set<string> {
+  const stored = new Set<string>();
+  const closed = agents.filter((agent) => agent.status === "closed");
+  if (!closed.length) return stored;
+  // A history request for a closed agent without a stored timeline can start its provider.
+  // Only check for a local scope. All conversation data still comes through the SDK.
+  try {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(join(home, "paseo.db"), { readOnly: true });
+    try {
+      const scope = db.prepare(
+        "SELECT 1 FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL LIMIT 1",
+      );
+      for (const agent of closed) {
+        if (scope.get(agent.id)) stored.add(agent.id);
+      }
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Older runtimes or incompatible schemas use the prompt fallback for closed agents.
+  }
+  return stored;
 }
 
 function parseIsoMs(value: unknown): number {
@@ -212,8 +236,9 @@ async function listActiveWorkspaceMap(paseo: ServerPaseo): Promise<Map<string, s
   return null;
 }
 
-function snapshotSignature(snapshot: HostInboxSnapshot): string {
+function snapshotSignature(snapshot: HostInboxSnapshot, latestPromptMs: number): string {
   return JSON.stringify({
+    latestPromptMs,
     serverId: snapshot.serverId,
     hostLabel: snapshot.hostLabel,
     primaryReturnTarget: snapshot.primaryReturnTarget,
@@ -263,6 +288,7 @@ function findFirstPromptText(rows: readonly ProjectedTimelineRow[]): string {
 }
 
 export class InboxIndexer {
+  private readonly paseoHome: string;
   private readonly cacheFilePath: string;
   private readonly loadSchedules: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
   private readonly reconcileIntervalMs: number;
@@ -288,7 +314,9 @@ export class InboxIndexer {
   private disposed = false;
 
   constructor(options: InboxIndexerOptions = {}) {
-    this.cacheFilePath = options.cacheFilePath ?? defaultCachePath();
+    this.paseoHome = options.paseoHome ?? resolvePaseoHome();
+    this.cacheFilePath = options.cacheFilePath ??
+      join(this.paseoHome, "plugin-data", "paseo-ask-inbox", "index-cache.json");
     this.loadSchedules = options.loadSchedules ?? listScheduleMeta;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS;
     this.getConfig = options.getConfig ?? (() => DEFAULT_ASK_INBOX_CONFIG);
@@ -441,7 +469,11 @@ export class InboxIndexer {
             typeof entry.cacheKey === "string" &&
             Number.isSafeInteger(entry.atMs) && entry.atMs >= 0
           ) {
-            this.activityByAgent.set(entry.agentId, { cacheKey: entry.cacheKey, atMs: entry.atMs });
+            this.activityByAgent.set(entry.agentId, {
+              cacheKey: entry.cacheKey,
+              atMs: entry.atMs,
+              retryAfterMs: typeof entry.retryAfterMs === "number" ? entry.retryAfterMs : undefined,
+            });
           }
         }
       }
@@ -868,19 +900,11 @@ export class InboxIndexer {
       if (item) items.push(item);
     }
 
-    // Old conversations and agents with cards or errors bypass the inbox text scan.
-    const missing = workspaceAgents.filter(
-      (agent) =>
-        agent.status !== "running" &&
-        agent.status !== "initializing" &&
-        !failedScans.has(agent.id) &&
-        this.activityByAgent.get(agent.id)?.cacheKey !== activityCacheKey(agent),
-    );
-    await runWithConcurrency(missing, TIMELINE_CONCURRENCY, async (agent) => {
-      await this.readAgentTail(paseo, agent).catch(() => null);
-    });
+    await this.backfillActivity(paseo, workspaceAgents, failedScans, nowMs);
     const activity = new Map<string, number>();
+    let latestPromptMs = 0;
     for (const agent of workspaceAgents) {
+      latestPromptMs = Math.max(latestPromptMs, parseIsoMs(agent.lastUserMessageAt));
       const atMs = this.activityByAgent.get(agent.id)?.atMs ?? 0;
       if (agent.workspaceId && atMs > (activity.get(agent.workspaceId) ?? 0)) {
         activity.set(agent.workspaceId, atMs);
@@ -913,7 +937,7 @@ export class InboxIndexer {
       items,
       primaryReturnTarget,
     };
-    const nextSignature = snapshotSignature(draft);
+    const nextSignature = snapshotSignature(draft, latestPromptMs);
     const changed = !this.currentSnapshot || nextSignature !== this.currentSignature;
     if (changed) {
       this.revision += 1;
@@ -926,6 +950,37 @@ export class InboxIndexer {
       this.currentSnapshot = { ...this.currentSnapshot!, generatedAtMs: nowMs };
     }
     return this.currentSnapshot;
+  }
+
+  private async backfillActivity(
+    paseo: ServerPaseo,
+    agents: readonly ListedAgent[],
+    failedScans: ReadonlySet<string>,
+    nowMs: number,
+  ): Promise<void> {
+    // Cover old conversations, approvals and errors without making first sync wait for all history.
+    const missing = agents.filter((agent) => {
+      if (agent.status === "running" || agent.status === "initializing" || failedScans.has(agent.id)) {
+        return false;
+      }
+      const prior = this.activityByAgent.get(agent.id);
+      return prior?.cacheKey !== activityCacheKey(agent) || (prior.retryAfterMs ?? Infinity) <= nowMs;
+    });
+    const batch = missing.slice(0, TIMELINE_CONCURRENCY);
+    const stored = storedHistories(this.paseoHome, batch);
+    await Promise.all(batch.map(async (agent) => {
+      if (agent.status !== "closed" || stored.has(agent.id)) {
+        const tail = await this.readAgentTail(paseo, agent).catch(() => null);
+        if (tail) return;
+      }
+      this.activityByAgent.set(agent.id, {
+        cacheKey: activityCacheKey(agent),
+        atMs: this.activityByAgent.get(agent.id)?.atMs ?? 0,
+        retryAfterMs: nowMs + ACTIVITY_RETRY_MS,
+      });
+      this.markDiskDirty();
+    }));
+    if (missing.length > batch.length) this.scheduleRefresh(paseo, 250);
   }
 
   private async readAgentTail(paseo: ServerPaseo, agent: ListedAgent) {

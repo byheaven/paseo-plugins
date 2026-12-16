@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { LAST_ERROR_METADATA_KEY, PENDING_CARD_METADATA_KEY } from "../shared/ask-card";
 import { hostInboxSnapshotSchema } from "../shared/inbox-snapshot";
@@ -186,6 +187,68 @@ test("workspace time follows real turns across reads, missed scans, restarts and
     const withCard = await read();
     assert.equal(withCard.items[0]?.kind, "structured-question");
     assert.equal(withCard.workspaceActivityAtMs?.["wks-1"], Date.parse(ago(2)));
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("cold activity backfill bounds each refresh and backs off unavailable history", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "workspace-backfill-"));
+  const original = "2026-10-05T07:00:00Z";
+  let now = Date.parse("2026-12-05T07:00:00Z");
+  const records: MockAgentRecord[] = Array.from({ length: 25 }, (_, index) => ({
+    id: "a" + index, workspaceId: "wks-1", title: "Old", cwd: "/project", provider: "mock",
+    status: "idle", createdAt: original, updatedAt: original, lastUserMessageAt: original,
+    archivedAt: null, labels: {}, metadata: {}, pendingPermissions: [], unavailable: index === 0,
+    rows: [{ timestamp: original, item: { type: "assistant_message", text: "Done." } }],
+  }));
+  const harness = createIndexerHarness(records);
+  const indexer = new InboxIndexer({
+    cacheFilePath: join(dir, "index-cache.json"), loadSchedules: async () => [],
+    now: () => now, reconcileIntervalMs: 0,
+  });
+  const read = () => indexer.refresh(harness.paseo as never);
+  try {
+    await read();
+    assert.ok(harness.getTimelineCalls() > 0 && harness.getTimelineCalls() < records.length);
+    for (let i = 0; i < 6; i++) await read();
+    assert.equal(harness.getTimelineCalls(), records.length);
+    now += 20_000;
+    await read();
+    assert.equal(harness.getTimelineCalls(), records.length);
+    records[0]!.unavailable = false;
+    now += 6 * 60_000;
+    await read();
+    assert.equal(harness.getTimelineCalls(), records.length + 1);
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("extra history reads never resume a closed provider with no local timeline", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "workspace-stored-"));
+  const when = "2026-01-01T10:00:00Z";
+  const agent: MockAgentRecord = {
+    id: "legacy", workspaceId: "wks-1", title: "Old", cwd: "/project", provider: "mock",
+    status: "closed", createdAt: when, updatedAt: when, lastUserMessageAt: when,
+    archivedAt: null, labels: {}, metadata: {}, pendingPermissions: [],
+    rows: [{ timestamp: when, item: { type: "assistant_message", text: "Done." } }],
+  };
+  const harness = createIndexerHarness([agent, { ...agent, id: "stored" }]);
+  const database = new DatabaseSync(join(dir, "paseo.db"));
+  database.exec("CREATE TABLE timeline_scopes (agent_id TEXT, subagent_id TEXT)");
+  database.exec("INSERT INTO timeline_scopes VALUES ('stored', NULL), ('legacy', 'child')");
+  database.close();
+  const indexer = new InboxIndexer({
+    paseoHome: dir, cacheFilePath: join(dir, "index-cache.json"), loadSchedules: async () => [], now: () => Date.parse("2026-12-05T07:00:00Z"),
+    reconcileIntervalMs: 0,
+  });
+  try {
+    const snapshot = await indexer.refresh(harness.paseo as never);
+    assert.equal(harness.getTimelineCalls(), 1);
+    assert.equal(snapshot.workspaceActivityAtMs?.["wks-1"], Date.parse(when));
   } finally {
     indexer.dispose();
     await rm(dir, { recursive: true, force: true });

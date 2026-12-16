@@ -80,7 +80,12 @@ export interface WorkspaceVisibilityInput {
   readonly archivingAt?: string | null;
 }
 
-export type WorkspaceActivityByHost = ReadonlyMap<string, Readonly<Record<string, number>>>;
+export interface HostWorkspaceActivity {
+  readonly generatedAtMs: number;
+  readonly byWorkspace: Readonly<Record<string, number>>;
+}
+
+export type WorkspaceActivityByHost = ReadonlyMap<string, HostWorkspaceActivity>;
 
 export interface WorkspaceSortInput {
   readonly hostId?: string;
@@ -139,12 +144,18 @@ export function workspaceActivityTimestamp(
   workspace: WorkspaceSortInput,
   activity?: WorkspaceActivityByHost,
 ): number {
-  // Reading a finished workspace can reset statusEnteredAt when attention clears.
-  const running = resolveWorkspaceStatusBucket(workspace.indicator, workspace.status) === "running";
+  const host = activity?.get(workspace.hostId ?? "");
+  const timeline = host?.byWorkspace[workspace.id] ?? 0;
+  const prompt = parseIsoTimestamp(workspace.lastPromptAt);
+  const status = workspace.indicator || workspace.status;
+  // Only active work and pending input have a status clock unaffected by a read.
+  const live = status === "running" || status === "needs_input";
+  // The native prompt can include maintenance turns or a tab that has since been archived.
+  if (!live && timeline > 0 && host && prompt <= host.generatedAtMs) return timeline;
   return Math.max(
-    running ? parseIsoTimestamp(workspace.statusEnteredAt) : 0,
-    activity?.get(workspace.hostId ?? "")?.[workspace.id] ?? 0,
-    parseIsoTimestamp(workspace.lastPromptAt),
+    live ? parseIsoTimestamp(workspace.statusEnteredAt) : 0,
+    timeline,
+    prompt,
     parseIsoTimestamp(workspace.createdAt),
   );
 }
