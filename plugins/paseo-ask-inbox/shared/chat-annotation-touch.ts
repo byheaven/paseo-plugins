@@ -59,11 +59,10 @@ export function finishAnnotationTouch(
   touch: AnnotationTouch | null,
   end: Point | undefined,
   now: number
-): "open" | "reveal" | "cancel" {
+): "open" | "cancel" {
   if (!touch || !end) return "cancel";
   moveAnnotationTouch(touch, [end]);
   const elapsed = now - touch.startTime;
-  if (touch.phase === "pending" && elapsed < 350) return "reveal";
   const pull = touch.x - end.pageX;
   return touch.phase === "pull" && shouldOpenFromPull(pull, pull / Math.max(elapsed, 1))
     ? "open"

@@ -36,8 +36,9 @@ describe("annotation touch from finger down to release", () => {
     expect(finishAnnotationTouch(start(), point(250), 90)).toBe("cancel");
   });
 
-  test("only a quick stationary tap reveals the action; a reversed drag does not", () => {
-    expect(finishAnnotationTouch(start(), point(227, 242), 105)).toBe("reveal");
+  test("stationary taps and reversed drags never reveal or open an annotation", () => {
+    expect(finishAnnotationTouch(start(), point(227, 242), 105)).toBe("cancel");
+    expect(finishAnnotationTouch(start(), point(230), 80)).toBe("cancel");
     expect(finishAnnotationTouch(start(), point(230), 580)).toBe("cancel");
     const touch = start();
     moveAnnotationTouch(touch, [point(140)]);

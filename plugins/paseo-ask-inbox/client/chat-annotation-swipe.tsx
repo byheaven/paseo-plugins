@@ -5,7 +5,6 @@ import {
   Animated,
   Dimensions,
   Platform,
-  Pressable,
   Text,
   View,
   type GestureResponderEvent,
@@ -25,16 +24,12 @@ export function SwipeableProseBlock({
   hasAnnotations,
   theme,
   compact,
-  showAction,
-  onTap,
   onTrigger,
   children,
 }: {
   hasAnnotations: boolean;
   theme: PluginTheme;
   compact: boolean;
-  showAction: boolean;
-  onTap: () => void;
   onTrigger: () => void;
   children: ReactNode;
 }) {
@@ -65,51 +60,21 @@ export function SwipeableProseBlock({
 
   function move(event: GestureResponderEvent) {
     const x = moveAnnotationTouch(touch.current, event.nativeEvent.touches);
-    if (web) translation.setValue(x);
+    translation.setValue(x);
   }
 
   function end(event: GestureResponderEvent) {
     const result = finishAnnotationTouch(
       touch.current,
       event.nativeEvent.changedTouches[0],
-      Date.now()
+      Date.now(),
     );
     touch.current = null;
-    if (result === "reveal") onTap();
-    if (web && result === "open") onTrigger();
-    else if (web) reset();
+    reset();
+    if (result === "open") onTrigger();
   }
 
   const { colors } = theme;
-  const cue = (
-    <View
-      style={{
-        flexDirection: "row",
-        gap: 4,
-        alignItems: "center",
-        paddingHorizontal: 11,
-        paddingVertical: 5,
-        borderRadius: 99,
-        backgroundColor: colors.accent,
-      }}
-    >
-      <Icon
-        name={hasAnnotations ? "Pencil" : "MessageSquarePlus"}
-        size={14}
-        color={colors.accentForeground}
-      />
-      <Text
-        selectable={false}
-        style={{
-          color: colors.accentForeground,
-          fontSize: typeScale(theme, compact).badge,
-          fontWeight: "600",
-        }}
-      >
-        {hasAnnotations ? "编辑" : "批注"}
-      </Text>
-    </View>
-  );
   const rail = (
     <View
       ref={markAnnotationChromeElement}
@@ -118,22 +83,33 @@ export function SwipeableProseBlock({
       importantForAccessibility="no-hide-descendants"
       style={{ width: ACTION_WIDTH, alignItems: "center", justifyContent: "center" }}
     >
-      {cue}
-    </View>
-  );
-
-  const prose = (
-    <View
-      style={{ width: web ? "100%" : width, flexShrink: 0 }}
-      onTouchStart={start}
-      onTouchMove={move}
-      onTouchEnd={end}
-      onTouchCancel={() => {
-        touch.current = null;
-        if (web) reset();
-      }}
-    >
-      {children}
+      <View
+        style={{
+          flexDirection: "row",
+          gap: 4,
+          alignItems: "center",
+          paddingHorizontal: 11,
+          paddingVertical: 5,
+          borderRadius: 99,
+          backgroundColor: colors.accent,
+        }}
+      >
+        <Icon
+          name={hasAnnotations ? "Pencil" : "MessageSquarePlus"}
+          size={14}
+          color={colors.accentForeground}
+        />
+        <Text
+          selectable={false}
+          style={{
+            color: colors.accentForeground,
+            fontSize: typeScale(theme, compact).badge,
+            fontWeight: "600",
+          }}
+        >
+          {hasAnnotations ? "编辑" : "批注"}
+        </Text>
+      </View>
     </View>
   );
 
@@ -143,7 +119,18 @@ export function SwipeableProseBlock({
       {web ? (
         <View style={{ overflow: "hidden" }}>
           <Animated.View style={{ flexDirection: "row", transform: [{ translateX: translation }] }}>
-            {prose}
+            <View
+              style={{ width: "100%", flexShrink: 0 }}
+              onTouchStart={start}
+              onTouchMove={move}
+              onTouchEnd={end}
+              onTouchCancel={() => {
+                touch.current = null;
+                reset();
+              }}
+            >
+              {children}
+            </View>
             {rail}
           </Animated.View>
         </View>
@@ -157,42 +144,19 @@ export function SwipeableProseBlock({
           scrollsToTop={false}
           directionalLockEnabled
           keyboardShouldPersistTaps="handled"
-          onScrollBeginDrag={() => {
-            touch.current = null;
-          }}
           onScrollEndDrag={({ nativeEvent }) => {
+            reset();
             if (shouldOpenFromPull(nativeEvent.contentOffset.x, nativeEvent.velocity?.x ?? 0)) {
               onTrigger();
-            } else {
-              reset();
             }
           }}
         >
-          {prose}
+          <View style={{ width, flexShrink: 0 }}>{children}</View>
           {rail}
         </ScrollView>
       ) : (
         children
       )}
-      {showAction ? (
-        <Pressable
-          ref={markAnnotationChromeElement}
-          accessibilityRole="button"
-          accessibilityLabel={hasAnnotations ? "编辑这段批注" : "批注这段"}
-          testID="chat-block-touch-action"
-          onPress={onTrigger}
-          style={({ pressed }) => ({
-            alignSelf: "flex-end",
-            minHeight: 44,
-            minWidth: ACTION_WIDTH,
-            alignItems: "center",
-            justifyContent: "center",
-            opacity: pressed ? 0.8 : 1,
-          })}
-        >
-          {cue}
-        </Pressable>
-      ) : null}
     </View>
   );
 }

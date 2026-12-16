@@ -1,9 +1,9 @@
 import { formatDailyBoardSummary, parseDailyBoard } from "./daily-board";
 import { collectCompactionTurnIds, isCompactionUserMessage } from "./compaction";
 import { fingerprintString, isSystemEnvelope } from "./question-parser";
+import { buildConciseBlockQuote, cleanPlainExcerpt } from "./quote-anchor";
 import type { ProjectedTimelineRow, ReportBlock, ReportBlockKind } from "./types";
 
-const MAX_QUOTE_LEN = 220;
 const MAX_SUMMARY_LEN = 120;
 
 export function isNoReplyText(text: string): boolean {
@@ -11,22 +11,9 @@ export function isNoReplyText(text: string): boolean {
   return cleaned === "NO_REPLY";
 }
 
-function cleanQuoteExcerpt(markdown: string): string {
-  const stripped = markdown
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/^\s*>\s?/gm, "")
-    .replace(/```[\w-]*\n?/g, "")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (stripped.length <= MAX_QUOTE_LEN) return stripped;
-  return `${stripped.slice(0, MAX_QUOTE_LEN - 1)}…`;
-}
-
 function makeBlock(index: number, kind: ReportBlockKind, markdown: string, level?: number): ReportBlock {
   const trimmed = markdown.trim();
-  const quoteText = cleanQuoteExcerpt(trimmed) || trimmed.slice(0, MAX_QUOTE_LEN);
+  const quoteText = buildConciseBlockQuote(kind, trimmed) || cleanPlainExcerpt(trimmed, 58);
   return {
     id: `blk-${index}-${fingerprintString(trimmed)}`,
     kind,
@@ -186,9 +173,7 @@ export function summarizeReport(blocks: readonly ReportBlock[], rawText: string)
   const firstMeaningful =
     blocks.find((blk) => blk.kind === "heading" || blk.kind === "paragraph" || blk.kind === "list-item") ??
     blocks[0];
-  const candidate = (firstMeaningful?.quoteText ?? rawText).replace(/\s+/g, " ").trim();
-  if (candidate.length <= MAX_SUMMARY_LEN) return candidate;
-  return `${candidate.slice(0, MAX_SUMMARY_LEN - 1)}…`;
+  return cleanPlainExcerpt(firstMeaningful?.markdown ?? rawText, MAX_SUMMARY_LEN);
 }
 
 export function formatAnnotatedReply(
@@ -200,7 +185,8 @@ export function formatAnnotatedReply(
   for (const block of blocks) {
     const note = annotations[block.id]?.trim();
     if (!note) continue;
-    const quoted = block.quoteText
+    const anchor = buildConciseBlockQuote(block.kind, block.quoteText) || block.quoteText;
+    const quoted = anchor
       .split(/\r?\n/)
       .map((line) => `> ${line}`)
       .join("\n");

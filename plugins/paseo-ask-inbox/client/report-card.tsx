@@ -8,7 +8,8 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View, type TextInputProps } from "react-native";
+import { resolveAnnotationEditorKeyAction } from "../shared/annotation-shortcuts";
 import { parseDailyBoard } from "../shared/daily-board";
 import {
   normalizeReportAnnotations,
@@ -31,6 +32,12 @@ import {
   sendReportAnnotations,
 } from "./inbox-data";
 import { typeScale } from "./theme";
+import {
+  attachWebCompositionGuard,
+  hasDesktopFinePointer,
+  isMacDesktopWeb,
+  isTouchPointerWeb,
+} from "./web";
 
 function formatReportAge(timestamp: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - timestamp) / 1000));
@@ -87,20 +94,50 @@ export function ReportCard({
   const displayMode = stored?.displayMode ?? "board";
   const [busy, setBusy] = useState<"sending" | "reading" | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [hoveredBlockId, setHoveredBlockId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const busyRef = useRef(false);
   const justOpenedBlockRef = useRef<string | null>(null);
+  const editingBaselineRef = useRef<{ blockId: string; note: string } | null>(null);
+  const rawEditorWrapRef = useRef<View>(null);
+  const rawEditorComposingRef = useRef<() => boolean>(() => false);
+  const generalWrapRef = useRef<View>(null);
+  const generalComposingRef = useRef<() => boolean>(() => false);
 
   useEffect(() => {
     setBusy(null);
     setErrorText(null);
     busyRef.current = false;
     justOpenedBlockRef.current = null;
+    editingBaselineRef.current = null;
     const fp = item.fingerprint;
     return () => {
       flushDraft(fp);
     };
   }, [item.fingerprint]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !editingBlockId) {
+      rawEditorComposingRef.current = () => false;
+      return;
+    }
+    const guard = attachWebCompositionGuard(rawEditorWrapRef.current);
+    rawEditorComposingRef.current = guard.isComposing;
+    return () => {
+      guard.detach();
+      rawEditorComposingRef.current = () => false;
+    };
+  }, [editingBlockId, displayMode]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const guard = attachWebCompositionGuard(generalWrapRef.current);
+    generalComposingRef.current = guard.isComposing;
+    return () => {
+      guard.detach();
+      generalComposingRef.current = () => false;
+    };
+  }, []);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
@@ -162,6 +199,9 @@ export function ReportCard({
     persistReportDraft((prev) => {
       const nextEditing = prev.editingBlockId === blockId ? null : blockId;
       justOpenedBlockRef.current = nextEditing;
+      editingBaselineRef.current = nextEditing
+        ? { blockId: nextEditing, note: prev.annotations[nextEditing] ?? "" }
+        : null;
       return { ...prev, editingBlockId: nextEditing };
     }, true);
   };
@@ -177,9 +217,28 @@ export function ReportCard({
   };
 
   const removeAnnotation = (blockId: string) => {
+    editingBaselineRef.current = null;
     persistReportDraft((prev) => {
       const nextAnnotations = { ...prev.annotations };
       delete nextAnnotations[blockId];
+      return {
+        ...prev,
+        annotations: nextAnnotations,
+        editingBlockId: prev.editingBlockId === blockId ? null : prev.editingBlockId,
+      };
+    }, true);
+  };
+
+  const cancelBlockEditor = (blockId: string) => {
+    const baseline =
+      editingBaselineRef.current?.blockId === blockId ? editingBaselineRef.current : null;
+    editingBaselineRef.current = null;
+    persistReportDraft((prev) => {
+      const nextAnnotations = { ...prev.annotations };
+      if (baseline) {
+        if (baseline.note) nextAnnotations[blockId] = baseline.note;
+        else delete nextAnnotations[blockId];
+      }
       return {
         ...prev,
         annotations: nextAnnotations,
@@ -194,7 +253,12 @@ export function ReportCard({
 
   const setEditingBlockId = (blockId: string | null) => {
     justOpenedBlockRef.current = blockId;
-    persistReportDraft((prev) => ({ ...prev, editingBlockId: blockId }), true);
+    persistReportDraft((prev) => {
+      editingBaselineRef.current = blockId
+        ? { blockId, note: prev.annotations[blockId] ?? "" }
+        : null;
+      return { ...prev, editingBlockId: blockId };
+    }, true);
   };
 
   const updateGeneralNote = (text: string) => {
@@ -261,6 +325,62 @@ export function ReportCard({
   };
 
   const padH = compact ? 14 : 24;
+  const desktopShortcutsEnabled =
+    Platform.OS === "web" && !compact && !isTouchPointerWeb();
+  const blockEditorPlaceholder = desktopShortcutsEnabled
+    ? isMacDesktopWeb()
+      ? "写下批注…（Enter 完成，Shift+Enter 换行，⌘Enter 发送）"
+      : "写下批注…（Enter 完成，Shift+Enter 换行，Ctrl+Enter 发送）"
+    : "对这段写下批注、追问或行动要求…";
+
+  const handleRawBlockKeyPress = (blockId: string): TextInputProps["onKeyPress"] => (event) => {
+    const key = event.nativeEvent as unknown as {
+      key?: string;
+      shiftKey?: boolean;
+      metaKey?: boolean;
+      ctrlKey?: boolean;
+      altKey?: boolean;
+      isComposing?: boolean;
+      keyCode?: number;
+      repeat?: boolean;
+    };
+    const outcome = resolveAnnotationEditorKeyAction(key, {
+      allowEnterToFinish: hasDesktopFinePointer(),
+      imeComposing: rawEditorComposingRef.current(),
+      canDirectSend: hasOutgoingContent && busy === null,
+    });
+    if (outcome.preventDefault) event.preventDefault();
+    if (outcome.action === "cancel") {
+      cancelBlockEditor(blockId);
+    } else if (outcome.action === "finish") {
+      setEditingBlockId(null);
+    } else if (outcome.action === "send") {
+      void handleSendAnnotations();
+    }
+  };
+
+  const handleGeneralKeyPress: TextInputProps["onKeyPress"] = (event) => {
+    const key = event.nativeEvent as unknown as {
+      key?: string;
+      shiftKey?: boolean;
+      metaKey?: boolean;
+      ctrlKey?: boolean;
+      altKey?: boolean;
+      isComposing?: boolean;
+      keyCode?: number;
+      repeat?: boolean;
+    };
+    const outcome = resolveAnnotationEditorKeyAction(key, {
+      allowEnterToFinish: hasDesktopFinePointer(),
+      imeComposing: generalComposingRef.current(),
+      canDirectSend: hasOutgoingContent && busy === null,
+      plainEnterBehavior: "newline",
+    });
+    if (outcome.preventDefault) event.preventDefault();
+    if (outcome.action === "send") {
+      void handleSendAnnotations();
+    }
+  };
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
@@ -288,7 +408,7 @@ export function ReportCard({
               flexDirection: "row",
               alignItems: "center",
               gap: 8,
-              minWidth: compact ? 180 : 0,
+              minWidth: 160,
             }}
           >
             <ProviderIcon provider={item.provider} size={17} />
@@ -490,9 +610,12 @@ export function ReportCard({
             annotations={annotations}
             editingBlockId={editingBlockId}
             autoFocusBlockId={justOpenedBlockRef.current}
+            canSendReport={hasOutgoingContent && busy === null}
             onToggleBlockEditor={toggleBlockEditor}
+            onCancelBlockEditor={cancelBlockEditor}
             onUpdateAnnotation={updateAnnotation}
             onRemoveAnnotation={removeAnnotation}
+            onSendReport={() => void handleSendAnnotations()}
             onOpenFile={onOpenFile}
           />
         ) : (
@@ -523,10 +646,22 @@ export function ReportCard({
               const isEditing = editingBlockId === block.id;
               const highlighted = hasNote || isEditing;
               const fileLinks = blockFileLinks.get(block.id) ?? [];
+              const hideHeadingButton =
+                block.kind === "heading" &&
+                desktopShortcutsEnabled &&
+                !highlighted &&
+                hoveredBlockId !== block.id;
 
               return (
                 <View
                   key={block.id}
+                  {...(Platform.OS === "web"
+                    ? ({
+                        onPointerEnter: () => setHoveredBlockId(block.id),
+                        onPointerLeave: () =>
+                          setHoveredBlockId((prev) => (prev === block.id ? null : prev)),
+                      } as Record<string, unknown>)
+                    : null)}
                   style={{
                     borderLeftWidth: 3,
                     borderLeftColor: highlighted ? colors.accent : "transparent",
@@ -551,52 +686,52 @@ export function ReportCard({
                       <FileLinksBar links={fileLinks} theme={theme} onOpenFile={onOpenFile} />
                     </View>
 
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={hasNote ? "编辑该段批注" : "标注该段"}
-                      onPress={() => toggleBlockEditor(block.id)}
-                      style={({ pressed }) => ({
-                        marginTop: 2,
-                        minHeight: 28,
-                        paddingHorizontal: 8,
-                        paddingVertical: 4,
-                        borderRadius: 6,
-                        backgroundColor: hasNote
-                          ? colors.accent
-                          : pressed
-                            ? colors.surface2
-                            : colors.surface1,
-                        borderWidth: 1,
-                        borderColor: hasNote ? colors.accent : colors.border,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                      })}
-                    >
-                      <Icon
-                        name="MessageSquarePlus"
-                        size={12}
-                        color={hasNote ? colors.accentForeground : colors.foregroundMuted}
-                      />
-                      <Text
-                        style={{
-                          color: hasNote ? colors.accentForeground : colors.foregroundMuted,
-                          fontSize: type.badge,
-                          fontWeight: "600",
-                        }}
+                    {!hideHeadingButton ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={hasNote ? "编辑该段批注" : "批注该段"}
+                        onPress={() => toggleBlockEditor(block.id)}
+                        style={({ pressed }) => ({
+                          marginTop: 2,
+                          minHeight: 28,
+                          paddingHorizontal: 8,
+                          paddingVertical: 4,
+                          borderRadius: 6,
+                          backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                          borderWidth: 1,
+                          borderColor: hasNote ? colors.accent : colors.border,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          flexShrink: 0,
+                        })}
                       >
-                        {hasNote ? "已注" : "标注"}
-                      </Text>
-                    </Pressable>
+                        <Icon
+                          name="MessageSquarePlus"
+                          size={12}
+                          color={hasNote ? colors.accent : colors.foregroundMuted}
+                        />
+                        <Text
+                          style={{
+                            color: hasNote ? colors.accent : colors.foregroundMuted,
+                            fontSize: type.badge,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {hasNote ? "已批注" : "批注"}
+                        </Text>
+                      </Pressable>
+                    ) : null}
                   </View>
 
                   {isEditing ? (
-                    <View style={{ gap: 8, paddingBottom: 4 }}>
+                    <View ref={rawEditorWrapRef} style={{ gap: 8, paddingBottom: 4 }}>
                       <TextInput
                         accessibilityLabel="段落批注内容"
                         value={noteText}
                         onChangeText={(text) => updateAnnotation(block.id, text)}
-                        placeholder="对这段写下批注、追问或行动要求…"
+                        onKeyPress={Platform.OS === "web" ? handleRawBlockKeyPress(block.id) : undefined}
+                        placeholder={blockEditorPlaceholder}
                         placeholderTextColor={colors.foregroundMuted}
                         multiline
                         autoFocus={justOpenedBlockRef.current === block.id}
@@ -632,17 +767,26 @@ export function ReportCard({
                         <Pressable
                           accessibilityRole="button"
                           onPress={() => setEditingBlockId(null)}
-                          style={{
+                          style={({ pressed }) => ({
                             minHeight: 30,
                             paddingHorizontal: 12,
                             borderRadius: 6,
-                            backgroundColor: colors.surface2,
+                            backgroundColor: colors.accent,
+                            flexDirection: "row",
+                            alignItems: "center",
                             justifyContent: "center",
-                          }}
+                            gap: 4,
+                            opacity: pressed ? 0.85 : 1,
+                          })}
                         >
-                          <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "600" }}>
+                          <Text style={{ color: colors.accentForeground, fontSize: type.caption, fontWeight: "600" }}>
                             完成
                           </Text>
+                          {desktopShortcutsEnabled ? (
+                            <Text style={{ color: colors.accentForeground, fontSize: type.badge, opacity: 0.72 }}>
+                              ↵
+                            </Text>
+                          ) : null}
                         </Pressable>
                       </View>
                     </View>
@@ -674,14 +818,15 @@ export function ReportCard({
           </>
         )}
 
-        <View style={{ marginTop: 14, gap: 6 }}>
+        <View ref={generalWrapRef} style={{ marginTop: 14, gap: 6 }}>
           <TextInput
             accessibilityLabel="整体追问或补充说明"
             value={generalNote}
             onChangeText={updateGeneralNote}
+            onKeyPress={Platform.OS === "web" ? handleGeneralKeyPress : undefined}
             placeholder={
               showBoard
-                ? "补充追问或指示（可选，也可点条目右侧「标注」）…"
+                ? "补充追问或指示（可选，也可点条目右侧「批注」）…"
                 : "整体补充追问或指示（可选，也可只点选上方段落写批注）…"
             }
             placeholderTextColor={colors.foregroundMuted}
@@ -747,12 +892,10 @@ export function ReportCard({
               : busy === "reading"
                 ? "正在标记已读…"
                 : annotationCount > 0
-                  ? `已标注 ${annotationCount} 处${generalNote.trim() ? " + 补充说明" : ""}`
+                  ? `已批注 ${annotationCount} 处${generalNote.trim() ? " + 补充说明" : ""}`
                   : generalNote.trim()
                     ? "已填写补充回复"
-                    : showBoard
-                      ? "点条目右侧「标注」写批注，或直接标为已读"
-                      : "点右侧「标注」写批注，或直接标为已读"}
+                    : "点右侧「批注」写意见"}
           </Text>
         </View>
 

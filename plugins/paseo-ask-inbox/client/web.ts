@@ -1,4 +1,9 @@
 import { Platform } from "react-native";
+import {
+  computeSelectionPillPosition,
+  type RectBox,
+  type SelectionPillPlacement,
+} from "../shared/desktop-annotation-geometry";
 
 export const maximumPreviewHeight = 480;
 export const WEB_DRAFT_STORAGE_KEY = "paseo-ask-inbox:drafts:v1";
@@ -7,6 +12,7 @@ export const WEB_SIDEBAR_PREFS_STORAGE_KEY = "paseo-ask-inbox:sidebar-prefs:v1";
 const WEB_UNSYNCED_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:unsynced-annotations:v1";
 const WEB_LEGACY_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:chat-annotations:v1";
 const CHAT_ANNOTATION_CHROME_ATTR = "data-ask-inbox-annotation-chrome";
+const CHAT_ANNOTATION_BLOCK_ID_ATTR = "data-ask-inbox-block-id";
 
 interface WebStorageLike {
   getItem(key: string): string | null;
@@ -34,6 +40,7 @@ interface WebDomElementLike extends WebDomNodeLike {
   closest?(selector: string): WebDomElementLike | null;
   querySelector?(selector: string): WebDomElementLike | null;
   querySelectorAll?(selector: string): ArrayLike<WebDomElementLike>;
+  getBoundingClientRect?(): RectBox;
   getAttribute?(name: string): string | null;
   setAttribute?(name: string, value: string): void;
   removeAttribute?(name: string): void;
@@ -57,7 +64,13 @@ interface WebDomFragmentLike {
 }
 
 interface WebDomRangeLike {
+  readonly startContainer?: WebDomNodeLike;
+  readonly startOffset?: number;
+  readonly endContainer?: WebDomNodeLike;
+  readonly endOffset?: number;
   intersectsNode?(node: unknown): boolean;
+  getClientRects?(): ArrayLike<RectBox>;
+  getBoundingClientRect?(): RectBox;
   cloneContents(): WebDomFragmentLike;
 }
 
@@ -65,7 +78,9 @@ interface WebDomSelectionLike {
   readonly isCollapsed: boolean;
   readonly rangeCount: number;
   readonly anchorNode: WebDomNodeLike | null;
+  readonly anchorOffset?: number;
   readonly focusNode: WebDomNodeLike | null;
+  readonly focusOffset?: number;
   getRangeAt(index: number): WebDomRangeLike;
   toString(): string;
   removeAllRanges(): void;
@@ -77,10 +92,14 @@ interface WebDomEventLike {
   readonly buttons?: number;
   readonly clientX?: number;
   readonly clientY?: number;
+  readonly pointerType?: string;
+  readonly key?: string;
   preventDefault(): void;
 }
 
 interface WebWindowLike {
+  readonly innerWidth?: number;
+  readonly innerHeight?: number;
   localStorage?: WebStorageLike;
   matchMedia?: (query: string) => { matches: boolean };
   document?: {
@@ -98,8 +117,16 @@ interface WebWindowLike {
       capture?: boolean,
     ) => void;
   };
-  addEventListener?: (type: string, listener: (event: WebStorageEventLike) => void) => void;
-  removeEventListener?: (type: string, listener: (event: WebStorageEventLike) => void) => void;
+  addEventListener?: (
+    type: string,
+    listener: (event: WebStorageEventLike & WebDomEventLike) => void,
+    capture?: boolean,
+  ) => void;
+  removeEventListener?: (
+    type: string,
+    listener: (event: WebStorageEventLike & WebDomEventLike) => void,
+    capture?: boolean,
+  ) => void;
 }
 
 function getWebWindow(): WebWindowLike | null {
@@ -499,6 +526,364 @@ export function isTouchPointerWeb(): boolean {
   }
 }
 
+export function hasDesktopFinePointer(): boolean {
+  const win = getWebWindow();
+  if (!win?.matchMedia) return false;
+  try {
+    return win.matchMedia("(hover: hover) and (pointer: fine)").matches;
+  } catch {
+    return false;
+  }
+}
+
+export function isMacDesktopWeb(): boolean {
+  if (Platform.OS !== "web") return false;
+  const nav = (globalThis as { navigator?: { platform?: string; userAgent?: string } }).navigator;
+  const label = `${nav?.platform ?? ""} ${nav?.userAgent ?? ""}`;
+  return /mac|iphone|ipad|ipod/i.test(label);
+}
+
+/**
+ * Guards against Chinese/Japanese/Korean IME Enter confirmations on desktop web, including
+ * Safari/WebKit where `compositionend` fires immediately before the confirming `keydown(Enter)`.
+ */
+export function attachWebCompositionGuard(containerNode: unknown): {
+  readonly isComposing: () => boolean;
+  readonly detach: () => void;
+} {
+  if (Platform.OS !== "web") {
+    return { isComposing: () => false, detach: () => {} };
+  }
+  const el = asDomElement(containerNode);
+  if (!el?.addEventListener || !el.removeEventListener) {
+    return { isComposing: () => false, detach: () => {} };
+  }
+  let composing = false;
+  let lastEndMs = 0;
+  const onStart = () => {
+    composing = true;
+  };
+  const onEnd = () => {
+    composing = false;
+    lastEndMs = Date.now();
+  };
+  el.addEventListener("compositionstart", onStart, true);
+  el.addEventListener("compositionend", onEnd, true);
+  return {
+    isComposing: () => composing || Date.now() - lastEndMs < 60,
+    detach: () => {
+      el.removeEventListener?.("compositionstart", onStart, true);
+      el.removeEventListener?.("compositionend", onEnd, true);
+    },
+  };
+}
+
+export function markAnnotatableBlockElement(node: unknown, blockId: string): void {
+  if (Platform.OS !== "web") return;
+  const el = asDomElement(node);
+  el?.setAttribute?.(CHAT_ANNOTATION_BLOCK_ID_ATTR, blockId);
+}
+
+export function readElementRect(node: unknown): RectBox | null {
+  if (Platform.OS !== "web") return null;
+  const el = asDomElement(node);
+  if (!el?.getBoundingClientRect) return null;
+  try {
+    const r = el.getBoundingClientRect();
+    return {
+      left: r.left,
+      right: r.right,
+      top: r.top,
+      bottom: r.bottom,
+      width: r.width,
+      height: r.height,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function applyRowFollowTop(node: unknown, topPx: number, animate: boolean): void {
+  if (Platform.OS !== "web") return;
+  const el = asDomElement(node);
+  if (!el?.style) return;
+  el.style.transition = animate ? "top 90ms ease-out" : "none";
+  el.style.top = `${topPx}px`;
+}
+
+export function subscribeGlobalPointerMove(
+  listener: (point: { readonly x: number; readonly y: number; readonly pointerType: string }) => void,
+): () => void {
+  const win = getWebWindow();
+  if (!win?.addEventListener || !win.removeEventListener) return () => {};
+  const onMove = (event: WebStorageEventLike & WebDomEventLike) => {
+    if (typeof event.clientX !== "number" || typeof event.clientY !== "number") return;
+    listener({
+      x: event.clientX,
+      y: event.clientY,
+      pointerType: event.pointerType ?? "mouse",
+    });
+  };
+  win.addEventListener("pointermove", onMove, true);
+  return () => {
+    win.removeEventListener?.("pointermove", onMove, true);
+  };
+}
+
+export interface WebSelectionPillState extends SelectionPillPlacement {
+  readonly blockId: string;
+  readonly text: string;
+}
+
+function findBlockIdForSelection(
+  messageEl: WebDomElementLike,
+  range: WebDomRangeLike,
+  selection: WebDomSelectionLike,
+): string | null {
+  const candidates = [
+    range.endContainer,
+    selection.focusNode,
+    range.startContainer,
+    selection.anchorNode,
+  ];
+  for (const node of candidates) {
+    const blockEl = asDomElement(node)?.closest?.(`[${CHAT_ANNOTATION_BLOCK_ID_ATTR}]`) ?? null;
+    if (blockEl && messageEl.contains(blockEl)) {
+      const id = blockEl.getAttribute?.(CHAT_ANNOTATION_BLOCK_ID_ATTR);
+      if (id) return id;
+    }
+  }
+  if (typeof range.intersectsNode === "function" && messageEl.querySelectorAll) {
+    const blocks = Array.from(messageEl.querySelectorAll(`[${CHAT_ANNOTATION_BLOCK_ID_ATTR}]`));
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const candidate = blocks[i]!;
+      if (range.intersectsNode(candidate)) {
+        const id = candidate.getAttribute?.(CHAT_ANNOTATION_BLOCK_ID_ATTR);
+        if (id) return id;
+      }
+    }
+  }
+  return null;
+}
+
+function readViewportRect(messageEl: WebDomElementLike, win: WebWindowLike): RectBox | null {
+  const scroller = messageEl.closest?.('[data-testid="agent-chat-scroll"]') ?? null;
+  if (scroller?.getBoundingClientRect) {
+    const r = scroller.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      return {
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+      };
+    }
+  }
+  if (typeof win.innerWidth === "number" && typeof win.innerHeight === "number") {
+    return {
+      left: 0,
+      top: 0,
+      right: win.innerWidth,
+      bottom: win.innerHeight,
+      width: win.innerWidth,
+      height: win.innerHeight,
+    };
+  }
+  return null;
+}
+
+function isSelectionBackward(selection: WebDomSelectionLike, range: WebDomRangeLike): boolean {
+  if (!selection.focusNode || !range.startContainer) return false;
+  if (
+    selection.anchorNode === range.startContainer &&
+    selection.anchorOffset === range.startOffset
+  ) {
+    return false;
+  }
+  return (
+    selection.focusNode === range.startContainer &&
+    selection.focusOffset === range.startOffset
+  );
+}
+
+/**
+ * Tracks completed desktop text selections within one annotatable message and computes a
+ * non-obscuring floating pill position without stealing focus or native copy/context actions.
+ */
+export function subscribeWebSelectionPill(
+  messageNode: unknown,
+  onChange: (pill: WebSelectionPillState | null) => void,
+): () => void {
+  const win = getWebWindow();
+  const doc = win?.document;
+  const messageEl = asDomElement(messageNode);
+  if (
+    !win ||
+    !doc?.getSelection ||
+    !doc.addEventListener ||
+    !doc.removeEventListener ||
+    !messageEl?.getBoundingClientRect
+  ) {
+    return () => {};
+  }
+
+  let mouseDown = false;
+  let dismissed = false;
+  let lastKey = "";
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const emit = (next: WebSelectionPillState | null) => {
+    const key = next
+      ? `${next.blockId}:${next.top}:${next.left}:${next.placement}:${next.text.length}`
+      : "";
+    if (key === lastKey) return;
+    lastKey = key;
+    onChange(next);
+  };
+
+  const evaluate = () => {
+    if (mouseDown || dismissed || isTouchPointerWeb() || isWebPointerDragging()) {
+      emit(null);
+      return;
+    }
+    const selection = doc.getSelection?.();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      emit(null);
+      return;
+    }
+    const raw = selection.toString().trim();
+    if (!raw) {
+      emit(null);
+      return;
+    }
+    if (
+      isEditableElement(selection.anchorNode) ||
+      isEditableElement(selection.focusNode) ||
+      isInsideAnnotationChrome(selection.anchorNode) ||
+      isInsideAnnotationChrome(selection.focusNode)
+    ) {
+      emit(null);
+      return;
+    }
+    if (!messageEl.contains(selection.anchorNode) || !messageEl.contains(selection.focusNode)) {
+      emit(null);
+      return;
+    }
+    let range: WebDomRangeLike;
+    try {
+      range = selection.getRangeAt(0);
+    } catch {
+      emit(null);
+      return;
+    }
+    const blockId = findBlockIdForSelection(messageEl, range, selection);
+    if (!blockId) {
+      emit(null);
+      return;
+    }
+    const rawRects = range.getClientRects ? Array.from(range.getClientRects()) : [];
+    const fallbackRect = range.getBoundingClientRect?.();
+    const selectionRects: RectBox[] = (rawRects.length > 0 ? rawRects : fallbackRect ? [fallbackRect] : [])
+      .filter((r) => r.width > 0 && r.height > 0)
+      .map((r) => ({
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+      }));
+    const messageRect = readElementRect(messageEl);
+    const viewportRect = readViewportRect(messageEl, win);
+    if (!messageRect || !viewportRect || selectionRects.length === 0) {
+      emit(null);
+      return;
+    }
+    const placed = computeSelectionPillPosition({
+      selectionRects,
+      messageRect,
+      viewportRect,
+      isBackwardSelection: isSelectionBackward(selection, range),
+    });
+    if (!placed) {
+      emit(null);
+      return;
+    }
+    const extracted = extractSelectionText(selection, range, raw).trim();
+    if (!extracted) {
+      emit(null);
+      return;
+    }
+    emit({ ...placed, blockId, text: extracted });
+  };
+
+  const scheduleEvaluate = () => {
+    if (settleTimer !== null) clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      evaluate();
+    }, 0);
+  };
+
+  const onMouseDown = (event: WebDomEventLike) => {
+    if (isInsideAnnotationChrome(event.target)) return;
+    mouseDown = true;
+    dismissed = false;
+    emit(null);
+  };
+  const onMouseUp = (event: WebDomEventLike) => {
+    if (isInsideAnnotationChrome(event.target)) return;
+    mouseDown = false;
+    scheduleEvaluate();
+  };
+  const onSelectionChange = () => {
+    dismissed = false;
+    if (mouseDown) {
+      emit(null);
+      return;
+    }
+    scheduleEvaluate();
+  };
+  const onKeyUp = (event: WebDomEventLike) => {
+    if (event.key === "Escape") {
+      dismissed = true;
+      emit(null);
+      return;
+    }
+    dismissed = false;
+    scheduleEvaluate();
+  };
+  const onViewportShift = () => {
+    if (!mouseDown && !dismissed) evaluate();
+  };
+  const onPointerReset = () => {
+    mouseDown = false;
+  };
+
+  doc.addEventListener("mousedown", onMouseDown, true);
+  doc.addEventListener("mouseup", onMouseUp, true);
+  doc.addEventListener("pointercancel", onPointerReset, true);
+  doc.addEventListener("selectionchange", onSelectionChange);
+  doc.addEventListener("keyup", onKeyUp, true);
+  win.addEventListener?.("blur", onPointerReset);
+  win.addEventListener?.("resize", onViewportShift);
+  win.addEventListener?.("scroll", onViewportShift, true);
+
+  return () => {
+    if (settleTimer !== null) clearTimeout(settleTimer);
+    doc.removeEventListener?.("mousedown", onMouseDown, true);
+    doc.removeEventListener?.("mouseup", onMouseUp, true);
+    doc.removeEventListener?.("pointercancel", onPointerReset, true);
+    doc.removeEventListener?.("selectionchange", onSelectionChange);
+    doc.removeEventListener?.("keyup", onKeyUp, true);
+    win.removeEventListener?.("blur", onPointerReset);
+    win.removeEventListener?.("resize", onViewportShift);
+    win.removeEventListener?.("scroll", onViewportShift, true);
+  };
+}
+
 function asDomElement(node: unknown): WebDomElementLike | null {
   if (!node || typeof node !== "object") return null;
   const candidate = node as Partial<WebDomNodeLike & WebDomElementLike>;
@@ -878,13 +1263,7 @@ const FALLBACK_BAR_INSET_PX = 16;
 
 interface EmbeddedChatElement extends WebDomElementLike {
   hasAttribute?(name: string): boolean;
-  getBoundingClientRect(): {
-    top: number;
-    left: number;
-    bottom: number;
-    width: number;
-    height: number;
-  };
+  getBoundingClientRect(): RectBox;
 }
 
 interface EmbeddedChatWindow {
