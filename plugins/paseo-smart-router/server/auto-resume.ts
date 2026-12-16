@@ -706,10 +706,13 @@ export class AutoResumeCoordinator {
       (params.snapshot as { currentModeId?: string | null }).currentModeId ??
       routeMeta.modeId ??
       null;
+    const sourceProviderOptions =
+      (params.snapshot as { options?: Record<string, unknown> | null }).options ?? null;
     const targetCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
     const safeMode = resolveSafeFailoverMode({
       sourceModeId: currentModeId,
       sourceProvider: params.snapshot.provider,
+      sourceProviderOptions,
       targetProvider: winner.provider,
       targetCandidateModeId: winner.modeId,
       targetProviderModes: targetCatalog?.modes,

@@ -3,6 +3,7 @@ import { routeTierSchema } from "./settings";
 
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
 export const SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY = "smart-router.draftOverride";
+export const NATIVE_MODE_GUARD_METADATA_KEY = "smart-router.nativeModeGuard";
 export const HANDLED_DISCONNECT_AT_METADATA_KEY = "smart-router.handledDisconnectAt";
 export const RECOVERY_CLAIM_METADATA_KEY = "smart-router.recoveryClaim";
 
@@ -195,4 +196,23 @@ export function hasPendingAskCard(raw: unknown): boolean {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const obj = raw as Record<string, unknown>;
   return typeof obj.cardId === "string" && obj.cardId.trim().length > 0 && obj.status === "pending";
+}
+
+export interface NativeModeGuardMetadataRecord {
+  reason?: string;
+  fromModeId?: string | null;
+  toModeId?: string | null;
+}
+
+export function readNativeModeGuardRecord(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): NativeModeGuardMetadataRecord | null {
+  const raw = metadata?.[NATIVE_MODE_GUARD_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  return {
+    reason: typeof rec.reason === "string" ? rec.reason : undefined,
+    fromModeId: typeof rec.fromModeId === "string" && rec.fromModeId.trim() ? rec.fromModeId.trim() : null,
+    toModeId: typeof rec.toModeId === "string" && rec.toModeId.trim() ? rec.toModeId.trim() : null,
+  };
 }

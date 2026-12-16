@@ -5,6 +5,101 @@ const PERSONAL_ASSISTANT_PATH_FRAGMENT = "/plugin-data/personal-assistants/bots/
 
 export const PARENT_AGENT_ID_LABEL_KEY = "paseo.parent-agent-id";
 export const PARENT_SERVER_ID_LABEL_KEY = "paseo.parent-server-id";
+export const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
+export const SCHEDULE_RUN_LABEL_KEY = "paseo.schedule-run";
+
+export const DELEGATED_BOT_ID_METADATA_KEY = "personal-assistants.delegated-bot-id";
+export const DELEGATION_TASK_ID_METADATA_KEY = "personal-assistants.delegation-task-id";
+export const EVENT_RUN_METADATA_KEY = "personal-assistants.event-run";
+
+export const NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY = "smart-router.keep-mode";
+export const NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY = "smart-router.keepMode";
+
+function isTruthyFlag(value: unknown): boolean {
+  if (value === true || value === 1) return true;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on";
+  }
+  return false;
+}
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+export function hasNativeModeGuardOptOut(input: {
+  metadata?: Readonly<Record<string, unknown>> | null;
+  labels?: Readonly<Record<string, string>> | null;
+}): boolean {
+  const meta = input.metadata;
+  if (
+    meta &&
+    (isTruthyFlag(meta[NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]) ||
+      isTruthyFlag(meta[NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY]))
+  ) {
+    return true;
+  }
+  const labels = input.labels;
+  if (
+    labels &&
+    (isTruthyFlag(labels[NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY]) ||
+      isTruthyFlag(labels[NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isDispatchedOrScheduledSession(input: {
+  parentAgentId?: string | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
+  labels?: Readonly<Record<string, string>> | null;
+}): boolean {
+  if (hasNonEmptyString(input.parentAgentId)) return true;
+  const labels = input.labels;
+  if (
+    labels &&
+    (hasNonEmptyString(labels[PARENT_AGENT_ID_LABEL_KEY]) ||
+      hasNonEmptyString(labels[SCHEDULE_ID_LABEL_KEY]) ||
+      hasNonEmptyString(labels[SCHEDULE_RUN_LABEL_KEY]))
+  ) {
+    return true;
+  }
+  const meta = input.metadata;
+  if (
+    meta &&
+    (hasNonEmptyString(meta[DELEGATED_BOT_ID_METADATA_KEY]) ||
+      hasNonEmptyString(meta[DELEGATION_TASK_ID_METADATA_KEY]))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isNativeModeGuardExcludedHelper(input: {
+  internal?: boolean;
+  background?: boolean;
+  workspaceBackground?: boolean;
+  cwd?: string | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
+  labels?: Readonly<Record<string, string>> | null;
+}): boolean {
+  if (isHiddenHelperAgent(input)) return true;
+  if (input.metadata && hasNonEmptyString(input.metadata[EVENT_RUN_METADATA_KEY])) return true;
+  if (input.labels && hasNonEmptyString(input.labels["cheapskate.owner"])) return true;
+  if (input.workspaceBackground === true) {
+    const hasBotOrDelegation =
+      extractBotId({ metadata: input.metadata, cwd: input.cwd }) !== null ||
+      Boolean(
+        input.metadata &&
+          (hasNonEmptyString(input.metadata[DELEGATED_BOT_ID_METADATA_KEY]) ||
+            hasNonEmptyString(input.metadata[DELEGATION_TASK_ID_METADATA_KEY])),
+      );
+    if (!hasBotOrDelegation) return true;
+  }
+  return false;
+}
 
 export interface PermissionMcpIdentity {
   server?: string | null;
@@ -77,14 +172,14 @@ export function isHiddenHelperAgent(agent: {
 }
 
 export function extractBotId(input: {
-  metadata?: Record<string, unknown> | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
   cwd?: string | null;
 }): string | null {
   const raw = input.metadata?.[BOT_ID_METADATA_KEY];
   if (typeof raw === "string" && raw.trim()) {
     return raw.trim();
   }
-  const cwd = input.cwd ?? "";
+  const cwd = (input.cwd ?? "").replace(/\\/g, "/");
   const markerIndex = cwd.indexOf(PERSONAL_ASSISTANT_PATH_FRAGMENT);
   if (markerIndex >= 0) {
     const rest = cwd.slice(markerIndex + PERSONAL_ASSISTANT_PATH_FRAGMENT.length);

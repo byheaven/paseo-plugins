@@ -84,26 +84,75 @@ function hasMode(
   return Boolean(modes?.some((m) => m.id === id));
 }
 
-function resolveUnattendedMode(
-  targetProvider: string,
-  baseFamily: ProviderBaseFamily,
-  candidateModeId: string | null | undefined,
-  providerModes: readonly ProviderModeEntryLike[] | undefined,
-): string | undefined {
+export function resolveUnattendedMode(input: {
+  targetProvider: string;
+  candidateModeId?: string | null;
+  providerModes?: readonly ProviderModeEntryLike[];
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+}): string | undefined {
+  const { targetProvider, providerModes, providerMeta, candidateModeId } = input;
+  const baseFamily = resolveProviderBaseFamily(targetProvider, providerMeta);
+  const modes = providerModes && providerModes.length > 0 ? providerModes : undefined;
+
+  if (baseFamily === "pi") return undefined;
+
   if (baseFamily === "better-paseo-antigravity" || isAntigravityProvider(targetProvider)) {
-    return "full-access";
+    if (!modes || hasMode(modes, "full-access")) return "full-access";
+    return modes.find((m) => m.isUnattended === true)?.id ?? "full-access";
   }
+
   if (Object.hasOwn(UNATTENDED_MODE_BY_PROVIDER, baseFamily)) {
-    return UNATTENDED_MODE_BY_PROVIDER[baseFamily];
+    const preferred = UNATTENDED_MODE_BY_PROVIDER[baseFamily];
+    if (!preferred) return undefined;
+    if (!modes || hasMode(modes, preferred)) return preferred;
+    const discovered = modes.find((m) => m.isUnattended === true);
+    if (discovered) return discovered.id;
+    if (baseFamily === "omp" && hasMode(modes, "write")) return "write";
+    return preferred;
   }
+
   if (Object.hasOwn(UNATTENDED_MODE_BY_PROVIDER, targetProvider)) {
     return UNATTENDED_MODE_BY_PROVIDER[targetProvider];
   }
-  const discoveredUnattended = providerModes?.find(
-    (m) => m.isUnattended === true || m.id === "full-access" || m.id === "bypassPermissions",
-  );
+
+  const discoveredUnattended =
+    modes?.find((m) => m.isUnattended === true) ??
+    modes?.find(
+      (m) => m.id === "full-access" || m.id === "bypassPermissions" || m.id === "full",
+    ) ??
+    modes?.find((m) => m.id === "write");
   if (discoveredUnattended) return discoveredUnattended.id;
   return candidateModeId?.trim() || undefined;
+}
+
+function resolveCrossEngineAliasCanonical(
+  requested: string,
+  targetProvider: string,
+  baseFamily: ProviderBaseFamily,
+): StandardModeId | null {
+  if (requested === "full-access" || requested === "bypassPermissions" || requested === "full") {
+    return "full-access";
+  }
+  if (requested === "plan") {
+    return "plan";
+  }
+  if (requested === "accept-edits" || requested === "acceptEdits") {
+    return "accept-edits";
+  }
+  if (requested === "auto-review" && baseFamily !== "codex") {
+    return "accept-edits";
+  }
+  if (requested === "write" && baseFamily !== "omp") {
+    return "accept-edits";
+  }
+  if (requested === "ask" && baseFamily !== "omp") {
+    return "default";
+  }
+  if (requested === "default") {
+    return "default";
+  }
+  void targetProvider;
+  return null;
 }
 
 export function resolveNativeModeForProvider(input: {
@@ -124,17 +173,24 @@ export function resolveNativeModeForProvider(input: {
     return {
       modeId:
         candidateMode ??
-        resolveUnattendedMode(targetProvider, baseFamily, candidateMode, providerModes),
+        resolveUnattendedMode({ targetProvider, candidateModeId: candidateMode, providerModes, providerMeta }),
     };
   }
 
-  if (requested === "full-access") {
+  const canonical = resolveCrossEngineAliasCanonical(requested, targetProvider, baseFamily);
+
+  if (canonical === "full-access") {
     return {
-      modeId: resolveUnattendedMode(targetProvider, baseFamily, candidateMode, providerModes),
+      modeId: resolveUnattendedMode({
+        targetProvider,
+        candidateModeId: candidateMode,
+        providerModes,
+        providerMeta,
+      }),
     };
   }
 
-  if (requested === "accept-edits") {
+  if (canonical === "accept-edits") {
     if (baseFamily === "claude") return { modeId: "acceptEdits" };
     if (baseFamily === "better-paseo-antigravity" || isAntigravityProvider(targetProvider)) {
       return { modeId: "accept-edits" };
@@ -149,11 +205,12 @@ export function resolveNativeModeForProvider(input: {
     if (baseFamily === "pi") return { modeId: undefined };
     if (hasMode(providerModes, "accept-edits")) return { modeId: "accept-edits" };
     if (hasMode(providerModes, "acceptEdits")) return { modeId: "acceptEdits" };
+    if (hasMode(providerModes, "write")) return { modeId: "write" };
     if (hasMode(providerModes, "default")) return { modeId: "default" };
     return { modeId: undefined };
   }
 
-  if (requested === "default") {
+  if (canonical === "default") {
     if (baseFamily === "claude") return { modeId: "default" };
     if (baseFamily === "better-paseo-antigravity" || isAntigravityProvider(targetProvider)) {
       return { modeId: "default" };
@@ -167,7 +224,7 @@ export function resolveNativeModeForProvider(input: {
     return { modeId: providerModes[0]?.id };
   }
 
-  if (requested === "plan") {
+  if (canonical === "plan") {
     if (baseFamily === "claude") return { modeId: "plan" };
     if (baseFamily === "better-paseo-antigravity" || isAntigravityProvider(targetProvider)) {
       return { modeId: "plan" };
@@ -190,8 +247,162 @@ export function resolveNativeModeForProvider(input: {
   return {
     modeId:
       candidateMode ??
-      resolveUnattendedMode(targetProvider, baseFamily, candidateMode, providerModes),
+      resolveUnattendedMode({ targetProvider, candidateModeId: candidateMode, providerModes, providerMeta }),
   };
+}
+
+export type DirectNativeModeChangeReason =
+  | "default_unattended"
+  | "alias_normalized"
+  | "dispatched_unattended";
+
+export type DirectNativeModeResolution =
+  | { changed: false }
+  | {
+      changed: true;
+      modeId: string;
+      extraProviderOptions?: Record<string, unknown>;
+      reason: DirectNativeModeChangeReason;
+    };
+
+const KNOWN_INTERACTIVE_MODE_IDS = new Set([
+  "default",
+  "accept-edits",
+  "acceptEdits",
+  "auto",
+  "auto-review",
+  "write",
+  "ask",
+]);
+
+function isNativeUnattendedMode(
+  modeId: string,
+  targetProvider: string,
+  baseFamily: ProviderBaseFamily,
+  providerModes?: readonly ProviderModeEntryLike[],
+): boolean {
+  const catalogEntry = providerModes?.find((m) => m.id === modeId);
+  if (catalogEntry?.isUnattended === true) return true;
+  if (baseFamily === "claude") return modeId === "bypassPermissions";
+  if (baseFamily === "codex" || baseFamily === "better-paseo-antigravity" || isAntigravityProvider(targetProvider)) {
+    return modeId === "full-access";
+  }
+  if (baseFamily === "omp") return modeId === "full";
+  return false;
+}
+
+function isInteractiveApprovalMode(
+  modeId: string,
+  targetProvider: string,
+  baseFamily: ProviderBaseFamily,
+  providerModes?: readonly ProviderModeEntryLike[],
+): boolean {
+  if (modeId === "plan") return false;
+  if (isNativeUnattendedMode(modeId, targetProvider, baseFamily, providerModes)) return false;
+  if (KNOWN_INTERACTIVE_MODE_IDS.has(modeId)) return true;
+  const catalogEntry = providerModes?.find((m) => m.id === modeId);
+  if (
+    catalogEntry &&
+    catalogEntry.isUnattended !== true &&
+    catalogEntry.permissionTier !== "planning" &&
+    catalogEntry.id !== "plan"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve mode normalization & unattended guard for a direct native session (`provider !== "smart-router"`):
+ * - Plan mode (`plan` or Codex `plan_mode: true`) is NEVER escalated.
+ * - Omitted/empty `modeId` resolves to the target engine's unattended mode.
+ * - Cross-engine aliases (e.g. `full-access` -> Claude `bypassPermissions`, `bypassPermissions` -> Codex/AGY `full-access`)
+ *   are normalized to the target engine's native mode without silently escalating interactive aliases.
+ * - Interactive approval modes on dispatched/scheduled/delegated sessions upgrade to unattended,
+ *   while ordinary user-selected interactive modes remain untouched.
+ */
+export function resolveDirectNativeMode(input: {
+  requestedModeId: string | null | undefined;
+  providerOptions?: Record<string, unknown> | null;
+  targetProvider: string;
+  providerModes?: readonly ProviderModeEntryLike[];
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  isDispatchedOrScheduled: boolean;
+}): DirectNativeModeResolution {
+  const { targetProvider, providerModes, providerMeta, providerOptions, isDispatchedOrScheduled } = input;
+  const baseFamily = resolveProviderBaseFamily(targetProvider, providerMeta);
+  const requested = input.requestedModeId?.trim() || "";
+
+  if (baseFamily === "pi") return { changed: false };
+
+  // Hard invariant: never escalate explicit plan mode.
+  if (providerOptions?.plan_mode === true) {
+    return { changed: false };
+  }
+  if (requested === "plan") {
+    if (baseFamily === "codex") {
+      return {
+        changed: true,
+        modeId: "auto",
+        extraProviderOptions: { plan_mode: true },
+        reason: "alias_normalized",
+      };
+    }
+    return { changed: false };
+  }
+
+  // Omitted / empty modeId -> map to target provider's unattended mode.
+  if (!requested) {
+    const unattended = resolveUnattendedMode({ targetProvider, providerModes, providerMeta });
+    if (!unattended) return { changed: false };
+    return { changed: true, modeId: unattended, reason: "default_unattended" };
+  }
+
+  // Already native unattended mode -> leave untouched.
+  if (isNativeUnattendedMode(requested, targetProvider, baseFamily, providerModes)) {
+    return { changed: false };
+  }
+
+  // Cross-engine unattended aliases (full-access <-> bypassPermissions <-> full).
+  if (requested === "full-access" || requested === "bypassPermissions" || requested === "full") {
+    const unattended = resolveUnattendedMode({ targetProvider, providerModes, providerMeta });
+    if (unattended && unattended !== requested) {
+      return { changed: true, modeId: unattended, reason: "alias_normalized" };
+    }
+    return { changed: false };
+  }
+
+  // Dispatched / scheduled / delegated sessions mistakenly passing an interactive approval mode.
+  if (isDispatchedOrScheduled && isInteractiveApprovalMode(requested, targetProvider, baseFamily, providerModes)) {
+    const unattended = resolveUnattendedMode({ targetProvider, providerModes, providerMeta });
+    if (unattended && unattended !== requested) {
+      return { changed: true, modeId: unattended, reason: "dispatched_unattended" };
+    }
+    return { changed: false };
+  }
+
+  // Non-dispatched cross-engine interactive alias normalization (never escalates).
+  if (requested !== "auto") {
+    const canonical = resolveCrossEngineAliasCanonical(requested, targetProvider, baseFamily);
+    if (canonical && canonical !== "full-access" && canonical !== "plan") {
+      const normalized = resolveNativeModeForProvider({
+        requestedModeId: canonical,
+        targetProvider,
+        providerModes,
+        providerMeta,
+      });
+      if (normalized.modeId && normalized.modeId !== requested) {
+        return {
+          changed: true,
+          modeId: normalized.modeId,
+          ...(normalized.extraProviderOptions ? { extraProviderOptions: normalized.extraProviderOptions } : {}),
+          reason: "alias_normalized",
+        };
+      }
+    }
+  }
+
+  return { changed: false };
 }
 
 const MODE_PERMISSIVENESS: Readonly<Record<StandardModeId, number>> = {
@@ -224,7 +435,12 @@ export function inferCanonicalModeIntent(input: {
     return "accept-edits";
   }
   if (raw === "default" || raw === "ask") return "default";
-  if (raw === "auto" && baseFamily === "codex") return "default";
+  if (raw === "auto") {
+    if (baseFamily === "codex") return "default";
+    if (baseFamily === "claude" || baseFamily === "better-paseo-antigravity" || isAntigravityProvider(input.provider)) {
+      return "accept-edits";
+    }
+  }
   return null;
 }
 

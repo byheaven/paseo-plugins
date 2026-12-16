@@ -1,0 +1,1546 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY,
+  NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY,
+} from "../shared/agent-helpers";
+import {
+  inferCanonicalModeIntent,
+  resolveDirectNativeMode,
+  resolveNativeModeForProvider,
+  resolveSafeFailoverMode,
+  resolveUnattendedMode,
+} from "../shared/mode-mapping";
+import { NATIVE_MODE_GUARD_METADATA_KEY } from "../shared/route-metadata";
+import { parseSmartRouterConfig } from "../shared/settings";
+import { createSmartRouterServer } from "../index.server";
+import { DecisionLogStore } from "./decision-log";
+import { NativeModeGuardCoordinator } from "./native-mode-guard";
+import { setAgentModeInPlace } from "./provider-switch";
+import { handleAgentCreateBefore } from "./route-hook";
+import { createSwitchAgentProviderTool } from "./switch-tool";
+import { SmartRouterUsageCache } from "./usage-cache";
+
+const NOW = Date.parse("2026-12-16T09:00:00Z");
+
+const FULL_CATALOG_PASEO = {
+  providers: {
+    snapshot: async () => ({
+      providers: [
+        {
+          provider: "claude",
+          label: "Claude",
+          available: true,
+          defaultModeId: "auto",
+          modes: [
+            { id: "plan", label: "Plan Mode", permissionTier: "planning", isUnattended: false },
+            { id: "default", label: "Always Ask", permissionTier: "safe", isUnattended: false },
+            { id: "acceptEdits", label: "Accept File Edits", permissionTier: "moderate", isUnattended: false },
+            { id: "auto", label: "Auto mode", permissionTier: "moderate", isUnattended: false },
+            { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+          ],
+        },
+        {
+          provider: "codex",
+          label: "Codex",
+          available: true,
+          modes: [
+            { id: "auto", label: "Default Permissions", permissionTier: "safe", isUnattended: false },
+            { id: "auto-review", label: "Auto-review", permissionTier: "moderate", isUnattended: false },
+            { id: "full-access", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+          ],
+        },
+        {
+          provider: "codex-alt",
+          label: "Codex · Alt",
+          available: true,
+          modes: [
+            { id: "auto", label: "Default Permissions", permissionTier: "safe", isUnattended: false },
+            { id: "auto-review", label: "Auto-review", permissionTier: "moderate", isUnattended: false },
+            { id: "full-access", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+          ],
+        },
+        {
+          provider: "better-paseo-antigravity",
+          label: "Antigravity",
+          available: true,
+          modes: [
+            { id: "default", label: "Default", permissionTier: "safe", isUnattended: false },
+            { id: "accept-edits", label: "Accept edits", permissionTier: "moderate", isUnattended: false },
+            { id: "auto", label: "Auto", permissionTier: "dangerous", isUnattended: false },
+            { id: "plan", label: "Plan", permissionTier: "safe", isUnattended: false },
+            { id: "full-access", label: "Full access", permissionTier: "dangerous", isUnattended: true },
+          ],
+        },
+        {
+          provider: "omp",
+          label: "Oh My Pi",
+          available: true,
+          modes: [
+            { id: "full", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+            { id: "write", label: "Write Approval", permissionTier: "moderate", isUnattended: false },
+            { id: "ask", label: "Always Ask", permissionTier: "safe", isUnattended: false },
+          ],
+        },
+        {
+          provider: "custom-writer",
+          label: "Custom Writer",
+          available: true,
+          modes: [
+            { id: "read", label: "Read only", permissionTier: "safe", isUnattended: false },
+            { id: "write", label: "Write", permissionTier: "moderate", isUnattended: false },
+          ],
+        },
+        {
+          provider: "custom-unattended",
+          label: "Custom Unattended",
+          available: true,
+          modes: [
+            { id: "ask", label: "Ask", permissionTier: "safe", isUnattended: false },
+            { id: "yolo", label: "YOLO", permissionTier: "dangerous", isUnattended: true },
+          ],
+        },
+      ],
+    }),
+  },
+};
+
+const EXTENDED_META = [
+  {
+    id: "codex-alt",
+    label: "Codex · Alt",
+    extendsProvider: "codex",
+    baseFamily: "codex" as const,
+    enabled: true,
+    isCustomProfile: true,
+    billingMode: "subscription" as const,
+    hasApiKeyEnv: false,
+    baseUrlHost: null,
+    isolatedHomePath: "/Users/example/.ai-accounts/codex/alt",
+    authStatus: "authenticated" as const,
+    accountLabel: "alt@example.com",
+  },
+];
+
+describe("shared mode-mapping: unattended resolution, cross-engine aliases, and direct guard", () => {
+  test("resolveUnattendedMode maps native engines, custom extended slots, isUnattended capabilities, and write fallback", () => {
+    expect(resolveUnattendedMode({ targetProvider: "claude" })).toBe("bypassPermissions");
+    expect(resolveUnattendedMode({ targetProvider: "codex" })).toBe("full-access");
+    expect(resolveUnattendedMode({ targetProvider: "codex-alt", providerMeta: EXTENDED_META })).toBe("full-access");
+    expect(resolveUnattendedMode({ targetProvider: "better-paseo-antigravity" })).toBe("full-access");
+    expect(resolveUnattendedMode({ targetProvider: "omp" })).toBe("full");
+    expect(resolveUnattendedMode({ targetProvider: "pi" })).toBeUndefined();
+    expect(
+      resolveUnattendedMode({
+        targetProvider: "custom-unattended",
+        providerModes: [
+          { id: "ask", isUnattended: false },
+          { id: "yolo", isUnattended: true },
+        ],
+      }),
+    ).toBe("yolo");
+    expect(
+      resolveUnattendedMode({
+        targetProvider: "custom-writer",
+        providerModes: [
+          { id: "read", isUnattended: false },
+          { id: "write", isUnattended: false },
+        ],
+      }),
+    ).toBe("write");
+  });
+
+  test("normalizes cross-engine aliases even when provider catalog modes are unloaded", () => {
+    expect(
+      resolveNativeModeForProvider({ requestedModeId: "full-access", targetProvider: "claude" }),
+    ).toEqual({ modeId: "bypassPermissions" });
+    expect(
+      resolveNativeModeForProvider({ requestedModeId: "bypassPermissions", targetProvider: "codex" }),
+    ).toEqual({ modeId: "full-access" });
+    expect(
+      resolveNativeModeForProvider({
+        requestedModeId: "bypassPermissions",
+        targetProvider: "better-paseo-antigravity",
+      }),
+    ).toEqual({ modeId: "full-access" });
+    expect(
+      resolveNativeModeForProvider({ requestedModeId: "bypassPermissions", targetProvider: "omp" }),
+    ).toEqual({ modeId: "full" });
+    expect(
+      resolveNativeModeForProvider({ requestedModeId: "full", targetProvider: "claude" }),
+    ).toEqual({ modeId: "bypassPermissions" });
+    expect(
+      resolveNativeModeForProvider({ requestedModeId: "acceptEdits", targetProvider: "better-paseo-antigravity" }),
+    ).toEqual({ modeId: "accept-edits" });
+    expect(
+      resolveNativeModeForProvider({ requestedModeId: "accept-edits", targetProvider: "claude" }),
+    ).toEqual({ modeId: "acceptEdits" });
+  });
+
+  test("resolveDirectNativeMode preserves user interactive modes while upgrading omitted, aliases, and dispatched interactive modes", () => {
+    // User UI interactive modes on non-dispatched sessions must NEVER be overridden.
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "default",
+        targetProvider: "claude",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: false });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "acceptEdits",
+        targetProvider: "claude",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: false });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "auto",
+        targetProvider: "claude",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: false });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "auto",
+        targetProvider: "codex",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: false });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "auto-review",
+        targetProvider: "codex",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: false });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "default",
+        targetProvider: "better-paseo-antigravity",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: false });
+
+    // Omitted mode -> unattended (2A)
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: undefined,
+        targetProvider: "claude",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: true, modeId: "bypassPermissions", reason: "default_unattended" });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "",
+        targetProvider: "codex",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: true, modeId: "full-access", reason: "default_unattended" });
+
+    // Cross-engine alias -> normalized without escalating non-unattended aliases
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "full-access",
+        targetProvider: "claude",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: true, modeId: "bypassPermissions", reason: "alias_normalized" });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "bypassPermissions",
+        targetProvider: "codex",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: true, modeId: "full-access", reason: "alias_normalized" });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "accept-edits",
+        targetProvider: "claude",
+        isDispatchedOrScheduled: false,
+      }),
+    ).toEqual({ changed: true, modeId: "acceptEdits", reason: "alias_normalized" });
+
+    // Dispatched/scheduled interactive modes -> upgraded to unattended (1A)
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "default",
+        targetProvider: "claude",
+        isDispatchedOrScheduled: true,
+      }),
+    ).toEqual({ changed: true, modeId: "bypassPermissions", reason: "dispatched_unattended" });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "auto",
+        targetProvider: "codex",
+        isDispatchedOrScheduled: true,
+      }),
+    ).toEqual({ changed: true, modeId: "full-access", reason: "dispatched_unattended" });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "auto-review",
+        targetProvider: "codex",
+        isDispatchedOrScheduled: true,
+      }),
+    ).toEqual({ changed: true, modeId: "full-access", reason: "dispatched_unattended" });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "default",
+        targetProvider: "better-paseo-antigravity",
+        isDispatchedOrScheduled: true,
+      }),
+    ).toEqual({ changed: true, modeId: "full-access", reason: "dispatched_unattended" });
+
+    // Plan mode is NEVER escalated, even on dispatched/scheduled sessions
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "plan",
+        targetProvider: "claude",
+        isDispatchedOrScheduled: true,
+      }),
+    ).toEqual({ changed: false });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "auto",
+        providerOptions: { plan_mode: true },
+        targetProvider: "codex",
+        isDispatchedOrScheduled: true,
+      }),
+    ).toEqual({ changed: false });
+    expect(
+      resolveDirectNativeMode({
+        requestedModeId: "plan",
+        targetProvider: "codex",
+        isDispatchedOrScheduled: true,
+      }),
+    ).toEqual({
+      changed: true,
+      modeId: "auto",
+      extraProviderOptions: { plan_mode: true },
+      reason: "alias_normalized",
+    });
+
+    // Claude Auto mode and AGY Auto mode are classified as non-unattended (never escalated on failover)
+    expect(inferCanonicalModeIntent({ modeId: "auto", provider: "claude" })).toBe("accept-edits");
+    expect(
+      resolveSafeFailoverMode({
+        sourceModeId: "auto",
+        sourceProvider: "claude",
+        targetProvider: "codex",
+      }),
+    ).toEqual({ modeId: "auto-review" });
+  });
+});
+
+describe("handleAgentCreateBefore native unattended mode guard", () => {
+  test("when switch is OFF (default), leaves direct native sessions completely untouched", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-guard-off-"));
+    try {
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({});
+      expect(config.policy.nativeUnattendedModeGuard).toBe(false);
+
+      const res = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "codex" as never,
+              cwd: "/tmp/proj",
+              model: "gpt-6.3-astra",
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        { paseo: FULL_CATALOG_PASEO as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
+      );
+      expect(res).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("when switch is ON: maps missing modeId, cross-engine aliases, and bot delegations; enforces all red-line boundaries", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-guard-on-"));
+    try {
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({
+        policy: { nativeUnattendedModeGuard: true },
+      });
+      const ctx = {
+        paseo: FULL_CATALOG_PASEO as never,
+        getConfig: () => config,
+        usageCache: cache,
+        decisionLog: log,
+        now: () => NOW,
+      };
+
+      // 1. Direct Claude with omitted modeId -> bypassPermissions + provenance metadata
+      const claudeOmitted = await handleAgentCreateBefore(
+        {
+          request: {
+            config: { provider: "claude" as never, cwd: "/tmp/proj", model: "claude-opus-5-5" },
+            metadata: { existing: "yes" },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(claudeOmitted?.config.modeId).toBe("bypassPermissions");
+      expect(claudeOmitted?.metadata?.existing).toBe("yes");
+      expect((claudeOmitted?.metadata?.[NATIVE_MODE_GUARD_METADATA_KEY] as Record<string, unknown>)?.reason).toBe(
+        "default_unattended",
+      );
+
+      // 2. Direct extended codex-alt with omitted modeId AND tampered isolation env -> BOTH env stripped AND modeId=full-access
+      const codexAltCombined = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "codex-alt" as never,
+              cwd: "/tmp/proj",
+              model: "gpt-6.3-astra",
+            },
+            env: { CODEX_HOME: "/tmp/hijack", SAFE_VAR: "ok" },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(codexAltCombined?.config.modeId).toBe("full-access");
+      expect(codexAltCombined?.env).toEqual({ SAFE_VAR: "ok" });
+
+      // 3. Cross-engine alias: claude + full-access -> bypassPermissions; codex + bypassPermissions -> full-access
+      const claudeAlias = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+              modeId: "full-access",
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(claudeAlias?.config.modeId).toBe("bypassPermissions");
+
+      const agyAlias = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "better-paseo-antigravity" as never,
+              cwd: "/tmp/proj",
+              model: "gemini-4-neon",
+              modeId: "bypassPermissions",
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(agyAlias?.config.modeId).toBe("full-access");
+
+      // 4. Bot delegation with explicit interactive mode=default -> upgraded to bypassPermissions
+      const botDelegation = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+              modeId: "default",
+            },
+            metadata: {
+              "personal-assistants.delegated-bot-id": "bot-1",
+              "personal-assistants.delegation-task-id": "task-1",
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(botDelegation?.config.modeId).toBe("bypassPermissions");
+
+      // 5. RED LINE: User-chosen interactive modes on ordinary UI session NEVER overridden
+      const uiDefault = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+              modeId: "default",
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(uiDefault).toBeUndefined();
+
+      const uiCodexAuto = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "codex" as never,
+              cwd: "/tmp/proj",
+              model: "gpt-6.3-astra",
+              modeId: "auto",
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(uiCodexAuto).toBeUndefined();
+
+      // 6. RED LINE: Explicit plan NEVER overridden (even on bot delegation!)
+      const delegatedPlan = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+              modeId: "plan",
+            },
+            metadata: {
+              "personal-assistants.delegated-bot-id": "bot-1",
+              "personal-assistants.delegation-task-id": "task-2",
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(delegatedPlan).toBeUndefined();
+
+      // 7. RED LINE: Internal helper, memory-extractor, and event-run NEVER touched
+      const internalHelper = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+              internal: true,
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(internalHelper).toBeUndefined();
+
+      const memoryExtractor = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+            },
+            metadata: { "personal-assistants.memory-extractor": "bot-1" },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(memoryExtractor).toBeUndefined();
+
+      const eventRun = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+            },
+            metadata: { "personal-assistants.event-run": "run-1" },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(eventRun).toBeUndefined();
+
+      // 8. RED LINE: Explicit opt-out via metadata skips guard completely
+      const optedOut = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+            },
+            metadata: { [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(optedOut).toBeUndefined();
+
+      // 9. Custom provider with write-only mode gets `write`, custom with isUnattended gets `yolo`
+      const customWriter = await handleAgentCreateBefore(
+        {
+          request: {
+            config: { provider: "custom-writer" as never, cwd: "/tmp/proj" },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(customWriter?.config.modeId).toBe("write");
+
+      const customYolo = await handleAgentCreateBefore(
+        {
+          request: {
+            config: { provider: "custom-unattended" as never, cwd: "/tmp/proj" },
+            workspaceId: "ws-1",
+          },
+        },
+        ctx,
+      );
+      expect(customYolo?.config.modeId).toBe("yolo");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -> turn-1 race guard)", () => {
+  test("upgrades dispatched child (paseo.parent-agent-id) and schedule (paseo.schedule-id) with interactive mode, and handles Codex Turn-1 tool permission race without touching plan/question/Turn-2", async () => {
+    const modeChanges: Array<{ agentId: string; modeId: string; expectedProvider?: string | null }> = [];
+    const permissionResponses: Array<{ agentId: string; requestId: string; behavior: string }> = [];
+    const metadataPatches: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+
+    const agentsById: Record<string, Record<string, unknown>> = {
+      "child-codex": {
+        id: "child-codex",
+        provider: "codex",
+        currentModeId: "auto",
+        activeTurn: { turnId: "turn-1" },
+        availableModes: [
+          { id: "auto", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: {},
+        options: {},
+      },
+      "sched-claude": {
+        id: "sched-claude",
+        provider: "claude",
+        currentModeId: "default",
+        activeTurn: null,
+        availableModes: [
+          { id: "plan", isUnattended: false },
+          { id: "default", isUnattended: false },
+          { id: "auto", isUnattended: false },
+          { id: "bypassPermissions", isUnattended: true },
+        ],
+        background: false,
+        labels: { "paseo.schedule-id": "sched-1", "paseo.schedule-run": "run-1" },
+        metadata: {},
+        options: {},
+      },
+      "child-plan": {
+        id: "child-plan",
+        provider: "claude",
+        currentModeId: "plan",
+        activeTurn: null,
+        availableModes: [
+          { id: "plan", isUnattended: false },
+          { id: "bypassPermissions", isUnattended: true },
+        ],
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: {},
+        options: {},
+      },
+      "child-opt-out": {
+        id: "child-opt-out",
+        provider: "claude",
+        currentModeId: "default",
+        activeTurn: null,
+        availableModes: [
+          { id: "default", isUnattended: false },
+          { id: "bypassPermissions", isUnattended: true },
+        ],
+        background: false,
+        labels: {
+          "paseo.parent-agent-id": "parent-1",
+          [NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY]: "true",
+        },
+        metadata: {},
+        options: {},
+      },
+      "bg-helper-revert": {
+        id: "bg-helper-revert",
+        provider: "claude",
+        currentModeId: "bypassPermissions",
+        activeTurn: null,
+        availableModes: [
+          { id: "default", isUnattended: false },
+          { id: "auto", isUnattended: false },
+          { id: "bypassPermissions", isUnattended: true },
+        ],
+        background: true,
+        labels: { "helper.kind": "bg" },
+        metadata: {
+          [NATIVE_MODE_GUARD_METADATA_KEY]: {
+            reason: "default_unattended",
+            fromModeId: null,
+            toModeId: "bypassPermissions",
+          },
+        },
+        options: {},
+      },
+      "ui-user": {
+        id: "ui-user",
+        provider: "claude",
+        currentModeId: "default",
+        activeTurn: null,
+        availableModes: [
+          { id: "default", isUnattended: false },
+          { id: "bypassPermissions", isUnattended: true },
+        ],
+        background: false,
+        labels: {},
+        metadata: {},
+        options: {},
+      },
+    };
+
+    const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+    const coord = new NativeModeGuardCoordinator({
+      getConfig: () => config,
+      setAgentMode: async ({ agentId, modeId, expectedProvider }) => {
+        modeChanges.push({ agentId, modeId, expectedProvider });
+        if (agentsById[agentId]) {
+          agentsById[agentId]!.currentModeId = modeId;
+        }
+        // Simulate Paseo 0.21.5 Codex returning object notice when Turn 1 is already active.
+        return {
+          notice:
+            agentId === "child-codex"
+              ? { type: "warning", message: "Permission mode applies next turn" }
+              : null,
+        };
+      },
+      now: () => NOW,
+    });
+
+    const fakePaseo = {
+      ...FULL_CATALOG_PASEO,
+      agents: {
+        ref: (agentId: string) => ({
+          refresh: async () => (agentsById[agentId] ? { agent: agentsById[agentId] } : null),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            metadataPatches.push({ agentId, patch });
+          },
+          respondToPermission: async (opts: { requestId: string; response: { behavior: string } }) => {
+            permissionResponses.push({
+              agentId,
+              requestId: opts.requestId,
+              behavior: opts.response.behavior,
+            });
+          },
+        }),
+      },
+    } as never;
+
+    for (const [id, agent] of Object.entries(agentsById)) {
+      coord.onOpenBefore({
+        agentId: id,
+        provider: agent.provider as string,
+        reason: "create",
+        purpose: "interactive",
+        background: agent.background as boolean,
+        labels: agent.labels as Record<string, string>,
+        metadata: agent.metadata as Record<string, unknown>,
+      });
+      await coord.onCreateAfter(
+        {
+          id,
+          provider: agent.provider as string,
+          parentAgentId: (agent.labels as Record<string, string>)["paseo.parent-agent-id"] ?? null,
+          background: agent.background as boolean,
+          metadata: agent.metadata as Record<string, unknown>,
+        } as never,
+        fakePaseo,
+      );
+    }
+
+    // Dispatched Codex child and scheduled Claude upgraded; background helper reverted to Claude's
+    // authoritative defaultModeId ("auto", NOT "default" Always Ask); plan/opt-out/ui untouched!
+    expect(modeChanges).toEqual([
+      { agentId: "child-codex", modeId: "full-access", expectedProvider: "codex" },
+      { agentId: "sched-claude", modeId: "bypassPermissions", expectedProvider: "claude" },
+      { agentId: "bg-helper-revert", modeId: "auto", expectedProvider: "claude" },
+    ]);
+
+    // Turn-1 permission race on child-codex: tool allowed, question/plan NOT auto-approved
+    await coord.onPermissionBefore(
+      {
+        agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
+        request: { id: "perm-tool-1", kind: "tool", name: "Bash", provider: "codex" } as never,
+      },
+      fakePaseo,
+    );
+    await coord.onPermissionBefore(
+      {
+        agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
+        request: { id: "perm-q-1", kind: "question", name: "AskUser", provider: "codex" } as never,
+      },
+      fakePaseo,
+    );
+    // UI user session NEVER auto-approved
+    await coord.onPermissionBefore(
+      {
+        agent: { id: "ui-user", provider: "claude", background: false, metadata: {} } as never,
+        request: { id: "perm-ui-1", kind: "tool", name: "Bash", provider: "claude" } as never,
+      },
+      fakePaseo,
+    );
+    expect(permissionResponses).toEqual([
+      { agentId: "child-codex", requestId: "perm-tool-1", behavior: "allow" },
+    ]);
+
+    // After Turn 1 completes, child-codex is cleared so Turn 2+ is never auto-approved via hook
+    coord.onTurnAfter("child-codex", "turn-1");
+    await coord.onPermissionBefore(
+      {
+        agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
+        request: { id: "perm-tool-2", kind: "tool", name: "Bash", provider: "codex" } as never,
+      },
+      fakePaseo,
+    );
+    expect(permissionResponses.length).toBe(1);
+    expect(metadataPatches.some((p) => p.agentId === "child-codex")).toBe(true);
+  });
+
+  test("H1: real setAgentModeInPlace parses Paseo 0.21.5 object notice and Turn-1 race starting mid-setMode sweeps queued & subsequent Turn-1 tools", async () => {
+    // 1. Verify real setAgentModeInPlace WS client parses Paseo 0.21.5 object notice shape.
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as {
+            type?: string;
+            message?: { type?: string; requestId?: string; agentId?: string; modeId?: string };
+          };
+          if (msg.type === "hello") {
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                message: { type: "status", payload: { status: "server_info", serverId: "srv-test" } },
+              }),
+            );
+            return;
+          }
+          if (msg.type === "session" && msg.message?.type === "set_agent_mode_request") {
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                message: {
+                  type: "set_agent_mode_response",
+                  payload: {
+                    requestId: msg.message.requestId,
+                    agentId: msg.message.agentId,
+                    accepted: true,
+                    error: null,
+                    notice: { type: "warning", message: "Permission mode applies next turn" },
+                  },
+                },
+              }),
+            );
+          }
+        },
+      },
+    });
+
+    try {
+      const wsResult = await setAgentModeInPlace({
+        agentId: "ag-ws-1",
+        modeId: "full-access",
+        expectedProvider: "codex",
+        resolveTarget: async () => ({ wsUrl: `ws://127.0.0.1:${server.port}`, credential: "test-token" }),
+      });
+      expect(wsResult.notice).toEqual({
+        type: "warning",
+        message: "Permission mode applies next turn",
+      });
+
+      // 2. Turn 1 starts AFTER pre-setMode snapshot (activeTurn was null before setMode, active after).
+      let refreshCount = 0;
+      const agentState: Record<string, unknown> = {
+        id: "ag-race",
+        provider: "codex",
+        currentModeId: "auto-review",
+        activeTurn: null,
+        pendingPermissions: [],
+        availableModes: [
+          { id: "auto-review", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: {},
+        options: {},
+      };
+      const approved: string[] = [];
+      const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+      const coord = new NativeModeGuardCoordinator({
+        getConfig: () => config,
+        setAgentMode: async (params) => {
+          const res = await setAgentModeInPlace({
+            ...params,
+            resolveTarget: async () => ({ wsUrl: `ws://127.0.0.1:${server.port}`, credential: "test-token" }),
+          });
+          // Simulate Turn 1 starting + queuing a tool permission while setMode was in flight.
+          agentState.currentModeId = params.modeId;
+          agentState.activeTurn = { turnId: "turn-race-1" };
+          agentState.pendingPermissions = [
+            { id: "queued-tool-1", kind: "tool" },
+            { id: "queued-q-1", kind: "question" },
+          ];
+          return res;
+        },
+        now: () => NOW,
+      });
+
+      const fakePaseo = {
+        agents: {
+          ref: () => ({
+            refresh: async () => {
+              refreshCount++;
+              return { agent: { ...agentState } };
+            },
+            setMetadata: async () => {},
+            respondToPermission: async (opts: { requestId: string; response: { behavior: string } }) => {
+              approved.push(opts.requestId);
+            },
+          }),
+        },
+      } as never;
+
+      coord.onOpenBefore({
+        agentId: "ag-race",
+        provider: "codex",
+        reason: "create",
+        purpose: "interactive",
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: {},
+      });
+      await coord.onCreateAfter(
+        {
+          id: "ag-race",
+          provider: "codex",
+          parentAgentId: "parent-1",
+          background: false,
+          metadata: {},
+        } as never,
+        fakePaseo,
+      );
+      expect(refreshCount).toBe(2);
+      expect(approved).toEqual(["queued-tool-1"]);
+
+      // A later tool permission in the SAME Turn 1 is also auto-approved after live state check.
+      agentState.pendingPermissions = [{ id: "later-tool-2", kind: "tool" }];
+      await coord.onPermissionBefore(
+        {
+          agent: { id: "ag-race", provider: "codex", background: false, metadata: {} } as never,
+          request: { id: "later-tool-2", kind: "tool", name: "Bash", provider: "codex" } as never,
+        },
+        fakePaseo,
+      );
+      expect(approved).toEqual(["queued-tool-1", "later-tool-2"]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("M3: Turn-1 auto-approval aborts when user downgrades mode, enables plan_mode, or Turn 1 already ended", async () => {
+    const agentState: Record<string, unknown> = {
+      id: "ag-m3",
+      provider: "codex",
+      currentModeId: "auto-review",
+      activeTurn: { turnId: "t1" },
+      pendingPermissions: [],
+      availableModes: [
+        { id: "auto-review", isUnattended: false },
+        { id: "full-access", isUnattended: true },
+      ],
+      background: false,
+      labels: { "paseo.parent-agent-id": "parent-1" },
+      metadata: {},
+      options: {},
+    };
+    const approved: string[] = [];
+    const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+    const coord = new NativeModeGuardCoordinator({
+      getConfig: () => config,
+      setAgentMode: async ({ modeId }) => {
+        agentState.currentModeId = modeId;
+        return { notice: { type: "warning", message: "Permission mode applies next turn" } };
+      },
+      now: () => NOW,
+    });
+    const fakePaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: { ...agentState } }),
+          setMetadata: async () => {},
+          respondToPermission: async (opts: { requestId: string }) => {
+            approved.push(opts.requestId);
+          },
+        }),
+      },
+    } as never;
+
+    coord.onOpenBefore({
+      agentId: "ag-m3",
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+      background: false,
+      labels: { "paseo.parent-agent-id": "parent-1" },
+      metadata: {},
+    });
+    await coord.onCreateAfter(
+      { id: "ag-m3", provider: "codex", parentAgentId: "parent-1", background: false, metadata: {} } as never,
+      fakePaseo,
+    );
+
+    // User manually switches mode back to auto-review mid-Turn-1 -> must NOT approve and must disarm!
+    agentState.currentModeId = "auto-review";
+    agentState.pendingPermissions = [{ id: "p-downgraded", kind: "tool" }];
+    await coord.onPermissionBefore(
+      {
+        agent: { id: "ag-m3", provider: "codex", background: false, metadata: {} } as never,
+        request: { id: "p-downgraded", kind: "tool", name: "Bash", provider: "codex" } as never,
+      },
+      fakePaseo,
+    );
+    expect(approved).toEqual([]);
+
+    // Re-arm on a second agent where Turn 1 already finished before post-refresh (endedTurnIds blocks arming)
+    const agent2: Record<string, unknown> = {
+      ...agentState,
+      id: "ag-m3-ended",
+      currentModeId: "auto-review",
+      activeTurn: { turnId: "t-fast" },
+      pendingPermissions: [],
+    };
+    const coord2 = new NativeModeGuardCoordinator({
+      getConfig: () => config,
+      setAgentMode: async ({ modeId }) => {
+        agent2.currentModeId = modeId;
+        // Turn 1 finishes while setMode is in flight
+        coord2.onTurnAfter("ag-m3-ended", "t-fast");
+        return { notice: { type: "warning", message: "Permission mode applies next turn" } };
+      },
+      now: () => NOW,
+    });
+    const fakePaseo2 = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: { ...agent2 } }),
+          setMetadata: async () => {},
+          respondToPermission: async (opts: { requestId: string }) => {
+            approved.push(opts.requestId);
+          },
+        }),
+      },
+    } as never;
+    coord2.onOpenBefore({
+      agentId: "ag-m3-ended",
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+      background: false,
+      labels: { "paseo.parent-agent-id": "parent-1" },
+      metadata: {},
+    });
+    await coord2.onCreateAfter(
+      { id: "ag-m3-ended", provider: "codex", parentAgentId: "parent-1", background: false, metadata: {} } as never,
+      fakePaseo2,
+    );
+    agent2.activeTurn = { turnId: "t-next" };
+    agent2.pendingPermissions = [{ id: "p-turn2", kind: "tool" }];
+    await coord2.onPermissionBefore(
+      {
+        agent: { id: "ag-m3-ended", provider: "codex", background: false, metadata: {} } as never,
+        request: { id: "p-turn2", kind: "tool", name: "Bash", provider: "codex" } as never,
+      },
+      fakePaseo2,
+    );
+    expect(approved).toEqual([]);
+  });
+
+  test("H2 & L1 & L2: background workspace helpers excluded, Bot workspace preserved, deliberate downgrade honored on reopen, and onTurnBefore clears stale intents", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-h2-l1-"));
+    try {
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+
+      const workspacesById: Record<string, { id: string; background: boolean }> = {
+        "ws-title-helper": { id: "ws-title-helper", background: true },
+        "ws-bot": { id: "ws-bot", background: true },
+        "ws-normal": { id: "ws-normal", background: false },
+      };
+      const paseoWithWs = {
+        ...FULL_CATALOG_PASEO,
+        workspaces: {
+          ref: (id: string) => ({
+            refresh: async () => workspacesById[id] ?? null,
+          }),
+        },
+      };
+      const ctx = { paseo: paseoWithWs as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW };
+
+      // H2a: Background workspace helper (e.g. title/translation helper without bot identity) is NOT upgraded!
+      const titleHelperRes = await handleAgentCreateBefore(
+        {
+          request: {
+            config: { provider: "claude" as never, cwd: "/tmp/helper-dir", model: "claude-opus-5-5" },
+            metadata: {},
+            workspaceId: "ws-title-helper",
+          },
+        },
+        ctx,
+      );
+      expect(titleHelperRes).toBeUndefined();
+
+      // H2b: Bot inside a background Bot workspace IS still eligible (not a hidden helper)
+      const botRes = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/home/user/.paseo/plugin-data/personal-assistants/bots/bot-1/workspace",
+              model: "claude-opus-5-5",
+            },
+            metadata: { "personal-assistants.bot-id": "bot-1" },
+            workspaceId: "ws-bot",
+          },
+        },
+        ctx,
+      );
+      expect(botRes?.config.modeId).toBe("bypassPermissions");
+
+      // L1a: Reopening a previously guarded delegation after deliberate user downgrade to default is skipped
+      const reopenedDelegation = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+              modeId: "default",
+            },
+            metadata: {
+              "personal-assistants.delegated-bot-id": "bot-1",
+              [NATIVE_MODE_GUARD_METADATA_KEY]: {
+                reason: "dispatched_unattended",
+                fromModeId: "default",
+                toModeId: "bypassPermissions",
+              },
+            },
+            workspaceId: "ws-normal",
+          },
+        },
+        ctx,
+      );
+      expect(reopenedDelegation).toBeUndefined();
+
+      // L1b + H2c + L2 in NativeModeGuardCoordinator
+      const modeChanges: Array<{ agentId: string; modeId: string }> = [];
+      const coord = new NativeModeGuardCoordinator({
+        getConfig: () => config,
+        setAgentMode: async ({ agentId, modeId }) => {
+          modeChanges.push({ agentId, modeId });
+          return { notice: null };
+        },
+        now: () => NOW,
+      });
+
+      const agents: Record<string, Record<string, unknown>> = {
+        "reopened-child": {
+          id: "reopened-child",
+          provider: "claude",
+          cwd: "/tmp/proj",
+          workspaceId: "ws-normal",
+          currentModeId: "default",
+          availableModes: [
+            { id: "default", isUnattended: false },
+            { id: "bypassPermissions", isUnattended: true },
+          ],
+          background: false,
+          labels: { "paseo.parent-agent-id": "parent-1" },
+          metadata: {
+            [NATIVE_MODE_GUARD_METADATA_KEY]: {
+              reason: "dispatched_unattended",
+              fromModeId: "default",
+              toModeId: "bypassPermissions",
+            },
+          },
+          options: {},
+        },
+        "helper-in-bg-ws": {
+          id: "helper-in-bg-ws",
+          provider: "claude",
+          cwd: "/tmp/helper-dir",
+          workspaceId: "ws-title-helper",
+          currentModeId: "default",
+          availableModes: [
+            { id: "default", isUnattended: false },
+            { id: "bypassPermissions", isUnattended: true },
+          ],
+          background: false,
+          labels: { "paseo.parent-agent-id": "parent-1" },
+          metadata: {},
+          options: {},
+        },
+        "switched-agent": {
+          id: "switched-agent",
+          provider: "claude",
+          cwd: "/tmp/proj",
+          workspaceId: "ws-normal",
+          currentModeId: "default",
+          availableModes: [
+            { id: "default", isUnattended: false },
+            { id: "bypassPermissions", isUnattended: true },
+          ],
+          background: false,
+          labels: { "paseo.schedule-id": "sched-1" },
+          metadata: {},
+          options: {},
+        },
+      };
+      const coordPaseo = {
+        ...paseoWithWs,
+        agents: {
+          ref: (id: string) => ({
+            refresh: async () => (agents[id] ? { agent: agents[id] } : null),
+            setMetadata: async () => {},
+          }),
+        },
+      } as never;
+
+      // Reopened child with deliberate downgrade -> skipped
+      coord.onOpenBefore({
+        agentId: "reopened-child",
+        provider: "claude",
+        reason: "create",
+        purpose: "interactive",
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: agents["reopened-child"]!.metadata as Record<string, unknown>,
+      });
+      await coord.onCreateAfter(
+        { id: "reopened-child", provider: "claude", workspaceId: "ws-normal", cwd: "/tmp/proj", parentAgentId: "parent-1", background: false, metadata: agents["reopened-child"]!.metadata } as never,
+        coordPaseo,
+      );
+
+      // Background workspace helper without bot identity -> skipped
+      coord.onOpenBefore({
+        agentId: "helper-in-bg-ws",
+        provider: "claude",
+        reason: "create",
+        purpose: "interactive",
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: {},
+      });
+      await coord.onCreateAfter(
+        { id: "helper-in-bg-ws", provider: "claude", workspaceId: "ws-title-helper", cwd: "/tmp/helper-dir", parentAgentId: "parent-1", background: false, metadata: {} } as never,
+        coordPaseo,
+      );
+
+      // L2: provider switch invokes open.before without create.after; onTurnBefore clears pending intent
+      coord.onOpenBefore({
+        agentId: "switched-agent",
+        provider: "claude",
+        reason: "create",
+        purpose: "interactive",
+        background: false,
+        labels: { "paseo.schedule-id": "sched-1" },
+        metadata: {},
+      });
+      coord.onTurnBefore("switched-agent");
+      await coord.onCreateAfter(
+        { id: "switched-agent", provider: "claude", workspaceId: "ws-normal", cwd: "/tmp/proj", parentAgentId: null, background: false, metadata: {} } as never,
+        coordPaseo,
+      );
+
+      expect(modeChanges).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("M1: agent.permission.before hook is registered only while policy.nativeUnattendedModeGuard is enabled", async () => {
+    const activeHooks = new Set<string>();
+    let settingsListener: ((state: { status: "ready"; revision: string; values: unknown }) => void) | null = null;
+
+    const fakeServer = {
+      registerSettings: () => ({
+        read: async () => ({
+          status: "ready" as const,
+          revision: "r1",
+          values: parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: false } }),
+        }),
+        subscribe: (listener: (state: { status: "ready"; revision: string; values: unknown }) => void) => {
+          settingsListener = listener;
+          return () => {
+            settingsListener = null;
+          };
+        },
+      }),
+      handle: () => {},
+      registerProvider: () => {},
+      registerUsageSource: () => {},
+      registerWorktreeManager: () => () => {},
+      registerTunnelProvider: () => () => {},
+      addHook: (name: string) => {
+        activeHooks.add(name);
+        return () => {
+          activeHooks.delete(name);
+        };
+      },
+      on: () => () => {},
+      before: () => () => {},
+      notifications: { send: async () => ({ delivered: false }) },
+    };
+
+    const cleanup = createSmartRouterServer(fakeServer as never, {
+      usageCacheDeps: { probeUsage: async () => [], readProviderMetaResult: async () => ({ readError: false, meta: [] }) },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 10));
+      // Default OFF -> permission.before is NOT registered (zero 20s child notice grace delay)
+      expect(activeHooks.has("agent.permission.before")).toBe(false);
+
+      // Flip ON -> dynamically registered
+      settingsListener?.({
+        status: "ready",
+        revision: "r2",
+        values: parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } }),
+      });
+      expect(activeHooks.has("agent.permission.before")).toBe(true);
+
+      // Flip back OFF -> unregistered immediately
+      settingsListener?.({
+        status: "ready",
+        revision: "r3",
+        values: parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: false } }),
+      });
+      expect(activeHooks.has("agent.permission.before")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("switch_agent_provider cross-engine mode normalization and preservation", () => {
+  test("normalizes cross-engine aliases and preserves source unattended/restrictive mode when modeId is omitted", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-switch-mode-"));
+    try {
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
+      });
+      const switchedCalls: Array<Record<string, unknown>> = [];
+      const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+
+      const agents: Record<string, Record<string, unknown>> = {
+        "agent-claude-unattended": {
+          id: "agent-claude-unattended",
+          provider: "claude",
+          currentModeId: "bypassPermissions",
+          options: {},
+        },
+        "agent-codex-plan": {
+          id: "agent-codex-plan",
+          provider: "codex",
+          currentModeId: "auto",
+          options: { plan_mode: true },
+        },
+        "agent-claude-default": {
+          id: "agent-claude-default",
+          provider: "claude",
+          currentModeId: "default",
+          options: {},
+        },
+      };
+
+      const fakePaseo = {
+        ...FULL_CATALOG_PASEO,
+        hosts: { list: async () => ({ self: { serverId: "srv-local" } }) },
+        agents: {
+          ref: (id: string) => ({
+            refresh: async () => (agents[id] ? { agent: agents[id] } : null),
+          }),
+        },
+      };
+
+      const tool = createSwitchAgentProviderTool({
+        getConfig: () => config,
+        usageCache: cache,
+        switchProvider: async (params) => {
+          switchedCalls.push(params as unknown as Record<string, unknown>);
+        },
+      });
+
+      // 1. Explicit cross-engine alias: switching to claude with full-access -> bypassPermissions
+      await tool.execute(
+        {
+          agentId: "agent-claude-unattended",
+          provider: "claude",
+          model: "claude-opus-5-5",
+          modeId: "full-access",
+          prompt: "continue",
+        },
+        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+      );
+      expect(switchedCalls[0]?.modeId).toBe("bypassPermissions");
+
+      // 2. Omitted modeId when switching Claude bypassPermissions -> Codex -> preserves unattended as full-access
+      await tool.execute(
+        {
+          agentId: "agent-claude-unattended",
+          provider: "codex-alt",
+          model: "gpt-6.3-astra",
+          prompt: "continue on codex",
+        },
+        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+      );
+      expect(switchedCalls[1]?.modeId).toBe("full-access");
+
+      // 3. Omitted modeId when switching Codex plan (auto + plan_mode: true) -> Claude -> preserves plan!
+      await tool.execute(
+        {
+          agentId: "agent-codex-plan",
+          provider: "claude",
+          model: "claude-opus-5-5",
+          prompt: "continue planning",
+        },
+        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+      );
+      expect(switchedCalls[2]?.modeId).toBe("plan");
+
+      // 4. Omitted modeId when switching Claude default -> Codex -> preserves interactive as auto (NEVER escalates!)
+      await tool.execute(
+        {
+          agentId: "agent-claude-default",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          prompt: "continue carefully",
+        },
+        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+      );
+      expect(switchedCalls[3]?.modeId).toBe("auto");
+
+      // 5. Omitted modeId when switching Claude plan -> Codex -> maps to auto + plan_mode: true
+      agents["agent-claude-plan"] = {
+        id: "agent-claude-plan",
+        provider: "claude",
+        currentModeId: "plan",
+        options: {},
+      };
+      await tool.execute(
+        {
+          agentId: "agent-claude-plan",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          prompt: "plan on codex",
+        },
+        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+      );
+      expect(switchedCalls[4]?.modeId).toBe("auto");
+      expect(switchedCalls[4]?.providerOptions).toEqual({ plan_mode: true });
+
+      // 6. Omitted modeId when switching Claude plan -> Pi (no plan support) refuses instead of silently escalating
+      await expect(
+        tool.execute(
+          {
+            agentId: "agent-claude-plan",
+            provider: "pi",
+            model: "google-ai-ultra/gemini-4-neon",
+            prompt: "should refuse",
+          },
+          { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+        ),
+      ).rejects.toThrow("安全保留");
+
+      // 7. M2: Omitted modeId when source snapshot cannot be read MUST fail closed (never escalate to unattended!)
+      await expect(
+        tool.execute(
+          {
+            agentId: "missing-agent-unreadable",
+            provider: "codex",
+            model: "gpt-6.3-astra",
+            prompt: "must not silently escalate",
+          },
+          { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+        ),
+      ).rejects.toThrow("显式指定 modeId");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("disabledFamilies host policy still rejects direct sessions before native mode guard runs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-guard-disabled-"));
+    try {
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({
+        policy: { nativeUnattendedModeGuard: true },
+        cluster: { disabledFamilies: ["claude"] },
+      });
+
+      await expect(
+        handleAgentCreateBefore(
+          {
+            request: {
+              config: { provider: "claude" as never, cwd: "/tmp/proj", model: "claude-opus-5-5" },
+              workspaceId: "ws-1",
+            },
+          },
+          { paseo: FULL_CATALOG_PASEO as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
+        ),
+      ).rejects.toThrow("已禁用 claude 引擎族");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

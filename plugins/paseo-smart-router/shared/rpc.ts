@@ -87,6 +87,7 @@ export const hostProviderCatalogEntrySchema = z.object({
       isUnattended: z.boolean().optional(),
     }),
   ),
+  defaultModeId: z.string().nullable().optional(),
   thinkingOptions: z.array(z.object({ id: z.string(), label: z.string() })),
 });
 

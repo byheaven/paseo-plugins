@@ -1153,6 +1153,7 @@ export class SmartRouterUsageCache {
         permissionTier?: string;
         isUnattended?: boolean;
       }>;
+      defaultModeId?: string | null;
       thinkingOptions?: Array<{ id: string; label?: string }>;
     };
 
@@ -1225,6 +1226,9 @@ export class SmartRouterUsageCache {
             ...(typeof m.permissionTier === "string" ? { permissionTier: m.permissionTier } : {}),
             ...(typeof m.isUnattended === "boolean" ? { isUnattended: m.isUnattended } : {}),
           })),
+          ...(typeof entry.defaultModeId === "string" && entry.defaultModeId.trim()
+            ? { defaultModeId: entry.defaultModeId.trim() }
+            : {}),
           thinkingOptions: Array.from(thinkingSeen.entries()).map(([tid, label]) => ({
             id: tid,
             label,

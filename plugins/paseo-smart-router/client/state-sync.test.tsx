@@ -1733,4 +1733,78 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
 
     queryClient.clear();
   });
+
+  test("PolicyPanel renders host native unattended mode guard switch and persists toggle cleanly", async () => {
+    const { PolicyPanel } = await import("./policy-section");
+    const committed: Array<{ nativeUnattendedModeGuard: boolean }> = [];
+    const initial = smartRouterSettingsSchema.parse({});
+    expect(initial.policy.nativeUnattendedModeGuard).toBe(false);
+
+    const { rootTag } = mountTree(React.createElement("RCTView"));
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(PolicyPanel, {
+          theme: THEME,
+          compact: false,
+          values: initial,
+          saving: false,
+          saveError: null,
+          commit: async (next) => {
+            committed.push({ nativeUnattendedModeGuard: next.policy.nativeUnattendedModeGuard });
+            return true;
+          },
+        }),
+        rootTag,
+      );
+    });
+
+    // Collapsed summary omits "直连无人值守" when OFF.
+    expect(collectTexts(rootTag).join(" ")).not.toContain("直连无人值守");
+
+    // Expand PolicyPanel and toggle the host switch ON.
+    const expandBtn = findNodes(
+      rootTag,
+      (n) => n.props.accessibilityLabel === "展开或收起配额与恢复策略",
+    )[0];
+    expect(expandBtn).toBeDefined();
+    await act(async () => {
+      (expandBtn!.props.onPress as () => void)();
+    });
+
+    const guardSwitch = findNodes(
+      rootTag,
+      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "直连原生会话无人值守保护",
+    )[0];
+    expect(guardSwitch).toBeDefined();
+    expect(guardSwitch!.props.value).toBe(false);
+
+    await act(async () => {
+      (guardSwitch!.props.onValueChange as (v: boolean) => void)(true);
+    });
+    expect(committed).toEqual([{ nativeUnattendedModeGuard: true }]);
+
+    // Re-render with enabled config -> summary displays "直连无人值守" and switch reflects true.
+    const enabled = smartRouterSettingsSchema.parse({
+      policy: { nativeUnattendedModeGuard: true },
+    });
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(PolicyPanel, {
+          theme: THEME,
+          compact: false,
+          values: enabled,
+          saving: false,
+          saveError: null,
+          commit: async () => true,
+        }),
+        rootTag,
+      );
+    });
+    expect(collectTexts(rootTag).join(" ")).toContain("直连无人值守");
+    const updatedSwitch = findNodes(
+      rootTag,
+      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "直连原生会话无人值守保护",
+    )[0];
+    expect(updatedSwitch?.props.value).toBe(true);
+  });
 });

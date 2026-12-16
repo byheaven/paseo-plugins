@@ -235,11 +235,21 @@ export class PiFallbackCoordinator {
       }
 
       const currentModeId = (snapshot as { currentModeId?: string | null }).currentModeId ?? null;
+      const sourceProviderOptions =
+        (snapshot as { options?: Record<string, unknown> | null }).options ?? null;
+      const [providerMeta, hostProviders] = await Promise.all([
+        this.deps?.usageCache ? this.deps.usageCache.getProviderMeta().catch(() => []) : Promise.resolve([]),
+        this.deps?.usageCache ? this.deps.usageCache.getHostProviders(paseo).catch(() => null) : Promise.resolve(null),
+      ]);
+      const targetCatalog = hostProviders?.catalog.find((c) => c.id === target.provider);
       const safeMode = resolveSafeFailoverMode({
         sourceModeId: currentModeId,
         sourceProvider: snapshot.provider,
+        sourceProviderOptions,
         targetProvider: target.provider,
         targetCandidateModeId: target.modeId,
+        targetProviderModes: targetCatalog?.modes,
+        providerMeta,
       });
       if (!safeMode) return { handled: false };
 
