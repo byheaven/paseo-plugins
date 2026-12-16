@@ -1,8 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Platform, Pressable, Text, View, type TextInputProps } from "react-native";
+import { resolveAnnotationEditorKeyAction } from "../shared/annotation-shortcuts";
 import type {
   DailyBoardItem,
   ParsedDailyBoard,
@@ -10,6 +11,12 @@ import type {
 } from "../shared/daily-board";
 import type { LinkedFileRef } from "../shared/types";
 import { typeScale } from "./theme";
+import {
+  attachWebCompositionGuard,
+  hasDesktopFinePointer,
+  isMacDesktopWeb,
+  isTouchPointerWeb,
+} from "./web";
 
 export interface DailyBoardViewProps {
   board: ParsedDailyBoard;
@@ -19,9 +26,12 @@ export interface DailyBoardViewProps {
   annotations: Readonly<Record<string, string>>;
   editingBlockId: string | null;
   autoFocusBlockId?: string | null;
+  canSendReport?: boolean;
   onToggleBlockEditor: (blockId: string) => void;
+  onCancelBlockEditor?: (blockId: string) => void;
   onUpdateAnnotation: (blockId: string, text: string) => void;
   onRemoveAnnotation: (blockId: string) => void;
+  onSendReport?: () => void;
   onOpenFile: (ref: LinkedFileRef) => void;
 }
 
@@ -114,30 +124,38 @@ function ItemLinksRow({ fileLinks, webLinks, theme, onOpenFile }: ItemLinksRowPr
 interface BoardRowProps {
   entry: DailyBoardItem;
   theme: PluginTheme;
+  compact: boolean;
   muted?: boolean;
   running?: boolean;
   showDivider: boolean;
   annotations: Readonly<Record<string, string>>;
   editingBlockId: string | null;
   autoFocusBlockId?: string | null;
+  canSendReport?: boolean;
   onToggleBlockEditor: (blockId: string) => void;
+  onCancelBlockEditor?: (blockId: string) => void;
   onUpdateAnnotation: (blockId: string, text: string) => void;
   onRemoveAnnotation: (blockId: string) => void;
+  onSendReport?: () => void;
   onOpenFile: (ref: LinkedFileRef) => void;
 }
 
 function BoardRow({
   entry,
   theme,
+  compact,
   muted,
   running,
   showDivider,
   annotations,
   editingBlockId,
   autoFocusBlockId,
+  canSendReport,
   onToggleBlockEditor,
+  onCancelBlockEditor,
   onUpdateAnnotation,
   onRemoveAnnotation,
+  onSendReport,
   onOpenFile,
 }: BoardRowProps) {
   const colors = theme.colors;
@@ -146,6 +164,56 @@ function BoardRow({
   const noteText = blockId ? (annotations[blockId] ?? "") : "";
   const hasNote = noteText.trim().length > 0;
   const isEditing = Boolean(blockId && editingBlockId === blockId);
+  const editorWrapRef = useRef<View>(null);
+  const isComposingRef = useRef<() => boolean>(() => false);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !isEditing) {
+      isComposingRef.current = () => false;
+      return;
+    }
+    const guard = attachWebCompositionGuard(editorWrapRef.current);
+    isComposingRef.current = guard.isComposing;
+    return () => {
+      guard.detach();
+      isComposingRef.current = () => false;
+    };
+  }, [isEditing]);
+
+  const desktopShortcutsEnabled =
+    Platform.OS === "web" && !compact && !isTouchPointerWeb();
+  const editorPlaceholder = desktopShortcutsEnabled
+    ? isMacDesktopWeb()
+      ? "写下批注…（Enter 完成，Shift+Enter 换行，⌘Enter 发送）"
+      : "写下批注…（Enter 完成，Shift+Enter 换行，Ctrl+Enter 发送）"
+    : "对这项写下批注、追问或指示…";
+
+  const handleKeyPress: TextInputProps["onKeyPress"] = (event) => {
+    if (!blockId) return;
+    const key = event.nativeEvent as unknown as {
+      key?: string;
+      shiftKey?: boolean;
+      metaKey?: boolean;
+      ctrlKey?: boolean;
+      altKey?: boolean;
+      isComposing?: boolean;
+      keyCode?: number;
+      repeat?: boolean;
+    };
+    const outcome = resolveAnnotationEditorKeyAction(key, {
+      allowEnterToFinish: hasDesktopFinePointer(),
+      imeComposing: isComposingRef.current(),
+      canDirectSend: Boolean(canSendReport && onSendReport),
+    });
+    if (outcome.preventDefault) event.preventDefault();
+    if (outcome.action === "cancel") {
+      (onCancelBlockEditor ?? onToggleBlockEditor)(blockId);
+    } else if (outcome.action === "finish") {
+      onToggleBlockEditor(blockId);
+    } else if (outcome.action === "send") {
+      onSendReport?.();
+    }
+  };
 
   return (
     <View
@@ -158,30 +226,32 @@ function BoardRow({
         gap: 5,
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "flex-start",
-          justifyContent: "space-between",
-          gap: 10,
-        }}
-      >
-        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "flex-start", gap: 9 }}>
-          {running ? (
-            <View
-              style={{
-                width: 7,
-                height: 7,
-                borderRadius: 4,
-                backgroundColor: colors.accent,
-                marginTop: 7,
-                flexShrink: 0,
-              }}
-            />
-          ) : null}
-          <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+      <View style={{ gap: 4 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "flex-start", gap: 9 }}>
+            {running ? (
+              <View
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 4,
+                  backgroundColor: colors.accent,
+                  marginTop: 7,
+                  flexShrink: 0,
+                }}
+              />
+            ) : null}
             <Text
               style={{
+                flex: 1,
+                minWidth: 0,
                 color: muted ? colors.foregroundMuted : colors.foreground,
                 fontSize: running ? type.base : type.content,
                 lineHeight: type.lineHeight(running ? type.base : type.content, 1.47),
@@ -190,6 +260,48 @@ function BoardRow({
             >
               {entry.title}
             </Text>
+          </View>
+
+          {blockId ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={hasNote ? "编辑批注" : "批注该项"}
+              onPress={() => onToggleBlockEditor(blockId)}
+              style={({ pressed }) => ({
+                minHeight: 26,
+                paddingHorizontal: 7,
+                paddingVertical: 3,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: hasNote ? colors.accent : colors.border,
+                backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                marginTop: 1,
+                flexShrink: 0,
+              })}
+            >
+              <Icon
+                name="MessageSquarePlus"
+                size={11}
+                color={hasNote ? colors.accent : colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  color: hasNote ? colors.accent : colors.foregroundMuted,
+                  fontSize: type.badge,
+                  fontWeight: "600",
+                }}
+              >
+                {hasNote ? "已批注" : "批注"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        {entry.detail || entry.fileLinks.length > 0 || entry.webLinks.length > 0 ? (
+          <View style={{ paddingLeft: running ? 16 : 0, gap: 3 }}>
             {entry.detail ? (
               <Text
                 style={{
@@ -208,56 +320,17 @@ function BoardRow({
               onOpenFile={onOpenFile}
             />
           </View>
-        </View>
-
-        {blockId ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={hasNote ? "编辑批注" : "标注该项"}
-            onPress={() => onToggleBlockEditor(blockId)}
-            style={({ pressed }) => ({
-              minHeight: 26,
-              paddingHorizontal: 7,
-              paddingVertical: 3,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: hasNote ? colors.accent : colors.border,
-              backgroundColor: hasNote
-                ? colors.accent
-                : pressed
-                  ? colors.surface2
-                  : colors.surface0,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              marginTop: 1,
-            })}
-          >
-            <Icon
-              name="MessageSquarePlus"
-              size={11}
-              color={hasNote ? colors.accentForeground : colors.foregroundMuted}
-            />
-            <Text
-              style={{
-                color: hasNote ? colors.accentForeground : colors.foregroundMuted,
-                fontSize: type.badge,
-                fontWeight: "600",
-              }}
-            >
-              {hasNote ? "已注" : "标注"}
-            </Text>
-          </Pressable>
         ) : null}
       </View>
 
       {blockId && isEditing ? (
-        <View style={{ gap: 8, paddingTop: 2 }}>
+        <View ref={editorWrapRef} style={{ gap: 8, paddingTop: 2 }}>
           <TextInput
             accessibilityLabel="条目批注内容"
             value={noteText}
             onChangeText={(text) => onUpdateAnnotation(blockId, text)}
-            placeholder="对这项写下批注、追问或指示…"
+            onKeyPress={Platform.OS === "web" ? handleKeyPress : undefined}
+            placeholder={editorPlaceholder}
             placeholderTextColor={colors.foregroundMuted}
             multiline
             autoFocus={autoFocusBlockId === blockId}
@@ -288,17 +361,22 @@ function BoardRow({
             <Pressable
               accessibilityRole="button"
               onPress={() => onToggleBlockEditor(blockId)}
-              style={{
+              style={({ pressed }) => ({
                 minHeight: 28,
                 paddingHorizontal: 11,
                 borderRadius: 6,
-                backgroundColor: colors.surface0,
-                borderWidth: 1,
-                borderColor: colors.border,
+                backgroundColor: colors.accent,
+                flexDirection: "row",
+                alignItems: "center",
                 justifyContent: "center",
-              }}
+                gap: 4,
+                opacity: pressed ? 0.85 : 1,
+              })}
             >
-              <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "600" }}>完成</Text>
+              <Text style={{ color: colors.accentForeground, fontSize: type.caption, fontWeight: "600" }}>完成</Text>
+              {desktopShortcutsEnabled ? (
+                <Text style={{ color: colors.accentForeground, fontSize: type.badge, opacity: 0.72 }}>↵</Text>
+              ) : null}
             </Pressable>
           </View>
         </View>
@@ -380,9 +458,12 @@ export function DailyBoardView({
   annotations,
   editingBlockId,
   autoFocusBlockId,
+  canSendReport,
   onToggleBlockEditor,
+  onCancelBlockEditor,
   onUpdateAnnotation,
   onRemoveAnnotation,
+  onSendReport,
   onOpenFile,
 }: DailyBoardViewProps) {
   const colors = theme.colors;
@@ -393,10 +474,13 @@ export function DailyBoardView({
       (editingBlockId === entry.blockId || Boolean(annotations[entry.blockId!]?.length)),
   );
   const [oldExpanded, setOldExpanded] = useState(hasUnchangedDraft);
+  const [boardWidth, setBoardWidth] = useState(0);
 
   useEffect(() => {
     setOldExpanded(hasUnchangedDraft);
   }, [itemFingerprint]);
+
+  const stackColumns = compact || (boardWidth > 0 && boardWidth < 580);
 
   const hasHeadlineRow =
     Boolean(board.headline) ||
@@ -404,7 +488,15 @@ export function DailyBoardView({
     board.headlineWebLinks.length > 0;
 
   return (
-    <View style={{ gap: compact ? 10 : 11 }}>
+    <View
+      onLayout={(event) => {
+        const nextWidth = Math.round(event.nativeEvent.layout.width);
+        if (nextWidth > 0 && nextWidth !== boardWidth) {
+          setBoardWidth(nextWidth);
+        }
+      }}
+      style={{ gap: compact ? 10 : 11 }}
+    >
       <View
         style={{
           borderRadius: 12,
@@ -535,13 +627,17 @@ export function DailyBoardView({
               key={entry.id}
               entry={entry}
               theme={theme}
+              compact={compact}
               showDivider={idx > 0}
               annotations={annotations}
               editingBlockId={editingBlockId}
               autoFocusBlockId={autoFocusBlockId}
+              canSendReport={canSendReport}
               onToggleBlockEditor={onToggleBlockEditor}
+              onCancelBlockEditor={onCancelBlockEditor}
               onUpdateAnnotation={onUpdateAnnotation}
               onRemoveAnnotation={onRemoveAnnotation}
+              onSendReport={onSendReport}
               onOpenFile={onOpenFile}
             />
           ))}
@@ -576,15 +672,15 @@ export function DailyBoardView({
 
       <View
         style={{
-          flexDirection: compact ? "column" : "row",
-          alignItems: compact ? "stretch" : "flex-start",
-          gap: compact ? 10 : 12,
+          flexDirection: stackColumns ? "column" : "row",
+          alignItems: stackColumns ? "stretch" : "flex-start",
+          gap: stackColumns ? 10 : 12,
         }}
       >
         <View
           testID="daily-board-yesterday"
           style={{
-            flex: compact ? undefined : 1.45,
+            flex: stackColumns ? undefined : 1.45,
             minWidth: 0,
             borderRadius: 12,
             borderWidth: 1,
@@ -627,13 +723,17 @@ export function DailyBoardView({
                 key={entry.id}
                 entry={entry}
                 theme={theme}
+                compact={compact}
                 showDivider={idx > 0}
                 annotations={annotations}
                 editingBlockId={editingBlockId}
                 autoFocusBlockId={autoFocusBlockId}
+                canSendReport={canSendReport}
                 onToggleBlockEditor={onToggleBlockEditor}
+                onCancelBlockEditor={onCancelBlockEditor}
                 onUpdateAnnotation={onUpdateAnnotation}
                 onRemoveAnnotation={onRemoveAnnotation}
+                onSendReport={onSendReport}
                 onOpenFile={onOpenFile}
               />
             ))
@@ -649,7 +749,7 @@ export function DailyBoardView({
         <View
           testID="daily-board-running"
           style={{
-            flex: compact ? undefined : 1,
+            flex: stackColumns ? undefined : 1,
             minWidth: 0,
             borderRadius: 12,
             borderWidth: 1,
@@ -692,14 +792,18 @@ export function DailyBoardView({
                 key={entry.id}
                 entry={entry}
                 theme={theme}
+                compact={compact}
                 running
                 showDivider={idx > 0}
                 annotations={annotations}
                 editingBlockId={editingBlockId}
                 autoFocusBlockId={autoFocusBlockId}
+                canSendReport={canSendReport}
                 onToggleBlockEditor={onToggleBlockEditor}
+                onCancelBlockEditor={onCancelBlockEditor}
                 onUpdateAnnotation={onUpdateAnnotation}
                 onRemoveAnnotation={onRemoveAnnotation}
+                onSendReport={onSendReport}
                 onOpenFile={onOpenFile}
               />
             ))
@@ -751,13 +855,17 @@ export function DailyBoardView({
                 key={entry.id}
                 entry={entry}
                 theme={theme}
+                compact={compact}
                 showDivider={idx > 0}
                 annotations={annotations}
                 editingBlockId={editingBlockId}
                 autoFocusBlockId={autoFocusBlockId}
+                canSendReport={canSendReport}
                 onToggleBlockEditor={onToggleBlockEditor}
+                onCancelBlockEditor={onCancelBlockEditor}
                 onUpdateAnnotation={onUpdateAnnotation}
                 onRemoveAnnotation={onRemoveAnnotation}
+                onSendReport={onSendReport}
                 onOpenFile={onOpenFile}
               />
             ))}
@@ -817,13 +925,18 @@ export function DailyBoardView({
                   key={entry.id}
                   entry={entry}
                   theme={theme}
+                  compact={compact}
                   muted
                   showDivider={idx > 0}
                   annotations={annotations}
                   editingBlockId={editingBlockId}
+                  autoFocusBlockId={autoFocusBlockId}
+                  canSendReport={canSendReport}
                   onToggleBlockEditor={onToggleBlockEditor}
+                  onCancelBlockEditor={onCancelBlockEditor}
                   onUpdateAnnotation={onUpdateAnnotation}
                   onRemoveAnnotation={onRemoveAnnotation}
+                  onSendReport={onSendReport}
                   onOpenFile={onOpenFile}
                 />
               ))}

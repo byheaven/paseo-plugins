@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { CHAT_BLOCK_KINDS, type ChatAnnotationEntry } from "./chat-annotation-record";
 import { fingerprintString, isSystemEnvelope } from "./question-parser";
+import { buildConciseBlockQuote } from "./quote-anchor";
 
 export const CHAT_ANNOTATION_TIMELINE_KIND = "ask-inbox-chat-message";
 export const CHAT_ANNOTATION_TIMELINE_VERSION = 1;
@@ -28,11 +29,7 @@ export interface ChatBlock {
   readonly listNumber?: number;
 }
 
-const MAX_BLOCK_QUOTE_LEN = 260;
 const MAX_SELECTION_QUOTE_LEN = 600;
-const MAX_CODE_QUOTE_LINES = 10;
-const MAX_TABLE_QUOTE_LINES = 5;
-const MAX_QUOTE_LINE_LEN = 240;
 const MAX_MESSAGE_ID_KEY_LEN = 180;
 
 function isFenceOpen(line: string): { indent: number; marker: string; length: number } | null {
@@ -160,56 +157,8 @@ function isIndentedContinuation(line: string, parentIndent: number): boolean {
   return leadingSpaces(line) >= parentIndent + 2;
 }
 
-function clipQuoteLine(line: string): string {
-  return line.length <= MAX_QUOTE_LINE_LEN ? line : `${line.slice(0, MAX_QUOTE_LINE_LEN - 1)}…`;
-}
-
-function buildCodeQuote(markdown: string): string {
-  const lines = markdown.trim().split(/\r?\n/).map(clipQuoteLine);
-  if (lines.length <= MAX_CODE_QUOTE_LINES + 2) {
-    return lines.join("\n");
-  }
-  const open = lines[0] ?? "```";
-  const last = lines[lines.length - 1] ?? "";
-  const hasClosingFence = /^ {0,3}(?:`{3,}|~{3,})[ \t]*$/.test(last);
-  const body = lines.slice(1, hasClosingFence ? lines.length - 1 : lines.length);
-  const kept = body.slice(0, MAX_CODE_QUOTE_LINES);
-  const closing = hasClosingFence ? last : open.startsWith("~~~") ? "~~~" : "```";
-  return [open, ...kept, "…", closing].join("\n");
-}
-
-function buildTableQuote(markdown: string): string {
-  const lines = markdown
-    .trim()
-    .split(/\r?\n/)
-    .map((line) => clipQuoteLine(line.trim()))
-    .filter(Boolean);
-  if (lines.length <= MAX_TABLE_QUOTE_LINES) {
-    return lines.join("\n");
-  }
-  return [...lines.slice(0, MAX_TABLE_QUOTE_LINES), "…"].join("\n");
-}
-
 export function buildBlockQuoteExcerpt(kind: ChatBlockKind, markdown: string): string {
-  const trimmed = markdown.trim();
-  if (!trimmed) return "";
-  if (kind === "code") return buildCodeQuote(trimmed);
-  if (kind === "table") return buildTableQuote(trimmed);
-  if (kind === "math") {
-    return trimmed.length <= MAX_BLOCK_QUOTE_LEN
-      ? trimmed
-      : `${trimmed.slice(0, MAX_BLOCK_QUOTE_LEN - 1)}…`;
-  }
-  const stripped = trimmed
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/^\s*>\s?/gm, "")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  if (stripped.length <= MAX_BLOCK_QUOTE_LEN) return stripped;
-  return `${stripped.slice(0, MAX_BLOCK_QUOTE_LEN - 1)}…`;
+  return buildConciseBlockQuote(kind, markdown);
 }
 
 export function sanitizeSelectedQuote(raw: string): string {
@@ -511,11 +460,18 @@ export function sortChatAnnotations(
   });
 }
 
+export function resolveOutgoingAnnotationQuote(
+  entry: Pick<ChatAnnotationEntry, "blockKind" | "quoteText" | "isPartialQuote">,
+): string {
+  if (entry.isPartialQuote) return entry.quoteText;
+  return buildBlockQuoteExcerpt(entry.blockKind, entry.quoteText) || entry.quoteText;
+}
+
 export function formatChatAnnotationsReply(entries: readonly ChatAnnotationEntry[]): string {
   const ordered = sortChatAnnotations(entries);
   const sections: string[] = [];
   for (const entry of ordered) {
-    const formatted = formatSingleAnnotation(entry.quoteText, entry.note);
+    const formatted = formatSingleAnnotation(resolveOutgoingAnnotationQuote(entry), entry.note);
     if (formatted) sections.push(formatted);
   }
   return sections.join("\n\n");

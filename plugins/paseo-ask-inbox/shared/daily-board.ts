@@ -266,7 +266,7 @@ function matchBlockId(rawMarkdown: string, blocks?: readonly ReportBlock[]): str
   const exact = blocks.find((block) => normalizeMatchKey(block.markdown) === targetKey);
   if (exact) return exact.id;
   const partial = blocks.find((block) => {
-    const blockKey = normalizeMatchKey(block.quoteText || block.markdown);
+    const blockKey = normalizeMatchKey(block.markdown || block.quoteText);
     return blockKey.length >= 8 && (blockKey.includes(targetKey) || targetKey.includes(blockKey));
   });
   return partial?.id;
