@@ -6,7 +6,6 @@ import { hostHealthSnapshotSchema, type HostHealthSnapshot } from "../shared/clu
 import {
   resolveDirectNativeMode,
   resolveSafeFailoverMode,
-  resolveUnattendedMode,
   type ProviderModeEntryLike,
 } from "../shared/mode-mapping";
 import {
@@ -234,38 +233,34 @@ export function createSwitchAgentProviderTool(deps?: {
             targetClient && typeof targetClient.agents?.ref === "function"
               ? (await targetClient.agents.ref(input.agentId).refresh().catch(() => null))?.agent ?? null
               : null;
-          if (sourceSnapshot) {
-            const sourceModeId =
-              (sourceSnapshot as { currentModeId?: string | null }).currentModeId ?? null;
-            const sourceOptions =
-              (sourceSnapshot as { options?: Record<string, unknown> | null }).options ?? null;
-            const safeMode = resolveSafeFailoverMode({
-              sourceModeId,
-              sourceProvider: sourceSnapshot.provider,
-              sourceProviderOptions: sourceOptions,
-              targetProvider: input.provider,
-              targetProviderModes,
-              providerMeta: localProviderMeta,
-            });
-            if (!safeMode) {
-              throw new Error(
-                `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${sourceModeId ?? "unknown"}」，请显式指定 modeId。`,
-              );
-            }
-            effectiveModeId = safeMode.modeId ?? null;
-            if (safeMode.extraProviderOptions && Object.keys(safeMode.extraProviderOptions).length > 0) {
-              mergedProviderOptions = {
-                ...(mergedProviderOptions ?? {}),
-                ...safeMode.extraProviderOptions,
-              };
-            }
-          } else if (deps?.getConfig?.().policy.nativeUnattendedModeGuard === true) {
-            effectiveModeId =
-              resolveUnattendedMode({
-                targetProvider: input.provider,
-                providerModes: targetProviderModes,
-                providerMeta: localProviderMeta,
-              }) ?? null;
+          if (!sourceSnapshot) {
+            throw new Error(
+              `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
+            );
+          }
+          const sourceModeId =
+            (sourceSnapshot as { currentModeId?: string | null }).currentModeId ?? null;
+          const sourceOptions =
+            (sourceSnapshot as { options?: Record<string, unknown> | null }).options ?? null;
+          const safeMode = resolveSafeFailoverMode({
+            sourceModeId,
+            sourceProvider: sourceSnapshot.provider,
+            sourceProviderOptions: sourceOptions,
+            targetProvider: input.provider,
+            targetProviderModes,
+            providerMeta: localProviderMeta,
+          });
+          if (!safeMode) {
+            throw new Error(
+              `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${sourceModeId ?? "unknown"}」，请显式指定 modeId。`,
+            );
+          }
+          effectiveModeId = safeMode.modeId ?? null;
+          if (safeMode.extraProviderOptions && Object.keys(safeMode.extraProviderOptions).length > 0) {
+            mergedProviderOptions = {
+              ...(mergedProviderOptions ?? {}),
+              ...safeMode.extraProviderOptions,
+            };
           }
         }
 

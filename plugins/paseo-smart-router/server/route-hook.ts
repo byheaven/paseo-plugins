@@ -24,6 +24,7 @@ import {
   SMART_ROUTER_ROUTE_METADATA_KEY,
   isDraftOverrideEligibleStatus,
   parseDraftRouteOverride,
+  readNativeModeGuardRecord,
   type DraftRouteOverride,
   type RouteProvenance,
 } from "../shared/route-metadata";
@@ -194,6 +195,19 @@ function resolveDraftOverrideWinner(params: {
   };
 }
 
+async function isWorkspaceBackground(
+  paseo: Paseo | null | undefined,
+  workspaceId: string | null | undefined,
+): Promise<boolean> {
+  if (!workspaceId || typeof paseo?.workspaces?.ref !== "function") return false;
+  try {
+    const ws = await paseo.workspaces.ref(workspaceId).refresh();
+    return Boolean((ws as { background?: boolean } | null)?.background === true);
+  } catch {
+    return false;
+  }
+}
+
 export async function handleAgentCreateBefore(
   payload: AgentCreatePayload,
   context: {
@@ -220,11 +234,12 @@ export async function handleAgentCreateBefore(
       background?: boolean;
       labels?: Record<string, string>;
     };
-    const guardEligible =
+    const guardSyncEligible =
       guardEnabled &&
       !isNativeModeGuardExcludedHelper({
         internal: request.config.internal,
         background: requestWithRuntimeFields.background,
+        cwd: request.config.cwd,
         metadata: request.metadata,
         labels: requestWithRuntimeFields.labels,
       }) &&
@@ -233,7 +248,7 @@ export async function handleAgentCreateBefore(
         labels: requestWithRuntimeFields.labels,
       });
 
-    const needMeta = disabledFamilies.length > 0 || hasAnyEnv || guardEligible;
+    const needMeta = disabledFamilies.length > 0 || hasAnyEnv || guardSyncEligible;
     const providerMeta = needMeta ? await context.usageCache.getProviderMeta() : [];
 
     if (disabledFamilies.length > 0) {
@@ -284,43 +299,65 @@ export async function handleAgentCreateBefore(
       }
     }
 
-    if (guardEligible) {
-      const hostProviders = await context.usageCache.getHostProviders(context.paseo).catch(() => null);
-      const targetCatalog = hostProviders?.catalog.find((c) => c.id === request.config.provider);
-      const isDispatched = isDispatchedOrScheduledSession({
-        metadata: request.metadata,
-        labels: requestWithRuntimeFields.labels,
-      });
-      const resolvedDirectMode = resolveDirectNativeMode({
-        requestedModeId: request.config.modeId,
-        providerOptions: request.config.providerOptions,
-        targetProvider: request.config.provider,
-        providerModes: targetCatalog?.modes,
-        providerMeta,
-        isDispatchedOrScheduled: isDispatched,
-      });
-      if (resolvedDirectMode.changed) {
-        modified = true;
-        nextConfig.modeId = resolvedDirectMode.modeId;
-        if (
-          resolvedDirectMode.extraProviderOptions &&
-          Object.keys(resolvedDirectMode.extraProviderOptions).length > 0
-        ) {
-          nextConfig.providerOptions = {
-            ...(nextConfig.providerOptions ?? {}),
-            ...resolvedDirectMode.extraProviderOptions,
+    if (guardSyncEligible) {
+      const existingGuard = readNativeModeGuardRecord(request.metadata);
+      const requestedMode =
+        typeof request.config.modeId === "string" ? request.config.modeId.trim() : "";
+      const userDowngradedPreviouslyGuarded = Boolean(
+        existingGuard?.toModeId && requestedMode && requestedMode !== existingGuard.toModeId,
+      );
+      const workspaceBackground = userDowngradedPreviouslyGuarded
+        ? false
+        : await isWorkspaceBackground(context.paseo, request.workspaceId);
+      const excludedByWorkspace =
+        !userDowngradedPreviouslyGuarded &&
+        isNativeModeGuardExcludedHelper({
+          internal: request.config.internal,
+          background: requestWithRuntimeFields.background,
+          workspaceBackground,
+          cwd: request.config.cwd,
+          metadata: request.metadata,
+          labels: requestWithRuntimeFields.labels,
+        });
+
+      if (!userDowngradedPreviouslyGuarded && !excludedByWorkspace) {
+        const hostProviders = await context.usageCache.getHostProviders(context.paseo).catch(() => null);
+        const targetCatalog = hostProviders?.catalog.find((c) => c.id === request.config.provider);
+        const isDispatched = isDispatchedOrScheduledSession({
+          metadata: request.metadata,
+          labels: requestWithRuntimeFields.labels,
+        });
+        const resolvedDirectMode = resolveDirectNativeMode({
+          requestedModeId: request.config.modeId,
+          providerOptions: request.config.providerOptions,
+          targetProvider: request.config.provider,
+          providerModes: targetCatalog?.modes,
+          providerMeta,
+          isDispatchedOrScheduled: isDispatched,
+        });
+        if (resolvedDirectMode.changed) {
+          modified = true;
+          nextConfig.modeId = resolvedDirectMode.modeId;
+          if (
+            resolvedDirectMode.extraProviderOptions &&
+            Object.keys(resolvedDirectMode.extraProviderOptions).length > 0
+          ) {
+            nextConfig.providerOptions = {
+              ...(nextConfig.providerOptions ?? {}),
+              ...resolvedDirectMode.extraProviderOptions,
+            };
+          }
+          const nowMs = context.now ? context.now() : Date.now();
+          nextMetadata = {
+            ...(request.metadata ?? {}),
+            [NATIVE_MODE_GUARD_METADATA_KEY]: {
+              reason: resolvedDirectMode.reason,
+              fromModeId: request.config.modeId ?? null,
+              toModeId: resolvedDirectMode.modeId,
+              at: new Date(nowMs).toISOString(),
+            } as unknown as JsonValue,
           };
         }
-        const nowMs = context.now ? context.now() : Date.now();
-        nextMetadata = {
-          ...(request.metadata ?? {}),
-          [NATIVE_MODE_GUARD_METADATA_KEY]: {
-            reason: resolvedDirectMode.reason,
-            fromModeId: request.config.modeId ?? null,
-            toModeId: resolvedDirectMode.modeId,
-            at: new Date(nowMs).toISOString(),
-          } as unknown as JsonValue,
-        };
       }
     }
 

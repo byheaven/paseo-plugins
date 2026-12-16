@@ -33,25 +33,52 @@ function buildSwitchMessage(params: ProviderSwitchParams, requestId: string): Re
   };
 }
 
+export interface SetAgentModeNotice {
+  type: string;
+  message: string;
+}
+
+export interface SetAgentModeResult {
+  notice: SetAgentModeNotice | null;
+}
+
+export function normalizeSetAgentModeNotice(raw: unknown): SetAgentModeNotice | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed ? { type: "info", message: trimmed } : null;
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as { type?: unknown; message?: unknown };
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      return {
+        type: typeof obj.type === "string" && obj.type.trim() ? obj.type.trim() : "info",
+        message: obj.message.trim(),
+      };
+    }
+  }
+  return null;
+}
+
 export interface SetAgentModeParams {
   agentId: string;
   modeId: string;
   expectedProvider?: string | null;
+  resolveTarget?: () => Promise<{ wsUrl: string; credential: string }>;
 }
 
 export async function setAgentModeInPlace(
   params: SetAgentModeParams,
-): Promise<{ notice: string | null }> {
-  const { wsUrl, credential } = await resolveLocalDaemonTarget();
+): Promise<SetAgentModeResult> {
+  const { wsUrl, credential } = await (params.resolveTarget ?? resolveLocalDaemonTarget)();
   const requestId = randomUUID();
   const clientId = `paseo-smart-router-mode-${Date.now().toString(36)}`;
 
-  return await new Promise<{ notice: string | null }>((resolve, reject) => {
+  return await new Promise<SetAgentModeResult>((resolve, reject) => {
     let settled = false;
     let sent = false;
     const ws = new WebSocket(wsUrl);
 
-    const finish = (error?: Error, result?: { notice: string | null }) => {
+    const finish = (error?: Error, result?: SetAgentModeResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -115,11 +142,11 @@ export async function setAgentModeInPlace(
 
       if (msgType === "set_agent_mode_response") {
         const payload = msg.payload as
-          | { requestId?: string; accepted?: boolean; error?: string; notice?: string | null }
+          | { requestId?: string; accepted?: boolean; error?: string; notice?: unknown }
           | undefined;
         if (payload?.requestId !== requestId) return;
         if (payload.accepted) {
-          finish(undefined, { notice: typeof payload.notice === "string" ? payload.notice : null });
+          finish(undefined, { notice: normalizeSetAgentModeNotice(payload.notice) });
         } else {
           finish(new Error(payload.error || "set_agent_mode_request rejected"));
         }

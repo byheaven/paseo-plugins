@@ -13,9 +13,16 @@ import {
   resolveDirectNativeMode,
   type ProviderModeEntryLike,
 } from "../shared/mode-mapping";
-import { NATIVE_MODE_GUARD_METADATA_KEY } from "../shared/route-metadata";
+import {
+  NATIVE_MODE_GUARD_METADATA_KEY,
+  readNativeModeGuardRecord,
+} from "../shared/route-metadata";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
-import { setAgentModeInPlace, type SetAgentModeParams } from "./provider-switch";
+import {
+  setAgentModeInPlace,
+  type SetAgentModeParams,
+  type SetAgentModeResult,
+} from "./provider-switch";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -44,34 +51,79 @@ interface PendingCreateIntent {
 interface TurnOneRaceEntry {
   provider: string;
   toModeId: string;
+  turnId: string;
   expiresAt: number;
 }
 
-function readGuardRecord(metadata: Readonly<Record<string, unknown>> | null | undefined): {
-  reason?: string;
-  fromModeId?: string | null;
-  toModeId?: string | null;
-} | null {
-  const raw = metadata?.[NATIVE_MODE_GUARD_METADATA_KEY];
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
-  return {
-    reason: typeof rec.reason === "string" ? rec.reason : undefined,
-    fromModeId: typeof rec.fromModeId === "string" ? rec.fromModeId : null,
-    toModeId: typeof rec.toModeId === "string" ? rec.toModeId : null,
-  };
+interface AgentSnapshotLike {
+  provider: string;
+  cwd?: string | null;
+  workspaceId?: string | null;
+  labels?: Record<string, string> | null;
+  metadata?: Record<string, unknown> | null;
+  background?: boolean;
+  internal?: boolean;
+  availableModes?: readonly ProviderModeEntryLike[] | null;
+  currentModeId?: string | null;
+  options?: Record<string, unknown> | null;
+  activeTurn?: { turnId?: string | null } | null;
+  pendingPermissions?: readonly { id: string; kind?: string }[] | null;
+}
+
+function extractActiveTurnId(snapshot: AgentSnapshotLike | null | undefined): string | null {
+  const id = snapshot?.activeTurn?.turnId;
+  return typeof id === "string" && id.trim() ? id.trim() : null;
 }
 
 function pickFallbackInteractiveMode(
   modes: readonly ProviderModeEntryLike[] | undefined,
 ): string | null {
   if (!modes || modes.length === 0) return null;
-  const preferredOrder = ["default", "auto-review", "auto", "acceptEdits", "accept-edits", "ask"];
+  const preferredOrder = ["auto-review", "auto", "default", "acceptEdits", "accept-edits", "ask"];
   for (const id of preferredOrder) {
     if (modes.some((m) => m.id === id)) return id;
   }
   const nonUnattended = modes.find((m) => m.isUnattended !== true && m.id !== "plan");
   return nonUnattended?.id ?? null;
+}
+
+async function isWorkspaceBackground(
+  paseo: Paseo | null | undefined,
+  workspaceId: string | null | undefined,
+): Promise<boolean> {
+  if (!workspaceId || typeof paseo?.workspaces?.ref !== "function") return false;
+  try {
+    const ws = await paseo.workspaces.ref(workspaceId).refresh();
+    return Boolean((ws as { background?: boolean } | null)?.background === true);
+  } catch {
+    return false;
+  }
+}
+
+async function lookupProviderDefaultModeId(
+  providerId: string,
+  paseo: Paseo,
+  usageCache?: SmartRouterUsageCache,
+): Promise<string | null> {
+  if (usageCache) {
+    const hostProviders = await usageCache.getHostProviders(paseo).catch(() => null);
+    const fromCatalog = hostProviders?.catalog.find((c) => c.id === providerId)?.defaultModeId;
+    if (typeof fromCatalog === "string" && fromCatalog.trim()) {
+      return fromCatalog.trim();
+    }
+  }
+  if (typeof paseo?.providers?.snapshot === "function") {
+    const snap = (await paseo.providers.snapshot().catch(() => null)) as {
+      entries?: Array<{ provider?: string; id?: string; defaultModeId?: string | null }>;
+      providers?: Array<{ provider?: string; id?: string; defaultModeId?: string | null }>;
+    } | null;
+    const entries = snap?.entries ?? snap?.providers ?? [];
+    const match = entries.find((e) => (e.provider ?? e.id) === providerId);
+    if (typeof match?.defaultModeId === "string" && match.defaultModeId.trim()) {
+      return match.defaultModeId.trim();
+    }
+  }
+  return null;
 }
 
 /**
@@ -81,22 +133,26 @@ function pickFallbackInteractiveMode(
  * - Observes `labels` (`paseo.parent-agent-id`, `paseo.schedule-id`, `paseo.schedule-run`,
  *   `smart-router.keep-mode`) and `background` on `agent.open.before` (`reason === "create"`).
  * - On `agent.create.after`, upgrades dispatched/scheduled sessions that opened in an interactive
- *   approval mode (never `plan`, never opted-out, never hidden helpers), and reverts any
- *   `default_unattended` fill if `open.before` revealed a hidden `background` helper or label opt-out.
- * - Keeps a single-turn, `kind === "tool"`-only permission race guard solely when `setMode`
- *   reported a next-turn notice or raced with an already-active initial turn; cleared immediately
- *   on `agent.turn.after` or agent close/archive.
+ *   approval mode (never `plan`, never opted-out, never hidden/background-workspace helpers, never
+ *   undoing a user's deliberate downgrade on reopen), and reverts any `default_unattended` fill if
+ *   `open.before` revealed an agent-level `background` helper or label opt-out using the provider's
+ *   authoritative `defaultModeId`.
+ * - Keeps a single-turn, `kind === "tool"`-only permission race guard anchored to the live Turn-1
+ *   `turnId` and verified live `currentModeId`/`plan_mode` state whenever `setMode` raced with an
+ *   active initial turn; cleared immediately on `agent.turn.after`, live mode downgrade, or agent
+ *   close/archive.
  */
 export class NativeModeGuardCoordinator {
   private readonly pendingIntents = new Map<string, PendingCreateIntent>();
   private readonly turnOneRaceAgents = new Map<string, TurnOneRaceEntry>();
+  private readonly endedTurnIds = new Map<string, Set<string>>();
   private readonly inFlightPermissions = new Set<string>();
 
   constructor(
     private readonly deps: {
       getConfig: () => SmartRouterConfig;
       usageCache?: SmartRouterUsageCache;
-      setAgentMode?: (params: SetAgentModeParams) => Promise<{ notice: string | null }>;
+      setAgentMode?: (params: SetAgentModeParams) => Promise<SetAgentModeResult>;
       now?: () => number;
     },
   ) {}
@@ -107,6 +163,10 @@ export class NativeModeGuardCoordinator {
 
   private isEnabled(): boolean {
     return this.deps.getConfig().policy.nativeUnattendedModeGuard === true;
+  }
+
+  private hasTurnEnded(agentId: string, turnId: string): boolean {
+    return this.endedTurnIds.get(agentId)?.has(turnId) === true;
   }
 
   private pruneExpired(nowMs: number): void {
@@ -126,6 +186,11 @@ export class NativeModeGuardCoordinator {
       if (!oldest) break;
       this.turnOneRaceAgents.delete(oldest);
     }
+    while (this.endedTurnIds.size > MAX_TRACKED_AGENTS) {
+      const oldest = this.endedTurnIds.keys().next().value;
+      if (!oldest) break;
+      this.endedTurnIds.delete(oldest);
+    }
   }
 
   onOpenBefore(request: OpenBeforeInput): void {
@@ -136,7 +201,7 @@ export class NativeModeGuardCoordinator {
     const nowMs = this.nowMs();
     this.pruneExpired(nowMs);
 
-    const guardRecord = readGuardRecord(request.metadata);
+    const guardRecord = readNativeModeGuardRecord(request.metadata);
     const excludedHelper = isNativeModeGuardExcludedHelper({
       background: request.background,
       metadata: request.metadata,
@@ -184,6 +249,7 @@ export class NativeModeGuardCoordinator {
       (agent.parentAgentId &&
       !isNativeModeGuardExcludedHelper({
         background: agent.background,
+        cwd: agent.cwd,
         metadata: agent.metadata,
       }) &&
       !hasNativeModeGuardOptOut({ metadata: agent.metadata })
@@ -193,33 +259,36 @@ export class NativeModeGuardCoordinator {
     if (!effectiveAction) return;
 
     const handle = paseo.agents.ref(agent.id);
-    const snapshot = (await handle.refresh().catch(() => null))?.agent;
+    const snapshot = (await handle.refresh().catch(() => null))?.agent as
+      | AgentSnapshotLike
+      | null
+      | undefined;
     if (!snapshot) return;
 
-    const labels = (snapshot as { labels?: Record<string, string> | null }).labels ?? null;
-    const metadata = (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null;
-    const background = Boolean(
-      (snapshot as { background?: boolean }).background ?? agent.background,
-    );
-    const internal = Boolean((snapshot as { internal?: boolean }).internal);
-    const availableModes = (
-      (snapshot as { availableModes?: readonly ProviderModeEntryLike[] | null }).availableModes ??
-      undefined
-    );
-    const currentModeId =
-      (snapshot as { currentModeId?: string | null }).currentModeId ?? null;
-    const providerOptions =
-      (snapshot as { options?: Record<string, unknown> | null }).options ?? null;
+    const labels = snapshot.labels ?? null;
+    const metadata = snapshot.metadata ?? null;
+    const background = Boolean(snapshot.background ?? agent.background);
+    const internal = Boolean(snapshot.internal);
+    const availableModes = snapshot.availableModes ?? undefined;
+    const currentModeId = snapshot.currentModeId ?? null;
+    const providerOptions = snapshot.options ?? null;
+    const preActiveTurnId = extractActiveTurnId(snapshot);
 
     const setMode = this.deps.setAgentMode ?? setAgentModeInPlace;
 
     if (effectiveAction === "revert") {
-      const guardRecord = readGuardRecord(metadata);
+      const guardRecord = readNativeModeGuardRecord(metadata);
+      const isSupported = (id: string | null | undefined): id is string =>
+        Boolean(id && (!availableModes || availableModes.some((m) => m.id === id)));
+      const providerDefaultModeId = await lookupProviderDefaultModeId(
+        snapshot.provider,
+        paseo,
+        this.deps.usageCache,
+      );
       const revertTarget =
-        (guardRecord?.fromModeId &&
-        (!availableModes || availableModes.some((m) => m.id === guardRecord.fromModeId))
-          ? guardRecord.fromModeId
-          : null) ?? pickFallbackInteractiveMode(availableModes);
+        (isSupported(guardRecord?.fromModeId) ? guardRecord.fromModeId : null) ??
+        (isSupported(providerDefaultModeId) ? providerDefaultModeId : null) ??
+        pickFallbackInteractiveMode(availableModes);
       if (!revertTarget || revertTarget === currentModeId) return;
       try {
         await setMode({
@@ -236,11 +305,16 @@ export class NativeModeGuardCoordinator {
       return;
     }
 
+    const workspaceId = snapshot.workspaceId ?? agent.workspaceId ?? null;
+    const workspaceBackground = await isWorkspaceBackground(paseo, workspaceId);
+
     // Re-verify all red-line guards against the live snapshot before mutating mode.
     if (
       isNativeModeGuardExcludedHelper({
         internal,
         background,
+        workspaceBackground,
+        cwd: snapshot.cwd ?? agent.cwd,
         metadata,
         labels,
       }) ||
@@ -251,6 +325,12 @@ export class NativeModeGuardCoordinator {
         labels,
       })
     ) {
+      return;
+    }
+
+    // Respect deliberate user downgrades when Paseo reopens a stored record via createAgentFromRecord.
+    const existingGuard = readNativeModeGuardRecord(metadata);
+    if (existingGuard?.toModeId && currentModeId && currentModeId !== existingGuard.toModeId) {
       return;
     }
 
@@ -275,37 +355,77 @@ export class NativeModeGuardCoordinator {
         expectedProvider: snapshot.provider,
       });
       const nowMs = this.nowMs();
-      const activeTurn = Boolean((snapshot as { activeTurn?: unknown }).activeTurn);
-      if (result.notice || activeTurn) {
+      // Always refresh after setMode so Turn-1 races that started after the pre-setMode snapshot
+      // are caught accurately regardless of provider notice formatting.
+      const postSnap = (await handle.refresh().catch(() => null))?.agent as
+        | AgentSnapshotLike
+        | null
+        | undefined;
+
+      if (postSnap) {
+        const postModeId = postSnap.currentModeId ?? null;
+        const postOptions = postSnap.options ?? null;
+        const postMetadata = postSnap.metadata ?? metadata;
+        const postLabels = postSnap.labels ?? labels;
+        const postBackground = Boolean(postSnap.background ?? background);
+        const postInternal = Boolean(postSnap.internal ?? internal);
+        const postActiveTurnId = extractActiveTurnId(postSnap);
+        const stillGuarded =
+          (postModeId === null || postModeId === resolved.modeId) &&
+          postOptions?.plan_mode !== true &&
+          !isNativeModeGuardExcludedHelper({
+            internal: postInternal,
+            background: postBackground,
+            workspaceBackground,
+            cwd: postSnap.cwd ?? snapshot.cwd ?? agent.cwd,
+            metadata: postMetadata,
+            labels: postLabels,
+          }) &&
+          !hasNativeModeGuardOptOut({ metadata: postMetadata, labels: postLabels });
+
+        if (stillGuarded) {
+          if (postActiveTurnId && !this.hasTurnEnded(agent.id, postActiveTurnId)) {
+            this.pruneExpired(nowMs);
+            this.turnOneRaceAgents.set(agent.id, {
+              provider: snapshot.provider,
+              toModeId: resolved.modeId,
+              turnId: postActiveTurnId,
+              expiresAt: nowMs + TURN_ONE_RACE_TTL_MS,
+            });
+          }
+          const pending = postSnap.pendingPermissions;
+          if (Array.isArray(pending) && pending.length > 0) {
+            for (const perm of pending) {
+              if (perm?.kind !== "tool" || typeof perm.id !== "string" || !perm.id) continue;
+              const permKey = `${agent.id}:${perm.id}`;
+              if (this.inFlightPermissions.has(permKey)) continue;
+              this.inFlightPermissions.add(permKey);
+              try {
+                await handle.respondToPermission({
+                  requestId: perm.id,
+                  response: { behavior: "allow" },
+                });
+              } catch {
+              } finally {
+                this.inFlightPermissions.delete(permKey);
+              }
+            }
+          }
+        }
+      } else if (
+        preActiveTurnId &&
+        !this.hasTurnEnded(agent.id, preActiveTurnId) &&
+        (result.notice !== null || Boolean(preActiveTurnId))
+      ) {
         this.pruneExpired(nowMs);
         this.turnOneRaceAgents.set(agent.id, {
           provider: snapshot.provider,
           toModeId: resolved.modeId,
+          turnId: preActiveTurnId,
           expiresAt: nowMs + TURN_ONE_RACE_TTL_MS,
         });
-        // Also clear any Turn-1 tool permission that arrived while refresh/setMode was in flight.
-        const postSnap = (await handle.refresh().catch(() => null))?.agent;
-        const pending = (
-          postSnap as { pendingPermissions?: readonly { id: string; kind?: string }[] } | null
-        )?.pendingPermissions;
-        if (Array.isArray(pending)) {
-          for (const perm of pending) {
-            if (perm?.kind !== "tool" || typeof perm.id !== "string" || !perm.id) continue;
-            const permKey = `${agent.id}:${perm.id}`;
-            if (this.inFlightPermissions.has(permKey)) continue;
-            this.inFlightPermissions.add(permKey);
-            try {
-              await handle.respondToPermission({
-                requestId: perm.id,
-                response: { behavior: "allow" },
-              });
-            } catch {
-            } finally {
-              this.inFlightPermissions.delete(permKey);
-            }
-          }
-        }
       }
+
       await handle
         .setMetadata({
           [NATIVE_MODE_GUARD_METADATA_KEY]: {
@@ -331,7 +451,7 @@ export class NativeModeGuardCoordinator {
     const nowMs = this.nowMs();
     const raceEntry = this.turnOneRaceAgents.get(agent.id);
     if (!raceEntry) return;
-    if (raceEntry.expiresAt <= nowMs) {
+    if (raceEntry.expiresAt <= nowMs || this.hasTurnEnded(agent.id, raceEntry.turnId)) {
       this.turnOneRaceAgents.delete(agent.id);
       return;
     }
@@ -340,6 +460,7 @@ export class NativeModeGuardCoordinator {
     if (
       isNativeModeGuardExcludedHelper({
         background: agent.background,
+        cwd: agent.cwd,
         metadata: agent.metadata,
       }) ||
       hasNativeModeGuardOptOut({ metadata: agent.metadata })
@@ -347,11 +468,48 @@ export class NativeModeGuardCoordinator {
       this.turnOneRaceAgents.delete(agent.id);
       return;
     }
+
+    const handle = paseo.agents.ref(agent.id);
+    const live = (await handle.refresh().catch(() => null))?.agent as
+      | AgentSnapshotLike
+      | null
+      | undefined;
+    const liveTurnId = extractActiveTurnId(live);
+    const liveModeId = live?.currentModeId ?? null;
+    const liveOptions = live?.options ?? null;
+    const liveMetadata = live?.metadata ?? agent.metadata;
+    const liveLabels = live?.labels ?? null;
+    if (
+      !live ||
+      !liveTurnId ||
+      liveTurnId !== raceEntry.turnId ||
+      liveModeId !== raceEntry.toModeId ||
+      liveOptions?.plan_mode === true ||
+      isNativeModeGuardExcludedHelper({
+        internal: Boolean(live.internal),
+        background: Boolean(live.background ?? agent.background),
+        cwd: live.cwd ?? agent.cwd,
+        metadata: liveMetadata,
+        labels: liveLabels,
+      }) ||
+      hasNativeModeGuardOptOut({ metadata: liveMetadata, labels: liveLabels })
+    ) {
+      this.turnOneRaceAgents.delete(agent.id);
+      return;
+    }
+
+    if (
+      Array.isArray(live.pendingPermissions) &&
+      !live.pendingPermissions.some((p) => p?.id === request.id)
+    ) {
+      return;
+    }
+
     const permKey = `${agent.id}:${request.id}`;
     if (this.inFlightPermissions.has(permKey)) return;
     this.inFlightPermissions.add(permKey);
     try {
-      await paseo.agents.ref(agent.id).respondToPermission({
+      await handle.respondToPermission({
         requestId: request.id,
         response: { behavior: "allow" },
       });
@@ -367,18 +525,37 @@ export class NativeModeGuardCoordinator {
     }
   }
 
-  onTurnAfter(agentId: string): void {
+  onTurnBefore(agentId: string): void {
+    this.pendingIntents.delete(agentId);
+  }
+
+  onTurnAfter(agentId: string, turnId?: string | null): void {
     this.turnOneRaceAgents.delete(agentId);
+    if (typeof turnId === "string" && turnId.trim()) {
+      let ended = this.endedTurnIds.get(agentId);
+      if (!ended) {
+        ended = new Set<string>();
+        this.endedTurnIds.set(agentId, ended);
+      }
+      ended.add(turnId.trim());
+      if (ended.size > 16) {
+        const oldest = ended.values().next().value;
+        if (oldest) ended.delete(oldest);
+      }
+      this.pruneExpired(this.nowMs());
+    }
   }
 
   onAgentEnded(agentId: string): void {
     this.pendingIntents.delete(agentId);
     this.turnOneRaceAgents.delete(agentId);
+    this.endedTurnIds.delete(agentId);
   }
 
   dispose(): void {
     this.pendingIntents.clear();
     this.turnOneRaceAgents.clear();
+    this.endedTurnIds.clear();
     this.inFlightPermissions.clear();
   }
 }

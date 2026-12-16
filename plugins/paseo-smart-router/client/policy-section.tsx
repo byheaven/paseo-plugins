@@ -388,7 +388,7 @@ export function PolicyPanel({
             <SettingsCard>
               <SettingsSwitch
                 label="直连原生会话无人值守保护"
-                hint="未指定模式、跨引擎别名或派发/定时子会话误传交互审批模式时，自动映射为该引擎无人值守模式；始终保留 Plan、内部辅助、显式排除标记与手动交互选择"
+                hint="未指定模式、跨引擎别名或派发/定时子会话误传交互审批模式时，自动映射为该引擎无人值守模式；保留 Plan、后台工作区辅助与显式排除标记（推荐 metadata smart-router.keepMode），不覆盖手动交互选择"
                 value={policy.nativeUnattendedModeGuard}
                 onValueChange={(next) =>
                   savePolicy("nativeUnattendedModeGuard", { nativeUnattendedModeGuard: next })

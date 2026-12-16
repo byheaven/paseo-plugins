@@ -80,12 +80,24 @@ export function isDispatchedOrScheduledSession(input: {
 export function isNativeModeGuardExcludedHelper(input: {
   internal?: boolean;
   background?: boolean;
+  workspaceBackground?: boolean;
+  cwd?: string | null;
   metadata?: Readonly<Record<string, unknown>> | null;
   labels?: Readonly<Record<string, string>> | null;
 }): boolean {
   if (isHiddenHelperAgent(input)) return true;
   if (input.metadata && hasNonEmptyString(input.metadata[EVENT_RUN_METADATA_KEY])) return true;
   if (input.labels && hasNonEmptyString(input.labels["cheapskate.owner"])) return true;
+  if (input.workspaceBackground === true) {
+    const hasBotOrDelegation =
+      extractBotId({ metadata: input.metadata, cwd: input.cwd }) !== null ||
+      Boolean(
+        input.metadata &&
+          (hasNonEmptyString(input.metadata[DELEGATED_BOT_ID_METADATA_KEY]) ||
+            hasNonEmptyString(input.metadata[DELEGATION_TASK_ID_METADATA_KEY])),
+      );
+    if (!hasBotOrDelegation) return true;
+  }
   return false;
 }
 
@@ -160,14 +172,14 @@ export function isHiddenHelperAgent(agent: {
 }
 
 export function extractBotId(input: {
-  metadata?: Record<string, unknown> | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
   cwd?: string | null;
 }): string | null {
   const raw = input.metadata?.[BOT_ID_METADATA_KEY];
   if (typeof raw === "string" && raw.trim()) {
     return raw.trim();
   }
-  const cwd = input.cwd ?? "";
+  const cwd = (input.cwd ?? "").replace(/\\/g, "/");
   const markerIndex = cwd.indexOf(PERSONAL_ASSISTANT_PATH_FRAGMENT);
   if (markerIndex >= 0) {
     const rest = cwd.slice(markerIndex + PERSONAL_ASSISTANT_PATH_FRAGMENT.length);

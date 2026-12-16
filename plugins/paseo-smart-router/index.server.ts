@@ -247,6 +247,21 @@ export function createSmartRouterServer(
   let recoveryStarted = false;
   let bootstrapping = false;
   let disposed = false;
+  let stopPermissionBefore: (() => void) | null = null;
+  const syncPermissionBeforeHook = () => {
+    const shouldRegister =
+      !disposed && settingsReady && currentConfig.policy.nativeUnattendedModeGuard === true;
+    if (shouldRegister && !stopPermissionBefore) {
+      stopPermissionBefore = server.addHook("agent.permission.before", async (payload, { paseo }) => {
+        bindPaseo(paseo);
+        await nativeModeGuard.onPermissionBefore(payload, paseo);
+      });
+    } else if (!shouldRegister && stopPermissionBefore) {
+      const stop = stopPermissionBefore;
+      stopPermissionBefore = null;
+      stop();
+    }
+  };
   const startRecovery = (paseo: Paseo) => {
     if (disposed || !settingsReady || recoveryStarted || !currentConfig.recovery.enabled) return;
     recoveryStarted = true;
@@ -303,6 +318,7 @@ export function createSmartRouterServer(
     clusterHealth.invalidate();
     stateEpoch.bump("settings_changed");
     syncCatalogIfChanged();
+    syncPermissionBeforeHook();
     if (settingsReady && !warmupStarted && !disposed) {
       warmupStarted = true;
       usageCache.startBackgroundWarmup();
@@ -653,13 +669,9 @@ export function createSmartRouterServer(
     await nativeModeGuard.onCreateAfter(agent, paseo);
   });
 
-  const stopPermissionBefore = server.addHook("agent.permission.before", async (payload, { paseo }) => {
-    bindPaseo(paseo);
-    await nativeModeGuard.onPermissionBefore(payload, paseo);
-  });
-
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
     bindPaseo(paseo);
+    nativeModeGuard.onTurnBefore(agent.id);
     await Promise.all([
       autoResume.onTurnBefore(agent, paseo),
       errorRetry.onTurnBefore(agent, paseo),
@@ -670,7 +682,7 @@ export function createSmartRouterServer(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
       bindPaseo(paseo);
-      nativeModeGuard.onTurnAfter(agent.id);
+      nativeModeGuard.onTurnAfter(agent.id, turnId);
       if (!settingsReady || !currentConfig.recovery.enabled) return;
 
       const claimActive = outcome.kind === "failed" && !isHiddenHelperAgent(agent);
@@ -779,7 +791,10 @@ export function createSmartRouterServer(
     stopCreateBefore();
     stopOpenBefore();
     stopCreateAfter();
-    stopPermissionBefore();
+    if (stopPermissionBefore) {
+      stopPermissionBefore();
+      stopPermissionBefore = null;
+    }
     stopTurnBefore();
     stopTurnAfter();
     stopClose();

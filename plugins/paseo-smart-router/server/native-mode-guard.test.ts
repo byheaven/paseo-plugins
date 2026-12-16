@@ -15,8 +15,10 @@ import {
 } from "../shared/mode-mapping";
 import { NATIVE_MODE_GUARD_METADATA_KEY } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
+import { createSmartRouterServer } from "../index.server";
 import { DecisionLogStore } from "./decision-log";
 import { NativeModeGuardCoordinator } from "./native-mode-guard";
+import { setAgentModeInPlace } from "./provider-switch";
 import { handleAgentCreateBefore } from "./route-hook";
 import { createSwitchAgentProviderTool } from "./switch-tool";
 import { SmartRouterUsageCache } from "./usage-cache";
@@ -31,6 +33,7 @@ const FULL_CATALOG_PASEO = {
           provider: "claude",
           label: "Claude",
           available: true,
+          defaultModeId: "auto",
           modes: [
             { id: "plan", label: "Plan Mode", permissionTier: "planning", isUnattended: false },
             { id: "default", label: "Always Ask", permissionTier: "safe", isUnattended: false },
@@ -620,26 +623,16 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
 
 describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -> turn-1 race guard)", () => {
   test("upgrades dispatched child (paseo.parent-agent-id) and schedule (paseo.schedule-id) with interactive mode, and handles Codex Turn-1 tool permission race without touching plan/question/Turn-2", async () => {
-    const modeChanges: Array<{ agentId: string; modeId: string; expectedProvider?: string }> = [];
+    const modeChanges: Array<{ agentId: string; modeId: string; expectedProvider?: string | null }> = [];
     const permissionResponses: Array<{ agentId: string; requestId: string; behavior: string }> = [];
     const metadataPatches: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
-
-    const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
-    const coord = new NativeModeGuardCoordinator({
-      getConfig: () => config,
-      setAgentMode: async ({ agentId, modeId, expectedProvider }) => {
-        modeChanges.push({ agentId, modeId, expectedProvider });
-        // Simulate Codex returning next-turn notice because Turn 1 already started
-        return { notice: agentId === "child-codex" ? "Mode change will apply on the next turn." : null };
-      },
-      now: () => NOW,
-    });
 
     const agentsById: Record<string, Record<string, unknown>> = {
       "child-codex": {
         id: "child-codex",
         provider: "codex",
         currentModeId: "auto",
+        activeTurn: { turnId: "turn-1" },
         availableModes: [
           { id: "auto", isUnattended: false },
           { id: "full-access", isUnattended: true },
@@ -653,9 +646,11 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         id: "sched-claude",
         provider: "claude",
         currentModeId: "default",
+        activeTurn: null,
         availableModes: [
           { id: "plan", isUnattended: false },
           { id: "default", isUnattended: false },
+          { id: "auto", isUnattended: false },
           { id: "bypassPermissions", isUnattended: true },
         ],
         background: false,
@@ -667,6 +662,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         id: "child-plan",
         provider: "claude",
         currentModeId: "plan",
+        activeTurn: null,
         availableModes: [
           { id: "plan", isUnattended: false },
           { id: "bypassPermissions", isUnattended: true },
@@ -680,6 +676,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         id: "child-opt-out",
         provider: "claude",
         currentModeId: "default",
+        activeTurn: null,
         availableModes: [
           { id: "default", isUnattended: false },
           { id: "bypassPermissions", isUnattended: true },
@@ -696,8 +693,10 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         id: "bg-helper-revert",
         provider: "claude",
         currentModeId: "bypassPermissions",
+        activeTurn: null,
         availableModes: [
           { id: "default", isUnattended: false },
+          { id: "auto", isUnattended: false },
           { id: "bypassPermissions", isUnattended: true },
         ],
         background: true,
@@ -715,6 +714,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         id: "ui-user",
         provider: "claude",
         currentModeId: "default",
+        activeTurn: null,
         availableModes: [
           { id: "default", isUnattended: false },
           { id: "bypassPermissions", isUnattended: true },
@@ -726,7 +726,27 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
       },
     };
 
+    const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+    const coord = new NativeModeGuardCoordinator({
+      getConfig: () => config,
+      setAgentMode: async ({ agentId, modeId, expectedProvider }) => {
+        modeChanges.push({ agentId, modeId, expectedProvider });
+        if (agentsById[agentId]) {
+          agentsById[agentId]!.currentModeId = modeId;
+        }
+        // Simulate Paseo 0.21.5 Codex returning object notice when Turn 1 is already active.
+        return {
+          notice:
+            agentId === "child-codex"
+              ? { type: "warning", message: "Permission mode applies next turn" }
+              : null,
+        };
+      },
+      now: () => NOW,
+    });
+
     const fakePaseo = {
+      ...FULL_CATALOG_PASEO,
       agents: {
         ref: (agentId: string) => ({
           refresh: async () => (agentsById[agentId] ? { agent: agentsById[agentId] } : null),
@@ -766,11 +786,12 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
       );
     }
 
-    // Dispatched Codex child and scheduled Claude upgraded; background helper reverted; plan/opt-out/ui untouched!
+    // Dispatched Codex child and scheduled Claude upgraded; background helper reverted to Claude's
+    // authoritative defaultModeId ("auto", NOT "default" Always Ask); plan/opt-out/ui untouched!
     expect(modeChanges).toEqual([
       { agentId: "child-codex", modeId: "full-access", expectedProvider: "codex" },
       { agentId: "sched-claude", modeId: "bypassPermissions", expectedProvider: "claude" },
-      { agentId: "bg-helper-revert", modeId: "default", expectedProvider: "claude" },
+      { agentId: "bg-helper-revert", modeId: "auto", expectedProvider: "claude" },
     ]);
 
     // Turn-1 permission race on child-codex: tool allowed, question/plan NOT auto-approved
@@ -801,7 +822,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
     ]);
 
     // After Turn 1 completes, child-codex is cleared so Turn 2+ is never auto-approved via hook
-    coord.onTurnAfter("child-codex");
+    coord.onTurnAfter("child-codex", "turn-1");
     await coord.onPermissionBefore(
       {
         agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
@@ -811,6 +832,538 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
     );
     expect(permissionResponses.length).toBe(1);
     expect(metadataPatches.some((p) => p.agentId === "child-codex")).toBe(true);
+  });
+
+  test("H1: real setAgentModeInPlace parses Paseo 0.21.5 object notice and Turn-1 race starting mid-setMode sweeps queued & subsequent Turn-1 tools", async () => {
+    // 1. Verify real setAgentModeInPlace WS client parses Paseo 0.21.5 object notice shape.
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return;
+        return new Response("upgrade required", { status: 426 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as {
+            type?: string;
+            message?: { type?: string; requestId?: string; agentId?: string; modeId?: string };
+          };
+          if (msg.type === "hello") {
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                message: { type: "status", payload: { status: "server_info", serverId: "srv-test" } },
+              }),
+            );
+            return;
+          }
+          if (msg.type === "session" && msg.message?.type === "set_agent_mode_request") {
+            ws.send(
+              JSON.stringify({
+                type: "session",
+                message: {
+                  type: "set_agent_mode_response",
+                  payload: {
+                    requestId: msg.message.requestId,
+                    agentId: msg.message.agentId,
+                    accepted: true,
+                    error: null,
+                    notice: { type: "warning", message: "Permission mode applies next turn" },
+                  },
+                },
+              }),
+            );
+          }
+        },
+      },
+    });
+
+    try {
+      const wsResult = await setAgentModeInPlace({
+        agentId: "ag-ws-1",
+        modeId: "full-access",
+        expectedProvider: "codex",
+        resolveTarget: async () => ({ wsUrl: `ws://127.0.0.1:${server.port}`, credential: "test-token" }),
+      });
+      expect(wsResult.notice).toEqual({
+        type: "warning",
+        message: "Permission mode applies next turn",
+      });
+
+      // 2. Turn 1 starts AFTER pre-setMode snapshot (activeTurn was null before setMode, active after).
+      let refreshCount = 0;
+      const agentState: Record<string, unknown> = {
+        id: "ag-race",
+        provider: "codex",
+        currentModeId: "auto-review",
+        activeTurn: null,
+        pendingPermissions: [],
+        availableModes: [
+          { id: "auto-review", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: {},
+        options: {},
+      };
+      const approved: string[] = [];
+      const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+      const coord = new NativeModeGuardCoordinator({
+        getConfig: () => config,
+        setAgentMode: async (params) => {
+          const res = await setAgentModeInPlace({
+            ...params,
+            resolveTarget: async () => ({ wsUrl: `ws://127.0.0.1:${server.port}`, credential: "test-token" }),
+          });
+          // Simulate Turn 1 starting + queuing a tool permission while setMode was in flight.
+          agentState.currentModeId = params.modeId;
+          agentState.activeTurn = { turnId: "turn-race-1" };
+          agentState.pendingPermissions = [
+            { id: "queued-tool-1", kind: "tool" },
+            { id: "queued-q-1", kind: "question" },
+          ];
+          return res;
+        },
+        now: () => NOW,
+      });
+
+      const fakePaseo = {
+        agents: {
+          ref: () => ({
+            refresh: async () => {
+              refreshCount++;
+              return { agent: { ...agentState } };
+            },
+            setMetadata: async () => {},
+            respondToPermission: async (opts: { requestId: string; response: { behavior: string } }) => {
+              approved.push(opts.requestId);
+            },
+          }),
+        },
+      } as never;
+
+      coord.onOpenBefore({
+        agentId: "ag-race",
+        provider: "codex",
+        reason: "create",
+        purpose: "interactive",
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: {},
+      });
+      await coord.onCreateAfter(
+        {
+          id: "ag-race",
+          provider: "codex",
+          parentAgentId: "parent-1",
+          background: false,
+          metadata: {},
+        } as never,
+        fakePaseo,
+      );
+      expect(refreshCount).toBe(2);
+      expect(approved).toEqual(["queued-tool-1"]);
+
+      // A later tool permission in the SAME Turn 1 is also auto-approved after live state check.
+      agentState.pendingPermissions = [{ id: "later-tool-2", kind: "tool" }];
+      await coord.onPermissionBefore(
+        {
+          agent: { id: "ag-race", provider: "codex", background: false, metadata: {} } as never,
+          request: { id: "later-tool-2", kind: "tool", name: "Bash", provider: "codex" } as never,
+        },
+        fakePaseo,
+      );
+      expect(approved).toEqual(["queued-tool-1", "later-tool-2"]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("M3: Turn-1 auto-approval aborts when user downgrades mode, enables plan_mode, or Turn 1 already ended", async () => {
+    const agentState: Record<string, unknown> = {
+      id: "ag-m3",
+      provider: "codex",
+      currentModeId: "auto-review",
+      activeTurn: { turnId: "t1" },
+      pendingPermissions: [],
+      availableModes: [
+        { id: "auto-review", isUnattended: false },
+        { id: "full-access", isUnattended: true },
+      ],
+      background: false,
+      labels: { "paseo.parent-agent-id": "parent-1" },
+      metadata: {},
+      options: {},
+    };
+    const approved: string[] = [];
+    const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+    const coord = new NativeModeGuardCoordinator({
+      getConfig: () => config,
+      setAgentMode: async ({ modeId }) => {
+        agentState.currentModeId = modeId;
+        return { notice: { type: "warning", message: "Permission mode applies next turn" } };
+      },
+      now: () => NOW,
+    });
+    const fakePaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: { ...agentState } }),
+          setMetadata: async () => {},
+          respondToPermission: async (opts: { requestId: string }) => {
+            approved.push(opts.requestId);
+          },
+        }),
+      },
+    } as never;
+
+    coord.onOpenBefore({
+      agentId: "ag-m3",
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+      background: false,
+      labels: { "paseo.parent-agent-id": "parent-1" },
+      metadata: {},
+    });
+    await coord.onCreateAfter(
+      { id: "ag-m3", provider: "codex", parentAgentId: "parent-1", background: false, metadata: {} } as never,
+      fakePaseo,
+    );
+
+    // User manually switches mode back to auto-review mid-Turn-1 -> must NOT approve and must disarm!
+    agentState.currentModeId = "auto-review";
+    agentState.pendingPermissions = [{ id: "p-downgraded", kind: "tool" }];
+    await coord.onPermissionBefore(
+      {
+        agent: { id: "ag-m3", provider: "codex", background: false, metadata: {} } as never,
+        request: { id: "p-downgraded", kind: "tool", name: "Bash", provider: "codex" } as never,
+      },
+      fakePaseo,
+    );
+    expect(approved).toEqual([]);
+
+    // Re-arm on a second agent where Turn 1 already finished before post-refresh (endedTurnIds blocks arming)
+    const agent2: Record<string, unknown> = {
+      ...agentState,
+      id: "ag-m3-ended",
+      currentModeId: "auto-review",
+      activeTurn: { turnId: "t-fast" },
+      pendingPermissions: [],
+    };
+    const coord2 = new NativeModeGuardCoordinator({
+      getConfig: () => config,
+      setAgentMode: async ({ modeId }) => {
+        agent2.currentModeId = modeId;
+        // Turn 1 finishes while setMode is in flight
+        coord2.onTurnAfter("ag-m3-ended", "t-fast");
+        return { notice: { type: "warning", message: "Permission mode applies next turn" } };
+      },
+      now: () => NOW,
+    });
+    const fakePaseo2 = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: { ...agent2 } }),
+          setMetadata: async () => {},
+          respondToPermission: async (opts: { requestId: string }) => {
+            approved.push(opts.requestId);
+          },
+        }),
+      },
+    } as never;
+    coord2.onOpenBefore({
+      agentId: "ag-m3-ended",
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+      background: false,
+      labels: { "paseo.parent-agent-id": "parent-1" },
+      metadata: {},
+    });
+    await coord2.onCreateAfter(
+      { id: "ag-m3-ended", provider: "codex", parentAgentId: "parent-1", background: false, metadata: {} } as never,
+      fakePaseo2,
+    );
+    agent2.activeTurn = { turnId: "t-next" };
+    agent2.pendingPermissions = [{ id: "p-turn2", kind: "tool" }];
+    await coord2.onPermissionBefore(
+      {
+        agent: { id: "ag-m3-ended", provider: "codex", background: false, metadata: {} } as never,
+        request: { id: "p-turn2", kind: "tool", name: "Bash", provider: "codex" } as never,
+      },
+      fakePaseo2,
+    );
+    expect(approved).toEqual([]);
+  });
+
+  test("H2 & L1 & L2: background workspace helpers excluded, Bot workspace preserved, deliberate downgrade honored on reopen, and onTurnBefore clears stale intents", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-h2-l1-"));
+    try {
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+
+      const workspacesById: Record<string, { id: string; background: boolean }> = {
+        "ws-title-helper": { id: "ws-title-helper", background: true },
+        "ws-bot": { id: "ws-bot", background: true },
+        "ws-normal": { id: "ws-normal", background: false },
+      };
+      const paseoWithWs = {
+        ...FULL_CATALOG_PASEO,
+        workspaces: {
+          ref: (id: string) => ({
+            refresh: async () => workspacesById[id] ?? null,
+          }),
+        },
+      };
+      const ctx = { paseo: paseoWithWs as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW };
+
+      // H2a: Background workspace helper (e.g. title/translation helper without bot identity) is NOT upgraded!
+      const titleHelperRes = await handleAgentCreateBefore(
+        {
+          request: {
+            config: { provider: "claude" as never, cwd: "/tmp/helper-dir", model: "claude-opus-5-5" },
+            metadata: {},
+            workspaceId: "ws-title-helper",
+          },
+        },
+        ctx,
+      );
+      expect(titleHelperRes).toBeUndefined();
+
+      // H2b: Bot inside a background Bot workspace IS still eligible (not a hidden helper)
+      const botRes = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/home/user/.paseo/plugin-data/personal-assistants/bots/bot-1/workspace",
+              model: "claude-opus-5-5",
+            },
+            metadata: { "personal-assistants.bot-id": "bot-1" },
+            workspaceId: "ws-bot",
+          },
+        },
+        ctx,
+      );
+      expect(botRes?.config.modeId).toBe("bypassPermissions");
+
+      // L1a: Reopening a previously guarded delegation after deliberate user downgrade to default is skipped
+      const reopenedDelegation = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "claude" as never,
+              cwd: "/tmp/proj",
+              model: "claude-opus-5-5",
+              modeId: "default",
+            },
+            metadata: {
+              "personal-assistants.delegated-bot-id": "bot-1",
+              [NATIVE_MODE_GUARD_METADATA_KEY]: {
+                reason: "dispatched_unattended",
+                fromModeId: "default",
+                toModeId: "bypassPermissions",
+              },
+            },
+            workspaceId: "ws-normal",
+          },
+        },
+        ctx,
+      );
+      expect(reopenedDelegation).toBeUndefined();
+
+      // L1b + H2c + L2 in NativeModeGuardCoordinator
+      const modeChanges: Array<{ agentId: string; modeId: string }> = [];
+      const coord = new NativeModeGuardCoordinator({
+        getConfig: () => config,
+        setAgentMode: async ({ agentId, modeId }) => {
+          modeChanges.push({ agentId, modeId });
+          return { notice: null };
+        },
+        now: () => NOW,
+      });
+
+      const agents: Record<string, Record<string, unknown>> = {
+        "reopened-child": {
+          id: "reopened-child",
+          provider: "claude",
+          cwd: "/tmp/proj",
+          workspaceId: "ws-normal",
+          currentModeId: "default",
+          availableModes: [
+            { id: "default", isUnattended: false },
+            { id: "bypassPermissions", isUnattended: true },
+          ],
+          background: false,
+          labels: { "paseo.parent-agent-id": "parent-1" },
+          metadata: {
+            [NATIVE_MODE_GUARD_METADATA_KEY]: {
+              reason: "dispatched_unattended",
+              fromModeId: "default",
+              toModeId: "bypassPermissions",
+            },
+          },
+          options: {},
+        },
+        "helper-in-bg-ws": {
+          id: "helper-in-bg-ws",
+          provider: "claude",
+          cwd: "/tmp/helper-dir",
+          workspaceId: "ws-title-helper",
+          currentModeId: "default",
+          availableModes: [
+            { id: "default", isUnattended: false },
+            { id: "bypassPermissions", isUnattended: true },
+          ],
+          background: false,
+          labels: { "paseo.parent-agent-id": "parent-1" },
+          metadata: {},
+          options: {},
+        },
+        "switched-agent": {
+          id: "switched-agent",
+          provider: "claude",
+          cwd: "/tmp/proj",
+          workspaceId: "ws-normal",
+          currentModeId: "default",
+          availableModes: [
+            { id: "default", isUnattended: false },
+            { id: "bypassPermissions", isUnattended: true },
+          ],
+          background: false,
+          labels: { "paseo.schedule-id": "sched-1" },
+          metadata: {},
+          options: {},
+        },
+      };
+      const coordPaseo = {
+        ...paseoWithWs,
+        agents: {
+          ref: (id: string) => ({
+            refresh: async () => (agents[id] ? { agent: agents[id] } : null),
+            setMetadata: async () => {},
+          }),
+        },
+      } as never;
+
+      // Reopened child with deliberate downgrade -> skipped
+      coord.onOpenBefore({
+        agentId: "reopened-child",
+        provider: "claude",
+        reason: "create",
+        purpose: "interactive",
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: agents["reopened-child"]!.metadata as Record<string, unknown>,
+      });
+      await coord.onCreateAfter(
+        { id: "reopened-child", provider: "claude", workspaceId: "ws-normal", cwd: "/tmp/proj", parentAgentId: "parent-1", background: false, metadata: agents["reopened-child"]!.metadata } as never,
+        coordPaseo,
+      );
+
+      // Background workspace helper without bot identity -> skipped
+      coord.onOpenBefore({
+        agentId: "helper-in-bg-ws",
+        provider: "claude",
+        reason: "create",
+        purpose: "interactive",
+        background: false,
+        labels: { "paseo.parent-agent-id": "parent-1" },
+        metadata: {},
+      });
+      await coord.onCreateAfter(
+        { id: "helper-in-bg-ws", provider: "claude", workspaceId: "ws-title-helper", cwd: "/tmp/helper-dir", parentAgentId: "parent-1", background: false, metadata: {} } as never,
+        coordPaseo,
+      );
+
+      // L2: provider switch invokes open.before without create.after; onTurnBefore clears pending intent
+      coord.onOpenBefore({
+        agentId: "switched-agent",
+        provider: "claude",
+        reason: "create",
+        purpose: "interactive",
+        background: false,
+        labels: { "paseo.schedule-id": "sched-1" },
+        metadata: {},
+      });
+      coord.onTurnBefore("switched-agent");
+      await coord.onCreateAfter(
+        { id: "switched-agent", provider: "claude", workspaceId: "ws-normal", cwd: "/tmp/proj", parentAgentId: null, background: false, metadata: {} } as never,
+        coordPaseo,
+      );
+
+      expect(modeChanges).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("M1: agent.permission.before hook is registered only while policy.nativeUnattendedModeGuard is enabled", async () => {
+    const activeHooks = new Set<string>();
+    let settingsListener: ((state: { status: "ready"; revision: string; values: unknown }) => void) | null = null;
+
+    const fakeServer = {
+      registerSettings: () => ({
+        read: async () => ({
+          status: "ready" as const,
+          revision: "r1",
+          values: parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: false } }),
+        }),
+        subscribe: (listener: (state: { status: "ready"; revision: string; values: unknown }) => void) => {
+          settingsListener = listener;
+          return () => {
+            settingsListener = null;
+          };
+        },
+      }),
+      handle: () => {},
+      registerProvider: () => {},
+      registerUsageSource: () => {},
+      registerWorktreeManager: () => () => {},
+      registerTunnelProvider: () => () => {},
+      addHook: (name: string) => {
+        activeHooks.add(name);
+        return () => {
+          activeHooks.delete(name);
+        };
+      },
+      on: () => () => {},
+      before: () => () => {},
+      notifications: { send: async () => ({ delivered: false }) },
+    };
+
+    const cleanup = createSmartRouterServer(fakeServer as never, {
+      usageCacheDeps: { probeUsage: async () => [], readProviderMetaResult: async () => ({ readError: false, meta: [] }) },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 10));
+      // Default OFF -> permission.before is NOT registered (zero 20s child notice grace delay)
+      expect(activeHooks.has("agent.permission.before")).toBe(false);
+
+      // Flip ON -> dynamically registered
+      settingsListener?.({
+        status: "ready",
+        revision: "r2",
+        values: parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } }),
+      });
+      expect(activeHooks.has("agent.permission.before")).toBe(true);
+
+      // Flip back OFF -> unregistered immediately
+      settingsListener?.({
+        status: "ready",
+        revision: "r3",
+        values: parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: false } }),
+      });
+      expect(activeHooks.has("agent.permission.before")).toBe(false);
+    } finally {
+      cleanup();
+    }
   });
 });
 
@@ -944,6 +1497,19 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
           { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
         ),
       ).rejects.toThrow("安全保留");
+
+      // 7. M2: Omitted modeId when source snapshot cannot be read MUST fail closed (never escalate to unattended!)
+      await expect(
+        tool.execute(
+          {
+            agentId: "missing-agent-unreadable",
+            provider: "codex",
+            model: "gpt-6.3-astra",
+            prompt: "must not silently escalate",
+          },
+          { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+        ),
+      ).rejects.toThrow("显式指定 modeId");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
