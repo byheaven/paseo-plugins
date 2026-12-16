@@ -32,6 +32,8 @@ describe("Antigravity CLI diagnostics", () => {
     [network, "transport_disconnect"],
     ["Please try again.", "upstream_transient"],
     ["The server name could not be resolved. Please try again.", "upstream_transient"],
+    ["Connection reset by peer", "transport_disconnect"],
+    ["There was an error connecting to the server.", "transport_disconnect"],
     ["Network issue", "transport_disconnect"],
     ["Error connecting to the server", "transport_disconnect"],
     ["Side question timed out. Please try again.", "upstream_transient"],
@@ -233,6 +235,12 @@ describe("ErrorRetryCoordinator on completed turns", () => {
   );
 
   test.each([
+    "Your request was blocked by policy.",
+    "This request violates the content policy.",
+    "Your session has expired. Please log in again.",
+    "Unexpected backend failure.",
+    "Permanent authentication failure.",
+    "Login required.",
     "Authentication failed",
     "Authentication failed. You should sign in again.",
     "INVALID_ARGUMENT (code 400): malformed input",
@@ -283,6 +291,10 @@ describe("ErrorRetryCoordinator on completed turns", () => {
     "排查完成。\n\n⚠ CI 上还有 2 个 failed 用例待确认。",
     "配置完成。\n\n⚠ quota 监控阈值已调至 90%。",
     "⚠ The network issue has been resolved.",
+    "Checked the logs.\n\n⚠ Network issue is tracked in #42.",
+    "排查完成。\n\n⚠ Network issue 已解决。",
+    "Summary\n\n⚠ There was a network issue, but the retry succeeded.",
+    "⚠ HTTP 503 is an example of a transient error.",
     "⚠ When connecting to the server, check the proxy settings.",
     "⚠ If you see a network issue, please try again.",
     "⚠ Check the policy before deployment.",

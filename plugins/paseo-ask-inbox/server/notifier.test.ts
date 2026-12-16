@@ -340,6 +340,7 @@ test("a scheduled warning waits for recovery and only notifies if still a report
   const { notifier, notifications } = createNotifierHarness("host", []);
   const agent = {
     id: "scheduled",
+    provider: "better-paseo-antigravity",
     labels: { "paseo.schedule-id": "test:schedule" },
     metadata: {} as Record<string, unknown>,
   };
@@ -363,4 +364,10 @@ test("a scheduled warning waits for recovery and only notifies if still a report
   await notifier.onTurnCompleted(agent, turnId, paseo, (check) => pending.push(check));
   await pending.shift()!();
   assert.equal(notifications.length, 1);
+
+  agent.provider = "other";
+  item.text = "Another report\n⚠ Remember to save your work.";
+  await notifier.onTurnCompleted(agent, turnId, paseo, (check) => pending.push(check));
+  assert.equal(pending.length, 0);
+  assert.equal(notifications.length, 2);
 });
