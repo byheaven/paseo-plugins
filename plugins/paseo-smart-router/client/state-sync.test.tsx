@@ -1807,4 +1807,78 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
     )[0];
     expect(updatedSwitch?.props.value).toBe(true);
   });
+
+  test("PolicyPanel renders host Antigravity subagent wait guard switch (default ON) and persists toggle cleanly", async () => {
+    const { PolicyPanel } = await import("./policy-section");
+    const committed: Array<{ antigravitySubagentWaitGuard: boolean }> = [];
+    const initial = smartRouterSettingsSchema.parse({});
+    expect(initial.policy.antigravitySubagentWaitGuard).toBe(true);
+
+    const { rootTag } = mountTree(React.createElement("RCTView"));
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(PolicyPanel, {
+          theme: THEME,
+          compact: false,
+          values: initial,
+          saving: false,
+          saveError: null,
+          commit: async (next) => {
+            committed.push({
+              antigravitySubagentWaitGuard: next.policy.antigravitySubagentWaitGuard,
+            });
+            return true;
+          },
+        }),
+        rootTag,
+      );
+    });
+
+    // Collapsed summary includes "AGY 等待保护" by default.
+    expect(collectTexts(rootTag).join(" ")).toContain("AGY 等待保护");
+
+    const expandBtn = findNodes(
+      rootTag,
+      (n) => n.props.accessibilityLabel === "展开或收起配额与恢复策略",
+    )[0];
+    expect(expandBtn).toBeDefined();
+    await act(async () => {
+      (expandBtn!.props.onPress as () => void)();
+    });
+
+    const waitSwitch = findNodes(
+      rootTag,
+      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "Antigravity 子代理等待保护",
+    )[0];
+    expect(waitSwitch).toBeDefined();
+    expect(waitSwitch!.props.value).toBe(true);
+
+    await act(async () => {
+      (waitSwitch!.props.onValueChange as (v: boolean) => void)(false);
+    });
+    expect(committed).toEqual([{ antigravitySubagentWaitGuard: false }]);
+
+    const disabled = smartRouterSettingsSchema.parse({
+      policy: { antigravitySubagentWaitGuard: false },
+    });
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(PolicyPanel, {
+          theme: THEME,
+          compact: false,
+          values: disabled,
+          saving: false,
+          saveError: null,
+          commit: async () => true,
+        }),
+        rootTag,
+      );
+    });
+    expect(collectTexts(rootTag).join(" ")).not.toContain("AGY 等待保护");
+    const updatedSwitch = findNodes(
+      rootTag,
+      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "Antigravity 子代理等待保护",
+    )[0];
+    expect(updatedSwitch?.props.value).toBe(false);
+  });
 });

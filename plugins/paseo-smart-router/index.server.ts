@@ -3,7 +3,11 @@ import { defineRpc } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isHiddenHelperAgent } from "./shared/agent-helpers";
-import { RECOVERY_CLAIM_METADATA_KEY } from "./shared/route-metadata";
+import { appendAgySubagentWaitPromptIfStamped } from "./shared/agy-subagent-wait-guard";
+import {
+  RECOVERY_CLAIM_METADATA_KEY,
+  readAgySubagentWaitGuardStamp,
+} from "./shared/route-metadata";
 import {
   accountLoginCancelRpc,
   accountLoginStartRpc,
@@ -28,10 +32,12 @@ import {
   SMART_ROUTER_PROVIDER_ID,
   parseSmartRouterConfig,
   smartRouterSettings,
+  tryParseSmartRouterConfig,
   type SmartRouterConfig,
 } from "./shared/settings";
-import type { ProviderBaseFamily } from "./shared/provider-family";
+import { isAntigravityFamily, type ProviderBaseFamily } from "./shared/provider-family";
 import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/account-login";
+import { AntigravitySubagentWaitGuardCoordinator } from "./server/agy-subagent-wait-guard";
 import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
@@ -77,6 +83,7 @@ export function createSmartRouterServer(
   let currentConfig: SmartRouterConfig = DEFAULT_SMART_ROUTER_CONFIG;
   let lastPaseo: Paseo | null = null;
   let settingsReady = false;
+  let settingsValid = false;
   let hasLoadedSettingsOnce = false;
   let lastTrustedDisabledFamilies: ProviderBaseFamily[] = [];
   let warmupStarted = false;
@@ -187,6 +194,16 @@ export function createSmartRouterServer(
     getConfig,
     usageCache,
   });
+  const isAgySubagentWaitGuardEnabled = (): boolean =>
+    !disposed &&
+    settingsReady &&
+    settingsValid &&
+    hasLoadedSettingsOnce &&
+    currentConfig.policy.antigravitySubagentWaitGuard === true;
+  const agySubagentWaitGuard = new AntigravitySubagentWaitGuardCoordinator({
+    isEnabled: isAgySubagentWaitGuardEnabled,
+    getProviderMeta: () => usageCache.peekProviderMeta(),
+  });
   const autoResume = new AutoResumeCoordinator(reporter, {
     getConfig,
     usageCache,
@@ -274,26 +291,41 @@ export function createSmartRouterServer(
     });
   };
 
+  let agyWaitGuardRecovered = false;
+  const startAgyWaitGuardRecovery = (paseo: Paseo) => {
+    if (disposed || agyWaitGuardRecovered || !isAgySubagentWaitGuardEnabled()) return;
+    agyWaitGuardRecovered = true;
+    void agySubagentWaitGuard.recoverRunningAgents(paseo).catch(() => {
+      agyWaitGuardRecovered = false;
+    });
+  };
+
   const bindPaseo = (paseo: Paseo) => {
     lastPaseo = paseo;
     usageCache.rememberPaseo(paseo);
     syncCatalogIfChanged();
     startRecovery(paseo);
+    startAgyWaitGuardRecovery(paseo);
   };
 
   const applySettingsState = (state: { status: string; values?: SmartRouterConfig }) => {
     const previous = currentConfig.recovery;
+    const prevAgyGuardEnabled = isAgySubagentWaitGuardEnabled();
     const prevDisabledFamilies = new Set(currentConfig.cluster.disabledFamilies);
     settingsReady = state.status === "ready";
     if (state.status === "ready" && state.values) {
-      currentConfig = parseSmartRouterConfig(state.values);
+      const parsed = tryParseSmartRouterConfig(state.values);
+      currentConfig = parsed.config;
+      settingsValid = parsed.ok;
       hasLoadedSettingsOnce = true;
       lastTrustedDisabledFamilies = [...currentConfig.cluster.disabledFamilies];
     } else if (state.status === "ready") {
       currentConfig = DEFAULT_SMART_ROUTER_CONFIG;
+      settingsValid = true;
       hasLoadedSettingsOnce = true;
       lastTrustedDisabledFamilies = [];
     } else {
+      settingsValid = false;
       // Preserve last trusted host disabledFamilies during transient loading/reload states (H2).
       currentConfig = {
         ...DEFAULT_SMART_ROUTER_CONFIG,
@@ -319,6 +351,16 @@ export function createSmartRouterServer(
     stateEpoch.bump("settings_changed");
     syncCatalogIfChanged();
     syncPermissionBeforeHook();
+    const nextAgyGuardEnabled = isAgySubagentWaitGuardEnabled();
+    if (!nextAgyGuardEnabled) {
+      agyWaitGuardRecovered = false;
+      agySubagentWaitGuard.onConfigChange(null);
+    } else if (!prevAgyGuardEnabled) {
+      agyWaitGuardRecovered = false;
+      if (lastPaseo) {
+        startAgyWaitGuardRecovery(lastPaseo);
+      }
+    }
     if (settingsReady && !warmupStarted && !disposed) {
       warmupStarted = true;
       usageCache.startBackgroundWarmup();
@@ -646,6 +688,7 @@ export function createSmartRouterServer(
       usageCache,
       decisionLog,
       cooldownStore,
+      isAgySubagentWaitGuardEnabled,
     });
   });
 
@@ -656,10 +699,20 @@ export function createSmartRouterServer(
     const extras = [switchAgentProviderTool, clusterRoutingTool].filter(
       (tool) => !request.tools.some((existing) => existing.name === tool.name),
     );
-    if (extras.length === 0) return;
+    let providerMeta = usageCache.peekProviderMeta();
+    if (
+      providerMeta.length === 0 &&
+      readAgySubagentWaitGuardStamp(request.metadata) &&
+      !isAntigravityFamily(request.provider)
+    ) {
+      providerMeta = await usageCache.getProviderMeta().catch(() => []);
+    }
+    const nextAppendSystemPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
+    if (extras.length === 0 && !nextAppendSystemPrompt) return;
     return {
       ...request,
-      tools: [...request.tools, ...extras],
+      ...(extras.length > 0 ? { tools: [...request.tools, ...extras] } : {}),
+      ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
     };
   });
 
@@ -669,9 +722,10 @@ export function createSmartRouterServer(
     await nativeModeGuard.onCreateAfter(agent, paseo);
   });
 
-  const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
+  const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
     bindPaseo(paseo);
     nativeModeGuard.onTurnBefore(agent.id);
+    agySubagentWaitGuard.onTurnBefore(agent, turnId, paseo);
     await Promise.all([
       autoResume.onTurnBefore(agent, paseo),
       errorRetry.onTurnBefore(agent, paseo),
@@ -683,6 +737,7 @@ export function createSmartRouterServer(
     async ({ agent, outcome, turnId }, { paseo }) => {
       bindPaseo(paseo);
       nativeModeGuard.onTurnAfter(agent.id, turnId);
+      agySubagentWaitGuard.onTurnAfter(agent.id, turnId);
       if (!settingsReady || !currentConfig.recovery.enabled) return;
 
       const claimActive = outcome.kind === "failed" && !isHiddenHelperAgent(agent);
@@ -750,6 +805,7 @@ export function createSmartRouterServer(
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
     lastPaseo = paseo;
     nativeModeGuard.onAgentEnded(agent.id);
+    agySubagentWaitGuard.onAgentEnded(agent.id);
     await Promise.all([
       autoResume.onAgentEnded(agent, paseo),
       errorRetry.onAgentEnded(agent, paseo),
@@ -759,6 +815,7 @@ export function createSmartRouterServer(
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     lastPaseo = paseo;
     nativeModeGuard.onAgentEnded(agent.id);
+    agySubagentWaitGuard.onAgentEnded(agent.id);
     await Promise.all([
       autoResume.onAgentEnded(agent, paseo),
       errorRetry.onAgentEnded(agent, paseo),
@@ -788,6 +845,7 @@ export function createSmartRouterServer(
     autoResume.dispose();
     errorRetry.dispose();
     nativeModeGuard.dispose();
+    agySubagentWaitGuard.dispose();
     stopCreateBefore();
     stopOpenBefore();
     stopCreateAfter();

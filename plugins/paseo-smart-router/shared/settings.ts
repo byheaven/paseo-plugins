@@ -78,6 +78,7 @@ export const routingPolicySchema = z.object({
   excludeFreePlans: z.boolean().default(true),
   exhaustionBehavior: exhaustionBehaviorSchema.default("fail_open_subscription"),
   nativeUnattendedModeGuard: z.boolean().default(false),
+  antigravitySubagentWaitGuard: z.boolean().default(true),
   codexFast: codexFastPolicySchema.default(() => codexFastPolicySchema.parse({})),
 });
 
@@ -204,10 +205,19 @@ function stripDisallowedProviderOptions(raw: unknown): unknown {
   };
 }
 
-export function parseSmartRouterConfig(raw: unknown): SmartRouterConfig {
+export function tryParseSmartRouterConfig(raw: unknown): {
+  ok: boolean;
+  config: SmartRouterConfig;
+} {
   const sanitized = stripDisallowedProviderOptions(raw ?? {});
   const parsed = smartRouterSettingsSchema.safeParse(sanitized);
-  return parsed.success ? parsed.data : DEFAULT_SMART_ROUTER_CONFIG;
+  return parsed.success
+    ? { ok: true, config: parsed.data }
+    : { ok: false, config: DEFAULT_SMART_ROUTER_CONFIG };
+}
+
+export function parseSmartRouterConfig(raw: unknown): SmartRouterConfig {
+  return tryParseSmartRouterConfig(raw).config;
 }
 
 export function normalizeRouteId(raw: string): string {

@@ -384,7 +384,7 @@ export function PolicyPanel({
               ) : null}
             </SettingsCard>
 
-            <GroupLabel theme={theme}>直连会话权限保护</GroupLabel>
+            <GroupLabel theme={theme}>会话执行与等待保护</GroupLabel>
             <SettingsCard>
               <SettingsSwitch
                 label="直连原生会话无人值守保护"
@@ -395,6 +395,16 @@ export function PolicyPanel({
                 }
                 disabled={saving}
                 error={errorFor("nativeUnattendedModeGuard")}
+              />
+              <SettingsSwitch
+                label="Antigravity 子代理等待保护"
+                hint="新建 Antigravity 会话时提示等待 Paseo 子代理勿调用内置 schedule，并在模型仍误用一次性 schedule(TimerCondition=any) 导致回调滞留时自动唤醒；保留独立定时、前台工具、后台命令与用户 Stop 队列"
+                value={policy.antigravitySubagentWaitGuard}
+                onValueChange={(next) =>
+                  savePolicy("antigravitySubagentWaitGuard", { antigravitySubagentWaitGuard: next })
+                }
+                disabled={saving}
+                error={errorFor("antigravitySubagentWaitGuard")}
               />
             </SettingsCard>
 

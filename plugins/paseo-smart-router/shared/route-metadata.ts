@@ -4,6 +4,7 @@ import { routeTierSchema } from "./settings";
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
 export const SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY = "smart-router.draftOverride";
 export const NATIVE_MODE_GUARD_METADATA_KEY = "smart-router.nativeModeGuard";
+export const AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY = "smart-router.agySubagentWaitGuard";
 export const HANDLED_DISCONNECT_AT_METADATA_KEY = "smart-router.handledDisconnectAt";
 export const RECOVERY_CLAIM_METADATA_KEY = "smart-router.recoveryClaim";
 
@@ -215,4 +216,18 @@ export function readNativeModeGuardRecord(
     fromModeId: typeof rec.fromModeId === "string" && rec.fromModeId.trim() ? rec.fromModeId.trim() : null,
     toModeId: typeof rec.toModeId === "string" && rec.toModeId.trim() ? rec.toModeId.trim() : null,
   };
+}
+
+export interface AgySubagentWaitGuardStamp {
+  version: number;
+}
+
+export function readAgySubagentWaitGuardStamp(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): AgySubagentWaitGuardStamp | null {
+  const raw = metadata?.[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const version = (raw as Record<string, unknown>).version;
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 1) return null;
+  return { version };
 }

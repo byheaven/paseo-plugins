@@ -19,6 +19,11 @@ import {
   type RetainedAccountDir,
 } from "../shared/provider-family";
 import {
+  AGY_SUBAGENT_WAIT_GUARD_VERSION,
+  shouldStampAgySubagentWaitGuard,
+} from "../shared/agy-subagent-wait-guard";
+import {
+  AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY,
   NATIVE_MODE_GUARD_METADATA_KEY,
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
@@ -217,11 +222,15 @@ export async function handleAgentCreateBefore(
     decisionLog: DecisionLogStore;
     cooldownStore?: CooldownStore;
     now?: () => number;
+    isAgySubagentWaitGuardEnabled?: () => boolean;
   },
 ): Promise<AgentCreateResult> {
   const { request } = payload;
   const config = context.getConfig();
   const disabledFamilies = config.cluster.disabledFamilies;
+  const agyWaitGuardEnabled = context.isAgySubagentWaitGuardEnabled
+    ? context.isAgySubagentWaitGuardEnabled()
+    : config.policy.antigravitySubagentWaitGuard === true;
 
   if (request.config.provider !== SMART_ROUTER_PROVIDER_ID) {
     const rawRequestEnv = request.env;
@@ -248,7 +257,8 @@ export async function handleAgentCreateBefore(
         labels: requestWithRuntimeFields.labels,
       });
 
-    const needMeta = disabledFamilies.length > 0 || hasAnyEnv || guardSyncEligible;
+    const needMeta =
+      disabledFamilies.length > 0 || hasAnyEnv || guardSyncEligible || agyWaitGuardEnabled;
     const providerMeta = needMeta ? await context.usageCache.getProviderMeta() : [];
 
     if (disabledFamilies.length > 0) {
@@ -359,6 +369,27 @@ export async function handleAgentCreateBefore(
           };
         }
       }
+    }
+
+    if (
+      shouldStampAgySubagentWaitGuard({
+        settingsReady: true,
+        policyEnabled: agyWaitGuardEnabled,
+        provider: request.config.provider,
+        providerMeta,
+        internal: request.config.internal,
+        background: requestWithRuntimeFields.background,
+        metadata: nextMetadata,
+      }) &&
+      !nextMetadata?.[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]
+    ) {
+      modified = true;
+      nextMetadata = {
+        ...(nextMetadata ?? {}),
+        [AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]: {
+          version: AGY_SUBAGENT_WAIT_GUARD_VERSION,
+        } as unknown as JsonValue,
+      };
     }
 
     if (!modified) return undefined;
@@ -549,6 +580,23 @@ export async function handleAgentCreateBefore(
     [SMART_ROUTER_ROUTE_METADATA_KEY]: provenance as unknown as JsonValue,
   };
   delete nextMetadata[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY];
+  const routedRequestWithRuntimeFields = request as typeof request & { background?: boolean };
+  if (
+    shouldStampAgySubagentWaitGuard({
+      settingsReady: true,
+      policyEnabled: agyWaitGuardEnabled,
+      provider: winner.provider,
+      providerMeta,
+      internal: request.config.internal,
+      background: routedRequestWithRuntimeFields.background,
+      metadata: nextMetadata,
+    }) &&
+    !nextMetadata[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]
+  ) {
+    nextMetadata[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY] = {
+      version: AGY_SUBAGENT_WAIT_GUARD_VERSION,
+    } as unknown as JsonValue;
+  }
 
   void context.decisionLog.append({
     at: decidedAt,
