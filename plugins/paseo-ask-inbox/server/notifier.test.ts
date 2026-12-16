@@ -335,3 +335,32 @@ test("AskNotifier.onTurnCompleted ignores /compact turns even if provider emits 
   await notifier.onTurnCompleted(agent as never, "turn-compact", paseo as never);
   assert.equal(notifications.length, 0);
 });
+
+test("a scheduled warning waits for recovery and only notifies if still a report", async () => {
+  const { notifier, notifications } = createNotifierHarness("host", []);
+  const agent = {
+    id: "scheduled",
+    labels: { "paseo.schedule-id": "test:schedule" },
+    metadata: {} as Record<string, unknown>,
+  };
+  const turnId = "turn";
+  const item = { type: "assistant_message", text: "\n⚠ Authentication failed\n" };
+  const timeline = { refetch: async () => ({ agent, entries: [{ turnId, item }] }) };
+  const paseo = { agents: { ref: () => ({ timeline }) } } as never;
+  const pending: Array<() => Promise<void>> = [];
+  await notifier.onTurnCompleted(agent, turnId, paseo, (check) => pending.push(check));
+  assert.equal(notifications.length, 0);
+  agent.metadata[LAST_ERROR_METADATA_KEY] = {
+    turnId,
+    message: "Authentication failed",
+    occurredAt: new Date().toISOString(),
+  };
+  await pending.shift()!();
+  assert.equal(notifications.length, 0);
+
+  delete agent.metadata[LAST_ERROR_METADATA_KEY];
+  item.text = "Report\n⚠ Remember to save your work.";
+  await notifier.onTurnCompleted(agent, turnId, paseo, (check) => pending.push(check));
+  await pending.shift()!();
+  assert.equal(notifications.length, 1);
+});
