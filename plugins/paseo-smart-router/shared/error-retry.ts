@@ -199,7 +199,7 @@ const EMPTY_TURN_NOTICE_PATTERN = /turn ended without returning text or tool res
 const ANTIGRAVITY_PERMANENT_PATTERNS = [
   NON_RETRYABLE_CODES,
   /\b(?:unauthenticated|permission_denied|invalid[_ ]argument|invalid[_ ]request|bad request)\b/i,
-  /\b(?:auth(?:entication|orization)?[_ ](?:error|failed|required)|(?:invalid|expired) (?:token|credentials)|token expired)\b/i,
+  /\b(?:auth(?:entication|orization)?[_ ](?:error|failure|failed|required)|(?:invalid|expired) (?:token|credentials)|token expired)\b/i,
   /\b(?:policy(?:_violation)?|safety filter|quota|credits?|sign[ -]in|log[ -]in|login required)\b/i,
   /(?:^|\b(?:code|status|http)[: ]+)(?:400|401|402|403|422|429)\b/i,
 ];
@@ -222,11 +222,22 @@ const DIAGNOSTIC_FORMS = [
   /^(?:[A-Z][A-Z_0-9]+(?:\s*\(code \d+\))?:|[A-Z]+_[A-Z_]+$|E[A-Z]{3,}\b)/,
   /^(?:HTTP|Status|API error|Error)[: ]+\d{3}\b/i,
   /^(?:[\w-]+ ){0,6}(?:error|failure|failed|denied|expired|rejected|blocked):/i,
-  /^(?:auth(?:entication|orization)?|access|login|request|connection|network|transport|session|token|fetch|stream|service|server|upstream|policy|billing|model) (?:error|failure|failed|denied|expired|timed out|unavailable|disconnected|aborted|rejected|blocked|required|exhausted|violation)(?:$|[:.!,])/i,
-  /^(?:error|failed to|unable to|cannot|could not|invalid|unauthorized|unauthenticated|forbidden|permission denied|request blocked|something went wrong)\b/i,
-  /^(?:network issue|connecting to the server|there was a network (?:issue|error)|model output must contain|agent executor error|antigravity cli|internal server error|bad gateway|gateway timeout|no space left|disk full|too many requests|sign in with agy|please sign in|out of ai credits)\b/i,
-  /^(?:you(?:'ve| have) (?:hit|reached|exhausted)|(?:rate|usage) limit|quota (?:exceeded|exhausted)|no credits remaining)\b/i,
+  /^(?:(?:unexpected|permanent|temporary|fatal|your|the|this) )?(?:auth(?:entication|orization)?|access|login|request|connection|network|transport|session|token|fetch|stream|backend|service|server|upstream|policy|billing|model) (?:was |is |has )?(?:error|failure|failed|denied|expired|timed out|unavailable|disconnected|aborted|rejected|blocked|required|exhausted|violation)(?=$|[:.!,]| (?:by|due to|while|for)\b)/i,
+  /^(?:(?:your|the|this) )?(?:request|input|prompt|content) violates .*policy\b/i,
+  /^(?:error|failed to|unable to|cannot|could not|invalid|unauthorized|unauthenticated|forbidden|permission denied|something went wrong)\b/i,
+  /^(?:there was an? (?:network )?(?:issue|error)|sign in with agy|please sign in|out of ai credits)\b/i,
+  /^(?:you(?:'ve| have) (?:hit|reached|exhausted)|(?:rate|usage) limit|quota (?:exceeded|exhausted)|no credits remaining|too many requests)\b/i,
   /(?:^|[.,;:] )please try again(?: later| shortly| in a (?:moment|minute))?[.!]?$/i,
+];
+
+const RETRY_SIGNALS = [
+  ...LOW_DISK_PATTERNS,
+  ...PROCESS_EXIT_PATTERNS,
+  ...TRANSPORT_DISCONNECT_PATTERNS,
+  ...UPSTREAM_TRANSIENT_PATTERNS,
+  ANTIGRAVITY_ENTITY_LOSS,
+  ANTIGRAVITY_TRANSPORT_PATTERN,
+  ...ANTIGRAVITY_TRANSIENT_PATTERNS,
 ];
 
 const QUOTE_INTRODUCTION =
@@ -256,9 +267,15 @@ export function trailingAntigravityWarning(text: string): string | null {
     insideCodeFence(prefix) ||
     /[`“”「」『』]|\*\*|\]\(/.test(message) ||
     /^(?:if|when|unless|check|remember|note|example|tip|no error|the error (?:is|message))\b/i.test(message) ||
-    /\b(?:has been|was|is|now) (?:resolved|fixed|recovered)\b/i.test(message)
+    /\b(?:issue|error|failure) (?:can|may|might|should|would|could)\b/i.test(message) ||
+    /\b(?:has been|was|is|now|issue|error) (?:resolved|fixed|recovered|tracked|documented|expected|an example)\b/i.test(message) ||
+    /[,.;] (?:but|however)\b|已(?:解决|修复|恢复|处理|记录)/i.test(message)
   ) return null;
-  return DIAGNOSTIC_FORMS.some((pattern) => pattern.test(message)) ? message : null;
+  // Reuse the classifier's signals only at the start of a diagnostic, never
+  // when the assistant merely mentions a failure in a longer sentence.
+  const diagnostic = RETRY_SIGNALS.some((pattern) => message.search(pattern) === 0) ||
+    DIAGNOSTIC_FORMS.some((pattern) => pattern.test(message));
+  return diagnostic ? message : null;
 }
 
 const HIGH_RISK_TOOL_NAME_PATTERN =

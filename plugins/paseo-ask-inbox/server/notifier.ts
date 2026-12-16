@@ -43,6 +43,7 @@ type ServerPaseoApi = HookContext extends { paseo: infer P } ? P : never;
 
 interface HookAgentLike {
   id: string;
+  provider?: string | null;
   workspaceId?: string | null;
   parentAgentId?: string | null;
   title?: string | null;
@@ -179,7 +180,11 @@ export class AskNotifier {
 
     const scheduleId = extractScheduleId(page.agent?.labels);
     const parsed = parseReplyQuestions(replyText);
-    if ((scheduleId || parsed) && /(?:^|\n)⚠\ufe0f?[ \t]+[^\r\n]+$/.test(replyText.trimEnd())) {
+    if (
+      (scheduleId || parsed) &&
+      /^(?:better-paseo-)?antigravity(?:-|$)/i.test(page.agent?.provider ?? agent.provider ?? "") &&
+      /(?:^|\n)⚠\ufe0f?[ \t]+[^\r\n]+$/.test(replyText.trimEnd())
+    ) {
       const stored = parseLastErrorMetadata(agentMeta?.[LAST_ERROR_METADATA_KEY]);
       if (stored?.turnId === turnId || hasActiveRecoveryMetadata(agentMeta)) return;
       // Let the router finish its hook before treating the warning as a report.
