@@ -237,7 +237,7 @@ function insideCodeFence(prefix: string): boolean {
   return Boolean(fence);
 }
 
-function trailingAntigravityWarning(text: string): string | null {
+export function trailingAntigravityWarning(text: string): string | null {
   // agy appends a column-zero line. Preserve indentation and never span lines.
   const closing = text.trimEnd();
   const start = closing.lastIndexOf("\n") + 1;

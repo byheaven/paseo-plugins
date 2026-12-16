@@ -31,6 +31,7 @@ import {
 import { isCompactionTurn } from "../shared/compaction";
 import {
   detectUnsettledHighRiskTool,
+  trailingAntigravityWarning,
   type TimelineToolRowLike,
 } from "../shared/error-retry";
 import {
@@ -52,7 +53,7 @@ import {
 } from "../shared/provider-family";
 import { resolveSmartRoute } from "../shared/routing-engine";
 import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
-import type { NormalizedUsageReport } from "../shared/usage-types";
+import { isAntigravityProvider, type NormalizedUsageReport } from "../shared/usage-types";
 import { deliverPromptToOwningBot } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
@@ -135,7 +136,12 @@ function extractTurnTexts(entries: readonly unknown[], turnId: string | null): {
     ) {
       errorMessages.push(item.message.trim());
     } else if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
-      closingAssistantText = item.text.trim();
+      closingAssistantText = item.text;
+    } else if (
+      (item.type === "tool_call" || item.type === "user_message") &&
+      closingAssistantText.includes("⚠")
+    ) {
+      closingAssistantText = "";
     }
   }
 
@@ -877,10 +883,16 @@ export class AutoResumeCoordinator {
       }
 
       const nowMs = this.nowMs();
+      const hasWarningMarker =
+        event.outcome.kind === "completed" &&
+        isAntigravityProvider(snapshot.provider) &&
+        closingAssistantText.includes("⚠");
       const detected = detectRateLimitStop({
         outcome: event.outcome,
         errorMessages,
-        closingAssistantText,
+        closingAssistantText: hasWarningMarker
+          ? trailingAntigravityWarning(closingAssistantText) ?? ""
+          : closingAssistantText,
         nowMs,
       });
 
@@ -964,6 +976,29 @@ export class AutoResumeCoordinator {
         priorJob.lastSentAt !== null &&
         nowMs - timeMs(priorJob.lastSentAt) < AUTO_RESUME_SAME_STOP_MS;
       const attempts = sameStop ? priorJob.attempts : 0;
+
+      if (hasWarningMarker && !detected.structured) {
+        const reported = parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]);
+        if (effectiveTurnId && reported?.turnId === effectiveTurnId && reported.retrySummary) {
+          return { handled: true };
+        }
+        const risk = detectUnsettledHighRiskTool(entries, effectiveTurnId, closingAssistantText);
+        if (risk.blocked) {
+          if (priorJob) await this.retire(handle, snapshot, priorJob);
+          await this.reporter.reportFailure(event.agent, effectiveTurnId, detected.message, paseo, {
+            notifyDirectly: true,
+            retrySummary: {
+              disposition: "side_effect_blocked",
+              category: "side_effect_blocked",
+              attempts,
+              maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+              blockedTool: risk.toolLabel,
+              history: [],
+            },
+          });
+          return { handled: true };
+        }
+      }
 
       if (attempts >= AUTO_RESUME_MAX_ATTEMPTS) {
         if (priorJob) await this.retire(handle, snapshot, priorJob);

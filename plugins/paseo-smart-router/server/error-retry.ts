@@ -27,7 +27,6 @@ import {
   type ErrorRetrySnapshot,
   type ErrorRetryState,
   type ErrorRetrySummary,
-  type TimelineToolRowLike,
   type TrackedErrorRetryEntry,
 } from "../shared/error-retry";
 import {
@@ -1003,7 +1002,7 @@ export class ErrorRetryCoordinator {
         (transport || completed) && (page?.error || page?.gap || page?.staleCursor || !entries.length)
           ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
           : detectUnsettledHighRiskTool(
-              entries as unknown as readonly TimelineToolRowLike[],
+              entries,
               effectiveTurnId,
               completed ? closingAssistantText : undefined,
             );
