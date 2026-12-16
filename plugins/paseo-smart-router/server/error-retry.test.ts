@@ -1,200 +1,195 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ERROR_RETRY_METADATA_KEY, classifyErrorForRetry } from "../shared/error-retry";
+import { classifyErrorForRetry, readAgentErrorRetryState } from "../shared/error-retry";
+import { LAST_ERROR_METADATA_KEY } from "../shared/route-metadata";
 import { ErrorRetryCoordinator } from "./error-retry";
-import type { FailureReporter } from "./failure-reporter";
+import { createFailureReporter } from "./failure-reporter";
 
-const NOW = Date.parse("2026-12-14T12:00:00Z");
+const network = "There was a network issue connecting to the server, please try again.";
+const warning = `\n⚠ ${network}\n`;
+const empty = "model output must contain either output text or tool calls, these cannot both be empty, please try again";
+const missing = "NOT_FOUND (code 404): Requested entity was not found.";
+const provider = "better-paseo-antigravity";
 
-describe("ErrorRetryCoordinator & Antigravity 404 entity-loss retry", () => {
-  test("classifies Antigravity trailing ⚠ NOT_FOUND (code 404) warning as retryable without matching quoted prose", () => {
-    const trailing = classifyErrorForRetry({
-      outcome: { kind: "completed" },
-      provider: "better-paseo-antigravity",
-      errorMessages: [],
-      noticeMessages: [],
-      closingAssistantText: "Step 1 done.\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
-      hasAssistantText: true,
-      hasToolResults: true,
-      nowMs: NOW,
-    });
-    expect(trailing.retryable).toBe(true);
-    expect(trailing.category).toBe("upstream_transient");
+function classify(text: string, kind: "failed" | "completed" = "completed", source = provider) {
+  return classifyErrorForRetry({
+    outcome: kind === "failed" ? { kind, error: { message: text } } : { kind },
+    provider: source,
+    errorMessages: [],
+    noticeMessages: [],
+    closingAssistantText: kind === "completed" ? text : "",
+    hasAssistantText: kind === "completed",
+    hasToolResults: false,
+    nowMs: Date.now(),
+  });
+}
 
-    const standalone = classifyErrorForRetry({
-      outcome: { kind: "completed" },
-      provider: "better-paseo-antigravity",
-      errorMessages: [],
-      noticeMessages: [],
-      closingAssistantText: "⚠ NOT_FOUND (code 404): Requested entity was not found.",
-      hasAssistantText: true,
-      hasToolResults: false,
-      nowMs: NOW,
-    });
-    expect(standalone.retryable).toBe(true);
-
-    const failedForm = classifyErrorForRetry({
-      outcome: { kind: "failed", error: { message: "NOT_FOUND (code 404): Requested entity was not found." } },
-      provider: "better-paseo-antigravity",
-      errorMessages: [],
-      noticeMessages: [],
-      hasAssistantText: false,
-      hasToolResults: false,
-      nowMs: NOW,
-    });
-    expect(failedForm.retryable).toBe(true);
-    expect(failedForm.category).toBe("upstream_transient");
-
-    // Must NOT trigger when merely discussed in prose or quoted in markdown
-    const discussedInProse = classifyErrorForRetry({
-      outcome: { kind: "completed" },
-      provider: "better-paseo-antigravity",
-      errorMessages: [],
-      noticeMessages: [],
-      closingAssistantText: "刚才那个 `⚠ NOT_FOUND (code 404): Requested entity was not found.` 我查了日志，已解释完毕。",
-      hasAssistantText: true,
-      hasToolResults: true,
-      nowMs: NOW,
-    });
-    expect(discussedInProse.retryable).toBe(false);
-
-    const quotedLine = classifyErrorForRetry({
-      outcome: { kind: "completed" },
-      provider: "better-paseo-antigravity",
-      errorMessages: [],
-      noticeMessages: [],
-      closingAssistantText: "> ⚠ NOT_FOUND (code 404): Requested entity was not found.",
-      hasAssistantText: true,
-      hasToolResults: false,
-      nowMs: NOW,
-    });
-    expect(quotedLine.retryable).toBe(false);
-
-    // Non-Antigravity HTTP 404 stays non-retryable
-    const claude404 = classifyErrorForRetry({
-      outcome: { kind: "failed", error: { message: "API error 404: model_not_found" } },
-      provider: "claude",
-      errorMessages: [],
-      noticeMessages: [],
-      hasAssistantText: false,
-      hasToolResults: false,
-      nowMs: NOW,
-    });
-    expect(claude404.retryable).toBe(false);
+describe("Antigravity CLI diagnostics", () => {
+  test.each([
+    [network, "transport_disconnect"],
+    ["Network issue", "transport_disconnect"],
+    ["Error connecting to the server", "transport_disconnect"],
+    ["Side question timed out. Please try again.", "upstream_transient"],
+    ["Our servers are experiencing high traffic right now, please try again in a minute.", "upstream_transient"],
+    [empty, "upstream_transient"],
+    [missing, "upstream_transient"],
+    ["UNAVAILABLE (code 503): backend busy", "upstream_transient"],
+    ["agent executor error: backend interrupted", "upstream_transient"],
+  ])("applies the same retry policy for completed and failed turns: %s", (message, category) => {
+    for (const result of [
+      classify(`⚠ ${message}`),
+      classify(`Step 1 done.\r\n⚠️ ${message}\r\n`),
+      classify(message, "failed"),
+    ]) {
+      expect(result).toEqual({ retryable: true, category, message });
+    }
   });
 
-  test("schedules retry on Antigravity trailing ⚠ NOT_FOUND 404 and ignores /compact turns", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "smart-router-er-"));
-    try {
-      const agent = {
-        id: "agent-er-1",
-        workspaceId: "ws-1",
-        provider: "better-paseo-antigravity",
-        model: "gemini-4-neon",
-        status: "idle",
-        cwd: "/tmp/repo",
-        title: "Build task",
-        archivedAt: null,
-        background: false,
-        internal: false,
-        activeTurn: null,
-        lastUserMessageAt: new Date(NOW - 30_000).toISOString(),
-        labels: {},
-        metadata: {} as Record<string, unknown>,
-      };
-
-      let timeline: unknown[] = [
-        { turnId: "t-compact", item: { type: "user_message", text: "/compact", messageId: "paseo-idle-compact:1" } },
-      ];
-
-      const handle = {
-        refresh: async () => ({ agent: { ...agent, metadata: { ...agent.metadata } } }),
-        setMetadata: async (patch: Record<string, unknown>) => {
-          for (const [k, v] of Object.entries(patch)) {
-            if (v === null) delete agent.metadata[k];
-            else agent.metadata[k] = v;
-          }
-        },
-        send: async () => {},
-        timeline: { refetch: async () => ({ entries: timeline, hasOlder: false, startCursor: null }) },
-      };
-
-      const paseo = {
-        agents: {
-          ref: () => handle,
-          list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
-          subscribe: () => () => {},
-        },
-        workspaces: { ref: () => ({ refresh: async () => ({ id: "ws-1", background: false }) }) },
-        hosts: { list: async () => ({ self: { serverId: "srv-1" }, hosts: [] }) },
-      };
-
-      const reporter: FailureReporter = {
-        reportFailure: async () => {},
-      };
-
-      const coord = new ErrorRetryCoordinator(reporter, {
-        indexPath: join(dir, "er.json"),
-        legacyIndexPath: join(dir, "legacy-er.json"),
-        now: () => NOW,
-        checkDiskFreeBytes: async () => 20 * 1024 * 1024 * 1024,
-      });
-
-      const compactRes = await coord.onTurnAfter(
-        {
-          agent: {
-            id: agent.id,
-            workspaceId: agent.workspaceId,
-            parentAgentId: null,
-            provider: agent.provider,
-            cwd: agent.cwd,
-            title: agent.title,
-            background: false,
-            metadata: {},
-          },
-          outcome: { kind: "completed" },
-          turnId: "t-compact",
-        },
-        paseo as never,
-      );
-      expect(compactRes.handled).toBe(false);
-      expect(agent.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
-
-      timeline = [
-        { turnId: "t-404", item: { type: "user_message", text: "build plugin" } },
-        {
-          turnId: "t-404",
-          item: {
-            type: "assistant_message",
-            text: "Working on step 2...\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
-          },
-        },
-      ];
-      const notFoundRes = await coord.onTurnAfter(
-        {
-          agent: {
-            id: agent.id,
-            workspaceId: agent.workspaceId,
-            parentAgentId: null,
-            provider: agent.provider,
-            cwd: agent.cwd,
-            title: agent.title,
-            background: false,
-            metadata: {},
-          },
-          outcome: { kind: "completed" },
-          turnId: "t-404",
-        },
-        paseo as never,
-      );
-
-      expect(notFoundRes.handled).toBe(true);
-      expect(agent.metadata[ERROR_RETRY_METADATA_KEY]).toBeTruthy();
-      coord.dispose();
-    } finally {
-      await rm(dir, { recursive: true, force: true });
+  test.each([
+    "UNAUTHENTICATED (code 401): token expired, please try again.",
+    "Invalid request, please try again.",
+    "agent executor error: permission denied",
+    "Request blocked by policy. Please try again.",
+    "HTTP 429: too many requests, please try again.",
+    "ENOSPC: disk full, please try again.",
+  ])("never retries permanent errors, quotas or low disk: %s", (message) => {
+    for (const result of [classify(`⚠ ${message}`), classify(message, "failed")]) {
+      expect(result.retryable).toBe(false);
+      expect(result).not.toHaveProperty("ignore", true);
+      expect(result.message).toBe(message);
     }
+  });
+
+  test("keeps provider-specific recovery scoped", () => {
+    expect(classify(warning, "completed", "codex")).toMatchObject({ ignore: true });
+    expect(classify("API error 404: model_not_found", "failed", "claude").retryable).toBe(false);
+    expect(classify(warning, "completed", provider + "-custom").retryable).toBe(true);
+  });
+});
+
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+});
+
+async function setup() {
+  const dir = await mkdtemp(join(tmpdir(), "smart-router-er-"));
+  const metadata: Record<string, unknown> = {};
+  const agent = {
+    id: "agent", workspaceId: "workspace", provider, model: "model", parentAgentId: null,
+    cwd: dir, title: "Build task", status: "idle", attentionReason: "finished",
+    background: false, labels: {}, metadata, lastUserMessageAt: new Date(Date.now() - 1000).toISOString(),
+  };
+  let entries: unknown[] = [];
+  const sends: string[] = [];
+  const alerts: unknown[] = [];
+  const handle = {
+    refresh: async () => ({ agent: { ...agent, metadata: { ...metadata } } }),
+    setMetadata: async (patch: Record<string, unknown>) => Object.assign(metadata, patch),
+    send: async (text: string) => sends.push(text),
+    timeline: { refetch: async () => ({ entries }) },
+  };
+  const paseo = {
+    agents: { ref: () => handle },
+    workspaces: { ref: () => ({ refresh: async () => ({ background: false }) }) },
+  } as never;
+  const reporter = createFailureReporter({
+    notifications: { send: async (notification: unknown) => alerts.push(notification) },
+  } as never);
+  const coord = new ErrorRetryCoordinator(reporter, {
+    indexPath: join(dir, "er.json"),
+    legacyIndexPath: join(dir, "legacy-er.json"),
+    checkDiskFreeBytes: async () => 20 * 1024 ** 3,
+  });
+  cleanups.push(async () => {
+    coord.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const complete = (text: string, options: { turnId?: string; command?: string; tool?: string; after?: boolean } = {}) => {
+    const turnId = options.turnId ?? "turn";
+    const tools = options.tool ? [{ type: "tool_call", name: "send_message", status: options.tool, callId: "send" }] : [];
+    entries = [
+      { type: "user_message", text: options.command ?? "work" },
+      ...(!options.after ? tools : []),
+      { type: "assistant_message", text },
+      ...(options.after ? tools : []),
+    ].map((item) => ({ turnId, item }));
+    return coord.onTurnAfter({ agent, turnId, outcome: { kind: "completed" } }, paseo);
+  };
+  const job = () => readAgentErrorRetryState(metadata);
+  const retry = () => coord.triggerNow({ agentId: agent.id, jobId: job()!.jobId }, paseo);
+  return { complete, job, retry, sends, alerts, error: () => metadata[LAST_ERROR_METADATA_KEY] };
+}
+
+describe("ErrorRetryCoordinator on completed turns", () => {
+  test("continues after a network failure and respects the budget across different warnings", async () => {
+    const h = await setup();
+    await h.complete(warning);
+    expect(h.job()).toMatchObject({ category: "transport_disconnect", attempts: 0, reasonMessage: network });
+    await h.retry();
+    await h.complete(`\n⚠ ${empty}\n`, { turnId: "retry-1" });
+    expect(h.job()).toMatchObject({ attempts: 1, reasonMessage: empty });
+    await h.retry();
+    expect(h.sends).toHaveLength(2);
+    expect(h.alerts).toHaveLength(0);
+    await h.complete(`Working...\n⚠ ${missing}\n`, { turnId: "retry-2" });
+    expect(h.job()).toBeNull();
+    expect(h.error()).toMatchObject({ retrySummary: { disposition: "exhausted", attempts: 2 } });
+    expect(h.alerts).toHaveLength(1);
+  });
+
+  test.each(["running", "failed", "canceled"])("blocks unsettled %s sends even before a warning row", async (tool) => {
+    const h = await setup();
+    await h.complete(warning, { tool });
+    expect(h.job()).toBeNull();
+    expect(h.error()).toMatchObject({
+      retrySummary: { disposition: "side_effect_blocked", blockedTool: "send_message" },
+    });
+    expect(h.alerts).toHaveLength(1);
+  });
+
+  test.each(["Authentication failed", "INVALID_ARGUMENT (code 400): malformed input", "Unrecognized backend error: bad state"])(
+    "publishes one inbox error even on duplicate completion: %s", async (message) => {
+      const h = await setup();
+      await h.complete(`\n⚠ ${message}\n`);
+      await h.complete(`\n⚠ ${message}\n`);
+      expect(h.job()).toBeNull();
+      expect(h.error()).toMatchObject({ turnId: "turn", message, retrySummary: { disposition: "non_retryable" } });
+      expect(h.alerts).toHaveLength(1);
+    },
+  );
+
+  test("ignores compaction and warnings followed by a tool", async () => {
+    const h = await setup();
+    await h.complete(warning, { command: "/compact" });
+    await h.complete(warning, { tool: "completed", after: true });
+    expect(h.job()).toBeNull();
+    expect(h.alerts).toHaveLength(0);
+  });
+
+  test.each([
+    `The CLI printed ⚠ ${network}`,
+    `> ⚠ ${missing}`,
+    `“⚠ ${network}”`,
+    `⚠ "${network}"`,
+    `⚠ \`${network}\``,
+    `    ⚠ ${network}`,
+    `Example:\n⚠ ${network}\n`,
+    `\`\`\`text\n⚠ ${network}\n\`\`\``,
+    `\`\`\`log\n⚠ ${missing}\n`,
+    `~~~\n⚠ ${network}`,
+    `⚠ ${network}\n\nThe issue has been resolved.`,
+    "Summary\n\n⚠ Remember to save your work.\n",
+    "⚠ The network issue has been resolved.",
+    "⚠ Please try again after updating your settings.",
+    "⚠\nNetwork issue",
+  ])("neither retries nor reports ordinary assistant text: %s", async (text) => {
+    const h = await setup();
+    expect(await h.complete(text)).toEqual({ handled: false });
+    expect(h.job()).toBeNull();
+    expect(h.error()).toBeUndefined();
+    expect(h.alerts).toHaveLength(0);
   });
 });

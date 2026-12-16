@@ -7,6 +7,7 @@ import {
   QUESTION_DISMISSED_AT_METADATA_KEY,
   isQuestionReplyDismissed,
 } from "../shared/ask-card.ts";
+import { unacknowledgedError } from "../shared/error-occurrence.ts";
 import { HISTORY_METADATA_KEY } from "../shared/types.ts";
 import {
   actOnAskCard,
@@ -137,6 +138,30 @@ test("shouldClearStoredErrorOnTurn clears on new turn start and completed turn o
     }),
     false,
   );
+});
+
+test("a completed hook cannot erase a router escalation for the same turn", async () => {
+  const agent: StubAgent = {
+    id: "agent",
+    status: "idle",
+    archivedAt: null,
+    attentionReason: "finished",
+    attentionTimestamp: "2026-12-08T09:00:00.000Z",
+    metadata: {
+      [LAST_ERROR_METADATA_KEY]: {
+        turnId: "warning",
+        message: "Permission denied",
+        occurredAt: "2026-12-08T09:00:01.000Z",
+        retrySummary: { disposition: "non_retryable", category: "non_retryable", attempts: 0, maxAttempts: 2 },
+      },
+    },
+    entries: [],
+  };
+  const { paseo } = createHarness([agent]);
+  await reconcileTurn(paseo as never, agent as never, "warning", true, "completed");
+  assert.equal(unacknowledgedError(agent)?.retrySummary?.disposition, "non_retryable");
+  await reconcileTurn(paseo as never, agent as never, "recovered", true, "completed");
+  assert.equal(unacknowledgedError(agent), null);
 });
 
 test("reconcileTurn clears stored lastError when resumed by an agent-message turn", async () => {
