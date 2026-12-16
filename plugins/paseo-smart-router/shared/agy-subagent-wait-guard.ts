@@ -323,29 +323,42 @@ function classifyScheduleToolCall(item: Readonly<Record<string, unknown>>): {
   return { qualifying: true, durationSeconds };
 }
 
-function isUnexitedOrBackgroundShellCommand(item: Readonly<Record<string, unknown>>): boolean {
-  if (item.type !== "tool_call") return false;
+function classifyUnexitedOrBackgroundShellCommand(
+  item: Readonly<Record<string, unknown>>,
+): "running_shell_command" | "completed_unexited_shell_command" | null {
+  if (item.type !== "tool_call") return null;
   const name = typeof item.name === "string" ? item.name.trim() : "";
   const detail = asRecord(item.detail);
   const isShell = name === "run_command" || detail?.type === "shell";
-  if (!isShell) return false;
+  if (!isShell) return null;
 
-  if (isRunningToolStatus(item.status)) return true;
+  if (isRunningToolStatus(item.status)) return "running_shell_command";
 
   const inputObj = parseJsonObjectIfString(detail?.input ?? item.input);
-  if (inputObj?.IsDaemon === true) return true;
+  if (inputObj?.IsDaemon === true) return "completed_unexited_shell_command";
 
   if (item.status === "completed") {
     const exitCode = detail?.exitCode;
     if (typeof exitCode !== "number" || !Number.isFinite(exitCode)) {
-      return true;
+      return "completed_unexited_shell_command";
     }
     const output = extractOutputText(detail?.output ?? item.output);
     if (output && BACKGROUND_SHELL_BANNER.test(output)) {
-      return true;
+      return "completed_unexited_shell_command";
     }
   }
-  return false;
+  return null;
+}
+
+export function isPermanentUnsafeTimelineReason(reason: string): boolean {
+  return (
+    reason === "completed_unexited_shell_command" ||
+    reason === "persistent_daemon_schedule" ||
+    reason === "persistent_cron_schedule" ||
+    reason === "invoke_subagent_in_session" ||
+    reason === "run_workflow_in_session" ||
+    reason === "history_truncated"
+  );
 }
 
 function matchesChildId(dispatchedId: string, notificationChildId: string): boolean {
@@ -369,21 +382,79 @@ function computeTailFingerprint(entries: readonly TimelineEntryLike[]): string {
   return `${count}|${tail.join(";")}`;
 }
 
+export function findSessionWideUnsafeBackgroundTask(
+  entries: readonly TimelineEntryLike[],
+  options?: {
+    readonly activeTurnId?: string;
+    readonly priorOnly?: boolean;
+  },
+): string | null {
+  const activeTurnId = options?.activeTurnId?.trim() || null;
+  const priorOnly = options?.priorOnly === true;
+
+  for (const entry of entries) {
+    const item = entry.item;
+    if (item.type !== "tool_call") continue;
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+
+    const shellUnsafe = classifyUnexitedOrBackgroundShellCommand(item);
+    if (shellUnsafe) {
+      return shellUnsafe;
+    }
+
+    if (name === "invoke_subagent" || name === "run_workflow") {
+      return `${name}_in_session`;
+    }
+
+    if (name === "schedule") {
+      const detail = asRecord(item.detail);
+      const inputObj = parseJsonObjectIfString(detail?.input ?? item.input);
+      if (inputObj?.IsDaemon === true) {
+        return "persistent_daemon_schedule";
+      }
+      if (
+        typeof inputObj?.CronExpression === "string" &&
+        inputObj.CronExpression.trim().length > 0
+      ) {
+        return "persistent_cron_schedule";
+      }
+      if (isRunningToolStatus(item.status)) {
+        const entryTurnId =
+          typeof entry.turnId === "string" && entry.turnId.trim() ? entry.turnId.trim() : null;
+        if (priorOnly || (activeTurnId && entryTurnId && entryTurnId !== activeTurnId)) {
+          return "running_prior_turn_schedule";
+        }
+        const classified = classifyScheduleToolCall(item);
+        if (!classified.qualifying) {
+          return classified.reason ?? "non_qualifying_schedule";
+        }
+      }
+      continue;
+    }
+
+    if (isRunningToolStatus(item.status)) {
+      return `non_schedule_open_tool:${name || "unknown"}`;
+    }
+  }
+  return null;
+}
+
 export function evaluateAgySubagentWaitTimeline(input: {
   readonly entries: readonly TimelineEntryLike[];
   readonly hasOlder: boolean;
+  readonly priorHistorySafe?: boolean;
   readonly activeTurnId: string;
   readonly notificationChildIds: readonly string[];
   readonly nowMs: number;
   readonly nearExpiryMarginMs?: number;
 }): TimelineEvaluationResult {
-  const { entries, hasOlder, activeTurnId, notificationChildIds, nowMs } = input;
+  const { entries, hasOlder, priorHistorySafe, activeTurnId, notificationChildIds, nowMs } = input;
   const nearExpiryMarginMs = input.nearExpiryMarginMs ?? DEFAULT_NEAR_EXPIRY_MARGIN_MS;
 
   if (!activeTurnId.trim()) {
     return { eligible: false, reason: "missing_active_turn_id" };
   }
-  if (hasOlder) {
+  if (hasOlder && priorHistorySafe !== true) {
     return { eligible: false, reason: "history_truncated" };
   }
   if (entries.length === 0) {
@@ -393,12 +464,12 @@ export function evaluateAgySubagentWaitTimeline(input: {
     return { eligible: false, reason: "no_notification_child_ids" };
   }
 
-  // Session-wide check (H4): agy acp's session/cancel terminates earlier-turn IsDaemon run_command
-  // processes. Fail closed whenever any shell command in the session lacks a terminal integer exitCode.
-  for (const entry of entries) {
-    if (isUnexitedOrBackgroundShellCommand(entry.item)) {
-      return { eligible: false, reason: "active_or_unexited_shell_command" };
-    }
+  // Session-wide check (H4 + Finding 3): agy acp's session/cancel terminates transport-scoped
+  // background work (earlier-turn IsDaemon run_command, completed/running CronExpression/IsDaemon
+  // schedules, running prior-turn schedules, and async invoke_subagent/run_workflow launchers).
+  const unsafeReason = findSessionWideUnsafeBackgroundTask(entries, { activeTurnId });
+  if (unsafeReason) {
+    return { eligible: false, reason: unsafeReason };
   }
 
   // Locate active turn start; include turnId-less AGY tool rows occurring inside the active turn (M5).
@@ -439,10 +510,6 @@ export function evaluateAgySubagentWaitTimeline(input: {
     const item = entry.item;
     if (item.type !== "tool_call") continue;
     const name = typeof item.name === "string" ? item.name.trim() : "";
-
-    if (name === "invoke_subagent" || name === "run_workflow") {
-      return { eligible: false, reason: `${name}_in_turn` };
-    }
 
     const dispatchedChildId = extractDispatchedChildIdFromToolCall(item);
     if (dispatchedChildId) {

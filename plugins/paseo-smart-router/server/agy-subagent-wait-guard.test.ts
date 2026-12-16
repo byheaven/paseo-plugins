@@ -537,6 +537,102 @@ describe("evaluateAgySubagentWaitTimeline (C2 + H4 + M5 + M6)", () => {
     });
     expect(nearExpiry.eligible).toBe(false);
   });
+
+  test("Finding 3: fails closed session-wide for completed/earlier-turn cron or IsDaemon schedule, running prior-turn schedule, and prior-turn invoke_subagent/run_workflow, while allowing completed prior one-shot schedule", () => {
+    const sameTurnCompletedCron = evaluateAgySubagentWaitTimeline({
+      entries: [
+        makeUserRow("turn-1"),
+        makeScheduleRow("turn-1", { CronExpression: "*/5 * * * *", status: "completed" }),
+        makeCreateAgentRow("turn-1", "child-1", true),
+        makeScheduleRow("turn-1", { DurationSeconds: 600, TimerCondition: "any" }),
+      ],
+      hasOlder: false,
+      activeTurnId: "turn-1",
+      notificationChildIds: ["child-1"],
+      nowMs: NOW,
+    });
+    expect(sameTurnCompletedCron.eligible).toBe(false);
+
+    const priorTurnRunningCron = evaluateAgySubagentWaitTimeline({
+      entries: [
+        makeUserRow("turn-1", "2026-12-16T09:50:00.000Z"),
+        makeScheduleRow("turn-1", { CronExpression: "*/5 * * * *", status: "running" }),
+        makeUserRow("turn-2", "2026-12-16T10:00:00.000Z"),
+        makeCreateAgentRow("turn-2", "child-1", true),
+        makeScheduleRow("turn-2", { DurationSeconds: 600, TimerCondition: "any" }),
+      ],
+      hasOlder: false,
+      activeTurnId: "turn-2",
+      notificationChildIds: ["child-1"],
+      nowMs: NOW,
+    });
+    expect(priorTurnRunningCron.eligible).toBe(false);
+
+    const priorTurnCompletedDaemonSchedule = evaluateAgySubagentWaitTimeline({
+      entries: [
+        makeUserRow("turn-1", "2026-12-16T09:50:00.000Z"),
+        makeScheduleRow("turn-1", { DurationSeconds: 600, IsDaemon: true, status: "completed" }),
+        makeUserRow("turn-2", "2026-12-16T10:00:00.000Z"),
+        makeCreateAgentRow("turn-2", "child-1", true),
+        makeScheduleRow("turn-2", { DurationSeconds: 600, TimerCondition: "any" }),
+      ],
+      hasOlder: false,
+      activeTurnId: "turn-2",
+      notificationChildIds: ["child-1"],
+      nowMs: NOW,
+    });
+    expect(priorTurnCompletedDaemonSchedule.eligible).toBe(false);
+
+    const priorTurnRunningStandaloneSchedule = evaluateAgySubagentWaitTimeline({
+      entries: [
+        makeUserRow("turn-1", "2026-12-16T09:50:00.000Z"),
+        makeScheduleRow("turn-1", { DurationSeconds: 1800, TimerCondition: "any", status: "running" }),
+        makeUserRow("turn-2", "2026-12-16T10:00:00.000Z"),
+        makeCreateAgentRow("turn-2", "child-1", true),
+        makeScheduleRow("turn-2", { DurationSeconds: 600, TimerCondition: "any" }),
+      ],
+      hasOlder: false,
+      activeTurnId: "turn-2",
+      notificationChildIds: ["child-1"],
+      nowMs: NOW,
+    });
+    expect(priorTurnRunningStandaloneSchedule.eligible).toBe(false);
+
+    const priorTurnInvokeSubagent = evaluateAgySubagentWaitTimeline({
+      entries: [
+        makeUserRow("turn-1", "2026-12-16T09:50:00.000Z"),
+        {
+          turnId: "turn-1",
+          timestamp: "2026-12-16T09:50:01.000Z",
+          item: { type: "tool_call", id: "sub-old", name: "invoke_subagent", status: "completed" },
+        },
+        makeUserRow("turn-2", "2026-12-16T10:00:00.000Z"),
+        makeCreateAgentRow("turn-2", "child-1", true),
+        makeScheduleRow("turn-2", { DurationSeconds: 600, TimerCondition: "any" }),
+      ],
+      hasOlder: false,
+      activeTurnId: "turn-2",
+      notificationChildIds: ["child-1"],
+      nowMs: NOW,
+    });
+    expect(priorTurnInvokeSubagent.eligible).toBe(false);
+
+    // Completed one-shot schedule in an earlier turn is already finished and must NOT block later turns
+    const priorCompletedOneShot = evaluateAgySubagentWaitTimeline({
+      entries: [
+        makeUserRow("turn-1", "2026-12-16T09:50:00.000Z"),
+        makeScheduleRow("turn-1", { DurationSeconds: 60, TimerCondition: "any", status: "completed" }),
+        makeUserRow("turn-2", "2026-12-16T10:00:00.000Z"),
+        makeCreateAgentRow("turn-2", "child-1", true),
+        makeScheduleRow("turn-2", { DurationSeconds: 600, TimerCondition: "any" }),
+      ],
+      hasOlder: false,
+      activeTurnId: "turn-2",
+      notificationChildIds: ["child-1"],
+      nowMs: NOW,
+    });
+    expect(priorCompletedOneShot.eligible).toBe(true);
+  });
 });
 
 describe("AntigravitySubagentWaitGuardCoordinator (H1 + H2 + H3 + H6 + M6)", () => {
@@ -612,7 +708,10 @@ describe("AntigravitySubagentWaitGuardCoordinator (H1 + H2 + H3 + H6 + M6)", () 
     const paseo = {
       agents: {
         ref: () => handle,
-        list: async () => ({ agents: [agentState] }),
+        list: async () => ({
+          entries: [{ agent: agentState, project: null }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
       },
     } as unknown as Paseo;
 
@@ -901,6 +1000,297 @@ describe("AntigravitySubagentWaitGuardCoordinator (H1 + H2 + H3 + H6 + M6)", () 
     nowMs += 80;
     await new Promise((r) => setTimeout(r, 60));
     expect(env.promotedCalls).toEqual([{ messageId: "n1", behavior: "steer" }]);
+    guard.dispose();
+  });
+
+  test("Finding 1: walks real multi-page { entries, startCursor: { epoch, seq }, hasOlder } history on >1,200-row sessions, caches prior history scan, and promotes cleanly", async () => {
+    let nowMs = Date.parse("2026-12-16T10:00:06.000Z");
+    const allEntries: TimelineEntryLike[] = [];
+    // Build 1,250 clean historical rows across 250 prior turns before active turn-251
+    for (let t = 1; t <= 250; t += 1) {
+      const turnId = `turn-${t}`;
+      allEntries.push(
+        makeUserRow(turnId, "2026-12-16T09:00:00.000Z"),
+        makeShellRow(turnId, { status: "completed", exitCode: 0, output: "ok\n" }),
+        { turnId, timestamp: "2026-12-16T09:00:01.000Z", item: { type: "assistant_message", text: "done" } },
+        makeShellRow(turnId, { status: "completed", exitCode: 0, output: "ok2\n" }),
+        { turnId, timestamp: "2026-12-16T09:00:02.000Z", item: { type: "reasoning", text: "" } },
+      );
+    }
+    const activeTurnId = "turn-251";
+    allEntries.push(
+      makeUserRow(activeTurnId, "2026-12-16T10:00:00.000Z"),
+      makeCreateAgentRow(activeTurnId, "child-1", true, "2026-12-16T10:00:01.000Z"),
+      makeScheduleRow(activeTurnId, { DurationSeconds: 600, TimerCondition: "any", timestamp: "2026-12-16T10:00:02.000Z" }),
+    );
+
+    const epoch = "epoch-long-1";
+    let tailCalls = 0;
+    let beforeCalls = 0;
+    const promotedCalls: Array<{ messageId: string; behavior: string }> = [];
+    const queueState: QueueState = { held: false, items: [makeNotif("n1", 1, "child-1")] };
+
+    const handle = {
+      refresh: async () => ({
+        agent: {
+          id: "parent-long",
+          provider: "better-paseo-antigravity",
+          status: "running",
+          background: false,
+          archivedAt: null,
+          metadata: {},
+          activeTurn: { turnId: activeTurnId },
+          pendingPermissions: [],
+        },
+      }),
+      timeline: {
+        refetch: async (opts: { direction: "tail" | "before" | "after"; limit?: number; cursor?: { epoch: string; seq: number } }) => {
+          const limit = opts.limit ?? 200;
+          if (opts.direction === "tail") {
+            tailCalls += 1;
+            const startIdx = Math.max(0, allEntries.length - limit);
+            return {
+              entries: allEntries.slice(startIdx),
+              hasOlder: startIdx > 0,
+              startCursor: startIdx > 0 ? { epoch, seq: startIdx + 1 } : null,
+              epoch,
+              staleCursor: false,
+              error: null,
+            };
+          }
+          beforeCalls += 1;
+          const endIdx = Math.max(0, (opts.cursor?.seq ?? 1) - 1);
+          const startIdx = Math.max(0, endIdx - limit);
+          return {
+            entries: allEntries.slice(startIdx, endIdx),
+            hasOlder: startIdx > 0,
+            startCursor: startIdx > 0 ? { epoch, seq: startIdx + 1 } : null,
+            epoch,
+            staleCursor: false,
+            error: null,
+          };
+        },
+        subscribe: () => () => {},
+      },
+      queue: {
+        list: async () => queueState,
+        subscribe: (fn: (s: QueueState) => void) => {
+          queueMicrotask(() => fn(queueState));
+          return () => {};
+        },
+        promote: async (messageId: string, behavior: string) => {
+          promotedCalls.push({ messageId, behavior });
+          return { promoted: true, dispatchedIds: [messageId] };
+        },
+      },
+    };
+
+    const paseo = { agents: { ref: () => handle } } as unknown as Paseo;
+    const guard = new AntigravitySubagentWaitGuardCoordinator({
+      isEnabled: () => true,
+      now: () => nowMs,
+      initialCheckDelayMs: 10,
+      quietSettleMs: 25,
+      recheckIntervalMs: 20,
+      tailPageLimit: 200,
+      historyPageLimit: 200,
+    });
+
+    guard.onTurnBefore(
+      { id: "parent-long", provider: "better-paseo-antigravity", background: false, metadata: {} },
+      activeTurnId,
+      paseo,
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+    const beforeCallsAfterFirstEval = beforeCalls;
+    nowMs += 40;
+    await new Promise((r) => setTimeout(r, 70));
+
+    expect(promotedCalls).toEqual([{ messageId: "n1", behavior: "steer" }]);
+    // 1,253 total rows -> tail gets 200, prior scan walks 6 pages (ceil(1053/200)=6) ONCE, NOT repeated on Observation #2!
+    expect(beforeCallsAfterFirstEval).toBe(6);
+    expect(beforeCalls).toBe(6);
+    expect(tailCalls).toBe(2);
+    guard.dispose();
+  });
+
+  test("Finding 1: stops polling (zero 750ms RPC loop) when an older history page contains a daemon/cron or exceeds scan cap", async () => {
+    let nowMs = Date.parse("2026-12-16T10:00:06.000Z");
+    const allEntries: TimelineEntryLike[] = [
+      makeUserRow("turn-1", "2026-12-16T09:00:00.000Z"),
+      makeScheduleRow("turn-1", { CronExpression: "*/5 * * * *", status: "completed" }),
+    ];
+    for (let i = 0; i < 40; i += 1) {
+      allEntries.push({
+        turnId: `turn-${i + 2}`,
+        timestamp: "2026-12-16T09:10:00.000Z",
+        item: { type: "assistant_message", text: "hi" },
+      });
+    }
+    const activeTurnId = "turn-99";
+    allEntries.push(
+      makeUserRow(activeTurnId, "2026-12-16T10:00:00.000Z"),
+      makeCreateAgentRow(activeTurnId, "child-1", true, "2026-12-16T10:00:01.000Z"),
+      makeScheduleRow(activeTurnId, { DurationSeconds: 600, TimerCondition: "any", timestamp: "2026-12-16T10:00:02.000Z" }),
+    );
+
+    let totalRefetches = 0;
+    const promotedCalls: Array<{ messageId: string; behavior: string }> = [];
+    const queueState: QueueState = { held: false, items: [makeNotif("n1", 1, "child-1")] };
+    const handle = {
+      refresh: async () => ({
+        agent: {
+          id: "parent-unsafe",
+          provider: "better-paseo-antigravity",
+          status: "running",
+          background: false,
+          archivedAt: null,
+          metadata: {},
+          activeTurn: { turnId: activeTurnId },
+          pendingPermissions: [],
+        },
+      }),
+      timeline: {
+        refetch: async (opts: { direction: "tail" | "before" | "after"; limit?: number; cursor?: { epoch: string; seq: number } }) => {
+          totalRefetches += 1;
+          const limit = opts.limit ?? 10;
+          if (opts.direction === "tail") {
+            const startIdx = Math.max(0, allEntries.length - limit);
+            return {
+              entries: allEntries.slice(startIdx),
+              hasOlder: startIdx > 0,
+              startCursor: startIdx > 0 ? { epoch: "e1", seq: startIdx + 1 } : null,
+              epoch: "e1",
+              staleCursor: false,
+              error: null,
+            };
+          }
+          const endIdx = Math.max(0, (opts.cursor?.seq ?? 1) - 1);
+          const startIdx = Math.max(0, endIdx - limit);
+          return {
+            entries: allEntries.slice(startIdx, endIdx),
+            hasOlder: startIdx > 0,
+            startCursor: startIdx > 0 ? { epoch: "e1", seq: startIdx + 1 } : null,
+            epoch: "e1",
+            staleCursor: false,
+            error: null,
+          };
+        },
+        subscribe: () => () => {},
+      },
+      queue: {
+        list: async () => queueState,
+        subscribe: (fn: (s: QueueState) => void) => {
+          queueMicrotask(() => fn(queueState));
+          return () => {};
+        },
+        promote: async (messageId: string, behavior: string) => {
+          promotedCalls.push({ messageId, behavior });
+          return { promoted: true, dispatchedIds: [messageId] };
+        },
+      },
+    };
+
+    const guard = new AntigravitySubagentWaitGuardCoordinator({
+      isEnabled: () => true,
+      now: () => nowMs,
+      initialCheckDelayMs: 10,
+      quietSettleMs: 15,
+      recheckIntervalMs: 15,
+      tailPageLimit: 10,
+      historyPageLimit: 10,
+    });
+    guard.onTurnBefore(
+      { id: "parent-unsafe", provider: "better-paseo-antigravity", background: false, metadata: {} },
+      activeTurnId,
+      { agents: { ref: () => handle } } as unknown as Paseo,
+    );
+
+    await new Promise((r) => setTimeout(r, 40));
+    const refetchesAfterScan = totalRefetches;
+    // Wait several recheck intervals to verify polling completely stopped
+    nowMs += 100;
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(promotedCalls).toEqual([]);
+    expect(totalRefetches).toBe(refetchesAfterScan);
+    guard.dispose();
+  });
+
+  test("Finding 2: recoverRunningAgents paginates real Paseo 0.21.5 { entries: [{ agent }], pageInfo } pages and attaches watches", async () => {
+    let nowMs = Date.parse("2026-12-16T10:00:06.000Z");
+    const env = createMockAgentEnv({
+      turnId: "turn-p2",
+      entries: [
+        makeUserRow("turn-p2"),
+        makeCreateAgentRow("turn-p2", "child-2", true),
+        makeScheduleRow("turn-p2", { DurationSeconds: 600, TimerCondition: "any" }),
+      ],
+      initialQueue: { held: false, items: [makeNotif("n2", 1, "child-2")] },
+    });
+
+    const listCursors: Array<string | undefined> = [];
+    const pagedPaseo = {
+      agents: {
+        ref: env.paseo.agents.ref,
+        list: async (opts?: { page?: { limit?: number; cursor?: string } }) => {
+          listCursors.push(opts?.page?.cursor);
+          if (!opts?.page?.cursor) {
+            return {
+              entries: [
+                {
+                  agent: {
+                    id: "other-idle",
+                    provider: "claude",
+                    status: "idle",
+                    background: false,
+                    archivedAt: null,
+                    metadata: {},
+                  },
+                  project: null,
+                },
+              ],
+              pageInfo: { hasMore: true, nextCursor: "cursor-page-2" },
+            };
+          }
+          return {
+            entries: [
+              {
+                agent: {
+                  id: "parent-1",
+                  provider: "better-paseo-antigravity",
+                  status: "running",
+                  background: false,
+                  archivedAt: null,
+                  metadata: {},
+                  activeTurn: { turnId: "turn-p2" },
+                },
+                project: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+    } as unknown as Paseo;
+
+    const guard = new AntigravitySubagentWaitGuardCoordinator({
+      isEnabled: () => true,
+      now: () => nowMs,
+      initialCheckDelayMs: 10,
+      quietSettleMs: 20,
+      recheckIntervalMs: 25,
+    });
+
+    await guard.recoverRunningAgents(pagedPaseo);
+    for (let i = 0; i < 4; i++) {
+      nowMs += 30;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(listCursors).toEqual([undefined, "cursor-page-2"]);
+    expect(env.promotedCalls).toEqual([{ messageId: "n2", behavior: "steer" }]);
     guard.dispose();
   });
 });

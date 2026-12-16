@@ -291,18 +291,26 @@ export function createSmartRouterServer(
     });
   };
 
+  let agyWaitGuardRecovered = false;
+  const startAgyWaitGuardRecovery = (paseo: Paseo) => {
+    if (disposed || agyWaitGuardRecovered || !isAgySubagentWaitGuardEnabled()) return;
+    agyWaitGuardRecovered = true;
+    void agySubagentWaitGuard.recoverRunningAgents(paseo).catch(() => {
+      agyWaitGuardRecovered = false;
+    });
+  };
+
   const bindPaseo = (paseo: Paseo) => {
     lastPaseo = paseo;
     usageCache.rememberPaseo(paseo);
     syncCatalogIfChanged();
     startRecovery(paseo);
-    if (isAgySubagentWaitGuardEnabled()) {
-      void agySubagentWaitGuard.recoverRunningAgents(paseo).catch(() => {});
-    }
+    startAgyWaitGuardRecovery(paseo);
   };
 
   const applySettingsState = (state: { status: string; values?: SmartRouterConfig }) => {
     const previous = currentConfig.recovery;
+    const prevAgyGuardEnabled = isAgySubagentWaitGuardEnabled();
     const prevDisabledFamilies = new Set(currentConfig.cluster.disabledFamilies);
     settingsReady = state.status === "ready";
     if (state.status === "ready" && state.values) {
@@ -343,7 +351,16 @@ export function createSmartRouterServer(
     stateEpoch.bump("settings_changed");
     syncCatalogIfChanged();
     syncPermissionBeforeHook();
-    agySubagentWaitGuard.onConfigChange(lastPaseo);
+    const nextAgyGuardEnabled = isAgySubagentWaitGuardEnabled();
+    if (!nextAgyGuardEnabled) {
+      agyWaitGuardRecovered = false;
+      agySubagentWaitGuard.onConfigChange(null);
+    } else if (!prevAgyGuardEnabled) {
+      agyWaitGuardRecovered = false;
+      if (lastPaseo) {
+        startAgyWaitGuardRecovery(lastPaseo);
+      }
+    }
     if (settingsReady && !warmupStarted && !disposed) {
       warmupStarted = true;
       usageCache.startBackgroundWarmup();

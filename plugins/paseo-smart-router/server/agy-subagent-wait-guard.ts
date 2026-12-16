@@ -2,6 +2,8 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { isHiddenHelperAgent } from "../shared/agent-helpers";
 import {
   evaluateAgySubagentWaitTimeline,
+  findSessionWideUnsafeBackgroundTask,
+  isPermanentUnsafeTimelineReason,
   selectPromotableAgentNotification,
   type QueueStateLike,
   type TimelineEntryLike,
@@ -14,8 +16,10 @@ const DEFAULT_INITIAL_CHECK_DELAY_MS = 250;
 const DEFAULT_QUIET_SETTLE_MS = 750;
 const DEFAULT_RECHECK_INTERVAL_MS = 750;
 const DEFAULT_PROMOTE_TIMEOUT_MS = 20_000;
-const MAX_TIMELINE_PAGES = 10;
-const TIMELINE_PAGE_LIMIT = 20;
+const TAIL_PAGE_LIMIT = 200;
+const HISTORY_PAGE_LIMIT = 200;
+const MAX_HISTORY_PAGES = 100;
+const MAX_AGENT_LIST_PAGES = 20;
 const MAX_PROMOTE_RETRIES = 1;
 const MAX_TRACKED_DEDUPE = 256;
 
@@ -46,20 +50,24 @@ interface QueuePromoteResponseLike {
   readonly reason?: string | null;
 }
 
+interface TimelinePageLike {
+  readonly entries?: readonly TimelineEntryLike[];
+  readonly hasOlder?: boolean;
+  readonly startCursor?: unknown;
+  readonly epoch?: string;
+  readonly staleCursor?: boolean;
+  readonly error?: unknown;
+}
+
 interface AgentHandleLike {
   refresh(): Promise<{ agent?: AgentSnapshotLike | null } | null>;
   timeline?: {
     refetch(options: {
       direction: "tail" | "before" | "after";
       limit?: number;
-      cursor?: string;
+      cursor?: unknown;
       wholeTurns?: boolean;
-    }): Promise<{
-      entries?: readonly TimelineEntryLike[];
-      hasOlder?: boolean;
-      startCursor?: string | null;
-      error?: unknown;
-    } | null>;
+    }): Promise<TimelinePageLike | null>;
     subscribe?: (
       listener: (payload: { event?: Readonly<Record<string, unknown>> }) => void,
     ) => () => void;
@@ -81,6 +89,12 @@ interface AgentHandleLike {
   };
 }
 
+interface PriorHistoryCheckCache {
+  readonly epoch: string | null;
+  readonly result: "clean" | "unsafe";
+  readonly reason?: string;
+}
+
 interface TrackedTurnWatch {
   readonly agentId: string;
   readonly turnId: string;
@@ -89,6 +103,7 @@ interface TrackedTurnWatch {
   queueState: QueueStateLike | null;
   lastStreamEventAtMs: number;
   quietBaseline: { fingerprint: string; observedAtMs: number } | null;
+  priorHistoryCheck: PriorHistoryCheckCache | null;
   timer: ReturnType<typeof setTimeout> | null;
   evaluating: boolean;
   promoting: boolean;
@@ -131,6 +146,7 @@ export class AntigravitySubagentWaitGuardCoordinator {
   private readonly watches = new Map<string, TrackedTurnWatch>();
   private readonly promotedTurns = new Set<string>();
   private readonly promotedMessages = new Set<string>();
+  private recoveringPromise: Promise<void> | null = null;
   private disposed = false;
 
   constructor(
@@ -142,6 +158,9 @@ export class AntigravitySubagentWaitGuardCoordinator {
       readonly quietSettleMs?: number;
       readonly recheckIntervalMs?: number;
       readonly promoteTimeoutMs?: number;
+      readonly tailPageLimit?: number;
+      readonly historyPageLimit?: number;
+      readonly maxHistoryPages?: number;
     },
   ) {}
 
@@ -163,6 +182,18 @@ export class AntigravitySubagentWaitGuardCoordinator {
 
   private get promoteTimeoutMs(): number {
     return this.deps.promoteTimeoutMs ?? DEFAULT_PROMOTE_TIMEOUT_MS;
+  }
+
+  private get tailPageLimit(): number {
+    return this.deps.tailPageLimit ?? TAIL_PAGE_LIMIT;
+  }
+
+  private get historyPageLimit(): number {
+    return this.deps.historyPageLimit ?? HISTORY_PAGE_LIMIT;
+  }
+
+  private get maxHistoryPages(): number {
+    return this.deps.maxHistoryPages ?? MAX_HISTORY_PAGES;
   }
 
   private isEligibleAntigravityAgent(agent: AgentDescriptorLike): boolean {
@@ -242,40 +273,89 @@ export class AntigravitySubagentWaitGuardCoordinator {
   /** Re-attaches watchers for Antigravity turns already running across daemon/plugin restarts. */
   async recoverRunningAgents(paseo: Paseo): Promise<void> {
     if (this.disposed || !this.deps.isEnabled()) return;
-    const listFn = (paseo?.agents as { list?: () => Promise<unknown> } | undefined)?.list;
-    if (typeof listFn !== "function") return;
-    const raw = await listFn.call(paseo.agents).catch(() => null);
-    const agents: AgentSnapshotLike[] = Array.isArray(raw)
-      ? (raw as AgentSnapshotLike[])
-      : Array.isArray((raw as { agents?: unknown } | null)?.agents)
-        ? ((raw as { agents: AgentSnapshotLike[] }).agents ?? [])
-        : [];
+    if (this.recoveringPromise) return this.recoveringPromise;
 
-    for (const agent of agents) {
+    const run = this.scanRunningAgents(paseo).finally(() => {
+      if (this.recoveringPromise === run) {
+        this.recoveringPromise = null;
+      }
+    });
+    this.recoveringPromise = run;
+    return run;
+  }
+
+  private async scanRunningAgents(paseo: Paseo): Promise<void> {
+    const listFn = (
+      paseo?.agents as
+        | { list?: (options?: { page?: { limit?: number; cursor?: string } }) => Promise<unknown> }
+        | undefined
+    )?.list;
+    if (typeof listFn !== "function") return;
+
+    let cursor: string | undefined;
+    for (let pageCount = 0; pageCount < MAX_AGENT_LIST_PAGES; pageCount += 1) {
       if (this.disposed || !this.deps.isEnabled()) return;
-      if (!agent?.id || agent.status !== "running" || agent.archivedAt) continue;
-      if (
-        !agent.provider ||
-        !this.isEligibleAntigravityAgent({
-          id: agent.id,
-          provider: agent.provider,
-          background: agent.background,
-          internal: agent.internal,
-          metadata: agent.metadata,
-        })
-      ) {
-        continue;
+      const raw = await listFn
+        .call(paseo.agents, { page: { limit: 100, ...(cursor ? { cursor } : {}) } })
+        .catch(() => null);
+      if (!raw) break;
+
+      let agents: AgentSnapshotLike[] = [];
+      let nextCursor: string | undefined;
+
+      if (Array.isArray(raw)) {
+        agents = raw as AgentSnapshotLike[];
+      } else if (typeof raw === "object") {
+        const obj = raw as {
+          entries?: unknown;
+          agents?: unknown;
+          pageInfo?: { hasMore?: boolean; nextCursor?: string | null };
+        };
+        if (Array.isArray(obj.entries)) {
+          agents = obj.entries
+            .map((entry) =>
+              entry && typeof entry === "object" && "agent" in entry
+                ? ((entry as { agent?: AgentSnapshotLike }).agent ?? null)
+                : (entry as AgentSnapshotLike | null),
+            )
+            .filter((agent): agent is AgentSnapshotLike => Boolean(agent));
+        } else if (Array.isArray(obj.agents)) {
+          agents = obj.agents as AgentSnapshotLike[];
+        }
+        if (obj.pageInfo?.hasMore && typeof obj.pageInfo.nextCursor === "string" && obj.pageInfo.nextCursor) {
+          nextCursor = obj.pageInfo.nextCursor;
+        }
       }
-      let turnId = extractActiveTurnId(agent);
-      if (!turnId && typeof paseo.agents?.ref === "function") {
-        const refreshed = await (paseo.agents.ref(agent.id) as unknown as AgentHandleLike)
-          .refresh()
-          .catch(() => null);
-        turnId = extractActiveTurnId(refreshed?.agent);
+
+      for (const agent of agents) {
+        if (this.disposed || !this.deps.isEnabled()) return;
+        if (!agent?.id || agent.status !== "running" || agent.archivedAt) continue;
+        if (
+          !agent.provider ||
+          !this.isEligibleAntigravityAgent({
+            id: agent.id,
+            provider: agent.provider,
+            background: agent.background,
+            internal: agent.internal,
+            metadata: agent.metadata,
+          })
+        ) {
+          continue;
+        }
+        let turnId = extractActiveTurnId(agent);
+        if (!turnId && typeof paseo.agents?.ref === "function") {
+          const refreshed = await (paseo.agents.ref(agent.id) as unknown as AgentHandleLike)
+            .refresh()
+            .catch(() => null);
+          turnId = extractActiveTurnId(refreshed?.agent);
+        }
+        if (turnId) {
+          this.attachWatch(agent.id, turnId, paseo);
+        }
       }
-      if (turnId) {
-        this.attachWatch(agent.id, turnId, paseo);
-      }
+
+      if (!nextCursor || nextCursor === cursor) break;
+      cursor = nextCursor;
     }
   }
 
@@ -302,6 +382,7 @@ export class AntigravitySubagentWaitGuardCoordinator {
       queueState: null,
       lastStreamEventAtMs: this.nowMs(),
       quietBaseline: null,
+      priorHistoryCheck: null,
       timer: null,
       evaluating: false,
       promoting: false,
@@ -355,6 +436,12 @@ export class AntigravitySubagentWaitGuardCoordinator {
             this.detachWatch(agentId);
             return;
           }
+          if (evType === "replacement" || evType === "rewind") {
+            watch.priorHistoryCheck = null;
+            watch.quietBaseline = null;
+            watch.lastStreamEventAtMs = this.nowMs();
+            return;
+          }
           if (evType === "timeline" || evType === "item") {
             watch.lastStreamEventAtMs = this.nowMs();
             watch.quietBaseline = null;
@@ -377,32 +464,91 @@ export class AntigravitySubagentWaitGuardCoordinator {
     }
   }
 
-  private async fetchFullTimeline(
-    handle: AgentHandleLike,
-  ): Promise<{ entries: TimelineEntryLike[]; hasOlder: boolean } | null> {
+  private async fetchTailPage(handle: AgentHandleLike): Promise<{
+    readonly entries: TimelineEntryLike[];
+    readonly hasOlder: boolean;
+    readonly startCursor: unknown;
+    readonly epoch: string | null;
+  } | null> {
     if (!handle.timeline?.refetch) return null;
     const first = await handle.timeline
-      .refetch({ direction: "tail", limit: TIMELINE_PAGE_LIMIT, wholeTurns: true })
+      .refetch({ direction: "tail", limit: this.tailPageLimit, wholeTurns: true })
       .catch(() => null);
     if (!first || first.error || !Array.isArray(first.entries)) return null;
+    return {
+      entries: [...first.entries],
+      hasOlder: Boolean(first.hasOlder),
+      startCursor: first.startCursor ?? null,
+      epoch: typeof first.epoch === "string" && first.epoch.trim() ? first.epoch.trim() : null,
+    };
+  }
 
-    let entries = [...first.entries];
-    let hasOlder = Boolean(first.hasOlder);
-    let cursor = first.startCursor ?? null;
-
-    for (let page = 1; page < MAX_TIMELINE_PAGES && hasOlder && cursor; page += 1) {
-      const older = await handle.timeline
-        .refetch({ direction: "before", cursor, limit: TIMELINE_PAGE_LIMIT, wholeTurns: true })
-        .catch(() => null);
-      if (!older || older.error || !Array.isArray(older.entries) || older.entries.length === 0) {
-        return { entries, hasOlder: true };
-      }
-      entries = [...older.entries, ...entries];
-      hasOlder = Boolean(older.hasOlder);
-      cursor = older.startCursor ?? null;
+  /**
+   * Walks all timeline pages older than `startCursor` once per (turn, epoch) to verify no
+   * prior-turn transport-scoped background task (un-exited/daemon run_command, recurring cron or
+   * IsDaemon schedule, running prior-turn schedule, invoke_subagent/run_workflow) exists.
+   * Stops on the very first unsafe row.
+   */
+  private async scanPriorHistorySafety(
+    handle: AgentHandleLike,
+    startCursor: unknown,
+    expectedEpoch: string | null,
+    activeTurnId: string,
+  ): Promise<{ status: "clean" | "unsafe" | "retry"; reason?: string }> {
+    if (!handle.timeline?.refetch) return { status: "retry" };
+    if (startCursor === null || startCursor === undefined) {
+      return { status: "unsafe", reason: "history_truncated" };
     }
 
-    return { entries, hasOlder };
+    let cursor: unknown = startCursor;
+    let prevCursorKey = JSON.stringify(cursor);
+
+    for (let page = 0; page < this.maxHistoryPages; page += 1) {
+      const older = await handle.timeline
+        .refetch({
+          direction: "before",
+          cursor,
+          limit: this.historyPageLimit,
+          wholeTurns: false,
+        })
+        .catch(() => null);
+      if (!older || older.error || !Array.isArray(older.entries)) {
+        return { status: "retry" };
+      }
+      if (older.staleCursor) {
+        return { status: "retry" };
+      }
+      const pageEpoch =
+        typeof older.epoch === "string" && older.epoch.trim() ? older.epoch.trim() : null;
+      if (expectedEpoch && pageEpoch && pageEpoch !== expectedEpoch) {
+        return { status: "retry" };
+      }
+
+      const unsafeReason = findSessionWideUnsafeBackgroundTask(older.entries, {
+        activeTurnId,
+        priorOnly: true,
+      });
+      if (unsafeReason) {
+        return { status: "unsafe", reason: unsafeReason };
+      }
+
+      if (!older.hasOlder) {
+        return { status: "clean" };
+      }
+
+      const nextCursor = older.startCursor ?? null;
+      if (nextCursor === null || older.entries.length === 0) {
+        return { status: "unsafe", reason: "history_truncated" };
+      }
+      const nextCursorKey = JSON.stringify(nextCursor);
+      if (nextCursorKey === prevCursorKey) {
+        return { status: "unsafe", reason: "history_truncated" };
+      }
+      cursor = nextCursor;
+      prevCursorKey = nextCursorKey;
+    }
+
+    return { status: "unsafe", reason: "history_truncated" };
   }
 
   private async hasLiveBackgroundWork(
@@ -446,9 +592,9 @@ export class AntigravitySubagentWaitGuardCoordinator {
         return;
       }
 
-      const [refreshed, timeline] = await Promise.all([
+      const [refreshed, tailPage] = await Promise.all([
         watch.handle.refresh().catch(() => null),
-        this.fetchFullTimeline(watch.handle),
+        this.fetchTailPage(watch.handle),
       ]);
 
       if (watch.disposed || this.disposed || !this.deps.isEnabled()) return;
@@ -486,30 +632,83 @@ export class AntigravitySubagentWaitGuardCoordinator {
         return;
       }
 
-      if (!timeline) {
+      if (!tailPage) {
         watch.quietBaseline = null;
         this.scheduleEvaluation(watch, this.recheckIntervalMs);
         return;
       }
 
+      // If prior history for this turn+epoch already proved permanently unsafe, fail closed without
+      // spinning in a 750ms polling loop.
+      if (
+        watch.priorHistoryCheck &&
+        watch.priorHistoryCheck.epoch === tailPage.epoch &&
+        watch.priorHistoryCheck.result === "unsafe"
+      ) {
+        watch.quietBaseline = null;
+        return;
+      }
+
+      // Step 1: Fast tail-page evaluation first (avoids scanning older history unless the current
+      // turn actually looks parked on a qualifying one-shot schedule for a same-turn child).
       const nowMs = this.nowMs();
-      const evalResult = evaluateAgySubagentWaitTimeline({
-        entries: timeline.entries,
-        hasOlder: timeline.hasOlder,
+      const tailEval = evaluateAgySubagentWaitTimeline({
+        entries: tailPage.entries,
+        hasOlder: tailPage.hasOlder,
+        priorHistorySafe: true,
         activeTurnId: watch.turnId,
         notificationChildIds: preSelection.childAgentIds,
         nowMs,
       });
 
-      if (!evalResult.eligible) {
+      if (!tailEval.eligible) {
         watch.quietBaseline = null;
-        // Keep watching while the turn stays running and the notification remains stranded
-        // (covers fast children finishing before the parent calls schedule, or near-expiry waits).
+        if (isPermanentUnsafeTimelineReason(tailEval.reason)) {
+          return;
+        }
+        // Keep watching while transient states settle (fast child finishing before schedule,
+        // active foreground tool completing, or near-expiry waits).
         if (selectPromotableAgentNotification(watch.queueState).kind === "promote") {
           this.scheduleEvaluation(watch, this.recheckIntervalMs);
         }
         return;
       }
+
+      // Step 2: If the session has older pages beyond the tail window, verify prior history ONCE
+      // per (turn, epoch) and cache the outcome.
+      if (tailPage.hasOlder) {
+        const cachedClean =
+          watch.priorHistoryCheck &&
+          watch.priorHistoryCheck.epoch === tailPage.epoch &&
+          watch.priorHistoryCheck.result === "clean";
+        if (!cachedClean) {
+          const historyResult = await this.scanPriorHistorySafety(
+            watch.handle,
+            tailPage.startCursor,
+            tailPage.epoch,
+            watch.turnId,
+          );
+          if (watch.disposed || this.disposed || !this.deps.isEnabled()) return;
+          if (historyResult.status === "retry") {
+            watch.quietBaseline = null;
+            if (selectPromotableAgentNotification(watch.queueState).kind === "promote") {
+              this.scheduleEvaluation(watch, this.recheckIntervalMs);
+            }
+            return;
+          }
+          watch.priorHistoryCheck = {
+            epoch: tailPage.epoch,
+            result: historyResult.status,
+            reason: historyResult.reason,
+          };
+          if (historyResult.status === "unsafe") {
+            watch.quietBaseline = null;
+            return;
+          }
+        }
+      }
+
+      const evalResult = tailEval;
 
       // Require two quiet observations separated by quietSettleMs with zero timeline stream churn.
       const streamQuietMs = nowMs - watch.lastStreamEventAtMs;
