@@ -160,6 +160,8 @@ test("a completed hook cannot erase a router escalation for the same turn", asyn
   const { paseo } = createHarness([agent]);
   await reconcileTurn(paseo as never, agent as never, "warning", true, "completed");
   assert.equal(unacknowledgedError(agent)?.retrySummary?.disposition, "non_retryable");
+  await reconcileTurn(paseo as never, agent as never, null, true, "completed");
+  assert.equal(unacknowledgedError(agent)?.retrySummary?.disposition, "non_retryable");
   await reconcileTurn(paseo as never, agent as never, "recovered", true, "completed");
   assert.equal(unacknowledgedError(agent), null);
 });

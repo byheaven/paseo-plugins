@@ -71,6 +71,34 @@ describe("Antigravity CLI diagnostics", () => {
     }
   });
 
+  test("keeps diagnostics after an interrupted introduction", () => {
+    expect(classify("我将按以下步骤排查：" + warning).retryable).toBe(true);
+    expect(classify("Here are the files I checked:" + warning).retryable).toBe(true);
+    expect(classify(`Let me inspect:\n⚠ ${missing}\n`).retryable).toBe(true);
+  });
+
+  test("recognizes wrapped entity loss and secondary error rows on failed turns", () => {
+    const failed = (message: string, code?: string, errorMessages: string[] = []) =>
+      classifyErrorForRetry({
+        outcome: { kind: "failed", error: { message, code } },
+        provider,
+        errorMessages,
+        noticeMessages: [],
+        hasAssistantText: false,
+        hasToolResults: false,
+        nowMs: Date.now(),
+      });
+    expect(failed(missing, "not_found_error").retryable).toBe(true);
+    expect(failed("Error 404: " + missing).retryable).toBe(true);
+    expect(failed(missing, "model_not_found").retryable).toBe(false);
+    expect(failed("Request failed", undefined, ["UNAVAILABLE (code 503): busy"]).retryable).toBe(
+      true,
+    );
+    expect(failed("Request failed", undefined, ["agent executor error: busy"]).retryable).toBe(
+      true,
+    );
+  });
+
   test("keeps provider-specific recovery scoped", () => {
     expect(classify(warning, "completed", "codex")).toMatchObject({ ignore: true });
     expect(classify("API error 404: model_not_found", "failed", "claude").retryable).toBe(false);
@@ -84,6 +112,7 @@ afterEach(async () => {
 });
 
 async function setup() {
+  let now = Date.now();
   const dir = await mkdtemp(join(tmpdir(), "smart-router-er-"));
   const metadata: Record<string, unknown> = {};
   const agent = {
@@ -118,6 +147,7 @@ async function setup() {
     notifications: { send: async (notification: unknown) => alerts.push(notification) },
   } as never);
   const coord = new ErrorRetryCoordinator(reporter, {
+    now: () => now,
     indexPath: join(dir, "er.json"),
     legacyIndexPath: join(dir, "legacy-er.json"),
     checkDiskFreeBytes: async () => 20 * 1024 ** 3,
@@ -144,7 +174,24 @@ async function setup() {
   };
   const job = () => readAgentErrorRetryState(metadata);
   const retry = () => coord.triggerNow({ agentId: agent.id, jobId: job()!.jobId }, paseo);
-  return { complete, job, retry, sends, alerts, error: () => metadata[LAST_ERROR_METADATA_KEY] };
+  const advance = (ms: number) => {
+    now += ms;
+  };
+  const reconcileRunning = async () => {
+    agent.status = "running";
+    await coord.onTurnBefore({ ...agent, parentAgentId: null, metadata: {} }, paseo);
+    agent.status = "idle";
+  };
+  return {
+    complete,
+    job,
+    retry,
+    sends,
+    alerts,
+    advance,
+    reconcileRunning,
+    error: () => metadata[LAST_ERROR_METADATA_KEY],
+  };
 }
 
 describe("ErrorRetryCoordinator on completed turns", () => {
@@ -157,9 +204,13 @@ describe("ErrorRetryCoordinator on completed turns", () => {
       reasonMessage: network,
     });
     await h.retry();
+    h.advance(95_000);
+    await h.reconcileRunning();
+    expect(h.job()?.attempts).toBe(1);
     await h.complete(`\n⚠ ${empty}\n`, { turnId: "retry-1" });
     expect(h.job()).toMatchObject({ attempts: 1, reasonMessage: empty });
     await h.retry();
+    h.advance(95_000);
     expect(h.sends).toHaveLength(2);
     expect(h.alerts).toHaveLength(0);
     await h.complete(`Working...\n⚠ ${missing}\n`, { turnId: "retry-2" });
@@ -183,6 +234,7 @@ describe("ErrorRetryCoordinator on completed turns", () => {
 
   test.each([
     "Authentication failed",
+    "Authentication failed. You should sign in again.",
     "INVALID_ARGUMENT (code 400): malformed input",
     "Unrecognized backend error: bad state",
     "Something went wrong.",
@@ -220,6 +272,16 @@ describe("ErrorRetryCoordinator on completed turns", () => {
     `~~~\n⚠ ${network}`,
     `⚠ ${network}\n\nThe issue has been resolved.`,
     "Summary\n\n⚠ Remember to save your work.\n",
+    "All checks ran.\n\n⚠ Staging server returned error 503 during smoke test.",
+    "Audit complete.\n\n⚠ [Network issue](https://example.com/status) is tracked in #42.",
+    "修复完成。\n\n⚠ 502 bad gateway 复现脚本需要代理。",
+    "Done.\n\n⚠ 2 tests failed in the optional integration suite.",
+    "Quota check done.\n\n⚠ Quota usage is at 85% on the secondary account.",
+    "PR review complete.\n\n⚠ Legacy endpoint is not supported on Windows.",
+    "PR review complete.\n\n⚠ Direct pushes to main are blocked by branch protection.",
+    "Deployment complete.\n\n⚠ Login required on staging before running the e2e suite.",
+    "排查完成。\n\n⚠ CI 上还有 2 个 failed 用例待确认。",
+    "配置完成。\n\n⚠ quota 监控阈值已调至 90%。",
     "⚠ The network issue has been resolved.",
     "⚠ When connecting to the server, check the proxy settings.",
     "⚠ If you see a network issue, please try again.",
@@ -227,6 +289,9 @@ describe("ErrorRetryCoordinator on completed turns", () => {
     "⚠ The error is expected in this example.",
     "⚠ 原文是 `network issue`，已经处理。",
     "⚠ No error occurred.",
+    "⚠ All tests failed.",
+    "⚠ This is an error.",
+    "⚠ TODO",
     "⚠ A network issue can interrupt this step.",
     "⚠ An error may cause data loss.",
     "⚠ The error message was: Please try again.",

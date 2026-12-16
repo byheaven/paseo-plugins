@@ -18,7 +18,7 @@ import { SmartRouterUsageCache } from "./usage-cache";
 const NOW = Date.parse("2026-12-14T12:00:00Z");
 const HOUR = 3_600_000;
 
-function createMockEnv(initialAgent: Record<string, unknown>, timelineEntries: unknown[] = []) {
+function createMockEnv(initialAgent: Record<string, unknown>, timelineEntries: unknown[] = [], gap = false) {
   const agent = {
     id: "agent-1",
     workspaceId: "ws-1",
@@ -51,6 +51,7 @@ function createMockEnv(initialAgent: Record<string, unknown>, timelineEntries: u
     timeline: {
       refetch: async () => ({
         entries: timelineEntries,
+        gap,
         hasOlder: false,
         startCursor: null,
       }),
@@ -434,8 +435,9 @@ describe("Antigravity warning lines before error retry", () => {
     { text: `Example of a previous warning: ${quota}. Already recovered.`, expected: "ignore" },
     { text: `    ${quota}`, expected: "ignore" },
     { text: `\n${quota}\n`, expected: "resume" },
+    { text: `\n${quota}\n`, gap: true, expected: "escalate" },
     { text: `\n${quota}\n`, failedSend: true, expected: "escalate" },
-  ])("$expected for $text", async ({ text, failedSend, expected }) => {
+  ])("$expected for $text", async ({ text, failedSend, gap, expected }) => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-ar-"));
     const turnId = "turn";
     const { agent, reporter, paseo, failures } = createMockEnv({}, [
@@ -444,7 +446,7 @@ describe("Antigravity warning lines before error retry", () => {
         ? [{ turnId, item: { type: "tool_call", name: "send_message", status: "failed" } }]
         : []),
       { turnId, item: { type: "assistant_message", text } },
-    ]);
+    ], gap);
     const coord = new AutoResumeCoordinator(reporter, {
       indexPath: join(dir, "index.json"),
       legacyIndexPath: join(dir, "legacy-index.json"),
