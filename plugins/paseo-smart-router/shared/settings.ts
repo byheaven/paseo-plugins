@@ -77,6 +77,7 @@ export const routingPolicySchema = z.object({
   expiringMinRemainingPct: z.number().min(0).max(100).default(5),
   excludeFreePlans: z.boolean().default(true),
   exhaustionBehavior: exhaustionBehaviorSchema.default("fail_open_subscription"),
+  nativeUnattendedModeGuard: z.boolean().default(false),
   codexFast: codexFastPolicySchema.default(() => codexFastPolicySchema.parse({})),
 });
 

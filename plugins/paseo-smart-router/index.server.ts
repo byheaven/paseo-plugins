@@ -40,6 +40,7 @@ import { DecisionLogStore } from "./server/decision-log";
 import { ErrorRetryCoordinator } from "./server/error-retry";
 import { createFailureReporter } from "./server/failure-reporter";
 import { invokePluginRpc } from "./server/host-rpc";
+import { NativeModeGuardCoordinator } from "./server/native-mode-guard";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
 import {
   discoverRetainedAccountDirs,
@@ -181,6 +182,10 @@ export function createSmartRouterServer(
     usageCache,
     cooldownStore,
     decisionLog,
+  });
+  const nativeModeGuard = new NativeModeGuardCoordinator({
+    getConfig,
+    usageCache,
   });
   const autoResume = new AutoResumeCoordinator(reporter, {
     getConfig,
@@ -630,6 +635,7 @@ export function createSmartRouterServer(
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     bindPaseo(paseo);
+    nativeModeGuard.onOpenBefore(request);
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
     const extras = [switchAgentProviderTool, clusterRoutingTool].filter(
       (tool) => !request.tools.some((existing) => existing.name === tool.name),
@@ -639,6 +645,17 @@ export function createSmartRouterServer(
       ...request,
       tools: [...request.tools, ...extras],
     };
+  });
+
+  const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+    bindPaseo(paseo);
+    await ensureSettingsReady();
+    await nativeModeGuard.onCreateAfter(agent, paseo);
+  });
+
+  const stopPermissionBefore = server.addHook("agent.permission.before", async (payload, { paseo }) => {
+    bindPaseo(paseo);
+    await nativeModeGuard.onPermissionBefore(payload, paseo);
   });
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
@@ -653,6 +670,7 @@ export function createSmartRouterServer(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
       bindPaseo(paseo);
+      nativeModeGuard.onTurnAfter(agent.id);
       if (!settingsReady || !currentConfig.recovery.enabled) return;
 
       const claimActive = outcome.kind === "failed" && !isHiddenHelperAgent(agent);
@@ -719,6 +737,7 @@ export function createSmartRouterServer(
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
     lastPaseo = paseo;
+    nativeModeGuard.onAgentEnded(agent.id);
     await Promise.all([
       autoResume.onAgentEnded(agent, paseo),
       errorRetry.onAgentEnded(agent, paseo),
@@ -727,6 +746,7 @@ export function createSmartRouterServer(
 
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     lastPaseo = paseo;
+    nativeModeGuard.onAgentEnded(agent.id);
     await Promise.all([
       autoResume.onAgentEnded(agent, paseo),
       errorRetry.onAgentEnded(agent, paseo),
@@ -755,8 +775,11 @@ export function createSmartRouterServer(
     usageCache.dispose();
     autoResume.dispose();
     errorRetry.dispose();
+    nativeModeGuard.dispose();
     stopCreateBefore();
     stopOpenBefore();
+    stopCreateAfter();
+    stopPermissionBefore();
     stopTurnBefore();
     stopTurnAfter();
     stopClose();

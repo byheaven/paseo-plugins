@@ -33,6 +33,118 @@ function buildSwitchMessage(params: ProviderSwitchParams, requestId: string): Re
   };
 }
 
+export interface SetAgentModeParams {
+  agentId: string;
+  modeId: string;
+  expectedProvider?: string | null;
+}
+
+export async function setAgentModeInPlace(
+  params: SetAgentModeParams,
+): Promise<{ notice: string | null }> {
+  const { wsUrl, credential } = await resolveLocalDaemonTarget();
+  const requestId = randomUUID();
+  const clientId = `paseo-smart-router-mode-${Date.now().toString(36)}`;
+
+  return await new Promise<{ notice: string | null }>((resolve, reject) => {
+    let settled = false;
+    let sent = false;
+    const ws = new WebSocket(wsUrl);
+
+    const finish = (error?: Error, result?: { notice: string | null }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+      }
+      if (error) reject(error);
+      else resolve(result ?? { notice: null });
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error("Timed out waiting for set_agent_mode_response"));
+    }, SWITCH_TIMEOUT_MS);
+
+    ws.addEventListener("open", () => {
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          clientId,
+          clientType: "cli",
+          protocolVersion: 1,
+          auth: { kind: "localCredential", token: credential },
+          capabilities: {},
+        }),
+      );
+    });
+
+    ws.addEventListener("message", (event) => {
+      let envelope: { type?: unknown; message?: Record<string, unknown> };
+      try {
+        const text = typeof event.data === "string" ? event.data : String(event.data);
+        envelope = JSON.parse(text) as { type?: unknown; message?: Record<string, unknown> };
+      } catch {
+        return;
+      }
+      if (envelope.type !== "session" || !envelope.message || typeof envelope.message !== "object") {
+        return;
+      }
+      const msg = envelope.message;
+      const msgType = typeof msg.type === "string" ? msg.type : "";
+
+      if (!sent && msgType === "status") {
+        const payload = msg.payload as Record<string, unknown> | undefined;
+        if (payload?.status !== "server_info") return;
+        sent = true;
+        ws.send(
+          JSON.stringify({
+            type: "session",
+            message: {
+              type: "set_agent_mode_request",
+              requestId,
+              agentId: params.agentId,
+              modeId: params.modeId,
+              ...(params.expectedProvider ? { expectedProvider: params.expectedProvider } : {}),
+            },
+          }),
+        );
+        return;
+      }
+
+      if (msgType === "set_agent_mode_response") {
+        const payload = msg.payload as
+          | { requestId?: string; accepted?: boolean; error?: string; notice?: string | null }
+          | undefined;
+        if (payload?.requestId !== requestId) return;
+        if (payload.accepted) {
+          finish(undefined, { notice: typeof payload.notice === "string" ? payload.notice : null });
+        } else {
+          finish(new Error(payload.error || "set_agent_mode_request rejected"));
+        }
+        return;
+      }
+
+      if (msgType === "rpc_error") {
+        const payload = msg.payload as Record<string, unknown> | undefined;
+        if (payload?.requestId && payload.requestId !== requestId) return;
+        finish(new Error(decodeRpcErrorMessage(payload, "Daemon RPC error during set_agent_mode")));
+      }
+    });
+
+    ws.addEventListener("error", () => {
+      finish(new Error(`Local daemon WebSocket error (${wsUrl})`));
+    });
+
+    ws.addEventListener("close", (event) => {
+      if (!settled) {
+        finish(new Error(`Local daemon closed socket before set_agent_mode response (${event.code} ${event.reason})`));
+      }
+    });
+  });
+}
+
 export async function switchAgentProviderInPlace(params: ProviderSwitchParams): Promise<void> {
   const { wsUrl, credential } = await resolveLocalDaemonTarget();
   const requestId = randomUUID();

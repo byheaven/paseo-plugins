@@ -4,13 +4,20 @@ import { z } from "zod";
 import { BOT_SWITCH_MESSAGE_PREFIX } from "../shared/auto-resume";
 import { hostHealthSnapshotSchema, type HostHealthSnapshot } from "../shared/cluster";
 import {
+  resolveDirectNativeMode,
+  resolveSafeFailoverMode,
+  resolveUnattendedMode,
+  type ProviderModeEntryLike,
+} from "../shared/mode-mapping";
+import {
   inferBaseFamilyFromId,
   isFamilyDisabled,
   resolveKnownFamilyOrFailClosed,
+  type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import type { SmartRouterConfig } from "../shared/settings";
 import { invokePluginRpc } from "./host-rpc";
-import { switchAgentProviderInPlace } from "./provider-switch";
+import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import { liveDelegation } from "./resume-lifecycle";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
@@ -63,6 +70,7 @@ export function createSwitchAgentProviderTool(deps?: {
   ensureSettingsReady?: () => Promise<boolean>;
   usageCache?: SmartRouterUsageCache;
   fetchRemoteHostHealth?: (serverId: string) => Promise<HostHealthSnapshot | null>;
+  switchProvider?: (params: ProviderSwitchParams) => Promise<void>;
 }): AgentToolDefinition {
   const fetchRemoteHealth =
     deps?.fetchRemoteHostHealth ??
@@ -154,45 +162,140 @@ export function createSwitchAgentProviderTool(deps?: {
           }
         }
       }
-      if (input.expectedJobId) {
-        const remote =
-          targetServerId && targetServerId !== selfServerId
-            ? await paseo.hosts.client(targetServerId)
-            : null;
-        try {
-          if (!(await liveDelegation(remote ?? paseo, input.agentId, input.expectedJobId, Date.now()))) {
+      const isRemoteTarget = Boolean(targetServerId && targetServerId !== selfServerId);
+      const remote =
+        isRemoteTarget && targetServerId
+          ? await paseo.hosts.client(targetServerId).catch((error) => {
+              if (input.expectedJobId) throw error;
+              return null;
+            })
+          : null;
+      try {
+        const targetClient = isRemoteTarget ? remote : paseo;
+
+        if (input.expectedJobId) {
+          if (!targetClient) {
+            throw new Error(`无法连接目标主机「${targetServerId}」以核对配额交办状态。`);
+          }
+          if (!(await liveDelegation(targetClient, input.agentId, input.expectedJobId, Date.now()))) {
             return {
               text: "The quota handoff has ended.",
               structuredContent: { ok: false, skipped: true },
             };
           }
-        } finally {
-          if (remote) await remote.dispose();
         }
-      }
-      await switchAgentProviderInPlace({
-        agentId: input.agentId,
-        provider: input.provider,
-        model: input.model,
-        modeId: input.modeId ?? null,
-        thinkingOptionId: input.thinkingOptionId ?? null,
-        providerOptions: input.providerOptions ?? null,
-        text: input.prompt,
-        messageId,
-        serverId: targetServerId,
-      });
 
-      return {
-        text: `Switched agent ${input.agentId}${targetServerId ? ` on ${targetServerId}` : ""} in-place to ${input.provider}/${input.model} and queued continuation prompt.`,
-        structuredContent: {
-          ok: true,
+        const localProviderMeta: readonly ProviderRuntimeMeta[] =
+          !isRemoteTarget && deps?.usageCache
+            ? await deps.usageCache.getProviderMeta().catch(() => [])
+            : [];
+        let targetProviderModes: readonly ProviderModeEntryLike[] | undefined;
+        if (!isRemoteTarget && deps?.usageCache) {
+          const hostProviders = await deps.usageCache.getHostProviders(paseo).catch(() => null);
+          targetProviderModes = hostProviders?.catalog.find((c) => c.id === input.provider)?.modes;
+        } else if (remote?.providers?.snapshot) {
+          const snap = (await remote.providers.snapshot().catch(() => null)) as {
+            entries?: Array<{ provider?: string; id?: string; modes?: readonly ProviderModeEntryLike[] }>;
+            providers?: Array<{ provider?: string; id?: string; modes?: readonly ProviderModeEntryLike[] }>;
+          } | null;
+          const entries = snap?.entries ?? snap?.providers ?? [];
+          targetProviderModes = entries.find(
+            (e) => (e.provider ?? e.id) === input.provider,
+          )?.modes;
+        }
+
+        let effectiveModeId: string | null = input.modeId?.trim() || null;
+        let mergedProviderOptions: Record<string, unknown> | null = input.providerOptions
+          ? { ...input.providerOptions }
+          : null;
+
+        if (effectiveModeId) {
+          const normalized = resolveDirectNativeMode({
+            requestedModeId: effectiveModeId,
+            providerOptions: mergedProviderOptions,
+            targetProvider: input.provider,
+            providerModes: targetProviderModes,
+            providerMeta: localProviderMeta,
+            isDispatchedOrScheduled: false,
+          });
+          if (normalized.changed) {
+            effectiveModeId = normalized.modeId;
+            if (normalized.extraProviderOptions) {
+              mergedProviderOptions = {
+                ...(mergedProviderOptions ?? {}),
+                ...normalized.extraProviderOptions,
+              };
+            }
+          }
+        } else {
+          // Omitted modeId: preserve & translate the source session's mode across engines so
+          // unattended sessions stay unattended and restrictive sessions never silently escalate.
+          const sourceSnapshot =
+            targetClient && typeof targetClient.agents?.ref === "function"
+              ? (await targetClient.agents.ref(input.agentId).refresh().catch(() => null))?.agent ?? null
+              : null;
+          if (sourceSnapshot) {
+            const sourceModeId =
+              (sourceSnapshot as { currentModeId?: string | null }).currentModeId ?? null;
+            const sourceOptions =
+              (sourceSnapshot as { options?: Record<string, unknown> | null }).options ?? null;
+            const safeMode = resolveSafeFailoverMode({
+              sourceModeId,
+              sourceProvider: sourceSnapshot.provider,
+              sourceProviderOptions: sourceOptions,
+              targetProvider: input.provider,
+              targetProviderModes,
+              providerMeta: localProviderMeta,
+            });
+            if (!safeMode) {
+              throw new Error(
+                `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${sourceModeId ?? "unknown"}」，请显式指定 modeId。`,
+              );
+            }
+            effectiveModeId = safeMode.modeId ?? null;
+            if (safeMode.extraProviderOptions && Object.keys(safeMode.extraProviderOptions).length > 0) {
+              mergedProviderOptions = {
+                ...(mergedProviderOptions ?? {}),
+                ...safeMode.extraProviderOptions,
+              };
+            }
+          } else if (deps?.getConfig?.().policy.nativeUnattendedModeGuard === true) {
+            effectiveModeId =
+              resolveUnattendedMode({
+                targetProvider: input.provider,
+                providerModes: targetProviderModes,
+                providerMeta: localProviderMeta,
+              }) ?? null;
+          }
+        }
+
+        await (deps?.switchProvider ?? switchAgentProviderInPlace)({
           agentId: input.agentId,
-          serverId: targetServerId ?? selfServerId,
           provider: input.provider,
           model: input.model,
+          modeId: effectiveModeId,
+          thinkingOptionId: input.thinkingOptionId ?? null,
+          providerOptions: mergedProviderOptions,
+          text: input.prompt,
           messageId,
-        },
-      };
+          serverId: targetServerId,
+        });
+
+        return {
+          text: `Switched agent ${input.agentId}${targetServerId ? ` on ${targetServerId}` : ""} in-place to ${input.provider}/${input.model} and queued continuation prompt.`,
+          structuredContent: {
+            ok: true,
+            agentId: input.agentId,
+            serverId: targetServerId ?? selfServerId,
+            provider: input.provider,
+            model: input.model,
+            modeId: effectiveModeId,
+            messageId,
+          },
+        };
+      } finally {
+        if (remote) await remote.dispose();
+      }
     },
   });
 }

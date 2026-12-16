@@ -1,6 +1,11 @@
 import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import { resolveNativeModeForProvider } from "../shared/mode-mapping";
+import {
+  hasNativeModeGuardOptOut,
+  isDispatchedOrScheduledSession,
+  isNativeModeGuardExcludedHelper,
+} from "../shared/agent-helpers";
+import { resolveDirectNativeMode, resolveNativeModeForProvider } from "../shared/mode-mapping";
 import {
   buildProviderMetaMap,
   deriveAccountLifecycleState,
@@ -14,6 +19,7 @@ import {
   type RetainedAccountDir,
 } from "../shared/provider-family";
 import {
+  NATIVE_MODE_GUARD_METADATA_KEY,
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   isDraftOverrideEligibleStatus,
@@ -209,7 +215,25 @@ export async function handleAgentCreateBefore(
     const hasAnyEnv =
       Boolean(rawRequestEnv && Object.keys(rawRequestEnv).length > 0) ||
       Boolean(rawLegacyConfigEnv && Object.keys(rawLegacyConfigEnv).length > 0);
-    const needMeta = disabledFamilies.length > 0 || hasAnyEnv;
+    const guardEnabled = config.policy.nativeUnattendedModeGuard === true;
+    const requestWithRuntimeFields = request as typeof request & {
+      background?: boolean;
+      labels?: Record<string, string>;
+    };
+    const guardEligible =
+      guardEnabled &&
+      !isNativeModeGuardExcludedHelper({
+        internal: request.config.internal,
+        background: requestWithRuntimeFields.background,
+        metadata: request.metadata,
+        labels: requestWithRuntimeFields.labels,
+      }) &&
+      !hasNativeModeGuardOptOut({
+        metadata: request.metadata,
+        labels: requestWithRuntimeFields.labels,
+      });
+
+    const needMeta = disabledFamilies.length > 0 || hasAnyEnv || guardEligible;
     const providerMeta = needMeta ? await context.usageCache.getProviderMeta() : [];
 
     if (disabledFamilies.length > 0) {
@@ -231,6 +255,14 @@ export async function handleAgentCreateBefore(
       }
     }
 
+    let modified = false;
+    const nextConfig = { ...request.config } as typeof request.config & {
+      env?: Record<string, string>;
+    };
+    let nextEnv = request.env;
+    let envChanged = false;
+    let nextMetadata = request.metadata;
+
     // Protect direct sessions targeting an isolated custom provider from session-env overrides
     // on BOTH the official SDK `request.env` and any legacy `request.config.env`.
     if (hasAnyEnv) {
@@ -239,29 +271,66 @@ export async function handleAgentCreateBefore(
         const strippedReq = stripIsolationOverrideEnv(rawRequestEnv);
         const strippedCfg = stripIsolationOverrideEnv(rawLegacyConfigEnv);
         if (strippedReq.changed || strippedCfg.changed) {
-          const nextConfig = { ...request.config } as typeof request.config & {
-            env?: Record<string, string>;
-          };
+          modified = true;
           if (strippedCfg.changed) {
             if (strippedCfg.nextEnv) nextConfig.env = strippedCfg.nextEnv;
             else delete nextConfig.env;
           }
-          const nextRequest: AgentCreateResult = {
-            ...request,
-            config: nextConfig,
-          };
           if (strippedReq.changed) {
-            if (strippedReq.nextEnv) {
-              nextRequest.env = strippedReq.nextEnv;
-            } else {
-              nextRequest.env = {};
-            }
+            nextEnv = strippedReq.nextEnv ?? {};
+            envChanged = true;
           }
-          return nextRequest;
         }
       }
     }
-    return undefined;
+
+    if (guardEligible) {
+      const hostProviders = await context.usageCache.getHostProviders(context.paseo).catch(() => null);
+      const targetCatalog = hostProviders?.catalog.find((c) => c.id === request.config.provider);
+      const isDispatched = isDispatchedOrScheduledSession({
+        metadata: request.metadata,
+        labels: requestWithRuntimeFields.labels,
+      });
+      const resolvedDirectMode = resolveDirectNativeMode({
+        requestedModeId: request.config.modeId,
+        providerOptions: request.config.providerOptions,
+        targetProvider: request.config.provider,
+        providerModes: targetCatalog?.modes,
+        providerMeta,
+        isDispatchedOrScheduled: isDispatched,
+      });
+      if (resolvedDirectMode.changed) {
+        modified = true;
+        nextConfig.modeId = resolvedDirectMode.modeId;
+        if (
+          resolvedDirectMode.extraProviderOptions &&
+          Object.keys(resolvedDirectMode.extraProviderOptions).length > 0
+        ) {
+          nextConfig.providerOptions = {
+            ...(nextConfig.providerOptions ?? {}),
+            ...resolvedDirectMode.extraProviderOptions,
+          };
+        }
+        const nowMs = context.now ? context.now() : Date.now();
+        nextMetadata = {
+          ...(request.metadata ?? {}),
+          [NATIVE_MODE_GUARD_METADATA_KEY]: {
+            reason: resolvedDirectMode.reason,
+            fromModeId: request.config.modeId ?? null,
+            toModeId: resolvedDirectMode.modeId,
+            at: new Date(nowMs).toISOString(),
+          } as unknown as JsonValue,
+        };
+      }
+    }
+
+    if (!modified) return undefined;
+    return {
+      ...request,
+      config: nextConfig,
+      ...(envChanged ? { env: nextEnv } : {}),
+      ...(nextMetadata !== request.metadata ? { metadata: nextMetadata } : {}),
+    };
   }
 
   const nowMs = context.now ? context.now() : Date.now();
