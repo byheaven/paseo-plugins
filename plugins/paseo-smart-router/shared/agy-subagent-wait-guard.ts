@@ -8,7 +8,7 @@ export const AGY_SUBAGENT_WAIT_GUARD_MARKER = "[Paseo Subagent Wait Contract]";
 
 export const AGY_SUBAGENT_WAIT_GUARD_PROMPT =
   `${AGY_SUBAGENT_WAIT_GUARD_MARKER} Do NOT call Antigravity's built-in schedule tool in Paseo sessions (neither for subagent waits nor for quota/timed waits): ` +
-  "it holds the ACP turn open and blocks Paseo subagent callbacks and send_agent_prompt messages (and is blocked by Paseo's PreToolUse guard). " +
+  "it holds the ACP turn open and blocks Paseo subagent callbacks and send_agent_prompt messages. " +
   "To wait for a subagent or peer agent reply, simply end your turn with no further tool calls; for timed wakeups, quota resets, or PR waits, use Paseo native create_heartbeat, subscribe_change_request, or Paseo schedules.";
 
 export function shouldStampAgySubagentWaitGuard(input: {

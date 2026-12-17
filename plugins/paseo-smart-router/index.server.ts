@@ -671,7 +671,7 @@ export function createSmartRouterServer(
     if (!ready) {
       throw new Error("本机智能路由配置尚未就绪，暂不允许启动新会话。");
     }
-    return handleAgentCreateBefore(payload, {
+    const result = await handleAgentCreateBefore(payload, {
       paseo,
       getConfig,
       usageCache,
@@ -679,25 +679,34 @@ export function createSmartRouterServer(
       cooldownStore,
       isAgySubagentWaitGuardEnabled,
     });
+    const resolvedProvider = result?.config?.provider ?? payload.request.config.provider;
+    if (
+      isAgySubagentWaitGuardEnabled() &&
+      isAntigravityFamily(resolvedProvider, usageCache.peekProviderMeta())
+    ) {
+      await agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
+    }
+    return result;
   });
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     bindPaseo(paseo);
     nativeModeGuard.onOpenBefore(request);
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
+    await ensureSettingsReady();
     const extras = [switchAgentProviderTool, clusterRoutingTool].filter(
       (tool) => !request.tools.some((existing) => existing.name === tool.name),
     );
     let providerMeta = usageCache.peekProviderMeta();
     if (
       providerMeta.length === 0 &&
-      readAgySubagentWaitGuardStamp(request.metadata) &&
-      !isAntigravityFamily(request.provider)
+      !isAntigravityFamily(request.provider) &&
+      (readAgySubagentWaitGuardStamp(request.metadata) || isAgySubagentWaitGuardEnabled())
     ) {
       providerMeta = await usageCache.getProviderMeta().catch(() => []);
     }
-    if (isAgySubagentWaitGuardEnabled() && isAntigravityFamily(request.provider, providerMeta)) {
-      void agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
+    if (isAntigravityFamily(request.provider, providerMeta)) {
+      await agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
     }
     const nextAppendSystemPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
     if (extras.length === 0 && !nextAppendSystemPrompt) return;
@@ -719,11 +728,7 @@ export function createSmartRouterServer(
     nativeModeGuard.onTurnBefore(agent.id);
     const providerMeta = usageCache.peekProviderMeta();
     const isKnownAgy = isAntigravityFamily(agent.provider, providerMeta);
-    if (
-      isAgySubagentWaitGuardEnabled() &&
-      !isHiddenHelperAgent(agent) &&
-      (isKnownAgy || providerMeta.length === 0)
-    ) {
+    if (!isHiddenHelperAgent(agent) && (isKnownAgy || providerMeta.length === 0)) {
       void agyScheduleHook.ensureSynced({ forceIncludeDefault: isKnownAgy }).catch(() => {});
     }
     await Promise.all([

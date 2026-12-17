@@ -16,7 +16,7 @@ import {
 import { DEFAULT_SMART_ROUTER_CONFIG, parseSmartRouterConfig } from "../shared/settings";
 import {
   AGY_SCHEDULE_HOOK_KEY,
-  AGY_SCHEDULE_SENTINEL_FILENAME,
+  AGY_SCHEDULE_SENTINEL_DIRNAME,
   AgyScheduleHookManager,
   discoverAntigravityGeminiDirs,
 } from "./agy-schedule-hook";
@@ -242,7 +242,7 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     prod.dispose();
   });
 
-  test("Reload race safety: old instance dispose() never removes a newer instance's sentinel", async () => {
+  test("Reload race safety (F2): per-instance markers prevent old instance sync(false) or dispose() from removing a newer instance's marker, and dead-PID orphans are pruned", async () => {
     const home = await makeTempDir("agy-hook-reload-");
     const paseoHome = join(home, ".paseo");
     await mkdir(join(home, ".gemini", "config"), { recursive: true });
@@ -262,21 +262,76 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     await oldInstance.sync({ enabled: true });
     await newInstance.sync({ enabled: true });
 
-    // Old instance shuts down after new instance already took ownership of sentinel
+    // Plant a dead-PID orphan marker (PID 999999 does not exist)
+    const orphanMarker = join(newInstance.getSentinelDir(), "pid-999999-deadbeef.enabled");
+    await writeFile(orphanMarker, "orphan\n");
+
+    const hooksJson = JSON.parse(
+      await readFile(join(home, ".gemini", "config", "hooks.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const { command } = extractInstalledCommand(hooksJson);
+
+    // Old instance toggles OFF AND disposes while new instance is active -> new instance's marker MUST survive!
+    await oldInstance.sync({ enabled: false });
     oldInstance.dispose();
 
-    const sentinelPath = join(
-      paseoHome,
-      "plugin-data",
-      "paseo-smart-router",
-      AGY_SCHEDULE_SENTINEL_FILENAME,
-    );
-    const sentinelContent = await readFile(sentinelPath, "utf8");
-    expect(sentinelContent.trim().length).toBeGreaterThan(0);
+    expect((await readFile(newInstance.getMarkerPath(), "utf8")).trim().length).toBeGreaterThan(0);
+    // Orphan from dead PID was cleaned up too
+    await expect(readFile(orphanMarker, "utf8")).rejects.toThrow();
 
-    // When the owning instance disposes (e.g., plugin disabled/removed), sentinel IS removed
+    // Hook MUST still deny while newInstance is alive
+    const stillDenied = runPreToolHookCommand(
+      command,
+      { hookEventName: "PreToolUse", toolCall: { name: "schedule", args: { DurationSeconds: 60 } } },
+      { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-reload-1" },
+    );
+    expect(JSON.parse(stillDenied.stdout.trim()).decision).toBe("deny");
+
+    // Once newInstance disposes, its marker is removed and hook becomes empty-stdout no-op
     newInstance.dispose();
-    await expect(readFile(sentinelPath, "utf8")).rejects.toThrow();
+    await expect(readFile(newInstance.getMarkerPath(), "utf8")).rejects.toThrow();
+    const afterAllDisposed = runPreToolHookCommand(
+      command,
+      { hookEventName: "PreToolUse", toolCall: { name: "schedule", args: { DurationSeconds: 60 } } },
+      { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-reload-1" },
+    );
+    expect(afterAllDisposed.status).toBe(0);
+    expect(afterAllDisposed.stdout).toBe("");
+  });
+
+  test("Disable cleanup failure (F3) reports error and retries on ensureSynced once directory is writable", async () => {
+    const home = await makeTempDir("agy-hook-disable-retry-");
+    const paseoHome = join(home, ".paseo");
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+
+    const manager = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+    await manager.sync({ enabled: true });
+    const sentinelDir = manager.getSentinelDir();
+    const markerPath = manager.getMarkerPath();
+
+    // Make sentinelDir read-only so unlinking marker fails with EACCES
+    await chmod(sentinelDir, 0o500);
+    try {
+      const failOff = await manager.sync({ enabled: false });
+      expect(failOff.errors.length).toBeGreaterThan(0);
+      expect(manager.getStatus().errors.length).toBeGreaterThan(0);
+      // Marker still exists because unlink failed
+      expect((await readFile(markerPath, "utf8")).trim().length).toBeGreaterThan(0);
+
+      // Restore write permission -> ensureSynced MUST retry pending disable cleanup and clear errors
+      await chmod(sentinelDir, 0o700);
+      await manager.ensureSynced();
+      expect(manager.getStatus().errors).toEqual([]);
+      await expect(readFile(markerPath, "utf8")).rejects.toThrow();
+    } finally {
+      await chmod(sentinelDir, 0o700).catch(() => {});
+      manager.dispose();
+    }
   });
 
   test("Preserves unrelated hooks (e.g. orca-status), preserves file mode, deduplicates symlinked isolated slot config, and syncs separate isolated slots", async () => {
@@ -494,17 +549,18 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     // Must NOT register agent.permission.before when nativeUnattendedModeGuard is false
     expect(hooks.get("agent.permission.before")?.length ?? 0).toBe(0);
 
-    // Root PreToolUse hook + sentinel MUST be installed automatically on startup
+    // Root PreToolUse hook + per-instance marker MUST be installed automatically on startup
     const hooksPath = join(home, ".gemini", "config", "hooks.json");
-    const sentinelPath = join(
+    const sentinelDir = join(
       paseoHome,
       "plugin-data",
       "paseo-smart-router",
-      AGY_SCHEDULE_SENTINEL_FILENAME,
+      AGY_SCHEDULE_SENTINEL_DIRNAME,
     );
+    const { readdir } = await import("node:fs/promises");
     const hooksJson = JSON.parse(await readFile(hooksPath, "utf8")) as Record<string, unknown>;
     expect(hooksJson[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
-    expect((await readFile(sentinelPath, "utf8")).trim().length).toBeGreaterThan(0);
+    expect((await readdir(sentinelDir)).filter((f) => f.endsWith(".enabled")).length).toBe(1);
 
     // Layer 1: new AGY session stamped; pre-existing legacy session gets NO appendSystemPrompt
     const createBefore = hooks.get("agent.create.before")?.[0]!;
@@ -542,7 +598,9 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     )) as { appendSystemPrompt?: string[] } | undefined;
     expect(openedLegacy).toBeUndefined();
 
-    // Stamped session gets updated Option 1A prompt mentioning create_heartbeat & subscribe_change_request
+    // F4: Even if hooks.json is wiped externally right before open.before, open.before AWAITS sync
+    // synchronously before returning (no fire-and-forget race window!).
+    await writeFile(hooksPath, "{}\n");
     const openedStamped = (await openBefore(
       {
         request: {
@@ -563,14 +621,19 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     expect(openedStamped?.appendSystemPrompt?.[0]).toContain(AGY_SUBAGENT_WAIT_GUARD_MARKER);
     expect(openedStamped?.appendSystemPrompt?.[0]).toContain("create_heartbeat");
     expect(openedStamped?.appendSystemPrompt?.[0]).toContain("subscribe_change_request");
+    const healedImmediately = JSON.parse(await readFile(hooksPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(healedImmediately[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
 
-    // Toggling policy OFF removes sentinel immediately
+    // Toggling policy OFF removes marker immediately
     settingsListener?.({
       status: "ready",
       values: parseSmartRouterConfig({ policy: { antigravitySubagentWaitGuard: false } }),
     });
     await new Promise((r) => setTimeout(r, 30));
-    await expect(readFile(sentinelPath, "utf8")).rejects.toThrow();
+    expect((await readdir(sentinelDir)).filter((f) => f.endsWith(".enabled")).length).toBe(0);
 
     // Toggling policy ON again + external hooks.json wipe -> agent.turn.before heals hooks.json
     settingsListener?.({

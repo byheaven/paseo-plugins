@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync, unlinkSync } from "node:fs";
-import { chmod, lstat, mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { unlinkSync } from "node:fs";
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { inferBaseFamilyFromId, isAntigravityFamily } from "../shared/provider-family";
@@ -14,7 +14,9 @@ import {
 import { resolvePaseoHome } from "./paths";
 
 export const AGY_SCHEDULE_HOOK_KEY = "paseo-smart-router-ban-schedule";
-export const AGY_SCHEDULE_SENTINEL_FILENAME = "agy-ban-schedule.enabled";
+export const AGY_SCHEDULE_SENTINEL_DIRNAME = "agy-ban-schedule.d";
+const MARKER_SUFFIX = ".enabled";
+const MARKER_PID_RE = /^pid-(\d+)-[0-9a-f]+\.enabled$/;
 
 export const AGY_SCHEDULE_HOOK_REASON =
   "Antigravity built-in schedule is disabled in Paseo sessions because it holds the ACP turn open and blocks incoming subagent callbacks and send_agent_prompt messages. End your turn to wait for subagents or peer replies, or use Paseo native create_heartbeat, subscribe_change_request, or Paseo schedules for timed or external waits.";
@@ -27,12 +29,14 @@ const DENY_PAYLOAD_JSON = JSON.stringify({
 // Pure POSIX sh command executed by Antigravity CLI via `sh -c`:
 // - Drains stdin so the parent never sees SIGPIPE.
 // - Emits empty stdout + exit 0 (true no-op, never `decision: "allow"`) when PASEO_AGENT_ID is
-//   unset (non-Paseo CLI/IDE sessions) or when the Paseo host's sentinel file is absent.
+//   unset (non-Paseo CLI/IDE sessions) or when no per-instance marker exists under this host's
+//   `agy-ban-schedule.d/` directory.
 // - Resolves PASEO_HOME with ${HOME}/.paseo fallback to stay aligned with `resolvePaseoHome()`.
 export const AGY_SCHEDULE_HOOK_COMMAND =
   `cat >/dev/null; h="\${PASEO_HOME:-\${HOME:+\${HOME}/.paseo}}"; ` +
-  `if [ -n "\${PASEO_AGENT_ID:-}" ] && [ -n "$h" ] && [ -f "$h/plugin-data/paseo-smart-router/${AGY_SCHEDULE_SENTINEL_FILENAME}" ]; then ` +
-  `printf '%s\\n' '${DENY_PAYLOAD_JSON}'; fi`;
+  `if [ -n "\${PASEO_AGENT_ID:-}" ] && [ -n "$h" ]; then ` +
+  `for f in "$h/plugin-data/paseo-smart-router/${AGY_SCHEDULE_SENTINEL_DIRNAME}/"*${MARKER_SUFFIX}; do ` +
+  `if [ -f "$f" ]; then printf '%s\\n' '${DENY_PAYLOAD_JSON}'; break; fi; done; fi`;
 
 export const AGY_SCHEDULE_HOOK_ENTRY = {
   PreToolUse: [
@@ -106,6 +110,17 @@ function isConfinedWithin(realRoot: string, realCandidate: string): boolean {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === "EPERM";
+  }
 }
 
 export async function discoverAntigravityGeminiDirs(options?: {
@@ -188,27 +203,28 @@ interface CachedHookStat {
 
 /**
  * Manages the host-scoped Antigravity `PreToolUse` schedule ban hook across default `~/.gemini`
- * and any isolated custom Antigravity `--gemini-dir` roots.
+ * and any isolated custom Antigravity `--gemini-dir` roots on macOS/Linux.
  *
  * - Installs a single namespaced key (`paseo-smart-router-ban-schedule`) in `<gemini-dir>/config/hooks.json`
- *   gated by `<PASEO_HOME>/plugin-data/paseo-smart-router/agy-ban-schedule.enabled` and `PASEO_AGENT_ID`.
- * - Hot-reloads immediately on both newly created and already-running standing Antigravity ACP sessions
- *   without reopening or restarting sessions.
- * - Multi-daemon safe: toggling OFF or disposing only removes this daemon's own sentinel file (and on
- *   `dispose()`, only when the sentinel matches this instance's ownership token) without deleting the
- *   shared hook key from `hooks.json`.
+ *   gated by per-instance marker files under `<PASEO_HOME>/plugin-data/paseo-smart-router/agy-ban-schedule.d/`
+ *   and `PASEO_AGENT_ID`.
+ * - Per-instance marker files eliminate single-file read-then-unlink TOCTOU races across overlapping
+ *   plugin reload instances: `dispose()` removes only this instance's own marker file.
+ * - Multi-daemon safe: toggling OFF or disposing only touches markers inside this daemon's own
+ *   `<PASEO_HOME>` without deleting the shared hook key from `hooks.json`.
  */
 export class AgyScheduleHookManager {
   private readonly paseoHome: string;
   private readonly home: string;
   private readonly platform: NodeJS.Platform;
   private readonly logger: Pick<Console, "warn" | "log">;
-  private readonly instanceToken: string;
+  private readonly markerFilename: string;
   private syncChain: Promise<void> = Promise.resolve();
   private cachedHookStats = new Map<string, CachedHookStat>();
   private cachedConfigStat: CachedHookStat | null = null;
   private desiredEnabled = false;
   private desiredEpoch = 0;
+  private pendingDisableCleanup = false;
   private lastSyncedPaths: string[] = [];
   private lastErrors: string[] = [];
   private win32Warned = false;
@@ -224,16 +240,15 @@ export class AgyScheduleHookManager {
     this.paseoHome = resolve(options?.paseoHome ?? resolvePaseoHome());
     this.platform = options?.platform ?? process.platform;
     this.logger = options?.logger ?? console;
-    this.instanceToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
+    this.markerFilename = `pid-${process.pid}-${randomBytes(8).toString("hex")}${MARKER_SUFFIX}`;
   }
 
-  getSentinelPath(): string {
-    return join(
-      this.paseoHome,
-      "plugin-data",
-      "paseo-smart-router",
-      AGY_SCHEDULE_SENTINEL_FILENAME,
-    );
+  getSentinelDir(): string {
+    return join(this.paseoHome, "plugin-data", "paseo-smart-router", AGY_SCHEDULE_SENTINEL_DIRNAME);
+  }
+
+  getMarkerPath(): string {
+    return join(this.getSentinelDir(), this.markerFilename);
   }
 
   getStatus(): AgyScheduleHookStatus {
@@ -257,8 +272,7 @@ export class AgyScheduleHookManager {
     const configDir = join(geminiDir, "config");
     const uid = typeof process.getuid === "function" ? process.getuid() : null;
 
-    // Verify existing path (allowing `<slot>/.gemini/config` symlinked to `~/.gemini/config`)
-    // or create `<gemini-dir>/config` safely without crossing symlinks outside `realHome`.
+    // Allow `<slot>/.gemini/config` symlinked to `~/.gemini/config` while confining real path to `$HOME`.
     try {
       const realConfig = await realpath(configDir);
       if (!isConfinedWithin(realHome, realConfig)) {
@@ -277,7 +291,6 @@ export class AgyScheduleHookManager {
       if (code !== "ENOENT") throw err;
     }
 
-    // Create missing parent chain safely within realHome.
     const rel = relative(this.home, configDir);
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
       throw new Error(`config directory escapes user home: ${configDir}`);
@@ -375,15 +388,84 @@ export class AgyScheduleHookManager {
     }
   }
 
-  private async removeOwnedSentinelAsync(): Promise<void> {
-    const sentinelPath = this.getSentinelPath();
+  /** Prune stale markers left behind by SIGKILL-terminated earlier processes on this host. */
+  private async pruneDeadProcessMarkers(): Promise<void> {
+    const dir = this.getSentinelDir();
+    let entries: string[];
     try {
-      const content = await readFile(sentinelPath, "utf8");
-      if (content.trim() === this.instanceToken) {
-        await rm(sentinelPath, { force: true });
-      }
+      entries = await readdir(dir);
     } catch {
-      // Missing or unreadable sentinel: nothing to remove.
+      return;
+    }
+    for (const name of entries) {
+      if (name === this.markerFilename) continue;
+      const match = MARKER_PID_RE.exec(name);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      if (pid === process.pid || isProcessAlive(pid)) continue;
+      await rm(join(dir, name), { force: true }).catch(() => {});
+    }
+  }
+
+  /**
+   * Remove this host's active markers when the host policy is explicitly toggled OFF.
+   * Reports any non-ENOENT removal failure and keeps `pendingDisableCleanup = true` for retry.
+   */
+  private async clearHostMarkersForDisable(): Promise<string[]> {
+    const dir = this.getSentinelDir();
+    const errors: string[] = [];
+
+    // Always attempt to remove our own marker first.
+    try {
+      await rm(this.getMarkerPath());
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    // Clear any stale markers from dead processes in this host's sentinel directory;
+    // leave any live sibling reload instance's marker untouched unless it's our own.
+    try {
+      const entries = await readdir(dir);
+      for (const name of entries) {
+        if (!name.endsWith(MARKER_SUFFIX) || name === this.markerFilename) continue;
+        const match = MARKER_PID_RE.exec(name);
+        if (match) {
+          const pid = Number(match[1]);
+          if (pid === process.pid || isProcessAlive(pid)) continue;
+        }
+        try {
+          await rm(join(dir, name));
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ENOENT") {
+            errors.push(err instanceof Error ? err.message : String(err));
+          }
+        }
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    return errors;
+  }
+
+  private async removeOwnMarkerAsync(): Promise<void> {
+    try {
+      await rm(this.getMarkerPath());
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        this.logger.warn(
+          "[smart-router:agy-schedule-hook] failed to remove instance marker:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
     }
   }
 
@@ -417,6 +499,7 @@ export class AgyScheduleHookManager {
       if (this.platform === "win32") {
         this.lastSyncedPaths = [];
         this.lastErrors = [];
+        this.pendingDisableCleanup = false;
         if (options.enabled && !this.win32Warned) {
           this.win32Warned = true;
           this.logger.log(
@@ -426,28 +509,39 @@ export class AgyScheduleHookManager {
         return { syncedPaths: [], errors: [] };
       }
 
-      const sentinelPath = this.getSentinelPath();
       if (!options.enabled) {
         this.lastSyncedPaths = [];
-        this.lastErrors = [];
         this.cachedHookStats.clear();
         this.cachedConfigStat = null;
-        await rm(sentinelPath, { force: true }).catch(() => {});
-        return { syncedPaths: [], errors: [] };
+        const errors = await this.clearHostMarkersForDisable();
+        this.pendingDisableCleanup = errors.length > 0;
+        this.lastErrors = errors;
+        for (const msg of errors) {
+          this.logger.warn("[smart-router:agy-schedule-hook] failed to clear marker on disable:", msg);
+        }
+        return { syncedPaths: [], errors };
       }
 
+      this.pendingDisableCleanup = false;
+      const markerPath = this.getMarkerPath();
       try {
-        await writeFileAtomicExclusive(sentinelPath, `${this.instanceToken}\n`, 0o600);
+        await writeFileAtomicExclusive(markerPath, `${this.markerFilename}\n`, 0o600);
       } catch (err) {
         if (this.disposed || this.desiredEpoch !== options.expectedEpoch) {
           return { syncedPaths: [], errors: [] };
         }
-        throw err;
+        const message = err instanceof Error ? err.message : String(err);
+        this.lastErrors = [message];
+        this.logger.warn("[smart-router:agy-schedule-hook] failed to write marker:", message);
+        return { syncedPaths: [], errors: [message] };
       }
+
       if (this.disposed || this.desiredEpoch !== options.expectedEpoch) {
-        await this.removeOwnedSentinelAsync();
+        await this.removeOwnMarkerAsync();
         return { syncedPaths: [], errors: [] };
       }
+
+      await this.pruneDeadProcessMarkers();
 
       const realHome = await realpath(this.home).catch(() => this.home);
       const configStat = await stat(join(this.paseoHome, "config.json")).catch(() => null);
@@ -482,7 +576,7 @@ export class AgyScheduleHookManager {
 
       if (this.disposed || this.desiredEpoch !== options.expectedEpoch) {
         if (!this.desiredEnabled || this.disposed) {
-          await this.removeOwnedSentinelAsync();
+          await this.removeOwnMarkerAsync();
         }
         return { syncedPaths: [], errors: [] };
       }
@@ -497,23 +591,23 @@ export class AgyScheduleHookManager {
   }
 
   /**
-   * Cheap self-healing check triggered on Antigravity session open/turn events.
-   * Skips JSON parsing and writes when both our host sentinel and all cached hooks.json files
-   * remain unchanged. Bound to `desiredEpoch` so an in-flight check can never resurrect the
-   * sentinel after a concurrent toggle OFF or `dispose()`.
+   * Cheap self-healing check awaited on Antigravity session create/open and triggered on turns.
+   * Also retries any previously failed disable marker cleanup so OFF never silently sticks ON.
    */
   async ensureSynced(options?: { readonly forceIncludeDefault?: boolean }): Promise<void> {
-    if (this.disposed || !this.desiredEnabled || this.platform === "win32") return;
+    if (this.disposed || this.platform === "win32") return;
     const opEpoch = this.desiredEpoch;
+
+    if (!this.desiredEnabled) {
+      if (this.pendingDisableCleanup) {
+        await this.executeSync({ enabled: false, expectedEpoch: opEpoch });
+      }
+      return;
+    }
 
     const needsSync = async (): Promise<boolean> => {
       if (this.disposed || !this.desiredEnabled || this.desiredEpoch !== opEpoch) return false;
-      try {
-        const sentinelContent = await readFile(this.getSentinelPath(), "utf8");
-        if (sentinelContent.trim() !== this.instanceToken) return true;
-      } catch {
-        return true;
-      }
+      if (!(await fileExists(this.getMarkerPath()))) return true;
 
       const curConfig = await stat(join(this.paseoHome, "config.json")).catch(() => null);
       if (
@@ -552,9 +646,8 @@ export class AgyScheduleHookManager {
   }
 
   /**
-   * Synchronous cleanup so disabling or removing the plugin immediately removes THIS instance's
-   * sentinel before the plugin subprocess exits, without racing a newly started replacement instance
-   * or deleting the shared `hooks.json` key used by any other Paseo daemon on the same machine.
+   * Synchronous teardown removing strictly this instance's own marker file (zero TOCTOU race
+   * with overlapping reload instances and zero mutation of shared `hooks.json`).
    */
   dispose(): void {
     this.disposed = true;
@@ -562,14 +655,16 @@ export class AgyScheduleHookManager {
     this.desiredEpoch += 1;
     this.cachedHookStats.clear();
     this.cachedConfigStat = null;
-    const sentinelPath = this.getSentinelPath();
     try {
-      const content = readFileSync(sentinelPath, "utf8");
-      if (content.trim() === this.instanceToken) {
-        unlinkSync(sentinelPath);
+      unlinkSync(this.getMarkerPath());
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        this.logger.warn(
+          "[smart-router:agy-schedule-hook] failed to unlink instance marker on dispose:",
+          err instanceof Error ? err.message : String(err),
+        );
       }
-    } catch {
-      // Already absent or unreadable.
     }
   }
 }
