@@ -1,0 +1,751 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import { createSmartRouterServer } from "../index.server";
+import {
+  AGY_SUBAGENT_WAIT_GUARD_MARKER,
+  AGY_SUBAGENT_WAIT_GUARD_PROMPT,
+} from "../shared/agy-subagent-wait-guard";
+import {
+  AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY,
+  readAgySubagentWaitGuardStamp,
+} from "../shared/route-metadata";
+import { DEFAULT_SMART_ROUTER_CONFIG, parseSmartRouterConfig } from "../shared/settings";
+import {
+  AGY_SCHEDULE_HOOK_KEY,
+  AGY_SCHEDULE_SENTINEL_DIRNAME,
+  AgyScheduleHookManager,
+  discoverAntigravityGeminiDirs,
+} from "./agy-schedule-hook";
+
+type Paseo = PluginHandlerContext["paseo"];
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+function runPreToolHookCommand(
+  command: string,
+  stdinPayload: Record<string, unknown>,
+  envOverrides: Record<string, string | undefined>,
+): { status: number | null; stdout: string; stderr: string } {
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+  };
+  for (const [k, v] of Object.entries(envOverrides)) {
+    if (v !== undefined) env[k] = v;
+  }
+  const res = spawnSync("/bin/sh", ["-c", command], {
+    input: JSON.stringify(stdinPayload),
+    env,
+    encoding: "utf8",
+  });
+  return {
+    status: res.status,
+    stdout: res.stdout ?? "",
+    stderr: res.stderr ?? "",
+  };
+}
+
+function extractInstalledCommand(hooksJson: Record<string, unknown>): {
+  matcher: string;
+  command: string;
+} {
+  const entry = hooksJson[AGY_SCHEDULE_HOOK_KEY] as {
+    PreToolUse?: Array<{ matcher?: string; hooks?: Array<{ command?: string }> }>;
+  };
+  const group = entry?.PreToolUse?.[0];
+  const hook = group?.hooks?.[0];
+  if (!group?.matcher || !hook?.command) {
+    throw new Error(`Missing ${AGY_SCHEDULE_HOOK_KEY} PreToolUse hook in hooks.json`);
+  }
+  return { matcher: group.matcher, command: hook.command };
+}
+
+describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", () => {
+  test("Escape 1 & 2: blocks schedule (TimerCondition=never, any, omitted, CronExpression/IsDaemon) even on pre-existing standing sessions with NO creation stamp", async () => {
+    const home = await makeTempDir("agy-hook-home-");
+    const paseoHome = join(home, ".paseo");
+    const geminiConfigDir = join(home, ".gemini", "config");
+    await mkdir(geminiConfigDir, { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+    await writeFile(join(paseoHome, "config.json"), JSON.stringify({ agents: { providers: {} } }));
+
+    const manager = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+
+    await manager.sync({ enabled: true });
+
+    const hooksRaw = await readFile(join(geminiConfigDir, "hooks.json"), "utf8");
+    const hooksJson = JSON.parse(hooksRaw) as Record<string, unknown>;
+    const { matcher, command } = extractInstalledCommand(hooksJson);
+
+    // Anchored matcher matches ONLY built-in `schedule`, never run_command or Paseo MCP tools.
+    const matcherRe = new RegExp(matcher);
+    expect(matcherRe.test("schedule")).toBe(true);
+    expect(matcherRe.test("run_command")).toBe(false);
+    expect(matcherRe.test("paseo.send_agent_prompt")).toBe(false);
+    expect(matcherRe.test("paseo.create_heartbeat")).toBe(false);
+    expect(matcherRe.test("paseo.subscribe_change_request")).toBe(false);
+    expect(matcherRe.test("paseo.schedule_list")).toBe(false);
+    expect(matcherRe.test("read_file")).toBe(false);
+
+    // Simulate pre-existing standing Bot session (no metadata stamp, only Paseo's native PASEO_AGENT_ID + PASEO_HOME)
+    const schedulePayloads = [
+      { DurationSeconds: 4320, Prompt: "quota reset", TimerCondition: "never" },
+      { DurationSeconds: 180, Prompt: "wait child", TimerCondition: "any" },
+      { DurationSeconds: 60, Prompt: "wait omitted condition" },
+      { CronExpression: "*/5 * * * *", Prompt: "poll", IsDaemon: true },
+      { CronExpression: "0 10 * * *", Prompt: "single cron workaround", MaxIterations: 1 },
+    ];
+
+    for (const args of schedulePayloads) {
+      const res = runPreToolHookCommand(
+        command,
+        {
+          hookEventName: "PreToolUse",
+          toolCall: { id: "call-1", name: "schedule", args },
+        },
+        {
+          HOME: home,
+          PASEO_HOME: paseoHome,
+          PASEO_AGENT_ID: "11111111-2222-4333-8444-555555555555",
+        },
+      );
+      expect(res.status).toBe(0);
+      const parsed = JSON.parse(res.stdout.trim()) as { decision?: string; reason?: string };
+      expect(parsed.decision).toBe("deny");
+      expect(parsed.reason).toContain("schedule");
+      expect(parsed.reason).toContain("create_heartbeat");
+      expect(parsed.reason).toContain("subscribe_change_request");
+    }
+
+    manager.dispose();
+  });
+
+  test("Non-Paseo agy sessions (PASEO_AGENT_ID unset) receive empty stdout no-op (never decision=allow)", async () => {
+    const home = await makeTempDir("agy-hook-nonpaseo-");
+    const paseoHome = join(home, ".paseo");
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+
+    const manager = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+    await manager.sync({ enabled: true });
+
+    const hooksJson = JSON.parse(
+      await readFile(join(home, ".gemini", "config", "hooks.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const { command } = extractInstalledCommand(hooksJson);
+
+    const res = runPreToolHookCommand(
+      command,
+      {
+        hookEventName: "PreToolUse",
+        toolCall: { id: "call-2", name: "schedule", args: { DurationSeconds: 60, Prompt: "ok" } },
+      },
+      {
+        HOME: home,
+        PASEO_HOME: paseoHome,
+        PASEO_AGENT_ID: undefined,
+      },
+    );
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe("");
+
+    manager.dispose();
+  });
+
+  test("Multi-daemon isolation: toggling OFF or disposing QA daemon never breaks production daemon sharing ~/.gemini/config/hooks.json", async () => {
+    const home = await makeTempDir("agy-hook-multidaemon-");
+    const prodPaseoHome = join(home, ".paseo");
+    const qaPaseoHome = join(home, "qa paseo home with spaces");
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await mkdir(prodPaseoHome, { recursive: true });
+    await mkdir(qaPaseoHome, { recursive: true });
+
+    const prod = new AgyScheduleHookManager({
+      paseoHome: prodPaseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+    const qa = new AgyScheduleHookManager({
+      paseoHome: qaPaseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+
+    await prod.sync({ enabled: true });
+    await qa.sync({ enabled: true });
+
+    const hooksPath = join(home, ".gemini", "config", "hooks.json");
+    const { command } = extractInstalledCommand(
+      JSON.parse(await readFile(hooksPath, "utf8")) as Record<string, unknown>,
+    );
+
+    // Both daemons deny (including QA path containing spaces!)
+    const qaWhileOn = runPreToolHookCommand(
+      command,
+      { hookEventName: "PreToolUse", toolCall: { name: "schedule", args: { DurationSeconds: 60 } } },
+      { HOME: home, PASEO_HOME: qaPaseoHome, PASEO_AGENT_ID: "qa-agent-1" },
+    );
+    expect(JSON.parse(qaWhileOn.stdout.trim()).decision).toBe("deny");
+
+    // QA toggles OFF and disposes -> QA becomes no-op, hooks.json stays intact, PROD still denies!
+    await qa.sync({ enabled: false });
+    qa.dispose();
+
+    const qaAfterOff = runPreToolHookCommand(
+      command,
+      { hookEventName: "PreToolUse", toolCall: { name: "schedule", args: { DurationSeconds: 60 } } },
+      { HOME: home, PASEO_HOME: qaPaseoHome, PASEO_AGENT_ID: "qa-agent-1" },
+    );
+    expect(qaAfterOff.status).toBe(0);
+    expect(qaAfterOff.stdout).toBe("");
+
+    const prodStillOn = runPreToolHookCommand(
+      command,
+      { hookEventName: "PreToolUse", toolCall: { name: "schedule", args: { DurationSeconds: 60 } } },
+      { HOME: home, PASEO_HOME: prodPaseoHome, PASEO_AGENT_ID: "prod-agent-1" },
+    );
+    expect(JSON.parse(prodStillOn.stdout.trim()).decision).toBe("deny");
+
+    // Legacy older Paseo without PASEO_HOME set falls back to ${HOME}/.paseo
+    const legacyProdFallback = runPreToolHookCommand(
+      command,
+      { hookEventName: "PreToolUse", toolCall: { name: "schedule", args: { DurationSeconds: 60 } } },
+      { HOME: home, PASEO_HOME: undefined, PASEO_AGENT_ID: "legacy-agent-1" },
+    );
+    expect(JSON.parse(legacyProdFallback.stdout.trim()).decision).toBe("deny");
+
+    prod.dispose();
+  });
+
+  test("Reload race safety (F2): per-instance markers prevent old instance sync(false) or dispose() from removing a newer instance's marker, and dead-PID orphans are pruned", async () => {
+    const home = await makeTempDir("agy-hook-reload-");
+    const paseoHome = join(home, ".paseo");
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+
+    const oldInstance = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+    const newInstance = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+
+    await oldInstance.sync({ enabled: true });
+    await newInstance.sync({ enabled: true });
+
+    // Plant a dead-PID orphan marker (PID 999999 does not exist)
+    const orphanMarker = join(newInstance.getSentinelDir(), "pid-999999-deadbeef.enabled");
+    await writeFile(orphanMarker, "orphan\n");
+
+    const hooksJson = JSON.parse(
+      await readFile(join(home, ".gemini", "config", "hooks.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const { command } = extractInstalledCommand(hooksJson);
+
+    // Old instance toggles OFF AND disposes while new instance is active -> new instance's marker MUST survive!
+    await oldInstance.sync({ enabled: false });
+    oldInstance.dispose();
+
+    expect((await readFile(newInstance.getMarkerPath(), "utf8")).trim().length).toBeGreaterThan(0);
+    // Orphan from dead PID was cleaned up too
+    await expect(readFile(orphanMarker, "utf8")).rejects.toThrow();
+
+    // Hook MUST still deny while newInstance is alive
+    const stillDenied = runPreToolHookCommand(
+      command,
+      { hookEventName: "PreToolUse", toolCall: { name: "schedule", args: { DurationSeconds: 60 } } },
+      { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-reload-1" },
+    );
+    expect(JSON.parse(stillDenied.stdout.trim()).decision).toBe("deny");
+
+    // Once newInstance disposes, its marker is removed and hook becomes empty-stdout no-op
+    newInstance.dispose();
+    await expect(readFile(newInstance.getMarkerPath(), "utf8")).rejects.toThrow();
+    const afterAllDisposed = runPreToolHookCommand(
+      command,
+      { hookEventName: "PreToolUse", toolCall: { name: "schedule", args: { DurationSeconds: 60 } } },
+      { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-reload-1" },
+    );
+    expect(afterAllDisposed.status).toBe(0);
+    expect(afterAllDisposed.stdout).toBe("");
+  });
+
+  test("Disable cleanup failure (F3) reports error and retries on ensureSynced once directory is writable", async () => {
+    const home = await makeTempDir("agy-hook-disable-retry-");
+    const paseoHome = join(home, ".paseo");
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+
+    const manager = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+    await manager.sync({ enabled: true });
+    const sentinelDir = manager.getSentinelDir();
+    const markerPath = manager.getMarkerPath();
+
+    // Make sentinelDir read-only so unlinking marker fails with EACCES
+    await chmod(sentinelDir, 0o500);
+    try {
+      const failOff = await manager.sync({ enabled: false });
+      expect(failOff.errors.length).toBeGreaterThan(0);
+      expect(manager.getStatus().errors.length).toBeGreaterThan(0);
+      // Marker still exists because unlink failed
+      expect((await readFile(markerPath, "utf8")).trim().length).toBeGreaterThan(0);
+
+      // Restore write permission -> ensureSynced MUST retry pending disable cleanup and clear errors
+      await chmod(sentinelDir, 0o700);
+      await manager.ensureSynced();
+      expect(manager.getStatus().errors).toEqual([]);
+      await expect(readFile(markerPath, "utf8")).rejects.toThrow();
+    } finally {
+      await chmod(sentinelDir, 0o700).catch(() => {});
+      manager.dispose();
+    }
+  });
+
+  test("Preserves unrelated hooks (e.g. orca-status), preserves file mode, deduplicates symlinked isolated slot config, and syncs separate isolated slots", async () => {
+    const home = await makeTempDir("agy-hook-slots-");
+    const paseoHome = join(home, ".paseo");
+    const defaultGeminiConfig = join(home, ".gemini", "config");
+    const sharedSlotGemini = join(home, ".ai-accounts", "antigravity", "shared-slot", ".gemini");
+    const independentSlotGemini = join(home, ".ai-accounts", "antigravity", "solo-slot", ".gemini");
+    await mkdir(defaultGeminiConfig, { recursive: true });
+    await mkdir(sharedSlotGemini, { recursive: true });
+    await mkdir(join(independentSlotGemini, "config"), { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+
+    // Simulate prepareIsolatedAntigravityHome symlinking slot/.gemini/config -> ~/.gemini/config
+    await symlink(defaultGeminiConfig, join(sharedSlotGemini, "config"));
+
+    const defaultHooksPath = join(defaultGeminiConfig, "hooks.json");
+    const existingHooks = {
+      "orca-status": {
+        PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "cat >/dev/null" }] }],
+      },
+    };
+    await writeFile(defaultHooksPath, JSON.stringify(existingHooks, null, 2));
+    await chmod(defaultHooksPath, 0o644);
+
+    await writeFile(
+      join(paseoHome, "config.json"),
+      JSON.stringify({
+        agents: {
+          providers: {
+            "better-paseo-antigravity-shared": {
+              extends: "better-paseo-antigravity",
+              command: ["agy", "acp", "--gemini-dir", sharedSlotGemini],
+            },
+            "better-paseo-antigravity-solo": {
+              extends: "better-paseo-antigravity",
+              command: `agy acp --gemini_dir=${independentSlotGemini}`,
+            },
+          },
+        },
+      }),
+    );
+
+    const discovered = await discoverAntigravityGeminiDirs({
+      paseoHome,
+      homeOverride: home,
+    });
+    expect(discovered).toContain(join(home, ".gemini"));
+    expect(discovered).toContain(sharedSlotGemini);
+    expect(discovered).toContain(independentSlotGemini);
+
+    const manager = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+    const result = await manager.sync({ enabled: true });
+    expect(result.errors).toEqual([]);
+    // Shared slot deduplicated with default ~/.gemini/config/hooks.json -> only 2 real targets!
+    expect(result.syncedPaths.length).toBe(2);
+
+    const updatedDefault = JSON.parse(await readFile(defaultHooksPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(updatedDefault["orca-status"]).toEqual(existingHooks["orca-status"]);
+    expect(updatedDefault[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+    expect((await stat(defaultHooksPath)).mode & 0o777).toBe(0o644);
+
+    const updatedSolo = JSON.parse(
+      await readFile(join(independentSlotGemini, "config", "hooks.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(updatedSolo[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+
+    // Self-healing: if hooks.json is overwritten externally, ensureSynced restores our key
+    await writeFile(defaultHooksPath, JSON.stringify({ "user-new-hook": { Stop: [] } }, null, 2));
+    await manager.ensureSynced({ forceIncludeDefault: true });
+    const healed = JSON.parse(await readFile(defaultHooksPath, "utf8")) as Record<string, unknown>;
+    expect(healed["user-new-hook"]).toEqual({ Stop: [] });
+    expect(healed[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+
+    manager.dispose();
+  });
+
+  test("Fails closed on malformed JSON, symlinked hooks.json, and symlinked config escaping homedir", async () => {
+    const home = await makeTempDir("agy-hook-safety-");
+    const outsideDir = await makeTempDir("agy-hook-outside-");
+    const paseoHome = join(home, ".paseo");
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+
+    // 1. Malformed JSON must NOT be overwritten
+    const hooksPath = join(home, ".gemini", "config", "hooks.json");
+    const brokenText = "{ broken json";
+    await writeFile(hooksPath, brokenText);
+
+    const manager = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+    const res1 = await manager.sync({ enabled: true });
+    expect(res1.errors.length).toBeGreaterThan(0);
+    expect(await readFile(hooksPath, "utf8")).toBe(brokenText);
+
+    // 2. Symlinked hooks.json file must be rejected
+    await rm(hooksPath);
+    const outsideTarget = join(outsideDir, "outside-hooks.json");
+    await writeFile(outsideTarget, "{}");
+    await symlink(outsideTarget, hooksPath);
+    const res2 = await manager.sync({ enabled: true });
+    expect(res2.errors.length).toBeGreaterThan(0);
+    expect(await readFile(outsideTarget, "utf8")).toBe("{}");
+
+    // 3. Symlinked config directory escaping homedir must be rejected
+    await rm(join(home, ".gemini", "config"), { recursive: true, force: true });
+    await symlink(outsideDir, join(home, ".gemini", "config"));
+    const res3 = await manager.sync({ enabled: true });
+    expect(res3.errors.length).toBeGreaterThan(0);
+    expect(await readFile(outsideTarget, "utf8")).toBe("{}");
+
+    manager.dispose();
+  });
+
+  test("Skips writing hooks.json on win32 and when host has neither ~/.gemini nor Antigravity providers", async () => {
+    const home = await makeTempDir("agy-hook-empty-");
+    const paseoHome = join(home, ".paseo");
+    await mkdir(paseoHome, { recursive: true });
+
+    // No ~/.gemini and no AGY providers -> should not create ~/.gemini out of thin air
+    const manager = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "darwin",
+    });
+    const resEmpty = await manager.sync({ enabled: true });
+    expect(resEmpty.syncedPaths).toEqual([]);
+    await expect(stat(join(home, ".gemini"))).rejects.toThrow();
+
+    // Windows skips hook file mutation cleanly
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    const winManager = new AgyScheduleHookManager({
+      paseoHome,
+      homeOverride: home,
+      platform: "win32",
+    });
+    const resWin = await winManager.sync({ enabled: true });
+    expect(resWin.syncedPaths).toEqual([]);
+    expect(resWin.errors).toEqual([]);
+    await expect(stat(join(home, ".gemini", "config", "hooks.json"))).rejects.toThrow();
+
+    manager.dispose();
+    winManager.dispose();
+  });
+
+  test("createSmartRouterServer wires root hook sync, never registers agent.permission.before, and preserves Layer-1 creation stamp without marking legacy sessions stale", async () => {
+    const home = await makeTempDir("agy-server-wire-");
+    const paseoHome = join(home, ".paseo");
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+
+    const hooks = new Map<string, Array<(...args: any[]) => unknown>>();
+    let settingsListener: ((state: any) => void) | null = null;
+    let initialResolve!: (state: any) => void;
+    const initialPromise = new Promise<any>((resolve) => {
+      initialResolve = resolve;
+    });
+
+    const mockServer = {
+      registerSettings: () => ({
+        read: () => initialPromise,
+        subscribe: (fn: (state: any) => void) => {
+          settingsListener = fn;
+          return () => {};
+        },
+      }),
+      registerProvider: () => () => {},
+      registerUsageSource: () => () => {},
+      handle: () => () => {},
+      addHook(name: string, fn: (...args: any[]) => unknown) {
+        const list = hooks.get(name) ?? [];
+        list.push(fn);
+        hooks.set(name, list);
+        return () => {};
+      },
+      notifications: { send: async () => ({ status: "sent" }) },
+    } as unknown as PluginServerContext;
+
+    const cleanup = createSmartRouterServer(mockServer, {
+      agyScheduleHookDeps: {
+        paseoHome,
+        homeOverride: home,
+        platform: "darwin",
+      },
+    });
+
+    const mockPaseo = {
+      providers: {
+        refresh: async () => {},
+        snapshot: async () => ({ providers: [], entries: [] }),
+        list: async () => [],
+      },
+      usage: { list: async () => [] },
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: () => ({ refresh: async () => null }),
+      },
+      workspaces: { ref: () => ({ refresh: async () => null }) },
+    } as unknown as Paseo;
+
+    expect(DEFAULT_SMART_ROUTER_CONFIG.policy.antigravitySubagentWaitGuard).toBe(true);
+    initialResolve({ status: "ready", values: parseSmartRouterConfig({}) });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Must NOT register agent.permission.before when nativeUnattendedModeGuard is false
+    expect(hooks.get("agent.permission.before")?.length ?? 0).toBe(0);
+
+    // Root PreToolUse hook + per-instance marker MUST be installed automatically on startup
+    const hooksPath = join(home, ".gemini", "config", "hooks.json");
+    const sentinelDir = join(
+      paseoHome,
+      "plugin-data",
+      "paseo-smart-router",
+      AGY_SCHEDULE_SENTINEL_DIRNAME,
+    );
+    const { readdir } = await import("node:fs/promises");
+    const hooksJson = JSON.parse(await readFile(hooksPath, "utf8")) as Record<string, unknown>;
+    expect(hooksJson[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+    expect((await readdir(sentinelDir)).filter((f) => f.endsWith(".enabled")).length).toBe(1);
+
+    // Layer 1: new AGY session stamped; pre-existing legacy session gets NO appendSystemPrompt
+    const createBefore = hooks.get("agent.create.before")?.[0]!;
+    const createdAgy = (await createBefore(
+      {
+        request: {
+          config: { provider: "better-paseo-antigravity", cwd: "/tmp/ws", model: "gemini-4-neon" },
+          metadata: {},
+        },
+      },
+      { paseo: mockPaseo },
+    )) as { metadata?: Record<string, unknown> } | undefined;
+    expect(readAgySubagentWaitGuardStamp(createdAgy?.metadata)).toEqual({ version: 1 });
+
+    const openBefore = hooks.get("agent.open.before")?.[0]!;
+    const existingToolStubs = [
+      { name: "switch_agent_provider" },
+      { name: "get_cluster_routing_status" },
+    ];
+    const openedLegacy = (await openBefore(
+      {
+        request: {
+          agentId: "legacy-bot-1",
+          provider: "better-paseo-antigravity",
+          purpose: "interactive",
+          reason: "resume",
+          background: false,
+          metadata: {},
+          capabilities: { appendSystemPrompt: true },
+          tools: existingToolStubs,
+          appendSystemPrompt: [],
+        },
+      },
+      { paseo: mockPaseo },
+    )) as { appendSystemPrompt?: string[] } | undefined;
+    expect(openedLegacy).toBeUndefined();
+
+    // F4: Even if hooks.json is wiped externally right before open.before, open.before AWAITS sync
+    // synchronously before returning (no fire-and-forget race window!).
+    await writeFile(hooksPath, "{}\n");
+    const openedStamped = (await openBefore(
+      {
+        request: {
+          agentId: "new-agy-1",
+          provider: "better-paseo-antigravity",
+          purpose: "interactive",
+          reason: "create",
+          background: false,
+          metadata: { [AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]: { version: 1 } },
+          capabilities: { appendSystemPrompt: true },
+          tools: existingToolStubs,
+          appendSystemPrompt: [],
+        },
+      },
+      { paseo: mockPaseo },
+    )) as { appendSystemPrompt?: string[] } | undefined;
+    expect(openedStamped?.appendSystemPrompt).toEqual([AGY_SUBAGENT_WAIT_GUARD_PROMPT]);
+    expect(openedStamped?.appendSystemPrompt?.[0]).toContain(AGY_SUBAGENT_WAIT_GUARD_MARKER);
+    expect(openedStamped?.appendSystemPrompt?.[0]).toContain("create_heartbeat");
+    expect(openedStamped?.appendSystemPrompt?.[0]).toContain("subscribe_change_request");
+    const healedImmediately = JSON.parse(await readFile(hooksPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(healedImmediately[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+
+    // Toggling policy OFF removes marker immediately
+    settingsListener?.({
+      status: "ready",
+      values: parseSmartRouterConfig({ policy: { antigravitySubagentWaitGuard: false } }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect((await readdir(sentinelDir)).filter((f) => f.endsWith(".enabled")).length).toBe(0);
+
+    // Toggling policy ON again + external hooks.json wipe -> agent.turn.before heals hooks.json
+    settingsListener?.({
+      status: "ready",
+      values: parseSmartRouterConfig({ policy: { antigravitySubagentWaitGuard: true } }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    await writeFile(hooksPath, "{}\n");
+    const turnBefore = hooks.get("agent.turn.before")?.[0]!;
+    await turnBefore(
+      {
+        agent: {
+          id: "legacy-bot-1",
+          workspaceId: null,
+          parentAgentId: null,
+          provider: "better-paseo-antigravity",
+          cwd: "/tmp/ws",
+          title: "Bot",
+          background: false,
+          metadata: {},
+        },
+        turnId: "turn-1",
+      },
+      { paseo: mockPaseo },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    const healedHooks = JSON.parse(await readFile(hooksPath, "utf8")) as Record<string, unknown>;
+    expect(healedHooks[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+
+    cleanup();
+  });
+
+  test("custom-named extended Antigravity provider stays deterministic on cold open.before refresh", async () => {
+    const home = await makeTempDir("agy-custom-alias-");
+    const paseoHome = join(home, ".paseo");
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+
+    const hooks = new Map<string, Array<(...args: any[]) => unknown>>();
+    const mockServer = {
+      registerSettings: () => ({
+        read: async () => ({ status: "ready", values: DEFAULT_SMART_ROUTER_CONFIG }),
+        subscribe: () => () => {},
+      }),
+      registerProvider: () => () => {},
+      registerUsageSource: () => () => {},
+      handle: () => () => {},
+      addHook(name: string, fn: (...args: any[]) => unknown) {
+        const list = hooks.get(name) ?? [];
+        list.push(fn);
+        hooks.set(name, list);
+        return () => {};
+      },
+      notifications: { send: async () => ({ status: "sent" }) },
+    } as unknown as PluginServerContext;
+
+    const cleanup = createSmartRouterServer(mockServer, {
+      agyScheduleHookDeps: {
+        paseoHome,
+        homeOverride: home,
+        platform: "darwin",
+      },
+      usageCacheDeps: {
+        readProviderMeta: async () => [
+          {
+            id: "work-gemini-slot",
+            label: "Work Gemini Slot",
+            extendsProvider: "better-paseo-antigravity",
+            baseFamily: "better-paseo-antigravity",
+            enabled: true,
+            isCustomProfile: true,
+            billingMode: "subscription",
+            hasApiKeyEnv: false,
+            baseUrlHost: null,
+            isolatedHomePath: null,
+            authStatus: "authenticated",
+            accountLabel: null,
+          },
+        ],
+      },
+    });
+
+    const mockPaseo = {
+      providers: {
+        refresh: async () => {},
+        snapshot: async () => ({ providers: [], entries: [] }),
+        list: async () => [],
+      },
+      usage: { list: async () => [] },
+      agents: { list: async () => ({ entries: [] }), ref: () => ({ refresh: async () => null }) },
+      workspaces: { ref: () => ({ refresh: async () => null }) },
+    } as unknown as Paseo;
+
+    const openBefore = hooks.get("agent.open.before")?.[0]!;
+    const openedCustomAlias = (await openBefore(
+      {
+        request: {
+          agentId: "custom-agy-1",
+          provider: "work-gemini-slot",
+          purpose: "interactive",
+          reason: "refresh",
+          background: false,
+          metadata: { [AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]: { version: 1 } },
+          capabilities: { appendSystemPrompt: true },
+          tools: [{ name: "switch_agent_provider" }, { name: "get_cluster_routing_status" }],
+          appendSystemPrompt: [],
+        },
+      },
+      { paseo: mockPaseo },
+    )) as { appendSystemPrompt?: string[] } | undefined;
+
+    expect(openedCustomAlias?.appendSystemPrompt).toEqual([AGY_SUBAGENT_WAIT_GUARD_PROMPT]);
+    cleanup();
+  });
+});

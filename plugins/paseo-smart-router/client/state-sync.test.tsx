@@ -1834,8 +1834,8 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
       );
     });
 
-    // Collapsed summary includes "AGY 等待保护" by default.
-    expect(collectTexts(rootTag).join(" ")).toContain("AGY 等待保护");
+    // Collapsed summary includes "AGY 禁内置 schedule" by default.
+    expect(collectTexts(rootTag).join(" ")).toContain("AGY 禁内置 schedule");
 
     const expandBtn = findNodes(
       rootTag,
@@ -1848,7 +1848,7 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
 
     const waitSwitch = findNodes(
       rootTag,
-      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "Antigravity 子代理等待保护",
+      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "禁用 Antigravity 内置 schedule",
     )[0];
     expect(waitSwitch).toBeDefined();
     expect(waitSwitch!.props.value).toBe(true);
@@ -1874,10 +1874,10 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
         rootTag,
       );
     });
-    expect(collectTexts(rootTag).join(" ")).not.toContain("AGY 等待保护");
+    expect(collectTexts(rootTag).join(" ")).not.toContain("AGY 禁内置 schedule");
     const updatedSwitch = findNodes(
       rootTag,
-      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "Antigravity 子代理等待保护",
+      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "禁用 Antigravity 内置 schedule",
     )[0];
     expect(updatedSwitch?.props.value).toBe(false);
   });
