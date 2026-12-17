@@ -397,8 +397,8 @@ export function PolicyPanel({
                 error={errorFor("nativeUnattendedModeGuard")}
               />
               <SettingsSwitch
-                label="Antigravity 子代理等待保护"
-                hint="新建 Antigravity 会话时提示等待 Paseo 子代理勿调用内置 schedule，并在模型仍误用一次性 schedule(TimerCondition=any) 导致回调滞留时自动唤醒；保留独立定时、前台工具、后台命令与用户 Stop 队列"
+                label="禁用 Antigravity 内置 schedule"
+                hint="在 macOS/Linux 上通过 Antigravity PreToolUse 钩子从工具层拦截 Paseo 会话中的内置 schedule（同时覆盖既有常驻会话与新建会话，避免锁住 ACP 回合并卡住子代理回调与 send_agent_prompt 来信）；并为新建会话注入等待提示。不改非 Paseo 会话，不影响 run_command 与人工排队"
                 value={policy.antigravitySubagentWaitGuard}
                 onValueChange={(next) =>
                   savePolicy("antigravitySubagentWaitGuard", { antigravitySubagentWaitGuard: next })

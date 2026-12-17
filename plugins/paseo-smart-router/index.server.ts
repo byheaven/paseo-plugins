@@ -37,7 +37,7 @@ import {
 } from "./shared/settings";
 import { isAntigravityFamily, type ProviderBaseFamily } from "./shared/provider-family";
 import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/account-login";
-import { AntigravitySubagentWaitGuardCoordinator } from "./server/agy-subagent-wait-guard";
+import { AgyScheduleHookManager } from "./server/agy-schedule-hook";
 import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
@@ -73,6 +73,7 @@ const startRecoveryRpc = defineRpc({
 export interface SmartRouterServerOverrides {
   usageCacheDeps?: ConstructorParameters<typeof SmartRouterUsageCache>[0];
   discoverRetainedDirs?: () => ReturnType<typeof discoverRetainedAccountDirs>;
+  agyScheduleHookDeps?: ConstructorParameters<typeof AgyScheduleHookManager>[0];
 }
 
 export function createSmartRouterServer(
@@ -200,10 +201,7 @@ export function createSmartRouterServer(
     settingsValid &&
     hasLoadedSettingsOnce &&
     currentConfig.policy.antigravitySubagentWaitGuard === true;
-  const agySubagentWaitGuard = new AntigravitySubagentWaitGuardCoordinator({
-    isEnabled: isAgySubagentWaitGuardEnabled,
-    getProviderMeta: () => usageCache.peekProviderMeta(),
-  });
+  const agyScheduleHook = new AgyScheduleHookManager(overrides?.agyScheduleHookDeps);
   const autoResume = new AutoResumeCoordinator(reporter, {
     getConfig,
     usageCache,
@@ -291,26 +289,15 @@ export function createSmartRouterServer(
     });
   };
 
-  let agyWaitGuardRecovered = false;
-  const startAgyWaitGuardRecovery = (paseo: Paseo) => {
-    if (disposed || agyWaitGuardRecovered || !isAgySubagentWaitGuardEnabled()) return;
-    agyWaitGuardRecovered = true;
-    void agySubagentWaitGuard.recoverRunningAgents(paseo).catch(() => {
-      agyWaitGuardRecovered = false;
-    });
-  };
-
   const bindPaseo = (paseo: Paseo) => {
     lastPaseo = paseo;
     usageCache.rememberPaseo(paseo);
     syncCatalogIfChanged();
     startRecovery(paseo);
-    startAgyWaitGuardRecovery(paseo);
   };
 
   const applySettingsState = (state: { status: string; values?: SmartRouterConfig }) => {
     const previous = currentConfig.recovery;
-    const prevAgyGuardEnabled = isAgySubagentWaitGuardEnabled();
     const prevDisabledFamilies = new Set(currentConfig.cluster.disabledFamilies);
     settingsReady = state.status === "ready";
     if (state.status === "ready" && state.values) {
@@ -351,15 +338,12 @@ export function createSmartRouterServer(
     stateEpoch.bump("settings_changed");
     syncCatalogIfChanged();
     syncPermissionBeforeHook();
-    const nextAgyGuardEnabled = isAgySubagentWaitGuardEnabled();
-    if (!nextAgyGuardEnabled) {
-      agyWaitGuardRecovered = false;
-      agySubagentWaitGuard.onConfigChange(null);
-    } else if (!prevAgyGuardEnabled) {
-      agyWaitGuardRecovered = false;
-      if (lastPaseo) {
-        startAgyWaitGuardRecovery(lastPaseo);
-      }
+    if (settingsReady && settingsValid && hasLoadedSettingsOnce && !disposed) {
+      void agyScheduleHook
+        .sync({ enabled: currentConfig.policy.antigravitySubagentWaitGuard === true })
+        .catch((error) => {
+          console.warn("[smart-router:agy-schedule-hook] sync failed", error);
+        });
     }
     if (settingsReady && !warmupStarted && !disposed) {
       warmupStarted = true;
@@ -554,6 +538,11 @@ export function createSmartRouterServer(
     stateEpoch.bump(changeReason, input.id);
     await usageCache.getHostProviders(paseo, { forceRefresh: true }).catch(() => {});
     void usageCache.refreshUsage(paseo, { forceRefresh: true }).catch(() => {});
+    if (isAgySubagentWaitGuardEnabled()) {
+      void agyScheduleHook.sync({ enabled: true }).catch((error) => {
+        console.warn("[smart-router:agy-schedule-hook] profile sync failed", error);
+      });
+    }
     syncCatalogIfChanged();
     return {
       ...result,
@@ -707,6 +696,9 @@ export function createSmartRouterServer(
     ) {
       providerMeta = await usageCache.getProviderMeta().catch(() => []);
     }
+    if (isAgySubagentWaitGuardEnabled() && isAntigravityFamily(request.provider, providerMeta)) {
+      void agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
+    }
     const nextAppendSystemPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
     if (extras.length === 0 && !nextAppendSystemPrompt) return;
     return {
@@ -722,10 +714,18 @@ export function createSmartRouterServer(
     await nativeModeGuard.onCreateAfter(agent, paseo);
   });
 
-  const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
+  const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
     bindPaseo(paseo);
     nativeModeGuard.onTurnBefore(agent.id);
-    agySubagentWaitGuard.onTurnBefore(agent, turnId, paseo);
+    const providerMeta = usageCache.peekProviderMeta();
+    const isKnownAgy = isAntigravityFamily(agent.provider, providerMeta);
+    if (
+      isAgySubagentWaitGuardEnabled() &&
+      !isHiddenHelperAgent(agent) &&
+      (isKnownAgy || providerMeta.length === 0)
+    ) {
+      void agyScheduleHook.ensureSynced({ forceIncludeDefault: isKnownAgy }).catch(() => {});
+    }
     await Promise.all([
       autoResume.onTurnBefore(agent, paseo),
       errorRetry.onTurnBefore(agent, paseo),
@@ -737,7 +737,6 @@ export function createSmartRouterServer(
     async ({ agent, outcome, turnId }, { paseo }) => {
       bindPaseo(paseo);
       nativeModeGuard.onTurnAfter(agent.id, turnId);
-      agySubagentWaitGuard.onTurnAfter(agent.id, turnId);
       if (!settingsReady || !currentConfig.recovery.enabled) return;
 
       const claimActive = outcome.kind === "failed" && !isHiddenHelperAgent(agent);
@@ -805,7 +804,6 @@ export function createSmartRouterServer(
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
     lastPaseo = paseo;
     nativeModeGuard.onAgentEnded(agent.id);
-    agySubagentWaitGuard.onAgentEnded(agent.id);
     await Promise.all([
       autoResume.onAgentEnded(agent, paseo),
       errorRetry.onAgentEnded(agent, paseo),
@@ -815,7 +813,6 @@ export function createSmartRouterServer(
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     lastPaseo = paseo;
     nativeModeGuard.onAgentEnded(agent.id);
-    agySubagentWaitGuard.onAgentEnded(agent.id);
     await Promise.all([
       autoResume.onAgentEnded(agent, paseo),
       errorRetry.onAgentEnded(agent, paseo),
@@ -845,7 +842,7 @@ export function createSmartRouterServer(
     autoResume.dispose();
     errorRetry.dispose();
     nativeModeGuard.dispose();
-    agySubagentWaitGuard.dispose();
+    agyScheduleHook.dispose();
     stopCreateBefore();
     stopOpenBefore();
     stopCreateAfter();
