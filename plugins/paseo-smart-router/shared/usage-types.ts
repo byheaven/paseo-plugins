@@ -28,6 +28,7 @@ export const normalizedUsageReportSchema = z.object({
   authStatus: z.enum(["authenticated", "unauthenticated", "unknown"]).optional(),
   billingHint: z.enum(["subscription", "metered"]).optional(),
   hasUnknownCredits: z.boolean().optional(),
+  observedAt: z.string().nullable().optional(),
   windows: z.array(normalizedUsageWindowSchema),
   balances: z.array(normalizedUsageBalanceSchema),
 });
@@ -65,8 +66,18 @@ export function isThirtyDayFreeWindow(window: NormalizedUsageWindow): boolean {
   );
 }
 
+/**
+ * Codex emits feature-scoped specialty windows such as `code_review:weekly` alongside general
+ * `five_hour` / `weekly` subscription windows. Specialty windows must NOT prove general
+ * subscription eligibility or substitute for general model quota.
+ */
+export function isSpecialtyQuotaWindow(window: NormalizedUsageWindow): boolean {
+  const id = window.id.trim().toLowerCase();
+  return id.includes(":") || /^code[_-]?review(?:[_-]|$)/i.test(id);
+}
+
 export function isFiveHourSessionWindow(window: NormalizedUsageWindow): boolean {
-  if (isThirtyDayFreeWindow(window)) return false;
+  if (isThirtyDayFreeWindow(window) || isSpecialtyQuotaWindow(window)) return false;
   if (typeof window.durationSeconds === "number" && Number.isFinite(window.durationSeconds)) {
     return window.durationSeconds >= 3_600 && window.durationSeconds <= 12 * 3_600;
   }
@@ -74,7 +85,7 @@ export function isFiveHourSessionWindow(window: NormalizedUsageWindow): boolean 
 }
 
 export function isWeeklySubscriptionWindow(window: NormalizedUsageWindow): boolean {
-  if (isThirtyDayFreeWindow(window)) return false;
+  if (isThirtyDayFreeWindow(window) || isSpecialtyQuotaWindow(window)) return false;
   if (typeof window.durationSeconds === "number" && Number.isFinite(window.durationSeconds)) {
     return window.durationSeconds >= 3 * 86_400 && window.durationSeconds <= 14 * 86_400;
   }
@@ -86,6 +97,7 @@ export function hasSubscriptionQuotaWindows(report: NormalizedUsageReport): bool
     (w) =>
       hasFiniteWindowReading(w) &&
       !isThirtyDayFreeWindow(w) &&
+      !isSpecialtyQuotaWindow(w) &&
       (isFiveHourSessionWindow(w) || isWeeklySubscriptionWindow(w)),
   );
 }
@@ -103,36 +115,55 @@ export function isPaidSubscriptionPlanReport(report: NormalizedUsageReport): boo
 
 export type CodexCreditsState = "positive" | "zero" | "unknown" | "absent";
 
+function isSpendingLimitBalance(balance: NormalizedUsageBalance): boolean {
+  const id = balance.id.trim().toLowerCase();
+  return /(?:^|[_-])(?:limit|cap|budget)(?:[_-]|$)/i.test(id) || /individual[_-]?limit/i.test(id);
+}
+
+function selectRealCodexCreditsBalances(
+  balances: readonly NormalizedUsageBalance[],
+): NormalizedUsageBalance[] {
+  const creditsUnit = balances.filter((b) => b.unit.trim().toLowerCase() === "credits");
+  if (creditsUnit.length === 0) return [];
+  // Prefer the authoritative primary `credits` balance whenever present so secondary spending
+  // caps (e.g. `individual_limit_credits: 11`) can never override an explicit `credits: 0`.
+  const exactCredits = creditsUnit.filter((b) => b.id.trim().toLowerCase() === "credits");
+  if (exactCredits.length > 0) return exactCredits;
+  return creditsUnit.filter((b) => !isSpendingLimitBalance(b));
+}
+
 /**
- * Classifies Codex credits presence cleanly into four states so an omitted `balances` field
- * (`"absent"`) never clears persisted `knownCreditsProviders` the way an explicit `0` (`"zero"`) does.
+ * Classifies Codex real credits balance cleanly into four states so an omitted `balances` field
+ * (`"absent"`) never clears persisted `knownCreditsProviders` the way an explicit `0` (`"zero"`)
+ * does, and spending caps (e.g. `individual_limit_credits`) are never mistaken for real credits.
  */
 export function getCodexCreditsState(report: NormalizedUsageReport): CodexCreditsState {
   if (report.hasUnknownCredits === true) return "unknown";
-  let sawCredits = false;
+  const realBalances = selectRealCodexCreditsBalances(report.balances);
+  if (realBalances.length === 0) return "absent";
+  let anyZero = false;
   let anyPositive = false;
-  for (const b of report.balances) {
-    if (b.unit.toLowerCase() !== "credits") continue;
-    sawCredits = true;
+  for (const b of realBalances) {
     if (b.remaining === null || typeof b.remaining !== "number" || !Number.isFinite(b.remaining)) {
       return "unknown";
     }
-    if (b.remaining > 0) {
+    if (b.remaining <= 0) {
+      anyZero = true;
+    } else {
       anyPositive = true;
     }
   }
-  if (!sawCredits) return "absent";
+  if (anyZero) return "zero";
   return anyPositive ? "positive" : "zero";
 }
 
 /**
- * Returns the positive finite credits balance on a report, or `null` when none / zero / unknown.
+ * Returns the positive finite real credits balance on a report, or `null` when none / zero / unknown.
  */
 export function getCodexCreditsRemaining(report: NormalizedUsageReport): number | null {
   if (getCodexCreditsState(report) !== "positive") return null;
   let positive: number | null = null;
-  for (const b of report.balances) {
-    if (b.unit.toLowerCase() !== "credits") continue;
+  for (const b of selectRealCodexCreditsBalances(report.balances)) {
     if (typeof b.remaining === "number" && Number.isFinite(b.remaining) && b.remaining > 0) {
       positive = positive === null ? b.remaining : Math.min(positive, b.remaining);
     }

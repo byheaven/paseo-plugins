@@ -2,7 +2,14 @@ import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
 import type { RouteDecisionEntry } from "../shared/route-metadata";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
-import { DECISION_KIND, TIER_LABEL, formatMoment, modelLabel, providerLabel } from "./format";
+import {
+  DECISION_KIND,
+  TIER_LABEL,
+  formatMoment,
+  modelLabel,
+  providerLabel,
+  reasonLabel,
+} from "./format";
 import { Badge } from "./primitives";
 import { typeScale, type Theme } from "./theme";
 
@@ -22,14 +29,24 @@ export function DecisionRow({
   const { colors } = theme;
   const type = typeScale(theme);
   const kind = DECISION_KIND[entry.kind];
+  const isDirectReroute = entry.reason === "direct_same_family_reroute";
   const moment = formatMoment(entry.at, nowMs);
   const from =
-    entry.fromProvider && entry.kind !== "create"
+    entry.fromProvider && (entry.kind !== "create" || isDirectReroute)
       ? `${providerLabel(providers, entry.fromProvider)}${entry.fromModel ? ` ${modelLabel(providers, entry.fromProvider, entry.fromModel)}` : ""}`
       : null;
   const target = [
     providerLabel(providers, entry.provider),
     entry.tier ? TIER_LABEL[entry.tier] : null,
+    entry.serviceTier ? `Fast:${entry.serviceTier}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const reasonBadge = isDirectReroute ? reasonLabel(entry.reason) : null;
+  const detailLine = [
+    entry.agentTitle,
+    entry.reasonSummary,
+    isDirectReroute && entry.quotaSummary ? entry.quotaSummary : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -59,7 +76,7 @@ export function DecisionRow({
       )}
       <View style={{ flex: 1, minWidth: 0, gap: 5 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <Badge theme={theme} label={kind.label} tone={kind.tone} />
+          <Badge theme={theme} label={reasonBadge ?? kind.label} tone={isDirectReroute ? "accent" : kind.tone} />
           <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600", flexShrink: 1 }}>
             {entry.routeName ?? "未绑定路由"}
           </Text>
@@ -86,8 +103,8 @@ export function DecisionRow({
             {target}
           </Text>
         </View>
-        <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, lineHeight: 18 }}>
-          {entry.agentTitle ? `${entry.agentTitle} · ${entry.reasonSummary}` : entry.reasonSummary}
+        <Text numberOfLines={3} style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, lineHeight: 18 }}>
+          {detailLine}
         </Text>
       </View>
     </View>

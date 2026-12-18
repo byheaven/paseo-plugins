@@ -2,6 +2,7 @@ import { z } from "zod";
 import { routeTierSchema } from "./settings";
 
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
+export const SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY = "smart-router.directReroute";
 export const SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY = "smart-router.draftOverride";
 export const NATIVE_MODE_GUARD_METADATA_KEY = "smart-router.nativeModeGuard";
 export const AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY = "smart-router.agySubagentWaitGuard";
@@ -53,6 +54,7 @@ export const routeReasonCodeSchema = z.enum([
   "fail_open_exhausted",
   "mid_session_failover",
   "manual_override",
+  "direct_same_family_reroute",
 ]);
 
 export type RouteReasonCode = z.output<typeof routeReasonCodeSchema>;
@@ -121,6 +123,28 @@ export const routeDecisionEntrySchema = z.object({
 });
 
 export type RouteDecisionEntry = z.output<typeof routeDecisionEntrySchema>;
+
+export const directRerouteProvenanceSchema = z.object({
+  fromProvider: z.string().min(1).max(96),
+  toProvider: z.string().min(1).max(96),
+  reason: z.string().min(1).max(240),
+  at: z.string().min(1).max(64),
+});
+
+export type DirectRerouteProvenance = z.output<typeof directRerouteProvenanceSchema>;
+
+export function hasDirectRerouteOptOut(
+  metadata: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!metadata) return false;
+  const raw = metadata[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY];
+  if (raw === false || raw === "off" || raw === "disabled") return true;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    if (rec.optOut === true || rec.enabled === false) return true;
+  }
+  return false;
+}
 
 export const draftRouteOverrideSchema = z.object({
   routeId: z.string().trim().min(1).max(64),

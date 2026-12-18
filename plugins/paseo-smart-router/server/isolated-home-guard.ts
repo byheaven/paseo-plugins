@@ -63,6 +63,22 @@ export const AGY_CONFLICTING_AUTH_ENV_KEYS = [
   "ANTIGRAVITY_HOME",
 ] as const;
 
+/**
+ * Unified list of explicit caller API-key, auth-token, cloud-provider, and custom endpoint env
+ * overrides across all supported families. Excludes HOME/config-directory overrides (`CODEX_HOME`,
+ * `CLAUDE_CONFIG_DIR`, `GEMINI_HOME`, etc.), which remain isolated separately.
+ */
+export const EXPLICIT_CREDENTIAL_OR_ENDPOINT_ENV_KEYS: ReadonlySet<string> = new Set<string>([
+  ...CODEX_STRIP_AUTH_ENV_KEYS,
+  ...CLAUDE_STRIP_AUTH_ENV_KEYS.filter((k) => k !== "CLAUDE_SECURESTORAGE_CONFIG_DIR"),
+  "AGY_ADC_AUTH",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "CLOUDSDK_CONFIG",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_GEMINI_BASE_URL",
+]);
+
 export const RESERVED_PROVIDER_IDS = new Set([
   "codex",
   "claude",

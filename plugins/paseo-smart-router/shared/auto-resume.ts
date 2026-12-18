@@ -463,6 +463,10 @@ export function selectApplicableWindows(
         const suffix = id.slice("seven_day_".length);
         return modelLower.length > 0 && modelLower.includes(suffix);
       }
+      if (id.startsWith("weekly_model_")) {
+        const suffix = id.slice("weekly_model_".length);
+        return modelLower.length > 0 && modelLower.includes(suffix);
+      }
       return false;
     });
     return matched.length > 0 ? matched : windows.slice();

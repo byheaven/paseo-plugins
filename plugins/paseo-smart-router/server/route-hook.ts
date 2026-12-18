@@ -14,6 +14,7 @@ import {
   isCodexFamily,
   isFamilyDisabled,
   resolveKnownFamilyOrFailClosed,
+  resolveProviderBaseFamily,
   type AccountRefreshState,
   type ProviderBaseFamily,
   type ProviderRuntimeMeta,
@@ -26,10 +27,13 @@ import {
 import {
   AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY,
   NATIVE_MODE_GUARD_METADATA_KEY,
+  SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  hasDirectRerouteOptOut,
   isDraftOverrideEligibleStatus,
   parseDraftRouteOverride,
+  parseRouteProvenance,
   readNativeModeGuardRecord,
   type DraftRouteOverride,
   type RouteProvenance,
@@ -38,9 +42,12 @@ import {
   evaluateCodexFastDecision,
   resolveProviderBillingMode,
   resolveSmartRoute,
+  resolveVerifiedSameFamily,
+  selectSameFamilyDirectReroute,
   type CandidateEvaluation,
   type CodexFastDecision,
   type ResolvedRouteWinner,
+  type SlotAccountIdentity,
 } from "../shared/routing-engine";
 import type { CodexFastSummary, RoutePreview, RouterPreviewOutput } from "../shared/rpc";
 import {
@@ -59,9 +66,10 @@ import {
   AGY_CONFLICTING_AUTH_ENV_KEYS,
   CLAUDE_STRIP_AUTH_ENV_KEYS,
   CODEX_STRIP_AUTH_ENV_KEYS,
+  EXPLICIT_CREDENTIAL_OR_ENDPOINT_ENV_KEYS,
   redactHostHomePrefix,
 } from "./isolated-home-guard";
-import type { SmartRouterUsageCache } from "./usage-cache";
+import type { SmartRouterUsageCache, UsageSnapshot } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentCreatePayload = PluginHookPayload<"agent.create.before">;
@@ -221,6 +229,24 @@ async function isWorkspaceBackground(
   }
 }
 
+function hasExplicitApiCredentialEnv(
+  env: Record<string, string> | null | undefined,
+): boolean {
+  if (!env) return false;
+  for (const [k, v] of Object.entries(env)) {
+    if (EXPLICIT_CREDENTIAL_OR_ENDPOINT_ENV_KEYS.has(k.toUpperCase()) && v.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const SAME_FAMILY_REROUTE_FAMILIES = new Set<ProviderBaseFamily>([
+  "codex",
+  "claude",
+  "better-paseo-antigravity",
+]);
+
 export async function handleAgentCreateBefore(
   payload: AgentCreatePayload,
   context: {
@@ -231,6 +257,7 @@ export async function handleAgentCreateBefore(
     cooldownStore?: CooldownStore;
     now?: () => number;
     isAgySubagentWaitGuardEnabled?: () => boolean;
+    isSettingsUsable?: () => boolean;
   },
 ): Promise<AgentCreateResult> {
   const { request } = payload;
@@ -265,17 +292,29 @@ export async function handleAgentCreateBefore(
         labels: requestWithRuntimeFields.labels,
       });
 
+    const hasInheritedRouteProvenance = Boolean(
+      parseRouteProvenance(request.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]),
+    );
+    const settingsUsableInitial = context.isSettingsUsable ? context.isSettingsUsable() : true;
     const needMeta =
-      disabledFamilies.length > 0 || hasAnyEnv || guardSyncEligible || agyWaitGuardEnabled;
-    const providerMeta = needMeta ? await context.usageCache.getProviderMeta() : [];
+      disabledFamilies.length > 0 ||
+      hasAnyEnv ||
+      guardSyncEligible ||
+      agyWaitGuardEnabled ||
+      (settingsUsableInitial &&
+        !request.config.internal &&
+        !hasDirectRerouteOptOut(request.metadata) &&
+        !hasInheritedRouteProvenance);
+    let providerMeta = needMeta ? await context.usageCache.getProviderMeta() : [];
+
+    const metaUnavailableInitial = context.usageCache.peekProviderMetaUnavailable();
+    const directFamily = resolveKnownFamilyOrFailClosed(
+      request.config.provider,
+      providerMeta,
+      metaUnavailableInitial,
+    );
 
     if (disabledFamilies.length > 0) {
-      const metaUnavailable = context.usageCache.peekProviderMetaUnavailable();
-      const directFamily = resolveKnownFamilyOrFailClosed(
-        request.config.provider,
-        providerMeta,
-        metaUnavailable,
-      );
       if (directFamily === null) {
         throw new Error(
           `主机配置元数据暂不可读，无法确认自定义槽位「${request.config.provider}」是否属于本机禁用引擎族，已拒绝直接启动。`,
@@ -288,6 +327,172 @@ export async function handleAgentCreateBefore(
       }
     }
 
+    // Option B: Same-family auto-reroute for direct native provider launches.
+    // Phase 1: gather ALL required async probes (usage snapshot, host catalog, meta, cooldown
+    // hydration, and workspace background check) WITHOUT mutating state or logging decisions yet.
+    const initialMetaMap = buildProviderMetaMap(providerMeta);
+    const verifiedInitialFamily = resolveVerifiedSameFamily({
+      providerId: request.config.provider,
+      metaMap: initialMetaMap,
+      providerMetaUnavailable: metaUnavailableInitial,
+    });
+    const initialTargetMeta = initialMetaMap.get(request.config.provider) ?? null;
+    const hasCallerApiOverride =
+      hasExplicitApiCredentialEnv(rawRequestEnv) || hasExplicitApiCredentialEnv(rawLegacyConfigEnv);
+    const hasOtherMetaSibling =
+      verifiedInitialFamily !== null &&
+      providerMeta.some(
+        (m) =>
+          m.id !== request.config.provider &&
+          m.baseFamily === verifiedInitialFamily &&
+          m.enabled &&
+          !m.hasApiKeyEnv &&
+          m.billingMode !== "metered",
+      );
+    const baseFamilyMeta =
+      verifiedInitialFamily !== null ? (initialMetaMap.get(verifiedInitialFamily) ?? null) : null;
+    const hasImplicitBaseSibling =
+      verifiedInitialFamily !== null &&
+      request.config.provider !== verifiedInitialFamily &&
+      (!baseFamilyMeta ||
+        (baseFamilyMeta.enabled &&
+          !baseFamilyMeta.hasApiKeyEnv &&
+          baseFamilyMeta.billingMode !== "metered"));
+    const canAttemptDirectReroute =
+      settingsUsableInitial &&
+      verifiedInitialFamily !== null &&
+      SAME_FAMILY_REROUTE_FAMILIES.has(verifiedInitialFamily) &&
+      !request.config.internal &&
+      !hasDirectRerouteOptOut(request.metadata) &&
+      !hasCallerApiOverride &&
+      !hasInheritedRouteProvenance &&
+      !initialTargetMeta?.hasApiKeyEnv &&
+      initialTargetMeta?.billingMode !== "metered" &&
+      (hasOtherMetaSibling || hasImplicitBaseSibling);
+
+    let usageSnapshot: UsageSnapshot | null = null;
+    let hostProvidersForDirect: Awaited<
+      ReturnType<SmartRouterUsageCache["getHostProviders"]>
+    > | null = null;
+    let prevFastOn: boolean | undefined;
+    let prevFastOnByProvider: Record<string, boolean> = {};
+    let knownProtectedProviders = new Set<string>();
+    let knownCreditsProviders = new Set<string>();
+
+    if (canAttemptDirectReroute && verifiedInitialFamily !== null) {
+      const probeNowMs = context.now ? context.now() : Date.now();
+      const [snap, hp, fastPrev, fastPrevMap] = await Promise.all([
+        context.usageCache.getUsageSnapshotForCreateHook(context.paseo),
+        context.usageCache.getHostProviders(context.paseo),
+        context.usageCache.getCodexFastPrevState(),
+        context.usageCache.getCodexFastPrevStateByProvider(),
+        context.cooldownStore ? context.cooldownStore.listActive(probeNowMs) : Promise.resolve([]),
+      ]);
+      usageSnapshot = snap;
+      hostProvidersForDirect = hp;
+      prevFastOn = fastPrev;
+      prevFastOnByProvider = fastPrevMap;
+      const [kProtected, kCredits, freshMeta] = await Promise.all([
+        context.usageCache.getKnownProtectedProviders(),
+        context.usageCache.getKnownCreditsProviders(),
+        context.usageCache.getProviderMeta(),
+      ]);
+      knownProtectedProviders = kProtected;
+      knownCreditsProviders = kCredits;
+      providerMeta = freshMeta;
+
+      // If the cached host snapshot came from cold-start loading / `listAvailable` fallback or has
+      // empty models on an available same-family slot, force one fresh snapshot before the final
+      // synchronous barrier so explicit-model compatibility checks use live model lists.
+      if (request.config.model?.trim()) {
+        const preliminaryMetaMap = buildProviderMetaMap(providerMeta);
+        const missingSameFamilyModels =
+          hostProvidersForDirect.catalogSource !== "snapshot" ||
+          hostProvidersForDirect.catalog.some(
+            (entry) =>
+              entry.available &&
+              !entry.disabled &&
+              entry.models.length === 0 &&
+              resolveVerifiedSameFamily({
+                providerId: entry.id,
+                metaMap: preliminaryMetaMap,
+                providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
+              }) === verifiedInitialFamily,
+          );
+        if (missingSameFamilyModels) {
+          hostProvidersForDirect = await context.usageCache.getHostProviders(context.paseo, {
+            forceRefresh: true,
+          });
+        }
+      }
+
+      // If reports are not fresh (age > 60s) and a candidate might require credits burn, perform
+      // one bounded fresh refresh before the final synchronous barrier (P0 #3).
+      if (usageSnapshot && !usageSnapshot.isFresh && !usageSnapshot.isExpired) {
+        const preliminaryMetaMap = buildProviderMetaMap(providerMeta);
+        const preliminaryAllowBurn = Object.entries(context.getConfig().providerControls).some(
+          ([id, ctrl]) =>
+            ctrl.allowCreditsBurn === true &&
+            resolveVerifiedSameFamily({
+              providerId: id,
+              metaMap: preliminaryMetaMap,
+              providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
+            }) === verifiedInitialFamily,
+        );
+        if (preliminaryAllowBurn) {
+          usageSnapshot = await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
+            requireFresh: true,
+          });
+        }
+      }
+    }
+
+    // Complete workspace-background and host-provider probes BEFORE the final synchronous barrier
+    // so zero awaits remain after authorization is evaluated (P0 #2).
+    const existingGuard = readNativeModeGuardRecord(request.metadata);
+    const requestedMode =
+      typeof request.config.modeId === "string" ? request.config.modeId.trim() : "";
+    const userDowngradedPreviouslyGuarded = Boolean(
+      existingGuard?.toModeId && requestedMode && requestedMode !== existingGuard.toModeId,
+    );
+    let workspaceBackground = false;
+    if (guardSyncEligible && !userDowngradedPreviouslyGuarded) {
+      workspaceBackground = await isWorkspaceBackground(context.paseo, request.workspaceId);
+      if (!hostProvidersForDirect) {
+        hostProvidersForDirect = await context.usageCache
+          .getHostProviders(context.paseo)
+          .catch(() => null);
+      }
+    }
+
+    // === FINAL SYNCHRONOUS VERIFICATION BARRIER (ZERO AWAITS BELOW THIS LINE · P0 #2) ===
+    const finalNowMs = context.now ? context.now() : Date.now();
+    const finalConfig = context.getConfig();
+    const finalSettingsUsable = context.isSettingsUsable ? context.isSettingsUsable() : true;
+    const finalDisabledFamilies = finalConfig.cluster.disabledFamilies;
+    const finalMetaUnavailable = context.usageCache.peekProviderMetaUnavailable();
+    const peekedMeta = context.usageCache.peekProviderMeta();
+    const finalProviderMeta = peekedMeta.length > 0 ? peekedMeta : providerMeta;
+    const finalMetaMap = buildProviderMetaMap(finalProviderMeta);
+    const finalDirectFamily = resolveKnownFamilyOrFailClosed(
+      request.config.provider,
+      finalProviderMeta,
+      finalMetaUnavailable,
+    );
+    if (finalDisabledFamilies.length > 0) {
+      if (finalDirectFamily === null) {
+        throw new Error(
+          `主机配置元数据暂不可读，无法确认自定义槽位「${request.config.provider}」是否属于本机禁用引擎族，已拒绝直接启动。`,
+        );
+      }
+      if (isFamilyDisabled(finalDirectFamily, finalDisabledFamilies)) {
+        throw new Error(
+          `本机策略已禁用 ${finalDirectFamily} 引擎族，禁止直接启动「${request.config.provider}」会话。`,
+        );
+      }
+    }
+
+    let effectiveProvider = request.config.provider as string;
     let modified = false;
     const nextConfig = { ...request.config } as typeof request.config & {
       env?: Record<string, string>;
@@ -295,12 +500,209 @@ export async function handleAgentCreateBefore(
     let nextEnv = request.env;
     let envChanged = false;
     let nextMetadata = request.metadata;
+    let reroutedDirect = false;
+    let pendingFastStateCommit: { fastOn: boolean; provider: string } | null = null;
+    let pendingDecisionLogEntry: Parameters<DecisionLogStore["append"]>[0] | null = null;
 
-    // Protect direct sessions targeting an isolated custom provider from session-env overrides
-    // on BOTH the official SDK `request.env` and any legacy `request.config.env`.
+    const finalVerifiedFamily = resolveVerifiedSameFamily({
+      providerId: request.config.provider,
+      metaMap: finalMetaMap,
+      providerMetaUnavailable: finalMetaUnavailable,
+    });
+
+    if (
+      canAttemptDirectReroute &&
+      finalSettingsUsable &&
+      finalVerifiedFamily !== null &&
+      !isFamilyDisabled(finalVerifiedFamily, finalDisabledFamilies) &&
+      hostProvidersForDirect?.snapshotLoaded &&
+      usageSnapshot !== null
+    ) {
+      // If background refresh updated the cache while we waited, switch atomically to the latest snapshot (P0 #3).
+      const finalSnapshot =
+        context.usageCache.getReportsRevision() !== usageSnapshot.revision
+          ? context.usageCache.peekUsageSnapshot()
+          : usageSnapshot;
+      const finalCooldowns = context.cooldownStore
+        ? context.cooldownStore.peekActive(finalNowMs)
+        : [];
+      const finalKnownProtected = context.usageCache.peekKnownProtectedProviders();
+      const finalKnownCredits = context.usageCache.peekKnownCreditsProviders();
+      const effectiveKnownProtected =
+        finalKnownProtected.size > 0 ? finalKnownProtected : knownProtectedProviders;
+      const effectiveKnownCredits =
+        finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders;
+
+      const sameFamilySlotIds = new Set<string>([request.config.provider]);
+      for (const m of finalProviderMeta) {
+        const verifiedM = resolveVerifiedSameFamily({
+          providerId: m.id,
+          metaMap: finalMetaMap,
+          providerMetaUnavailable: finalMetaUnavailable,
+        });
+        if (
+          verifiedM === finalVerifiedFamily &&
+          m.enabled &&
+          !m.hasApiKeyEnv &&
+          m.billingMode !== "metered"
+        ) {
+          sameFamilySlotIds.add(m.id);
+        }
+      }
+      for (const availId of hostProvidersForDirect.availableProviders) {
+        const verifiedAvail = resolveVerifiedSameFamily({
+          providerId: availId,
+          metaMap: finalMetaMap,
+          providerMetaUnavailable: finalMetaUnavailable,
+        });
+        if (verifiedAvail === finalVerifiedFamily) {
+          const m = finalMetaMap.get(availId);
+          if (!m || (m.enabled && !m.hasApiKeyEnv && m.billingMode !== "metered")) {
+            sameFamilySlotIds.add(availId);
+          }
+        }
+      }
+
+      const supportedModelsByProvider = new Map<string, ReadonlySet<string>>();
+      for (const entry of hostProvidersForDirect.catalog) {
+        if (entry.models.length > 0) {
+          supportedModelsByProvider.set(
+            entry.id,
+            new Set(entry.models.map((m) => m.id)),
+          );
+        }
+      }
+      const reportBySource = new Map<string, NormalizedUsageReport>();
+      for (const r of finalSnapshot.reports) {
+        if (!reportBySource.has(r.sourceId)) reportBySource.set(r.sourceId, r);
+      }
+      const getSlotAccountIdentity = (providerId: string): SlotAccountIdentity | null => {
+        const accountId =
+          finalSnapshot.slotAccountIds.get(providerId) ??
+          context.usageCache.getSlotResolvedAccountId(providerId) ??
+          null;
+        const accountLabel =
+          reportBySource.get(providerId)?.accountLabel ??
+          finalMetaMap.get(providerId)?.accountLabel ??
+          null;
+        if (!accountId && !accountLabel) return null;
+        return { accountId, accountLabel };
+      };
+
+      // Recompute snapshot freshness strictly from the snapshot's own `fetchedAtMs` at finalNowMs (P0 #3).
+      const snapshotAgeMs =
+        finalSnapshot.fetchedAtMs > 0
+          ? finalNowMs - finalSnapshot.fetchedAtMs
+          : Number.POSITIVE_INFINITY;
+      const snapshotFresh = finalSnapshot.reports.length > 0 && snapshotAgeMs <= 60_000;
+      const snapshotExpired =
+        finalSnapshot.isExpired ||
+        finalSnapshot.reports.length === 0 ||
+        finalSnapshot.fetchedAtMs <= 0 ||
+        snapshotAgeMs > 5 * 60_000;
+
+      const reroute = selectSameFamilyDirectReroute({
+        requestedProvider: request.config.provider,
+        requestedModel: request.config.model,
+        baseFamily: finalVerifiedFamily,
+        slotIds: Array.from(sameFamilySlotIds),
+        routes: finalConfig.routes,
+        policy: finalConfig.policy,
+        reports: finalSnapshot.reports,
+        availableProviders: hostProvidersForDirect.availableProviders,
+        disabledProviders: hostProvidersForDirect.disabledProviders,
+        disabledFamilies: finalDisabledFamilies,
+        providerControls: finalConfig.providerControls,
+        providerMeta: finalProviderMeta,
+        providerMetaUnavailable: finalMetaUnavailable,
+        knownProtectedProviders: effectiveKnownProtected,
+        knownCreditsProviders: effectiveKnownCredits,
+        cooldowns: finalCooldowns,
+        nowMs: finalNowMs,
+        supportedModelsByProvider,
+        requireModelCompatibility: true,
+        getSlotAccountIdentity,
+        reportsExpired: snapshotExpired,
+        reportsStale: !snapshotFresh,
+      });
+
+      if (reroute.reroute) {
+        effectiveProvider = reroute.targetProvider;
+        nextConfig.provider = effectiveProvider as typeof nextConfig.provider;
+        modified = true;
+        reroutedDirect = true;
+
+        // Update Codex Fast service_tier for the rerouted slot only if caller didn't explicitly pin it.
+        const callerOptions = (nextConfig.providerOptions ?? {}) as Record<string, unknown>;
+        let resolvedServiceTier: string | null =
+          typeof callerOptions.service_tier === "string" ? callerOptions.service_tier : null;
+        if (
+          finalVerifiedFamily === "codex" &&
+          finalConfig.policy.codexFast.enabled &&
+          typeof callerOptions.service_tier !== "string"
+        ) {
+          const targetMatching = finalSnapshot.reports.filter(
+            (r) => r.sourceId === effectiveProvider,
+          );
+          const targetReport = targetMatching.length === 1 ? targetMatching[0] : undefined;
+          const targetPrevFast = Object.hasOwn(prevFastOnByProvider, effectiveProvider)
+            ? prevFastOnByProvider[effectiveProvider]
+            : effectiveProvider === "codex"
+              ? prevFastOn
+              : undefined;
+          const fastDecision = evaluateCodexFastDecision({
+            policy: finalConfig.policy.codexFast,
+            report: targetReport,
+            nowMs: finalNowMs,
+            prevFastOn: targetPrevFast,
+          });
+          resolvedServiceTier = fastDecision.serviceTier;
+          nextConfig.providerOptions = {
+            ...callerOptions,
+            service_tier: fastDecision.serviceTier,
+          };
+          pendingFastStateCommit = { fastOn: fastDecision.fastOn, provider: effectiveProvider };
+        }
+
+        const decidedAt = new Date(finalNowMs).toISOString();
+        nextMetadata = {
+          ...(nextMetadata ?? {}),
+          [SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]: {
+            fromProvider: request.config.provider,
+            toProvider: effectiveProvider,
+            reason: reroute.triggerReason,
+            at: decidedAt,
+          } as unknown as JsonValue,
+        };
+
+        const loggedModel = nextConfig.model?.trim() || "(default)";
+        pendingDecisionLogEntry = {
+          at: decidedAt,
+          kind: "create",
+          routeId: `direct:${finalVerifiedFamily}`,
+          routeName: "直连同家族切换",
+          agentTitle: request.config.title ?? null,
+          provider: effectiveProvider,
+          model: loggedModel,
+          thinkingOptionId: nextConfig.thinkingOptionId ?? null,
+          serviceTier: resolvedServiceTier,
+          tier: null,
+          reason: "direct_same_family_reroute",
+          reasonSummary: `直连 ${request.config.provider} 不可用（${reroute.triggerReason}），已同家族切换至 ${effectiveProvider}`,
+          quotaSummary: reroute.targetEvaluation.quotaSummary,
+          fromProvider: request.config.provider,
+          fromModel: nextConfig.model?.trim() || null,
+        };
+      }
+    }
+
+    // Protect direct sessions targeting an isolated custom provider (and ANY direct same-family
+    // rerouted session) from session-env overrides on BOTH `request.env` and legacy `config.env`.
     if (hasAnyEnv) {
-      const targetMeta = providerMeta.find((m) => m.id === request.config.provider);
-      if (targetMeta?.isCustomProfile && targetMeta.isolatedHomePath) {
+      const targetMeta = finalMetaMap.get(effectiveProvider);
+      const shouldStripDirectEnv =
+        reroutedDirect || Boolean(targetMeta?.isCustomProfile && targetMeta.isolatedHomePath);
+      if (shouldStripDirectEnv) {
         const strippedReq = stripIsolationOverrideEnv(rawRequestEnv);
         const strippedCfg = stripIsolationOverrideEnv(rawLegacyConfigEnv);
         if (strippedReq.changed || strippedCfg.changed) {
@@ -317,16 +719,10 @@ export async function handleAgentCreateBefore(
       }
     }
 
-    if (guardSyncEligible) {
-      const existingGuard = readNativeModeGuardRecord(request.metadata);
-      const requestedMode =
-        typeof request.config.modeId === "string" ? request.config.modeId.trim() : "";
-      const userDowngradedPreviouslyGuarded = Boolean(
-        existingGuard?.toModeId && requestedMode && requestedMode !== existingGuard.toModeId,
-      );
-      const workspaceBackground = userDowngradedPreviouslyGuarded
-        ? false
-        : await isWorkspaceBackground(context.paseo, request.workspaceId);
+    const effectiveGuardEnabled =
+      finalSettingsUsable && finalConfig.policy.nativeUnattendedModeGuard === true;
+    const effectiveGuardSyncEligible = guardSyncEligible && effectiveGuardEnabled;
+    if (effectiveGuardSyncEligible) {
       const excludedByWorkspace =
         !userDowngradedPreviouslyGuarded &&
         isNativeModeGuardExcludedHelper({
@@ -339,18 +735,19 @@ export async function handleAgentCreateBefore(
         });
 
       if (!userDowngradedPreviouslyGuarded && !excludedByWorkspace) {
-        const hostProviders = await context.usageCache.getHostProviders(context.paseo).catch(() => null);
-        const targetCatalog = hostProviders?.catalog.find((c) => c.id === request.config.provider);
+        const targetCatalog = hostProvidersForDirect?.catalog.find(
+          (c) => c.id === effectiveProvider,
+        );
         const isDispatched = isDispatchedOrScheduledSession({
           metadata: request.metadata,
           labels: requestWithRuntimeFields.labels,
         });
         const resolvedDirectMode = resolveDirectNativeMode({
           requestedModeId: request.config.modeId,
-          providerOptions: request.config.providerOptions,
-          targetProvider: request.config.provider,
+          providerOptions: nextConfig.providerOptions,
+          targetProvider: effectiveProvider,
           providerModes: targetCatalog?.modes,
-          providerMeta,
+          providerMeta: finalProviderMeta,
           isDispatchedOrScheduled: isDispatched,
         });
         if (resolvedDirectMode.changed) {
@@ -365,26 +762,28 @@ export async function handleAgentCreateBefore(
               ...resolvedDirectMode.extraProviderOptions,
             };
           }
-          const nowMs = context.now ? context.now() : Date.now();
           nextMetadata = {
-            ...(request.metadata ?? {}),
+            ...(nextMetadata ?? {}),
             [NATIVE_MODE_GUARD_METADATA_KEY]: {
               reason: resolvedDirectMode.reason,
               fromModeId: request.config.modeId ?? null,
               toModeId: resolvedDirectMode.modeId,
-              at: new Date(nowMs).toISOString(),
+              at: new Date(finalNowMs).toISOString(),
             } as unknown as JsonValue,
           };
         }
       }
     }
 
+    const effectiveAgyWaitGuardEnabled = context.isAgySubagentWaitGuardEnabled
+      ? context.isAgySubagentWaitGuardEnabled()
+      : finalSettingsUsable && finalConfig.policy.antigravitySubagentWaitGuard === true;
     if (
       shouldStampAgySubagentWaitGuard({
         settingsReady: true,
-        policyEnabled: agyWaitGuardEnabled,
-        provider: request.config.provider,
-        providerMeta,
+        policyEnabled: effectiveAgyWaitGuardEnabled,
+        provider: effectiveProvider,
+        providerMeta: finalProviderMeta,
         internal: request.config.internal,
         background: requestWithRuntimeFields.background,
         metadata: nextMetadata,
@@ -398,6 +797,17 @@ export async function handleAgentCreateBefore(
           version: AGY_SUBAGENT_WAIT_GUARD_VERSION,
         } as unknown as JsonValue,
       };
+    }
+
+    // Commit side effects ONLY after final synchronous verification succeeded (P0 #2).
+    if (pendingFastStateCommit) {
+      void context.usageCache.setCodexFastState(
+        pendingFastStateCommit.fastOn,
+        pendingFastStateCommit.provider,
+      );
+    }
+    if (pendingDecisionLogEntry) {
+      void context.decisionLog.append(pendingDecisionLogEntry);
     }
 
     if (!modified) return undefined;

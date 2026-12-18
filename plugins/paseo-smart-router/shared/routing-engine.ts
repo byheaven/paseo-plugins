@@ -16,6 +16,7 @@ import {
   hasPaidSubscriptionCredits,
   hasSubscriptionQuotaWindows,
   isFiveHourSessionWindow,
+  isFreePlanReport,
   isPaidSubscriptionPlanReport,
   isPartnerModel,
   isProtectedPaidCreditsReport,
@@ -231,17 +232,40 @@ export function selectPoolWindows(
 
   if (family === "claude" || isClaudeFamily(provider)) {
     const lowerModel = model.toLowerCase();
-    const specificWeekly = windows.find((w) => {
-      const id = w.id.toLowerCase();
-      if (!id.startsWith("seven_day_")) return false;
-      const suffix = id.slice("seven_day_".length);
-      return suffix.length > 0 && lowerModel.includes(suffix);
-    });
-    const weekly =
-      specificWeekly ??
+    const specificWeekly = lowerModel
+      ? (windows.find((w) => {
+          const id = w.id.toLowerCase();
+          if (id.startsWith("seven_day_")) {
+            const suffix = id.slice("seven_day_".length);
+            return suffix.length > 0 && lowerModel.includes(suffix);
+          }
+          if (id.startsWith("weekly_model_")) {
+            const suffix = id.slice("weekly_model_".length);
+            return suffix.length > 0 && lowerModel.includes(suffix);
+          }
+          return false;
+        }) ?? null)
+      : null;
+    const globalWeekly =
       windows.find((w) => /^(?:weekly|seven_day)$/i.test(w.id)) ??
-      windows.find((w) => /week/i.test(w.id) || (w.durationSeconds ?? 0) >= 86_400) ??
+      windows.find(
+        (w) =>
+          !/^(?:seven_day_|weekly_model_)/i.test(w.id) &&
+          (/week/i.test(w.id) || (w.durationSeconds ?? 0) >= 86_400),
+      ) ??
       null;
+    // Never let a non-exhausted model-specific weekly window hide an exhausted global weekly
+    // window, or vice versa: always enforce the more constrained (higher usedPct) of the two.
+    let weekly: NormalizedUsageWindow | null = globalWeekly ?? specificWeekly;
+    if (globalWeekly && specificWeekly) {
+      const globalUsed = resolveUsedPct(globalWeekly);
+      const specUsed = resolveUsedPct(specificWeekly);
+      if (specUsed !== null && (globalUsed === null || specUsed > globalUsed)) {
+        weekly = specificWeekly;
+      } else {
+        weekly = globalWeekly;
+      }
+    }
     const session =
       windows.find((w) => /^(?:five_hour|session|5h)$/i.test(w.id)) ??
       windows.find((w) => {
@@ -596,7 +620,7 @@ function evaluateCandidate(
     };
   }
 
-  // Always enforce Free / paid-credits protection for Codex-family accounts before cooldown or metered checks
+  // Always enforce Free / paid-credits protection before cooldown or metered checks
   // so neither cooldown nor a manual billing override can expose a protected free/credits account.
   if (
     input.policy.excludeFreePlans &&
@@ -610,6 +634,24 @@ function evaluateCandidate(
       ...base,
       status: "protected_free_plan",
       skipReason: "检测到 Free 计划或付费 credits 账户，已隔离保护",
+    };
+  }
+
+  if (
+    input.policy.excludeFreePlans &&
+    baseFamily !== "codex" &&
+    !meta?.hasApiKeyEnv &&
+    !anyReportMetered &&
+    matchingReports.some(
+      (r) =>
+        isFreePlanReport(r) ||
+        Boolean(r.planLabel && /\b(?:free|trial)\b/i.test(r.planLabel)),
+    )
+  ) {
+    return {
+      ...base,
+      status: "protected_free_plan",
+      skipReason: "检测到 Free / 试用计划账户，已隔离保护",
     };
   }
 
@@ -1071,5 +1113,482 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
     winner: buildWinner(anyFailOpen, "fail_open_exhausted", warning, input, metaMap),
     evaluations,
     warning,
+  };
+}
+
+export interface SameFamilySlotEvaluation {
+  provider: string;
+  baseFamily: ProviderBaseFamily;
+  evaluation: CandidateEvaluation;
+  routeTierRank: number;
+  routeOrder: number;
+  candidateOrder: number;
+}
+
+export interface EvaluateSameFamilySlotsInput {
+  baseFamily: ProviderBaseFamily;
+  slotIds: readonly string[];
+  model?: string | null;
+  routes: readonly SmartRouteConfig[];
+  policy: RoutingPolicyConfig;
+  reports: readonly NormalizedUsageReport[];
+  availableProviders?: ReadonlySet<string> | null;
+  disabledProviders?: ReadonlySet<string> | null;
+  disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | null;
+  providerControls?: Readonly<Record<string, ProviderControlConfig>> | null;
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  providerMetaUnavailable?: boolean;
+  knownProtectedProviders?: ReadonlySet<string> | null;
+  knownCreditsProviders?: ReadonlySet<string> | null;
+  cooldowns?: readonly ProviderCooldownEntry[] | null;
+  nowMs: number;
+  /** Unconditionally enforce Free-plan exclusion (required for auto-reroute & preferred summaries). */
+  enforceFreeBan?: boolean;
+}
+
+function buildRoutePriorityMap(
+  routes: readonly SmartRouteConfig[],
+): Map<string, { tierRank: number; routeOrder: number; candidateOrder: number }> {
+  const rankMap = new Map<string, { tierRank: number; routeOrder: number; candidateOrder: number }>();
+  const tierRankOf = (tier: RouteTier): number =>
+    tier === "primary" ? 0 : tier === "secondary" ? 1 : 2;
+  for (let rIdx = 0; rIdx < routes.length; rIdx++) {
+    const route = routes[rIdx]!;
+    for (let cIdx = 0; cIdx < route.candidates.length; cIdx++) {
+      const cand = route.candidates[cIdx]!;
+      if (cand.enabled === false) continue;
+      const candidateRank = {
+        tierRank: tierRankOf(cand.tier),
+        routeOrder: rIdx,
+        candidateOrder: cIdx,
+      };
+      const existing = rankMap.get(cand.provider);
+      if (
+        !existing ||
+        candidateRank.tierRank < existing.tierRank ||
+        (candidateRank.tierRank === existing.tierRank &&
+          (candidateRank.routeOrder < existing.routeOrder ||
+            (candidateRank.routeOrder === existing.routeOrder &&
+              candidateRank.candidateOrder < existing.candidateOrder)))
+      ) {
+        rankMap.set(cand.provider, candidateRank);
+      }
+    }
+  }
+  return rankMap;
+}
+
+export function compareSameFamilyHealthySlots(
+  a: SameFamilySlotEvaluation,
+  b: SameFamilySlotEvaluation,
+): number {
+  // 1. Prefer normal subscription headroom over actively burning paid credits.
+  const aBurn = a.evaluation.usingCreditsBurn === true ? 1 : 0;
+  const bBurn = b.evaluation.usingCreditsBurn === true ? 1 : 0;
+  if (aBurn !== bBurn) return aBurn - bBurn;
+
+  // 2. Honor configured route priority (primary > secondary > fallback > unreferenced, earliest order).
+  if (a.routeTierRank !== b.routeTierRank) return a.routeTierRank - b.routeTierRank;
+  if (a.routeOrder !== b.routeOrder) return a.routeOrder - b.routeOrder;
+  if (a.candidateOrder !== b.candidateOrder) return a.candidateOrder - b.candidateOrder;
+
+  // 3. Higher remaining weekly headroom, then 5h headroom.
+  const aRem = a.evaluation.weeklyRemainingPct ?? a.evaluation.sessionRemainingPct ?? -1;
+  const bRem = b.evaluation.weeklyRemainingPct ?? b.evaluation.sessionRemainingPct ?? -1;
+  if (bRem !== aRem) return bRem - aRem;
+  const aSes = a.evaluation.sessionRemainingPct ?? -1;
+  const bSes = b.evaluation.sessionRemainingPct ?? -1;
+  if (bSes !== aSes) return bSes - aSes;
+
+  // 4. Deterministic fallback by provider ID.
+  return a.provider.localeCompare(b.provider);
+}
+
+/**
+ * Shared pure evaluator for all slots within a single model family, used identically by
+ * `smart-router:host-summary` (preferred native slot) and `agent.create.before` (same-family
+ * direct-slot auto-reroute) so both surfaces always agree 100%.
+ */
+export function evaluateSameFamilySlots(
+  input: EvaluateSameFamilySlotsInput,
+): SameFamilySlotEvaluation[] {
+  const metaMap =
+    input.providerMeta instanceof Map
+      ? input.providerMeta
+      : buildProviderMetaMap(input.providerMeta as readonly ProviderRuntimeMeta[] | undefined);
+  const disabledFamilySet = toDisabledFamilySet(input.disabledFamilies);
+  const routePriority = buildRoutePriorityMap(input.routes);
+  const effectivePolicy: RoutingPolicyConfig = input.enforceFreeBan
+    ? { ...input.policy, excludeFreePlans: true }
+    : input.policy;
+
+  const uniqueIds = Array.from(new Set(input.slotIds));
+  const synthRoute: SmartRouteConfig = {
+    id: `same-family:${input.baseFamily}`,
+    name: input.baseFamily,
+    description: "",
+    strategy: "priority",
+    candidates: uniqueIds.map((id) => ({
+      provider: id,
+      model: input.model?.trim() || "",
+      tier: "primary",
+      enabled: true,
+    })),
+  };
+  const evalInput: ResolveRouteInput = {
+    route: synthRoute,
+    policy: effectivePolicy,
+    reports: input.reports,
+    availableProviders: input.availableProviders,
+    disabledProviders: input.disabledProviders,
+    disabledFamilies: input.disabledFamilies,
+    providerControls: input.providerControls,
+    providerMeta: metaMap,
+    providerMetaUnavailable: input.providerMetaUnavailable,
+    knownProtectedProviders: input.knownProtectedProviders,
+    knownCreditsProviders: input.knownCreditsProviders,
+    cooldowns: input.cooldowns,
+    nowMs: input.nowMs,
+    requireHealthy: true,
+    forbidMetered: true,
+  };
+
+  const results: SameFamilySlotEvaluation[] = [];
+  for (let i = 0; i < synthRoute.candidates.length; i++) {
+    const candidate = synthRoute.candidates[i]!;
+    const evaluation = evaluateCandidate(candidate, i, evalInput, metaMap, disabledFamilySet);
+    if (evaluation.baseFamily !== input.baseFamily) continue;
+    const rank = routePriority.get(candidate.provider) ?? {
+      tierRank: 3,
+      routeOrder: Number.MAX_SAFE_INTEGER,
+      candidateOrder: Number.MAX_SAFE_INTEGER,
+    };
+    results.push({
+      provider: candidate.provider,
+      baseFamily: evaluation.baseFamily,
+      evaluation,
+      routeTierRank: rank.tierRank,
+      routeOrder: rank.routeOrder,
+      candidateOrder: rank.candidateOrder,
+    });
+  }
+  return results;
+}
+
+export interface SlotAccountIdentity {
+  accountId: string | null;
+  accountLabel: string | null;
+}
+
+/**
+ * Pairwise underlying-account comparison shared across direct reroute, host-summary Preferred
+ * selection, and mid-session auto-resume: compares explicit accountId when both sides have one,
+ * and falls back to normalized accountLabel (email) when either side lacks an explicit accountId.
+ */
+export function isSameSlotAccountIdentity(
+  a: SlotAccountIdentity | null | undefined,
+  b: SlotAccountIdentity | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  const aId = a.accountId?.trim().toLowerCase() || null;
+  const bId = b.accountId?.trim().toLowerCase() || null;
+  if (aId && bId) return aId === bId;
+  const aLabel = a.accountLabel?.trim().toLowerCase() || null;
+  const bLabel = b.accountLabel?.trim().toLowerCase() || null;
+  return Boolean(aLabel && bLabel && aLabel === bLabel);
+}
+
+const EXACT_BUILTIN_SAME_FAMILY_IDS: Readonly<Record<string, ProviderBaseFamily>> = {
+  codex: "codex",
+  claude: "claude",
+  "better-paseo-antigravity": "better-paseo-antigravity",
+};
+
+/**
+ * Returns the strictly verified base family of a slot for same-family auto-reroute / preferred
+ * selection. Built-in IDs match exactly; custom slots MUST have loaded, authoritative config
+ * metadata (never name-prefix heuristics when config metadata is missing or unreadable).
+ */
+export function resolveVerifiedSameFamily(params: {
+  providerId: string;
+  metaMap: ReadonlyMap<string, ProviderRuntimeMeta>;
+  providerMetaUnavailable?: boolean;
+}): ProviderBaseFamily | null {
+  const exact = EXACT_BUILTIN_SAME_FAMILY_IDS[params.providerId];
+  if (exact) return exact;
+  if (params.providerMetaUnavailable) return null;
+  const meta = params.metaMap.get(params.providerId);
+  if (!meta) return null;
+  if (
+    meta.baseFamily === "codex" ||
+    meta.baseFamily === "claude" ||
+    meta.baseFamily === "better-paseo-antigravity"
+  ) {
+    return meta.baseFamily;
+  }
+  return null;
+}
+
+const DEFAULT_CREDITS_BURN_FRESH_TTL_MS = 60_000;
+
+export function isReportObservedAtStale(
+  report: NormalizedUsageReport | null | undefined,
+  nowMs: number,
+  freshTtlMs = DEFAULT_CREDITS_BURN_FRESH_TTL_MS,
+): boolean {
+  if (!report?.observedAt) return false;
+  const parsed = Date.parse(report.observedAt);
+  if (!Number.isFinite(parsed)) return false;
+  return nowMs - parsed > freshTtlMs;
+}
+
+export interface FilterEligibleSameFamilyTargetsInput {
+  evaluated: readonly SameFamilySlotEvaluation[];
+  baseFamily: ProviderBaseFamily;
+  reports: readonly NormalizedUsageReport[];
+  metaMap: ReadonlyMap<string, ProviderRuntimeMeta>;
+  providerMetaUnavailable?: boolean;
+  cooldowns?: readonly ProviderCooldownEntry[] | null;
+  nowMs: number;
+  requestedProvider?: string | null;
+  requestedModel?: string | null;
+  supportedModelsByProvider?: ReadonlyMap<string, ReadonlySet<string>> | null;
+  /** When true and requestedModel is non-empty, slots without explicit model proof are rejected. */
+  requireModelCompatibility?: boolean;
+  getSlotAccountIdentity?: (providerId: string) => SlotAccountIdentity | null;
+  /** When true, cached reports are expired/invalidated and NO slot may be admitted. */
+  reportsExpired?: boolean;
+  /** When true, cached reports are NOT fresh enough to authorize paid credits burn. */
+  creditsBurnStale?: boolean;
+  creditsBurnFreshTtlMs?: number;
+}
+
+/**
+ * Shared final eligibility filter used by BOTH `smart-router:host-summary` (`Preferred · <Family>`)
+ * and `selectSameFamilyDirectReroute` (`agent.create.before`) so both surfaces agree on verified
+ * family ownership, Free/paid status, freshness, cooldown/same-account identity exclusion, and
+ * model compatibility.
+ */
+export function filterEligibleSameFamilyTargets(
+  input: FilterEligibleSameFamilyTargetsInput,
+): SameFamilySlotEvaluation[] {
+  if (input.reportsExpired) return [];
+
+  const reportBySource = new Map<string, NormalizedUsageReport>();
+  for (const r of input.reports) {
+    if (!reportBySource.has(r.sourceId)) reportBySource.set(r.sourceId, r);
+  }
+
+  const requestedIdentity = input.requestedProvider
+    ? (input.getSlotAccountIdentity?.(input.requestedProvider) ?? null)
+    : null;
+  const cooledIdentities: SlotAccountIdentity[] = [];
+  for (const cd of input.cooldowns ?? []) {
+    const untilMs = Date.parse(cd.untilIso);
+    if (!Number.isFinite(untilMs) || untilMs <= input.nowMs) continue;
+    const identity = input.getSlotAccountIdentity?.(cd.provider) ?? null;
+    if (identity && (identity.accountId || identity.accountLabel)) {
+      cooledIdentities.push(identity);
+    }
+  }
+
+  const requestedModel = input.requestedModel?.trim() || "";
+  const freshTtlMs = input.creditsBurnFreshTtlMs ?? DEFAULT_CREDITS_BURN_FRESH_TTL_MS;
+
+  return input.evaluated
+    .filter((entry) => {
+      if (input.requestedProvider && entry.provider === input.requestedProvider) return false;
+      if (entry.baseFamily !== input.baseFamily) return false;
+      const verifiedFamily = resolveVerifiedSameFamily({
+        providerId: entry.provider,
+        metaMap: input.metaMap,
+        providerMetaUnavailable: input.providerMetaUnavailable,
+      });
+      if (verifiedFamily !== input.baseFamily) return false;
+      if (entry.evaluation.isMetered) return false;
+      if (entry.evaluation.status !== "healthy") return false;
+
+      const entryReport = reportBySource.get(entry.provider);
+      // Never initiate paid credits burn on stale cache or stale upstream observedAt (P0 #3).
+      if (entry.evaluation.usingCreditsBurn) {
+        if (input.creditsBurnStale) return false;
+        if (isReportObservedAtStale(entryReport, input.nowMs, freshTtlMs)) return false;
+      }
+
+      // Exclude aliases sharing the same underlying account as the requested slot or any cooled slot (P1 #7).
+      const siblingIdentity = input.getSlotAccountIdentity?.(entry.provider) ?? null;
+      if (siblingIdentity) {
+        if (requestedIdentity && isSameSlotAccountIdentity(requestedIdentity, siblingIdentity)) {
+          return false;
+        }
+        if (cooledIdentities.some((cooled) => isSameSlotAccountIdentity(cooled, siblingIdentity))) {
+          return false;
+        }
+      }
+
+      // Verify model compatibility when a concrete model is requested (P2 #15).
+      if (requestedModel && input.supportedModelsByProvider) {
+        const supported = input.supportedModelsByProvider.get(entry.provider);
+        if (input.requireModelCompatibility) {
+          if (!supported || supported.size === 0 || !supported.has(requestedModel)) {
+            return false;
+          }
+        } else if (supported && supported.size > 0 && !supported.has(requestedModel)) {
+          return false;
+        }
+      }
+
+      return true;
+    })
+    .sort(compareSameFamilyHealthySlots);
+}
+
+const DIRECT_REROUTE_TRIGGER_STATUSES: ReadonlySet<CandidateEvaluation["status"]> = new Set([
+  "weekly_exhausted",
+  "session_exhausted",
+  "disabled_on_host",
+  "unavailable_on_host",
+  "paused_globally",
+  "in_cooldown",
+  "protected_free_plan",
+  "unauthenticated",
+]);
+
+export type SameFamilyDirectRerouteResult =
+  | {
+      reroute: true;
+      targetProvider: string;
+      targetEvaluation: CandidateEvaluation;
+      requestedEvaluation: CandidateEvaluation;
+      triggerReason: string;
+    }
+  | {
+      reroute: false;
+      reason:
+        | "unverified_family"
+        | "reports_expired"
+        | "requested_healthy"
+        | "requested_usage_unknown"
+        | "requested_metered"
+        | "no_healthy_sibling";
+      requestedEvaluation: CandidateEvaluation | null;
+    };
+
+export function selectSameFamilyDirectReroute(input: {
+  requestedProvider: string;
+  requestedModel?: string | null;
+  baseFamily: ProviderBaseFamily;
+  slotIds: readonly string[];
+  routes: readonly SmartRouteConfig[];
+  policy: RoutingPolicyConfig;
+  reports: readonly NormalizedUsageReport[];
+  availableProviders?: ReadonlySet<string> | null;
+  disabledProviders?: ReadonlySet<string> | null;
+  disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | null;
+  providerControls?: Readonly<Record<string, ProviderControlConfig>> | null;
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  providerMetaUnavailable?: boolean;
+  knownProtectedProviders?: ReadonlySet<string> | null;
+  knownCreditsProviders?: ReadonlySet<string> | null;
+  cooldowns?: readonly ProviderCooldownEntry[] | null;
+  nowMs: number;
+  /** Optional catalog model lists per provider to reject unknown/incompatible siblings (P2 #15). */
+  supportedModelsByProvider?: ReadonlyMap<string, ReadonlySet<string>> | null;
+  /** When true and requestedModel is non-empty, siblings without explicit model proof are rejected. */
+  requireModelCompatibility?: boolean;
+  /** Pairwise underlying account identity resolver for same-account and cooldown alias checks (P1 #7). */
+  getSlotAccountIdentity?: (providerId: string) => SlotAccountIdentity | null;
+  /** When true, cached reports are expired/invalidated and auto-reroute must fail closed (P1 #10). */
+  reportsExpired?: boolean;
+  /** When true, cached reports are stale so siblings requiring credits burn are excluded (P0 #3). */
+  reportsStale?: boolean;
+  creditsBurnFreshTtlMs?: number;
+}): SameFamilyDirectRerouteResult {
+  if (input.reportsExpired) {
+    return { reroute: false, reason: "reports_expired", requestedEvaluation: null };
+  }
+  const metaMap =
+    input.providerMeta instanceof Map
+      ? input.providerMeta
+      : buildProviderMetaMap(input.providerMeta as readonly ProviderRuntimeMeta[] | undefined);
+  // P0 #1: Never authorize auto-reroute for a custom slot whose family wasn't confirmed by loaded config.
+  const verifiedRequestedFamily = resolveVerifiedSameFamily({
+    providerId: input.requestedProvider,
+    metaMap,
+    providerMetaUnavailable: input.providerMetaUnavailable,
+  });
+  if (verifiedRequestedFamily !== input.baseFamily) {
+    return { reroute: false, reason: "unverified_family", requestedEvaluation: null };
+  }
+
+  const allSlotIds = Array.from(new Set([input.requestedProvider, ...input.slotIds]));
+  const evaluated = evaluateSameFamilySlots({
+    baseFamily: input.baseFamily,
+    slotIds: allSlotIds,
+    model: input.requestedModel,
+    routes: input.routes,
+    policy: input.policy,
+    reports: input.reports,
+    availableProviders: input.availableProviders,
+    disabledProviders: input.disabledProviders,
+    disabledFamilies: input.disabledFamilies,
+    providerControls: input.providerControls,
+    providerMeta: metaMap,
+    providerMetaUnavailable: input.providerMetaUnavailable,
+    knownProtectedProviders: input.knownProtectedProviders,
+    knownCreditsProviders: input.knownCreditsProviders,
+    cooldowns: input.cooldowns,
+    nowMs: input.nowMs,
+    // Always ban Free/credits-only targets unconditionally even if excludeFreePlans=false (P1 #5).
+    enforceFreeBan: true,
+  });
+
+  const requestedEntry = evaluated.find((e) => e.provider === input.requestedProvider) ?? null;
+  if (!requestedEntry) {
+    return { reroute: false, reason: "no_healthy_sibling", requestedEvaluation: null };
+  }
+  const reqEval = requestedEntry.evaluation;
+  if (reqEval.isMetered) {
+    return { reroute: false, reason: "requested_metered", requestedEvaluation: reqEval };
+  }
+  if (reqEval.status === "healthy") {
+    return { reroute: false, reason: "requested_healthy", requestedEvaluation: reqEval };
+  }
+  const shouldReroute =
+    DIRECT_REROUTE_TRIGGER_STATUSES.has(reqEval.status) ||
+    (reqEval.status === "usage_unknown" && reqEval.hasProtectedCredits === true);
+  if (!shouldReroute) {
+    return { reroute: false, reason: "requested_usage_unknown", requestedEvaluation: reqEval };
+  }
+
+  const healthySiblings = filterEligibleSameFamilyTargets({
+    evaluated,
+    baseFamily: input.baseFamily,
+    reports: input.reports,
+    metaMap,
+    providerMetaUnavailable: input.providerMetaUnavailable,
+    cooldowns: input.cooldowns,
+    nowMs: input.nowMs,
+    requestedProvider: input.requestedProvider,
+    requestedModel: input.requestedModel,
+    supportedModelsByProvider: input.supportedModelsByProvider,
+    requireModelCompatibility: input.requireModelCompatibility,
+    getSlotAccountIdentity: input.getSlotAccountIdentity,
+    reportsExpired: input.reportsExpired,
+    creditsBurnStale: input.reportsStale,
+    creditsBurnFreshTtlMs: input.creditsBurnFreshTtlMs,
+  });
+
+  const chosen = healthySiblings[0];
+  if (!chosen) {
+    return { reroute: false, reason: "no_healthy_sibling", requestedEvaluation: reqEval };
+  }
+
+  return {
+    reroute: true,
+    targetProvider: chosen.provider,
+    targetEvaluation: chosen.evaluation,
+    requestedEvaluation: reqEval,
+    triggerReason: reqEval.skipReason ?? reqEval.status,
   };
 }

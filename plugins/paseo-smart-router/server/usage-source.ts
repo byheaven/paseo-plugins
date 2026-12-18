@@ -12,15 +12,24 @@ import {
   isCodexFamily,
   isFamilyDisabled,
   resolveProviderBaseFamily,
+  type ProviderBaseFamily,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import {
   evaluateCodexFastDecision,
-  resolveProviderBillingMode,
+  evaluateSameFamilySlots,
+  filterEligibleSameFamilyTargets,
   resolveSmartRoute,
+  resolveVerifiedSameFamily,
+  type SameFamilySlotEvaluation,
+  type SlotAccountIdentity,
 } from "../shared/routing-engine";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
-import { hasConflictingUsageReports, isProtectedPaidCreditsReport } from "../shared/usage-types";
+import {
+  getCodexCreditsRemaining,
+  hasConflictingUsageReports,
+  isProtectedPaidCreditsReport,
+} from "../shared/usage-types";
 import type { ClusterHealthCollector } from "./cluster-health";
 import type { CooldownStore } from "./cooldown-store";
 import type { SmartRouterUsageCache } from "./usage-cache";
@@ -31,6 +40,21 @@ const summaryInputSchema = z.object({
   kind: z.literal("host-summary"),
 });
 
+const SENSITIVE_SUMMARY_RE =
+  /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\S+@\S+\.\S+|(?:~|\/(?:Users|home|Volumes|private|tmp|var|opt|etc|Applications))\/[^\s,;:)"'<>]+|[A-Za-z]:\\[^\s,;:)"'<>]+/gi;
+
+function sanitizeSummaryText(raw: string): string {
+  return raw
+    .replace(SENSITIVE_SUMMARY_RE, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/^[\s·\-–]+|[\s·\-–]+$/g, "");
+}
+
+function sanitizeSummaryId(raw: string): string {
+  const cleaned = sanitizeSummaryText(raw);
+  return cleaned || "slot";
+}
+
 function shortProviderTag(
   sourceId: string,
   metaMap?: ReadonlyMap<string, ProviderRuntimeMeta>,
@@ -38,9 +62,75 @@ function shortProviderTag(
   if (sourceId === "better-paseo-antigravity" || sourceId === "antigravity") return "AGY";
   if (sourceId === "claude") return "Claude";
   if (sourceId === "codex") return "Codex";
-  const label = metaMap?.get(sourceId)?.label?.trim();
-  if (label && label !== sourceId) return label;
-  return sourceId;
+  const rawLabel = metaMap?.get(sourceId)?.label?.trim();
+  const cleanLabel = rawLabel ? sanitizeSummaryText(rawLabel) : "";
+  if (cleanLabel && cleanLabel !== sourceId) return cleanLabel;
+  return sanitizeSummaryText(sourceId) || sourceId;
+}
+
+function formatCreditsCompact(credits: number): string {
+  return `${Math.round(credits).toLocaleString("en-US")} credits`;
+}
+
+function formatSlotQuotaBrief(
+  ev: SameFamilySlotEvaluation,
+  allowCreditsBurn: boolean,
+): string {
+  const parts: string[] = [];
+  if (ev.evaluation.weeklyRemainingPct !== null) {
+    parts.push(`Weekly ${Math.round(ev.evaluation.weeklyRemainingPct)}% rem`);
+  }
+  if (ev.evaluation.sessionRemainingPct !== null) {
+    parts.push(`5h ${Math.round(ev.evaluation.sessionRemainingPct)}% rem`);
+  }
+  if (typeof ev.evaluation.creditsRemaining === "number" && ev.evaluation.creditsRemaining > 0) {
+    parts.push(formatCreditsCompact(ev.evaluation.creditsRemaining));
+    parts.push(allowCreditsBurn ? "burn ON" : "burn OFF");
+  }
+  return parts.join(" · ");
+}
+
+const PREFERRED_NATIVE_FAMILIES: ReadonlyArray<{
+  key: string;
+  label: string;
+  baseFamily: ProviderBaseFamily;
+}> = [
+  { key: "openai", label: "Preferred · OpenAI", baseFamily: "codex" },
+  { key: "anthropic", label: "Preferred · Anthropic", baseFamily: "claude" },
+  { key: "google", label: "Preferred · Google", baseFamily: "better-paseo-antigravity" },
+];
+
+function resolveRepresentativeFamilyModel(params: {
+  baseFamily: ProviderBaseFamily;
+  routes: SmartRouterConfig["routes"];
+  metaMap: ReadonlyMap<string, ProviderRuntimeMeta>;
+  providerMetaUnavailable: boolean;
+  catalog: ReadonlyArray<{ id: string; models: ReadonlyArray<{ id: string }> }>;
+}): string {
+  for (const route of params.routes) {
+    for (const cand of route.candidates) {
+      if (cand.enabled === false || !cand.model?.trim()) continue;
+      const fam = resolveVerifiedSameFamily({
+        providerId: cand.provider,
+        metaMap: params.metaMap,
+        providerMetaUnavailable: params.providerMetaUnavailable,
+      });
+      if (fam === params.baseFamily) {
+        return cand.model.trim();
+      }
+    }
+  }
+  for (const entry of params.catalog) {
+    const fam = resolveVerifiedSameFamily({
+      providerId: entry.id,
+      metaMap: params.metaMap,
+      providerMetaUnavailable: params.providerMetaUnavailable,
+    });
+    if (fam === params.baseFamily && entry.models.length > 0) {
+      return entry.models[0]!.id;
+    }
+  }
+  return "";
 }
 
 export function createSmartRouterUsageSource(params: {
@@ -49,23 +139,27 @@ export function createSmartRouterUsageSource(params: {
   cooldownStore?: CooldownStore;
   clusterHealth?: ClusterHealthCollector;
   getPaseo?: () => Paseo | null;
+  now?: () => number;
 }): UsageSourceRegistration {
-  const { getConfig, usageCache, cooldownStore, clusterHealth, getPaseo } = params;
+  const { getConfig, usageCache, cooldownStore, clusterHealth, getPaseo, now } = params;
 
   const buildReport = async (): Promise<UsageReport> => {
     const config = getConfig();
-    const nowMs = Date.now();
-    // Read cached reports and host provider snapshots synchronously without blocking inside
+    const nowMs = now ? now() : Date.now();
+    // Read atomic cached snapshot and host provider state synchronously without blocking inside
     // discover/fetch so the daemon's usage collector never stalls or deadlocks on itself.
-    const reports = usageCache.peekReports();
+    const usageSnapshot = usageCache.peekUsageSnapshot();
+    const reports = usageSnapshot.reports;
     if (usageCache.isStale()) {
       usageCache.scheduleBackgroundRefresh(200);
     }
+    const isUsageExpired = usageSnapshot.isExpired;
     const hostProviders = usageCache.peekHostProviders();
     if (usageCache.isHostProvidersStale()) {
       usageCache.scheduleBackgroundHostProvidersRefresh();
     }
     const providerMeta = usageCache.peekProviderMeta();
+    const providerMetaUnavailable = usageCache.peekProviderMetaUnavailable();
     const prevFastOn = usageCache.peekCodexFastPrevState();
     const prevFastOnByProvider = usageCache.peekCodexFastPrevStateByProvider();
     const knownProtectedProviders = usageCache.peekKnownProtectedProviders();
@@ -88,163 +182,349 @@ export function createSmartRouterUsageSource(params: {
 
     const disabledFamilies = config.cluster.disabledFamilies;
     const windows: UsageWindow[] = [];
-    for (const report of reports) {
-      if (hasConflictingUsageReports(reportsBySource.get(report.sourceId) ?? [])) continue;
-      if (report.status !== "available") continue;
-      if (hostProviders.disabledProviders.has(report.sourceId)) continue;
-      if (isFamilyDisabled(resolveProviderBaseFamily(report.sourceId, metaMap), disabledFamilies)) {
-        continue;
-      }
-      if (config.providerControls[report.sourceId]?.paused) continue;
-      if (
-        referencedProviders.size > 0 &&
-        !referencedProviders.has(report.sourceId) &&
-        !hostProviders.availableProviders.has(report.sourceId)
-      ) {
-        continue;
-      }
-      if (
-        referencedProviders.size === 0 &&
-        hostProviders.availableProviders.size > 0 &&
-        !hostProviders.availableProviders.has(report.sourceId)
-      ) {
-        continue;
-      }
-      if (
-        config.policy.excludeFreePlans &&
-        isCodexFamily(report.sourceId, metaMap) &&
-        (isProtectedPaidCreditsReport(report) || knownProtectedProviders.has(report.sourceId))
-      ) {
-        continue;
-      }
-
-      const tag = shortProviderTag(report.sourceId, metaMap);
-      for (const w of report.windows) {
-        const usedPct =
-          typeof w.usedPct === "number" && Number.isFinite(w.usedPct)
-            ? w.usedPct
-            : typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)
-              ? 100 - w.remainingPct
-              : null;
-        const remainingPct =
-          typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)
-            ? w.remainingPct
-            : usedPct !== null
-              ? 100 - usedPct
-              : null;
-        windows.push({
-          id: `${report.sourceId}:${w.id}`,
-          label: `${tag} · ${w.label}`,
-          shortLabel: `${tag} ${w.id}`,
-          // Keep summary=false so aggregated pools stay out of Paseo's compact summary bar
-          // while remaining 100% present in list_profiles inline usage JSON.
-          summary: false,
-          usedPct,
-          remainingPct,
-          resetsAt: w.resetsAt,
-          ...(typeof w.durationSeconds === "number" && w.durationSeconds > 0
-            ? { durationSeconds: w.durationSeconds }
-            : {}),
-          tone: toneFromUsedPct(usedPct),
-        });
-      }
-    }
-
     const details: UsageDetail[] = [];
-    for (const route of config.routes) {
-      const resolved = resolveSmartRoute({
-        route,
-        policy: config.policy,
-        reports,
-        availableProviders: hostProviders.snapshotLoaded
-          ? hostProviders.availableProviders
-          : hostProviders.availableProviders.size > 0
-            ? hostProviders.availableProviders
-            : null,
-        disabledProviders: hostProviders.disabledProviders,
-        disabledFamilies,
-        providerControls: config.providerControls,
-        providerMeta,
-        providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
-        knownProtectedProviders,
-        knownCreditsProviders,
-        cooldowns,
-        nowMs,
-        codexFastPrevState: prevFastOn,
-        codexFastPrevStateByProvider: prevFastOnByProvider,
-      });
-      if (resolved.ok) {
-        const w = resolved.winner;
-        const thinking = w.thinkingOptionId ? ` (${w.thinkingOptionId})` : "";
-        const tier =
-          w.codexFast && isCodexFamily(w.provider, metaMap)
-            ? ` · ${w.codexFast.serviceTier}`
-            : "";
-        details.push({
-          id: `route:${route.id}`,
-          label: `Route · ${route.name}`,
-          value: `${w.provider}/${w.model}${thinking}${tier} [${w.reason}]`,
-          tone: resolved.warning ? "warning" : "ok",
-        });
-      } else {
-        details.push({
-          id: `route:${route.id}`,
-          label: `Route · ${route.name}`,
-          value: resolved.error,
-          tone: "danger",
-        });
-      }
-    }
 
-    const codexCandidates = reports
-      .filter((r) => {
-        if (hasConflictingUsageReports(reportsBySource.get(r.sourceId) ?? [])) return false;
-        if (r.status !== "available") return false;
-        if (!isCodexFamily(r.sourceId, metaMap)) return false;
-        if (isFamilyDisabled("codex", disabledFamilies)) return false;
-        if (hostProviders.disabledProviders.has(r.sourceId)) return false;
-        if (config.providerControls[r.sourceId]?.paused) return false;
-        const billing = resolveProviderBillingMode({
-          providerId: r.sourceId,
-          controlBillingMode: config.providerControls[r.sourceId]?.billingMode,
-          meta: metaMap.get(r.sourceId) ?? null,
-          matchingReports: [r],
-          knownProtectedProviders,
-          knownCreditsProviders,
-        });
-        if (billing === "metered") return false;
+    if (isUsageExpired) {
+      // Do not surface >5m expired windows, route winners, Preferred slots, or Codex Fast (P2 #17).
+      details.push({
+        id: "usage-freshness",
+        label: "Usage Freshness",
+        value: "stale (refreshing in background)",
+        tone: "warning",
+      });
+    } else {
+      for (const report of reports) {
+        if (hasConflictingUsageReports(reportsBySource.get(report.sourceId) ?? [])) continue;
+        if (report.status !== "available") continue;
+        if (hostProviders.disabledProviders.has(report.sourceId)) continue;
+        const meta = metaMap.get(report.sourceId) ?? null;
+        if (meta && !meta.enabled) continue;
+        if (isFamilyDisabled(resolveProviderBaseFamily(report.sourceId, metaMap), disabledFamilies)) {
+          continue;
+        }
+        if (config.providerControls[report.sourceId]?.paused) continue;
+        const isEnabledCustomSlot = Boolean(meta?.isCustomProfile && meta.enabled);
+        if (
+          !isEnabledCustomSlot &&
+          referencedProviders.size > 0 &&
+          !referencedProviders.has(report.sourceId) &&
+          !hostProviders.availableProviders.has(report.sourceId)
+        ) {
+          continue;
+        }
+        if (
+          !isEnabledCustomSlot &&
+          referencedProviders.size === 0 &&
+          hostProviders.availableProviders.size > 0 &&
+          !hostProviders.availableProviders.has(report.sourceId)
+        ) {
+          continue;
+        }
         if (
           config.policy.excludeFreePlans &&
-          (isProtectedPaidCreditsReport(r) || knownProtectedProviders.has(r.sourceId))
+          isCodexFamily(report.sourceId, metaMap) &&
+          (isProtectedPaidCreditsReport(report) || knownProtectedProviders.has(report.sourceId))
         ) {
-          return false;
+          continue;
         }
-        return true;
-      })
-      .sort((a, b) => (a.sourceId === "codex" ? -1 : b.sourceId === "codex" ? 1 : 0));
 
-    const codexReport = codexCandidates[0];
-    if (codexReport) {
-      const providerPrevFast = Object.hasOwn(prevFastOnByProvider, codexReport.sourceId)
-        ? prevFastOnByProvider[codexReport.sourceId]
-        : codexReport.sourceId === "codex"
-          ? prevFastOn
+        const tag = shortProviderTag(report.sourceId, metaMap);
+        const safeSourceId = sanitizeSummaryId(report.sourceId);
+        for (const w of report.windows) {
+          const usedPct =
+            typeof w.usedPct === "number" && Number.isFinite(w.usedPct)
+              ? w.usedPct
+              : typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)
+                ? 100 - w.remainingPct
+                : null;
+          const remainingPct =
+            typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)
+              ? w.remainingPct
+              : usedPct !== null
+                ? 100 - usedPct
+                : null;
+          const cleanWindowId = sanitizeSummaryId(w.id);
+          const cleanWindowLabel = sanitizeSummaryText(w.label) || cleanWindowId;
+          windows.push({
+            id: `${safeSourceId}:${cleanWindowId}`,
+            label: `${tag} · ${cleanWindowLabel}`,
+            shortLabel: `${tag} ${cleanWindowId}`,
+            // Keep summary=false so aggregated pools stay out of Paseo's compact summary bar
+            // while remaining 100% present in list_profiles inline usage JSON.
+            summary: false,
+            usedPct,
+            remainingPct,
+            resetsAt: w.resetsAt,
+            ...(typeof w.durationSeconds === "number" && w.durationSeconds > 0
+              ? { durationSeconds: w.durationSeconds }
+              : {}),
+            tone: toneFromUsedPct(usedPct),
+          });
+        }
+      }
+
+      const availableProviders = hostProviders.snapshotLoaded
+        ? hostProviders.availableProviders
+        : hostProviders.availableProviders.size > 0
+          ? hostProviders.availableProviders
+          : null;
+
+      for (const route of config.routes) {
+        const resolved = resolveSmartRoute({
+          route,
+          policy: config.policy,
+          reports,
+          availableProviders,
+          disabledProviders: hostProviders.disabledProviders,
+          disabledFamilies,
+          providerControls: config.providerControls,
+          providerMeta,
+          providerMetaUnavailable,
+          knownProtectedProviders,
+          knownCreditsProviders,
+          cooldowns,
+          nowMs,
+          codexFastPrevState: prevFastOn,
+          codexFastPrevStateByProvider: prevFastOnByProvider,
+        });
+        const cleanRouteName = sanitizeSummaryText(route.name) || sanitizeSummaryId(route.id);
+        if (resolved.ok) {
+          const w = resolved.winner;
+          const thinking = w.thinkingOptionId ? ` (${w.thinkingOptionId})` : "";
+          const tier =
+            w.codexFast && isCodexFamily(w.provider, metaMap)
+              ? ` · ${w.codexFast.serviceTier}`
+              : "";
+          details.push({
+            id: `route:${sanitizeSummaryId(route.id)}`,
+            label: `Route · ${cleanRouteName}`,
+            value: sanitizeSummaryText(`${w.provider}/${w.model}${thinking}${tier} [${w.reason}]`),
+            tone: resolved.warning ? "warning" : "ok",
+          });
+        } else {
+          details.push({
+            id: `route:${sanitizeSummaryId(route.id)}`,
+            label: `Route · ${cleanRouteName}`,
+            value: sanitizeSummaryText(resolved.error) || "unavailable",
+            tone: "danger",
+          });
+        }
+      }
+
+      // Collect all verified non-metered candidate slots per active native family and evaluate them
+      // through the exact same pure helpers used by direct same-family auto-reroute (P2 #16).
+      const slotIdsByFamily = new Map<ProviderBaseFamily, Set<string>>();
+      const addCandidateSlot = (id: string) => {
+        const fam = resolveVerifiedSameFamily({
+          providerId: id,
+          metaMap,
+          providerMetaUnavailable,
+        });
+        if (!fam) return;
+        if (isFamilyDisabled(fam, disabledFamilies)) return;
+        if (hostProviders.disabledProviders.has(id)) return;
+        const meta = metaMap.get(id) ?? null;
+        if (meta && !meta.enabled) return;
+        if (meta?.hasApiKeyEnv || meta?.billingMode === "metered") return;
+        let set = slotIdsByFamily.get(fam);
+        if (!set) {
+          set = new Set<string>();
+          slotIdsByFamily.set(fam, set);
+        }
+        set.add(id);
+      };
+      for (const meta of providerMeta) {
+        if (meta.enabled) addCandidateSlot(meta.id);
+      }
+      for (const r of reports) {
+        if (r.status === "available") addCandidateSlot(r.sourceId);
+      }
+      for (const id of hostProviders.availableProviders) {
+        addCandidateSlot(id);
+      }
+
+      const supportedModelsByProvider = new Map<string, ReadonlySet<string>>();
+      for (const entry of hostProviders.catalog) {
+        if (entry.models.length > 0) {
+          supportedModelsByProvider.set(
+            entry.id,
+            new Set(entry.models.map((m) => m.id)),
+          );
+        }
+      }
+      const getSlotAccountIdentity = (providerId: string): SlotAccountIdentity | null => {
+        const accountId =
+          usageSnapshot.slotAccountIds.get(providerId) ??
+          usageCache.getSlotResolvedAccountId(providerId) ??
+          null;
+        const accountLabel =
+          reportsBySource.get(providerId)?.[0]?.accountLabel ??
+          metaMap.get(providerId)?.accountLabel ??
+          null;
+        if (!accountId && !accountLabel) return null;
+        return { accountId, accountLabel };
+      };
+
+      let preferredHealthyCodexId: string | null = null;
+      for (const famSpec of PREFERRED_NATIVE_FAMILIES) {
+        if (isFamilyDisabled(famSpec.baseFamily, disabledFamilies)) continue;
+        const slotSet = slotIdsByFamily.get(famSpec.baseFamily);
+        if (!slotSet || slotSet.size === 0) continue;
+        const familyModel = resolveRepresentativeFamilyModel({
+          baseFamily: famSpec.baseFamily,
+          routes: config.routes,
+          metaMap,
+          providerMetaUnavailable,
+          catalog: hostProviders.catalog,
+        });
+        const evaluated = evaluateSameFamilySlots({
+          baseFamily: famSpec.baseFamily,
+          slotIds: Array.from(slotSet),
+          model: familyModel,
+          routes: config.routes,
+          policy: config.policy,
+          reports,
+          availableProviders,
+          disabledProviders: hostProviders.disabledProviders,
+          disabledFamilies,
+          providerControls: config.providerControls,
+          providerMeta,
+          providerMetaUnavailable,
+          knownProtectedProviders,
+          knownCreditsProviders,
+          cooldowns,
+          nowMs,
+          enforceFreeBan: true,
+        });
+
+        // Emit per-slot pool details when a family has multiple non-free slots OR a slot carries positive credits.
+        const visibleSlots = evaluated.filter(
+          (ev) =>
+            !ev.evaluation.isMetered &&
+            ev.evaluation.status !== "protected_free_plan" &&
+            ev.evaluation.status !== "disabled_on_host" &&
+            ev.evaluation.status !== "unavailable_on_host",
+        );
+        const showPoolDetails =
+          visibleSlots.length > 1 ||
+          visibleSlots.some(
+            (ev) =>
+              typeof ev.evaluation.creditsRemaining === "number" &&
+              ev.evaluation.creditsRemaining > 0,
+          );
+        if (showPoolDetails) {
+          for (const ev of visibleSlots) {
+            const allowBurn = config.providerControls[ev.provider]?.allowCreditsBurn === true;
+            const brief = formatSlotQuotaBrief(ev, allowBurn);
+            const statusText = ev.evaluation.usingCreditsBurn
+              ? "burning credits"
+              : ev.evaluation.status === "healthy"
+                ? "healthy"
+                : ev.evaluation.status;
+            const rep = reportsBySource.get(ev.provider)?.[0];
+            const cleanPlan = rep?.planLabel ? sanitizeSummaryText(rep.planLabel) : "";
+            const planPrefix = cleanPlan ? `${cleanPlan} · ` : "";
+            details.push({
+              id: `pool:${sanitizeSummaryId(ev.provider)}`,
+              label: `Pool · ${shortProviderTag(ev.provider, metaMap)}`,
+              value: sanitizeSummaryText(`${planPrefix}${statusText}${brief ? ` (${brief})` : ""}`),
+              tone:
+                ev.evaluation.status === "healthy"
+                  ? ev.evaluation.usingCreditsBurn
+                    ? "warning"
+                    : "ok"
+                  : "danger",
+            });
+          }
+        }
+
+        const requireModelProof =
+          hostProviders.snapshotLoaded &&
+          Boolean(familyModel) &&
+          (hostProviders.catalogSource === "list_available" ||
+            hostProviders.catalog.some((c) => c.models.length > 0));
+        const healthySorted = filterEligibleSameFamilyTargets({
+          evaluated,
+          baseFamily: famSpec.baseFamily,
+          reports,
+          metaMap,
+          providerMetaUnavailable,
+          cooldowns,
+          nowMs,
+          requestedModel: familyModel || null,
+          supportedModelsByProvider: hostProviders.snapshotLoaded
+            ? supportedModelsByProvider
+            : null,
+          requireModelCompatibility: requireModelProof,
+          getSlotAccountIdentity,
+          reportsExpired: isUsageExpired,
+          creditsBurnStale: !usageSnapshot.isFresh,
+        });
+        const best = healthySorted[0];
+        if (best) {
+          if (famSpec.baseFamily === "codex") {
+            preferredHealthyCodexId = best.provider;
+          }
+          const allowBurn = config.providerControls[best.provider]?.allowCreditsBurn === true;
+          const brief = formatSlotQuotaBrief(best, allowBurn);
+          const modeNote = best.evaluation.usingCreditsBurn ? "burning credits" : "healthy";
+          const modelNote = familyModel ? ` · model ${sanitizeSummaryText(familyModel)}` : "";
+          details.push({
+            id: `preferred-native:${famSpec.key}`,
+            label: famSpec.label,
+            value: sanitizeSummaryText(
+              `${best.provider} (${modeNote}${brief ? ` · ${brief}` : ""}${modelNote})`,
+            ),
+            tone: best.evaluation.usingCreditsBurn ? "warning" : "ok",
+          });
+        } else if (visibleSlots.length > 0) {
+          const summary = visibleSlots
+            .map((ev) => `${sanitizeSummaryId(ev.provider)}: ${ev.evaluation.status}`)
+            .join(", ");
+          details.push({
+            id: `preferred-native:${famSpec.key}`,
+            label: famSpec.label,
+            value: `none healthy (${summary})`,
+            tone: "danger",
+          });
+        }
+      }
+
+      // Compute Codex Fast strictly from the verified preferred healthy Codex slot (P2 #17).
+      const codexList = preferredHealthyCodexId
+        ? (reportsBySource.get(preferredHealthyCodexId) ?? [])
+        : [];
+      const codexReport =
+        preferredHealthyCodexId &&
+        !hasConflictingUsageReports(codexList) &&
+        codexList[0]?.status === "available"
+          ? codexList[0]
           : undefined;
-      const fast = evaluateCodexFastDecision({
-        policy: config.policy.codexFast,
-        report: codexReport,
-        nowMs,
-        prevFastOn: providerPrevFast,
-      });
-      details.push({
-        id: "codex-fast",
-        label:
-          codexReport.sourceId === "codex"
-            ? "Codex Fast"
-            : `Codex Fast (${shortProviderTag(codexReport.sourceId, metaMap)})`,
-        value: `${fast.serviceTier} (${fast.summary})`,
-        tone: fast.fastOn ? "ok" : "warning",
-      });
+      if (codexReport) {
+        const providerPrevFast = Object.hasOwn(prevFastOnByProvider, codexReport.sourceId)
+          ? prevFastOnByProvider[codexReport.sourceId]
+          : codexReport.sourceId === "codex"
+            ? prevFastOn
+            : undefined;
+        const fast = evaluateCodexFastDecision({
+          policy: config.policy.codexFast,
+          report: codexReport,
+          nowMs,
+          prevFastOn: providerPrevFast,
+        });
+        const credits = getCodexCreditsRemaining(codexReport);
+        const creditsNote =
+          credits !== null && credits > 0 ? ` · ${formatCreditsCompact(credits)}` : "";
+        details.push({
+          id: "codex-fast",
+          label:
+            codexReport.sourceId === "codex"
+              ? "Codex Fast"
+              : `Codex Fast (${shortProviderTag(codexReport.sourceId, metaMap)})`,
+          value: sanitizeSummaryText(`${fast.serviceTier} (${fast.summary}${creditsNote})`),
+          tone: fast.fastOn ? "ok" : "warning",
+        });
+      }
     }
 
     if (clusterHealth) {
@@ -276,10 +556,16 @@ export function createSmartRouterUsageSource(params: {
             typeof h.runningAgents === "number"
               ? `${h.runningAgents}/${h.maxRunningAgents} agents`
               : "? agents";
+          const safeHostLabel = sanitizeSummaryText(h.label) || sanitizeSummaryId(h.serverId);
+          const safeMatches = h.busyProcessMatches
+            .map((m) => sanitizeSummaryText(m))
+            .filter(Boolean);
           details.push({
-            id: `cluster-host:${h.serverId}`,
-            label: `Cluster · ${h.label}`,
-            value: `${h.state} (${cpu}, ${mem}, ${agents})${h.busyProcessMatches.length > 0 ? ` [${h.busyProcessMatches.join(",")}]` : ""}${staleTag}`,
+            id: `cluster-host:${sanitizeSummaryId(h.serverId)}`,
+            label: `Cluster · ${safeHostLabel}`,
+            value: sanitizeSummaryText(
+              `${h.state} (${cpu}, ${mem}, ${agents})${safeMatches.length > 0 ? ` [${safeMatches.join(",")}]` : ""}${staleTag}`,
+            ),
             tone: isClusterExpired
               ? "warning"
               : h.state === "ready"
@@ -291,20 +577,27 @@ export function createSmartRouterUsageSource(params: {
         }
         const heavyRec = cluster.recommendations.heavyNonClaude;
         if (heavyRec.recommendedServerId) {
+          const safeRecLabel =
+            sanitizeSummaryText(heavyRec.recommendedLabel ?? "") ||
+            sanitizeSummaryId(heavyRec.recommendedServerId);
           details.push({
             id: "cluster-heavy-rec",
             label: "Cluster · Heavy Offload",
-            value: `${heavyRec.recommendedLabel ?? heavyRec.recommendedServerId} (${heavyRec.recommendedServerId}) — ${heavyRec.reason}${staleTag}`,
+            value: sanitizeSummaryText(
+              `${safeRecLabel} (${sanitizeSummaryId(heavyRec.recommendedServerId)}) — ${heavyRec.reason}${staleTag}`,
+            ),
             tone: isClusterExpired || heavyRec.fallbackToSelf ? "warning" : "ok",
           });
         }
       }
     }
 
+    const lastFetchedAtIso =
+      usageSnapshot.fetchedAtMs > 0 ? new Date(usageSnapshot.fetchedAtMs).toISOString() : null;
     return {
       status: "available",
       planLabel: `${config.routes.length} routes`,
-      observedAt: usageCache.getLastFetchedAtIso() ?? new Date(nowMs).toISOString(),
+      ...(lastFetchedAtIso ? { observedAt: lastFetchedAtIso } : {}),
       windows,
       details,
     };
