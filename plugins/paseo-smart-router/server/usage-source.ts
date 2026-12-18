@@ -18,6 +18,7 @@ import {
 import {
   evaluateCodexFastDecision,
   evaluateSameFamilySlots,
+  isReportObservedAtStale,
   partitionSameFamilyTargets,
   resolveSmartRoute,
   resolveVerifiedSameFamily,
@@ -173,6 +174,9 @@ export function createSmartRouterUsageSource(params: {
       list.push(r);
       reportsBySource.set(r.sourceId, list);
     }
+    const needsLiveRecheck = (providerId: string): boolean =>
+      !usageSnapshot.isFresh ||
+      isReportObservedAtStale(reportsBySource.get(providerId)?.[0], nowMs, 60_000);
 
     const referencedProviders = new Set<string>();
     for (const route of config.routes) {
@@ -288,7 +292,7 @@ export function createSmartRouterUsageSource(params: {
           codexFastPrevState: prevFastOn,
           codexFastPrevStateByProvider: prevFastOnByProvider,
           creditsBurnStale: isUsageExpired,
-          creditsBurnFreshTtlMs: 5 * 60_000,
+          creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
         });
         const cleanRouteName = sanitizeSummaryText(route.name) || sanitizeSummaryId(route.id);
         if (resolved.ok) {
@@ -399,7 +403,7 @@ export function createSmartRouterUsageSource(params: {
           nowMs,
           enforceFreeBan: true,
           creditsBurnStale: isUsageExpired,
-          creditsBurnFreshTtlMs: 5 * 60_000,
+          creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
         });
 
         // Emit per-slot pool details when a family has multiple non-free slots OR a slot carries positive credits.
@@ -422,7 +426,9 @@ export function createSmartRouterUsageSource(params: {
             const allowBurn = config.providerControls[ev.provider]?.allowCreditsBurn === true;
             const brief = formatSlotQuotaBrief(ev, allowBurn);
             const statusText = ev.evaluation.usingCreditsBurn
-              ? "burning credits"
+              ? needsLiveRecheck(ev.provider)
+                ? "burning credits · refreshing"
+                : "burning credits"
               : ev.evaluation.status === "healthy"
                 ? "healthy"
                 : ev.evaluation.status;
@@ -444,11 +450,7 @@ export function createSmartRouterUsageSource(params: {
         }
 
         const requireModelProof = hostProviders.snapshotLoaded && Boolean(familyModel);
-        // `smart-router:host-summary` is a non-blocking read-only advisory display (actual
-        // spend authorization runs its live fresh-probe guard inside `agent.create.before`).
-        // Keep `Preferred · <Family>` and `Codex Fast` consistent with `Pool · <slot>` across
-        // the entire valid cache horizon (`!isUsageExpired`, <= 5m) rather than dropping healthy
-        // credits-burning slots at 61s into a contradictory `none healthy (slot: healthy)` state.
+        // Summary mirrors the create-hook pre-probe (unbounded observedAt); actual spend still enforces the 60s live barrier.
         const { eligible: healthySorted, excludedReasons } = partitionSameFamilyTargets({
           evaluated,
           baseFamily: famSpec.baseFamily,
@@ -465,7 +467,7 @@ export function createSmartRouterUsageSource(params: {
           getSlotAccountIdentity,
           reportsExpired: isUsageExpired,
           creditsBurnStale: isUsageExpired,
-          creditsBurnFreshTtlMs: 5 * 60_000,
+          creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
         });
         const best = healthySorted[0];
         if (best) {
@@ -475,9 +477,9 @@ export function createSmartRouterUsageSource(params: {
           const allowBurn = config.providerControls[best.provider]?.allowCreditsBurn === true;
           const brief = formatSlotQuotaBrief(best, allowBurn);
           const modeNote = best.evaluation.usingCreditsBurn
-            ? usageSnapshot.isFresh
-              ? "burning credits"
-              : "burning credits · refreshing"
+            ? needsLiveRecheck(best.provider)
+              ? "burning credits · refreshing"
+              : "burning credits"
             : "healthy";
           const modelNote = familyModel ? ` · model ${sanitizeSummaryText(familyModel)}` : "";
           details.push({
