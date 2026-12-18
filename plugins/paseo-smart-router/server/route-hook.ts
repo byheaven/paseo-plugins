@@ -40,6 +40,7 @@ import {
 } from "../shared/route-metadata";
 import {
   evaluateCodexFastDecision,
+  isReportObservedAtStale,
   resolveProviderBillingMode,
   resolveSmartRoute,
   resolveVerifiedSameFamily,
@@ -69,7 +70,11 @@ import {
   EXPLICIT_CREDENTIAL_OR_ENDPOINT_ENV_KEYS,
   redactHostHomePrefix,
 } from "./isolated-home-guard";
-import type { SmartRouterUsageCache, UsageSnapshot } from "./usage-cache";
+import {
+  CREDITS_BURN_FRESH_WAIT_BUDGET_MS,
+  type SmartRouterUsageCache,
+  type UsageSnapshot,
+} from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentCreatePayload = PluginHookPayload<"agent.create.before">;
@@ -382,7 +387,9 @@ export async function handleAgentCreateBefore(
     if (canAttemptDirectReroute && verifiedInitialFamily !== null) {
       const probeNowMs = context.now ? context.now() : Date.now();
       const [snap, hp, fastPrev, fastPrevMap] = await Promise.all([
-        context.usageCache.getUsageSnapshotForCreateHook(context.paseo),
+        context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
+          skipBackgroundRefresh: true,
+        }),
         context.usageCache.getHostProviders(context.paseo),
         context.usageCache.getCodexFastPrevState(),
         context.usageCache.getCodexFastPrevStateByProvider(),
@@ -426,23 +433,112 @@ export async function handleAgentCreateBefore(
         }
       }
 
-      // If reports are not fresh (age > 60s) and a candidate might require credits burn, perform
-      // one bounded fresh refresh before the final synchronous barrier (P0 #3).
-      if (usageSnapshot && !usageSnapshot.isFresh && !usageSnapshot.isExpired) {
-        const preliminaryMetaMap = buildProviderMetaMap(providerMeta);
-        const preliminaryAllowBurn = Object.entries(context.getConfig().providerControls).some(
-          ([id, ctrl]) =>
-            ctrl.allowCreditsBurn === true &&
+      // Only pay a bounded live refresh when the requested slot ACTUALLY triggers reroute, no
+      // fresh non-burning sibling is available, and the prospective credits-burn target's data is
+      // stale (>60s or stale upstream observedAt). Gives real Paseo hosts (~5s CLI probe) enough
+      // budget to verify live credits while imposing zero extra wait on healthy or non-burning calls.
+      if (usageSnapshot && !usageSnapshot.isExpired && hostProvidersForDirect.snapshotLoaded) {
+        const preConfig = context.getConfig();
+        const preMetaUnavailable = context.usageCache.peekProviderMetaUnavailable();
+        const preMetaMap = buildProviderMetaMap(providerMeta);
+        const preSlotIds = new Set<string>([request.config.provider]);
+        for (const m of providerMeta) {
+          if (
             resolveVerifiedSameFamily({
-              providerId: id,
-              metaMap: preliminaryMetaMap,
-              providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
-            }) === verifiedInitialFamily,
-        );
-        if (preliminaryAllowBurn) {
-          usageSnapshot = await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
-            requireFresh: true,
-          });
+              providerId: m.id,
+              metaMap: preMetaMap,
+              providerMetaUnavailable: preMetaUnavailable,
+            }) === verifiedInitialFamily &&
+            m.enabled &&
+            !m.hasApiKeyEnv &&
+            m.billingMode !== "metered"
+          ) {
+            preSlotIds.add(m.id);
+          }
+        }
+        for (const availId of hostProvidersForDirect.availableProviders) {
+          if (
+            resolveVerifiedSameFamily({
+              providerId: availId,
+              metaMap: preMetaMap,
+              providerMetaUnavailable: preMetaUnavailable,
+            }) === verifiedInitialFamily
+          ) {
+            const m = preMetaMap.get(availId);
+            if (!m || (m.enabled && !m.hasApiKeyEnv && m.billingMode !== "metered")) {
+              preSlotIds.add(availId);
+            }
+          }
+        }
+        const preModels = new Map<string, ReadonlySet<string>>();
+        for (const entry of hostProvidersForDirect.catalog) {
+          if (entry.models.length > 0) {
+            preModels.set(entry.id, new Set(entry.models.map((m) => m.id)));
+          }
+        }
+        const preReportBySource = new Map<string, NormalizedUsageReport>();
+        for (const r of usageSnapshot.reports) {
+          if (!preReportBySource.has(r.sourceId)) preReportBySource.set(r.sourceId, r);
+        }
+        const preIdentity = (providerId: string): SlotAccountIdentity | null => {
+          const accountId =
+            usageSnapshot!.slotAccountIds.get(providerId) ??
+            context.usageCache.getSlotResolvedAccountId(providerId) ??
+            null;
+          const accountLabel =
+            preReportBySource.get(providerId)?.accountLabel ??
+            preMetaMap.get(providerId)?.accountLabel ??
+            null;
+          return accountId || accountLabel ? { accountId, accountLabel } : null;
+        };
+        const preCooldowns = context.cooldownStore
+          ? context.cooldownStore.peekActive(probeNowMs)
+          : [];
+        const preWithoutStaleBlock = selectSameFamilyDirectReroute({
+          requestedProvider: request.config.provider,
+          requestedModel: request.config.model,
+          baseFamily: verifiedInitialFamily,
+          slotIds: Array.from(preSlotIds),
+          routes: preConfig.routes,
+          policy: preConfig.policy,
+          reports: usageSnapshot.reports,
+          availableProviders: hostProvidersForDirect.availableProviders,
+          disabledProviders: hostProvidersForDirect.disabledProviders,
+          disabledFamilies: preConfig.cluster.disabledFamilies,
+          providerControls: preConfig.providerControls,
+          providerMeta,
+          providerMetaUnavailable: preMetaUnavailable,
+          knownProtectedProviders,
+          knownCreditsProviders,
+          cooldowns: preCooldowns,
+          nowMs: probeNowMs,
+          supportedModelsByProvider: preModels,
+          requireModelCompatibility: true,
+          getSlotAccountIdentity: preIdentity,
+          reportsExpired: false,
+          reportsStale: false,
+          creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
+        });
+        const targetUsesBurn =
+          preWithoutStaleBlock.reroute && preWithoutStaleBlock.targetEvaluation.usingCreditsBurn;
+        const requestedUsesBurn =
+          preWithoutStaleBlock.requestedEvaluation?.usingCreditsBurn === true;
+        if (targetUsesBurn || requestedUsesBurn) {
+          const relevantProvider = targetUsesBurn
+            ? preWithoutStaleBlock.targetProvider
+            : request.config.provider;
+          const relevantReport = preReportBySource.get(relevantProvider);
+          const relevantObservedStale = isReportObservedAtStale(relevantReport, probeNowMs, 60_000);
+          if (!usageSnapshot.isFresh || relevantObservedStale) {
+            usageSnapshot = await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
+              requireFresh: true,
+              forceRefresh: true,
+              waitBudgetMs: CREDITS_BURN_FRESH_WAIT_BUDGET_MS,
+            });
+          }
+        } else if (!usageSnapshot.isFresh) {
+          // Non-burning path: kick off a single non-blocking background refresh with zero wait.
+          context.usageCache.scheduleBackgroundRefresh(0);
         }
       }
     }
@@ -510,12 +606,21 @@ export async function handleAgentCreateBefore(
       providerMetaUnavailable: finalMetaUnavailable,
     });
 
+    // Re-read live host catalog at the final synchronous barrier so mid-wait disables, model
+    // removals, or invalidations take effect immediately instead of relying on pre-wait state (P1 #5).
+    const liveHostProvidersForDirect = hostProvidersForDirect
+      ? context.usageCache.peekHostProviders()
+      : null;
+    const finalHostProvidersForDirect = liveHostProvidersForDirect?.snapshotLoaded
+      ? liveHostProvidersForDirect
+      : null;
+
     if (
       canAttemptDirectReroute &&
       finalSettingsUsable &&
       finalVerifiedFamily !== null &&
       !isFamilyDisabled(finalVerifiedFamily, finalDisabledFamilies) &&
-      hostProvidersForDirect?.snapshotLoaded &&
+      finalHostProvidersForDirect?.snapshotLoaded &&
       usageSnapshot !== null
     ) {
       // If background refresh updated the cache while we waited, switch atomically to the latest snapshot (P0 #3).
@@ -549,7 +654,7 @@ export async function handleAgentCreateBefore(
           sameFamilySlotIds.add(m.id);
         }
       }
-      for (const availId of hostProvidersForDirect.availableProviders) {
+      for (const availId of finalHostProvidersForDirect.availableProviders) {
         const verifiedAvail = resolveVerifiedSameFamily({
           providerId: availId,
           metaMap: finalMetaMap,
@@ -564,7 +669,7 @@ export async function handleAgentCreateBefore(
       }
 
       const supportedModelsByProvider = new Map<string, ReadonlySet<string>>();
-      for (const entry of hostProvidersForDirect.catalog) {
+      for (const entry of finalHostProvidersForDirect.catalog) {
         if (entry.models.length > 0) {
           supportedModelsByProvider.set(
             entry.id,
@@ -609,8 +714,8 @@ export async function handleAgentCreateBefore(
         routes: finalConfig.routes,
         policy: finalConfig.policy,
         reports: finalSnapshot.reports,
-        availableProviders: hostProvidersForDirect.availableProviders,
-        disabledProviders: hostProvidersForDirect.disabledProviders,
+        availableProviders: finalHostProvidersForDirect.availableProviders,
+        disabledProviders: finalHostProvidersForDirect.disabledProviders,
         disabledFamilies: finalDisabledFamilies,
         providerControls: finalConfig.providerControls,
         providerMeta: finalProviderMeta,
@@ -827,22 +932,89 @@ export async function handleAgentCreateBefore(
     );
   }
 
-  const [reports, hostProviders, prevFastOn, prevFastOnByProvider, cooldowns] = await Promise.all([
-    context.usageCache.getUsageForCreateHook(context.paseo),
-    context.usageCache.getHostProviders(context.paseo),
-    context.usageCache.getCodexFastPrevState(),
-    context.usageCache.getCodexFastPrevStateByProvider(),
-    context.cooldownStore ? context.cooldownStore.listActive(nowMs) : Promise.resolve([]),
-  ]);
+  const [initialRouteSnap, initialHostProviders, prevFastOn, prevFastOnByProvider] =
+    await Promise.all([
+      context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
+        skipBackgroundRefresh: true,
+      }),
+      context.usageCache.getHostProviders(context.paseo),
+      context.usageCache.getCodexFastPrevState(),
+      context.usageCache.getCodexFastPrevStateByProvider(),
+      context.cooldownStore ? context.cooldownStore.listActive(nowMs) : Promise.resolve([]),
+    ]);
+  let routeSnap = initialRouteSnap;
   // Read persisted protection/credits state and runtime meta AFTER usage resolves so cold starts
-  // and post-refresh updates stay consistent (H10). Also re-read live config AFTER all async
-  // probes complete so revoking `allowCreditsBurn` or changing routes mid-flight takes effect
-  // immediately instead of authorizing with a stale pre-await snapshot (#13).
+  // and post-refresh updates stay consistent (H10).
   const [knownProtectedProviders, knownCreditsProviders, providerMeta] = await Promise.all([
     context.usageCache.getKnownProtectedProviders(),
     context.usageCache.getKnownCreditsProviders(),
     context.usageCache.getProviderMeta(),
   ]);
+
+  // Check whether the prospective winner (or manual draft override) relies on paid credits burn
+  // from stale data (>60s or stale upstream observedAt); if so, force ONE bounded live refresh
+  // before the final synchronous selection barrier (P1 #3).
+  const preConfig = context.getConfig();
+  const preRoute = findRouteForModel(preConfig, request.config.model);
+  const draftOverride = parseDraftRouteOverride(
+    request.metadata?.[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY],
+  );
+  if (preRoute && !routeSnap.isExpired) {
+    const preCooldowns = context.cooldownStore ? context.cooldownStore.peekActive(nowMs) : [];
+    const preResolved = resolveSmartRoute({
+      route: preRoute,
+      policy: preConfig.policy,
+      reports: routeSnap.reports,
+      availableProviders: initialHostProviders.snapshotLoaded
+        ? initialHostProviders.availableProviders
+        : null,
+      disabledProviders: initialHostProviders.disabledProviders,
+      disabledFamilies: preConfig.cluster.disabledFamilies,
+      providerControls: preConfig.providerControls,
+      providerMeta,
+      providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
+      knownProtectedProviders,
+      knownCreditsProviders,
+      cooldowns: preCooldowns,
+      nowMs,
+      codexFastPrevState: prevFastOn,
+      codexFastPrevStateByProvider: prevFastOnByProvider,
+      creditsBurnStale: false,
+      creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
+    });
+    const preBurnProvider =
+      (draftOverride &&
+        preResolved.evaluations.find(
+          (e) =>
+            e.candidate.provider === draftOverride.provider &&
+            e.candidate.model === draftOverride.model &&
+            e.usingCreditsBurn,
+        )?.candidate.provider) ??
+      (preResolved.ok &&
+      preResolved.evaluations.find(
+        (e) =>
+          e.candidate.provider === preResolved.winner.provider &&
+          e.candidate.model === preResolved.winner.model &&
+          e.usingCreditsBurn,
+      )?.candidate.provider) ??
+      null;
+    if (preBurnProvider) {
+      const rep = routeSnap.reports.find((r) => r.sourceId === preBurnProvider);
+      const obsStale = isReportObservedAtStale(rep, nowMs, 60_000);
+      if (!routeSnap.isFresh || obsStale) {
+        routeSnap = await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
+          requireFresh: true,
+          forceRefresh: true,
+          waitBudgetMs: CREDITS_BURN_FRESH_WAIT_BUDGET_MS,
+        });
+      }
+    } else if (!routeSnap.isFresh) {
+      context.usageCache.scheduleBackgroundRefresh(0);
+    }
+  }
+
+  // Final synchronous selection barrier for virtual routes & manual pins (P1 #3 / P1 #5).
+  const finalRouteNowMs = context.now ? context.now() : Date.now();
   const latestConfig = context.getConfig();
   const latestDisabledFamilies = latestConfig.cluster.disabledFamilies;
   const latestRoute = findRouteForModel(latestConfig, request.config.model);
@@ -855,6 +1027,26 @@ export async function handleAgentCreateBefore(
     ? context.isAgySubagentWaitGuardEnabled()
     : latestConfig.policy.antigravitySubagentWaitGuard === true;
 
+  const finalRouteSnap =
+    context.usageCache.getReportsRevision() !== routeSnap.revision
+      ? context.usageCache.peekUsageSnapshot()
+      : routeSnap;
+  const reports = finalRouteSnap.reports;
+  const liveRouteHostProviders = context.usageCache.peekHostProviders();
+  const hostProviders = liveRouteHostProviders.snapshotLoaded
+    ? liveRouteHostProviders
+    : initialHostProviders;
+  const finalRouteCooldowns = context.cooldownStore
+    ? context.cooldownStore.peekActive(finalRouteNowMs)
+    : [];
+  const finalKnownProtected = context.usageCache.peekKnownProtectedProviders();
+  const finalKnownCredits = context.usageCache.peekKnownCreditsProviders();
+  const routeSnapAgeMs =
+    finalRouteSnap.fetchedAtMs > 0
+      ? finalRouteNowMs - finalRouteSnap.fetchedAtMs
+      : Number.POSITIVE_INFINITY;
+  const routeCreditsBurnStale = finalRouteSnap.reports.length === 0 || routeSnapAgeMs > 60_000;
+
   const resolved = resolveSmartRoute({
     route: latestRoute,
     policy: latestConfig.policy,
@@ -865,17 +1057,18 @@ export async function handleAgentCreateBefore(
     providerControls: latestConfig.providerControls,
     providerMeta,
     providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
-    knownProtectedProviders,
-    knownCreditsProviders,
-    cooldowns,
-    nowMs,
+    knownProtectedProviders:
+      finalKnownProtected.size > 0 ? finalKnownProtected : knownProtectedProviders,
+    knownCreditsProviders:
+      finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders,
+    cooldowns: finalRouteCooldowns,
+    nowMs: finalRouteNowMs,
     codexFastPrevState: prevFastOn,
     codexFastPrevStateByProvider: prevFastOnByProvider,
+    creditsBurnStale: routeCreditsBurnStale,
+    creditsBurnFreshTtlMs: 60_000,
   });
 
-  const draftOverride = parseDraftRouteOverride(
-    request.metadata?.[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY],
-  );
   const manualWinner = resolveDraftOverrideWinner({
     override: draftOverride,
     route: latestRoute,
@@ -883,11 +1076,13 @@ export async function handleAgentCreateBefore(
     config: latestConfig,
     reports,
     providerMeta,
-    nowMs,
+    nowMs: finalRouteNowMs,
     prevFastOn,
     prevFastOnByProvider,
-    knownProtectedProviders,
-    knownCreditsProviders,
+    knownProtectedProviders:
+      finalKnownProtected.size > 0 ? finalKnownProtected : knownProtectedProviders,
+    knownCreditsProviders:
+      finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders,
   });
 
   if (!manualWinner && !resolved.ok) {

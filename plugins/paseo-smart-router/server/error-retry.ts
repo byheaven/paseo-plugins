@@ -6,6 +6,7 @@ import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { extractBotId } from "../shared/agent-helpers";
 import { evaluateUsageReadiness, readAgentAutoResumeState } from "../shared/auto-resume";
+import { isReportObservedAtStale } from "../shared/routing-engine";
 import {
   hasConflictingUsageReports,
   hasPaidSubscriptionCredits,
@@ -1218,12 +1219,16 @@ export class ErrorRetryCoordinator {
           if (hasConflictingUsageReports(initialMatching)) return true;
 
           if (family === "codex" && !isRealMetered) {
+            const allowBurnPre = retryConfig.providerControls[providerId]?.allowCreditsBurn === true;
             const hasReport = initialMatching.length > 0;
-            if (!hasReport || this.deps.usageCache.isStale()) {
+            const observedStalePre =
+              allowBurnPre && initialMatching.some((r) => isReportObservedAtStale(r, nowMs, 60_000));
+            if (!hasReport || this.deps.usageCache.isStale() || observedStalePre) {
               reports = await this.deps.usageCache
-                .refreshUsage(paseo, { forceRefresh: false })
+                .refreshUsage(paseo, { forceRefresh: allowBurnPre })
                 .catch(() => reports);
             }
+            const retrySnap = this.deps.usageCache.peekUsageSnapshot();
             const [knownProtected, knownCredits] = await Promise.all([
               this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>()),
               this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
@@ -1253,6 +1258,8 @@ export class ErrorRetryCoordinator {
                 allowCreditsBurn: allowBurn,
                 knownProtectedProviders: knownProtected,
                 knownCreditsProviders: knownCredits,
+                snapshotFetchedAtMs: retrySnap.fetchedAtMs,
+                creditsBurnFreshTtlMs: 60_000,
               });
               if (readiness.status !== "ready") return true;
             }

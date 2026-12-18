@@ -142,6 +142,10 @@ export interface ResolveRouteInput {
   codexFastPrevStateByProvider?: Readonly<Record<string, boolean>> | null;
   excludeCandidates?: ReadonlyArray<{ provider: string; model?: string | null }>;
   requireHealthy?: boolean;
+  /** Reject credits-burn eligibility when cached reports are stale (P1 #3 / P1 #4). */
+  creditsBurnStale?: boolean;
+  /** Freshness window in ms for credits-burn `observedAt` checks (default 60s). */
+  creditsBurnFreshTtlMs?: number;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -525,10 +529,17 @@ function evaluateCandidate(
     baseFamily === "codex" && !hasRealMeteredCredentials && report?.status === "available"
       ? getCodexCreditsRemaining(report)
       : null;
+  const creditsReportFresh = isCreditsBurnReportFresh({
+    report,
+    nowMs: input.nowMs,
+    creditsBurnStale: input.creditsBurnStale,
+    freshTtlMs: input.creditsBurnFreshTtlMs,
+  });
   const canBurnCreditsNow =
     baseFamily === "codex" &&
     !hasRealMeteredCredentials &&
     allowCreditsBurn &&
+    creditsReportFresh &&
     report !== undefined &&
     report.status === "available" &&
     isPaidSubscriptionPlanReport(report) &&
@@ -1144,6 +1155,8 @@ export interface EvaluateSameFamilySlotsInput {
   nowMs: number;
   /** Unconditionally enforce Free-plan exclusion (required for auto-reroute & preferred summaries). */
   enforceFreeBan?: boolean;
+  creditsBurnStale?: boolean;
+  creditsBurnFreshTtlMs?: number;
 }
 
 function buildRoutePriorityMap(
@@ -1251,6 +1264,8 @@ export function evaluateSameFamilySlots(
     nowMs: input.nowMs,
     requireHealthy: true,
     forbidMetered: true,
+    creditsBurnStale: input.creditsBurnStale,
+    creditsBurnFreshTtlMs: input.creditsBurnFreshTtlMs,
   };
 
   const results: SameFamilySlotEvaluation[] = [];
@@ -1342,6 +1357,33 @@ export function isReportObservedAtStale(
   return nowMs - parsed > freshTtlMs;
 }
 
+/**
+ * Shared credits-burn freshness guard used uniformly across route selection, manual draft overrides,
+ * direct same-family reroute, auto-resume, in-route failover, and error retry.
+ */
+export function isCreditsBurnReportFresh(params: {
+  report: NormalizedUsageReport | null | undefined;
+  nowMs: number;
+  creditsBurnStale?: boolean;
+  snapshotFetchedAtMs?: number | null;
+  freshTtlMs?: number;
+}): boolean {
+  if (params.creditsBurnStale === true) return false;
+  const freshTtlMs = params.freshTtlMs ?? DEFAULT_CREDITS_BURN_FRESH_TTL_MS;
+  if (typeof params.snapshotFetchedAtMs === "number") {
+    if (
+      params.snapshotFetchedAtMs <= 0 ||
+      params.nowMs - params.snapshotFetchedAtMs > freshTtlMs
+    ) {
+      return false;
+    }
+  }
+  if (isReportObservedAtStale(params.report, params.nowMs, freshTtlMs)) {
+    return false;
+  }
+  return true;
+}
+
 export interface FilterEligibleSameFamilyTargetsInput {
   evaluated: readonly SameFamilySlotEvaluation[];
   baseFamily: ProviderBaseFamily;
@@ -1363,16 +1405,39 @@ export interface FilterEligibleSameFamilyTargetsInput {
   creditsBurnFreshTtlMs?: number;
 }
 
+export type SameFamilyTargetExclusionReason =
+  | "requested_slot"
+  | "wrong_family"
+  | "unverified_family"
+  | "metered"
+  | "not_healthy"
+  | "reports_expired"
+  | "stale_credits_balance"
+  | "same_account_alias"
+  | "cooldown_alias"
+  | "model_incompatible";
+
+export interface PartitionSameFamilyTargetsResult {
+  eligible: SameFamilySlotEvaluation[];
+  excludedReasons: Map<string, SameFamilyTargetExclusionReason>;
+}
+
 /**
- * Shared final eligibility filter used by BOTH `smart-router:host-summary` (`Preferred · <Family>`)
- * and `selectSameFamilyDirectReroute` (`agent.create.before`) so both surfaces agree on verified
- * family ownership, Free/paid status, freshness, cooldown/same-account identity exclusion, and
- * model compatibility.
+ * Shared final eligibility partitioner used by BOTH `smart-router:host-summary` (`Preferred · <Family>`)
+ * and `selectSameFamilyDirectReroute` (`agent.create.before`). Returning both `eligible` targets and
+ * exact per-slot `excludedReasons` structurally prevents contradictory summaries such as
+ * `none healthy (slot: healthy)`.
  */
-export function filterEligibleSameFamilyTargets(
+export function partitionSameFamilyTargets(
   input: FilterEligibleSameFamilyTargetsInput,
-): SameFamilySlotEvaluation[] {
-  if (input.reportsExpired) return [];
+): PartitionSameFamilyTargetsResult {
+  const excludedReasons = new Map<string, SameFamilyTargetExclusionReason>();
+  if (input.reportsExpired) {
+    for (const entry of input.evaluated) {
+      excludedReasons.set(entry.provider, "reports_expired");
+    }
+    return { eligible: [], excludedReasons };
+  }
 
   const reportBySource = new Map<string, NormalizedUsageReport>();
   for (const r of input.reports) {
@@ -1395,52 +1460,81 @@ export function filterEligibleSameFamilyTargets(
   const requestedModel = input.requestedModel?.trim() || "";
   const freshTtlMs = input.creditsBurnFreshTtlMs ?? DEFAULT_CREDITS_BURN_FRESH_TTL_MS;
 
-  return input.evaluated
-    .filter((entry) => {
-      if (input.requestedProvider && entry.provider === input.requestedProvider) return false;
-      if (entry.baseFamily !== input.baseFamily) return false;
-      const verifiedFamily = resolveVerifiedSameFamily({
-        providerId: entry.provider,
-        metaMap: input.metaMap,
-        providerMetaUnavailable: input.providerMetaUnavailable,
-      });
-      if (verifiedFamily !== input.baseFamily) return false;
-      if (entry.evaluation.isMetered) return false;
-      if (entry.evaluation.status !== "healthy") return false;
+  const eligible: SameFamilySlotEvaluation[] = [];
+  for (const entry of input.evaluated) {
+    if (input.requestedProvider && entry.provider === input.requestedProvider) {
+      excludedReasons.set(entry.provider, "requested_slot");
+      continue;
+    }
+    if (entry.baseFamily !== input.baseFamily) {
+      excludedReasons.set(entry.provider, "wrong_family");
+      continue;
+    }
+    const verifiedFamily = resolveVerifiedSameFamily({
+      providerId: entry.provider,
+      metaMap: input.metaMap,
+      providerMetaUnavailable: input.providerMetaUnavailable,
+    });
+    if (verifiedFamily !== input.baseFamily) {
+      excludedReasons.set(entry.provider, "unverified_family");
+      continue;
+    }
+    if (entry.evaluation.isMetered) {
+      excludedReasons.set(entry.provider, "metered");
+      continue;
+    }
+    if (entry.evaluation.status !== "healthy") {
+      excludedReasons.set(entry.provider, "not_healthy");
+      continue;
+    }
 
-      const entryReport = reportBySource.get(entry.provider);
-      // Never initiate paid credits burn on stale cache or stale upstream observedAt (P0 #3).
-      if (entry.evaluation.usingCreditsBurn) {
-        if (input.creditsBurnStale) return false;
-        if (isReportObservedAtStale(entryReport, input.nowMs, freshTtlMs)) return false;
+    const entryReport = reportBySource.get(entry.provider);
+    // Never initiate paid credits burn on stale cache or stale upstream observedAt (P0 #3).
+    if (entry.evaluation.usingCreditsBurn) {
+      if (input.creditsBurnStale || isReportObservedAtStale(entryReport, input.nowMs, freshTtlMs)) {
+        excludedReasons.set(entry.provider, "stale_credits_balance");
+        continue;
       }
+    }
 
-      // Exclude aliases sharing the same underlying account as the requested slot or any cooled slot (P1 #7).
-      const siblingIdentity = input.getSlotAccountIdentity?.(entry.provider) ?? null;
-      if (siblingIdentity) {
-        if (requestedIdentity && isSameSlotAccountIdentity(requestedIdentity, siblingIdentity)) {
-          return false;
-        }
-        if (cooledIdentities.some((cooled) => isSameSlotAccountIdentity(cooled, siblingIdentity))) {
-          return false;
-        }
+    // Exclude aliases sharing the same underlying account as the requested slot or any cooled slot (P1 #7).
+    const siblingIdentity = input.getSlotAccountIdentity?.(entry.provider) ?? null;
+    if (siblingIdentity) {
+      if (requestedIdentity && isSameSlotAccountIdentity(requestedIdentity, siblingIdentity)) {
+        excludedReasons.set(entry.provider, "same_account_alias");
+        continue;
       }
-
-      // Verify model compatibility when a concrete model is requested (P2 #15).
-      if (requestedModel && input.supportedModelsByProvider) {
-        const supported = input.supportedModelsByProvider.get(entry.provider);
-        if (input.requireModelCompatibility) {
-          if (!supported || supported.size === 0 || !supported.has(requestedModel)) {
-            return false;
-          }
-        } else if (supported && supported.size > 0 && !supported.has(requestedModel)) {
-          return false;
-        }
+      if (cooledIdentities.some((cooled) => isSameSlotAccountIdentity(cooled, siblingIdentity))) {
+        excludedReasons.set(entry.provider, "cooldown_alias");
+        continue;
       }
+    }
 
-      return true;
-    })
-    .sort(compareSameFamilyHealthySlots);
+    // Verify model compatibility when a concrete model is requested (P2 #15).
+    if (requestedModel && input.supportedModelsByProvider) {
+      const supported = input.supportedModelsByProvider.get(entry.provider);
+      if (input.requireModelCompatibility) {
+        if (!supported || supported.size === 0 || !supported.has(requestedModel)) {
+          excludedReasons.set(entry.provider, "model_incompatible");
+          continue;
+        }
+      } else if (supported && supported.size > 0 && !supported.has(requestedModel)) {
+        excludedReasons.set(entry.provider, "model_incompatible");
+        continue;
+      }
+    }
+
+    eligible.push(entry);
+  }
+
+  eligible.sort(compareSameFamilyHealthySlots);
+  return { eligible, excludedReasons };
+}
+
+export function filterEligibleSameFamilyTargets(
+  input: FilterEligibleSameFamilyTargetsInput,
+): SameFamilySlotEvaluation[] {
+  return partitionSameFamilyTargets(input).eligible;
 }
 
 const DIRECT_REROUTE_TRIGGER_STATUSES: ReadonlySet<CandidateEvaluation["status"]> = new Set([
@@ -1541,6 +1635,8 @@ export function selectSameFamilyDirectReroute(input: {
     nowMs: input.nowMs,
     // Always ban Free/credits-only targets unconditionally even if excludeFreePlans=false (P1 #5).
     enforceFreeBan: true,
+    creditsBurnStale: input.reportsStale,
+    creditsBurnFreshTtlMs: input.creditsBurnFreshTtlMs,
   });
 
   const requestedEntry = evaluated.find((e) => e.provider === input.requestedProvider) ?? null;

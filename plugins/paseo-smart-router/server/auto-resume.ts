@@ -720,6 +720,15 @@ export class AutoResumeCoordinator {
       }
     }
 
+    const failoverSnap =
+      !this.deps?.probeUsage && this.deps?.usageCache
+        ? this.deps.usageCache.peekUsageSnapshot()
+        : null;
+    const failoverCreditsBurnStale =
+      failoverSnap !== null && failoverSnap.fetchedAtMs > 0
+        ? params.nowMs - failoverSnap.fetchedAtMs > 60_000
+        : undefined;
+
     const resolved = resolveSmartRoute({
       route,
       policy: config.policy,
@@ -740,6 +749,8 @@ export class AutoResumeCoordinator {
       codexFastPrevStateByProvider: prevFastOnByProvider,
       excludeCandidates,
       requireHealthy: true,
+      creditsBurnStale: failoverCreditsBurnStale,
+      creditsBurnFreshTtlMs: 60_000,
     });
 
     if (!resolved.ok) return { switched: false };
@@ -1467,6 +1478,10 @@ export class AutoResumeCoordinator {
               : Promise.resolve(new Set<string>()),
           ]);
           const policyCfg = this.getConfig();
+          const resumeSnap =
+            !this.deps?.probeUsage && this.deps?.usageCache
+              ? this.deps.usageCache.peekUsageSnapshot()
+              : null;
           const readiness = evaluateUsageReadiness({
             provider: snapshot.provider,
             model,
@@ -1479,6 +1494,9 @@ export class AutoResumeCoordinator {
             allowCreditsBurn: policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
             knownProtectedProviders,
             knownCreditsProviders,
+            snapshotFetchedAtMs:
+              resumeSnap !== null && resumeSnap.fetchedAtMs > 0 ? resumeSnap.fetchedAtMs : null,
+            creditsBurnFreshTtlMs: 60_000,
           });
 
           if (readiness.status === "blocked") {

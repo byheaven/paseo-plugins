@@ -17,6 +17,7 @@ import {
   isCodexFamily,
   type ProviderRuntimeMeta,
 } from "./provider-family";
+import { isCreditsBurnReportFresh } from "./routing-engine";
 import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
@@ -505,6 +506,9 @@ export function evaluateUsageReadiness(input: {
   allowCreditsBurn?: boolean;
   knownProtectedProviders?: ReadonlySet<string> | null;
   knownCreditsProviders?: ReadonlySet<string> | null;
+  creditsBurnStale?: boolean;
+  snapshotFetchedAtMs?: number | null;
+  creditsBurnFreshTtlMs?: number;
 }): UsageReadiness {
   const { provider, model, reports, nowMs, providerMeta } = input;
   const excludeFree = input.excludeFreePlans !== false;
@@ -553,9 +557,17 @@ export function evaluateUsageReadiness(input: {
 
   const creditsRemaining = isCodex ? getCodexCreditsRemaining(report) : null;
   const allowCreditsBurn = input.allowCreditsBurn === true;
+  const creditsFresh = isCreditsBurnReportFresh({
+    report,
+    nowMs,
+    creditsBurnStale: input.creditsBurnStale,
+    snapshotFetchedAtMs: input.snapshotFetchedAtMs,
+    freshTtlMs: input.creditsBurnFreshTtlMs,
+  });
   const canBurnCreditsNow =
     isCodex &&
     allowCreditsBurn &&
+    creditsFresh &&
     isPaidSubscriptionPlanReport(report) &&
     !isProtectedPaidCreditsReport(report) &&
     creditsRemaining !== null &&
