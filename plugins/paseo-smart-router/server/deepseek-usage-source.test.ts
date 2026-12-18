@@ -451,9 +451,44 @@ describe("createDeepSeekUsageSource", () => {
       if (splitReport.status === "available") {
         expect(splitReport.balances).toEqual([]);
         expect(splitReport.details).toEqual([
+          { id: "api_status", label: "Status", value: "Low balance", tone: "warning" },
           { id: "balance_cny", label: "Balance (CNY)", value: "¥8.50", tone: "warning" },
           { id: "topped_up_cny", label: "Topped up (CNY)", value: "¥5.00" },
           { id: "granted_cny", label: "Granted (CNY)", value: "¥3.50" },
+        ]);
+      }
+
+      // Low USD balance (< $2) also emits a visible Low balance status detail alongside USD balance
+      activeHandler = () =>
+        new Response(
+          JSON.stringify({
+            is_available: true,
+            balance_infos: [
+              {
+                currency: "USD",
+                total_balance: "1.50",
+                granted_balance: "0.00",
+                topped_up_balance: "1.50",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      const lowUsd = await source.fetch({ store: "env" });
+      expect(lowUsd.status).toBe("available");
+      if (lowUsd.status === "available") {
+        expect(lowUsd.balances).toEqual([
+          {
+            id: "balance_usd",
+            label: "Balance (USD)",
+            shortLabel: "",
+            remaining: 1.5,
+            unit: "usd",
+            tone: "warning",
+          },
+        ]);
+        expect(lowUsd.details).toEqual([
+          { id: "api_status", label: "Status", value: "Low balance", tone: "warning" },
         ]);
       }
     } finally {
@@ -540,6 +575,31 @@ describe("createDeepSeekUsageSource", () => {
         expect(depleted.details).toEqual([
           { id: "api_status", label: "Status", value: "Insufficient balance", tone: "danger" },
           { id: "balance_cny", label: "Balance (CNY)", value: "-¥1.25", tone: "danger" },
+        ]);
+      }
+
+      // Depleted (0.00) even if is_available is true emits visible Depleted status
+      activeHandler = () =>
+        new Response(
+          JSON.stringify({
+            is_available: true,
+            balance_infos: [
+              {
+                currency: "CNY",
+                total_balance: "0.00",
+                granted_balance: "0.00",
+                topped_up_balance: "0.00",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      const zeroCny = await source.fetch({ store: "env" });
+      expect(zeroCny.status).toBe("available");
+      if (zeroCny.status === "available") {
+        expect(zeroCny.details).toEqual([
+          { id: "api_status", label: "Status", value: "Depleted", tone: "danger" },
+          { id: "balance_cny", label: "Balance (CNY)", value: "¥0.00", tone: "danger" },
         ]);
       }
 

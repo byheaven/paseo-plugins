@@ -409,16 +409,9 @@ function mapBalanceResponse(raw: unknown): UsageReport {
   const balances: UsageBalance[] = [];
   const details: UsageDetail[] = [];
 
-  if (!isAvailable) {
-    details.push({
-      id: "api_status",
-      label: "Status",
-      value: "Insufficient balance",
-      tone: "danger",
-    });
-  }
-
   const seenCurrencies = new Set<string>();
+  let hasHealthyBalance = false;
+  let hasPositiveBalance = false;
   for (const info of rawInfos) {
     const currency = info.currency.trim().toUpperCase();
     if (!ISO_CURRENCY_PATTERN.test(currency)) {
@@ -451,6 +444,8 @@ function mapBalanceResponse(raw: unknown): UsageReport {
 
     const currencyLower = currency.toLowerCase();
     const tone = resolveBalanceTone(currency, total.numeric, isAvailable);
+    if (total.numeric > 0) hasPositiveBalance = true;
+    if (tone === "ok") hasHealthyBalance = true;
 
     if (currency === "USD") {
       balances.push({
@@ -489,6 +484,31 @@ function mapBalanceResponse(raw: unknown): UsageReport {
         });
       }
     }
+  }
+
+  // Surface an explicit Status row whenever funds are insufficient, depleted, or low so
+  // Paseo 0.21.5 Usage cards display a clear text alert even though they ignore detail/remaining tones.
+  if (!isAvailable) {
+    details.unshift({
+      id: "api_status",
+      label: "Status",
+      value: "Insufficient balance",
+      tone: "danger",
+    });
+  } else if (!hasPositiveBalance) {
+    details.unshift({
+      id: "api_status",
+      label: "Status",
+      value: "Depleted",
+      tone: "danger",
+    });
+  } else if (!hasHealthyBalance) {
+    details.unshift({
+      id: "api_status",
+      label: "Status",
+      value: "Low balance",
+      tone: "warning",
+    });
   }
 
   return {
