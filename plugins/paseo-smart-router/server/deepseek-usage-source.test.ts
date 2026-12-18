@@ -389,7 +389,7 @@ describe("createDeepSeekUsageSource", () => {
     }
   });
 
-  test("formats CNY honestly via details (never USD/credits) and shows breakdown only when granted > 0 or split", async () => {
+  test("maps CNY and other non-USD ISO currencies to native UsageBalance (unit: credits, ISO shortLabel) with no duplicate detail row and conditional breakdown", async () => {
     const homeDir = await makeTempHome();
     try {
       let seenAuthHeader: string | null = null;
@@ -423,13 +423,20 @@ describe("createDeepSeekUsageSource", () => {
       if (report.status === "available") {
         expect(report.planLabel).toBeUndefined();
         expect(report.windows).toEqual([]);
-        expect(report.balances).toEqual([]);
-        expect(report.details).toEqual([
-          { id: "balance_cny", label: "Balance (CNY)", value: "¥30.89", tone: "ok" },
+        expect(report.balances).toEqual([
+          {
+            id: "balance_cny",
+            label: "Balance (CNY)",
+            shortLabel: "CNY",
+            remaining: 30.89,
+            unit: "credits",
+            tone: "ok",
+          },
         ]);
+        expect(report.details).toEqual([]);
       }
 
-      // Non-zero granted balance shows full breakdown; low balance (< 10 CNY) gets warning tone
+      // Non-zero granted balance shows breakdown without duplicating Balance (CNY); low balance (< 10 CNY) gets warning tone + Status row
       activeHandler = () =>
         new Response(
           JSON.stringify({
@@ -449,16 +456,61 @@ describe("createDeepSeekUsageSource", () => {
       const splitReport = await source.fetch({ store: "env" });
       expect(splitReport.status).toBe("available");
       if (splitReport.status === "available") {
-        expect(splitReport.balances).toEqual([]);
+        expect(splitReport.balances).toEqual([
+          {
+            id: "balance_cny",
+            label: "Balance (CNY)",
+            shortLabel: "CNY",
+            remaining: 8.5,
+            unit: "credits",
+            tone: "warning",
+          },
+        ]);
         expect(splitReport.details).toEqual([
           { id: "api_status", label: "Status", value: "Low balance", tone: "warning" },
-          { id: "balance_cny", label: "Balance (CNY)", value: "¥8.50", tone: "warning" },
           { id: "topped_up_cny", label: "Topped up (CNY)", value: "¥5.00" },
           { id: "granted_cny", label: "Granted (CNY)", value: "¥3.50" },
         ]);
       }
 
-      // Low USD balance (< $2) also emits a visible Low balance status detail alongside USD balance
+      // Other non-USD 3-letter ISO currencies (normalized to uppercase) also emit unit: "credits" with ISO shortLabel
+      activeHandler = () =>
+        new Response(
+          JSON.stringify({
+            is_available: true,
+            balance_infos: [
+              {
+                currency: "eur",
+                total_balance: "4.50",
+                granted_balance: "1.50",
+                topped_up_balance: "3.00",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+
+      const eurReport = await source.fetch({ store: "env" });
+      expect(eurReport.status).toBe("available");
+      if (eurReport.status === "available") {
+        expect(eurReport.balances).toEqual([
+          {
+            id: "balance_eur",
+            label: "Balance (EUR)",
+            shortLabel: "EUR",
+            remaining: 4.5,
+            unit: "credits",
+            tone: "warning",
+          },
+        ]);
+        expect(eurReport.details).toEqual([
+          { id: "api_status", label: "Status", value: "Low balance", tone: "warning" },
+          { id: "topped_up_eur", label: "Topped up (EUR)", value: "EUR 3.00" },
+          { id: "granted_eur", label: "Granted (EUR)", value: "EUR 1.50" },
+        ]);
+      }
+
+      // Low USD balance (< $2) stays on unit: "usd" and emits a visible Low balance status detail
       activeHandler = () =>
         new Response(
           JSON.stringify({
@@ -496,7 +548,7 @@ describe("createDeepSeekUsageSource", () => {
     }
   });
 
-  test("maps USD to native UsageBalance (unit: usd), deduplicates currencies, and handles negative / insufficient states honestly", async () => {
+  test("maps multi-currency USD (unit: usd) and CNY (unit: credits), deduplicates currencies, and handles negative / zero / insufficient states cleanly", async () => {
     const homeDir = await makeTempHome();
     try {
       activeHandler = () =>
@@ -545,15 +597,22 @@ describe("createDeepSeekUsageSource", () => {
             unit: "usd",
             tone: "ok",
           },
+          {
+            id: "balance_cny",
+            label: "Balance (CNY)",
+            shortLabel: "CNY",
+            remaining: 25,
+            unit: "credits",
+            tone: "ok",
+          },
         ]);
         expect(dual.details).toEqual([
           { id: "topped_up_usd", label: "Topped up (USD)", value: "$10.00" },
           { id: "granted_usd", label: "Granted (USD)", value: "$2.50" },
-          { id: "balance_cny", label: "Balance (CNY)", value: "¥25.00", tone: "ok" },
         ]);
       }
 
-      // Insufficient negative CNY balance
+      // Insufficient negative CNY balance stays in balances with danger tone and explicit Status row
       activeHandler = () =>
         new Response(
           JSON.stringify({
@@ -572,35 +631,56 @@ describe("createDeepSeekUsageSource", () => {
       const depleted = await source.fetch({ store: "env" });
       expect(depleted.status).toBe("available");
       if (depleted.status === "available") {
+        expect(depleted.balances).toEqual([
+          {
+            id: "balance_cny",
+            label: "Balance (CNY)",
+            shortLabel: "CNY",
+            remaining: -1.25,
+            unit: "credits",
+            tone: "danger",
+          },
+        ]);
         expect(depleted.details).toEqual([
           { id: "api_status", label: "Status", value: "Insufficient balance", tone: "danger" },
-          { id: "balance_cny", label: "Balance (CNY)", value: "-¥1.25", tone: "danger" },
         ]);
       }
 
-      // Depleted (0.00) even if is_available is true emits visible Depleted status
-      activeHandler = () =>
-        new Response(
-          JSON.stringify({
-            is_available: true,
-            balance_infos: [
-              {
-                currency: "CNY",
-                total_balance: "0.00",
-                granted_balance: "0.00",
-                topped_up_balance: "0.00",
-              },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      const zeroCny = await source.fetch({ store: "env" });
-      expect(zeroCny.status).toBe("available");
-      if (zeroCny.status === "available") {
-        expect(zeroCny.details).toEqual([
-          { id: "api_status", label: "Status", value: "Depleted", tone: "danger" },
-          { id: "balance_cny", label: "Balance (CNY)", value: "¥0.00", tone: "danger" },
-        ]);
+      // Depleted (0.00 / -0.00) even if is_available is true emits normalized 0 remaining and visible Depleted status
+      for (const rawZero of ["0.00", "-0.00"]) {
+        activeHandler = () =>
+          new Response(
+            JSON.stringify({
+              is_available: true,
+              balance_infos: [
+                {
+                  currency: "CNY",
+                  total_balance: rawZero,
+                  granted_balance: "0.00",
+                  topped_up_balance: rawZero,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        const zeroCny = await source.fetch({ store: "env" });
+        expect(zeroCny.status).toBe("available");
+        if (zeroCny.status === "available") {
+          expect(zeroCny.balances).toEqual([
+            {
+              id: "balance_cny",
+              label: "Balance (CNY)",
+              shortLabel: "CNY",
+              remaining: 0,
+              unit: "credits",
+              tone: "danger",
+            },
+          ]);
+          expect(Object.is(zeroCny.balances?.[0]?.remaining, 0)).toBe(true);
+          expect(zeroCny.details).toEqual([
+            { id: "api_status", label: "Status", value: "Depleted", tone: "danger" },
+          ]);
+        }
       }
 
       // Empty balance_infos + is_available: false -> unavailable(no_quota)

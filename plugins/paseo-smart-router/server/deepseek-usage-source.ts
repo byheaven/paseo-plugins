@@ -457,10 +457,15 @@ function mapBalanceResponse(raw: unknown): UsageReport {
         tone,
       });
     } else {
-      details.push({
+      // Paseo's UsageBalance only accepts "usd" | "credits" | "requests" | "tokens" and
+      // resolvePinnedUsage only pins windows/balances; "credits" avoids "$" prefixing while
+      // shortLabel keeps the ISO currency code (e.g. "CNY") visible in pinned summaries.
+      balances.push({
         id: `balance_${currencyLower}`,
         label: `Balance (${currency})`,
-        value: formatCurrencyDisplay(currency, total),
+        shortLabel: currency,
+        remaining: total.numeric,
+        unit: "credits",
         tone,
       });
     }
