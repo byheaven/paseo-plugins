@@ -11,13 +11,16 @@ import {
   buildProviderMetaMap,
   isCodexFamily,
   isFamilyDisabled,
-  resolveEffectiveBillingMode,
   resolveProviderBaseFamily,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
-import { evaluateCodexFastDecision, resolveSmartRoute } from "../shared/routing-engine";
+import {
+  evaluateCodexFastDecision,
+  resolveProviderBillingMode,
+  resolveSmartRoute,
+} from "../shared/routing-engine";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
-import { isProtectedPaidCreditsReport } from "../shared/usage-types";
+import { hasConflictingUsageReports, isProtectedPaidCreditsReport } from "../shared/usage-types";
 import type { ClusterHealthCollector } from "./cluster-health";
 import type { CooldownStore } from "./cooldown-store";
 import type { SmartRouterUsageCache } from "./usage-cache";
@@ -66,8 +69,15 @@ export function createSmartRouterUsageSource(params: {
     const prevFastOn = usageCache.peekCodexFastPrevState();
     const prevFastOnByProvider = usageCache.peekCodexFastPrevStateByProvider();
     const knownProtectedProviders = usageCache.peekKnownProtectedProviders();
+    const knownCreditsProviders = usageCache.peekKnownCreditsProviders();
     const cooldowns = cooldownStore ? cooldownStore.peekActive(nowMs) : [];
     const metaMap = buildProviderMetaMap(providerMeta);
+    const reportsBySource = new Map<string, typeof reports>();
+    for (const r of reports) {
+      const list = reportsBySource.get(r.sourceId) ?? [];
+      list.push(r);
+      reportsBySource.set(r.sourceId, list);
+    }
 
     const referencedProviders = new Set<string>();
     for (const route of config.routes) {
@@ -79,6 +89,7 @@ export function createSmartRouterUsageSource(params: {
     const disabledFamilies = config.cluster.disabledFamilies;
     const windows: UsageWindow[] = [];
     for (const report of reports) {
+      if (hasConflictingUsageReports(reportsBySource.get(report.sourceId) ?? [])) continue;
       if (report.status !== "available") continue;
       if (hostProviders.disabledProviders.has(report.sourceId)) continue;
       if (isFamilyDisabled(resolveProviderBaseFamily(report.sourceId, metaMap), disabledFamilies)) {
@@ -102,7 +113,7 @@ export function createSmartRouterUsageSource(params: {
       if (
         config.policy.excludeFreePlans &&
         isCodexFamily(report.sourceId, metaMap) &&
-        isProtectedPaidCreditsReport(report)
+        (isProtectedPaidCreditsReport(report) || knownProtectedProviders.has(report.sourceId))
       ) {
         continue;
       }
@@ -156,6 +167,7 @@ export function createSmartRouterUsageSource(params: {
         providerMeta,
         providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
         knownProtectedProviders,
+        knownCreditsProviders,
         cooldowns,
         nowMs,
         codexFastPrevState: prevFastOn,
@@ -186,18 +198,27 @@ export function createSmartRouterUsageSource(params: {
 
     const codexCandidates = reports
       .filter((r) => {
+        if (hasConflictingUsageReports(reportsBySource.get(r.sourceId) ?? [])) return false;
         if (r.status !== "available") return false;
         if (!isCodexFamily(r.sourceId, metaMap)) return false;
         if (isFamilyDisabled("codex", disabledFamilies)) return false;
         if (hostProviders.disabledProviders.has(r.sourceId)) return false;
         if (config.providerControls[r.sourceId]?.paused) return false;
-        const billing = resolveEffectiveBillingMode({
+        const billing = resolveProviderBillingMode({
           providerId: r.sourceId,
           controlBillingMode: config.providerControls[r.sourceId]?.billingMode,
           meta: metaMap.get(r.sourceId) ?? null,
+          matchingReports: [r],
+          knownProtectedProviders,
+          knownCreditsProviders,
         });
         if (billing === "metered") return false;
-        if (config.policy.excludeFreePlans && isProtectedPaidCreditsReport(r)) return false;
+        if (
+          config.policy.excludeFreePlans &&
+          (isProtectedPaidCreditsReport(r) || knownProtectedProviders.has(r.sourceId))
+        ) {
+          return false;
+        }
         return true;
       })
       .sort((a, b) => (a.sourceId === "codex" ? -1 : b.sourceId === "codex" ? 1 : 0));
@@ -206,7 +227,9 @@ export function createSmartRouterUsageSource(params: {
     if (codexReport) {
       const providerPrevFast = Object.hasOwn(prevFastOnByProvider, codexReport.sourceId)
         ? prevFastOnByProvider[codexReport.sourceId]
-        : prevFastOn;
+        : codexReport.sourceId === "codex"
+          ? prevFastOn
+          : undefined;
       const fast = evaluateCodexFastDecision({
         policy: config.policy.codexFast,
         report: codexReport,

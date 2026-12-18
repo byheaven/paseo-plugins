@@ -51,9 +51,12 @@ describe("createSmartRouterUsageSource", () => {
 
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
+        homeOverride: dir,
         now: () => NOW,
         probeUsage: async () => reports,
         readDisabledProviders: async () => new Set<string>(),
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+        probeExtendedProfiles: async () => [],
       });
       await cache.refreshUsage(null, { forceRefresh: true });
 
@@ -153,6 +156,8 @@ describe("createSmartRouterUsageSource", () => {
           },
         ],
         readDisabledProviders: async () => new Set<string>(),
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+        probeExtendedProfiles: async () => [],
       });
 
       const refreshed = await cache.refreshUsage(null, { forceRefresh: true });

@@ -632,7 +632,7 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
       availableProviders: new Set(["codex", "codex-alt", "codex-api"]),
       providerMeta: multiMeta,
       providerControls: {
-        codex: { paused: true, billingMode: "auto", note: "maintenance" },
+        codex: { paused: true, billingMode: "auto", allowCreditsBurn: false, note: "maintenance" },
       },
       nowMs: NOW,
     });
@@ -925,7 +925,7 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
       providerMeta: multiMeta,
       providerControls: {
         // Attempt to weaken metered API into subscription must be ignored.
-        "codex-api": { paused: false, billingMode: "subscription", note: "" },
+        "codex-api": { paused: false, billingMode: "subscription", allowCreditsBurn: false, note: "" },
       },
       forbidMetered: true,
       nowMs: NOW,
@@ -950,7 +950,7 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
       availableProviders: new Set(["codex-alt"]),
       providerMeta: multiMeta,
       providerControls: {
-        "codex-alt": { paused: false, billingMode: "metered", note: "" },
+        "codex-alt": { paused: false, billingMode: "metered", allowCreditsBurn: false, note: "" },
       },
       nowMs: NOW,
     });

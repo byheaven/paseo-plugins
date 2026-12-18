@@ -16,12 +16,12 @@ import {
   defaultIsolatedAccountRelativePath,
   inferBaseFamilyFromId,
   isCodexFamily,
-  resolveEffectiveBillingMode,
   type ProviderBaseFamily,
   type ProviderCooldownEntry,
   type ProviderRuntimeMeta,
   type RetainedAccountDir,
 } from "../shared/provider-family";
+import { resolveProviderBillingMode } from "../shared/routing-engine";
 import {
   clearCooldownRpc,
   manageProviderProfileRpc,
@@ -29,7 +29,12 @@ import {
   type RouterPreviewOutput,
 } from "../shared/rpc";
 import type { SmartRouterConfig } from "../shared/settings";
-import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
+import {
+  getCodexCreditsRemaining,
+  hasConflictingUsageReports,
+  isProtectedPaidCreditsReport,
+  type NormalizedUsageReport,
+} from "../shared/usage-types";
 import { AccountLoginModal } from "./account-login-modal";
 import {
   accountLifecycleBadge,
@@ -37,10 +42,12 @@ import {
   familyDisplayLabel,
   formatAccountSlotName,
   formatCooldownRemaining,
+  formatCreditsRemaining,
   formatResetIn,
   providerLabel,
   usageTone,
   windowUsedPct,
+  type AccountQuotaVisualState,
 } from "./format";
 import { Badge, Button, Field, IconButton, Meter, Notice, Segmented, TextField } from "./primitives";
 import { invalidateSmartRouterCaches } from "./state-sync";
@@ -943,6 +950,28 @@ function QuotaBarsInline({
   );
 }
 
+/**
+ * Determines whether a provider profile should appear in Smart Router's "账号与额度" list:
+ * - User-created custom isolated / API slots are ALWAYS shown so users can manage/login/delete them.
+ * - Built-in Paseo providers that are disabled in Paseo's own Provider settings or unavailable/uninstalled
+ *   on this host are hidden here (they are managed in Paseo's built-in Provider settings instead).
+ */
+export function isVisibleAccountProfile(
+  profile: ProviderRuntimeMeta,
+  catalog: readonly { id: string; available: boolean; disabled: boolean }[] | undefined,
+): boolean {
+  if (profile.isCustomProfile) return true;
+  if (!profile.enabled) return false;
+  if (profile.lifecycleState === "unavailable") return false;
+  if (!profile.lifecycleState && catalog) {
+    const cat = catalog.find((entry) => entry.id === profile.id);
+    if (cat && (cat.disabled || (!cat.available && profile.authStatus !== "authenticated"))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function AccountsSection({
   theme,
   compact,
@@ -1004,10 +1033,11 @@ export function AccountsSection({
 
   const profiles = useMemo<ProviderRuntimeMeta[]>(() => {
     const raw = data?.providerProfiles ?? [];
+    const catalog = data?.providers ?? [];
     const list: ProviderRuntimeMeta[] =
       raw.length > 0
         ? raw.slice()
-        : (data?.providers ?? []).map((p) => ({
+        : catalog.map((p) => ({
             id: p.id,
             label: p.label,
             extendsProvider: null,
@@ -1023,15 +1053,23 @@ export function AccountsSection({
             familyDisabledOnHost: disabledFamiliesSet.has(inferBaseFamilyFromId(p.id)),
           }));
 
-    return list.sort((a, b) => {
-      const aDisabled = Boolean(a.familyDisabledOnHost || disabledFamiliesSet.has(a.baseFamily));
-      const bDisabled = Boolean(b.familyDisabledOnHost || disabledFamiliesSet.has(b.baseFamily));
-      if (aDisabled !== bDisabled) return aDisabled ? 1 : -1;
-      if (a.baseFamily !== b.baseFamily) return a.baseFamily.localeCompare(b.baseFamily);
-      if (a.isCustomProfile !== b.isCustomProfile) return a.isCustomProfile ? 1 : -1;
-      return a.id.localeCompare(b.id);
-    });
+    return list
+      .filter((profile) => isVisibleAccountProfile(profile, catalog))
+      .sort((a, b) => {
+        const aDisabled = Boolean(a.familyDisabledOnHost || disabledFamiliesSet.has(a.baseFamily));
+        const bDisabled = Boolean(b.familyDisabledOnHost || disabledFamiliesSet.has(b.baseFamily));
+        if (aDisabled !== bDisabled) return aDisabled ? 1 : -1;
+        if (a.baseFamily !== b.baseFamily) return a.baseFamily.localeCompare(b.baseFamily);
+        if (a.isCustomProfile !== b.isCustomProfile) return a.isCustomProfile ? 1 : -1;
+        return a.id.localeCompare(b.id);
+      });
   }, [data?.providerProfiles, data?.providers, disabledFamiliesSet]);
+
+  const hasVisibleDisabledFamilyProfile = useMemo(
+    () =>
+      profiles.some((p) => Boolean(p.familyDisabledOnHost || disabledFamiliesSet.has(p.baseFamily))),
+    [profiles, disabledFamiliesSet],
+  );
 
   const retainedDirs = useMemo(
     () => (data?.retainedAccountDirs ?? []).filter((dir) => !disabledFamiliesSet.has(dir.family)),
@@ -1054,9 +1092,11 @@ export function AccountsSection({
   const togglePaused = async (profile: ProviderRuntimeMeta, cleanName: string) => {
     const currentCtrl = values.providerControls[profile.id];
     const nextPaused = !(currentCtrl?.paused === true);
+    const keepBurn = currentCtrl?.allowCreditsBurn === true;
     const nextControls = { ...values.providerControls };
     if (
       !nextPaused &&
+      !keepBurn &&
       (!currentCtrl?.billingMode || currentCtrl.billingMode === "auto") &&
       !currentCtrl?.note
     ) {
@@ -1065,12 +1105,42 @@ export function AccountsSection({
       nextControls[profile.id] = {
         paused: nextPaused,
         billingMode: currentCtrl?.billingMode ?? "auto",
+        allowCreditsBurn: keepBurn,
         note: currentCtrl?.note ?? "",
       };
     }
     const ok = await commit(
       { ...values, providerControls: nextControls },
       nextPaused ? `已停用「${cleanName}」` : `已启用「${cleanName}」参与路由`,
+    );
+    if (ok) invalidateSmartRouterCaches(queryClient, hostId);
+  };
+
+  const toggleAllowCreditsBurn = async (profile: ProviderRuntimeMeta, cleanName: string) => {
+    const currentCtrl = values.providerControls[profile.id];
+    const nextBurn = !(currentCtrl?.allowCreditsBurn === true);
+    const keepPaused = currentCtrl?.paused === true;
+    const nextControls = { ...values.providerControls };
+    if (
+      !nextBurn &&
+      !keepPaused &&
+      (!currentCtrl?.billingMode || currentCtrl.billingMode === "auto") &&
+      !currentCtrl?.note
+    ) {
+      delete nextControls[profile.id];
+    } else {
+      nextControls[profile.id] = {
+        paused: keepPaused,
+        billingMode: currentCtrl?.billingMode ?? "auto",
+        allowCreditsBurn: nextBurn,
+        note: currentCtrl?.note ?? "",
+      };
+    }
+    const ok = await commit(
+      { ...values, providerControls: nextControls },
+      nextBurn
+        ? `已允许「${cleanName}」在订阅额度用尽后消耗 credits`
+        : `已关闭「${cleanName}」credits 消耗，达熔断线后将自动停止`,
     );
     if (ok) invalidateSmartRouterCaches(queryClient, hostId);
   };
@@ -1112,6 +1182,13 @@ export function AccountsSection({
     setBusyId(profile.id);
     try {
       const res = await manageProfile({ action: "delete", id: profile.id });
+      // Clean stale per-slot controls (including `allowCreditsBurn`) so recreating a slot with the
+      // same ID never inherits an old spending authorization (H9).
+      if (Object.hasOwn(values.providerControls, profile.id)) {
+        const nextControls = { ...values.providerControls };
+        delete nextControls[profile.id];
+        await commit({ ...values, providerControls: nextControls }).catch(() => {});
+      }
       toast.show(`已从本机配置移除「${cleanName}」，原有凭据目录已保留`, { variant: "success" });
       setConfirmDeleteId(null);
       syncAfterMutation({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
@@ -1158,7 +1235,9 @@ export function AccountsSection({
                 paddingHorizontal: 2,
               }}
             >
-              {`本机策略已禁用 ${disabledFamilyNames.join("、")}，仅展示状态，不提供新增与登录。`}
+              {hasVisibleDisabledFamilyProfile
+                ? `本机策略已禁用 ${disabledFamilyNames.join("、")}，仅展示状态，不提供新增与登录。`
+                : `本机策略已禁用 ${disabledFamilyNames.join("、")}，不参与路由与新增。`}
             </Text>
           ) : null}
 
@@ -1204,30 +1283,93 @@ export function AccountsSection({
                 };
                 const ctrl = values.providerControls[profile.id];
                 const paused = ctrl?.paused === true;
-                const report = data?.usage.find((r) => r.sourceId === profile.id);
-                const billing = resolveEffectiveBillingMode({
+                const allowCreditsBurn = ctrl?.allowCreditsBurn === true;
+                const matchingReports = (data?.usage ?? []).filter((r) => r.sourceId === profile.id);
+                const hasReportConflict = hasConflictingUsageReports(matchingReports);
+                const report = hasReportConflict ? undefined : matchingReports[0];
+                const billing = resolveProviderBillingMode({
                   providerId: profile.id,
                   controlBillingMode: ctrl?.billingMode,
                   meta: effectiveProfile,
-                  reportBillingHint: report?.billingHint ?? null,
+                  matchingReports,
                 });
                 const cooldown = cooldownMap.get(profile.id);
+                const isCodexSlot = isCodexFamily(profile.id, data?.providerProfiles);
                 const protectedFree =
                   values.policy.excludeFreePlans &&
-                  isCodexFamily(profile.id, data?.providerProfiles) &&
+                  isCodexSlot &&
                   !profile.hasApiKeyEnv &&
-                  Boolean(report && isProtectedPaidCreditsReport(report));
+                  matchingReports.some((r) => isProtectedPaidCreditsReport(r));
+                const creditsRemaining =
+                  isCodexSlot &&
+                  !profile.hasApiKeyEnv &&
+                  billing !== "metered" &&
+                  !protectedFree &&
+                  report?.status === "available"
+                    ? getCodexCreditsRemaining(report)
+                    : null;
+                const canToggleCreditsBurn =
+                  !familyDisabled &&
+                  profile.enabled &&
+                  isCodexSlot &&
+                  billing !== "metered" &&
+                  !profile.hasApiKeyEnv &&
+                  !protectedFree &&
+                  (creditsRemaining !== null || allowCreditsBurn);
 
                 const catalogLabel = data?.providers.find((p) => p.id === profile.id)?.label ?? null;
                 const slotName = formatAccountSlotName(effectiveProfile, catalogLabel);
                 const fullName = providerLabel(data?.providers, profile.id);
                 const familyLabel = familyDisplayLabel(profile.baseFamily);
+
+                let quotaState: AccountQuotaVisualState = "ok";
+                if (
+                  !familyDisabled &&
+                  profile.enabled &&
+                  !paused &&
+                  billing !== "metered" &&
+                  !protectedFree &&
+                  report?.status === "available"
+                ) {
+                  let weeklyUsed: number | null = null;
+                  let sessionUsed: number | null = null;
+                  for (const w of report.windows) {
+                    const used = windowUsedPct(w);
+                    if (used === null) continue;
+                    const isWeekly =
+                      /week|seven_day|周/i.test(`${w.id} ${w.label}`) ||
+                      (w.durationSeconds ?? 0) >= 86_400;
+                    const isSession =
+                      !isWeekly &&
+                      (/5h|five_hour|session/i.test(`${w.id} ${w.label}`) ||
+                        ((w.durationSeconds ?? 0) > 0 && (w.durationSeconds ?? 0) < 86_400));
+                    if (isWeekly) {
+                      weeklyUsed = weeklyUsed === null ? used : Math.max(weeklyUsed, used);
+                    } else if (isSession) {
+                      sessionUsed = sessionUsed === null ? used : Math.max(sessionUsed, used);
+                    }
+                  }
+                  const weeklyHit = weeklyUsed !== null && weeklyUsed >= values.policy.weeklyCutoffPct;
+                  const sessionHit =
+                    sessionUsed !== null && sessionUsed >= values.policy.sessionCutoffPct;
+                  if (weeklyHit || sessionHit) {
+                    if (isCodexSlot && allowCreditsBurn && creditsRemaining !== null && creditsRemaining > 0) {
+                      quotaState = "burning_credits";
+                    } else if (weeklyHit) {
+                      quotaState = weeklyUsed! >= 100 ? "weekly_exhausted" : "weekly_cutoff";
+                    } else {
+                      quotaState = "session_exhausted";
+                    }
+                  }
+                }
+
                 const statusBadge = accountLifecycleBadge({
                   profile: effectiveProfile,
                   paused,
                   hasCooldown: Boolean(cooldown),
                   protectedFree,
                   billing,
+                  quotaState,
                 });
 
                 const canInPluginLogin =
@@ -1247,19 +1389,25 @@ export function AccountsSection({
                     profile.authStatus !== "authenticated") ||
                   (!profile.lifecycleState && profile.authStatus === "unauthenticated");
 
+                const hasPerProviderFast = Boolean(
+                  data?.codexFastByProvider && Object.keys(data.codexFastByProvider).length > 0,
+                );
                 const codexFast =
                   !familyDisabled &&
                   !protectedFree &&
                   report?.status === "available" &&
                   isCodexFamily(profile.id, data?.providerProfiles)
                     ? (data?.codexFastByProvider?.[profile.id] ??
-                        (profile.id === "codex" ? data?.codexFast : null))
+                        (!hasPerProviderFast && profile.id === "codex" ? data?.codexFast : null))
                     : null;
 
                 const subParts: string[] = [];
                 const acctLabel = profile.accountLabel ?? report?.accountLabel ?? null;
                 if (acctLabel) subParts.push(acctLabel);
                 if (report?.planLabel) subParts.push(report.planLabel);
+                if (creditsRemaining !== null && creditsRemaining > 0) {
+                  subParts.push(formatCreditsRemaining(creditsRemaining));
+                }
                 if (profile.baseUrlHost) subParts.push(profile.baseUrlHost);
                 const subtitle = subParts.join(" · ");
                 const cooldownSummary = cooldown
@@ -1296,6 +1444,7 @@ export function AccountsSection({
                 const hasSecondaryActions =
                   !familyDisabled &&
                   (profile.isCustomProfile ||
+                    canToggleCreditsBurn ||
                     (primaryKind !== "pause" && primaryKind !== "resume" && profile.enabled));
                 const menuOpen = expandedMenuId === profile.id;
 
@@ -1429,7 +1578,43 @@ export function AccountsSection({
                           >
                             {slotName}
                           </Text>
-                          <Badge theme={theme} label={statusBadge.label} tone={statusBadge.tone} />
+                          {quotaState === "burning_credits" && canToggleCreditsBurn ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`调整 ${fullName} credits 设置`}
+                              onPress={() => setExpandedMenuId(menuOpen ? null : profile.id)}
+                              style={({ pressed }) => ({ opacity: pressed ? 0.72 : 1 })}
+                            >
+                              <Badge
+                                theme={theme}
+                                label={statusBadge.label}
+                                tone={statusBadge.tone}
+                                icon={menuOpen ? "ChevronUp" : "ChevronDown"}
+                              />
+                            </Pressable>
+                          ) : (
+                            <Badge theme={theme} label={statusBadge.label} tone={statusBadge.tone} />
+                          )}
+                          {!familyDisabled &&
+                          !protectedFree &&
+                          allowCreditsBurn &&
+                          creditsRemaining !== null &&
+                          creditsRemaining > 0 &&
+                          quotaState !== "burning_credits" ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`调整 ${fullName} credits 设置`}
+                              onPress={() => setExpandedMenuId(menuOpen ? null : profile.id)}
+                              style={({ pressed }) => ({ opacity: pressed ? 0.72 : 1 })}
+                            >
+                              <Badge
+                                theme={theme}
+                                label="已允许 credits"
+                                tone="accent"
+                                icon={menuOpen ? "ChevronUp" : "ChevronDown"}
+                              />
+                            </Pressable>
+                          ) : null}
                           {billing === "metered" ? (
                             <Badge theme={theme} label="按量 API" tone="warning" />
                           ) : null}
@@ -1475,7 +1660,11 @@ export function AccountsSection({
                         <Icon
                           name="Zap"
                           size={12}
-                          color={codexFast.fastOn ? colors.accent : colors.foregroundMuted}
+                          color={
+                            codexFast.fastOn && quotaState !== "weekly_exhausted" && quotaState !== "weekly_cutoff"
+                              ? colors.accent
+                              : colors.foregroundMuted
+                          }
                         />
                         <Text
                           style={{
@@ -1485,7 +1674,11 @@ export function AccountsSection({
                             lineHeight: 17,
                           }}
                         >
-                          {`Fast ${codexFast.fastOn ? "开启" : "暂停"} · ${codexFast.summary}`}
+                          {quotaState === "weekly_exhausted"
+                            ? "Fast 不可用 · 周额度已耗尽"
+                            : quotaState === "weekly_cutoff"
+                              ? "Fast 不可用 · 已达周熔断线"
+                              : `Fast ${codexFast.fastOn ? "开启" : "暂停"} · ${codexFast.summary}`}
                         </Text>
                       </View>
                     ) : null}
@@ -1497,11 +1690,20 @@ export function AccountsSection({
                       </Text>
                     ) : null}
 
+                    {!familyDisabled && hasReportConflict ? (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Icon name="TriangleAlert" size={12} color={colors.statusWarning} />
+                        <Text style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.caption }}>
+                          检测到多条冲突配额来源，请点顶部「刷新」或检查账号配置
+                        </Text>
+                      </View>
+                    ) : null}
+
                     {!familyDisabled && protectedFree ? (
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                         <Icon name="ShieldCheck" size={12} color={colors.statusWarning} />
                         <Text style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.caption }}>
-                          检测到 Free 计划或付费 credits，路由已自动隔离
+                          检测到 Free 计划或受保护 credits 账户，路由已自动隔离
                         </Text>
                       </View>
                     ) : null}
@@ -1509,73 +1711,156 @@ export function AccountsSection({
                     {menuOpen && !familyDisabled ? (
                       <View
                         style={{
-                          flexDirection: "row",
-                          flexWrap: "wrap",
-                          alignItems: "center",
-                          gap: 6,
-                          paddingTop: 6,
+                          gap: 8,
+                          paddingTop: 8,
                           borderTopWidth: 1,
                           borderTopColor: colors.border,
                         }}
                       >
-                        {canInPluginLogin && primaryKind !== "login" ? (
-                          <Button
-                            theme={theme}
-                            compact={false}
-                            variant="ghost"
-                            icon="KeyRound"
-                            label={isUnauthenticated ? "登录" : "重登"}
-                            accessibilityLabel={`登录 ${fullName}`}
-                            disabled={busyId === profile.id}
-                            onPress={() => {
-                              setExpandedMenuId(null);
-                              setLoginTarget({ id: profile.id, label: fullName });
-                            }}
-                          />
-                        ) : null}
-                        {profile.isCustomProfile && primaryKind !== "edit" ? (
-                          <Button
-                            theme={theme}
-                            compact={false}
-                            variant="ghost"
-                            icon="Pencil"
-                            label="编辑"
-                            accessibilityLabel={`编辑 ${fullName}`}
-                            disabled={busyId === profile.id}
-                            onPress={() => {
-                              setExpandedMenuId(null);
-                              setEditTarget({ profile: effectiveProfile, displayName: fullName });
-                            }}
-                          />
-                        ) : null}
-                        {profile.enabled && primaryKind !== "pause" && primaryKind !== "resume" ? (
-                          <Button
-                            theme={theme}
-                            compact={false}
-                            variant="ghost"
-                            label={paused ? "启用" : "停用"}
-                            accessibilityLabel={paused ? `启用 ${fullName}` : `停用 ${fullName}`}
+                        {canToggleCreditsBurn ? (
+                          <Pressable
+                            accessibilityRole="switch"
+                            accessibilityState={{ checked: allowCreditsBurn, disabled: saving }}
+                            accessibilityLabel={
+                              allowCreditsBurn
+                                ? `关闭 ${fullName} credits 消耗`
+                                : `允许 ${fullName} 消耗 credits`
+                            }
                             disabled={saving}
                             onPress={() => {
-                              setExpandedMenuId(null);
-                              void togglePaused(effectiveProfile, fullName);
+                              void toggleAllowCreditsBurn(effectiveProfile, fullName);
                             }}
-                          />
+                            style={({ pressed }) => ({
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 12,
+                              paddingHorizontal: 10,
+                              paddingVertical: 8,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: allowCreditsBurn ? colors.accent : colors.border,
+                              backgroundColor: colors.surface1,
+                              opacity: saving ? 0.5 : pressed ? 0.8 : 1,
+                            })}
+                          >
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <Text
+                                style={{
+                                  color: colors.foreground,
+                                  fontSize: type.sm,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                订阅额度不足时使用 credits
+                              </Text>
+                              <Text
+                                style={{
+                                  color: colors.foregroundMuted,
+                                  fontSize: type.caption,
+                                  lineHeight: 16,
+                                }}
+                              >
+                                {`周剩余 ≤ ${Math.max(0, 100 - values.policy.weeklyCutoffPct)}% 或 5 小时剩余 ≤ ${Math.max(0, 100 - values.policy.sessionCutoffPct)}% 时自动切换`}
+                              </Text>
+                            </View>
+                            <View
+                              style={{
+                                width: 38,
+                                height: 22,
+                                borderRadius: 11,
+                                padding: 2,
+                                justifyContent: "center",
+                                alignItems: allowCreditsBurn ? "flex-end" : "flex-start",
+                                backgroundColor: allowCreditsBurn ? colors.accent : colors.border,
+                                flexShrink: 0,
+                              }}
+                            >
+                              <View
+                                style={{
+                                  width: 18,
+                                  height: 18,
+                                  borderRadius: 9,
+                                  backgroundColor: colors.surface0,
+                                }}
+                              />
+                            </View>
+                          </Pressable>
                         ) : null}
-                        {profile.isCustomProfile ? (
-                          <Button
-                            theme={theme}
-                            compact={false}
-                            variant="danger"
-                            icon="Trash2"
-                            label="移除"
-                            accessibilityLabel={`移除槽位 ${fullName}`}
-                            disabled={busyId === profile.id}
-                            onPress={() => {
-                              setExpandedMenuId(null);
-                              setConfirmDeleteId(profile.id);
+                        {(canInPluginLogin && primaryKind !== "login") ||
+                        (profile.isCustomProfile && primaryKind !== "edit") ||
+                        (profile.enabled && primaryKind !== "pause" && primaryKind !== "resume") ||
+                        profile.isCustomProfile ? (
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              flexWrap: "wrap",
+                              alignItems: "center",
+                              gap: 6,
                             }}
-                          />
+                          >
+                            {canInPluginLogin && primaryKind !== "login" ? (
+                              <Button
+                                theme={theme}
+                                compact={false}
+                                variant="ghost"
+                                icon="KeyRound"
+                                label={isUnauthenticated ? "登录" : "重登"}
+                                accessibilityLabel={`登录 ${fullName}`}
+                                disabled={busyId === profile.id}
+                                onPress={() => {
+                                  setExpandedMenuId(null);
+                                  setLoginTarget({ id: profile.id, label: fullName });
+                                }}
+                              />
+                            ) : null}
+                            {profile.isCustomProfile && primaryKind !== "edit" ? (
+                              <Button
+                                theme={theme}
+                                compact={false}
+                                variant="ghost"
+                                icon="Pencil"
+                                label="编辑"
+                                accessibilityLabel={`编辑 ${fullName}`}
+                                disabled={busyId === profile.id}
+                                onPress={() => {
+                                  setExpandedMenuId(null);
+                                  setEditTarget({ profile: effectiveProfile, displayName: fullName });
+                                }}
+                              />
+                            ) : null}
+                            {profile.enabled && primaryKind !== "pause" && primaryKind !== "resume" ? (
+                              <Button
+                                theme={theme}
+                                compact={false}
+                                variant="ghost"
+                                label={paused ? "启用" : "停用"}
+                                accessibilityLabel={paused ? `启用 ${fullName}` : `停用 ${fullName}`}
+                                disabled={saving}
+                                onPress={() => {
+                                  setExpandedMenuId(null);
+                                  void togglePaused(effectiveProfile, fullName);
+                                }}
+                              />
+                            ) : null}
+                            {profile.isCustomProfile ? (
+                              <View style={{ marginLeft: "auto" }}>
+                                <Button
+                                  theme={theme}
+                                  compact={false}
+                                  variant="danger"
+                                  icon="Trash2"
+                                  label="移除"
+                                  accessibilityLabel={`移除槽位 ${fullName}`}
+                                  disabled={busyId === profile.id}
+                                  onPress={() => {
+                                    setExpandedMenuId(null);
+                                    setConfirmDeleteId(profile.id);
+                                  }}
+                                />
+                              </View>
+                            ) : null}
+                          </View>
                         ) : null}
                       </View>
                     ) : null}

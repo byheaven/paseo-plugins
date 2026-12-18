@@ -117,6 +117,7 @@ export type BotHandoffConfig = z.output<typeof botHandoffConfigSchema>;
 export const providerControlSchema = z.object({
   paused: z.boolean().default(false),
   billingMode: z.enum(["auto", "subscription", "metered"]).default("auto"),
+  allowCreditsBurn: z.boolean().default(false),
   note: z.string().trim().max(160).default(""),
 });
 

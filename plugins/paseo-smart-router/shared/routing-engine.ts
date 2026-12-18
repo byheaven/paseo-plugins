@@ -11,8 +11,15 @@ import {
   type ProviderRuntimeMeta,
 } from "./provider-family";
 import {
+  getCodexCreditsRemaining,
+  hasConflictingUsageReports,
+  hasPaidSubscriptionCredits,
+  hasSubscriptionQuotaWindows,
+  isFiveHourSessionWindow,
+  isPaidSubscriptionPlanReport,
   isPartnerModel,
   isProtectedPaidCreditsReport,
+  isWeeklySubscriptionWindow,
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "./usage-types";
@@ -59,6 +66,9 @@ export interface CandidateEvaluation {
   status: CandidateHealthStatus;
   baseFamily?: ProviderBaseFamily;
   isMetered?: boolean;
+  hasProtectedCredits?: boolean;
+  creditsRemaining?: number | null;
+  usingCreditsBurn?: boolean;
   weeklyUsedPct: number | null;
   weeklyRemainingPct: number | null;
   weeklyResetsAt: string | null;
@@ -122,6 +132,7 @@ export interface ResolveRouteInput {
   providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
   providerMetaUnavailable?: boolean;
   knownProtectedProviders?: ReadonlySet<string> | null;
+  knownCreditsProviders?: ReadonlySet<string> | null;
   cooldowns?: readonly ProviderCooldownEntry[] | null;
   preferSameFamily?: ProviderBaseFamily | null;
   forbidMetered?: boolean;
@@ -168,6 +179,17 @@ function formatDurationCompact(hours: number): string {
   if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} 分钟`;
   if (hours < 24) return `${hours.toFixed(hours < 10 ? 1 : 0)} 小时`;
   return `${(hours / 24).toFixed(1)} 天`;
+}
+
+function formatCreditsCompact(remaining: number): string {
+  return Math.round(remaining).toLocaleString("en-US");
+}
+
+function isSessionLikeWindow(window: NormalizedUsageWindow): boolean {
+  return (
+    /5h|five_hour|session/i.test(window.id) ||
+    ((window.durationSeconds ?? 0) > 0 && (window.durationSeconds ?? 0) < 86_400)
+  );
 }
 
 export function selectPoolWindows(
@@ -230,21 +252,21 @@ export function selectPoolWindows(
     return { weekly, session };
   }
 
+  if (baseFamily === "codex" || provider === "codex") {
+    const weekly = windows.find((w) => isWeeklySubscriptionWindow(w)) ?? null;
+    const session = windows.find((w) => w !== weekly && isFiveHourSessionWindow(w)) ?? null;
+    return { weekly, session };
+  }
+
   const weekly =
     windows.find((w) => /weekly|seven_day|week/i.test(w.id)) ??
     windows.find(
       (w) => (w.durationSeconds ?? 0) >= 3 * 86_400 && (w.durationSeconds ?? 0) <= 14 * 86_400,
     ) ??
     windows.find((w) => (w.durationSeconds ?? 0) >= 86_400) ??
-    windows[0] ??
+    windows.find((w) => !isSessionLikeWindow(w)) ??
     null;
-  const session =
-    windows.find(
-      (w) =>
-        w !== weekly &&
-        (/5h|five_hour|session/i.test(w.id) ||
-          ((w.durationSeconds ?? 0) > 0 && (w.durationSeconds ?? 0) < 86_400)),
-    ) ?? null;
+  const session = windows.find((w) => w !== weekly && isSessionLikeWindow(w)) ?? null;
 
   return { weekly, session };
 }
@@ -349,6 +371,13 @@ export function evaluateCodexFastDecision(input: {
   }
 
   if (aheadPp <= policy.resumeAheadPp) {
+    const roundedAhead = Math.round(aheadPp);
+    const summary =
+      usedPct <= 5
+        ? "周额度充足"
+        : roundedAhead <= 0
+          ? "周消耗节奏平稳"
+          : `周消耗略快（+${roundedAhead}pp）`;
     return {
       fastOn: true,
       serviceTier: policy.fastValue,
@@ -357,7 +386,7 @@ export function evaluateCodexFastDecision(input: {
       usedPct,
       elapsedPct,
       remainingHours,
-      summary: `周进度 ${aheadPp >= 0 ? "+" : ""}${Math.round(aheadPp)}pp，保持 Fast`,
+      summary,
     };
   }
 
@@ -402,6 +431,44 @@ function findActiveCooldown(
   return null;
 }
 
+export function resolveProviderBillingMode(params: {
+  providerId: string;
+  controlBillingMode?: "auto" | "subscription" | "metered";
+  meta?: ProviderRuntimeMeta | null;
+  matchingReports?: readonly NormalizedUsageReport[];
+  knownProtectedProviders?: ReadonlySet<string> | null;
+  knownCreditsProviders?: ReadonlySet<string> | null;
+}): "subscription" | "metered" {
+  const reports = params.matchingReports ?? [];
+  const baseFamily = params.meta?.baseFamily ?? resolveProviderBaseFamily(params.providerId);
+  const anyReportMetered = reports.some((r) => r.billingHint === "metered");
+  const hasRealMeteredCredentials =
+    params.meta?.billingMode === "metered" ||
+    params.meta?.hasApiKeyEnv === true ||
+    anyReportMetered;
+  const protectNonApiSubscription =
+    baseFamily === "codex" &&
+    !hasRealMeteredCredentials &&
+    (reports.length === 0 ||
+      Boolean(params.knownProtectedProviders?.has(params.providerId)) ||
+      Boolean(params.knownCreditsProviders?.has(params.providerId)) ||
+      reports.some(
+        (r) =>
+          isProtectedPaidCreditsReport(r) ||
+          hasPaidSubscriptionCredits(r) ||
+          (r.status === "available" &&
+            r.billingHint !== "metered" &&
+            hasSubscriptionQuotaWindows(r)),
+      ));
+  return resolveEffectiveBillingMode({
+    providerId: params.providerId,
+    controlBillingMode: params.controlBillingMode,
+    meta: params.meta,
+    reportBillingHint: anyReportMetered ? "metered" : null,
+    protectNonApiSubscription,
+  });
+}
+
 function evaluateCandidate(
   candidate: RouteCandidate,
   index: number,
@@ -413,23 +480,47 @@ function evaluateCandidate(
   const baseFamily = resolveProviderBaseFamily(candidate.provider, metaMap);
   const control = input.providerControls?.[candidate.provider];
   const matchingReports = input.reports.filter((r) => r.sourceId === candidate.provider);
-  const hasConflictingDuplicateReports =
-    matchingReports.length > 1 &&
-    new Set(
-      matchingReports.map(
-        (r) =>
-          `${r.planLabel ?? ""}|${r.accountLabel ?? ""}|${isProtectedPaidCreditsReport(r) ? "1" : "0"}`,
-      ),
-    ).size > 1;
+  const hasConflictingDuplicateReports = hasConflictingUsageReports(matchingReports);
   const report = hasConflictingDuplicateReports ? undefined : matchingReports[0];
   const anyReportMetered = matchingReports.some((r) => r.billingHint === "metered");
-  const billingMode = resolveEffectiveBillingMode({
+  const hasRealMeteredCredentials =
+    meta?.billingMode === "metered" || meta?.hasApiKeyEnv === true || anyReportMetered;
+  // Manual `billingMode: "metered"` must not bypass subscription cutoff, persisted credits/free
+  // protection, or Fast pacing on a non-API-key Codex slot.
+  const billingMode = resolveProviderBillingMode({
     providerId: candidate.provider,
     controlBillingMode: control?.billingMode,
     meta,
-    reportBillingHint: anyReportMetered ? "metered" : null,
+    matchingReports,
+    knownProtectedProviders: input.knownProtectedProviders,
+    knownCreditsProviders: input.knownCreditsProviders,
   });
   const isMetered = billingMode === "metered";
+  const allowCreditsBurn = control?.allowCreditsBurn === true;
+  const creditsRemaining =
+    baseFamily === "codex" && !hasRealMeteredCredentials && report?.status === "available"
+      ? getCodexCreditsRemaining(report)
+      : null;
+  const canBurnCreditsNow =
+    baseFamily === "codex" &&
+    !hasRealMeteredCredentials &&
+    allowCreditsBurn &&
+    report !== undefined &&
+    report.status === "available" &&
+    isPaidSubscriptionPlanReport(report) &&
+    !isProtectedPaidCreditsReport(report) &&
+    creditsRemaining !== null &&
+    creditsRemaining > 0;
+  // Paid-subscription credits protection is decoupled from `policy.excludeFreePlans` and always
+  // guards against fail-open / manual-pin spillover unless verified positive credits remain with
+  // explicit `allowCreditsBurn`.
+  const hasProtectedCredits =
+    baseFamily === "codex" &&
+    !hasRealMeteredCredentials &&
+    !canBurnCreditsNow &&
+    (creditsRemaining !== null ||
+      Boolean(input.knownCreditsProviders?.has(candidate.provider)) ||
+      allowCreditsBurn);
 
   const base: CandidateEvaluation = {
     candidate,
@@ -437,6 +528,8 @@ function evaluateCandidate(
     status: "usage_unknown",
     baseFamily,
     isMetered,
+    ...(hasProtectedCredits ? { hasProtectedCredits: true } : {}),
+    ...(creditsRemaining !== null ? { creditsRemaining } : {}),
     weeklyUsedPct: null,
     weeklyRemainingPct: null,
     weeklyResetsAt: null,
@@ -605,22 +698,54 @@ function evaluateCandidate(
     };
   }
 
-  if (weeklyUsedPct !== null && weeklyUsedPct >= input.policy.weeklyCutoffPct) {
-    return {
-      ...base,
-      status: "weekly_exhausted",
-      weeklyUsedPct,
-      weeklyRemainingPct,
-      weeklyResetsAt: weekly?.resetsAt ?? null,
-      hoursToReset,
-      sessionUsedPct,
-      sessionRemainingPct,
-      skipReason: `周已用 ${Math.round(weeklyUsedPct)}% ≥ ${input.policy.weeklyCutoffPct}% 熔断线`,
-      quotaSummary,
-    };
-  }
+  const weeklyExhausted = weeklyUsedPct !== null && weeklyUsedPct >= input.policy.weeklyCutoffPct;
+  const sessionExhausted =
+    sessionUsedPct !== null && sessionUsedPct >= input.policy.sessionCutoffPct;
 
-  if (sessionUsedPct !== null && sessionUsedPct >= input.policy.sessionCutoffPct) {
+  if (weeklyExhausted || sessionExhausted) {
+    // Paid subscription with verified positive credits + explicit per-slot `allowCreditsBurn`:
+    // stay healthy while verified credits > 0, never admit Free plans, and revert to normal cutoff
+    // the moment credits hit 0 or become unverifiable.
+    if (canBurnCreditsNow && creditsRemaining !== null) {
+      const exhaustedLabel =
+        weeklyExhausted && weeklyUsedPct! >= 100
+          ? "周额度已用尽"
+          : sessionExhausted && sessionUsedPct! >= 100
+            ? "5h 已用尽"
+            : weeklyExhausted
+              ? `周达 ${Math.round(weeklyUsedPct!)}% 熔断`
+              : `5h 达 ${Math.round(sessionUsedPct!)}% 熔断`;
+      return {
+        ...base,
+        status: "healthy",
+        usingCreditsBurn: true,
+        weeklyUsedPct,
+        weeklyRemainingPct,
+        weeklyResetsAt: weekly?.resetsAt ?? null,
+        hoursToReset,
+        sessionUsedPct,
+        sessionRemainingPct,
+        isExpiring: false,
+        burnUrgency: null,
+        quotaSummary: `${exhaustedLabel} · 改用 credits（剩 ${formatCreditsCompact(creditsRemaining)}）`,
+      };
+    }
+
+    if (weeklyExhausted) {
+      return {
+        ...base,
+        status: "weekly_exhausted",
+        weeklyUsedPct,
+        weeklyRemainingPct,
+        weeklyResetsAt: weekly?.resetsAt ?? null,
+        hoursToReset,
+        sessionUsedPct,
+        sessionRemainingPct,
+        skipReason: `周已用 ${Math.round(weeklyUsedPct!)}% ≥ ${input.policy.weeklyCutoffPct}% 熔断线${hasProtectedCredits ? "（已保护剩余 credits）" : ""}`,
+        quotaSummary,
+      };
+    }
+
     return {
       ...base,
       status: "session_exhausted",
@@ -630,7 +755,7 @@ function evaluateCandidate(
       hoursToReset,
       sessionUsedPct,
       sessionRemainingPct,
-      skipReason: `5h 窗口已用 ${Math.round(sessionUsedPct)}% ≥ ${input.policy.sessionCutoffPct}%`,
+      skipReason: `5h 窗口已用 ${Math.round(sessionUsedPct!)}% ≥ ${input.policy.sessionCutoffPct}%${hasProtectedCredits ? "（已保护剩余 credits）" : ""}`,
       quotaSummary,
     };
   }
@@ -676,7 +801,9 @@ function buildWinner(
       input.codexFastPrevStateByProvider &&
       Object.hasOwn(input.codexFastPrevStateByProvider, candidate.provider)
         ? input.codexFastPrevStateByProvider[candidate.provider]
-        : input.codexFastPrevState;
+        : candidate.provider === "codex"
+          ? input.codexFastPrevState
+          : undefined;
     codexFast = evaluateCodexFastDecision({
       policy: input.policy.codexFast,
       report: codexReport,
@@ -820,9 +947,11 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       };
     }
 
-    if (input.requireHealthy) continue;
+    if (input.requireHealthy || policy.exhaustionBehavior === "fail_closed") continue;
 
-    const unknownAvailable = tierSubs.filter((e) => e.status === "usage_unknown");
+    const unknownAvailable = tierSubs.filter(
+      (e) => e.status === "usage_unknown" && !e.hasProtectedCredits,
+    );
     const exhaustedInTier = tierSubs.filter(
       (e) =>
         e.status === "weekly_exhausted" ||
@@ -892,17 +1021,19 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
   }
 
   // Fail-open strictly within host-available non-free, unpaused, uncooled, authenticated subscription candidates,
-  // never entering cooldown slots and never auto-escalating into metered API slots.
+  // never entering cooldown slots, never spilling onto credits-protected accounts, and never auto-escalating into metered API slots.
   const subscriptionFailOpen =
     evaluations.find(
       (e) =>
         !e.isMetered &&
+        !e.hasProtectedCredits &&
         (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
         e.status === "usage_unknown",
     ) ??
     evaluations.find(
       (e) =>
         !e.isMetered &&
+        !e.hasProtectedCredits &&
         (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
         (e.status === "weekly_exhausted" || e.status === "session_exhausted"),
     );
@@ -911,6 +1042,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
     evaluations.find(
       (e) =>
         !e.isMetered &&
+        !e.hasProtectedCredits &&
         (e.status === "weekly_exhausted" ||
           e.status === "session_exhausted" ||
           e.status === "usage_unknown"),

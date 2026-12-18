@@ -93,8 +93,25 @@ export function createSmartRouterServer(
   let catalogRefreshInFlight = false;
   let catalogRefreshQueued = false;
   const recentlyReattachedIds = new Set<string>();
+  // Server-side revocation guard for deleted/recreated slots so a stale `allowCreditsBurn: true`
+  // can NEVER authorize credits consumption even if `settings.smart-router.write` conflicts (#12).
+  const revokedCreditsBurnProviders = new Set<string>();
 
-  const getConfig = () => currentConfig;
+  const applyRevokedCreditsBurn = (cfg: SmartRouterConfig): SmartRouterConfig => {
+    if (revokedCreditsBurnProviders.size === 0) return cfg;
+    let mutated = false;
+    const nextControls = { ...cfg.providerControls };
+    for (const providerId of revokedCreditsBurnProviders) {
+      const existing = nextControls[providerId];
+      if (existing?.allowCreditsBurn === true) {
+        nextControls[providerId] = { ...existing, allowCreditsBurn: false };
+        mutated = true;
+      }
+    }
+    return mutated ? { ...cfg, providerControls: nextControls } : cfg;
+  };
+
+  const getConfig = () => applyRevokedCreditsBurn(currentConfig);
   const getAuthoritativeDisabledFamilies = (): readonly ProviderBaseFamily[] =>
     currentConfig.cluster.disabledFamilies;
   const stateEpoch = new HostStateEpochTracker();
@@ -136,7 +153,18 @@ export function createSmartRouterServer(
       const targetReports = reportsRes.value.filter((r) => r.sourceId === providerId);
       const targetMeta = meta.find((m) => m.id === providerId);
       if (targetReports.length > 1) {
+        usageCache.invalidateHostProviders(providerId);
         return { ok: false, refreshedUsage: false, error: "conflicting_identity_reports" };
+      }
+      if (verified.accountId) {
+        const resolvedId = usageCache.getSlotResolvedAccountId(providerId);
+        if (
+          resolvedId &&
+          resolvedId.trim().toLowerCase() !== verified.accountId.trim().toLowerCase()
+        ) {
+          usageCache.invalidateHostProviders(providerId);
+          return { ok: false, refreshedUsage: false, error: "identity_mismatch" };
+        }
       }
       if (verified.accountLabel) {
         const expectedAcct = verified.accountLabel.trim().toLowerCase();
@@ -147,6 +175,7 @@ export function createSmartRouterServer(
             r.accountLabel.trim().toLowerCase() !== expectedAcct,
         );
         if (mismatched) {
+          usageCache.invalidateHostProviders(providerId);
           return { ok: false, refreshedUsage: false, error: "identity_mismatch" };
         }
       }
@@ -248,6 +277,7 @@ export function createSmartRouterServer(
       providerMeta: usageCache.peekProviderMeta(),
       providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
       knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
+      knownCreditsProviders: usageCache.peekKnownCreditsProviders(),
       cooldowns: cooldownStore.peekActive(nowMs),
       codexFastPrevState: usageCache.peekCodexFastPrevState(),
       codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
@@ -307,11 +337,18 @@ export function createSmartRouterServer(
       settingsValid = parsed.ok;
       hasLoadedSettingsOnce = true;
       lastTrustedDisabledFamilies = [...currentConfig.cluster.disabledFamilies];
+      // Once persisted settings confirm `allowCreditsBurn !== true` for a revoked slot, release the guard.
+      for (const providerId of Array.from(revokedCreditsBurnProviders)) {
+        if (currentConfig.providerControls[providerId]?.allowCreditsBurn !== true) {
+          revokedCreditsBurnProviders.delete(providerId);
+        }
+      }
     } else if (state.status === "ready") {
       currentConfig = DEFAULT_SMART_ROUTER_CONFIG;
       settingsValid = true;
       hasLoadedSettingsOnce = true;
       lastTrustedDisabledFamilies = [];
+      revokedCreditsBurnProviders.clear();
     } else {
       settingsValid = false;
       // Preserve last trusted host disabledFamilies during transient loading/reload states (H2).
@@ -445,10 +482,12 @@ export function createSmartRouterServer(
   server.handle(routerPreviewRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
     await ensureSettingsReady();
-    const draftConfig = input.draftConfig ? parseSmartRouterConfig(input.draftConfig) : null;
+    const draftConfig = input.draftConfig
+      ? applyRevokedCreditsBurn(parseSmartRouterConfig(input.draftConfig))
+      : null;
     return buildRouterPreview({
       paseo,
-      config: draftConfig ?? currentConfig,
+      config: draftConfig ?? getConfig(),
       ...(draftConfig ? {} : { getConfig }),
       usageCache,
       decisionLog,
@@ -472,7 +511,7 @@ export function createSmartRouterServer(
     await ensureSettingsReady();
     return clusterHealth.collectLocalHostHealth({
       paseo,
-      config: currentConfig,
+      config: getConfig(),
       usageCache,
       cooldownStore,
       refresh: input.refresh === true,
@@ -484,7 +523,7 @@ export function createSmartRouterServer(
     await ensureSettingsReady();
     return clusterHealth.collectClusterStatus({
       paseo,
-      config: currentConfig,
+      config: getConfig(),
       usageCache,
       cooldownStore,
       refresh: input.refresh === true,
@@ -519,6 +558,79 @@ export function createSmartRouterServer(
     });
     if (input.action === "create") {
       accountLogin.clearProviderRefreshState(input.id);
+    }
+    if (input.action === "delete" || input.action === "create") {
+      await usageCache.forgetProviderState(input.id).catch(() => {});
+      // Never let a deleted or recreated slot inherit stale `allowCreditsBurn` opt-in (H9, #12).
+      // Enforce immediate server-side revocation before awaiting bounded persisted cleanup with
+      // conflict retries; if persistence cannot be confirmed, keep the server-side revocation
+      // active so routing/preview/retry/cluster continue blocking credits consumption.
+      const hadAllowBurn = currentConfig.providerControls[input.id]?.allowCreditsBurn === true;
+      if (hadAllowBurn || Object.hasOwn(currentConfig.providerControls, input.id)) {
+        revokedCreditsBurnProviders.add(input.id);
+        let persistedCleared = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const readRes = await invokePluginRpc<{
+              status?: string;
+              revision?: string;
+              values?: Record<string, unknown>;
+            }>({
+              serverId: null,
+              pluginId: "paseo-smart-router",
+              method: "settings.smart-router.read",
+              input: {},
+              timeoutMs: 3_000,
+            });
+            if (readRes?.status !== "ready" || !readRes.revision || !readRes.values) {
+              break;
+            }
+            const rawControls = readRes.values.providerControls;
+            if (
+              !rawControls ||
+              typeof rawControls !== "object" ||
+              Array.isArray(rawControls) ||
+              !Object.hasOwn(rawControls, input.id)
+            ) {
+              persistedCleared = true;
+              break;
+            }
+            const nextControls = { ...(rawControls as Record<string, unknown>) };
+            delete nextControls[input.id];
+            const writeRes = await invokePluginRpc<{
+              status?: string;
+              ok?: boolean;
+              error?: string;
+            }>({
+              serverId: null,
+              pluginId: "paseo-smart-router",
+              method: "settings.smart-router.write",
+              input: {
+                revision: readRes.revision,
+                values: { ...readRes.values, providerControls: nextControls },
+              },
+              timeoutMs: 3_000,
+            });
+            if (
+              writeRes &&
+              writeRes.status !== "conflict" &&
+              writeRes.ok !== false &&
+              !writeRes.error
+            ) {
+              persistedCleared = true;
+              break;
+            }
+            if (writeRes?.status !== "conflict") {
+              break;
+            }
+          } catch {
+            break;
+          }
+        }
+        if (persistedCleared && currentConfig.providerControls[input.id]?.allowCreditsBurn !== true) {
+          revokedCreditsBurnProviders.delete(input.id);
+        }
+      }
     }
     if (result.reattached) {
       recentlyReattachedIds.add(input.id);

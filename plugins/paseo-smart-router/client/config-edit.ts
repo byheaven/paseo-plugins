@@ -356,6 +356,21 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
     };
   }
 
+  if ("providerControls" in patch) {
+    const sanitizedControls: SmartRouterConfig["providerControls"] = {};
+    for (const [id, ctrl] of Object.entries(finalConfig.providerControls)) {
+      // Never transfer per-slot credits spending authorization across hosts via JSON import (H9).
+      sanitizedControls[id] = {
+        ...ctrl,
+        allowCreditsBurn: false,
+      };
+    }
+    finalConfig = {
+      ...finalConfig,
+      providerControls: sanitizedControls,
+    };
+  }
+
   return {
     ok: true,
     config: finalConfig,

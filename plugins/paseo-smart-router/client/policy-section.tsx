@@ -306,7 +306,7 @@ export function PolicyPanel({
                   <Badge theme={theme} label="严格订阅优先" tone="muted" />
                 )}
               </View>
-              <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: 17 }}>
                 {summarizePolicy(values)}
               </Text>
             </View>
@@ -359,8 +359,8 @@ export function PolicyPanel({
                 error={errorFor("expiringMinRemainingPct")}
               />
               <SettingsSwitch
-                label="隔离 Free 和付费 credits 账户"
-                hint="不选 Free 计划或还有付费 credits 余额的账户，避免产生意外费用"
+                label="隔离 Free 与纯 credits 账户"
+                hint="自动隔离 Free 计划与无订阅额度的 credits 账户；含 credits 的付费订阅正常按熔断线路由，需消耗 credits 时请在对应账号菜单单独开启"
                 value={policy.excludeFreePlans}
                 onValueChange={(next) => savePolicy("excludeFreePlans", { excludeFreePlans: next })}
                 disabled={saving}

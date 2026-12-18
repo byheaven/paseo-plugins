@@ -64,8 +64,10 @@ function candidateValue(index: number): string {
   return `candidate:${index}`;
 }
 
-function isOverrideEligible(candidate: Pick<CandidatePreview, "status">): boolean {
-  return isDraftOverrideEligibleStatus(candidate.status);
+function isOverrideEligible(
+  candidate: Pick<CandidatePreview, "status" | "hasProtectedCredits">,
+): boolean {
+  return isDraftOverrideEligibleStatus(candidate.status, candidate.hasProtectedCredits === true);
 }
 
 const DEGRADED_REASONS: ReadonlySet<RouteReasonCode> = new Set([

@@ -121,9 +121,12 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "smart-router-draft-"));
   cache = new SmartRouterUsageCache({
     statePath: join(dir, "state.json"),
+    homeOverride: dir,
     now: () => NOW,
     probeUsage: async () => reports,
     readDisabledProviders: async () => new Set<string>(),
+    readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    probeExtendedProfiles: async () => [],
   });
   log = new DecisionLogStore(join(dir, "decisions.json"));
   preview = await buildRouterPreview({

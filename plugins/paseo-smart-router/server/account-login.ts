@@ -20,7 +20,9 @@ import {
   inspectCodexIsolatedHome,
   probeIsolatedAntigravityProfile,
   probeIsolatedClaudeAuth,
-  probeIsolatedCodexProfile,
+  probeIsolatedCodexProfileWithIdentity,
+  readClaudeHomeIdentity,
+  readCodexHomeIdentity,
 } from "./engine-profile-probes";
 import {
   AGY_CONFLICTING_AUTH_ENV_KEYS,
@@ -251,7 +253,7 @@ export interface AccountLoginManagerOptions {
   onLifecycleEvent?: (reason: AccountStateChangeReason, providerId: string) => void;
   onLoginSucceeded?: (
     providerId: string,
-    verified: { accountLabel: string | null },
+    verified: { accountLabel: string | null; accountId?: string | null },
   ) => PostLoginRefreshOutcome | void | Promise<PostLoginRefreshOutcome | void>;
   resolveTarget?: (providerId: string) => Promise<ResolvedLoginTarget>;
   spawnCli?: (
@@ -262,7 +264,7 @@ export interface AccountLoginManagerOptions {
   verifyPostLogin?: (
     target: ResolvedLoginTarget,
     signal: AbortSignal,
-  ) => Promise<{ ok: boolean; accountLabel: string | null; error?: string }>;
+  ) => Promise<{ ok: boolean; accountLabel: string | null; accountId?: string | null; error?: string }>;
 }
 
 async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLoginTarget> {
@@ -352,7 +354,7 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
 export async function defaultVerifyPostLogin(
   target: ResolvedLoginTarget,
   signal: AbortSignal,
-): Promise<{ ok: boolean; accountLabel: string | null; error?: string }> {
+): Promise<{ ok: boolean; accountLabel: string | null; accountId?: string | null; error?: string }> {
   if (signal.aborted) {
     return { ok: false, accountLabel: null, error: "登录核验已取消。" };
   }
@@ -380,7 +382,11 @@ export async function defaultVerifyPostLogin(
     if (signal.aborted) {
       return { ok: false, accountLabel: null, error: "登录核验已取消。" };
     }
-    const probe = await probeIsolatedCodexProfile(target.providerId, target.isolatedHome, signal);
+    const [detailed, localIdentity] = await Promise.all([
+      probeIsolatedCodexProfileWithIdentity(target.providerId, target.isolatedHome, signal),
+      readCodexHomeIdentity(target.isolatedHome).catch(() => null),
+    ]);
+    const probe = detailed.report;
     if (probe.authStatus !== "authenticated" || probe.billingHint === "metered") {
       return {
         ok: false,
@@ -388,7 +394,22 @@ export async function defaultVerifyPostLogin(
         error: "Codex 官方探针未确认该隔离目录处于有效订阅登录态，请重试登录。",
       };
     }
-    return { ok: true, accountLabel: probe.accountLabel ?? null };
+    if (
+      detailed.accountId &&
+      localIdentity?.accountId &&
+      detailed.accountId.trim().toLowerCase() !== localIdentity.accountId.trim().toLowerCase()
+    ) {
+      return {
+        ok: false,
+        accountLabel: null,
+        error: "Codex 探针返回的账号 ID 与隔离目录凭据不一致，核验已拒绝。",
+      };
+    }
+    return {
+      ok: true,
+      accountLabel: probe.accountLabel ?? localIdentity?.email ?? null,
+      accountId: detailed.accountId ?? localIdentity?.accountId ?? null,
+    };
   }
 
   if (target.family === "better-paseo-antigravity") {
@@ -453,7 +474,14 @@ export async function defaultVerifyPostLogin(
         : "Claude 官方状态校验未确认登录成功（忽略了普通配置文件 .claude.json），请重试。",
     };
   }
-  return { ok: true, accountLabel: claudeProbe.accountLabel };
+  const localClaudeIdentity = await readClaudeHomeIdentity(target.isolatedHome, {
+    isDefaultHome: false,
+  }).catch(() => null);
+  return {
+    ok: true,
+    accountLabel: claudeProbe.accountLabel ?? localClaudeIdentity?.email ?? null,
+    accountId: localClaudeIdentity?.accountId ?? null,
+  };
 }
 
 function buildCliSpec(target: ResolvedLoginTarget): {
@@ -979,6 +1007,7 @@ export class AccountLoginManager {
             try {
               const ret = this.onLoginSucceeded(target.providerId, {
                 accountLabel: verified.accountLabel,
+                ...(verified.accountId !== undefined ? { accountId: verified.accountId } : {}),
               });
               if (ret && typeof (ret as PromiseLike<PostLoginRefreshOutcome | void>).then === "function") {
                 hookOutcome = Promise.resolve(ret);

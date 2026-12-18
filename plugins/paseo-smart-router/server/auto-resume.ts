@@ -657,24 +657,62 @@ export class AutoResumeCoordinator {
           catalog: [],
           snapshotLoaded: false,
         };
-    const [providerMeta, prevFastOn, prevFastOnByProvider, knownProtectedProviders, cooldowns] =
-      await Promise.all([
-        this.deps?.usageCache ? this.deps.usageCache.getProviderMeta() : Promise.resolve([]),
-        this.deps?.usageCache
-          ? this.deps.usageCache.getCodexFastPrevState()
-          : Promise.resolve(undefined),
-        this.deps?.usageCache
-          ? this.deps.usageCache.getCodexFastPrevStateByProvider()
-          : Promise.resolve({}),
-        this.deps?.usageCache
-          ? this.deps.usageCache.getKnownProtectedProviders()
-          : Promise.resolve(new Set<string>()),
-        this.deps?.cooldownStore
-          ? this.deps.cooldownStore.listActive(params.nowMs)
-          : Promise.resolve([]),
-      ]);
+    const [
+      providerMeta,
+      prevFastOn,
+      prevFastOnByProvider,
+      knownProtectedProviders,
+      knownCreditsProviders,
+      cooldowns,
+    ] = await Promise.all([
+      this.deps?.usageCache ? this.deps.usageCache.getProviderMeta() : Promise.resolve([]),
+      this.deps?.usageCache
+        ? this.deps.usageCache.getCodexFastPrevState()
+        : Promise.resolve(undefined),
+      this.deps?.usageCache
+        ? this.deps.usageCache.getCodexFastPrevStateByProvider()
+        : Promise.resolve({}),
+      this.deps?.usageCache
+        ? this.deps.usageCache.getKnownProtectedProviders()
+        : Promise.resolve(new Set<string>()),
+      this.deps?.usageCache
+        ? this.deps.usageCache.getKnownCreditsProviders()
+        : Promise.resolve(new Set<string>()),
+      this.deps?.cooldownStore
+        ? this.deps.cooldownStore.listActive(params.nowMs)
+        : Promise.resolve([]),
+    ]);
 
     const sourceFamily = resolveProviderBaseFamily(params.snapshot.provider, providerMeta);
+    // Exclude sibling slots sharing the exact same underlying account identity so mid-session
+    // failover never switches from one exhausted slot into another slot backed by the same quota pool (M12).
+    const sourceMeta = providerMeta.find((m) => m.id === params.snapshot.provider);
+    const sourceReport = params.reports.find((r) => r.sourceId === params.snapshot.provider);
+    const sourceAcctId = this.deps?.usageCache?.getSlotResolvedAccountId(params.snapshot.provider) ?? null;
+    const sourceAcctLabel = (sourceReport?.accountLabel ?? sourceMeta?.accountLabel ?? "")
+      .trim()
+      .toLowerCase();
+    if (sourceFamily !== "other" && (sourceAcctId || sourceAcctLabel)) {
+      for (const m of providerMeta) {
+        if (m.id === params.snapshot.provider || m.baseFamily !== sourceFamily) continue;
+        const siblingAcctId = this.deps?.usageCache?.getSlotResolvedAccountId(m.id) ?? null;
+        const siblingReport = params.reports.find((r) => r.sourceId === m.id);
+        const siblingAcctLabel = (siblingReport?.accountLabel ?? m.accountLabel ?? "")
+          .trim()
+          .toLowerCase();
+        const sameId =
+          Boolean(sourceAcctId && siblingAcctId) &&
+          sourceAcctId!.toLowerCase() === siblingAcctId!.toLowerCase();
+        const sameEmail =
+          (!sourceAcctId || !siblingAcctId) &&
+          Boolean(sourceAcctLabel && siblingAcctLabel) &&
+          sourceAcctLabel === siblingAcctLabel;
+        if (sameId || sameEmail) {
+          excludeCandidates.push({ provider: m.id });
+        }
+      }
+    }
+
     const resolved = resolveSmartRoute({
       route,
       policy: config.policy,
@@ -686,6 +724,7 @@ export class AutoResumeCoordinator {
       providerMeta,
       providerMetaUnavailable: this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false,
       knownProtectedProviders,
+      knownCreditsProviders,
       cooldowns,
       preferSameFamily: sourceFamily !== "other" ? sourceFamily : null,
       forbidMetered: true,
@@ -1037,15 +1076,30 @@ export class AutoResumeCoordinator {
       };
       if (!(await stillStopped())) return { handled: true };
 
-      const providerMeta = this.deps?.usageCache
-        ? await this.deps.usageCache.getProviderMeta().catch(() => [])
-        : [];
+      const [providerMeta, knownProtectedProviders, knownCreditsProviders] = await Promise.all([
+        this.deps?.usageCache
+          ? this.deps.usageCache.getProviderMeta().catch(() => [])
+          : Promise.resolve([]),
+        this.deps?.usageCache
+          ? this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>())
+          : Promise.resolve(new Set<string>()),
+        this.deps?.usageCache
+          ? this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>())
+          : Promise.resolve(new Set<string>()),
+      ]);
+      const policyCfg = this.getConfig();
       const readiness = evaluateUsageReadiness({
         provider: snapshot.provider,
         model,
         reports,
         nowMs,
         providerMeta,
+        weeklyCutoffPct: policyCfg.policy.weeklyCutoffPct,
+        sessionCutoffPct: policyCfg.policy.sessionCutoffPct,
+        excludeFreePlans: policyCfg.policy.excludeFreePlans,
+        allowCreditsBurn: policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
+        knownProtectedProviders,
+        knownCreditsProviders,
       });
 
       if (readiness.status === "blocked") {
@@ -1394,15 +1448,30 @@ export class AutoResumeCoordinator {
           };
           if (!(await dispatchable())) return;
           const model = agentModel(snapshot);
-          const providerMeta = this.deps?.usageCache
-            ? await this.deps.usageCache.getProviderMeta().catch(() => [])
-            : [];
+          const [providerMeta, knownProtectedProviders, knownCreditsProviders] = await Promise.all([
+            this.deps?.usageCache
+              ? this.deps.usageCache.getProviderMeta().catch(() => [])
+              : Promise.resolve([]),
+            this.deps?.usageCache
+              ? this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>())
+              : Promise.resolve(new Set<string>()),
+            this.deps?.usageCache
+              ? this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>())
+              : Promise.resolve(new Set<string>()),
+          ]);
+          const policyCfg = this.getConfig();
           const readiness = evaluateUsageReadiness({
             provider: snapshot.provider,
             model,
             reports: cachedReports,
             nowMs,
             providerMeta,
+            weeklyCutoffPct: policyCfg.policy.weeklyCutoffPct,
+            sessionCutoffPct: policyCfg.policy.sessionCutoffPct,
+            excludeFreePlans: policyCfg.policy.excludeFreePlans,
+            allowCreditsBurn: policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
+            knownProtectedProviders,
+            knownCreditsProviders,
           });
 
           if (readiness.status === "blocked") {

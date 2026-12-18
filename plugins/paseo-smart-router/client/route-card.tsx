@@ -1,6 +1,10 @@
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import {
+  resolveProviderBaseFamily,
+  type ProviderRuntimeMeta,
+} from "../shared/provider-family";
 import type { CandidatePreview, HostProviderCatalogEntry, RoutePreview } from "../shared/rpc";
 import type { SmartRouteConfig } from "../shared/settings";
 import {
@@ -214,6 +218,7 @@ export function RouteRow({
   isDefault,
   first = false,
   providers,
+  providerProfiles,
   fastValue,
   onEdit,
 }: {
@@ -225,6 +230,7 @@ export function RouteRow({
   isDefault: boolean;
   first?: boolean;
   providers: readonly HostProviderCatalogEntry[];
+  providerProfiles?: readonly ProviderRuntimeMeta[];
   fastValue: string;
   onEdit(): void;
 }) {
@@ -240,7 +246,33 @@ export function RouteRow({
     winner?.reason === "fallback_tier";
   const quotaText =
     winner?.quotaSummary && winner.quotaSummary !== "配额未知" ? winner.quotaSummary : null;
-  const winnerProviderText = winner ? providerLabel(providers, winner.provider) : null;
+  const burningCredits = Boolean(winner?.quotaSummary?.includes("改用 credits"));
+  const profiles = providerProfiles ?? [];
+  const winnerProfile = winner ? profiles.find((p) => p.id === winner.provider) : undefined;
+  const isBuiltinDefaultWinner =
+    winner != null &&
+    (winnerProfile
+      ? !winnerProfile.isCustomProfile
+      : winner.provider === "codex" ||
+        winner.provider === "claude" ||
+        winner.provider === "better-paseo-antigravity");
+  const winnerBaseFamily = winner
+    ? resolveProviderBaseFamily(winner.provider, profiles)
+    : null;
+  const hasMultipleSameFamilySlots =
+    isBuiltinDefaultWinner &&
+    winnerBaseFamily != null &&
+    providers.filter(
+      (p) =>
+        p.available &&
+        !p.disabled &&
+        resolveProviderBaseFamily(p.id, profiles) === winnerBaseFamily,
+    ).length > 1;
+  const rawWinnerProviderText = winner ? providerLabel(providers, winner.provider) : null;
+  const winnerProviderText =
+    rawWinnerProviderText && hasMultipleSameFamilySlots
+      ? `${rawWinnerProviderText} · 默认`
+      : rawWinnerProviderText;
 
   return (
     <View
@@ -275,7 +307,8 @@ export function RouteRow({
         >
           <View
             style={{
-              width: compact ? undefined : 132,
+              width: compact ? undefined : 188,
+              flexShrink: 0,
               flexDirection: "row",
               alignItems: "center",
               gap: 6,
@@ -337,6 +370,9 @@ export function RouteRow({
                   ) : null}
                   {tierLabel === "Fast" ? (
                     <Badge theme={theme} label="Fast" tone="accent" icon="Zap" />
+                  ) : null}
+                  {burningCredits ? (
+                    <Badge theme={theme} label="正在消耗 credits" tone="warning" />
                   ) : null}
                   {degraded ? (
                     <Badge

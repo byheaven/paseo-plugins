@@ -16,7 +16,12 @@ import {
 } from "../shared/provider-family";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
 import { isHiddenHelperAgent } from "../shared/agent-helpers";
-import { isProtectedPaidCreditsReport } from "../shared/usage-types";
+import { evaluateUsageReadiness } from "../shared/auto-resume";
+import {
+  hasConflictingUsageReports,
+  hasPaidSubscriptionCredits,
+  isProtectedPaidCreditsReport,
+} from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
 import { invokePluginRpc } from "./host-rpc";
 import type { SmartRouterUsageCache } from "./usage-cache";
@@ -249,7 +254,10 @@ export class ClusterHealthCollector {
       usageCache.getKnownProtectedProviders(),
       cooldownStore.listActive(nowMs),
     ]);
-    const metaList = await usageCache.getProviderMeta(params.refresh === true);
+    const [knownCredits, metaList] = await Promise.all([
+      usageCache.getKnownCreditsProviders(),
+      usageCache.getProviderMeta(params.refresh === true),
+    ]);
 
     const totalMemoryGiB = Math.round((totalmem() / GiB) * 10) / 10;
     const metaMap = buildProviderMetaMap(metaList);
@@ -267,7 +275,9 @@ export class ClusterHealthCollector {
       if (config.providerControls[providerId]?.paused) continue;
       if (activeCooldownSet.has(providerId)) continue;
       const meta = metaMap.get(providerId);
-      const report = reports.find((r) => r.sourceId === providerId);
+      const matchingReports = reports.filter((r) => r.sourceId === providerId);
+      if (hasConflictingUsageReports(matchingReports)) continue;
+      const report = matchingReports[0];
       const family = resolveKnownFamilyOrFailClosed(providerId, metaMap, metaUnavailable);
       if (family === null && disabledFamilies.length > 0) {
         continue;
@@ -291,9 +301,36 @@ export class ClusterHealthCollector {
         config.policy.excludeFreePlans &&
         effectiveFamily === "codex" &&
         !meta?.hasApiKeyEnv &&
-        (knownProtected.has(providerId) || Boolean(report && isProtectedPaidCreditsReport(report)))
+        (knownProtected.has(providerId) ||
+          matchingReports.some((r) => isProtectedPaidCreditsReport(r)))
       ) {
         continue;
+      }
+      // Exclude exhausted credits-protected Codex accounts from offload capacity unless
+      // `allowCreditsBurn` is explicitly enabled AND verified positive credits remain (#1, #4, M13).
+      const allowBurn = config.providerControls[providerId]?.allowCreditsBurn === true;
+      if (
+        effectiveFamily === "codex" &&
+        !meta?.hasApiKeyEnv &&
+        meta?.billingMode !== "metered" &&
+        (allowBurn ||
+          knownCredits.has(providerId) ||
+          matchingReports.some((r) => hasPaidSubscriptionCredits(r)))
+      ) {
+        const readiness = evaluateUsageReadiness({
+          provider: providerId,
+          model: null,
+          reports,
+          nowMs,
+          providerMeta: metaMap,
+          weeklyCutoffPct: config.policy.weeklyCutoffPct,
+          sessionCutoffPct: config.policy.sessionCutoffPct,
+          excludeFreePlans: config.policy.excludeFreePlans,
+          allowCreditsBurn: allowBurn,
+          knownProtectedProviders: knownProtected,
+          knownCreditsProviders: knownCredits,
+        });
+        if (readiness.status !== "ready") continue;
       }
       availableProviders.push(providerId);
       families.add(effectiveFamily);
