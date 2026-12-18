@@ -5,6 +5,7 @@ import {
   smartRouteConfigSchema,
   smartRouterSettingsSchema,
 } from "./settings";
+import type { ProviderRuntimeMeta } from "./provider-family";
 import type { NormalizedUsageReport } from "./usage-types";
 
 const NOW = Date.parse("2026-12-14T12:00:00Z");
@@ -1033,5 +1034,264 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
     });
     expect(dupRes.ok).toBe(false);
     expect(dupRes.evaluations[1]?.status).toBe("protected_free_plan");
+  });
+
+  test("prefers healthy same-tier subscription quota over an opted-in credits-burning slot across priority, expiring, and same-family failover", () => {
+    const creditsFirstMeta: ProviderRuntimeMeta[] = [
+      ...multiMeta,
+      {
+        id: "codex-third",
+        label: "Codex (Third)",
+        extendsProvider: "codex",
+        baseFamily: "codex",
+        enabled: true,
+        isCustomProfile: true,
+        billingMode: "subscription",
+        hasApiKeyEnv: false,
+        baseUrlHost: null,
+        isolatedHomePath: "/tmp/codex-third",
+        authStatus: "authenticated",
+        accountLabel: null,
+      },
+      {
+        id: "better-paseo-antigravity",
+        label: "Antigravity",
+        extendsProvider: null,
+        baseFamily: "better-paseo-antigravity",
+        enabled: true,
+        isCustomProfile: false,
+        billingMode: "subscription",
+        hasApiKeyEnv: false,
+        baseUrlHost: null,
+        isolatedHomePath: null,
+        authStatus: "authenticated",
+        accountLabel: null,
+      },
+    ];
+    const controls = {
+      "codex-alt": { paused: false, billingMode: "auto" as const, allowCreditsBurn: true, note: "" },
+    };
+
+    const creditsBurnReport: NormalizedUsageReport = {
+      sourceId: "codex-alt",
+      status: "available",
+      planLabel: "plus",
+      windows: [
+        { id: "five_hour", label: "5h", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(3), durationSeconds: 18000 },
+        { id: "weekly", label: "Weekly", usedPct: 16, remainingPct: 84, resetsAt: isoAfterHours(140), durationSeconds: 604800 },
+      ],
+      balances: [{ id: "credits", label: "Credits", remaining: 120, unit: "credits" }],
+    };
+    const healthyCodexReport: NormalizedUsageReport = {
+      sourceId: "codex",
+      status: "available",
+      planLabel: "prolite",
+      windows: [
+        { id: "five_hour", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(4), durationSeconds: 18000 },
+        { id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: isoAfterHours(120), durationSeconds: 604800 },
+      ],
+      balances: [],
+    };
+    const exhaustedCodexReport: NormalizedUsageReport = {
+      sourceId: "codex",
+      status: "available",
+      planLabel: "prolite",
+      windows: [
+        { id: "five_hour", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(4), durationSeconds: 18000 },
+        { id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(72), durationSeconds: 604800 },
+      ],
+      balances: [],
+    };
+
+    // 1. Priority strategy: credits-burning slot listed first must lose to healthy same-tier subscription peer.
+    const priorityRoute = smartRouteConfigSchema.parse({
+      id: "bug-priority",
+      name: "Bug Priority",
+      strategy: "priority",
+      candidates: [
+        { provider: "codex-alt", model: "gpt-6.3-astra", tier: "primary" },
+        { provider: "codex", model: "gpt-6.3-astra", tier: "primary" },
+      ],
+    });
+    const priorityRes = resolveSmartRoute({
+      route: priorityRoute,
+      policy: defaultPolicy,
+      reports: [creditsBurnReport, healthyCodexReport],
+      availableProviders: new Set(["codex-alt", "codex"]),
+      providerMeta: creditsFirstMeta,
+      providerControls: controls,
+      nowMs: NOW,
+    });
+    expect(priorityRes.ok).toBe(true);
+    if (!priorityRes.ok) return;
+    expect(priorityRes.winner.provider).toBe("codex");
+    expect(priorityRes.evaluations[0]?.status).toBe("healthy");
+    expect(priorityRes.evaluations[0]?.usingCreditsBurn).toBe(true);
+
+    // Control A: when the peer is exhausted, the opted-in credits-burning slot still wins.
+    const onlyCreditsRes = resolveSmartRoute({
+      route: priorityRoute,
+      policy: defaultPolicy,
+      reports: [creditsBurnReport, exhaustedCodexReport],
+      availableProviders: new Set(["codex-alt", "codex"]),
+      providerMeta: creditsFirstMeta,
+      providerControls: controls,
+      nowMs: NOW,
+    });
+    expect(onlyCreditsRes.ok).toBe(true);
+    if (!onlyCreditsRes.ok) return;
+    expect(onlyCreditsRes.winner.provider).toBe("codex-alt");
+    expect(onlyCreditsRes.evaluations[0]?.usingCreditsBurn).toBe(true);
+
+    // Control B: disabling allowCreditsBurn still blocks codex-alt when exhausted.
+    const disabledBurnRes = resolveSmartRoute({
+      route: priorityRoute,
+      policy: defaultPolicy,
+      reports: [creditsBurnReport, healthyCodexReport],
+      availableProviders: new Set(["codex-alt", "codex"]),
+      providerMeta: creditsFirstMeta,
+      providerControls: {
+        "codex-alt": { paused: false, billingMode: "auto", allowCreditsBurn: false, note: "" },
+      },
+      nowMs: NOW,
+    });
+    expect(disabledBurnRes.ok).toBe(true);
+    if (!disabledBurnRes.ok) return;
+    expect(disabledBurnRes.winner.provider).toBe("codex");
+    expect(disabledBurnRes.evaluations[0]?.status).toBe("session_exhausted");
+
+    // 2. Expiring strategy when healthy peer lacks resetsAt (null burnUrgency): must not tie-break to credits burn by index.
+    const expiringRoute = smartRouteConfigSchema.parse({
+      id: "feature-expiring",
+      name: "Feature Expiring",
+      strategy: "expiring",
+      candidates: [
+        { provider: "codex-alt", model: "gpt-6.3-astra", tier: "primary" },
+        { provider: "codex", model: "gpt-6.3-astra", tier: "primary" },
+      ],
+    });
+    const noResetHealthyReport: NormalizedUsageReport = {
+      sourceId: "codex",
+      status: "available",
+      planLabel: "prolite",
+      windows: [{ id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null, durationSeconds: 604800 }],
+      balances: [],
+    };
+    const expiringRes = resolveSmartRoute({
+      route: expiringRoute,
+      policy: defaultPolicy,
+      reports: [creditsBurnReport, noResetHealthyReport],
+      availableProviders: new Set(["codex-alt", "codex"]),
+      providerMeta: creditsFirstMeta,
+      providerControls: controls,
+      nowMs: NOW,
+    });
+    expect(expiringRes.ok).toBe(true);
+    if (!expiringRes.ok) return;
+    expect(expiringRes.winner.provider).toBe("codex");
+
+    // Expiring strategy preserves reason="expiring" when narrowing away a credits-burning peer leaves one expiring peer.
+    const expiringSoonReport: NormalizedUsageReport = {
+      sourceId: "codex",
+      status: "available",
+      planLabel: "prolite",
+      windows: [
+        { id: "five_hour", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(4), durationSeconds: 18000 },
+        { id: "weekly", label: "Weekly", usedPct: 30, remainingPct: 70, resetsAt: isoAfterHours(10), durationSeconds: 604800 },
+      ],
+      balances: [],
+    };
+    const expiringReasonRes = resolveSmartRoute({
+      route: expiringRoute,
+      policy: defaultPolicy,
+      reports: [creditsBurnReport, expiringSoonReport],
+      availableProviders: new Set(["codex-alt", "codex"]),
+      providerMeta: creditsFirstMeta,
+      providerControls: controls,
+      nowMs: NOW,
+    });
+    expect(expiringReasonRes.ok).toBe(true);
+    if (!expiringReasonRes.ok) return;
+    expect(expiringReasonRes.winner.provider).toBe("codex");
+    expect(expiringReasonRes.winner.reason).toBe("expiring");
+
+    // 3. Mid-session failover (preferSameFamily): prefer healthy same-family peer over credits-burning peer,
+    //    while still keeping same-family continuity on authorized credits-burn if no non-burning same-family peer is healthy.
+    const failoverRoute = smartRouteConfigSchema.parse({
+      id: "failover-same-family",
+      name: "Failover Same Family",
+      strategy: "priority",
+      candidates: [
+        { provider: "codex-third", model: "gpt-6.3-astra", tier: "primary" },
+        { provider: "codex-alt", model: "gpt-6.3-astra", tier: "primary" },
+        { provider: "codex", model: "gpt-6.3-astra", tier: "primary" },
+        { provider: "better-paseo-antigravity", model: "gemini-4-neon", tier: "primary" },
+      ],
+    });
+    const healthyAgyReport: NormalizedUsageReport = {
+      sourceId: "better-paseo-antigravity",
+      status: "available",
+      planLabel: "Ultra",
+      windows: [{ id: "gemini-weekly", label: "Gemini Weekly", usedPct: 15, remainingPct: 85, resetsAt: isoAfterHours(20), durationSeconds: 604800 }],
+      balances: [],
+    };
+    const failoverHealthyPeer = resolveSmartRoute({
+      route: failoverRoute,
+      policy: defaultPolicy,
+      reports: [creditsBurnReport, healthyCodexReport, healthyAgyReport],
+      availableProviders: new Set(["codex-third", "codex-alt", "codex", "better-paseo-antigravity"]),
+      providerMeta: creditsFirstMeta,
+      providerControls: controls,
+      excludeCandidates: [{ provider: "codex-third", model: "gpt-6.3-astra" }],
+      preferSameFamily: "codex",
+      requireHealthy: true,
+      nowMs: NOW,
+    });
+    expect(failoverHealthyPeer.ok).toBe(true);
+    if (!failoverHealthyPeer.ok) return;
+    expect(failoverHealthyPeer.winner.provider).toBe("codex");
+
+    const failoverOnlyBurnSameFamily = resolveSmartRoute({
+      route: failoverRoute,
+      policy: defaultPolicy,
+      reports: [creditsBurnReport, exhaustedCodexReport, healthyAgyReport],
+      availableProviders: new Set(["codex-third", "codex-alt", "codex", "better-paseo-antigravity"]),
+      providerMeta: creditsFirstMeta,
+      providerControls: controls,
+      excludeCandidates: [{ provider: "codex-third", model: "gpt-6.3-astra" }],
+      preferSameFamily: "codex",
+      requireHealthy: true,
+      nowMs: NOW,
+    });
+    expect(failoverOnlyBurnSameFamily.ok).toBe(true);
+    if (!failoverOnlyBurnSameFamily.ok) return;
+    expect(failoverOnlyBurnSameFamily.winner.provider).toBe("codex-alt");
+
+    // 4. Opted-in subscription credits burn still takes precedence over a same-tier metered API slot.
+    const creditsVsMeteredRoute = smartRouteConfigSchema.parse({
+      id: "credits-vs-metered",
+      name: "Credits vs Metered",
+      strategy: "priority",
+      candidates: [
+        { provider: "codex-api", model: "gpt-6.3-astra", tier: "primary" },
+        { provider: "codex-alt", model: "gpt-6.3-astra", tier: "primary" },
+      ],
+    });
+    const creditsVsMeteredRes = resolveSmartRoute({
+      route: creditsVsMeteredRoute,
+      policy: { ...defaultPolicy, exhaustionBehavior: "allow_fallback_tier" },
+      reports: [creditsBurnReport],
+      availableProviders: new Set(["codex-api", "codex-alt"]),
+      providerMeta: creditsFirstMeta,
+      providerControls: controls,
+      nowMs: NOW,
+    });
+    expect(creditsVsMeteredRes.ok).toBe(true);
+    if (!creditsVsMeteredRes.ok) return;
+    expect(creditsVsMeteredRes.evaluations[0]?.status).toBe("healthy");
+    expect(creditsVsMeteredRes.evaluations[0]?.isMetered).toBe(true);
+    expect(creditsVsMeteredRes.evaluations[1]?.status).toBe("healthy");
+    expect(creditsVsMeteredRes.evaluations[1]?.usingCreditsBurn).toBe(true);
+    expect(creditsVsMeteredRes.winner.provider).toBe("codex-alt");
   });
 });

@@ -847,7 +847,14 @@ function pickFromHealthy(
     }
   }
 
-  if (strategy === "priority" || pool.length === 1) {
+  // Within the selected candidate pool, prefer healthy subscription quota over burning paid credits.
+  const nonCreditsBurn = pool.filter((e) => !e.usingCreditsBurn);
+  const narrowedByCreditsBurn = nonCreditsBurn.length > 0 && nonCreditsBurn.length < pool.length;
+  if (nonCreditsBurn.length > 0) {
+    pool = nonCreditsBurn;
+  }
+
+  if (strategy === "priority" || (pool.length === 1 && !narrowedByCreditsBurn)) {
     const chosen = pool[0]!;
     const reason: RouteReasonCode =
       chosen.candidate.tier === "primary"
