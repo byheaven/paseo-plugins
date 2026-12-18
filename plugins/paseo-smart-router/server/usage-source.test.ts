@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
+import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
 import { SmartRouterUsageCache } from "./usage-cache";
 import { createSmartRouterUsageSource } from "./usage-source";
 
@@ -115,6 +116,48 @@ describe("createSmartRouterUsageSource", () => {
           targetAccounts[0].report.details?.some((d) => d.id === "codex-fast"),
         ).toBe(true);
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("SmartRouterUsageCache filters out Smart Router's own DeepSeek usage source so display-only balances never enter routing or stateEpoch churn", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-usage-filter-"));
+    try {
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        now: () => NOW,
+        probeUsage: async () => [
+          {
+            sourceId: DEEPSEEK_USAGE_SOURCE_ID,
+            status: "available",
+            planLabel: null,
+            windows: [],
+            balances: [{ id: "balance_usd", label: "Balance (USD)", remaining: 12.5, unit: "usd" }],
+          },
+          {
+            sourceId: "codex",
+            status: "available",
+            planLabel: "prolite",
+            windows: [
+              {
+                id: "weekly",
+                label: "Weekly",
+                usedPct: 10,
+                remainingPct: 90,
+                resetsAt: new Date(NOW + 120 * 3_600_000).toISOString(),
+                durationSeconds: 604800,
+              },
+            ],
+            balances: [],
+          },
+        ],
+        readDisabledProviders: async () => new Set<string>(),
+      });
+
+      const refreshed = await cache.refreshUsage(null, { forceRefresh: true });
+      expect(refreshed.map((r) => r.sourceId)).toEqual(["codex"]);
+      expect(cache.peekReports().map((r) => r.sourceId)).toEqual(["codex"]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
