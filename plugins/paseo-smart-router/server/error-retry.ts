@@ -5,7 +5,12 @@ import { dirname, join } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { extractBotId } from "../shared/agent-helpers";
-import { readAgentAutoResumeState } from "../shared/auto-resume";
+import { evaluateUsageReadiness, readAgentAutoResumeState } from "../shared/auto-resume";
+import {
+  hasConflictingUsageReports,
+  hasPaidSubscriptionCredits,
+  isProtectedPaidCreditsReport,
+} from "../shared/usage-types";
 import { isCompactionTurn } from "../shared/compaction";
 import {
   ERROR_RETRY_GRACE_MS,
@@ -1192,14 +1197,68 @@ export class ErrorRetryCoordinator {
       const isProviderBlockedByPolicy = async (providerId: string): Promise<boolean> => {
         const retryConfig = this.deps?.getConfig?.();
         if (retryConfig?.providerControls[providerId]?.paused) return true;
-        const disabledFamilies = retryConfig?.cluster.disabledFamilies;
-        if (!disabledFamilies || disabledFamilies.length === 0) return false;
+        const disabledFamilies = retryConfig?.cluster.disabledFamilies ?? [];
         const providerMeta = this.deps?.usageCache
           ? await this.deps.usageCache.getProviderMeta().catch(() => [])
           : [];
         const metaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
         const family = resolveKnownFamilyOrFailClosed(providerId, providerMeta, metaUnavailable);
-        return family === null || isFamilyDisabled(family, disabledFamilies);
+        if (disabledFamilies.length > 0 && (family === null || isFamilyDisabled(family, disabledFamilies))) {
+          return true;
+        }
+        // Guard against conflicting duplicate reports (any family) AND Codex free/credits spillover
+        // before auto-retrying so transient retries cannot burn protected credits above subscription
+        // cutoff when `allowCreditsBurn` is off or credits are exhausted/unverifiable (#1, #4, #7).
+        if (this.deps?.usageCache && retryConfig) {
+          const targetMeta = providerMeta.find((m) => m.id === providerId);
+          const isRealMetered =
+            targetMeta?.hasApiKeyEnv === true || targetMeta?.billingMode === "metered";
+          let reports = this.deps.usageCache.peekReports();
+          const initialMatching = reports.filter((r) => r.sourceId === providerId);
+          if (hasConflictingUsageReports(initialMatching)) return true;
+
+          if (family === "codex" && !isRealMetered) {
+            const hasReport = initialMatching.length > 0;
+            if (!hasReport || this.deps.usageCache.isStale()) {
+              reports = await this.deps.usageCache
+                .refreshUsage(paseo, { forceRefresh: false })
+                .catch(() => reports);
+            }
+            const [knownProtected, knownCredits] = await Promise.all([
+              this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>()),
+              this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
+            ]);
+            const matching = reports.filter((r) => r.sourceId === providerId);
+            if (hasConflictingUsageReports(matching)) return true;
+            if (
+              retryConfig.policy.excludeFreePlans !== false &&
+              (knownProtected.has(providerId) ||
+                matching.some((r) => isProtectedPaidCreditsReport(r)))
+            ) {
+              return true;
+            }
+            const allowBurn = retryConfig.providerControls[providerId]?.allowCreditsBurn === true;
+            const hasCredits =
+              knownCredits.has(providerId) || matching.some((r) => hasPaidSubscriptionCredits(r));
+            if (hasCredits || allowBurn) {
+              const readiness = evaluateUsageReadiness({
+                provider: providerId,
+                model: (snapshot as { model?: string | null }).model ?? null,
+                reports,
+                nowMs,
+                providerMeta,
+                weeklyCutoffPct: retryConfig.policy.weeklyCutoffPct,
+                sessionCutoffPct: retryConfig.policy.sessionCutoffPct,
+                excludeFreePlans: retryConfig.policy.excludeFreePlans,
+                allowCreditsBurn: allowBurn,
+                knownProtectedProviders: knownProtected,
+                knownCreditsProviders: knownCredits,
+              });
+              if (readiness.status !== "ready") return true;
+            }
+          }
+        }
+        return false;
       };
 
       if (await isProviderBlockedByPolicy(snapshot.provider)) {

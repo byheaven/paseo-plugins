@@ -34,6 +34,7 @@ export const candidatePreviewSchema = z.object({
   burnUrgency: z.number().nullable(),
   skipReason: z.string().nullable(),
   quotaSummary: z.string().nullable(),
+  hasProtectedCredits: z.boolean().optional(),
 });
 
 export type CandidatePreview = z.output<typeof candidatePreviewSchema>;

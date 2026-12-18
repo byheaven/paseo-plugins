@@ -20,6 +20,7 @@ import {
   CLAUDE_STRIP_AUTH_ENV_KEYS,
   CODEX_STRIP_AUTH_ENV_KEYS,
   buildToolEnv,
+  expandHomePath,
   isSameInode,
   readRegularNonSymlinkFileDetailed,
   resolveCanonicalPathKey,
@@ -34,6 +35,168 @@ const AGY_PROBE_TIMEOUT_MS = 12_000;
 const CLAUDE_AUTH_PROBE_TIMEOUT_MS = 8_000;
 // Known Antigravity CLI file-backed OAuth credential names (agy 1.5.x).
 const AGY_OAUTH_TOKEN_FILE_RE = /^antigravity-oauth-token(?:-[a-z0-9._-]+)?$/i;
+
+export interface LocalAccountIdentity {
+  accountId: string | null;
+  email: string | null;
+  isApiKey: boolean;
+}
+
+function decodeJwtPayloadNonSecret(jwt: string): Record<string, unknown> | null {
+  const parts = jwt.split(".");
+  if (parts.length < 2 || !parts[1]) return null;
+  try {
+    const raw = Buffer.from(parts[1], "base64url").toString("utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read non-secret Codex identity metadata (`accountId`, `email`) from `<codexHome>/auth.json`
+ * without ever exposing or logging credentials or tokens.
+ */
+export async function readCodexHomeIdentity(
+  codexHome: string,
+): Promise<LocalAccountIdentity | null> {
+  const authRead = await readRegularNonSymlinkFileDetailed(join(codexHome, "auth.json"));
+  if (authRead.kind !== "ok") return null;
+  try {
+    const parsed = JSON.parse(authRead.content) as Record<string, unknown>;
+    if (typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim().length > 0) {
+      return { accountId: null, email: null, isApiKey: true };
+    }
+    const tokens =
+      parsed.tokens && typeof parsed.tokens === "object" && !Array.isArray(parsed.tokens)
+        ? (parsed.tokens as Record<string, unknown>)
+        : null;
+    let accountId =
+      typeof tokens?.account_id === "string" && tokens.account_id.trim()
+        ? tokens.account_id.trim()
+        : null;
+    let email: string | null = null;
+    if (typeof tokens?.id_token === "string" && tokens.id_token.trim()) {
+      const payload = decodeJwtPayloadNonSecret(tokens.id_token);
+      if (payload) {
+        if (typeof payload.email === "string" && payload.email.trim()) {
+          email = payload.email.trim();
+        }
+        const authClaim = payload["https://api.openai.com/auth"];
+        if (
+          !accountId &&
+          authClaim &&
+          typeof authClaim === "object" &&
+          !Array.isArray(authClaim)
+        ) {
+          const claimAcct = (authClaim as Record<string, unknown>).chatgpt_account_id;
+          if (typeof claimAcct === "string" && claimAcct.trim()) {
+            accountId = claimAcct.trim();
+          }
+        }
+      }
+    }
+    if (!accountId && !email) return null;
+    return { accountId, email, isApiKey: false };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read non-secret Claude identity metadata (`<accountUuid>.<organizationUuid>`, `email`) from
+ * `<claudeConfigDir>/.claude.json` (or default `~/.claude.json`) without touching secrets.
+ */
+export async function readClaudeHomeIdentity(
+  claudeConfigDir: string,
+  options?: { isDefaultHome?: boolean; homeOverride?: string },
+): Promise<LocalAccountIdentity | null> {
+  const settingsDir = options?.isDefaultHome
+    ? join(options?.homeOverride ?? homedir(), ".claude")
+    : claudeConfigDir;
+  const settingsRead = await readRegularNonSymlinkFileDetailed(join(settingsDir, "settings.json"));
+  if (settingsRead.kind === "ok") {
+    try {
+      const parsed = JSON.parse(settingsRead.content) as { env?: Record<string, unknown> };
+      const key = parsed?.env?.ANTHROPIC_API_KEY;
+      if (typeof key === "string" && key.trim().length > 0) {
+        return { accountId: null, email: null, isApiKey: true };
+      }
+    } catch {
+    }
+  }
+
+  const jsonPath = options?.isDefaultHome
+    ? join(options?.homeOverride ?? homedir(), ".claude.json")
+    : join(claudeConfigDir, ".claude.json");
+  const jsonRead = await readRegularNonSymlinkFileDetailed(jsonPath);
+  if (jsonRead.kind !== "ok") return null;
+  try {
+    const parsed = JSON.parse(jsonRead.content) as Record<string, unknown>;
+    const oauthAccount =
+      parsed.oauthAccount &&
+      typeof parsed.oauthAccount === "object" &&
+      !Array.isArray(parsed.oauthAccount)
+        ? (parsed.oauthAccount as Record<string, unknown>)
+        : null;
+    if (!oauthAccount) return null;
+    const accountUuid =
+      typeof oauthAccount.accountUuid === "string" && oauthAccount.accountUuid.trim()
+        ? oauthAccount.accountUuid.trim()
+        : "";
+    const orgUuid =
+      typeof oauthAccount.organizationUuid === "string" && oauthAccount.organizationUuid.trim()
+        ? oauthAccount.organizationUuid.trim()
+        : "";
+    const email =
+      typeof oauthAccount.emailAddress === "string" && oauthAccount.emailAddress.trim()
+        ? oauthAccount.emailAddress.trim()
+        : null;
+    const accountId =
+      accountUuid && orgUuid ? `${accountUuid}.${orgUuid}` : accountUuid || null;
+    if (!accountId && !email) return null;
+    return { accountId, email, isApiKey: false };
+  } catch {
+    return null;
+  }
+}
+
+export function resolveDefaultCodexHomePath(options?: {
+  configuredPath?: string | null;
+  homeOverride?: string;
+}): string {
+  if (options?.configuredPath?.trim()) {
+    return expandHomePath(options.configuredPath.trim(), options.homeOverride);
+  }
+  if (!options?.homeOverride && process.env.CODEX_HOME?.trim()) {
+    return expandHomePath(process.env.CODEX_HOME.trim());
+  }
+  return join(options?.homeOverride ?? homedir(), ".codex");
+}
+
+export function resolveDefaultClaudeConfigTarget(options?: {
+  configuredPath?: string | null;
+  homeOverride?: string;
+}): { dir: string; isDefaultHome: boolean } {
+  if (options?.configuredPath?.trim()) {
+    return {
+      dir: expandHomePath(options.configuredPath.trim(), options.homeOverride),
+      isDefaultHome: false,
+    };
+  }
+  if (!options?.homeOverride && process.env.CLAUDE_CONFIG_DIR?.trim()) {
+    return {
+      dir: expandHomePath(process.env.CLAUDE_CONFIG_DIR.trim()),
+      isDefaultHome: false,
+    };
+  }
+  return {
+    dir: options?.homeOverride ?? homedir(),
+    isDefaultHome: true,
+  };
+}
 
 export interface IsolatedHomeInspection {
   authStatus: ProviderRuntimeMeta["authStatus"];
@@ -520,50 +683,98 @@ function parseCodexRateLimitWindow(
   };
 }
 
+export const PROBED_ACCOUNT_ID_SYMBOL = Symbol.for("paseo-smart-router.probedAccountId");
+
+export function attachProbedAccountId(
+  report: NormalizedUsageReport,
+  accountId: string | null | undefined,
+): NormalizedUsageReport {
+  const clean = accountId?.trim() || null;
+  if (!clean) return report;
+  Object.defineProperty(report, PROBED_ACCOUNT_ID_SYMBOL, {
+    value: clean,
+    enumerable: false,
+    configurable: true,
+  });
+  return report;
+}
+
+export function readProbedAccountId(report: NormalizedUsageReport): string | null {
+  const symVal = (report as unknown as Record<symbol, unknown>)[PROBED_ACCOUNT_ID_SYMBOL];
+  if (typeof symVal === "string" && symVal.trim()) return symVal.trim();
+  const fieldVal = (report as NormalizedUsageReport & { _accountId?: unknown })._accountId;
+  if (typeof fieldVal === "string" && fieldVal.trim()) return fieldVal.trim();
+  return null;
+}
+
+export interface CodexProfileProbeDetailedResult {
+  report: NormalizedUsageReport;
+  accountId: string | null;
+}
+
 export async function probeIsolatedCodexProfile(
   providerId: string,
   codexHome: string,
   signal?: AbortSignal,
   options?: { homeOverride?: string },
 ): Promise<NormalizedUsageReport> {
+  const res = await probeIsolatedCodexProfileWithIdentity(providerId, codexHome, signal, options);
+  return attachProbedAccountId(res.report, res.accountId);
+}
+
+export async function probeIsolatedCodexProfileWithIdentity(
+  providerId: string,
+  codexHome: string,
+  signal?: AbortSignal,
+  options?: { homeOverride?: string },
+): Promise<CodexProfileProbeDetailedResult> {
   if (signal?.aborted) {
     return {
-      sourceId: providerId,
-      status: "unavailable",
-      planLabel: null,
-      accountLabel: null,
-      authStatus: "unknown",
-      windows: [],
-      balances: [],
+      accountId: null,
+      report: {
+        sourceId: providerId,
+        status: "unavailable",
+        planLabel: null,
+        accountLabel: null,
+        authStatus: "unknown",
+        windows: [],
+        balances: [],
+      },
     };
   }
   const dirOk = await verifyExistingPrivateDirNoSymlink(codexHome, options?.homeOverride);
   if (!dirOk) {
     return {
-      sourceId: providerId,
-      status: "unavailable",
-      planLabel: null,
-      accountLabel: null,
-      authStatus: "unauthenticated",
-      windows: [],
-      balances: [],
+      accountId: null,
+      report: {
+        sourceId: providerId,
+        status: "unavailable",
+        planLabel: null,
+        accountLabel: null,
+        authStatus: "unauthenticated",
+        windows: [],
+        balances: [],
+      },
     };
   }
   const authPath = join(codexHome, "auth.json");
   const authStat = await lstat(authPath).catch(() => null);
   if (!authStat || authStat.isSymbolicLink() || !authStat.isFile()) {
     return {
-      sourceId: providerId,
-      status: "unavailable",
-      planLabel: null,
-      accountLabel: null,
-      authStatus: "unauthenticated",
-      windows: [],
-      balances: [],
+      accountId: null,
+      report: {
+        sourceId: providerId,
+        status: "unavailable",
+        planLabel: null,
+        accountLabel: null,
+        authStatus: "unauthenticated",
+        windows: [],
+        balances: [],
+      },
     };
   }
 
-  return new Promise<NormalizedUsageReport>((resolveProbe) => {
+  return new Promise<CodexProfileProbeDetailedResult>((resolveProbe) => {
     const child = spawn("codex", ["app-server", "--stdio"], {
       env: buildToolEnv({ CODEX_HOME: codexHome }, CODEX_STRIP_AUTH_ENV_KEYS),
       stdio: ["pipe", "pipe", "ignore"],
@@ -602,24 +813,27 @@ export async function probeIsolatedCodexProfile(
     };
 
     const onAbort = () => {
-      finish({
-        sourceId: providerId,
-        status: "unavailable",
-        planLabel: null,
-        accountLabel: null,
-        authStatus: "unknown",
-        windows: [],
-        balances: [],
-      });
+      finish(
+        {
+          sourceId: providerId,
+          status: "unavailable",
+          planLabel: null,
+          accountLabel: null,
+          authStatus: "unknown",
+          windows: [],
+          balances: [],
+        },
+        null,
+      );
     };
 
-    const finish = (report: NormalizedUsageReport) => {
+    const finish = (report: NormalizedUsageReport, accountId: string | null = null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
       cleanupChild();
-      resolveProbe(report);
+      resolveProbe({ report, accountId });
     };
 
     if (signal) {
@@ -676,30 +890,47 @@ export async function probeIsolatedCodexProfile(
         return;
       }
 
+      const workspaceRouting =
+        accountResult?.workspaceRouting && typeof accountResult.workspaceRouting === "object"
+          ? (accountResult.workspaceRouting as Record<string, unknown>)
+          : null;
+      const probedAccountId =
+        (typeof limitsResult?.accountId === "string" && limitsResult.accountId.trim()) ||
+        (typeof workspaceRouting?.chatgptAccountId === "string" &&
+          workspaceRouting.chatgptAccountId.trim()) ||
+        (typeof acct.accountId === "string" && acct.accountId.trim()) ||
+        null;
+
       if (acct.type === "apiKey") {
-        finish({
-          sourceId: providerId,
-          status: "available",
-          planLabel: "apiKey",
-          accountLabel: null,
-          authStatus: "authenticated",
-          billingHint: "metered",
-          windows: [],
-          balances: [],
-        });
+        finish(
+          {
+            sourceId: providerId,
+            status: "available",
+            planLabel: "apiKey",
+            accountLabel: null,
+            authStatus: "authenticated",
+            billingHint: "metered",
+            windows: [],
+            balances: [],
+          },
+          null,
+        );
         return;
       }
 
       if (limitsError) {
-        finish({
-          sourceId: providerId,
-          status: "error",
-          planLabel: typeof acct.planType === "string" ? acct.planType.trim() || null : null,
-          accountLabel: typeof acct.email === "string" ? acct.email.trim() || null : null,
-          authStatus: "authenticated",
-          windows: [],
-          balances: [],
-        });
+        finish(
+          {
+            sourceId: providerId,
+            status: "error",
+            planLabel: typeof acct.planType === "string" ? acct.planType.trim() || null : null,
+            accountLabel: typeof acct.email === "string" ? acct.email.trim() || null : null,
+            authStatus: "authenticated",
+            windows: [],
+            balances: [],
+          },
+          probedAccountId,
+        );
         return;
       }
 
@@ -758,16 +989,19 @@ export async function probeIsolatedCodexProfile(
       const planLabel =
         (typeof rateLimits?.planType === "string" && rateLimits.planType.trim()) || planType;
 
-      finish({
-        sourceId: providerId,
-        status: "available",
-        planLabel: planLabel || null,
-        accountLabel: email,
-        authStatus: "authenticated",
-        ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
-        windows,
-        balances,
-      });
+      finish(
+        {
+          sourceId: providerId,
+          status: "available",
+          planLabel: planLabel || null,
+          accountLabel: email,
+          authStatus: "authenticated",
+          ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
+          windows,
+          balances,
+        },
+        probedAccountId,
+      );
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {

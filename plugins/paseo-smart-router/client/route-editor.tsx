@@ -10,7 +10,11 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { inferBaseFamilyFromId, isFamilyDisabled } from "../shared/provider-family";
+import {
+  isFamilyDisabled,
+  resolveProviderBaseFamily,
+  type ProviderRuntimeMeta,
+} from "../shared/provider-family";
 import type { CandidatePreview, HostProviderCatalogEntry } from "../shared/rpc";
 import type { RouteTier, SmartRouteConfig, SmartRouterConfig } from "../shared/settings";
 import {
@@ -43,19 +47,30 @@ const ENGINE_DEFAULT = "__default__";
 
 type Option = { value: string; label: string };
 
-function providerOptions(providers: readonly HostProviderCatalogEntry[], current: string): Option[] {
-  const options: Option[] = providers.map((entry) => {
-    const clean = providerLabel(providers, entry.id);
-    return {
-      value: entry.id,
-      label: entry.disabled
-        ? `${clean}（本机已禁用）`
-        : entry.available
-          ? clean
-          : `${clean}（不可用）`,
-    };
-  });
-  if (current && !providers.some((entry) => entry.id === current)) {
+function providerOptions(
+  providers: readonly HostProviderCatalogEntry[],
+  current: string,
+  customProfileIds?: ReadonlySet<string>,
+): Option[] {
+  const options: Option[] = providers
+    .filter(
+      (entry) =>
+        entry.id === current ||
+        customProfileIds?.has(entry.id) === true ||
+        (!entry.disabled && entry.available),
+    )
+    .map((entry) => {
+      const clean = providerLabel(providers, entry.id);
+      return {
+        value: entry.id,
+        label: entry.disabled
+          ? `${clean}（本机已禁用）`
+          : entry.available
+            ? clean
+            : `${clean}（不可用）`,
+      };
+    });
+  if (current && !options.some((entry) => entry.value === current)) {
     options.push({ value: current, label: `${providerLabel(providers, current)}（本机未安装）` });
   }
   options.push({ value: CUSTOM, label: "手动输入…" });
@@ -92,6 +107,7 @@ function CandidateEditor({
   count,
   candidate,
   providers,
+  customProfileIds,
   evaluation,
   expanded,
   invalid,
@@ -106,6 +122,7 @@ function CandidateEditor({
   count: number;
   candidate: CandidateDraft;
   providers: readonly HostProviderCatalogEntry[];
+  customProfileIds?: ReadonlySet<string>;
   evaluation: CandidatePreview | null;
   expanded: boolean;
   invalid: boolean;
@@ -233,7 +250,7 @@ function CandidateEditor({
               <SettingsSelect
                 label="引擎"
                 value={candidate.provider || CUSTOM}
-                options={providerOptions(providers, candidate.provider)}
+                options={providerOptions(providers, candidate.provider, customProfileIds)}
                 onValueChange={selectProvider}
               />
             )}
@@ -306,6 +323,7 @@ export function RouteEditor({
   initialDraft,
   config,
   providers,
+  providerProfiles = [],
   saving,
   saveError,
   onSave,
@@ -318,6 +336,7 @@ export function RouteEditor({
   initialDraft: RouteDraft;
   config: SmartRouterConfig;
   providers: readonly HostProviderCatalogEntry[];
+  providerProfiles?: readonly ProviderRuntimeMeta[];
   saving: boolean;
   saveError: string | null;
   onSave(next: SmartRouterConfig, route: SmartRouteConfig): Promise<boolean>;
@@ -355,16 +374,44 @@ export function RouteEditor({
       ? (preview.data.routes.find((route) => route.routeId === validation.route.id) ?? null)
       : null;
   const effectiveDisabledFamilies = preview.data?.disabledFamilies ?? config.cluster.disabledFamilies;
-  const rawCatalog = preview.data?.providers.length ? preview.data.providers : providers;
-  const catalog = useMemo(
-    () =>
-      rawCatalog.map((entry) =>
-        isFamilyDisabled(inferBaseFamilyFromId(entry.id), effectiveDisabledFamilies)
-          ? { ...entry, disabled: true, available: false }
-          : entry,
-      ),
-    [rawCatalog, effectiveDisabledFamilies],
+  const effectiveProfiles = preview.data?.providerProfiles?.length
+    ? preview.data.providerProfiles
+    : providerProfiles;
+  const customProfileIds = useMemo(
+    () => new Set(effectiveProfiles.filter((p) => p.isCustomProfile).map((p) => p.id)),
+    [effectiveProfiles],
   );
+  const rawCatalog = preview.data?.providers.length ? preview.data.providers : providers;
+  const catalog = useMemo(() => {
+    const mapped = rawCatalog.map((entry) =>
+      isFamilyDisabled(
+        resolveProviderBaseFamily(entry.id, effectiveProfiles),
+        effectiveDisabledFamilies,
+      )
+        ? { ...entry, disabled: true, available: false }
+        : entry,
+    );
+    const seenIds = new Set(mapped.map((entry) => entry.id));
+    // Include enabled custom slots from `providerProfiles` even before the host catalog snapshot
+    // picks them up (marked unavailable so `suggestCandidate` never auto-selects them, #17).
+    for (const prof of effectiveProfiles) {
+      if (!prof.isCustomProfile || seenIds.has(prof.id)) continue;
+      const famDisabled =
+        prof.familyDisabledOnHost === true ||
+        isFamilyDisabled(prof.baseFamily, effectiveDisabledFamilies);
+      mapped.push({
+        id: prof.id,
+        label: prof.label,
+        available: false,
+        disabled: !prof.enabled || famDisabled,
+        models: [],
+        modes: [],
+        thinkingOptions: [],
+      });
+      seenIds.add(prof.id);
+    }
+    return mapped;
+  }, [rawCatalog, effectiveProfiles, effectiveDisabledFamilies]);
 
   const update = (patch: Partial<RouteDraft>) => {
     setConfirmDiscard(false);
@@ -560,6 +607,7 @@ export function RouteEditor({
                       count={draft.candidates.length}
                       candidate={candidate}
                       providers={catalog}
+                      customProfileIds={customProfileIds}
                       evaluation={
                         evaluation &&
                         evaluation.provider === candidate.provider &&

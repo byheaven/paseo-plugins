@@ -9,9 +9,10 @@ import { resolveDirectNativeMode, resolveNativeModeForProvider } from "../shared
 import {
   buildProviderMetaMap,
   deriveAccountLifecycleState,
+  isAntigravityFamily,
+  isClaudeFamily,
   isCodexFamily,
   isFamilyDisabled,
-  resolveEffectiveBillingMode,
   resolveKnownFamilyOrFailClosed,
   type AccountRefreshState,
   type ProviderBaseFamily,
@@ -35,6 +36,7 @@ import {
 } from "../shared/route-metadata";
 import {
   evaluateCodexFastDecision,
+  resolveProviderBillingMode,
   resolveSmartRoute,
   type CandidateEvaluation,
   type CodexFastDecision,
@@ -118,6 +120,8 @@ function resolveDraftOverrideWinner(params: {
   nowMs: number;
   prevFastOn: boolean | undefined;
   prevFastOnByProvider?: Readonly<Record<string, boolean>>;
+  knownProtectedProviders?: ReadonlySet<string> | null;
+  knownCreditsProviders?: ReadonlySet<string> | null;
 }): ResolvedRouteWinner | null {
   const {
     override,
@@ -149,10 +153,10 @@ function resolveDraftOverrideWinner(params: {
       (e) =>
         e.candidate.provider === override.provider &&
         e.candidate.model === override.model &&
-        isDraftOverrideEligibleStatus(e.status),
+        isDraftOverrideEligibleStatus(e.status, e.hasProtectedCredits),
     );
   }
-  if (!matched || !isDraftOverrideEligibleStatus(matched.status)) {
+  if (!matched || !isDraftOverrideEligibleStatus(matched.status, matched.hasProtectedCredits)) {
     return null;
   }
 
@@ -160,19 +164,23 @@ function resolveDraftOverrideWinner(params: {
   const mergedOptions: Record<string, unknown> = { ...(candidate.providerOptions ?? {}) };
   let codexFast: CodexFastDecision | null = null;
   const metaMap = buildProviderMetaMap(providerMeta);
-  const report = reports.find((r) => r.sourceId === candidate.provider);
-  const billingMode = resolveEffectiveBillingMode({
+  const matchingReports = reports.filter((r) => r.sourceId === candidate.provider);
+  const billingMode = resolveProviderBillingMode({
     providerId: candidate.provider,
     controlBillingMode: config.providerControls[candidate.provider]?.billingMode,
     meta: metaMap.get(candidate.provider) ?? null,
-    reportBillingHint: report?.billingHint ?? null,
+    matchingReports,
+    knownProtectedProviders: params.knownProtectedProviders,
+    knownCreditsProviders: params.knownCreditsProviders,
   });
   if (isCodexFamily(candidate.provider, metaMap) && billingMode !== "metered") {
-    const codexReport = reports.find((r) => r.sourceId === candidate.provider);
+    const codexReport = matchingReports.length === 1 ? matchingReports[0] : undefined;
     const providerPrevFast =
       prevFastOnByProvider && Object.hasOwn(prevFastOnByProvider, candidate.provider)
         ? prevFastOnByProvider[candidate.provider]
-        : prevFastOn;
+        : candidate.provider === "codex"
+          ? prevFastOn
+          : undefined;
     codexFast = evaluateCodexFastDecision({
       policy: config.policy.codexFast,
       report: codexReport,
@@ -409,34 +417,46 @@ export async function handleAgentCreateBefore(
     );
   }
 
-  const [
-    reports,
-    hostProviders,
-    prevFastOn,
-    prevFastOnByProvider,
-    knownProtectedProviders,
-    cooldowns,
-  ] = await Promise.all([
+  const [reports, hostProviders, prevFastOn, prevFastOnByProvider, cooldowns] = await Promise.all([
     context.usageCache.getUsageForCreateHook(context.paseo),
     context.usageCache.getHostProviders(context.paseo),
     context.usageCache.getCodexFastPrevState(),
     context.usageCache.getCodexFastPrevStateByProvider(),
-    context.usageCache.getKnownProtectedProviders(),
     context.cooldownStore ? context.cooldownStore.listActive(nowMs) : Promise.resolve([]),
   ]);
-  const providerMeta = await context.usageCache.getProviderMeta();
+  // Read persisted protection/credits state and runtime meta AFTER usage resolves so cold starts
+  // and post-refresh updates stay consistent (H10). Also re-read live config AFTER all async
+  // probes complete so revoking `allowCreditsBurn` or changing routes mid-flight takes effect
+  // immediately instead of authorizing with a stale pre-await snapshot (#13).
+  const [knownProtectedProviders, knownCreditsProviders, providerMeta] = await Promise.all([
+    context.usageCache.getKnownProtectedProviders(),
+    context.usageCache.getKnownCreditsProviders(),
+    context.usageCache.getProviderMeta(),
+  ]);
+  const latestConfig = context.getConfig();
+  const latestDisabledFamilies = latestConfig.cluster.disabledFamilies;
+  const latestRoute = findRouteForModel(latestConfig, request.config.model);
+  if (!latestRoute) {
+    throw new Error(
+      `Smart Router 未找到路由「${request.config.model || "default"}」，请先在「设置 → 插件 → 智能路由」配置对应路由。`,
+    );
+  }
+  const latestAgyWaitGuardEnabled = context.isAgySubagentWaitGuardEnabled
+    ? context.isAgySubagentWaitGuardEnabled()
+    : latestConfig.policy.antigravitySubagentWaitGuard === true;
 
   const resolved = resolveSmartRoute({
-    route,
-    policy: config.policy,
+    route: latestRoute,
+    policy: latestConfig.policy,
     reports,
     availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
     disabledProviders: hostProviders.disabledProviders,
-    disabledFamilies,
-    providerControls: config.providerControls,
+    disabledFamilies: latestDisabledFamilies,
+    providerControls: latestConfig.providerControls,
     providerMeta,
     providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
     knownProtectedProviders,
+    knownCreditsProviders,
     cooldowns,
     nowMs,
     codexFastPrevState: prevFastOn,
@@ -448,14 +468,16 @@ export async function handleAgentCreateBefore(
   );
   const manualWinner = resolveDraftOverrideWinner({
     override: draftOverride,
-    route,
+    route: latestRoute,
     evaluations: resolved.evaluations,
-    config,
+    config: latestConfig,
     reports,
     providerMeta,
     nowMs,
     prevFastOn,
     prevFastOnByProvider,
+    knownProtectedProviders,
+    knownCreditsProviders,
   });
 
   if (!manualWinner && !resolved.ok) {
@@ -466,7 +488,7 @@ export async function handleAgentCreateBefore(
   if (
     winner.codexFast &&
     isCodexFamily(winner.provider, providerMeta) &&
-    config.policy.codexFast.enabled
+    latestConfig.policy.codexFast.enabled
   ) {
     void context.usageCache.setCodexFastState(winner.codexFast.fastOn, winner.provider);
   }
@@ -505,8 +527,8 @@ export async function handleAgentCreateBefore(
 
   const decidedAt = new Date(nowMs).toISOString();
   const provenance: RouteProvenance = {
-    routeId: route.id,
-    routeName: route.name,
+    routeId: latestRoute.id,
+    routeName: latestRoute.name,
     decidedAt,
     provider: winner.provider,
     model: winner.model,
@@ -531,11 +553,17 @@ export async function handleAgentCreateBefore(
   nextConfig.model = winner.model;
 
   // Strip session-level isolation env overrides on BOTH official SDK `request.env` and legacy `config.env`
-  // so caller env cannot flip AGY_CLI_FORCE_FILE_TOKEN_STORAGE or redirect CODEX_HOME / CLAUDE_CONFIG_DIR.
+  // for all smart-routed Codex/Claude/AGY winners (both default and isolated custom slots) so caller env
+  // cannot redirect execution away from the account whose quota Smart Router authorized (C3).
   const winnerMeta = providerMeta.find((m) => m.id === winner.provider);
+  const shouldStripRoutedEnv =
+    Boolean(winnerMeta?.isCustomProfile && winnerMeta.isolatedHomePath) ||
+    isCodexFamily(winner.provider, providerMeta) ||
+    isClaudeFamily(winner.provider, providerMeta) ||
+    isAntigravityFamily(winner.provider, providerMeta);
   let nextEnv = request.env;
   let envChanged = false;
-  if (winnerMeta?.isCustomProfile && winnerMeta.isolatedHomePath) {
+  if (shouldStripRoutedEnv) {
     if (request.env) {
       const strippedReq = stripIsolationOverrideEnv(request.env);
       if (strippedReq.changed) {
@@ -584,7 +612,7 @@ export async function handleAgentCreateBefore(
   if (
     shouldStampAgySubagentWaitGuard({
       settingsReady: true,
-      policyEnabled: agyWaitGuardEnabled,
+      policyEnabled: latestAgyWaitGuardEnabled,
       provider: winner.provider,
       providerMeta,
       internal: request.config.internal,
@@ -601,8 +629,8 @@ export async function handleAgentCreateBefore(
   void context.decisionLog.append({
     at: decidedAt,
     kind: "create",
-    routeId: route.id,
-    routeName: route.name,
+    routeId: latestRoute.id,
+    routeName: latestRoute.name,
     agentTitle: request.config.title ?? null,
     provider: winner.provider,
     model: winner.model,
@@ -658,7 +686,6 @@ export async function buildRouterPreview(params: {
       hostProviders,
       prevFastOn,
       prevFastOnByProvider,
-      knownProtectedProviders,
       cooldowns,
       recentDecisions,
       retainedAccountDirs,
@@ -667,16 +694,19 @@ export async function buildRouterPreview(params: {
       params.usageCache.getHostProviders(params.paseo),
       params.usageCache.getCodexFastPrevState(),
       params.usageCache.getCodexFastPrevStateByProvider(),
-      params.usageCache.getKnownProtectedProviders(),
       params.cooldownStore ? params.cooldownStore.listActive(nowMs) : Promise.resolve([]),
       params.decisionLog.list(30),
       params.discoverRetainedDirs
         ? params.discoverRetainedDirs().catch(() => [] as RetainedAccountDir[])
         : Promise.resolve([] as RetainedAccountDir[]),
     ]);
-    // Resolve providerMeta AFTER usage & host provider snapshots settle so runtime authStatus and
-    // accountLabel merge against freshly probed reports rather than pre-login cached reports.
-    const providerMeta = await params.usageCache.getProviderMeta(forceUsage);
+    // Resolve persisted protection/credits state and providerMeta AFTER usage & host provider
+    // snapshots settle so fresh reports and healed state are reflected consistently (H10).
+    const [knownProtectedProviders, knownCreditsProviders, providerMeta] = await Promise.all([
+      params.usageCache.getKnownProtectedProviders(),
+      params.usageCache.getKnownCreditsProviders(),
+      params.usageCache.getProviderMeta(forceUsage),
+    ]);
     const endEpoch = params.stateEpoch?.currentEpoch();
     const effectiveDisabledFamilies = resolveDisabledFamilies(activeConfig);
     return {
@@ -689,6 +719,7 @@ export async function buildRouterPreview(params: {
       prevFastOn,
       prevFastOnByProvider,
       knownProtectedProviders,
+      knownCreditsProviders,
       cooldowns,
       recentDecisions,
       retainedAccountDirs,
@@ -718,6 +749,7 @@ export async function buildRouterPreview(params: {
     prevFastOn,
     prevFastOnByProvider,
     knownProtectedProviders,
+    knownCreditsProviders,
     cooldowns,
     recentDecisions,
     retainedAccountDirs,
@@ -725,13 +757,19 @@ export async function buildRouterPreview(params: {
     effectiveDisabledFamilies,
   } = snap;
 
-  // Clear stale post-login refresh degradation once a subsequent verified refresh returns valid
-  // finite quota windows (guarding against stale pre-login cache entries via timestamp).
+  const reportCountById = new Map<string, number>();
+  for (const r of reports) {
+    reportCountById.set(r.sourceId, (reportCountById.get(r.sourceId) ?? 0) + 1);
+  }
+
+  // Clear stale post-login refresh degradation once a subsequent verified, non-conflicting refresh
+  // returns valid finite quota windows (guarding against stale pre-login cache entries via timestamp).
   if (params.accountLogin?.clearProviderRefreshState) {
     const metaById = new Map(providerMeta.map((m) => [m.id, m]));
     const usageFetchedAtIso = params.usageCache.getLastFetchedAtIso();
     const usageFetchedAtMs = usageFetchedAtIso ? Date.parse(usageFetchedAtIso) : Number.NaN;
     for (const r of reports) {
+      if ((reportCountById.get(r.sourceId) ?? 0) > 1) continue;
       if (r.status !== "available") continue;
       const meta = metaById.get(r.sourceId);
       if (meta && meta.authStatus !== "authenticated") continue;
@@ -769,6 +807,7 @@ export async function buildRouterPreview(params: {
       providerMeta,
       providerMetaUnavailable: params.usageCache.peekProviderMetaUnavailable(),
       knownProtectedProviders,
+      knownCreditsProviders,
       cooldowns,
       nowMs,
       codexFastPrevState: prevFastOn,
@@ -790,6 +829,7 @@ export async function buildRouterPreview(params: {
       burnUrgency: e.burnUrgency,
       skipReason: e.skipReason,
       quotaSummary: e.quotaSummary,
+      ...(e.hasProtectedCredits ? { hasProtectedCredits: true } : {}),
     }));
 
     if (!resolved.ok) {
@@ -838,19 +878,27 @@ export async function buildRouterPreview(params: {
   const metaMap = buildProviderMetaMap(providerMeta);
   const codexCandidates = reports
     .filter((r) => {
+      if ((reportCountById.get(r.sourceId) ?? 0) > 1) return false;
       if (r.status !== "available") return false;
       if (!isCodexFamily(r.sourceId, metaMap)) return false;
       if (isFamilyDisabled("codex", effectiveDisabledFamilies)) return false;
       if (hostProviders.disabledProviders.has(r.sourceId)) return false;
       if (activeConfig.providerControls[r.sourceId]?.paused) return false;
-      const billing = resolveEffectiveBillingMode({
+      const billing = resolveProviderBillingMode({
         providerId: r.sourceId,
         controlBillingMode: activeConfig.providerControls[r.sourceId]?.billingMode,
         meta: metaMap.get(r.sourceId) ?? null,
-        reportBillingHint: r.billingHint ?? null,
+        matchingReports: [r],
+        knownProtectedProviders,
+        knownCreditsProviders,
       });
       if (billing === "metered") return false;
-      if (activeConfig.policy.excludeFreePlans && isProtectedPaidCreditsReport(r)) return false;
+      if (
+        activeConfig.policy.excludeFreePlans &&
+        (isProtectedPaidCreditsReport(r) || knownProtectedProviders.has(r.sourceId))
+      ) {
+        return false;
+      }
       return true;
     })
     .sort((a, b) => (a.sourceId === "codex" ? -1 : b.sourceId === "codex" ? 1 : 0));
@@ -860,7 +908,9 @@ export async function buildRouterPreview(params: {
     if (Object.hasOwn(codexFastByProvider, r.sourceId)) continue;
     const providerPrevFast = Object.hasOwn(prevFastOnByProvider, r.sourceId)
       ? prevFastOnByProvider[r.sourceId]
-      : prevFastOn;
+      : r.sourceId === "codex"
+        ? prevFastOn
+        : undefined;
     const d = evaluateCodexFastDecision({
       policy: activeConfig.policy.codexFast,
       report: r,
@@ -882,7 +932,9 @@ export async function buildRouterPreview(params: {
 
   const reportById = new Map<string, NormalizedUsageReport>();
   for (const r of reports) {
-    if (!reportById.has(r.sourceId)) reportById.set(r.sourceId, r);
+    if ((reportCountById.get(r.sourceId) ?? 0) === 1 && !reportById.has(r.sourceId)) {
+      reportById.set(r.sourceId, r);
+    }
   }
 
   return {
@@ -909,7 +961,9 @@ export async function buildRouterPreview(params: {
         billingMode: m.billingMode,
         hasApiKeyEnv: m.hasApiKeyEnv,
         isCustomProfile: m.isCustomProfile,
-        hostAvailable: hostProviders.availableProviders.has(m.id),
+        hostAvailable: hostProviders.snapshotLoaded
+          ? hostProviders.availableProviders.has(m.id)
+          : undefined,
         activeLoginStatus: params.accountLogin?.getActiveLoginStatus(m.id) ?? null,
         refreshState: params.accountLogin?.getLatestRefreshState(m.id) ?? null,
         usageReportStatus: report?.status ?? null,

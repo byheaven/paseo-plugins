@@ -18,7 +18,10 @@ import {
   type ProviderRuntimeMeta,
 } from "./provider-family";
 import {
+  getCodexCreditsRemaining,
+  hasConflictingUsageReports,
   isAntigravityProvider,
+  isPaidSubscriptionPlanReport,
   isPartnerModel,
   isProtectedPaidCreditsReport,
   type NormalizedUsageReport,
@@ -447,7 +450,13 @@ export function selectApplicableWindows(
     const modelLower = (model ?? "").toLowerCase();
     const matched = windows.filter((w) => {
       const id = w.id.toLowerCase();
-      if (id === "five_hour" || id === "session" || id === "weekly" || id === "seven_day") {
+      if (
+        id === "five_hour" ||
+        id === "5h" ||
+        id === "session" ||
+        id === "weekly" ||
+        id === "seven_day"
+      ) {
         return true;
       }
       if (id.startsWith("seven_day_")) {
@@ -486,26 +495,43 @@ export function evaluateUsageReadiness(input: {
   reports: readonly NormalizedUsageReport[];
   nowMs: number;
   providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  weeklyCutoffPct?: number;
+  sessionCutoffPct?: number;
+  excludeFreePlans?: boolean;
+  allowCreditsBurn?: boolean;
+  knownProtectedProviders?: ReadonlySet<string> | null;
+  knownCreditsProviders?: ReadonlySet<string> | null;
 }): UsageReadiness {
   const { provider, model, reports, nowMs, providerMeta } = input;
-
+  const excludeFree = input.excludeFreePlans !== false;
+  const isCodex = isCodexFamily(provider, providerMeta);
   const matching = reports.filter((r) => r.sourceId === provider);
+
+  if (
+    excludeFree &&
+    isCodex &&
+    (matching.some((r) => isProtectedPaidCreditsReport(r)) ||
+      Boolean(input.knownProtectedProviders?.has(provider)))
+  ) {
+    return {
+      status: "blocked",
+      reason: "protected_credits",
+      detail: "检测到 Free 计划或受保护 credits 账户，跳过自动续跑以防误扣",
+    };
+  }
+
+  if (hasConflictingUsageReports(matching)) {
+    return {
+      status: "unverifiable",
+      detail: `检测到多条冲突的 ${provider} 配额来源，暂不自动续跑`,
+    };
+  }
+
   const report = matching[0];
   if (!report || report.status !== "available") {
     return {
       status: "unverifiable",
       detail: `未能读取 ${provider} 实时配额`,
-    };
-  }
-
-  if (
-    isCodexFamily(provider, providerMeta) &&
-    matching.some((r) => isProtectedPaidCreditsReport(r))
-  ) {
-    return {
-      status: "blocked",
-      reason: "protected_credits",
-      detail: "检测到 Free 计划或非零付费 credits 余额，跳过自动续跑以防误扣",
     };
   }
 
@@ -521,7 +547,41 @@ export function evaluateUsageReadiness(input: {
     };
   }
 
-  const exhausted = measured.filter((entry) => entry.usedPct >= 100);
+  const creditsRemaining = isCodex ? getCodexCreditsRemaining(report) : null;
+  const allowCreditsBurn = input.allowCreditsBurn === true;
+  const canBurnCreditsNow =
+    isCodex &&
+    allowCreditsBurn &&
+    isPaidSubscriptionPlanReport(report) &&
+    !isProtectedPaidCreditsReport(report) &&
+    creditsRemaining !== null &&
+    creditsRemaining > 0;
+
+  if (canBurnCreditsNow) {
+    return {
+      status: "ready",
+      windowLabel: "Credits",
+    };
+  }
+
+  // Paid-subscription credits cutoff protection is decoupled from `excludeFreePlans` and remains
+  // active whenever verified positive credits cannot be burned (including when `allowCreditsBurn`
+  // is enabled but credits dropped to 0).
+  const enforceCutoff =
+    isCodex &&
+    (creditsRemaining !== null ||
+      Boolean(input.knownCreditsProviders?.has(provider)) ||
+      allowCreditsBurn);
+  const weeklyThreshold = enforceCutoff ? (input.weeklyCutoffPct ?? 95) : 100;
+  const sessionThreshold = enforceCutoff ? (input.sessionCutoffPct ?? 95) : 100;
+
+  const exhausted = measured.filter((entry) => {
+    const isSession =
+      /5h|five_hour|session/i.test(entry.window.id) ||
+      ((entry.window.durationSeconds ?? 0) > 0 && (entry.window.durationSeconds ?? 0) < 86_400);
+    const threshold = isSession ? sessionThreshold : weeklyThreshold;
+    return entry.usedPct >= threshold;
+  });
   if (exhausted.length > 0) {
     let chosen = exhausted[0]!;
     let latestResetMs = parseFutureResetMs(chosen.window.resetsAt, nowMs);

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { SMART_ROUTER_PROVIDER_ID } from "../shared/settings";
@@ -15,13 +15,28 @@ import {
 } from "../shared/provider-family";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
+  getCodexCreditsRemaining,
+  getCodexCreditsState,
+  hasConfirmedZeroCredits,
+  hasPaidSubscriptionCredits,
+  hasSubscriptionQuotaWindows,
+  isFreePlanReport,
   isProtectedPaidCreditsReport,
+  type CodexCreditsState,
   type NormalizedUsageBalance,
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "../shared/usage-types";
 import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
-import { probeExtendedProfileUsages } from "./engine-profile-probes";
+import {
+  probeExtendedProfileUsages,
+  readClaudeHomeIdentity,
+  readCodexHomeIdentity,
+  readProbedAccountId,
+  resolveDefaultClaudeConfigTarget,
+  resolveDefaultCodexHomePath,
+  type LocalAccountIdentity,
+} from "./engine-profile-probes";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import {
   readHostProviderMetaResult,
@@ -54,6 +69,7 @@ const usageBalanceSchema = z.object({
 });
 
 const cliUsageEntrySchema = z.object({
+  id: z.string().optional(),
   sourceId: z.string(),
   account: z
     .object({
@@ -73,12 +89,53 @@ const cliUsageEntrySchema = z.object({
 
 const cliUsageOutputSchema = z.array(cliUsageEntrySchema);
 
+const directProbeBalanceRecordSchema = z.object({
+  creditsState: z.enum(["positive", "zero", "unknown", "absent"]),
+  creditsRemaining: z.number().nullable(),
+  observedAtMs: z.number(),
+  accountId: z.string().nullable().optional(),
+});
+
+type DirectProbeBalanceRecord = z.output<typeof directProbeBalanceRecordSchema>;
+
 const routerStateSchema = z.object({
   lastCodexFastOn: z.boolean().optional(),
   lastCodexFastOnByProvider: z.record(z.string(), z.boolean()).optional(),
   protectedProviders: z.array(z.string()).optional(),
+  creditsProviders: z.array(z.string()).optional(),
+  directProbeBalances: z.record(z.string(), directProbeBalanceRecordSchema).optional(),
   updatedAt: z.string().optional(),
 });
+
+// Process-wide per-statePath serialization and latest-instance ownership so a disposed old
+// instance during plugin reload can never clobber a newer live instance's persisted state (#11).
+const STATE_PATH_WRITE_CHAINS = new Map<string, Promise<void>>();
+const STATE_PATH_LATEST_OWNER = new Map<string, symbol>();
+
+interface AttributedUsageReport extends NormalizedUsageReport {
+  /** Internal Paseo usage entry ID (e.g. "codex:<accountId>"). Stripped before public output. */
+  _entryId?: string | null;
+  /** Internal explicit account ID. Stripped before public output. */
+  _accountId?: string | null;
+  /** True when returned by a direct isolated slot probe in the current refresh cycle. */
+  _fromDirectProbe?: boolean;
+}
+
+function stripInternalUsageFields(report: AttributedUsageReport): NormalizedUsageReport {
+  return {
+    sourceId: report.sourceId,
+    status: report.status,
+    planLabel: report.planLabel,
+    ...(report.accountLabel !== undefined ? { accountLabel: report.accountLabel } : {}),
+    ...(report.authStatus !== undefined ? { authStatus: report.authStatus } : {}),
+    ...(report.billingHint !== undefined ? { billingHint: report.billingHint } : {}),
+    ...(report.hasUnknownCredits !== undefined
+      ? { hasUnknownCredits: report.hasUnknownCredits }
+      : {}),
+    windows: report.windows,
+    balances: report.balances,
+  };
+}
 
 function normalizeWindows(
   raw: readonly z.output<typeof usageWindowSchema>[] | undefined,
@@ -119,17 +176,32 @@ const SMART_ROUTER_OWNED_USAGE_SOURCE_IDS = new Set<string>([
   DEEPSEEK_USAGE_SOURCE_ID,
 ]);
 
-function filterOutSelf(reports: NormalizedUsageReport[]): NormalizedUsageReport[] {
+function filterOutSelf<T extends NormalizedUsageReport>(reports: T[]): T[] {
   return reports.filter((r) => !SMART_ROUTER_OWNED_USAGE_SOURCE_IDS.has(r.sourceId));
 }
 
-function parseCliUsageJson(stdout: string): NormalizedUsageReport[] | null {
+function extractExplicitAccountId(sourceId: string, entryId: string | null): string | null {
+  if (!entryId) return null;
+  const prefix = `${sourceId}:`;
+  if (entryId.startsWith(prefix)) {
+    const rest = entryId.slice(prefix.length).trim();
+    return rest || null;
+  }
+  return null;
+}
+
+function parseCliUsageJson(stdout: string): AttributedUsageReport[] | null {
   try {
     const parsed = cliUsageOutputSchema.safeParse(JSON.parse(stdout));
     if (!parsed.success) return null;
     return filterOutSelf(
       parsed.data.map((entry) => {
         const status = normalizeStatus(entry.report?.status);
+        const entryId = entry.id?.trim() || null;
+        const accountId =
+          entry.sourceId === "codex" || entry.sourceId === "claude"
+            ? extractExplicitAccountId(entry.sourceId, entryId)
+            : null;
         return {
           sourceId: entry.sourceId,
           status,
@@ -138,6 +210,8 @@ function parseCliUsageJson(stdout: string): NormalizedUsageReport[] | null {
           authStatus: status === "available" ? ("authenticated" as const) : ("unknown" as const),
           windows: normalizeWindows(entry.report?.windows),
           balances: normalizeBalances(entry.report?.balances),
+          ...(entryId ? { _entryId: entryId } : {}),
+          ...(accountId ? { _accountId: accountId } : {}),
         };
       }),
     );
@@ -145,6 +219,8 @@ function parseCliUsageJson(stdout: string): NormalizedUsageReport[] | null {
     return null;
   }
 }
+
+export const parseCliUsageJsonForTest = parseCliUsageJson;
 
 function buildProbeEnv(): Record<string, string> {
   const home = homedir();
@@ -292,6 +368,13 @@ function mergeAuthStatus(
   return undefined;
 }
 
+function canonicalWindowMergeKey(w: NormalizedUsageWindow): string {
+  const low = w.id.trim().toLowerCase();
+  if (low === "five_hour" || low === "5h") return "five_hour";
+  if (low === "seven_day" || low === "weekly") return "weekly";
+  return low;
+}
+
 function mergeOrderIndependentWindows(
   list: readonly NormalizedUsageReport[],
 ): NormalizedUsageWindow[] {
@@ -306,9 +389,10 @@ function mergeOrderIndependentWindows(
     });
   for (const report of ordered) {
     for (const w of report.windows) {
-      const existing = byId.get(w.id);
+      const key = canonicalWindowMergeKey(w);
+      const existing = byId.get(key);
       if (!existing) {
-        byId.set(w.id, w);
+        byId.set(key, w);
         continue;
       }
       // Prefer the entry with concrete finite readings, and if both have readings prefer the
@@ -326,9 +410,17 @@ function mergeOrderIndependentWindows(
             ? 100 - w.remainingPct
             : null;
       if (existingUsed === null && nextUsed !== null) {
-        byId.set(w.id, w);
+        byId.set(key, w);
       } else if (existingUsed !== null && nextUsed !== null && nextUsed > existingUsed) {
-        byId.set(w.id, w);
+        byId.set(key, w);
+      } else if (
+        existingUsed !== null &&
+        nextUsed !== null &&
+        nextUsed === existingUsed &&
+        !existing.resetsAt &&
+        w.resetsAt
+      ) {
+        byId.set(key, w);
       }
     }
   }
@@ -336,21 +428,239 @@ function mergeOrderIndependentWindows(
 }
 
 function mergeOrderIndependentBalances(
-  list: readonly NormalizedUsageReport[],
+  list: readonly AttributedUsageReport[],
+  preferDirectProbe = false,
 ): NormalizedUsageBalance[] {
+  // On forced refresh, an available direct slot probe is authoritative over cached CLI balances
+  // so balance drops (positive -> 0 or balance disappearance) take effect immediately.
+  if (preferDirectProbe) {
+    const directAvailable = list.filter((r) => r._fromDirectProbe && r.status === "available");
+    if (directAvailable.length > 0) {
+      return mergeOrderIndependentBalances(directAvailable, false);
+    }
+  }
+
   const byId = new Map<string, NormalizedUsageBalance>();
   for (const report of list) {
     for (const b of report.balances) {
-      if (!byId.has(b.id)) {
-        byId.set(b.id, b);
+      const key = b.id.trim().toLowerCase();
+      const existing = byId.get(key);
+      if (!existing) {
+        byId.set(key, b);
+        continue;
+      }
+      // Unknown (null) balance wins fail-closed; otherwise take the lower finite balance
+      // conservatively so report order never preserves a stale positive balance.
+      if (existing.remaining === null) continue;
+      if (b.remaining === null) {
+        byId.set(key, b);
+        continue;
+      }
+      if (
+        typeof b.remaining === "number" &&
+        Number.isFinite(b.remaining) &&
+        typeof existing.remaining === "number" &&
+        Number.isFinite(existing.remaining) &&
+        b.remaining < existing.remaining
+      ) {
+        byId.set(key, b);
       }
     }
   }
   return Array.from(byId.values());
 }
 
-function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageReport[] {
-  const grouped = new Map<string, NormalizedUsageReport[]>();
+async function attributeCliUsageReports(
+  reports: readonly AttributedUsageReport[],
+  metaList: readonly ProviderRuntimeMeta[],
+  homeOverride?: string,
+): Promise<{
+  reports: AttributedUsageReport[];
+  slotAccountIds: Map<string, string>;
+  mismatchedSlotIds: Set<string>;
+}> {
+  const slotAccountIds = new Map<string, string>();
+  const mismatchedSlotIds = new Set<string>();
+  const metaMap = buildProviderMetaMap(metaList);
+  const familiesToAttribute = ["codex", "claude"] as const;
+
+  const familySet = new Set<string>(familiesToAttribute);
+  const output: AttributedUsageReport[] = reports.filter((r) => !familySet.has(r.sourceId));
+
+  for (const family of familiesToAttribute) {
+    const familyReports = reports.filter((r) => r.sourceId === family);
+    const customSlots = metaList.filter(
+      (m) =>
+        m.baseFamily === family &&
+        m.id !== family &&
+        !m.hasApiKeyEnv &&
+        m.billingMode !== "metered" &&
+        Boolean(m.isolatedHomePath),
+    );
+
+    const defaultMeta = metaMap.get(family);
+    const defaultIdentityPromise: Promise<LocalAccountIdentity | null> =
+      defaultMeta?.hasApiKeyEnv || defaultMeta?.billingMode === "metered"
+        ? Promise.resolve({ accountId: null, email: null, isApiKey: true })
+        : family === "codex"
+          ? readCodexHomeIdentity(
+              resolveDefaultCodexHomePath({
+                configuredPath: defaultMeta?.isolatedHomePath,
+                homeOverride,
+              }),
+            )
+          : (() => {
+              const target = resolveDefaultClaudeConfigTarget({
+                configuredPath: defaultMeta?.isolatedHomePath,
+                homeOverride,
+              });
+              return readClaudeHomeIdentity(target.dir, {
+                isDefaultHome: target.isDefaultHome,
+                homeOverride,
+              });
+            })();
+
+    const [defaultIdentity, customIdentities] = await Promise.all([
+      defaultIdentityPromise.catch(() => null),
+      Promise.all(
+        customSlots.map(async (slot) => {
+          const identity =
+            family === "codex"
+              ? await readCodexHomeIdentity(slot.isolatedHomePath!).catch(() => null)
+              : await readClaudeHomeIdentity(slot.isolatedHomePath!, {
+                  isDefaultHome: false,
+                  homeOverride,
+                }).catch(() => null);
+          return { slot, identity };
+        }),
+      ),
+    ]);
+
+    if (defaultIdentity && !defaultIdentity.isApiKey && defaultIdentity.accountId) {
+      slotAccountIds.set(family, defaultIdentity.accountId);
+    }
+    for (const { slot, identity } of customIdentities) {
+      if (identity && !identity.isApiKey && identity.accountId) {
+        slotAccountIds.set(slot.id, identity.accountId);
+      }
+    }
+
+    if (familyReports.length === 0) continue;
+
+    // Single-slot default setup with a single CLI report: preserve report directly for simplicity
+    // and backwards compatibility (unless explicit accountId contradicts the readable default slot
+    // or default slot is explicitly unauthenticated).
+    if (customSlots.length === 0 && familyReports.length === 1) {
+      const only = familyReports[0]!;
+      const explicitReportId = only._accountId?.trim().toLowerCase() || null;
+      const explicitDefaultId =
+        defaultIdentity && !defaultIdentity.isApiKey
+          ? defaultIdentity.accountId?.trim().toLowerCase() || null
+          : null;
+      if (explicitReportId && explicitDefaultId && explicitReportId !== explicitDefaultId) {
+        mismatchedSlotIds.add(family);
+        continue;
+      }
+      if (defaultMeta?.authStatus === "unauthenticated" && !explicitReportId && !only.accountLabel) {
+        mismatchedSlotIds.add(family);
+        continue;
+      }
+      output.push(only);
+      continue;
+    }
+
+    // Single-slot default setup with multiple conflicting CLI reports and no readable local
+    // identity to disambiguate them: preserve all conflicting entries so downstream consumers
+    // see `hasConflictingUsageReports === true` and fail closed instead of silently dropping them.
+    if (
+      customSlots.length === 0 &&
+      familyReports.length > 1 &&
+      !defaultIdentity?.accountId &&
+      !defaultIdentity?.email &&
+      !defaultIdentity?.isApiKey
+    ) {
+      output.push(...familyReports);
+      continue;
+    }
+
+    const candidateSlots: Array<{ id: string; identity: LocalAccountIdentity | null }> = [];
+    if (!defaultIdentity?.isApiKey) {
+      candidateSlots.push({ id: family, identity: defaultIdentity });
+    }
+    for (const { slot, identity } of customIdentities) {
+      if (!identity?.isApiKey) {
+        candidateSlots.push({ id: slot.id, identity });
+      }
+    }
+
+    for (const report of familyReports) {
+      const reportAcctId = report._accountId?.trim().toLowerCase() || null;
+      const reportEmail = report.accountLabel?.trim().toLowerCase() || null;
+
+      if (reportAcctId) {
+        const idMatches = candidateSlots.filter(
+          (s) => s.identity?.accountId?.trim().toLowerCase() === reportAcctId,
+        );
+        if (idMatches.length > 0) {
+          for (const match of idMatches) {
+            output.push({ ...report, sourceId: match.id });
+          }
+          continue;
+        }
+        // Only fall back to email for a SINGLE unique slot lacking an explicit local accountId;
+        // never cross an explicit accountId mismatch or broadcast across shared-email orgs (#10).
+        if (reportEmail) {
+          const emailOnlyMatches = candidateSlots.filter(
+            (s) =>
+              !s.identity?.accountId &&
+              s.identity?.email?.trim().toLowerCase() === reportEmail,
+          );
+          if (emailOnlyMatches.length === 1) {
+            output.push({ ...report, sourceId: emailOnlyMatches[0]!.id });
+          }
+        }
+        // Record mismatch for slots that explicitly hold a different local accountId (#8).
+        for (const s of candidateSlots) {
+          if (s.identity?.accountId && s.identity.accountId.trim().toLowerCase() !== reportAcctId) {
+            mismatchedSlotIds.add(s.id);
+          }
+        }
+        continue;
+      }
+
+      if (reportEmail) {
+        // Email-only fallback accepts strictly ONE unique matching slot; shared-email orgs
+        // without explicit accountId must fail closed instead of duplicating one report (#10).
+        const emailMatches = candidateSlots.filter(
+          (s) => s.identity?.email?.trim().toLowerCase() === reportEmail,
+        );
+        if (emailMatches.length === 1) {
+          output.push({ ...report, sourceId: emailMatches[0]!.id });
+        }
+        continue;
+      }
+
+      // Anonymous report (no accountId, no email): forbidden whenever any custom subscription slot
+      // exists—even if its local identity file is temporarily unreadable—or default is logged out (#10).
+      if (
+        customSlots.length === 0 &&
+        familyReports.length === 1 &&
+        !defaultIdentity?.isApiKey &&
+        defaultMeta?.authStatus !== "unauthenticated"
+      ) {
+        output.push(report);
+      }
+    }
+  }
+
+  return { reports: output, slotAccountIds, mismatchedSlotIds };
+}
+
+function dedupeUsageReports(
+  reports: AttributedUsageReport[],
+  options?: { preferDirectProbe?: boolean },
+): NormalizedUsageReport[] {
+  const grouped = new Map<string, AttributedUsageReport[]>();
   for (const r of reports) {
     const list = grouped.get(r.sourceId) ?? [];
     list.push(r);
@@ -359,12 +669,18 @@ function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageRe
   const result: NormalizedUsageReport[] = [];
   for (const [, list] of grouped) {
     if (list.length === 1) {
-      result.push(list[0]!);
+      result.push(stripInternalUsageFields(list[0]!));
       continue;
     }
 
     // Detect REAL identity or billing/protection conflicts (never treating empty base metadata vs
-    // enriched extended auth probe metadata as a conflict).
+    // enriched extended auth probe metadata as a conflict). Distinct explicit account IDs are
+    // ALWAYS a conflict even when emails and plan labels match.
+    const nonEmptyAccountIds = new Set(
+      list
+        .map((r) => (r._accountId ?? r._entryId ?? "").trim().toLowerCase())
+        .filter((val) => val.length > 0),
+    );
     const nonEmptyAccounts = new Set(
       list
         .map((r) => r.accountLabel?.trim().toLowerCase() ?? "")
@@ -373,9 +689,19 @@ function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageRe
     const nonEmptyPlans = new Set(
       list.map((r) => r.planLabel?.trim().toLowerCase() ?? "").filter((val) => val.length > 0),
     );
-    const hasProtected = list.some((r) => isProtectedPaidCreditsReport(r));
+    // A purely empty partial report (no windows, no balances, not Free, not unknown credits)
+    // is complementary to a full report for the same account/plan and should merge cleanly
+    // rather than splitting into a false conflict.
+    const isPartialEmptyReport = (r: AttributedUsageReport): boolean =>
+      r.windows.length === 0 &&
+      r.balances.length === 0 &&
+      !isFreePlanReport(r) &&
+      r.hasUnknownCredits !== true;
+    const hasProtected = list.some(
+      (r) => !isPartialEmptyReport(r) && isProtectedPaidCreditsReport(r),
+    );
     const hasAvailableNonProtected = list.some(
-      (r) => r.status === "available" && !isProtectedPaidCreditsReport(r),
+      (r) => r.status === "available" && !isPartialEmptyReport(r) && !isProtectedPaidCreditsReport(r),
     );
     const hasMetered = list.some((r) => r.billingHint === "metered");
     const hasSubscriptionWindows = list.some(
@@ -383,6 +709,7 @@ function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageRe
     );
 
     const hasRealConflict =
+      nonEmptyAccountIds.size > 1 ||
       nonEmptyAccounts.size > 1 ||
       nonEmptyPlans.size > 1 ||
       (hasProtected && hasAvailableNonProtected) ||
@@ -390,7 +717,7 @@ function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageRe
 
     if (hasRealConflict) {
       for (const r of list) {
-        result.push(r);
+        result.push(stripInternalUsageFields(r));
       }
       continue;
     }
@@ -407,12 +734,20 @@ function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageRe
     const mergedPlan =
       list.find((r) => Boolean(r.planLabel?.trim()))?.planLabel?.trim() ?? null;
     const mergedWindows = mergeOrderIndependentWindows(list);
-    const mergedBalances = mergeOrderIndependentBalances(list);
+    const hasDirectAvailable = list.some((r) => r._fromDirectProbe && r.status === "available");
+    const mergedBalances = mergeOrderIndependentBalances(
+      list,
+      options?.preferDirectProbe === true || hasDirectAvailable,
+    );
     const status: NormalizedUsageReport["status"] = available
       ? "available"
       : errored && mergedAuth !== "unauthenticated"
         ? "error"
         : base.status;
+    const hasUnknownCredits =
+      options?.preferDirectProbe && list.some((r) => r._fromDirectProbe && r.status === "available")
+        ? list.some((r) => r._fromDirectProbe && r.hasUnknownCredits === true)
+        : list.some((r) => r.hasUnknownCredits === true);
 
     result.push({
       sourceId: base.sourceId,
@@ -425,7 +760,7 @@ function dedupeUsageReports(reports: NormalizedUsageReport[]): NormalizedUsageRe
         : base.billingHint
           ? { billingHint: base.billingHint }
           : {}),
-      ...(list.some((r) => r.hasUnknownCredits === true) ? { hasUnknownCredits: true } : {}),
+      ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
       windows: mergedWindows,
       balances: mergedBalances,
     });
@@ -504,9 +839,14 @@ export class SmartRouterUsageCache {
   private lastCodexFastOn: boolean | undefined;
   private lastCodexFastOnByProvider: Record<string, boolean> = {};
   private knownProtectedProviders = new Set<string>();
+  private knownCreditsProviders = new Set<string>();
+  private directProbeBalances = new Map<string, DirectProbeBalanceRecord>();
+  private slotAccountIds = new Map<string, string>();
   private stateLoaded = false;
   private stateLoadPromise: Promise<void> | null = null;
+  private readonly instanceOwner = Symbol("usage-cache-owner");
   private readonly statePath: string;
+  private readonly resolvedStatePath: string;
   private paseoRef: Paseo | null = null;
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -519,6 +859,7 @@ export class SmartRouterUsageCache {
   constructor(
     private readonly deps?: {
       statePath?: string;
+      homeOverride?: string;
       now?: () => number;
       getDisabledFamilies?: () =>
         | ReadonlySet<ProviderBaseFamily>
@@ -535,11 +876,14 @@ export class SmartRouterUsageCache {
         availableSourceIds: ReadonlySet<string>,
         options?: {
           disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
+          homeOverride?: string;
         },
       ) => Promise<NormalizedUsageReport[]>;
     },
   ) {
     this.statePath = deps?.statePath ?? join(resolvePluginDataDir(), "router-state.json");
+    this.resolvedStatePath = resolve(this.statePath);
+    STATE_PATH_LATEST_OWNER.set(this.resolvedStatePath, this.instanceOwner);
   }
 
   private nowMs(): number {
@@ -618,11 +962,17 @@ export class SmartRouterUsageCache {
   ): ProviderRuntimeMeta[] {
     const byId = new Map<string, ProviderRuntimeMeta>();
     const reportById = new Map<string, NormalizedUsageReport>();
-    // Do not let invalidated/unfetched runtime reports overwrite freshly-read disk auth status.
+    const reportCounts = new Map<string, number>();
+    // Do not let invalidated/unfetched runtime reports or conflicting duplicates overwrite disk metadata.
     const reportsValid = this.fetchedAtMs > 0;
     if (reportsValid) {
       for (const r of this.reports) {
-        reportById.set(r.sourceId, r);
+        reportCounts.set(r.sourceId, (reportCounts.get(r.sourceId) ?? 0) + 1);
+      }
+      for (const r of this.reports) {
+        if ((reportCounts.get(r.sourceId) ?? 0) === 1) {
+          reportById.set(r.sourceId, r);
+        }
       }
     }
 
@@ -682,6 +1032,44 @@ export class SmartRouterUsageCache {
       await this.loadState();
     }
     return new Set(this.knownProtectedProviders);
+  }
+
+  peekKnownCreditsProviders(): Set<string> {
+    return new Set(this.knownCreditsProviders);
+  }
+
+  async getKnownCreditsProviders(): Promise<Set<string>> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    return new Set(this.knownCreditsProviders);
+  }
+
+  getSlotResolvedAccountId(providerId: string): string | null {
+    return this.slotAccountIds.get(providerId) ?? null;
+  }
+
+  async forgetProviderState(providerId: string): Promise<void> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    if (this.disposed) return;
+    const removedProtected = this.knownProtectedProviders.delete(providerId);
+    const removedCredits = this.knownCreditsProviders.delete(providerId);
+    const removedDirectBalance = this.directProbeBalances.delete(providerId);
+    const removedFast = Object.hasOwn(this.lastCodexFastOnByProvider, providerId);
+    if (removedFast) {
+      delete this.lastCodexFastOnByProvider[providerId];
+    }
+    const clearedLegacyFast = providerId === "codex" && this.lastCodexFastOn !== undefined;
+    if (clearedLegacyFast) {
+      this.lastCodexFastOn = undefined;
+    }
+    this.slotAccountIds.delete(providerId);
+    this.reports = this.reports.filter((r) => r.sourceId !== providerId);
+    if (removedProtected || removedCredits || removedDirectBalance || removedFast || clearedLegacyFast) {
+      await this.persistState();
+    }
   }
 
   async getProviderMeta(forceRefresh = false): Promise<ProviderRuntimeMeta[]> {
@@ -842,44 +1230,83 @@ export class SmartRouterUsageCache {
     return { ...this.lastCodexFastOnByProvider };
   }
 
-  private async persistState(): Promise<void> {
-    try {
-      await mkdir(dirname(this.statePath), { recursive: true, mode: 0o700 });
-      const tmp = `${this.statePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-      const payload = JSON.stringify(
-        {
-          lastCodexFastOn: this.lastCodexFastOn,
-          lastCodexFastOnByProvider: this.lastCodexFastOnByProvider,
-          protectedProviders: Array.from(this.knownProtectedProviders).sort(),
-          updatedAt: new Date(this.nowMs()).toISOString(),
-        },
-        null,
-        2,
-      );
-      let handle: Awaited<ReturnType<typeof open>> | null = null;
-      try {
-        handle = await open(tmp, "wx", 0o600);
-        await handle.writeFile(payload, "utf8");
-        await handle.close();
-        handle = null;
-        await rename(tmp, this.statePath);
-      } catch {
-        if (handle) await handle.close().catch(() => {});
-        await rm(tmp, { force: true }).catch(() => {});
-      }
-    } catch {
+  private persistState(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    const key = this.resolvedStatePath;
+    if (STATE_PATH_LATEST_OWNER.get(key) !== this.instanceOwner) {
+      return Promise.resolve();
     }
+    const write = async () => {
+      if (this.disposed || STATE_PATH_LATEST_OWNER.get(key) !== this.instanceOwner) return;
+      try {
+        await mkdir(dirname(this.statePath), { recursive: true, mode: 0o700 });
+        if (this.disposed || STATE_PATH_LATEST_OWNER.get(key) !== this.instanceOwner) return;
+        const tmp = `${this.statePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+        const directProbeBalancesObj: Record<string, DirectProbeBalanceRecord> = {};
+        for (const [k, v] of this.directProbeBalances.entries()) {
+          directProbeBalancesObj[k] = v;
+        }
+        const payload = JSON.stringify(
+          {
+            lastCodexFastOn: this.lastCodexFastOn,
+            lastCodexFastOnByProvider: this.lastCodexFastOnByProvider,
+            protectedProviders: Array.from(this.knownProtectedProviders).sort(),
+            creditsProviders: Array.from(this.knownCreditsProviders).sort(),
+            directProbeBalances: directProbeBalancesObj,
+            updatedAt: new Date(this.nowMs()).toISOString(),
+          },
+          null,
+          2,
+        );
+        let handle: Awaited<ReturnType<typeof open>> | null = null;
+        try {
+          handle = await open(tmp, "wx", 0o600);
+          await handle.writeFile(payload, "utf8");
+          await handle.close();
+          handle = null;
+          if (this.disposed || STATE_PATH_LATEST_OWNER.get(key) !== this.instanceOwner) {
+            await rm(tmp, { force: true }).catch(() => {});
+            return;
+          }
+          await rename(tmp, this.statePath);
+        } catch {
+          if (handle) await handle.close().catch(() => {});
+          await rm(tmp, { force: true }).catch(() => {});
+        }
+      } catch {
+      }
+    };
+    const prev = STATE_PATH_WRITE_CHAINS.get(key) ?? Promise.resolve();
+    const chained = prev.then(write, write);
+    const tail = chained.then(
+      () => {
+        if (STATE_PATH_WRITE_CHAINS.get(key) === tail) {
+          STATE_PATH_WRITE_CHAINS.delete(key);
+        }
+      },
+      () => {
+        if (STATE_PATH_WRITE_CHAINS.get(key) === tail) {
+          STATE_PATH_WRITE_CHAINS.delete(key);
+        }
+      },
+    );
+    STATE_PATH_WRITE_CHAINS.set(key, tail);
+    return chained;
   }
 
   async setCodexFastState(fastOn: boolean, providerId = "codex"): Promise<void> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    if (this.disposed) return;
     const sameLegacy = providerId !== "codex" || this.lastCodexFastOn === fastOn;
     const sameProvider = this.lastCodexFastOnByProvider[providerId] === fastOn;
-    if (sameLegacy && sameProvider && this.stateLoaded) return;
-    if (providerId === "codex" || this.lastCodexFastOn === undefined) {
+    if (sameLegacy && sameProvider) return;
+    // Never write a custom slot's Fast state into the legacy default-Codex `lastCodexFastOn` field (#14).
+    if (providerId === "codex") {
       this.lastCodexFastOn = fastOn;
     }
     this.lastCodexFastOnByProvider[providerId] = fastOn;
-    this.stateLoaded = true;
     this.notifyListeners("codex_fast", false);
     await this.persistState();
   }
@@ -913,6 +1340,18 @@ export class SmartRouterUsageCache {
               this.knownProtectedProviders.add(p);
             }
           }
+          if (Array.isArray(parsed.data.creditsProviders)) {
+            for (const p of parsed.data.creditsProviders) {
+              this.knownCreditsProviders.add(p);
+            }
+          }
+          if (parsed.data.directProbeBalances) {
+            for (const [k, v] of Object.entries(parsed.data.directProbeBalances)) {
+              if (!this.directProbeBalances.has(k)) {
+                this.directProbeBalances.set(k, v);
+              }
+            }
+          }
           if (changed) {
             this.notifyListeners("codex_fast", true);
           }
@@ -941,11 +1380,14 @@ export class SmartRouterUsageCache {
       return this.reports;
     }
 
-    const pending = this.refreshUsage(paseo, { forceRefresh: false }).catch(() => this.reports);
+    const fallbackOnTimeout = age <= STALE_TTL_MS ? this.reports : [];
+    const pending = this.refreshUsage(paseo, { forceRefresh: false }).catch(
+      () => fallbackOnTimeout,
+    );
     const bounded = await Promise.race([
       pending,
       new Promise<NormalizedUsageReport[]>((resolve) =>
-        setTimeout(() => resolve(this.reports), HOOK_WAIT_BUDGET_MS),
+        setTimeout(() => resolve(fallbackOnTimeout), HOOK_WAIT_BUDGET_MS),
       ),
     ]);
     return bounded;
@@ -974,44 +1416,221 @@ export class SmartRouterUsageCache {
     const startInvalidationSeq = this.invalidationSeq;
     const epoch = ++this.usageEpoch;
     let run: Promise<NormalizedUsageReport[]> | null = null;
+    const isStaleOrDisposed = (): boolean =>
+      this.disposed || epoch < this.usageEpoch || startInvalidationSeq !== this.invalidationSeq;
+
     run = (async () => {
+      // Ensure persisted state (including authoritative direct-probe balance records) is hydrated
+      // before deciding which custom slots may skip direct probing (#5, #11).
+      if (!this.stateLoaded) {
+        await this.loadState();
+      }
+      if (isStaleOrDisposed()) {
+        return this.inFlightUsage && this.inFlightUsage !== run
+          ? this.inFlightUsage
+          : this.reports;
+      }
+
       const [baseReports, metaList] = await Promise.all([
         probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => []),
         this.getProviderMeta(force).catch(() => []),
       ]);
-      // Re-check epoch and live host disabledFamilies BEFORE spawning any extended CLI probes (H2).
-      if (epoch < this.usageEpoch || startInvalidationSeq !== this.invalidationSeq) {
+      // Re-check epoch, invalidation, disposed, and live host disabledFamilies BEFORE spawning extended CLI probes (H2, #11).
+      if (isStaleOrDisposed()) {
         return this.inFlightUsage && this.inFlightUsage !== run
           ? this.inFlightUsage
           : this.reports;
       }
       const liveDisabledFamilies = this.deps?.getDisabledFamilies?.();
-      const cleanedBase = filterOutSelf(baseReports);
-      // On forced refresh (e.g. post-login), always probe isolated custom slots directly instead of
-      // skipping them when a stale base report claims `available` (H6).
-      const availableBaseIds = force
-        ? new Set<string>()
-        : new Set(cleanedBase.filter((r) => r.status === "available").map((r) => r.sourceId));
-      const extendedReports = await probeExtended(metaList, availableBaseIds, {
-        disabledFamilies: liveDisabledFamilies,
-      }).catch(() => []);
-      const combined = dedupeUsageReports(filterOutSelf([...cleanedBase, ...extendedReports]));
-      // Reject stale out-of-order probe responses after invalidation or a newer force refresh,
-      // forwarding callers to the newer in-flight probe instead of returning stale pre-login data.
-      if (epoch < this.usageEpoch || startInvalidationSeq !== this.invalidationSeq) {
+      const cleanedBase = filterOutSelf(baseReports as AttributedUsageReport[]);
+      const attributed = await attributeCliUsageReports(
+        cleanedBase,
+        metaList,
+        this.deps?.homeOverride,
+      );
+      if (isStaleOrDisposed()) {
         return this.inFlightUsage && this.inFlightUsage !== run
           ? this.inFlightUsage
           : this.reports;
       }
+
+      const metaMap = buildProviderMetaMap(metaList);
+      // On forced refresh (e.g. post-login), always probe isolated custom slots directly.
+      // On normal refresh, also re-probe any Codex custom slot whose authoritative direct probe
+      // previously saw exhausted/unknown or lower credits than the cached CLI report (#5).
+      const availableBaseIds = force
+        ? new Set<string>()
+        : new Set(
+            attributed.reports
+              .filter((r) => {
+                if (r.status !== "available") return false;
+                if (isCodexFamily(r.sourceId, metaMap)) {
+                  const authRecord = this.directProbeBalances.get(r.sourceId);
+                  if (authRecord) {
+                    const slotAcctId = attributed.slotAccountIds.get(r.sourceId) ?? null;
+                    const sameAccount =
+                      !authRecord.accountId ||
+                      !slotAcctId ||
+                      authRecord.accountId.toLowerCase() === slotAcctId.toLowerCase();
+                    if (sameAccount) {
+                      const cliCredits = getCodexCreditsRemaining(r);
+                      if (
+                        (authRecord.creditsState === "zero" || authRecord.creditsState === "unknown") &&
+                        cliCredits !== null &&
+                        cliCredits > 0
+                      ) {
+                        return false;
+                      }
+                      if (
+                        authRecord.creditsState === "positive" &&
+                        authRecord.creditsRemaining !== null &&
+                        cliCredits !== null &&
+                        cliCredits > authRecord.creditsRemaining
+                      ) {
+                        return false;
+                      }
+                    }
+                  }
+                }
+                return true;
+              })
+              .map((r) => r.sourceId),
+          );
+
+      const extendedReports = await probeExtended(metaList, availableBaseIds, {
+        disabledFamilies: liveDisabledFamilies,
+        homeOverride: this.deps?.homeOverride,
+      }).catch(() => []);
+      if (isStaleOrDisposed()) {
+        return this.inFlightUsage && this.inFlightUsage !== run
+          ? this.inFlightUsage
+          : this.reports;
+      }
+
+      const mismatchedDirectProbeIds = new Set<string>();
+      const directAvailableIds = new Set<string>();
+      const taggedExtended: AttributedUsageReport[] = [];
+      for (const r of filterOutSelf(extendedReports)) {
+        const probedAcctId = readProbedAccountId(r);
+        const slotAcctId = attributed.slotAccountIds.get(r.sourceId) ?? null;
+        // Never overwrite a direct probe's real accountId with the slot's local ID; reject on mismatch (#9).
+        if (
+          probedAcctId &&
+          slotAcctId &&
+          probedAcctId.toLowerCase() !== slotAcctId.toLowerCase()
+        ) {
+          mismatchedDirectProbeIds.add(r.sourceId);
+          continue;
+        }
+        const effectiveAcctId = probedAcctId ?? slotAcctId;
+        if (r.status === "available") {
+          directAvailableIds.add(r.sourceId);
+        }
+        taggedExtended.push({
+          ...r,
+          _fromDirectProbe: true,
+          ...(effectiveAcctId ? { _accountId: effectiveAcctId } : {}),
+        });
+      }
+
+      // Guard against stale CLI resurrecting positive credits when direct probe failed/skipped after
+      // an earlier authoritative direct probe confirmed zero/unknown credits for the same account (#5).
+      const guardedBaseReports: AttributedUsageReport[] = attributed.reports.map((r) => {
+        if (!isCodexFamily(r.sourceId, metaMap) || directAvailableIds.has(r.sourceId)) return r;
+        const authRecord = this.directProbeBalances.get(r.sourceId);
+        if (!authRecord || authRecord.creditsState !== "zero") return r;
+        const slotAcctId = attributed.slotAccountIds.get(r.sourceId) ?? null;
+        const sameAccount =
+          !authRecord.accountId ||
+          !slotAcctId ||
+          authRecord.accountId.toLowerCase() === slotAcctId.toLowerCase();
+        if (!sameAccount) return r;
+        const cliCredits = getCodexCreditsRemaining(r);
+        if (cliCredits === null || cliCredits <= 0) return r;
+        return {
+          ...r,
+          balances: r.balances.map((b) =>
+            b.unit.toLowerCase() === "credits" ? { ...b, remaining: 0 } : b,
+          ),
+        };
+      });
+
+      const combined = dedupeUsageReports(
+        filterOutSelf([...guardedBaseReports, ...taggedExtended]),
+        { preferDirectProbe: force || directAvailableIds.size > 0 },
+      );
+
+      // Final check after all awaits before committing any cache or disk state (#11).
+      if (isStaleOrDisposed()) {
+        return this.inFlightUsage && this.inFlightUsage !== run
+          ? this.inFlightUsage
+          : this.reports;
+      }
+
+      const now = this.nowMs();
+      let stateChanged = false;
+
+      // Detect account switches, logouts, or explicit identity mismatches so old account reports,
+      // direct-probe balances, and Fast history can NEVER authorize a newly switched account (#8, #14).
+      const invalidatedSlotIds = new Set<string>([
+        ...attributed.mismatchedSlotIds,
+        ...mismatchedDirectProbeIds,
+      ]);
+      for (const [slotId, prevAcctId] of this.slotAccountIds.entries()) {
+        const nextAcctId = attributed.slotAccountIds.get(slotId) ?? null;
+        if (!nextAcctId || nextAcctId.toLowerCase() !== prevAcctId.toLowerCase()) {
+          invalidatedSlotIds.add(slotId);
+        }
+      }
+      for (const [slotId, nextAcctId] of attributed.slotAccountIds.entries()) {
+        const prevAcctId = this.slotAccountIds.get(slotId) ?? null;
+        if (prevAcctId && prevAcctId.toLowerCase() !== nextAcctId.toLowerCase()) {
+          invalidatedSlotIds.add(slotId);
+        }
+      }
+      for (const slotId of invalidatedSlotIds) {
+        if (this.directProbeBalances.delete(slotId)) stateChanged = true;
+        if (Object.hasOwn(this.lastCodexFastOnByProvider, slotId)) {
+          delete this.lastCodexFastOnByProvider[slotId];
+          stateChanged = true;
+        }
+        if (slotId === "codex" && this.lastCodexFastOn !== undefined) {
+          this.lastCodexFastOn = undefined;
+          stateChanged = true;
+        }
+      }
+
+      // Record authoritative direct-probe credits state for Codex slots (#5).
+      for (const ext of taggedExtended) {
+        if (ext.status !== "available" || !isCodexFamily(ext.sourceId, metaMap)) continue;
+        const cState: CodexCreditsState = getCodexCreditsState(ext);
+        const cRem = getCodexCreditsRemaining(ext);
+        const acctId = ext._accountId ?? attributed.slotAccountIds.get(ext.sourceId) ?? null;
+        const prevRec = this.directProbeBalances.get(ext.sourceId);
+        if (
+          !prevRec ||
+          prevRec.creditsState !== cState ||
+          prevRec.creditsRemaining !== cRem ||
+          (prevRec.accountId ?? null) !== acctId
+        ) {
+          this.directProbeBalances.set(ext.sourceId, {
+            creditsState: cState,
+            creditsRemaining: cRem,
+            observedAtMs: now,
+            accountId: acctId,
+          });
+          stateChanged = true;
+        }
+      }
+
+      this.slotAccountIds = attributed.slotAccountIds;
+      const prevFingerprint = this.lastReportsFingerprint;
       if (combined.length > 0) {
-        const prevFingerprint = this.lastReportsFingerprint;
         const nextFingerprint = fingerprintUsageReports(combined);
         this.reports = combined;
-        this.fetchedAtMs = this.nowMs();
+        this.fetchedAtMs = now;
         this.lastReportsFingerprint = nextFingerprint;
         // Update persisted Codex Free/credits protection state so cold starts stay protected.
-        const metaMap = buildProviderMetaMap(metaList);
-        let protectedChanged = false;
         const reportsById = new Map<string, NormalizedUsageReport[]>();
         for (const r of combined) {
           const list = reportsById.get(r.sourceId) ?? [];
@@ -1021,24 +1640,69 @@ export class SmartRouterUsageCache {
         for (const [sourceId, list] of reportsById) {
           if (!isCodexFamily(sourceId, metaMap)) continue;
           const anyProtected = list.some((r) => isProtectedPaidCreditsReport(r));
-          const allAvailableSafe =
-            list.length === 1 && list[0]!.status === "available" && !anyProtected;
+          const allAvailableSafeSubscription =
+            list.length === 1 &&
+            list[0]!.status === "available" &&
+            !anyProtected &&
+            hasSubscriptionQuotaWindows(list[0]!);
           if (anyProtected && !this.knownProtectedProviders.has(sourceId)) {
             this.knownProtectedProviders.add(sourceId);
-            protectedChanged = true;
-          } else if (allAvailableSafe && this.knownProtectedProviders.has(sourceId)) {
+            stateChanged = true;
+          } else if (
+            allAvailableSafeSubscription &&
+            this.knownProtectedProviders.has(sourceId)
+          ) {
             this.knownProtectedProviders.delete(sourceId);
-            protectedChanged = true;
+            stateChanged = true;
           }
-        }
-        if (protectedChanged) {
-          void this.persistState();
+
+          const anyPaidCredits = list.some((r) => hasPaidSubscriptionCredits(r));
+          // Only explicit confirmed zero credits (`balances: [{ unit: "credits", remaining: 0 }]`)
+          // may clear `knownCreditsProviders`; omitted `balances` (`"absent"`) retains protection (#3).
+          const singleConfirmedNoCredits =
+            list.length === 1 &&
+            list[0]!.status === "available" &&
+            !list[0]!.hasUnknownCredits &&
+            !anyProtected &&
+            hasSubscriptionQuotaWindows(list[0]!) &&
+            hasConfirmedZeroCredits(list[0]!);
+          if (anyPaidCredits && !this.knownCreditsProviders.has(sourceId)) {
+            this.knownCreditsProviders.add(sourceId);
+            stateChanged = true;
+          } else if (singleConfirmedNoCredits && this.knownCreditsProviders.has(sourceId)) {
+            this.knownCreditsProviders.delete(sourceId);
+            stateChanged = true;
+          }
         }
         if (prevFingerprint === null) {
           this.notifyListeners("usage", true);
         } else if (nextFingerprint !== prevFingerprint) {
           this.notifyListeners("usage", false);
         }
+      } else {
+        // Empty combined result: purge any invalidated/mismatched slots AND enforce STALE_TTL_MS
+        // strictly so expired or pre-switch account reports can never survive an empty refresh (#8).
+        const cacheExpired = this.fetchedAtMs > 0 && now - this.fetchedAtMs > STALE_TTL_MS;
+        let nextReports = cacheExpired
+          ? []
+          : invalidatedSlotIds.size > 0
+            ? this.reports.filter((r) => !invalidatedSlotIds.has(r.sourceId))
+            : this.reports;
+        if (nextReports !== this.reports) {
+          this.reports = nextReports;
+          if (nextReports.length === 0) {
+            this.fetchedAtMs = 0;
+          }
+          const nextFingerprint = fingerprintUsageReports(nextReports);
+          this.lastReportsFingerprint = nextFingerprint;
+          if (prevFingerprint !== null && nextFingerprint !== prevFingerprint) {
+            this.notifyListeners("usage", false);
+          }
+        }
+      }
+
+      if (stateChanged) {
+        void this.persistState();
       }
       return this.reports;
     })().finally(() => {

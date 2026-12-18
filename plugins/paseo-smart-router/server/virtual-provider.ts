@@ -36,6 +36,7 @@ export interface SmartRouterCatalogInput {
   providerMeta?: readonly ProviderRuntimeMeta[];
   providerMetaUnavailable?: boolean;
   knownProtectedProviders?: ReadonlySet<string>;
+  knownCreditsProviders?: ReadonlySet<string>;
   cooldowns?: readonly ProviderCooldownEntry[];
   codexFastPrevState?: boolean;
   codexFastPrevStateByProvider?: Readonly<Record<string, boolean>>;
@@ -113,6 +114,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
     providerMeta,
     providerMetaUnavailable,
     knownProtectedProviders,
+    knownCreditsProviders,
     cooldowns,
     codexFastPrevState,
     codexFastPrevStateByProvider,
@@ -136,6 +138,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
       providerMeta,
       providerMetaUnavailable,
       knownProtectedProviders,
+      knownCreditsProviders,
       cooldowns,
       nowMs,
       codexFastPrevState,
@@ -262,6 +265,10 @@ export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInpu
     .filter(([, ctrl]) => ctrl.paused)
     .map(([id]) => id)
     .sort();
+  const creditsBurnProviders = Object.entries(input.config.providerControls)
+    .filter(([, ctrl]) => ctrl.allowCreditsBurn)
+    .map(([id]) => id)
+    .sort();
   const activeCooldowns = (input.cooldowns ?? [])
     .map((c) => `${c.provider}:${c.untilIso}`)
     .sort();
@@ -270,6 +277,7 @@ export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInpu
     modes: SMART_ROUTER_MODES.map((m) => m.id),
     defaultMode: SMART_ROUTER_DEFAULT_MODE_ID,
     pausedProviders,
+    creditsBurnProviders,
     disabledFamilies,
     activeCooldowns,
     routes: snapshots.map((s) => s.signaturePart),
@@ -296,6 +304,7 @@ export function createSmartRouterProvider(params: {
       providerMeta: usageCache.peekProviderMeta(),
       providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
       knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
+      knownCreditsProviders: usageCache.peekKnownCreditsProviders(),
       cooldowns: cooldownStore?.peekActive(nowMs) ?? [],
       codexFastPrevState: usageCache.peekCodexFastPrevState(),
       codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),

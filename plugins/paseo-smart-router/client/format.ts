@@ -135,7 +135,7 @@ export function candidateHealth(status: string): HealthBadge {
     case "unavailable_on_host":
       return { label: "本机未安装", tone: "muted" };
     case "protected_free_plan":
-      return { label: "付费账户已隔离", tone: "warning" };
+      return { label: "Free/credits 已隔离", tone: "warning" };
     case "candidate_disabled":
       return { label: "已停用", tone: "muted" };
     case "paused_globally":
@@ -255,6 +255,13 @@ export function formatAccountSlotName(
  * Unified lifecycle status badge for an account row. Returns one clear primary status pill
  * following host-policy → enabled/paused → login/refresh lifecycle → cooldown → healthy priority.
  */
+export type AccountQuotaVisualState =
+  | "ok"
+  | "weekly_exhausted"
+  | "weekly_cutoff"
+  | "session_exhausted"
+  | "burning_credits";
+
 export function accountLifecycleBadge(params: {
   profile: Pick<
     ProviderRuntimeMeta,
@@ -264,8 +271,9 @@ export function accountLifecycleBadge(params: {
   hasCooldown: boolean;
   protectedFree: boolean;
   billing: ProviderBillingMode;
+  quotaState?: AccountQuotaVisualState;
 }): HealthBadge {
-  const { profile, paused, hasCooldown, protectedFree, billing } = params;
+  const { profile, paused, hasCooldown, protectedFree, billing, quotaState } = params;
   if (profile.familyDisabledOnHost) {
     return { label: "本机已禁用", tone: "muted" };
   }
@@ -280,6 +288,9 @@ export function accountLifecycleBadge(params: {
   }
   if (profile.lifecycleState === "authenticated_refresh_degraded") {
     return { label: "已登录·配额待刷新", tone: "warning" };
+  }
+  if (profile.lifecycleState === "unavailable") {
+    return { label: "不可用", tone: "muted" };
   }
   if (
     profile.lifecycleState === "created_unauthenticated" ||
@@ -296,6 +307,18 @@ export function accountLifecycleBadge(params: {
   }
   if (profile.lifecycleState === "deleted_dir_retained") {
     return { label: "目录已保留", tone: "muted" };
+  }
+  if (quotaState === "burning_credits") {
+    return { label: "正在消耗 credits", tone: "warning" };
+  }
+  if (quotaState === "weekly_exhausted") {
+    return { label: "周已满", tone: "danger" };
+  }
+  if (quotaState === "weekly_cutoff") {
+    return { label: "周已熔断", tone: "danger" };
+  }
+  if (quotaState === "session_exhausted") {
+    return { label: "5h 已满", tone: "warning" };
   }
   return { label: "正常", tone: "success" };
 }
@@ -411,6 +434,10 @@ export function usageTone(usedPct: number | null, cutoffPct: number): Tone {
   if (usedPct >= cutoffPct) return "danger";
   if (usedPct >= Math.min(80, cutoffPct - 10)) return "warning";
   return "success";
+}
+
+export function formatCreditsRemaining(remaining: number): string {
+  return `剩 ${Math.round(remaining).toLocaleString("en-US")} credits`;
 }
 
 export function formatCooldownRemaining(untilIso: string, nowMs: number): string {

@@ -129,6 +129,7 @@ export function summarizeActiveAnomalies(
   data: RouterPreviewOutput | null | undefined,
   previewError: string | null,
   nowMs: number,
+  providerControls?: SmartRouterConfig["providerControls"] | null,
 ): ActiveAnomalySummary | null {
   const items: ActiveAnomalyItem[] = [];
   let hasDanger = false;
@@ -178,11 +179,33 @@ export function summarizeActiveAnomalies(
           tone: "warning",
           text: `路由「${route.routeName}」：${route.warning}`,
         });
+      } else {
+        // Surface unavailable/disabled primary candidates even when a fallback/secondary candidate
+        // succeeds, so hiding unavailable built-in engines from the Accounts list never hides a
+        // broken primary route slot (M11).
+        const brokenPrimary = route.candidates.find(
+          (c) =>
+            c.tier === "primary" &&
+            (c.status === "unavailable_on_host" || c.status === "disabled_on_host"),
+        );
+        if (brokenPrimary) {
+          const brokenName = cleanNameFor(brokenPrimary.provider);
+          const statusWord = brokenPrimary.status === "disabled_on_host" ? "已禁用" : "不可用";
+          items.push({
+            key: `route-primary-broken:${route.routeId}:${brokenPrimary.provider}`,
+            tone: "warning",
+            text: `路由「${route.routeName}」主力 ${brokenName} 在本机${statusWord}，当前由其他候选接替`,
+          });
+        }
       }
     }
 
     const activeProfiles = data.providerProfiles.filter(
-      (p) => p.enabled && !p.familyDisabledOnHost,
+      (p) =>
+        p.enabled &&
+        !p.familyDisabledOnHost &&
+        p.lifecycleState !== "unavailable" &&
+        providerControls?.[p.id]?.paused !== true,
     );
 
     for (const prof of activeProfiles) {
@@ -218,9 +241,25 @@ export function summarizeActiveAnomalies(
       }
     }
 
+    const catalogMap = new Map(data.providers.map((p) => [p.id, p]));
+    const isHiddenBuiltinCooldown = (providerId: string): boolean => {
+      const prof = profileMap.get(providerId);
+      if (prof) {
+        if (!prof.enabled || prof.familyDisabledOnHost) return true;
+        if (!prof.isCustomProfile && prof.lifecycleState === "unavailable") return true;
+        const cat = catalogMap.get(providerId);
+        if (!prof.isCustomProfile && cat && (cat.disabled || !cat.available) && prof.authStatus !== "authenticated") {
+          return true;
+        }
+        return false;
+      }
+      const cat = catalogMap.get(providerId);
+      if (cat && (cat.disabled || !cat.available)) return true;
+      return false;
+    };
+
     for (const cd of data.cooldowns) {
-      const prof = profileMap.get(cd.provider);
-      if (prof && (!prof.enabled || prof.familyDisabledOnHost)) continue;
+      if (isHiddenBuiltinCooldown(cd.provider)) continue;
       const name = cleanNameFor(cd.provider);
       const remaining = formatCooldownRemaining(cd.untilIso, nowMs);
       items.push({
@@ -387,8 +426,8 @@ function ReadySmartRouterSettings({
   };
 
   const anomaly = useMemo(
-    () => summarizeActiveAnomalies(data, preview.error, nowMs),
-    [data, preview.error, nowMs],
+    () => summarizeActiveAnomalies(data, preview.error, nowMs, values.providerControls),
+    [data, preview.error, nowMs, values.providerControls],
   );
   const decisions = data?.recentDecisions ?? [];
   const visibleDecisions = showAllDecisions
@@ -496,6 +535,7 @@ function ReadySmartRouterSettings({
                     isDefault={index === 0}
                     first={index === 0}
                     providers={providers}
+                    providerProfiles={data?.providerProfiles ?? []}
                     fastValue={fastValue}
                     onEdit={() => openEditor(routeToDraft(route))}
                   />
@@ -708,6 +748,7 @@ function ReadySmartRouterSettings({
           initialDraft={editorDraft}
           config={values}
           providers={providers}
+          providerProfiles={data?.providerProfiles ?? []}
           saving={settings.saving}
           saveError={settings.saveError}
           onClose={() => setEditorDraft(null)}

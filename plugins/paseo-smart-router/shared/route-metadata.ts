@@ -141,8 +141,13 @@ export const DRAFT_OVERRIDE_INELIGIBLE_STATUSES: ReadonlySet<string> = new Set([
   "unauthenticated",
 ]);
 
-export function isDraftOverrideEligibleStatus(status: string): boolean {
-  return !DRAFT_OVERRIDE_INELIGIBLE_STATUSES.has(status);
+export function isDraftOverrideEligibleStatus(
+  status: string,
+  hasProtectedCredits = false,
+): boolean {
+  if (DRAFT_OVERRIDE_INELIGIBLE_STATUSES.has(status)) return false;
+  if (hasProtectedCredits && status !== "healthy") return false;
+  return true;
 }
 
 const SHORT_PROVIDER_LABELS: Readonly<Record<string, string>> = {

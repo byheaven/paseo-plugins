@@ -1882,3 +1882,631 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
     expect(updatedSwitch?.props.value).toBe(false);
   });
 });
+
+describe("Settings UI declutter, paid+credits display, and atomic allowCreditsBurn controls", () => {
+  test("summarizeActiveAnomalies hides unavailable/paused built-ins while surfacing custom unauthenticated slots and broken primary route candidates", async () => {
+    const { summarizeActiveAnomalies } = await import("./settings-screen");
+    const nowMs = Date.parse("2026-12-18T08:00:00.000Z");
+
+    const cleanPreview = makePreview({
+      providerProfiles: [
+        {
+          id: "copilot",
+          label: "GitHub Copilot",
+          extendsProvider: null,
+          baseFamily: "other",
+          enabled: true,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "unknown",
+          accountLabel: null,
+          lifecycleState: "unavailable",
+        },
+        {
+          id: "opencode",
+          label: "OpenCode",
+          extendsProvider: null,
+          baseFamily: "other",
+          enabled: true,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "unknown",
+          accountLabel: null,
+          lifecycleState: "unavailable",
+        },
+        {
+          id: "muse",
+          label: "Muse Code",
+          extendsProvider: null,
+          baseFamily: "other",
+          enabled: true,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "unknown",
+          accountLabel: null,
+          lifecycleState: "unavailable",
+        },
+        {
+          id: "codex",
+          label: "Codex",
+          extendsProvider: null,
+          baseFamily: "codex",
+          enabled: true,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "authenticated",
+          accountLabel: "primary@example.com",
+          lifecycleState: "authenticated_ready",
+        },
+      ],
+    });
+    expect(summarizeActiveAnomalies(cleanPreview, null, nowMs, {})).toBeNull();
+
+    // Custom unauthenticated slot + broken primary candidate in a fallback-succeeded route MUST still surface!
+    const alertPreview = makePreview({
+      routes: [
+        {
+          routeId: "bug",
+          routeName: "Bug",
+          description: "",
+          strategy: "priority",
+          ok: true,
+          winner: {
+            provider: "codex",
+            model: "gpt-6.3-astra",
+            modeId: "full-access",
+            thinkingOptionId: "max",
+            serviceTier: "priority",
+            codexFastReason: "pace_healthy",
+            codexFastSummary: "Fast",
+            tier: "secondary",
+            reason: "secondary_fallback",
+            reasonSummary: "降级备选",
+            quotaSummary: "周余 90%",
+          },
+          warning: null,
+          error: null,
+          candidates: [
+            {
+              provider: "antigravity",
+              model: "gemini-4-neon",
+              modeId: null,
+              thinkingOptionId: null,
+              tier: "primary",
+              status: "disabled_on_host",
+              weeklyRemainingPct: null,
+              sessionRemainingPct: null,
+              hoursToReset: null,
+              isExpiring: false,
+              burnUrgency: null,
+              skipReason: "本机已禁用",
+              quotaSummary: null,
+            },
+            {
+              provider: "codex",
+              model: "gpt-6.3-astra",
+              modeId: "full-access",
+              thinkingOptionId: "max",
+              tier: "secondary",
+              status: "healthy",
+              weeklyRemainingPct: 90,
+              sessionRemainingPct: 95,
+              hoursToReset: 100,
+              isExpiring: false,
+              burnUrgency: 0.9,
+              skipReason: null,
+              quotaSummary: "周余 90%",
+            },
+          ],
+        },
+      ],
+      providerProfiles: [
+        ...cleanPreview.providerProfiles,
+        {
+          id: "codex-new",
+          label: "Codex · new",
+          extendsProvider: "codex",
+          baseFamily: "codex",
+          enabled: true,
+          isCustomProfile: true,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: "~/.ai-accounts/codex/new",
+          authStatus: "unauthenticated",
+          accountLabel: null,
+          lifecycleState: "created_unauthenticated",
+        },
+      ],
+    });
+    const alerts = summarizeActiveAnomalies(alertPreview, null, nowMs, {});
+    expect(alerts).not.toBeNull();
+    expect(alerts!.items.some((i) => i.text.includes("Copilot") || i.text.includes("OpenCode") || i.text.includes("Muse"))).toBe(false);
+    expect(alerts!.items.some((i) => i.text.includes("Codex · new 待登录") && i.action?.kind === "login")).toBe(true);
+    expect(alerts!.items.some((i) => i.text.includes("路由「Bug」主力") && i.text.includes("已禁用"))).toBe(true);
+  });
+
+  test("AccountsSection hides unavailable/Paseo-disabled built-ins, displays paid+credits cleanly without 免费保护, and toggles allowCreditsBurn atomically for both built-in and custom Codex slots", async () => {
+    const { AccountsSection } = await import("./accounts-section");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const committed: SmartRouterConfig[] = [];
+
+    const invoke = async (method: string) => {
+      throw new Error(`Unexpected RPC ${method}`);
+    };
+    const subscribe = () => {
+      const handle = (() => {}) as (() => void) & { ready: Promise<void> };
+      handle.ready = Promise.resolve();
+      return handle;
+    };
+
+    const previewData = makePreview({
+      providers: [
+        { id: "copilot", label: "GitHub Copilot", available: false, disabled: false, models: [], modes: [], thinkingOptions: [] },
+        { id: "opencode", label: "OpenCode", available: false, disabled: false, models: [], modes: [], thinkingOptions: [] },
+        { id: "muse", label: "Muse Code", available: false, disabled: false, models: [], modes: [], thinkingOptions: [] },
+        { id: "pi", label: "Pi", available: false, disabled: true, models: [], modes: [], thinkingOptions: [] },
+        { id: "codex", label: "Codex", available: true, disabled: false, models: [], modes: [], thinkingOptions: [] },
+        { id: "codex-plus", label: "Codex · plus", available: true, disabled: false, models: [], modes: [], thinkingOptions: [] },
+      ],
+      providerProfiles: [
+        {
+          id: "copilot",
+          label: "GitHub Copilot",
+          extendsProvider: null,
+          baseFamily: "other",
+          enabled: true,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "unknown",
+          accountLabel: null,
+          lifecycleState: "unavailable",
+        },
+        {
+          id: "pi",
+          label: "Pi",
+          extendsProvider: null,
+          baseFamily: "pi",
+          enabled: false,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "unknown",
+          accountLabel: null,
+          lifecycleState: "disabled",
+        },
+        {
+          id: "codex",
+          label: "Codex",
+          extendsProvider: null,
+          baseFamily: "codex",
+          enabled: true,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "authenticated",
+          accountLabel: "builtin@example.com",
+          lifecycleState: "authenticated_ready",
+        },
+        {
+          id: "codex-plus",
+          label: "Codex · plus",
+          extendsProvider: "codex",
+          baseFamily: "codex",
+          enabled: true,
+          isCustomProfile: true,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: "~/.ai-accounts/codex/plus",
+          authStatus: "authenticated",
+          accountLabel: "plus@example.com",
+          lifecycleState: "authenticated_ready",
+        },
+      ],
+      usage: [
+        {
+          sourceId: "codex",
+          status: "available",
+          planLabel: "plus",
+          accountLabel: "builtin@example.com",
+          authStatus: "authenticated",
+          windows: [
+            { id: "five_hour", label: "5-hour", usedPct: 5, remainingPct: 95, resetsAt: "2026-12-18T12:00:00.000Z", durationSeconds: 18000 },
+            { id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: "2026-12-24T12:00:00.000Z", durationSeconds: 604800 },
+          ],
+          balances: [{ id: "credits", label: "Credits", remaining: 12000, unit: "credits" }],
+        },
+        {
+          sourceId: "codex-plus",
+          status: "available",
+          planLabel: "plus",
+          accountLabel: "plus@example.com",
+          authStatus: "authenticated",
+          windows: [
+            { id: "five_hour", label: "5-hour", usedPct: 0, remainingPct: 100, resetsAt: "2026-12-18T12:00:00.000Z", durationSeconds: 18000 },
+            { id: "weekly", label: "Weekly", usedPct: 0, remainingPct: 100, resetsAt: "2026-12-24T12:00:00.000Z", durationSeconds: 604800 },
+          ],
+          balances: [{ id: "credits", label: "Credits", remaining: 35410.82, unit: "credits" }],
+        },
+      ],
+    });
+
+    const initialConfig = smartRouterSettingsSchema.parse({
+      providerControls: {
+        "codex-plus": { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" },
+      },
+    });
+
+    const { rootTag } = mountTree(React.createElement("RNView"));
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          React.createElement(
+            PluginRpcProvider,
+            { invoke, subscribe },
+            React.createElement(AccountsSection, {
+              theme: THEME as never,
+              compact: false,
+              data: previewData,
+              previewPending: false,
+              previewError: null,
+              values: initialConfig,
+              saving: false,
+              nowMs: Date.parse("2026-12-18T08:00:00.000Z"),
+              commit: async (next) => {
+                committed.push(next);
+                return true;
+              },
+              onRefresh: () => {},
+            }),
+          ),
+        ),
+        rootTag,
+      );
+    });
+
+    const allText = collectTexts(rootTag).join(" ");
+    // Unavailable & Paseo-disabled built-ins must be hidden!
+    expect(allText).not.toContain("GitHub Copilot");
+    expect(allText).not.toContain("OpenCode");
+    expect(allText).not.toContain("Muse Code");
+    expect(allText).not.toContain("Pi");
+    // Paid subscription with credits must show credits cleanly and NOT 免费保护!
+    expect(allText).not.toContain("免费保护");
+    expect(allText).toContain("剩 35,411 credits");
+    // Armed below cutoff renders "已允许 credits" (distinct from active burn)
+    expect(allText).toContain("已允许 credits");
+    expect(allText).not.toContain("正在消耗 credits");
+
+    // Built-in `codex` with credits > 0 must ALSO expose `···` menu with `允许消耗 credits`!
+    const builtinMenuBtn = findNodes(
+      rootTag,
+      (n) => n.props.accessibilityLabel === "更多操作 Codex" && typeof n.props.onPress === "function",
+    )[0];
+    expect(builtinMenuBtn).toBeDefined();
+    await act(async () => {
+      (builtinMenuBtn!.props.onPress as () => void)();
+    });
+
+    const allowBurnBtn = findNodes(
+      rootTag,
+      (n) =>
+        n.props.accessibilityLabel === "允许 Codex 消耗 credits" &&
+        typeof n.props.onPress === "function",
+    )[0];
+    expect(allowBurnBtn).toBeDefined();
+    await act(async () => {
+      (allowBurnBtn!.props.onPress as () => void)();
+    });
+
+    expect(committed.length).toBe(1);
+    expect(committed[0]?.providerControls.codex?.allowCreditsBurn).toBe(true);
+    expect(committed[0]?.providerControls["codex-plus"]?.allowCreditsBurn).toBe(true);
+
+    // Re-render with exhausted weekly quota: non-burn slot shows 周已满, burn-enabled slot shows 正在消耗 credits
+    const burningPreview = makePreview({
+      providers: previewData.providers,
+      providerProfiles: previewData.providerProfiles,
+      usage: [
+        {
+          sourceId: "codex",
+          status: "available",
+          planLabel: "prolite",
+          accountLabel: "builtin@example.com",
+          authStatus: "authenticated",
+          windows: [
+            { id: "five_hour", label: "5-hour", usedPct: 0, remainingPct: 100, resetsAt: "2026-12-18T12:00:00.000Z", durationSeconds: 18000 },
+            { id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: "2026-12-24T12:00:00.000Z", durationSeconds: 604800 },
+          ],
+          balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+        },
+        {
+          sourceId: "codex-plus",
+          status: "available",
+          planLabel: "plus",
+          accountLabel: "plus@example.com",
+          authStatus: "authenticated",
+          windows: [
+            { id: "five_hour", label: "5-hour", usedPct: 100, remainingPct: 0, resetsAt: "2026-12-18T12:00:00.000Z", durationSeconds: 18000 },
+            { id: "weekly", label: "Weekly", usedPct: 98, remainingPct: 2, resetsAt: "2026-12-24T12:00:00.000Z", durationSeconds: 604800 },
+          ],
+          balances: [{ id: "credits", label: "Credits", remaining: 35410.82, unit: "credits" }],
+        },
+      ],
+    });
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          React.createElement(
+            PluginRpcProvider,
+            { invoke, subscribe },
+            React.createElement(AccountsSection, {
+              theme: THEME as never,
+              compact: false,
+              data: burningPreview,
+              previewPending: false,
+              previewError: null,
+              values: initialConfig,
+              saving: false,
+              nowMs: Date.parse("2026-12-18T08:00:00.000Z"),
+              commit: async () => true,
+              onRefresh: () => {},
+            }),
+          ),
+        ),
+        rootTag,
+      );
+    });
+    const burningText = collectTexts(rootTag).join(" ");
+    expect(burningText).toContain("周已满");
+    expect(burningText).toContain("正在消耗 credits");
+    expect(burningText).not.toContain("正常");
+
+    queryClient.clear();
+  });
+
+  test("Cross-family review #15, #16, #17, #18: manual metered on Plus+credits, hidden unavailable built-in cooldowns, missing custom slot in RouteEditor, and non-default RouteRow label", async () => {
+    const { summarizeActiveAnomalies } = await import("./settings-screen");
+    const { RouteRow } = await import("./route-card");
+    const { AccountsSection } = await import("./accounts-section");
+
+    // #16: unavailable built-in copilot with active cooldown is hidden from AnomalyStrip
+    const anomalyPreview = makePreview({
+      providers: [
+        { id: "copilot", label: "GitHub Copilot", available: false, disabled: false, models: [], modes: [], thinkingOptions: [] },
+        { id: "codex", label: "Codex", available: true, disabled: false, models: [], modes: [], thinkingOptions: [] },
+      ],
+      providerProfiles: [
+        {
+          id: "copilot",
+          label: "GitHub Copilot",
+          extendsProvider: null,
+          baseFamily: "other",
+          enabled: true,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "unknown",
+          accountLabel: null,
+          lifecycleState: "unavailable",
+        },
+        {
+          id: "codex",
+          label: "Codex",
+          extendsProvider: null,
+          baseFamily: "codex",
+          enabled: true,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "authenticated",
+          accountLabel: "a@example.com",
+          lifecycleState: "authenticated_ready",
+        },
+      ],
+      cooldowns: [
+        {
+          provider: "copilot",
+          untilIso: "2026-12-18T12:00:00.000Z",
+          reason: "rate limit",
+          setAt: "2026-12-18T07:55:00.000Z",
+        },
+      ],
+    });
+    const anomaly = summarizeActiveAnomalies(
+      anomalyPreview,
+      null,
+      Date.parse("2026-12-18T08:00:00.000Z"),
+      {},
+    );
+    expect(anomaly).toBeNull();
+
+    // #18: custom slot `codex-work` must NOT be mislabeled `默认` when `codex-work-alt` also exists
+    const workProviders = [
+      { id: "codex-work", label: "Codex · work", available: true, disabled: false, models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }], modes: [], thinkingOptions: [] },
+      { id: "codex-work-alt", label: "Codex · work-alt", available: true, disabled: false, models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }], modes: [], thinkingOptions: [] },
+    ];
+    const workProfiles = [
+      {
+        id: "codex-work",
+        label: "Codex · work",
+        extendsProvider: "codex",
+        baseFamily: "codex" as const,
+        enabled: true,
+        isCustomProfile: true,
+        billingMode: "subscription" as const,
+        hasApiKeyEnv: false,
+        baseUrlHost: null,
+        isolatedHomePath: "~/.ai-accounts/codex/work",
+        authStatus: "authenticated" as const,
+        accountLabel: "w@example.com",
+        lifecycleState: "authenticated_ready" as const,
+      },
+      {
+        id: "codex-work-alt",
+        label: "Codex · work-alt",
+        extendsProvider: "codex",
+        baseFamily: "codex" as const,
+        enabled: true,
+        isCustomProfile: true,
+        billingMode: "subscription" as const,
+        hasApiKeyEnv: false,
+        baseUrlHost: null,
+        isolatedHomePath: "~/.ai-accounts/codex/work-alt",
+        authStatus: "authenticated" as const,
+        accountLabel: "w2@example.com",
+        lifecycleState: "authenticated_ready" as const,
+      },
+    ];
+    const route = smartRouterSettingsSchema.parse({
+      routes: [
+        {
+          id: "bug",
+          name: "Bug",
+          strategy: "priority",
+          candidates: [{ provider: "codex-work", model: "gpt-6.3-astra", tier: "primary" }],
+        },
+      ],
+    }).routes[0]!;
+    const { rootTag: rowTag } = mountTree(React.createElement("RNView"));
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(RouteRow, {
+          theme: THEME as never,
+          compact: false,
+          route,
+          preview: {
+            routeId: "bug",
+            routeName: "Bug",
+            description: "",
+            strategy: "priority",
+            ok: true,
+            winner: {
+              provider: "codex-work",
+              model: "gpt-6.3-astra",
+              modeId: "full-access",
+              thinkingOptionId: "max",
+              serviceTier: "priority",
+              codexFastReason: "pace_healthy",
+              codexFastSummary: "周额度充足",
+              tier: "primary",
+              reason: "primary_order",
+              reasonSummary: "主力顺位命中",
+              quotaSummary: "周余 90%",
+            },
+            warning: null,
+            error: null,
+            candidates: [],
+          },
+          pending: false,
+          isDefault: false,
+          providers: workProviders,
+          providerProfiles: workProfiles,
+          fastValue: "priority",
+          onEdit: () => {},
+        }),
+        rowTag,
+      );
+    });
+    const rowText = collectTexts(rowTag).join(" ");
+    expect(rowText).not.toContain("· 默认");
+
+    // #15: manual billingMode="metered" on Plus+credits Codex subscription keeps credits control & does NOT label `按量 API`
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rootTag: acctTag } = mountTree(React.createElement("RNView"));
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          React.createElement(
+            PluginRpcProvider,
+            { invoke: async () => ({}), subscribe: () => () => {} },
+            React.createElement(AccountsSection, {
+              theme: THEME as never,
+              compact: false,
+              data: makePreview({
+                providers: [{ id: "codex", label: "Codex", available: true, disabled: false, models: [], modes: [], thinkingOptions: [] }],
+                providerProfiles: [
+                  {
+                    id: "codex",
+                    label: "Codex",
+                    extendsProvider: null,
+                    baseFamily: "codex",
+                    enabled: true,
+                    isCustomProfile: false,
+                    billingMode: "subscription",
+                    hasApiKeyEnv: false,
+                    baseUrlHost: null,
+                    isolatedHomePath: null,
+                    authStatus: "authenticated",
+                    accountLabel: "plus@example.com",
+                    lifecycleState: "authenticated_ready",
+                  },
+                ],
+                usage: [
+                  {
+                    sourceId: "codex",
+                    status: "available",
+                    planLabel: "plus",
+                    accountLabel: "plus@example.com",
+                    authStatus: "authenticated",
+                    windows: [
+                      { id: "five_hour", label: "5-hour", usedPct: 10, remainingPct: 90, resetsAt: "2026-12-18T12:00:00.000Z", durationSeconds: 18000 },
+                      { id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: "2026-12-24T12:00:00.000Z", durationSeconds: 604800 },
+                    ],
+                    balances: [{ id: "credits", label: "Credits", remaining: 500, unit: "credits" }],
+                  },
+                ],
+              }),
+              previewPending: false,
+              previewError: null,
+              values: smartRouterSettingsSchema.parse({
+                providerControls: {
+                  codex: { paused: false, billingMode: "metered", allowCreditsBurn: false, note: "" },
+                },
+              }),
+              saving: false,
+              nowMs: Date.parse("2026-12-18T08:00:00.000Z"),
+              commit: async () => true,
+              onRefresh: () => {},
+            }),
+          ),
+        ),
+        acctTag,
+      );
+    });
+    const acctText = collectTexts(acctTag).join(" ");
+    expect(acctText).not.toContain("按量 API");
+    expect(acctText).toContain("剩 500 credits");
+    queryClient.clear();
+  });
+});

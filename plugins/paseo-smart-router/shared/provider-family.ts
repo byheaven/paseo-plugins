@@ -29,6 +29,7 @@ export type AccountRefreshState = z.output<typeof accountRefreshStateSchema>;
 
 export const accountLifecycleStateSchema = z.enum([
   "created_unauthenticated",
+  "unavailable",
   "logging_in",
   "authenticated_refreshing",
   "authenticated_ready",
@@ -153,6 +154,12 @@ export function resolveEffectiveBillingMode(params: {
   controlBillingMode?: "auto" | "subscription" | "metered";
   meta?: ProviderRuntimeMeta | null;
   reportBillingHint?: ProviderBillingMode | null;
+  /**
+   * When true, a non-API-key slot has persisted or live subscription/credits/protection evidence
+   * (or unverifiable cold-start Codex state), so manual `controlBillingMode: "metered"` must not
+   * bypass subscription cutoff, credits protection, or Fast pacing.
+   */
+  protectNonApiSubscription?: boolean;
 }): ProviderBillingMode {
   // Detected API-key / metered credentials cannot be weakened to "subscription" by user overrides.
   if (
@@ -162,7 +169,10 @@ export function resolveEffectiveBillingMode(params: {
   ) {
     return "metered";
   }
-  if (params.controlBillingMode === "metered") return "metered";
+  if (params.controlBillingMode === "metered") {
+    if (params.protectNonApiSubscription) return "subscription";
+    return "metered";
+  }
   return "subscription";
 }
 
@@ -317,6 +327,11 @@ export function deriveAccountLifecycleState(params: {
       return "authenticated_refresh_degraded";
     }
     return "authenticated_ready";
+  }
+
+  // Built-in Paseo engines whose CLI is unavailable on this host are not pending login.
+  if (!params.isCustomProfile && params.hostAvailable === false) {
+    return "unavailable";
   }
 
   if (params.recentlyReattached) {
