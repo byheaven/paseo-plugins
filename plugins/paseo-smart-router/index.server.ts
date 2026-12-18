@@ -43,6 +43,7 @@ import { ClusterHealthCollector } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
 import { CooldownStore } from "./server/cooldown-store";
 import { DecisionLogStore } from "./server/decision-log";
+import { createDeepSeekUsageSource } from "./server/deepseek-usage-source";
 import { ErrorRetryCoordinator } from "./server/error-retry";
 import { createFailureReporter } from "./server/failure-reporter";
 import { invokePluginRpc } from "./server/host-rpc";
@@ -439,6 +440,7 @@ export function createSmartRouterServer(
       getPaseo: () => lastPaseo,
     }),
   );
+  server.registerUsageSource(createDeepSeekUsageSource());
 
   server.handle(routerPreviewRpc, async (input, { paseo }) => {
     bindPaseo(paseo);

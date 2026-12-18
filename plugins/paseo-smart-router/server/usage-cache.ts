@@ -20,6 +20,7 @@ import {
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "../shared/usage-types";
+import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
 import { probeExtendedProfileUsages } from "./engine-profile-probes";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import {
@@ -113,8 +114,13 @@ function normalizeStatus(status: string | undefined): NormalizedUsageReport["sta
   return "error";
 }
 
+const SMART_ROUTER_OWNED_USAGE_SOURCE_IDS = new Set<string>([
+  SMART_ROUTER_PROVIDER_ID,
+  DEEPSEEK_USAGE_SOURCE_ID,
+]);
+
 function filterOutSelf(reports: NormalizedUsageReport[]): NormalizedUsageReport[] {
-  return reports.filter((r) => r.sourceId !== SMART_ROUTER_PROVIDER_ID);
+  return reports.filter((r) => !SMART_ROUTER_OWNED_USAGE_SOURCE_IDS.has(r.sourceId));
 }
 
 function parseCliUsageJson(stdout: string): NormalizedUsageReport[] | null {
