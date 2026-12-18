@@ -50,6 +50,7 @@ const FRESH_TTL_MS = 60_000;
 const STALE_TTL_MS = 5 * 60_000;
 const HOST_PROVIDERS_TTL_MS = 5 * 60_000;
 const HOOK_WAIT_BUDGET_MS = 1_500;
+export const CREDITS_BURN_FRESH_WAIT_BUDGET_MS = 7_500;
 const CLI_TIMEOUT_MS = 15_000;
 const SDK_TIMEOUT_MS = 6_000;
 
@@ -72,6 +73,8 @@ const usageBalanceSchema = z.object({
 const cliUsageEntrySchema = z.object({
   id: z.string().optional(),
   sourceId: z.string(),
+  fetchedAt: z.string().nullable().optional(),
+  successfulAt: z.string().nullable().optional(),
   account: z
     .object({
       label: z.string().nullable().optional(),
@@ -205,10 +208,14 @@ function parseCliUsageJson(stdout: string): AttributedUsageReport[] | null {
           entry.sourceId === "codex" || entry.sourceId === "claude"
             ? extractExplicitAccountId(entry.sourceId, entryId)
             : null;
+        // Preserve upstream sampling time: Paseo's `UsageSourceRegistry` caches up to 300s and
+        // records actual sampling time in outer `successfulAt` / `fetchedAt` when `report.observedAt`
+        // is omitted (P0 #1).
         const observedAt =
-          typeof entry.report?.observedAt === "string" && entry.report.observedAt.trim()
-            ? entry.report.observedAt.trim()
-            : null;
+          (typeof entry.report?.observedAt === "string" && entry.report.observedAt.trim()) ||
+          (typeof entry.successfulAt === "string" && entry.successfulAt.trim()) ||
+          (typeof entry.fetchedAt === "string" && entry.fetchedAt.trim()) ||
+          null;
         return {
           sourceId: entry.sourceId,
           status,
@@ -271,6 +278,8 @@ export interface UsageProbeLike {
         status?: string;
         planLabel?: string | null;
         observedAt?: string | null;
+        successfulAt?: string | null;
+        fetchedAt?: string | null;
         windows?: Array<{
           id: string;
           label?: string;
@@ -308,7 +317,10 @@ export async function probeLiveUsageDirect(
             const sourceId = (p.sourceId ?? p.providerId ?? "").trim();
             if (!sourceId) return null;
             const observedAt =
-              typeof p.observedAt === "string" && p.observedAt.trim() ? p.observedAt.trim() : null;
+              (typeof p.observedAt === "string" && p.observedAt.trim()) ||
+              (typeof p.successfulAt === "string" && p.successfulAt.trim()) ||
+              (typeof p.fetchedAt === "string" && p.fetchedAt.trim()) ||
+              null;
             return {
               sourceId,
               status: normalizeStatus(p.status),
@@ -1444,39 +1456,53 @@ export class SmartRouterUsageCache {
 
   async getUsageSnapshotForCreateHook(
     paseo: Paseo | null,
-    options?: { requireFresh?: boolean },
+    options?: {
+      requireFresh?: boolean;
+      forceRefresh?: boolean;
+      waitBudgetMs?: number;
+      skipBackgroundRefresh?: boolean;
+    },
   ): Promise<UsageSnapshot> {
     if (paseo) this.rememberPaseo(paseo);
     const age = this.fetchedAtMs > 0 ? this.nowMs() - this.fetchedAtMs : Number.POSITIVE_INFINITY;
-    if (this.reports.length > 0 && age <= FRESH_TTL_MS) {
+    if (!options?.forceRefresh && this.reports.length > 0 && age <= FRESH_TTL_MS) {
       return this.peekUsageSnapshot();
     }
     if (!options?.requireFresh && this.reports.length > 0 && age <= STALE_TTL_MS) {
-      // Capture atomic snapshot BEFORE launching background refresh so reports, fetchedAtMs, and
-      // revision always come from the exact same batch (P0 #3).
+      // Capture atomic snapshot BEFORE launching optional background refresh so reports,
+      // fetchedAtMs, and revision always come from the exact same batch (P0 #3).
       const snap = this.peekUsageSnapshot();
-      void this.refreshUsage(paseo, { forceRefresh: false }).catch(() => {});
+      if (!options?.skipBackgroundRefresh) {
+        void this.refreshUsage(paseo, { forceRefresh: false }).catch(() => {});
+      }
       return snap;
     }
 
-    const fallbackSnap: UsageSnapshot =
-      !options?.requireFresh && age <= STALE_TTL_MS
-        ? this.peekUsageSnapshot()
-        : {
-            reports: [],
-            fetchedAtMs: 0,
-            revision: this.reportsRevision,
-            slotAccountIds: new Map(this.slotAccountIds),
-            isFresh: false,
-            isExpired: true,
-          };
-    const pending = this.refreshUsage(paseo, { forceRefresh: false })
+    // Compute fallback lazily at timeout/error time so `isFresh`/`isExpired` always reflect the
+    // real post-wait clock, while retaining valid non-expired reports for non-burning siblings.
+    const computeFallbackSnap = (): UsageSnapshot => {
+      const curAge =
+        this.fetchedAtMs > 0 ? this.nowMs() - this.fetchedAtMs : Number.POSITIVE_INFINITY;
+      if (this.reports.length > 0 && curAge <= STALE_TTL_MS) {
+        return this.peekUsageSnapshot();
+      }
+      return {
+        reports: [],
+        fetchedAtMs: 0,
+        revision: this.reportsRevision,
+        slotAccountIds: new Map(this.slotAccountIds),
+        isFresh: false,
+        isExpired: true,
+      };
+    };
+    const waitBudgetMs = options?.waitBudgetMs ?? HOOK_WAIT_BUDGET_MS;
+    const pending = this.refreshUsage(paseo, { forceRefresh: options?.forceRefresh === true })
       .then(() => this.peekUsageSnapshot())
-      .catch(() => fallbackSnap);
+      .catch(() => computeFallbackSnap());
     return Promise.race([
       pending,
       new Promise<UsageSnapshot>((resolve) =>
-        setTimeout(() => resolve(fallbackSnap), HOOK_WAIT_BUDGET_MS),
+        setTimeout(() => resolve(computeFallbackSnap()), waitBudgetMs),
       ),
     ]);
   }

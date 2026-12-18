@@ -195,11 +195,11 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         providers: {
           snapshot: async () => ({
             providers: [
-              { provider: "codex", label: "Codex", available: true, enabled: true },
-              { provider: "codex-plus", label: "Codex · plus", available: true, enabled: true },
-              { provider: "codex-free", label: "Codex · free", available: true, enabled: true },
-              { provider: "claude", label: "Claude", available: true, enabled: true },
-              { provider: "better-paseo-antigravity", label: "Antigravity", available: true, enabled: true },
+              { provider: "codex", label: "Codex", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "codex-plus", label: "Codex · plus", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "codex-free", label: "Codex · free", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "claude", label: "Claude", available: true, enabled: true, models: [{ id: "claude-opus-5-5" }] },
+              { provider: "better-paseo-antigravity", label: "Antigravity", available: true, enabled: true, models: [{ id: "gemini-4-neon" }] },
             ],
           }),
         },
@@ -1978,6 +1978,572 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         expect(prefOpenAI?.value).toContain("none healthy");
         expect((noHealthyRep.details ?? []).some((d) => d.id === "codex-fast")).toBe(false);
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("11. Red-First: 60s–300s cached burning-credits slot stays Preferred + keeps Codex Fast, never prints contradictory 'none healthy (slot: healthy)', and hook handles >1.5s live refresh cleanly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-optb-freshness-"));
+    try {
+      const burnDir = join(dir, ".ai-accounts/codex/burn");
+      const aliasDir = join(dir, ".ai-accounts/codex/alias");
+      await writeCodexAuth(join(dir, ".codex"), "acct-old", "old@example.com");
+      await writeCodexAuth(burnDir, "acct-burn", "burn@example.com");
+      await writeCodexAuth(aliasDir, "acct-burn", "burn@example.com");
+
+      const meta: ProviderRuntimeMeta[] = [
+        makeCodexMeta({ id: "codex", label: "Codex", accountLabel: "old@example.com" }),
+        makeCodexMeta({ id: "codex-burn", label: "Codex · burn", isolatedHomePath: burnDir, accountLabel: "burn@example.com" }),
+      ];
+
+      let now = NOW;
+      let probeDelayMs = 0;
+      let probeCalls = 0;
+      const makeReports = () =>
+        parseCliUsageJsonForTest(
+          JSON.stringify([
+            {
+              id: "codex:acct-old",
+              sourceId: "codex",
+              account: { label: "old@example.com" },
+              report: {
+                status: "available",
+                planLabel: "prolite",
+                windows: [{ id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(80), durationSeconds: 604800 }],
+                balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+              },
+            },
+            {
+              id: "codex:acct-burn",
+              sourceId: "codex",
+              account: { label: "burn@example.com" },
+              report: {
+                status: "available",
+                planLabel: "plus",
+                windows: [
+                  { id: "five_hour", label: "5-hour", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(2), durationSeconds: 18000 },
+                  { id: "weekly", label: "Weekly", usedPct: 16, remainingPct: 84, resetsAt: isoAfterHours(150), durationSeconds: 604800 },
+                ],
+                balances: [{ id: "credits", label: "Credits", remaining: 33990, unit: "credits" }],
+              },
+            },
+          ]),
+        ) ?? [];
+
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            providers: [
+              { provider: "codex", label: "Codex", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "codex-burn", label: "Codex · burn", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+            ],
+          }),
+        },
+      };
+
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => now,
+        probeUsage: async () => {
+          probeCalls += 1;
+          if (probeDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, probeDelayMs));
+          }
+          return makeReports();
+        },
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta }),
+        probeExtendedProfiles: async () => [],
+      });
+      await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
+      await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+
+      const config = parseSmartRouterConfig({
+        routes: [
+          {
+            id: "bug",
+            name: "Bug",
+            strategy: "priority",
+            candidates: [
+              { provider: "codex-burn", model: "gpt-6.3-astra", thinkingOptionId: "max", tier: "primary" },
+              { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "max", tier: "primary" },
+            ],
+          },
+        ],
+        providerControls: {
+          "codex-burn": { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" },
+        },
+      });
+
+      // 11a: Exact M4 live regression — cache is 88s old (!isFresh && !isExpired) while codex-burn is burning credits
+      now = NOW + 88_000;
+      const source = createSmartRouterUsageSource({
+        getConfig: () => config,
+        usageCache: cache,
+        now: () => now,
+      });
+      const discovered = await source.discover({
+        kind: "session",
+        provider: "smart-router",
+        model: "bug",
+        env: {},
+      });
+      const rep = discovered[0]?.report;
+      expect(rep?.status).toBe("available");
+      if (rep && rep.status === "available") {
+        const details = rep.details ?? [];
+        const poolBurn = details.find((d) => d.id === "pool:codex-burn");
+        expect(poolBurn?.value).toContain("burning credits");
+        expect(poolBurn?.value).toContain("33,990 credits");
+
+        const prefOpenAI = details.find((d) => d.id === "preferred-native:openai");
+        expect(prefOpenAI?.value).toContain("codex-burn");
+        expect(prefOpenAI?.value).toContain("refreshing");
+        expect(prefOpenAI?.value).not.toContain("none healthy");
+        expect(prefOpenAI?.tone).toBe("warning");
+
+        const codexFast = details.find((d) => d.id === "codex-fast");
+        expect(codexFast).toBeDefined();
+        expect(codexFast?.label).toContain("burn");
+        expect(codexFast?.value).toContain("priority");
+      }
+
+      // 11b: Structural anti-contradiction — when a `healthy` slot is legitimately excluded (e.g. model incompatible),
+      // `preferred-native:openai` MUST report the real exclusion reason instead of `none healthy (slot: healthy)`.
+      const fakePaseoNoModel = {
+        providers: {
+          snapshot: async () => ({
+            providers: [
+              { provider: "codex", label: "Codex", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "codex-burn", label: "Codex · burn", available: true, enabled: true, models: [{ id: "other-model-only" }] },
+            ],
+          }),
+        },
+      };
+      await cache.getHostProviders(fakePaseoNoModel as never, { forceRefresh: true });
+      const excludedDiscovered = await source.discover({
+        kind: "session",
+        provider: "smart-router",
+        model: "bug",
+        env: {},
+      });
+      const excludedRep = excludedDiscovered[0]?.report;
+      expect(excludedRep?.status).toBe("available");
+      if (excludedRep && excludedRep.status === "available") {
+        const prefOpenAI = (excludedRep.details ?? []).find((d) => d.id === "preferred-native:openai");
+        expect(prefOpenAI?.value).toContain("none healthy");
+        expect(prefOpenAI?.value).not.toContain("codex-burn: healthy");
+        expect(prefOpenAI?.value).toContain("codex-burn: model_incompatible");
+      }
+
+      // Restore compatible catalog for 11c
+      await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
+      cache.dispose();
+
+      // 11c: Sibling route-hook bug — at 88s old, a live refresh taking 1,700ms (> legacy 1,500ms timeout)
+      // MUST still succeed cleanly for a credits-burn reroute instead of timing out and failing closed!
+      let now2 = NOW;
+      let slowDelayMs = 0;
+      const cache2 = new SmartRouterUsageCache({
+        statePath: join(dir, "state2.json"),
+        homeOverride: dir,
+        now: () => now2,
+        probeUsage: async () => {
+          if (slowDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, slowDelayMs));
+          }
+          return makeReports();
+        },
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta }),
+        probeExtendedProfiles: async () => [],
+      });
+      await cache2.getHostProviders(fakePaseo as never, { forceRefresh: true });
+      await cache2.refreshUsage(fakePaseo as never, { forceRefresh: true });
+
+      const log2 = new DecisionLogStore(join(dir, "decisions2.json"));
+      now2 = NOW + 88_000;
+      slowDelayMs = 1_700;
+      const reroutedSlow = await handleAgentCreateBefore(
+        {
+          request: {
+            workspaceId: "wks_1",
+            config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" },
+          },
+        },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache2, decisionLog: log2, now: () => now2 },
+      );
+      expect(reroutedSlow?.config.provider).toBe("codex-burn");
+      cache2.dispose();
+
+      // 11d: At 88s old, a direct call to a HEALTHY requested slot must return immediately without
+      // waiting for the slow credits-burn live refresh (zero latency tax on healthy calls).
+      let now3 = NOW;
+      let slowWaitTriggered = false;
+      const cache3 = new SmartRouterUsageCache({
+        statePath: join(dir, "state3.json"),
+        homeOverride: dir,
+        now: () => now3,
+        probeUsage: async () => {
+          if (now3 > NOW) {
+            slowWaitTriggered = true;
+            await new Promise((r) => setTimeout(r, 1_500));
+          }
+          return (
+            parseCliUsageJsonForTest(
+              JSON.stringify([
+                {
+                  id: "codex:acct-old",
+                  sourceId: "codex",
+                  account: { label: "old@example.com" },
+                  report: {
+                    status: "available",
+                    planLabel: "prolite",
+                    windows: [{ id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: isoAfterHours(80), durationSeconds: 604800 }],
+                    balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+                  },
+                },
+                {
+                  id: "codex:acct-burn",
+                  sourceId: "codex",
+                  account: { label: "burn@example.com" },
+                  report: {
+                    status: "available",
+                    planLabel: "plus",
+                    windows: [
+                      { id: "five_hour", label: "5-hour", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(2), durationSeconds: 18000 },
+                      { id: "weekly", label: "Weekly", usedPct: 16, remainingPct: 84, resetsAt: isoAfterHours(150), durationSeconds: 604800 },
+                    ],
+                    balances: [{ id: "credits", label: "Credits", remaining: 33990, unit: "credits" }],
+                  },
+                },
+              ]),
+            ) ?? []
+          );
+        },
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta }),
+        probeExtendedProfiles: async () => [],
+      });
+      await cache3.getHostProviders(fakePaseo as never, { forceRefresh: true });
+      await cache3.refreshUsage(fakePaseo as never, { forceRefresh: true });
+      now3 = NOW + 88_000;
+      const t0 = Date.now();
+      const healthyFast = await handleAgentCreateBefore(
+        {
+          request: {
+            workspaceId: "wks_1",
+            config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" },
+          },
+        },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache3, decisionLog: log2, now: () => now3 },
+      );
+      const elapsedMs = Date.now() - t0;
+      expect(healthyFast).toBeUndefined();
+      expect(elapsedMs).toBeLessThan(500);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(slowWaitTriggered).toBe(true); // background refresh kicked off without blocking caller
+      cache3.dispose();
+
+      // 11e: On `requireFresh` timeout while cache is still within STALE_TTL_MS (88s), snapshot
+      // retains non-expired reports (`isFresh: false, isExpired: false`) instead of wiping `reports: []`.
+      let now4 = NOW;
+      const cache4 = new SmartRouterUsageCache({
+        statePath: join(dir, "state4.json"),
+        homeOverride: dir,
+        now: () => now4,
+        probeUsage: async () => {
+          if (now4 > NOW) {
+            await new Promise((r) => setTimeout(r, 500));
+          }
+          return makeReports();
+        },
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta }),
+        probeExtendedProfiles: async () => [],
+      });
+      await cache4.getHostProviders(fakePaseo as never, { forceRefresh: true });
+      await cache4.refreshUsage(fakePaseo as never, { forceRefresh: true });
+      now4 = NOW + 88_000;
+      const timedOutSnap = await cache4.getUsageSnapshotForCreateHook(fakePaseo as never, {
+        requireFresh: true,
+        waitBudgetMs: 30,
+      });
+      expect(timedOutSnap.reports.length).toBeGreaterThan(0);
+      expect(timedOutSnap.isFresh).toBe(false);
+      expect(timedOutSnap.isExpired).toBe(false);
+      cache4.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("12. Cross-family review P0 #1 & P1 #2–#5: outer successfulAt forces --refresh, requested burning slot refreshes & reroutes to healthy peer, virtual route/pin & auto-resume refuse stale credits, mid-wait host disable aborts reroute", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-optb-r2-p0p1-"));
+    try {
+      const burnDir = join(dir, ".ai-accounts/codex/burn");
+      const peerDir = join(dir, ".ai-accounts/codex/peer");
+      await writeCodexAuth(join(dir, ".codex"), "acct-old", "old@example.com");
+      await writeCodexAuth(burnDir, "acct-burn", "burn@example.com");
+      await writeCodexAuth(peerDir, "acct-peer", "peer@example.com");
+
+      const meta: ProviderRuntimeMeta[] = [
+        makeCodexMeta({ id: "codex", label: "Codex", accountLabel: "old@example.com" }),
+        makeCodexMeta({ id: "codex-burn", label: "Codex · burn", isolatedHomePath: burnDir, accountLabel: "burn@example.com" }),
+        makeCodexMeta({ id: "codex-peer", label: "Codex · peer", isolatedHomePath: peerDir, accountLabel: "peer@example.com" }),
+      ];
+
+      // 12a (P0 #1): Paseo host UsageSourceRegistry returns 88s-old `successfulAt` with positive credits on
+      // non-forced read, and real `0` credits on forced `--refresh` -> hook MUST force refresh and refuse burn!
+      let now = NOW;
+      const forceFlags: boolean[] = [];
+      let peerUsedPct = 100;
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            providers: [
+              { provider: "codex", label: "Codex", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "codex-burn", label: "Codex · burn", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "codex-peer", label: "Codex · peer", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+            ],
+          }),
+        },
+      };
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => now,
+        probeUsage: async (_p, opts) => {
+          const forced = opts?.forceRefresh === true;
+          forceFlags.push(forced);
+          const sampledAt = forced ? new Date(now).toISOString() : new Date(NOW).toISOString();
+          const burnCredits = forced && now > NOW ? 0 : 231;
+          return (
+            parseCliUsageJsonForTest(
+              JSON.stringify([
+                {
+                  id: "codex:acct-old",
+                  sourceId: "codex",
+                  successfulAt: sampledAt,
+                  account: { label: "old@example.com" },
+                  report: {
+                    status: "available",
+                    planLabel: "prolite",
+                    windows: [{ id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(80), durationSeconds: 604800 }],
+                    balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+                  },
+                },
+                {
+                  id: "codex:acct-burn",
+                  sourceId: "codex",
+                  successfulAt: sampledAt,
+                  account: { label: "burn@example.com" },
+                  report: {
+                    status: "available",
+                    planLabel: "plus",
+                    windows: [{ id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(120), durationSeconds: 604800 }],
+                    balances: [{ id: "credits", label: "Credits", remaining: burnCredits, unit: "credits" }],
+                  },
+                },
+                {
+                  id: "codex:acct-peer",
+                  sourceId: "codex",
+                  successfulAt: sampledAt,
+                  account: { label: "peer@example.com" },
+                  report: {
+                    status: "available",
+                    planLabel: "plus",
+                    windows: [{ id: "weekly", label: "Weekly", usedPct: peerUsedPct, remainingPct: 100 - peerUsedPct, resetsAt: isoAfterHours(140), durationSeconds: 604800 }],
+                    balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+                  },
+                },
+              ]),
+            ) ?? []
+          );
+        },
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta }),
+        probeExtendedProfiles: async () => [],
+      });
+      await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
+      await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+      const config = parseSmartRouterConfig({
+        policy: { exhaustionBehavior: "fail_closed" },
+        routes: [
+          {
+            id: "bug",
+            name: "Bug",
+            strategy: "priority",
+            candidates: [
+              { provider: "codex-burn", model: "gpt-6.3-astra", thinkingOptionId: "max", tier: "primary" },
+            ],
+          },
+        ],
+        providerControls: {
+          "codex-burn": { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" },
+        },
+      });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+
+      now = NOW + 88_000;
+      forceFlags.length = 0;
+      const p0Blocked = await handleAgentCreateBefore(
+        { request: { workspaceId: "wks_1", config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
+      );
+      expect(p0Blocked).toBeUndefined();
+      // Must perform ONE forced refresh without launching a redundant non-forced probe first (P0 #1 + P2 #1)
+      expect(forceFlags).toEqual([true]);
+
+      // 12b (P1 #2): Requesting `codex-burn` ITSELF when 88s cache thought it had credits while `codex-peer`
+      // has normal subscription headroom -> forces refresh, sees `codex-burn` at 0 credits, and reroutes to `codex-peer`!
+      now = NOW;
+      peerUsedPct = 10;
+      await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+      now = NOW + 88_000;
+      const p1RequestedBurnRerouted = await handleAgentCreateBefore(
+        { request: { workspaceId: "wks_1", config: { provider: "codex-burn" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
+      );
+      expect(p1RequestedBurnRerouted?.config.provider).toBe("codex-peer");
+
+      // 12c (P1 #3): Virtual `smart-router/bug` refuses stale 88s credits burn when live refresh confirms 0 credits
+      now = NOW;
+      peerUsedPct = 100;
+      await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+      now = NOW + 88_000;
+      await expect(
+        handleAgentCreateBefore(
+          { request: { workspaceId: "wks_1", config: { provider: "smart-router" as never, cwd: "/tmp/proj", model: "bug" } } },
+          { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
+        ),
+      ).rejects.toThrow();
+
+      // 12d (P1 #4): Auto-resume in-route failover refuses 88s stale credits burn when cache wasn't refreshed
+      now = NOW;
+      await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+      now = NOW + 88_000;
+      const switchCalls: string[] = [];
+      const coord = new AutoResumeCoordinator(
+        { reportFailure: async () => {} } as never,
+        {
+          getConfig: () => config,
+          usageCache: cache,
+          decisionLog: log,
+          indexPath: join(dir, "ar.json"),
+          legacyIndexPath: join(dir, "ar-legacy.json"),
+          switchProvider: async (p) => {
+            switchCalls.push(p.provider);
+          },
+        },
+      );
+      const failoverRes = await coord.tryInRouteAutoFailover({
+        paseo: fakePaseo as never,
+        handle: { setMetadata: async () => {} } as never,
+        snapshot: {
+          id: "ag_1",
+          provider: "codex",
+          currentModeId: "full-access",
+          metadata: {
+            [SMART_ROUTER_ROUTE_METADATA_KEY]: {
+              routeId: "bug",
+              routeName: "Bug",
+              decidedAt: new Date(NOW).toISOString(),
+              provider: "codex",
+              model: "gpt-6.3-astra",
+              reason: "primary_order",
+              reasonSummary: "init",
+              switches: [],
+            },
+          },
+        } as never,
+        model: "gpt-6.3-astra",
+        entries: [],
+        turnId: "t1",
+        reports: cache.peekReports(),
+        waitMs: 3_600_000,
+        reasonText: "5h limit",
+        nowMs: now,
+      });
+      expect(failoverRes.switched).toBe(false);
+      expect(switchCalls).toEqual([]);
+
+      // 12e (P1 #5): Mid-wait host catalog disable committed during refresh aborts direct reroute at final barrier
+      let burnDisabledMidWait = false;
+      let now5 = NOW;
+      const fakePaseo5 = {
+        providers: {
+          snapshot: async () => ({
+            providers: [
+              { provider: "codex", label: "Codex", available: true, enabled: true, models: [{ id: "gpt-6.3-astra" }] },
+              {
+                provider: "codex-burn",
+                label: "Codex · burn",
+                available: !burnDisabledMidWait,
+                enabled: !burnDisabledMidWait,
+                models: [{ id: "gpt-6.3-astra" }],
+              },
+            ],
+          }),
+        },
+      };
+      let cache5!: SmartRouterUsageCache;
+      cache5 = new SmartRouterUsageCache({
+        statePath: join(dir, "state5.json"),
+        homeOverride: dir,
+        now: () => now5,
+        probeUsage: async () => {
+          if (now5 > NOW) {
+            burnDisabledMidWait = true;
+            await cache5.getHostProviders(fakePaseo5 as never, { forceRefresh: true });
+          }
+          return (
+            parseCliUsageJsonForTest(
+              JSON.stringify([
+                {
+                  id: "codex:acct-old",
+                  sourceId: "codex",
+                  successfulAt: new Date(now5).toISOString(),
+                  account: { label: "old@example.com" },
+                  report: {
+                    status: "available",
+                    planLabel: "prolite",
+                    windows: [{ id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(80), durationSeconds: 604800 }],
+                    balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+                  },
+                },
+                {
+                  id: "codex:acct-burn",
+                  sourceId: "codex",
+                  successfulAt: new Date(now5).toISOString(),
+                  account: { label: "burn@example.com" },
+                  report: {
+                    status: "available",
+                    planLabel: "plus",
+                    windows: [{ id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(120), durationSeconds: 604800 }],
+                    balances: [{ id: "credits", label: "Credits", remaining: 500, unit: "credits" }],
+                  },
+                },
+              ]),
+            ) ?? []
+          );
+        },
+        readDisabledProviders: async () => (burnDisabledMidWait ? new Set(["codex-burn"]) : new Set()),
+        readProviderMetaResult: async () => ({ readError: false, meta: meta.slice(0, 2) }),
+        probeExtendedProfiles: async () => [],
+      });
+      await cache5.getHostProviders(fakePaseo5 as never, { forceRefresh: true });
+      await cache5.refreshUsage(fakePaseo5 as never, { forceRefresh: true });
+      now5 = NOW + 88_000;
+      const midWaitDisabled = await handleAgentCreateBefore(
+        { request: { workspaceId: "wks_1", config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
+        { paseo: fakePaseo5 as never, getConfig: () => config, usageCache: cache5, decisionLog: log, now: () => now5 },
+      );
+      expect(midWaitDisabled).toBeUndefined();
+      cache5.dispose();
+      cache.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

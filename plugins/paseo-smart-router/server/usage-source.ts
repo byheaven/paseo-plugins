@@ -18,7 +18,7 @@ import {
 import {
   evaluateCodexFastDecision,
   evaluateSameFamilySlots,
-  filterEligibleSameFamilyTargets,
+  partitionSameFamilyTargets,
   resolveSmartRoute,
   resolveVerifiedSameFamily,
   type SameFamilySlotEvaluation,
@@ -153,7 +153,8 @@ export function createSmartRouterUsageSource(params: {
     if (usageCache.isStale()) {
       usageCache.scheduleBackgroundRefresh(200);
     }
-    const isUsageExpired = usageSnapshot.isExpired;
+    const isUsageExpired =
+      usageSnapshot.isExpired || usageCache.isStale(5 * 60_000 - 15_000);
     const hostProviders = usageCache.peekHostProviders();
     if (usageCache.isHostProvidersStale()) {
       usageCache.scheduleBackgroundHostProvidersRefresh();
@@ -286,6 +287,8 @@ export function createSmartRouterUsageSource(params: {
           nowMs,
           codexFastPrevState: prevFastOn,
           codexFastPrevStateByProvider: prevFastOnByProvider,
+          creditsBurnStale: isUsageExpired,
+          creditsBurnFreshTtlMs: 5 * 60_000,
         });
         const cleanRouteName = sanitizeSummaryText(route.name) || sanitizeSummaryId(route.id);
         if (resolved.ok) {
@@ -395,6 +398,8 @@ export function createSmartRouterUsageSource(params: {
           cooldowns,
           nowMs,
           enforceFreeBan: true,
+          creditsBurnStale: isUsageExpired,
+          creditsBurnFreshTtlMs: 5 * 60_000,
         });
 
         // Emit per-slot pool details when a family has multiple non-free slots OR a slot carries positive credits.
@@ -438,12 +443,13 @@ export function createSmartRouterUsageSource(params: {
           }
         }
 
-        const requireModelProof =
-          hostProviders.snapshotLoaded &&
-          Boolean(familyModel) &&
-          (hostProviders.catalogSource === "list_available" ||
-            hostProviders.catalog.some((c) => c.models.length > 0));
-        const healthySorted = filterEligibleSameFamilyTargets({
+        const requireModelProof = hostProviders.snapshotLoaded && Boolean(familyModel);
+        // `smart-router:host-summary` is a non-blocking read-only advisory display (actual
+        // spend authorization runs its live fresh-probe guard inside `agent.create.before`).
+        // Keep `Preferred · <Family>` and `Codex Fast` consistent with `Pool · <slot>` across
+        // the entire valid cache horizon (`!isUsageExpired`, <= 5m) rather than dropping healthy
+        // credits-burning slots at 61s into a contradictory `none healthy (slot: healthy)` state.
+        const { eligible: healthySorted, excludedReasons } = partitionSameFamilyTargets({
           evaluated,
           baseFamily: famSpec.baseFamily,
           reports,
@@ -458,7 +464,8 @@ export function createSmartRouterUsageSource(params: {
           requireModelCompatibility: requireModelProof,
           getSlotAccountIdentity,
           reportsExpired: isUsageExpired,
-          creditsBurnStale: !usageSnapshot.isFresh,
+          creditsBurnStale: isUsageExpired,
+          creditsBurnFreshTtlMs: 5 * 60_000,
         });
         const best = healthySorted[0];
         if (best) {
@@ -467,7 +474,11 @@ export function createSmartRouterUsageSource(params: {
           }
           const allowBurn = config.providerControls[best.provider]?.allowCreditsBurn === true;
           const brief = formatSlotQuotaBrief(best, allowBurn);
-          const modeNote = best.evaluation.usingCreditsBurn ? "burning credits" : "healthy";
+          const modeNote = best.evaluation.usingCreditsBurn
+            ? usageSnapshot.isFresh
+              ? "burning credits"
+              : "burning credits · refreshing"
+            : "healthy";
           const modelNote = familyModel ? ` · model ${sanitizeSummaryText(familyModel)}` : "";
           details.push({
             id: `preferred-native:${famSpec.key}`,
@@ -479,7 +490,12 @@ export function createSmartRouterUsageSource(params: {
           });
         } else if (visibleSlots.length > 0) {
           const summary = visibleSlots
-            .map((ev) => `${sanitizeSummaryId(ev.provider)}: ${ev.evaluation.status}`)
+            .map((ev) => {
+              const excl = excludedReasons.get(ev.provider);
+              const reasonText =
+                excl && excl !== "not_healthy" ? excl : ev.evaluation.status;
+              return `${sanitizeSummaryId(ev.provider)}: ${reasonText}`;
+            })
             .join(", ");
           details.push({
             id: `preferred-native:${famSpec.key}`,
@@ -611,7 +627,7 @@ export function createSmartRouterUsageSource(params: {
     providers: [SMART_ROUTER_PROVIDER_ID],
     input: summaryInputSchema,
     refresh: "automatic",
-    cacheTtlMs: 30_000,
+    cacheTtlMs: 10_000,
     async discover(scope) {
       // Return host-summary only for target/session discovery (`list_profiles`), keeping Paseo's
       // global sidebar Usage panel and `paseo usage ls` free of duplicate Smart Router rows.
