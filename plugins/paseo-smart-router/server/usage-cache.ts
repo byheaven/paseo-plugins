@@ -28,6 +28,7 @@ import {
   type NormalizedUsageWindow,
 } from "../shared/usage-types";
 import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
+import { RESERVED_PROVIDER_IDS } from "./isolated-home-guard";
 import {
   probeExtendedProfileUsages,
   readClaudeHomeIdentity,
@@ -81,6 +82,7 @@ const cliUsageEntrySchema = z.object({
     .object({
       status: z.string(),
       planLabel: z.string().nullable().optional(),
+      observedAt: z.string().nullable().optional(),
       windows: z.array(usageWindowSchema).optional(),
       balances: z.array(usageBalanceSchema).nullable().optional(),
     })
@@ -132,6 +134,7 @@ function stripInternalUsageFields(report: AttributedUsageReport): NormalizedUsag
     ...(report.hasUnknownCredits !== undefined
       ? { hasUnknownCredits: report.hasUnknownCredits }
       : {}),
+    ...(report.observedAt !== undefined ? { observedAt: report.observedAt } : {}),
     windows: report.windows,
     balances: report.balances,
   };
@@ -202,12 +205,17 @@ function parseCliUsageJson(stdout: string): AttributedUsageReport[] | null {
           entry.sourceId === "codex" || entry.sourceId === "claude"
             ? extractExplicitAccountId(entry.sourceId, entryId)
             : null;
+        const observedAt =
+          typeof entry.report?.observedAt === "string" && entry.report.observedAt.trim()
+            ? entry.report.observedAt.trim()
+            : null;
         return {
           sourceId: entry.sourceId,
           status,
           planLabel: entry.report?.planLabel?.trim() || null,
           accountLabel: entry.account?.label?.trim() || null,
           authStatus: status === "available" ? ("authenticated" as const) : ("unknown" as const),
+          ...(observedAt ? { observedAt } : {}),
           windows: normalizeWindows(entry.report?.windows),
           balances: normalizeBalances(entry.report?.balances),
           ...(entryId ? { _entryId: entryId } : {}),
@@ -262,6 +270,7 @@ export interface UsageProbeLike {
         sourceId?: string;
         status?: string;
         planLabel?: string | null;
+        observedAt?: string | null;
         windows?: Array<{
           id: string;
           label?: string;
@@ -295,13 +304,16 @@ export async function probeLiveUsageDirect(
       if (!payload || !Array.isArray(payload.providers)) return [];
       return filterOutSelf(
         payload.providers
-          .map((p) => {
+          .map((p): NormalizedUsageReport | null => {
             const sourceId = (p.sourceId ?? p.providerId ?? "").trim();
             if (!sourceId) return null;
+            const observedAt =
+              typeof p.observedAt === "string" && p.observedAt.trim() ? p.observedAt.trim() : null;
             return {
               sourceId,
               status: normalizeStatus(p.status),
               planLabel: p.planLabel?.trim() || null,
+              ...(observedAt ? { observedAt } : {}),
               windows: normalizeWindows(p.windows),
               balances: normalizeBalances(p.balances),
             };
@@ -348,6 +360,17 @@ export interface HostProvidersState {
   disabledProviders: Set<string>;
   catalog: HostProviderCatalogEntry[];
   snapshotLoaded: boolean;
+  /** Distinguish full `providers.snapshot()` (which supplies model lists) from `listAvailable` fallback. */
+  catalogSource?: "snapshot" | "list_available" | "none";
+}
+
+export interface UsageSnapshot {
+  reports: NormalizedUsageReport[];
+  fetchedAtMs: number;
+  revision: number;
+  slotAccountIds: ReadonlyMap<string, string>;
+  isFresh: boolean;
+  isExpired: boolean;
 }
 
 export function hasValidQuotaWindows(report: NormalizedUsageReport): boolean {
@@ -748,6 +771,19 @@ function dedupeUsageReports(
       options?.preferDirectProbe && list.some((r) => r._fromDirectProbe && r.status === "available")
         ? list.some((r) => r._fromDirectProbe && r.hasUnknownCredits === true)
         : list.some((r) => r.hasUnknownCredits === true);
+    // Preserve upstream `observedAt` conservatively so stale CLI reports cannot look fresher on merge.
+    let mergedObservedAt: string | null = null;
+    if (!hasDirectAvailable) {
+      let oldestMs = Number.POSITIVE_INFINITY;
+      for (const r of list) {
+        if (r.status !== "available" || !r.observedAt) continue;
+        const parsed = Date.parse(r.observedAt);
+        if (Number.isFinite(parsed) && parsed < oldestMs) {
+          oldestMs = parsed;
+          mergedObservedAt = r.observedAt;
+        }
+      }
+    }
 
     result.push({
       sourceId: base.sourceId,
@@ -761,6 +797,7 @@ function dedupeUsageReports(
           ? { billingHint: base.billingHint }
           : {}),
       ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
+      ...(mergedObservedAt ? { observedAt: mergedObservedAt } : {}),
       windows: mergedWindows,
       balances: mergedBalances,
     });
@@ -842,6 +879,7 @@ export class SmartRouterUsageCache {
   private knownCreditsProviders = new Set<string>();
   private directProbeBalances = new Map<string, DirectProbeBalanceRecord>();
   private slotAccountIds = new Map<string, string>();
+  private reportsRevision = 0;
   private stateLoaded = false;
   private stateLoadPromise: Promise<void> | null = null;
   private readonly instanceOwner = Symbol("usage-cache-owner");
@@ -926,6 +964,23 @@ export class SmartRouterUsageCache {
     return this.reports;
   }
 
+  getReportsRevision(): number {
+    return this.reportsRevision;
+  }
+
+  peekUsageSnapshot(): UsageSnapshot {
+    const now = this.nowMs();
+    const age = this.fetchedAtMs > 0 ? now - this.fetchedAtMs : Number.POSITIVE_INFINITY;
+    return {
+      reports: this.reports.slice(),
+      fetchedAtMs: this.fetchedAtMs,
+      revision: this.reportsRevision,
+      slotAccountIds: new Map(this.slotAccountIds),
+      isFresh: this.reports.length > 0 && this.fetchedAtMs > 0 && age <= FRESH_TTL_MS,
+      isExpired: this.reports.length === 0 || this.fetchedAtMs <= 0 || age > STALE_TTL_MS,
+    };
+  }
+
   peekHostProviders(): HostProvidersState {
     if (this.hostProvidersCache) return this.hostProvidersCache;
     return {
@@ -933,6 +988,7 @@ export class SmartRouterUsageCache {
       disabledProviders: new Set<string>(),
       catalog: [],
       snapshotLoaded: false,
+      catalogSource: "none",
     };
   }
 
@@ -979,13 +1035,17 @@ export class SmartRouterUsageCache {
     const disabledFamilies = this.deps?.getDisabledFamilies?.();
     for (const item of configMeta) {
       const report = reportById.get(item.id);
+      // Never let a stale cached `authenticated` usage report overwrite explicit disk `unauthenticated` (P1 #8).
+      const resolvedAuthStatus =
+        item.authStatus === "unauthenticated"
+          ? "unauthenticated"
+          : report?.authStatus && report.authStatus !== "unknown"
+            ? report.authStatus
+            : item.authStatus;
       byId.set(item.id, {
         ...item,
         accountLabel: report?.accountLabel ?? item.accountLabel ?? null,
-        authStatus:
-          report?.authStatus && report.authStatus !== "unknown"
-            ? report.authStatus
-            : item.authStatus,
+        authStatus: resolvedAuthStatus,
         familyDisabledOnHost:
           item.familyDisabledOnHost ?? isFamilyDisabled(item.baseFamily, disabledFamilies),
       });
@@ -993,6 +1053,9 @@ export class SmartRouterUsageCache {
 
     for (const cat of this.hostProvidersCache?.catalog ?? []) {
       if (cat.id === SMART_ROUTER_PROVIDER_ID || byId.has(cat.id)) continue;
+      // Only synthesize built-in providers from catalog; never guess a custom slot's baseFamily
+      // from its name prefix when config metadata is missing or unreadable (P0 #1).
+      if (!RESERVED_PROVIDER_IDS.has(cat.id)) continue;
       const report = reportById.get(cat.id);
       const baseFamily = inferBaseFamilyFromId(cat.id);
       byId.set(cat.id, {
@@ -1150,6 +1213,7 @@ export class SmartRouterUsageCache {
     this.usageEpoch += 1;
     this.providerMetaEpoch += 1;
     this.hostProvidersEpoch += 1;
+    this.reportsRevision += 1;
     this.hostProvidersCache = null;
     this.hostProvidersFetchedAtMs = 0;
     this.lastHostProvidersFingerprint = null;
@@ -1160,12 +1224,21 @@ export class SmartRouterUsageCache {
     this.lastReportsFingerprint = null;
     if (changedProviderId) {
       this.reports = this.reports.filter((r) => r.sourceId !== changedProviderId);
+      this.slotAccountIds.delete(changedProviderId);
+    } else {
+      // Global invalidation purges cached reports so a subsequent empty refresh cannot resurrect stale data (P1 #10).
+      this.reports = [];
+      this.slotAccountIds.clear();
     }
   }
 
   isStale(maxAgeMs = FRESH_TTL_MS): boolean {
     if (this.reports.length === 0 || this.fetchedAtMs <= 0) return true;
     return this.nowMs() - this.fetchedAtMs > maxAgeMs;
+  }
+
+  isExpired(): boolean {
+    return this.isStale(STALE_TTL_MS);
   }
 
   scheduleBackgroundRefresh(delayMs = 200): void {
@@ -1369,28 +1442,48 @@ export class SmartRouterUsageCache {
     }
   }
 
-  async getUsageForCreateHook(paseo: Paseo | null): Promise<NormalizedUsageReport[]> {
+  async getUsageSnapshotForCreateHook(
+    paseo: Paseo | null,
+    options?: { requireFresh?: boolean },
+  ): Promise<UsageSnapshot> {
     if (paseo) this.rememberPaseo(paseo);
     const age = this.fetchedAtMs > 0 ? this.nowMs() - this.fetchedAtMs : Number.POSITIVE_INFINITY;
     if (this.reports.length > 0 && age <= FRESH_TTL_MS) {
-      return this.reports;
+      return this.peekUsageSnapshot();
     }
-    if (this.reports.length > 0 && age <= STALE_TTL_MS) {
+    if (!options?.requireFresh && this.reports.length > 0 && age <= STALE_TTL_MS) {
+      // Capture atomic snapshot BEFORE launching background refresh so reports, fetchedAtMs, and
+      // revision always come from the exact same batch (P0 #3).
+      const snap = this.peekUsageSnapshot();
       void this.refreshUsage(paseo, { forceRefresh: false }).catch(() => {});
-      return this.reports;
+      return snap;
     }
 
-    const fallbackOnTimeout = age <= STALE_TTL_MS ? this.reports : [];
-    const pending = this.refreshUsage(paseo, { forceRefresh: false }).catch(
-      () => fallbackOnTimeout,
-    );
-    const bounded = await Promise.race([
+    const fallbackSnap: UsageSnapshot =
+      !options?.requireFresh && age <= STALE_TTL_MS
+        ? this.peekUsageSnapshot()
+        : {
+            reports: [],
+            fetchedAtMs: 0,
+            revision: this.reportsRevision,
+            slotAccountIds: new Map(this.slotAccountIds),
+            isFresh: false,
+            isExpired: true,
+          };
+    const pending = this.refreshUsage(paseo, { forceRefresh: false })
+      .then(() => this.peekUsageSnapshot())
+      .catch(() => fallbackSnap);
+    return Promise.race([
       pending,
-      new Promise<NormalizedUsageReport[]>((resolve) =>
-        setTimeout(() => resolve(fallbackOnTimeout), HOOK_WAIT_BUDGET_MS),
+      new Promise<UsageSnapshot>((resolve) =>
+        setTimeout(() => resolve(fallbackSnap), HOOK_WAIT_BUDGET_MS),
       ),
     ]);
-    return bounded;
+  }
+
+  async getUsageForCreateHook(paseo: Paseo | null): Promise<NormalizedUsageReport[]> {
+    const snap = await this.getUsageSnapshotForCreateHook(paseo);
+    return snap.reports;
   }
 
   async refreshUsage(
@@ -1629,6 +1722,7 @@ export class SmartRouterUsageCache {
         const nextFingerprint = fingerprintUsageReports(combined);
         this.reports = combined;
         this.fetchedAtMs = now;
+        this.reportsRevision += 1;
         this.lastReportsFingerprint = nextFingerprint;
         // Update persisted Codex Free/credits protection state so cold starts stay protected.
         const reportsById = new Map<string, NormalizedUsageReport[]>();
@@ -1680,9 +1774,9 @@ export class SmartRouterUsageCache {
           this.notifyListeners("usage", false);
         }
       } else {
-        // Empty combined result: purge any invalidated/mismatched slots AND enforce STALE_TTL_MS
-        // strictly so expired or pre-switch account reports can never survive an empty refresh (#8).
-        const cacheExpired = this.fetchedAtMs > 0 && now - this.fetchedAtMs > STALE_TTL_MS;
+        // Empty combined result: purge any invalidated/mismatched slots AND treat zero-timestamp
+        // (invalidated) or > STALE_TTL_MS cache as expired so old reports can never survive (P1 #10).
+        const cacheExpired = this.fetchedAtMs <= 0 || now - this.fetchedAtMs > STALE_TTL_MS;
         let nextReports = cacheExpired
           ? []
           : invalidatedSlotIds.size > 0
@@ -1690,6 +1784,7 @@ export class SmartRouterUsageCache {
             : this.reports;
         if (nextReports !== this.reports) {
           this.reports = nextReports;
+          this.reportsRevision += 1;
           if (nextReports.length === 0) {
             this.fetchedAtMs = 0;
           }
@@ -1725,11 +1820,19 @@ export class SmartRouterUsageCache {
   ): Promise<HostProvidersState> {
     if (paseo) this.paseoRef = paseo;
     const force = options?.forceRefresh === true;
+    const hasDegradedHostSnapshot =
+      !this.hostProvidersCache ||
+      this.hostProvidersCache.catalogSource !== "snapshot" ||
+      this.hostProvidersCache.availableProviders.size === 0 ||
+      this.hostProvidersCache.catalog.some(
+        (c) => c.available && !c.disabled && c.models.length === 0,
+      );
+    const effectiveHostTtl = hasDegradedHostSnapshot ? 5_000 : HOST_PROVIDERS_TTL_MS;
     if (
       !force &&
       this.hostProvidersCache &&
       this.hostProvidersFetchedAtMs > 0 &&
-      this.nowMs() - this.hostProvidersFetchedAtMs <= HOST_PROVIDERS_TTL_MS
+      this.nowMs() - this.hostProvidersFetchedAtMs <= effectiveHostTtl
     ) {
       return this.hostProvidersCache;
     }
@@ -1799,10 +1902,12 @@ export class SmartRouterUsageCache {
         disabledProviders,
         catalog,
         snapshotLoaded: false,
+        catalogSource: "none",
       });
     }
 
     let snapshotLoaded = false;
+    let catalogSource: HostProvidersState["catalogSource"] = "none";
 
     type SnapshotProviderEntry = {
       provider?: string;
@@ -1828,7 +1933,7 @@ export class SmartRouterUsageCache {
     };
 
     try {
-      const snap = (await Promise.race([
+      let snap = (await Promise.race([
         api.providers.snapshot(),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
       ])) as {
@@ -1836,13 +1941,52 @@ export class SmartRouterUsageCache {
         providers?: SnapshotProviderEntry[];
       } | null;
 
-      const list = Array.isArray(snap?.entries)
+      let list = Array.isArray(snap?.entries)
         ? snap.entries
         : Array.isArray(snap?.providers)
           ? snap.providers
           : null;
+      // On cold daemon start, `providers.snapshot()` can return `status: "loading"` entries with no
+      // models yet. Wait briefly via `providers.waitForReady` so the first snapshot captures ready
+      // providers and their full model lists instead of degrading to model-less `listAvailable`.
+      const anyEnabledStillLoading =
+        Array.isArray(list) &&
+        list.some(
+          (entry) =>
+            entry.enabled !== false &&
+            entry.status === "loading" &&
+            (entry.provider ?? entry.id) !== SMART_ROUTER_PROVIDER_ID,
+        );
+      if (
+        anyEnabledStillLoading &&
+        typeof (api.providers as { waitForReady?: unknown }).waitForReady === "function"
+      ) {
+        const waited = (await Promise.race([
+          (
+            api.providers as {
+              waitForReady: (opts?: { timeoutMs?: number }) => Promise<unknown>;
+            }
+          )
+            .waitForReady({ timeoutMs: 3_500 })
+            .catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
+        ])) as {
+          entries?: SnapshotProviderEntry[];
+          providers?: SnapshotProviderEntry[];
+        } | null;
+        const waitedList = Array.isArray(waited?.entries)
+          ? waited.entries
+          : Array.isArray(waited?.providers)
+            ? waited.providers
+            : null;
+        if (waitedList !== null) {
+          snap = waited;
+          list = waitedList;
+        }
+      }
       if (list !== null) {
         snapshotLoaded = true;
+        catalogSource = "snapshot";
       }
       for (const entry of list ?? []) {
         const id = (entry.provider ?? entry.id ?? "").trim();
@@ -1905,6 +2049,70 @@ export class SmartRouterUsageCache {
           })),
         });
       }
+
+      // Paseo's `providers.snapshot()` populates models lazily on freshly booted daemons.
+      // When `snapshot()` succeeded but an available provider's `models` array is empty, hydrate
+      // its real model catalog via `providers.listModels` (bounded) so model-compatibility checks
+      // work immediately after daemon start without guessing unknown capabilities.
+      if (
+        catalogSource === "snapshot" &&
+        typeof (api.providers as { listModels?: unknown }).listModels === "function"
+      ) {
+        const listModelsFn = api.providers.listModels.bind(api.providers);
+        const needModels = catalog.filter(
+          (entry) => entry.available && !entry.disabled && entry.models.length === 0,
+        );
+        if (needModels.length > 0) {
+          await Promise.all(
+            needModels.map(async (entry) => {
+              try {
+                const res = (await Promise.race([
+                  listModelsFn(entry.id as never),
+                  new Promise<null>((resolve) => setTimeout(() => resolve(null), 5_000)),
+                ])) as {
+                  models?: Array<{
+                    id: string;
+                    label?: string;
+                    thinkingOptions?: Array<{ id: string; label?: string }>;
+                    defaultThinkingOptionId?: string | null;
+                  }>;
+                } | null;
+                if (!res || !Array.isArray(res.models) || res.models.length === 0) return;
+                entry.models = res.models.map((m) => ({
+                  id: m.id,
+                  label: m.label?.trim() || m.id,
+                  ...(Array.isArray(m.thinkingOptions)
+                    ? {
+                        thinkingOptions: m.thinkingOptions.map((t) => ({
+                          id: t.id,
+                          label: t.label?.trim() || t.id,
+                        })),
+                      }
+                    : {}),
+                  ...(m.defaultThinkingOptionId !== undefined
+                    ? { defaultThinkingOptionId: m.defaultThinkingOptionId }
+                    : {}),
+                }));
+                if (entry.thinkingOptions.length === 0) {
+                  const seen = new Map<string, string>();
+                  for (const m of entry.models) {
+                    for (const t of m.thinkingOptions ?? []) {
+                      if (t?.id && !seen.has(t.id)) {
+                        seen.set(t.id, t.label?.trim() || t.id);
+                      }
+                    }
+                  }
+                  entry.thinkingOptions = Array.from(seen.entries()).map(([tid, label]) => ({
+                    id: tid,
+                    label,
+                  }));
+                }
+              } catch {
+              }
+            }),
+          );
+        }
+      }
     } catch {
     }
 
@@ -1924,6 +2132,7 @@ export class SmartRouterUsageCache {
         } | null;
         if (Array.isArray(res?.providers)) {
           snapshotLoaded = true;
+          catalogSource = "list_available";
         }
         for (const entry of res?.providers ?? []) {
           const id = (entry.provider ?? entry.id ?? "").trim();
@@ -1953,6 +2162,7 @@ export class SmartRouterUsageCache {
       disabledProviders,
       catalog,
       snapshotLoaded,
+      catalogSource,
     });
   }
 }

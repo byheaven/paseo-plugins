@@ -88,6 +88,7 @@ export function createSmartRouterServer(
   let settingsValid = false;
   let hasLoadedSettingsOnce = false;
   let lastTrustedDisabledFamilies: ProviderBaseFamily[] = [];
+  let lastTrustedProviderControls: SmartRouterConfig["providerControls"] = {};
   let warmupStarted = false;
   let publishedCatalogSig = "";
   let catalogRefreshInFlight = false;
@@ -231,6 +232,8 @@ export function createSmartRouterServer(
     settingsValid &&
     hasLoadedSettingsOnce &&
     currentConfig.policy.antigravitySubagentWaitGuard === true;
+  const isSettingsUsable = (): boolean =>
+    !disposed && settingsReady && settingsValid && hasLoadedSettingsOnce;
   const agyScheduleHook = new AgyScheduleHookManager(overrides?.agyScheduleHookDeps);
   const autoResume = new AutoResumeCoordinator(reporter, {
     getConfig,
@@ -333,27 +336,50 @@ export function createSmartRouterServer(
     settingsReady = state.status === "ready";
     if (state.status === "ready" && state.values) {
       const parsed = tryParseSmartRouterConfig(state.values);
-      currentConfig = parsed.config;
       settingsValid = parsed.ok;
-      hasLoadedSettingsOnce = true;
-      lastTrustedDisabledFamilies = [...currentConfig.cluster.disabledFamilies];
-      // Once persisted settings confirm `allowCreditsBurn !== true` for a revoked slot, release the guard.
-      for (const providerId of Array.from(revokedCreditsBurnProviders)) {
-        if (currentConfig.providerControls[providerId]?.allowCreditsBurn !== true) {
-          revokedCreditsBurnProviders.delete(providerId);
+      if (parsed.ok) {
+        currentConfig = parsed.config;
+        hasLoadedSettingsOnce = true;
+        lastTrustedDisabledFamilies = [...currentConfig.cluster.disabledFamilies];
+        lastTrustedProviderControls = { ...currentConfig.providerControls };
+        // Once persisted settings confirm `allowCreditsBurn !== true` for a revoked slot, release the guard.
+        for (const providerId of Array.from(revokedCreditsBurnProviders)) {
+          if (currentConfig.providerControls[providerId]?.allowCreditsBurn !== true) {
+            revokedCreditsBurnProviders.delete(providerId);
+          }
         }
+      } else {
+        // Parse failure: keep last trusted disabledFamilies & pause restrictions, never authorize credits burn (P1 #11).
+        const safeControls: SmartRouterConfig["providerControls"] = {};
+        for (const [id, ctrl] of Object.entries(lastTrustedProviderControls)) {
+          safeControls[id] = { ...ctrl, allowCreditsBurn: false };
+        }
+        currentConfig = {
+          ...DEFAULT_SMART_ROUTER_CONFIG,
+          providerControls: safeControls,
+          cluster: {
+            ...DEFAULT_SMART_ROUTER_CONFIG.cluster,
+            disabledFamilies: [...lastTrustedDisabledFamilies],
+          },
+        };
       }
     } else if (state.status === "ready") {
       currentConfig = DEFAULT_SMART_ROUTER_CONFIG;
       settingsValid = true;
       hasLoadedSettingsOnce = true;
       lastTrustedDisabledFamilies = [];
+      lastTrustedProviderControls = {};
       revokedCreditsBurnProviders.clear();
     } else {
       settingsValid = false;
-      // Preserve last trusted host disabledFamilies during transient loading/reload states (H2).
+      // Preserve last trusted host disabledFamilies and pause controls during transient loading/reload states (P1 #11).
+      const safeControls: SmartRouterConfig["providerControls"] = {};
+      for (const [id, ctrl] of Object.entries(lastTrustedProviderControls)) {
+        safeControls[id] = { ...ctrl, allowCreditsBurn: false };
+      }
       currentConfig = {
         ...DEFAULT_SMART_ROUTER_CONFIG,
+        providerControls: safeControls,
         cluster: {
           ...DEFAULT_SMART_ROUTER_CONFIG.cluster,
           disabledFamilies: [...lastTrustedDisabledFamilies],
@@ -792,6 +818,7 @@ export function createSmartRouterServer(
       decisionLog,
       cooldownStore,
       isAgySubagentWaitGuardEnabled,
+      isSettingsUsable,
     });
     const resolvedProvider = result?.config?.provider ?? payload.request.config.provider;
     if (

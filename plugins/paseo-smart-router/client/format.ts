@@ -73,6 +73,7 @@ const REASON_LABEL: Record<RouteReasonCode, string> = {
   fail_open_exhausted: "额度全满降级",
   mid_session_failover: "会话中切模",
   manual_override: "本次手动指定",
+  direct_same_family_reroute: "直连同家族切换",
 };
 
 export function reasonLabel(reason: RouteReasonCode): string {

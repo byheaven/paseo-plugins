@@ -7,9 +7,9 @@ import { resolvePluginDataDir } from "./paths";
 
 const MAX_DECISIONS = 100;
 
-const decisionsFileSchema = z.object({
+const decisionsEnvelopeSchema = z.object({
   version: z.literal(1),
-  decisions: z.array(routeDecisionEntrySchema),
+  decisions: z.array(z.unknown()),
 });
 
 export class DecisionLogStore {
@@ -27,9 +27,18 @@ export class DecisionLogStore {
       this.loadPromise = (async () => {
         try {
           const raw = await readFile(this.filePath, "utf8");
-          const parsed = decisionsFileSchema.safeParse(JSON.parse(raw));
-          if (parsed.success) {
-            this.entries = parsed.data.decisions.slice(0, MAX_DECISIONS);
+          const envelope = decisionsEnvelopeSchema.safeParse(JSON.parse(raw));
+          if (envelope.success) {
+            // Isolate individual malformed entries instead of discarding the entire log.
+            const valid: RouteDecisionEntry[] = [];
+            for (const item of envelope.data.decisions) {
+              const parsedItem = routeDecisionEntrySchema.safeParse(item);
+              if (parsedItem.success) {
+                valid.push(parsedItem.data);
+                if (valid.length >= MAX_DECISIONS) break;
+              }
+            }
+            this.entries = valid;
           }
         } catch {
           this.entries = [];
@@ -46,10 +55,20 @@ export class DecisionLogStore {
   }
 
   append(entry: Omit<RouteDecisionEntry, "id"> & { id?: string }): Promise<RouteDecisionEntry> {
-    const record: RouteDecisionEntry = {
+    const normalizedModel =
+      typeof entry.model === "string" && entry.model.trim().length > 0
+        ? entry.model.trim()
+        : "(default)";
+    const candidate: RouteDecisionEntry = {
       ...entry,
+      model: normalizedModel,
       id: entry.id ?? randomUUID().slice(0, 12),
     };
+    const validated = routeDecisionEntrySchema.safeParse(candidate);
+    if (!validated.success) {
+      return Promise.resolve(candidate);
+    }
+    const record = validated.data;
     const next = this.queue.then(async () => {
       await this.ensureLoaded();
       this.entries = [record, ...this.entries].slice(0, MAX_DECISIONS);

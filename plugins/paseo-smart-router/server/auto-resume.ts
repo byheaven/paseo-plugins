@@ -39,6 +39,7 @@ import {
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   LEGACY_DISMISSED_STOP_METADATA_KEY,
+  SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   parseLastErrorMetadata,
   parseRouteProvenance,
@@ -618,6 +619,12 @@ export class AutoResumeCoordinator {
 
     const minWaitMs = config.recovery.routeFailoverMinWaitMinutes * 60_000;
     if (params.waitMs < minWaitMs) return { switched: false };
+
+    // Enforce mutual exclusion: direct same-family rerouted sessions must NEVER enter
+    // cross-family in-route failover even if stale `smart-router.route` metadata exists (P1 #12).
+    if (params.snapshot.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]) {
+      return { switched: false };
+    }
 
     const routeMeta = parseRouteProvenance(
       params.snapshot.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY],
