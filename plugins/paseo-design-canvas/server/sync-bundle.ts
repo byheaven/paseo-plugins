@@ -574,6 +574,14 @@ export async function installBundleAtomically(
         await writeFile(filePath, file.data, { flag: "wx" });
       }
 
+      // Run beforeSwap BEFORE writing any live shared files or mutating canvas.json so snapshot checks never see our own shared writes.
+      if (opts.beforeSwap) {
+        await opts.beforeSwap();
+      }
+      if (opts.mode === "replace-existing") {
+        await store.initCanvas(storageRoot, opts.meta);
+      }
+
       for (const shared of sharedToCreate) {
         const { filePath } = await resolveInsideForCreate(
           realBase,
@@ -588,13 +596,6 @@ export async function installBundleAtomically(
         await rename(item.dest, item.backupPath);
         backedUpShared.push({ dest: item.dest, backupPath: item.backupPath });
         await writeFile(item.dest, item.data, { flag: "wx" });
-      }
-
-      if (opts.beforeSwap) {
-        await opts.beforeSwap();
-      }
-      if (opts.mode === "replace-existing") {
-        await store.initCanvas(storageRoot, opts.meta);
       }
 
       if (hadExisting) {

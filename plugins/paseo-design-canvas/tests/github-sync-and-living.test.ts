@@ -2652,4 +2652,128 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect(manualInc.status).toBe("candidate_ready");
     expect((await store.readCanvasFileStrict(storage)).livingState?.checkout?.status).toBe("candidate_ready");
   });
+
+  test("T10 (B6 & B5): candidate adding new shared systems asset installs cleanly without false local-change block, and absent origin preserves exhausted failed state", async () => {
+    const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
+    const storage = path.join(worktreeA, "design");
+    const paseoHome = path.join(tempRoot, "t10-home");
+    const cfgNoAuto: DesignCanvasConfig = {
+      ...DEFAULT_DESIGN_CANVAS_CONFIG,
+      storageMode: "workspace",
+      livingCatchupEnabled: false,
+    };
+
+    await runGit(worktreeA, ["checkout", "-b", "shared-asset-branch"]);
+    await createSampleDesign(storage, "checkout", {
+      title: "Checkout",
+      htmlBody: "Original Live A",
+      living: { watchPaths: ["src/ui/"], sourceRef: "shared-asset-branch", reflectedCommit: initialCommit },
+    });
+    // Live HTML references a not-yet-created shared systems asset.
+    await writeFile(
+      path.join(storage, "checkout", "desktop.html"),
+      '<!doctype html><html><head><link rel="stylesheet" href="../systems/brand.css"></head><body><main data-dc-id="hero">Original Live A</main></body></html>\n',
+      "utf8",
+    );
+
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'B';\n", "utf8");
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "commit B"]);
+    await runGit(worktreeA, ["push", "origin", "shared-asset-branch"]);
+    const commitB = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+
+    const startSnap = await captureDesignSnapshot(storage, "checkout");
+    const candidateDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runshared");
+    await writeFile(
+      path.join(candidateDir, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDir, "desktop.html"),
+      '<!doctype html><html><head><link rel="stylesheet" href="../systems/brand.css"></head><body><main data-dc-id="hero">Candidate With Shared CSS</main></body></html>\n',
+      "utf8",
+    );
+    await mkdir(path.join(candidateDir, ".shared", "systems"), { recursive: true });
+    await writeFile(path.join(candidateDir, ".shared", "systems", "brand.css"), ":root { --brand: #111; }\n", "utf8");
+    await writeFile(
+      path.join(candidateDir, CANDIDATE_READY_MARKER),
+      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      "utf8",
+    );
+
+    const checkoutDesignId = (await store.readManifest(storage, "checkout")).manifest!.designId!;
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          status: "candidate_ready",
+          designId: checkoutDesignId,
+          runId: "runshared",
+          targetCommit: commitB,
+          startDigest: startSnap.contentDigest,
+          candidateDir,
+          changedPaths: ["src/ui/Button.tsx"],
+          lastCheckedAt: 1000,
+          lastError: null,
+          attempts: 1,
+          backgroundAgentId: null,
+          updatedAt: Date.now(),
+        },
+      },
+    }));
+
+    const rpc = createRpcHarness(worktreeA, cfgNoAuto);
+    const applied = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
+      workspaceId: rpc.workspaceId,
+      slug: "checkout",
+      action: "apply",
+      force: false,
+    });
+    expect(applied.status).toBe("applied");
+    expect(applied.appliedCommit).toBe(commitB);
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Candidate With Shared CSS");
+    expect(await readFile(path.join(storage, "systems", "brand.css"), "utf8")).toContain("--brand: #111");
+
+    // B5: exhausted failed state stays failed (attempts preserved) when origin tracking ref is absent.
+    await runGit(worktreeA, ["checkout", "-b", "unpushed-retry-branch"]);
+    const liveManifest = (await store.readManifest(storage, "checkout")).manifest!;
+    await writeFile(
+      path.join(storage, "checkout", MANIFEST_FILE),
+      JSON.stringify({ ...liveManifest, living: { ...liveManifest.living!, sourceRef: "unpushed-retry-branch" } }, null, 2),
+      "utf8",
+    );
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          status: "failed",
+          designId: checkoutDesignId,
+          runId: null,
+          targetCommit: commitB,
+          startDigest: null,
+          candidateDir: null,
+          changedPaths: ["src/ui/Button.tsx"],
+          lastCheckedAt: 1000,
+          lastError: "Exhausted retries",
+          attempts: 2,
+          backgroundAgentId: null,
+          updatedAt: Date.now(),
+        },
+      },
+    }));
+    const checkedMissingOrigin = await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: cfgNoAuto,
+      triggerCatchup: false,
+      paseoHome,
+    });
+    expect(checkedMissingOrigin.items[0]?.status).toBe("failed");
+    expect(checkedMissingOrigin.items[0]?.targetCommit).toBe(commitB);
+    const afterMissingOrigin = await store.readCanvasFileStrict(storage);
+    expect(afterMissingOrigin.livingState?.checkout?.status).toBe("failed");
+    expect(afterMissingOrigin.livingState?.checkout?.attempts).toBe(2);
+    expect(afterMissingOrigin.livingState?.checkout?.targetCommit).toBe(commitB);
+  });
 });
