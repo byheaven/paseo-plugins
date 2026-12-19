@@ -421,7 +421,7 @@ export async function resolveInsideForCreate(
   allowedRoot: string,
   subDirs: readonly string[],
   fileName: string,
-): Promise<{ dir: string; filePath: string }> {
+): Promise<{ dir: string; filePath: string; createdDirs: string[] }> {
   if (!fileName || fileName === "." || fileName === ".." || /[\\/\0]/.test(fileName)) {
     throw new PathError(`Invalid file name: ${fileName}`);
   }
@@ -431,6 +431,7 @@ export async function resolveInsideForCreate(
   }
   const realRoot = await realpath(allowedRoot);
   let current = realRoot;
+  const createdDirs: string[] = [];
   for (const segment of subDirs) {
     if (!segment || segment === "." || segment === ".." || /[\\/\0]/.test(segment)) {
       throw new PathError(`Invalid directory segment: ${segment}`);
@@ -452,17 +453,28 @@ export async function resolveInsideForCreate(
       current = realNext;
     } catch (error) {
       if (!isMissing(error)) throw error;
-      await mkdir(next);
+      let createdByUs = false;
+      try {
+        await mkdir(next);
+        createdByUs = true;
+      } catch (mkdirErr) {
+        if ((mkdirErr as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw mkdirErr;
+        const racedInfo = await lstat(next);
+        if (racedInfo.isSymbolicLink() || !racedInfo.isDirectory()) {
+          throw new PathError(`Unsafe concurrent path at ${segment}`);
+        }
+      }
       const realNext = await realpath(next);
       if (!within(realRoot, realNext)) {
         throw new PathError(`${segment} resolves outside ${allowedRoot}`);
       }
+      if (createdByUs) createdDirs.push(realNext);
       current = realNext;
     }
   }
   const filePath = path.join(current, fileName);
   if (!within(realRoot, filePath)) throw new PathError(`${fileName} escapes ${allowedRoot}`);
-  return { dir: current, filePath };
+  return { dir: current, filePath, createdDirs };
 }
 
 export const resolveInside = resolveInsideExisting;

@@ -584,19 +584,14 @@ export async function installBundleAtomically(
       }
 
       for (const shared of sharedToCreate) {
-        let probe = realBase;
-        for (const seg of shared.segments.slice(0, -1)) {
-          probe = path.join(probe, seg);
-          const exists = await lstat(probe).then(() => true, () => false);
-          if (!exists && !createdSharedDirs.includes(probe)) {
-            createdSharedDirs.push(probe);
-          }
-        }
-        const { filePath } = await resolveInsideForCreate(
+        const { filePath, createdDirs } = await resolveInsideForCreate(
           realBase,
           shared.segments.slice(0, -1),
           shared.segments.at(-1)!,
         );
+        for (const createdDir of createdDirs) {
+          if (!createdSharedDirs.includes(createdDir)) createdSharedDirs.push(createdDir);
+        }
         await writeFile(filePath, shared.data, { flag: "wx" });
         createdSharedFiles.push(filePath);
       }

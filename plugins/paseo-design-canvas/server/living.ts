@@ -900,11 +900,11 @@ export async function installLivingCandidate(input: {
       }
       const freshState = freshRead.canvas?.livingState?.[input.slug];
       if (hasUnresolvedConflict(freshRead.canvas?.syncState?.[input.slug])) {
-        throw new CandidateSwapAbortedError({
+        return {
           status: "blocked_by_conflict",
           appliedCommit: null,
           reason: "Design has an unresolved GitHub sync conflict; resolve the sync conflict before installing.",
-        });
+        };
       }
       if (!matchesOwnedState(freshState)) {
         return {
@@ -1905,7 +1905,7 @@ export async function checkLivingDesigns(
               changedPaths: combinedChanged,
               lastCheckedAt: now(),
               lastError: nextError,
-              attempts: supersededOldCandidate ? 0 : liveState?.targetCommit === nextTarget ? (liveState.attempts ?? 0) : 0,
+              attempts: supersededOldCandidate ? 0 : liveMatchesDesign && liveState?.targetCommit === nextTarget ? (liveState.attempts ?? 0) : 0,
               backgroundAgentId: null,
               updatedAt: now(),
             },
