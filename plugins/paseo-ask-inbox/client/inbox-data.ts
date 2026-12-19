@@ -4,11 +4,11 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   ERROR_ACK_AT_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
-  cardMatchesReplyTurn,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
   isPendingCardVisible,
   isQuestionReplyDismissed,
+  isReplyOwnedByStructuredCard,
   parseMetadataTimestampMs,
   parsePendingCardsMetadata,
   type AskCardData,
@@ -159,7 +159,7 @@ type PaseoApi = ReturnType<typeof getPaseoClient>;
 type PaseoAgent = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
 
 const PAGE_LIMIT = 200;
-const MAX_PAGES = 5;
+const MAX_PAGES = 100;
 const TIMELINE_CONCURRENCY = 4;
 const TIMELINE_CACHE_LIMIT = 200;
 const TAIL_SLICE_LIMIT = 15;
@@ -280,13 +280,19 @@ export function clearOptimisticAnswered(fingerprint: string): void {
 
 function isLocallySuppressed(
   map: ReadonlyMap<string, number>,
-  fingerprint: string,
+  item: InboxItem,
   isLiveHost: boolean,
   nowMs: number,
 ): boolean {
-  const ts = map.get(fingerprint);
+  const ts = map.get(item.fingerprint);
   if (ts === undefined) return false;
   if (!isLiveHost) return true;
+  if (item.kind === "structured-question") {
+    const reopenedMs = parseMetadataTimestampMs(item.cardData.reopenedAt);
+    if (reopenedMs > 0 && reopenedMs >= ts) {
+      return false;
+    }
+  }
   return nowMs - ts <= LIVE_SETTLEMENT_GRACE_MS;
 }
 
@@ -415,6 +421,7 @@ function withSoftTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> 
 
 async function listAllAgents(client: PaseoApi) {
   const entries: Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] = [];
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await client.agents.list({
@@ -423,14 +430,17 @@ async function listAllAgents(client: PaseoApi) {
       page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
     });
     entries.push(...result.entries);
-    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
-    if (!cursor) break;
+    const nextCursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return entries;
 }
 
 async function listActiveWorkspaceMap(client: PaseoApi): Promise<Map<string, string> | null> {
   const map = new Map<string, string>();
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await client.workspaces.list({
@@ -441,8 +451,11 @@ async function listActiveWorkspaceMap(client: PaseoApi): Promise<Map<string, str
       const wsObj = ws as { id: string; title?: string | null; name?: string | null };
       map.set(wsObj.id, wsObj.title?.trim() || wsObj.name?.trim() || "");
     }
-    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
-    if (!cursor) return map;
+    const nextCursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor) return map;
+    if (seenCursors.has(nextCursor)) return null;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return null;
 }
@@ -852,22 +865,16 @@ export async function scanHostInboxFallbackSnapshot(
 
         const parsedQuestion = parseReplyQuestions(latestReply.replyText);
         if (parsedQuestion) {
-          const livePendingCards = parsePendingCardsMetadata(
-            getAgentMetadata(tail.agent as PaseoAgent | undefined),
-          );
-          const effectivePendingCards = livePendingCards.length > 0 ? livePendingCards : pendingCards;
+          const liveMeta = getAgentMetadata(tail.agent as PaseoAgent | undefined);
+          const listMeta = getAgentMetadata(agent);
           if (
-            effectivePendingCards.some((card) =>
-              cardMatchesReplyTurn(card, latestReply.turnId, latestReply.repliedAtMs),
-            )
+            isReplyOwnedByStructuredCard(liveMeta, latestReply.turnId, latestReply.repliedAtMs) ||
+            isReplyOwnedByStructuredCard(listMeta, latestReply.turnId, latestReply.repliedAtMs)
           ) {
             setBoundedCache(agentKey, { cacheKey, item: null });
             return null;
           }
-          const dismissedAtMs = readPersistedQuestionDismissedAtMs(
-            getAgentMetadata(tail.agent as PaseoAgent | undefined),
-            getAgentMetadata(agent),
-          );
+          const dismissedAtMs = readPersistedQuestionDismissedAtMs(liveMeta, listMeta);
           if (isQuestionReplyDismissed(latestReply.repliedAtMs, dismissedAtMs)) {
             setBoundedCache(agentKey, { cacheKey, item: null });
             return null;
@@ -1349,8 +1356,8 @@ export function useCrossHostInbox(): CrossHostInboxState {
     return derived.items.filter((item) => {
       const isLiveHost = derived.hostStates.get(item.serverId)?.snapshotFreshness === "live";
       if (
-        isLocallySuppressed(dismissedFingerprints, item.fingerprint, isLiveHost, nowMs) ||
-        isLocallySuppressed(optimisticHandledFingerprints, item.fingerprint, isLiveHost, nowMs)
+        isLocallySuppressed(dismissedFingerprints, item, isLiveHost, nowMs) ||
+        isLocallySuppressed(optimisticHandledFingerprints, item, isLiveHost, nowMs)
       ) {
         return false;
       }
@@ -1368,6 +1375,57 @@ export function useCrossHostInbox(): CrossHostInboxState {
       }
       return true;
     });
+  }, [derived.items, derived.hostStates, localVersion]);
+
+  useEffect(() => {
+    const nowMs = Date.now();
+    let earliestRemainingMs = Number.POSITIVE_INFINITY;
+    let pruned = false;
+    for (const item of derived.items) {
+      const isLiveHost = derived.hostStates.get(item.serverId)?.snapshotFreshness === "live";
+      if (!isLiveHost) continue;
+      for (const map of [dismissedFingerprints, optimisticHandledFingerprints]) {
+        const ts = map.get(item.fingerprint);
+        if (ts === undefined) continue;
+        const reopenedMs =
+          item.kind === "structured-question"
+            ? parseMetadataTimestampMs(item.cardData.reopenedAt)
+            : 0;
+        if ((reopenedMs > 0 && reopenedMs >= ts) || nowMs - ts > LIVE_SETTLEMENT_GRACE_MS) {
+          map.delete(item.fingerprint);
+          pruned = true;
+        } else {
+          const remaining = ts + LIVE_SETTLEMENT_GRACE_MS - nowMs;
+          if (remaining > 0 && remaining < earliestRemainingMs) {
+            earliestRemainingMs = remaining;
+          }
+        }
+      }
+      if (item.kind === "text-question") {
+        const key = agentSuppressionKey(item.serverId, item.agentId);
+        const ts = optimisticDismissedAgents.get(key);
+        if (ts !== undefined && item.askedAt <= ts) {
+          if (nowMs - ts > LIVE_SETTLEMENT_GRACE_MS) {
+            optimisticDismissedAgents.delete(key);
+            pruned = true;
+          } else {
+            const remaining = ts + LIVE_SETTLEMENT_GRACE_MS - nowMs;
+            if (remaining > 0 && remaining < earliestRemainingMs) {
+              earliestRemainingMs = remaining;
+            }
+          }
+        }
+      }
+    }
+    if (pruned) {
+      notifyLocalStore();
+      return;
+    }
+    if (!Number.isFinite(earliestRemainingMs)) return;
+    const timer = setTimeout(() => {
+      notifyLocalStore();
+    }, Math.max(20, Math.ceil(earliestRemainingMs) + 25));
+    return () => clearTimeout(timer);
   }, [derived.items, derived.hostStates, localVersion]);
 
   useEffect(() => {
@@ -2517,9 +2575,7 @@ export async function dismissInlineAskCard(params: {
   const { serverId, agentId, cardData } = params;
   assertHostOnlineForMutation(serverId);
   const cardFp = buildStructuredCardFingerprint(serverId, agentId, cardData.cardId);
-  const createdMs = parseIsoMs(cardData.createdAt);
-  const dismissedAtMs = Math.max(Date.now(), createdMs);
-  dismissInboxItem(cardFp);
+  markInboxItemAnswered(cardFp);
   try {
     const { status } = await actOnCardOnHost(serverId, {
       agentId,
@@ -2531,12 +2587,11 @@ export async function dismissInlineAskCard(params: {
       skipRemoteSync: true,
     });
     recordSettledInboxItem(serverId, cardFp);
-    recordDismissedAgentQuestions(serverId, agentId, dismissedAtMs);
     timelineScanCache.delete(agentSuppressionKey(serverId, agentId));
     refreshHostById(serverId, true);
     return status === "stale" ? "stale" : "dismissed";
   } catch (error) {
-    clearDismissedInboxItem(cardFp);
+    clearOptimisticAnswered(cardFp);
     throw error;
   }
 }
@@ -2575,11 +2630,27 @@ export async function restoreDismissedHistoryQuestion(
     if (!latestReply || !parseReplyQuestions(latestReply.replyText)) {
       return { status: "stale", message: "该对话已有新进展，无需恢复待办" };
     }
-    await handle.setMetadata({
+    const metaPatch: Record<string, MetadataJsonValue> = {
       [QUESTION_DISMISSED_AT_METADATA_KEY]: null,
-      [HISTORY_METADATA_KEY]: null,
-    });
-    void removeDismissedHistoryOnHost(entry.serverId, entry.agentId).catch(() => false);
+    };
+    const latestHistory = getAgentMetadata(tail.agent as PaseoAgent | undefined)?.[
+      HISTORY_METADATA_KEY
+    ];
+    if (
+      latestHistory &&
+      typeof latestHistory === "object" &&
+      !Array.isArray(latestHistory) &&
+      (latestHistory as Record<string, unknown>).kind === "text-question" &&
+      (latestHistory as Record<string, unknown>).action === "dismissed"
+    ) {
+      metaPatch[HISTORY_METADATA_KEY] = null;
+    }
+    await handle.setMetadata(metaPatch);
+    void removeDismissedHistoryOnHost(entry.serverId, entry.agentId, {
+      entryId: entry.id,
+      kind: "text-question",
+      ...(entry.replyAtIso ? { replyAtIso: entry.replyAtIso } : {}),
+    }).catch(() => false);
     clearAgentQuestionClientState(entry.serverId, entry.agentId);
     refreshHostById(entry.serverId, true);
     return { status: "restored" };

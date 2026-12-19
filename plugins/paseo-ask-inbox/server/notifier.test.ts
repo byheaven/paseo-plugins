@@ -24,12 +24,30 @@ interface MockAgentRecord {
 
 function createNotifierHarness(selfServerId: string, records: MockAgentRecord[]) {
   const agents = new Map(records.map((record) => [record.id, record]));
-  const notifications: Array<{ title: string; body: string; key: string }> = [];
+  const notifications: Array<{
+    title: string;
+    body: string;
+    key: string;
+    open?: Record<string, unknown>;
+    data?: Record<string, unknown>;
+  }> = [];
 
   const server = {
     notifications: {
-      async send(payload: { title: string; body: string; key: string }) {
-        notifications.push({ title: payload.title, body: payload.body, key: payload.key });
+      async send(payload: {
+        title: string;
+        body: string;
+        key: string;
+        open?: Record<string, unknown>;
+        data?: Record<string, unknown>;
+      }) {
+        notifications.push({
+          title: payload.title,
+          body: payload.body,
+          key: payload.key,
+          ...(payload.open ? { open: payload.open } : {}),
+          ...(payload.data ? { data: payload.data } : {}),
+        });
       },
     },
   };
@@ -377,7 +395,7 @@ test("AskNotifier.onTurnCompleted skips duplicate notification for a pending car
   const { notifier, notifications } = createNotifierHarness("host", []);
   const agent = {
     id: "agent-multi-turn-notify",
-    title: "AMIO",
+    title: "Worker Bot",
     provider: "better-paseo-antigravity",
     labels: {},
     metadata: {
@@ -423,6 +441,27 @@ test("AskNotifier.onTurnCompleted skips duplicate notification for a pending car
       }),
     },
   } as never;
+
+  // Structured card push notification carries cardId for exact multi-card deep linking.
+  await notifier.onStructuredCardPosted(agent, {
+    cardId: "card-turn-1",
+    createdAt: "2026-12-19T06:00:00.000Z",
+    originTurnId: "turn-1",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "旧问题？",
+        options: [{ letter: "A", label: "是", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    status: "pending",
+  });
+  assert.equal(notifications.length, 1);
+  assert.equal((notifications[0]?.data as { cardId?: string })?.cardId, "card-turn-1");
+  notifications.length = 0;
 
   // Same originTurnId as pending card: already notified via onStructuredCardPosted, so skip duplicate.
   await notifier.onTurnCompleted(agent, "turn-1", paseo);

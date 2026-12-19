@@ -75,7 +75,17 @@ interface HostRpcBundle {
   fetchInboxSnapshot: (refresh?: boolean) => Promise<HostInboxSnapshot>;
   fetchHistoryLedger: () => Promise<HostHistorySnapshot>;
   appendHistoryRecord: (record: HistoryLedgerRecord) => Promise<{ ok: boolean }>;
-  removeDismissedHistory: (agentId: string, cardId?: string) => Promise<{ ok: boolean; removed: number }>;
+  removeDismissedHistory: (
+    agentId: string,
+    target?:
+      | string
+      | {
+          readonly cardId?: string;
+          readonly entryId?: string;
+          readonly kind?: "structured-question" | "native-question" | "text-question" | "report";
+          readonly replyAtIso?: string;
+        },
+  ) => Promise<{ ok: boolean; removed: number }>;
   getComposer: (agentId: string) => ReturnType<PluginClientContext["composers"]>[number] | undefined;
   focusAgent: (agentId: string) => Promise<boolean>;
   reconnectSubscriptions: () => void;
@@ -374,8 +384,16 @@ export function connectInboxHostRpc(
     fetchInboxSnapshot: (refresh = false) => client.rpc(inboxSnapshotRpc, { refresh }),
     fetchHistoryLedger: () => client.rpc(historyListRpc, {}),
     appendHistoryRecord: (record) => client.rpc(historyAppendRpc, { record }),
-    removeDismissedHistory: (agentId, cardId) =>
-      client.rpc(historyRemoveDismissedRpc, { agentId, ...(cardId ? { cardId } : {}) }),
+    removeDismissedHistory: (agentId, target) => {
+      const selector = typeof target === "string" ? { cardId: target } : target;
+      return client.rpc(historyRemoveDismissedRpc, {
+        agentId,
+        ...(selector?.cardId ? { cardId: selector.cardId } : {}),
+        ...(selector?.entryId ? { entryId: selector.entryId } : {}),
+        ...(selector?.kind ? { kind: selector.kind } : {}),
+        ...(selector?.replyAtIso ? { replyAtIso: selector.replyAtIso } : {}),
+      });
+    },
     getComposer: (agentId) =>
       typeof client.composers === "function" ? client.composers({ agentId })[0] : undefined,
     focusAgent: async (agentId) => {
@@ -814,14 +832,21 @@ export async function appendHistoryOnHost(
 export async function removeDismissedHistoryOnHost(
   serverId: string,
   agentId: string,
-  cardId?: string,
+  target?:
+    | string
+    | {
+        readonly cardId?: string;
+        readonly entryId?: string;
+        readonly kind?: "structured-question" | "native-question" | "text-question" | "report";
+        readonly replyAtIso?: string;
+      },
   connectWaitMs = SCHEDULE_CONNECT_WAIT_MS,
 ): Promise<boolean> {
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
   if (waited.status !== "ready") return false;
   try {
     const result = await withBoundedTimeout(
-      waited.bundle.removeDismissedHistory(agentId, cardId),
+      waited.bundle.removeDismissedHistory(agentId, target),
       4_000,
       "HOST_HISTORY_REMOVE_TIMEOUT",
     );

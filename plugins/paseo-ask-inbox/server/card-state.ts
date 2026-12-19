@@ -7,14 +7,22 @@ import {
   LAST_ERROR_METADATA_KEY,
   MAX_DISMISSED_CARDS,
   MAX_PENDING_CARDS,
+  MAX_STRUCTURED_CARD_TURNS,
   PENDING_CARD_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
-  QUESTION_DISMISSED_AT_METADATA_KEY,
+  PENDING_CARDS_SYNC_METADATA_KEY,
+  STRUCTURED_CARD_TURNS_METADATA_KEY,
   askCardDataSchema,
   formatCardAnswerWithAnchor,
+  normalizeAskCardOriginTurnId,
   parseLastErrorMetadata,
+  parseMetadataTimestampMs,
+  parseStructuredCardTurnsMetadata,
+  reconcileDismissedCardsWithLegacyMirror,
+  reconcilePendingCardsWithLegacyMirror,
   sortPendingCardsChronologically,
   type AskCardData,
+  type StructuredCardTurnRecord,
 } from "../shared/ask-card";
 import {
   historyQuestionAnswerSchema,
@@ -34,7 +42,11 @@ import {
   isCompactionTurn,
   isCompactionTurnId,
 } from "../shared/compaction";
-import { findExplicitCardAnswer, firstHumanReply } from "../shared/human-reply";
+import {
+  findExplicitCardAnswer,
+  findExplicitCardAnswers,
+  firstHumanReply,
+} from "../shared/human-reply";
 import { parseReplyQuestions, summarizeQuestionTitle } from "../shared/question-parser";
 import { extractPriorUnreadReport, parseReportBlocks, summarizeReport } from "../shared/report-blocks";
 import type { actOnAskCardRpc, resolveAskCardRpc, settleReportRpc } from "../shared/rpc";
@@ -100,40 +112,84 @@ async function refreshAgent(handle: AgentHandle): Promise<Agent> {
   return snapshot.agent;
 }
 
+function parsePersistedCard(raw: unknown): PendingCard | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = registrationSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  return normalizeAskCardOriginTurnId(parsed.data, raw);
+}
+
 function storedPendingCards(agent: Pick<Agent, "metadata">): PendingCard[] {
-  const meta = agent.metadata;
-  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return [];
-  const rawList = meta[PENDING_CARDS_METADATA_KEY];
-  if (Array.isArray(rawList)) {
-    const byId = new Map<string, PendingCard>();
-    for (const raw of rawList) {
-      const parsed = registrationSchema.safeParse(raw);
-      if (!parsed.success) continue;
-      byId.set(parsed.data.cardId, parsed.data);
-    }
-    return sortPendingCardsChronologically([...byId.values()]);
-  }
-  const legacy = registrationSchema.safeParse(meta[PENDING_CARD_METADATA_KEY]);
-  return legacy.success ? [legacy.data] : [];
+  return reconcilePendingCardsWithLegacyMirror(agent.metadata, parsePersistedCard);
 }
 
 function storedDismissedCards(agent: Pick<Agent, "metadata">): PendingCard[] {
+  return reconcileDismissedCardsWithLegacyMirror(agent.metadata, parsePersistedCard);
+}
+
+function hasRawPendingCardMetadata(agent: Pick<Agent, "metadata">): boolean {
   const meta = agent.metadata;
-  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return [];
-  const rawList = meta[DISMISSED_CARDS_METADATA_KEY];
-  if (Array.isArray(rawList)) {
-    const seen = new Set<string>();
-    const list: PendingCard[] = [];
-    for (const raw of rawList) {
-      const parsed = registrationSchema.safeParse(raw);
-      if (!parsed.success || seen.has(parsed.data.cardId)) continue;
-      seen.add(parsed.data.cardId);
-      list.push(parsed.data);
-    }
-    return list;
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+  return Boolean(meta[PENDING_CARDS_METADATA_KEY] || meta[PENDING_CARD_METADATA_KEY]);
+}
+
+function pendingMetadataNeedsHeal(
+  agent: Pick<Agent, "metadata">,
+  live: readonly PendingCard[],
+): boolean {
+  const meta = agent.metadata;
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+  const rawList = meta[PENDING_CARDS_METADATA_KEY];
+  const rawLegacy = meta[PENDING_CARD_METADATA_KEY];
+  if (!Array.isArray(rawList)) {
+    const legacy = parsePersistedCard(rawLegacy);
+    return Boolean(legacy && legacy.status !== "pending");
   }
-  const legacy = registrationSchema.safeParse(meta[DISMISSED_CARD_METADATA_KEY]);
-  return legacy.success ? [legacy.data] : [];
+  if (rawList.length !== live.length) return true;
+  const rawSync = meta[PENDING_CARDS_SYNC_METADATA_KEY];
+  const hasSync = Boolean(rawSync && typeof rawSync === "object" && !Array.isArray(rawSync));
+  if (!hasSync) return false;
+  const expectedMirrorId = live.length > 0 ? live[live.length - 1]!.cardId : null;
+  const legacyCard = parsePersistedCard(rawLegacy);
+  if (expectedMirrorId === null) {
+    return rawLegacy !== null && rawLegacy !== undefined;
+  }
+  return !legacyCard || legacyCard.cardId !== expectedMirrorId || legacyCard.status !== "pending";
+}
+
+function mergeStructuredCardTurns(
+  existingMeta: Readonly<Record<string, unknown>> | null | undefined,
+  cards: readonly Pick<PendingCard, "cardId" | "createdAt" | "originTurnId" | "origin">[],
+): StructuredCardTurnRecord[] {
+  const existing = parseStructuredCardTurnsMetadata(existingMeta);
+  const byKey = new Map<string, StructuredCardTurnRecord>();
+  const keyOf = (entry: StructuredCardTurnRecord) =>
+    entry.cardId ? `card:${entry.cardId}` : `turn:${entry.turnId ?? ""}:${entry.createdAt}`;
+  for (const entry of existing) {
+    byKey.set(keyOf(entry), entry);
+  }
+  for (const card of cards) {
+    const turnId = card.origin?.turnId ?? card.originTurnId ?? null;
+    const prev = byKey.get(`card:${card.cardId}`);
+    byKey.set(`card:${card.cardId}`, {
+      cardId: card.cardId,
+      turnId: turnId ?? prev?.turnId ?? null,
+      createdAt: card.createdAt,
+    });
+  }
+  return [...byKey.values()].slice(-MAX_STRUCTURED_CARD_TURNS);
+}
+
+function buildStructuredCardTurnsPatch(
+  existingMeta: Readonly<Record<string, unknown>> | null | undefined,
+  cards: readonly Pick<PendingCard, "cardId" | "createdAt" | "originTurnId" | "origin">[],
+): Record<string, MetadataJsonValue> {
+  if (cards.length === 0) return {};
+  const merged = mergeStructuredCardTurns(existingMeta, cards);
+  if (merged.length === 0) return {};
+  return {
+    [STRUCTURED_CARD_TURNS_METADATA_KEY]: merged as unknown as MetadataJsonValue,
+  };
 }
 
 function buildPendingCardsPatch(cards: readonly PendingCard[]): Record<string, MetadataJsonValue> {
@@ -141,6 +197,7 @@ function buildPendingCardsPatch(cards: readonly PendingCard[]): Record<string, M
     return {
       [PENDING_CARDS_METADATA_KEY]: null,
       [PENDING_CARD_METADATA_KEY]: null,
+      [PENDING_CARDS_SYNC_METADATA_KEY]: null,
     };
   }
   const ordered = sortPendingCardsChronologically(cards);
@@ -148,6 +205,7 @@ function buildPendingCardsPatch(cards: readonly PendingCard[]): Record<string, M
   return {
     [PENDING_CARDS_METADATA_KEY]: ordered as unknown as MetadataJsonValue,
     [PENDING_CARD_METADATA_KEY]: mirror as unknown as MetadataJsonValue,
+    [PENDING_CARDS_SYNC_METADATA_KEY]: { mirrorCardId: mirror.cardId },
   };
 }
 
@@ -171,27 +229,18 @@ function stripCardAnchorPrefix(text: string): string {
   return match ? match[1]!.trim() : trimmed;
 }
 
-async function latestAssistantTimestampMs(handle: AgentHandle): Promise<number> {
-  try {
-    const page = await handle.timeline.refetch({
-      direction: "tail",
-      projection: "projected",
-      limit: 20,
-    });
-    if (!page || page.error || !Array.isArray(page.entries)) return 0;
-    let maxMs = 0;
-    for (const row of page.entries) {
-      if (row.item.type !== "assistant_message") continue;
-      const ts = Date.parse(row.timestamp);
-      if (Number.isFinite(ts) && ts > maxMs) maxMs = ts;
-    }
-    return maxMs;
-  } catch {
-    return 0;
+async function hasLaterConversationActivity(
+  handle: AgentHandle,
+  agent: Agent,
+  card: PendingCard,
+): Promise<boolean> {
+  const cardOriginTurnId = card.origin?.turnId ?? card.originTurnId ?? null;
+  if (agent.activeTurn?.turnId && cardOriginTurnId && agent.activeTurn.turnId !== cardOriginTurnId) {
+    return true;
   }
-}
-
-async function hasLaterAssistantTurn(handle: AgentHandle, card: PendingCard): Promise<boolean> {
+  if ((agent.status === "running" || agent.status === "initializing") && !card.awaitingTurnEnd) {
+    return true;
+  }
   try {
     const page = await handle.timeline.refetch({
       direction: "tail",
@@ -200,12 +249,10 @@ async function hasLaterAssistantTurn(handle: AgentHandle, card: PendingCard): Pr
     });
     if (!page || page.error || !Array.isArray(page.entries)) return false;
     const compactionTurns = collectCompactionTurnIds(page.entries);
-    const cardOriginTurnId = card.origin?.turnId ?? card.originTurnId ?? null;
     const cardCreatedMs = Date.parse(card.createdAt);
     const cursorSeq = card.origin?.cursor?.seq;
     const cursorEpoch = card.origin?.cursor?.epoch;
 
-    let sawLaterNonCardUser = false;
     for (const row of page.entries) {
       if (row.turnId && compactionTurns.has(row.turnId)) continue;
       const rowMs = Date.parse(row.timestamp);
@@ -216,7 +263,7 @@ async function hasLaterAssistantTurn(handle: AgentHandle, card: PendingCard): Pr
       if (!isAfterCursor) continue;
       if (row.item.type === "user_message") {
         const msgId = row.item.clientMessageId ?? row.item.messageId;
-        if (msgId !== sendId(card)) sawLaterNonCardUser = true;
+        if (msgId !== sendId(card)) return true;
         continue;
       }
       if (row.item.type !== "assistant_message") continue;
@@ -224,9 +271,6 @@ async function hasLaterAssistantTurn(handle: AgentHandle, card: PendingCard): Pr
         continue;
       }
       if (cardOriginTurnId && row.turnId && row.turnId !== cardOriginTurnId) {
-        return true;
-      }
-      if (sawLaterNonCardUser) {
         return true;
       }
     }
@@ -237,10 +281,14 @@ async function hasLaterAssistantTurn(handle: AgentHandle, card: PendingCard): Pr
 }
 
 async function currentPendingCards(handle: AgentHandle, agent: Agent): Promise<PendingCard[]> {
-  const stored = storedPendingCards(agent);
-  const live = stored.filter((card) => card.status === "pending");
-  if (live.length !== stored.length) {
-    await handle.setMetadata(buildPendingCardsPatch(live));
+  const live = storedPendingCards(agent);
+  if (pendingMetadataNeedsHeal(agent, live)) {
+    const dismissed = storedDismissedCards(agent);
+    await handle.setMetadata({
+      ...buildPendingCardsPatch(live),
+      ...buildDismissedCardsPatch(dismissed),
+      ...buildStructuredCardTurnsPatch(agent.metadata, [...live, ...dismissed]),
+    });
   }
   return live;
 }
@@ -264,6 +312,71 @@ function firstUserReply(
   });
 }
 
+async function readQueueItemsMap(
+  handle: AgentHandle,
+): Promise<Map<string, { readonly id: string; readonly text?: string }>> {
+  const result = new Map<string, { readonly id: string; readonly text?: string }>();
+  const queueApi = (
+    handle as AgentHandle & {
+      queue?: { list?: () => Promise<{ items?: ReadonlyArray<{ id?: string; text?: string }> }> };
+    }
+  ).queue;
+  if (typeof queueApi?.list !== "function") return result;
+  try {
+    const state = await queueApi.list();
+    for (const item of state?.items ?? []) {
+      if (typeof item?.id === "string" && item.id) {
+        result.set(item.id, { id: item.id, text: item.text });
+      }
+    }
+  } catch {
+    // Hosts without queue listing fall back to timeline-only detection.
+  }
+  return result;
+}
+
+async function findExplicitCardSubmissions(
+  handle: AgentHandle,
+  cards: readonly Pick<PendingCard, "cardId" | "createdAt" | "origin" | "submission">[],
+  options: { readonly swallowErrors?: boolean } = {},
+): Promise<Map<string, { readonly source: "timeline" | "queue"; readonly text: string }>> {
+  const matches = new Map<string, { readonly source: "timeline" | "queue"; readonly text: string }>();
+  if (cards.length === 0) return matches;
+
+  const queueItems = await readQueueItemsMap(handle);
+  const needTimeline: Pick<PendingCard, "cardId" | "createdAt" | "origin" | "submission">[] = [];
+  for (const card of cards) {
+    const queued = queueItems.get(sendId(card));
+    if (queued) {
+      matches.set(card.cardId, { source: "queue", text: queued.text || card.submission || "" });
+    } else {
+      needTimeline.push(card);
+    }
+  }
+  if (needTimeline.length === 0) return matches;
+
+  try {
+    const timelineMatches = await findExplicitCardAnswers(
+      handle.timeline,
+      needTimeline.map((card) => ({
+        cardId: card.cardId,
+        createdAt: card.createdAt,
+        cursor: card.origin?.cursor,
+      })),
+    );
+    for (const [cardId, reply] of timelineMatches.entries()) {
+      matches.set(cardId, { source: "timeline", text: reply.text });
+    }
+  } catch (error) {
+    if (!options.swallowErrors) throw error;
+    console.warn(
+      "Ask Inbox skipped timeline submission recovery after read error:",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+  return matches;
+}
+
 async function findExplicitCardSubmission(
   handle: AgentHandle,
   card: Pick<PendingCard, "cardId" | "createdAt" | "origin" | "submission">,
@@ -276,22 +389,10 @@ async function findExplicitCardSubmission(
   if (inTimeline) {
     return { source: "timeline", text: inTimeline.text };
   }
-  const queueApi = (
-    handle as AgentHandle & {
-      queue?: { list?: () => Promise<{ items?: ReadonlyArray<{ id?: string; text?: string }> }> };
-    }
-  ).queue;
-  if (typeof queueApi?.list === "function") {
-    try {
-      const state = await queueApi.list();
-      const targetId = sendId(card);
-      const queued = state?.items?.find((item) => item?.id === targetId);
-      if (queued) {
-        return { source: "queue", text: queued.text || card.submission || "" };
-      }
-    } catch {
-      // Hosts without queue listing fall back to timeline-only detection.
-    }
+  const queueItems = await readQueueItemsMap(handle);
+  const queued = queueItems.get(sendId(card));
+  if (queued) {
+    return { source: "queue", text: queued.text || card.submission || "" };
   }
   return undefined;
 }
@@ -402,6 +503,7 @@ async function settleCard(
   );
   const patch: Record<string, MetadataJsonValue> = {
     ...buildPendingCardsPatch(remaining),
+    ...buildStructuredCardTurnsPatch(agent.metadata, [card, ...remaining]),
   };
   let recordedLedger: HistoryLedgerRecord | null = null;
 
@@ -443,16 +545,6 @@ async function settleCard(
       buildDismissedCardsPatch([{ ...reopenable, status: "pending" }, ...existingDismissed]),
     );
     patch[HISTORY_METADATA_KEY] = built.metadataRecord;
-    if (remaining.length === 0) {
-      const latestReplyMs = await latestAssistantTimestampMs(handle);
-      const createdMs = Date.parse(card.createdAt);
-      const dismissedAtMs = Math.max(
-        Date.now(),
-        Number.isFinite(createdMs) ? createdMs : 0,
-        latestReplyMs,
-      );
-      patch[QUESTION_DISMISSED_AT_METADATA_KEY] = new Date(dismissedAtMs).toISOString();
-    }
   } else if (existingDismissed.length !== storedDismissedCards(agent).length) {
     Object.assign(patch, buildDismissedCardsPatch(existingDismissed));
   }
@@ -521,8 +613,11 @@ async function reconcilePendingCardsList(
   let cards = await currentPendingCards(handle, agent);
   if (cards.length === 0) return cards;
 
+  // Step 1: Best-effort single-pass batched recovery for already-sent card answers.
+  // A transient timeline read error on one older page must never block turn release or new cards.
+  const submissions = await findExplicitCardSubmissions(handle, cards, { swallowErrors: true });
   for (const card of [...cards]) {
-    const submitted = await findExplicitCardSubmission(handle, card);
+    const submitted = submissions.get(card.cardId);
     if (!submitted) continue;
     const displayText = card.submissionDisplayText ?? stripCardAnchorPrefix(submitted.text);
     cards = await settleCard(handle, agent, cards, card, "answered", {
@@ -532,22 +627,49 @@ async function reconcilePendingCardsList(
     });
   }
 
+  // Step 2: Independently release `awaitingTurnEnd` (and mark legacy running cards on restore).
   if (options.releaseAwaiting && cards.length > 0) {
+    const liveActiveTurnId = agent.activeTurn?.turnId ?? null;
     const releaseParams = {
       agentIsIdle: idle(agent),
-      liveActiveTurnId: agent.activeTurn?.turnId ?? null,
+      liveActiveTurnId,
       eventTurnId: options.eventTurnId,
       finished: options.finished,
     };
-    let releasedAny = false;
+    let mutated = false;
     const nextCards = cards.map((card) => {
-      if (!shouldReleaseAwaitingTurnEnd(card, releaseParams)) return card;
-      releasedAny = true;
-      const { awaitingTurnEnd: _cleared, ...rest } = card;
-      return rest;
+      if (shouldReleaseAwaitingTurnEnd(card, releaseParams)) {
+        mutated = true;
+        const { awaitingTurnEnd: _cleared, ...rest } = card;
+        const resolvedOriginTurnId =
+          rest.origin?.turnId ?? rest.originTurnId ?? (options.finished ? options.eventTurnId : null);
+        if (resolvedOriginTurnId && !rest.originTurnId) {
+          return {
+            ...rest,
+            originTurnId: resolvedOriginTurnId,
+            ...(rest.origin ? { origin: { ...rest.origin, turnId: resolvedOriginTurnId } } : {}),
+          };
+        }
+        return rest;
+      }
+      // Upgraded legacy card whose own origin turn is currently still streaming: withhold until turn end.
+      const cardOriginTurnId = card.origin?.turnId ?? card.originTurnId ?? null;
+      if (
+        !card.awaitingTurnEnd &&
+        !releaseParams.agentIsIdle &&
+        liveActiveTurnId !== null &&
+        cardOriginTurnId === liveActiveTurnId
+      ) {
+        mutated = true;
+        return { ...card, awaitingTurnEnd: true };
+      }
+      return card;
     });
-    if (releasedAny) {
-      await handle.setMetadata(buildPendingCardsPatch(nextCards));
+    if (mutated) {
+      await handle.setMetadata({
+        ...buildPendingCardsPatch(nextCards),
+        ...buildStructuredCardTurnsPatch(agent.metadata, nextCards),
+      });
       cards = nextCards;
     }
   }
@@ -601,7 +723,10 @@ export function registerAskCard(
       ...(inActiveTurn ? { awaitingTurnEnd: true } : {}),
     };
     const nextCards = [...withoutSameId, nextCard];
-    await handle.setMetadata(buildPendingCardsPatch(nextCards));
+    await handle.setMetadata({
+      ...buildPendingCardsPatch(nextCards),
+      ...buildStructuredCardTurnsPatch(page.agent.metadata, nextCards),
+    });
   });
 }
 
@@ -971,12 +1096,20 @@ export function reconcileTurn(
       await handle.setMetadata({ [LAST_ERROR_METADATA_KEY]: null });
       callbacks?.onErrorCleared?.(agent.id);
     }
-    await reconcilePendingCardsList(handle, agent, {
-      eventTurnId: turnId,
-      finished,
-      releaseAwaiting: true,
-      callbacks,
-    });
+    try {
+      await reconcilePendingCardsList(handle, agent, {
+        eventTurnId: turnId,
+        finished,
+        releaseAwaiting: true,
+        callbacks,
+      });
+    } catch (error) {
+      console.warn(
+        "Ask Inbox card turn reconciliation failed:",
+        agent.id,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
     await reconcileReportOnTurn(handle, agent, callbacks);
   });
 }
@@ -1013,7 +1146,7 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
       page: { limit: 200, cursor },
     });
     for (const { agent: snapshot } of result.entries) {
-      const hasStoredCard = storedPendingCards(snapshot).length > 0;
+      const hasStoredCard = hasRawPendingCardMetadata(snapshot);
       const hasStoredError = Boolean(
         parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]),
       );
@@ -1079,47 +1212,93 @@ export function clearPendingCardsOnArchive(
   paseo: Paseo,
   agentId: string,
   callbacks?: CardStateCallbacks,
-): Promise<void> {
+  options?: {
+    readonly archivedAt?: string | null;
+    readonly workspaceId?: string | null;
+  },
+): Promise<boolean> {
   return serialize(agentId, async () => {
     const handle = paseo.agents.ref(agentId);
-    const snapshot = await handle.refresh().catch(() => null);
+    const snapshot = await handle.refresh();
     const agent = snapshot?.agent;
-    const meta = agent?.metadata;
-    const hadAny =
-      !meta ||
-      Boolean(
-        meta[PENDING_CARDS_METADATA_KEY] ||
-          meta[PENDING_CARD_METADATA_KEY] ||
-          meta[DISMISSED_CARDS_METADATA_KEY] ||
-          meta[DISMISSED_CARD_METADATA_KEY],
-      );
-    if (!hadAny) return;
-    const clearedPending = agent ? storedPendingCards(agent) : [];
-    await handle
-      .setMetadata({
-        [PENDING_CARDS_METADATA_KEY]: null,
-        [PENDING_CARD_METADATA_KEY]: null,
-        [DISMISSED_CARDS_METADATA_KEY]: null,
-        [DISMISSED_CARD_METADATA_KEY]: null,
-      })
-      .catch(() => {});
+    if (!agent) return false;
+
+    let archiveCutoffIso: string | null = agent.archivedAt ?? null;
+    if (!archiveCutoffIso) {
+      if (!options?.workspaceId) {
+        // Delayed archive event arrived after the agent was unarchived: never wipe live cards.
+        return false;
+      }
+      const ws = await paseo.workspaces
+        ?.ref(options.workspaceId)
+        .refresh()
+        .catch(() => undefined);
+      const workspaceStillArchived = ws === null || Boolean(ws && ws.archivingAt);
+      if (!workspaceStillArchived) {
+        return false;
+      }
+      archiveCutoffIso = options.archivedAt ?? null;
+    }
+
+    const meta = agent.metadata;
+    const hadAny = Boolean(
+      meta?.[PENDING_CARDS_METADATA_KEY] ||
+        meta?.[PENDING_CARD_METADATA_KEY] ||
+        meta?.[DISMISSED_CARDS_METADATA_KEY] ||
+        meta?.[DISMISSED_CARD_METADATA_KEY],
+    );
+    if (!hadAny) return true;
+
+    const archiveCutoffMs = parseMetadataTimestampMs(archiveCutoffIso ?? options?.archivedAt);
+    const pendingBefore = storedPendingCards(agent);
+    const dismissedBefore = storedDismissedCards(agent);
+    const isCoveredByArchive = (card: PendingCard) => {
+      if (archiveCutoffMs <= 0) return true;
+      const createdMs = parseMetadataTimestampMs(card.createdAt);
+      return createdMs <= 0 || createdMs <= archiveCutoffMs;
+    };
+
+    const clearedPending = pendingBefore.filter(isCoveredByArchive);
+    const remainingPending = pendingBefore.filter((card) => !isCoveredByArchive(card));
+    const clearedDismissed = dismissedBefore.filter(isCoveredByArchive);
+    const remainingDismissed = dismissedBefore.filter((card) => !isCoveredByArchive(card));
+
+    if (
+      clearedPending.length === 0 &&
+      clearedDismissed.length === 0 &&
+      pendingBefore.length + dismissedBefore.length > 0
+    ) {
+      return false;
+    }
+
+    await handle.setMetadata({
+      ...buildPendingCardsPatch(remainingPending),
+      ...buildDismissedCardsPatch(remainingDismissed),
+      ...buildStructuredCardTurnsPatch(meta, [...clearedPending, ...clearedDismissed]),
+    });
+
     for (const card of clearedPending) {
       callbacks?.onCardSettled?.(agentId, card.cardId, "dismissed");
     }
+    return true;
   });
 }
+
+const MAX_ARCHIVE_SCAN_PAGES = 100;
 
 export async function clearPendingCardsForWorkspaceOnArchive(
   paseo: Paseo,
   workspaceId: string,
   callbacks?: CardStateCallbacks,
+  options?: { readonly archivedAt?: string | null },
 ): Promise<void> {
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
-  for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
+  for (let pageIndex = 0; pageIndex < MAX_ARCHIVE_SCAN_PAGES; pageIndex += 1) {
     const result = await paseo.agents
       .list({
         includeBackground: true,
-        filter: { includeArchived: true },
+        filter: { includeArchived: true, workspaceId },
         page: { limit: 200, ...(cursor ? { cursor } : {}) },
       })
       .catch(() => null);
@@ -1133,11 +1312,16 @@ export async function clearPendingCardsForWorkspaceOnArchive(
         meta?.[DISMISSED_CARDS_METADATA_KEY] ||
         meta?.[DISMISSED_CARD_METADATA_KEY]
       ) {
-        await clearPendingCardsOnArchive(paseo, agent.id, callbacks).catch(() => {});
+        await clearPendingCardsOnArchive(paseo, agent.id, callbacks, {
+          archivedAt: agent.archivedAt ?? options?.archivedAt ?? null,
+          workspaceId,
+        }).catch(() => {});
       }
     }
-    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
-    if (!cursor) break;
+    const nextCursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
 }
 
@@ -1155,10 +1339,13 @@ export function actOnAskCard(
     if (input.action === "reopen") {
       const dismissedList = storedDismissedCards(agent);
       if (dismissedList.length === 0) return { status: "stale" as const };
+      const hasMultiCardDismissedSchema = Array.isArray(
+        agent.metadata?.[DISMISSED_CARDS_METADATA_KEY],
+      );
       let dismissed: PendingCard | undefined;
       if (input.cardId) {
         dismissed = dismissedList.find((candidate) => candidate.cardId === input.cardId);
-      } else if (dismissedList.length === 1) {
+      } else if (!hasMultiCardDismissedSchema && dismissedList.length === 1) {
         dismissed = dismissedList[0];
       } else {
         return { status: "stale" as const };
@@ -1179,15 +1366,17 @@ export function actOnAskCard(
         );
       }
       const { awaitingTurnEnd: _cleared, ...reopenBase } = dismissed;
-      const restored: PendingCard = { ...reopenBase, status: "pending" };
+      const restored: PendingCard = {
+        ...reopenBase,
+        status: "pending",
+        reopenedAt: new Date().toISOString(),
+      };
       const nextCards = sortPendingCardsChronologically([...withoutSameId, restored]);
       const patch: Record<string, MetadataJsonValue> = {
         ...buildPendingCardsPatch(nextCards),
         ...buildDismissedCardsPatch(remainingDismissed),
+        ...buildStructuredCardTurnsPatch(agent.metadata, nextCards),
       };
-      if (remainingDismissed.length === 0) {
-        patch[QUESTION_DISMISSED_AT_METADATA_KEY] = null;
-      }
       const latestHistory = agent.metadata?.[HISTORY_METADATA_KEY];
       if (
         latestHistory &&
@@ -1232,7 +1421,8 @@ export function actOnAskCard(
         throw new Error("已有另一份回复等待确认，请刷新");
       }
     }
-    const needsAnchor = cards.length > 1 || (await hasLaterAssistantTurn(handle, card));
+    const needsAnchor =
+      cards.length > 1 || (await hasLaterConversationActivity(handle, agent, card));
     const outgoingText = card.submission ?? formatCardAnswerWithAnchor(card, answer, needsAnchor);
     let workingCards = cards;
     if (!card.submission) {

@@ -9,15 +9,21 @@ export const PENDING_CARD_METADATA_KEY = "ask-inbox.pendingCard";
 
 export const PENDING_CARDS_METADATA_KEY = "ask-inbox.pendingCards";
 
+export const PENDING_CARDS_SYNC_METADATA_KEY = "ask-inbox.pendingCardsSync";
+
 export const QUESTION_DISMISSED_AT_METADATA_KEY = "ask-inbox.questionDismissedAt";
 
 export const DISMISSED_CARD_METADATA_KEY = "ask-inbox.dismissedCard";
 
 export const DISMISSED_CARDS_METADATA_KEY = "ask-inbox.dismissedCards";
 
+export const STRUCTURED_CARD_TURNS_METADATA_KEY = "ask-inbox.structuredCardTurns";
+
 export const MAX_PENDING_CARDS = 50;
 
 export const MAX_DISMISSED_CARDS = 20;
+
+export const MAX_STRUCTURED_CARD_TURNS = 30;
 
 export const LAST_ERROR_METADATA_KEY = "ask-inbox.lastError";
 
@@ -53,6 +59,7 @@ export const askCardDataSchema = z.object({
   reason: z.enum(["replacement", "relocated"]).optional(),
   originTurnId: z.string().nullable().optional(),
   awaitingTurnEnd: z.boolean().optional(),
+  reopenedAt: z.string().max(64).optional(),
 });
 
 export type AskCardData = z.output<typeof askCardDataSchema>;
@@ -149,11 +156,42 @@ export function isQuestionReplyDismissed(replyAtMs: number, dismissedAtRaw: unkn
   return dismissedAtMs > 0 && replyAtMs > 0 && replyAtMs <= dismissedAtMs;
 }
 
-export function parsePendingCardMetadata(raw: unknown): AskCardData | null {
+function extractLegacyOriginTurnId(raw: unknown): string | null | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const origin = (raw as Record<string, unknown>).origin;
+  if (!origin || typeof origin !== "object" || Array.isArray(origin)) return undefined;
+  const turnId = (origin as Record<string, unknown>).turnId;
+  return typeof turnId === "string" && turnId.trim() ? turnId.trim() : null;
+}
+
+export function normalizeAskCardOriginTurnId<
+  T extends { readonly originTurnId?: string | null; readonly origin?: { readonly turnId?: string | null } },
+>(card: T, raw?: unknown): T {
+  const existing = typeof card.originTurnId === "string" && card.originTurnId.trim()
+    ? card.originTurnId.trim()
+    : null;
+  if (existing) return card;
+  const fromTypedOrigin =
+    typeof card.origin?.turnId === "string" && card.origin.turnId.trim()
+      ? card.origin.turnId.trim()
+      : null;
+  const fromRaw = fromTypedOrigin ?? extractLegacyOriginTurnId(raw);
+  if (fromRaw) {
+    return { ...card, originTurnId: fromRaw };
+  }
+  return card;
+}
+
+function parseAnyCardMetadata(raw: unknown): AskCardData | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const parsed = askCardDataSchema.safeParse(raw);
   if (!parsed.success) return null;
-  return parsed.data.status === "pending" ? parsed.data : null;
+  return normalizeAskCardOriginTurnId(parsed.data, raw);
+}
+
+export function parsePendingCardMetadata(raw: unknown): AskCardData | null {
+  const card = parseAnyCardMetadata(raw);
+  return card && card.status === "pending" ? card : null;
 }
 
 export function sortPendingCardsChronologically<T extends { readonly createdAt: string }>(
@@ -168,27 +206,272 @@ export function sortPendingCardsChronologically<T extends { readonly createdAt: 
     .map((entry) => entry.card);
 }
 
+function readRawCardIdentity(raw: unknown): {
+  readonly cardId: string;
+  readonly status: string | null;
+} | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const cardId = typeof obj.cardId === "string" && obj.cardId.trim() ? obj.cardId.trim() : "";
+  if (!cardId) return null;
+  const status = typeof obj.status === "string" ? obj.status : null;
+  return { cardId, status };
+}
+
+function readLegacySettledMirrorAction(
+  metadata: Readonly<Record<string, unknown>>,
+  expectedMirrorId: string,
+): "answered" | "dismissed" | null {
+  const rawDismissed = readRawCardIdentity(metadata[DISMISSED_CARD_METADATA_KEY]);
+  if (rawDismissed?.cardId === expectedMirrorId) return "dismissed";
+  const rawHistory = metadata["ask-inbox.history"];
+  if (rawHistory && typeof rawHistory === "object" && !Array.isArray(rawHistory)) {
+    const obj = rawHistory as Record<string, unknown>;
+    if (obj.cardId === expectedMirrorId) {
+      if (obj.action === "dismissed") return "dismissed";
+      if (obj.action === "answered") return "answered";
+    }
+  }
+  return null;
+}
+
+function readPendingCardsSyncMirrorId(
+  metadata: Readonly<Record<string, unknown>>,
+): { readonly present: boolean; readonly mirrorCardId: string | null } {
+  const raw = metadata[PENDING_CARDS_SYNC_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { present: false, mirrorCardId: null };
+  }
+  const mirrorCardId = (raw as Record<string, unknown>).mirrorCardId;
+  if (typeof mirrorCardId === "string" && mirrorCardId.trim()) {
+    return { present: true, mirrorCardId: mirrorCardId.trim() };
+  }
+  if (mirrorCardId === null) {
+    return { present: true, mirrorCardId: null };
+  }
+  return { present: false, mirrorCardId: null };
+}
+
 /**
- * Parses all pending structured cards from agent metadata.
- * `ask-inbox.pendingCards` is authoritative when present; legacy `ask-inbox.pendingCard`
- * is read only when the array key is absent so cleared cards never resurrect across upgrades.
+ * Reconciles `ask-inbox.pendingCards` with legacy single-slot `ask-inbox.pendingCard` writes so
+ * downgrading to an older host (which updates only `pendingCard`/`dismissedCard`/`history`) and
+ * upgrading back neither resurrects explicitly settled cards nor drops cards created while downgraded.
+ */
+export function reconcilePendingCardsWithLegacyMirror<
+  T extends {
+    readonly cardId: string;
+    readonly createdAt: string;
+    readonly status: AskCardData["status"];
+  },
+>(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  parseCard: (raw: unknown) => T | null,
+): T[] {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return [];
+  const rawList = metadata[PENDING_CARDS_METADATA_KEY];
+  const rawLegacy = metadata[PENDING_CARD_METADATA_KEY];
+  if (!Array.isArray(rawList)) {
+    const legacy = parseCard(rawLegacy);
+    return legacy && legacy.status === "pending" ? [legacy] : [];
+  }
+
+  const byId = new Map<string, T>();
+  for (const raw of rawList) {
+    const card = parseCard(raw);
+    if (!card || card.status !== "pending") continue;
+    byId.set(card.cardId, card);
+  }
+  let ordered = sortPendingCardsChronologically([...byId.values()]);
+  const sync = readPendingCardsSyncMirrorId(metadata);
+  const expectedMirrorId = sync.present
+    ? sync.mirrorCardId
+    : (ordered.length > 0 ? ordered[ordered.length - 1]!.cardId : null);
+  const legacyId = readRawCardIdentity(rawLegacy);
+  const legacyCard = parseCard(rawLegacy);
+
+  if (!legacyId) {
+    // Only treat an absent legacy mirror as an old-host settlement when `pendingCardsSync`
+    // proves the mirror was previously written by a multi-card host.
+    if (sync.present && expectedMirrorId !== null) {
+      ordered = ordered.filter((card) => card.cardId !== expectedMirrorId);
+    }
+    return ordered;
+  }
+
+  if (expectedMirrorId !== null && legacyId.cardId === expectedMirrorId) {
+    if (legacyId.status !== "pending") {
+      return ordered.filter((card) => card.cardId !== expectedMirrorId);
+    }
+    return ordered;
+  }
+
+  // Without `pendingCardsSync`, an older stale `pendingCard` alongside a newer `pendingCards`
+  // array is treated as unmigrated legacy residue rather than a downgrade write.
+  if (!sync.present) {
+    return ordered;
+  }
+
+  // Legacy mirror diverges from `expectedMirrorId` (older host wrote a different card while downgraded).
+  if (expectedMirrorId !== null) {
+    const mirrorSettled = readLegacySettledMirrorAction(metadata, expectedMirrorId);
+    if (mirrorSettled !== null) {
+      ordered = ordered.filter((card) => card.cardId !== expectedMirrorId);
+    }
+  }
+  if (
+    legacyCard &&
+    legacyCard.status === "pending" &&
+    !ordered.some((card) => card.cardId === legacyCard.cardId)
+  ) {
+    ordered = sortPendingCardsChronologically([...ordered, legacyCard]);
+  }
+  return ordered;
+}
+
+export function reconcileDismissedCardsWithLegacyMirror<
+  T extends {
+    readonly cardId: string;
+    readonly createdAt: string;
+    readonly status: AskCardData["status"];
+  },
+>(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  parseCard: (raw: unknown) => T | null,
+  activePendingCardIds?: ReadonlySet<string>,
+): T[] {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return [];
+  const pendingIds =
+    activePendingCardIds ??
+    new Set(reconcilePendingCardsWithLegacyMirror(metadata, parseCard).map((card) => card.cardId));
+
+  const seen = new Set<string>();
+  const result: T[] = [];
+  const prepend = (card: T | null) => {
+    if (!card || seen.has(card.cardId) || pendingIds.has(card.cardId)) return;
+    seen.add(card.cardId);
+    result.unshift(card);
+  };
+  const append = (card: T | null) => {
+    if (!card || seen.has(card.cardId) || pendingIds.has(card.cardId)) return;
+    seen.add(card.cardId);
+    result.push(card);
+  };
+
+  const rawList = metadata[DISMISSED_CARDS_METADATA_KEY];
+  if (Array.isArray(rawList)) {
+    for (const raw of rawList) {
+      append(parseCard(raw));
+    }
+  }
+
+  const legacyDismissed = parseCard(metadata[DISMISSED_CARD_METADATA_KEY]);
+  if (legacyDismissed && !seen.has(legacyDismissed.cardId) && !pendingIds.has(legacyDismissed.cardId)) {
+    prepend(legacyDismissed);
+  }
+
+  // If an older host dismissed the mirrored pending card and then posted a new card (clearing
+  // `dismissedCard`), recover the dismissed card from the untouched `pendingCards` array + history.
+  const rawPendingList = metadata[PENDING_CARDS_METADATA_KEY];
+  if (Array.isArray(rawPendingList)) {
+    const parsedRawPending: T[] = [];
+    for (const raw of rawPendingList) {
+      const card = parseCard(raw);
+      if (card) parsedRawPending.push(card);
+    }
+    const sortedRaw = sortPendingCardsChronologically(parsedRawPending);
+    const expectedMirror = sortedRaw[sortedRaw.length - 1];
+    if (expectedMirror && !pendingIds.has(expectedMirror.cardId) && !seen.has(expectedMirror.cardId)) {
+      const legacyPendingId = readRawCardIdentity(metadata[PENDING_CARD_METADATA_KEY]);
+      const mirrorDismissed =
+        (legacyPendingId?.cardId === expectedMirror.cardId &&
+          legacyPendingId.status === "dismissed") ||
+        readLegacySettledMirrorAction(metadata, expectedMirror.cardId) === "dismissed";
+      if (mirrorDismissed) {
+        prepend({ ...expectedMirror, status: "pending" });
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Parses all pending structured cards from agent metadata, reconciling any legacy
+ * single-card writes performed while downgraded.
  */
 export function parsePendingCardsMetadata(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): AskCardData[] {
+  return reconcilePendingCardsWithLegacyMirror(metadata, parseAnyCardMetadata);
+}
+
+export function parseDismissedCardsMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): AskCardData[] {
+  return reconcileDismissedCardsWithLegacyMirror(metadata, parseAnyCardMetadata);
+}
+
+export interface StructuredCardTurnRecord {
+  readonly cardId?: string;
+  readonly turnId: string | null;
+  readonly createdAt: string;
+}
+
+export function parseStructuredCardTurnsMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): StructuredCardTurnRecord[] {
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return [];
-  const rawList = metadata[PENDING_CARDS_METADATA_KEY];
-  if (Array.isArray(rawList)) {
-    const byId = new Map<string, AskCardData>();
-    for (const raw of rawList) {
-      const card = parsePendingCardMetadata(raw);
-      if (!card) continue;
-      byId.set(card.cardId, card);
-    }
-    return sortPendingCardsChronologically([...byId.values()]);
+  const rawList = metadata[STRUCTURED_CARD_TURNS_METADATA_KEY];
+  if (!Array.isArray(rawList)) return [];
+  const records: StructuredCardTurnRecord[] = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, unknown>;
+    const createdAt = typeof obj.createdAt === "string" && obj.createdAt.trim() ? obj.createdAt.trim() : "";
+    const turnId = typeof obj.turnId === "string" && obj.turnId.trim() ? obj.turnId.trim() : null;
+    const cardId = typeof obj.cardId === "string" && obj.cardId.trim() ? obj.cardId.trim() : undefined;
+    if (!createdAt && !turnId) continue;
+    records.push({ ...(cardId ? { cardId } : {}), turnId, createdAt });
   }
-  const legacy = parsePendingCardMetadata(metadata[PENDING_CARD_METADATA_KEY]);
-  return legacy ? [legacy] : [];
+  return records;
+}
+
+export function isReplyOwnedByStructuredCard(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  replyTurnId: string | null | undefined,
+  replyAtMs: number,
+): boolean {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return false;
+  if (
+    parsePendingCardsMetadata(metadata).some((card) =>
+      cardMatchesReplyTurn(card, replyTurnId, replyAtMs),
+    )
+  ) {
+    return true;
+  }
+  if (
+    parseDismissedCardsMetadata(metadata).some((card) =>
+      cardMatchesReplyTurn(card, replyTurnId, replyAtMs),
+    )
+  ) {
+    return true;
+  }
+  const legacyCard = parseAnyCardMetadata(metadata[PENDING_CARD_METADATA_KEY]);
+  if (legacyCard && cardMatchesReplyTurn(legacyCard, replyTurnId, replyAtMs)) {
+    return true;
+  }
+  if (
+    parseStructuredCardTurnsMetadata(metadata).some((entry) =>
+      cardMatchesReplyTurn(
+        { createdAt: entry.createdAt, originTurnId: entry.turnId },
+        replyTurnId,
+        replyAtMs,
+      ),
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**

@@ -4,11 +4,11 @@ import { dirname, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   QUESTION_DISMISSED_AT_METADATA_KEY,
-  cardMatchesReplyTurn,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
   isPendingCardVisible,
   isQuestionReplyDismissed,
+  isReplyOwnedByStructuredCard,
   parseMetadataTimestampMs,
   parsePendingCardsMetadata,
   type AskCardData,
@@ -98,7 +98,7 @@ export interface InboxIndexerOptions {
 }
 
 const PAGE_LIMIT = 200;
-const MAX_PAGES = 5;
+const MAX_PAGES = 100;
 const TIMELINE_CONCURRENCY = 8;
 const ACTIVITY_RETRY_MS = 5 * 60_000;
 const TAIL_LIMIT = 15;
@@ -207,6 +207,7 @@ async function runWithConcurrency<T, R>(
 
 async function listAllAgents(paseo: ServerPaseo) {
   const entries: Awaited<ReturnType<ServerPaseo["agents"]["list"]>>["entries"] = [];
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await paseo.agents.list({
@@ -215,14 +216,17 @@ async function listAllAgents(paseo: ServerPaseo) {
       page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
     });
     entries.push(...result.entries);
-    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
-    if (!cursor) break;
+    const nextCursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return entries;
 }
 
 async function listActiveWorkspaceMap(paseo: ServerPaseo): Promise<Map<string, string> | null> {
   const map = new Map<string, string>();
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await paseo.workspaces.list({
@@ -233,8 +237,11 @@ async function listActiveWorkspaceMap(paseo: ServerPaseo): Promise<Map<string, s
       const wsObj = ws as { id: string; title?: string | null; name?: string | null };
       map.set(wsObj.id, wsObj.title?.trim() || wsObj.name?.trim() || "");
     }
-    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
-    if (!cursor) return map;
+    const nextCursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor) return map;
+    if (seenCursors.has(nextCursor)) return null;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return null;
 }
@@ -1185,21 +1192,15 @@ export class InboxIndexer {
 
       const parsedQuestion = parseReplyQuestions(latestReply.replyText);
       if (parsedQuestion) {
-        const livePendingCards = parsePendingCardsMetadata(
-          getAgentMetadata(page.agent as ListedAgent | undefined),
-        );
-        const effectivePendingCards = livePendingCards.length > 0 ? livePendingCards : pendingCards;
+        const liveMeta = getAgentMetadata(page.agent as ListedAgent | undefined);
+        const listMeta = getAgentMetadata(agent);
         if (
-          effectivePendingCards.some((card) =>
-            cardMatchesReplyTurn(card, latestReply.turnId, latestReply.repliedAtMs),
-          )
+          isReplyOwnedByStructuredCard(liveMeta, latestReply.turnId, latestReply.repliedAtMs) ||
+          isReplyOwnedByStructuredCard(listMeta, latestReply.turnId, latestReply.repliedAtMs)
         ) {
           return { cacheable: true, item: null };
         }
-        const dismissedAtMs = readPersistedQuestionDismissedAtMs(
-          getAgentMetadata(page.agent as ListedAgent | undefined),
-          getAgentMetadata(agent),
-        );
+        const dismissedAtMs = readPersistedQuestionDismissedAtMs(liveMeta, listMeta);
         if (isQuestionReplyDismissed(latestReply.repliedAtMs, dismissedAtMs)) {
           return { cacheable: true, item: null };
         }

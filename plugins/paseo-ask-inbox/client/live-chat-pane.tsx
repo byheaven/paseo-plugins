@@ -47,6 +47,7 @@ export interface LiveChatPaneProps {
   composerMode?: "none" | "all";
   placeholder?: string;
   preferredCardId?: string | null;
+  onSelectCard?: (cardId: string) => void;
   headerActions?: ReactNode;
   onOpenAgent: () => void;
 }
@@ -56,12 +57,14 @@ function AnnotatedAgentChat({
   serverId,
   agentId,
   preferredCardId,
+  onSelectCard,
   theme,
   children,
 }: {
   serverId: string;
   agentId: string;
   preferredCardId?: string | null;
+  onSelectCard?: (cardId: string) => void;
   theme: PluginTheme;
   children: ReactNode;
 }) {
@@ -82,8 +85,8 @@ function AnnotatedAgentChat({
   const connect = useCallback((next: EmbeddedChatConnection | null) => setConnection(next), []);
   const focusComposer = useCallback(() => focusEmbeddedComposerInPane(paneRef.current), []);
   const slot = useMemo<EmbeddedChatSlot>(
-    () => ({ pinsBar, connect, focusComposer, preferredCardId }),
-    [connect, focusComposer, pinsBar, preferredCardId],
+    () => ({ pinsBar, connect, focusComposer, preferredCardId, onSelectCard }),
+    [connect, focusComposer, onSelectCard, pinsBar, preferredCardId],
   );
 
   return (
@@ -115,6 +118,7 @@ export function LiveChatPane({
   composerMode = "none",
   placeholder = "直接追问或回复原对话…",
   preferredCardId,
+  onSelectCard,
   headerActions,
   onOpenAgent,
 }: LiveChatPaneProps) {
@@ -206,6 +210,7 @@ export function LiveChatPane({
           serverId={serverId}
           agentId={agentId}
           preferredCardId={preferredCardId}
+          onSelectCard={onSelectCard}
           theme={theme}
         >
           <HostAgentChat

@@ -110,6 +110,36 @@ describe("ServerHistoryStore", () => {
         "agent-1:card-2:answered",
         "agent-1:card-1:answered",
       ]);
+
+      // Removing a dismissed text-question by entryId/kind never deletes a newer dismissed card.
+      await store2.append(
+        makeRecord({
+          id: "agent-1:text:dismissed:1",
+          kind: "text-question",
+          cardId: undefined,
+          action: "dismissed",
+          replyAtIso: "2026-12-14T10:05:00.000Z",
+          handledAtMs: nowMs - 3_000,
+        }),
+      );
+      await store2.append(
+        makeRecord({
+          id: "agent-1:card-a:dismissed",
+          kind: "structured-question",
+          cardId: "card-a",
+          action: "dismissed",
+          handledAtMs: nowMs - 1_000,
+        }),
+      );
+      const removedText = await store2.removeDismissed("agent-1", {
+        entryId: "agent-1:text:dismissed:1",
+        kind: "text-question",
+        replyAtIso: "2026-12-14T10:05:00.000Z",
+      });
+      expect(removedText.removed).toBe(1);
+      const afterTextReopen = await store2.getSnapshot();
+      expect(afterTextReopen.entries.map((e) => e.id)).toContain("agent-1:card-a:dismissed");
+      expect(afterTextReopen.entries.map((e) => e.id)).not.toContain("agent-1:text:dismissed:1");
       store2.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });

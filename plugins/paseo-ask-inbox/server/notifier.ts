@@ -2,10 +2,10 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   LAST_ERROR_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
-  cardMatchesReplyTurn,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
   isQuestionReplyDismissed,
+  isReplyOwnedByStructuredCard,
   parseLastErrorMetadata,
   parsePendingCardsMetadata,
   type AskCardData,
@@ -131,9 +131,9 @@ export class AskNotifier {
       open: {
         type: "screen",
         screenId: ASK_INBOX_SCREEN_ID,
-        params: { agentId: agent.id },
+        params: { agentId: agent.id, cardId: card.cardId },
       },
-      data: { agentId: agent.id },
+      data: { agentId: agent.id, cardId: card.cardId },
     });
   }
 
@@ -178,7 +178,7 @@ export class AskNotifier {
       }
     }
     if (!replyText.trim()) return;
-    if (pendingCards.some((card) => cardMatchesReplyTurn(card, turnId, replyAtMs))) {
+    if (isReplyOwnedByStructuredCard(agentMeta, turnId, replyAtMs)) {
       return;
     }
 

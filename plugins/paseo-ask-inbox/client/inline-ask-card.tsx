@@ -8,8 +8,10 @@ import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  DISMISSED_CARD_METADATA_KEY,
   PENDING_CARD_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
+  PENDING_CARDS_SYNC_METADATA_KEY,
   formatCardAnchorLabel,
   isPendingCardVisible,
   parsePendingCardsMetadata,
@@ -19,7 +21,7 @@ import {
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { formatAnswerText } from "../shared/question-parser";
-import type { InboxAnswerDraft } from "../shared/types";
+import { HISTORY_METADATA_KEY, type InboxAnswerDraft } from "../shared/types";
 import { useEmbeddedChatSlot } from "./embedded-chat-slot";
 import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
@@ -36,6 +38,10 @@ export function registerChatFooterAskCardActive(): () => void {
   };
 }
 
+function cardInstanceKey(card: Pick<AskCardData, "cardId" | "createdAt" | "reopenedAt">): string {
+  return `${card.cardId}:${card.reopenedAt ?? card.createdAt}`;
+}
+
 export function ChatFooterAskCard({
   agentId,
   theme,
@@ -44,10 +50,15 @@ export function ChatFooterAskCard({
 }: PluginChatFooterItemProps) {
   const slot = useEmbeddedChatSlot();
   const preferredCardId = slot?.preferredCardId ?? null;
+  const embeddedOnSelectCard = slot?.onSelectCard;
+  const isControlledByInbox = typeof embeddedOnSelectCard === "function";
   const snapshot = useAgent(agentId, (entry) => ({
     status: entry.status,
     pendingCardsRaw: entry.metadata?.[PENDING_CARDS_METADATA_KEY] ?? null,
     pendingCardRaw: entry.metadata?.[PENDING_CARD_METADATA_KEY] ?? null,
+    pendingCardsSyncRaw: entry.metadata?.[PENDING_CARDS_SYNC_METADATA_KEY] ?? null,
+    dismissedCardRaw: entry.metadata?.[DISMISSED_CARD_METADATA_KEY] ?? null,
+    historyRaw: entry.metadata?.[HISTORY_METADATA_KEY] ?? null,
   }));
 
   const pendingCards = useMemo(
@@ -56,6 +67,9 @@ export function ChatFooterAskCard({
         ? parsePendingCardsMetadata({
             [PENDING_CARDS_METADATA_KEY]: snapshot.pendingCardsRaw,
             [PENDING_CARD_METADATA_KEY]: snapshot.pendingCardRaw,
+            [PENDING_CARDS_SYNC_METADATA_KEY]: snapshot.pendingCardsSyncRaw,
+            [DISMISSED_CARD_METADATA_KEY]: snapshot.dismissedCardRaw,
+            [HISTORY_METADATA_KEY]: snapshot.historyRaw,
           })
         : [],
     [snapshot],
@@ -69,48 +83,60 @@ export function ChatFooterAskCard({
     [pendingCards, snapshot],
   );
 
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(preferredCardId);
-  const [locallySettledIds, setLocallySettledIds] = useState<readonly string[]>([]);
-  const lastPreferredRef = useRef<string | null>(preferredCardId);
+  const [localSelectedCardId, setLocalSelectedCardId] = useState<string | null>(preferredCardId);
+  const [locallySettledKeys, setLocallySettledKeys] = useState<readonly string[]>([]);
+  const visibleInstanceKeysRef = useRef<Set<string>>(new Set());
+  visibleInstanceKeysRef.current = new Set(visibleCards.map(cardInstanceKey));
 
   useEffect(() => {
-    if (preferredCardId !== lastPreferredRef.current) {
-      lastPreferredRef.current = preferredCardId;
-      if (preferredCardId) setSelectedCardId(preferredCardId);
-    }
-  }, [preferredCardId]);
-
-  useEffect(() => {
-    setLocallySettledIds((prev) => {
+    setLocallySettledKeys((prev) => {
       if (prev.length === 0) return prev;
-      const visibleIdSet = new Set(visibleCards.map((card) => card.cardId));
-      const next = prev.filter((id) => visibleIdSet.has(id));
+      const liveKeys = new Set(visibleCards.map(cardInstanceKey));
+      const next = prev.filter((key) => liveKeys.has(key));
       return next.length === prev.length ? prev : next;
     });
   }, [visibleCards]);
 
   const activeVisibleCards = useMemo(() => {
-    if (locallySettledIds.length === 0) return visibleCards;
-    const settled = new Set(locallySettledIds);
-    return visibleCards.filter((card) => !settled.has(card.cardId));
-  }, [locallySettledIds, visibleCards]);
+    if (locallySettledKeys.length === 0) return visibleCards;
+    const settled = new Set(locallySettledKeys);
+    return visibleCards.filter((card) => !settled.has(cardInstanceKey(card)));
+  }, [locallySettledKeys, visibleCards]);
 
   const activeCard = useMemo(
-    () => selectFooterActiveCard(activeVisibleCards, selectedCardId, null),
-    [activeVisibleCards, selectedCardId],
+    () =>
+      isControlledByInbox
+        ? selectFooterActiveCard(activeVisibleCards, null, preferredCardId)
+        : selectFooterActiveCard(activeVisibleCards, localSelectedCardId, preferredCardId),
+    [activeVisibleCards, isControlledByInbox, localSelectedCardId, preferredCardId],
   );
 
   if (!snapshot || !activeCard) return null;
 
   const isAgentRunning = snapshot.status === "running" || snapshot.status === "initializing";
-  const handleLocalSettled = (cardId: string) => {
-    setLocallySettledIds((prev) => (prev.includes(cardId) ? prev : [...prev, cardId]));
-    setSelectedCardId((prev) => (prev === cardId ? null : prev));
+  const activeInstanceKey = cardInstanceKey(activeCard);
+  const handleSelectCard = (cardId: string) => {
+    if (isControlledByInbox) {
+      embeddedOnSelectCard(cardId);
+      return;
+    }
+    setLocalSelectedCardId(cardId);
+  };
+  const handleLocalSettled = (settledCard: AskCardData) => {
+    const key = cardInstanceKey(settledCard);
+    // If authoritative metadata already removed this exact card instance before the RPC
+    // resolved, do not record a stale local hide entry that could mask a future reopen.
+    if (visibleInstanceKeysRef.current.has(key)) {
+      setLocallySettledKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+    }
+    if (!isControlledByInbox) {
+      setLocalSelectedCardId((prev) => (prev === settledCard.cardId ? null : prev));
+    }
   };
 
   return (
     <InlineQuestion
-      key={activeCard.cardId}
+      key={activeInstanceKey}
       agentId={agentId}
       hostId={host.id}
       data={activeCard}
@@ -119,8 +145,8 @@ export function ChatFooterAskCard({
       hideSettled
       agentRunning={isAgentRunning}
       switcherCards={activeVisibleCards.length > 1 ? activeVisibleCards : undefined}
-      onSelectCard={setSelectedCardId}
-      onCardLocallySettled={handleLocalSettled}
+      onSelectCard={handleSelectCard}
+      onCardLocallySettled={() => handleLocalSettled(activeCard)}
     />
   );
 }

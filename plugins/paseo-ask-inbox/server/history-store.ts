@@ -180,14 +180,49 @@ export class ServerHistoryStore {
     return { ok: true };
   }
 
-  async removeDismissed(agentId: string, cardId?: string): Promise<{ ok: true; removed: number }> {
+  async removeDismissed(
+    agentId: string,
+    target?:
+      | string
+      | {
+          readonly cardId?: string;
+          readonly entryId?: string;
+          readonly kind?: HistoryLedgerRecord["kind"];
+          readonly replyAtIso?: string;
+        },
+  ): Promise<{ ok: true; removed: number }> {
     await this.ensureLoaded();
     const before = this.entries.length;
-    if (cardId) {
+    const selector = typeof target === "string" ? { cardId: target } : target;
+    if (selector?.entryId) {
       this.entries = this.entries.filter(
         (entry) =>
-          !(entry.agentId === agentId && entry.action === "dismissed" && entry.cardId === cardId),
+          !(
+            entry.agentId === agentId &&
+            entry.action === "dismissed" &&
+            entry.id === selector.entryId
+          ),
       );
+    } else if (selector?.cardId) {
+      this.entries = this.entries.filter(
+        (entry) =>
+          !(
+            entry.agentId === agentId &&
+            entry.action === "dismissed" &&
+            entry.cardId === selector.cardId
+          ),
+      );
+    } else if (selector?.kind) {
+      const idx = this.entries.findIndex(
+        (entry) =>
+          entry.agentId === agentId &&
+          entry.action === "dismissed" &&
+          entry.kind === selector.kind &&
+          (!selector.replyAtIso || entry.replyAtIso === selector.replyAtIso),
+      );
+      if (idx >= 0) {
+        this.entries = [...this.entries.slice(0, idx), ...this.entries.slice(idx + 1)];
+      }
     } else {
       const idx = this.entries.findIndex(
         (entry) => entry.agentId === agentId && entry.action === "dismissed",

@@ -735,11 +735,11 @@ test("dismissing agent text-question watermark never suppresses sibling structur
     hostLabel: "Host A",
     agentId: "agent-multi",
     workspaceId: "wks-1",
-    agentTitle: "AMIO",
-    workspaceTitle: "AMIO",
+    agentTitle: "Worker Bot",
+    workspaceTitle: "Worker Bot",
     provider: "better-paseo-antigravity",
-    projectKey: "amio",
-    projectLabel: "AMIO",
+    projectKey: "worker-bot",
+    projectLabel: "Worker Bot",
     projectOrder: 10,
     isBot: true,
     scheduleId: null,
@@ -814,5 +814,39 @@ test("dismissing agent text-question watermark never suppresses sibling structur
   assert.deepEqual(
     view.items.map((item) => item.fingerprint),
     [structuredCardA.fingerprint],
+  );
+
+  // Cross-device reopen within 12s grace window immediately lifts suppression via reopenedAt
+  // AND via reappearance after an authoritative removal snapshot.
+  receiveHostSnapshot(
+    makeSnapshot("host-a", "Host A", [structuredCardA], 50_500),
+    "subscription",
+    50_500,
+  );
+  const reopenedCardB = {
+    ...structuredCardB,
+    cardData: {
+      ...structuredCardB.cardData,
+      reopenedAt: new Date(51_000).toISOString(),
+    },
+  };
+  receiveHostSnapshot(
+    makeSnapshot("host-a", "Host A", [structuredCardA, reopenedCardB], 51_100),
+    "subscription",
+    51_100,
+  );
+  const afterFastReopen = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    connectingSinceMs: getAllConnectingSinceMs(),
+    connectingTimedOut: getConnectingTimedOutHosts(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    pendingReadOps: getPendingReadOpsMap(),
+    nowMs: 51_100,
+  });
+  assert.deepEqual(
+    afterFastReopen.items.map((item) => item.fingerprint),
+    [structuredCardA.fingerprint, structuredCardB.fingerprint],
   );
 });

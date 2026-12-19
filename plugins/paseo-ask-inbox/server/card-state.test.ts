@@ -8,7 +8,8 @@ import {
   PENDING_CARD_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
-  isQuestionReplyDismissed,
+  STRUCTURED_CARD_TURNS_METADATA_KEY,
+  isReplyOwnedByStructuredCard,
 } from "../shared/ask-card.ts";
 import { unacknowledgedError } from "../shared/error-occurrence.ts";
 import {
@@ -342,10 +343,13 @@ test("dismissing a structured card records dismissed watermark, history, and sup
 
   const metaAfterDismiss = agents.get(agent.id)!.metadata;
   assert.equal(metaAfterDismiss[PENDING_CARD_METADATA_KEY], undefined);
-  const dismissedAt = metaAfterDismiss[QUESTION_DISMISSED_AT_METADATA_KEY];
-  assert.equal(typeof dismissedAt, "string");
-  assert.equal(isQuestionReplyDismissed(Date.parse(replyTimestamp), dismissedAt), true);
-  assert.equal(isQuestionReplyDismissed(Date.parse(dismissedAt as string) + 2000, dismissedAt), false);
+  // Dismissing a structured card records structuredCardTurns (never mutating text-question watermark).
+  assert.equal(metaAfterDismiss[QUESTION_DISMISSED_AT_METADATA_KEY], undefined);
+  assert.ok(Array.isArray(metaAfterDismiss[STRUCTURED_CARD_TURNS_METADATA_KEY]));
+  assert.equal(
+    isReplyOwnedByStructuredCard(metaAfterDismiss, null, Date.parse(replyTimestamp)),
+    true,
+  );
   assert.equal((metaAfterDismiss[HISTORY_METADATA_KEY] as { action?: string })?.action, "dismissed");
   assert.ok(metaAfterDismiss[DISMISSED_CARD_METADATA_KEY]);
 
@@ -356,6 +360,7 @@ test("dismissing a structured card records dismissed watermark, history, and sup
   assert.equal(reopened.status, "reopened");
   const metaAfterReopen = agents.get(agent.id)!.metadata;
   assert.ok(metaAfterReopen[PENDING_CARD_METADATA_KEY]);
+  assert.equal(typeof (metaAfterReopen[PENDING_CARD_METADATA_KEY] as { reopenedAt?: string })?.reopenedAt, "string");
   assert.equal(metaAfterReopen[QUESTION_DISMISSED_AT_METADATA_KEY], undefined);
   assert.equal(metaAfterReopen[DISMISSED_CARD_METADATA_KEY], undefined);
   assert.equal(metaAfterReopen[HISTORY_METADATA_KEY], undefined);
@@ -950,7 +955,7 @@ test("reconcileTurn settles unread scheduled reports on human reply without UI m
 
 test("quoting/annotating an earlier message, plain follow-ups, and posting a second card all preserve unanswered cards until explicit settlement", async () => {
   const agent: StubAgent = {
-    id: "agent-amio-repro",
+    id: "agent-quote-repro",
     status: "running",
     archivedAt: null,
     activeTurn: { turnId: "turn-canvas" },
@@ -960,7 +965,7 @@ test("quoting/annotating an earlier message, plain follow-ups, and posting a sec
         seqStart: 1,
         turnId: "turn-handoff",
         timestamp: "2026-12-19T05:32:51.880Z",
-        item: { type: "assistant_message", text: "阶段交接：M6 50 题盲测待处理。" },
+        item: { type: "assistant_message", text: "阶段交接：批量基准评测待处理。" },
       },
     ],
   };
@@ -1026,7 +1031,7 @@ test("quoting/annotating an earlier message, plain follow-ups, and posting a sec
     item: {
       type: "user_message",
       clientMessageId: "ask-inbox-note-mxtzfubs-3ht6l0l3",
-      text: "> 阶段交接：M6 50 题盲测待处理。\n\n具体需要我做什么？重新解释一下",
+      text: "> 阶段交接：批量基准评测待处理。\n\n具体需要我做什么？重新解释一下",
     },
   });
   await reconcileTurn(paseo as never, agent as never, "turn-side-note", false, undefined, callbacks);
@@ -1046,14 +1051,14 @@ test("quoting/annotating an earlier message, plain follow-ups, and posting a sec
     paseo as never,
     agent.id,
     {
-      cardId: "card-keychain",
+      cardId: "card-token",
       createdAt: "2026-12-19T05:35:41.141Z",
-      summary: "M6 Keychain 令牌范围",
+      summary: "访问令牌范围",
       questions: [
         {
           id: "q-k1",
           number: 1,
-          title: "确认 M6 评估脚本绑定哪一个 Keychain 条目？",
+          title: "确认评估脚本绑定哪一个访问令牌条目？",
           options: [
             { letter: "A", label: "复用现有条目", recommended: true },
             { letter: "B", label: "新建只读条目", recommended: false },
@@ -1076,7 +1081,7 @@ test("quoting/annotating an earlier message, plain follow-ups, and posting a sec
     {
       action: "answer",
       agentId: agent.id,
-      cardId: "card-keychain",
+      cardId: "card-token",
       answerText: "A. 复用现有条目",
       answers: { "q-k1": { letters: ["A"], customText: "" } },
     },
@@ -1084,7 +1089,7 @@ test("quoting/annotating an earlier message, plain follow-ups, and posting a sec
     callbacks,
   );
   assert.equal(ans2.status, "answered");
-  assert.deepEqual(settled, [{ agentId: agent.id, cardId: "card-keychain", status: "answered" }]);
+  assert.deepEqual(settled, [{ agentId: agent.id, cardId: "card-token", status: "answered" }]);
 
   // Card 1 must still be answerable after Card 2 settled!
   const ans1 = await actOnAskCard(
@@ -1151,7 +1156,7 @@ test("awaitingTurnEnd ignores out-of-order prior turn completions and multi-card
   await registerAskCard(paseo as never, agent.id, {
     cardId: "card-2",
     createdAt: "2026-12-19T06:01:00.000Z",
-    summary: "M6 Keychain 令牌范围",
+    summary: "访问令牌范围",
     questions: [
       {
         id: "q-2",
@@ -1195,7 +1200,23 @@ test("awaitingTurnEnd ignores out-of-order prior turn completions and multi-card
     paseo as never,
   );
   assert.equal(sentMessages.length, 1);
-  assert.match(sentMessages[0]!.text, /^> 回复提问卡：M6 Keychain 令牌范围\n\nA\. 同意$/);
+  assert.match(sentMessages[0]!.text, /^> 回复提问卡：访问令牌范围\n\nA\. 同意$/);
+
+  // Submitting remaining Card 1 while a side turn is actively running (before assistant text emits)
+  // also attaches a disambiguating card-title quote anchor.
+  agent.status = "running";
+  agent.activeTurn = { turnId: "turn-side-busy" };
+  await actOnAskCard(
+    {
+      action: "answer",
+      agentId: agent.id,
+      cardId: "card-1",
+      answerText: "A. 同意",
+    },
+    paseo as never,
+  );
+  assert.equal(sentMessages.length, 2);
+  assert.match(sentMessages[1]!.text, /^> 回复提问卡：共享画布路线\n\nA\. 同意$/);
 });
 
 test("queued explicit card answers settle idempotently without double-sending on recovery", async () => {
@@ -1318,18 +1339,23 @@ test("multi-card dismiss and reopen target exact cardId, reject ambiguous reopen
     ["card-a"],
   );
 
-  // Dismissing last remaining Card A writes watermark and retains both dismissed cards.
+  // Dismissing last remaining Card A records structuredCardTurns without writing text-question watermark.
   const dA = await actOnAskCard({ action: "dismiss", agentId: agent.id, cardId: "card-a" }, paseo as never, callbacks);
   assert.equal(dA.status, "dismissed");
-  assert.ok(agents.get(agent.id)!.metadata[QUESTION_DISMISSED_AT_METADATA_KEY]);
+  assert.equal(agents.get(agent.id)!.metadata[QUESTION_DISMISSED_AT_METADATA_KEY], undefined);
+  assert.ok(Array.isArray(agents.get(agent.id)!.metadata[STRUCTURED_CARD_TURNS_METADATA_KEY]));
 
-  // Ambiguous reopen without cardId is rejected when >1 dismissed cards exist.
+  // Reopen without cardId is rejected whenever multi-card dismissed schema is active (even after 1 remains).
   const ambiguous = await actOnAskCard({ action: "reopen", agentId: agent.id }, paseo as never, callbacks);
   assert.equal(ambiguous.status, "stale");
 
-  // Reopening Card B then Card A restores both into pendingCards cleanly.
+  // Reopening Card B then rejecting legacy cardless reopen for remaining Card A.
   const rB = await actOnAskCard({ action: "reopen", agentId: agent.id, cardId: "card-b" }, paseo as never, callbacks);
   assert.equal(rB.status, "reopened");
+  const legacyNoId = await actOnAskCard({ action: "reopen", agentId: agent.id }, paseo as never, callbacks);
+  assert.equal(legacyNoId.status, "stale");
+
+  // Reopening Card A explicitly restores both into pendingCards cleanly.
   const rA = await actOnAskCard({ action: "reopen", agentId: agent.id, cardId: "card-a" }, paseo as never, callbacks);
   assert.equal(rA.status, "reopened");
   assert.deepEqual(
@@ -1370,17 +1396,188 @@ test("multi-card dismiss and reopen target exact cardId, reject ambiguous reopen
     MAX_PENDING_CARDS,
   );
 
-  // Archiving clears pending & dismissed card metadata so unarchiving never resurrects stale cards.
-  await clearPendingCardsOnArchive(paseo as never, agent.id);
+  // Delayed archive event against an unarchived agent MUST NOT wipe active pending cards.
+  const skippedLive = await clearPendingCardsOnArchive(paseo as never, agent.id, callbacks, {
+    archivedAt: "2026-12-19T06:00:30.000Z",
+  });
+  assert.equal(skippedLive, false);
+  assert.equal((agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY] as unknown[]).length, 2);
+
+  // Archiving clears pending & dismissed card metadata while preserving structuredCardTurns.
+  agent.archivedAt = "2026-12-19T06:02:00.000Z";
+  const clearedArchive = await clearPendingCardsOnArchive(paseo as never, agent.id, callbacks, {
+    archivedAt: agent.archivedAt,
+  });
+  assert.equal(clearedArchive, true);
   assert.equal(agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY], undefined);
   assert.equal(agents.get(agent.id)!.metadata[PENDING_CARD_METADATA_KEY], undefined);
   assert.equal(agents.get(agent.id)!.metadata[DISMISSED_CARDS_METADATA_KEY], undefined);
   assert.equal(agents.get(agent.id)!.metadata[DISMISSED_CARD_METADATA_KEY], undefined);
+  assert.ok(Array.isArray(agents.get(agent.id)!.metadata[STRUCTURED_CARD_TURNS_METADATA_KEY]));
 
-  // Workspace archive clears pending cards on member agents too.
+  // Workspace archive clears pending cards on archived member agents while respecting archive cutoff.
+  agent.archivedAt = null;
   await registerAskCard(paseo as never, agent.id, makeCard("card-ws", "2026-12-19T06:05:00.000Z"));
-  await clearPendingCardsForWorkspaceOnArchive(paseo as never, "wks-multi");
+  agent.archivedAt = "2026-12-19T06:06:00.000Z";
+  await clearPendingCardsForWorkspaceOnArchive(paseo as never, "wks-multi", callbacks, {
+    archivedAt: "2026-12-19T06:06:00.000Z",
+  });
   assert.equal(agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY], undefined);
+});
+
+test("archive cleanup does not fire onCardSettled if setMetadata fails, and timeline read errors do not block turn release or new card registration", async () => {
+  // 1. setMetadata failure on archive propagates without falsely firing onCardSettled.
+  const settledOnFailedArchive: string[] = [];
+  const failingArchiveAgent = {
+    id: "agent-archive-fail",
+    status: "idle" as const,
+    archivedAt: "2026-12-19T08:00:00.000Z",
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-keep-draft",
+          createdAt: "2026-12-19T07:55:00.000Z",
+          questions: [
+            {
+              id: "q-1",
+              number: 1,
+              title: "确认？",
+              options: [{ letter: "A", label: "是", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+        },
+      ],
+    } as Record<string, unknown>,
+  };
+  const failPaseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: failingArchiveAgent }),
+        setMetadata: async () => {
+          throw new Error("metadata write failed");
+        },
+      }),
+    },
+  };
+  await assert.rejects(
+    () =>
+      clearPendingCardsOnArchive(failPaseo as never, failingArchiveAgent.id, {
+        onCardSettled: (_agentId, cardId) => settledOnFailedArchive.push(cardId),
+      }),
+    /metadata write failed/,
+  );
+  assert.deepEqual(settledOnFailedArchive, []);
+
+  // 2. Single-pass batched recovery + resilience when older timeline pages fail.
+  let timelineCalls = 0;
+  let queueCalls = 0;
+  let failAfterPage = true;
+  const batchedAgent = {
+    id: "agent-batched-scan",
+    status: "idle" as const,
+    archivedAt: null,
+    activeTurn: null as { turnId: string } | null,
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: Array.from({ length: 15 }, (_, idx) => ({
+        cardId: `card-${idx}`,
+        createdAt: new Date(Date.parse("2026-12-19T06:00:00.000Z") + idx * 1000).toISOString(),
+        originTurnId: `turn-${idx}`,
+        origin: { turnId: `turn-${idx}`, cursor: { epoch: "ep-1", seq: idx + 1 } },
+        awaitingTurnEnd: idx === 14 ? true : undefined,
+        questions: [
+          {
+            id: "q-1",
+            number: 1,
+            title: `问题 ${idx}`,
+            options: [{ letter: "A", label: "好", recommended: true }],
+            multiSelect: false,
+            allowCustom: true,
+          },
+        ],
+        status: "pending",
+      })),
+    } as Record<string, unknown>,
+  };
+  const batchPaseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: batchedAgent }),
+        setMetadata: async (patch: Record<string, unknown>) => {
+          for (const [k, v] of Object.entries(patch)) {
+            if (v === null) delete batchedAgent.metadata[k];
+            else batchedAgent.metadata[k] = v;
+          }
+        },
+        queue: {
+          list: async () => {
+            queueCalls += 1;
+            return { items: [] };
+          },
+        },
+        timeline: {
+          refetch: async (opts?: { direction?: string; limit?: number }) => {
+            timelineCalls += 1;
+            if (opts?.direction === "tail" && opts?.limit === 1) {
+              return {
+                agent: batchedAgent,
+                epoch: "ep-1",
+                window: { maxSeq: 50 },
+                entries: [],
+                hasOlder: false,
+                hasNewer: false,
+              };
+            }
+            if (failAfterPage && opts?.direction === "after") {
+              throw new Error("unavailable older timeline page");
+            }
+            return {
+              agent: batchedAgent,
+              epoch: "ep-1",
+              window: { maxSeq: 50 },
+              entries: [],
+              hasOlder: false,
+              hasNewer: false,
+            };
+          },
+        },
+      }),
+    },
+  };
+
+  // Even when timeline recovery throws, reconcileTurn still releases awaitingTurnEnd on card-14!
+  await reconcileTurn(batchPaseo as never, batchedAgent as never, "turn-14", true, "completed");
+  const afterRelease = batchedAgent.metadata[PENDING_CARDS_METADATA_KEY] as Array<{
+    cardId: string;
+    awaitingTurnEnd?: boolean;
+  }>;
+  assert.equal(afterRelease.find((c) => c.cardId === "card-14")?.awaitingTurnEnd, undefined);
+  assert.equal(queueCalls, 1, "queue.list must be called at most once per reconciliation");
+
+  // Posting a new card also succeeds despite transient timeline read failure and stays batched.
+  failAfterPage = false;
+  queueCalls = 0;
+  timelineCalls = 0;
+  await registerAskCard(batchPaseo as never, batchedAgent.id, {
+    cardId: "card-15",
+    createdAt: "2026-12-19T06:05:00.000Z",
+    questions: [
+      {
+        id: "q-15",
+        number: 1,
+        title: "新卡片？",
+        options: [{ letter: "A", label: "是", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    status: "pending",
+  });
+  assert.equal(queueCalls, 1, "registerAskCard must read queue only once across 15 pending cards");
+  assert.ok(timelineCalls <= 2, `expected <= 2 timeline calls across 15 pending cards, got ${timelineCalls}`);
+  assert.equal((batchedAgent.metadata[PENDING_CARDS_METADATA_KEY] as unknown[]).length, 16);
 });
 
 test("long-lived pending card does not block settling a subsequent unread scheduled report on the same agent", async () => {

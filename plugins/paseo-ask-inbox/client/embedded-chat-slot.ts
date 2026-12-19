@@ -17,6 +17,8 @@ export interface EmbeddedChatSlot {
   readonly focusComposer?: () => boolean;
   /** Card id selected in the surrounding Inbox so multi-card chat footers stay in sync. */
   readonly preferredCardId?: string | null;
+  /** Syncs footer card tab switches back into the surrounding Inbox selection. */
+  readonly onSelectCard?: (cardId: string) => void;
 }
 
 const SLOT_CONTEXT_KEY = Symbol.for("paseo-ask-inbox.embedded-chat-slot.v1");

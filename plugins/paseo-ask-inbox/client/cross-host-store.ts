@@ -86,6 +86,7 @@ interface CrossHostStoreState {
   version: number;
   cacheDirtyVersion: number;
   slots: Map<string, HostInboxSlot>;
+  authoritativeLiveFingerprints: Map<string, Set<string>>;
   hostSummaries: Map<string, PluginHostSummary>;
   connectingSinceMs: Map<string, number>;
   connectingTimedOut: Set<string>;
@@ -98,6 +99,7 @@ interface CrossHostStoreState {
   listeners: Set<(flushNow: boolean) => void>;
   webHydrated: boolean;
   webWriteTimer: ReturnType<typeof setTimeout> | null;
+  graceExpiryTimer: ReturnType<typeof setTimeout> | null;
   webLifecycleRefs: number;
   webLifecycleCleanup: (() => void) | null;
   now: () => number;
@@ -116,6 +118,7 @@ function createInitialState(): CrossHostStoreState {
     version: 0,
     cacheDirtyVersion: 0,
     slots: new Map<string, HostInboxSlot>(),
+    authoritativeLiveFingerprints: new Map<string, Set<string>>(),
     hostSummaries: new Map<string, PluginHostSummary>(),
     connectingSinceMs: new Map<string, number>(),
     connectingTimedOut: new Set<string>(),
@@ -128,6 +131,7 @@ function createInitialState(): CrossHostStoreState {
     listeners: new Set<() => void>(),
     webHydrated: false,
     webWriteTimer: null,
+    graceExpiryTimer: null,
     webLifecycleRefs: 0,
     webLifecycleCleanup: null,
     now: Date.now,
@@ -144,6 +148,9 @@ function getStore(): CrossHostStoreState {
   if (typeof raw.version !== "number") raw.version = 0;
   if (typeof raw.cacheDirtyVersion !== "number") raw.cacheDirtyVersion = 0;
   if (!raw.slots) raw.slots = new Map<string, HostInboxSlot>();
+  if (!raw.authoritativeLiveFingerprints) {
+    raw.authoritativeLiveFingerprints = new Map<string, Set<string>>();
+  }
   if (!raw.hostSummaries) raw.hostSummaries = new Map<string, PluginHostSummary>();
   if (!raw.connectingSinceMs) raw.connectingSinceMs = new Map<string, number>();
   if (!raw.connectingTimedOut) raw.connectingTimedOut = new Set<string>();
@@ -156,6 +163,7 @@ function getStore(): CrossHostStoreState {
   if (!raw.listeners) raw.listeners = new Set<() => void>();
   if (typeof raw.webHydrated !== "boolean") raw.webHydrated = false;
   if (raw.webWriteTimer === undefined) raw.webWriteTimer = null;
+  if (raw.graceExpiryTimer === undefined) raw.graceExpiryTimer = null;
   if (typeof raw.webLifecycleRefs !== "number") raw.webLifecycleRefs = 0;
   if (raw.webLifecycleCleanup === undefined) raw.webLifecycleCleanup = null;
   if (typeof raw.now !== "function") raw.now = Date.now;
@@ -772,16 +780,32 @@ export function receiveHostSnapshot(
   store.connectingSinceMs.delete(snapshot.serverId);
   store.connectingTimedOut.delete(snapshot.serverId);
 
-  // If a previously settled item reappears in a live snapshot well after our local settlement
-  // (e.g. marked unread or restored on another device), lift the stale local tombstone.
+  // If a previously settled item reappears in a live snapshot (reopened on any device,
+  // reappeared after an authoritative removal snapshot, or after grace expiry), lift the tombstone.
+  const prevAuthoritativeFingerprints = store.authoritativeLiveFingerprints.get(snapshot.serverId) ?? null;
   const activeFingerprints = new Set<string>();
   for (const item of snapshot.items) {
     activeFingerprints.add(item.fingerprint);
     const settledTs = store.settledAt.get(item.fingerprint);
     if (store.pendingReadOps.has(item.fingerprint)) {
       store.settledAt.set(item.fingerprint, ts);
-    } else if (settledTs !== undefined && ts - settledTs > LIVE_SETTLEMENT_GRACE_MS) {
-      store.settledAt.delete(item.fingerprint);
+    } else if (settledTs !== undefined) {
+      const reopenedMs =
+        item.kind === "structured-question" && typeof item.cardData.reopenedAt === "string"
+          ? Date.parse(item.cardData.reopenedAt)
+          : 0;
+      const reopenedAfterSettle =
+        Number.isFinite(reopenedMs) && reopenedMs > 0 && reopenedMs >= settledTs;
+      const reappearedAfterLiveRemoval =
+        prevAuthoritativeFingerprints !== null &&
+        !prevAuthoritativeFingerprints.has(item.fingerprint);
+      if (
+        reopenedAfterSettle ||
+        reappearedAfterLiveRemoval ||
+        ts - settledTs > LIVE_SETTLEMENT_GRACE_MS
+      ) {
+        store.settledAt.delete(item.fingerprint);
+      }
     }
     if (item.kind === "text-question") {
       const key = agentDismissalKey(item.serverId, item.agentId);
@@ -795,6 +819,7 @@ export function receiveHostSnapshot(
       }
     }
   }
+  store.authoritativeLiveFingerprints.set(snapshot.serverId, activeFingerprints);
 
   // Drop expired tombstones for this host once the authoritative snapshot omits them.
   const hostPrefixMarker = `:${snapshot.serverId}:`;
@@ -829,6 +854,62 @@ export function receiveHostSnapshot(
   });
   emit(store, true, targetChanged);
   scheduleLocalCachePersistence(store, targetChanged);
+  scheduleGraceExpiryWakeup(store, ts);
+}
+
+function scheduleGraceExpiryWakeup(store: CrossHostStoreState, nowMs: number): void {
+  if (store.graceExpiryTimer !== null) {
+    clearTimeout(store.graceExpiryTimer);
+    store.graceExpiryTimer = null;
+  }
+  let earliestRemainingMs = Number.POSITIVE_INFINITY;
+  for (const slot of store.slots.values()) {
+    if (!slot.snapshot || slotFreshness(slot) !== "live") continue;
+    for (const item of slot.snapshot.items) {
+      const settledTs = store.settledAt.get(item.fingerprint);
+      if (settledTs !== undefined && !store.pendingReadOps.has(item.fingerprint)) {
+        const remaining = settledTs + LIVE_SETTLEMENT_GRACE_MS - nowMs;
+        if (remaining > 0 && remaining < earliestRemainingMs) {
+          earliestRemainingMs = remaining;
+        }
+      }
+      if (item.kind === "text-question") {
+        const dismissedUntil = store.dismissedAgents.get(
+          agentDismissalKey(item.serverId, item.agentId),
+        );
+        if (dismissedUntil !== undefined && item.askedAt <= dismissedUntil) {
+          const remaining = dismissedUntil + LIVE_SETTLEMENT_GRACE_MS - nowMs;
+          if (remaining > 0 && remaining < earliestRemainingMs) {
+            earliestRemainingMs = remaining;
+          }
+        }
+      }
+    }
+  }
+  if (!Number.isFinite(earliestRemainingMs)) return;
+  const delayMs = Math.max(20, Math.ceil(earliestRemainingMs) + 25);
+  const timer = setTimeout(() => {
+    store.graceExpiryTimer = null;
+    const currentNow = store.now();
+    let lifted = false;
+    for (const [fp, settledTs] of Array.from(store.settledAt.entries())) {
+      if (!store.pendingReadOps.has(fp) && currentNow - settledTs > LIVE_SETTLEMENT_GRACE_MS) {
+        store.settledAt.delete(fp);
+        lifted = true;
+      }
+    }
+    for (const [key, dismissedTs] of Array.from(store.dismissedAgents.entries())) {
+      if (currentNow - dismissedTs > LIVE_SETTLEMENT_GRACE_MS) {
+        store.dismissedAgents.delete(key);
+        lifted = true;
+      }
+    }
+    if (lifted) {
+      emit(store);
+    }
+  }, delayMs);
+  (timer as { unref?: () => void }).unref?.();
+  store.graceExpiryTimer = timer;
 }
 
 export function markHostSyncTimeout(serverId: string, nowMs?: number): void {
@@ -892,6 +973,9 @@ export function resetCrossHostStoreForTests(
   if (prev) {
     if (prev.webWriteTimer !== null && prev.webWriteTimer !== undefined) {
       clearTimeout(prev.webWriteTimer);
+    }
+    if (prev.graceExpiryTimer !== null && prev.graceExpiryTimer !== undefined) {
+      clearTimeout(prev.graceExpiryTimer);
     }
     prev.webLifecycleCleanup?.();
   }

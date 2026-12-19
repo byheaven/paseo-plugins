@@ -177,6 +177,9 @@ export const historyRemoveDismissedRpc = defineRpc({
   input: z.object({
     agentId: z.string().min(1).max(128),
     cardId: z.string().max(96).optional(),
+    entryId: z.string().max(200).optional(),
+    kind: z.enum(["structured-question", "native-question", "text-question", "report"]).optional(),
+    replyAtIso: z.string().max(64).optional(),
   }),
   output: z.object({
     ok: z.boolean(),

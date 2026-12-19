@@ -257,9 +257,12 @@ export default function contribute(client: PluginClientContext) {
 
   const removeNotificationOpen = client.onNotificationOpen(({ event, openScreen }) => {
     const agentId = typeof event.data?.agentId === "string" ? event.data.agentId : undefined;
+    const cardId = typeof event.data?.cardId === "string" ? event.data.cardId : undefined;
     openScreen({
       screenId: ASK_INBOX_SCREEN_ID,
-      ...(agentId ? { params: { agentId } } : {}),
+      ...(agentId || cardId
+        ? { params: { ...(agentId ? { agentId } : {}), ...(cardId ? { cardId } : {}) } }
+        : {}),
     });
   });
 
