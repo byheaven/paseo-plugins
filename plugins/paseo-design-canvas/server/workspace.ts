@@ -137,23 +137,35 @@ export async function resolveRpcStorage(
   return initial;
 }
 
-/** Lists live non-archived interactive agents in a workspace (for the cross-model send target selector). */
+/** Lists live non-archived interactive agents in a workspace (paginated so older workspaces aren't truncated). */
 export async function listWorkspaceAgents(paseo: PaseoApi, workspaceId: string): Promise<WorkspaceAgentSummary[]> {
-  const { entries } = await paseo.agents.list({
-    sort: [{ key: "updated_at", direction: "desc" }],
-    page: { limit: 200 },
-  });
-  return entries
-    .map((entry) => entry.agent)
-    .filter((agent) => agent.workspaceId === workspaceId && !agent.archivedAt && !agent.internal && !agent.background)
-    .map((agent) => ({
-      id: agent.id,
-      title: agent.title?.trim() || `${agent.provider}${agent.model ? `/${agent.model}` : ""}`,
-      provider: agent.provider,
-      model: agent.model ?? null,
-      status: agent.status,
-      updatedAt: agent.updatedAt ?? null,
-    }));
+  const out: WorkspaceAgentSummary[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < 5; page += 1) {
+    const result = await paseo.agents.list({
+      sort: [{ key: "updated_at", direction: "desc" }],
+      page: { limit: 200, ...(cursor ? { cursor } : {}) },
+    });
+    for (const entry of result.entries) {
+      const agent = entry.agent;
+      if (agent.workspaceId !== workspaceId || agent.archivedAt || agent.internal || agent.background || seen.has(agent.id)) {
+        continue;
+      }
+      seen.add(agent.id);
+      out.push({
+        id: agent.id,
+        title: agent.title?.trim() || `${agent.provider}${agent.model ? `/${agent.model}` : ""}`,
+        provider: agent.provider,
+        model: agent.model ?? null,
+        status: agent.status,
+        updatedAt: agent.updatedAt ?? null,
+      });
+    }
+    cursor = result.pageInfo.nextCursor ?? undefined;
+    if (!result.pageInfo.hasMore || !cursor) break;
+  }
+  return out;
 }
 
 /**
@@ -363,10 +375,18 @@ export async function inspectDesignAgent(
     }
   }
 
-  const fallbackAgentId = await findFallbackAgent(paseo, storage.workspaceId, storage.workspaceRoot).catch(() => null);
+  // Distinguish verified active workspace IDs from historical IDs recorded in canvas.json so
+  // designs from archived/removed workspaces route to the orphaned recovery / read-only preview flow.
+  const activeWorkspaceId =
+    !storage.readOnly && storage.workspaceId && (await isWorkspaceActive(paseo, storage.workspaceId))
+      ? storage.workspaceId
+      : null;
+  const fallbackAgentId = activeWorkspaceId
+    ? await findFallbackAgent(paseo, activeWorkspaceId, storage.workspaceRoot).catch(() => null)
+    : null;
   return {
     state: "missing",
-    workspaceId: storage.workspaceId,
+    workspaceId: activeWorkspaceId,
     directory: storage.workspaceRoot,
     fallbackAgentId,
   };
@@ -483,12 +503,25 @@ async function defaultAgentConfig(paseo: PaseoApi): Promise<{ provider: string; 
     sort: [{ key: "created_at", direction: "desc" }],
     page: { limit: 20 },
   });
-  const latest = entries.map((entry) => entry.agent).find((candidate) => !candidate.internal && !candidate.background);
-  if (!latest) return { provider: "claude" };
-  return {
-    provider: latest.model ? `${latest.provider}/${latest.model}` : latest.provider,
-    ...(latest.currentModeId ? { modeId: latest.currentModeId } : {}),
-  };
+  const latest = entries
+    .map((entry) => entry.agent)
+    .find((candidate) => !candidate.internal && !candidate.background && Boolean(candidate.model));
+  if (latest?.model) {
+    return {
+      provider: `${latest.provider}/${latest.model}`,
+      ...(latest.currentModeId ? { modeId: latest.currentModeId } : {}),
+    };
+  }
+  const snap = await paseo.providers.snapshot().catch(() => null);
+  const providers = snap?.entries ?? [];
+  for (const entry of providers) {
+    if (!entry.enabled || !entry.models?.length) continue;
+    const picked = entry.models.find((m) => m.isDefault) ?? entry.models[0];
+    if (picked?.id) {
+      return { provider: `${entry.provider}/${picked.id}` };
+    }
+  }
+  throw new Error("No available AI model is configured on this host to start a new design session.");
 }
 
 /**

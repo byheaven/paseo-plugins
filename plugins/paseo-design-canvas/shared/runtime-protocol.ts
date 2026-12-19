@@ -54,7 +54,13 @@ export type ToRuntime =
   /** Select a named element with the Move tool; null clears. */
   | { mark: typeof PROTOCOL_MARK; type: "select"; id: string | null }
   /** Outline a named element, for the panel row under the pointer; null stops. */
-  | { mark: typeof PROTOCOL_MARK; type: "point"; id: string | null };
+  | { mark: typeof PROTOCOL_MARK; type: "point"; id: string | null }
+  /** Mobile stage viewport commands sent from React Native host into HtmlFrame. */
+  | { mark: typeof PROTOCOL_MARK; type: "fit" }
+  | { mark: typeof PROTOCOL_MARK; type: "zoom-readable" }
+  | { mark: typeof PROTOCOL_MARK; type: "zoom-step"; direction: 1 | -1 }
+  | { mark: typeof PROTOCOL_MARK; type: "focus-rect"; rect: z.infer<typeof rectSchema> }
+  | { mark: typeof PROTOCOL_MARK; type: "stage-theme"; background: string };
 
 /** A message to the runtime before the marker is added. */
 export type RuntimeCommand = ToRuntime extends infer Message
@@ -63,7 +69,7 @@ export type RuntimeCommand = ToRuntime extends infer Message
     : never
   : never;
 
-const base = { mark: z.literal(PROTOCOL_MARK) };
+const base = { mark: z.literal(PROTOCOL_MARK), instanceId: z.string().max(64).optional() };
 
 /** Messages from a design's iframe. The design's own scripts can post too, so all of it is validated. */
 /** A named element, and the index of the nearest named element around it (-1 for none). */
@@ -81,11 +87,20 @@ export const selectionSchema = z.object({
 export type Selection = z.infer<typeof selectionSchema>;
 
 export const fromRuntimeSchema = z.discriminatedUnion("type", [
-  z.object({ ...base, type: z.literal("ready"), height: z.number() }),
-  z.object({ ...base, type: z.literal("size"), height: z.number() }),
+  z.object({ ...base, type: z.literal("ready"), height: z.number(), instanceId: z.string().max(64).optional() }),
+  z.object({ ...base, type: z.literal("size"), height: z.number(), instanceId: z.string().max(64).optional() }),
+  /** Mobile stage reports current zoom percentage and whether the user zoomed/panned away from fit. */
+  z.object({
+    ...base,
+    type: z.literal("zoom-state"),
+    zoom: z.number(),
+    fitZoom: z.number(),
+    isFit: z.boolean(),
+    instanceId: z.string().max(64).optional(),
+  }),
   /** `viewport` is the element's box in the iframe's viewport, for placing the comment box. */
-  z.object({ ...base, type: z.literal("pick"), picked: pickedSchema, viewport: rectSchema }),
-  z.object({ ...base, type: z.literal("pin"), id: z.string(), viewport: rectSchema }),
+  z.object({ ...base, type: z.literal("pick"), picked: pickedSchema, viewport: rectSchema, instanceId: z.string().max(64).optional() }),
+  z.object({ ...base, type: z.literal("pin"), id: z.string(), viewport: rectSchema, instanceId: z.string().max(64).optional() }),
   z.object({
     ...base,
     type: z.literal("wheel"),
@@ -119,7 +134,7 @@ export const fromRuntimeSchema = z.discriminatedUnion("type", [
   /** Text editing started or ended; the canvas holds reloads of the page meanwhile. */
   z.object({ ...base, type: z.literal("editing"), on: z.boolean() }),
   /** A click on a link to another page of the design, e.g. `checkout.html`. */
-  z.object({ ...base, type: z.literal("navigate"), file: z.string().max(200) }),
+  z.object({ ...base, type: z.literal("navigate"), file: z.string().max(200), instanceId: z.string().max(64).optional() }),
   /** The page's named elements, while the Properties panel is open. */
   z.object({ ...base, type: z.literal("layers"), nodes: z.array(layerNodeSchema).max(2000) }),
   /** What the Move tool has selected on this page, while the Properties panel is open. */

@@ -11,6 +11,7 @@ import {
   exportArtboardPng,
   exportDesign,
   getCover,
+  getCoverImage,
   getDesign,
   getDesignVersion,
   type HomeProject,
@@ -71,7 +72,7 @@ export function registerHandlers(
       store.listVersion(storage.storageRoot),
     ]);
     const designs = await Promise.all(slugs.map((slug) => store.summarize(storage.storageRoot, slug)));
-    if (initialized && !storage.readOnly) {
+    if (initialized && !storage.readOnly && !input.storageKey) {
       await store.refreshGuide(storage.storageRoot).catch(() => {});
     }
     return {
@@ -123,8 +124,7 @@ export function registerHandlers(
   server.handle(markCommentsSent, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    await store.markSent(storage.storageRoot, input.slug, input.ids, now());
-    return {};
+    return store.markSent(storage.storageRoot, input.slug, input.ids, now(), input.expectedBodies);
   });
 
   server.handle(moveElement, async (input, { paseo }) => {
@@ -281,9 +281,15 @@ export function registerHandlers(
         slugs.map(async (slug) => {
           const rec = agents[slug] ?? null;
           const live = rec ? liveAgents.get(rec.agentId) : undefined;
+          const [summary, updatedAt, coverVersion] = await Promise.all([
+            store.summarize(storage.storageRoot, slug),
+            store.designUpdatedAt(storage.storageRoot, slug),
+            store.designVersion(storage.storageRoot, slug).catch(() => undefined),
+          ]);
           return {
-            ...(await store.summarize(storage.storageRoot, slug)),
-            updatedAt: await store.designUpdatedAt(storage.storageRoot, slug),
+            ...summary,
+            updatedAt,
+            coverVersion,
             agentId: rec?.agentId ?? null,
             agentTitle: live?.title ?? rec?.title ?? null,
             agentProvider: live?.provider ?? rec?.provider ?? null,
@@ -314,9 +320,15 @@ export function registerHandlers(
         slugs.map(async (slug) => {
           const rec = agents[slug] ?? null;
           const live = rec ? liveAgents.get(rec.agentId) : undefined;
+          const [summary, updatedAt, coverVersion] = await Promise.all([
+            store.summarize(entry.storageRoot, slug),
+            store.designUpdatedAt(entry.storageRoot, slug),
+            store.designVersion(entry.storageRoot, slug).catch(() => undefined),
+          ]);
           return {
-            ...(await store.summarize(entry.storageRoot, slug)),
-            updatedAt: await store.designUpdatedAt(entry.storageRoot, slug),
+            ...summary,
+            updatedAt,
+            coverVersion,
             agentId: rec?.agentId ?? null,
             agentTitle: live?.title ?? rec?.title ?? null,
             agentProvider: live?.provider ?? rec?.provider ?? null,
@@ -343,6 +355,11 @@ export function registerHandlers(
   server.handle(getCover, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     return { cover: await store.coverView(storage.storageRoot, input.slug) };
+  });
+
+  server.handle(getCoverImage, async (input, { paseo }) => {
+    const storage = await resolveRpcStorage(paseo, input, getConfig());
+    return store.coverImage(storage.storageRoot, input.slug);
   });
 
   server.handle(usesCanvas, async ({ workspaceId }, { paseo }) => {

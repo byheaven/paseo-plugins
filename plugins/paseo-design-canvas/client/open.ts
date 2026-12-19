@@ -1,6 +1,4 @@
-import type { PluginClientContext, PluginCommandCapabilities, PluginHostNavigationActions } from "@getpaseo/plugin/client";
-import type { DesignKind } from "../shared/design";
-import { ENABLED_LABEL, newDesignPrompt } from "../shared/prompts";
+import type { PluginClientContext, PluginHostNavigationActions } from "@getpaseo/plugin/client";
 import {
   createDesignAgent,
   inspectDesignAgent,
@@ -11,7 +9,6 @@ import { openCanvasInWorkspace, PANEL_ID } from "./layout-helper";
 
 export { PANEL_ID };
 
-type Paseo = PluginCommandCapabilities["paseo"];
 type Navigation = PluginHostNavigationActions | undefined;
 
 /** What a Design panel should show when it opens, or right away if it is already open. */
@@ -46,28 +43,11 @@ export function listenHandoff(workspaceId: string, listener: (handoff: Handoff) 
   };
 }
 
-/** New agents get the setup of the agent the user started last. */
-async function defaultConfig(paseo: Paseo): Promise<{ provider: string; modeId?: string }> {
-  const { entries } = await paseo.agents.list({
-    sort: [{ key: "created_at", direction: "desc" }],
-    page: { limit: 20 },
-  });
-  const agent = entries.map((entry) => entry.agent).find((candidate) => !candidate.internal && !candidate.background);
-  if (!agent) return { provider: "claude" };
-  return {
-    provider: agent.model ? `${agent.provider}/${agent.model}` : agent.provider,
-    ...(agent.currentModeId ? { modeId: agent.currentModeId } : {}),
-  };
-}
-
-function oneLine(text: string, max: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
-}
-
 /**
  * Navigates to the conversation on the left (when provided) and opens the Design Canvas on the
  * right sidebar (`explorer` by default) via Paseo v0.22.0 `workspaceLayout.open`.
+ * On compact/mobile hosts, opening the workspace screen clears Explorer on navigation, so we yield
+ * one tick after navigation before revealing Explorer so the canvas lands directly in front.
  */
 export async function showWorkspaceCanvas(
   client: PluginClientContext,
@@ -77,12 +57,16 @@ export async function showWorkspaceCanvas(
     agentId?: string | null;
     slug?: string | null;
     placement?: PanelPlacement;
+    compact?: boolean;
   },
 ): Promise<void> {
   if (input.agentId) {
     navigation?.openAgent({ agentId: input.agentId });
   } else {
     navigation?.openWorkspace({ workspaceId: input.workspaceId });
+  }
+  if (input.compact) {
+    await new Promise((resolve) => setTimeout(resolve, 180));
   }
   const deadline = Date.now() + 5000;
   for (;;) {
@@ -124,7 +108,7 @@ export type OpenDesignResult =
 /**
  * Opens a historical design from Design Home.
  * - If the originating agent is active: opens that agent on the left and the canvas on the right.
- * - If the originating agent is archived: returns `{ kind: "archived", info }` so Home asks Yu
+ * - If the originating agent is archived: returns `{ kind: "archived", info }` so Home asks the user
  *   whether to restore the original session or start a new one.
  * - If the workspace is gone/orphaned with no archived agent: returns `{ kind: "orphaned" }`.
  */
@@ -136,8 +120,9 @@ export async function openDesignFromHome(input: {
   directory: string;
   slug: string;
   placement?: PanelPlacement;
+  compact?: boolean;
 }): Promise<OpenDesignResult> {
-  const { client, navigation, workspaceId, storageKey, directory, slug, placement } = input;
+  const { client, navigation, workspaceId, storageKey, directory, slug, placement, compact } = input;
   const target = workspaceId ? { workspaceId, slug } : { storageKey: storageKey!, slug };
   const inspected = await client.rpc(inspectDesignAgent, target);
 
@@ -148,6 +133,7 @@ export async function openDesignFromHome(input: {
       agentId: inspected.agentId,
       slug,
       placement,
+      compact,
     });
     return { kind: "opened" };
   }
@@ -176,20 +162,17 @@ export async function openDesignFromHome(input: {
     throw new Error(`Could not inspect original session (${inspected.message}). Please try again.`);
   }
 
-  // state === "missing"
+  // state === "missing": open the workspace directly (binding an existing live agent if present,
+  // without spawning a blank session just to view or review an existing design).
   const activeWsId = inspected.workspaceId ?? workspaceId;
   if (activeWsId) {
-    let agentId = inspected.fallbackAgentId;
-    if (!agentId) {
-      const created = await client.rpc(createDesignAgent, { workspaceId: activeWsId, slug });
-      agentId = created.agentId;
-    }
     handOff(activeWsId, { kind: "design", slug });
     await showWorkspaceCanvas(client, navigation, {
       workspaceId: activeWsId,
-      agentId,
+      agentId: inspected.fallbackAgentId ?? null,
       slug,
       placement,
+      compact,
     });
     return { kind: "opened" };
   }
@@ -206,8 +189,9 @@ export async function restoreAndOpenDesign(input: {
   navigation: Navigation;
   info: ArchivedSessionPromptInfo;
   placement?: PanelPlacement;
+  compact?: boolean;
 }): Promise<{ restoredInPlace: boolean }> {
-  const { client, navigation, info, placement } = input;
+  const { client, navigation, info, placement, compact } = input;
   const target = info.storageKey
     ? { storageKey: info.storageKey, slug: info.slug, agentId: info.agentId }
     : { workspaceId: info.workspaceId!, slug: info.slug, agentId: info.agentId };
@@ -218,6 +202,7 @@ export async function restoreAndOpenDesign(input: {
     agentId: restored.agentId,
     slug: info.slug,
     placement,
+    compact,
   });
   return { restoredInPlace: restored.restoredInPlace };
 }
@@ -230,8 +215,9 @@ export async function createSessionAndOpenDesign(input: {
   storageKey: string | null;
   slug: string;
   placement?: PanelPlacement;
+  compact?: boolean;
 }): Promise<void> {
-  const { client, navigation, workspaceId, storageKey, slug, placement } = input;
+  const { client, navigation, workspaceId, storageKey, slug, placement, compact } = input;
   const target = workspaceId ? { workspaceId, slug } : { storageKey: storageKey!, slug };
   const created = await client.rpc(createDesignAgent, target);
   handOff(created.workspaceId, { kind: "design", slug });
@@ -240,33 +226,6 @@ export async function createSessionAndOpenDesign(input: {
     agentId: created.agentId,
     slug,
     placement,
-  });
-}
-
-/** Starts an agent on a new design in the workspace and shows its left chat and right canvas. */
-export async function createDesign(input: {
-  client: PluginClientContext;
-  paseo: Paseo;
-  navigation: Navigation;
-  initCanvas: () => Promise<{ created: boolean; storagePath?: string }>;
-  workspaceId: string;
-  known: string[];
-  kind: DesignKind;
-  brief: string;
-  placement?: PanelPlacement;
-}): Promise<void> {
-  const { client, paseo, workspaceId, placement } = input;
-  const { storagePath } = await input.initCanvas();
-  const agent = await paseo.workspaces.ref(workspaceId).agents.create({
-    config: await defaultConfig(paseo),
-    title: oneLine(input.brief, 60),
-    labels: { [ENABLED_LABEL]: "true" },
-    prompt: newDesignPrompt(input.brief, input.kind, storagePath),
-  });
-  handOff(workspaceId, { kind: "new", known: input.known });
-  await showWorkspaceCanvas(client, input.navigation, {
-    workspaceId,
-    agentId: agent.id,
-    placement,
+    compact,
   });
 }

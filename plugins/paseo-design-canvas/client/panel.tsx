@@ -7,11 +7,12 @@ import {
   useWorkspaceLayout,
 } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef } from "react";
-import { Platform, Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Platform, View } from "react-native";
 import { z } from "zod";
 import {
   addComment,
+  createDesignAgent,
   deleteComment,
   deleteDesign,
   editText,
@@ -36,9 +37,17 @@ import {
 } from "../shared/rpc";
 import { messages } from "./i18n";
 import { selectActiveMainAgentId, sendQueuedToAgent } from "./layout-helper";
+import { MobileCanvas } from "./mobile-canvas";
 import { type Handoff, listenHandoff, takeHandoff } from "./open";
 import { startDesign } from "./start";
-import { type AgentStatus, type CanvasApi, type CanvasHandle, mountCanvas, type Translate } from "./web/canvas";
+import {
+  type AgentStatus,
+  type CanvasApi,
+  type CanvasHandle,
+  mountCanvas,
+  type PersistedCommentDraft,
+  type Translate,
+} from "./web/canvas";
 import { pickImage, pickZip } from "./web/files";
 
 export const designPanelParamsSchema = z.object({
@@ -49,10 +58,20 @@ export type DesignPanelParams = z.infer<typeof designPanelParamsSchema>;
 
 const tabStateSchema = z.object({ slug: z.string().nullable() });
 
-export function DesignPanel({ theme, workspaceId, params, revision, tab }: PluginWorkspacePanelProps<DesignPanelParams>) {
+export function DesignPanel({
+  theme,
+  layout,
+  navigation,
+  workspaceId,
+  params,
+  revision,
+  tab,
+}: PluginWorkspacePanelProps<DesignPanelParams>) {
   const paseo = usePaseo();
   const { t, locale } = useTranslation(messages);
   const [tabState, setTabState] = useTabState(tab, tabStateSchema, { slug: null });
+  const workspaceLayout = useWorkspaceLayout(workspaceId);
+  const useMobileStage = Platform.OS !== "web" || layout.compact;
 
   const activeLeftAgentId = useWorkspaceLayout(workspaceId, (state) =>
     selectActiveMainAgentId(state, params.agentId ?? null),
@@ -104,14 +123,70 @@ export function DesignPanel({ theme, workspaceId, params, revision, tab }: Plugi
     removeInsertedImage: useRpc(removeInsertedImage),
     importDesign: useRpc(importDesign),
     rememberDesignAgent: useRpc(rememberDesignAgentRpc),
+    createDesignAgent: useRpc(createDesignAgent),
   };
 
   const latest = useRef({ calls, paseo, setTabState, liveAgents, activeLeftAgentId });
   latest.current = { calls, paseo, setTabState, liveAgents, activeLeftAgentId };
 
+  // Shared slug, per-design target agent, unsaved comment draft, and handoff state across
+  // desktop <-> mobile responsive switches.
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(() => {
+    const handoff = takeHandoff(workspaceId);
+    if (handoff?.kind === "design") return handoff.slug;
+    return params.slug ?? tabState.slug;
+  });
+  const [pinnedBySlug, setPinnedBySlug] = useState<Record<string, string | null>>({});
+  const [commentDraftBySlug, setCommentDraftBySlug] = useState<Record<string, PersistedCommentDraft | null>>({});
+  const [expectNewKnown, setExpectNewKnown] = useState<readonly string[] | null>(null);
+  const selectedSlugRef = useRef<string | null>(selectedSlug);
+  selectedSlugRef.current = selectedSlug;
+  const pinnedBySlugRef = useRef(pinnedBySlug);
+  pinnedBySlugRef.current = pinnedBySlug;
+  const commentDraftBySlugRef = useRef(commentDraftBySlug);
+  commentDraftBySlugRef.current = commentDraftBySlug;
+
+  const handlePinnedAgentChange = useCallback((slug: string, agentId: string | null) => {
+    setPinnedBySlug((prev) => (prev[slug] === agentId ? prev : { ...prev, [slug]: agentId }));
+  }, []);
+
+  const handleCommentDraftChange = useCallback((slug: string, draft: PersistedCommentDraft | null) => {
+    setCommentDraftBySlug((prev) => ({ ...prev, [slug]: draft }));
+  }, []);
+
   const hostRef = useRef<View>(null);
   const handleRef = useRef<CanvasHandle | null>(null);
-  const initialSlug = useRef(params.slug ?? tabState.slug);
+
+  const handleSlugChange = useCallback((nextSlug: string | null) => {
+    selectedSlugRef.current = nextSlug;
+    setSelectedSlug(nextSlug);
+    latest.current.setTabState({ slug: nextSlug });
+  }, []);
+
+  useEffect(() => {
+    const handoff = takeHandoff(workspaceId);
+    const apply = (next: Handoff) => {
+      if (next.kind === "design") {
+        setExpectNewKnown(null);
+        selectedSlugRef.current = next.slug;
+        setSelectedSlug(next.slug);
+        handleRef.current?.select(next.slug);
+      } else {
+        setExpectNewKnown(next.known);
+        handleRef.current?.expectNew(next.known);
+      }
+    };
+    if (handoff) apply(handoff);
+    return listenHandoff(workspaceId, apply);
+  }, [workspaceId]);
+
+  useEffect(() => {
+    if (!params.slug) return;
+    setExpectNewKnown(null);
+    selectedSlugRef.current = params.slug;
+    setSelectedSlug(params.slug);
+    handleRef.current?.select(params.slug);
+  }, [params.slug, revision]);
 
   const api = useMemo<CanvasApi>(
     () => ({
@@ -125,9 +200,8 @@ export function DesignPanel({ theme, workspaceId, params, revision, tab }: Plugi
       deleteComment: async (slug, id) => {
         await latest.current.calls.deleteComment({ workspaceId, slug, id });
       },
-      markSent: async (slug, ids) => {
-        await latest.current.calls.markCommentsSent({ workspaceId, slug, ids });
-      },
+      markSent: async (slug, ids, expectedBodies) =>
+        latest.current.calls.markCommentsSent({ workspaceId, slug, ids, ...(expectedBodies ? { expectedBodies } : {}) }),
       moveElement: (slug, artboardId, dcId, style, expected) =>
         latest.current.calls.moveElement({ workspaceId, slug, artboardId, dcId, style, expected }),
       editText: (slug, artboardId, target, before, after, expected) =>
@@ -156,6 +230,11 @@ export function DesignPanel({ theme, workspaceId, params, revision, tab }: Plugi
           void latest.current.calls.rememberDesignAgent({ workspaceId, slug: targetSlug, agentId: targetAgentId }).catch(() => {});
         }
       },
+      createSession: async (slug) => {
+        const created = await latest.current.calls.createDesignAgent({ workspaceId, slug });
+        await agentsQuery.refetch();
+        return { agentId: created.agentId };
+      },
       startDesign: (targetAgentId, brief) =>
         startDesign({
           paseo: latest.current.paseo,
@@ -164,52 +243,40 @@ export function DesignPanel({ theme, workspaceId, params, revision, tab }: Plugi
           brief,
         }),
     }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [workspaceId],
   );
 
+  // Desktop wide web mounts the full infinite multi-artboard DOM canvas.
   useEffect(() => {
-    if (Platform.OS !== "web") return;
+    if (useMobileStage || Platform.OS !== "web") return;
     const host = hostRef.current as unknown as HTMLElement | null;
     if (!host) return;
-    const handoff = takeHandoff(workspaceId);
-    if (handoff?.kind === "design") initialSlug.current = handoff.slug;
-    else if (params.slug) initialSlug.current = params.slug;
 
     const handle = mountCanvas({
       host,
       t: t as unknown as Translate,
       api,
       theme: theme.colors,
-      initialSlug: initialSlug.current,
+      initialSlug: selectedSlugRef.current,
       initialAgents: latest.current.liveAgents,
       initialActiveLeftAgentId: latest.current.activeLeftAgentId,
-      onSlugChange: (nextSlug) => {
-        initialSlug.current = nextSlug;
-        latest.current.setTabState({ slug: nextSlug });
-      },
+      initialPinnedBySlug: pinnedBySlugRef.current,
+      onPinnedAgentChange: handlePinnedAgentChange,
+      initialCommentDraftBySlug: commentDraftBySlugRef.current,
+      onCommentDraftChange: handleCommentDraftChange,
+      onSlugChange: handleSlugChange,
     });
     handleRef.current = handle;
+    if (expectNewKnown) handle.expectNew(expectNewKnown);
 
-    const apply = (next: Handoff) => {
-      if (next.kind === "design") handle.select(next.slug);
-      else handle.expectNew(next.known);
-    };
-    if (handoff?.kind === "new") apply(handoff);
-    const stopListening = listenHandoff(workspaceId, apply);
     return () => {
-      stopListening();
       handle.destroy();
       handleRef.current = null;
     };
-    // Remount only when workspace or locale changes; theme, agents, and retargeted params push below.
+    // Remount when switching between mobile/desktop modes, workspace, or locale.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, locale, workspaceId]);
-
-  useEffect(() => {
-    if (params.slug && handleRef.current) {
-      handleRef.current.select(params.slug);
-    }
-  }, [params.slug, revision]);
+  }, [api, locale, workspaceId, useMobileStage]);
 
   useEffect(() => {
     handleRef.current?.setTheme(theme.colors);
@@ -217,18 +284,69 @@ export function DesignPanel({ theme, workspaceId, params, revision, tab }: Plugi
 
   useEffect(() => {
     handleRef.current?.setAgents(liveAgents, activeLeftAgentId);
-  }, [liveAgents, activeLeftAgentId, api, locale]);
+  }, [liveAgents, activeLeftAgentId, api, locale, useMobileStage]);
 
   useEffect(() => {
     handleRef.current?.setAgentStatus(activeStatus);
-  }, [activeStatus, api, locale]);
+  }, [activeStatus, api, locale, useMobileStage]);
 
-  if (Platform.OS !== "web") {
+  const activePinnedAgentId = selectedSlug ? (pinnedBySlug[selectedSlug] ?? null) : null;
+  const chatTargetId =
+    (activePinnedAgentId && liveAgents.some((a) => a.id === activePinnedAgentId) ? activePinnedAgentId : null) ??
+    activeLeftAgentId ??
+    params.agentId ??
+    liveAgents[0]?.id ??
+    null;
+  const handleBackToChat = useCallback(() => {
+    try {
+      workspaceLayout.explorer.hide();
+    } catch {
+      // Ignore if Explorer overlay is not active.
+    }
+    if (chatTargetId && navigation?.openAgent) {
+      navigation.openAgent({ agentId: chatTargetId });
+      return;
+    }
+    if (chatTargetId) {
+      try {
+        workspaceLayout.open({ panelId: "paseo/agent", params: { agentId: chatTargetId } }, { intent: "reveal" });
+      } catch {
+        // Ignore fallback failure if workspace layout is unavailable.
+      }
+    }
+  }, [chatTargetId, navigation, workspaceLayout]);
+
+  const handleCreateSession = useCallback(
+    async (slug: string) => {
+      const created = await latest.current.calls.createDesignAgent({ workspaceId, slug });
+      await agentsQuery.refetch();
+      return { agentId: created.agentId };
+    },
+    [agentsQuery, workspaceId],
+  );
+
+  if (useMobileStage) {
     return (
-      <View style={{ flex: 1, padding: 24, backgroundColor: theme.colors.surface0 }}>
-        <Text style={{ color: theme.colors.foregroundMuted }}>{t("nativeUnsupported")}</Text>
-      </View>
+      <MobileCanvas
+        api={api}
+        t={t as unknown as Translate}
+        theme={theme.colors}
+        selectedSlug={selectedSlug}
+        onSlugChange={handleSlugChange}
+        expectNewKnown={expectNewKnown}
+        onExpectNewMatched={() => setExpectNewKnown(null)}
+        liveAgents={liveAgents}
+        activeLeftAgentId={activeLeftAgentId}
+        pinnedBySlug={pinnedBySlug}
+        onPinnedAgentChange={handlePinnedAgentChange}
+        commentDraftBySlug={commentDraftBySlug}
+        onCommentDraftChange={handleCommentDraftChange}
+        agentStatus={activeStatus}
+        onBackToChat={chatTargetId ? handleBackToChat : undefined}
+        onCreateSession={handleCreateSession}
+      />
     );
   }
+
   return <View ref={hostRef} style={{ flex: 1, position: "relative", overflow: "hidden" }} />;
 }
