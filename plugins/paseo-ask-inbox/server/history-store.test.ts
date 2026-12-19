@@ -180,4 +180,102 @@ describe("ServerHistoryStore", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("clamps >800-char native question titles on write and isolates corrupt entries on reload", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-history-overlong-"));
+    const filePath = join(dir, "history.json");
+    const nowMs = 1_700_000_000_000;
+    try {
+      const store1 = new ServerHistoryStore({
+        filePath,
+        serverId: "srv-test",
+        hostLabel: "TestHost",
+        now: () => nowMs,
+      });
+
+      await store1.append(makeRecord({ id: "agent-1:q-short:answered", handledAtMs: nowMs - 2_000 }));
+      await store1.append(
+        makeRecord({
+          id: "agent-2:q-overlong:answered",
+          kind: "native-question",
+          handledAtMs: nowMs - 1_000,
+          questions: [
+            {
+              id: "q-long",
+              number: 1,
+              title: "长题目".repeat(350), // 1050 chars > 800 schema limit
+              options: [
+                {
+                  letter: "A",
+                  label: "超长选项".repeat(120), // 480 chars > 320 schema limit
+                  description: "描述".repeat(700), // 1400 chars > 1200 schema limit
+                  recommended: true,
+                },
+              ],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+        }),
+      );
+      await store1.flush();
+      store1.dispose();
+
+      // Reload from disk: both entries must survive instead of failing the entire array schema.
+      const store2 = new ServerHistoryStore({
+        filePath,
+        serverId: "srv-test",
+        hostLabel: "TestHost",
+        now: () => nowMs,
+      });
+      const reloaded = await store2.getSnapshot();
+      expect(reloaded.entries.length).toBe(2);
+      const longEntry = reloaded.entries.find((e) => e.id === "agent-2:q-overlong:answered");
+      expect(longEntry?.questions?.[0]?.title.length).toBeLessThanOrEqual(800);
+      expect(longEntry?.questions?.[0]?.options[0]?.label.length).toBeLessThanOrEqual(320);
+      store2.dispose();
+
+      // Inject a legacy un-clamped >800-char entry + one truly corrupt entry directly on disk.
+      const { writeFile } = await import("node:fs/promises");
+      await writeFile(
+        filePath,
+        JSON.stringify({
+          version: 1,
+          entries: [
+            makeRecord({ id: "valid-existing", handledAtMs: nowMs - 500 }),
+            makeRecord({
+              id: "legacy-overlong",
+              kind: "native-question",
+              handledAtMs: nowMs - 400,
+              questions: [
+                {
+                  id: "q1",
+                  number: 1,
+                  title: "X".repeat(900),
+                  options: [],
+                  multiSelect: false,
+                  allowCustom: true,
+                },
+              ],
+            }),
+            { id: "broken", kind: "not-a-valid-kind", action: "bogus", handledAtMs: nowMs },
+          ],
+        }),
+        "utf8",
+      );
+
+      const store3 = new ServerHistoryStore({
+        filePath,
+        serverId: "srv-test",
+        hostLabel: "TestHost",
+        now: () => nowMs,
+      });
+      const recovered = await store3.getSnapshot();
+      expect(recovered.entries.map((e) => e.id)).toEqual(["legacy-overlong", "valid-existing"]);
+      expect(recovered.entries[0]?.questions?.[0]?.title.length).toBe(800);
+      store3.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -82,11 +82,8 @@ export const hostDraftsSnapshotSchema = z.object({
 
 export type HostDraftsSnapshot = z.output<typeof hostDraftsSnapshotSchema>;
 
-export type InboxPaneMode = "split" | "card" | "chat";
-
 export const inboxViewStateSchema = z.object({
   selectedFingerprint: z.string().max(320).nullable().default(null),
-  paneMode: z.enum(["split", "card", "chat"]).nullable().default(null),
   viewMode: z.enum(["pending", "history"]).default("pending"),
   groupMode: z.enum(["project", "host", "time"]).default("project"),
   typeFilter: z.enum(["all", "approvals", "errors", "questions", "reports"]).default("all"),
@@ -98,7 +95,6 @@ export const inboxViewStateSchema = z.object({
 
 export interface InboxViewState {
   selectedFingerprint: string | null;
-  paneMode: InboxPaneMode | null;
   viewMode: InboxViewMode;
   groupMode: InboxGroupMode;
   typeFilter: InboxTypeFilter;
@@ -108,7 +104,6 @@ export interface InboxViewState {
 
 export const DEFAULT_INBOX_VIEW_STATE: InboxViewState = {
   selectedFingerprint: null,
-  paneMode: null,
   viewMode: "pending",
   groupMode: "project",
   typeFilter: "all",

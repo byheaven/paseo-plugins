@@ -104,12 +104,6 @@ export default function contribute(client: PluginClientContext) {
         context: "global",
       }),
       client.addAction({
-        id: ASK_INBOX_ACTIONS.toggleChat,
-        title: "收件箱：切换实时对话视图",
-        icon: "Columns2",
-        context: "global",
-      }),
-      client.addAction({
         id: ASK_INBOX_ACTIONS.openAgent,
         title: "收件箱：在标签页打开原对话",
         icon: "ExternalLink",
@@ -127,11 +121,6 @@ export default function contribute(client: PluginClientContext) {
       client.addKeybinding({
         action: ASK_INBOX_ACTIONS.prev,
         combo: "K",
-        when: { scope: "inbox" },
-      }),
-      client.addKeybinding({
-        action: ASK_INBOX_ACTIONS.toggleChat,
-        combo: "V",
         when: { scope: "inbox" },
       }),
       client.addKeybinding({

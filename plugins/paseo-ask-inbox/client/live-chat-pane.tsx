@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
-import { Icon, ProviderIcon, type AgentChatProps } from "@getpaseo/plugin/client/ui";
+import type { AgentChatProps } from "@getpaseo/plugin/client/ui";
 import {
   useCallback,
   useEffect,
@@ -14,14 +14,15 @@ import { Platform, Pressable, Text, View } from "react-native";
 import { PinnedAnnotationBar } from "./annotation-surfaces";
 import {
   EmbeddedChatSlotContext,
+  type EmbeddedCardSettledEvent,
   type EmbeddedChatConnection,
   type EmbeddedChatSlot,
 } from "./embedded-chat-slot";
-import { ASK_INBOX_ACTIONS, OptionalShortcut } from "./inbox-actions";
 import { typeScale } from "./theme";
 import {
   focusEmbeddedComposerInPane,
   observeEmbeddedChatAnchor,
+  observeEmbeddedLocalIntents,
   type EmbeddedChatAnchor,
 } from "./web";
 
@@ -38,17 +39,16 @@ export function isAgentChatSupported(): boolean {
 export interface LiveChatPaneProps {
   agentId: string;
   serverId: string;
-  hostLabel: string;
-  title?: string;
-  provider?: string;
   theme: PluginTheme;
   compact: boolean;
-  hideHeader?: boolean;
   composerMode?: "none" | "all";
   placeholder?: string;
   preferredCardId?: string | null;
   onSelectCard?: (cardId: string) => void;
-  headerActions?: ReactNode;
+  onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
+  onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
+  onLocalComposerSubmit?: (text: string) => void;
+  onLocalPermissionAction?: () => void;
   onOpenAgent: () => void;
 }
 
@@ -59,6 +59,10 @@ function AnnotatedAgentChat({
   preferredCardId,
   onSelectCard,
   theme,
+  onCardSettled,
+  onCardBusyChange,
+  onLocalComposerSubmit,
+  onLocalPermissionAction,
   children,
 }: {
   serverId: string;
@@ -66,12 +70,24 @@ function AnnotatedAgentChat({
   preferredCardId?: string | null;
   onSelectCard?: (cardId: string) => void;
   theme: PluginTheme;
+  onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
+  onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
+  onLocalComposerSubmit?: (text: string) => void;
+  onLocalPermissionAction?: () => void;
   children: ReactNode;
 }) {
   const paneRef = useRef<View>(null);
   const [connection, setConnection] = useState<EmbeddedChatConnection | null>(null);
   const [anchor, setAnchor] = useState<EmbeddedChatAnchor | null>(null);
   const [pinsBar, setPinsBar] = useState(Platform.OS === "web");
+  const cardSettledRef = useRef(onCardSettled);
+  cardSettledRef.current = onCardSettled;
+  const cardBusyRef = useRef(onCardBusyChange);
+  cardBusyRef.current = onCardBusyChange;
+  const composerSubmitRef = useRef(onLocalComposerSubmit);
+  composerSubmitRef.current = onLocalComposerSubmit;
+  const permissionActionRef = useRef(onLocalPermissionAction);
+  permissionActionRef.current = onLocalPermissionAction;
 
   // The transcript exists once its footer connects, and a remounted one connects again.
   useEffect(() => {
@@ -82,11 +98,43 @@ function AnnotatedAgentChat({
     });
   }, [connection]);
 
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    return observeEmbeddedLocalIntents(paneRef.current, {
+      onComposerSubmit: (text) => composerSubmitRef.current?.(text),
+      onPermissionAction: () => permissionActionRef.current?.(),
+    });
+  }, [serverId, agentId]);
+
   const connect = useCallback((next: EmbeddedChatConnection | null) => setConnection(next), []);
   const focusComposer = useCallback(() => focusEmbeddedComposerInPane(paneRef.current), []);
+  const handleCardSettled = useCallback((event: EmbeddedCardSettledEvent) => {
+    cardSettledRef.current?.(event);
+  }, []);
+  const handleCardBusyChange = useCallback((fingerprint: string, busy: boolean) => {
+    cardBusyRef.current?.(fingerprint, busy);
+  }, []);
   const slot = useMemo<EmbeddedChatSlot>(
-    () => ({ pinsBar, connect, focusComposer, preferredCardId, onSelectCard }),
-    [connect, focusComposer, onSelectCard, pinsBar, preferredCardId],
+    () => ({
+      pinsBar,
+      connect,
+      focusComposer,
+      preferredCardId,
+      onSelectCard,
+      ...(onCardSettled ? { onCardSettled: handleCardSettled } : {}),
+      ...(onCardBusyChange ? { onCardBusyChange: handleCardBusyChange } : {}),
+    }),
+    [
+      connect,
+      focusComposer,
+      handleCardBusyChange,
+      handleCardSettled,
+      onCardBusyChange,
+      onCardSettled,
+      onSelectCard,
+      pinsBar,
+      preferredCardId,
+    ],
   );
 
   return (
@@ -109,17 +157,16 @@ function AnnotatedAgentChat({
 export function LiveChatPane({
   agentId,
   serverId,
-  hostLabel,
-  title,
-  provider,
   theme,
   compact,
-  hideHeader = false,
-  composerMode = "none",
-  placeholder = "直接追问或回复原对话…",
+  composerMode = "all",
+  placeholder = "直接回复，或在上文选段批注…",
   preferredCardId,
   onSelectCard,
-  headerActions,
+  onCardSettled,
+  onCardBusyChange,
+  onLocalComposerSubmit,
+  onLocalPermissionAction,
   onOpenAgent,
 }: LiveChatPaneProps) {
   const colors = theme.colors;
@@ -127,83 +174,6 @@ export function LiveChatPane({
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
-      {!hideHeader ? (
-        <View
-          style={{
-            paddingHorizontal: compact ? 12 : 14,
-            paddingVertical: 9,
-            borderBottomWidth: 1,
-            borderBottomColor: colors.border,
-            backgroundColor: colors.surface1,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-          }}
-        >
-          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 7, minWidth: 0 }}>
-            {provider && title ? (
-              <ProviderIcon provider={provider} size={15} />
-            ) : (
-              <View
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 4,
-                  backgroundColor: colors.statusSuccess,
-                }}
-              />
-            )}
-            <Text
-              numberOfLines={1}
-              style={{
-                flexShrink: 1,
-                color: colors.foreground,
-                fontSize: type.sm,
-                fontWeight: "600",
-              }}
-            >
-              {title ?? "实时对话"}
-            </Text>
-            <Text
-              numberOfLines={1}
-              style={{
-                color: colors.foregroundMuted,
-                fontSize: type.badge,
-              }}
-            >
-              · {hostLabel}
-            </Text>
-          </View>
-
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            {headerActions}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="在标签页打开原对话"
-              onPress={onOpenAgent}
-              style={({ pressed }) => ({
-                minHeight: 30,
-                paddingHorizontal: 9,
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-              })}
-            >
-              <Icon name="ExternalLink" size={12} color={colors.foregroundMuted} />
-              <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
-                标签页
-              </Text>
-              {!compact ? <OptionalShortcut action={ASK_INBOX_ACTIONS.openAgent} /> : null}
-            </Pressable>
-          </View>
-        </View>
-      ) : null}
-
       {HostAgentChat ? (
         <AnnotatedAgentChat
           key={`${serverId}:${agentId}`}
@@ -212,6 +182,10 @@ export function LiveChatPane({
           preferredCardId={preferredCardId}
           onSelectCard={onSelectCard}
           theme={theme}
+          onCardSettled={onCardSettled}
+          onCardBusyChange={onCardBusyChange}
+          onLocalComposerSubmit={onLocalComposerSubmit}
+          onLocalPermissionAction={onLocalPermissionAction}
         >
           <HostAgentChat
             agentId={agentId}

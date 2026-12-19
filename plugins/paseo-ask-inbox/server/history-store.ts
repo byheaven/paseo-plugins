@@ -7,6 +7,7 @@ import {
   HISTORY_LEDGER_MAX_ITEMS_PER_HOST,
   fitHistoryRecordWithinByteLimit,
   historyLedgerRecordSchema,
+  normalizeHistoryLedgerRecord,
   pruneHistoryRecords,
   type HistoryLedgerRecord,
   type HostHistorySnapshot,
@@ -17,12 +18,15 @@ import { HISTORY_WINDOW_MS } from "../shared/types";
 
 type ServerPaseo = PluginHandlerContext["paseo"];
 
-const diskFileSchema = z.object({
+const rawDiskFileSchema = z.object({
   version: z.literal(1),
-  entries: z.array(historyLedgerRecordSchema).default([]),
+  entries: z.array(z.unknown()).default([]),
 });
 
-type DiskFile = z.output<typeof diskFileSchema>;
+interface DiskFile {
+  version: 1;
+  entries: HistoryLedgerRecord[];
+}
 
 export interface ServerHistoryStoreOptions {
   readonly filePath?: string;
@@ -121,14 +125,35 @@ export class ServerHistoryStore {
       try {
         const rawText = await readFile(this.filePath, "utf8");
         const parsedJson = JSON.parse(rawText) as unknown;
-        const parsed = diskFileSchema.safeParse(parsedJson);
-        if (parsed.success) {
-          const pruned = pruneHistoryRecords(parsed.data.entries, this.now(), {
+        const container = rawDiskFileSchema.safeParse(parsedJson);
+        if (container.success) {
+          const validEntries: HistoryLedgerRecord[] = [];
+          let repairedOrDropped = false;
+          for (const rawEntry of container.data.entries) {
+            const direct = historyLedgerRecordSchema.safeParse(rawEntry);
+            if (direct.success) {
+              validEntries.push(direct.data);
+              continue;
+            }
+            if (rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry)) {
+              try {
+                const repaired = fitHistoryRecordWithinByteLimit(
+                  normalizeHistoryLedgerRecord(rawEntry as HistoryLedgerRecord),
+                );
+                validEntries.push(repaired);
+                repairedOrDropped = true;
+                continue;
+              } catch {
+              }
+            }
+            repairedOrDropped = true;
+          }
+          const pruned = pruneHistoryRecords(validEntries, this.now(), {
             maxItems: this.maxItems,
             windowMs: this.windowMs,
           });
           this.entries = pruned;
-          if (pruned.length !== parsed.data.entries.length) {
+          if (repairedOrDropped || pruned.length !== container.data.entries.length) {
             this.markDirty();
           }
         }

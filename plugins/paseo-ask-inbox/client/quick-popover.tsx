@@ -132,7 +132,11 @@ function QuickPreviewItem({
     setBusy(true);
     try {
       if (item.kind === "native-question") {
-        await dismissNativeQuestion(item);
+        if ((await dismissNativeQuestion(item)) === "stale") {
+          toast.show("此题已处理", { variant: "info" });
+          inbox.refetch();
+          return;
+        }
       } else if (item.kind === "structured-question") {
         if ((await dismissStructuredQuestion(item)) === "stale") {
           toast.show("此题已处理", { variant: "info" });

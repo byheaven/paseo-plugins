@@ -69,3 +69,67 @@ export function formatShortWait(askedAt: number, nowMs: number): string {
   if (hours < 24) return `${hours}h`;
   return `${Math.floor(hours / 24)}d`;
 }
+
+const DARK_READABLE_ACCENT_TEXT = "#5fd38d";
+
+function parseRgbChannels(color: string): [number, number, number] | null {
+  const trimmed = color.trim();
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(trimmed);
+  if (hex) {
+    const raw = hex[1]!;
+    if (raw.length === 3) {
+      return [
+        parseInt(raw[0]! + raw[0]!, 16),
+        parseInt(raw[1]! + raw[1]!, 16),
+        parseInt(raw[2]! + raw[2]!, 16),
+      ];
+    }
+    return [
+      parseInt(raw.slice(0, 2), 16),
+      parseInt(raw.slice(2, 4), 16),
+      parseInt(raw.slice(4, 6), 16),
+    ];
+  }
+  const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i.exec(trimmed);
+  if (rgb) {
+    return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
+  }
+  return null;
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const toLinear = (channel: number) => {
+    const s = Math.max(0, Math.min(255, channel)) / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+export function wcagContrastRatio(fg: string, bg: string): number | null {
+  const a = parseRgbChannels(fg);
+  const b = parseRgbChannels(bg);
+  if (!a || !b) return null;
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  const lighter = Math.max(la, lb);
+  const darker = Math.min(la, lb);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Returns an accent foreground color with >= 4.5:1 contrast for small labels, badges, and text
+ * buttons. Paseo's dark `colors.accent` is calibrated for filled button backgrounds (~2.6:1 as
+ * small foreground text on dark surfaces), so dark surfaces lift to a legible emerald tint while
+ * light surfaces keep `colors.accent` verbatim.
+ */
+export function accentTextColor(theme: PluginTheme): string {
+  const surface = parseRgbChannels(theme.colors.surface1) ?? parseRgbChannels(theme.colors.surface0);
+  if (!surface || relativeLuminance(surface) >= 0.25) {
+    return theme.colors.accent;
+  }
+  const existingRatio = wcagContrastRatio(theme.colors.accent, theme.colors.surface1);
+  if (existingRatio !== null && existingRatio >= 4.8) {
+    return theme.colors.accent;
+  }
+  return DARK_READABLE_ACCENT_TEXT;
+}

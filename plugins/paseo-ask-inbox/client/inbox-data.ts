@@ -29,6 +29,7 @@ import {
   inferHistoryAnswersFromResponseText,
   isValidHistoryAction,
   mergeHostHistoryEntries,
+  normalizeHistoryLedgerRecord,
   trimHistoryPreview,
   type HistoryLedgerRecord,
 } from "../shared/history";
@@ -50,7 +51,7 @@ import {
   isTruncatedPromptTitle,
   resolveScheduledDisplayTitle,
 } from "../shared/project-classifier";
-import { firstHumanReply } from "../shared/human-reply";
+import { findExplicitCardAnswer, firstHumanReply } from "../shared/human-reply";
 import { completeAnswerText } from "../shared/question-deck";
 import {
   fingerprintString,
@@ -137,6 +138,7 @@ import {
   extractPersistedCodexAsyncQuestions,
   resolveNativeAnswerValue,
 } from "./native-questions";
+import type { ObservedHumanReply } from "./local-action-tracker";
 import {
   actOnCardOnHost,
   appendHistoryOnHost,
@@ -319,12 +321,20 @@ export function assertHostOnlineForMutation(
   fallbackHostLabel?: string,
 ): void {
   const host = getKnownHostSummary(serverId);
-  if (!host || host.status === "online") return;
-  const label = getKnownHostDisplayLabel(serverId, host.label || fallbackHostLabel || serverId);
-  if (host.status === "connecting" || host.status === "idle") {
-    throw new Error(`主机 ${label} 正在连接中，暂无法提交操作，已保留当前草稿，请待连接恢复后重试`);
+  const slot = getHostInboxSlot(serverId);
+  const label = getKnownHostDisplayLabel(serverId, host?.label || fallbackHostLabel || serverId);
+  if (host && host.status !== "online") {
+    if (host.status === "connecting" || host.status === "idle") {
+      throw new Error(`主机 ${label} 正在连接中，暂无法提交操作，已保留当前草稿，请待连接恢复后重试`);
+    }
+    throw new Error(`主机 ${label} 当前离线，暂无法提交操作，已保留当前草稿，请待主机上线后重试`);
   }
-  throw new Error(`主机 ${label} 当前离线，暂无法提交操作，已保留当前草稿，请待主机上线后重试`);
+  if (slot?.phase === "timeout") {
+    throw new Error(`主机 ${label} 连接超时，暂无法提交操作，已保留当前草稿，请待恢复连接后重试`);
+  }
+  if (slot?.phase === "failed") {
+    throw new Error(`主机 ${label} 同步失败，暂无法提交操作，已保留当前草稿，请待恢复连接后重试`);
+  }
 }
 
 function parseIsoMs(value: unknown): number {
@@ -916,6 +926,9 @@ export async function scanHostInboxFallbackSnapshot(
             precedingContext: parsedQuestion.precedingContext,
             replyPromptSummary: parsedQuestion.replyPromptSummary,
             replyText: latestReply.replyText,
+            ...(tail.epoch && latestReply.seqStart !== undefined
+              ? { cursor: { epoch: tail.epoch, seq: latestReply.seqStart } }
+              : {}),
           };
           setBoundedCache(agentKey, { cacheKey, item });
           return item;
@@ -1517,6 +1530,8 @@ function buildHistoryRecords(params: {
     askedPromptText = formatQuestionSnapshotMarkdown(params.item);
     if (params.item.kind === "structured-question") {
       cardId = params.item.cardId;
+    } else if (params.item.kind === "native-question") {
+      cardId = params.item.requestId;
     }
     const resolvedAnswers =
       params.answers && Object.keys(params.answers).length > 0
@@ -1528,6 +1543,7 @@ function buildHistoryRecords(params: {
       answers = resolvedAnswers;
     }
   } else if (params.item.kind === "permission") {
+    cardId = params.item.requestId;
     const lines = [`**待审批：${params.item.requestTitle}**`];
     if (params.item.description) lines.push(params.item.description);
     if (params.item.inputPreview) lines.push(`\`\`\`\n${params.item.inputPreview}\n\`\`\``);
@@ -1537,6 +1553,15 @@ function buildHistoryRecords(params: {
   } else if (params.item.kind === "report") {
     askedPromptText = params.item.replyText.slice(0, 16_000);
   }
+
+  const deterministicAnchor =
+    cardId ||
+    params.replyAtIso ||
+    (params.item.kind === "text-question" && params.item.askedAt > 0
+      ? new Date(params.item.askedAt).toISOString()
+      : params.item.kind === "error" && params.item.occurredAtIso
+        ? params.item.occurredAtIso
+        : String(handledAtMs));
 
   const metadataRecord: Record<string, MetadataJsonValue> = {
     kind: params.item.kind,
@@ -1560,10 +1585,8 @@ function buildHistoryRecords(params: {
     ...(cardId ? { cardId } : {}),
   };
 
-  const ledgerRecord: HistoryLedgerRecord = {
-    id: cardId
-      ? `${params.item.agentId}:${cardId}:${params.action}`
-      : `${params.item.agentId}:${handledAtMs}:${params.action}`,
+  const ledgerRecord = normalizeHistoryLedgerRecord({
+    id: `${params.item.agentId}:${deterministicAnchor}:${params.action}`,
     agentId: params.item.agentId,
     workspaceId: params.item.workspaceId,
     provider: params.item.provider,
@@ -1584,7 +1607,7 @@ function buildHistoryRecords(params: {
     ...(cardId ? { cardId } : {}),
     isBot: params.item.isBot,
     scheduleId: params.item.scheduleId,
-  };
+  });
 
   return { metadataRecord, ledgerRecord };
 }
@@ -2153,6 +2176,11 @@ function isReportMarkedRead(agent: PaseoAgent | undefined, item: ReportInboxItem
 }
 
 export type ReportReplyOutcome = "replied" | "closed" | "open";
+export type LiveItemSettlementOutcome = "replied" | "resolved" | "closed" | "open";
+export interface LiveItemSettlementResult {
+  readonly outcome: LiveItemSettlementOutcome;
+  readonly reply?: ObservedHumanReply;
+}
 
 /**
  * Settles a report the user answered inside its own conversation. Paseo's composer tells plugins
@@ -2203,6 +2231,391 @@ export function watchReportConversation(
   };
 }
 
+/** Watches live conversation events for any Inbox item displayed in single-column AgentChat. */
+export function watchLiveItemConversation(
+  item: InboxItem,
+  onActivity: () => void,
+): () => void {
+  if (item.kind === "report") {
+    return watchReportConversation(item, onActivity);
+  }
+  const client = borrowClient(item.serverId);
+  if (!client) return () => {};
+  const handle = client.agents.ref(item.agentId);
+
+  if (item.kind === "permission" || item.kind === "native-question") {
+    const stopAgent =
+      typeof handle.subscribe === "function"
+        ? handle.subscribe((update) => {
+            if (update.kind === "remove") {
+              onActivity();
+              return;
+            }
+            const agent = update.agent as PaseoAgent;
+            if (agent.archivedAt) {
+              onActivity();
+              return;
+            }
+            const pending = Array.isArray(agent.pendingPermissions)
+              ? agent.pendingPermissions
+              : [];
+            const stillPresent = pending.some((req) => req.id === item.requestId);
+            if (!stillPresent) {
+              // Dormant Codex questions have empty pendingPermissions until reloaded.
+              if (
+                item.kind === "native-question" &&
+                item.requiresReloadBeforeRespond &&
+                agent.status === "closed"
+              ) {
+                return;
+              }
+              onActivity();
+            }
+          })
+        : null;
+    return () => {
+      stopAgent?.();
+    };
+  }
+
+  const stopTimeline =
+    typeof handle.timeline?.subscribe === "function"
+      ? handle.timeline.subscribe((event) => {
+          const inner = event.event;
+          if (inner.type === "timeline") {
+            if (inner.item.type === "user_message") onActivity();
+          } else if (
+            inner.type === "turn_started" ||
+            inner.type === "subscription_restored" ||
+            inner.type === "replacement"
+          ) {
+            onActivity();
+          }
+        })
+      : null;
+
+  const stopAgent =
+    typeof handle.subscribe === "function"
+      ? handle.subscribe((update) => {
+          if (update.kind === "remove") {
+            onActivity();
+            return;
+          }
+          const agent = update.agent as PaseoAgent;
+          const meta = getAgentMetadata(agent);
+          if (item.kind === "structured-question") {
+            const pendingCards = parsePendingCardsMetadata(meta);
+            if (agent.archivedAt || !pendingCards.some((card) => card.cardId === item.cardId)) {
+              onActivity();
+            }
+            return;
+          }
+          if (agent.archivedAt || parseIsoMs(agent.lastUserMessageAt) > item.askedAt) {
+            onActivity();
+            return;
+          }
+          if (item.kind === "text-question") {
+            const dismissedAtMs = readPersistedQuestionDismissedAtMs(meta, null);
+            if (
+              agent.status === "running" ||
+              isQuestionReplyDismissed(item.askedAt, dismissedAtMs)
+            ) {
+              onActivity();
+            }
+            return;
+          }
+          if (item.kind === "error") {
+            const ack = acknowledgmentForShownError(
+              agent,
+              {
+                message: item.errorMessage,
+                occurredAt: item.askedAt,
+                turnId: item.turnId,
+              },
+              Date.now(),
+            );
+            if (!ack || agent.status === "running") {
+              onActivity();
+            }
+          }
+        })
+      : null;
+
+  return () => {
+    stopTimeline?.();
+    stopAgent?.();
+  };
+}
+
+function historyMetadataMatchesEvent(
+  meta: Record<string, unknown> | null,
+  kind: string,
+  replyAtIso: string,
+): boolean {
+  const raw = meta?.[HISTORY_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind !== kind || typeof rec.replyAtIso !== "string") return false;
+  if (rec.replyAtIso === replyAtIso) return true;
+  const recMs = parseIsoMs(rec.replyAtIso);
+  const targetMs = parseIsoMs(replyAtIso);
+  return recMs > 0 && targetMs > 0 && Math.abs(recMs - targetMs) <= 1000;
+}
+
+export async function probeLiveItemSettlement(
+  item: InboxItem,
+): Promise<LiveItemSettlementOutcome> {
+  return (await probeLiveItemSettlementDetails(item)).outcome;
+}
+
+export async function probeLiveItemSettlementDetails(
+  item: InboxItem,
+): Promise<LiveItemSettlementResult> {
+  if (item.kind === "report") {
+    return settleReportIfRepliedDetailed(item);
+  }
+  const client = borrowClient(item.serverId);
+  if (!client) {
+    throw new Error(`主机 ${item.hostLabel} 当前不可达`);
+  }
+  const handle = client.agents.ref(item.agentId);
+
+  let refreshed: Awaited<ReturnType<typeof handle.refresh>> | null;
+  try {
+    refreshed = await handle.refresh();
+  } catch (error) {
+    if (isNotFoundError(error)) {
+      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+      refreshHostById(item.serverId, true);
+      return { outcome: "closed" };
+    }
+    throw error;
+  }
+
+  const agent = refreshed?.agent as PaseoAgent | undefined;
+  if (!agent || agent.archivedAt) {
+    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    recordSettledInboxItem(item.serverId, item.fingerprint);
+    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+    refreshHostById(item.serverId, true);
+    return { outcome: "closed" };
+  }
+
+  const meta = getAgentMetadata(agent);
+
+  if (item.kind === "permission" || item.kind === "native-question") {
+    const stillPending = (agent.pendingPermissions ?? []).some((req) => req.id === item.requestId);
+    if (stillPending) return { outcome: "open" };
+    if (
+      item.kind === "native-question" &&
+      item.requiresReloadBeforeRespond &&
+      agent.status === "closed"
+    ) {
+      const persisted = extractPersistedCodexAsyncQuestions({
+        serverId: item.serverId,
+        hostLabel: item.hostLabel,
+        agentId: item.agentId,
+        workspaceId: item.workspaceId,
+        agentTitle: item.agentTitle,
+        workspaceTitle: item.workspaceTitle,
+        provider: item.provider,
+        project: { key: item.projectKey, label: item.projectLabel, order: item.projectOrder },
+        isBot: item.isBot,
+        scheduleId: item.scheduleId,
+        askedAt: item.askedAt,
+        persistence: (agent as PaseoAgent & { persistence?: unknown }).persistence,
+      });
+      if (persisted.some((candidate) => candidate.requestId === item.requestId)) {
+        return { outcome: "open" };
+      }
+    }
+    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    recordSettledInboxItem(item.serverId, item.fingerprint);
+    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+    refreshHostById(item.serverId, true);
+    return { outcome: "resolved" };
+  }
+
+  if (item.kind === "structured-question") {
+    // Pending ask_user_async cards stay open across side quotes, inline annotations, and plain
+    // chat follow-ups — settling only when explicitly answered/dismissed (or agent archived).
+    const pendingCards = parsePendingCardsMetadata(meta);
+    if (pendingCards.some((card) => card.cardId === item.cardId)) {
+      return { outcome: "open" };
+    }
+    const explicitReply = await findExplicitCardAnswer(handle.timeline, {
+      createdAt: item.createdAtIso,
+      cardId: item.cardId,
+    }).catch(() => undefined);
+    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    recordSettledInboxItem(item.serverId, item.fingerprint);
+    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+    refreshHostById(item.serverId, true);
+    if (explicitReply) {
+      return {
+        outcome: "replied",
+        reply: {
+          text: explicitReply.text,
+          clientMessageId: explicitReply.clientMessageId,
+          messageId: explicitReply.messageId,
+        },
+      };
+    }
+    return { outcome: "closed" };
+  }
+
+  if (item.kind === "text-question") {
+    const askedAtIso = new Date(item.askedAt).toISOString();
+    const reply = await firstHumanReply(handle.timeline, {
+      createdAt: askedAtIso,
+      ...(item.cursor ? { cursor: item.cursor } : {}),
+      anchorText: item.replyText,
+    }).catch(() => undefined);
+    if (reply) {
+      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      if (!historyMetadataMatchesEvent(meta, "text-question", askedAtIso)) {
+        const { metadataRecord, ledgerRecord } = buildHistoryRecords({
+          item,
+          action: "answered",
+          responseText: reply.text,
+          responsePreview: reply.text,
+          replyAtIso: askedAtIso,
+          handledAtMs: parseIsoMs(reply.repliedAt) || Date.now(),
+        });
+        await Promise.all([
+          handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
+          appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
+        ]);
+      }
+      timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+      refreshHostById(item.serverId, true);
+      return {
+        outcome: "replied",
+        reply: {
+          text: reply.text,
+          clientMessageId: reply.clientMessageId,
+          messageId: reply.messageId,
+        },
+      };
+    }
+    const dismissedAtMs = readPersistedQuestionDismissedAtMs(meta, null);
+    if (isQuestionReplyDismissed(item.askedAt, dismissedAtMs)) {
+      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+      refreshHostById(item.serverId, true);
+      return { outcome: "closed" };
+    }
+    // Check whether a machine follow-up produced a newer non-question assistant reply,
+    // superseding the original text-question without a human reply.
+    const tail = await fetchSlimTailTimeline(handle).catch(() => null);
+    if (tail && tail.rows.length > 0) {
+      const latestReply = extractLatestAssistantReply(
+        tail.rows,
+        parseIsoMs(tail.agent?.lastUserMessageAt ?? agent.lastUserMessageAt),
+      );
+      if (
+        latestReply &&
+        (latestReply.repliedAtMs > item.askedAt + 1_000 ||
+          latestReply.replyText.trim() !== item.replyText.trim()) &&
+        !parseReplyQuestions(latestReply.replyText)
+      ) {
+        deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+        recordSettledInboxItem(item.serverId, item.fingerprint);
+        timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+        refreshHostById(item.serverId, true);
+        return { outcome: "closed" };
+      }
+    }
+    return { outcome: "open" };
+  }
+
+  // item.kind === "error"
+  const occurredMs = parseIsoMs(item.occurredAtIso) || (item.askedAt > 0 ? item.askedAt : 0);
+  const occurredAtIso =
+    item.occurredAtIso || (occurredMs > 0 ? new Date(occurredMs).toISOString() : "");
+  // Never fall back to Unix epoch for undated legacy errors, or the original task prompt
+  // would be falsely treated as a post-error recovery reply.
+  const reply =
+    occurredMs > 0 && occurredAtIso
+      ? await firstHumanReply(handle.timeline, {
+          createdAt: occurredAtIso,
+        }).catch(() => undefined)
+      : undefined;
+  if (reply) {
+    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    recordSettledInboxItem(item.serverId, item.fingerprint);
+    if (!historyMetadataMatchesEvent(meta, "error", occurredAtIso)) {
+      const { metadataRecord, ledgerRecord } = buildHistoryRecords({
+        item,
+        action: "retried",
+        responseText: reply.text,
+        responsePreview: reply.text,
+        replyAtIso: occurredAtIso,
+        handledAtMs: parseIsoMs(reply.repliedAt) || Date.now(),
+      });
+      await Promise.all([
+        handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
+        appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
+      ]);
+    }
+    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+    refreshHostById(item.serverId, true);
+    return {
+      outcome: "replied",
+      reply: {
+        text: reply.text,
+        clientMessageId: reply.clientMessageId,
+        messageId: reply.messageId,
+      },
+    };
+  }
+  const ack = acknowledgmentForShownError(
+    agent,
+    {
+      message: item.errorMessage,
+      occurredAt: item.askedAt,
+      turnId: item.turnId,
+    },
+    Date.now(),
+  );
+  if (!ack) {
+    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    recordSettledInboxItem(item.serverId, item.fingerprint);
+    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+    refreshHostById(item.serverId, true);
+    return { outcome: "closed" };
+  }
+  return { outcome: "open" };
+}
+
+export async function reloadAgentForNativeQuestion(
+  item: NativeQuestionInboxItem,
+): Promise<"live" | "stale"> {
+  assertHostOnlineForMutation(item.serverId, item.hostLabel);
+  const client = borrowClient(item.serverId);
+  if (!client) {
+    throw new Error(`主机 ${item.hostLabel} 当前不可达`);
+  }
+  const handle = client.agents.ref(item.agentId);
+  const refreshed = await handle.reload();
+  const stillPending = refreshed?.agent.pendingPermissions?.some(
+    (req) => req.id === item.requestId,
+  );
+  if (stillPending) {
+    refreshHostById(item.serverId, true);
+    return "live";
+  }
+  deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+  recordSettledInboxItem(item.serverId, item.fingerprint);
+  timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+  refreshHostById(item.serverId, true);
+  return "stale";
+}
+
 export function hasHostClient(serverId: string): boolean {
   return Boolean(borrowClient(serverId));
 }
@@ -2232,6 +2645,12 @@ function monotonicReadAtIso(agent: PaseoAgent | undefined, replyAtIso: string): 
 }
 
 export async function settleReportIfReplied(item: ReportInboxItem): Promise<ReportReplyOutcome> {
+  return (await settleReportIfRepliedDetailed(item)).outcome as ReportReplyOutcome;
+}
+
+async function settleReportIfRepliedDetailed(
+  item: ReportInboxItem,
+): Promise<LiveItemSettlementResult> {
   const createdAt = item.lastReplyAtIso || new Date(item.askedAt).toISOString();
   if (hasHostRpcBundle(item.serverId)) {
     const rpc = await settleReportOnHost(item.serverId, {
@@ -2244,11 +2663,23 @@ export async function settleReportIfReplied(item: ReportInboxItem): Promise<Repo
       reportText: item.replyText,
     });
     if (rpc.supported) {
-      if (rpc.result.status === "open") return "open";
+      if (rpc.result.status === "open") return { outcome: "open" };
       recordSettledInboxItem(item.serverId, item.fingerprint);
       timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
       refreshHostById(item.serverId, true);
-      return rpc.result.status === "replied" ? "replied" : "closed";
+      return rpc.result.status === "replied"
+        ? {
+            outcome: "replied",
+            ...(typeof rpc.result.replyText === "string"
+              ? {
+                  reply: {
+                    text: rpc.result.replyText,
+                    clientMessageId: rpc.result.replyClientMessageId ?? null,
+                  },
+                }
+              : {}),
+          }
+        : { outcome: "closed" };
     }
   }
 
@@ -2267,7 +2698,7 @@ export async function settleReportIfReplied(item: ReportInboxItem): Promise<Repo
   ]);
   const agent = refreshed?.agent as PaseoAgent | undefined;
   const alreadyRead = isReportMarkedRead(agent, item);
-  if (!reply) return !agent || agent.archivedAt || alreadyRead ? "closed" : "open";
+  if (!reply) return { outcome: !agent || agent.archivedAt || alreadyRead ? "closed" : "open" };
 
   if (!alreadyRead) {
     const nextReadAtIso = monotonicReadAtIso(agent, createdAt);
@@ -2293,7 +2724,14 @@ export async function settleReportIfReplied(item: ReportInboxItem): Promise<Repo
   recordSettledInboxItem(item.serverId, item.fingerprint);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshHostById(item.serverId, true);
-  return "replied";
+  return {
+    outcome: "replied",
+    reply: {
+      text: reply.text,
+      clientMessageId: reply.clientMessageId,
+      messageId: reply.messageId,
+    },
+  };
 }
 
 export async function markReportAsRead(
@@ -2444,7 +2882,9 @@ export async function syncPendingReportReads(): Promise<void> {
   );
 }
 
-export async function dismissNativeQuestion(item: NativeQuestionInboxItem): Promise<void> {
+export async function dismissNativeQuestion(
+  item: NativeQuestionInboxItem,
+): Promise<"dismissed" | "stale"> {
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
   const client = borrowClient(item.serverId);
   if (!client) {
@@ -2454,7 +2894,20 @@ export async function dismissNativeQuestion(item: NativeQuestionInboxItem): Prom
   const previous = suppressAgentQuestions(item.serverId, item.agentId, dismissedAtMs);
   try {
     const handle = client.agents.ref(item.agentId);
-    let refreshed = await handle.refresh();
+    let refreshed: Awaited<ReturnType<typeof handle.refresh>> | null;
+    try {
+      refreshed = await handle.refresh();
+    } catch (error) {
+      if (isNotFoundError(error)) {
+        restoreAgentQuestionSuppression(item.serverId, item.agentId, previous);
+        deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+        recordSettledInboxItem(item.serverId, item.fingerprint);
+        timelineScanCache.delete(agentSuppressionKey(item.serverId, item.agentId));
+        refreshHostById(item.serverId, true);
+        return "stale";
+      }
+      throw error;
+    }
     let stillPending = refreshed?.agent.pendingPermissions?.some(
       (req) => req.id === item.requestId,
     );
@@ -2467,12 +2920,20 @@ export async function dismissNativeQuestion(item: NativeQuestionInboxItem): Prom
         (req) => req.id === item.requestId,
       );
     }
-    if (stillPending) {
-      await handle.respondToPermission({
-        requestId: item.requestId,
-        response: buildNativePermissionDismissResponse(),
-      });
+    if (!stillPending) {
+      // Request was already resolved or answered elsewhere; never overwrite authoritative history
+      // with a fabricated `dismissed` entry or broaden dismissal timestamps.
+      restoreAgentQuestionSuppression(item.serverId, item.agentId, previous);
+      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      timelineScanCache.delete(agentSuppressionKey(item.serverId, item.agentId));
+      refreshHostById(item.serverId, true);
+      return "stale";
     }
+    await handle.respondToPermission({
+      requestId: item.requestId,
+      response: buildNativePermissionDismissResponse(),
+    });
     deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
     recordSettledInboxItem(item.serverId, item.fingerprint);
     recordDismissedAgentQuestions(item.serverId, item.agentId, dismissedAtMs);
@@ -2493,6 +2954,7 @@ export async function dismissNativeQuestion(item: NativeQuestionInboxItem): Prom
     ]);
     timelineScanCache.delete(agentSuppressionKey(item.serverId, item.agentId));
     refreshHostById(item.serverId, true);
+    return "dismissed";
   } catch (error) {
     restoreAgentQuestionSuppression(item.serverId, item.agentId, previous);
     throw error;
@@ -2669,7 +3131,18 @@ export async function respondPermissionApproval(
     throw new Error(`主机 ${item.hostLabel} 当前不可达`);
   }
   const handle = client.agents.ref(item.agentId);
-  const refreshed = await handle.refresh().catch(() => null);
+  let refreshed: Awaited<ReturnType<typeof handle.refresh>> | null;
+  try {
+    refreshed = await handle.refresh();
+  } catch (error) {
+    if (isNotFoundError(error)) {
+      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      refreshHostById(item.serverId, true);
+      return { status: "stale", message: "该审批已处理，已从收件箱移除" };
+    }
+    throw error;
+  }
   const stillPending = refreshed?.agent.pendingPermissions?.some(
     (req) => req.id === item.requestId,
   );
@@ -2732,10 +3205,11 @@ async function resolveShownError(item: ErrorInboxItem) {
 export async function retryErroredAgent(
   item: ErrorInboxItem,
   customPrompt?: string,
+  options?: { readonly clearLocalDraft?: boolean },
 ): Promise<{ status: "sent" | "stale"; message?: string }> {
   const { handle, acknowledgment } = await resolveShownError(item);
   if (!acknowledgment) {
-    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    // Error was already handled elsewhere: settle item without erasing the user's unsent follow-up draft.
     recordSettledInboxItem(item.serverId, item.fingerprint);
     timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
     refreshHostById(item.serverId, true);
@@ -2743,7 +3217,9 @@ export async function retryErroredAgent(
   }
   const promptText = customPrompt?.trim() || "请排查刚才的失败原因并继续完成原任务。";
   await handle.send(promptText);
-  deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+  if (options?.clearLocalDraft !== false) {
+    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+  }
   recordSettledInboxItem(item.serverId, item.fingerprint);
   const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,
@@ -2769,6 +3245,7 @@ export async function retryErroredAgent(
 export async function handoffErroredAgentToBotAction(
   item: ErrorInboxItem,
   note?: string,
+  options?: { readonly clearLocalDraft?: boolean },
 ): Promise<
   | { status: "sent"; botName: string; botAgentId: string }
   | { status: "stale"; message: string }
@@ -2776,7 +3253,18 @@ export async function handoffErroredAgentToBotAction(
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
   const client = borrowClient(item.serverId);
   if (client) {
-    const snapshot = await client.agents.ref(item.agentId).refresh().catch(() => null);
+    let snapshot: Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>> | null;
+    try {
+      snapshot = await client.agents.ref(item.agentId).refresh();
+    } catch (error) {
+      if (isNotFoundError(error)) {
+        recordSettledInboxItem(item.serverId, item.fingerprint);
+        timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+        refreshHostById(item.serverId, true);
+        return { status: "stale", message: "这条错误已处理或已更新，已从收件箱移除" };
+      }
+      throw error;
+    }
     if (snapshot) {
       const acknowledgment = acknowledgmentForShownError(
         snapshot.agent,
@@ -2788,7 +3276,6 @@ export async function handoffErroredAgentToBotAction(
         Date.now(),
       );
       if (!acknowledgment) {
-        deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
         recordSettledInboxItem(item.serverId, item.fingerprint);
         timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
         refreshHostById(item.serverId, true);
@@ -2803,7 +3290,9 @@ export async function handoffErroredAgentToBotAction(
     turnId: item.turnId,
     ...(note?.trim() ? { note: note.trim() } : {}),
   });
-  deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+  if (options?.clearLocalDraft !== false) {
+    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+  }
   recordSettledInboxItem(item.serverId, item.fingerprint);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshHostById(item.serverId, true);

@@ -1,4 +1,8 @@
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type {
+  PluginHandlerContext,
+  PluginHookEvents,
+  PluginServerContext,
+} from "@getpaseo/plugin/server";
 import { ServerAnnotationStore } from "./server/annotation-store";
 import { createAskUserAsyncTool } from "./server/ask-tool";
 import {
@@ -6,6 +10,7 @@ import {
   clearPendingCardsForWorkspaceOnArchive,
   clearPendingCardsOnArchive,
   reconcileTurn,
+  recordResolvedPermissionHistory,
   resolveLegacyCard,
   restorePendingCards,
   settleReportOnServer,
@@ -92,6 +97,10 @@ export default function contribute(server: PluginServerContext) {
   });
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
   const pendingFailureTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const pendingPermissionRequests = new Map<
+    string,
+    PluginHookEvents["agent.permission.before"]["request"]
+  >();
   let disposed = false;
 
   const cancelPendingFailureSettle = (agentId: string) => {
@@ -137,6 +146,7 @@ export default function contribute(server: PluginServerContext) {
       void draftStore.deleteStructuredCard(agentId, cardId, paseo);
     },
     onErrorCleared: (agentId) => {
+      inboxIndexer.clearTrackedError(agentId);
       void draftStore.deleteForAgent(agentId, ["error"], paseo);
     },
     onReportSettled: (agentId) => {
@@ -144,7 +154,15 @@ export default function contribute(server: PluginServerContext) {
       inboxIndexer.invalidateAgent(agentId);
       inboxIndexer.scheduleRefresh(paseo, 40);
     },
+    onTextQuestionSettled: (agentId, fingerprint) => {
+      inboxIndexer.clearTrackedTextQuestion(agentId);
+      void draftStore.delete(fingerprint, undefined, paseo).catch(() => {});
+      inboxIndexer.invalidateAgent(agentId);
+      inboxIndexer.scheduleRefresh(paseo, 40);
+    },
     getTrackedReport: (agentId) => inboxIndexer.getTrackedReport(agentId),
+    getTrackedTextQuestion: (agentId) => inboxIndexer.getTrackedTextQuestion(agentId),
+    getTrackedError: (agentId) => inboxIndexer.getTrackedError(agentId),
     isMaybeReportAgent: (agentId) => inboxIndexer.isMaybeReportAgent(agentId),
     isReportSchedule: (scheduleId) => inboxIndexer.isReportSchedule(scheduleId),
     onHistoryRecorded: (record) => historyStore.append(record),
@@ -437,6 +455,9 @@ export default function contribute(server: PluginServerContext) {
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     cancelPendingFailureSettle(agent.id);
+    for (const key of Array.from(pendingPermissionRequests.keys())) {
+      if (key.startsWith(`${agent.id}:`)) pendingPermissionRequests.delete(key);
+    }
     const cleared = await clearPendingCardsOnArchive(paseo, agent.id, makeCardCallbacks(paseo), {
       archivedAt: (agent as { archivedAt?: string | null }).archivedAt ?? null,
     }).catch(() => false);
@@ -469,6 +490,12 @@ export default function contribute(server: PluginServerContext) {
   const stopPermissionBefore = server.addHook(
     "agent.permission.before",
     async ({ agent, request }, { paseo }) => {
+      const reqKey = `${agent.id}:${request.id}`;
+      pendingPermissionRequests.set(reqKey, request);
+      if (pendingPermissionRequests.size > 200) {
+        const oldestKey = pendingPermissionRequests.keys().next().value;
+        if (oldestKey) pendingPermissionRequests.delete(oldestKey);
+      }
       await notifier.onPermissionRequested(agent, request);
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);
@@ -477,9 +504,23 @@ export default function contribute(server: PluginServerContext) {
 
   const stopPermissionAfter = server.addHook(
     "agent.permission.after",
-    async ({ agent, requestId }, { paseo }) => {
+    async ({ agent, requestId, resolution }, { paseo }) => {
       if (requestId) {
+        const reqKey = `${agent.id}:${requestId}`;
+        const rawRequest = pendingPermissionRequests.get(reqKey) ?? null;
+        pendingPermissionRequests.delete(reqKey);
+        const trackedItem = inboxIndexer.getTrackedPermission(agent.id, requestId);
+        inboxIndexer.clearTrackedPermission(agent.id, requestId);
         await draftStore.deleteForPermission(agent.id, requestId, paseo);
+        if (trackedItem || rawRequest) {
+          await recordResolvedPermissionHistory(
+            { agent, requestId, resolution, trackedItem, rawRequest },
+            paseo,
+            makeCardCallbacks(paseo),
+          ).catch((error) => {
+            console.warn("Ask Inbox failed to record resolved permission history", agent.id, requestId, error);
+          });
+        }
       }
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);

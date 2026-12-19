@@ -9,14 +9,16 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
-  ERROR_RETRY_WARN_DISK_BYTES,
   formatDiskBytes,
-  formatErrorRetryCategoryLabel,
   formatWallClock,
-  type ErrorRetrySummary,
 } from "../shared/recovery-contract";
 import type { ErrorInboxItem } from "../shared/types";
 import { flushDraft, upsertLocalDraft, useItemDraft } from "./draft-store";
+import {
+  errorDiagnosticHeadline,
+  errorSummaryBadgeText,
+  hasLowDiskWarning,
+} from "./error-diagnostics";
 import {
   acknowledgeErrorItem,
   clearOptimisticAnswered,
@@ -36,69 +38,12 @@ function formatAge(ts: number, nowMs: number): string {
   return `${Math.floor(hours / 24)} 天前`;
 }
 
-function summaryBadgeText(summary: ErrorRetrySummary | undefined): string | null {
-  if (!summary) return null;
-  if (summary.disposition === "exhausted") {
-    return `已重试 ${summary.attempts}/${summary.maxAttempts}`;
-  }
-  if (summary.disposition === "low_disk") {
-    return typeof summary.diskFreeBytes === "number"
-      ? `磁盘仅剩 ${formatDiskBytes(summary.diskFreeBytes)}`
-      : "磁盘空间不足";
-  }
-  if (summary.disposition === "side_effect_blocked") {
-    return "含未落盘高风险操作";
-  }
-  if (summary.disposition === "non_retryable") {
-    return "未自动重试";
-  }
-  return null;
-}
-
-function diagnosticHeadline(summary: ErrorRetrySummary): {
-  title: string;
-  detail?: string;
-  tone: "danger" | "warning";
-} {
-  if (summary.disposition === "exhausted") {
-    return {
-      title: `已自动重试 ${summary.attempts}/${summary.maxAttempts} 次仍失败`,
-      detail: `错误分类：${formatErrorRetryCategoryLabel(summary.category)}`,
-      tone: "danger",
-    };
-  }
-  if (summary.disposition === "low_disk") {
-    const free =
-      typeof summary.diskFreeBytes === "number"
-        ? `当前剩余 ${formatDiskBytes(summary.diskFreeBytes)}`
-        : "磁盘剩余空间极低";
-    return {
-      title: "宿主机磁盘空间不足，已跳过自动重试",
-      detail: `${free}，疑似触发 ENOSPC 导致 CLI 退出，建议先清理磁盘后再重试`,
-      tone: "warning",
-    };
-  }
-  if (summary.disposition === "side_effect_blocked") {
-    return {
-      title: "崩溃时存在未落盘高风险操作，已暂停自动重试",
-      detail: summary.blockedTool
-        ? `涉及工具：${summary.blockedTool}（请先确认外部状态再决定是否继续）`
-        : "请先确认外部操作是否已生效再决定是否继续",
-      tone: "warning",
-    };
-  }
-  return {
-    title: "属于不可自动重试错误，已直接提醒",
-    detail: `错误分类：${formatErrorRetryCategoryLabel(summary.category)}`,
-    tone: "warning",
-  };
-}
-
 export interface ErrorCardProps {
   item: ErrorInboxItem;
   theme: PluginTheme;
   compact: boolean;
   hasNext: boolean;
+  offline?: boolean;
   onOpenAgent: (item: ErrorInboxItem) => void;
   onHandled: (item: ErrorInboxItem) => void;
   onBusyChange: (busy: boolean) => void;
@@ -110,6 +55,7 @@ export function ErrorCard({
   theme,
   compact,
   hasNext,
+  offline = false,
   onOpenAgent,
   onHandled,
   onBusyChange,
@@ -239,13 +185,9 @@ export function ErrorCard({
 
   const padH = compact ? 14 : 24;
   const summary = item.retrySummary;
-  const chipText = summaryBadgeText(summary);
-  const diag = summary ? diagnosticHeadline(summary) : null;
-  const hasDiskWarn =
-    summary &&
-    summary.disposition !== "low_disk" &&
-    typeof summary.diskFreeBytes === "number" &&
-    summary.diskFreeBytes < ERROR_RETRY_WARN_DISK_BYTES;
+  const chipText = errorSummaryBadgeText(summary);
+  const diag = summary ? errorDiagnosticHeadline(summary) : null;
+  const hasDiskWarn = hasLowDiskWarning(summary);
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
@@ -267,7 +209,12 @@ export function ErrorCard({
           }}
         >
           <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <ProviderIcon provider={item.provider} size={17} />
+            <ProviderIcon
+              provider={item.provider}
+              hostId={item.serverId}
+              size={17}
+              color={colors.foregroundMuted}
+            />
             <Text
               numberOfLines={1}
               style={{
@@ -515,7 +462,11 @@ export function ErrorCard({
         <TextInput
           value={followUp}
           onChangeText={setFollowUp}
-          placeholder="可选：补充排查指示（点击「重试继续」或「交 Bot 切模」时一并带上）…"
+          placeholder={
+            offline
+              ? "离线暂存排查指示（主机上线后点「重试继续」或「交 Bot 切模」会一并带上）…"
+              : "可选：补充排查指示（点击「重试继续」或「交 Bot 切模」时一并带上）…"
+          }
           placeholderTextColor={colors.foregroundMuted}
           multiline
           editable={busy === null}
@@ -533,6 +484,12 @@ export function ErrorCard({
             lineHeight: type.lineHeight(type.content, 1.45),
           }}
         />
+
+        {offline ? (
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+            主机当前离线，已填写的排查指示会自动保留为草稿；上线后可执行「知道了」「交 Bot 切模」或「重试继续」。
+          </Text>
+        ) : null}
 
         {errorText ? (
           <Text style={{ color: colors.statusDanger, fontSize: type.sm}}>{errorText}</Text>
@@ -577,7 +534,7 @@ export function ErrorCard({
           ) : null}
           <Pressable
             accessibilityRole="button"
-            disabled={busy !== null}
+            disabled={offline || busy !== null}
             onPress={() => void handleAck()}
             style={({ pressed }) => ({
               minHeight: 40,
@@ -588,7 +545,7 @@ export function ErrorCard({
               backgroundColor: pressed ? colors.surface2 : colors.surface0,
               alignItems: "center",
               justifyContent: "center",
-              opacity: busy !== null ? 0.5 : 1,
+              opacity: offline || busy !== null ? 0.45 : 1,
             })}
           >
             <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "500" }}>
@@ -601,23 +558,23 @@ export function ErrorCard({
           {!item.isBot ? (
             <Pressable
               accessibilityRole="button"
-              disabled={busy !== null}
+              disabled={offline || busy !== null}
               onPress={() => void handleHandoff()}
               style={({ pressed }) => ({
                 minHeight: 40,
                 paddingHorizontal: compact ? 12 : 14,
                 borderRadius: 9,
                 borderWidth: 1,
-                borderColor: colors.accent,
+                borderColor: colors.border,
                 backgroundColor: pressed ? colors.surface2 : colors.surface0,
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 6,
-                opacity: busy !== null ? 0.5 : 1,
+                opacity: offline || busy !== null ? 0.45 : 1,
               })}
             >
-              <Icon name="Shuffle" size={14} color={colors.accent} />
-              <Text style={{ color: colors.accent, fontSize: type.sm, fontWeight: "600" }}>
+              <Icon name="Shuffle" size={14} color={colors.foregroundMuted} />
+              <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
                 {busy === "handoff" ? "交办中…" : "交 Bot 切模"}
               </Text>
             </Pressable>
@@ -625,7 +582,7 @@ export function ErrorCard({
 
           <Pressable
             accessibilityRole="button"
-            disabled={busy !== null}
+            disabled={offline || busy !== null}
             onPress={() => void handleRetry()}
             style={({ pressed }) => ({
               minHeight: 40,
@@ -635,12 +592,12 @@ export function ErrorCard({
               flexDirection: "row",
               alignItems: "center",
               gap: 6,
-              opacity: busy !== null ? 0.5 : pressed ? 0.85 : 1,
+              opacity: offline || busy !== null ? 0.4 : pressed ? 0.85 : 1,
             })}
           >
             <Icon name="RotateCw" size={14} color={colors.accentForeground} />
             <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
-              {busy === "retry" ? "发送中…" : "重试继续"}
+              {busy === "retry" ? "发送中…" : offline ? "上线后可重试" : "重试继续"}
             </Text>
           </Pressable>
         </View>

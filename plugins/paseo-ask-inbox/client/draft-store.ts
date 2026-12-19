@@ -270,7 +270,6 @@ function applyCacheMerge(store: DraftStoreState, cache: DeviceDraftsCache): bool
     const nextView = cache.viewState;
     if (
       nextView.selectedFingerprint !== store.viewState.selectedFingerprint ||
-      nextView.paneMode !== store.viewState.paneMode ||
       nextView.viewMode !== store.viewState.viewMode ||
       nextView.groupMode !== store.viewState.groupMode ||
       nextView.typeFilter !== store.viewState.typeFilter ||
@@ -372,7 +371,6 @@ export function setInboxViewState(patch: Partial<InboxViewState>): void {
       patch.selectedFingerprint !== undefined
         ? patch.selectedFingerprint
         : store.viewState.selectedFingerprint,
-    paneMode: patch.paneMode !== undefined ? patch.paneMode : store.viewState.paneMode,
     viewMode: patch.viewMode !== undefined ? patch.viewMode : store.viewState.viewMode,
     groupMode: patch.groupMode !== undefined ? patch.groupMode : store.viewState.groupMode,
     typeFilter: patch.typeFilter !== undefined ? patch.typeFilter : store.viewState.typeFilter,
@@ -388,7 +386,6 @@ export function setInboxViewState(patch: Partial<InboxViewState>): void {
   store.viewStateTouchedInSession = true;
   if (
     next.selectedFingerprint === store.viewState.selectedFingerprint &&
-    next.paneMode === store.viewState.paneMode &&
     next.viewMode === store.viewState.viewMode &&
     next.groupMode === store.viewState.groupMode &&
     next.typeFilter === store.viewState.typeFilter &&

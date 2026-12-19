@@ -10,7 +10,7 @@ import { hasVisibleDraft, useDraftStoreVersion } from "./draft-store";
 
 /**
  * Fingerprints of items with unsent work: a card's draft, any unmigrated legacy report draft,
- * or unsent notes in a report's chat (including host-indexed notes on cold start).
+ * or unsent inline paragraph annotations in the item's live chat (including host-indexed cold-start notes).
  */
 export function useUnsentWork(
   items: readonly InboxItem[],
@@ -21,7 +21,6 @@ export function useUnsentWork(
     () =>
       items
         .filter((item) => {
-          if (item.kind !== "report") return false;
           if (readAnnotationSession(item.serverId, item.agentId).pending.length > 0) return true;
           if (hasUnsyncedPendingAnnotations(item.serverId, item.agentId)) return true;
           if (

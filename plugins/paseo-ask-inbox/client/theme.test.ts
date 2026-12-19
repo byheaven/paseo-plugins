@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { typeScale } from "./theme";
+import { accentTextColor, typeScale, wcagContrastRatio } from "./theme";
 
 const BASE_THEME: PluginTheme = {
   colors: {
@@ -64,5 +64,34 @@ describe("typeScale", () => {
     expect(tiny.badge).toBe(11);
     expect(tiny.caption).toBe(11.5);
     expect(tiny.code).toBe(11.5);
+  });
+});
+
+describe("accentTextColor", () => {
+  it("lifts dark-surface accent foregrounds to >= 4.5:1 WCAG contrast while preserving light accents", () => {
+    const paseoDark: PluginTheme = {
+      colors: {
+        ...BASE_THEME.colors,
+        surface0: "#111312",
+        surface1: "#181b19",
+        surface2: "#222623",
+        accent: "#2e7350",
+      },
+    };
+    const darkFg = accentTextColor(paseoDark);
+    const darkRatio = wcagContrastRatio(darkFg, paseoDark.colors.surface1) ?? 0;
+    expect(darkRatio).toBeGreaterThanOrEqual(4.5);
+
+    const paseoLight: PluginTheme = {
+      colors: {
+        ...BASE_THEME.colors,
+        surface0: "#ffffff",
+        surface1: "#f5f5f4",
+        surface2: "#eaeae8",
+        accent: "#236b46",
+      },
+    };
+    expect(accentTextColor(paseoLight)).toBe("#236b46");
+    expect(wcagContrastRatio(accentTextColor(paseoLight), paseoLight.colors.surface1) ?? 0).toBeGreaterThanOrEqual(4.5);
   });
 });

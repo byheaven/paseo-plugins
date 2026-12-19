@@ -225,5 +225,7 @@ export const settleReportRpc = defineRpc({
   output: z.object({
     status: z.enum(["replied", "read", "already-settled", "open", "not-found"]),
     readAtIso: z.string().optional(),
+    replyText: z.string().optional(),
+    replyClientMessageId: z.string().nullable().optional(),
   }),
 });

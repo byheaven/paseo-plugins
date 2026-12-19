@@ -188,10 +188,22 @@ export async function firstHumanReply(
 
   let anchorIdx = -1;
   if (anchorText) {
-    for (let i = chronological.length - 1; i >= 0; i--) {
-      if (isMatchingAnchorAssistant(chronological[i]!, anchorText, created)) {
+    let bestDelta = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < chronological.length; i++) {
+      const row = chronological[i]!;
+      if (!isMatchingAnchorAssistant(row, anchorText, created)) continue;
+      if (!Number.isFinite(created)) {
+        // Without a timestamp anchor, fall back to the most recent matching assistant message.
         anchorIdx = i;
-        break;
+        continue;
+      }
+      const rowMs = Date.parse(row.timestamp);
+      const delta = Number.isFinite(rowMs) ? Math.abs(rowMs - created) : Number.POSITIVE_INFINITY;
+      // Pick the closest timestamp match (preferring the earlier occurrence on exact tie) so an
+      // earlier question never jumps across its own reply onto a later identical question.
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        anchorIdx = i;
       }
     }
   }

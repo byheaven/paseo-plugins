@@ -32,6 +32,7 @@ export interface PermissionCardProps {
   theme: PluginTheme;
   compact: boolean;
   hasNext: boolean;
+  offline?: boolean;
   onOpenAgent: (item: PermissionInboxItem) => void;
   onHandled: (item: PermissionInboxItem) => void;
   onBusyChange: (busy: boolean) => void;
@@ -43,6 +44,7 @@ export function PermissionCard({
   theme,
   compact,
   hasNext,
+  offline = false,
   onOpenAgent,
   onHandled,
   onBusyChange,
@@ -137,7 +139,12 @@ export function PermissionCard({
           }}
         >
           <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <ProviderIcon provider={item.provider} size={17} />
+            <ProviderIcon
+              provider={item.provider}
+              hostId={item.serverId}
+              size={17}
+              color={colors.foregroundMuted}
+            />
             <Text
               numberOfLines={1}
               style={{
@@ -294,6 +301,12 @@ export function PermissionCard({
           }}
         />
 
+        {offline ? (
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+            主机当前离线，已填写的拒绝说明会自动暂存为草稿；上线后可审批执行。
+          </Text>
+        ) : null}
+
         {errorText ? (
           <Text style={{ color: colors.statusDanger, fontSize: type.sm }}>{errorText}</Text>
         ) : null}
@@ -336,7 +349,7 @@ export function PermissionCard({
           ) : null}
           <Pressable
             accessibilityRole="button"
-            disabled={busy !== null}
+            disabled={offline || busy !== null}
             onPress={() => void handleDecision("deny")}
             style={({ pressed }) => ({
               minHeight: 40,
@@ -348,7 +361,7 @@ export function PermissionCard({
               flexDirection: "row",
               alignItems: "center",
               gap: 6,
-              opacity: busy !== null ? 0.5 : 1,
+              opacity: offline || busy !== null ? 0.4 : 1,
             })}
           >
             <Icon name="X" size={14} color={colors.statusDanger} />
@@ -360,7 +373,7 @@ export function PermissionCard({
 
         <Pressable
           accessibilityRole="button"
-          disabled={busy !== null}
+          disabled={offline || busy !== null}
           onPress={() => void handleDecision("allow")}
           style={({ pressed }) => ({
             minHeight: 40,
@@ -370,12 +383,12 @@ export function PermissionCard({
             flexDirection: "row",
             alignItems: "center",
             gap: 6,
-            opacity: busy !== null ? 0.5 : pressed ? 0.85 : 1,
+            opacity: offline || busy !== null ? 0.4 : pressed ? 0.85 : 1,
           })}
         >
           <Icon name="Check" size={15} color={colors.accentForeground} />
           <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
-            {busy === "allow" ? "允许中…" : "允许执行"}
+            {busy === "allow" ? "允许中…" : offline ? "上线后可审批" : "允许执行"}
           </Text>
         </Pressable>
       </View>
