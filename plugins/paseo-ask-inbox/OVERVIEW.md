@@ -14,6 +14,8 @@ Plain-text questions require `❓ 待你回复` on its own line outside quotes a
 
 Standalone agents and tasks dispatched by a verified resident bot into a separate workspace can ask this way, including across hosts. The inbox checks the parent on its own host. During an outage, it keeps an existing verified question while the workspace and parent remain unchanged. New questions wait for verification on a later scan. Internal child replies stay with their parent. Explicit `ask_user_async` cards, native questions and permission requests remain visible.
 
+Approvals appear in the inbox immediately. For dispatched and scheduled tasks, the inbox gives other plugins up to 20 seconds to answer before sending a notification. It cancels the alert when the request resolves and checks again before sending. If the check fails, the alert still goes out. Native questions, manual sessions and tasks that opt out of Smart Router’s mode guard notify without this delay.
+
 Additional workflows built into the plugin:
 
 - **Multi-question deck & cross-device drafts**: Single-choice questions can auto-send on tap; multi-question cards support per-question skips, previewing recommended defaults, supplementary notes, and persistent drafts synchronized through `<PASEO_HOME>/plugin-data/paseo-ask-inbox/drafts.json`.
