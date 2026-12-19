@@ -1079,7 +1079,7 @@ export function AccountsSection({
   const cooldownMap = useMemo(() => {
     const map = new Map<string, ProviderCooldownEntry>();
     for (const c of data?.cooldowns ?? []) {
-      map.set(c.provider, c);
+      if (!c.scope) map.set(c.provider, c);
     }
     return map;
   }, [data?.cooldowns]);
@@ -1165,7 +1165,7 @@ export function AccountsSection({
   const handleClearCooldown = async (providerId: string, cleanName: string) => {
     setBusyId(providerId);
     try {
-      const res = await clearCooldown({ provider: providerId });
+      const res = await clearCooldown({ provider: providerId, scope: null });
       toast.show(
         res.cleared ? `已解除「${cleanName}」冷却` : `「${cleanName}」冷却此前已恢复`,
         { variant: res.cleared ? "success" : "info" },
@@ -1410,9 +1410,10 @@ export function AccountsSection({
                 }
                 if (profile.baseUrlHost) subParts.push(profile.baseUrlHost);
                 const subtitle = subParts.join(" · ");
+                const scoped = data?.cooldowns.find(c => c.provider === profile.id && c.scope);
                 const cooldownSummary = cooldown
                   ? `冷却 ${formatCooldownRemaining(cooldown.untilIso, nowMs)}${cooldown.reason ? ` · ${cooldown.reason}` : ""}`
-                  : null;
+                  : scoped ? `Google AI Ultra 冷却 ${formatCooldownRemaining(scoped.untilIso, nowMs)}` : null;
                 const isLightTheme = (theme as Theme & { mode?: string }).mode === "light";
 
                 const showQuota =

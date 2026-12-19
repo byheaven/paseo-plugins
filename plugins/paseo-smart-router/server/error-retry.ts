@@ -1,3 +1,4 @@
+import { appliesToModel, matchesUsage } from "../shared/omp-quota";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -1051,7 +1052,7 @@ export class ErrorRetryCoordinator {
       }
       if (this.deps?.cooldownStore) {
         const activeCooldowns = await this.deps.cooldownStore.listActive(nowMs).catch(() => []);
-        if (activeCooldowns.some((c) => c.provider === snapshot.provider)) {
+        if (activeCooldowns.some((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)))) {
           if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
           return { handled: false };
         }
@@ -1219,7 +1220,7 @@ export class ErrorRetryCoordinator {
           const isRealMetered =
             targetMeta?.hasApiKeyEnv === true || targetMeta?.billingMode === "metered";
           let reports = this.deps.usageCache.peekReports();
-          const initialMatching = reports.filter((r) => r.sourceId === providerId);
+          const initialMatching = reports.filter(r => matchesUsage(r, providerId, agentModel(snapshot)));
           if (hasConflictingUsageReports(initialMatching)) return "blocked";
 
           if (family === "codex" && !isRealMetered) {
@@ -1279,7 +1280,7 @@ export class ErrorRetryCoordinator {
       }
       if (this.deps?.cooldownStore) {
         const activeCooldowns = await this.deps.cooldownStore.listActive(nowMs).catch(() => []);
-        if (activeCooldowns.some((c) => c.provider === snapshot.provider)) {
+        if (activeCooldowns.some((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)))) {
           await this.retire(handle, snapshot, job, { acknowledgeError: false });
           return false;
         }

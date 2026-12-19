@@ -116,12 +116,13 @@ export function createSmartRouterServer(
   const getAuthoritativeDisabledFamilies = (): readonly ProviderBaseFamily[] =>
     currentConfig.cluster.disabledFamilies;
   const stateEpoch = new HostStateEpochTracker();
+  const cooldownStore = new CooldownStore();
   const usageCache = new SmartRouterUsageCache({
+    cooldownStore,
     ...overrides?.usageCacheDeps,
     getDisabledFamilies:
       overrides?.usageCacheDeps?.getDisabledFamilies ?? getAuthoritativeDisabledFamilies,
   });
-  const cooldownStore = new CooldownStore();
   const clusterHealth = new ClusterHealthCollector();
   const decisionLog = new DecisionLogStore();
   const accountLogin = new AccountLoginManager({
@@ -560,7 +561,7 @@ export function createSmartRouterServer(
 
   server.handle(clearCooldownRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
-    const cleared = await cooldownStore.clearCooldown(input.provider);
+    const cleared = await cooldownStore.clearCooldown(input.provider, Date.now(), input.scope);
     if (cleared) syncCatalogIfChanged();
     return {
       cleared,

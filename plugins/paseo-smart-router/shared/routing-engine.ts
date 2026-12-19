@@ -1,3 +1,4 @@
+import { appliesToModel, isOmpUltra, matchesUsage, ultraMonthlyWindow } from "./omp-quota";
 import {
   buildProviderMetaMap,
   isAntigravityFamily,
@@ -446,13 +447,13 @@ function isExcludedCandidate(
 }
 
 function findActiveCooldown(
-  providerId: string,
+  candidate: RouteCandidate,
   cooldowns: readonly ProviderCooldownEntry[] | null | undefined,
   nowMs: number,
 ): { entry: ProviderCooldownEntry; remainingHours: number } | null {
   if (!cooldowns || cooldowns.length === 0) return null;
   for (const entry of cooldowns) {
-    if (entry.provider !== providerId) continue;
+    if (!appliesToModel(entry, candidate.provider, candidate.model)) continue;
     const untilMs = parseFutureMs(entry.untilIso, nowMs);
     if (untilMs !== null) {
       return { entry, remainingHours: (untilMs - nowMs) / 3_600_000 };
@@ -509,7 +510,7 @@ function evaluateCandidate(
   const meta = metaMap.get(candidate.provider) ?? null;
   const baseFamily = resolveProviderBaseFamily(candidate.provider, metaMap);
   const control = input.providerControls?.[candidate.provider];
-  const matchingReports = input.reports.filter((r) => r.sourceId === candidate.provider);
+  const matchingReports = input.reports.filter((r) => matchesUsage(r, candidate.provider, candidate.model));
   const hasConflictingDuplicateReports = hasConflictingUsageReports(matchingReports);
   const report = hasConflictingDuplicateReports ? undefined : matchingReports[0];
   const anyReportMetered = matchingReports.some((r) => r.billingHint === "metered");
@@ -678,7 +679,11 @@ function evaluateCandidate(
     };
   }
 
-  const activeCooldown = findActiveCooldown(candidate.provider, input.cooldowns, input.nowMs);
+  if (isOmpUltra(candidate.provider, candidate.model) && ultraMonthlyWindow(matchingReports, input.nowMs)?.exhausted) {
+    return { ...base, status: "in_cooldown", skipReason: "Google AI Ultra 月度额度已达上限", quotaSummary: "月度额度 ≥ 95%" };
+  }
+
+  const activeCooldown = findActiveCooldown(candidate, input.cooldowns, input.nowMs);
   if (activeCooldown) {
     const rem = formatDurationCompact(activeCooldown.remainingHours);
     return {

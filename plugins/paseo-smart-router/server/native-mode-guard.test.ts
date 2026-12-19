@@ -1017,7 +1017,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
           if (type === "hello") {
             connections++;
             ws.send(JSON.stringify({
-              type: "session", message: { type: "status", payload: { status: "server_info" } },
+              type: "session", message: { type: "status", payload: { status: "server_info", serverId: "srv-test" } },
             }));
           } else if (message?.type === "set_agent_mode_request") {
             requests.push(message.agentId);
@@ -1031,7 +1031,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
     });
 
     try {
-      const target = async () => ({ wsUrl: `ws://127.0.0.1:${server.port}`, credential: "test-token" });
+      const target = async () => ({ serverId: "srv-test", endpoint: `ws://127.0.0.1:${server.port}`, credential: "test-token" });
       const active = prepareAgentModeChange(target);
       const canceled = prepareAgentModeChange(target);
       const until = Date.now() + 1_500;
@@ -1096,7 +1096,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         agentId: "ag-ws-1",
         modeId: "full-access",
         expectedProvider: "codex",
-        resolveTarget: async () => ({ wsUrl: `ws://127.0.0.1:${server.port}`, credential: "test-token" }),
+        resolveTarget: async () => ({ serverId: "srv-test", endpoint: `ws://127.0.0.1:${server.port}`, credential: "test-token" }),
       });
       expect(wsResult.notice).toEqual({
         type: "warning",
@@ -1126,7 +1126,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         setAgentMode: async (params) => {
           const res = await setAgentModeInPlace({
             ...params,
-            resolveTarget: async () => ({ wsUrl: `ws://127.0.0.1:${server.port}`, credential: "test-token" }),
+            resolveTarget: async () => ({ serverId: "srv-test", endpoint: `ws://127.0.0.1:${server.port}`, credential: "test-token" }),
           });
           // Simulate Turn 1 starting + queuing a tool permission while setMode was in flight.
           agentState.currentModeId = params.modeId;

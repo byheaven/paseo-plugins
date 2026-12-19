@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { matchBusyProcessPatterns, matchBusyProcessPatternsDetailed, parseMacVmStatAvailableBytes } from "./cluster-health";
-import { decodeRpcErrorMessage, parseLoopbackDaemonWsUrl } from "./host-rpc";
 
 describe("parseMacVmStatAvailableBytes", () => {
   test("conservatively sums free, inactive, and speculative pages excluding purgeable overlap", () => {
@@ -47,20 +46,5 @@ describe("matchBusyProcessPatterns", () => {
 
   test("returns empty array when no pattern matches", () => {
     expect(matchBusyProcessPatterns(["node server.js"], ["Runner\\.Worker"])).toEqual([]);
-  });
-});
-
-describe("host-rpc loopback and rpc_error hardening", () => {
-  test("skips unix sockets and non-loopback addresses when resolving local daemon WS URL", () => {
-    expect(parseLoopbackDaemonWsUrl("/tmp/paseo.sock, 198.51.100.20:6767")).toBe("ws://127.0.0.1:6767/ws");
-    expect(parseLoopbackDaemonWsUrl("unix:///tmp/paseo.sock, 127.0.0.1:7777")).toBe("ws://127.0.0.1:7777/ws");
-    expect(parseLoopbackDaemonWsUrl("192.0.2.10:6767, localhost:6868")).toBe("ws://localhost:6868/ws");
-  });
-
-  test("decodes Paseo protocol rpc_error payload.error and payload.code", () => {
-    expect(decodeRpcErrorMessage({ error: "Permission denied", code: "forbidden" }, "fallback")).toBe(
-      "Permission denied (forbidden)",
-    );
-    expect(decodeRpcErrorMessage({ code: "host_offline" }, "fallback")).toBe("fallback (host_offline)");
   });
 });

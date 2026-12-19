@@ -143,6 +143,7 @@ export const clusterStatusRpc = defineRpc({
 export const clearCooldownRpc = defineRpc({
   name: "smart-router.clear-cooldown",
   input: z.object({
+    scope: z.literal("google-ai-ultra").nullish(),
     provider: z.string().min(1).max(96),
   }),
   output: z.object({

@@ -47,14 +47,11 @@ export function ompDatabasePath(
   return join(env("HOME") || homedir(), config, ...suffix, "agent", "agent.db");
 }
 
-function missingGoogleGrant(input: ResolveRouteInput): boolean {
+export function missingGoogleGrant(
+  file: string | null, reports: ResolveRouteInput["reports"], nowMs: number,
+): boolean {
   try {
-    const meta = input.providerMeta;
-    const provider = (meta instanceof Map ? meta.get("omp") :
-      Array.isArray(meta) ? meta.find((p) => p.id === "omp") : undefined) as OmpStore | undefined;
-    const path = provider?.[OMP_DATABASE];
-    const file = path === undefined ? ompDatabasePath() : path;
-    if (!file || input.providerMetaUnavailable) return false;
+    if (!file) return false;
     if (!statSync(file, { throwIfNoEntry: false })) return true;
     const sqlite = process.getBuiltinModule("node:sqlite");
     if (!sqlite) return false;
@@ -68,11 +65,11 @@ function missingGoogleGrant(input: ResolveRouteInput): boolean {
       if (!rows.length) return true;
       const marker = statSync(join(dirname(file), "google-ai-ultra.login"), { throwIfNoEntry: false });
       const stamp = Math.floor((marker?.mtimeMs ?? 0) / 1000);
-      const problems = input.reports.filter((r) => r.sourceId === "omp" && r.ompGoogleProblem);
+      const problems = reports.filter((r) => r.sourceId === "omp" && r.ompGoogleProblem);
       // A rejection for one account says nothing about another active account.
       const problem = rows.length === 1 && problems.length === 1 ? problems[0] : undefined;
       const sampled = Date.parse(problem?.observedAt ?? "");
-      const now = input.nowMs / 1000;
+      const now = nowMs / 1000;
       return rows.every(({ created_at: created, updated_at: updated }) => {
         if (typeof created !== "number" || typeof updated !== "number" || created <= 0 || updated < created) {
           return false;
@@ -82,7 +79,7 @@ function missingGoogleGrant(input: ResolveRouteInput): boolean {
         const recorded = stamp >= created && stamp <= updated + 300;
         const deadline = (recorded ? Math.min(stamp, updated) : created) + WEEK;
         if (recorded && now >= deadline && updated < deadline) return true;
-        const age = input.nowMs - sampled;
+        const age = nowMs - sampled;
         if (!Number.isFinite(age) || age < 0 || age > 300_000 || sampled <= updated * 1000) {
           return false;
         }
@@ -103,6 +100,12 @@ export function resolveHostRoute(input: ResolveRouteInput) {
   const ultra = input.route.candidates.filter(
     (c) => c.enabled && c.provider === "omp" && isPiGoogleUltraModel(c.model),
   );
-  if (!ultra.length || !missingGoogleGrant(input)) return resolveSmartRoute(input);
+  if (!ultra.length || input.providerMetaUnavailable) return resolveSmartRoute(input);
+  const meta = input.providerMeta;
+  const provider = (meta instanceof Map ? meta.get("omp") :
+    Array.isArray(meta) ? meta.find((p) => p.id === "omp") : undefined) as OmpStore | undefined;
+  const path = provider?.[OMP_DATABASE];
+  const file = path === undefined ? ompDatabasePath() : path;
+  if (!missingGoogleGrant(file, input.reports, input.nowMs)) return resolveSmartRoute(input);
   return resolveSmartRoute({ ...input, unauthenticatedCandidates: ultra });
 }

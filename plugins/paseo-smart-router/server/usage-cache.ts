@@ -1,3 +1,6 @@
+import { isUltraReport } from "../shared/omp-quota";
+import { supplementOmpUsage } from "./omp-quota";
+import type { CooldownStore } from "./cooldown-store";
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -134,6 +137,7 @@ function stripInternalUsageFields(report: AttributedUsageReport): NormalizedUsag
     status: report.status,
     planLabel: report.planLabel,
     ...(report.accountLabel !== undefined ? { accountLabel: report.accountLabel } : {}),
+    ...(report.ompGoogleUltra !== undefined ? { ompGoogleUltra: report.ompGoogleUltra } : {}),
     ...(report.ompGoogleProblem ? { ompGoogleProblem: report.ompGoogleProblem } : {}),
     ...(report.authStatus !== undefined ? { authStatus: report.authStatus } : {}),
     ...(report.billingHint !== undefined ? { billingHint: report.billingHint } : {}),
@@ -229,6 +233,8 @@ function parseCliUsageJson(stdout: string): AttributedUsageReport[] | null {
           planLabel: entry.report?.planLabel?.trim() || null,
           accountLabel: entry.account?.label?.trim() || null,
           authStatus: status === "available" ? ("authenticated" as const) : ("unknown" as const),
+          ...(entry.sourceId === "omp" && entryId?.startsWith("omp:")
+            ? { ompGoogleUltra: entryId.startsWith("omp:google-ai-ultra.") } : {}),
           ...(googleProblem
             ? { ompGoogleProblem: googleProblem, observedAt: entry.fetchedAt ?? observedAt }
             : observedAt ? { observedAt } : {}),
@@ -369,11 +375,8 @@ export async function probeLiveUsageDirect(
   // can omit plugin-provided usage sources. Safe because smart-router's own UsageSource
   // reads only cached snapshots and never re-enters this probe.
   const cli = await tryCli();
-  if (cli.length > 0) return cli;
-  if (options?.preferSdk !== false) {
-    return trySdk();
-  }
-  return [];
+  const reports = cli.length || options?.preferSdk === false ? cli : await trySdk();
+  return supplementOmpUsage(reports, buildProbeEnv());
 }
 
 export interface HostProvidersState {
@@ -706,9 +709,10 @@ function dedupeUsageReports(
 ): NormalizedUsageReport[] {
   const grouped = new Map<string, AttributedUsageReport[]>();
   for (const r of reports) {
-    const list = grouped.get(r.sourceId) ?? [];
+    const key = isUltraReport(r) ? "omp/google-ai-ultra" : r.sourceId;
+    const list = grouped.get(key) ?? [];
     list.push(r);
-    grouped.set(r.sourceId, list);
+    grouped.set(key, list);
   }
   const result: NormalizedUsageReport[] = [];
   for (const [, list] of grouped) {
@@ -808,6 +812,7 @@ function dedupeUsageReports(
 
     result.push({
       sourceId: base.sourceId,
+      ...(base.ompGoogleUltra !== undefined ? { ompGoogleUltra: base.ompGoogleUltra } : {}),
       status,
       planLabel: mergedPlan,
       ...(mergedAccount !== null ? { accountLabel: mergedAccount } : { accountLabel: null }),
@@ -917,6 +922,7 @@ export class SmartRouterUsageCache {
 
   constructor(
     private readonly deps?: {
+      cooldownStore?: CooldownStore;
       statePath?: string;
       homeOverride?: string;
       now?: () => number;
@@ -1587,6 +1593,7 @@ export class SmartRouterUsageCache {
       }
       const liveDisabledFamilies = this.deps?.getDisabledFamilies?.();
       const cleanedBase = filterOutSelf(baseReports as AttributedUsageReport[]);
+      await this.deps?.cooldownStore?.observeOmpQuota(cleanedBase, this.nowMs());
       const attributed = await attributeCliUsageReports(
         cleanedBase,
         metaList,

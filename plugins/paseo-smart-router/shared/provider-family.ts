@@ -71,6 +71,7 @@ export const providerRuntimeMetaSchema = z.object({
 export type ProviderRuntimeMeta = z.output<typeof providerRuntimeMetaSchema>;
 
 export const providerCooldownEntrySchema = z.object({
+  scope: z.literal("google-ai-ultra").optional(),
   provider: z.string().min(1).max(96),
   untilIso: z.string().min(1).max(64),
   reason: z.string().max(240),
@@ -187,6 +188,7 @@ export function resolveEffectiveBillingMode(params: {
 export function sanitizeCooldownReason(raw: string | null | undefined): string {
   const text = (raw ?? "").trim();
   if (!text) return "触发限额冷却";
+  if (text === "Google AI Ultra 月度额度达限") return text;
   if (/5h|five[_ -]?hour|session/i.test(text) && /已用满|exhausted|limit|quota|100%/i.test(text)) {
     return "5h 窗口已用满";
   }

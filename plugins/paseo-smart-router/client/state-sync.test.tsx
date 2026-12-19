@@ -1132,6 +1132,14 @@ describe("AccountsSection host disabledFamilies, prefix stripping, and read-only
       providerId: "codex-backup",
       displayLabel: "Codex · backup",
     });
+
+    const common = { ...anomalous.cooldowns[0]!, provider: "omp" };
+    const scoped = summarizeActiveAnomalies({
+      ...healthy, cooldowns: [common, { ...common, scope: "google-ai-ultra" }],
+    }, null, nowMs)!.items;
+    expect(new Set(scoped.map(item => item.key)).size).toBe(2);
+    expect(scoped[1]?.text).toContain("Google AI Ultra");
+    expect(scoped[1]?.action).toMatchObject({ providerId: "omp", scope: "google-ai-ultra" });
   });
 
   test("Medium 1 & 2: summarizeActiveAnomalies surfaces fail_open_exhausted/usage_unavailable routes, and newRouteDraft skips host-disabled families", async () => {

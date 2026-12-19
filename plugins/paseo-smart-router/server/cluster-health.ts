@@ -1,3 +1,4 @@
+import { isUltraReport } from "../shared/omp-quota";
 import { statfs } from "node:fs/promises";
 import { cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -262,7 +263,7 @@ export class ClusterHealthCollector {
     const totalMemoryGiB = Math.round((totalmem() / GiB) * 10) / 10;
     const metaMap = buildProviderMetaMap(metaList);
     const reports = usageCache.peekReports();
-    const activeCooldownSet = new Set(cooldowns.map((c) => c.provider));
+    const activeCooldownSet = new Set(cooldowns.filter(c => !c.scope).map(c => c.provider));
 
     const availableProviders: string[] = [];
     const families = new Set<ProviderBaseFamily>();
@@ -275,7 +276,8 @@ export class ClusterHealthCollector {
       if (config.providerControls[providerId]?.paused) continue;
       if (activeCooldownSet.has(providerId)) continue;
       const meta = metaMap.get(providerId);
-      const matchingReports = reports.filter((r) => r.sourceId === providerId);
+      // One model pool cannot establish the availability of the entire OMP launch.
+      const matchingReports = reports.filter(r => r.sourceId === providerId && !isUltraReport(r));
       if (hasConflictingUsageReports(matchingReports)) continue;
       const report = matchingReports[0];
       const family = resolveKnownFamilyOrFailClosed(providerId, metaMap, metaUnavailable);

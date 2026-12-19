@@ -1,3 +1,4 @@
+import { isMonthlyAllowanceError, ultraMonthlyWindow } from "../shared/omp-quota";
 import { randomBytes } from "node:crypto";
 import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
@@ -24,6 +25,8 @@ import {
   type PiFallbackReason,
 } from "../shared/pi-fallback";
 import {
+  AUTO_RESUME_METADATA_KEY,
+  LEGACY_AUTO_RESUME_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
@@ -79,11 +82,11 @@ function extractTurnErrorTexts(entries: readonly unknown[], turnId: string | nul
 }
 
 async function isEligibleForPiFallback(
-  paseo: Paseo, agent: ResumeAgent, reason: PiFallbackReason,
+  paseo: Paseo, agent: ResumeAgent, reason: PiFallbackReason, monthly = false,
 ): Promise<boolean> {
   if (isEnded(agent)) return false;
-  if (agent.provider === "omp" && reason === "oauth_expired") {
-    // Losing the grant affects background work and children as well as foreground turns.
+  if (agent.provider === "omp" && (reason === "oauth_expired" || monthly)) {
+    // Account-wide stops affect background work and children too.
     return !isHiddenHelperAgent({ internal: agent.internal, metadata: agent.metadata }) &&
       !hasPendingUserInput(agent);
   }
@@ -153,6 +156,11 @@ export class PiFallbackCoordinator {
         return { handled: false };
       }
 
+      const primaryMonthly = event.agent.provider === "omp" && snapshot.provider === "omp" &&
+        event.outcome.kind === "failed" && isMonthlyAllowanceError(event.outcome.error?.message ?? "");
+      if (primaryMonthly) {
+        await this.deps?.cooldownStore?.observeOmpQuota(this.deps.usageCache?.peekReports() ?? [], this.nowMs(), true);
+      }
       const page = await handle.timeline
         .refetch({ direction: "tail", limit: 1, wholeTurns: true })
         .catch(() => null);
@@ -177,10 +185,15 @@ export class PiFallbackCoordinator {
       });
       if (!detected) return { handled: false };
 
+      if (snapshot.provider !== event.agent.provider) return { handled: false };
+      const ompQuota = snapshot.provider === "omp" && detected.reason === "quota_exhausted";
+      const monthlyError = ompQuota && [detected.message, ...errorMessages].some(isMonthlyAllowanceError);
+      if (monthlyError && !primaryMonthly) {
+        await this.deps?.cooldownStore?.observeOmpQuota(this.deps.usageCache?.peekReports() ?? [], nowMs, true);
+      }
       if (
-        snapshot.provider !== event.agent.provider ||
-        (snapshot.activeTurn && snapshot.activeTurn.turnId !== effectiveTurnId) ||
-        !(await isEligibleForPiFallback(paseo, snapshot, detected.reason))
+        page.gap || page.error || page.staleCursor ||
+        (snapshot.activeTurn && snapshot.activeTurn.turnId !== effectiveTurnId)
       ) {
         return { handled: false };
       }
@@ -204,10 +217,16 @@ export class PiFallbackCoordinator {
         (snapshot as { thinkingOptionId?: string | null }).thinkingOptionId ?? null,
       );
 
+      // A generic 429 can be the first sign of a new monthly stop, even with a warm cache.
+      const cache = this.deps?.usageCache;
+      const forceRefresh = ompQuota && !monthlyError &&
+        !ultraMonthlyWindow(cache?.peekReports() ?? [], nowMs)?.exhausted;
       const probeReports = this.deps?.probeUsage
-        ? this.deps.probeUsage(paseo, { forceRefresh: false })
-        : this.deps?.usageCache
-          ? this.deps.usageCache.refreshUsage(paseo, { forceRefresh: false })
+        ? this.deps.probeUsage(paseo, { forceRefresh })
+        : cache
+          ? cache.getUsageSnapshotForCreateHook(paseo, {
+              forceRefresh, requireFresh: forceRefresh, waitBudgetMs: forceRefresh ? 7_500 : undefined,
+            }).then(snapshot => snapshot.reports)
           : Promise.resolve([]);
 
       const [reports, hostDisabled, cooldowns] = await Promise.all([
@@ -219,6 +238,10 @@ export class PiFallbackCoordinator {
           ? this.deps.cooldownStore.listActive(nowMs).catch(() => [])
           : Promise.resolve([]),
       ]);
+
+      const monthly = monthlyError || (ompQuota && (ultraMonthlyWindow(reports, nowMs)?.exhausted === true ||
+        cooldowns.some(c => c.provider === "omp" && c.scope === "google-ai-ultra")));
+      if (monthly) await this.deps?.cooldownStore?.observeOmpQuota(reports, nowMs, monthlyError);
 
       const config = this.deps?.getConfig?.();
       if (isFamilyDisabled("better-paseo-antigravity", config?.cluster.disabledFamilies)) {
@@ -252,8 +275,16 @@ export class PiFallbackCoordinator {
         this.deps?.usageCache ? this.deps.usageCache.getHostProviders(paseo).catch(() => null) : Promise.resolve(null),
       ]);
       const targetCatalog = hostProviders?.catalog.find((c) => c.id === target.provider);
+      // The turn or permission mode can change while provider probes are outstanding.
+      const fresh = await refreshForRecovery(handle);
+      if (!fresh || fresh.provider !== snapshot.provider || agentModel(fresh) !== currentModel ||
+          fresh.lastUserMessageAt !== snapshot.lastUserMessageAt ||
+          (fresh.activeTurn && fresh.activeTurn.turnId !== effectiveTurnId) ||
+          !(await isEligibleForPiFallback(paseo, fresh, detected.reason, monthly))) {
+        return { handled: false };
+      }
       const safeMode = resolveProviderSwitchMode({
-        source: snapshot,
+        source: fresh,
         guardEnabled: this.deps?.getConfig?.().policy.nativeUnattendedModeGuard === true,
         nowMs,
         targetProvider: target.provider,
@@ -303,6 +334,7 @@ export class PiFallbackCoordinator {
 
       const metaPatch: Record<string, JsonValue> = {
         ...safeMode.guardPatch,
+        ...(monthly ? { [AUTO_RESUME_METADATA_KEY]: null, [LEGACY_AUTO_RESUME_METADATA_KEY]: null } : {}),
         [PI_FALLBACK_METADATA_KEY]: record as unknown as JsonValue,
         [LEGACY_PI_FALLBACK_METADATA_KEY]: null,
         [LAST_ERROR_METADATA_KEY]: null,

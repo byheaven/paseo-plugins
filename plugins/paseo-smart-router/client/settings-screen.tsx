@@ -105,7 +105,7 @@ function RefreshControl({
 export type ActiveAnomalyAction =
   | { kind: "retry_preview" }
   | { kind: "login"; providerId: string; displayLabel: string }
-  | { kind: "clear_cooldown"; providerId: string; displayLabel: string }
+  | { kind: "clear_cooldown"; providerId: string; scope?: "google-ai-ultra"; displayLabel: string }
   | { kind: "refresh_usage" };
 
 export interface ActiveAnomalyItem {
@@ -260,13 +260,13 @@ export function summarizeActiveAnomalies(
 
     for (const cd of data.cooldowns) {
       if (isHiddenBuiltinCooldown(cd.provider)) continue;
-      const name = cleanNameFor(cd.provider);
+      const name = cleanNameFor(cd.provider) + (cd.scope ? " · Google AI Ultra" : "");
       const remaining = formatCooldownRemaining(cd.untilIso, nowMs);
       items.push({
-        key: `cooldown:${cd.provider}`,
+        key: `cooldown:${cd.provider}/${cd.scope ?? ""}`,
         tone: "warning",
         text: `${name} 冷却${remaining.startsWith("剩") ? ` ${remaining}` : `中（${remaining}）`}`,
-        action: { kind: "clear_cooldown", providerId: cd.provider, displayLabel: name },
+        action: { kind: "clear_cooldown", providerId: cd.provider, ...(cd.scope ? { scope: cd.scope } : {}), displayLabel: name },
       });
     }
   }
@@ -449,7 +449,7 @@ function ReadySmartRouterSettings({
       }
       if (action.kind === "clear_cooldown") {
         setClearingCooldownId(action.providerId);
-        void clearCooldown({ provider: action.providerId })
+        void clearCooldown({ provider: action.providerId, scope: action.scope ?? null })
           .then((res) => {
             toast.show(
               res.cleared

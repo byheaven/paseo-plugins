@@ -1,3 +1,4 @@
+import { isOmpUltra, matchesUsage, ultraMonthlyWindow } from "./omp-quota";
 import { z } from "zod";
 import { extractBotId, isHiddenHelperAgent } from "./agent-helpers";
 import {
@@ -513,7 +514,11 @@ export function evaluateUsageReadiness(input: {
   const { provider, model, reports, nowMs, providerMeta } = input;
   const excludeFree = input.excludeFreePlans !== false;
   const isCodex = isCodexFamily(provider, providerMeta);
-  const matching = reports.filter((r) => r.sourceId === provider);
+  const matching = reports.filter((r) => matchesUsage(r, provider, model));
+  const monthly = isOmpUltra(provider, model) && ultraMonthlyWindow(matching, nowMs);
+  if (monthly && monthly.exhausted) {
+    return { status: "exhausted", windowId: "monthly", windowLabel: "Google AI Ultra monthly", resetsAtMs: monthly.reset };
+  }
 
   if (
     excludeFree &&

@@ -32,6 +32,7 @@ import {
 } from "../shared/usage-types";
 import { resolveHostRoute } from "./omp-auth";
 import type { ClusterHealthCollector } from "./cluster-health";
+import { isUltraReport } from "../shared/omp-quota";
 import type { CooldownStore } from "./cooldown-store";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
@@ -198,7 +199,8 @@ export function createSmartRouterUsageSource(params: {
       });
     } else {
       for (const report of reports) {
-        if (hasConflictingUsageReports(reportsBySource.get(report.sourceId) ?? [])) continue;
+        const peers = reportsBySource.get(report.sourceId) ?? [];
+        if (hasConflictingUsageReports(peers.filter(r => isUltraReport(r) === isUltraReport(report)))) continue;
         if (report.status !== "available") continue;
         if (hostProviders.disabledProviders.has(report.sourceId)) continue;
         const meta = metaMap.get(report.sourceId) ?? null;
@@ -247,7 +249,8 @@ export function createSmartRouterUsageSource(params: {
               : usedPct !== null
                 ? 100 - usedPct
                 : null;
-          const cleanWindowId = sanitizeSummaryId(w.id);
+          const cleanWindowId = report.sourceId === "omp" && !isUltraReport(report) && w.id === "monthly"
+            ? "other-monthly" : sanitizeSummaryId(w.id);
           const cleanWindowLabel = sanitizeSummaryText(w.label) || cleanWindowId;
           windows.push({
             id: `${safeSourceId}:${cleanWindowId}`,

@@ -1,3 +1,5 @@
+import { ultraMonthlyWindow } from "../shared/omp-quota";
+import type { NormalizedUsageReport } from "../shared/usage-types";
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -14,6 +16,10 @@ const cooldownFileSchema = z.object({
   entries: z.array(providerCooldownEntrySchema),
 });
 
+function cooldownKey({ provider, scope }: Pick<ProviderCooldownEntry, "provider" | "scope">) {
+  return scope ? provider + "/" + scope : provider;
+}
+
 export class CooldownStore {
   private readonly filePath: string;
   private loaded = false;
@@ -22,6 +28,7 @@ export class CooldownStore {
   private readonly listeners = new Set<() => void>();
   private nextExpiryTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  private writes = Promise.resolve();
 
   constructor(filePath?: string) {
     this.filePath = filePath ?? join(resolvePluginDataDir(), "cooldowns.json");
@@ -109,7 +116,7 @@ export class CooldownStore {
           for (const entry of parsed.data.entries) {
             const safeReason = sanitizeCooldownReason(entry.reason);
             if (safeReason !== entry.reason) dirty = true;
-            this.entries.set(entry.provider, {
+            this.entries.set(cooldownKey(entry), {
               ...entry,
               reason: safeReason,
             });
@@ -127,7 +134,7 @@ export class CooldownStore {
         }
       }
       if (dirty) {
-        void this.persist().catch(() => {});
+        await this.persist();
       }
       this.scheduleNextExpiry(nowMs);
     })();
@@ -142,7 +149,15 @@ export class CooldownStore {
     }
   }
 
-  private async persist(): Promise<void> {
+  private persist(): Promise<void> {
+    // Concurrent quota stops must reach disk in the same order as memory.
+    this.writes = this.writes.then(() => this.writeSnapshot()).catch(() => {
+      console.warn("[smart-router:cooldown] could not persist cooldowns");
+    });
+    return this.writes;
+  }
+
+  private async writeSnapshot(): Promise<void> {
     const payload = {
       version: 1 as const,
       entries: Array.from(this.entries.values()),
@@ -180,14 +195,33 @@ export class CooldownStore {
     await this.ensureLoaded(nowMs);
     const changed = this.pruneExpired(nowMs);
     if (changed) {
-      void this.persist().catch(() => {});
+      await this.persist();
       this.notify();
       this.scheduleNextExpiry(nowMs);
     }
     return Array.from(this.entries.values());
   }
 
+  async observeOmpQuota(
+    reports: readonly NormalizedUsageReport[], nowMs: number, monthlyError = false,
+  ): Promise<void> {
+    const window = ultraMonthlyWindow(reports, nowMs);
+    if (!monthlyError && !window?.exhausted) return;
+    await this.ensureLoaded(nowMs);
+    const current = this.entries.get("omp/google-ai-ultra");
+    if (current && Date.parse(current.untilIso) > nowMs &&
+        (!window?.reset || Date.parse(current.untilIso) === window.reset)) {
+      return this.writes;
+    }
+    await this.setCooldown({
+      provider: "omp", scope: "google-ai-ultra", nowMs,
+      untilMs: window?.reset ?? nowMs + 6 * 3_600_000,
+      reason: "Google AI Ultra 月度额度达限",
+    });
+  }
+
   async setCooldown(params: {
+    scope?: "google-ai-ultra";
     provider: string;
     untilMs: number;
     reason: string;
@@ -199,21 +233,28 @@ export class CooldownStore {
       return null;
     }
     const entry: ProviderCooldownEntry = {
+      ...(params.scope ? { scope: params.scope } : {}),
       provider: params.provider,
       untilIso: new Date(params.untilMs).toISOString(),
       reason: sanitizeCooldownReason(params.reason),
       setAt: new Date(nowMs).toISOString(),
     };
-    this.entries.set(params.provider, entry);
+    this.entries.set(cooldownKey(entry), entry);
     await this.persist().catch(() => {});
     this.scheduleNextExpiry(nowMs);
     this.notify();
     return entry;
   }
 
-  async clearCooldown(provider: string, nowMs = Date.now()): Promise<boolean> {
+  async clearCooldown(provider: string, nowMs = Date.now(), scope?: ProviderCooldownEntry["scope"] | null): Promise<boolean> {
     await this.ensureLoaded(nowMs);
-    const existed = this.entries.delete(provider);
+    let existed = false;
+    for (const [key, entry] of this.entries) {
+      if (entry.provider === provider && (scope === undefined || (entry.scope ?? null) === scope)) {
+        this.entries.delete(key);
+        existed = true;
+      }
+    }
     if (existed) {
       await this.persist().catch(() => {});
       this.scheduleNextExpiry(nowMs);

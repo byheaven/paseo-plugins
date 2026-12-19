@@ -1,3 +1,4 @@
+import { appliesToModel, isMonthlyAllowanceError, isOmpUltra, matchesUsage, ultraMonthlyWindow } from "../shared/omp-quota";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -444,6 +445,18 @@ export class AutoResumeCoordinator {
       await this.retire(handle, agent, job);
       return null;
     }
+    if (job.mode === "wait" && isOmpUltra(job.provider, job.model)) {
+      const store = this.deps?.cooldownStore;
+      const monthly = isMonthlyAllowanceError(job.reasonMessage);
+      const now = this.nowMs();
+      const reports = this.deps?.usageCache?.peekReports() ?? [];
+      if (monthly || ultraMonthlyWindow(reports, now)?.exhausted ||
+          (await store?.listActive(now))?.some(c => c.provider === "omp" && c.scope)) {
+        await store?.observeOmpQuota(reports, now, monthly);
+        await this.retire(handle, agent, job);
+        return null;
+      }
+    }
     if (!rawMeta?.[AUTO_RESUME_METADATA_KEY] && rawMeta?.[LEGACY_AUTO_RESUME_METADATA_KEY]) {
       await handle
         .setMetadata({
@@ -695,7 +708,7 @@ export class AutoResumeCoordinator {
     // Exclude sibling slots sharing the exact same underlying account identity so mid-session
     // failover never switches from one exhausted slot into another slot backed by the same quota pool (M12).
     const sourceMeta = providerMeta.find((m) => m.id === params.snapshot.provider);
-    const sourceReport = params.reports.find((r) => r.sourceId === params.snapshot.provider);
+    const sourceReport = params.reports.find(r => matchesUsage(r, params.snapshot.provider, agentModel(params.snapshot)));
     const sourceAcctId = this.deps?.usageCache?.getSlotResolvedAccountId(params.snapshot.provider) ?? null;
     const sourceAcctLabel = (sourceReport?.accountLabel ?? sourceMeta?.accountLabel ?? "")
       .trim()
@@ -1008,6 +1021,21 @@ export class AutoResumeCoordinator {
         return { handled: false };
       }
 
+      const model = agentModel(snapshot);
+      const ultra = isOmpUltra(snapshot.provider, model);
+      const stopMonthly = async () => {
+        if (priorJob) await this.retire(handle, snapshot, priorJob);
+        await this.reporter.reportFailure(event.agent, effectiveTurnId, detected.message, paseo, {
+          notifyDirectly: event.outcome.kind !== "failed",
+        });
+        return { handled: true };
+      };
+      // Fallback may be disabled, unsafe or rejected. Never requeue this stop as a short retry.
+      if (ultra && [detected.message, ...errorMessages].some(isMonthlyAllowanceError)) {
+        await this.deps?.cooldownStore?.observeOmpQuota(this.deps.usageCache?.peekReports() ?? [], nowMs, true);
+        return stopMonthly();
+      }
+
       if (
         (recordedJob &&
           !priorJob &&
@@ -1018,6 +1046,14 @@ export class AutoResumeCoordinator {
         (priorJob && effectiveTurnId && effectiveTurnId === priorJob.stopTurnId)
       ) {
         return { handled: true };
+      }
+
+      // Eligibility gates automatic actions, not observation of an account-wide limit.
+      const ultraReports = ultra ? await this.runProbe(paseo, true) : null;
+      if (ultraReports && (ultraMonthlyWindow(ultraReports, nowMs)?.exhausted ||
+          this.deps?.cooldownStore?.peekActive(nowMs).some(c => c.provider === "omp" && c.scope))) {
+        await this.deps?.cooldownStore?.observeOmpQuota(ultraReports, nowMs);
+        return stopMonthly();
       }
 
       if (!(await isEligible(paseo, snapshot))) {
@@ -1065,8 +1101,7 @@ export class AutoResumeCoordinator {
         return { handled: true };
       }
 
-      const model = agentModel(snapshot);
-      const reports = await this.runProbe(paseo, true);
+      const reports = ultraReports ?? await this.runProbe(paseo, true);
       const stillStopped = async () => {
         const fresh = await refreshForRecovery(handle);
         const liveJob = readAgentAutoResumeState(
@@ -1423,7 +1458,7 @@ export class AutoResumeCoordinator {
           const activeCooldowns = this.deps?.cooldownStore
             ? await this.deps.cooldownStore.listActive(nowMs).catch(() => [])
             : [];
-          const activeCooldown = activeCooldowns.find((c) => c.provider === snapshot.provider);
+          const activeCooldown = activeCooldowns.find((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)));
           if (activeCooldown) {
             const untilMs = Date.parse(activeCooldown.untilIso);
             if (Number.isFinite(untilMs) && untilMs > nowMs) {
@@ -1611,7 +1646,7 @@ export class AutoResumeCoordinator {
               agent: snapshot,
               config: this.getConfig(),
               cache: this.deps?.usageCache,
-              report: cachedReports.find((r) => r.sourceId === snapshot.provider),
+              report: cachedReports.find(r => matchesUsage(r, snapshot.provider, agentModel(snapshot))),
               usingCreditsBurn: readiness.usingCreditsBurn,
               nowMs,
             });
