@@ -1896,7 +1896,7 @@ describe("late dispatch during the first turn", () => {
     let now = NOW;
     const deps = {
       getConfig: () => config, now: () => now,
-      setAgentMode: async ({ modeId }: { modeId: string }) => {
+      setAgentMode: async ({ modeId }: { modeId: string }): Promise<{ notice: { type: string; message: string } | null }> => {
         if (agent.activeTurn) throw new Error(provider === "better-paseo-antigravity"
           ? "Finish or stop the current turn before switching to or from Full access." : "busy");
         agent.currentModeId = modeId;
@@ -1989,6 +1989,151 @@ describe("late dispatch during the first turn", () => {
       d.guard.dispose();
     });
   }
+
+  test("Claude ExitPlanMode uses the bypass resume action or follows its own acceptEdits change", async () => {
+    for (const immediate of [false, true]) {
+      const d = dispatch("claude", "plan", "bypassPermissions");
+      if (immediate) d.deps.setAgentMode = async ({ modeId }) => {
+        d.agent.currentModeId = modeId;
+        return { notice: null };
+      };
+      const reply = d.handle.respondToPermission;
+      d.handle.respondToPermission = async params => {
+        const response = params.response as { selectedActionId?: string };
+        if (params.requestId === "exit" &&
+            !(immediate && response.selectedActionId === "implement_resume")) {
+          d.agent.currentModeId = "acceptEdits";
+        }
+        await reply(params);
+      };
+      d.open();
+      const exit = d.queue("exit", "plan");
+      exit.name = "ExitPlanMode";
+      await d.create();
+      expect(d.allowed).toEqual(["exit"]);
+      expect(d.agent.currentModeId).toBe(immediate ? "bypassPermissions" : "acceptEdits");
+      if (!immediate) {
+        await d.notify(d.queue("after-exit"));
+        expect(d.allowed).toContain("after-exit");
+      }
+      await d.finish();
+      expect(d.agent.currentModeId).toBe("bypassPermissions");
+      d.guard.dispose();
+    }
+  });
+
+  test("a Claude bypass switch leaves explicit policy asks to the user, including after reload", async () => {
+    const d = dispatch("claude-custom", "default", "bypassPermissions");
+    d.deps.setAgentMode = async ({ modeId }) => {
+      d.agent.currentModeId = modeId;
+      return { notice: null };
+    };
+    d.open();
+    await d.create();
+    await d.notify(d.queue("permissions.ask"));
+    d.guard.dispose();
+    const next = new NativeModeGuardCoordinator(d.deps);
+    await next.recover(d.paseo);
+    await d.notify(d.queue("PreToolUse"), next);
+    expect(d.allowed).toEqual([]);
+    await d.finish(next);
+    next.dispose();
+  });
+
+  test("a next-turn notice arms Codex before the active turn is visible", async () => {
+    const d = dispatch("codex-custom", "auto");
+    d.agent.activeTurn = null;
+    d.deps.setAgentMode = async ({ modeId }) => {
+      d.agent.currentModeId = modeId;
+      return { notice: { type: "warning", message: "Permission mode applies next turn" } };
+    };
+    d.open();
+    await d.create();
+    d.guard.onTurnBefore(d.agent.id, "first");
+    d.agent.activeTurn = { turnId: "first" };
+    await d.notify(d.queue("late-start"));
+    expect(d.allowed).toEqual(["late-start"]);
+    await d.finish();
+    d.guard.dispose();
+  });
+
+  test("Codex end-of-turn plan approval waits for idle settings and cannot spill into another turn", async () => {
+    for (const edge of ["first", "later", "revoked", "wrong-source", "question"]) {
+      const d = dispatch("codex", "auto");
+      d.open();
+      await d.create();
+      const plan = d.queue("end-plan", edge === "question" ? "question" : "plan");
+      plan.name = "CodexPlanApproval";
+      Object.assign(plan, { metadata: { source: edge === "wrong-source" ? "other" : "codex_plan_approval" } });
+      const reply = d.handle.respondToPermission;
+      d.handle.respondToPermission = async params => {
+        if (d.agent.activeTurn || d.agent.currentModeId !== "full-access" || d.agent.options.plan_mode) {
+          throw new Error("implementation would start under the wrong policy");
+        }
+        await reply(params);
+      };
+      const answering = d.notify(plan);
+      if (edge === "later") {
+        d.guard.onTurnBefore(d.agent.id, "second");
+        d.agent.activeTurn = { turnId: "second" };
+      }
+      if (edge === "revoked") d.agent.metadata["smart-router.keepMode"] = true;
+      d.queue("ordinary");
+      await d.finish();
+      await answering;
+      expect(d.allowed).toEqual(edge === "first" ? ["end-plan"] : []);
+      d.guard.dispose();
+    }
+  });
+
+  test("a Codex plan can finish during checkpoint recovery without authorizing a later plan", async () => {
+    for (const id of ["first", "other"]) {
+      const d = dispatch("codex", "auto");
+      d.open();
+      await d.create();
+      d.guard.dispose();
+      const next = new NativeModeGuardCoordinator(d.deps);
+      const read = d.handle.refresh;
+      let release!: () => void;
+      const waiting = new Promise<void>(resolve => { release = resolve; });
+      d.handle.refresh = async () => {
+        const snapshot = await read();
+        await waiting;
+        return snapshot;
+      };
+      const scan = next.recover(d.paseo);
+      await Bun.sleep(0);
+      const plan = d.queue("plan", "plan");
+      plan.name = "CodexPlanApproval";
+      Object.assign(plan, { metadata: { source: "codex_plan_approval" } });
+      const event = d.notify(plan, next);
+      d.agent.activeTurn = null;
+      await next.onTurnAfter(d.agent.id, id);
+      release();
+      await Promise.all([scan, event]);
+      expect(d.allowed).toEqual(id === "first" ? ["plan"] : []);
+      next.dispose();
+    }
+  });
+
+  test("recovery retires orphaned checkpoints on Opt-out, provider change and archive", async () => {
+    for (const reason of ["opt-out", "provider", "archive", "malformed"]) {
+      const d = dispatch();
+      d.open();
+      await d.create();
+      d.guard.dispose();
+      if (reason === "opt-out") d.agent.metadata["smart-router.keepMode"] = true;
+      if (reason === "provider") d.agent.provider = "claude";
+      if (reason === "archive") Object.assign(d.agent, { archivedAt: new Date().toISOString() });
+      if (reason === "malformed") d.agent.metadata["smart-router.pendingNativeMode"] = { invalid: true };
+      d.queue("stale");
+      const next = new NativeModeGuardCoordinator(d.deps);
+      await next.recover(d.paseo);
+      expect(d.agent.metadata["smart-router.pendingNativeMode"]).toBeNull();
+      expect(d.allowed).toEqual([]);
+      next.dispose();
+    }
+  });
 
   test("a delayed rejection cannot block the sweep, double-answer or miss the idle edge", async () => {
     const d = dispatch();
