@@ -1823,7 +1823,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect(missingCommit.appliedCommit).toBeNull();
     expect(missingCommit.status).toBe("candidate_ready");
 
-    // Symlink marker (uses a separate staging dir so no existing marker needs deletion)
+    // Symlink marker (uses a separate staging dir bound directly in state so symlink rejection itself is tested)
     const symlinkCandidateDir = await resolveCandidateDir(storage, "checkout", commitC, paseoHome, "runsym");
     await writeFile(
       path.join(symlinkCandidateDir, MANIFEST_FILE),
@@ -1838,6 +1838,16 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const externalMarker = path.join(tempRoot, "ext-marker.json");
     await writeFile(externalMarker, JSON.stringify({ targetCommit: commitC, completedAt: 1000 }), "utf8");
     await symlink(externalMarker, path.join(symlinkCandidateDir, CANDIDATE_READY_MARKER));
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          ...c.livingState!.checkout!,
+          candidateDir: symlinkCandidateDir,
+          targetCommit: commitC,
+        },
+      },
+    }));
     const symlinkRes = await installLivingCandidate({
       storageRoot: storage,
       workspaceRoot: worktreeA,
@@ -1848,6 +1858,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     });
     expect(symlinkRes.appliedCommit).toBeNull();
     expect(symlinkRes.status).toBe("candidate_ready");
+    expect(symlinkRes.reason).toContain("ready marker");
     expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
   });
 
@@ -2281,8 +2292,8 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       },
     }));
 
-    // Simulate a mid-install marker + content swap from B -> C right after the initial marker check.
-    let swapped = false;
+    // Simulate a marker + content swap from B -> C at the FINAL beforeSwap checkpoint (2nd verifyCurrentOriginSha call).
+    let originChecks = 0;
     const res = await installLivingCandidate({
       storageRoot: storage,
       workspaceRoot: worktreeA,
@@ -2292,8 +2303,8 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       expectedStartDigest: startSnap.contentDigest,
       paseoHome,
       verifyCurrentOriginSha: async () => {
-        if (!swapped) {
-          swapped = true;
+        originChecks += 1;
+        if (originChecks === 2) {
           await writeFile(
             path.join(candidateDir, "desktop.html"),
             '<!doctype html><html><head></head><body><main data-dc-id="hero">Swapped C Content</main></body></html>\n',
@@ -2308,6 +2319,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
         return commitB;
       },
     });
+    expect(originChecks).toBe(2);
     expect(res.appliedCommit).toBeNull();
     expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
     expect((await store.readManifest(storage, "checkout")).manifest?.living?.reflectedCommit).toBe(initialCommit);
@@ -2407,7 +2419,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect(bypassAttempt.appliedCommit).toBeNull();
     expect(bypassAttempt.status).toBe("running");
 
-    // B2: null origin inside auto-install lock keeps candidate parked without applying.
+    // B2: null origin at the FINAL beforeSwap checkpoint (2nd call) keeps candidate parked without applying.
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
@@ -2418,6 +2430,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
         },
       },
     }));
+    let originChecks = 0;
     const nullOriginRes = await installLivingCandidate({
       storageRoot: storage,
       workspaceRoot: worktreeA,
@@ -2426,12 +2439,135 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       targetCommit: commitB,
       expectedStartDigest: startSnap.contentDigest,
       allowRunningState: true,
-      verifyCurrentOriginSha: async () => null,
+      verifyCurrentOriginSha: async () => {
+        originChecks += 1;
+        return originChecks === 1 ? commitB : null;
+      },
       paseoHome,
     });
+    expect(originChecks).toBe(2);
     expect(nullOriginRes.appliedCommit).toBeNull();
     expect(nullOriginRes.status).toBe("candidate_ready");
     expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
+
+    // B1: running candidate with backgroundAgentId=null MUST NOT auto-install without confirmed exit.
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          ...c.livingState!.checkout!,
+          status: "running",
+          backgroundAgentId: null,
+        },
+      },
+    }));
+    const checkedNoBgId = await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: cfgAuto,
+      triggerCatchup: false,
+      paseoHome,
+    });
+    expect(checkedNoBgId.items[0]?.status).toBe("running");
+    expect(checkedNoBgId.items[0]?.candidateReady).toBe(false);
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
+
+    // B6: manual apply blocked by local edit returns blocked_by_local_changes WITHOUT mutating persisted candidate_ready,
+    // while getSyncStatus dynamically derives blocked_by_local_changes for the Overwrite & Apply UI.
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          ...c.livingState!.checkout!,
+          status: "candidate_ready",
+          candidateDir,
+          backgroundAgentId: null,
+        },
+      },
+    }));
+    await writeFile(
+      path.join(storage, "checkout", "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Local User Edit</main></body></html>\n',
+      "utf8",
+    );
+    const rpcLocal = createRpcHarness(worktreeA, cfgAuto);
+    const manualLocalRefusal = await rpcLocal.call<{ status: string; appliedCommit: string | null }>(
+      applyLivingCandidate,
+      {
+        workspaceId: rpcLocal.workspaceId,
+        slug: "checkout",
+        action: "apply",
+        force: false,
+      },
+    );
+    expect(manualLocalRefusal.appliedCommit).toBeNull();
+    expect(manualLocalRefusal.status).toBe("blocked_by_local_changes");
+    expect((await store.readCanvasFileStrict(storage)).livingState?.checkout?.status).toBe("candidate_ready");
+    const statusAfterLocalEdit = await rpcLocal.call<{
+      designs: Array<{ livingStatus: string | null; livingCandidateReady: boolean }>;
+    }>(getSyncStatus, {
+      workspaceId: rpcLocal.workspaceId,
+      slug: "checkout",
+    });
+    expect(statusAfterLocalEdit.designs[0]?.livingCandidateReady).toBe(true);
+    expect(statusAfterLocalEdit.designs[0]?.livingStatus).toBe("blocked_by_local_changes");
+
+    // B7: mismatched designId candidate MUST report livingCandidateReady=false in getSyncStatus.
+    const wrongIdDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runwrongid");
+    const liveManifest = (await store.readManifest(storage, "checkout")).manifest!;
+    await writeFile(
+      path.join(wrongIdDir, MANIFEST_FILE),
+      JSON.stringify({ ...liveManifest, designId: "d-other-design-id" }, null, 2),
+      "utf8",
+    );
+    await writeFile(
+      path.join(wrongIdDir, "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Wrong DesignId</main></body></html>\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(wrongIdDir, CANDIDATE_READY_MARKER),
+      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      "utf8",
+    );
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          ...c.livingState!.checkout!,
+          status: "candidate_ready",
+          candidateDir: wrongIdDir,
+        },
+      },
+    }));
+    const wrongIdStatus = await rpcLocal.call<{ designs: Array<{ livingCandidateReady: boolean }> }>(getSyncStatus, {
+      workspaceId: rpcLocal.workspaceId,
+      slug: "checkout",
+    });
+    expect(wrongIdStatus.designs[0]?.livingCandidateReady).toBe(false);
+
+    // B5 (retry-exhausted stability): terminal failed state stays failed when triggerCatchup=false.
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          ...c.livingState!.checkout!,
+          status: "failed",
+          candidateDir: null,
+          attempts: 2,
+          lastError: "Retry exhausted",
+        },
+      },
+    }));
+    const checkedExhausted = await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: cfgAuto,
+      triggerCatchup: false,
+      paseoHome,
+    });
+    expect(checkedExhausted.items[0]?.status).toBe("failed");
+    expect((await store.readCanvasFileStrict(storage)).livingState?.checkout?.status).toBe("failed");
 
     // B5: incomplete candidate (missing declared artboard HTML) is NOT advertised ready and manual apply refuses with zero state mutation.
     const incompleteDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runinc");

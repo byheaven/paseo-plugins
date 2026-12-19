@@ -53,6 +53,7 @@ import {
 import {
   checkLivingDesigns,
   discardLivingCandidate,
+  evaluateAutoInstallSafety,
   installLivingCandidate,
   isLivingCandidateReady,
 } from "./living";
@@ -531,6 +532,20 @@ export function registerHandlers(
           : policy.policy === "blocked_public"
             ? "public_blocked"
             : (sync?.lastStatus ?? "local_only");
+        const ready = await isLivingCandidateReady(living, slug, storage.storageRoot);
+        let livingStatus = living?.status ?? null;
+        let livingLastError = living?.lastError ?? null;
+        if (ready && livingStatus === "candidate_ready") {
+          const liveSafety = await evaluateAutoInstallSafety(
+            storage.storageRoot,
+            slug,
+            living?.startDigest ?? null,
+          ).catch(() => null);
+          if (liveSafety && !liveSafety.safe) {
+            livingStatus = liveSafety.status;
+            livingLastError = liveSafety.reason;
+          }
+        }
         return {
           slug,
           status: defaultStatus,
@@ -542,10 +557,10 @@ export function registerHandlers(
           conflictLocalDigest: sync?.conflictLocalDigest ?? null,
           conflictRemoteCommit: sync?.conflictRemoteCommit ?? null,
           conflictRemoteDigest: sync?.conflictRemoteDigest ?? null,
-          livingStatus: living?.status ?? null,
+          livingStatus,
           livingChangedPaths: living?.changedPaths ?? [],
-          livingCandidateReady: await isLivingCandidateReady(living, slug),
-          livingLastError: living?.lastError ?? null,
+          livingCandidateReady: ready,
+          livingLastError,
         };
       }),
     );
