@@ -1070,3 +1070,73 @@ test("isNoReplyTimelineClean never allows archiving when an untagged prior assis
   ];
   assert.equal(isNoReplyTimelineClean(entries, "t-follow-up"), false);
 });
+
+test("blocked, canceled, or failing workspace archive on NO_REPLY never falls through to archive the agent", async () => {
+  const cases: Array<{
+    readonly name: string;
+    readonly expectedReason: string;
+    readonly archiveImpl: (workspaceId: string) => Promise<unknown>;
+  }> = [
+    {
+      name: "safer archive warning block",
+      expectedReason: "workspace_archive_blocked",
+      archiveImpl: async (workspaceId) => ({
+        requestId: "req-block",
+        workspaceId,
+        archivedAt: null,
+        error: "Workspace has running agents or uncommitted changes",
+        warnings: [{ code: "agents.running", message: "Another agent is running" }],
+      }),
+    },
+    {
+      name: "user undo cancel",
+      expectedReason: "workspace_archive_blocked",
+      archiveImpl: async (workspaceId) => ({
+        requestId: "req-cancel",
+        workspaceId,
+        archivedAt: null,
+        error: "Workspace archive was undone",
+        canceled: true,
+      }),
+    },
+    {
+      name: "archive exception",
+      expectedReason: "workspace_archive_failed",
+      archiveImpl: async () => {
+        throw new Error("daemon archive failed");
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const noReplyAgent = makeAgent({
+      id: `noop-${tc.expectedReason}`,
+      workspaceId: "wks_blocked_noop",
+      createdAt: "2026-12-19T01:30:00.000Z",
+    });
+    const h = createHarness({
+      agents: [noReplyAgent],
+      timelines: {
+        [noReplyAgent.id]: { entries: makeTurnTimeline({ turnId: "t1", reply: "NO_REPLY" }) },
+      },
+    });
+    const patchedPaseo = {
+      ...h.paseo,
+      workspaces: {
+        ...(h.paseo as unknown as { workspaces: Record<string, unknown> }).workspaces,
+        archive: tc.archiveImpl,
+      },
+    };
+    const result = await h.coordinator.onTurnCompleted(
+      noReplyAgent as never,
+      "t1",
+      patchedPaseo as never,
+    );
+    assert.equal(result.action, "noop", tc.name);
+    assert.equal(result.reason, tc.expectedReason, tc.name);
+    assert.deepEqual(result.archivedWorkspaces, [], tc.name);
+    assert.deepEqual(result.archivedAgents, [], tc.name);
+    assert.deepEqual(h.archivedAgentCalls, [], `${tc.name} must not archive the agent`);
+    assert.equal(h.agentMap.get(noReplyAgent.id)?.archivedAt, null, tc.name);
+  }
+});

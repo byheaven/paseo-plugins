@@ -685,11 +685,23 @@ export class ScheduleCleanupCoordinator {
           this.warn(
             `[paseo-ask-inbox] failed to archive NO_REPLY workspace ${workspaceId} for schedule ${scheduleId}: ${result.error}`,
           );
+          return {
+            action: "noop",
+            reason: "workspace_archive_blocked",
+            archivedWorkspaces: [],
+            archivedAgents: [],
+          };
         } catch (error) {
           this.warn(
             `[paseo-ask-inbox] error archiving NO_REPLY workspace ${workspaceId} for schedule ${scheduleId}`,
             error,
           );
+          return {
+            action: "noop",
+            reason: "workspace_archive_failed",
+            archivedWorkspaces: [],
+            archivedAgents: [],
+          };
         }
       }
     }

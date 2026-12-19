@@ -72,6 +72,7 @@ const {
   respondPermissionApproval,
   restoreDismissedHistoryQuestion,
   retryErroredAgent,
+  scanHostInboxFallbackSnapshot,
   sendInboxAnswer,
   settleReportIfReplied,
   submitInlineAskCardAnswer,
@@ -1397,6 +1398,119 @@ test("mixed-version host bundle without settleReport falls back cleanly to legac
     assert.equal(host.conversation.metadata[READ_AT_METADATA_KEY], report.lastReplyAtIso);
   } finally {
     host.disconnect();
+    mockPaseoClients.clear();
+  }
+});
+
+test("projectless workspaces (project: null) do not crash history or fallback inbox scans", async () => {
+  const nowIso = new Date().toISOString();
+  const projectlessClient = {
+    agents: {
+      list: async () => ({
+        entries: [
+          {
+            agent: {
+              id: "managed-agent-1",
+              title: null,
+              workspaceId: "wks-managed-1",
+              cwd: "/sandbox/managed/wks_managed1",
+              provider: "codex",
+              status: "idle",
+              updatedAt: nowIso,
+              createdAt: nowIso,
+              labels: {},
+              pendingPermissions: [
+                {
+                  id: "perm-managed-1",
+                  kind: "tool",
+                  name: "bash",
+                  description: "Run command",
+                  input: { command: "ls" },
+                },
+              ],
+              metadata: {
+                [HISTORY_METADATA_KEY]: {
+                  kind: "report",
+                  action: "read",
+                  handledAt: nowIso,
+                  title: "Scratch Managed Task",
+                  projectKey: "",
+                  projectLabel: "",
+                  summary: "Managed workspace report",
+                  isBot: false,
+                  scheduleId: null,
+                },
+              },
+            },
+            project: null,
+          },
+          {
+            agent: {
+              id: "managed-agent-2",
+              title: "Managed Text Candidate",
+              workspaceId: "wks-managed-2",
+              cwd: "/sandbox/managed/wks_managed2",
+              provider: "codex",
+              status: "idle",
+              updatedAt: nowIso,
+              createdAt: nowIso,
+              labels: {},
+              pendingPermissions: [],
+              metadata: {},
+            },
+            project: null,
+          },
+        ],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+      ref: () => ({
+        timeline: {
+          refetch: async () => ({ entries: [], agent: { id: "managed-agent-2", status: "idle", archivedAt: null } }),
+        },
+      }),
+    },
+    workspaces: {
+      list: async () => ({
+        entries: [
+          {
+            id: "wks-managed-1",
+            name: "scratch-1",
+            title: "Managed Scratch",
+            projectId: null,
+            projectDisplayName: null,
+          },
+          {
+            id: "wks-managed-2",
+            name: "scratch-2",
+            title: null,
+            projectId: null,
+            projectDisplayName: null,
+          },
+        ],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+    },
+  };
+
+  mockPaseoClients.set("srv_host_a", projectlessClient);
+  try {
+    const historyEntries = await fetchHostHistoryEntries(
+      { serverId: "srv_host_a", label: "Host A", status: "online" },
+      { client: projectlessClient as never },
+    );
+    assert.equal(historyEntries.length, 1);
+    assert.equal(historyEntries[0]?.title, "Scratch Managed Task");
+    assert.equal(historyEntries[0]?.projectLabel, "无项目");
+
+    const fallbackSnapshot = await scanHostInboxFallbackSnapshot(
+      { serverId: "srv_host_a", label: "Host A", status: "online" },
+      Date.now(),
+    );
+    assert.equal(fallbackSnapshot.items.length, 1);
+    assert.equal(fallbackSnapshot.items[0]?.kind, "permission");
+    assert.equal(fallbackSnapshot.items[0]?.agentTitle, "Managed Scratch");
+    assert.equal(fallbackSnapshot.items[0]?.projectLabel, "Managed Scratch");
+  } finally {
     mockPaseoClients.clear();
   }
 });
