@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { mock } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import {
   LAST_ERROR_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
@@ -88,7 +89,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       id: "parent-eval",
       workspaceId: "wks_eval",
       title: "#1641 M1 Blind Eval",
-      cwd: "/Users/demo/alpha",
+      cwd: "/fixtures/demo/alpha",
       background: false,
       archivedAt: null,
       labels: { [PARENT_SERVER_ID_LABEL_KEY]: hostAServerId },
@@ -98,7 +99,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       id: "child-judge-1",
       workspaceId: "wks_eval",
       title: "Blind Judge: Alpha M1 Eval (2208)",
-      cwd: "/Users/demo/alpha",
+      cwd: "/fixtures/demo/alpha",
       background: false,
       archivedAt: null,
       labels: {
@@ -111,7 +112,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       id: "bot-alpha",
       workspaceId: "wks_bot_alpha",
       title: "Alpha",
-      cwd: "/Users/demo/.paseo/plugin-data/personal-assistants/bots/alpha/workspace",
+      cwd: "/fixtures/demo/.paseo/plugin-data/personal-assistants/bots/alpha/workspace",
       background: true,
       archivedAt: null,
       labels: {},
@@ -121,7 +122,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       id: "task-from-bot",
       workspaceId: "wks_task_ios",
       title: "#2207 iOS scroll jank",
-      cwd: "/Users/demo/alpha",
+      cwd: "/fixtures/demo/alpha",
       background: false,
       archivedAt: null,
       labels: {
@@ -134,7 +135,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       id: "task-standalone",
       workspaceId: "wks_standalone",
       title: "Standalone workflow task",
-      cwd: "/Users/demo/notes",
+      cwd: "/fixtures/demo/notes",
       background: false,
       archivedAt: null,
       labels: {},
@@ -148,7 +149,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       workspaceId: "wks_eval",
       parentAgentId: "parent-eval",
       title: "Blind Judge: Alpha M1 Eval (2208)",
-      cwd: "/Users/demo/alpha",
+      cwd: "/fixtures/demo/alpha",
       background: false,
       metadata: {},
     },
@@ -165,7 +166,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       workspaceId: "wks_task_ios",
       parentAgentId: "bot-alpha",
       title: "#2207 iOS scroll jank",
-      cwd: "/Users/demo/alpha",
+      cwd: "/fixtures/demo/alpha",
       background: false,
       metadata: {},
     },
@@ -183,7 +184,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       workspaceId: "wks_standalone",
       parentAgentId: null,
       title: "Standalone workflow task",
-      cwd: "/Users/demo/notes",
+      cwd: "/fixtures/demo/notes",
       background: false,
       metadata: {},
     },
@@ -200,7 +201,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       id: "parent-eval",
       workspaceId: "wks_shared_name",
       title: "Local unrelated id",
-      cwd: "/Users/demo/notes",
+      cwd: "/fixtures/demo/notes",
       background: false,
       archivedAt: null,
       labels: {},
@@ -210,7 +211,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       id: "cross-host-task",
       workspaceId: "wks_shared_name",
       title: "Cross-host Host B task",
-      cwd: "/Users/demo/notes",
+      cwd: "/fixtures/demo/notes",
       background: false,
       archivedAt: null,
       labels: {
@@ -227,7 +228,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
       workspaceId: "wks_shared_name",
       parentAgentId: "parent-eval",
       title: "Cross-host Host B task",
-      cwd: "/Users/demo/notes",
+      cwd: "/fixtures/demo/notes",
       background: false,
       metadata: {},
     },
@@ -255,7 +256,7 @@ test("AskNotifier.onTurnCompleted suppresses text-question notification when dis
     id: "agent-dismissed-notify",
     workspaceId: "wks-1",
     title: "Dismissed turn test",
-    cwd: "/Users/demo/notes",
+    cwd: "/fixtures/demo/notes",
     background: false,
     archivedAt: null,
     labels: {},
@@ -310,7 +311,7 @@ test("AskNotifier.onTurnCompleted ignores /compact turns even if provider emits 
     id: "agent-compact-notify",
     workspaceId: "wks-1",
     title: "Compact notify test",
-    cwd: "/Users/demo/notes",
+    cwd: "/fixtures/demo/notes",
     background: false,
     archivedAt: null,
     labels: {},
@@ -488,8 +489,15 @@ test("turn notifications check the parent's role and workspace without silencing
   await notifier.onTurnCompleted({ id: agent.id }, "turn", paseo);
   parent.workspaceId = "other";
   await notifier.onTurnCompleted(agent, "turn", paseo);
-  await notifier.onPermissionRequested(agent, { id: "q", kind: "question" });
-  await notifier.onPermissionRequested(agent, { id: "tool", kind: "tool", name: "read" });
+  await notifier.onPermissionRequested(agent, { id: "q", kind: "question" }, paseo);
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await notifier.onPermissionRequested(agent, { id: "tool", kind: "tool", name: "read" }, paseo);
+    mock.timers.tick(20_000);
+    await setImmediate();
+  } finally {
+    mock.timers.reset();
+  }
   assert.deepEqual(notifications.map(n => n.key.split(":")[0]), ["ask-native", "ask-perm"]);
   parent.metadata["personal-assistants.bot-id"] = "owner";
   await notifier.onTurnCompleted(agent, "turn", paseo);

@@ -14,6 +14,7 @@ import {
 import { isCompactionTurn } from "../shared/compaction";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import {
+  extractParentAgentLink,
   extractScheduleId,
   resolveSameWorkspaceChild,
   resolveScheduledDisplayTitle,
@@ -67,6 +68,36 @@ interface PermissionRequestLike {
 }
 
 const MAX_NOTIFIED_KEYS = 400;
+// Match Paseo's permission notice grace period while another plugin may answer.
+const PERMISSION_NOTICE_GRACE_MS = 20_000;
+
+interface PermissionNotice {
+  agentId: string;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+function keepsManualMode({ labels, metadata }: HookAgentLike): boolean {
+  return ["smart-router.keep-mode", "smart-router.keepMode"].some(key =>
+    [labels?.[key], metadata?.[key]].some(value =>
+      value === true || value === 1 ||
+      (typeof value === "string" && /^(true|1|yes|on)$/i.test(value.trim())),
+    ),
+  );
+}
+
+function mayAutoResolve(hook: HookAgentLike, live?: HookAgentLike): boolean {
+  const sources = live ? [hook, live] : [hook];
+  if (sources.some(keepsManualMode)) return false;
+  return sources.some(agent =>
+    extractParentAgentLink(agent) ||
+    extractScheduleId(agent.labels) ||
+    agent.labels?.["paseo.schedule-run"]?.trim() ||
+    ["personal-assistants.delegated-bot-id", "personal-assistants.delegation-task-id"].some(key => {
+      const value = agent.metadata?.[key];
+      return typeof value === "string" && value.trim();
+    }),
+  );
+}
 
 async function isSameWorkspaceChild(
   paseo: ServerPaseoApi,
@@ -92,6 +123,7 @@ async function isSameWorkspaceChild(
 
 export class AskNotifier {
   private readonly notified = new Set<string>();
+  private readonly permissionNotices = new Map<string, PermissionNotice>();
 
   constructor(private readonly server: PluginServerContext) {}
 
@@ -338,17 +370,57 @@ export class AskNotifier {
     });
   }
 
+  cancelPermissionNotices(agentId?: string, requestId?: string): void {
+    const keys = requestId === undefined ? this.permissionNotices.keys() : [`${agentId}:${requestId}`];
+    for (const key of keys) {
+      const notice = this.permissionNotices.get(key);
+      if (agentId !== undefined && notice?.agentId !== agentId) continue;
+      clearTimeout(notice?.timer);
+      this.permissionNotices.delete(key);
+    }
+  }
+
   async onPermissionRequested(
     agent: HookAgentLike,
     request: PermissionRequestLike,
-    paseo?: ServerPaseoApi,
+    paseo: ServerPaseoApi,
   ): Promise<void> {
     if (this.shouldSkipAgent(agent)) return;
-    if (!agent.labels && paseo) {
-      const fullAgent = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
-      if (fullAgent && this.shouldSkipAgent(fullAgent)) return;
-    }
+    const key = `${agent.id}:${request.id}`;
+    if (this.permissionNotices.has(key)) return;
+    const due = Date.now() + PERMISSION_NOTICE_GRACE_MS;
+    const notice: PermissionNotice = { agentId: agent.id };
+    this.permissionNotices.set(key, notice);
 
+    const check = async (afterGrace: boolean): Promise<void> => {
+      const live = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+      // Resolution or shutdown can race either read, even if the snapshot still lists the request.
+      if (this.permissionNotices.get(key) !== notice) return;
+      if (live && this.shouldSkipAgent(live)) {
+        this.permissionNotices.delete(key);
+        return;
+      }
+      if (!afterGrace && request.kind !== "question" && mayAutoResolve(agent, live)) {
+        notice.timer = setTimeout(() => {
+          void check(true).catch(error => {
+            console.warn("Ask Inbox could not send approval notification", agent.id, request.id, error);
+          });
+        }, Math.max(0, due - Date.now()));
+        return;
+      }
+
+      this.permissionNotices.delete(key);
+      const pending = live?.pendingPermissions;
+      if (afterGrace && Array.isArray(pending) && !pending.some(p => p.id === request.id)) return;
+      await this.sendPermissionNotice(agent, request);
+    };
+    await check(false);
+  }
+
+  private async sendPermissionNotice(
+    agent: HookAgentLike,
+    request: PermissionRequestLike,
+  ): Promise<void> {
     if (request.kind === "question") {
       const dedupeKey = `ask-native:${agent.id}:${request.id}`;
       if (!this.rememberKey(dedupeKey)) return;

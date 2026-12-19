@@ -450,11 +450,13 @@ export default function contribute(server: PluginServerContext) {
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
     cancelPendingFailureSettle(agent.id);
+    notifier.cancelPermissionNotices(agent.id);
     inboxIndexer.invalidateAgent(agent.id);
     inboxIndexer.scheduleRefresh(paseo, 120);
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     cancelPendingFailureSettle(agent.id);
+    notifier.cancelPermissionNotices(agent.id);
     for (const key of Array.from(pendingPermissionRequests.keys())) {
       if (key.startsWith(`${agent.id}:`)) pendingPermissionRequests.delete(key);
     }
@@ -496,9 +498,9 @@ export default function contribute(server: PluginServerContext) {
         const oldestKey = pendingPermissionRequests.keys().next().value;
         if (oldestKey) pendingPermissionRequests.delete(oldestKey);
       }
-      await notifier.onPermissionRequested(agent, request, paseo);
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);
+      await notifier.onPermissionRequested(agent, request, paseo);
     },
   );
 
@@ -506,6 +508,7 @@ export default function contribute(server: PluginServerContext) {
     "agent.permission.after",
     async ({ agent, requestId, resolution }, { paseo }) => {
       if (requestId) {
+        notifier.cancelPermissionNotices(agent.id, requestId);
         const reqKey = `${agent.id}:${requestId}`;
         const rawRequest = pendingPermissionRequests.get(reqKey) ?? null;
         pendingPermissionRequests.delete(reqKey);
@@ -529,6 +532,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     disposed = true;
+    notifier.cancelPermissionNotices();
     for (const timer of pendingFailureTimers.values()) {
       clearTimeout(timer);
     }
