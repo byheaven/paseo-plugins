@@ -91,4 +91,15 @@ mark the comments resolved with the design_resolve_comments tool, with one line 
 what you changed for it.
 Without the tool, edit comments.json yourself: set each handled comment's \`status\` to
 \`"resolved"\` and add a \`"resolution"\` with that one line. Change nothing else in the file.
+
+## GitHub Sync, PR Decision Cards & Living Design
+
+- **Portable storage**: Design Canvas can sync portable design bundles (\`designs/<slug>/\`) to an
+  orphan \`design-canvas\` branch in the workspace's GitHub repository without touching your working
+  tree. Use \`design_sync\` to sync explicitly; public repositories stay local-only unless allowlisted.
+- **PR Decision Card**: Call \`design_publish_pr\` to snapshot a design, render 1x PNG previews, push
+  both atomically to \`design-canvas\`, and update the single in-place Decision Card comment on the PR.
+- **Living Design**: Call \`design_set_living\` with repo-relative \`watchPaths\` (and \`markReflected: true\`
+  after updating the design to match \`HEAD\`) so \`design_list\` and \`design_read\` flag stale designs
+  when watched code changes.
 `;

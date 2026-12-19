@@ -82,8 +82,14 @@ function escapeAttribute(value: string): string {
  * can reach nothing. Uses symlink-safe realpath resolution so symlinked macOS directories work
  * cleanly while still blocking any escape outside `allowedRoot`.
  */
-export async function inlineHtml(html: string, htmlFile: string, allowedRoot: string): Promise<InlineResult> {
+export async function inlineHtml(
+  html: string,
+  htmlFile: string,
+  allowedRoot: string,
+  options?: { readLocalFile?: (absPath: string) => Promise<Buffer> },
+): Promise<InlineResult> {
   const files = new Set<string>();
+  const readBytes = options?.readLocalFile ?? ((absPath: string) => readFile(absPath));
 
   async function load(fromDir: string, reference: string): Promise<{ file: string; bytes: Buffer } | null> {
     if (!isLocalReference(reference)) return null;
@@ -98,7 +104,7 @@ export async function inlineHtml(html: string, htmlFile: string, allowedRoot: st
       files.add(file);
       const info = await stat(file);
       if (!info.isFile() || info.size > MAX_ASSET_BYTES) return null;
-      return { file, bytes: await readFile(file) };
+      return { file, bytes: await readBytes(file) };
     } catch (error) {
       // Track missing files inside the allowed root so the artboard reloads once created (e.g. tweaks.css).
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {

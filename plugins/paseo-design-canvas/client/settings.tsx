@@ -14,7 +14,9 @@ import { Text, View } from "react-native";
 import {
   type DesignCanvasConfig,
   designCanvasSettings,
+  type GitHubSyncMode,
   type PanelPlacement,
+  repoSlugSchema,
   type StorageMode,
 } from "../shared/settings";
 import { messages } from "./i18n";
@@ -27,6 +29,7 @@ export function DesignCanvasSettingsScreen({ theme, layout }: PluginSurfaceProps
   const toast = useToast();
   const state = useSettings(designCanvasSettings);
   const [rootDraft, setRootDraft] = useState<string | null>(null);
+  const [publicReposDraft, setPublicReposDraft] = useState<string | null>(null);
 
   if (state.status === "loading") return <Loading />;
 
@@ -53,6 +56,8 @@ export function DesignCanvasSettingsScreen({ theme, layout }: PluginSurfaceProps
   }
 
   const currentExternalRoot = rootDraft ?? values.externalRoot;
+  const serializedPublicRepos = values.allowedPublicRepos.join(", ");
+  const currentPublicRepos = publicReposDraft ?? serializedPublicRepos;
 
   return (
     <ScrollView
@@ -130,6 +135,65 @@ export function DesignCanvasSettingsScreen({ theme, layout }: PluginSurfaceProps
         </SettingsCard>
       </SettingsSection>
 
+      <SettingsSection title={t("settingsSyncSection")}>
+        <SettingsCard>
+          <SettingsSelect<GitHubSyncMode>
+            label={t("settingsSyncMode")}
+            hint={t("settingsSyncModeHint")}
+            value={values.githubSyncMode}
+            disabled={state.saving}
+            options={[
+              { value: "auto-private", label: t("settingsSyncAutoPrivate") },
+              { value: "manual", label: t("settingsSyncManual") },
+              { value: "off", label: t("settingsSyncOff") },
+            ]}
+            onValueChange={(githubSyncMode) => void savePatch({ githubSyncMode })}
+          />
+          <SettingsInput
+            label={t("settingsAllowedPublicRepos")}
+            hint={t("settingsAllowedPublicReposHint")}
+            initialValue={serializedPublicRepos}
+            placeholder={t("settingsAllowedPublicReposPlaceholder")}
+            disabled={state.saving}
+            onChangeText={(text) => setPublicReposDraft(text)}
+          />
+          {publicReposDraft !== null && publicReposDraft.trim() !== serializedPublicRepos ? (
+            <SettingsAction
+              label={t("settingsAllowedPublicRepos")}
+              hint={currentPublicRepos.trim() || "—"}
+              actionLabel={t("save")}
+              disabled={state.saving}
+              onPress={() => {
+                const rawItems = currentPublicRepos
+                  .split(/[,\n]/)
+                  .map((item) => item.trim())
+                  .filter(Boolean);
+                for (const item of rawItems) {
+                  if (!repoSlugSchema.safeParse(item).success) {
+                    toast.error(t("settingsAllowedPublicReposInvalid", { repo: item }));
+                    return;
+                  }
+                }
+                const deduped = [...new Set(rawItems)];
+                setPublicReposDraft(null);
+                void savePatch({ allowedPublicRepos: deduped });
+              }}
+            />
+          ) : null}
+          <SettingsSelect<"on" | "off">
+            label={t("settingsLivingCatchup")}
+            hint={t("settingsLivingCatchupHint")}
+            value={values.livingCatchupEnabled ? "on" : "off"}
+            disabled={state.saving}
+            options={[
+              { value: "on", label: t("settingsLivingOn") },
+              { value: "off", label: t("settingsLivingOff") },
+            ]}
+            onValueChange={(val) => void savePatch({ livingCatchupEnabled: val === "on" })}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title={t("settingsReset")}>
         <SettingsCard>
           <SettingsAction
@@ -139,6 +203,7 @@ export function DesignCanvasSettingsScreen({ theme, layout }: PluginSurfaceProps
             disabled={state.saving}
             onPress={() => {
               setRootDraft(null);
+              setPublicReposDraft(null);
               void state.reset().then((ok) => {
                 if (ok) {
                   setCachedPlacement("explorer");

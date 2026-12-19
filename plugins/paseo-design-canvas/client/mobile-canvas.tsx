@@ -13,7 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { type Comment, type CommentStatus, isOpen, type Rect } from "../shared/design";
 import { applyTweaksPrompt, buildStableMessageId, commentsPrompt } from "../shared/prompts";
-import type { ArtboardView, DesignSummary, DesignView, WorkspaceAgentSummary } from "../shared/rpc";
+import type { ArtboardView, DesignSummary, DesignSyncItem, DesignView, RepoPolicyStatus, WorkspaceAgentSummary } from "../shared/rpc";
 import {
   fromRuntimeSchema,
   type Picked,
@@ -162,6 +162,13 @@ export function MobileCanvas({
   const [renameText, setRenameText] = useState("");
   const [confirmDeleteSlug, setConfirmDeleteSlug] = useState<string | null>(null);
   const [colorDrafts, setColorDrafts] = useState<Record<string, string>>({});
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncOverview, setSyncOverview] = useState<{
+    repositoryId: string | null;
+    policy: RepoPolicyStatus;
+    policyReason: string | null;
+    bySlug: Record<string, DesignSyncItem>;
+  } | null>(null);
 
   // Identity, async isolation & HtmlFrame bridge refs
   const frameRef = useRef<HtmlFrameHandle>(null);
@@ -199,6 +206,189 @@ export function MobileCanvas({
   onPinnedAgentChangeRef.current = onPinnedAgentChange;
 
   const activeSlugForPin = design?.slug ?? selectedSlug ?? currentSlugRef.current;
+  const activeSyncItem = activeSlugForPin && syncOverview ? (syncOverview.bySlug[activeSlugForPin] ?? null) : null;
+  const syncStatusSeqRef = useRef(0);
+  const refreshSyncStatus = useCallback(async (refreshVisibility = false) => {
+    if (!apiRef.current.getSyncStatus || effectiveReadOnlyRef.current) return;
+    const seq = ++syncStatusSeqRef.current;
+    try {
+      const res = await apiRef.current.getSyncStatus({ refreshVisibility });
+      if (!mountedRef.current || seq !== syncStatusSeqRef.current) return;
+      const bySlug: Record<string, DesignSyncItem> = {};
+      for (const item of res.designs) bySlug[item.slug] = item;
+      setSyncOverview({
+        repositoryId: res.repositoryId,
+        policy: res.policy,
+        policyReason: res.policyReason,
+        bySlug,
+      });
+    } catch {
+      // Non-blocking status lookup.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSyncStatus(false);
+    if (apiRef.current.checkLivingDesigns && !effectiveReadOnlyRef.current) {
+      void apiRef.current
+        .checkLivingDesigns({ fetchOrigin: false, triggerCatchup: true })
+        .then(() => refreshSyncStatus(false))
+        .catch(() => {});
+    }
+  }, [refreshSyncStatus]);
+
+  const flushMobileWrites = useCallback(async (targetSlug?: string) => {
+    await flushPendingTweakSave(targetSlug);
+    if (targetSlug) {
+      const inFlight = tweakSavingBySlugRef.current.get(targetSlug);
+      if (inFlight) await inFlight.catch(() => {});
+    } else if (tweakSavingBySlugRef.current.size > 0) {
+      await Promise.allSettled([...tweakSavingBySlugRef.current.values()]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleMobileSync = useCallback(
+    async (targetSlug?: string) => {
+      if (!apiRef.current.syncDesigns || syncBusy || effectiveReadOnlyRef.current) return;
+      setSyncBusy(true);
+      try {
+        await flushMobileWrites(targetSlug);
+        const res = await apiRef.current.syncDesigns({ slug: targetSlug, allowPullNew: !targetSlug });
+        if (!mountedRef.current) return;
+        if (res.policy !== "allowed_private" && res.policy !== "allowed_public") {
+          toast.show(t("syncResultBlocked", { reason: res.policyReason ?? res.policy }));
+        } else {
+          const errors = res.results.filter((r) => r.action === "error");
+          const conflicts = res.results.filter((r) => r.action === "conflict");
+          const localMissing = res.results.filter((r) => r.action === "local_missing_remote_exists");
+          const pushed = res.results.filter((r) => r.action === "pushed");
+          const pulled = res.results.filter((r) => r.action === "pulled");
+
+          if (pulled.length > 0) {
+            await loadList();
+            if (currentSlugRef.current) await loadDesign(currentSlugRef.current);
+          }
+
+          if (errors.length > 0) {
+            toast.error(t("syncResultError", { error: errors[0]!.error ?? "unknown error" }));
+          } else if (conflicts.length > 0) {
+            toast.error(t("syncResultConflict"));
+          } else if (localMissing.length > 0 && pushed.length === 0 && pulled.length === 0) {
+            toast.show(t("syncResultLocalMissing"));
+          } else if (pushed.length + pulled.length > 1) {
+            toast.show(t("syncResultBatch", { pushed: String(pushed.length), pulled: String(pulled.length) }), {
+              variant: "success",
+            });
+          } else if (pushed.length === 1 && pushed[0]!.commit) {
+            const s = pushed[0]!.slug;
+            const title = s === currentSlugRef.current ? (designRef.current?.manifest?.title ?? s) : s;
+            toast.show(t("syncResultPushed", { title, commit: pushed[0]!.commit.slice(0, 7) }), { variant: "success" });
+          } else if (pulled.length === 1 && pulled[0]!.commit) {
+            const s = pulled[0]!.slug;
+            const title = s === currentSlugRef.current ? (designRef.current?.manifest?.title ?? s) : s;
+            toast.show(t("syncResultPulled", { title, commit: pulled[0]!.commit.slice(0, 7) }), { variant: "success" });
+          } else {
+            toast.show(t("syncResultUpToDate"));
+          }
+        }
+        await refreshSyncStatus(false);
+      } catch (error) {
+        toast.error(describe(error));
+      } finally {
+        if (mountedRef.current) setSyncBusy(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [flushMobileWrites, refreshSyncStatus, syncBusy, t, toast],
+  );
+
+  const handleMobileResolveConflict = useCallback(
+    async (
+      targetSlug: string,
+      strategy: "keep-local" | "accept-remote",
+      expected?: {
+        expectedRemoteCommit?: string | null;
+        expectedRemoteDigest?: string | null;
+        expectedLocalDigest?: string | null;
+      },
+    ) => {
+      if (!apiRef.current.resolveSyncConflict || syncBusy) return;
+      setSyncBusy(true);
+      try {
+        await flushMobileWrites(targetSlug);
+        const res = await apiRef.current.resolveSyncConflict(targetSlug, strategy, expected);
+        toast.show(t("syncConflictResolved", { action: res.action }), { variant: "success" });
+        if (strategy === "accept-remote") {
+          await loadList();
+          if (currentSlugRef.current === targetSlug) await loadDesign(targetSlug);
+        }
+        await refreshSyncStatus(false);
+      } catch (error) {
+        toast.error(describe(error));
+        await refreshSyncStatus(false);
+      } finally {
+        if (mountedRef.current) setSyncBusy(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [flushMobileWrites, refreshSyncStatus, syncBusy, t, toast],
+  );
+
+  const handleMobilePublishPr = useCallback(
+    async (targetSlug: string) => {
+      if (!apiRef.current.publishPrDecisionCard || syncBusy || effectiveReadOnlyRef.current) return;
+      setSyncBusy(true);
+      toast.show(t("publishingPr"));
+      try {
+        await flushMobileWrites(targetSlug);
+        const res = await apiRef.current.publishPrDecisionCard(targetSlug);
+        toast.show(
+          t("prPublished", {
+            pr: String(res.prNumber),
+            count: String(res.renderedArtboards + res.reusedArtboards),
+          }),
+          { variant: "success" },
+        );
+        await refreshSyncStatus(false);
+      } catch (error) {
+        toast.error(describe(error));
+        await refreshSyncStatus(false);
+      } finally {
+        if (mountedRef.current) setSyncBusy(false);
+      }
+    },
+    [flushMobileWrites, refreshSyncStatus, syncBusy, t, toast],
+  );
+
+  const handleMobileLivingCandidate = useCallback(
+    async (targetSlug: string, action: "apply" | "discard", force: boolean) => {
+      if (!apiRef.current.applyLivingCandidate || syncBusy) return;
+      setSyncBusy(true);
+      try {
+        await flushMobileWrites(targetSlug);
+        const res = await apiRef.current.applyLivingCandidate(targetSlug, action, force);
+        if (action === "discard") {
+          toast.show(t("livingCandidateDiscarded"));
+        } else if (res.status === "applied") {
+          toast.show(t("livingCandidateApplied"), { variant: "success" });
+          await loadList();
+          if (currentSlugRef.current === targetSlug) await loadDesign(targetSlug);
+        } else if (res.status === "blocked_by_open_comments") {
+          toast.show(t("livingBlockedOpenComments"));
+        } else {
+          toast.show(t("livingBlockedBanner"));
+        }
+        await refreshSyncStatus(false);
+      } catch (error) {
+        toast.error(describe(error));
+      } finally {
+        if (mountedRef.current) setSyncBusy(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [flushMobileWrites, refreshSyncStatus, syncBusy, t, toast],
+  );
   const effectivePinnedBySlug = pinnedBySlug ?? localPinnedBySlug;
   const pinnedAgentId = activeSlugForPin ? (effectivePinnedBySlug[activeSlugForPin] ?? null) : null;
   const setPinnedForSlug = useCallback((slug: string | null, nextAgentId: string | null) => {
@@ -491,7 +681,10 @@ export function MobileCanvas({
     } else if (prevVersion !== next.version && !designRef.current) {
       await loadDesign(cur);
     }
-  }, [cancelPendingTweakSave, loadDesign, selectSlugInternal]);
+    if (prevVersion !== next.version) {
+      void refreshSyncStatus(false);
+    }
+  }, [cancelPendingTweakSave, loadDesign, refreshSyncStatus, selectSlugInternal]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1302,6 +1495,156 @@ export function MobileCanvas({
         </View>
       ) : null}
 
+      {/* Contextual GitHub Sync Conflict / Living Design Candidate Banner (zero chrome when healthy) */}
+      {!effectiveReadOnly &&
+      activeSlugForPin &&
+      (activeSyncItem?.unresolvedConflict || activeSyncItem?.status === "conflict") &&
+      api.resolveSyncConflict ? (
+        <View
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            backgroundColor: theme.surface1,
+            borderBottomWidth: 1,
+            borderColor: theme.statusDanger,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: theme.foreground, fontSize: 12, lineHeight: 17 }}>
+            {activeSyncItem.conflictReason || t("syncConflictBanner")}
+          </Text>
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={syncBusy}
+              onPress={() =>
+                void handleMobileResolveConflict(activeSlugForPin, "keep-local", {
+                  expectedRemoteCommit: activeSyncItem.conflictRemoteCommit ?? null,
+                  expectedRemoteDigest: activeSyncItem.conflictRemoteDigest ?? null,
+                  expectedLocalDigest: activeSyncItem.conflictLocalDigest ?? null,
+                })
+              }
+              style={{
+                flex: 1,
+                minHeight: 34,
+                borderRadius: 8,
+                backgroundColor: theme.accent,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: theme.accentForeground, fontSize: 12, fontWeight: "600" }}>
+                {t("syncKeepLocal")}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={syncBusy}
+              onPress={() =>
+                void handleMobileResolveConflict(activeSlugForPin, "accept-remote", {
+                  expectedRemoteCommit: activeSyncItem.conflictRemoteCommit ?? null,
+                  expectedRemoteDigest: activeSyncItem.conflictRemoteDigest ?? null,
+                  expectedLocalDigest: activeSyncItem.conflictLocalDigest ?? null,
+                })
+              }
+              style={{
+                flex: 1,
+                minHeight: 34,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.border,
+                backgroundColor: theme.surface0,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: theme.foreground, fontSize: 12, fontWeight: "500" }}>{t("syncAcceptRemote")}</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : !effectiveReadOnly && activeSlugForPin && activeSyncItem?.livingCandidateReady && api.applyLivingCandidate ? (
+        <View
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            backgroundColor: theme.surface1,
+            borderBottomWidth: 1,
+            borderColor: theme.accent,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: theme.foreground, fontSize: 12, lineHeight: 17 }}>
+            {activeSyncItem.livingStatus === "blocked_by_open_comments"
+              ? t("livingBlockedOpenComments")
+              : activeSyncItem.livingStatus?.startsWith("blocked_")
+                ? (activeSyncItem.livingLastError || t("livingBlockedBanner"))
+                : t("livingCandidateBanner")}
+          </Text>
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            {activeSyncItem.livingStatus !== "blocked_by_open_comments" &&
+            activeSyncItem.livingStatus !== "blocked_by_conflict" &&
+            activeSyncItem.livingStatus !== "blocked_by_unreadable_state" ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={syncBusy}
+                onPress={() =>
+                  void handleMobileLivingCandidate(
+                    activeSlugForPin,
+                    "apply",
+                    activeSyncItem.livingStatus === "blocked_by_local_changes",
+                  )
+                }
+                style={{
+                  flex: 1,
+                  minHeight: 34,
+                  borderRadius: 8,
+                  backgroundColor: theme.accent,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: theme.accentForeground, fontSize: 12, fontWeight: "600" }}>
+                  {activeSyncItem.livingStatus === "blocked_by_local_changes"
+                    ? t("livingOverwriteApply")
+                    : t("livingApplyCandidate")}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              disabled={syncBusy}
+              onPress={() => void handleMobileLivingCandidate(activeSlugForPin, "discard", false)}
+              style={{
+                flex: 1,
+                minHeight: 34,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.border,
+                backgroundColor: theme.surface0,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: theme.foreground, fontSize: 12, fontWeight: "500" }}>
+                {t("livingDiscardCandidate")}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : !effectiveReadOnly && activeSlugForPin && activeSyncItem?.livingStatus === "stale" ? (
+        <View
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 7,
+            backgroundColor: theme.surface1,
+            borderBottomWidth: 1,
+            borderColor: theme.border,
+          }}
+        >
+          <Text style={{ color: theme.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{t("livingStaleBanner")}</Text>
+        </View>
+      ) : null}
+
       {/* Full-bleed Stage */}
       <View style={{ flex: 1, position: "relative", backgroundColor: theme.surface0 }}>
         {loading && !design ? (
@@ -1331,6 +1674,36 @@ export function MobileCanvas({
             <Text style={{ color: theme.foregroundMuted, fontSize: 13, lineHeight: 20, textAlign: "center", maxWidth: 300 }}>
               {t("emptyGuide")}
             </Text>
+            {!effectiveReadOnly &&
+            api.syncDesigns &&
+            syncOverview?.repositoryId &&
+            syncOverview.policy !== "non_github" &&
+            syncOverview.policy !== "sync_off" ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={syncBusy}
+                onPress={() => void handleMobileSync()}
+                style={({ pressed }) => ({
+                  marginTop: 4,
+                  minHeight: 38,
+                  paddingHorizontal: 14,
+                  borderRadius: 9,
+                  backgroundColor: pressed ? theme.surface2 : theme.surface1,
+                  borderWidth: 1,
+                  borderColor: theme.border,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  opacity: syncBusy ? 0.5 : 1,
+                })}
+              >
+                <Icon name="RefreshCw" size={14} color={theme.foreground} />
+                <Text style={{ color: theme.foreground, fontSize: 13, fontWeight: "500" }}>
+                  {syncBusy ? t("syncingGithub") : t("syncWithGithub")}
+                </Text>
+              </Pressable>
+            ) : null}
+
             {canPickFiles && !effectiveReadOnly ? (
               <Pressable
                 accessibilityRole="button"
@@ -2754,6 +3127,109 @@ export function MobileCanvas({
                 </View>
               );
             })}
+
+            {!effectiveReadOnly &&
+            syncOverview?.repositoryId &&
+            syncOverview.policy !== "non_github" &&
+            syncOverview.policy !== "sync_off" ? (
+              <View
+                style={{
+                  marginTop: 6,
+                  padding: 10,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.border,
+                  backgroundColor: theme.surface1,
+                  gap: 8,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <Text numberOfLines={1} style={{ color: theme.foregroundMuted, fontSize: 12, flex: 1 }}>
+                    {syncOverview.repositoryId}
+                  </Text>
+                  <Text
+                    style={{
+                      color:
+                        activeSyncItem?.unresolvedConflict || activeSyncItem?.status === "conflict" || activeSyncItem?.status === "error"
+                          ? theme.statusDanger
+                          : activeSyncItem?.status === "synced"
+                            ? theme.accent
+                            : theme.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {activeSyncItem?.unresolvedConflict || activeSyncItem?.status === "conflict"
+                      ? t("syncStatusConflict")
+                      : syncOverview.policy === "blocked_public"
+                        ? t("syncStatusPublicBlocked")
+                        : activeSyncItem?.status === "error"
+                          ? t("syncStatusError")
+                          : activeSyncItem?.status === "offline"
+                            ? t("syncStatusOffline")
+                            : activeSyncItem?.status === "synced"
+                              ? t("syncStatusSynced")
+                              : t("syncStatusLocal")}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  {api.syncDesigns ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={syncBusy}
+                      onPress={() => {
+                        setDesignsSheetOpen(false);
+                        void handleMobileSync(activeSlugForPin ?? undefined);
+                      }}
+                      style={{
+                        flex: 1,
+                        minHeight: 38,
+                        borderRadius: 9,
+                        borderWidth: 1,
+                        borderColor: theme.border,
+                        backgroundColor: theme.surface0,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 6,
+                        opacity: syncBusy ? 0.5 : 1,
+                      }}
+                    >
+                      <Icon name="RefreshCw" size={14} color={theme.foreground} />
+                      <Text style={{ color: theme.foreground, fontSize: 13, fontWeight: "500" }}>
+                        {t("syncWithGithub")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {api.publishPrDecisionCard && activeSlugForPin ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={syncBusy}
+                      onPress={() => {
+                        setDesignsSheetOpen(false);
+                        void handleMobilePublishPr(activeSlugForPin);
+                      }}
+                      style={{
+                        flex: 1,
+                        minHeight: 38,
+                        borderRadius: 9,
+                        backgroundColor: theme.accent,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 6,
+                        opacity: syncBusy ? 0.5 : 1,
+                      }}
+                    >
+                      <Icon name="GitPullRequest" size={14} color={theme.accentForeground} />
+                      <Text style={{ color: theme.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                        {t("publishToPr")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
 
             {canPickFiles && !effectiveReadOnly ? (
               <Pressable

@@ -1,0 +1,1418 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Window } from "happy-dom";
+import en from "../client/locales/en.json";
+import { type CanvasApi, mountCanvas, type Translate } from "../client/web/canvas";
+import {
+  COMMENTS_FILE,
+  type LivingDesign,
+  type Manifest,
+  MANIFEST_FILE,
+  manifestSchema,
+  safeWatchPathSchema,
+} from "../shared/design";
+import {
+  DEFAULT_DESIGN_CANVAS_CONFIG,
+  type DesignCanvasConfig,
+  parseDesignCanvasConfig,
+} from "../shared/settings";
+import {
+  checkRepoPublishPolicy,
+  clearVisibilityCache,
+  type CommandOptions,
+  type CommandResult,
+  type CommandRunner,
+  defaultCommandRunner,
+  detectActivePullRequest,
+  parseGitHubRemoteUrl,
+  stripRemoteUrlCredentials,
+} from "../server/github-guard";
+import {
+  classifyThreeWay,
+  deleteRemoteDesignBundle,
+  DESIGN_CANVAS_BRANCH,
+  fetchDesignBranch,
+  listRemoteDesignSlugs,
+  readRemoteDesignBundle,
+  resolveDesignConflict,
+  syncWorkspaceDesigns,
+} from "../server/github-sync";
+import {
+  CANDIDATE_READY_MARKER,
+  checkLivingDesigns,
+  evaluateAutoInstallSafety,
+  inspectLivingForWorktree,
+  installLivingCandidate,
+  matchWatchPaths,
+  resolveCandidateDir,
+} from "../server/living";
+import {
+  classifyPublicRenderError,
+  MAX_PR_CARD_CHARS,
+  PR_CARD_SENTINEL,
+  publishPrDecisionCard,
+  upsertDesignSectionInCard,
+} from "../server/pr-card";
+import * as store from "../server/store";
+import {
+  captureDesignSnapshot,
+  installBundleAtomically,
+  SharedDependencyConflictError,
+  TargetDirectoryCollisionError,
+} from "../server/sync-bundle";
+
+let tempRoot = "";
+
+beforeEach(async () => {
+  tempRoot = await mkdtemp(path.join(os.tmpdir(), "paseo-dc-pr2-"));
+  clearVisibilityCache();
+});
+
+afterEach(async () => {
+  clearVisibilityCache();
+  await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+});
+
+async function runGit(cwd: string, args: string[]): Promise<string> {
+  const res = await defaultCommandRunner.run("git", ["-C", cwd, ...args]);
+  if (res.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${res.stderr}`);
+  }
+  return res.stdout.trim();
+}
+
+/** Creates a real bare origin repo + two independent cloned business worktrees with an initial commit on main. */
+async function setupBareGitAndWorktrees(): Promise<{
+  bareOrigin: string;
+  worktreeA: string;
+  worktreeB: string;
+  initialCommit: string;
+}> {
+  const bareOrigin = path.join(tempRoot, "origin.git");
+  const worktreeA = path.join(tempRoot, "repo-a");
+  const worktreeB = path.join(tempRoot, "repo-b");
+  await mkdir(bareOrigin, { recursive: true });
+  await defaultCommandRunner.run("git", ["init", "--bare", "-b", "main", bareOrigin]);
+
+  await defaultCommandRunner.run("git", ["clone", bareOrigin, worktreeA]);
+  await runGit(worktreeA, ["config", "user.name", "Test Author"]);
+  await runGit(worktreeA, ["config", "user.email", "test-a@localhost"]);
+  await mkdir(path.join(worktreeA, "src", "ui"), { recursive: true });
+  await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'v1';\n", "utf8");
+  await writeFile(path.join(worktreeA, "README.md"), "# Demo\n", "utf8");
+  await runGit(worktreeA, ["add", "."]);
+  await runGit(worktreeA, ["commit", "-m", "initial commit"]);
+  await runGit(worktreeA, ["push", "-u", "origin", "main"]);
+  const initialCommit = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+
+  await defaultCommandRunner.run("git", ["clone", bareOrigin, worktreeB]);
+  await runGit(worktreeB, ["config", "user.name", "Test Author B"]);
+  await runGit(worktreeB, ["config", "user.email", "test-b@localhost"]);
+
+  return { bareOrigin, worktreeA, worktreeB, initialCommit };
+}
+
+/** Creates a realistic design on disk under `<storageRoot>/<slug>/`. */
+async function createSampleDesign(
+  storageRoot: string,
+  slug: string,
+  opts?: {
+    title?: string;
+    htmlBody?: string;
+    sharedCss?: string;
+    living?: LivingDesign;
+    extraManifestField?: Record<string, unknown>;
+  },
+): Promise<string> {
+  await store.initCanvas(storageRoot);
+  const dir = path.join(storageRoot, slug);
+  await mkdir(dir, { recursive: true });
+  if (opts?.sharedCss) {
+    const sysDir = path.join(storageRoot, "systems");
+    await mkdir(sysDir, { recursive: true });
+    await writeFile(path.join(sysDir, "brand.css"), opts.sharedCss, "utf8");
+  }
+  const manifest: Record<string, unknown> = {
+    version: 1,
+    designId: store.generateDesignId(),
+    title: opts?.title ?? `Design ${slug}`,
+    kind: "prototype",
+    artboards: [{ id: "desktop", title: "Desktop", file: "desktop.html", width: 1280, height: 800 }],
+    ...(opts?.living ? { living: opts.living } : {}),
+    ...(opts?.extraManifestField ?? {}),
+  };
+  await writeFile(path.join(dir, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  const linkShared = opts?.sharedCss ? '<link rel="stylesheet" href="../systems/brand.css">' : "";
+  await writeFile(
+    path.join(dir, "desktop.html"),
+    `<!doctype html><html><head>${linkShared}</head><body><main data-dc-id="hero">${opts?.htmlBody ?? "Hello v1"}</main></body></html>\n`,
+    "utf8",
+  );
+  return dir;
+}
+
+/** Creates a hybrid CommandRunner that runs REAL `git` commands and stubs ONLY `gh` API calls. */
+function makeHybridRunner(
+  ghHandler: (args: readonly string[], options?: CommandOptions) => CommandResult | Promise<CommandResult>,
+): CommandRunner {
+  return {
+    async run(cmd, args, options) {
+      if (cmd === "gh") return ghHandler(args, options);
+      return defaultCommandRunner.run(cmd, args, options);
+    },
+    async runBuffer(cmd, args, options) {
+      if (cmd === "gh") {
+        const res = await ghHandler(args, options);
+        return { stdout: Buffer.from(res.stdout, "utf8"), stderr: res.stderr, exitCode: res.exitCode };
+      }
+      return defaultCommandRunner.runBuffer(cmd, args, options);
+    },
+  };
+}
+
+const PRIVATE_GH_RUNNER = makeHybridRunner((args) => {
+  if (args[0] === "repo" && args[1] === "view") {
+    return {
+      stdout: JSON.stringify({
+        visibility: "PRIVATE",
+        isPrivate: true,
+        nameWithOwner: "acme/private-app",
+        defaultBranchRef: { name: "main" },
+      }),
+      stderr: "",
+      exitCode: 0,
+    };
+  }
+  return { stdout: "", stderr: `unexpected gh call: ${args.join(" ")}`, exitCode: 1 };
+});
+
+describe("Portable bundle, manifest compatibility, and snapshot atomicity", () => {
+  test("manifestSchema preserves unknown fields and supports designId + living metadata", () => {
+    const raw = {
+      version: 1,
+      designId: "d-abcdef123456",
+      title: "Checkout",
+      kind: "prototype",
+      artboards: [{ id: "main", title: "Main", file: "main.html", width: 390 }],
+      living: { watchPaths: ["src/ui/**", "README.md"], reflectedCommit: null },
+      futureExtension: { nested: true },
+    };
+    const parsed = manifestSchema.parse(raw) as Manifest & { futureExtension?: { nested: boolean } };
+    expect(parsed.designId).toBe("d-abcdef123456");
+    expect(parsed.living?.watchPaths).toEqual(["src/ui/**", "README.md"]);
+    expect(parsed.living?.reflectedCommit).toBeNull();
+    expect(parsed.futureExtension).toEqual({ nested: true });
+  });
+
+  test("captures cross-design systems/ dependencies, refuses outbound symlinks, and installs atomically", async () => {
+    const storageA = path.join(tempRoot, "storage-a");
+    const storageB = path.join(tempRoot, "storage-b");
+    await createSampleDesign(storageA, "snapshots", {
+      title: "Snapshots Slug Safety",
+      htmlBody: "Brand V1",
+      sharedCss: ":root { --brand: #ff6600; }",
+    });
+
+    const snap = await captureDesignSnapshot(storageA, "snapshots");
+    expect(snap.files.has("design.json")).toBe(true);
+    expect(snap.files.has(".shared/systems/brand.css")).toBe(true);
+    expect(snap.artboards[0]?.inlinedHtml).toContain("--brand: #ff6600");
+
+    // Restoring onto fresh machine B restores both the design AND systems/brand.css
+    const installed = await installBundleAtomically(storageB, "snapshots", snap.files);
+    expect(installed.contentDigest).toBe(snap.contentDigest);
+    expect(await readFile(path.join(storageB, "systems", "brand.css"), "utf8")).toContain("#ff6600");
+
+    // Refuses outbound symlink inside design directory
+    const secretFile = path.join(tempRoot, "host-secret.txt");
+    await writeFile(secretFile, "SECRET", "utf8");
+    await symlink(secretFile, path.join(storageA, "snapshots", "leak.txt"));
+    await expect(captureDesignSnapshot(storageA, "snapshots")).rejects.toThrow(/symlink/i);
+  });
+});
+
+describe("Fail-closed public repo safety guard and fork PR protection", () => {
+  test("parses GitHub HTTPS/SSH remotes and rejects non-GitHub hosts", () => {
+    expect(parseGitHubRemoteUrl("git@github.com:Acme/App.git")).toEqual({
+      owner: "Acme",
+      repo: "App",
+      repositoryId: "acme/app",
+      nameWithOwner: "Acme/App",
+    });
+    expect(parseGitHubRemoteUrl("https://github.com/acme/app")).toEqual({
+      owner: "acme",
+      repo: "app",
+      repositoryId: "acme/app",
+      nameWithOwner: "acme/app",
+    });
+    expect(parseGitHubRemoteUrl("https://gitlab.com/acme/app.git")).toBeNull();
+    expect(parseGitHubRemoteUrl("https://github.com/acme/app/extra")).toBeNull();
+  });
+
+  test("blocks public repos by default, allows allowlisted public repos, and fails closed when visibility is unknown", async () => {
+    const repo = {
+      repoRoot: tempRoot,
+      remoteUrl: "https://github.com/acme/public-lib.git",
+      owner: "acme",
+      repo: "public-lib",
+      repositoryId: "acme/public-lib",
+      nameWithOwner: "acme/public-lib",
+      defaultBranch: "main",
+    };
+
+    const publicRunner = makeHybridRunner(() => ({
+      stdout: JSON.stringify({ visibility: "PUBLIC", isPrivate: false, defaultBranchRef: { name: "main" } }),
+      stderr: "",
+      exitCode: 0,
+    }));
+
+    const blocked = await checkRepoPublishPolicy(repo, DEFAULT_DESIGN_CANVAS_CONFIG, {
+      runner: publicRunner,
+      refreshVisibility: true,
+    });
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.policy).toBe("blocked_public");
+
+    const allowConfig: DesignCanvasConfig = {
+      ...DEFAULT_DESIGN_CANVAS_CONFIG,
+      allowedPublicRepos: ["Acme/Public-Lib"],
+    };
+    const allowed = await checkRepoPublishPolicy(repo, allowConfig, {
+      runner: publicRunner,
+      refreshVisibility: false,
+    });
+    expect(allowed.allowed).toBe(true);
+    expect(allowed.policy).toBe("allowed_public");
+
+    const offlineRunner = makeHybridRunner(() => ({
+      stdout: "",
+      stderr: "error connecting to api.github.com",
+      exitCode: 1,
+    }));
+    const unknown = await checkRepoPublishPolicy(repo, DEFAULT_DESIGN_CANVAS_CONFIG, {
+      runner: offlineRunner,
+      refreshVisibility: true,
+    });
+    expect(unknown.allowed).toBe(false);
+    expect(unknown.policy).toBe("blocked_unknown");
+  });
+
+  test("rejects cross-repository fork PRs explicitly and uses valid gh pr list --head for branch lookup", async () => {
+    const { worktreeA } = await setupBareGitAndWorktrees();
+    const repo = {
+      repoRoot: worktreeA,
+      remoteUrl: "https://github.com/acme/private-app.git",
+      owner: "acme",
+      repo: "private-app",
+      repositoryId: "acme/private-app",
+      nameWithOwner: "acme/private-app",
+      defaultBranch: "main",
+    };
+    const seenArgs: string[][] = [];
+    const forkRunner = makeHybridRunner((args) => {
+      seenArgs.push([...args]);
+      if (args[0] === "pr" && args[1] === "list") {
+        return {
+          stdout: JSON.stringify([
+            {
+              number: 77,
+              url: "https://github.com/acme/private-app/pull/77",
+              state: "OPEN",
+              headRefName: "main",
+              baseRefName: "main",
+              isCrossRepository: true,
+            },
+          ]),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return { stdout: "", stderr: "unexpected gh call", exitCode: 1 };
+    });
+    await expect(detectActivePullRequest(worktreeA, repo, { runner: forkRunner })).rejects.toThrow(
+      /cross-repository fork PR/i,
+    );
+    expect(seenArgs[0]).toContain("list");
+    expect(seenArgs[0]).toContain("--head");
+    expect(seenArgs[0]).toContain("main");
+  });
+});
+
+describe("3-way digest sync on real bare Git orphan branch (zero working-tree mutation)", () => {
+  test("classifyThreeWay covers every B/L/R transition safely without silent overwrite", () => {
+    expect(classifyThreeWay("a", "a", "a")).toBe("noop");
+    expect(classifyThreeWay("a", "b", "a")).toBe("push_local");
+    expect(classifyThreeWay("a", "a", "b")).toBe("pull_remote");
+    expect(classifyThreeWay("a", "b", "b")).toBe("baseline_aligned");
+    expect(classifyThreeWay("a", "b", "c")).toBe("conflict");
+    expect(classifyThreeWay(null, "b", "c")).toBe("conflict");
+    expect(classifyThreeWay("a", null, "a")).toBe("local_missing_remote_exists");
+    expect(classifyThreeWay(null, null, "a")).toBe("pull_remote");
+  });
+
+  test("Worktree A & B coexist independently, fresh machine restores both, conflicts never overwrite, and local trash leaves remote intact", async () => {
+    const { bareOrigin, worktreeA, worktreeB, initialCommit } = await setupBareGitAndWorktrees();
+    const paseoHomeA = path.join(tempRoot, "paseo-home-a");
+    const paseoHomeB = path.join(tempRoot, "paseo-home-b");
+    const paseoHomeC = path.join(tempRoot, "paseo-home-c");
+    const storageA = path.join(tempRoot, "storage-a");
+    const storageB = path.join(tempRoot, "storage-b");
+    const storageC = path.join(tempRoot, "storage-c");
+    const remoteOverride = { remoteUrl: bareOrigin, nameWithOwner: "acme/private-app", defaultBranch: "main" };
+
+    // Worktree A creates `checkout` with shared systems/brand.css and pushes
+    await createSampleDesign(storageA, "checkout", {
+      title: "Checkout Flow",
+      htmlBody: "Checkout v1",
+      sharedCss: ":root { --accent: #2563eb; }",
+    });
+    const syncA1 = await syncWorkspaceDesigns({
+      storageRoot: storageA,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeA,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    expect(syncA1.results).toEqual([
+      expect.objectContaining({ slug: "checkout", action: "pushed" }),
+    ]);
+
+    // Worktree B creates `pricing` ONLY (without pulling checkout) and pushes
+    await createSampleDesign(storageB, "pricing", {
+      title: "Pricing Page",
+      htmlBody: "Pricing v1",
+    });
+    const syncB1 = await syncWorkspaceDesigns({
+      storageRoot: storageB,
+      workspaceRoot: worktreeB,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      allowPullNew: false,
+      paseoHome: paseoHomeB,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    expect(syncB1.results).toEqual([
+      expect.objectContaining({ slug: "pricing", action: "pushed" }),
+    ]);
+
+    // Verify business repos A and B stayed 100% untouched (zero working-tree / index / HEAD / branch mutation!)
+    expect(await runGit(worktreeA, ["status", "--porcelain"])).toBe("");
+    expect(await runGit(worktreeA, ["rev-parse", "HEAD"])).toBe(initialCommit);
+    expect(await runGit(worktreeA, ["branch", "--list", DESIGN_CANVAS_BRANCH])).toBe("");
+    expect(await runGit(worktreeB, ["status", "--porcelain"])).toBe("");
+    expect(await runGit(worktreeB, ["rev-parse", "HEAD"])).toBe(initialCommit);
+
+    // Fresh Machine C syncs and recovers BOTH `checkout` (including systems/brand.css!) AND `pricing`
+    const syncC = await syncWorkspaceDesigns({
+      storageRoot: storageC,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      allowPullNew: true,
+      paseoHome: paseoHomeC,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    expect(syncC.results.map((r) => `${r.slug}:${r.action}`).sort()).toEqual([
+      "checkout:pulled",
+      "pricing:pulled",
+    ]);
+    expect(await readFile(path.join(storageC, "systems", "brand.css"), "utf8")).toContain("#2563eb");
+
+    // Divergent offline edit: Machine A and Machine C both edit `checkout` independently
+    await writeFile(
+      path.join(storageC, "checkout", "desktop.html"),
+      '<!doctype html><html><head><link rel="stylesheet" href="../systems/brand.css"></head><body><main data-dc-id="hero">Machine C Edit</main></body></html>\n',
+      "utf8",
+    );
+    const pushC = await syncWorkspaceDesigns({
+      storageRoot: storageC,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeC,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    expect(pushC.results[0]?.action).toBe("pushed");
+
+    await writeFile(
+      path.join(storageA, "checkout", "desktop.html"),
+      '<!doctype html><html><head><link rel="stylesheet" href="../systems/brand.css"></head><body><main data-dc-id="hero">Machine A Offline Edit</main></body></html>\n',
+      "utf8",
+    );
+    const conflictA = await syncWorkspaceDesigns({
+      storageRoot: storageA,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeA,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    expect(conflictA.results[0]?.action).toBe("conflict");
+    // Machine A's local edit was NOT overwritten!
+    expect(await readFile(path.join(storageA, "checkout", "desktop.html"), "utf8")).toContain("Machine A Offline Edit");
+
+    // Resolve conflict keeping local -> pushes fast-forward cleanly
+    const resolvedA = await resolveDesignConflict({
+      storageRoot: storageA,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      strategy: "keep-local",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeA,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    expect(resolvedA.action).toBe("pushed");
+
+    // Machine C pulls cleanly now (L == B_C, R != B_C) and receives Machine A's resolved version
+    const pullC = await syncWorkspaceDesigns({
+      storageRoot: storageC,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeC,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    expect(pullC.results[0]?.action).toBe("pulled");
+    expect(await readFile(path.join(storageC, "checkout", "desktop.html"), "utf8")).toContain("Machine A Offline Edit");
+
+    // Local trash NEVER auto-deletes remote copy!
+    await store.trashDesign(storageA, "checkout", Date.now());
+    const afterTrashSync = await syncWorkspaceDesigns({
+      storageRoot: storageA,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeA,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    expect(afterTrashSync.results[0]?.action).toBe("local_missing_remote_exists");
+
+    // Confirm remote STILL has both `checkout` and `pricing`
+    const bareFetch = await fetchDesignBranch(path.join(paseoHomeA, "design-canvas-sync", `${await (async () => {
+      const { repoSyncHash } = await import("../server/github-sync");
+      return repoSyncHash("acme/private-app");
+    })()}.git`));
+    expect(bareFetch.commit).toBeTruthy();
+    const slugsBeforeDelete = await listRemoteDesignSlugs(
+      path.join(paseoHomeA, "design-canvas-sync", `${(await import("../server/github-sync")).repoSyncHash("acme/private-app")}.git`),
+      bareFetch.commit!,
+    );
+    expect(slugsBeforeDelete).toEqual(["checkout", "pricing"]);
+
+    // Explicit remote delete removes ONLY `checkout` and keeps `pricing`
+    const delRes = await deleteRemoteDesignBundle({
+      storageRoot: storageA,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeA,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    expect(delRes.deleted).toBe(true);
+    const bareDir = path.join(
+      paseoHomeA,
+      "design-canvas-sync",
+      `${(await import("../server/github-sync")).repoSyncHash("acme/private-app")}.git`,
+    );
+    expect(await listRemoteDesignSlugs(bareDir, delRes.commit!)).toEqual(["pricing"]);
+    expect(await readRemoteDesignBundle(bareDir, delRes.commit!, "checkout")).toBeNull();
+  });
+});
+
+describe("Single PR Decision Card, immutable atomic snapshots, PNG reuse, and pagination", () => {
+  test("publishes two designs into ONE comment, reuses unchanged PNGs, preserves decision trail, and discovers paginated comments", async () => {
+    const { bareOrigin, worktreeA } = await setupBareGitAndWorktrees();
+    const storage = path.join(tempRoot, "storage-pr");
+    const paseoHome = path.join(tempRoot, "paseo-home-pr");
+    const remoteOverride = { remoteUrl: bareOrigin, nameWithOwner: "acme/private-app", defaultBranch: "main" };
+
+    await createSampleDesign(storage, "checkout", { title: "Checkout", htmlBody: "Checkout Screen" });
+    await createSampleDesign(storage, "pricing", { title: "Pricing", htmlBody: "Pricing Screen" });
+
+    // Add 2 comments on checkout and resolve #1 with a decision note
+    const c1 = await store.addComment(
+      storage,
+      "checkout",
+      "Increase primary button contrast",
+      {
+        artboardId: "desktop",
+        dcId: "hero",
+        path: "main",
+        tag: "main",
+        text: "Checkout Screen",
+        html: "<main>Checkout Screen</main>",
+        rect: { x: 0, y: 0, width: 100, height: 40 },
+      },
+      1000,
+    );
+    await store.addComment(
+      storage,
+      "checkout",
+      "Check spacing on tablet",
+      {
+        artboardId: "desktop",
+        dcId: "hero",
+        path: "main",
+        tag: "main",
+        text: "Checkout Screen",
+        html: "<main>Checkout Screen</main>",
+        rect: { x: 0, y: 0, width: 100, height: 40 },
+      },
+      1001,
+    );
+    await store.resolveComments(storage, "checkout", [{ comment: c1.number, note: "Switched button fill to #1d4ed8 (7.2:1 contrast)" }], 1002);
+
+    // In-memory fake GitHub PR comments store
+    const commentsStore: Array<{ id: number; body: string; html_url: string }> = [
+      { id: 10, body: "Unrelated reviewer comment on page 1", html_url: "https://github.com/acme/private-app/pull/42#issuecomment-10" },
+    ];
+    let nextCommentId = 100;
+    let createCalls = 0;
+    let patchCalls = 0;
+
+    const prRunner = makeHybridRunner((args, options) => {
+      if (args[0] === "repo" && args[1] === "view") {
+        return {
+          stdout: JSON.stringify({ visibility: "PRIVATE", isPrivate: true, defaultBranchRef: { name: "main" } }),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "pr" && args[1] === "list") {
+        return {
+          stdout: JSON.stringify([
+            {
+              number: 42,
+              url: "https://github.com/acme/private-app/pull/42",
+              state: "OPEN",
+              headRefName: "main",
+              baseRefName: "main",
+              isCrossRepository: false,
+            },
+          ]),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "api") {
+        if (args.includes("--paginate")) {
+          const page1 = commentsStore.slice(0, 1);
+          const page2 = commentsStore.slice(1);
+          return { stdout: JSON.stringify([page1, page2]), stderr: "", exitCode: 0 };
+        }
+        const methodIdx = args.indexOf("-X");
+        const method = methodIdx >= 0 ? args[methodIdx + 1] : "GET";
+        let body = "";
+        if (args.includes("--input") && options?.stdin) {
+          const parsedInput = JSON.parse(String(options.stdin)) as { body?: string };
+          body = parsedInput.body ?? "";
+        }
+        if (method === "POST") {
+          createCalls++;
+          const created = {
+            id: nextCommentId++,
+            body,
+            html_url: `https://github.com/acme/private-app/pull/42#issuecomment-${nextCommentId - 1}`,
+          };
+          commentsStore.push(created);
+          return { stdout: JSON.stringify(created), stderr: "", exitCode: 0 };
+        }
+        if (method === "PATCH") {
+          patchCalls++;
+          const endpoint = args.find((a) => a.includes("issues/comments/")) ?? "";
+          const id = Number(endpoint.split("/").pop());
+          const found = commentsStore.find((c) => c.id === id);
+          if (!found) return { stdout: "", stderr: "404 Not Found", exitCode: 1 };
+          found.body = body;
+          return { stdout: JSON.stringify(found), stderr: "", exitCode: 0 };
+        }
+        const endpoint = args[1] ?? "";
+        if (endpoint.includes("issues/comments/")) {
+          const id = Number(endpoint.split("/").pop());
+          const found = commentsStore.find((c) => c.id === id);
+          if (!found) return { stdout: "", stderr: "404 Not Found", exitCode: 1 };
+          return { stdout: JSON.stringify(found), stderr: "", exitCode: 0 };
+        }
+      }
+      return { stdout: "", stderr: `unhandled gh ${args.join(" ")}`, exitCode: 1 };
+    });
+
+    let renderCalls = 0;
+    const fakeRenderPng = async () => {
+      renderCalls++;
+      return { png: Buffer.from("89504e470d0a1a0aFAKEPNGDATA", "hex"), width: 1280, height: 800, scale: 1 as const };
+    };
+
+    // 1) Publish `checkout` -> creates 1 comment, renders 1 PNG
+    const pub1 = await publishPrDecisionCard({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      slug: "checkout",
+      paseoHome,
+      runner: prRunner,
+      renderPng: fakeRenderPng,
+      remoteOverride,
+    });
+    expect(pub1.renderedArtboards).toBe(1);
+    expect(pub1.reusedArtboards).toBe(0);
+    expect(createCalls).toBe(1);
+    expect(patchCalls).toBe(0);
+    expect(commentsStore).toHaveLength(2);
+    expect(commentsStore[1]!.body).toContain(PR_CARD_SENTINEL);
+    expect(commentsStore[1]!.body).toContain(`/blob/${pub1.commit}/snapshots/checkout/desktop.png?raw=true`);
+    expect(commentsStore[1]!.body).toContain("Switched button fill to #1d4ed8");
+    expect(commentsStore[1]!.body).toContain(c1.id);
+
+    // 2) Publish `pricing` on the SAME PR -> patches the SAME comment, preserving `checkout`!
+    const pub2 = await publishPrDecisionCard({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      slug: "pricing",
+      paseoHome,
+      runner: prRunner,
+      renderPng: fakeRenderPng,
+      remoteOverride,
+    });
+    expect(pub2.commentId).toBe(pub1.commentId);
+    expect(createCalls).toBe(1);
+    expect(patchCalls).toBe(1);
+    expect(commentsStore).toHaveLength(2);
+    expect(commentsStore[1]!.body).toContain("<!-- dc-design:checkout:start -->");
+    expect(commentsStore[1]!.body).toContain("<!-- dc-design:pricing:start -->");
+
+    // 3) Re-publish `checkout` unchanged -> REUSES PNG (renderCalls stays 2, reusedArtboards === 1)!
+    // Also wipe cached `prCards` in canvas.json first to prove paginated fallback finds the existing comment on page 2!
+    await store.updateCanvasMetadata(storage, (c) => ({ ...c, prCards: {} }));
+    const pub3 = await publishPrDecisionCard({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      slug: "checkout",
+      paseoHome,
+      runner: prRunner,
+      renderPng: fakeRenderPng,
+      remoteOverride,
+    });
+    expect(pub3.commentId).toBe(pub1.commentId);
+    expect(createCalls).toBe(1);
+    expect(patchCalls).toBe(2);
+    expect(pub3.renderedArtboards).toBe(0);
+    expect(pub3.reusedArtboards).toBe(1);
+    expect(renderCalls).toBe(2);
+
+    // Pure section upsert test: preserves sibling sections cleanly
+    const merged = upsertDesignSectionInCard(commentsStore[1]!.body, "checkout", "<!-- dc-design:checkout:start -->\nUPDATED\n<!-- dc-design:checkout:end -->");
+    expect(merged).toContain("UPDATED");
+    expect(merged).toContain("<!-- dc-design:pricing:start -->");
+
+    // 4) Modify checkout HTML and fail Chrome PNG render -> MUST emit explicit warning and NEVER carry over stale PNG!
+    await writeFile(
+      path.join(storage, "checkout", "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Checkout V2 Render Fail</main></body></html>\n',
+      "utf8",
+    );
+    const pubFailPng = await publishPrDecisionCard({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      slug: "checkout",
+      paseoHome,
+      runner: prRunner,
+      renderPng: async () => {
+        throw new Error("PNG export requires Google Chrome or Chromium at /private/tmp/secret-path");
+      },
+      remoteOverride,
+    });
+    expect(pubFailPng.renderedArtboards).toBe(0);
+    expect(pubFailPng.reusedArtboards).toBe(0);
+    // Warning uses safe public category without leaking host paths!
+    expect(pubFailPng.warnings.some((w) => w.includes("Chrome unavailable on host"))).toBe(true);
+    expect(pubFailPng.warnings.join(" ")).not.toContain("/private/tmp/secret-path");
+    expect(commentsStore[1]!.body).not.toContain(`/blob/${pubFailPng.commit}/snapshots/checkout/desktop.png?raw=true`);
+    expect(commentsStore[1]!.body).not.toContain("/private/tmp/secret-path");
+    expect(commentsStore[1]!.body).toContain("Preview PNGs were not rendered");
+  });
+});
+
+describe("Living Design dual-trigger and completion-time overwrite protection", () => {
+  test("matchWatchPaths matches exact files, directories, and globs deterministically", () => {
+    const files = ["src/ui/Button.tsx", "src/ui/nested/Card.tsx", "src/api/auth.ts", "README.md"];
+    expect(matchWatchPaths(files, ["src/ui/"])).toEqual(["src/ui/Button.tsx", "src/ui/nested/Card.tsx"]);
+    expect(matchWatchPaths(files, ["src/ui/*.tsx"])).toEqual(["src/ui/Button.tsx"]);
+    expect(matchWatchPaths(files, ["src/**/*.tsx", "README.md"])).toEqual([
+      "README.md",
+      "src/ui/Button.tsx",
+      "src/ui/nested/Card.tsx",
+    ]);
+  });
+
+  test("Trigger A reports unknown when reflectedCommit is null, fresh when matching HEAD, and stale on committed or dirty changes", async () => {
+    const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
+
+    const unknownReport = await inspectLivingForWorktree(worktreeA, "checkout", {
+      watchPaths: ["src/ui/**"],
+      reflectedCommit: null,
+    });
+    expect(unknownReport.status).toBe("unknown");
+
+    const freshReport = await inspectLivingForWorktree(worktreeA, "checkout", {
+      watchPaths: ["src/ui/**"],
+      reflectedCommit: initialCommit,
+    });
+    expect(freshReport.status).toBe("fresh");
+
+    // Uncommitted dirty edit to a watched file flips to stale immediately
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'v2-dirty';\n", "utf8");
+    const dirtyReport = await inspectLivingForWorktree(worktreeA, "checkout", {
+      watchPaths: ["src/ui/**"],
+      reflectedCommit: initialCommit,
+    });
+    expect(dirtyReport.status).toBe("stale");
+    expect(dirtyReport.changedDirtyPaths).toEqual(["src/ui/Button.tsx"]);
+
+    // Commit it -> now flagged in changedCommittedPaths
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "update button"]);
+    const committedReport = await inspectLivingForWorktree(worktreeA, "checkout", {
+      watchPaths: ["src/ui/**"],
+      reflectedCommit: initialCommit,
+    });
+    expect(committedReport.status).toBe("stale");
+    expect(committedReport.changedCommittedPaths).toEqual(["src/ui/Button.tsx"]);
+    expect(committedReport.changedDirtyPaths).toEqual([]);
+  });
+
+  test("overwrite protection: blocks candidate install on mid-run open comment (even with force), corrupt comments.json, or concurrent HTML edit, and preserves resolved comments on apply", async () => {
+    const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
+    const storage = path.join(tempRoot, "storage-living");
+    const paseoHome = path.join(tempRoot, "paseo-home-living");
+
+    await createSampleDesign(storage, "checkout", {
+      title: "Checkout",
+      htmlBody: "Original Live Design",
+      living: { watchPaths: ["src/ui/**"], reflectedCommit: initialCommit },
+    });
+
+    // Advance main with a watched file change
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'v2';\n", "utf8");
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "v2 button"]);
+    await runGit(worktreeA, ["push", "origin", "main"]);
+    const newMainSha = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+
+    // Capture startDigest BEFORE candidate work finishes
+    const startSnap = await captureDesignSnapshot(storage, "checkout");
+    const candidateDir = await resolveCandidateDir(storage, "checkout", newMainSha, paseoHome);
+    await writeFile(
+      path.join(candidateDir, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDir, "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Refreshed Candidate V2</main></body></html>\n',
+      "utf8",
+    );
+
+    // Case 1: User adds a comment while background refresh was running -> MUST block with blocked_by_open_comments!
+    const added = await store.addComment(
+      storage,
+      "checkout",
+      "Keep the old hero layout please",
+      {
+        artboardId: "desktop",
+        dcId: "hero",
+        path: "main",
+        tag: "main",
+        text: "Original Live Design",
+        html: "<main>Original Live Design</main>",
+        rect: { x: 0, y: 0, width: 100, height: 40 },
+      },
+      2000,
+    );
+    const blockedComment = await installLivingCandidate({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      candidateDir,
+      targetCommit: newMainSha,
+      expectedStartDigest: startSnap.contentDigest,
+    });
+    expect(blockedComment.status).toBe("blocked_by_open_comments");
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live Design");
+
+    // Even explicit force=true MUST NOT overwrite open comments!
+    const blockedCommentEvenForce = await installLivingCandidate({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      candidateDir,
+      targetCommit: newMainSha,
+      expectedStartDigest: startSnap.contentDigest,
+      force: true,
+    });
+    expect(blockedCommentEvenForce.status).toBe("blocked_by_open_comments");
+
+    // Case 2: Corrupt comments.json -> MUST return blocked_by_unreadable_state (never fall back to 0 comments!)
+    const savedComments = await readFile(path.join(storage, "checkout", COMMENTS_FILE), "utf8");
+    await writeFile(path.join(storage, "checkout", COMMENTS_FILE), "{not valid json", "utf8");
+    const corruptCheck = await evaluateAutoInstallSafety(storage, "checkout", startSnap.contentDigest);
+    expect(corruptCheck.safe).toBe(false);
+    if (!corruptCheck.safe) expect(corruptCheck.status).toBe("blocked_by_unreadable_state");
+
+    // Restore comments.json and resolve the open comment
+    await writeFile(path.join(storage, "checkout", COMMENTS_FILE), savedComments, "utf8");
+    await store.resolveComments(storage, "checkout", [{ comment: added.number, note: "Done" }], 2005);
+
+    // Case 3: Local content changed since `startSnap.contentDigest` (because comments.json changed / HTML edited) -> blocked_by_local_changes!
+    const blockedLocal = await installLivingCandidate({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      candidateDir,
+      targetCommit: newMainSha,
+      expectedStartDigest: startSnap.contentDigest,
+    });
+    expect(blockedLocal.status).toBe("blocked_by_local_changes");
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live Design");
+
+    // Case 4: Fresh startDigest with 0 open comments and no concurrent edit -> installs cleanly & updates reflectedCommit!
+    const freshSnap = await captureDesignSnapshot(storage, "checkout");
+    const applied = await installLivingCandidate({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      candidateDir,
+      targetCommit: newMainSha,
+      expectedStartDigest: freshSnap.contentDigest,
+    });
+    expect(applied.status).toBe("applied");
+    expect(applied.appliedCommit).toBe(newMainSha);
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Refreshed Candidate V2");
+    // Historical resolved comment MUST be preserved even though candidateDir omitted comments.json!
+    const preservedComments = await store.readComments(storage, "checkout");
+    expect(preservedComments.comments).toHaveLength(1);
+    expect(preservedComments.comments[0]?.status).toBe("resolved");
+    expect(preservedComments.comments[0]?.resolution).toBe("Done");
+    const updatedManifest = (await store.readManifest(storage, "checkout")).manifest!;
+    expect(updatedManifest.living?.reflectedCommit).toBe(newMainSha);
+
+    // Verify checkLivingDesigns now reports `fresh`!
+    const postCheck = await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome,
+    });
+    expect(postCheck.items[0]?.status).toBe("fresh");
+  });
+
+  test("agent tools surface Trigger A staleness and index.server.ts guards background sessions from recursion", async () => {
+    const { worktreeA } = await setupBareGitAndWorktrees();
+    const { createDesignTools } = await import("../server/tools");
+    const extRoot = path.join(tempRoot, "ext-tools");
+    const tools = createDesignTools({
+      getConfig: () => ({ ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "external", externalRoot: extRoot }),
+    });
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+    const agent = { id: "ag-1", cwd: worktreeA, workspaceId: "ws-1", title: "Dev", provider: "codex" };
+    const ctx = { agent } as never;
+
+    await byName.design_create!.execute(
+      {
+        slug: "button-spec",
+        title: "Button Spec",
+        kind: "prototype",
+        artboards: [{ id: "main", title: "Main", width: 390 }],
+      },
+      ctx,
+    );
+
+    // Enable living tracking WITHOUT markReflected -> baseline stays unknown
+    const setUnreflected = await byName.design_set_living!.execute(
+      { slug: "button-spec", watchPaths: ["src/ui/**"] },
+      ctx,
+    );
+    expect(setUnreflected.text).toContain("reflectedCommit=unknown");
+
+    // Mark reflected -> fresh
+    const setReflected = await byName.design_set_living!.execute(
+      { slug: "button-spec", watchPaths: ["src/ui/**"], markReflected: true },
+      ctx,
+    );
+    expect(setReflected.text).not.toContain("reflectedCommit=unknown");
+
+    // Edit watched file -> design_list and design_read immediately report STALE!
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'changed';\n", "utf8");
+    const listed = await byName.design_list!.execute({}, ctx);
+    expect(listed.text).toContain("[LIVING STALE: src/ui/Button.tsx]");
+    const readOut = await byName.design_read!.execute({ slug: "button-spec" }, ctx);
+    expect(readOut.text).toContain("Living Design status: stale");
+    expect(readOut.text).toContain("src/ui/Button.tsx");
+
+    // Verify background-session recursion guard in index.server.ts
+    const entrySrc = await readFile(path.join(import.meta.dir, "..", "index.server.ts"), "utf8");
+    expect(entrySrc).toContain("request.background");
+  });
+});
+
+describe("Concurrency, identity, policy, and UI regression guards", () => {
+  test("safeWatchPathSchema accepts trailing slashes and parseDesignCanvasConfig preserves githubSyncMode=off even on invalid sibling field", () => {
+    expect(safeWatchPathSchema.parse("src/ui/")).toBe("src/ui");
+    expect(safeWatchPathSchema.parse("src/ui/**")).toBe("src/ui/**");
+    const recovered = parseDesignCanvasConfig({
+      githubSyncMode: "off",
+      externalRoot: "x".repeat(600),
+      livingCatchupEnabled: false,
+    });
+    expect(recovered.githubSyncMode).toBe("off");
+    expect(recovered.livingCatchupEnabled).toBe(false);
+    expect(recovered.externalRoot).toBe("");
+    expect(stripRemoteUrlCredentials("https://user:secret_tok@github.com/acme/app.git")).toBe(
+      "https://github.com/acme/app.git",
+    );
+    expect(classifyPublicRenderError(new Error("Headless Chrome timed out in /tmp/host-dir"))).toBe(
+      "PNG render timed out",
+    );
+  });
+
+  test("classifyThreeWay detects remote deletion and cross-designId slug reuse instead of silent overwrite", () => {
+    expect(classifyThreeWay("d1", "d1", null)).toBe("remote_deleted_conflict");
+    expect(classifyThreeWay("d1", "d2", null)).toBe("remote_deleted_conflict");
+    expect(
+      classifyThreeWay("d1", "d2", "d1", {
+        baselineDesignId: "d-old111",
+        localDesignId: "d-new222",
+        remoteDesignId: "d-old111",
+      }),
+    ).toBe("conflict");
+  });
+
+  test("installBundleAtomically refuses colliding non-design folders and differing shared dependencies", async () => {
+    const storageA = path.join(tempRoot, "coll-a");
+    const storageB = path.join(tempRoot, "coll-b");
+    await createSampleDesign(storageA, "systems", {
+      title: "Systems Design",
+      htmlBody: "Body",
+      sharedCss: ":root { --c: blue; }",
+    });
+    const snap = await captureDesignSnapshot(storageA, "systems");
+
+    // Non-design folder named `systems/` already exists on Machine B -> MUST refuse to wipe it!
+    await store.initCanvas(storageB);
+    await mkdir(path.join(storageB, "systems"), { recursive: true });
+    await writeFile(path.join(storageB, "systems", "brand.css"), ":root { --c: red; }", "utf8");
+    await expect(
+      installBundleAtomically(storageB, "systems", snap.files, { mode: "create-new" }),
+    ).rejects.toThrow(TargetDirectoryCollisionError);
+    expect(await readFile(path.join(storageB, "systems", "brand.css"), "utf8")).toContain("red");
+
+    // Shared dependency conflict: install under slug `checkout` while `systems/brand.css` differs -> SharedDependencyConflictError!
+    await createSampleDesign(storageA, "checkout", {
+      title: "Checkout",
+      htmlBody: "Body",
+      sharedCss: ":root { --c: blue; }",
+    });
+    const checkoutSnap = await captureDesignSnapshot(storageA, "checkout");
+    await expect(
+      installBundleAtomically(storageB, "checkout", checkoutSnap.files, { mode: "create-new" }),
+    ).rejects.toThrow(SharedDependencyConflictError);
+    expect(await readFile(path.join(storageB, "systems", "brand.css"), "utf8")).toContain("red");
+  });
+
+  test("publishPrDecisionCard refuses to overwrite remote edits when design diverged or is in conflict, and card body respects size budget", async () => {
+    const { bareOrigin, worktreeA, worktreeB } = await setupBareGitAndWorktrees();
+    const storageA = path.join(tempRoot, "pr-guard-a");
+    const storageB = path.join(tempRoot, "pr-guard-b");
+    const paseoHomeA = path.join(tempRoot, "home-guard-a");
+    const paseoHomeB = path.join(tempRoot, "home-guard-b");
+    const remoteOverride = { remoteUrl: bareOrigin, nameWithOwner: "acme/private-app", defaultBranch: "main" };
+
+    await createSampleDesign(storageA, "checkout", { title: "Checkout", htmlBody: "V1" });
+    await syncWorkspaceDesigns({
+      storageRoot: storageA,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeA,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    await syncWorkspaceDesigns({
+      storageRoot: storageB,
+      workspaceRoot: worktreeB,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeB,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    // Worktree B edits and pushes V2
+    await writeFile(
+      path.join(storageB, "checkout", "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">V2 From B</main></body></html>\n',
+      "utf8",
+    );
+    await syncWorkspaceDesigns({
+      storageRoot: storageB,
+      workspaceRoot: worktreeB,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: paseoHomeB,
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    });
+    // Worktree A edits locally and tries to publish PR directly without syncing -> MUST be refused!
+    await writeFile(
+      path.join(storageA, "checkout", "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">V2 From A</main></body></html>\n',
+      "utf8",
+    );
+    const prListRunner = makeHybridRunner((args) => {
+      if (args[0] === "repo" && args[1] === "view") {
+        return { stdout: JSON.stringify({ visibility: "PRIVATE", isPrivate: true }), stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "pr" && args[1] === "list") {
+        return {
+          stdout: JSON.stringify([
+            {
+              number: 99,
+              url: "https://github.com/acme/private-app/pull/99",
+              state: "OPEN",
+              headRefName: "main",
+              baseRefName: "main",
+              isCrossRepository: false,
+            },
+          ]),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return { stdout: "[]", stderr: "", exitCode: 0 };
+    });
+    await expect(
+      publishPrDecisionCard({
+        storageRoot: storageA,
+        workspaceRoot: worktreeA,
+        config: DEFAULT_DESIGN_CANVAS_CONFIG,
+        slug: "checkout",
+        paseoHome: paseoHomeA,
+        runner: prListRunner,
+        remoteOverride,
+      }),
+    ).rejects.toThrow(/diverged|conflict|newer/i);
+
+    // Oversized multi-design PR card trims verbose decision trails cleanly under GitHub's ceiling
+    const hugeDetails = `<details>\n<summary>Decision trail (25 resolved)</summary>\n\n${"- item ".repeat(12_000)}\n</details>`;
+    const bounded = upsertDesignSectionInCard(null, "huge", `<!-- dc-design:huge:start -->\n${hugeDetails}\n<!-- dc-design:huge:end -->`);
+    expect(bounded.length).toBeLessThanOrEqual(MAX_PR_CARD_CHARS);
+    expect(bounded).toContain("trimmed to fit GitHub comment size limit");
+  });
+
+  test("network timeout preserves unresolvedConflict, incomplete candidate is rejected, concurrent catch-up spawns only 1 agent, and Trigger B ignores local-only edits", async () => {
+    const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
+    const storage = path.join(tempRoot, "living-hard");
+    const paseoHome = path.join(tempRoot, "living-hard-home");
+
+    await createSampleDesign(storage, "checkout", {
+      title: "Checkout",
+      htmlBody: "Live V1",
+      living: { watchPaths: ["src/ui/"], reflectedCommit: initialCommit },
+    });
+
+    // Incomplete candidate (design.json only, missing desktop.html) MUST be rejected!
+    const incompleteDir = await resolveCandidateDir(storage, "checkout", initialCommit, paseoHome, "inc");
+    await writeFile(
+      path.join(incompleteDir, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(path.join(incompleteDir, CANDIDATE_READY_MARKER), JSON.stringify({ completedAt: 1 }), "utf8");
+    const startSnap = await captureDesignSnapshot(storage, "checkout");
+    const failedIncomplete = await installLivingCandidate({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      candidateDir: incompleteDir,
+      targetCommit: initialCommit,
+      expectedStartDigest: startSnap.contentDigest,
+      requireReadyMarker: true,
+      paseoHome,
+    });
+    expect(failedIncomplete.status).toBe("failed");
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Live V1");
+
+    // Local feature-branch edit WITHOUT advancing origin/main MUST NOT spawn Trigger B background refresh!
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'local-only';\n", "utf8");
+    let spawnedCount = 0;
+    const fakePaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [{ provider: "codex", enabled: true, models: [{ id: "gpt-6", isDefault: true }] }],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          agents: {
+            create: async () => {
+              spawnedCount += 1;
+              return { id: `bg-${spawnedCount}` };
+            },
+          },
+        }),
+      },
+      agents: {
+        ref: () => ({ refresh: async () => ({ agent: { status: "running" } }) }),
+      },
+    } as never;
+
+    await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      workspaceId: "ws-1",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      triggerCatchup: true,
+      paseo: fakePaseo,
+      paseoHome,
+    });
+    expect(spawnedCount).toBe(0);
+
+    // Now push a real change to origin/main and fire 3 CONCURRENT checkLivingDesigns calls -> MUST spawn AT MOST 1 agent!
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "advance main"]);
+    await runGit(worktreeA, ["push", "origin", "main"]);
+
+    const concurrent = await Promise.all([
+      checkLivingDesigns({
+        storageRoot: storage,
+        workspaceRoot: worktreeA,
+        workspaceId: "ws-1",
+        config: DEFAULT_DESIGN_CANVAS_CONFIG,
+        triggerCatchup: true,
+        paseo: fakePaseo,
+        paseoHome,
+      }),
+      checkLivingDesigns({
+        storageRoot: storage,
+        workspaceRoot: worktreeA,
+        workspaceId: "ws-1",
+        config: DEFAULT_DESIGN_CANVAS_CONFIG,
+        triggerCatchup: true,
+        paseo: fakePaseo,
+        paseoHome,
+      }),
+      checkLivingDesigns({
+        storageRoot: storage,
+        workspaceRoot: worktreeA,
+        workspaceId: "ws-1",
+        config: DEFAULT_DESIGN_CANVAS_CONFIG,
+        triggerCatchup: true,
+        paseo: fakePaseo,
+        paseoHome,
+      }),
+    ]);
+    expect(spawnedCount).toBe(1);
+    expect(concurrent.every((r) => r.items[0]?.status === "running")).toBe(true);
+
+    // Verify unresolvedConflict survives offline sync errors and keeps Living safety blocked!
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      syncState: {
+        checkout: {
+          repositoryId: "acme/private-app",
+          baseCommit: initialCommit,
+          baseContentDigest: startSnap.contentDigest,
+          lastSuccessfulSyncAt: 1000,
+          lastStatus: "conflict",
+          unresolvedConflict: true,
+          conflictRemoteCommit: initialCommit,
+          conflictRemoteDigest: startSnap.contentDigest,
+        },
+      },
+    }));
+    const offlineRunner = makeHybridRunner(() => ({ stdout: "", stderr: "network down", exitCode: 1 }));
+    await syncWorkspaceDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      slug: "checkout",
+      paseoHome,
+      runner: offlineRunner,
+      remoteOverride: { remoteUrl: "https://github.com/acme/private-app.git", nameWithOwner: "acme/private-app", defaultBranch: "main" },
+    });
+    const safetyAfterOffline = await evaluateAutoInstallSafety(storage, "checkout", startSnap.contentDigest);
+    expect(safetyAfterOffline.safe).toBe(false);
+    if (!safetyAfterOffline.safe) expect(safetyAfterOffline.status).toBe("blocked_by_conflict");
+  });
+
+  test("desktop UI reports sync errors honestly, refuses silent force-apply on open comments, and refreshes sync status when list version changes", async () => {
+    const win = new Window({ url: "http://localhost/" });
+    const host = win.document.createElement("div") as unknown as HTMLElement;
+    Object.defineProperty(host, "clientWidth", { value: 1100 });
+    Object.defineProperty(host, "clientHeight", { value: 700 });
+    win.document.body.append(host as never);
+
+    const dict = en as Record<string, string>;
+    const t: Translate = (key, values) =>
+      (dict[key] ?? key).replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k: string) => values?.[k] ?? "");
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+    let listVersion = "lv1";
+    let statusCalls = 0;
+    let livingStatus: "blocked_by_open_comments" | "candidate_ready" = "blocked_by_open_comments";
+    const applyCalls: Array<{ slug: string; action: "apply" | "discard"; force?: boolean }> = [];
+
+    const api: CanvasApi = {
+      listDesigns: async () => ({
+        initialized: true,
+        designs: [{ slug: "checkout", title: "Checkout", kind: "prototype", artboards: 1, openComments: 1, error: null }],
+        version: listVersion,
+      }),
+      getDesign: async () => ({
+        slug: "checkout",
+        storagePath: "/tmp/ext",
+        readOnly: false,
+        manifest: {
+          version: 1,
+          title: "Checkout",
+          kind: "prototype",
+          artboards: [{ id: "main", title: "Main", file: "main.html", width: 390, height: 844 }],
+        },
+        error: null,
+        artboards: [
+          {
+            id: "main",
+            title: "Main",
+            file: "main.html",
+            width: 390,
+            height: 844,
+            html: "<!doctype html><body><main>Hi</main></body>",
+            error: null,
+            version: "v1",
+            source: "s1",
+          },
+        ],
+        comments: [],
+        tweakValues: {},
+        version: "dv1",
+      }),
+      getDesignVersion: async () => "dv1",
+      addComment: async () => { throw new Error("unused"); },
+      updateComment: async () => { throw new Error("unused"); },
+      deleteComment: async () => {},
+      markSent: async () => {},
+      moveElement: async () => ({ source: "s2", version: "v2" }),
+      editText: async () => ({ source: "s2", version: "v2" }),
+      saveTweaks: async () => ({ values: {}, versions: {} }),
+      moveArtboard: async () => {},
+      sendToAgent: async () => {},
+      renameDesign: async () => {},
+      deleteDesign: async () => ".trash/checkout",
+      exportDesign: async () => ({ fileName: "checkout.zip", base64: "" }),
+      importDesign: async () => ({ slug: "checkout", title: "Checkout", kept: [] }),
+      pickZip: async () => null,
+      getSyncStatus: async () => {
+        statusCalls += 1;
+        return {
+          repositoryId: "acme/private-app",
+          defaultBranch: "main",
+          policy: "allowed_private",
+          policyReason: null,
+          activePrNumber: null,
+          activePrUrl: null,
+          designs: [
+            {
+              slug: "checkout",
+              status: "synced",
+              baseCommit: "1111111111111111111111111111111111111111",
+              lastSuccessfulSyncAt: 1000,
+              lastError: null,
+              conflictRemoteCommit: null,
+              livingStatus,
+              livingChangedPaths: ["src/ui/Button.tsx"],
+              livingCandidateReady: true,
+            },
+          ],
+        };
+      },
+      syncDesigns: async () => ({
+        repositoryId: "acme/private-app",
+        policy: "allowed_private",
+        policyReason: null,
+        remoteCommit: null,
+        results: [{ slug: "checkout", action: "error", commit: null, error: "git fetch failed" }],
+      }),
+      applyLivingCandidate: async (slug, action, force) => {
+        applyCalls.push({ slug, action, force });
+        return { slug, status: "applied", appliedCommit: "2222222222222222222222222222222222222222" };
+      },
+    };
+
+    const handle = mountCanvas({
+      host,
+      t,
+      api,
+      theme: {
+        surface0: "#fff",
+        surface1: "#f5f5f5",
+        surface2: "#eee",
+        border: "#ddd",
+        foreground: "#111",
+        foregroundMuted: "#666",
+        accent: "#d97757",
+        accentForeground: "#fff",
+        statusInfo: "#3b82f6",
+        statusSuccess: "#16a34a",
+        statusWarning: "#d97706",
+        statusDanger: "#dc2626",
+      },
+      initialSlug: "checkout",
+      onSlugChange: () => {},
+      pollMs: 60_000,
+    });
+
+    try {
+      await flush();
+      // 1) blocked_by_open_comments MUST NOT expose any Apply/Overwrite button (only Discard)!
+      const syncBar = host.querySelector<HTMLElement>('[data-testid="design-canvas-sync-bar"]')!;
+      expect(syncBar.hidden).toBe(false);
+      expect(syncBar.textContent).toContain(en.livingBlockedOpenComments);
+      expect(syncBar.textContent).not.toContain(en.livingApplyCandidate);
+      expect(syncBar.textContent).not.toContain(en.livingOverwriteApply);
+
+      // 2) Clicking sync pill when syncDesigns returns action:"error" MUST display failure toast (NOT "Already up to date")!
+      const syncPill = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-sync-pill"]')!;
+      syncPill.click();
+      await flush();
+      const toastEl = host.querySelector<HTMLElement>(".dc-toast");
+      expect(toastEl?.textContent).toContain("git fetch failed");
+      expect(toastEl?.textContent).not.toContain(en.syncResultUpToDate);
+
+      // 3) When candidate_ready is active, clicking Apply update passes force=false!
+      livingStatus = "candidate_ready";
+      listVersion = "lv2";
+      // Re-trigger refresh by selecting design or clicking sync
+      syncPill.click();
+      await flush();
+      const applyBtn = [...syncBar.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes(en.livingApplyCandidate),
+      );
+      expect(applyBtn).toBeTruthy();
+      applyBtn!.click();
+      await flush();
+      expect(applyCalls).toEqual([{ slug: "checkout", action: "apply", force: false }]);
+      expect(statusCalls).toBeGreaterThanOrEqual(3);
+    } finally {
+      handle.destroy();
+      win.happyDOM.close();
+    }
+  });
+});

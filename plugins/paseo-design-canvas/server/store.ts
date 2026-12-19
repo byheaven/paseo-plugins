@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -16,6 +17,7 @@ import {
   type CommentStatus,
   EMPTY_COMMENTS,
   isOpen,
+  type LivingDesign,
   type Manifest,
   MANIFEST_FILE,
   manifestSchema,
@@ -88,6 +90,12 @@ export async function writeFileAtomic(file: string, text: string): Promise<void>
 }
 
 const locks = new Map<string, Promise<unknown>>();
+const heldDesignLocks = new AsyncLocalStorage<Set<string>>();
+
+/** Generates a stable portable design ID stored in design.json. */
+export function generateDesignId(): string {
+  return `d-${randomBytes(6).toString("hex")}`;
+}
 
 /** Runs `task` after every earlier task on the same key. */
 function serialize<T>(key: string, task: () => Promise<T>): Promise<T> {
@@ -99,6 +107,64 @@ function serialize<T>(key: string, task: () => Promise<T>): Promise<T> {
   };
   next.then(release, release);
   return next;
+}
+
+/**
+ * Acquires a per-design exclusive lock (re-entrant within the same async call stack) shared by
+ * comment edits, HTML/tweak saves, snapshots, atomic installs, and Living Design candidate swaps.
+ */
+export function withDesignLock<T>(storageRoot: string, slug: string, task: () => Promise<T>): Promise<T> {
+  const key = path.resolve(designDir(storageRoot, slug));
+  const currentHeld = heldDesignLocks.getStore();
+  if (currentHeld?.has(key)) return task();
+  return serialize(key, () => {
+    const nextHeld = new Set(currentHeld ?? []);
+    nextHeld.add(key);
+    return heldDesignLocks.run(nextHeld, task);
+  });
+}
+
+/**
+ * Waits for any in-flight serialized write locks belonging to `<storageRoot>/<slug>` so snapshots
+ * and atomic installers never observe a half-written manifest/tweaks/HTML mutation.
+ */
+export async function waitForDesignIdle(storageRoot: string, slug: string): Promise<void> {
+  const dir = path.resolve(designDir(storageRoot, slug));
+  const currentHeld = heldDesignLocks.getStore();
+  const prefix = `${dir}${path.sep}`;
+  for (let pass = 0; pass < 4; pass++) {
+    const pending: Promise<unknown>[] = [];
+    for (const [key, promise] of locks.entries()) {
+      const resolvedKey = path.resolve(key);
+      if (resolvedKey === dir && currentHeld?.has(dir)) continue;
+      if (resolvedKey === dir || resolvedKey.startsWith(prefix)) {
+        pending.push(promise);
+      }
+    }
+    if (pending.length === 0) return;
+    await Promise.allSettled(pending);
+  }
+}
+
+/**
+ * Atomically updates local-only metadata inside `<storageRoot>/canvas.json` (such as sync baselines,
+ * PR decision card indices, or living refresh states). Preserves unknown fields and refuses to
+ * overwrite a corrupt canvas.json.
+ */
+export async function updateCanvasMetadata(
+  storageRoot: string,
+  mutator: (current: CanvasFile) => CanvasFile,
+  meta?: CanvasMetaUpdate,
+): Promise<CanvasFile> {
+  await initCanvas(storageRoot, meta);
+  const marker = path.join(storageRoot, CANVAS_FILE);
+  return serialize(marker, async () => {
+    const existing = await readCanvasFileStrict(storageRoot);
+    if (!existing) throw new Error(`Missing ${CANVAS_FILE} in ${storageRoot}`);
+    const next = canvasFileSchema.parse(mutator(existing));
+    await writeFileAtomic(marker, `${JSON.stringify(next, null, 2)}\n`);
+    return next;
+  });
 }
 
 /**
@@ -302,8 +368,7 @@ export function updateComments<T>(
   slug: string,
   change: (file: CommentsFile) => { file: CommentsFile; result: T },
 ): Promise<T> {
-  const key = path.join(designDir(storageRoot, slug), COMMENTS_FILE);
-  return serialize(key, async () => {
+  return withDesignLock(storageRoot, slug, async () => {
     const dir = await assertSafeDesignDir(storageRoot, slug);
     try {
       await stat(path.join(dir, MANIFEST_FILE));
@@ -885,8 +950,7 @@ function patchPage(
   expected: string,
   patch: (text: string, artboard: Artboard) => string,
 ): Promise<{ source: string; version: string }> {
-  const lockKey = path.join(designDir(storageRoot, slug), `#artboard:${artboardId}`);
-  return serialize(lockKey, async () => {
+  return withDesignLock(storageRoot, slug, async () => {
     const read = await readManifest(storageRoot, slug);
     if (!read.manifest) throw new Error(read.error);
     const artboard = read.manifest.artboards.find((candidate) => candidate.id === artboardId);
@@ -934,7 +998,7 @@ export function editText(
  * Validates and writes a local image into `<storageRoot>/<slug>/assets/`, optionally replacing an
  * existing `<img>` `src` or inserting a positioned `<img data-dc-id="...">` with version checking.
  */
-export async function uploadAsset(
+export function uploadAsset(
   storageRoot: string,
   slug: string,
   input: {
@@ -948,55 +1012,57 @@ export async function uploadAsset(
     expected?: string;
   },
 ): Promise<{ assetPath: string; dcId: string | null; source: string | null; version: string | null }> {
-  const mode = input.mode ?? "upload-only";
-  // Validate all patch preconditions BEFORE writing the asset file so invalid calls leave zero orphan files.
-  if (mode !== "upload-only" && input.artboardId) {
-    if (!input.expected) {
-      throw new Error("Expected artboard source hash is required when patching HTML with an uploaded image");
+  return withDesignLock(storageRoot, slug, async () => {
+    const mode = input.mode ?? "upload-only";
+    // Validate all patch preconditions BEFORE writing the asset file so invalid calls leave zero orphan files.
+    if (mode !== "upload-only" && input.artboardId) {
+      if (!input.expected) {
+        throw new Error("Expected artboard source hash is required when patching HTML with an uploaded image");
+      }
+      if (mode === "replace" && !input.targetDcId) {
+        throw new Error("targetDcId is required to replace an image");
+      }
     }
-    if (mode === "replace" && !input.targetDcId) {
-      throw new Error("targetDcId is required to replace an image");
+    const read = await readManifest(storageRoot, slug);
+    if (!read.manifest) throw new Error(read.error);
+    if (mode !== "upload-only" && input.artboardId) {
+      const artboard = read.manifest.artboards.find((candidate) => candidate.id === input.artboardId);
+      if (!artboard) throw new Error(`No artboard ${input.artboardId}`);
     }
-  }
-  const read = await readManifest(storageRoot, slug);
-  if (!read.manifest) throw new Error(read.error);
-  if (mode !== "upload-only" && input.artboardId) {
-    const artboard = read.manifest.artboards.find((candidate) => candidate.id === input.artboardId);
-    if (!artboard) throw new Error(`No artboard ${input.artboardId}`);
-  }
-  const dir = await assertSafeDesignDir(storageRoot, slug);
-  const saved = await saveDesignAsset(dir, input.fileName, input.mimeType, input.data);
-  if (mode === "upload-only" || !input.artboardId) {
-    return { assetPath: saved.assetPath, dcId: null, source: null, version: null };
-  }
-  const alt = path.basename(input.fileName, path.extname(input.fileName)) || "Uploaded image";
-  try {
-    if (mode === "replace") {
-      const patched = await patchPage(storageRoot, slug, input.artboardId, input.expected!, (text, artboard) => {
-        const tags = findByDcId(text, input.targetDcId!);
-        if (tags.length === 0) throw new Error(`No element with data-dc-id="${input.targetDcId}" in ${artboard.file}`);
-        if (tags.length > 1) throw new Error(`${tags.length} elements share data-dc-id="${input.targetDcId}" in ${artboard.file}`);
-        if (tags[0]!.name !== "img") throw new Error(`Element "${input.targetDcId}" is <${tags[0]!.name}>, not <img>`);
-        return setTagAttribute(text, tags[0]!, "src", saved.assetPath);
-      });
-      return { assetPath: saved.assetPath, dcId: input.targetDcId!, source: patched.source, version: patched.version };
+    const dir = await assertSafeDesignDir(storageRoot, slug);
+    const saved = await saveDesignAsset(dir, input.fileName, input.mimeType, input.data);
+    if (mode === "upload-only" || !input.artboardId) {
+      return { assetPath: saved.assetPath, dcId: null, source: null, version: null };
     }
+    const alt = path.basename(input.fileName, path.extname(input.fileName)) || "Uploaded image";
+    try {
+      if (mode === "replace") {
+        const patched = await patchPage(storageRoot, slug, input.artboardId, input.expected!, (text, artboard) => {
+          const tags = findByDcId(text, input.targetDcId!);
+          if (tags.length === 0) throw new Error(`No element with data-dc-id="${input.targetDcId}" in ${artboard.file}`);
+          if (tags.length > 1) throw new Error(`${tags.length} elements share data-dc-id="${input.targetDcId}" in ${artboard.file}`);
+          if (tags[0]!.name !== "img") throw new Error(`Element "${input.targetDcId}" is <${tags[0]!.name}>, not <img>`);
+          return setTagAttribute(text, tags[0]!, "src", saved.assetPath);
+        });
+        return { assetPath: saved.assetPath, dcId: input.targetDcId!, source: patched.source, version: patched.version };
+      }
 
-    const dcId = `img-${randomBytes(4).toString("hex")}`;
-    const patched = await patchPage(storageRoot, slug, input.artboardId, input.expected!, (text) =>
-      insertImageElement(text, {
-        dcId,
-        src: saved.assetPath,
-        alt,
-        x: input.position?.x,
-        y: input.position?.y,
-      }),
-    );
-    return { assetPath: saved.assetPath, dcId, source: patched.source, version: patched.version };
-  } catch (error) {
-    await rm(path.join(dir, saved.assetPath), { force: true }).catch(() => {});
-    throw error;
-  }
+      const dcId = `img-${randomBytes(4).toString("hex")}`;
+      const patched = await patchPage(storageRoot, slug, input.artboardId, input.expected!, (text) =>
+        insertImageElement(text, {
+          dcId,
+          src: saved.assetPath,
+          alt,
+          x: input.position?.x,
+          y: input.position?.y,
+        }),
+      );
+      return { assetPath: saved.assetPath, dcId, source: patched.source, version: patched.version };
+    } catch (error) {
+      await rm(path.join(dir, saved.assetPath), { force: true }).catch(() => {});
+      throw error;
+    }
+  });
 }
 
 /** Removes a previously inserted `<img data-dc-id="...">` from an artboard (for Cmd+Z undo). */
@@ -1016,7 +1082,7 @@ export function moveArtboard(
   artboardId: string,
   position: { x: number; y: number } | null,
 ): Promise<void> {
-  return serialize(path.join(designDir(storageRoot, slug), MANIFEST_FILE), async () => {
+  return withDesignLock(storageRoot, slug, async () => {
     const read = await readManifest(storageRoot, slug);
     if (!read.manifest) throw new Error(read.error);
     if (!read.manifest.artboards.some((artboard) => artboard.id === artboardId)) throw new Error(`No artboard ${artboardId}`);
@@ -1057,7 +1123,7 @@ export function saveTweaks(
   slug: string,
   values: TweakValues,
 ): Promise<{ values: TweakValues; versions: Record<string, string> }> {
-  return serialize(path.join(designDir(storageRoot, slug), MANIFEST_FILE), async () => {
+  return withDesignLock(storageRoot, slug, async () => {
     const read = await readManifest(storageRoot, slug);
     if (!read.manifest) throw new Error(read.error);
     const manifest = read.manifest;
@@ -1069,7 +1135,7 @@ export function saveTweaks(
 }
 
 export function setTweaks(storageRoot: string, slug: string, tweaks: Tweak[]): Promise<{ unused: string[] }> {
-  return serialize(path.join(designDir(storageRoot, slug), MANIFEST_FILE), async () => {
+  return withDesignLock(storageRoot, slug, async () => {
     const read = await readManifest(storageRoot, slug);
     if (!read.manifest) throw new Error(read.error);
     const { tweaks: _old, ...rest } = read.manifest;
@@ -1090,7 +1156,7 @@ export async function unusedVariables(storageRoot: string, slug: string, manifes
 
 export function trashDesign(storageRoot: string, slug: string, now: number): Promise<{ trashedTo: string }> {
   const dir = designDir(storageRoot, slug);
-  return serialize(path.join(dir, MANIFEST_FILE), async () => {
+  return withDesignLock(storageRoot, slug, async () => {
     let info;
     try {
       info = await lstat(dir);
@@ -1118,10 +1184,25 @@ async function exists(file: string): Promise<boolean> {
 }
 
 export function renameDesign(storageRoot: string, slug: string, title: string): Promise<{ title: string }> {
-  return serialize(path.join(designDir(storageRoot, slug), MANIFEST_FILE), async () => {
+  return withDesignLock(storageRoot, slug, async () => {
     const read = await readManifest(storageRoot, slug);
     if (!read.manifest) throw new Error(read.error);
     await writeManifest(storageRoot, slug, { ...read.manifest, title });
     return { title };
+  });
+}
+
+export function setLivingDesign(
+  storageRoot: string,
+  slug: string,
+  living: LivingDesign | null,
+): Promise<Manifest> {
+  return withDesignLock(storageRoot, slug, async () => {
+    const read = await readManifest(storageRoot, slug);
+    if (!read.manifest) throw new Error(read.error);
+    const { living: _old, ...rest } = read.manifest;
+    const next: Manifest = living ? { ...rest, living } : rest;
+    await writeManifest(storageRoot, slug, next);
+    return next;
   });
 }

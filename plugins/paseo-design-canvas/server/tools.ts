@@ -6,16 +6,22 @@ import {
   artboardSchema,
   designKindSchema,
   isOpen,
+  type LivingDesign,
   type Manifest,
   MANIFEST_FILE,
   manifestSchema,
   README_FILE,
+  safeWatchPathSchema,
   slugSchema,
 } from "../shared/design";
 import { formatComment, formatTweaks } from "../shared/prompts";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
 import { TWEAKS_CSS, tweaksListSchema } from "../shared/tweaks";
+import { defaultCommandRunner } from "./github-guard";
+import { scheduleAutoSync, syncWorkspaceDesigns } from "./github-sync";
+import { inspectLivingForWorktree } from "./living";
 import { designDir, resolveStorageLocation } from "./paths";
+import { publishPrDecisionCard } from "./pr-card";
 import * as store from "./store";
 
 function placeholderPage(title: string, artboardTitle: string): string {
@@ -68,9 +74,11 @@ const createInput = z.object({
 export function createDesignTools(options?: {
   now?: () => number;
   getConfig?: () => DesignCanvasConfig;
+  getReadyConfig?: () => Promise<DesignCanvasConfig>;
 }): AgentToolDefinition[] {
   const now = options?.now ?? Date.now;
   const getConfig = options?.getConfig ?? (() => DEFAULT_DESIGN_CANVAS_CONFIG);
+  const getReadyConfig = options?.getReadyConfig ?? (async () => getConfig());
 
   async function resolveForAgent(agent: { cwd: string; workspaceId: string | null }) {
     return resolveStorageLocation({
@@ -98,6 +106,7 @@ export function createDesignTools(options?: {
       }
       const manifest: Manifest = {
         version: 1,
+        designId: store.generateDesignId(),
         title: input.title,
         kind: input.kind,
         ...(input.description ? { description: input.description } : {}),
@@ -132,6 +141,15 @@ export function createDesignTools(options?: {
 
       const files = checked.data.artboards.map((artboard) => `- ${path.join(dir, artboard.file)} (${artboard.title}, ${artboard.width}px wide)`);
       const guidePath = path.join(storage.storageRoot, README_FILE);
+      scheduleAutoSync({
+        storageRoot: storage.storageRoot,
+        workspaceRoot: agent.cwd,
+        workspaceId: agent.workspaceId,
+        slug: input.slug,
+        getConfig,
+        getReadyConfig,
+        reason: "mutation",
+      });
       return text(
         [
           `Created ${dir}/. It shows on the Design canvas now. Replace each placeholder page with the design:`,
@@ -158,15 +176,37 @@ export function createDesignTools(options?: {
           designs: [],
         });
       }
-      const designs = await Promise.all(slugs.map((slug) => store.summarize(storage.storageRoot, slug)));
-      const lines = designs.map((design) =>
-        design.error
-          ? `- ${design.slug}: ${design.error}`
-          : `- ${design.slug}: "${design.title}" (${design.kind}), ${design.artboards} artboards, ${design.openComments} open comments -> ${designDir(storage.storageRoot, design.slug)}`,
+      const designs = await Promise.all(
+        slugs.map(async (slug) => {
+          const [summary, read] = await Promise.all([
+            store.summarize(storage.storageRoot, slug),
+            store.readManifest(storage.storageRoot, slug),
+          ]);
+          const livingReport = read.manifest?.living
+            ? await inspectLivingForWorktree(agent.cwd, slug, read.manifest.living).catch(() => null)
+            : null;
+          return { summary, livingReport };
+        }),
       );
+      const lines = designs.map(({ summary: design, livingReport }) => {
+        if (design.error) return `- ${design.slug}: ${design.error}`;
+        const livingNote =
+          livingReport?.status === "stale"
+            ? ` [LIVING STALE: ${[...livingReport.changedCommittedPaths, ...livingReport.changedDirtyPaths].slice(0, 5).join(", ")}]`
+            : livingReport?.status === "unknown"
+              ? " [LIVING: baseline unknown]"
+              : "";
+        return `- ${design.slug}: "${design.title}" (${design.kind}), ${design.artboards} artboards, ${design.openComments} open comments${livingNote} -> ${designDir(storage.storageRoot, design.slug)}`;
+      });
       return text(`Storage: ${storage.storageRoot}\n${lines.join("\n")}`, {
         storageRoot: storage.storageRoot,
-        designs,
+        designs: designs.map((d) => ({
+          ...d.summary,
+          livingStatus: d.livingReport?.status ?? null,
+          livingChangedPaths: d.livingReport
+            ? [...d.livingReport.changedCommittedPaths, ...d.livingReport.changedDirtyPaths]
+            : [],
+        })),
       });
     },
   });
@@ -192,12 +232,27 @@ export function createDesignTools(options?: {
         : "No open comments.";
       const values = await store.readTweakValues(storage.storageRoot, slug).catch(() => ({}));
       const tweaks = read.manifest.tweaks?.length ? `\n\nTweak values set on the canvas:\n${formatTweaks(read.manifest, values)}` : "";
-      return text(`${header}\n\n${body}${tweaks}`, {
+      const livingReport = read.manifest.living
+        ? await inspectLivingForWorktree(agent.cwd, slug, read.manifest.living).catch(() => null)
+        : null;
+      const livingSection = livingReport
+        ? `\n\nLiving Design status: ${livingReport.status}${
+            livingReport.changedCommittedPaths.length
+              ? `\nChanged since ${livingReport.living.reflectedCommit?.slice(0, 7)}: ${livingReport.changedCommittedPaths.join(", ")}`
+              : ""
+          }${
+            livingReport.changedDirtyPaths.length
+              ? `\nUncommitted watched files: ${livingReport.changedDirtyPaths.join(", ")}`
+              : ""
+          }${livingReport.reason ? `\nNote: ${livingReport.reason}` : ""}`
+        : "";
+      return text(`${header}\n\n${body}${tweaks}${livingSection}`, {
         directory: dir,
         storageRoot: storage.storageRoot,
         manifest: read.manifest,
         comments,
         tweakValues: values,
+        livingStatus: livingReport,
       });
     },
   });
@@ -221,6 +276,17 @@ export function createDesignTools(options?: {
     async execute({ slug, resolutions }, { agent }) {
       const storage = await resolveForAgent(agent);
       const result = await store.resolveComments(storage.storageRoot, slug, resolutions, now());
+      if (result.resolved.length > 0) {
+        scheduleAutoSync({
+          storageRoot: storage.storageRoot,
+          workspaceRoot: agent.cwd,
+          workspaceId: agent.workspaceId,
+          slug,
+          getConfig,
+          getReadyConfig,
+          reason: "mutation",
+        });
+      }
       const parts: string[] = [];
       if (result.resolved.length) parts.push(`Resolved ${result.resolved.map((n) => `#${n}`).join(", ")}.`);
       if (result.unknown.length) parts.push(`No such comments: ${result.unknown.join(", ")}.`);
@@ -238,11 +304,149 @@ export function createDesignTools(options?: {
       const read = await store.readManifest(storage.storageRoot, slug);
       if (!read.manifest) return failure(read.error);
       const { unused } = await store.setTweaks(storage.storageRoot, slug, tweaks);
+      scheduleAutoSync({
+        storageRoot: storage.storageRoot,
+        workspaceRoot: agent.cwd,
+        workspaceId: agent.workspaceId,
+        slug,
+        getConfig,
+        getReadyConfig,
+        reason: "mutation",
+      });
       const lines = [tweaks.length ? `Set ${tweaks.length} tweaks on "${slug}". They show in the canvas's Tweaks panel.` : `Removed the tweaks of "${slug}".`];
       if (unused.length) lines.push(`No page reads ${unused.join(", ")} yet: use var(${unused[0]}) in the CSS, or the control will do nothing.`);
       return text(lines.join("\n"), { unused });
     },
   });
 
-  return [designCreate, designList, designRead, designResolve, designSetTweaks];
+  const designSync = defineAgentTool({
+    name: "design_sync",
+    title: "Sync designs with GitHub",
+    description:
+      "Sync one or all workspace designs with the repository's orphan `design-canvas` branch using safe 3-way content-digest comparison. Public repositories stay local-only unless allowlisted in Design Canvas settings.",
+    input: z.object({
+      slug: slugSchema.optional().describe("Sync one design, or omit to sync all designs in this workspace"),
+      allowPullNew: z.boolean().optional().describe("When true (default), also pull designs stored on GitHub that are not yet on this machine"),
+    }),
+    async execute({ slug, allowPullNew }, { agent }) {
+      const storage = await resolveForAgent(agent);
+      const readyConfig = await getReadyConfig();
+      const res = await syncWorkspaceDesigns({
+        storageRoot: storage.storageRoot,
+        workspaceRoot: agent.cwd,
+        workspaceId: agent.workspaceId,
+        config: readyConfig,
+        getConfig,
+        slug,
+        allowPullNew,
+        now,
+      });
+      if (res.policy !== "allowed_private" && res.policy !== "allowed_public") {
+        return text(`Sync skipped (${res.policy}): ${res.policyReason ?? "not allowed"}`, res);
+      }
+      const summary =
+        res.results.length === 0
+          ? "No designs to sync."
+          : res.results
+              .map((r) => `- ${r.slug}: ${r.action}${r.commit ? ` (${r.commit.slice(0, 7)})` : ""}${r.error ? ` — ${r.error}` : ""}`)
+              .join("\n");
+      return text(`GitHub sync (${res.repositoryId}):\n${summary}`, res);
+    },
+  });
+
+  const designPublishPr = defineAgentTool({
+    name: "design_publish_pr",
+    title: "Publish design decision card to PR",
+    description:
+      "Capture an immutable design snapshot, render 1x PNG previews, push both atomically to the `design-canvas` branch, and upsert the single PR Decision Card comment on the current pull request.",
+    input: z.object({
+      slug: slugSchema,
+      prNumber: z.number().int().min(1).optional().describe("Optional PR number; defaults to the current branch's PR"),
+    }),
+    async execute({ slug, prNumber }, { agent }) {
+      const storage = await resolveForAgent(agent);
+      try {
+        const readyConfig = await getReadyConfig();
+        const res = await publishPrDecisionCard({
+          storageRoot: storage.storageRoot,
+          workspaceRoot: agent.cwd,
+          workspaceId: agent.workspaceId,
+          config: readyConfig,
+          getConfig,
+          slug,
+          prNumber,
+          now,
+        });
+        const lines = [
+          `Published "${slug}" to PR #${res.prNumber} on ${res.repositoryId} (commit ${res.commit.slice(0, 7)}).`,
+          `PNGs: ${res.renderedArtboards} rendered, ${res.reusedArtboards} reused.`,
+          ...(res.commentUrl ? [`Comment: ${res.commentUrl}`] : []),
+          ...res.warnings.map((w) => `Warning: ${w}`),
+        ];
+        return text(lines.join("\n"), res);
+      } catch (error) {
+        return failure(error instanceof Error ? error.message : String(error));
+      }
+    },
+  });
+
+  const designSetLiving = defineAgentTool({
+    name: "design_set_living",
+    title: "Configure Living Design watch paths",
+    description:
+      "Enable, update, or disable Living Design tracking on a design. Pass repo-relative `watchPaths` (files, directories, or globs). Set `markReflected: true` ONLY after verifying or updating the design to match current HEAD; otherwise `reflectedCommit` stays null (unknown) until reflected. Pass an empty `watchPaths` array to disable Living tracking.",
+    input: z.object({
+      slug: slugSchema,
+      watchPaths: z.array(safeWatchPathSchema).max(32).describe("Repo-relative files, directories, or globs to watch; empty array disables Living tracking"),
+      sourceRef: z.string().min(1).max(120).optional().describe("Optional branch name (defaults to repository default branch)"),
+      markReflected: z.boolean().optional().describe("Set true after updating the design to reflect current HEAD"),
+    }),
+    async execute({ slug, watchPaths, sourceRef, markReflected }, { agent }) {
+      const storage = await resolveForAgent(agent);
+      const read = await store.readManifest(storage.storageRoot, slug);
+      if (!read.manifest) return failure(read.error);
+      if (watchPaths.length === 0) {
+        const updated = await store.setLivingDesign(storage.storageRoot, slug, null);
+        return text(`Disabled Living Design tracking on "${slug}".`, { manifest: updated });
+      }
+      let reflectedCommit: string | null = read.manifest.living?.reflectedCommit ?? null;
+      if (markReflected) {
+        const head = await defaultCommandRunner.run("git", ["-C", agent.cwd, "rev-parse", "--verify", "HEAD"]);
+        if (head.exitCode !== 0 || !head.stdout.trim()) {
+          return failure("Cannot mark design reflected: workspace has no Git HEAD commit.");
+        }
+        reflectedCommit = head.stdout.trim();
+      }
+      const living: LivingDesign = {
+        watchPaths,
+        ...(sourceRef ? { sourceRef } : read.manifest.living?.sourceRef ? { sourceRef: read.manifest.living.sourceRef } : {}),
+        reflectedCommit,
+      };
+      const updated = await store.setLivingDesign(storage.storageRoot, slug, living);
+      scheduleAutoSync({
+        storageRoot: storage.storageRoot,
+        workspaceRoot: agent.cwd,
+        workspaceId: agent.workspaceId,
+        slug,
+        getConfig,
+        getReadyConfig,
+        reason: "mutation",
+      });
+      return text(
+        `Updated Living Design on "${slug}": watching ${watchPaths.join(", ")} (reflectedCommit=${reflectedCommit ? reflectedCommit.slice(0, 7) : "unknown"}).`,
+        { manifest: updated },
+      );
+    },
+  });
+
+  return [
+    designCreate,
+    designList,
+    designRead,
+    designResolve,
+    designSetTweaks,
+    designSync,
+    designPublishPr,
+    designSetLiving,
+  ];
 }
