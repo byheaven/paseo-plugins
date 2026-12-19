@@ -50,7 +50,12 @@ import {
   scheduleAutoSync,
   syncWorkspaceDesigns,
 } from "./github-sync";
-import { checkLivingDesigns, discardLivingCandidate, installLivingCandidate } from "./living";
+import {
+  checkLivingDesigns,
+  discardLivingCandidate,
+  installLivingCandidate,
+  isLivingCandidateReady,
+} from "./living";
 import { listExternalStorageEntries, type ResolvedStorage, resolveStorageLocation } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
 import * as store from "./store";
@@ -516,32 +521,34 @@ export function registerHandlers(
 
     const canvas = await store.readCanvasFileStrict(storage.storageRoot).catch(() => null);
     const slugs = input.slug ? [input.slug] : await store.listSlugs(storage.storageRoot).catch(() => []);
-    const designs: DesignSyncItem[] = slugs.map((slug) => {
-      const sync = canvas?.syncState?.[slug];
-      const living = canvas?.livingState?.[slug];
-      const conflicted = hasUnresolvedConflict(sync);
-      const defaultStatus = conflicted
-        ? "conflict"
-        : policy.policy === "blocked_public"
-          ? "public_blocked"
-          : (sync?.lastStatus ?? "local_only");
-      return {
-        slug,
-        status: defaultStatus,
-        baseCommit: sync?.baseCommit ?? null,
-        lastSuccessfulSyncAt: sync?.lastSuccessfulSyncAt ?? null,
-        lastError: sync?.lastError ?? null,
-        unresolvedConflict: conflicted,
-        conflictReason: sync?.conflictReason ?? null,
-        conflictLocalDigest: sync?.conflictLocalDigest ?? null,
-        conflictRemoteCommit: sync?.conflictRemoteCommit ?? null,
-        conflictRemoteDigest: sync?.conflictRemoteDigest ?? null,
-        livingStatus: living?.status ?? null,
-        livingChangedPaths: living?.changedPaths ?? [],
-        livingCandidateReady: Boolean(living?.candidateDir),
-        livingLastError: living?.lastError ?? null,
-      };
-    });
+    const designs: DesignSyncItem[] = await Promise.all(
+      slugs.map(async (slug) => {
+        const sync = canvas?.syncState?.[slug];
+        const living = canvas?.livingState?.[slug];
+        const conflicted = hasUnresolvedConflict(sync);
+        const defaultStatus = conflicted
+          ? "conflict"
+          : policy.policy === "blocked_public"
+            ? "public_blocked"
+            : (sync?.lastStatus ?? "local_only");
+        return {
+          slug,
+          status: defaultStatus,
+          baseCommit: sync?.baseCommit ?? null,
+          lastSuccessfulSyncAt: sync?.lastSuccessfulSyncAt ?? null,
+          lastError: sync?.lastError ?? null,
+          unresolvedConflict: conflicted,
+          conflictReason: sync?.conflictReason ?? null,
+          conflictLocalDigest: sync?.conflictLocalDigest ?? null,
+          conflictRemoteCommit: sync?.conflictRemoteCommit ?? null,
+          conflictRemoteDigest: sync?.conflictRemoteDigest ?? null,
+          livingStatus: living?.status ?? null,
+          livingChangedPaths: living?.changedPaths ?? [],
+          livingCandidateReady: await isLivingCandidateReady(living),
+          livingLastError: living?.lastError ?? null,
+        };
+      }),
+    );
 
     return {
       repositoryId: repo?.nameWithOwner ?? null,

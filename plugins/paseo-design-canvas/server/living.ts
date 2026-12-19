@@ -32,11 +32,26 @@ import {
 import type { PaseoApi } from "./workspace";
 
 export const CANDIDATE_READY_MARKER = ".candidate-ready.json";
+const CANDIDATE_READY_MARKER_MAX_BYTES = 8 * 1024;
+const COMMIT_SHA_RE = /^[a-f0-9]{7,40}$/;
 const MAX_ATTEMPTS_PER_TARGET = 2;
 const MAX_ACTIVE_PER_REPO = 1;
 const STALE_RUNNING_MS = 15 * 60_000;
 const MAX_PERSISTED_PATHS = 64;
 const MAX_PERSISTED_ERROR = 500;
+
+export const APPLYABLE_CANDIDATE_STATUSES: ReadonlySet<LivingRuntimeStatus> = new Set([
+  "candidate_ready",
+  "blocked_by_open_comments",
+  "blocked_by_local_changes",
+  "blocked_by_conflict",
+  "blocked_by_unreadable_state",
+]);
+
+export interface CandidateReadyMarker {
+  targetCommit: string;
+  completedAt?: number;
+}
 
 const livingLocks = new Map<string, Promise<unknown>>();
 
@@ -471,22 +486,47 @@ async function safeRemoveCandidateDir(candidateDir: string, paseoHome = resolveP
   }
 }
 
-async function readCandidateDirectoryFiles(
-  candidateDir: string,
-  options?: { requireReadyMarker?: boolean },
-): Promise<Map<string, Buffer> | null> {
+/** Reads and validates `.candidate-ready.json` strictly (non-symlink regular file with valid `targetCommit`). */
+export async function readCandidateReadyMarker(candidateDir: string): Promise<CandidateReadyMarker | null> {
   try {
-    const info = await lstat(candidateDir);
-    if (info.isSymbolicLink() || !info.isDirectory()) return null;
+    const dirInfo = await lstat(candidateDir);
+    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return null;
+    const markerPath = path.join(candidateDir, CANDIDATE_READY_MARKER);
+    const markerInfo = await lstat(markerPath);
+    if (markerInfo.isSymbolicLink() || !markerInfo.isFile() || markerInfo.size > CANDIDATE_READY_MARKER_MAX_BYTES) {
+      return null;
+    }
+    const raw = await readFile(markerPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.targetCommit !== "string" || !COMMIT_SHA_RE.test(record.targetCommit)) return null;
+    if (record.completedAt !== undefined && (typeof record.completedAt !== "number" || !Number.isFinite(record.completedAt))) {
+      return null;
+    }
+    return {
+      targetCommit: record.targetCommit,
+      ...(record.completedAt !== undefined ? { completedAt: record.completedAt } : {}),
+    };
   } catch {
     return null;
   }
+}
 
-  if (options?.requireReadyMarker) {
-    const markerPath = path.join(candidateDir, CANDIDATE_READY_MARKER);
-    const markerInfo = await lstat(markerPath).catch(() => null);
-    if (!markerInfo || markerInfo.isSymbolicLink() || !markerInfo.isFile()) return null;
-  }
+/** Single source of truth for whether a persisted Living candidate is complete, bound to its targetCommit, and applyable. */
+export async function isLivingCandidateReady(state: LivingRuntimeState | null | undefined): Promise<boolean> {
+  if (!state?.candidateDir || !state.targetCommit) return false;
+  if (!APPLYABLE_CANDIDATE_STATUSES.has(state.status)) return false;
+  const marker = await readCandidateReadyMarker(state.candidateDir);
+  return Boolean(marker && marker.targetCommit === state.targetCommit);
+}
+
+async function readCandidateDirectoryFiles(
+  candidateDir: string,
+  options: { expectedTargetCommit: string },
+): Promise<Map<string, Buffer> | null> {
+  const marker = await readCandidateReadyMarker(candidateDir);
+  if (!marker || marker.targetCommit !== options.expectedTargetCommit) return null;
 
   const out = new Map<string, Buffer>();
   let totalBytes = 0;
@@ -562,7 +602,7 @@ export async function installLivingCandidate(input: {
   candidateDir?: string | null;
   targetCommit?: string | null;
   expectedStartDigest?: string | null;
-  /** When true, requires `.candidate-ready.json` inside candidateDir (used for background catch-ups). */
+  /** Deprecated: `.candidate-ready.json` with matching `targetCommit` is always required on every apply path. */
   requireReadyMarker?: boolean;
   /** Allows explicit user confirmation to override `blocked_by_local_changes`; NEVER bypasses open/corrupt comments. */
   force?: boolean;
@@ -580,18 +620,54 @@ export async function installLivingCandidate(input: {
     const canvas = await store.readCanvasFileStrict(input.storageRoot).catch(() => null);
     const existingState = canvas?.livingState?.[input.slug];
     const candidateDir = input.candidateDir ?? existingState?.candidateDir ?? null;
-    const targetCommit = input.targetCommit ?? existingState?.targetCommit ?? null;
+    const stateTargetCommit = existingState?.targetCommit ?? null;
+    const targetCommit = input.targetCommit ?? stateTargetCommit;
     const expectedStartDigest =
       input.expectedStartDigest !== undefined ? input.expectedStartDigest : (existingState?.startDigest ?? null);
 
     if (!candidateDir) {
-      return { status: "failed", appliedCommit: null, reason: "No staged candidate directory found." };
+      return {
+        status: existingState?.status ?? "failed",
+        appliedCommit: null,
+        reason: "No staged candidate directory found.",
+      };
+    }
+
+    if (!targetCommit || !COMMIT_SHA_RE.test(targetCommit)) {
+      return {
+        status: existingState?.status ?? "failed",
+        appliedCommit: null,
+        reason: "Candidate target commit is missing or invalid.",
+      };
+    }
+
+    const usingStateCandidate = Boolean(
+      existingState?.candidateDir && (!input.candidateDir || input.candidateDir === existingState.candidateDir),
+    );
+    if (usingStateCandidate && input.targetCommit && stateTargetCommit && input.targetCommit !== stateTargetCommit) {
+      return {
+        status: existingState?.status ?? "failed",
+        appliedCommit: null,
+        reason: `Candidate target commit (${input.targetCommit.slice(0, 7)}) does not match staged state (${stateTargetCommit.slice(0, 7)}).`,
+      };
+    }
+
+    // Require a valid ready marker bound to targetCommit before reading or mutating any state/files.
+    const marker = await readCandidateReadyMarker(candidateDir);
+    if (!marker || marker.targetCommit !== targetCommit) {
+      return {
+        status: existingState?.status ?? "failed",
+        appliedCommit: null,
+        reason: !marker
+          ? "Candidate is not ready yet (missing or invalid ready marker)."
+          : `Candidate ready marker (${marker.targetCommit.slice(0, 7)}) does not match expected target (${targetCommit.slice(0, 7)}).`,
+      };
     }
 
     let candidateFiles: Map<string, Buffer> | null = null;
     try {
       candidateFiles = await readCandidateDirectoryFiles(candidateDir, {
-        requireReadyMarker: Boolean(input.requireReadyMarker),
+        expectedTargetCommit: marker.targetCommit,
       });
     } catch (error) {
       const msg = describe(error);
@@ -726,7 +802,7 @@ export async function installLivingCandidate(input: {
         ? {
             living: {
               ...preservedLiving,
-              reflectedCommit: targetCommit ?? preservedLiving.reflectedCommit,
+              reflectedCommit: marker.targetCommit,
             },
           }
         : {}),
@@ -891,14 +967,18 @@ export async function checkLivingDesigns(
         }
       }
 
-      // If a previous background refresh wrote a ready marker + complete candidate (and agent isn't still writing), settle it.
+      // If a previous background refresh wrote a ready marker + complete candidate for the CURRENT origin target (and agent isn't still writing), settle it.
+      const candidateMatchesOrigin = Boolean(
+        prevState?.targetCommit && originTargetSha && prevState.targetCommit === originTargetSha,
+      );
       if (
         !bgAgentRunning &&
         prevState?.candidateDir &&
+        candidateMatchesOrigin &&
         (prevState.status === "running" || prevState.status === "candidate_ready")
       ) {
         const candidateFiles = await readCandidateDirectoryFiles(prevState.candidateDir, {
-          requireReadyMarker: true,
+          expectedTargetCommit: prevState.targetCommit!,
         }).catch(() => null);
         if (candidateFiles) {
           if (!input.config.livingCatchupEnabled) {
@@ -946,7 +1026,7 @@ export async function checkLivingDesigns(
             targetCommit: prevState.targetCommit ?? originTargetSha,
             changedPaths: prevState.changedPaths ?? [],
             dirtyPaths: [],
-            candidateReady: settled.status !== "applied" && settled.status !== "failed" && settled.status !== "superseded",
+            candidateReady: APPLYABLE_CANDIDATE_STATUSES.has(settled.status),
             error: settled.reason,
           });
           continue;
@@ -1014,13 +1094,10 @@ export async function checkLivingDesigns(
       // Preserve parked blocked/ready candidate awaiting explicit user review on the same targetCommit.
       if (
         prevState?.candidateDir &&
-        prevState.targetCommit === originTargetSha &&
-        (prevState.status === "candidate_ready" ||
-          prevState.status === "blocked_by_open_comments" ||
-          prevState.status === "blocked_by_local_changes" ||
-          prevState.status === "blocked_by_conflict" ||
-          prevState.status === "blocked_by_unreadable_state")
+        candidateMatchesOrigin &&
+        APPLYABLE_CANDIDATE_STATUSES.has(prevState.status)
       ) {
+        const ready = await isLivingCandidateReady(prevState);
         items.push({
           slug,
           status: prevState.status,
@@ -1028,7 +1105,7 @@ export async function checkLivingDesigns(
           targetCommit: originTargetSha,
           changedPaths: originChangedPaths,
           dirtyPaths: worktreeReport.changedDirtyPaths,
-          candidateReady: true,
+          candidateReady: ready,
           error: prevState.lastError ?? null,
         });
         continue;
@@ -1196,21 +1273,32 @@ export async function checkLivingDesigns(
           }
         }
       } else if (reportedStatus === "stale" || reportedStatus === "fresh" || reportedStatus === "unknown") {
+        // Never keep an older candidateDir attached when targetCommit changes or status becomes non-applyable.
+        const supersededOldCandidate = Boolean(
+          prevState?.candidateDir && originTargetSha && prevState.targetCommit && prevState.targetCommit !== originTargetSha,
+        );
+        const nextStatus: LivingRuntimeStatus = supersededOldCandidate ? "superseded" : reportedStatus;
+        const nextTarget = supersededOldCandidate ? originTargetSha : reportedTarget;
+        const nextError = supersededOldCandidate
+          ? `Candidate for ${prevState!.targetCommit!.slice(0, 7)} was superseded by ${originTargetSha!.slice(0, 7)}.`
+          : reportedError;
+        reportedStatus = nextStatus;
+        reportedError = nextError;
         await persistLivingState(
           input.storageRoot,
           slug,
           {
-            status: reportedStatus,
+            status: nextStatus,
             designId: read.manifest.designId ?? null,
             runId: null,
-            targetCommit: reportedTarget,
-            startDigest: prevState?.startDigest ?? null,
-            candidateDir: prevState?.candidateDir ?? null,
+            targetCommit: nextTarget,
+            startDigest: null,
+            candidateDir: null,
             changedPaths: combinedChanged,
             lastCheckedAt: now(),
-            lastError: reportedError,
-            attempts: prevState?.targetCommit === reportedTarget ? (prevState.attempts ?? 0) : 0,
-            backgroundAgentId: prevState?.backgroundAgentId ?? null,
+            lastError: nextError,
+            attempts: supersededOldCandidate ? 0 : prevState?.targetCommit === nextTarget ? (prevState.attempts ?? 0) : 0,
+            backgroundAgentId: null,
             updatedAt: now(),
           },
           meta,
@@ -1224,7 +1312,7 @@ export async function checkLivingDesigns(
         targetCommit: reportedTarget,
         changedPaths: combinedChanged,
         dirtyPaths: worktreeReport.changedDirtyPaths,
-        candidateReady: Boolean(prevState?.candidateDir && prevState.targetCommit === originTargetSha),
+        candidateReady: false,
         error: reportedError,
       });
     }
