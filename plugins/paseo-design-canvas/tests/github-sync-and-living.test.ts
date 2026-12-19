@@ -2128,7 +2128,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect((await store.readManifest(storage, "checkout")).manifest?.living?.reflectedCommit).toBe(initialCommit);
   });
 
-  test("T7 (B5 & NB2): temporarily missing origin preserves valid candidate_ready, while missing marker on known target recovers", async () => {
+  test("T7 (B5 & NB2): absent origin tracking ref preserves valid candidate_ready, while missing marker on known target recovers", async () => {
     const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
     const storage = path.join(worktreeA, "design");
     const paseoHome = path.join(tempRoot, "t7-home");
@@ -2138,18 +2138,18 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       livingCatchupEnabled: false,
     };
 
+    // Use a local branch with no remote tracking ref yet so refs/remotes/origin/untracked-feature is initially absent.
+    await runGit(worktreeA, ["checkout", "-b", "untracked-feature"]);
     await createSampleDesign(storage, "checkout", {
       title: "Checkout",
       htmlBody: "Original Live A",
-      living: { watchPaths: ["src/ui/"], reflectedCommit: initialCommit },
+      living: { watchPaths: ["src/ui/"], sourceRef: "untracked-feature", reflectedCommit: initialCommit },
     });
 
     await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'B';\n", "utf8");
     await runGit(worktreeA, ["add", "."]);
     await runGit(worktreeA, ["commit", "-m", "commit B"]);
-    await runGit(worktreeA, ["push", "origin", "main"]);
     const commitB = await runGit(worktreeA, ["rev-parse", "HEAD"]);
-    const originUrl = await runGit(worktreeA, ["remote", "get-url", "origin"]);
 
     const startSnap = await captureDesignSnapshot(storage, "checkout");
     const candidateDirB = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runb5");
@@ -2189,8 +2189,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       },
     }));
 
-    // Temporarily remove origin remote so originTargetSha resolves to null
-    await runGit(worktreeA, ["remote", "remove", "origin"]);
+    // Origin tracking ref is absent (originTargetSha === null): parked candidate_ready must be preserved untouched.
     const checkedOffline = await checkLivingDesigns({
       storageRoot: storage,
       workspaceRoot: worktreeA,
@@ -2203,9 +2202,8 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const afterOfflineCanvas = await store.readCanvasFileStrict(storage);
     expect(afterOfflineCanvas.livingState?.checkout?.candidateDir).toBe(candidateDirB);
 
-    // Restore origin remote: candidate remains intact and applyable!
-    await runGit(worktreeA, ["remote", "add", "origin", originUrl]);
-    await runGit(worktreeA, ["fetch", "origin"]);
+    // Push branch so refs/remotes/origin/untracked-feature now resolves to commitB: candidate remains intact and applyable!
+    await runGit(worktreeA, ["push", "origin", "untracked-feature"]);
     const rpc = createRpcHarness(worktreeA, cfgNoAuto);
     const statusRestored = await rpc.call<{ designs: Array<{ livingCandidateReady: boolean }> }>(getSyncStatus, {
       workspaceId: rpc.workspaceId,
@@ -2313,5 +2311,165 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect(res.appliedCommit).toBeNull();
     expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
     expect((await store.readManifest(storage, "checkout")).manifest?.living?.reflectedCommit).toBe(initialCommit);
+  });
+
+  test("T9 (B1-B5 hardening): unconfirmed agent exit, null origin in lock, trailing-slash candidateDir, and incomplete manual apply never mutate live design or state", async () => {
+    const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
+    const storage = path.join(worktreeA, "design");
+    const paseoHome = path.join(tempRoot, "t9-home");
+    const cfgAuto: DesignCanvasConfig = {
+      ...DEFAULT_DESIGN_CANVAS_CONFIG,
+      storageMode: "workspace",
+      livingCatchupEnabled: true,
+    };
+
+    await createSampleDesign(storage, "checkout", {
+      title: "Checkout",
+      htmlBody: "Original Live A",
+      living: { watchPaths: ["src/ui/"], reflectedCommit: initialCommit },
+    });
+
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'B';\n", "utf8");
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "commit B"]);
+    await runGit(worktreeA, ["push", "origin", "main"]);
+    const commitB = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+
+    const startSnap = await captureDesignSnapshot(storage, "checkout");
+    const candidateDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runb9");
+    await writeFile(
+      path.join(candidateDir, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDir, "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Candidate B</main></body></html>\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDir, CANDIDATE_READY_MARKER),
+      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      "utf8",
+    );
+
+    // B3: running candidate whose agent refresh throws MUST NOT auto-install.
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          status: "running",
+          designId: "dc-checkout",
+          runId: "runb9",
+          targetCommit: commitB,
+          startDigest: startSnap.contentDigest,
+          candidateDir,
+          changedPaths: ["src/ui/Button.tsx"],
+          lastCheckedAt: 1000,
+          lastError: null,
+          attempts: 1,
+          backgroundAgentId: "bg-err",
+          updatedAt: Date.now(),
+        },
+      },
+    }));
+    const failingRefreshPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            throw new Error("daemon temporarily unreachable");
+          },
+        }),
+      },
+    } as never;
+    const checkedErr = await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: cfgAuto,
+      triggerCatchup: false,
+      paseo: failingRefreshPaseo,
+      paseoHome,
+    });
+    expect(checkedErr.items[0]?.status).toBe("running");
+    expect(checkedErr.items[0]?.candidateReady).toBe(false);
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
+
+    // B4: explicit candidateDir with trailing slash MUST NOT bypass running status.
+    const bypassAttempt = await installLivingCandidate({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      candidateDir: `${candidateDir}/`,
+      targetCommit: commitB,
+      expectedStartDigest: startSnap.contentDigest,
+      paseoHome,
+    });
+    expect(bypassAttempt.appliedCommit).toBeNull();
+    expect(bypassAttempt.status).toBe("running");
+
+    // B2: null origin inside auto-install lock keeps candidate parked without applying.
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          ...c.livingState!.checkout!,
+          status: "candidate_ready",
+          backgroundAgentId: null,
+        },
+      },
+    }));
+    const nullOriginRes = await installLivingCandidate({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      candidateDir,
+      targetCommit: commitB,
+      expectedStartDigest: startSnap.contentDigest,
+      allowRunningState: true,
+      verifyCurrentOriginSha: async () => null,
+      paseoHome,
+    });
+    expect(nullOriginRes.appliedCommit).toBeNull();
+    expect(nullOriginRes.status).toBe("candidate_ready");
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
+
+    // B5: incomplete candidate (missing declared artboard HTML) is NOT advertised ready and manual apply refuses with zero state mutation.
+    const incompleteDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runinc");
+    await writeFile(
+      path.join(incompleteDir, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(incompleteDir, CANDIDATE_READY_MARKER),
+      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      "utf8",
+    );
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          ...c.livingState!.checkout!,
+          status: "candidate_ready",
+          candidateDir: incompleteDir,
+        },
+      },
+    }));
+    const rpc = createRpcHarness(worktreeA, cfgAuto);
+    const incStatus = await rpc.call<{ designs: Array<{ livingCandidateReady: boolean }> }>(getSyncStatus, {
+      workspaceId: rpc.workspaceId,
+      slug: "checkout",
+    });
+    expect(incStatus.designs[0]?.livingCandidateReady).toBe(false);
+
+    const manualInc = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
+      workspaceId: rpc.workspaceId,
+      slug: "checkout",
+      action: "apply",
+      force: false,
+    });
+    expect(manualInc.appliedCommit).toBeNull();
+    expect(manualInc.status).toBe("candidate_ready");
+    expect((await store.readCanvasFileStrict(storage)).livingState?.checkout?.status).toBe("candidate_ready");
   });
 });

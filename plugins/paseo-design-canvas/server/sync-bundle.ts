@@ -433,6 +433,8 @@ export interface InstallBundleOptions {
   expectedExistingDigest?: string | null;
   /** When true, overwrites differing shared dependencies instead of throwing SharedDependencyConflictError. */
   allowOverwriteShared?: boolean;
+  /** Optional final precondition check invoked inside the exclusive design lock right before swapping live targetDir. */
+  beforeSwap?: () => Promise<void>;
   meta?: store.CanvasMetaUpdate;
 }
 
@@ -455,7 +457,12 @@ export async function installBundleAtomically(
   options?: InstallBundleOptions | store.CanvasMetaUpdate,
 ): Promise<InstallBundleResult> {
   const opts: InstallBundleOptions =
-    options && ("mode" in options || "expectedExistingDigest" in options || "allowOverwriteShared" in options || "meta" in options)
+    options &&
+    ("mode" in options ||
+      "expectedExistingDigest" in options ||
+      "allowOverwriteShared" in options ||
+      "beforeSwap" in options ||
+      "meta" in options)
       ? (options as InstallBundleOptions)
       : { meta: options as store.CanvasMetaUpdate | undefined };
 
@@ -576,6 +583,10 @@ export async function installBundleAtomically(
         await rename(item.dest, item.backupPath);
         backedUpShared.push({ dest: item.dest, backupPath: item.backupPath });
         await writeFile(item.dest, item.data, { flag: "wx" });
+      }
+
+      if (opts.beforeSwap) {
+        await opts.beforeSwap();
       }
 
       if (hadExisting) {

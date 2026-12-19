@@ -544,7 +544,7 @@ export function registerHandlers(
           conflictRemoteDigest: sync?.conflictRemoteDigest ?? null,
           livingStatus: living?.status ?? null,
           livingChangedPaths: living?.changedPaths ?? [],
-          livingCandidateReady: await isLivingCandidateReady(living),
+          livingCandidateReady: await isLivingCandidateReady(living, slug),
           livingLastError: living?.lastError ?? null,
         };
       }),
