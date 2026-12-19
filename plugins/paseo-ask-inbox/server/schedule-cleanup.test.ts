@@ -1154,3 +1154,67 @@ test("schedule cleanup never claims a resident bot's chat, whichever plugin runs
   assert.equal(scheduled({ labels: { "paseo-bots.bot": "r" } }), null);
   assert.equal(scheduled({ metadata: { "bot-identity.id": "acme:42" } }), null);
 });
+
+test("external helper labels on another workspace session never bypass workspace archive protection", async () => {
+  for (const helperMarkers of [
+    { labels: { "paseo-bots.helper": "auto-rename", "paseo.open-agent-tab.cid_desktop": "true" } },
+    { labels: { "bot-identity.id": "acme:1", "bot-identity.role": "helper", "paseo.open-agent-tab.cid_desktop": "true" } },
+  ]) {
+    const noReplyRun = makeAgent({
+      id: "sched-noop",
+      workspaceId: "wks_shared_bot",
+      createdAt: "2026-12-08T01:30:00.000Z",
+    });
+    const paPrimaryBot = makeAgent({
+      id: "pa-primary",
+      workspaceId: "wks_shared_bot",
+      createdAt: "2026-12-07T01:00:00.000Z",
+      metadata: { "personal-assistants.bot-id": "primary" },
+      labels: helperMarkers.labels,
+    });
+    const hNoop = createHarness({
+      agents: [noReplyRun, paPrimaryBot],
+      timelines: {
+        "sched-noop": { entries: makeTurnTimeline({ turnId: "t1", reply: "NO_REPLY" }) },
+        "pa-primary": { entries: makeTurnTimeline({ turnId: "tb", reply: "Primary bot chat" }) },
+      },
+    });
+    const noopRes = await hNoop.coordinator.onTurnCompleted(noReplyRun as never, "t1", hNoop.paseo);
+    assert.equal(noopRes.action, "archived_no_reply");
+    assert.deepEqual(noopRes.archivedWorkspaces, []);
+    assert.deepEqual(noopRes.archivedAgents, ["sched-noop"]);
+    assert.equal(hNoop.workspaceMap.get("wks_shared_bot")?.archivedAt, null);
+    assert.equal(hNoop.agentMap.get("pa-primary")?.archivedAt, null);
+
+    const oldReport = makeAgent({
+      id: "sched-old",
+      workspaceId: "wks_superseded_bot",
+      createdAt: "2026-12-08T01:30:00.000Z",
+    });
+    const paInOld = makeAgent({
+      id: "pa-in-old",
+      workspaceId: "wks_superseded_bot",
+      createdAt: "2026-12-07T01:00:00.000Z",
+      metadata: { "personal-assistants.bot-id": "primary" },
+      labels: helperMarkers.labels,
+    });
+    const newReport = makeAgent({
+      id: "sched-new",
+      workspaceId: "wks_new_report",
+      createdAt: "2026-12-09T01:30:00.000Z",
+    });
+    const hSup = createHarness({
+      agents: [oldReport, paInOld, newReport],
+      timelines: {
+        "sched-old": { entries: makeTurnTimeline({ turnId: "to", reply: SUBSTANTIVE_REPORT }) },
+        "pa-in-old": { entries: makeTurnTimeline({ turnId: "tp", reply: "Primary bot chat" }) },
+        "sched-new": { entries: makeTurnTimeline({ turnId: "tn", reply: NEXT_SUBSTANTIVE_REPORT }) },
+      },
+    });
+    const supRes = await hSup.coordinator.onTurnCompleted(newReport as never, "tn", hSup.paseo);
+    assert.equal(supRes.action, "noop");
+    assert.deepEqual(supRes.archivedWorkspaces, []);
+    assert.equal(hSup.workspaceMap.get("wks_superseded_bot")?.archivedAt, null);
+    assert.equal(hSup.agentMap.get("pa-in-old")?.archivedAt, null);
+  }
+});

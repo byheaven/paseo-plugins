@@ -56,7 +56,7 @@ paseo --host <host:port> plugin update --all --yes
 
 ## Development
 
-Each plugin is self-contained with zero non-host runtime dependencies (`@getpaseo/plugin`, `react`, `react-native`, `@tanstack/react-query`, and `zod` are provided by Paseo) and includes its own typecheck and unit test suite.
+Each plugin is self-contained and includes its own typecheck and unit test suite. `paseo-ask-inbox` and `paseo-idle-compact` have zero non-host runtime dependencies (`@getpaseo/plugin`, `react`, `react-native`, `@tanstack/react-query`, and `zod` are provided by Paseo); `paseo-smart-router` also depends on `@getpaseo/client`, installed from its bundled `npm-shrinkwrap.json` via `paseo-plugin.json`'s `build` step.
 
 ```sh
 # Unified Inbox

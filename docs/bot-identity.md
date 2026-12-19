@@ -70,15 +70,15 @@ Anyone who can edit an agent on your host can set these keys. Don't put names, e
 
 Unified Inbox and Smart Router use the first match:
 
-1. The task's parent, if it is a resident bot chat.
-2. For `paseo-bots`, the chat the task is set to report to.
+1. The task's parent on its owning host `(serverId, agentId)`, if it is a live resident bot chat.
+2. For `paseo-bots`, the chat the task (or its delegated worktree workspace, for tasks created after the marker) is set to report to, provided that chat belongs to an active, non-archived `paseo-bots` bot.
 3. The bot named by the **bot match** of your grouping or handoff rule. A `personal-assistants` bot whose name equals the repository also counts here when no rule names a bot.
-4. The `personal-assistants` primary bot, or otherwise the one chat marked `bot-identity.primary`.
+4. The `personal-assistants` primary bot, or otherwise the single live chat marked `bot-identity.primary` across all online hosts.
 5. Any other `personal-assistants` bot.
 
-If two chats are marked primary, or a rule matches two different bots from other sources, none of them is chosen.
+Closed sessions without a resumable persistence handle are skipped, and a task can never hand off to itself. If two chats are marked primary across hosts, or a rule matches two different bots from other sources, none of them is chosen.
 
 ## Known limits
 
-- `paseo-bots` does not mark a main chat. To choose one, add `bot-identity.id` and `bot-identity.primary` to it.
+- `paseo-bots` does not mark a main chat. To choose one, add `bot-identity.primary=true` to it (with or without `bot-identity.id`); its workspace name and inbox grouping stay intact.
 - A chat you open by hand in a `paseo-bots` workspace has no label, so it counts as a task.

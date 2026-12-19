@@ -11,6 +11,7 @@
   },
   "type": "module",
   "files": [
+    "npm-shrinkwrap.json",
     "paseo-plugin.json",
     "OVERVIEW.md",
     "assets/",

@@ -2416,3 +2416,117 @@ test("structured card submission does not settle or backfill coexisting report, 
   assert.equal(recorded[0]?.action, "annotated");
   assert.equal(recorded[0]?.responseText, "Noted, please include latency tomorrow.");
 });
+
+test("card history preserves paseo-bots workspace name and keeps long custom bot group keys distinct", async () => {
+  const { normalizeHistoryLedgerRecord } = await import("../shared/history");
+  const recorded: HistoryLedgerRecord[] = [];
+  const callbacks = { onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record) };
+
+  const pbAgent: StubAgent = {
+    id: "pb-topic",
+    workspaceId: "wks-pb",
+    title: "Topic",
+    cwd: "/bots/researcher",
+    provider: "mock",
+    status: "idle",
+    archivedAt: null,
+    labels: { "paseo-bots.bot": "r-1" },
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-pb-1",
+          createdAt: "2026-12-19T00:00:00.000Z",
+          questions: [
+            {
+              id: "q-1",
+              number: 1,
+              title: "继续？",
+              multiSelect: false,
+              allowCustom: true,
+              options: [{ letter: "A", label: "继续", recommended: true }],
+            },
+          ],
+          status: "pending",
+        },
+      ],
+    },
+    entries: [],
+  };
+  const baseHarness = createHarness([pbAgent]);
+  const paseoWithProject = {
+    ...baseHarness.paseo,
+    agents: {
+      ...baseHarness.paseo.agents,
+      ref: (id: string) => {
+        const inner = baseHarness.paseo.agents.ref(id);
+        return {
+          ...inner,
+          refresh: async () => {
+            const res = await inner.refresh();
+            return res ? { ...res, project: { workspaceName: "Researcher", projectName: "Bots" } } : null;
+          },
+        };
+      },
+    },
+  };
+
+  const res = await actOnAskCard(
+    { action: "answer", agentId: pbAgent.id, cardId: "card-pb-1", answerText: "A. 继续" },
+    paseoWithProject as never,
+    callbacks,
+  );
+  assert.equal(res.status, "answered");
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]!.projectLabel, "Researcher");
+  assert.equal(recorded[0]!.projectKey, "bot/paseo-bots:r-1");
+
+  const longPrefix = "acme-very-long-organization-bot-identifier-segment-000000000";
+  const a1: StubAgent = {
+    id: "custom-long-1",
+    workspaceId: "wks-l1",
+    title: "Long 1",
+    cwd: "/repo/l1",
+    provider: "mock",
+    status: "idle",
+    archivedAt: null,
+    metadata: {
+      "bot-identity.id": `${longPrefix}-1`,
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-l1",
+          createdAt: "2026-12-19T00:00:00.000Z",
+          questions: [{ id: "q1", number: 1, title: "Q?", multiSelect: false, allowCustom: true, options: [{ letter: "A", label: "Yes", recommended: true }] }],
+          status: "pending",
+        },
+      ],
+    },
+    entries: [],
+  };
+  const a2: StubAgent = {
+    id: "custom-long-2",
+    workspaceId: "wks-l2",
+    title: "Long 2",
+    cwd: "/repo/l2",
+    provider: "mock",
+    status: "idle",
+    archivedAt: null,
+    metadata: {
+      "bot-identity.id": `${longPrefix}-2`,
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-l2",
+          createdAt: "2026-12-19T00:00:00.000Z",
+          questions: [{ id: "q1", number: 1, title: "Q?", multiSelect: false, allowCustom: true, options: [{ letter: "A", label: "Yes", recommended: true }] }],
+          status: "pending",
+        },
+      ],
+    },
+    entries: [],
+  };
+  const longHarness = createHarness([a1, a2]);
+  await actOnAskCard({ action: "answer", agentId: a1.id, cardId: "card-l1", answerText: "A. Yes" }, longHarness.paseo as never, callbacks);
+  await actOnAskCard({ action: "answer", agentId: a2.id, cardId: "card-l2", answerText: "A. Yes" }, longHarness.paseo as never, callbacks);
+  const norm1 = normalizeHistoryLedgerRecord(recorded[1]!);
+  const norm2 = normalizeHistoryLedgerRecord(recorded[2]!);
+  assert.notEqual(norm1.projectKey, norm2.projectKey);
+});

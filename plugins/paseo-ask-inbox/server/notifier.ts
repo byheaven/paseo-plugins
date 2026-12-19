@@ -150,7 +150,7 @@ export class AskNotifier {
       .ref(agent.id)
       .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
     if (!page || page.error || !Array.isArray(page.entries)) return;
-    if (page.agent?.archivedAt) return;
+    if (page.agent && this.shouldSkipAgent(page.agent)) return;
 
     const source = {
       id: agent.id,
@@ -279,7 +279,11 @@ export class AskNotifier {
     options?: { retrySummary?: ErrorRetrySummary },
   ): Promise<void> {
     if (this.shouldSkipAgent(agent)) return;
-    if (await isSameWorkspaceChild(paseo, agent)) return;
+    const fullAgent = agent.labels
+      ? agent
+      : ((await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent ?? agent);
+    if (this.shouldSkipAgent(fullAgent)) return;
+    if (await isSameWorkspaceChild(paseo, fullAgent)) return;
     const cleaned = errorMessage.trim() || "执行异常中断";
     const occurredAt = new Date().toISOString();
     const retrySummary = options?.retrySummary;
@@ -330,8 +334,13 @@ export class AskNotifier {
   async onPermissionRequested(
     agent: HookAgentLike,
     request: PermissionRequestLike,
+    paseo?: ServerPaseoApi,
   ): Promise<void> {
     if (this.shouldSkipAgent(agent)) return;
+    if (!agent.labels && paseo) {
+      const fullAgent = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+      if (fullAgent && this.shouldSkipAgent(fullAgent)) return;
+    }
 
     if (request.kind === "question") {
       const dedupeKey = `ask-native:${agent.id}:${request.id}`;

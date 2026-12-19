@@ -1,10 +1,6 @@
 import {
   PARENT_AGENT_ID_LABEL_KEY,
-  identifyBot,
-  isHiddenHelperAgent,
   type BotIdentity,
-  type BotRole,
-  type BotSession,
 } from "./bot-identity";
 import { readNativeModeGuardRecord } from "./route-metadata";
 import type { BotMatchRule } from "./settings";
@@ -12,6 +8,13 @@ import type { BotMatchRule } from "./settings";
 export const PARENT_SERVER_ID_LABEL_KEY = "paseo.parent-server-id";
 export const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
 export const SCHEDULE_RUN_LABEL_KEY = "paseo.schedule-run";
+
+const PA_BOT_ID_METADATA_KEY = "personal-assistants.bot-id";
+const PA_MEMORY_EXTRACTOR_METADATA_KEY = "personal-assistants.memory-extractor";
+const PA_EVENT_RUN_METADATA_KEY = "personal-assistants.event-run";
+const PA_DELEGATED_BOT_ID_METADATA_KEY = "personal-assistants.delegated-bot-id";
+const PA_DELEGATION_TASK_ID_METADATA_KEY = "personal-assistants.delegation-task-id";
+const PA_UNVERIFIED_HUB_METADATA_KEY = "personal-assistants.unverified-hub-launch";
 
 export const NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY = "smart-router.keep-mode";
 export const NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY = "smart-router.keepMode";
@@ -52,13 +55,8 @@ export function hasNativeModeGuardOptOut(input: {
   return false;
 }
 
-// A declared identity must never change what a session may do without asking, so approvals
-// follow only the plugin whose dispatch markers this guard already relies on.
-function roleTrustedForApprovals(session: BotSession): BotRole | null {
-  const bot = identifyBot(session);
-  return bot?.source === "personal-assistants" ? bot.role : null;
-}
-
+// Approval decisions stay completely isolated from generic bot-identity and third-party
+// bot markers: only Paseo native dispatch signals and Personal Assistants' existing markers apply.
 export function isDispatchedOrScheduledSession(input: {
   parentAgentId?: string | null;
   metadata?: Readonly<Record<string, unknown>> | null;
@@ -74,7 +72,12 @@ export function isDispatchedOrScheduledSession(input: {
   ) {
     return true;
   }
-  return roleTrustedForApprovals(input) === "delegated";
+  const meta = input.metadata;
+  return Boolean(
+    meta &&
+      (hasNonEmptyString(meta[PA_DELEGATED_BOT_ID_METADATA_KEY]) ||
+        hasNonEmptyString(meta[PA_DELEGATION_TASK_ID_METADATA_KEY])),
+  );
 }
 
 export interface GuardSession {
@@ -90,13 +93,17 @@ export interface GuardSession {
 }
 
 export function isNativeModeGuardExcludedHelper(input: GuardSession): boolean {
-  const { internal, metadata, labels } = input;
-  if (isHiddenHelperAgent({ internal, metadata, labels })) return true;
-  const role = roleTrustedForApprovals(input);
-  if (role === "routine") return true;
+  const meta = input.metadata;
+  if (input.internal === true) return true;
+  // Preserve conservative Boolean() checks for malformed PA extractor / event-run markers.
+  if (Boolean(meta?.[PA_MEMORY_EXTRACTOR_METADATA_KEY])) return true;
+  if (Boolean(meta?.[PA_EVENT_RUN_METADATA_KEY])) return true;
   if (hasNonEmptyString(input.labels?.["cheapskate.owner"])) return true;
+  const isPaResident =
+    !Boolean(meta?.[PA_UNVERIFIED_HUB_METADATA_KEY]) &&
+    hasNonEmptyString(meta?.[PA_BOT_ID_METADATA_KEY]);
   return (input.background === true || input.workspaceBackground === true) &&
-    !isDispatchedOrScheduledSession(input) && role !== "resident";
+    !isDispatchedOrScheduledSession(input) && !isPaResident;
 }
 
 export function wasGuardedModeDowngraded(input: GuardSession): boolean {

@@ -126,10 +126,34 @@ function serialize<T>(agentId: string, work: () => Promise<T>): Promise<T> {
   return result;
 }
 
-async function refreshAgent(handle: AgentHandle): Promise<Agent> {
+interface AgentProjectMeta {
+  readonly workspaceTitle?: string | null;
+  readonly projectName?: string | null;
+}
+
+function extractProjectMeta(
+  project: { readonly workspaceName?: string | null; readonly projectName?: string | null } | null | undefined,
+): AgentProjectMeta {
+  return {
+    workspaceTitle: project?.workspaceName?.trim() || null,
+    projectName: project?.projectName?.trim() || null,
+  };
+}
+
+function normalizeBotWorkspaceTitle(
+  bot: ReturnType<typeof residentBot>,
+  meta?: AgentProjectMeta,
+): string | null {
+  const raw = meta?.workspaceTitle?.trim() || meta?.projectName?.trim() || null;
+  return bot && raw?.toLowerCase() === "bot" ? null : raw;
+}
+
+async function refreshAgentContext(
+  handle: AgentHandle,
+): Promise<{ readonly agent: Agent; readonly projectMeta: AgentProjectMeta }> {
   const snapshot = await handle.refresh();
   if (!snapshot) throw new Error("会话暂时不可用，请稍后重试");
-  return snapshot.agent;
+  return { agent: snapshot.agent, projectMeta: extractProjectMeta(snapshot.project) };
 }
 
 function parsePersistedCard(raw: unknown): PendingCard | null {
@@ -425,6 +449,7 @@ function buildCardHistoryRecords(
   answer?: string,
   explicitAnswers?: Record<string, HistoryQuestionAnswer>,
   callbacks?: CardStateCallbacks,
+  projectMeta?: AgentProjectMeta,
 ): {
   metadataRecord: Record<string, MetadataJsonValue>;
   ledgerRecord: HistoryLedgerRecord;
@@ -432,6 +457,8 @@ function buildCardHistoryRecords(
   const bot = residentBot(agent);
   const project = classifyBusinessProject({
     cwd: agent.cwd,
+    projectName: projectMeta?.projectName,
+    workspaceTitle: normalizeBotWorkspaceTitle(bot, projectMeta),
     agentTitle: agent.title,
     bot,
     rules: callbacks?.getProjectRules?.(),
@@ -513,9 +540,19 @@ async function settleCard(
     readonly answer?: string;
     readonly callbacks?: CardStateCallbacks;
     readonly explicitAnswers?: Record<string, HistoryQuestionAnswer>;
+    readonly projectMeta?: AgentProjectMeta;
   } = {},
 ): Promise<PendingCard[]> {
   const { answer, callbacks, explicitAnswers } = options;
+  let projectMeta = options.projectMeta;
+  if (
+    projectMeta === undefined &&
+    ((answer && (status === "answered" || status === "superseded")) || status === "dismissed") &&
+    residentBot(agent)?.source === "paseo-bots"
+  ) {
+    const refreshed = await handle.refresh().catch(() => null);
+    projectMeta = extractProjectMeta(refreshed?.project);
+  }
   const answeredAt = new Date().toISOString();
   const remaining = pendingCards.filter((candidate) => candidate.cardId !== card.cardId);
   const existingDismissed = storedDismissedCards(agent).filter(
@@ -536,6 +573,7 @@ async function settleCard(
       answer,
       explicitAnswers,
       callbacks,
+      projectMeta,
     );
     recordedLedger = built.ledgerRecord;
     patch[HISTORY_METADATA_KEY] = built.metadataRecord;
@@ -558,6 +596,7 @@ async function settleCard(
       undefined,
       undefined,
       callbacks,
+      projectMeta,
     );
     recordedLedger = built.ledgerRecord;
     Object.assign(
@@ -586,12 +625,14 @@ async function sendRecordedAnswer(
   displayText: string,
   callbacks?: CardStateCallbacks,
   explicitAnswers?: Record<string, HistoryQuestionAnswer>,
+  projectMeta?: AgentProjectMeta,
 ): Promise<PendingCard[]> {
   await handle.send(outgoingText, { messageId: sendId(card), activeTurnBehavior: "queue" });
   return settleCard(handle, agent, pendingCards, card, "answered", {
     answer: displayText,
     callbacks,
     explicitAnswers,
+    projectMeta,
   });
 }
 
@@ -628,6 +669,7 @@ async function reconcilePendingCardsList(
     readonly finished: boolean;
     readonly releaseAwaiting: boolean;
     readonly callbacks?: CardStateCallbacks;
+    readonly projectMeta?: AgentProjectMeta;
   },
 ): Promise<PendingCard[]> {
   let cards = await currentPendingCards(handle, agent);
@@ -644,6 +686,7 @@ async function reconcilePendingCardsList(
       answer: displayText,
       callbacks: options.callbacks,
       explicitAnswers: card.submissionAnswers,
+      projectMeta: options.projectMeta,
     });
   }
 
@@ -800,16 +843,19 @@ function buildReportHistoryRecords(params: {
   responseText?: string;
   handledAtMs: number;
   callbacks?: CardStateCallbacks;
+  projectMeta?: AgentProjectMeta;
 }): {
   metadataRecord: Record<string, MetadataJsonValue>;
   ledgerRecord: HistoryLedgerRecord;
 } {
-  const { agent, action, replyAtIso, handledAtMs, callbacks } = params;
+  const { agent, action, replyAtIso, handledAtMs, callbacks, projectMeta } = params;
   const handledAt = new Date(handledAtMs).toISOString();
   const bot = residentBot(agent);
   const scheduleId = extractScheduleId(agent.labels);
   const project = classifyBusinessProject({
     cwd: agent.cwd,
+    projectName: projectMeta?.projectName,
+    workspaceTitle: normalizeBotWorkspaceTitle(bot, projectMeta),
     agentTitle: params.reportTitle ?? agent.title,
     bot,
     contentPreview: params.reportText,
@@ -895,6 +941,7 @@ async function settleReportSerialized(
     readonly handledAtMs?: number;
   },
   callbacks?: CardStateCallbacks,
+  projectMeta?: AgentProjectMeta,
 ): Promise<{
   status: "replied" | "read" | "already-settled" | "open";
   readAtIso?: string;
@@ -927,6 +974,7 @@ async function settleReportSerialized(
       reportText: input.reportText,
       handledAtMs: input.handledAtMs || Date.now(),
       callbacks,
+      projectMeta,
     });
     await handle.setMetadata({
       [READ_AT_METADATA_KEY]: nextReadAtIso,
@@ -991,6 +1039,7 @@ async function settleReportSerialized(
     responseText: reply.text,
     handledAtMs,
     callbacks,
+    projectMeta,
   });
   await handle.setMetadata({
     [READ_AT_METADATA_KEY]: nextReadAtIso,
@@ -1029,7 +1078,13 @@ export function settleReportOnServer(
       throw error;
     }
     if (!snapshot) return { status: "not-found" as const };
-    return settleReportSerialized(handle, snapshot.agent, input, callbacks);
+    return settleReportSerialized(
+      handle,
+      snapshot.agent,
+      input,
+      callbacks,
+      extractProjectMeta(snapshot.project),
+    );
   });
 }
 
@@ -1037,6 +1092,7 @@ async function reconcileReportOnTurn(
   handle: AgentHandle,
   agent: Agent,
   callbacks?: CardStateCallbacks,
+  projectMeta?: AgentProjectMeta,
 ): Promise<void> {
   if (agent.archivedAt || isHiddenHelperAgent(agent)) return;
   const tracked = callbacks?.getTrackedReport?.(agent.id) ?? null;
@@ -1053,6 +1109,7 @@ async function reconcileReportOnTurn(
         reportText: tracked.replyText,
       },
       callbacks,
+      projectMeta,
     );
     return;
   }
@@ -1115,11 +1172,12 @@ function buildTextQuestionHistoryRecords(params: {
   responseText: string;
   handledAtMs: number;
   callbacks?: CardStateCallbacks;
+  projectMeta?: AgentProjectMeta;
 }): {
   metadataRecord: Record<string, MetadataJsonValue>;
   ledgerRecord: HistoryLedgerRecord;
 } {
-  const { agent, tracked, handledAtMs, callbacks } = params;
+  const { agent, tracked, handledAtMs, callbacks, projectMeta } = params;
   const handledAt = new Date(handledAtMs).toISOString();
   const askedAtIso = new Date(tracked.askedAt).toISOString();
   const bot = residentBot(agent);
@@ -1127,6 +1185,8 @@ function buildTextQuestionHistoryRecords(params: {
     ? { key: tracked.projectKey, label: tracked.projectLabel }
     : classifyBusinessProject({
         cwd: agent.cwd,
+        projectName: projectMeta?.projectName,
+        workspaceTitle: normalizeBotWorkspaceTitle(bot, projectMeta),
         agentTitle: tracked.agentTitle || agent.title,
         bot,
         contentPreview: tracked.replyText,
@@ -1195,16 +1255,19 @@ function buildErrorRetriedHistoryRecords(params: {
   responseText: string;
   handledAtMs: number;
   callbacks?: CardStateCallbacks;
+  projectMeta?: AgentProjectMeta;
 }): {
   metadataRecord: Record<string, MetadataJsonValue>;
   ledgerRecord: HistoryLedgerRecord;
 } {
-  const { agent, lastError, handledAtMs, callbacks } = params;
+  const { agent, lastError, handledAtMs, callbacks, projectMeta } = params;
   const handledAt = new Date(handledAtMs).toISOString();
   const bot = residentBot(agent);
   const scheduleId = extractScheduleId(agent.labels);
   const project = classifyBusinessProject({
     cwd: agent.cwd,
+    projectName: projectMeta?.projectName,
+    workspaceTitle: normalizeBotWorkspaceTitle(bot, projectMeta),
     agentTitle: agent.title,
     bot,
     rules: callbacks?.getProjectRules?.(),
@@ -1378,8 +1441,10 @@ export function recordResolvedPermissionHistory(
 
   return serialize(params.agent.id, async () => {
     const handle = paseo.agents.ref(params.agent.id);
-    const agent = await refreshAgent(handle).catch(() => null);
-    if (!agent || agent.archivedAt || isHiddenHelperAgent(agent) || hasParentAgent(agent)) return null;
+    const refreshed = await refreshAgentContext(handle).catch(() => null);
+    if (!refreshed) return null;
+    const { agent, projectMeta } = refreshed;
+    if (agent.archivedAt || isHiddenHelperAgent(agent) || hasParentAgent(agent)) return null;
 
     const isQuestion = trackedItem
       ? trackedItem.kind === "native-question"
@@ -1408,6 +1473,8 @@ export function recordResolvedPermissionHistory(
       ? { key: trackedItem.projectKey, label: trackedItem.projectLabel }
       : classifyBusinessProject({
           cwd: agent.cwd,
+          projectName: projectMeta.projectName,
+          workspaceTitle: normalizeBotWorkspaceTitle(bot, projectMeta),
           agentTitle: agent.title,
           bot,
           rules: callbacks?.getProjectRules?.(),
@@ -1571,6 +1638,7 @@ async function reconcileTextQuestionOnTurn(
   handle: AgentHandle,
   agent: Agent,
   callbacks?: CardStateCallbacks,
+  projectMeta?: AgentProjectMeta,
 ): Promise<boolean> {
   if (agent.archivedAt || isHiddenHelperAgent(agent)) return false;
   const tracked = callbacks?.getTrackedTextQuestion?.(agent.id) ?? null;
@@ -1591,6 +1659,7 @@ async function reconcileTextQuestionOnTurn(
       responseText: reply.text,
       handledAtMs,
       callbacks,
+      projectMeta,
     });
     await handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {});
     await Promise.resolve(callbacks?.onHistoryRecorded?.(ledgerRecord)).catch(() => {});
@@ -1628,7 +1697,7 @@ export function reconcileTurn(
     return;
   return serialize(eventAgent.id, async () => {
     const handle = paseo.agents.ref(eventAgent.id);
-    const agent = await refreshAgent(handle);
+    const { agent, projectMeta } = await refreshAgentContext(handle);
     const lastError = parseLastErrorMetadata(agent.metadata?.[LAST_ERROR_METADATA_KEY]);
     const trackedError = callbacks?.getTrackedError?.(eventAgent.id) ?? null;
     const activeError = lastError
@@ -1699,6 +1768,7 @@ export function reconcileTurn(
             responseText: humanReplyForError.text,
             handledAtMs: parseMetadataIsoMs(humanReplyForError.repliedAt) || Date.now(),
             callbacks,
+            projectMeta,
           });
           patch[HISTORY_METADATA_KEY] = built.metadataRecord;
           retriedLedger = built.ledgerRecord;
@@ -1718,6 +1788,7 @@ export function reconcileTurn(
         finished,
         releaseAwaiting: true,
         callbacks,
+        projectMeta,
       });
     } catch (error) {
       console.warn(
@@ -1729,10 +1800,10 @@ export function reconcileTurn(
     if (!hasTrackedTextQuestion && !maybeReport && !extractScheduleId(agent.labels)) return;
     const tracked = callbacks?.getTrackedTextQuestion?.(agent.id);
     if (!(await isUserFacingReply(paseo, agent, { tracked }))) return;
-    if (await reconcileTextQuestionOnTurn(handle, agent, callbacks)) {
+    if (await reconcileTextQuestionOnTurn(handle, agent, callbacks, projectMeta)) {
       return;
     }
-    await reconcileReportOnTurn(handle, agent, callbacks);
+    await reconcileReportOnTurn(handle, agent, callbacks, projectMeta);
   });
 }
 
@@ -1777,7 +1848,7 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
       try {
         await serialize(snapshot.id, async () => {
           const handle = paseo.agents.ref(snapshot.id);
-          const agent = await refreshAgent(handle);
+          const { agent, projectMeta } = await refreshAgentContext(handle);
           if (agent.archivedAt || isHiddenHelperAgent(agent)) return;
           const lastError = parseLastErrorMetadata(agent.metadata?.[LAST_ERROR_METADATA_KEY]);
           if (
@@ -1799,6 +1870,7 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
             finished: false,
             releaseAwaiting: true,
             callbacks,
+            projectMeta,
           });
           if (cards.length === 0 || !idle(agent)) return;
           for (const card of [...cards]) {
@@ -1813,6 +1885,7 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
               displayText,
               callbacks,
               card.submissionAnswers,
+              projectMeta,
             );
           }
         });
@@ -1954,7 +2027,7 @@ export function actOnAskCard(
 ) {
   return serialize(input.agentId, async () => {
     const handle = paseo.agents.ref(input.agentId);
-    const agent = await refreshAgent(handle);
+    const { agent, projectMeta } = await refreshAgentContext(handle);
     if (agent.archivedAt || isHiddenHelperAgent(agent)) throw new Error("此会话当前无法处理回复");
     const cards = await currentPendingCards(handle, agent);
 
@@ -2025,13 +2098,14 @@ export function actOnAskCard(
         answer: displayText,
         callbacks,
         explicitAnswers: card.submissionAnswers,
+        projectMeta,
       });
       return { status: "stale" as const };
     }
 
     if (input.action === "dismiss") {
       if (card.submission) throw new Error("回复正在确认，请稍后刷新");
-      await settleCard(handle, agent, cards, card, "dismissed", { callbacks });
+      await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
       return { status: "dismissed" as const };
     }
 
@@ -2070,6 +2144,7 @@ export function actOnAskCard(
       answer,
       callbacks,
       input.answers,
+      projectMeta,
     );
     return { status: "answered" as const };
   });
@@ -2082,7 +2157,7 @@ export function resolveLegacyCard(
 ) {
   return serialize(input.agentId, async () => {
     const handle = paseo.agents.ref(input.agentId);
-    const agent = await refreshAgent(handle);
+    const { agent, projectMeta } = await refreshAgentContext(handle);
     if (agent.archivedAt || isHiddenHelperAgent(agent)) return { ok: false };
     const cards = await currentPendingCards(handle, agent);
     const card = cards.find((candidate) => candidate.cardId === input.cardId);
@@ -2094,10 +2169,11 @@ export function resolveLegacyCard(
           answer: card.submissionDisplayText ?? stripCardAnchorPrefix(submitted.text),
           callbacks,
           explicitAnswers: card.submissionAnswers,
+          projectMeta,
         });
         return { ok: false };
       }
-      await settleCard(handle, agent, cards, card, "dismissed", { callbacks });
+      await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
       return { ok: true };
     }
     if (!submitted) return { ok: false };
@@ -2105,6 +2181,7 @@ export function resolveLegacyCard(
       answer: card.submissionDisplayText ?? stripCardAnchorPrefix(submitted.text),
       callbacks,
       explicitAnswers: card.submissionAnswers,
+      projectMeta,
     });
     return { ok: true };
   });

@@ -30,7 +30,7 @@ import {
   type TrackedAutoResumeEntry,
 } from "../shared/auto-resume";
 import { findMatchingBotRule } from "../shared/agent-helpers";
-import { reportTargetChatId } from "../shared/bot-identity";
+import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
 import { isCompactionTurn } from "../shared/compaction";
 import {
   detectUnsettledHighRiskTool,
@@ -58,7 +58,7 @@ import {
 import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
 import { isAntigravityProvider, type NormalizedUsageReport } from "../shared/usage-types";
 import { resolveHostRoute } from "./omp-auth";
-import { deliverPromptToOwningBot } from "./bot-handoff";
+import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import type { FailureReporter } from "./failure-reporter";
@@ -595,6 +595,7 @@ export class AutoResumeCoordinator {
     });
     return deliverPromptToOwningBot({
       paseo,
+      sourceAgentId: params.agentId,
       cwd: params.cwd,
       parentAgentId: params.parentAgentId,
       parentServerId: params.parentServerId,
@@ -612,6 +613,7 @@ export class AutoResumeCoordinator {
     const handle = paseo.agents.ref(agentId);
     const snapshot = await refreshForRecovery(handle);
     if (!snapshot || isEnded(snapshot)) return false;
+    if (isHiddenHelperAgent(snapshot) || residentBot(snapshot)) return false;
     const job = readAgentAutoResumeState(
       (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
     );
@@ -1288,6 +1290,7 @@ export class AutoResumeCoordinator {
         let handoff: BotHandoffResult;
         try {
           if (!(await this.canDelegate(paseo, snapshot.id, jobId))) return { handled: true };
+          const reportToChatId = await resolveReportToChatId(paseo, snapshot);
           handoff = await this.runHandoff(
             paseo,
             {
@@ -1301,7 +1304,7 @@ export class AutoResumeCoordinator {
               currentModeId: (snapshot as { currentModeId?: string | null }).currentModeId ?? null,
               parentAgentId: labels["paseo.parent-agent-id"] ?? null,
               parentServerId: labels["paseo.parent-server-id"] ?? null,
-              reportToChatId: reportTargetChatId(snapshot),
+              reportToChatId,
               windowLabel: readiness.windowLabel,
               resetAtIso: resetAtMs !== null ? new Date(resetAtMs).toISOString() : null,
               resetCountdown:

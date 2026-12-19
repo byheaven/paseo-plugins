@@ -740,10 +740,34 @@ test("every bot source gets inbox badges, and only an unambiguous primary become
       ["asked", "child", "lead", "neighbour", "routine", "topic"]);
     assert.deepEqual(snapshot.items.filter((item) => item.isBot).map((item) => item.agentId).sort(), ["lead", "topic"]);
     assert.equal(snapshot.primaryReturnTarget?.agentId, "lead");
+    assert.deepEqual(snapshot.primaryReturnCandidates, [
+      { serverId: "srv_test_host_a", agentId: "lead", label: "lead", source: "custom" },
+    ]);
 
     harness.agents.set("rival", declared("rival"));
     assert.equal((await read()).primaryReturnTarget, null);
+    assert.equal((await read()).primaryReturnCandidates?.length, 2);
     harness.agents.set("assistant", session("assistant", { metadata: { "personal-assistants.bot-id": "primary" } }));
+    assert.equal((await read()).primaryReturnTarget?.agentId, "assistant");
+
+    // Closed sessions without persistence must not become return targets; resumable closed ones stay eligible.
+    harness.agents.set(
+      "assistant",
+      session("assistant", {
+        status: "closed",
+        persistence: null,
+        metadata: { "personal-assistants.bot-id": "primary" },
+      }),
+    );
+    assert.equal((await read()).primaryReturnTarget, null);
+    harness.agents.set(
+      "assistant",
+      session("assistant", {
+        status: "closed",
+        persistence: { sessionId: "sess-resumable" },
+        metadata: { "personal-assistants.bot-id": "primary" },
+      }),
+    );
     assert.equal((await read()).primaryReturnTarget?.agentId, "assistant");
   } finally {
     indexer.dispose();

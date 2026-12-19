@@ -865,3 +865,57 @@ test("an offline launch cannot resurrect text from an unverified legacy scan", (
   });
   assert.deepEqual(getAllHostInboxSlots().get("s")?.snapshot?.items.map(i => i.agentId), ["error"]);
 });
+
+test("cross-host primary return target preserves PA precedence and custom uniqueness across hosts", () => {
+  const now = 100_000;
+  resetCrossHostStoreForTests({ now: () => now });
+  const hosts: PluginHostSummary[] = [
+    { serverId: "host-a", label: "Host A", status: "online" },
+    { serverId: "host-b", label: "Host B", status: "online" },
+  ];
+  const snap = (
+    serverId: string,
+    target: { serverId: string; agentId: string; label: string } | null,
+    candidates: Array<{ serverId: string; agentId: string; label: string; source: "personal-assistants" | "custom" | "paseo-bots" }>,
+  ) => ({
+    ...makeSnapshot(serverId, serverId, [], now, target),
+    primaryReturnCandidates: candidates,
+  });
+
+  // Case 1: Host A has custom primary, Host B has PA primary -> PA primary on B wins despite A sorting first.
+  const customA = { serverId: "host-a", agentId: "custom-a", label: "Custom A" };
+  const paB = { serverId: "host-b", agentId: "pa-b", label: "PA B" };
+  receiveHostSnapshot(snap("host-a", customA, [{ ...customA, source: "custom" }]), "subscription", now);
+  receiveHostSnapshot(snap("host-b", paB, [{ ...paB, source: "personal-assistants" }]), "subscription", now);
+  assert.deepEqual(
+    deriveCrossHostInboxView({ hosts, slots: getAllHostInboxSlots(), nowMs: now }).primaryReturnTarget,
+    paB,
+  );
+
+  // Case 2: Host A has custom primary, Host B has custom primary -> ambiguous across hosts, returns null.
+  const customB = { serverId: "host-b", agentId: "custom-b", label: "Custom B" };
+  receiveHostSnapshot(snap("host-b", customB, [{ ...customB, source: "custom" }]), "subscription", now + 1);
+  assert.equal(
+    deriveCrossHostInboxView({ hosts, slots: getAllHostInboxSlots(), nowMs: now + 1 }).primaryReturnTarget,
+    null,
+  );
+
+  // Case 3: Host A has 1 custom primary, Host B has 2 custom primaries (B.primaryReturnTarget is null) -> still null.
+  const customB2 = { serverId: "host-b", agentId: "custom-b2", label: "Custom B2" };
+  receiveHostSnapshot(
+    snap("host-b", null, [{ ...customB, source: "custom" }, { ...customB2, source: "custom" }]),
+    "subscription",
+    now + 2,
+  );
+  assert.equal(
+    deriveCrossHostInboxView({ hosts, slots: getAllHostInboxSlots(), nowMs: now + 2 }).primaryReturnTarget,
+    null,
+  );
+
+  // Case 4: Host B drops its custom primaries -> Host A's single unambiguous custom primary wins.
+  receiveHostSnapshot(snap("host-b", null, []), "subscription", now + 3);
+  assert.deepEqual(
+    deriveCrossHostInboxView({ hosts, slots: getAllHostInboxSlots(), nowMs: now + 3 }).primaryReturnTarget,
+    customA,
+  );
+});

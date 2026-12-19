@@ -52,7 +52,7 @@ test("a bot's workers and folder neighbours are ordinary tasks, and its helpers 
 });
 
 test("declaring a bot identity never changes which sessions run without approval", () => {
-  const declared = [...RESIDENTS.slice(1), ...WORKERS.slice(1)];
+  const declared = [...RESIDENTS.slice(1), ...WORKERS.slice(1), ...HELPERS.slice(1)];
   const contexts: GuardSession[] = [
     {}, { parentAgentId: "parent" }, { labels: { "paseo.schedule-id": "daily" } },
     { metadata: { "personal-assistants.delegation-task-id": "task" } },
@@ -67,12 +67,33 @@ test("declaring a bot identity never changes which sessions run without approval
       assert.equal(shouldGuardDispatch(mark(context, session)), shouldGuardDispatch(context));
       assert.equal(isNativeModeGuardExcludedHelper(mark(context, session)), isNativeModeGuardExcludedHelper(context));
     }
-    for (const helper of HELPERS) {
-      assert.ok(shouldGuardDispatch(context) || !shouldGuardDispatch(mark(context, helper)));
-    }
   }
-  for (const helper of HELPERS) {
-    assert.equal(shouldGuardDispatch(mark({ parentAgentId: "parent" }, helper)), false);
+  assert.equal(shouldGuardDispatch(mark({ parentAgentId: "parent" }, HELPERS[0]!)), false);
+});
+
+test("abnormal personal-assistants extractor and event-run markers stay protected from unattended approvals", () => {
+  for (const abnormal of [1, {}, "   "]) {
+    assert.equal(
+      shouldGuardDispatch({
+        parentAgentId: "parent",
+        metadata: { "personal-assistants.memory-extractor": abnormal },
+      }),
+      false,
+    );
+    assert.equal(
+      isNativeModeGuardExcludedHelper({
+        parentAgentId: "parent",
+        metadata: { "personal-assistants.memory-extractor": abnormal },
+      }),
+      true,
+    );
+    assert.equal(
+      shouldGuardDispatch({
+        parentAgentId: "parent",
+        metadata: { "personal-assistants.event-run": abnormal },
+      }),
+      false,
+    );
   }
 });
 

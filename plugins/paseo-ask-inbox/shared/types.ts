@@ -1,5 +1,6 @@
 import type { ParentAgentLink } from "./project-classifier";
 import type { AskCardData } from "./ask-card";
+import type { BotSource } from "./bot-identity";
 import type { ErrorRetrySummary } from "./recovery-contract";
 
 export type MetadataJsonValue =
@@ -256,6 +257,10 @@ export interface PrimaryReturnTarget {
   serverId: string;
   agentId: string;
   label: string;
+}
+
+export interface PrimaryReturnCandidate extends PrimaryReturnTarget {
+  source: BotSource;
 }
 
 export interface HostIssue {

@@ -21,6 +21,7 @@ export interface TailTimelineEntry {
 
 export interface SessionIdentity extends BotSession {
   readonly background?: boolean;
+  readonly internal?: boolean;
   readonly labels?: Readonly<Record<string, string>> | null;
 }
 
@@ -52,7 +53,7 @@ const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
 
 export function classifySession(session: SessionIdentity): SessionKind {
   if (session.labels?.[SCHEDULE_ID_LABEL_KEY]?.trim()) return "scheduled";
-  if (session.background) return "task";
+  if (session.background || session.internal) return "task";
   const role = identifyBot(session)?.role;
   if (role === "routine") return "scheduled";
   return role === "resident" ? "bot" : "task";

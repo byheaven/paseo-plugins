@@ -23,6 +23,21 @@ export interface BotIdentity {
   readonly isPrimary: boolean;
 }
 
+export interface ReportToTarget {
+  readonly chatId: string;
+  readonly markedAt: string;
+  readonly markedAtMs: number;
+}
+
+export interface ReportWorkspace {
+  readonly projectRootPath?: string | null;
+  readonly workspaceDirectory?: string | null;
+  readonly metadata?: Markers;
+}
+
+const STRICT_ISO_DATETIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z$/;
+const MAX_GROUP_KEY_LEN = 64;
+
 function text(markers: Markers, key: string): string | null {
   const value = markers?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -30,6 +45,12 @@ function text(markers: Markers, key: string): string | null {
 
 function marked(markers: Markers, key: string): boolean {
   return markers?.[key] === true || text(markers, key) !== null;
+}
+
+// Personal Assistants working flags historically excluded any truthy or non-empty value.
+function paWorkingFlagPresent(markers: Markers, key: string): boolean {
+  const value = markers?.[key];
+  return value !== undefined && value !== null && value !== false && value !== "";
 }
 
 function identity(source: BotSource, role: BotRole, botId: string | null, isPrimary = false): BotIdentity {
@@ -40,13 +61,15 @@ function identity(source: BotSource, role: BotRole, botId: string | null, isPrim
 function readPersonalAssistants({ metadata }: BotSession): BotIdentity | null {
   const source = "personal-assistants";
   const extractorFor = "personal-assistants.memory-extractor";
-  if (marked(metadata, extractorFor)) return identity(source, "helper", text(metadata, extractorFor));
-  if (marked(metadata, "personal-assistants.event-run")) return identity(source, "routine", null);
-  const delegatedTo = text(metadata, "personal-assistants.delegated-bot-id");
-  if (delegatedTo || text(metadata, "personal-assistants.delegation-task-id")) {
-    return identity(source, "delegated", delegatedTo);
+  if (paWorkingFlagPresent(metadata, extractorFor)) return identity(source, "helper", text(metadata, extractorFor));
+  if (paWorkingFlagPresent(metadata, "personal-assistants.event-run")) return identity(source, "routine", null);
+  if (
+    paWorkingFlagPresent(metadata, "personal-assistants.delegated-bot-id") ||
+    paWorkingFlagPresent(metadata, "personal-assistants.delegation-task-id")
+  ) {
+    return identity(source, "delegated", text(metadata, "personal-assistants.delegated-bot-id"));
   }
-  if (marked(metadata, "personal-assistants.unverified-hub-launch")) return null;
+  if (paWorkingFlagPresent(metadata, "personal-assistants.unverified-hub-launch")) return null;
   const botId = text(metadata, "personal-assistants.bot-id");
   return botId ? identity(source, "resident", botId, botId === "primary") : null;
 }
@@ -63,26 +86,52 @@ function readPaseoBots({ labels }: BotSession): BotIdentity | null {
 
 const CUSTOM_PREFIX = "bot-identity.";
 
-function readCustom({ metadata, labels }: BotSession): BotIdentity | null {
+function readCustomCarrier({ metadata, labels }: BotSession): Markers {
   // One carrier describes the whole identity, so a stale label cannot complete newer metadata.
-  const markers = [metadata, labels].find(
+  return [metadata, labels].find(
     (carrier) => carrier && Object.keys(carrier).some((key) => key.startsWith(CUSTOM_PREFIX)),
   );
+}
+
+function readCustomRole(markers: Markers): BotRole | null {
+  if (!markers) return null;
+  const rawRole = markers[`${CUSTOM_PREFIX}role`];
+  if (rawRole === undefined) return "resident";
+  return BOT_ROLES.find((known) => known === rawRole) ?? null;
+}
+
+function isCustomPrimaryFlag(markers: Markers): boolean {
+  const primary = markers?.[`${CUSTOM_PREFIX}primary`];
+  return primary === true || primary === "true";
+}
+
+function readCustom(session: BotSession): BotIdentity | null {
+  const markers = readCustomCarrier(session);
   const botId = text(markers, `${CUSTOM_PREFIX}id`);
   if (!markers || !botId) return null;
-  const rawRole = markers[`${CUSTOM_PREFIX}role`] ?? "resident";
-  const role = BOT_ROLES.find((known) => known === rawRole);
+  const role = readCustomRole(markers);
   if (!role) return null;
-  const primary = markers[`${CUSTOM_PREFIX}primary`];
-  return identity("custom", role, botId, role === "resident" && (primary === true || primary === "true"));
+  return identity("custom", role, botId, role === "resident" && isCustomPrimaryFlag(markers));
+}
+
+function isCustomPrimaryNomination(session: BotSession): boolean {
+  const markers = readCustomCarrier(session);
+  if (!markers || !isCustomPrimaryFlag(markers)) return false;
+  if (readCustomRole(markers) !== "resident") return false;
+  const idKey = `${CUSTOM_PREFIX}id`;
+  return markers[idKey] === undefined || text(markers, idKey) !== null;
 }
 
 export function identifyBot(session: BotSession): BotIdentity | null {
-  const found = [readPersonalAssistants(session), readCustom(session), readPaseoBots(session)]
+  const found = [readPersonalAssistants(session), readPaseoBots(session), readCustom(session)]
     .filter((bot) => bot !== null);
-  const bot = found.find(({ role }) => role !== "resident") ?? found[0] ?? null;
+  let bot = found.find(({ role }) => role !== "resident") ?? found[0] ?? null;
   const hasParent = text(session.labels, PARENT_AGENT_ID_LABEL_KEY) ?? session.parentAgentId?.trim();
-  return bot?.role === "resident" && hasParent ? null : bot;
+  if (bot?.role === "resident" && hasParent) return null;
+  if (bot?.source === "paseo-bots" && bot.role === "resident" && isCustomPrimaryNomination(session)) {
+    bot = { ...bot, isPrimary: true };
+  }
+  return bot;
 }
 
 /** The bot whose own conversation this is. Work done for a bot, or inside its folder, has none. */
@@ -98,9 +147,36 @@ export function isHiddenHelperAgent(
   return agent.internal === true || role === "helper" || (agent.background === true && role !== "resident");
 }
 
+/** Whether a bot session can still receive turns (excludes archived and non-resumable closed chats). */
+export function isLiveBotChat(agent: {
+  readonly archivedAt?: string | null;
+  readonly status?: string | null;
+  readonly persistence?: { readonly sessionId?: string | null } | null;
+}): boolean {
+  if (agent.archivedAt) return false;
+  if (agent.status !== "closed") return true;
+  const sessionId = agent.persistence?.sessionId;
+  return typeof sessionId === "string" && sessionId.trim().length > 0;
+}
+
+function hashKey64(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
 export function botGroupKey(bot: BotIdentity): string {
-  // Saved inbox history already uses the unqualified key for Personal Assistants.
-  return bot.source === "personal-assistants" ? `bot:${bot.botId}` : `bot:${bot.source}:${bot.botId}`;
+  const id = bot.botId ?? "";
+  // Saved inbox history already uses `bot:<id>` for Personal Assistants; other sources use a
+  // disjoint prefix so PA ids like `custom:lead` can never collide with custom ids.
+  const raw = bot.source === "personal-assistants" ? `bot:${id}` : `bot/${bot.source}:${id}`;
+  if (raw.length <= MAX_GROUP_KEY_LEN) return raw;
+  return `bot~${bot.source}:${hashKey64(raw)}`;
 }
 
 export function botDisplayName(
@@ -114,18 +190,74 @@ export function botDisplayName(
 }
 
 /** A Personal Assistants primary wins; otherwise exactly one chat must declare itself primary. */
-export function pickPrimary<T extends { readonly bot: BotIdentity }>(chats: readonly T[]): T | null {
+export function pickPrimary<T extends { readonly bot: Pick<BotIdentity, "source" | "isPrimary"> }>(
+  chats: readonly T[],
+): T | null {
   const primaries = chats.filter(({ bot }) => bot.isPrimary);
   const existing = primaries.find(({ bot }) => bot.source === "personal-assistants");
   return existing ?? (primaries.length === 1 ? primaries[0]! : null);
 }
 
-/** The bot chat a paseo-bots project agent reports to. Callers must check it is a live resident bot. */
-export function reportTargetChatId(session: BotSession & { readonly id: string }): string | null {
-  const marker = session.metadata?.["paseo-bots.report-to"];
-  if (!marker || typeof marker !== "object") return null;
+function isStrictIsoDatetime(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = STRICT_ISO_DATETIME.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return false;
+  }
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day &&
+    date.getUTCHours() === hour &&
+    date.getUTCMinutes() === minute &&
+    date.getUTCSeconds() === second
+  );
+}
+
+export function parseReportTo(metadata: Markers): ReportToTarget | null {
+  const marker = metadata?.["paseo-bots.report-to"];
+  if (!marker || typeof marker !== "object" || Array.isArray(marker)) return null;
   const { chatId, markedAt } = marker as Record<string, unknown>;
-  if (typeof chatId !== "string" || !chatId.trim() || chatId === session.id) return null;
-  if (typeof markedAt !== "string" || !Number.isFinite(Date.parse(markedAt))) return null;
-  return text(session.labels, "paseo-bots.report-on-finish") === "false" ? null : chatId;
+  if (typeof chatId !== "string" || chatId.length === 0 || chatId.length > 200 || !chatId.trim()) {
+    return null;
+  }
+  if (!isStrictIsoDatetime(markedAt)) return null;
+  const markedAtMs = Date.parse(markedAt);
+  return Number.isFinite(markedAtMs) ? { chatId, markedAt, markedAtMs } : null;
+}
+
+function normalizePath(value: string | null | undefined): string {
+  return (value ?? "").replace(/[\\/]+$/, "");
+}
+
+/** A worktree has its own directory under the project; a main checkout is the project root itself. */
+export function isWorktreeWorkspace(workspace: ReportWorkspace | null | undefined): boolean {
+  const dir = normalizePath(workspace?.workspaceDirectory);
+  const root = normalizePath(workspace?.projectRootPath);
+  return Boolean(dir && root && dir !== root);
+}
+
+/** The bot chat a paseo-bots project agent reports to. Callers must check it is a live active paseo-bots chat. */
+export function reportTargetChatId(
+  session: BotSession & { readonly id: string; readonly createdAt?: string | null },
+  workspace?: ReportWorkspace | null,
+): string | null {
+  if (text(session.labels, "paseo-bots.report-on-finish") === "false") return null;
+  const own = parseReportTo(session.metadata);
+  if (own && own.chatId !== session.id) return own.chatId;
+  if (!workspace || !isWorktreeWorkspace(workspace)) return null;
+  const fromWorkspace = parseReportTo(workspace.metadata);
+  if (!fromWorkspace || fromWorkspace.chatId === session.id) return null;
+  const createdAtMs = typeof session.createdAt === "string" ? Date.parse(session.createdAt) : Number.NaN;
+  return Number.isFinite(createdAtMs) && createdAtMs > fromWorkspace.markedAtMs
+    ? fromWorkspace.chatId
+    : null;
 }

@@ -131,7 +131,11 @@ test("classifies each bot source's own chats separately from tasks, routines and
     ["task", { labels: { "paseo-bots.helper": "auto-rename" } }],
     ["task", { labels: { "paseo-bots.bot": "bot", "paseo-bots.asked-by": "other" } }],
     ["task", { metadata: { "bot-identity.id": "acme:42", "bot-identity.role": "helper" } }],
+    ["task", { metadata: { "bot-identity.id": "acme:42", "bot-identity.role": null, "bot-identity.primary": true } }],
+    ["task", { metadata: { "personal-assistants.bot-id": "primary", "personal-assistants.delegation-task-id": 123 } }],
+    ["task", { metadata: { "bot-identity.id": "acme:42" }, internal: true, background: false }],
     ["scheduled", { labels: { "paseo.schedule-id": "sched-weekly-demo" } }],
+    ["scheduled", { metadata: { "personal-assistants.bot-id": "primary", "personal-assistants.event-run": {} } }],
     ["scheduled", { labels: { "paseo-bots.bot": "bot", "paseo-bots.routine": "daily" } }],
     ["scheduled", { metadata: { "bot-identity.id": "acme:42", "bot-identity.role": "routine" } }],
   ];

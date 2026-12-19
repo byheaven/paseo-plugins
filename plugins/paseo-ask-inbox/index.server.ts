@@ -496,7 +496,7 @@ export default function contribute(server: PluginServerContext) {
         const oldestKey = pendingPermissionRequests.keys().next().value;
         if (oldestKey) pendingPermissionRequests.delete(oldestKey);
       }
-      await notifier.onPermissionRequested(agent, request);
+      await notifier.onPermissionRequested(agent, request, paseo);
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);
     },

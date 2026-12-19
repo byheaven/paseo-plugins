@@ -29,7 +29,7 @@ test("classifyBusinessProject defaults to generic repo and bot grouping with zer
     agentTitle: "Fix login",
     workspaceTitle: "Researcher",
   });
-  assert.deepEqual(topicChat, { key: "bot:paseo-bots:r", label: "Researcher", order: 45 });
+  assert.deepEqual(topicChat, { key: "bot/paseo-bots:r", label: "Researcher", order: 45 });
 
   const managedNamed = classifyBusinessProject({
     cwd: "/sandbox/managed/wks_01abc",
@@ -94,7 +94,17 @@ test("classifyBusinessProject applies configured projectRules in order and prese
     assert.deepEqual(primaryBot, { key: "ops", label: "Ops", order: 20 });
   }
   const unrelatedId = residentBot({ metadata: { "bot-identity.id": "primary" } });
-  assert.equal(classifyBusinessProject({ bot: unrelatedId, agentTitle: "Other", rules }).key, "bot:custom:primary");
+  assert.equal(classifyBusinessProject({ bot: unrelatedId, agentTitle: "Other", rules }).key, "bot/custom:primary");
+
+  const paCustomLike = classifyBusinessProject({
+    bot: residentBot({ metadata: { "personal-assistants.bot-id": "custom:lead" } }),
+    agentTitle: "PA",
+  });
+  const customLead = classifyBusinessProject({
+    bot: residentBot({ metadata: { "bot-identity.id": "lead" } }),
+    agentTitle: "Custom",
+  });
+  assert.notEqual(paCustomLike.key, customLead.key);
 
   // ASCII keyword uses word boundaries so "alphabet" does not falsely match "alpha".
   const nonMatch = classifyBusinessProject({

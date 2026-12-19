@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -252,6 +252,13 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
     [{ metadata: {} }, "assistant"],
   ])("a long quota stop is handed to the bot that owns the task (%j)", async (owner, expected) => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-owner-"));
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    await mkdir(join(dir, "plugin-settings", "paseo-bots"), { recursive: true });
+    await writeFile(
+      join(dir, "plugin-settings", "paseo-bots", "bots.json"),
+      JSON.stringify({ version: 3, values: { bots: [{ id: "r", archived: false }] } }),
+    );
     const { agent, paseo, reporter, failures } = createMockEnv(owner);
     const resetsAt = new Date(NOW + 100 * HOUR).toISOString();
     const reports: NormalizedUsageReport[] = [{
@@ -295,6 +302,8 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       expect(sent).toEqual([expected]);
     } finally {
       coord.dispose();
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -584,6 +593,245 @@ describe("Antigravity warning lines before error retry", () => {
       expect(failures).toHaveLength(expected === "escalate" ? 1 : 0);
     } finally {
       coord.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Quota handoff bot resolution and self-handoff guards", () => {
+  const longWaitReports: NormalizedUsageReport[] = [
+    {
+      sourceId: "better-paseo-antigravity",
+      status: "available",
+      planLabel: null,
+      balances: [],
+      windows: [
+        {
+          id: "gemini-weekly",
+          label: "Gemini · Weekly",
+          usedPct: 100,
+          remainingPct: 0,
+          resetsAt: new Date(NOW + 100 * HOUR).toISOString(),
+        },
+      ],
+    },
+  ];
+
+  test("routes follow-up sessions in a paseo-bots worktree to the workspace report-to bot", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-wt-handoff-"));
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    try {
+      await mkdir(join(dir, "plugin-settings", "paseo-bots"), { recursive: true });
+      await writeFile(
+        join(dir, "plugin-settings", "paseo-bots", "bots.json"),
+        JSON.stringify({ version: 3, values: { bots: [{ id: "bot-r", archived: false }] } }),
+      );
+
+      const sent: string[] = [];
+      const taskAgent = {
+        id: "task-followup",
+        workspaceId: "ws-wt",
+        provider: "better-paseo-antigravity",
+        model: "gemini-4-neon",
+        status: "idle",
+        cwd: "/tmp/repo-wt",
+        title: "Follow-up task",
+        createdAt: "2026-12-14T11:30:00.000Z",
+        archivedAt: null,
+        background: false,
+        internal: false,
+        activeTurn: null,
+        lastUserMessageAt: new Date(NOW - 60_000).toISOString(),
+        labels: {},
+        metadata: {} as Record<string, unknown>,
+      };
+      const researcher = {
+        id: "bot-chat-1",
+        workspaceId: "ws-bot",
+        title: "Topic",
+        status: "idle",
+        archivedAt: null,
+        labels: { "paseo-bots.bot": "bot-r" },
+        metadata: {},
+      };
+      const paPrimary = {
+        id: "pa-primary",
+        workspaceId: "ws-pa",
+        title: "Assistant",
+        status: "idle",
+        archivedAt: null,
+        labels: {},
+        metadata: { "personal-assistants.bot-id": "primary" },
+      };
+      const rows = [
+        { agent: taskAgent, project: { workspaceName: "repo-wt" } },
+        { agent: researcher, project: { workspaceName: "Researcher" } },
+        { agent: paPrimary, project: { workspaceName: "PA" } },
+      ];
+      const paseo = {
+        agents: {
+          list: async () => ({ entries: rows, pageInfo: { hasMore: false } }),
+          subscribe: () => () => {},
+          ref: (id: string) => ({
+            refresh: async () => {
+              const found = rows.find((r) => r.agent.id === id);
+              return found ? { agent: { ...found.agent, metadata: { ...found.agent.metadata } }, project: found.project } : null;
+            },
+            setMetadata: async (patch: Record<string, unknown>) => {
+              if (id !== taskAgent.id) return;
+              for (const [k, v] of Object.entries(patch)) {
+                if (v === null) delete taskAgent.metadata[k];
+                else taskAgent.metadata[k] = v;
+              }
+            },
+            send: async () => { sent.push(id); },
+            timeline: {
+              refetch: async () => ({ entries: [], gap: false, hasOlder: false, startCursor: null }),
+            },
+          }),
+        },
+        workspaces: {
+          ref: (id: string) => ({
+            refresh: async () =>
+              id === "ws-wt"
+                ? {
+                    id: "ws-wt",
+                    background: false,
+                    projectRootPath: "/tmp/repo",
+                    workspaceDirectory: "/tmp/repo-wt",
+                    metadata: {
+                      "paseo-bots.report-to": {
+                        chatId: researcher.id,
+                        markedAt: "2026-12-14T11:00:00.000Z",
+                      },
+                    },
+                  }
+                : null,
+          }),
+        },
+        hosts: { list: async () => ({ self: { serverId: "srv-1" }, hosts: [] }) },
+      };
+
+      const failures: Array<{ message: string }> = [];
+      const reporter: FailureReporter = {
+        reportFailure: async (_a, _turnId, message) => { failures.push({ message }); },
+      };
+      const coord = new AutoResumeCoordinator(reporter, {
+        indexPath: join(dir, "index.json"),
+        legacyIndexPath: join(dir, "legacy-index.json"),
+        now: () => NOW,
+        probeUsage: async () => longWaitReports,
+      });
+
+      const res = await coord.onTurnAfter(
+        {
+          agent: {
+            id: taskAgent.id,
+            workspaceId: taskAgent.workspaceId,
+            parentAgentId: null,
+            provider: taskAgent.provider,
+            cwd: taskAgent.cwd,
+            title: taskAgent.title,
+            background: false,
+            metadata: taskAgent.metadata as never,
+          },
+          outcome: { kind: "failed", error: { message: "You have reached your weekly usage limit", code: "rate_limit_exceeded" } },
+          turnId: "turn-1",
+        },
+        paseo as never,
+      );
+      expect(res.handled).toBe(true);
+      expect(sent).toEqual(["bot-chat-1"]);
+      expect(failures).toHaveLength(0);
+      coord.dispose();
+    } finally {
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("aborts quota handoff instead of sending to self when the task becomes a custom primary mid-flight", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-self-handoff-"));
+    try {
+      const sent: string[] = [];
+      let listCalled = false;
+      const taskAgent = {
+        id: "task-self",
+        workspaceId: "ws-1",
+        provider: "better-paseo-antigravity",
+        model: "gemini-4-neon",
+        status: "idle",
+        cwd: "/tmp/repo",
+        title: "Self task",
+        archivedAt: null,
+        background: false,
+        internal: false,
+        activeTurn: null,
+        lastUserMessageAt: new Date(NOW - 60_000).toISOString(),
+        labels: {},
+        metadata: {} as Record<string, unknown>,
+      };
+      const paseo = {
+        agents: {
+          list: async () => {
+            if (!listCalled && taskAgent.metadata[AUTO_RESUME_METADATA_KEY]) {
+              listCalled = true;
+              taskAgent.metadata["bot-identity.id"] = "acme:self";
+              taskAgent.metadata["bot-identity.primary"] = true;
+            }
+            return { entries: [{ agent: taskAgent }], pageInfo: { hasMore: false } };
+          },
+          subscribe: () => () => {},
+          ref: (id: string) => ({
+            refresh: async () => ({ agent: { ...taskAgent, metadata: { ...taskAgent.metadata } } }),
+            setMetadata: async (patch: Record<string, unknown>) => {
+              for (const [k, v] of Object.entries(patch)) {
+                if (v === null) delete taskAgent.metadata[k];
+                else taskAgent.metadata[k] = v;
+              }
+            },
+            send: async () => { sent.push(id); },
+            timeline: {
+              refetch: async () => ({ entries: [], gap: false, hasOlder: false, startCursor: null }),
+            },
+          }),
+        },
+        workspaces: { ref: () => ({ refresh: async () => ({ id: "ws-1", background: false }) }) },
+        hosts: { list: async () => ({ self: { serverId: "srv-1" }, hosts: [] }) },
+      };
+
+      const reporter: FailureReporter = { reportFailure: async () => {} };
+      const coord = new AutoResumeCoordinator(reporter, {
+        indexPath: join(dir, "index.json"),
+        legacyIndexPath: join(dir, "legacy-index.json"),
+        now: () => NOW,
+        probeUsage: async () => longWaitReports,
+      });
+
+      const res = await coord.onTurnAfter(
+        {
+          agent: {
+            id: taskAgent.id,
+            workspaceId: taskAgent.workspaceId,
+            parentAgentId: null,
+            provider: taskAgent.provider,
+            cwd: taskAgent.cwd,
+            title: taskAgent.title,
+            background: false,
+            metadata: taskAgent.metadata as never,
+          },
+          outcome: { kind: "failed", error: { message: "You have reached your weekly usage limit", code: "rate_limit_exceeded" } },
+          turnId: "turn-1",
+        },
+        paseo as never,
+      );
+      expect(res.handled).toBe(true);
+      expect(listCalled).toBe(true);
+      expect(sent).toEqual([]);
+      coord.dispose();
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });

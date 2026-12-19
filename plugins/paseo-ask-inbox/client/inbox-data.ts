@@ -43,7 +43,14 @@ import {
   sortInboxItems,
   type HostInboxSnapshot,
 } from "../shared/inbox-snapshot";
-import { isHiddenHelperAgent, pickPrimary, residentBot, type BotIdentity } from "../shared/bot-identity";
+import {
+  botDisplayName,
+  isHiddenHelperAgent,
+  isLiveBotChat,
+  pickPrimary,
+  residentBot,
+  type BotIdentity,
+} from "../shared/bot-identity";
 import {
   classifyBusinessProject,
   extractScheduleId,
@@ -554,10 +561,14 @@ export async function scanHostInboxFallbackSnapshot(
     const agentTitle = agent.title?.trim() || wsTitle || agent.id.slice(0, 8);
     const scheduleId = extractScheduleId(agent.labels);
 
-    if (bot) {
+    if (bot && isLiveBotChat(agent)) {
       botChats.push({
         bot,
-        target: { serverId: host.serverId, agentId: agent.id, label: agentTitle },
+        target: {
+          serverId: host.serverId,
+          agentId: agent.id,
+          label: botDisplayName(bot, { agentTitle, workspaceTitle: wsTitle }),
+        },
       });
     }
 
@@ -1029,6 +1040,9 @@ export async function scanHostInboxFallbackSnapshot(
     revision: nowMs,
     items,
     primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
+    primaryReturnCandidates: botChats
+      .filter(({ bot }) => bot.isPrimary)
+      .map(({ bot, target }) => ({ ...target, source: bot.source })),
   };
 }
 

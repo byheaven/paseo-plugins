@@ -9,7 +9,6 @@ import {
 import {
   PARENT_AGENT_ID_LABEL_KEY,
   isHiddenHelperAgent,
-  reportTargetChatId,
   residentBot,
 } from "../shared/bot-identity";
 import {
@@ -29,7 +28,7 @@ import {
 import { trimHistoryPreview, type HistoryLedgerRecord } from "../shared/history";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { HISTORY_METADATA_KEY } from "../shared/types";
-import { deliverPromptToOwningBot } from "./bot-handoff";
+import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -226,15 +225,24 @@ export async function handoffErroredAgentToBot(
     agentTitle: title,
     rules: config.projectRules,
   });
+  const reportToChatId = await resolveReportToChatId(paseo, snapshot);
   const handoff = await deliver({
     paseo,
+    sourceAgentId: snapshot.id,
     cwd: snapshot.cwd ?? null,
     parentAgentId: labels[PARENT_AGENT_ID_LABEL_KEY] ?? null,
     parentServerId: labels[PARENT_SERVER_ID_LABEL_KEY] ?? null,
-    reportToChatId: reportTargetChatId(snapshot),
+    reportToChatId,
     preferredBotMatch: ownerRule?.botMatch ?? null,
     prompt: lines.join("\n"),
     messageId: `ask-inbox:error-handoff:${snapshot.id}:${nowMs.toString(36)}`,
+    canSend: async () => {
+      const live = (await handle.refresh().catch(() => null))?.agent;
+      if (!live || live.archivedAt || isHiddenHelperAgent(live) || residentBot(live)) return false;
+      if (live.activeTurn || live.status === "running" || live.status === "initializing") return false;
+      return true;
+    },
+    abortedMessage: "该会话状态已变化，无法交办切模",
   });
 
   const project = classifyBusinessProject({

@@ -295,7 +295,7 @@ export class IdleCompactTracker {
           return;
         }
         const snap = update.agent;
-        if (snap.archivedAt || snap.background || !snap.provider.trim()) {
+        if (snap.archivedAt || snap.background || snap.internal || !snap.provider.trim()) {
           this.cancelAgent(snap.id, true);
           return;
         }
@@ -327,7 +327,7 @@ export class IdleCompactTracker {
       try {
         const refreshed = await paseo.agents.ref(agentId).refresh();
         const snap = refreshed?.agent ?? null;
-        if (!snap || snap.archivedAt || snap.background || !snap.provider.trim()) {
+        if (!snap || snap.archivedAt || snap.background || snap.internal || !snap.provider.trim()) {
           if (this.tracked.has(agentId)) {
             this.cancelAgent(agentId, true);
           }
@@ -495,7 +495,7 @@ export class IdleCompactTracker {
         });
         for (const item of result.entries) {
           const snap = item.agent;
-          if (snap.archivedAt || snap.background || !snap.provider.trim()) continue;
+          if (snap.archivedAt || snap.background || snap.internal || !snap.provider.trim()) continue;
           if (activeIds.has(snap.id)) continue;
           activeIds.add(snap.id);
           collected.push(snap);
@@ -622,7 +622,7 @@ export class IdleCompactTracker {
       return;
     }
 
-    if (!snap || snap.archivedAt || snap.background || !snap.provider.trim()) {
+    if (!snap || snap.archivedAt || snap.background || snap.internal || !snap.provider.trim()) {
       this.cancelAgent(agentId, true);
       return;
     }
@@ -941,13 +941,14 @@ export class IdleCompactTracker {
     const usedTokens =
       snap?.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
 
-    if (snap?.archivedAt || session.archivedAt) {
+    if (snap?.archivedAt || snap?.internal || session.archivedAt) {
       this.cancelAgent(agent.id, true);
       return;
     }
 
     const policy = resolveSessionPolicy({
       background: snap?.background ?? agent.background,
+      internal: snap?.internal,
       parentAgentId: agent.parentAgentId,
       labels: snap?.labels,
       metadata: snap?.metadata ?? agent.metadata,
@@ -1396,6 +1397,10 @@ export class IdleCompactTracker {
       entry.usedTokens = usedTokens;
 
       if (snap) {
+        if (snap.internal) {
+          this.cancelAgent(agentId, true);
+          return false;
+        }
         const policy = resolveSessionPolicy(snap);
         entry.sessionKind = policy.sessionKind;
         entry.autoOverride = policy.autoOverride;

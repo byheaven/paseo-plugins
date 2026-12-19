@@ -19,6 +19,7 @@ interface FakeAgentState {
   model: string | null;
   cwd: string;
   background: boolean;
+  internal?: boolean;
   archivedAt: string | null;
   activeTurn: { turnId: string } | null;
   status: string;
@@ -68,6 +69,7 @@ function createFakePaseo(agents: Map<string, FakeAgentState>): PaseoApi {
             model: a.model,
             cwd: a.cwd,
             background: a.background,
+            internal: a.internal ?? false,
             archivedAt: a.archivedAt,
             activeTurn: a.activeTurn,
             status: a.status,
@@ -654,6 +656,44 @@ test("tracks unknown providers for read-only pill visibility while blocking auto
     const compactRes = await tracker.compactNow(unknownBot.id, paseo);
     assert.equal(compactRes.ok, false);
     assert.equal(unknownBot.sentCommands.length, 0);
+
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("internal non-background custom bot sessions never get tracked or auto-compacted", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-internal-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger, async () => []);
+    const internalCustom: FakeAgentState = {
+      id: "internal-custom-bot",
+      workspaceId: "wks-1",
+      parentAgentId: null,
+      title: "Internal Helper",
+      provider: "claude",
+      model: "claude-sonnet",
+      cwd: "/tmp/repo",
+      background: false,
+      internal: true,
+      archivedAt: null,
+      activeTurn: null,
+      status: "idle",
+      usedTokens: 320_000,
+      metadata: { "bot-identity.id": "acme:42", "bot-identity.primary": true },
+      labels: {},
+      tailEntries: [{ turnId: "t1", item: { type: "user_message", text: "hi" } }],
+      sentCommands: [],
+    };
+    const agents = new Map([[internalCustom.id, internalCustom]]);
+    const paseo = createFakePaseo(agents);
+
+    await tracker.onTurnCompleted(hookAgent(internalCustom), "t1", paseo);
+    assert.equal(tracker.snapshot().tracked.length, 0);
+    assert.equal(internalCustom.sentCommands.length, 0);
 
     tracker.dispose();
   } finally {

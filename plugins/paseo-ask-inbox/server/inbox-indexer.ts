@@ -27,7 +27,14 @@ import {
   buildNativeQuestionItem,
   extractPersistedCodexAsyncQuestions,
 } from "../shared/native-questions";
-import { isHiddenHelperAgent, pickPrimary, residentBot, type BotIdentity } from "../shared/bot-identity";
+import {
+  botDisplayName,
+  isHiddenHelperAgent,
+  isLiveBotChat,
+  pickPrimary,
+  residentBot,
+  type BotIdentity,
+} from "../shared/bot-identity";
 import {
   classifyBusinessProject,
   extractParentAgentLink,
@@ -254,6 +261,7 @@ function snapshotSignature(snapshot: HostInboxSnapshot, latestPromptMs: number):
     serverId: snapshot.serverId,
     hostLabel: snapshot.hostLabel,
     primaryReturnTarget: snapshot.primaryReturnTarget,
+    primaryReturnCandidates: snapshot.primaryReturnCandidates ?? [],
     workspaceActivityAtMs: snapshot.workspaceActivityAtMs,
     pendingAnnotationAgentIds: snapshot.pendingAnnotationAgentIds,
     items: snapshot.items,
@@ -740,10 +748,14 @@ export class InboxIndexer {
       const agentTitle = agent.title?.trim() || wsTitle || agent.id.slice(0, 8);
       const scheduleId = extractScheduleId(agent.labels);
 
-      if (bot) {
+      if (bot && isLiveBotChat(agent)) {
         botChats.push({
           bot,
-          target: { serverId: identity.serverId, agentId: agent.id, label: agentTitle },
+          target: {
+            serverId: identity.serverId,
+            agentId: agent.id,
+            label: botDisplayName(bot, { agentTitle, workspaceTitle: wsTitle }),
+          },
         });
       }
 
@@ -1096,6 +1108,9 @@ export class InboxIndexer {
       ...(pendingAnnotationAgentIds.length > 0 ? { pendingAnnotationAgentIds } : {}),
       items,
       primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
+      primaryReturnCandidates: botChats
+        .filter(({ bot }) => bot.isPrimary)
+        .map(({ bot, target }) => ({ ...target, source: bot.source })),
     };
     const nextSignature = snapshotSignature(draft, latestPromptMs);
     const changed = !this.currentSnapshot || nextSignature !== this.currentSignature;

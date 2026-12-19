@@ -5,6 +5,8 @@ import {
   botGroupKey,
   identifyBot,
   isHiddenHelperAgent,
+  isLiveBotChat,
+  isWorktreeWorkspace,
   pickPrimary,
   reportTargetChatId,
   residentBot,
@@ -75,10 +77,28 @@ test("malformed markers grant nothing", () => {
     assert.equal(identifyBot({ labels: { "paseo-bots.bot": value } }), null);
   }
   assert.equal(identifyBot({ metadata: custom({ primary: true }) }), null);
-  for (const unknown of ["owner", "", true]) {
+  for (const unknown of ["owner", "", true, null, 1]) {
     assert.equal(identifyBot({ metadata: custom({ id: "acme:42", role: unknown }) }), null);
+    assert.equal(identifyBot({ metadata: custom({ id: "acme:42", role: unknown, primary: true }) }), null);
   }
   assert.equal(identifyBot({ metadata: custom({ id: "acme:42", primary: "yes" }) })?.isPrimary, false);
+});
+
+test("abnormal personal-assistants working markers still exclude resident identity", () => {
+  for (const value of [1, {}, "   ", true]) {
+    const extractor = { metadata: { "personal-assistants.memory-extractor": value, "personal-assistants.bot-id": "primary" } };
+    assert.equal(identifyBot(extractor)?.role, "helper");
+    assert.equal(residentBot(extractor), null);
+    assert.equal(isHiddenHelperAgent(extractor), true);
+
+    const eventRun = { metadata: { "personal-assistants.event-run": value, "personal-assistants.bot-id": "primary" } };
+    assert.equal(identifyBot(eventRun)?.role, "routine");
+    assert.equal(residentBot(eventRun), null);
+
+    const delegated = { metadata: { "personal-assistants.delegation-task-id": value, "personal-assistants.bot-id": "primary" } };
+    assert.equal(identifyBot(delegated)?.role, "delegated");
+    assert.equal(residentBot(delegated), null);
+  }
 });
 
 test("custom metadata replaces custom labels as a whole", () => {
@@ -90,14 +110,35 @@ test("custom metadata replaces custom labels as a whole", () => {
   assert.equal(identifyBot({ metadata: { unrelated: true }, labels })?.botId, "acme:old");
 });
 
-test("sources coexist: working roles win, then existing identities", () => {
+test("sources coexist: working roles win, native sources keep their display and grouping when nominated primary", () => {
   const all = { ...pa("bot-id"), labels: { ...oliexe("bot").labels, ...custom({ id: "acme:42" }) } };
   assert.equal(identifyBot(all)?.source, "personal-assistants");
-  assert.equal(identifyBot({ ...all, metadata: {} })?.source, "custom");
+  assert.equal(identifyBot({ ...all, metadata: {} })?.source, "paseo-bots");
   assert.equal(role({ ...pa("bot-id"), ...oliexe("helper") }), "helper");
   assert.equal(role({ ...pa("memory-extractor"), labels: custom({ id: "acme:42" }) }), "helper");
-  const nominated = identifyBot({ ...oliexe("bot"), metadata: custom({ id: "acme:42", primary: true }) });
-  assert.equal(nominated?.isPrimary, true);
+
+  const titles = { agentTitle: "Topic", workspaceTitle: "Researcher" };
+  const baseBot = residentBot(oliexe("bot"))!;
+  for (const nomination of [
+    custom({ id: "acme:42", primary: true }),
+    custom({ primary: true }),
+    custom({ id: "acme:42", role: "resident", primary: "true" }),
+  ]) {
+    const nominated = residentBot({ ...oliexe("bot"), metadata: nomination })!;
+    assert.equal(nominated.source, "paseo-bots");
+    assert.equal(nominated.botId, baseBot.botId);
+    assert.equal(nominated.isPrimary, true);
+    assert.equal(botDisplayName(nominated, titles), "Researcher");
+    assert.equal(botGroupKey(nominated), botGroupKey(baseBot));
+  }
+  assert.equal(
+    residentBot({ ...oliexe("bot"), metadata: custom({ id: "acme:42", role: null, primary: true }) })?.isPrimary,
+    false,
+  );
+  assert.equal(
+    residentBot({ ...oliexe("bot"), metadata: custom({ id: " ", primary: true }) })?.isPrimary,
+    false,
+  );
 });
 
 test("background work is hidden unless it is a resident bot", () => {
@@ -116,10 +157,29 @@ test("background work is hidden unless it is a resident bot", () => {
   }
 });
 
-test("group keys keep existing history and never collide across sources", () => {
+test("group keys keep existing history, never collide across sources, and stay under 64 chars", () => {
   const keys = [pa("bot-id", "x"), { labels: { "paseo-bots.bot": "x" } }, { metadata: custom({ id: "x" }) }]
     .map((session) => botGroupKey(residentBot(session)!));
-  assert.deepEqual(keys, ["bot:x", "bot:paseo-bots:x", "bot:custom:x"]);
+  assert.deepEqual(keys, ["bot:x", "bot/paseo-bots:x", "bot/custom:x"]);
+
+  const paCustomLike = botGroupKey(residentBot(pa("bot-id", "custom:lead"))!);
+  const customLead = botGroupKey(residentBot({ metadata: custom({ id: "lead" }) })!);
+  assert.notEqual(paCustomLike, customLead);
+
+  const prefix = "a".repeat(70);
+  const longA = botGroupKey(residentBot({ metadata: custom({ id: `${prefix}-1` }) })!);
+  const longB = botGroupKey(residentBot({ metadata: custom({ id: `${prefix}-2` }) })!);
+  assert.ok(longA.length <= 64 && longB.length <= 64);
+  assert.notEqual(longA, longB);
+});
+
+test("closed sessions stay live only when they carry a resumable persistence handle", () => {
+  assert.equal(isLiveBotChat({ status: "idle" }), true);
+  assert.equal(isLiveBotChat({ status: "closed", persistence: { sessionId: "sess-1" } }), true);
+  assert.equal(isLiveBotChat({ status: "closed", persistence: null }), false);
+  assert.equal(isLiveBotChat({ status: "closed", persistence: {} }), false);
+  assert.equal(isLiveBotChat({ status: "closed" }), false);
+  assert.equal(isLiveBotChat({ status: "idle", archivedAt: "2026-01-01T00:00:00.000Z" }), false);
 });
 
 test("display names use the workspace only where it carries the bot's name", () => {
@@ -142,13 +202,46 @@ test("the primary is the existing one, else a single unambiguous declaration", (
   assert.equal(pickPrimary([plain]), null);
 });
 
-test("a report target is used only when valid, not self and not opted out", () => {
+test("a report target requires strict ISO datetime, honours worktree fallback, and respects opt-out", () => {
   const markedAt = "2026-01-01T00:00:00.000Z";
   const session = (value: unknown, labels = {}) => ({ id: "task", metadata: { "paseo-bots.report-to": value }, labels });
   assert.equal(reportTargetChatId(session({ chatId: "chat", markedAt })), "chat");
-  for (const value of ["chat", null, {}, { chatId: "chat" }, { chatId: " ", markedAt },
-    { chatId: "chat", markedAt: "soon" }, { chatId: "task", markedAt }]) {
+  for (const value of [
+    "chat", null, {}, { chatId: "chat" }, { chatId: " ", markedAt },
+    { chatId: "chat", markedAt: "soon" },
+    { chatId: "chat", markedAt: "2026-12-14" },
+    { chatId: "chat", markedAt: "2026-02-30T00:00:00.000Z" },
+    { chatId: "task", markedAt },
+  ]) {
     assert.equal(reportTargetChatId(session(value)), null);
   }
   assert.equal(reportTargetChatId(session({ chatId: "chat", markedAt }, { "paseo-bots.report-on-finish": "false" })), null);
+
+  const worktree = {
+    projectRootPath: "/repo",
+    workspaceDirectory: "/repo-wt-1",
+    metadata: { "paseo-bots.report-to": { chatId: "chat", markedAt } },
+  };
+  const mainCheckout = { ...worktree, workspaceDirectory: "/repo" };
+  assert.equal(isWorktreeWorkspace(worktree), true);
+  assert.equal(isWorktreeWorkspace(mainCheckout), false);
+  assert.equal(
+    reportTargetChatId({ id: "follow", createdAt: "2026-01-01T00:00:01.000Z", metadata: {}, labels: {} }, worktree),
+    "chat",
+  );
+  assert.equal(
+    reportTargetChatId({ id: "earlier", createdAt: "2025-12-31T23:59:59.000Z", metadata: {}, labels: {} }, worktree),
+    null,
+  );
+  assert.equal(
+    reportTargetChatId({ id: "main-agent", createdAt: "2026-01-01T00:00:01.000Z", metadata: {}, labels: {} }, mainCheckout),
+    null,
+  );
+  assert.equal(
+    reportTargetChatId(
+      { id: "opt-out", createdAt: "2026-01-01T00:00:01.000Z", metadata: {}, labels: { "paseo-bots.report-on-finish": "false" } },
+      worktree,
+    ),
+    null,
+  );
 });

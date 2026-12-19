@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { askCardDataSchema } from "./ask-card";
 import { errorRetrySummarySchema } from "./recovery-contract";
-import type { InboxItem, InboxItemKind, PrimaryReturnTarget } from "./types";
+import type { InboxItem, InboxItemKind, PrimaryReturnCandidate, PrimaryReturnTarget } from "./types";
 
 const parsedOptionSchema = z.object({
   letter: z.string(),
@@ -124,6 +124,13 @@ export const primaryReturnTargetSchema: z.ZodType<PrimaryReturnTarget> = z.objec
   label: z.string(),
 });
 
+export const primaryReturnCandidateSchema: z.ZodType<PrimaryReturnCandidate> = z.object({
+  serverId: z.string(),
+  agentId: z.string(),
+  label: z.string(),
+  source: z.enum(["personal-assistants", "custom", "paseo-bots"]),
+});
+
 export const hostInboxSnapshotSchema = z.object({
   serverId: z.string(),
   hostLabel: z.string(),
@@ -133,6 +140,7 @@ export const hostInboxSnapshotSchema = z.object({
   workspaceActivityAtMs: z.record(z.string(), z.number().int().positive()).optional(),
   pendingAnnotationAgentIds: z.array(z.string()).optional(),
   primaryReturnTarget: primaryReturnTargetSchema.nullable(),
+  primaryReturnCandidates: z.array(primaryReturnCandidateSchema).optional(),
 });
 
 export type HostInboxSnapshot = z.output<typeof hostInboxSnapshotSchema>;
