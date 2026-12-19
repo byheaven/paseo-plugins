@@ -158,6 +158,30 @@ describe("history domain logic", () => {
     expect(merged[1]!.archived).toBe(true);
   });
 
+  test("never deduplicates distinct structured cardIds handled within 15 seconds on the same agent", () => {
+    const cardA = makeEntry({
+      id: "srv-1:agent-1:card-a:answered",
+      cardId: "card-a",
+      handledAtMs: 1_700_000_000_000,
+      summary: "问题卡 A",
+      responseText: "A. 选项一",
+    });
+    const cardB = makeEntry({
+      id: "srv-1:agent-1:card-b:answered",
+      cardId: "card-b",
+      handledAtMs: 1_700_000_005_000,
+      summary: "问题卡 B",
+      responseText: "B. 选项二",
+    });
+
+    const merged = mergeHostHistoryEntries({
+      ledgerEntries: [cardA],
+      legacyEntries: [cardB],
+    });
+
+    expect(merged.map((e) => e.cardId)).toEqual(["card-b", "card-a"]);
+  });
+
   test("filters by type and searches inside option descriptions, and groups by calendar day, project, or host", () => {
     const nowMs = new Date(2026, 11, 14, 18, 0, 0).getTime();
     const todayQuestion = makeEntry({

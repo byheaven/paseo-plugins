@@ -453,8 +453,8 @@ const DEDUP_TIME_SLACK_MS = 15_000;
 
 function isSameHistoryEvent(a: InboxHistoryEntry, b: InboxHistoryEntry): boolean {
   if (a.serverId !== b.serverId || a.agentId !== b.agentId) return false;
-  if (a.cardId && b.cardId && a.cardId === b.cardId && a.action === b.action) {
-    return true;
+  if (a.cardId && b.cardId) {
+    return a.cardId === b.cardId && a.action === b.action;
   }
   if (
     a.action === b.action &&

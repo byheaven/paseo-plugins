@@ -215,3 +215,95 @@ export async function firstHumanReply(
   }
   return undefined;
 }
+
+function isExplicitCardAnswerItem(
+  item: TimelineItem,
+  expectedId: string,
+): item is TimelineItem & { readonly text: string } {
+  if (item.type !== "user_message" || typeof item.text !== "string") return false;
+  return item.clientMessageId === expectedId || item.messageId === expectedId;
+}
+
+/**
+ * Finds an explicit interactive-card submission (`ask-inbox:answer:<cardId>`) recorded in the
+ * timeline. Never matches annotations, bare quotes, or freeform chat messages.
+ */
+export async function findExplicitCardAnswer(
+  timeline: TimelineReader,
+  target: {
+    readonly cardId: string;
+    readonly createdAt: string;
+    readonly cursor?: TimelineCursor;
+  },
+): Promise<HumanReply | undefined> {
+  const expectedId = `ask-inbox:answer:${target.cardId}`;
+  const { cursor } = target;
+  const created = Date.parse(target.createdAt);
+
+  if (cursor) {
+    let page = await timeline.refetch({
+      direction: "after",
+      projection: "projected",
+      cursor,
+      limit: 128,
+    });
+    if (page.error) throw new Error(page.error);
+    let intact = !page.staleCursor && !page.gap && page.epoch === cursor.epoch;
+    while (intact) {
+      for (const row of page.entries) {
+        if (row.seqStart <= cursor.seq) continue;
+        if (isExplicitCardAnswerItem(row.item, expectedId)) {
+          return toHumanReply(row, row.item.text);
+        }
+      }
+      if (!page.hasNewer || !page.endCursor) return undefined;
+      page = await timeline.refetch({
+        direction: "after",
+        projection: "projected",
+        cursor: page.endCursor,
+        limit: 128,
+      });
+      if (page.error) throw new Error(page.error);
+      intact = !page.staleCursor && !page.gap && page.epoch === cursor.epoch;
+    }
+  }
+
+  let page = await timeline.refetch({ direction: "tail", projection: "projected", limit: 128 });
+  if (page.error) throw new Error(page.error);
+  if (page.staleCursor || page.gap) {
+    throw new Error("Timeline tail is incomplete");
+  }
+  const tailEpoch = page.epoch;
+  const pages: TimelinePage["entries"][] = [];
+
+  for (;;) {
+    pages.push(page.entries);
+    for (const row of page.entries) {
+      if (isExplicitCardAnswerItem(row.item, expectedId)) {
+        return toHumanReply(row, row.item.text);
+      }
+    }
+    const allBeforeCard =
+      page.entries.length > 0 &&
+      Number.isFinite(created) &&
+      page.entries.every((row) => {
+        const ts = Date.parse(row.timestamp);
+        return Number.isFinite(ts) && ts < created - 60_000;
+      });
+    if (allBeforeCard || !page.hasOlder || !page.startCursor) {
+      break;
+    }
+    page = await timeline.refetch({
+      direction: "before",
+      projection: "projected",
+      cursor: page.startCursor,
+      limit: 128,
+    });
+    if (page.error) throw new Error(page.error);
+    if (page.staleCursor || page.gap || page.epoch !== tailEpoch) {
+      throw new Error("Timeline changed while scanning");
+    }
+  }
+
+  return undefined;
+}

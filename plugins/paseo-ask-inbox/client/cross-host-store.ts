@@ -646,7 +646,7 @@ export function recordDismissedAgentQuestions(
       (item) =>
         !(
           item.agentId === agentId &&
-          isQuestionInboxItemKind(item.kind) &&
+          item.kind === "text-question" &&
           item.askedAt <= ts
         ),
     );
@@ -783,7 +783,7 @@ export function receiveHostSnapshot(
     } else if (settledTs !== undefined && ts - settledTs > LIVE_SETTLEMENT_GRACE_MS) {
       store.settledAt.delete(item.fingerprint);
     }
-    if (isQuestionInboxItemKind(item.kind)) {
+    if (item.kind === "text-question") {
       const key = agentDismissalKey(item.serverId, item.agentId);
       const dismissedUntil = store.dismissedAgents.get(key);
       if (

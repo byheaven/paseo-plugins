@@ -160,7 +160,7 @@ export function isInboxItemSuppressedByLocalState(params: {
     }
   }
 
-  if (isQuestionInboxItemKind(item.kind)) {
+  if (item.kind === "text-question") {
     const key = agentDismissalKey(item.serverId, item.agentId);
     const dismissedUntil = lookupTimestamp(dismissedAgents, key);
     if (dismissedUntil !== undefined && dismissedUntil > 0 && item.askedAt <= dismissedUntil) {

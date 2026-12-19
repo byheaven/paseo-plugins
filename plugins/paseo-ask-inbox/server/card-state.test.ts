@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DISMISSED_CARD_METADATA_KEY,
+  DISMISSED_CARDS_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
+  MAX_PENDING_CARDS,
   PENDING_CARD_METADATA_KEY,
+  PENDING_CARDS_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
   isQuestionReplyDismissed,
 } from "../shared/ask-card.ts";
@@ -15,6 +18,8 @@ import {
 } from "../shared/types.ts";
 import {
   actOnAskCard,
+  clearPendingCardsForWorkspaceOnArchive,
+  clearPendingCardsOnArchive,
   reconcileTurn,
   registerAskCard,
   restorePendingCards,
@@ -34,6 +39,7 @@ interface StubTimelineRow {
 
 interface StubAgent {
   id: string;
+  workspaceId?: string | null;
   status: string;
   archivedAt: string | null;
   attentionReason?: string | null;
@@ -42,11 +48,13 @@ interface StubAgent {
   metadata: Record<string, unknown>;
   labels?: Record<string, string>;
   entries: StubTimelineRow[];
+  queueItems?: Array<{ id: string; text: string; state: "queued" | "dispatching" }>;
 }
 
 function createHarness(records: StubAgent[]) {
   const agents = new Map(records.map((r) => [r.id, r]));
   const appendedCards: Array<{ agentId: string; id: string; status: string }> = [];
+  const sentMessages: Array<{ agentId: string; text: string; messageId?: string }> = [];
   const paseo = {
     agents: {
       async list() {
@@ -62,6 +70,7 @@ function createHarness(records: StubAgent[]) {
             return { agent: record };
           },
           async send(text: string, options?: { messageId?: string }) {
+            sentMessages.push({ agentId: id, text, messageId: options?.messageId });
             record.entries.push({
               seqStart: record.entries.length + 1,
               turnId: `t-send-${record.entries.length + 1}`,
@@ -78,6 +87,11 @@ function createHarness(records: StubAgent[]) {
               if (value === null) delete record.metadata[key];
               else record.metadata[key] = value;
             }
+          },
+          queue: {
+            async list() {
+              return { held: false, items: record.queueItems ?? [] };
+            },
           },
           timeline: {
             async append(item: { id: string; data?: { status?: string } }) {
@@ -104,7 +118,7 @@ function createHarness(records: StubAgent[]) {
       },
     },
   };
-  return { agents, appendedCards, paseo };
+  return { agents, appendedCards, sentMessages, paseo };
 }
 
 test("shouldClearStoredErrorOnTurn clears on new turn start and completed turn only", () => {
@@ -351,11 +365,33 @@ test("dismissing a structured card records dismissed watermark, history, and sup
     { action: "dismiss", agentId: agent.id, cardId: "ask-sync-1" },
     paseo as never,
   );
+  // An ordinary side chat message no longer blocks reopening a dismissed card.
   agent.entries.push({
     seqStart: 3,
     turnId: "turn-2",
     timestamp: "2026-12-08T10:05:00.000Z",
-    item: { type: "user_message", text: "暂时不做了" },
+    item: { type: "user_message", text: "先追问一下别的问题" },
+  });
+  const reopenedAfterChat = await actOnAskCard(
+    { action: "reopen", agentId: agent.id, cardId: "ask-sync-1" },
+    paseo as never,
+  );
+  assert.equal(reopenedAfterChat.status, "reopened");
+
+  // Once an explicit card answer for this cardId already landed, reopening becomes stale.
+  await actOnAskCard(
+    { action: "dismiss", agentId: agent.id, cardId: "ask-sync-1" },
+    paseo as never,
+  );
+  agent.entries.push({
+    seqStart: 4,
+    turnId: "turn-3",
+    timestamp: "2026-12-08T10:06:00.000Z",
+    item: {
+      type: "user_message",
+      text: "A. Route A",
+      clientMessageId: "ask-inbox:answer:ask-sync-1",
+    },
   });
   const staleReopen = await actOnAskCard(
     { action: "reopen", agentId: agent.id, cardId: "ask-sync-1" },
@@ -454,7 +490,7 @@ test("dismissing and restoring a card on a closed agent clears metadata without 
   assert.equal(agents.get(settledStuckAgent.id)?.metadata[PENDING_CARD_METADATA_KEY], undefined);
 });
 
-test("reconcileTurn notifies onCardSettled on direct chat reply and onErrorCleared when error recovers", async () => {
+test("reconcileTurn preserves pending cards on direct chat messages, settles only explicit card answers, and clears recovered errors", async () => {
   const agent: StubAgent = {
     id: "agent-callback-test",
     status: "idle",
@@ -495,7 +531,7 @@ test("reconcileTurn notifies onCardSettled on direct chat reply and onErrorClear
         seqStart: 2,
         turnId: "t-2",
         timestamp: "2026-12-08T16:01:00.000Z",
-        item: { type: "user_message", text: "直接用 A，不用等了" },
+        item: { type: "user_message", text: "先追问一下别的问题" },
       },
     ],
   };
@@ -516,8 +552,33 @@ test("reconcileTurn notifies onCardSettled on direct chat reply and onErrorClear
     },
   );
 
-  assert.deepEqual(settled, [{ agentId: agent.id, cardId: "ask-cb-1", status: "superseded" }]);
+  // Direct chat clears recovered error without auto-settling the pending card.
+  assert.deepEqual(settled, []);
   assert.deepEqual(clearedErrors, [agent.id]);
+
+  // Explicit card-answer message settles the matching card during reconciliation.
+  agent.entries.push({
+    seqStart: 3,
+    turnId: "t-3",
+    timestamp: "2026-12-08T16:02:00.000Z",
+    item: {
+      type: "user_message",
+      text: "A. Go",
+      clientMessageId: "ask-inbox:answer:ask-cb-1",
+    },
+  });
+  await reconcileTurn(
+    paseo as never,
+    { id: agent.id, metadata: agent.metadata } as never,
+    "t-3",
+    false,
+    undefined,
+    {
+      onCardSettled: (agentId, cardId, status) => settled.push({ agentId, cardId, status }),
+      onErrorCleared: (agentId) => clearedErrors.push(agentId),
+    },
+  );
+  assert.deepEqual(settled, [{ agentId: agent.id, cardId: "ask-cb-1", status: "answered" }]);
 });
 
 test("plugin and manual /compact turns do not settle pending ask cards, block reopen, or clear stored lastError", async () => {
@@ -635,22 +696,20 @@ test("plugin and manual /compact turns do not settle pending ask cards, block re
   );
   assert.equal(reopened.status, "reopened");
 
-  agent.entries.push({
-    seqStart: 6,
-    turnId: "t-real-reply",
-    timestamp: "2026-12-08T16:45:00.000Z",
-    item: { type: "user_message", text: "选 A" },
-  });
-  await reconcileTurn(
+  const answered = await actOnAskCard(
+    {
+      action: "answer",
+      agentId: agent.id,
+      cardId: "ask-compact-1",
+      answerText: "A. Yes",
+    },
     paseo as never,
-    { id: agent.id, metadata: agent.metadata } as never,
-    "t-real-reply",
-    false,
-    undefined,
     callbacks,
   );
+  assert.equal(answered.status, "answered");
   assert.deepEqual(settled, ["ask-compact-1"]);
   assert.equal(agents.get(agent.id)?.metadata[PENDING_CARD_METADATA_KEY], undefined);
+  assert.equal(agents.get(agent.id)?.metadata[PENDING_CARDS_METADATA_KEY], undefined);
 });
 
 test("multi-round structured cards on the same agent emit distinct history ledger records with full questions and structured answers", async () => {
@@ -887,4 +946,500 @@ test("reconcileTurn settles unread scheduled reports on human reply without UI m
   // Scheduled text-question must not be mis-settled as a report by the fallback scanner.
   await reconcileTurn(paseo as never, questionAgent as never, "t-2", true, "completed", callbacks);
   assert.equal(agents.get("agent-sched-question")?.metadata[READ_AT_METADATA_KEY], undefined);
+});
+
+test("quoting/annotating an earlier message, plain follow-ups, and posting a second card all preserve unanswered cards until explicit settlement", async () => {
+  const agent: StubAgent = {
+    id: "agent-amio-repro",
+    status: "running",
+    archivedAt: null,
+    activeTurn: { turnId: "turn-canvas" },
+    metadata: {},
+    entries: [
+      {
+        seqStart: 1,
+        turnId: "turn-handoff",
+        timestamp: "2026-12-19T05:32:51.880Z",
+        item: { type: "assistant_message", text: "阶段交接：M6 50 题盲测待处理。" },
+      },
+    ],
+  };
+  const { agents, paseo } = createHarness([agent]);
+  const settled: Array<{ agentId: string; cardId: string; status: string }> = [];
+  const recorded: HistoryLedgerRecord[] = [];
+  const callbacks = {
+    onCardSettled: (agentId: string, cardId: string, status: string) =>
+      settled.push({ agentId, cardId, status }),
+    onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record),
+  };
+
+  // Turn 1 registers Card 1 while running.
+  await registerAskCard(
+    paseo as never,
+    agent.id,
+    {
+      cardId: "card-canvas",
+      createdAt: "2026-12-19T05:34:34.646Z",
+      summary: "共享画布实测路线",
+      questions: [
+        {
+          id: "q-1",
+          number: 1,
+          title: "1. 扩大调研后，采用哪条共享画布路线？",
+          options: [
+            { letter: "A", label: "自建插件", recommended: true },
+            { letter: "B", label: "外部方案", recommended: false },
+          ],
+          multiSelect: false,
+          allowCustom: true,
+        },
+        {
+          id: "q-2",
+          number: 2,
+          title: "2. 由谁牵头装测？",
+          options: [{ letter: "A", label: "独立推进", recommended: true }],
+          multiSelect: false,
+          allowCustom: true,
+        },
+      ],
+      status: "pending",
+    },
+    callbacks,
+  );
+  agent.status = "idle";
+  agent.activeTurn = null;
+  agent.entries.push({
+    seqStart: 2,
+    turnId: "turn-canvas",
+    timestamp: "2026-12-19T05:34:52.873Z",
+    item: { type: "assistant_message", text: "共享画布结论。\n\n❓ 待你回复\n请在下方卡片确认。" },
+  });
+  await reconcileTurn(paseo as never, agent as never, "turn-canvas", true, "completed", callbacks);
+
+  // User sends an inline annotation quoting the earlier stage handoff message.
+  agent.status = "running";
+  agent.activeTurn = { turnId: "turn-side-note" };
+  agent.entries.push({
+    seqStart: 3,
+    turnId: "turn-side-note",
+    timestamp: "2026-12-19T05:34:52.919Z",
+    item: {
+      type: "user_message",
+      clientMessageId: "ask-inbox-note-mxtzfubs-3ht6l0l3",
+      text: "> 阶段交接：M6 50 题盲测待处理。\n\n具体需要我做什么？重新解释一下",
+    },
+  });
+  await reconcileTurn(paseo as never, agent as never, "turn-side-note", false, undefined, callbacks);
+  // Plain chat follow-up must also leave Card 1 untouched.
+  agent.entries.push({
+    seqStart: 4,
+    turnId: "turn-side-note",
+    timestamp: "2026-12-19T05:35:00.000Z",
+    item: { type: "user_message", text: "还有其他更优方案吗？" },
+  });
+  await reconcileTurn(paseo as never, agent as never, "turn-side-note", false, undefined, callbacks);
+  assert.deepEqual(settled, []);
+  assert.equal(recorded.length, 0);
+
+  // Agent replies to the side annotation by registering Card 2 while Card 1 is still pending.
+  await registerAskCard(
+    paseo as never,
+    agent.id,
+    {
+      cardId: "card-keychain",
+      createdAt: "2026-12-19T05:35:41.141Z",
+      summary: "M6 Keychain 令牌范围",
+      questions: [
+        {
+          id: "q-k1",
+          number: 1,
+          title: "确认 M6 评估脚本绑定哪一个 Keychain 条目？",
+          options: [
+            { letter: "A", label: "复用现有条目", recommended: true },
+            { letter: "B", label: "新建只读条目", recommended: false },
+          ],
+          multiSelect: false,
+          allowCustom: true,
+        },
+      ],
+      status: "pending",
+    },
+    callbacks,
+  );
+  agent.status = "idle";
+  agent.activeTurn = null;
+  await reconcileTurn(paseo as never, agent as never, "turn-side-note", true, "completed", callbacks);
+  await restorePendingCards(paseo as never, callbacks);
+
+  // Both cards remain pending; submitting Card 2 settles only Card 2 while keeping Card 1 intact.
+  const ans2 = await actOnAskCard(
+    {
+      action: "answer",
+      agentId: agent.id,
+      cardId: "card-keychain",
+      answerText: "A. 复用现有条目",
+      answers: { "q-k1": { letters: ["A"], customText: "" } },
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(ans2.status, "answered");
+  assert.deepEqual(settled, [{ agentId: agent.id, cardId: "card-keychain", status: "answered" }]);
+
+  // Card 1 must still be answerable after Card 2 settled!
+  const ans1 = await actOnAskCard(
+    {
+      action: "answer",
+      agentId: agent.id,
+      cardId: "card-canvas",
+      answerText: "1. A. 自建插件\n2. A. 独立推进",
+      answers: {
+        "q-1": { letters: ["A"], customText: "" },
+        "q-2": { letters: ["A"], customText: "" },
+      },
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(ans1.status, "answered");
+  assert.equal(settled.length, 2);
+  assert.equal(recorded.length, 2);
+  assert.equal(agents.get(agent.id)?.metadata[PENDING_CARD_METADATA_KEY], undefined);
+  assert.equal(agents.get(agent.id)?.metadata[PENDING_CARDS_METADATA_KEY], undefined);
+});
+
+test("awaitingTurnEnd ignores out-of-order prior turn completions and multi-card submissions attach disambiguating title anchors", async () => {
+  const agent: StubAgent = {
+    id: "agent-turn-order",
+    status: "running",
+    archivedAt: null,
+    activeTurn: { turnId: "turn-1" },
+    metadata: {},
+    entries: [],
+  };
+  const { agents, sentMessages, paseo } = createHarness([agent]);
+
+  await registerAskCard(paseo as never, agent.id, {
+    cardId: "card-1",
+    createdAt: "2026-12-19T06:00:00.000Z",
+    summary: "共享画布路线",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "选哪条路线？",
+        options: [{ letter: "A", label: "同意", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    status: "pending",
+  });
+  let stored = agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY] as Array<{
+    cardId: string;
+    awaitingTurnEnd?: boolean;
+  }>;
+  assert.equal(stored[0]?.awaitingTurnEnd, true);
+
+  // Turn 1 ends, then Turn 2 starts and registers Card 2 while still running.
+  agent.status = "idle";
+  agent.activeTurn = null;
+  await reconcileTurn(paseo as never, agent as never, "turn-1", true, "completed");
+
+  agent.status = "running";
+  agent.activeTurn = { turnId: "turn-2" };
+  await registerAskCard(paseo as never, agent.id, {
+    cardId: "card-2",
+    createdAt: "2026-12-19T06:01:00.000Z",
+    summary: "M6 Keychain 令牌范围",
+    questions: [
+      {
+        id: "q-2",
+        number: 1,
+        title: "是否复用现有条目？",
+        options: [{ letter: "A", label: "同意", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    status: "pending",
+  });
+
+  // Delayed turn-1 finished hook must NOT prematurely reveal Card 2 while turn-2 is active.
+  await reconcileTurn(paseo as never, agent as never, "turn-1", true, "completed");
+  stored = agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY] as Array<{
+    cardId: string;
+    awaitingTurnEnd?: boolean;
+  }>;
+  assert.equal(stored.find((c) => c.cardId === "card-1")?.awaitingTurnEnd, undefined);
+  assert.equal(stored.find((c) => c.cardId === "card-2")?.awaitingTurnEnd, true);
+
+  // Turn 2 ends: Card 2 becomes visible.
+  agent.status = "idle";
+  agent.activeTurn = null;
+  await reconcileTurn(paseo as never, agent as never, "turn-2", true, "completed");
+  stored = agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY] as Array<{
+    cardId: string;
+    awaitingTurnEnd?: boolean;
+  }>;
+  assert.equal(stored.find((c) => c.cardId === "card-2")?.awaitingTurnEnd, undefined);
+
+  // Submitting Card 2 while Card 1 is also pending prepends a concise card-title quote anchor.
+  await actOnAskCard(
+    {
+      action: "answer",
+      agentId: agent.id,
+      cardId: "card-2",
+      answerText: "A. 同意",
+    },
+    paseo as never,
+  );
+  assert.equal(sentMessages.length, 1);
+  assert.match(sentMessages[0]!.text, /^> 回复提问卡：M6 Keychain 令牌范围\n\nA\. 同意$/);
+});
+
+test("queued explicit card answers settle idempotently without double-sending on recovery", async () => {
+  const agent: StubAgent = {
+    id: "agent-queued-recovery",
+    status: "running",
+    archivedAt: null,
+    activeTurn: { turnId: "turn-busy" },
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-queued",
+          createdAt: "2026-12-19T06:00:00.000Z",
+          summary: "排队恢复测试",
+          questions: [
+            {
+              id: "q-1",
+              number: 1,
+              title: "是否继续？",
+              options: [{ letter: "A", label: "继续", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+          submission: "> 回复提问卡：排队恢复测试\n\nA. 继续",
+          submissionDisplayText: "A. 继续",
+        },
+        {
+          cardId: "card-still-open",
+          createdAt: "2026-12-19T06:01:00.000Z",
+          summary: "另一张未答卡",
+          questions: [
+            {
+              id: "q-2",
+              number: 1,
+              title: "第二题？",
+              options: [{ letter: "A", label: "是", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+        },
+      ],
+    },
+    entries: [],
+    queueItems: [
+      {
+        id: "ask-inbox:answer:card-queued",
+        text: "> 回复提问卡：排队恢复测试\n\nA. 继续",
+        state: "queued",
+      },
+    ],
+  };
+
+  const { agents, sentMessages, paseo } = createHarness([agent]);
+  const recorded: HistoryLedgerRecord[] = [];
+  await restorePendingCards(paseo as never, {
+    onHistoryRecorded: (rec) => recorded.push(rec),
+  });
+
+  // Settled from queue without calling handle.send() again; sibling card remains pending.
+  assert.equal(sentMessages.length, 0);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]?.cardId, "card-queued");
+  assert.equal(recorded[0]?.responseText, "A. 继续");
+  const remaining = agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY] as Array<{
+    cardId: string;
+  }>;
+  assert.deepEqual(
+    remaining.map((c) => c.cardId),
+    ["card-still-open"],
+  );
+});
+
+test("multi-card dismiss and reopen target exact cardId, reject ambiguous reopen, preserve capacity guard, and clear on archive", async () => {
+  const agent: StubAgent = {
+    id: "agent-multi-dismiss",
+    workspaceId: "wks-multi",
+    status: "idle",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+  const { agents, paseo } = createHarness([agent]);
+  const reopenedCalls: Array<{ agentId: string; cardId?: string }> = [];
+  const callbacks = {
+    onHistoryDismissedReopened: (agentId: string, cardId?: string) =>
+      reopenedCalls.push({ agentId, cardId }),
+  };
+
+  const makeCard = (cardId: string, createdAt: string) => ({
+    cardId,
+    createdAt,
+    questions: [
+      {
+        id: `q-${cardId}`,
+        number: 1,
+        title: `Title ${cardId}`,
+        options: [{ letter: "A", label: "Yes", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    status: "pending" as const,
+  });
+
+  await registerAskCard(paseo as never, agent.id, makeCard("card-a", "2026-12-19T06:00:00.000Z"), callbacks);
+  await registerAskCard(paseo as never, agent.id, makeCard("card-b", "2026-12-19T06:01:00.000Z"), callbacks);
+
+  // Dismissing Card B preserves Card A and avoids writing text-question watermark prematurely.
+  const dB = await actOnAskCard({ action: "dismiss", agentId: agent.id, cardId: "card-b" }, paseo as never, callbacks);
+  assert.equal(dB.status, "dismissed");
+  assert.equal(agents.get(agent.id)!.metadata[QUESTION_DISMISSED_AT_METADATA_KEY], undefined);
+  assert.deepEqual(
+    (agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY] as Array<{ cardId: string }>).map(
+      (c) => c.cardId,
+    ),
+    ["card-a"],
+  );
+
+  // Dismissing last remaining Card A writes watermark and retains both dismissed cards.
+  const dA = await actOnAskCard({ action: "dismiss", agentId: agent.id, cardId: "card-a" }, paseo as never, callbacks);
+  assert.equal(dA.status, "dismissed");
+  assert.ok(agents.get(agent.id)!.metadata[QUESTION_DISMISSED_AT_METADATA_KEY]);
+
+  // Ambiguous reopen without cardId is rejected when >1 dismissed cards exist.
+  const ambiguous = await actOnAskCard({ action: "reopen", agentId: agent.id }, paseo as never, callbacks);
+  assert.equal(ambiguous.status, "stale");
+
+  // Reopening Card B then Card A restores both into pendingCards cleanly.
+  const rB = await actOnAskCard({ action: "reopen", agentId: agent.id, cardId: "card-b" }, paseo as never, callbacks);
+  assert.equal(rB.status, "reopened");
+  const rA = await actOnAskCard({ action: "reopen", agentId: agent.id, cardId: "card-a" }, paseo as never, callbacks);
+  assert.equal(rA.status, "reopened");
+  assert.deepEqual(
+    (agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY] as Array<{ cardId: string }>).map(
+      (c) => c.cardId,
+    ),
+    ["card-a", "card-b"],
+  );
+  assert.deepEqual(reopenedCalls, [
+    { agentId: agent.id, cardId: "card-b" },
+    { agentId: agent.id, cardId: "card-a" },
+  ]);
+
+  // Capacity cap rejects overflow instead of silently evicting unanswered cards.
+  const fullAgent: StubAgent = {
+    id: "agent-cap",
+    status: "idle",
+    archivedAt: null,
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: Array.from({ length: MAX_PENDING_CARDS }, (_, idx) =>
+        makeCard(`cap-${idx}`, new Date(1_700_000_000_000 + idx * 1000).toISOString()),
+      ),
+    },
+    entries: [],
+  };
+  const capHarness = createHarness([fullAgent]);
+  await assert.rejects(
+    () =>
+      registerAskCard(
+        capHarness.paseo as never,
+        fullAgent.id,
+        makeCard("cap-overflow", "2026-12-19T07:00:00.000Z"),
+      ),
+    /上限/,
+  );
+  assert.equal(
+    (capHarness.agents.get(fullAgent.id)!.metadata[PENDING_CARDS_METADATA_KEY] as unknown[]).length,
+    MAX_PENDING_CARDS,
+  );
+
+  // Archiving clears pending & dismissed card metadata so unarchiving never resurrects stale cards.
+  await clearPendingCardsOnArchive(paseo as never, agent.id);
+  assert.equal(agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY], undefined);
+  assert.equal(agents.get(agent.id)!.metadata[PENDING_CARD_METADATA_KEY], undefined);
+  assert.equal(agents.get(agent.id)!.metadata[DISMISSED_CARDS_METADATA_KEY], undefined);
+  assert.equal(agents.get(agent.id)!.metadata[DISMISSED_CARD_METADATA_KEY], undefined);
+
+  // Workspace archive clears pending cards on member agents too.
+  await registerAskCard(paseo as never, agent.id, makeCard("card-ws", "2026-12-19T06:05:00.000Z"));
+  await clearPendingCardsForWorkspaceOnArchive(paseo as never, "wks-multi");
+  assert.equal(agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY], undefined);
+});
+
+test("long-lived pending card does not block settling a subsequent unread scheduled report on the same agent", async () => {
+  const reportAt = "2026-12-19T08:00:00.000Z";
+  const agent: StubAgent = {
+    id: "agent-card-and-report",
+    status: "idle",
+    archivedAt: null,
+    labels: { [SCHEDULE_ID_LABEL_KEY]: "sched-daily" },
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-older",
+          createdAt: "2026-12-19T07:00:00.000Z",
+          questions: [
+            {
+              id: "q-1",
+              number: 1,
+              title: "Earlier open decision?",
+              options: [{ letter: "A", label: "Yes", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+          originTurnId: "t-old",
+        },
+      ],
+    },
+    entries: [
+      {
+        seqStart: 1,
+        turnId: "t-report",
+        timestamp: reportAt,
+        item: { type: "assistant_message", text: "# 今日巡检汇报\n\n一切正常。" },
+      },
+      {
+        seqStart: 2,
+        turnId: "t-reply",
+        timestamp: "2026-12-19T08:05:00.000Z",
+        item: { type: "user_message", text: "收到，明早继续跟踪" },
+      },
+    ],
+  };
+
+  const { agents, paseo } = createHarness([agent]);
+  const settledReports: string[] = [];
+  await reconcileTurn(paseo as never, agent as never, "t-reply", false, undefined, {
+    isMaybeReportAgent: () => true,
+    isReportSchedule: () => true,
+    onReportSettled: (id) => settledReports.push(id),
+  });
+
+  // Report settled AND older unanswered card stayed intact.
+  assert.equal(agents.get(agent.id)!.metadata[READ_AT_METADATA_KEY], reportAt);
+  assert.deepEqual(settledReports, [agent.id]);
+  assert.equal(
+    (agents.get(agent.id)!.metadata[PENDING_CARDS_METADATA_KEY] as Array<{ cardId: string }>)[0]
+      ?.cardId,
+    "card-older",
+  );
 });

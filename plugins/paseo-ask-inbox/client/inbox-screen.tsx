@@ -1641,6 +1641,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 hostLabel={activeItem.hostLabel}
                 title={activeItem.agentTitle}
                 provider={activeItem.provider}
+                preferredCardId={activeItem.kind === "structured-question" ? activeItem.cardId : null}
                 theme={theme}
                 compact
                 composerMode="none"
@@ -1709,6 +1710,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                     agentId={activeItem.agentId}
                     serverId={activeItem.serverId}
                     hostLabel={activeItem.hostLabel}
+                    preferredCardId={activeItem.kind === "structured-question" ? activeItem.cardId : null}
                     theme={theme}
                     compact={false}
                     composerMode="none"
@@ -1762,6 +1764,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                   hostLabel={activeItem.hostLabel}
                   title={activeItem.agentTitle}
                   provider={activeItem.provider}
+                  preferredCardId={activeItem.kind === "structured-question" ? activeItem.cardId : null}
                   theme={theme}
                   compact={false}
                   composerMode="all"

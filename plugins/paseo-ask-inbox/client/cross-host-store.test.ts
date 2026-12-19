@@ -725,3 +725,94 @@ test("online host whose sync failed or timed out degrades canMutate to false and
   assert.equal(view.hostStates.get("srv_host_a")?.canMutate, false);
   assert.equal(view.hostStates.get("srv_host_a")?.isCachedDisplay, true);
 });
+
+test("dismissing agent text-question watermark never suppresses sibling structured-question cards", () => {
+  resetCrossHostStoreForTests({ now: () => 50_000 });
+  const structuredCardA = {
+    fingerprint: "card:host-a:agent-multi:card-a",
+    kind: "structured-question" as const,
+    serverId: "host-a",
+    hostLabel: "Host A",
+    agentId: "agent-multi",
+    workspaceId: "wks-1",
+    agentTitle: "AMIO",
+    workspaceTitle: "AMIO",
+    provider: "better-paseo-antigravity",
+    projectKey: "amio",
+    projectLabel: "AMIO",
+    projectOrder: 10,
+    isBot: true,
+    scheduleId: null,
+    askedAt: 10_000,
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "Card A?",
+        options: [{ letter: "A", label: "Yes", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: "",
+    replyPromptSummary: "",
+    cardId: "card-a",
+    createdAtIso: new Date(10_000).toISOString(),
+    cardData: {
+      cardId: "card-a",
+      createdAt: new Date(10_000).toISOString(),
+      questions: [
+        {
+          id: "q-1",
+          number: 1,
+          title: "Card A?",
+          options: [{ letter: "A", label: "Yes", recommended: true }],
+          multiSelect: false,
+          allowCustom: true,
+        },
+      ],
+      status: "pending" as const,
+    },
+  };
+  const structuredCardB = {
+    ...structuredCardA,
+    fingerprint: "card:host-a:agent-multi:card-b",
+    askedAt: 20_000,
+    cardId: "card-b",
+    createdAtIso: new Date(20_000).toISOString(),
+    cardData: {
+      ...structuredCardA.cardData,
+      cardId: "card-b",
+      createdAt: new Date(20_000).toISOString(),
+    },
+  };
+  const textQ = makeTextQuestionItem("host-a", "Host A", "agent-multi", 20_000);
+
+  receiveHostSnapshot(
+    makeSnapshot("host-a", "Host A", [structuredCardA, structuredCardB, textQ], 49_000),
+    "subscription",
+    49_000,
+  );
+
+  // Dismiss only Card B by fingerprint and advance text-question dismissal watermark.
+  recordSettledInboxItem("host-a", structuredCardB.fingerprint, 50_000);
+  recordDismissedAgentQuestions("host-a", "agent-multi", 50_000, 50_000);
+
+  const hosts: PluginHostSummary[] = [{ serverId: "host-a", label: "Host A", status: "online" }];
+  const view = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    connectingSinceMs: getAllConnectingSinceMs(),
+    connectingTimedOut: getConnectingTimedOutHosts(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    pendingReadOps: getPendingReadOpsMap(),
+    nowMs: 50_000,
+  });
+
+  // Card B and fallback text-question are suppressed, while sibling Card A stays visible.
+  assert.deepEqual(
+    view.items.map((item) => item.fingerprint),
+    [structuredCardA.fingerprint],
+  );
+});

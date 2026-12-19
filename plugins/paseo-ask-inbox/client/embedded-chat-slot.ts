@@ -15,6 +15,8 @@ export interface EmbeddedChatSlot {
   readonly connect: (connection: EmbeddedChatConnection | null) => void;
   /** Focuses this pane's own embedded composer in place without navigating to an agent tab. */
   readonly focusComposer?: () => boolean;
+  /** Card id selected in the surrounding Inbox so multi-card chat footers stay in sync. */
+  readonly preferredCardId?: string | null;
 }
 
 const SLOT_CONTEXT_KEY = Symbol.for("paseo-ask-inbox.embedded-chat-slot.v1");

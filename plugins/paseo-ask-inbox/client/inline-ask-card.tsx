@@ -9,13 +9,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   PENDING_CARD_METADATA_KEY,
-  parsePendingCardMetadata,
+  PENDING_CARDS_METADATA_KEY,
+  formatCardAnchorLabel,
+  isPendingCardVisible,
+  parsePendingCardsMetadata,
+  selectFooterActiveCard,
   type AskCardData,
 } from "../shared/ask-card";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { formatAnswerText } from "../shared/question-parser";
 import type { InboxAnswerDraft } from "../shared/types";
+import { useEmbeddedChatSlot } from "./embedded-chat-slot";
 import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuestionAnswerInput } from "./question-answer-input";
@@ -37,27 +42,85 @@ export function ChatFooterAskCard({
   host,
   layout,
 }: PluginChatFooterItemProps) {
+  const slot = useEmbeddedChatSlot();
+  const preferredCardId = slot?.preferredCardId ?? null;
   const snapshot = useAgent(agentId, (entry) => ({
     status: entry.status,
-    pendingRaw: entry.metadata?.[PENDING_CARD_METADATA_KEY] ?? null,
+    pendingCardsRaw: entry.metadata?.[PENDING_CARDS_METADATA_KEY] ?? null,
+    pendingCardRaw: entry.metadata?.[PENDING_CARD_METADATA_KEY] ?? null,
   }));
-  const pendingCard = useMemo(
-    () => parsePendingCardMetadata(snapshot?.pendingRaw),
-    [snapshot?.pendingRaw],
+
+  const pendingCards = useMemo(
+    () =>
+      snapshot
+        ? parsePendingCardsMetadata({
+            [PENDING_CARDS_METADATA_KEY]: snapshot.pendingCardsRaw,
+            [PENDING_CARD_METADATA_KEY]: snapshot.pendingCardRaw,
+          })
+        : [],
+    [snapshot],
   );
 
-  if (!snapshot || !pendingCard) return null;
-  if (snapshot.status === "running" || snapshot.status === "initializing") return null;
+  const visibleCards = useMemo(
+    () =>
+      snapshot
+        ? pendingCards.filter((card) => isPendingCardVisible(card, snapshot.status))
+        : [],
+    [pendingCards, snapshot],
+  );
+
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(preferredCardId);
+  const [locallySettledIds, setLocallySettledIds] = useState<readonly string[]>([]);
+  const lastPreferredRef = useRef<string | null>(preferredCardId);
+
+  useEffect(() => {
+    if (preferredCardId !== lastPreferredRef.current) {
+      lastPreferredRef.current = preferredCardId;
+      if (preferredCardId) setSelectedCardId(preferredCardId);
+    }
+  }, [preferredCardId]);
+
+  useEffect(() => {
+    setLocallySettledIds((prev) => {
+      if (prev.length === 0) return prev;
+      const visibleIdSet = new Set(visibleCards.map((card) => card.cardId));
+      const next = prev.filter((id) => visibleIdSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [visibleCards]);
+
+  const activeVisibleCards = useMemo(() => {
+    if (locallySettledIds.length === 0) return visibleCards;
+    const settled = new Set(locallySettledIds);
+    return visibleCards.filter((card) => !settled.has(card.cardId));
+  }, [locallySettledIds, visibleCards]);
+
+  const activeCard = useMemo(
+    () => selectFooterActiveCard(activeVisibleCards, selectedCardId, null),
+    [activeVisibleCards, selectedCardId],
+  );
+
+  if (!snapshot || !activeCard) return null;
+
+  const isAgentRunning = snapshot.status === "running" || snapshot.status === "initializing";
+  const handleLocalSettled = (cardId: string) => {
+    setLocallySettledIds((prev) => (prev.includes(cardId) ? prev : [...prev, cardId]));
+    setSelectedCardId((prev) => (prev === cardId ? null : prev));
+  };
 
   return (
     <InlineQuestion
-      key={pendingCard.cardId}
+      key={activeCard.cardId}
       agentId={agentId}
       hostId={host.id}
-      data={pendingCard}
+      data={activeCard}
       theme={theme}
       compact={layout.compact}
       hideSettled
+      agentRunning={isAgentRunning}
+      switcherCards={activeVisibleCards.length > 1 ? activeVisibleCards : undefined}
+      onSelectCard={setSelectedCardId}
+      onCardLocallySettled={handleLocalSettled}
     />
   );
 }
@@ -87,6 +150,10 @@ interface InlineQuestionProps {
   theme: PluginTheme;
   compact: boolean;
   hideSettled: boolean;
+  agentRunning?: boolean;
+  switcherCards?: readonly AskCardData[];
+  onSelectCard?: (cardId: string) => void;
+  onCardLocallySettled?: (cardId: string) => void;
 }
 
 function InlineQuestion({
@@ -96,6 +163,10 @@ function InlineQuestion({
   theme,
   compact,
   hideSettled,
+  agentRunning = false,
+  switcherCards,
+  onSelectCard,
+  onCardLocallySettled,
 }: InlineQuestionProps) {
   const colors = theme.colors;
   const type = typeScale(theme);
@@ -256,9 +327,11 @@ function InlineQuestion({
       if (result.status === "stale") {
         toast.show(result.message ?? "该对话已更新", { variant: "info" });
         setLocalSettled({ status: "stale" });
+        onCardLocallySettled?.(data.cardId);
         return;
       }
       setLocalSettled({ status: "answered", answeredText: result.answerText });
+      onCardLocallySettled?.(data.cardId);
     } catch (error) {
       const message = error instanceof Error ? error.message : "发送失败";
       setErrorText(message);
@@ -275,6 +348,7 @@ function InlineQuestion({
     try {
       const status = await dismissInlineAskCard({ serverId: hostId, agentId, cardData: data });
       setLocalSettled({ status });
+      onCardLocallySettled?.(data.cardId);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "操作失败");
     } finally {
@@ -297,6 +371,95 @@ function InlineQuestion({
       }}
     >
       <NativeDeviceDraftBridge />
+      {switcherCards && switcherCards.length > 1 && onSelectCard ? (
+        <View
+          testID="ask-card-footer-switcher"
+          style={{
+            paddingBottom: 10,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+            gap: 6,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <Text
+              style={{
+                color: colors.foregroundMuted,
+                fontSize: type.caption,
+                fontWeight: "600",
+              }}
+            >
+              本会话待答 · {switcherCards.length} 张
+            </Text>
+            {agentRunning ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge }}>
+                对话运行中 · 提交将排队
+              </Text>
+            ) : null}
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            {switcherCards.map((card, idx) => {
+              const isSelected = card.cardId === data.cardId;
+              const shortLabel = formatCardAnchorLabel(card, compact ? 14 : 24);
+              return (
+                <Pressable
+                  key={card.cardId}
+                  testID={`ask-card-switcher-tab-${idx + 1}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`切换到第 ${idx + 1} 张待答卡：${formatCardAnchorLabel(card, 48)}`}
+                  accessibilityState={{ selected: isSelected }}
+                  disabled={sending || dismissing}
+                  onPress={() => onSelectCard(card.cardId)}
+                  style={({ pressed }) => ({
+                    maxWidth: compact ? 176 : 240,
+                    paddingHorizontal: 9,
+                    paddingVertical: 5,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: isSelected ? colors.accent : colors.border,
+                    backgroundColor: isSelected
+                      ? colors.surface2
+                      : pressed
+                        ? colors.surface2
+                        : colors.surface0,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: isSelected ? colors.accent : colors.foregroundMuted,
+                      fontSize: type.caption,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {idx + 1}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      flexShrink: 1,
+                      color: isSelected ? colors.foreground : colors.foregroundMuted,
+                      fontSize: type.caption,
+                      fontWeight: isSelected ? "600" : "500",
+                    }}
+                  >
+                    {shortLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
       <View
         style={{
           flexDirection: "row",
@@ -306,7 +469,7 @@ function InlineQuestion({
           flexWrap: "wrap",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <View
             style={{
               width: 8,
@@ -324,6 +487,11 @@ function InlineQuestion({
           </Text>
           {currentQuestion.multiSelect ? (
             <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>· 可多选</Text>
+          ) : null}
+          {agentRunning && !(switcherCards && switcherCards.length > 1) ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+              · 运行中，提交将排队
+            </Text>
           ) : null}
         </View>
 

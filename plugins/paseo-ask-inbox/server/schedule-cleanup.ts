@@ -1,8 +1,5 @@
 import type { PluginHandlerContext, PluginHookAgent } from "@getpaseo/plugin/server";
-import {
-  PENDING_CARD_METADATA_KEY,
-  parsePendingCardMetadata,
-} from "../shared/ask-card";
+import { parsePendingCardsMetadata } from "../shared/ask-card";
 import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
 import {
   hasActiveRecoveryMetadata,
@@ -177,7 +174,7 @@ export function hasBlockingAgentState(
 
   if (permissions.length > 0) return true;
   if (hasPersistedAsyncQuestions(agent.persistence)) return true;
-  if (parsePendingCardMetadata(agent.metadata?.[PENDING_CARD_METADATA_KEY])) return true;
+  if (parsePendingCardsMetadata(agent.metadata).length > 0) return true;
   return false;
 }
 

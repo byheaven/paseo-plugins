@@ -3,6 +3,8 @@ import { ServerAnnotationStore } from "./server/annotation-store";
 import { createAskUserAsyncTool } from "./server/ask-tool";
 import {
   actOnAskCard,
+  clearPendingCardsForWorkspaceOnArchive,
+  clearPendingCardsOnArchive,
   reconcileTurn,
   resolveLegacyCard,
   restorePendingCards,
@@ -435,6 +437,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     cancelPendingFailureSettle(agent.id);
+    await clearPendingCardsOnArchive(paseo, agent.id, makeCardCallbacks(paseo)).catch(() => {});
     await draftStore.deleteForAgent(agent.id, undefined, paseo);
     inboxIndexer.invalidateAgent(agent.id);
     inboxIndexer.scheduleRefresh(paseo, 120);
@@ -442,6 +445,11 @@ export default function contribute(server: PluginServerContext) {
   const stopWorkspaceArchive = server.addHook(
     "workspace.archive.after",
     async ({ workspace }, { paseo }) => {
+      await clearPendingCardsForWorkspaceOnArchive(
+        paseo,
+        workspace.id,
+        makeCardCallbacks(paseo),
+      ).catch(() => {});
       await draftStore.deleteForWorkspace(workspace.id, paseo);
       inboxIndexer.scheduleRefresh(paseo, 120);
     },

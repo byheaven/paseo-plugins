@@ -7,9 +7,17 @@ export const ASK_CARD_TIMELINE_VERSION = 1;
 
 export const PENDING_CARD_METADATA_KEY = "ask-inbox.pendingCard";
 
+export const PENDING_CARDS_METADATA_KEY = "ask-inbox.pendingCards";
+
 export const QUESTION_DISMISSED_AT_METADATA_KEY = "ask-inbox.questionDismissedAt";
 
 export const DISMISSED_CARD_METADATA_KEY = "ask-inbox.dismissedCard";
+
+export const DISMISSED_CARDS_METADATA_KEY = "ask-inbox.dismissedCards";
+
+export const MAX_PENDING_CARDS = 50;
+
+export const MAX_DISMISSED_CARDS = 20;
 
 export const LAST_ERROR_METADATA_KEY = "ask-inbox.lastError";
 
@@ -43,6 +51,8 @@ export const askCardDataSchema = z.object({
   answeredText: z.string().max(2000).optional(),
   answeredAt: z.string().max(64).optional(),
   reason: z.enum(["replacement", "relocated"]).optional(),
+  originTurnId: z.string().nullable().optional(),
+  awaitingTurnEnd: z.boolean().optional(),
 });
 
 export type AskCardData = z.output<typeof askCardDataSchema>;
@@ -144,6 +154,105 @@ export function parsePendingCardMetadata(raw: unknown): AskCardData | null {
   const parsed = askCardDataSchema.safeParse(raw);
   if (!parsed.success) return null;
   return parsed.data.status === "pending" ? parsed.data : null;
+}
+
+export function sortPendingCardsChronologically<T extends { readonly createdAt: string }>(
+  cards: readonly T[],
+): T[] {
+  return cards
+    .map((card, index) => ({ card, index, ts: parseMetadataTimestampMs(card.createdAt) }))
+    .sort((a, b) => {
+      if (a.ts !== b.ts) return a.ts - b.ts;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.card);
+}
+
+/**
+ * Parses all pending structured cards from agent metadata.
+ * `ask-inbox.pendingCards` is authoritative when present; legacy `ask-inbox.pendingCard`
+ * is read only when the array key is absent so cleared cards never resurrect across upgrades.
+ */
+export function parsePendingCardsMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): AskCardData[] {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return [];
+  const rawList = metadata[PENDING_CARDS_METADATA_KEY];
+  if (Array.isArray(rawList)) {
+    const byId = new Map<string, AskCardData>();
+    for (const raw of rawList) {
+      const card = parsePendingCardMetadata(raw);
+      if (!card) continue;
+      byId.set(card.cardId, card);
+    }
+    return sortPendingCardsChronologically([...byId.values()]);
+  }
+  const legacy = parsePendingCardMetadata(metadata[PENDING_CARD_METADATA_KEY]);
+  return legacy ? [legacy] : [];
+}
+
+/**
+ * Hides a card only while its own originating turn is still streaming its reply.
+ * Already-finished cards stay visible and clickable even while the agent runs a side turn.
+ */
+export function isPendingCardVisible(
+  card: Pick<AskCardData, "awaitingTurnEnd">,
+  agentStatus: string | null | undefined,
+): boolean {
+  if (!card.awaitingTurnEnd) return true;
+  return agentStatus !== "running" && agentStatus !== "initializing";
+}
+
+export function cardMatchesReplyTurn(
+  card: Pick<AskCardData, "createdAt" | "originTurnId">,
+  replyTurnId: string | null | undefined,
+  replyAtMs: number,
+): boolean {
+  if (card.originTurnId && replyTurnId) {
+    return card.originTurnId === replyTurnId;
+  }
+  const createdMs = parseMetadataTimestampMs(card.createdAt);
+  return createdMs > 0 && replyAtMs > 0 && Math.abs(createdMs - replyAtMs) <= 60_000;
+}
+
+export function formatCardAnchorLabel(
+  card: Pick<AskCardData, "summary" | "questions">,
+  maxLen = 48,
+): string {
+  const raw = (card.summary?.trim() || card.questions[0]?.title?.trim() || "待确认问题")
+    .replace(/\s+/g, " ")
+    .replace(/^(?:Q?\d+[.)）、:：]\s*)+/i, "")
+    .trim();
+  const base = raw || "待确认问题";
+  if (base.length <= maxLen) return base;
+  return `${base.slice(0, Math.max(1, maxLen - 1))}…`;
+}
+
+export function formatCardAnswerWithAnchor(
+  card: Pick<AskCardData, "summary" | "questions">,
+  answerText: string,
+  needsAnchor: boolean,
+): string {
+  if (!needsAnchor) return answerText;
+  const label = formatCardAnchorLabel(card, 72);
+  return `> 回复提问卡：${label}\n\n${answerText}`;
+}
+
+export function selectFooterActiveCard(
+  cards: readonly AskCardData[],
+  selectedCardId: string | null,
+  preferredCardId?: string | null,
+): AskCardData | null {
+  if (cards.length === 0) return null;
+  if (preferredCardId) {
+    const preferred = cards.find((card) => card.cardId === preferredCardId);
+    if (preferred) return preferred;
+  }
+  if (selectedCardId) {
+    const selected = cards.find((card) => card.cardId === selectedCardId);
+    if (selected) return selected;
+  }
+  return cards[cards.length - 1] ?? null;
 }
 
 export function parseLastErrorMetadata(raw: unknown): PersistedErrorRecord | null {
