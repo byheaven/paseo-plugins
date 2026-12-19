@@ -183,3 +183,37 @@ test("evicts unsubscribed idle sessions to keep in-memory cache bounded", async 
     assert.equal((await entriesOf(store, "agent-0"))[0]?.id, "n-0");
   });
 });
+
+test("listPendingAgentIds discovers persisted pending notes on cold start and notifies on transitions", async () => {
+  await withDirectory(async (directory) => {
+    let changes = 0;
+    const writer = new ServerAnnotationStore({
+      directory,
+      now: () => NOW,
+      onPendingAgentsChanged: () => {
+        changes += 1;
+      },
+    });
+    await writer.apply("agent-b", {
+      upserts: [note({ id: "n1", agentId: "agent-b", note: "需要跟进" })],
+      deletes: [],
+    });
+    await writer.apply("agent-a", {
+      upserts: [note({ id: "n2", agentId: "agent-a", note: "已发送", sentAt: NOW })],
+      deletes: [],
+    });
+    assert.equal(changes, 1);
+
+    // Cold-start instance reads the index straight from disk.
+    const cold = new ServerAnnotationStore({ directory, now: () => NOW });
+    assert.deepEqual(await cold.listPendingAgentIds(), ["agent-b"]);
+
+    // Marking the note sent removes agent-b from pending agents and notifies once.
+    await writer.apply("agent-b", {
+      upserts: [note({ id: "n1", agentId: "agent-b", note: "需要跟进", sentAt: NOW + 1 })],
+      deletes: [],
+    });
+    assert.equal(changes, 2);
+    assert.deepEqual(await writer.listPendingAgentIds(), []);
+  });
+});

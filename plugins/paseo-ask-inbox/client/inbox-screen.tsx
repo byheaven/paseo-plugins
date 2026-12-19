@@ -14,6 +14,7 @@ import type {
   InboxTypeFilter,
   InboxViewMode,
   LinkedFileRef,
+  ReportInboxItem,
 } from "../shared/types";
 import {
   HOST_SYNC_SOFT_TIMEOUT_MS,
@@ -24,9 +25,7 @@ import {
 } from "./cross-host-store";
 import {
   getInboxViewState,
-  hasVisibleDraft,
   setInboxViewState,
-  useDraftStoreVersion,
 } from "./draft-store";
 import { ErrorCard } from "./error-card";
 import { FilePreviewModal, type FilePreviewTarget } from "./file-modal";
@@ -39,6 +38,7 @@ import {
 import {
   clearDismissedItems,
   getDismissedCount,
+  markInboxItemAnswered,
   useCrossHostInbox,
   useInboxHistory,
 } from "./inbox-data";
@@ -46,9 +46,10 @@ import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { PermissionCard } from "./permission-card";
 import { QuestionCard } from "./question-card";
-import { ReportCard } from "./report-card";
+import { ReportPane } from "./report-pane";
 import type { InboxPaneMode } from "../shared/drafts";
-import { typeScale } from "./theme";
+import { formatShortWait, typeScale } from "./theme";
+import { useUnsentWork } from "./unsent-work";
 
 const SPLIT_MIN_WIDTH = 980;
 const RETURN_TRANSITION_MS = 600;
@@ -58,15 +59,6 @@ interface ItemSection {
   label: string;
   order: number;
   items: InboxItem[];
-}
-
-function formatShortWait(askedAt: number, nowMs: number): string {
-  const mins = Math.max(0, Math.floor((nowMs - askedAt) / 60_000));
-  if (mins < 1) return "刚刚";
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
 }
 
 function previewRowSubtitle(item: InboxItem): string {
@@ -111,7 +103,6 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   const type = typeScale(theme, layout.compact);
   const toast = useToast();
   const inbox = useCrossHostInbox();
-  useDraftStoreVersion();
   const initialView = useMemo(() => getInboxViewState(), []);
   const [viewMode, setViewModeState] = useState<InboxViewMode>(() => {
     const resolved = resolveEntryParamViewMode({
@@ -136,6 +127,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   );
   const [pendingFocusAgentId, setPendingFocusAgentId] = useState<string | null>(null);
   const [processingItem, setProcessingItem] = useState<InboxItem | null>(null);
+  const [heldReport, setHeldReport] = useState<ReportInboxItem | null>(null);
   const [returnState, setReturnState] = useState<"idle" | "pending" | "opening">("idle");
   const [skippedOrder, setSkippedOrder] = useState<string[]>([]);
   const [mobileListOpen, setMobileListOpen] = useState(false);
@@ -152,8 +144,11 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   const consumedParamAgentRef = useRef<string | null>(null);
   const consumedJumpRef = useRef<string | null>(null);
   const consumedViewNavRef = useRef<string | null>(null);
+  const selectedFingerprintRef = useRef<string | null>(selectedFingerprint);
+  selectedFingerprintRef.current = selectedFingerprint;
 
   const setViewMode = (next: InboxViewMode) => {
+    if (next !== "pending") setHeldReport(null);
     setViewModeState(next);
     setInboxViewState({ viewMode: next });
   };
@@ -162,6 +157,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     setInboxViewState({ groupMode: next });
   };
   const setTypeFilter = (next: InboxTypeFilter) => {
+    if (next !== "all" && next !== "reports") setHeldReport(null);
     setTypeFilterState(next);
     setInboxViewState({ typeFilter: next });
   };
@@ -174,6 +170,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     setInboxViewState({ historyTypeFilter: next });
   };
   const setSelectedFingerprint = (next: string | null) => {
+    setHeldReport((current) => (current && current.fingerprint === next ? current : null));
     setSelectedFingerprintState(next);
     setInboxViewState({ selectedFingerprint: next });
   };
@@ -268,10 +265,30 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     [inbox.items],
   );
 
+  const holdingDepartedReport = Boolean(
+    heldReport &&
+      viewMode === "pending" &&
+      (typeFilter === "all" || typeFilter === "reports") &&
+      selectedFingerprint === heldReport.fingerprint &&
+      !inbox.items.some((item) => item.fingerprint === heldReport.fingerprint),
+  );
+
+  const reportSuccessor = useMemo<InboxItem | null>(() => {
+    if (!holdingDepartedReport || !heldReport) return null;
+    return (
+      inbox.items.find(
+        (candidate) =>
+          candidate.serverId === heldReport.serverId &&
+          candidate.agentId === heldReport.agentId &&
+          candidate.fingerprint !== heldReport.fingerprint,
+      ) ?? null
+    );
+  }, [holdingDepartedReport, heldReport, inbox.items]);
+
   const filteredItems = useMemo(() => {
     // Settlement can remove the last card before the action RPC finishes.
     if (processingItem && !inbox.items.length) return [processingItem];
-    const byType =
+    const byTypeBase =
       typeFilter === "all"
         ? inbox.items
         : typeFilter === "approvals"
@@ -287,6 +304,14 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 )
               : inbox.items.filter((item) => item.kind === "report");
 
+    // Hold a departed report on screen until its conversation confirms reply vs machine turn.
+    const byType =
+      holdingDepartedReport &&
+      heldReport &&
+      !byTypeBase.some((item) => item.fingerprint === heldReport.fingerprint)
+        ? [heldReport, ...byTypeBase]
+        : byTypeBase;
+
     if (skippedOrder.length === 0) return byType;
     const skipRank = new Map<string, number>();
     skippedOrder.forEach((fp, idx) => skipRank.set(fp, idx));
@@ -298,7 +323,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
       if (rb === undefined) return 1;
       return ra - rb;
     });
-  }, [inbox.items, typeFilter, skippedOrder, processingItem]);
+  }, [inbox.items, typeFilter, skippedOrder, processingItem, holdingDepartedReport, heldReport]);
 
   const sections = useMemo(
     () => buildGroupedSections(filteredItems, groupMode),
@@ -309,35 +334,60 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     () => sections.flatMap((section) => section.items),
     [sections],
   );
+  const unsentWork = useUnsentWork(orderedItems, inbox.pendingAnnotationAgentKeys);
 
   useEffect(() => {
-    const targetAgentId = typeof params.agentId === "string" ? params.agentId : null;
-    if (!targetAgentId) {
-      consumedParamAgentRef.current = null;
-      return;
-    }
-    const focusAt = typeof params.focusAt === "string" ? params.focusAt : "";
-    const paramKey = `${targetAgentId}:${focusAt}`;
-    if (consumedParamAgentRef.current === paramKey) return;
-    const match = inbox.items.find((item) => item.agentId === targetAgentId);
-    if (match) {
-      consumedParamAgentRef.current = paramKey;
-      setViewMode("pending");
+    if (viewMode === "pending" && typeFilter !== "all" && filteredItems.length === 0 && inbox.items.length > 0) {
       setTypeFilter("all");
-      setSelectedFingerprint(match.fingerprint);
     }
-  }, [params.agentId, params.focusAt, inbox.items]);
+  }, [viewMode, typeFilter, filteredItems.length, inbox.items.length]);
 
   useEffect(() => {
-    if (!pendingFocusAgentId) return;
-    const match = inbox.items.find((item) => item.agentId === pendingFocusAgentId);
-    if (match) {
-      setSelectedFingerprint(match.fingerprint);
-      setPendingFocusAgentId(null);
-    }
-  }, [pendingFocusAgentId, inbox.items]);
+    const targetFingerprint = typeof params.fingerprint === "string" ? params.fingerprint : null;
+    const targetServerId = typeof params.serverId === "string" ? params.serverId : null;
+    const targetAgentId = typeof params.agentId === "string" ? params.agentId : null;
+    const focusAt = typeof params.focusAt === "string" ? params.focusAt : "";
 
-  useEffect(() => {
+    if (!targetFingerprint && !targetAgentId) {
+      consumedParamAgentRef.current = null;
+    } else {
+      const paramKey = `${targetFingerprint ?? ""}:${targetServerId ?? ""}:${targetAgentId ?? ""}:${focusAt}`;
+      if (consumedParamAgentRef.current !== paramKey) {
+        const match =
+          (targetFingerprint
+            ? inbox.items.find((item) => item.fingerprint === targetFingerprint)
+            : undefined) ??
+          (targetAgentId && targetServerId
+            ? inbox.items.find(
+                (item) => item.agentId === targetAgentId && item.serverId === targetServerId,
+              )
+            : undefined) ??
+          (targetAgentId ? inbox.items.find((item) => item.agentId === targetAgentId) : undefined);
+        if (match) {
+          consumedParamAgentRef.current = paramKey;
+          setViewMode("pending");
+          setTypeFilter("all");
+          setSelectedFingerprint(match.fingerprint);
+          return;
+        }
+        const targetHostSyncing = Boolean(
+          targetServerId && inbox.syncingHosts.some((host) => host.serverId === targetServerId),
+        );
+        if (targetHostSyncing || inbox.isLoading) {
+          return;
+        }
+      }
+    }
+
+    if (pendingFocusAgentId) {
+      const pendingMatch = inbox.items.find((item) => item.agentId === pendingFocusAgentId);
+      if (pendingMatch) {
+        setSelectedFingerprint(pendingMatch.fingerprint);
+        setPendingFocusAgentId(null);
+        return;
+      }
+    }
+
     if (orderedItems.length === 0) return;
     if (
       selectedFingerprint &&
@@ -349,7 +399,18 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
       return;
     }
     setSelectedFingerprint(orderedItems[0]!.fingerprint);
-  }, [orderedItems, selectedFingerprint, inbox.syncingHosts]);
+  }, [
+    params.fingerprint,
+    params.serverId,
+    params.agentId,
+    params.focusAt,
+    pendingFocusAgentId,
+    inbox.items,
+    inbox.isLoading,
+    inbox.syncingHosts,
+    orderedItems,
+    selectedFingerprint,
+  ]);
 
   const activeItem = useMemo<InboxItem | null>(() => {
     if (orderedItems.length === 0) return null;
@@ -360,9 +421,24 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     return orderedItems[0] ?? null;
   }, [orderedItems, selectedFingerprint]);
 
+  useEffect(() => {
+    if (!activeItem) return;
+    if (activeItem.kind === "report") {
+      if (
+        inbox.items.some((item) => item.fingerprint === activeItem.fingerprint) &&
+        heldReport?.fingerprint !== activeItem.fingerprint
+      ) {
+        setHeldReport(activeItem);
+      }
+    } else if (heldReport) {
+      setHeldReport(null);
+    }
+  }, [activeItem, heldReport, inbox.items]);
+
   const activeIndex = activeItem
     ? orderedItems.findIndex((item) => item.fingerprint === activeItem.fingerprint)
     : -1;
+  const isReportActive = activeItem?.kind === "report";
 
   const canSplit =
     supportsAgentChat &&
@@ -411,14 +487,17 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   useOptionalActionHandler(
     ASK_INBOX_ACTIONS.toggleChat,
     () => {
-      if (!supportsAgentChat) return;
+      if (!supportsAgentChat || isReportActive) return;
       if (canSplit) {
         setPaneMode((prev) => (prev === "split" ? "chat" : prev === "chat" ? "card" : "split"));
       } else {
         setPaneMode((prev) => (prev === "chat" ? "card" : "chat"));
       }
     },
-    { scope: inboxScope, enabled: supportsAgentChat && orderedItems.length > 0 },
+    {
+      scope: inboxScope,
+      enabled: supportsAgentChat && orderedItems.length > 0 && !isReportActive,
+    },
   );
 
   useOptionalActionHandler(
@@ -465,7 +544,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   useLayoutEffect(() => {
     if (returnState !== "pending") return;
     if (viewMode === "pending" && !inbox.items.length && navigation?.openAgent) {
-      if (!target && inbox.isFetching) return;
+      if (inbox.isFetching) return;
       if (target) {
         setReturnState("opening");
         toast.show(`收件箱已清空，返回 ${target.label}`, { variant: "success" });
@@ -479,12 +558,30 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   useEffect(() => {
     if (returnState === "idle") return;
     // Navigation can leave this screen mounted during a transition or on the back stack.
-    const delay = returnState === "opening" ? RETURN_TRANSITION_MS : HOST_SYNC_SOFT_TIMEOUT_MS;
+    const delay =
+      returnState === "opening" ? RETURN_TRANSITION_MS : HOST_SYNC_SOFT_TIMEOUT_MS + 500;
     const timeout = setTimeout(() => setReturnState("idle"), delay);
     return () => clearTimeout(timeout);
   }, [returnState]);
 
-  const handleItemCleared = (item: InboxItem) => {
+  const matchesTypeFilter = (candidate: InboxItem, filter: InboxTypeFilter): boolean => {
+    if (filter === "all") return true;
+    if (filter === "approvals") return candidate.kind === "permission";
+    if (filter === "errors") return candidate.kind === "error";
+    if (filter === "reports") return candidate.kind === "report";
+    return (
+      candidate.kind === "structured-question" ||
+      candidate.kind === "text-question" ||
+      candidate.kind === "native-question"
+    );
+  };
+
+  const advanceAfterRemoval = (
+    item: InboxItem,
+    options: { refetchInbox: boolean; allowAutoReturn: boolean },
+  ) => {
+    const isStillSelected = selectedFingerprintRef.current === item.fingerprint;
+    setHeldReport((current) => (current?.fingerprint === item.fingerprint ? null : current));
     setSkippedOrder((prev) => prev.filter((fp) => fp !== item.fingerprint));
     const remainingAll = inbox.items.filter(
       (candidate) => candidate.fingerprint !== item.fingerprint,
@@ -492,12 +589,18 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     const remainingVisible = orderedItems.filter(
       (candidate) => candidate.fingerprint !== item.fingerprint,
     );
-    setMobileListOpen(false);
-    inbox.refetch();
+    if (options.refetchInbox) inbox.refetch();
     history.refetch();
 
-    // Recheck the latest unfiltered inbox and live target after the async action.
-    setReturnState("pending");
+    if (!isStillSelected && remainingAll.length > 0) {
+      return;
+    }
+
+    setMobileListOpen(false);
+    if (options.allowAutoReturn) {
+      // Recheck the latest unfiltered inbox and live target after the async action.
+      setReturnState("pending");
+    }
     if (remainingAll.length === 0) {
       setSelectedFingerprint(null);
       return;
@@ -509,10 +612,51 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
       return;
     }
 
-    setSelectedFingerprint(remainingVisible[0]?.fingerprint ?? remainingAll[0]?.fingerprint ?? null);
+    const nextItem =
+      (item.kind === "report"
+        ? remainingVisible.find(
+            (candidate) =>
+              !(candidate.serverId === item.serverId && candidate.agentId === item.agentId),
+          )
+        : undefined) ??
+      remainingVisible[0] ??
+      remainingAll[0] ??
+      null;
+    if (nextItem && typeFilter !== "all" && !matchesTypeFilter(nextItem, typeFilter)) {
+      setTypeFilter("all");
+    }
+    setSelectedFingerprint(nextItem?.fingerprint ?? null);
+  };
+
+  const handleItemCleared = (item: InboxItem) => {
+    advanceAfterRemoval(item, { refetchInbox: true, allowAutoReturn: true });
+  };
+
+  const handleReportReplied = (item: ReportInboxItem) => {
+    markInboxItemAnswered(item.fingerprint);
+    const remainingAll = inbox.items.filter(
+      (candidate) => candidate.fingerprint !== item.fingerprint,
+    );
+    if (remainingAll.length > 0 || !target || !navigation?.openAgent) {
+      toast.show(`已回复并结清：${item.agentTitle}`, { variant: "success" });
+    }
+    advanceAfterRemoval(item, { refetchInbox: true, allowAutoReturn: true });
+  };
+
+  const handleReportClosed = (item: ReportInboxItem) => {
+    advanceAfterRemoval(item, { refetchInbox: false, allowAutoReturn: false });
+  };
+
+  const handleReportSuperseded = (successor: InboxItem) => {
+    if (typeFilter !== "all" && !matchesTypeFilter(successor, typeFilter)) {
+      setTypeFilter("all");
+    }
+    setHeldReport(successor.kind === "report" ? successor : null);
+    setSelectedFingerprint(successor.fingerprint);
   };
 
   const handleSkip = (item: InboxItem) => {
+    setHeldReport((current) => (current?.fingerprint === item.fingerprint ? null : current));
     setSkippedOrder((prev) => [...prev.filter((fp) => fp !== item.fingerprint), item.fingerprint]);
     const nextItem = orderedItems.find((candidate) => candidate.fingerprint !== item.fingerprint);
     if (nextItem) {
@@ -539,7 +683,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   const renderQueueRow = (item: InboxItem) => {
     const selected = activeItem?.fingerprint === item.fingerprint;
     const isReport = item.kind === "report";
-    const itemHasDraft = hasVisibleDraft(item.fingerprint);
+    const itemHasDraft = unsentWork.has(item.fingerprint);
     const itemIsCached = inbox.hostStates.get(item.serverId)?.isCachedDisplay === true;
     return (
       <Pressable
@@ -780,24 +924,34 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
         }，以下为本地缓存；草稿会自动保留，待主机上线后再提交。`
       : null;
 
-  const renderActionCard = (item: InboxItem, isCompactCard: boolean) => {
+  const renderReportPane = (item: ReportInboxItem, isCompactPane: boolean) => (
+    <ReportPane
+      item={item}
+      departed={holdingDepartedReport && heldReport?.fingerprint === item.fingerprint}
+      successor={holdingDepartedReport && heldReport?.fingerprint === item.fingerprint ? reportSuccessor : null}
+      hostState={inbox.hostStates.get(item.serverId)}
+      theme={theme}
+      compact={isCompactPane}
+      hasNext={orderedItems.length > 1}
+      nowMs={nowMs}
+      onOpenAgent={() => handleOpenAgent(item)}
+      onHandled={handleItemCleared}
+      onReplied={handleReportReplied}
+      onClosed={handleReportClosed}
+      onSuperseded={handleReportSuperseded}
+      onSkip={handleSkip}
+    />
+  );
+
+  const renderActionCard = (
+    item: Exclude<InboxItem, ReportInboxItem>,
+    isCompactCard: boolean,
+  ) => {
     const onBusyChange = (busy: boolean) => {
       setProcessingItem((current) => busy ? item : current?.fingerprint === item.fingerprint ? null : current);
     };
     const cardBody =
-      item.kind === "report" ? (
-        <ReportCard
-          item={item}
-          theme={theme}
-          compact={isCompactCard}
-          hasNext={orderedItems.length > 1}
-          onOpenAgent={handleOpenAgent}
-          onOpenFile={(ref) => handleOpenItemFile(item, ref)}
-          onHandled={handleItemCleared}
-          onBusyChange={onBusyChange}
-          onSkip={handleSkip}
-        />
-      ) : item.kind === "permission" ? (
+      item.kind === "permission" ? (
         <PermissionCard
           item={item}
           theme={theme}
@@ -897,21 +1051,17 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
       style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}
     >
       <NativeDeviceDraftBridge />
-      <View
-        style={{
-          paddingHorizontal: layout.compact ? 14 : 20,
-          paddingVertical: 10,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.border,
-          backgroundColor: colors.surface1,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: 10,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+      {(() => {
+        const showPendingFilters =
+          viewMode === "pending" && inbox.items.length > 0 && activeCategories > 1;
+        const showPaneModeSwitch =
+          viewMode === "pending" && orderedItems.length > 0 && supportsAgentChat && !isReportActive;
+        const showPendingGroupSwitch =
+          viewMode === "pending" &&
+          inbox.items.length > 0 &&
+          !(layout.compact && (effectivePaneMode === "chat" || isReportActive));
+
+        const viewModeToggle = (
           <View
             style={{
               flexDirection: "row",
@@ -978,274 +1128,343 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
               </Text>
             </Pressable>
           </View>
+        );
 
-          {viewMode === "pending" && inbox.items.length > 0 && activeCategories > 1 ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              {filterOptions.map((tab) => {
-                const active = typeFilter === tab.id;
-                return (
-                  <Pressable
-                    key={tab.id}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    onPress={() => setTypeFilter(tab.id)}
+        const pendingFilterPills = showPendingFilters ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            {filterOptions.map((tab) => {
+              const active = typeFilter === tab.id;
+              return (
+                <Pressable
+                  key={tab.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setTypeFilter(tab.id)}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 6,
+                    backgroundColor: active ? colors.surface2 : "transparent",
+                    borderWidth: 1,
+                    borderColor: active ? colors.accent : colors.border,
+                  }}
+                >
+                  <Text
                     style={{
-                      paddingHorizontal: 8,
-                      paddingVertical: 3,
-                      borderRadius: 6,
-                      backgroundColor: active ? colors.surface2 : "transparent",
-                      borderWidth: 1,
-                      borderColor: active ? colors.accent : colors.border,
+                      color: active ? colors.foreground : colors.foregroundMuted,
+                      fontSize: type.caption,
+                      fontWeight: "600",
                     }}
                   >
-                    <Text
-                      style={{
-                        color: active ? colors.foreground : colors.foregroundMuted,
-                        fontSize: type.caption,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {tab.label} {tab.count}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : viewMode === "history" &&
-            !layout.compact &&
-            history.entries.length > 0 &&
-            historyFilterOptions.length > 1 ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-              {historyFilterOptions.map((tab) => {
-                const active = historyTypeFilter === tab.id;
-                return (
-                  <View
-                    key={tab.id}
-                    style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-                  >
-                    {tab.id === "dismissed" ? (
-                      <View
-                        style={{
-                          width: 1,
-                          height: 14,
-                          backgroundColor: colors.border,
-                          marginHorizontal: 3,
-                        }}
-                      />
-                    ) : null}
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: active }}
-                      testID={`inbox-history-filter-${tab.id}`}
-                      onPress={() => setHistoryTypeFilter(tab.id)}
-                      style={{
-                        paddingHorizontal: 8,
-                        paddingVertical: 3,
-                        borderRadius: 6,
-                        backgroundColor: active ? colors.surface2 : "transparent",
-                        borderWidth: 1,
-                        borderColor: active ? colors.accent : colors.border,
-                      }}
-                    >
-                      <Text
-                        style={{
-                          color: active ? colors.foreground : colors.foregroundMuted,
-                          fontSize: type.caption,
-                          fontWeight: "600",
-                          fontVariant: ["tabular-nums"],
-                        }}
-                      >
-                        {tab.label} {tab.count}
-                      </Text>
-                    </Pressable>
-                  </View>
-                );
-              })}
-            </View>
-          ) : null}
-        </View>
+                    {tab.label} {tab.count}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null;
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          {viewMode === "pending" && orderedItems.length > 0 && supportsAgentChat ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface0,
-                padding: 2,
-                gap: 2,
-              }}
-            >
-              {paneModeOptions.map((opt) => {
-                const active = effectivePaneMode === opt.id;
-                return (
-                  <Pressable
-                    key={opt.id}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    onPress={() => setPaneMode(opt.id)}
+        const paneModeSwitch = showPaneModeSwitch ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              borderRadius: 7,
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.surface0,
+              padding: 2,
+              gap: 2,
+            }}
+          >
+            {paneModeOptions.map((opt) => {
+              const active = effectivePaneMode === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setPaneMode(opt.id)}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 5,
+                    backgroundColor: active ? colors.surface2 : "transparent",
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                >
+                  <Icon
+                    name={opt.icon}
+                    size={12}
+                    color={active ? colors.accent : colors.foregroundMuted}
+                  />
+                  <Text
                     style={{
-                      paddingHorizontal: 8,
-                      paddingVertical: 3,
-                      borderRadius: 5,
-                      backgroundColor: active ? colors.surface2 : "transparent",
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
+                      color: active ? colors.foreground : colors.foregroundMuted,
+                      fontSize: type.badge,
+                      fontWeight: active ? "600" : "500",
                     }}
                   >
-                    <Icon
-                      name={opt.icon}
-                      size={12}
-                      color={active ? colors.accent : colors.foregroundMuted}
-                    />
-                    <Text
-                      style={{
-                        color: active ? colors.foreground : colors.foregroundMuted,
-                        fontSize: type.badge,
-                        fontWeight: active ? "600" : "500",
-                      }}
-                    >
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null;
 
-          {viewMode === "pending" &&
-          inbox.items.length > 0 &&
-          !(layout.compact && effectivePaneMode === "chat") ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface0,
-                padding: 2,
-                gap: 2,
-              }}
-            >
-              {groupOptions.map((opt) => {
-                const active = groupMode === opt.id;
-                return (
-                  <Pressable
-                    key={opt.id}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    onPress={() => setGroupMode(opt.id)}
+        const pendingGroupSwitch = showPendingGroupSwitch ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              borderRadius: 7,
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.surface0,
+              padding: 2,
+              gap: 2,
+            }}
+          >
+            {groupOptions.map((opt) => {
+              const active = groupMode === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setGroupMode(opt.id)}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 5,
+                    backgroundColor: active ? colors.surface2 : "transparent",
+                  }}
+                >
+                  <Text
                     style={{
-                      paddingHorizontal: 8,
-                      paddingVertical: 3,
-                      borderRadius: 5,
-                      backgroundColor: active ? colors.surface2 : "transparent",
+                      color: active ? colors.foreground : colors.foregroundMuted,
+                      fontSize: type.badge,
+                      fontWeight: active ? "600" : "500",
                     }}
                   >
-                    <Text
-                      style={{
-                        color: active ? colors.foreground : colors.foregroundMuted,
-                        fontSize: type.badge,
-                        fontWeight: active ? "600" : "500",
-                      }}
-                    >
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : viewMode === "history" && !layout.compact && history.entries.length > 0 ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface0,
-                padding: 2,
-                gap: 2,
-              }}
-            >
-              {historyGroupOptions.map((opt) => {
-                const active = historyGroupMode === opt.id;
-                return (
-                  <Pressable
-                    key={opt.id}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    testID={`inbox-history-group-${opt.id}`}
-                    onPress={() => setHistoryGroupMode(opt.id)}
-                    style={{
-                      paddingHorizontal: 8,
-                      paddingVertical: 3,
-                      borderRadius: 5,
-                      backgroundColor: active ? colors.surface2 : "transparent",
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: active ? colors.foreground : colors.foregroundMuted,
-                        fontSize: type.badge,
-                        fontWeight: active ? "600" : "500",
-                      }}
-                    >
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null;
 
-          {viewMode === "pending" && dismissedCount > 0 ? (
+        const utilityActions = (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            {viewMode === "pending" && dismissedCount > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => clearDismissedItems()}
+                style={{
+                  minHeight: 32,
+                  paddingHorizontal: 8,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+                  恢复已忽略 ({dismissedCount})
+                </Text>
+              </Pressable>
+            ) : null}
+
             <Pressable
               accessibilityRole="button"
-              onPress={() => clearDismissedItems()}
-              style={{
+              accessibilityLabel={viewMode === "history" ? "刷新历史" : "刷新收件箱"}
+              disabled={isRefreshing}
+              onPress={() => {
+                if (viewMode === "history") {
+                  history.refetch();
+                } else {
+                  inbox.refetch();
+                }
+              }}
+              style={({ pressed }) => ({
                 minHeight: 32,
+                minWidth: 32,
                 paddingHorizontal: 8,
+                borderRadius: 8,
+                backgroundColor: pressed ? colors.surface2 : "transparent",
+                alignItems: "center",
                 justifyContent: "center",
+                opacity: isRefreshing ? 0.5 : 1,
+              })}
+            >
+              <Icon name="RefreshCw" size={15} color={colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        );
+
+        if (layout.compact) {
+          const hasSecondaryStrip =
+            showPendingFilters || showPaneModeSwitch || showPendingGroupSwitch;
+          return (
+            <View
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderBottomWidth: 1,
+                borderBottomColor: colors.border,
+                backgroundColor: colors.surface1,
+                gap: 8,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>
-                恢复已忽略 ({dismissedCount})
-              </Text>
-            </Pressable>
-          ) : null}
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                {viewModeToggle}
+                {utilityActions}
+              </View>
+              {hasSecondaryStrip ? (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+                >
+                  {pendingFilterPills}
+                  {paneModeSwitch}
+                  {pendingGroupSwitch}
+                </ScrollView>
+              ) : null}
+            </View>
+          );
+        }
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={viewMode === "history" ? "刷新历史" : "刷新收件箱"}
-            disabled={isRefreshing}
-            onPress={() => {
-              if (viewMode === "history") {
-                history.refetch();
-              } else {
-                inbox.refetch();
-              }
-            }}
-            style={({ pressed }) => ({
-              minHeight: 32,
-              minWidth: 32,
-              paddingHorizontal: 8,
-              borderRadius: 8,
-              backgroundColor: pressed ? colors.surface2 : "transparent",
+        return (
+          <View
+            style={{
+              paddingHorizontal: 20,
+              paddingVertical: 10,
+              borderBottomWidth: 1,
+              borderBottomColor: colors.border,
+              backgroundColor: colors.surface1,
+              flexDirection: "row",
               alignItems: "center",
-              justifyContent: "center",
-              opacity: isRefreshing ? 0.5 : 1,
-            })}
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
           >
-            <Icon name="RefreshCw" size={15} color={colors.foregroundMuted} />
-          </Pressable>
-        </View>
-      </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              {viewModeToggle}
+              {pendingFilterPills}
+              {viewMode === "history" &&
+              history.entries.length > 0 &&
+              historyFilterOptions.length > 1 ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                  {historyFilterOptions.map((tab) => {
+                    const active = historyTypeFilter === tab.id;
+                    return (
+                      <View
+                        key={tab.id}
+                        style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                      >
+                        {tab.id === "dismissed" ? (
+                          <View
+                            style={{
+                              width: 1,
+                              height: 14,
+                              backgroundColor: colors.border,
+                              marginHorizontal: 3,
+                            }}
+                          />
+                        ) : null}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          testID={`inbox-history-filter-${tab.id}`}
+                          onPress={() => setHistoryTypeFilter(tab.id)}
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 6,
+                            backgroundColor: active ? colors.surface2 : "transparent",
+                            borderWidth: 1,
+                            borderColor: active ? colors.accent : colors.border,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: active ? colors.foreground : colors.foregroundMuted,
+                              fontSize: type.caption,
+                              fontWeight: "600",
+                              fontVariant: ["tabular-nums"],
+                            }}
+                          >
+                            {tab.label} {tab.count}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+            </View>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {paneModeSwitch}
+              {pendingGroupSwitch}
+              {viewMode === "history" && history.entries.length > 0 ? (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface0,
+                    padding: 2,
+                    gap: 2,
+                  }}
+                >
+                  {historyGroupOptions.map((opt) => {
+                    const active = historyGroupMode === opt.id;
+                    return (
+                      <Pressable
+                        key={opt.id}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        testID={`inbox-history-group-${opt.id}`}
+                        onPress={() => setHistoryGroupMode(opt.id)}
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: 5,
+                          backgroundColor: active ? colors.surface2 : "transparent",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: active ? colors.foreground : colors.foregroundMuted,
+                            fontSize: type.badge,
+                            fontWeight: active ? "600" : "500",
+                          }}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+              {utilityActions}
+            </View>
+          </View>
+        );
+      })()}
 
       {statusBannerParts.length > 0 ? (
         <View
@@ -1303,7 +1522,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           onOpenFile={handleOpenHistoryFile}
           onMarkedUnread={handleHistoryMarkedUnread}
         />
-      ) : (inbox.isLoading || returnState !== "idle") && orderedItems.length === 0 ? (
+      ) : (inbox.isLoading || returnState !== "idle" || inbox.items.length > 0) && orderedItems.length === 0 ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
           <Loading />
         </View>
@@ -1413,7 +1632,9 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           ) : null}
 
           {activeItem ? (
-            effectivePaneMode === "chat" ? (
+            activeItem.kind === "report" ? (
+              renderReportPane(activeItem, true)
+            ) : effectivePaneMode === "chat" ? (
               <LiveChatPane
                 agentId={activeItem.agentId}
                 serverId={activeItem.serverId}
@@ -1454,7 +1675,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
         <View style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
           <View
             style={{
-              width: effectivePaneMode === "split" ? 248 : 276,
+              width: !isReportActive && effectivePaneMode === "split" ? 248 : 276,
               borderRightWidth: 1,
               borderRightColor: colors.border,
               backgroundColor: colors.surface1,
@@ -1466,7 +1687,11 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           </View>
 
           {activeItem ? (
-            effectivePaneMode === "split" ? (
+            activeItem.kind === "report" ? (
+              <View style={{ flex: 1, minHeight: 0 }}>
+                {renderReportPane(activeItem, false)}
+              </View>
+            ) : effectivePaneMode === "split" ? (
               <View style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
                 <View style={{ flex: 1, minWidth: 340, minHeight: 0 }}>
                   {renderActionCard(activeItem, true)}

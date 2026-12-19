@@ -6,6 +6,7 @@ import {
   reconcileTurn,
   resolveLegacyCard,
   restorePendingCards,
+  settleReportOnServer,
   type CardStateCallbacks,
 } from "./server/card-state";
 import { ServerDraftStore } from "./server/draft-store";
@@ -46,6 +47,7 @@ import {
   readLinkedFileRpc,
   resolveAskCardRpc,
   restorePendingCardsRpc,
+  settleReportRpc,
   upsertDraftRpc,
 } from "./shared/rpc";
 
@@ -68,7 +70,6 @@ export default function contribute(server: PluginServerContext) {
 
   const notifier = new AskNotifier(server);
   const scheduleCleanup = new ScheduleCleanupCoordinator();
-  const inboxIndexer = new InboxIndexer({ getConfig });
   const draftStore = new ServerDraftStore();
   const historyStore = new ServerHistoryStore({ getConfig });
   let hostServerId: string | undefined;
@@ -78,9 +79,16 @@ export default function contribute(server: PluginServerContext) {
     if (listed?.self?.serverId) hostServerId = listed.self.serverId;
     return hostServerId;
   };
+  let triggerAnnotationIndexRefresh = () => {};
   const annotationStore = new ServerAnnotationStore({
     getServerId: () => hostServerId,
+    onPendingAgentsChanged: () => triggerAnnotationIndexRefresh(),
   });
+  const inboxIndexer = new InboxIndexer({
+    getConfig,
+    getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
+  });
+  triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
   const pendingFailureTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let disposed = false;
 
@@ -129,6 +137,14 @@ export default function contribute(server: PluginServerContext) {
     onErrorCleared: (agentId) => {
       void draftStore.deleteForAgent(agentId, ["error"], paseo);
     },
+    onReportSettled: (agentId) => {
+      inboxIndexer.clearTrackedReport(agentId);
+      inboxIndexer.invalidateAgent(agentId);
+      inboxIndexer.scheduleRefresh(paseo, 40);
+    },
+    getTrackedReport: (agentId) => inboxIndexer.getTrackedReport(agentId),
+    isMaybeReportAgent: (agentId) => inboxIndexer.isMaybeReportAgent(agentId),
+    isReportSchedule: (scheduleId) => inboxIndexer.isReportSchedule(scheduleId),
     onHistoryRecorded: (record) => historyStore.append(record),
     onHistoryDismissedReopened: (agentId, cardId) =>
       historyStore.removeDismissed(agentId, cardId),
@@ -281,6 +297,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(historyAppendRpc, async ({ record }) => historyStore.append(record));
   server.handle(historyRemoveDismissedRpc, async ({ agentId, cardId }) =>
     historyStore.removeDismissed(agentId, cardId),
+  );
+  server.handle(settleReportRpc, async (input, { paseo }) =>
+    settleReportOnServer(input, paseo, makeCardCallbacks(paseo)),
   );
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }) => {

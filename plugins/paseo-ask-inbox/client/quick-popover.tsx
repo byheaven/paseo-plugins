@@ -160,10 +160,10 @@ function QuickPreviewItem({
       const result = await markReportAsRead(item);
       markInboxItemAnswered(item.fingerprint);
       toast.show(
-        result.status === "stale"
+        result.status === "stale" || result.status === "queued"
           ? result.message ?? "该汇报已处理"
-          : `已标为已读：${item.agentTitle}`,
-        { variant: result.status === "stale" ? "info" : "default" },
+          : `已阅：${item.agentTitle}`,
+        { variant: result.status === "stale" || result.status === "queued" ? "info" : "default" },
       );
       inbox.refetch();
     } catch (error) {
@@ -595,7 +595,7 @@ function QuickPreviewItem({
                 >
                   <Icon name="Check" size={13} color={colors.foreground} />
                   <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
-                    标为已读
+                    已阅
                   </Text>
                 </Pressable>
                 <Pressable
@@ -615,7 +615,7 @@ function QuickPreviewItem({
                 >
                   <Icon name="ExternalLink" size={13} color={colors.accentForeground} />
                   <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
-                    {board ? "打开看板" : "阅读与批注"}
+                    打开对话
                   </Text>
                 </Pressable>
               </View>

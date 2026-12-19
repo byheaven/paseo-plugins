@@ -19,6 +19,7 @@ import {
   listSchedulesMetaRpc,
   readLinkedFileRpc,
   restorePendingCardsRpc,
+  settleReportRpc,
   upsertDraftRpc,
 } from "../shared/rpc";
 import { registerAnnotationTransport, type AnnotationTransport } from "./chat-annotation-store";
@@ -55,6 +56,10 @@ type HandoffErrorInput = RpcInput<typeof handoffErroredAgentRpc>;
 type HandoffErrorOutput = RpcOutput<typeof handoffErroredAgentRpc>;
 type HandoffErrorInvoker = (input: HandoffErrorInput) => Promise<HandoffErrorOutput>;
 
+type SettleReportInput = RpcInput<typeof settleReportRpc>;
+type SettleReportOutput = RpcOutput<typeof settleReportRpc>;
+type SettleReportInvoker = (input: SettleReportInput) => Promise<SettleReportOutput>;
+
 export interface ClientScheduleMeta {
   id: string;
   name: string;
@@ -66,6 +71,7 @@ interface HostRpcBundle {
   listSchedules: ListSchedulesInvoker;
   actOnCard: CardActionInvoker;
   handoffErroredAgent: HandoffErrorInvoker;
+  settleReport: SettleReportInvoker;
   fetchInboxSnapshot: (refresh?: boolean) => Promise<HostInboxSnapshot>;
   fetchHistoryLedger: () => Promise<HostHistorySnapshot>;
   appendHistoryRecord: (record: HistoryLedgerRecord) => Promise<{ ok: boolean }>;
@@ -364,6 +370,7 @@ export function connectInboxHostRpc(
     listSchedules: () => client.rpc(listSchedulesMetaRpc, {}),
     actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
     handoffErroredAgent: (input) => client.rpc(handoffErroredAgentRpc, input),
+    settleReport: (input) => client.rpc(settleReportRpc, input),
     fetchInboxSnapshot: (refresh = false) => client.rpc(inboxSnapshotRpc, { refresh }),
     fetchHistoryLedger: () => client.rpc(historyListRpc, {}),
     appendHistoryRecord: (record) => client.rpc(historyAppendRpc, { record }),
@@ -715,6 +722,73 @@ export async function fetchHostHistoryLedger(
     );
   } catch {
     return null;
+  }
+}
+
+export async function settleReportOnHost(
+  serverId: string,
+  input: SettleReportInput,
+  connectWaitMs = ACTION_CONNECT_WAIT_MS,
+): Promise<{ supported: true; result: SettleReportOutput } | { supported: false }> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (waited.status !== "ready") {
+    throw new Error("HOST_RPC_UNREACHABLE");
+  }
+  if (typeof waited.bundle.settleReport !== "function") {
+    return { supported: false };
+  }
+  try {
+    const result = await withBoundedTimeout(
+      waited.bundle.settleReport(input),
+      10_000,
+      "HOST_SETTLE_REPORT_TIMEOUT",
+    );
+    if (
+      !result ||
+      (result.status !== "replied" &&
+        result.status !== "read" &&
+        result.status !== "already-settled" &&
+        result.status !== "open" &&
+        result.status !== "not-found")
+    ) {
+      return { supported: false };
+    }
+    return { supported: true, result };
+  } catch (error) {
+    if (isUnsupportedSubscriptionError(error)) {
+      return { supported: false };
+    }
+    throw error;
+  }
+}
+
+export async function appendHistoryOnHostStrict(
+  serverId: string,
+  record: HistoryLedgerRecord,
+  connectWaitMs = SCHEDULE_CONNECT_WAIT_MS,
+): Promise<{ supported: boolean; ok: boolean }> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (waited.status !== "ready") {
+    throw new Error("HOST_HISTORY_UNREACHABLE");
+  }
+  if (typeof waited.bundle.appendHistoryRecord !== "function") {
+    return { supported: false, ok: false };
+  }
+  try {
+    const result = await withBoundedTimeout(
+      waited.bundle.appendHistoryRecord(record),
+      4_000,
+      "HOST_HISTORY_APPEND_TIMEOUT",
+    );
+    if (typeof result?.ok !== "boolean") {
+      return { supported: false, ok: false };
+    }
+    return { supported: true, ok: result.ok };
+  } catch (error) {
+    if (isUnsupportedSubscriptionError(error)) {
+      return { supported: false, ok: false };
+    }
+    throw error;
   }
 }
 

@@ -48,6 +48,7 @@ import {
   isTruncatedPromptTitle,
   resolveScheduledDisplayTitle,
 } from "../shared/project-classifier";
+import { firstHumanReply } from "../shared/human-reply";
 import { completeAnswerText } from "../shared/question-deck";
 import {
   fingerprintString,
@@ -57,7 +58,6 @@ import {
 } from "../shared/question-parser";
 import {
   extractLatestAssistantReply,
-  formatAnnotatedReply,
   isNoReplyText,
   parseReportBlocks,
   summarizeReport,
@@ -93,6 +93,7 @@ import {
   HOST_SYNC_SOFT_TIMEOUT_MS,
   attachWebInboxCacheLifecycle,
   clearHostConnecting,
+  clearPendingReportRead,
   clearSettledInboxItems,
   deriveCrossHostInboxView,
   getAllConnectingSinceMs,
@@ -104,6 +105,8 @@ import {
   getHostInboxSlot,
   getKnownHostDisplayLabel,
   getKnownHostSummary,
+  getPendingReadOpsMap,
+  getPendingReportReadOps,
   getSettledAtMap,
   isHostConnectingTimedOut,
   isHostSubscriptionActive,
@@ -115,6 +118,7 @@ import {
   noteHostConnecting,
   receiveHostSnapshot,
   recordDismissedAgentQuestions,
+  recordPendingReportRead,
   recordSettledInboxItem,
   resetConnectingHostTimeouts,
   subscribeCrossHostStore,
@@ -134,6 +138,7 @@ import {
 import {
   actOnCardOnHost,
   appendHistoryOnHost,
+  appendHistoryOnHostStrict,
   clearScheduleMetaCache,
   ensureHostSubscription,
   fetchHostHistoryLedger,
@@ -142,6 +147,7 @@ import {
   hasHostRpcBundle,
   refreshHostInboxOnServer,
   removeDismissedHistoryOnHost,
+  settleReportOnHost,
   triggerUnconnectedHostConnects,
   type ClientScheduleMeta,
 } from "./rpc-bridge";
@@ -365,7 +371,7 @@ async function fetchSlimTailTimeline(handle: ReturnType<PaseoApi["agents"]["ref"
       rows = [...(older.entries as unknown as ProjectedTimelineRow[]), ...rows];
     }
   }
-  return { agent: page.agent, rows };
+  return { agent: page.agent, rows, epoch: page.epoch };
 }
 
 function withSoftTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -915,6 +921,10 @@ async function scanHostInboxFallbackSnapshot(
               summary: summarizeReport(blocks, latestReply.replyText),
               blocks,
               lastReplyAtIso: latestReply.repliedAtIso,
+              ...(tail.epoch && latestReply.seqStart !== undefined
+                ? { cursor: { epoch: tail.epoch, seq: latestReply.seqStart } }
+                : {}),
+              ...(latestReply.messageId ? { replyMessageId: latestReply.messageId } : {}),
             };
             setBoundedCache(agentKey, { cacheKey, item: reportItem });
             return reportItem;
@@ -1016,6 +1026,7 @@ function refreshHostById(serverId: string, force = true): void {
 
 export interface CrossHostInboxState {
   workspaceActivityByHost: DerivedCrossHostInbox["workspaceActivityByHost"];
+  pendingAnnotationAgentKeys: ReadonlySet<string>;
   items: InboxItem[];
   primaryReturnTarget: PrimaryReturnTarget | null;
   onlineHostLabels: Array<{ serverId: string; label: string }>;
@@ -1270,6 +1281,10 @@ export function useCrossHostInbox(): CrossHostInboxState {
     };
   }, [hostSyncKey, hosts, onlineHosts, connectingHosts]);
 
+  useEffect(() => {
+    void syncPendingReportReads();
+  }, [storeVersion]);
+
   const derived = useMemo(() => {
     void storeVersion;
     return deriveCrossHostInboxView({
@@ -1279,6 +1294,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
       connectingTimedOut: getConnectingTimedOutHosts(),
       settledAt: getSettledAtMap(),
       dismissedAgents: getDismissedAgentsMap(),
+      pendingReadOps: getPendingReadOpsMap(),
     });
   }, [hosts, storeVersion]);
 
@@ -1333,6 +1349,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
     hostIssues: derived.hostIssues,
     hostStates: derived.hostStates,
     workspaceActivityByHost: derived.workspaceActivityByHost,
+    pendingAnnotationAgentKeys: derived.pendingAnnotationAgentKeys,
     isLoading: derived.isLoading && visibleItems.length === 0,
     isFetching: derived.isFetching,
     canRefreshOnlineHosts: derived.canRefreshOnlineHosts,
@@ -1352,12 +1369,13 @@ function buildHistoryRecords(params: {
   responseText?: string;
   responsePreview?: string;
   replyAtIso?: string;
+  handledAtMs?: number;
   answers?: Record<string, HistoryQuestionAnswer>;
 }): {
   metadataRecord: Record<string, MetadataJsonValue>;
   ledgerRecord: HistoryLedgerRecord;
 } {
-  const handledAtMs = Date.now();
+  const handledAtMs = params.handledAtMs || Date.now();
   const handledAt = new Date(handledAtMs).toISOString();
   const title = trimText(params.item.agentTitle, 120);
   const summary = trimText(
@@ -2020,107 +2038,301 @@ export async function sendInboxAnswer(
   return { status: "sent" };
 }
 
-export async function sendReportAnnotations(
-  item: ReportInboxItem,
-  annotations: Readonly<Record<string, string>>,
-  generalNote: string,
-): Promise<{ status: "sent" | "stale"; message?: string }> {
-  assertHostOnlineForMutation(item.serverId, item.hostLabel);
+function isReportMarkedRead(agent: PaseoAgent | undefined, item: ReportInboxItem): boolean {
+  const readAtMs = readPersistedReadAtMs(getAgentMetadata(agent), null);
+  return readAtMs > 0 && item.askedAt > 0 && item.askedAt <= readAtMs + 1000;
+}
+
+export type ReportReplyOutcome = "replied" | "closed" | "open";
+
+/**
+ * Settles a report the user answered inside its own conversation. Paseo's composer tells plugins
+ * nothing about sending, so only a message its host recorded counts as sent.
+ */
+export function watchReportConversation(
+  item: Pick<ReportInboxItem, "serverId" | "agentId" | "askedAt" | "lastReplyAtIso">,
+  onActivity: () => void,
+): () => void {
+  const client = borrowClient(item.serverId);
+  if (!client) return () => {};
+  const handle = client.agents.ref(item.agentId);
+  const stopTimeline =
+    typeof handle.timeline?.subscribe === "function"
+      ? handle.timeline.subscribe((event) => {
+          const inner = event.event;
+          if (inner.type === "timeline") {
+            if (inner.item.type === "user_message") onActivity();
+          } else if (
+            inner.type === "turn_started" ||
+            inner.type === "subscription_restored" ||
+            inner.type === "replacement"
+          ) {
+            onActivity();
+          }
+        })
+      : null;
+  const stopAgent =
+    typeof handle.subscribe === "function"
+      ? handle.subscribe((update) => {
+          if (update.kind === "remove") {
+            onActivity();
+            return;
+          }
+          const agent = update.agent as PaseoAgent;
+          if (
+            agent.archivedAt ||
+            parseIsoMs(agent.lastUserMessageAt) > item.askedAt ||
+            isReportMarkedRead(agent, item as ReportInboxItem)
+          ) {
+            onActivity();
+          }
+        })
+      : null;
+  return () => {
+    stopTimeline?.();
+    stopAgent?.();
+  };
+}
+
+export function hasHostClient(serverId: string): boolean {
+  return Boolean(borrowClient(serverId));
+}
+
+function isConnectionOrTimeoutError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /HOST_RPC_UNREACHABLE|HOST_SETTLE_REPORT_TIMEOUT|HOST_HISTORY_UNREACHABLE|HOST_HISTORY_APPEND_TIMEOUT|HOST_TIMEOUT|timed out|timeout|network|socket|websocket|closed|disconnected|offline|unreachable|econn|enotfound|fetch failed|aborted|不可达|断开|离线|超时/i.test(
+    msg,
+  );
+}
+
+function isNotFoundError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /not found|unknown agent|no such agent|404/i.test(msg);
+}
+
+function monotonicReadAtIso(agent: PaseoAgent | undefined, replyAtIso: string): string {
+  const existingRaw = getAgentMetadata(agent)?.[READ_AT_METADATA_KEY];
+  const existingMs = parseIsoMs(existingRaw);
+  const targetMs = parseIsoMs(replyAtIso);
+  if (existingMs > targetMs && existingMs > 0) {
+    return typeof existingRaw === "string" && existingRaw.trim()
+      ? existingRaw
+      : new Date(existingMs).toISOString();
+  }
+  return replyAtIso;
+}
+
+export async function settleReportIfReplied(item: ReportInboxItem): Promise<ReportReplyOutcome> {
+  const createdAt = item.lastReplyAtIso || new Date(item.askedAt).toISOString();
+  if (hasHostRpcBundle(item.serverId)) {
+    const rpc = await settleReportOnHost(item.serverId, {
+      agentId: item.agentId,
+      action: "replied",
+      replyAtIso: createdAt,
+      ...(item.cursor ? { cursor: item.cursor } : {}),
+      reportTitle: item.agentTitle,
+      reportSummary: item.summary,
+      reportText: item.replyText,
+    });
+    if (rpc.supported) {
+      if (rpc.result.status === "open") return "open";
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+      refreshHostById(item.serverId, true);
+      return rpc.result.status === "replied" ? "replied" : "closed";
+    }
+  }
+
   const client = borrowClient(item.serverId);
   if (!client) {
     throw new Error(`主机 ${item.hostLabel} 当前不可达`);
   }
-
-  const outgoing = formatAnnotatedReply(item.blocks, annotations, generalNote).trim();
-  if (!outgoing) {
-    throw new Error("请先在任意段落写批注，或在底部输入补充内容");
-  }
-
   const handle = client.agents.ref(item.agentId);
-  const tail = await fetchSlimTailTimeline(handle);
-  if (!tail) {
-    throw new Error("发送前无法核对最新汇报状态，请重试");
-  }
-  if (tail.agent?.archivedAt || tail.agent?.status === "running") {
-    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
-    recordSettledInboxItem(item.serverId, item.fingerprint);
-    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-    refreshHostById(item.serverId, true);
-    return { status: "stale", message: "该会话正在运行或已归档，未发送" };
-  }
-  const latestReply = extractLatestAssistantReply(
-    tail.rows,
-    parseIsoMs(tail.agent?.lastUserMessageAt),
-  );
-  if (!latestReply || latestReply.replyText !== item.replyText) {
-    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
-    recordSettledInboxItem(item.serverId, item.fingerprint);
-    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-    refreshHostById(item.serverId, true);
-    return { status: "stale", message: "该汇报已有更新，已刷新列表" };
-  }
-
-  await handle.send(outgoing);
-  deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
-  recordSettledInboxItem(item.serverId, item.fingerprint);
-  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
-    item,
-    action: "annotated",
-    responseText: outgoing,
-    responsePreview: outgoing,
-    replyAtIso: item.lastReplyAtIso,
-  });
-  await Promise.all([
-    handle
-      .setMetadata({
-        [READ_AT_METADATA_KEY]: item.lastReplyAtIso,
-        [HISTORY_METADATA_KEY]: metadataRecord,
-      })
-      .catch(() => {}),
-    appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
+  const [refreshed, reply] = await Promise.all([
+    handle.refresh(),
+    firstHumanReply(handle.timeline, {
+      createdAt,
+      cursor: item.cursor,
+      anchorText: item.replyText,
+    }),
   ]);
+  const agent = refreshed?.agent as PaseoAgent | undefined;
+  const alreadyRead = isReportMarkedRead(agent, item);
+  if (!reply) return !agent || agent.archivedAt || alreadyRead ? "closed" : "open";
+
+  if (!alreadyRead) {
+    const nextReadAtIso = monotonicReadAtIso(agent, createdAt);
+    const { metadataRecord, ledgerRecord } = buildHistoryRecords({
+      item,
+      action: "annotated",
+      responseText: reply.text,
+      replyAtIso: createdAt,
+      // The host's own time gives every device that saw this reply the same history entry.
+      handledAtMs: parseIsoMs(reply.repliedAt),
+    });
+    await handle.setMetadata({
+      [READ_AT_METADATA_KEY]: nextReadAtIso,
+      [HISTORY_METADATA_KEY]: metadataRecord,
+    });
+    if (hasHostRpcBundle(item.serverId)) {
+      const historyResult = await appendHistoryOnHostStrict(item.serverId, ledgerRecord);
+      if (historyResult.supported && !historyResult.ok) {
+        throw new Error("HOST_HISTORY_APPEND_FAILED");
+      }
+    }
+  }
+  recordSettledInboxItem(item.serverId, item.fingerprint);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshHostById(item.serverId, true);
-  return { status: "sent" };
+  return "replied";
 }
 
 export async function markReportAsRead(
   item: ReportInboxItem,
-): Promise<{ status: "sent" | "stale"; message?: string }> {
-  assertHostOnlineForMutation(item.serverId, item.hostLabel);
-  const client = borrowClient(item.serverId);
-  if (!client) {
-    throw new Error(`主机 ${item.hostLabel} 当前不可达`);
-  }
-  const handle = client.agents.ref(item.agentId);
-  const refreshed = await handle.refresh().catch(() => null);
-  const refreshedMeta = getAgentMetadata(refreshed?.agent as PaseoAgent | undefined);
-  const readAtMs = readPersistedReadAtMs(refreshedMeta, null);
+  handledAtMs?: number,
+): Promise<{ status: "sent" | "stale" | "queued"; message?: string }> {
+  const queueOffline = () => {
+    recordPendingReportRead(item, handledAtMs);
+    return { status: "queued" as const, message: `已阅，${item.hostLabel} 上线后自动同步` };
+  };
+
+  const host = getKnownHostSummary(item.serverId);
+  const slot = getHostInboxSlot(item.serverId);
   if (
-    refreshed?.agent.archivedAt ||
-    (readAtMs > 0 && item.askedAt > 0 && item.askedAt <= readAtMs + 1000)
+    (host && host.status !== "online") ||
+    slot?.phase === "failed" ||
+    slot?.phase === "timeout"
   ) {
-    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    return queueOffline();
+  }
+
+  const client = borrowClient(item.serverId);
+  if (!client && !hasHostRpcBundle(item.serverId)) {
+    return queueOffline();
+  }
+
+  try {
+    if (hasHostRpcBundle(item.serverId)) {
+      const rpc = await settleReportOnHost(item.serverId, {
+        agentId: item.agentId,
+        action: "read",
+        replyAtIso: item.lastReplyAtIso,
+        ...(item.cursor ? { cursor: item.cursor } : {}),
+        reportTitle: item.agentTitle,
+        reportSummary: item.summary,
+        reportText: item.replyText,
+        ...(handledAtMs ? { handledAtMs } : {}),
+      });
+      if (rpc.supported) {
+        recordSettledInboxItem(item.serverId, item.fingerprint);
+        timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+        refreshHostById(item.serverId, true);
+        if (rpc.result.status === "already-settled" || rpc.result.status === "not-found") {
+          return { status: "stale", message: "该汇报已处理，已从收件箱移除" };
+        }
+        return { status: "sent" };
+      }
+    }
+
+    if (!client) {
+      return queueOffline();
+    }
+
+    const handle = client.agents.ref(item.agentId);
+    let refreshed: Awaited<ReturnType<typeof handle.refresh>> | null;
+    try {
+      refreshed = await handle.refresh();
+    } catch (error) {
+      if (isNotFoundError(error)) {
+        recordSettledInboxItem(item.serverId, item.fingerprint);
+        timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+        refreshHostById(item.serverId, true);
+        return { status: "stale", message: "该汇报已处理，已从收件箱移除" };
+      }
+      throw error;
+    }
+
+    const agent = refreshed?.agent as PaseoAgent | undefined;
+    if (!agent || agent.archivedAt || isReportMarkedRead(agent, item)) {
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+      refreshHostById(item.serverId, true);
+      return { status: "stale", message: "该汇报已处理，已从收件箱移除" };
+    }
+
+    const nextReadAtIso = monotonicReadAtIso(agent, item.lastReplyAtIso);
+    const { metadataRecord, ledgerRecord } = buildHistoryRecords({
+      item,
+      action: "read",
+      replyAtIso: item.lastReplyAtIso,
+      handledAtMs,
+    });
+    await handle.setMetadata({
+      [READ_AT_METADATA_KEY]: nextReadAtIso,
+      [HISTORY_METADATA_KEY]: metadataRecord,
+    });
+    if (hasHostRpcBundle(item.serverId)) {
+      const historyResult = await appendHistoryOnHostStrict(item.serverId, ledgerRecord);
+      if (historyResult.supported && !historyResult.ok) {
+        throw new Error("HOST_HISTORY_APPEND_FAILED");
+      }
+    }
     recordSettledInboxItem(item.serverId, item.fingerprint);
     timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
     refreshHostById(item.serverId, true);
-    return { status: "stale", message: "该汇报已处理，已从收件箱移除" };
+    return { status: "sent" };
+  } catch (error) {
+    if (isConnectionOrTimeoutError(error)) {
+      return queueOffline();
+    }
+    throw error;
   }
-  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
-    item,
-    action: "read",
-    replyAtIso: item.lastReplyAtIso,
-  });
-  await handle.setMetadata({
-    [READ_AT_METADATA_KEY]: item.lastReplyAtIso,
-    [HISTORY_METADATA_KEY]: metadataRecord,
-  });
-  void appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false);
-  deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
-  recordSettledInboxItem(item.serverId, item.fingerprint);
-  timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-  refreshHostById(item.serverId, true);
-  return { status: "sent" };
+}
+
+const syncingReads = new Set<string>();
+
+export async function syncPendingReportReads(): Promise<void> {
+  await Promise.all(
+    getPendingReportReadOps().map(async (op) => {
+      if (syncingReads.has(op.fingerprint)) return;
+      if (!hasHostRpcBundle(op.serverId) && !borrowClient(op.serverId)) return;
+      const slot = getHostInboxSlot(op.serverId);
+      if (slot?.phase === "failed" || slot?.phase === "timeout") return;
+      syncingReads.add(op.fingerprint);
+      try {
+        const syntheticItem: ReportInboxItem = {
+          fingerprint: op.fingerprint,
+          kind: "report",
+          serverId: op.serverId,
+          hostLabel: op.hostLabel || op.serverId,
+          agentId: op.agentId,
+          workspaceId: op.workspaceId,
+          agentTitle: op.agentTitle || op.agentId,
+          workspaceTitle: null,
+          provider: op.provider,
+          projectKey: op.projectKey,
+          projectLabel: op.projectLabel,
+          projectOrder: 99,
+          isBot: op.isBot,
+          scheduleId: op.scheduleId,
+          askedAt: op.askedAt,
+          replyText: op.replyText,
+          summary: op.summary,
+          blocks: [],
+          lastReplyAtIso: op.lastReplyAtIso,
+          ...(op.cursor ? { cursor: op.cursor } : {}),
+        };
+        const result = await markReportAsRead(syntheticItem, op.readAtMs);
+        if (result.status !== "queued") {
+          clearPendingReportRead(op.fingerprint);
+        }
+      } catch {
+        // Still pending; the next host transition or refresh retries.
+      } finally {
+        syncingReads.delete(op.fingerprint);
+      }
+    }),
+  );
 }
 
 export async function dismissNativeQuestion(item: NativeQuestionInboxItem): Promise<void> {

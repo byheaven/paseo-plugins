@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { buildConciseBlockQuote, cleanPlainExcerpt, compactHeadTailText } from "./quote-anchor";
-import { formatAnnotatedReply, parseReportBlocks, summarizeReport } from "./report-blocks";
+import { parseReportBlocks, summarizeReport } from "./report-blocks";
 import { formatChatAnnotationsReply, parseChatBlocks } from "./chat-annotations";
 import type { ChatAnnotationEntry } from "./chat-annotation-record";
 
@@ -122,16 +122,13 @@ describe("concise head-tail quote anchors", () => {
     expect(out).toContain(`> ${partialSelection}\n\n只改这一句`);
   });
 
-  test("uses concise anchors for report annotations while keeping report inbox summaries smooth up to 120 chars", () => {
+  test("uses concise anchors for parsed report blocks while keeping report inbox summaries smooth up to 120 chars", () => {
     const longReportPara =
       "本周所有自动化任务均在规定窗口内平稳完成，没有出现跨主机连接超时或草稿丢失情况，唯独移动端左划手势与单击触发偶发冲突，需要下一轮统一清理并补充完整端到端回归测试。";
     const blocks = parseReportBlocks(longReportPara);
     expect(blocks).toHaveLength(1);
     expect(Array.from(blocks[0]!.quoteText).length).toBeLessThanOrEqual(58);
     expect(blocks[0]!.quoteText).toContain("…");
-
-    const reply = formatAnnotatedReply(blocks, { [blocks[0]!.id]: "下周优先处理" }, "");
-    expect(reply).toBe(`> ${blocks[0]!.quoteText}\n\n下周优先处理`);
 
     // Inbox summary remains readable without inner head…tail compression.
     const summary = summarizeReport(blocks, longReportPara);

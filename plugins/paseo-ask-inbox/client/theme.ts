@@ -60,3 +60,12 @@ export function typeScale(theme: PluginTheme, compact = false): TypeScale {
     lineHeight: (size: number, ratio = 1.42) => Math.ceil(size * ratio),
   };
 }
+
+export function formatShortWait(askedAt: number, nowMs: number): string {
+  const mins = Math.max(0, Math.floor((nowMs - askedAt) / 60_000));
+  if (mins < 1) return "刚刚";
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}

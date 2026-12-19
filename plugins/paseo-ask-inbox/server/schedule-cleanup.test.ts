@@ -1044,3 +1044,29 @@ test("ScheduleCleanupCoordinator protects active error-retry runs and treats syn
   assert.equal(compactRes.action, "ignored");
   assert.equal(compactRes.reason, "compaction_turn");
 });
+
+test("isNoReplyTimelineClean never allows archiving when an untagged prior assistant report precedes a turnId-tagged NO_REPLY turn", () => {
+  const entries: TimelineEntryLike[] = [
+    {
+      timestamp: "2026-12-09T01:00:00.000Z",
+      turnId: null,
+      item: { type: "user_message", text: '<paseo-message kind="schedule">run</paseo-message>' },
+    },
+    {
+      timestamp: "2026-12-09T01:00:10.000Z",
+      turnId: null,
+      item: { type: "assistant_message", text: SUBSTANTIVE_REPORT },
+    },
+    {
+      timestamp: "2026-12-09T01:05:00.000Z",
+      turnId: "t-follow-up",
+      item: { type: "user_message", text: "收到，记一下" },
+    },
+    {
+      timestamp: "2026-12-09T01:05:05.000Z",
+      turnId: "t-follow-up",
+      item: { type: "assistant_message", text: "NO_REPLY" },
+    },
+  ];
+  assert.equal(isNoReplyTimelineClean(entries, "t-follow-up"), false);
+});

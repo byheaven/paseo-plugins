@@ -12,6 +12,7 @@ import type { ErrorInboxItem, ReportInboxItem, TextQuestionInboxItem } from "../
 import {
   HOST_SYNC_SOFT_TIMEOUT_MS,
   attachWebInboxCacheLifecycle,
+  clearPendingReportRead,
   clearSettledInboxItems,
   deriveCrossHostInboxView,
   exportDeviceInboxCache,
@@ -20,15 +21,20 @@ import {
   getAllHostInboxSlots,
   getConnectingTimedOutHosts,
   getDismissedAgentsMap,
+  getPendingReadOpsMap,
+  getPendingReportReadOps,
   getSettledAtMap,
   hydrateDeviceInboxCache,
   markHostConnectingTimeout,
+  markHostSyncFailed,
   markHostSyncing,
   noteHostConnecting,
   receiveHostSnapshot,
   recordDismissedAgentQuestions,
+  recordPendingReportRead,
   recordSettledInboxItem,
   resetCrossHostStoreForTests,
+  syncKnownHostSummaries,
   shouldHoldAbsentSelectedFingerprint,
   type HostInboxSlot,
   type WebInboxCacheStorageAdapter,
@@ -595,6 +601,7 @@ test("enforces cache staleness TTL and storage byte/item bounds", () => {
       },
       settledAt: {},
       dismissedAgents: {},
+      pendingReads: {},
     },
     now,
     { maxBytesPerHost: 50_000 },
@@ -616,7 +623,7 @@ test("cached cards survive startup but never supply a navigation destination", (
   const child = { serverId, agentId: "child", label: "Task" };
   const stale = makeSnapshot(serverId, label, [makeErrorItem(serverId, label, "task", now)], now, child);
   const oldCache = {
-    hosts: { [serverId]: { savedAtMs: now, snapshot: stale } }, settledAt: {}, dismissedAgents: {},
+    hosts: { [serverId]: { savedAtMs: now, snapshot: stale } }, settledAt: {}, dismissedAgents: {}, pendingReads: {},
   };
   resetCrossHostStoreForTests({ now: () => now });
   hydrateDeviceInboxCache(oldCache);
@@ -657,4 +664,64 @@ test("a changed live return target replaces persisted data immediately, includin
   } finally {
     release();
   }
+});
+
+test("pending offline report reads survive transient reconnect snapshot omissions and resist stale-tab resurrection", () => {
+  let now = 50_000;
+  resetCrossHostStoreForTests({ now: () => now });
+  const hosts: PluginHostSummary[] = [{ serverId: "srv_host_a", label: "Host A", status: "offline" }];
+  syncKnownHostSummaries(hosts);
+
+  const report = makeReportItem("srv_host_a", "Host A", "rep-dur", now - 10_000);
+  receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [report], now - 5_000), "subscription", now - 5_000);
+
+  // User marks read while offline -> persisted as self-contained pending op.
+  recordPendingReportRead(report);
+  const staleTabCache = exportDeviceInboxCache();
+  assert.equal(getPendingReadOpsMap().size, 1);
+
+  // Host reconnects, first scan fails to include the report -> pending op MUST NOT be dropped!
+  hosts[0] = { serverId: "srv_host_a", label: "Host A", status: "online" };
+  syncKnownHostSummaries(hosts);
+  now += 2_000;
+  receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [], now), "subscription", now);
+  assert.equal(getPendingReportReadOps().length, 1);
+
+  // Second scan recovers and still lists the report -> still suppressed until host explicitly confirms!
+  now += LIVE_SETTLEMENT_GRACE_MS + 5_000;
+  receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [report], now), "subscription", now);
+  const viewWhilePending = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    settledAt: getSettledAtMap(),
+    dismissedAgents: getDismissedAgentsMap(),
+    pendingReadOps: getPendingReadOpsMap(),
+    nowMs: now,
+  });
+  assert.equal(viewWhilePending.items.length, 0);
+
+  // Explicit host confirmation or mark-unread clears op with tombstone; stale tab cache cannot resurrect it.
+  clearPendingReportRead(report.fingerprint, now + 10);
+  assert.equal(getPendingReportReadOps().length, 0);
+  hydrateDeviceInboxCache(staleTabCache);
+  assert.equal(getPendingReportReadOps().length, 0);
+});
+
+test("online host whose sync failed or timed out degrades canMutate to false and marks cached display", () => {
+  const now = 80_000;
+  resetCrossHostStoreForTests({ now: () => now });
+  const hosts: PluginHostSummary[] = [{ serverId: "srv_host_a", label: "Host A", status: "online" }];
+  receiveHostSnapshot(
+    makeSnapshot("srv_host_a", "Host A", [makeReportItem("srv_host_a", "Host A", "rep-1", now - 1_000)], now),
+    "subscription",
+    now,
+  );
+  markHostSyncFailed("srv_host_a", "socket closed", "subscription", now + 100);
+  const view = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    nowMs: now + 200,
+  });
+  assert.equal(view.hostStates.get("srv_host_a")?.canMutate, false);
+  assert.equal(view.hostStates.get("srv_host_a")?.isCachedDisplay, true);
 });

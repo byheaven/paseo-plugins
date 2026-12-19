@@ -156,18 +156,6 @@ export function normalizeQuestionAnswers(answers: InboxAnswerDraft): InboxAnswer
   return cleaned;
 }
 
-export function normalizeReportAnnotations(
-  annotations: Readonly<Record<string, string>>,
-): Record<string, string> {
-  const cleaned: Record<string, string> = {};
-  for (const [blockId, note] of Object.entries(annotations)) {
-    if (typeof note === "string" && note.length > 0) {
-      cleaned[blockId] = note;
-    }
-  }
-  return cleaned;
-}
-
 export function isEmptyDraftPayload(payload: InboxDraftPayload): boolean {
   switch (payload.kind) {
     case "question": {

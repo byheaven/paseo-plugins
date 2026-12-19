@@ -8,12 +8,17 @@ import {
   isQuestionReplyDismissed,
 } from "../shared/ask-card.ts";
 import { unacknowledgedError } from "../shared/error-occurrence.ts";
-import { HISTORY_METADATA_KEY } from "../shared/types.ts";
+import {
+  HISTORY_METADATA_KEY,
+  READ_AT_METADATA_KEY,
+  SCHEDULE_ID_LABEL_KEY,
+} from "../shared/types.ts";
 import {
   actOnAskCard,
   reconcileTurn,
   registerAskCard,
   restorePendingCards,
+  settleReportOnServer,
   shouldClearStoredErrorOnTurn,
 } from "./card-state.ts";
 import type { HistoryLedgerRecord } from "../shared/history.ts";
@@ -788,4 +793,98 @@ test("multi-round structured cards on the same agent emit distinct history ledge
     callbacks,
   );
   assert.deepEqual(reopenedCalls, [{ agentId: agent.id, cardId: "card-round-3" }]);
+});
+
+test("reconcileTurn settles unread scheduled reports on human reply without UI mounted, and preserves monotonic readAt", async () => {
+  const reportAt = "2026-12-18T09:00:00.000Z";
+  const replyAt = "2026-12-18T09:05:00.000Z";
+  const recorded: HistoryLedgerRecord[] = [];
+  const settledAgents: string[] = [];
+
+  const reportAgent: StubAgent = {
+    id: "agent-sched-report",
+    status: "idle",
+    archivedAt: null,
+    metadata: {},
+    labels: { [SCHEDULE_ID_LABEL_KEY]: "sched-daily" },
+    entries: [
+      {
+        seqStart: 1,
+        turnId: "t-1",
+        timestamp: reportAt,
+        item: { type: "assistant_message", text: "# 今日汇报\n\n一切正常。" },
+      },
+      {
+        seqStart: 2,
+        turnId: "t-2",
+        timestamp: replyAt,
+        item: { type: "user_message", text: "补充一个指标", clientMessageId: "human-1" },
+      },
+    ],
+  };
+
+  const questionAgent: StubAgent = {
+    id: "agent-sched-question",
+    status: "idle",
+    archivedAt: null,
+    metadata: {},
+    labels: { [SCHEDULE_ID_LABEL_KEY]: "sched-daily" },
+    entries: [
+      {
+        seqStart: 1,
+        turnId: "t-1",
+        timestamp: reportAt,
+        item: {
+          type: "assistant_message",
+          text: "请确认选项：\n\n❓ 待你回复\n1. 选择哪套方案？\nA. 方案一（推荐）\nB. 方案二",
+        },
+      },
+      {
+        seqStart: 2,
+        turnId: "t-2",
+        timestamp: replyAt,
+        item: { type: "user_message", text: "A" },
+      },
+    ],
+  };
+
+  const { agents, paseo } = createHarness([reportAgent, questionAgent]);
+  const callbacks = {
+    onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record),
+    onReportSettled: (agentId: string) => settledAgents.push(agentId),
+    isMaybeReportAgent: () => true,
+    isReportSchedule: () => true,
+  };
+
+  await reconcileTurn(paseo as never, reportAgent as never, "t-2", false, undefined, callbacks);
+  assert.equal(agents.get("agent-sched-report")?.metadata[READ_AT_METADATA_KEY], reportAt);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]?.kind, "report");
+  assert.equal(recorded[0]?.action, "annotated");
+  assert.equal(recorded[0]?.responseText, "补充一个指标");
+  assert.deepEqual(settledAgents, ["agent-sched-report"]);
+
+  // A subsequent settleReportOnServer call for the same report recognizes it was replied and never duplicates history.
+  const second = await settleReportOnServer(
+    { agentId: "agent-sched-report", action: "replied", replyAtIso: reportAt },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(second.status, "replied");
+  assert.equal(recorded.length, 1);
+
+  // Older report read never overwrites a newer readAt.
+  const newerRead = "2026-12-18T11:00:00.000Z";
+  reportAgent.metadata[READ_AT_METADATA_KEY] = newerRead;
+  const staleRead = await settleReportOnServer(
+    { agentId: "agent-sched-report", action: "read", replyAtIso: reportAt },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(staleRead.status, "already-settled");
+  assert.equal(agents.get("agent-sched-report")?.metadata[READ_AT_METADATA_KEY], newerRead);
+
+  // Scheduled text-question must not be mis-settled as a report by the fallback scanner.
+  await reconcileTurn(paseo as never, questionAgent as never, "t-2", true, "completed", callbacks);
+  assert.equal(agents.get("agent-sched-question")?.metadata[READ_AT_METADATA_KEY], undefined);
 });
