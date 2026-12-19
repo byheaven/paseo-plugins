@@ -1,0 +1,2704 @@
+import { type Anchor, type Comment, type CommentStatus, isOpen, type MoveStyle, type TextTarget } from "../../shared/design";
+import { applyTweaksPrompt, buildStableMessageId, commentsPrompt, tweaksPrompt } from "../../shared/prompts";
+import type { ArtboardView, DesignSummary, DesignView, WorkspaceAgentSummary } from "../../shared/rpc";
+import {
+  type CanvasMode,
+  type FromRuntime,
+  fromRuntimeSchema,
+  type LayerNode,
+  type Picked,
+  type Pin,
+  PROTOCOL_MARK,
+  type RuntimeCommand,
+  type Selection,
+} from "../../shared/runtime-protocol";
+import {
+  checkValue,
+  effectiveValue,
+  formatValue,
+  overrides,
+  prune,
+  type Tweak,
+  type TweakValue,
+  type TweakValues,
+  usesVariable,
+} from "../../shared/tweaks";
+import { icon, type IconName } from "../icons";
+import { resolveEffectiveTargetAgent } from "../layout-helper";
+import {
+  downloadBase64File,
+  extractClipboardImage,
+  fileToBase64,
+  inferImageMime,
+  isImageFile,
+  pickImage,
+} from "./files";
+import {
+  bounds,
+  centerOn,
+  DEFAULT_PAGE_HEIGHT,
+  fitView,
+  layoutBoards,
+  MAX_PAGE_HEIGHT,
+  type Placed,
+  stepZoom,
+  type View,
+  zoomAt,
+} from "./layout";
+import { buildSrcdoc } from "./runtime";
+import { applyTheme, CANVAS_CSS, type ThemeColors } from "./styles";
+
+export type Translate = (key: string, values?: Record<string, string>) => string;
+export type AgentStatus = "initializing" | "idle" | "running" | "error" | "closed" | null;
+
+export interface DesignList {
+  initialized: boolean;
+  storagePath?: string;
+  readOnly?: boolean;
+  designs: DesignSummary[];
+  version: string;
+}
+
+/** Everything the canvas needs from Paseo, so it can run against fakes in tests. */
+export interface CanvasApi {
+  listDesigns(): Promise<DesignList>;
+  getDesign(slug: string): Promise<DesignView>;
+  getDesignVersion(slug: string): Promise<string>;
+  addComment(slug: string, body: string, anchor: Anchor): Promise<Comment>;
+  updateComment(slug: string, id: string, patch: { body?: string; status?: CommentStatus }): Promise<Comment>;
+  deleteComment(slug: string, id: string): Promise<void>;
+  markSent(slug: string, ids: string[]): Promise<void>;
+  moveElement(slug: string, artboardId: string, dcId: string, style: MoveStyle, expected: string): Promise<{ source: string; version: string }>;
+  editText(slug: string, artboardId: string, target: TextTarget, before: string, after: string, expected: string): Promise<{ source: string; version: string }>;
+  saveTweaks(slug: string, values: TweakValues): Promise<{ values: TweakValues; versions: Record<string, string> }>;
+  moveArtboard(slug: string, artboardId: string, position: { x: number; y: number } | null): Promise<void>;
+  sendToAgent(agentId: string, text: string, messageId: string): Promise<void>;
+  startDesign(agentId: string, brief: string): Promise<void>;
+  renameDesign(slug: string, title: string): Promise<void>;
+  deleteDesign(slug: string): Promise<string>;
+  exportDesign(slug: string): Promise<{ fileName: string; base64: string }>;
+  importDesign(base64: string): Promise<{ slug: string; title: string; kept: string[] }>;
+  pickZip(): Promise<Blob | null>;
+  exportArtboardPng?(
+    slug: string,
+    artboardId: string,
+    height: number,
+  ): Promise<{ fileName: string; base64: string; width: number; height: number; scale: 1 | 2 }>;
+  exportAllPngs?(
+    slug: string,
+    heights: Record<string, number>,
+  ): Promise<{ fileName: string; base64: string; count: number }>;
+  uploadAsset?(
+    slug: string,
+    input: {
+      fileName: string;
+      mimeType: string;
+      base64: string;
+      artboardId: string;
+      mode: "replace" | "insert";
+      targetDcId?: string;
+      position?: { x: number; y: number };
+      expected: string;
+    },
+  ): Promise<{ assetPath: string; dcId: string | null; source: string | null; version: string | null }>;
+  removeInsertedImage?(
+    slug: string,
+    artboardId: string,
+    dcId: string,
+    expected: string,
+  ): Promise<{ source: string; version: string }>;
+  pickImage?(): Promise<File | null>;
+}
+
+export interface CanvasOptions {
+  host: HTMLElement;
+  t: Translate;
+  api: CanvasApi;
+  theme: ThemeColors;
+  initialSlug: string | null;
+  onSlugChange(slug: string | null): void;
+  initialAgents?: readonly WorkspaceAgentSummary[];
+  initialActiveLeftAgentId?: string | null;
+  readOnly?: boolean;
+  pollMs?: number;
+}
+
+export interface CanvasHandle {
+  setTheme(colors: ThemeColors): void;
+  setAgentStatus(status: AgentStatus): void;
+  setAgents(agents: readonly WorkspaceAgentSummary[], activeLeftAgentId: string | null): void;
+  select(slug: string): void;
+  expectNew(known: readonly string[]): void;
+  destroy(): void;
+}
+
+interface Board {
+  view: ArtboardView;
+  wrap: HTMLDivElement;
+  label: HTMLDivElement;
+  frame: HTMLIFrameElement | null;
+  error: HTMLDivElement | null;
+  height: number;
+  ready: boolean;
+  placed: Placed | null;
+  selfVersion: string | null;
+  writing: Promise<void>;
+  editing: boolean;
+  tweakCounts: Record<string, number> | null;
+  layers: LayerNode[] | null;
+  badge: HTMLSpanElement | null;
+  dropDepth: number;
+  dropBadge: HTMLDivElement | null;
+}
+
+type SideTab = "comments" | "tweaks" | "properties";
+
+type UndoEntry =
+  | { kind: "element"; boardId: string; dcId: string; before: MoveStyle; after: MoveStyle }
+  | { kind: "text"; boardId: string; target: TextTarget; before: string; after: string }
+  | { kind: "artboard"; boardId: string; before: { x: number; y: number } | null; after: { x: number; y: number } | null }
+  | { kind: "inserted-image"; boardId: string; dcId: string };
+
+type Popover =
+  | { kind: "new"; boardId: string; picked: Picked; viewport: { x: number; y: number; width: number; height: number } }
+  | { kind: "existing"; id: string; boardId: string; viewport: { x: number; y: number; width: number; height: number }; editing: boolean };
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function formatAgentOption(agent: WorkspaceAgentSummary): string {
+  const modelTag = agent.model ? `${agent.provider}/${agent.model}` : agent.provider;
+  const busyMark = agent.status === "running" || agent.status === "initializing" ? " ●" : "";
+  return `${agent.title} (${modelTag})${busyMark}`;
+}
+
+export function mountCanvas(options: CanvasOptions): CanvasHandle {
+  const { host, t, api } = options;
+  const doc = host.ownerDocument;
+  const win = doc.defaultView;
+  if (!win) throw new Error("The canvas needs a window");
+
+  function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
+    const node = doc.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function button(label: string, iconName: IconName | null, onClick: () => void, className = "dc-btn"): HTMLButtonElement {
+    const node = el("button", className);
+    node.type = "button";
+    node.innerHTML = iconName ? icon(iconName) : "";
+    if (label) {
+      if (className.includes("dc-icon")) {
+        const match = /^(.*?)\s*[(（]([^()（）]+)[)）]$/.exec(label);
+        node.dataset.tip = match ? match[1]! : label;
+        if (match) node.dataset.key = match[2]!;
+        node.setAttribute("aria-label", label);
+      } else node.append(doc.createTextNode(label));
+    }
+    node.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onClick();
+    });
+    return node;
+  }
+
+  // ---- Structure ---------------------------------------------------------------------------
+
+  const root = el("div", "dc-root");
+  root.tabIndex = 0;
+  root.dataset.testid = "design-canvas";
+  const style = el("style");
+  style.textContent = CANVAS_CSS;
+  root.append(style);
+  applyTheme(root, options.theme);
+
+  const toolbar = el("div", "dc-toolbar");
+  const picker = el("button", "dc-picker");
+  picker.type = "button";
+  picker.setAttribute("aria-haspopup", "menu");
+  picker.setAttribute("aria-label", t("designPicker"));
+  picker.dataset.testid = "design-canvas-picker";
+  const pickerLabel = el("span", "dc-picker-label");
+  picker.append(pickerLabel);
+  picker.insertAdjacentHTML("beforeend", icon("chevron"));
+  picker.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (menu) closeMenu();
+    else openMenu();
+  });
+  const tools: Array<[CanvasMode, HTMLButtonElement]> = [
+    ["move", button(`${t("toolMove")} (V)`, "pointer", () => setMode("move"), "dc-btn dc-icon")],
+    ["hand", button(`${t("toolHand")} (H)`, "hand", () => setMode("hand"), "dc-btn dc-icon")],
+    ["comment", button(`${t("commentMode")} (C)`, "comment", () => setMode("comment"), "dc-btn dc-icon")],
+    ["preview", button(`${t("toolPreview")} (P)`, "play", () => setMode("preview"), "dc-btn dc-icon")],
+  ];
+  for (const [name, node] of tools) node.dataset.tool = name;
+  const zoomOut = button(t("zoomOut"), "minus", () => zoomStep(-1), "dc-btn dc-icon");
+  const zoomLabel = el("span", "dc-zoom", "100%");
+  const zoomIn = button(t("zoomIn"), "plus", () => zoomStep(1), "dc-btn dc-icon");
+  const fitButton = button(t("fit"), "fit", () => fit(), "dc-btn dc-icon");
+  const guidesButton = button(t("guides"), "grid", () => setGuides(!guides), "dc-btn dc-icon");
+  const insertImageButton = button(t("insertImage"), "image", () => void pickAndUploadImage(), "dc-btn dc-icon");
+  insertImageButton.dataset.testid = "design-canvas-insert-image";
+  insertImageButton.hidden = !api.uploadAsset || Boolean(options.readOnly);
+  const status = el("span", "dc-status");
+  const panelButton = button(t("panel"), "sliders", () => togglePanel(), "dc-btn dc-icon");
+  panelButton.dataset.testid = "design-canvas-panel";
+  const sideTabButton = (tab: SideTab) => {
+    const node = button(t(tab), null, () => chooseSide(tab), "dc-tab");
+    node.dataset.side = tab;
+    return node;
+  };
+  const propertiesButton = sideTabButton("properties");
+  const tweaksButton = sideTabButton("tweaks");
+  const sideButton = sideTabButton("comments");
+  const commentBadge = el("span", "dc-badge");
+  commentBadge.hidden = true;
+  sideButton.append(commentBadge);
+  toolbar.append(
+    picker,
+    el("span", "dc-sep"),
+    ...tools.map(([, node]) => node),
+    el("span", "dc-sep"),
+    zoomOut,
+    zoomLabel,
+    zoomIn,
+    fitButton,
+    guidesButton,
+    insertImageButton,
+    el("span", "dc-spacer"),
+    status,
+    panelButton,
+  );
+
+  const body = el("div", "dc-body");
+  const viewport = el("div", "dc-viewport");
+  const world = el("div", "dc-world");
+  viewport.append(world);
+  const side = el("div", "dc-side");
+  const sideHead = el("div", "dc-side-head");
+  const resolvedToggle = el("label", "dc-check");
+  const resolvedBox = el("input");
+  resolvedBox.type = "checkbox";
+  resolvedToggle.append(resolvedBox, doc.createTextNode(t("showResolved")));
+  const sideClose = button(t("close"), "close", () => closeSide(), "dc-btn dc-icon");
+  sideHead.append(propertiesButton, tweaksButton, sideButton, el("span", "dc-spacer"), sideClose);
+
+  function buildTargetControl(testId: string): { wrap: HTMLDivElement; select: HTMLSelectElement } {
+    const wrap = el("div", "dc-target-wrap");
+    const label = el("label", "dc-target-label");
+    label.append(el("span", "", t("sendTargetLabel")));
+    const select = el("select", "dc-target-select");
+    select.dataset.testid = testId;
+    select.setAttribute("aria-label", t("sendTargetLabel"));
+    select.addEventListener("change", () => {
+      pinnedAgentId = select.value === "__auto__" ? null : select.value;
+      renderTargetSelects();
+      renderSide();
+    });
+    wrap.append(label, select);
+    return { wrap, select };
+  }
+
+  const commentTarget = buildTargetControl("design-canvas-target-agent");
+  const tweakTarget = buildTargetControl("design-canvas-tweak-target-agent");
+
+  const commentsPane = el("div", "dc-pane");
+  const sideList = el("div", "dc-side-list");
+  const sideFoot = el("div", "dc-side-foot");
+  const sendButton = button("", "send", () => void sendComments(), "dc-btn dc-primary");
+  sendButton.dataset.testid = "design-canvas-send";
+  const sendLabel = el("span");
+  sendButton.append(sendLabel);
+  const sendHint = el("span", "dc-hint");
+  sideFoot.append(commentTarget.wrap, sendButton, sendHint);
+  const commentsBar = el("div", "dc-pane-bar");
+  commentsBar.append(resolvedToggle);
+  commentsPane.append(commentsBar, sideList, sideFoot);
+
+  const tweaksPane = el("div", "dc-pane");
+  tweaksPane.dataset.testid = "design-canvas-tweaks";
+  const tweakList = el("div", "dc-side-list dc-tweaks");
+  const tweakFoot = el("div", "dc-side-foot");
+  const tweakActions = el("div", "dc-row dc-tweak-actions");
+  const resetButton = button(t("resetTweaks"), "reopen", () => void resetTweaks());
+  const applyButton = button(t("applyTweaks"), "check", () => void applyTweaks());
+  tweakActions.append(resetButton, applyButton);
+  const suggestButton = button(t("suggestTweaks"), "sparkles", () => void suggestTweaks(), "dc-btn dc-primary");
+  const tweakHint = el("span", "dc-hint");
+  tweakFoot.append(tweakTarget.wrap, tweakActions, suggestButton, tweakHint);
+  tweaksPane.append(tweakList, tweakFoot);
+
+  const propertiesPane = el("div", "dc-pane");
+  propertiesPane.dataset.testid = "design-canvas-properties";
+  const tree = el("div", "dc-side-list dc-tree");
+  const props = el("div", "dc-props");
+  props.hidden = true;
+  propertiesPane.append(tree, props);
+  side.append(sideHead, commentsPane, tweaksPane, propertiesPane);
+  body.append(viewport, side);
+  root.append(toolbar, body);
+  host.append(root);
+
+  // ---- State -------------------------------------------------------------------------------
+
+  let destroyed = false;
+  let list: DesignList | null = null;
+  let slug: string | null = options.initialSlug;
+  let design: DesignView | null = null;
+  let comments: Comment[] = [];
+  const boards = new Map<string, Board>();
+  let view: View = { x: 48, y: 48, zoom: 1 };
+  let userMoved = false;
+  let mode: CanvasMode = "move";
+  const undoStack: UndoEntry[] = [];
+  const redoStack: UndoEntry[] = [];
+  const pendingMoves = new Map<string, { board: Board; dcId: string; before: MoveStyle; after: MoveStyle; timer: ReturnType<typeof setTimeout> }>();
+  let unmovableToastAt = 0;
+  let guides = false;
+  let showResolved = false;
+  let sideTab: SideTab = "comments";
+  let sideBeforeComment: SideTab | null | undefined;
+  let selection: { boardId: string; node: Selection } | null = null;
+  const folded = new Set<string>();
+  let tweakValues: TweakValues = {};
+  let tweakSave: ReturnType<typeof setTimeout> | null = null;
+  let tweakSaving: Promise<void> = Promise.resolve();
+  let tweaksInFlight = 0;
+  let tweaksRendered = "";
+  let tweakShown: string | null = null;
+  let tweakDragging = false;
+  let tweakHoverNames: string[] = [];
+  const tweakRows = new Map<string, { row: HTMLElement; uses: HTMLElement; tweak: Tweak }>();
+  let menu: HTMLDivElement | null = null;
+  let menuRenaming: string | null = null;
+  let menuAsking: string | null = null;
+  let rowMenu: { slug: string; node: HTMLDivElement; anchor: HTMLElement } | null = null;
+  let popover: { state: Popover; node: HTMLDivElement } | null = null;
+  let agentStatus: AgentStatus = null;
+  let liveAgents: WorkspaceAgentSummary[] = [...(options.initialAgents ?? [])];
+  let activeLeftAgentId: string | null = options.initialActiveLeftAgentId ?? null;
+  /** null tracks the active left conversation automatically; a string pins a specific target agent. */
+  let pinnedAgentId: string | null = null;
+  let sending = false;
+  let expectingNew: Set<string> | null = null;
+  let spaceHeld = false;
+  let banner: HTMLDivElement | null = null;
+  let readOnlyBanner: HTMLDivElement | null = null;
+  let empty: HTMLDivElement | null = null;
+  let modal: HTMLDivElement | null = null;
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let layoutQueued = false;
+
+  // ---- Small helpers -----------------------------------------------------------------------
+
+  function isReadOnly(): boolean {
+    return Boolean(options.readOnly || list?.readOnly || design?.readOnly);
+  }
+
+  function currentTarget() {
+    return resolveEffectiveTargetAgent({
+      pinnedAgentId,
+      activeLeftAgentId,
+      fallbackAgentId: null,
+      liveAgents,
+    });
+  }
+
+  function renderTargetSelects(): void {
+    const autoAgent =
+      (activeLeftAgentId ? liveAgents.find((agent) => agent.id === activeLeftAgentId) : null) ??
+      liveAgents[0] ??
+      null;
+    const resolution = currentTarget();
+
+    for (const control of [commentTarget, tweakTarget]) {
+      control.wrap.hidden = isReadOnly();
+      const select = control.select;
+      select.innerHTML = "";
+      const autoOption = el("option");
+      autoOption.value = "__auto__";
+      autoOption.textContent = autoAgent
+        ? t("sendTargetAuto", { agent: autoAgent.title })
+        : t("sendTargetAutoNone");
+      select.append(autoOption);
+
+      for (const agent of liveAgents) {
+        const option = el("option");
+        option.value = agent.id;
+        option.textContent = formatAgentOption(agent);
+        select.append(option);
+      }
+
+      if (resolution.stalePinned && pinnedAgentId) {
+        const staleOption = el("option");
+        staleOption.value = pinnedAgentId;
+        staleOption.textContent = `⚠ ${t("sendTargetStale")}`;
+        select.append(staleOption);
+      }
+
+      select.value = pinnedAgentId ?? "__auto__";
+    }
+  }
+
+  function toast(message: string): void {
+    root.querySelector(".dc-toast")?.remove();
+    const node = el("div", "dc-toast", message);
+    root.append(node);
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => node.remove(), 3500);
+  }
+
+  function fail(error: unknown): void {
+    toast(t("error", { error: describe(error) }));
+  }
+
+  function post(board: Board, message: RuntimeCommand): void {
+    board.frame?.contentWindow?.postMessage({ mark: PROTOCOL_MARK, ...message }, "*");
+  }
+
+  function broadcast(message: RuntimeCommand): void {
+    for (const board of boards.values()) if (board.ready) post(board, message);
+  }
+
+  function viewportSize(): { width: number; height: number } {
+    return { width: viewport.clientWidth, height: viewport.clientHeight };
+  }
+
+  function toScreen(boardId: string, rect: { x: number; y: number; width: number; height: number }) {
+    const placed = boards.get(boardId)?.placed;
+    if (!placed) return null;
+    return {
+      x: view.x + (placed.x + rect.x) * view.zoom,
+      y: view.y + (placed.y + rect.y) * view.zoom,
+      width: rect.width * view.zoom,
+      height: rect.height * view.zoom,
+    };
+  }
+
+  function syncReadOnlyUi(): void {
+    const ro = isReadOnly();
+    insertImageButton.hidden = !api.uploadAsset || ro;
+    readOnlyBanner?.remove();
+    readOnlyBanner = null;
+    if (ro) {
+      readOnlyBanner = el("div", "dc-readonly-banner");
+      const iconWrap = el("span");
+      iconWrap.innerHTML = icon("alert");
+      readOnlyBanner.append(iconWrap, el("span", "", t("readOnlyBanner")));
+      viewport.append(readOnlyBanner);
+    }
+    renderTargetSelects();
+  }
+
+  // ---- View --------------------------------------------------------------------------------
+
+  let sentZoom = 0;
+  let zoomQueued = false;
+  function sendZoom(): void {
+    zoomQueued = false;
+    if (sentZoom === view.zoom) return;
+    sentZoom = view.zoom;
+    broadcast({ type: "zoom", zoom: view.zoom });
+  }
+
+  function applyView(): void {
+    if (!zoomQueued && sentZoom !== view.zoom) {
+      zoomQueued = true;
+      win!.requestAnimationFrame(sendZoom);
+    }
+    world.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.zoom})`;
+    zoomLabel.textContent = `${Math.round(view.zoom * 100)}%`;
+    for (const board of boards.values()) board.label.style.transform = `scale(${1 / view.zoom})`;
+    positionPopover();
+  }
+
+  function setView(next: View, byUser: boolean): void {
+    view = next;
+    if (byUser) userMoved = true;
+    applyView();
+  }
+
+  function contentBounds() {
+    return bounds([...boards.values()].flatMap((board) => (board.placed ? [board.placed] : [])));
+  }
+
+  function fit(): void {
+    const { width, height } = viewportSize();
+    setView(fitView(contentBounds(), width, height), false);
+    userMoved = false;
+  }
+
+  function zoomStep(direction: 1 | -1): void {
+    const { width, height } = viewportSize();
+    setView(zoomAt(view, stepZoom(view.zoom, direction), width / 2, height / 2), true);
+  }
+
+  function wheel(deltaX: number, deltaY: number, zoom: boolean, px: number, py: number): void {
+    if (zoom) {
+      const step = Math.max(-60, Math.min(60, deltaY));
+      setView(zoomAt(view, view.zoom * Math.exp(-step * 0.01), px, py), true);
+    } else {
+      setView({ ...view, x: view.x - deltaX, y: view.y - deltaY }, true);
+    }
+  }
+
+  function relayout(): void {
+    layoutQueued = false;
+    if (!design?.manifest) return;
+    const order = design.artboards.map((artboard) => boards.get(artboard.id)).filter((b): b is Board => !!b);
+    const placed = layoutBoards(
+      order.map((board) => ({
+        id: board.view.id,
+        width: board.view.width,
+        height: board.height,
+        ...(board.view.group !== undefined ? { group: board.view.group } : {}),
+        ...(board.view.x !== undefined && board.view.y !== undefined ? { x: board.view.x, y: board.view.y } : {}),
+      })),
+    );
+    for (const rect of placed) {
+      const board = boards.get(rect.id);
+      if (!board) continue;
+      board.placed = rect;
+      Object.assign(board.wrap.style, {
+        left: `${rect.x}px`,
+        top: `${rect.y}px`,
+        width: `${rect.width}px`,
+        height: `${rect.height}px`,
+      });
+      if (board.frame) board.frame.style.height = `${rect.height}px`;
+    }
+    if (!userMoved) fit();
+    else applyView();
+  }
+
+  function queueLayout(): void {
+    if (layoutQueued) return;
+    layoutQueued = true;
+    win!.requestAnimationFrame(relayout);
+  }
+
+  // ---- PNG Export & Local Image Upload -----------------------------------------------------
+
+  async function exportBoardPng(board: Board, btn: HTMLButtonElement): Promise<void> {
+    if (!slug || !api.exportArtboardPng || btn.disabled) return;
+    btn.disabled = true;
+    toast(t("exportingPng"));
+    try {
+      const result = await api.exportArtboardPng(slug, board.view.id, Math.round(board.height));
+      downloadBase64File(win!, doc, root, result.fileName, result.base64, "image/png");
+      toast(
+        t("pngExported", {
+          file: result.fileName,
+          width: String(result.width),
+          height: String(result.height),
+          scale: String(result.scale),
+        }),
+      );
+    } catch (error) {
+      fail(error);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function exportAllPngsFromMenu(summary: DesignSummary): Promise<void> {
+    if (!api.exportAllPngs) return;
+    toast(t("exportingPng"));
+    try {
+      const heights: Record<string, number> = {};
+      if (summary.slug === slug) {
+        for (const board of boards.values()) heights[board.view.id] = Math.round(board.height);
+      }
+      const result = await api.exportAllPngs(summary.slug, heights);
+      downloadBase64File(win!, doc, root, result.fileName, result.base64, "application/zip");
+      toast(t("allPngsExported", { count: String(result.count), file: result.fileName }));
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  function targetBoardForPasteOrPick(): Board | null {
+    if (selection) {
+      const selected = boards.get(selection.boardId);
+      if (selected) return selected;
+    }
+    const first = design?.artboards[0];
+    return first ? (boards.get(first.id) ?? null) : null;
+  }
+
+  async function pickAndUploadImage(): Promise<void> {
+    if (isReadOnly() || !api.uploadAsset) return;
+    const board = targetBoardForPasteOrPick();
+    if (!board) return;
+    const file = await (api.pickImage ? api.pickImage() : pickImage());
+    if (!file) return;
+    await uploadImageToBoard(board, file);
+  }
+
+  async function uploadImageToBoard(
+    board: Board,
+    file: File,
+    position?: { x: number; y: number },
+  ): Promise<void> {
+    if (isReadOnly() || !slug || !api.uploadAsset) return;
+    const mimeType = inferImageMime(file);
+    if (!mimeType) {
+      toast(t("imageOnly"));
+      return;
+    }
+    const selectedImg =
+      selection && selection.boardId === board.view.id && selection.node.tag.toLowerCase() === "img"
+        ? selection.node.id
+        : undefined;
+    const modeKind = selectedImg ? "replace" : "insert";
+    const currentSlug = slug;
+
+    const task = async () => {
+      try {
+        const base64 = await fileToBase64(file);
+        const result = await api.uploadAsset!(currentSlug, {
+          fileName: file.name || "pasted-image.png",
+          mimeType,
+          base64,
+          artboardId: board.view.id,
+          mode: modeKind,
+          ...(selectedImg ? { targetDcId: selectedImg } : {}),
+          ...(position ? { position } : {}),
+          expected: board.view.source,
+        });
+        if (result.source) {
+          board.view = { ...board.view, source: result.source };
+        }
+        if (modeKind === "insert" && result.dcId) {
+          undoStack.push({ kind: "inserted-image", boardId: board.view.id, dcId: result.dcId });
+          redoStack.length = 0;
+          toast(t("imageInserted", { path: result.assetPath }));
+        } else if (modeKind === "replace" && selectedImg) {
+          toast(t("imageReplaced", { id: selectedImg, path: result.assetPath }));
+        } else {
+          toast(t("imageUploaded", { path: result.assetPath }));
+        }
+        await loadDesign();
+      } catch (error) {
+        const msg = describe(error);
+        toast(/changed on disk/.test(msg) ? t("moveConflict", { file: board.view.file }) : t("imageUploadFailed", { error: msg }));
+        void loadDesign();
+      }
+    };
+    const next = board.writing.then(task, task);
+    board.writing = next;
+    await next;
+  }
+
+  function showBoardDropHighlight(board: Board, active: boolean): void {
+    board.wrap.classList.toggle("dc-drop-over", active);
+    if (active) {
+      if (!board.dropBadge) {
+        const badge = el("div", "dc-board-drop-badge");
+        const selectedImg =
+          selection && selection.boardId === board.view.id && selection.node.tag.toLowerCase() === "img"
+            ? selection.node.id
+            : null;
+        badge.append(
+          el("span", "", selectedImg ? t("dropImageReplaceBadge", { id: selectedImg }) : t("dropImageBadge")),
+        );
+        board.dropBadge = badge;
+        board.wrap.append(badge);
+      }
+    } else {
+      board.dropBadge?.remove();
+      board.dropBadge = null;
+    }
+  }
+
+  function attachBoardImageDrop(board: Board): void {
+    const carriesFiles = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes("Files");
+    board.wrap.addEventListener("dragenter", (event) => {
+      if (isReadOnly() || !api.uploadAsset || !carriesFiles(event)) return;
+      event.preventDefault();
+      if (board.dropDepth++ === 0) showBoardDropHighlight(board, true);
+    });
+    board.wrap.addEventListener("dragover", (event) => {
+      if (isReadOnly() || !api.uploadAsset || !carriesFiles(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    });
+    board.wrap.addEventListener("dragleave", (event) => {
+      if (!carriesFiles(event)) return;
+      if (--board.dropDepth <= 0) {
+        board.dropDepth = 0;
+        showBoardDropHighlight(board, false);
+      }
+    });
+    board.wrap.addEventListener("drop", (event) => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      board.dropDepth = 0;
+      showBoardDropHighlight(board, false);
+      if (isReadOnly() || !api.uploadAsset) return;
+      const files = Array.from(event.dataTransfer?.files ?? []);
+      const img = files.find(isImageFile);
+      if (!img) {
+        toast(t("imageOnly"));
+        return;
+      }
+      const rect = board.wrap.getBoundingClientRect();
+      const x = Math.max(0, Math.round((event.clientX - rect.left) / view.zoom));
+      const y = Math.max(0, Math.round((event.clientY - rect.top) / view.zoom));
+      void uploadImageToBoard(board, img, { x, y });
+    });
+  }
+
+  // ---- Boards ------------------------------------------------------------------------------
+
+  function boardLabel(board: Board): void {
+    const { view: artboard } = board;
+    board.label.innerHTML = "";
+    const size = artboard.height ? `${artboard.width} × ${artboard.height}` : `${artboard.width}`;
+    board.badge = el("span", "dc-count");
+    const n = tweakShown && board.tweakCounts ? board.tweakCounts[tweakShown] ?? 0 : 0;
+    board.badge.textContent = String(n);
+    board.badge.classList.toggle("dc-on", n > 0);
+    board.label.append(el("b", "", artboard.title), board.badge, el("span", "", size));
+    if (artboard.group) board.label.append(el("span", "", artboard.group));
+    if (api.exportArtboardPng && artboard.html !== null) {
+      const pngBtn = el("button", "dc-board-export");
+      pngBtn.type = "button";
+      pngBtn.dataset.testid = `design-canvas-export-png-${artboard.id}`;
+      pngBtn.setAttribute("aria-label", `${t("exportPng")}: ${artboard.title}`);
+      pngBtn.innerHTML = `${icon("camera")}<span>PNG</span>`;
+      pngBtn.addEventListener("pointerdown", (event) => event.stopPropagation());
+      pngBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void exportBoardPng(board, pngBtn);
+      });
+      board.label.append(pngBtn);
+    }
+  }
+
+  function loadFrame(board: Board): void {
+    board.error?.remove();
+    board.error = null;
+    if (board.view.html === null) {
+      board.frame?.remove();
+      board.frame = null;
+      board.ready = false;
+      const error = el("div", "dc-board-error", board.view.error ?? t("pageMissing"));
+      board.error = error;
+      board.wrap.append(error);
+      return;
+    }
+    if (!board.frame) {
+      const frame = el("iframe", "dc-board-frame");
+      frame.setAttribute("sandbox", "allow-scripts allow-modals");
+      frame.title = board.view.title;
+      frame.style.width = `${board.view.width}px`;
+      board.frame = frame;
+      board.wrap.append(frame);
+    }
+    board.ready = false;
+    board.frame.srcdoc = buildSrcdoc(board.view.html);
+  }
+
+  function createBoard(artboard: ArtboardView): Board {
+    const wrap = el("div", "dc-board");
+    wrap.dataset.board = artboard.id;
+    const label = el("div", "dc-board-label");
+    wrap.append(label);
+    world.append(wrap);
+    const board: Board = {
+      view: artboard,
+      wrap,
+      label,
+      frame: null,
+      error: null,
+      height: artboard.height ?? DEFAULT_PAGE_HEIGHT,
+      ready: false,
+      placed: null,
+      selfVersion: null,
+      writing: Promise.resolve(),
+      editing: false,
+      tweakCounts: null,
+      layers: null,
+      badge: null,
+      dropDepth: 0,
+      dropBadge: null,
+    };
+    label.addEventListener("pointerdown", (event) => startBoardDrag(board, event));
+    attachBoardImageDrop(board);
+    boardLabel(board);
+    loadFrame(board);
+    return board;
+  }
+
+  function syncBoards(next: DesignView): void {
+    const wanted = new Set(next.artboards.map((artboard) => artboard.id));
+    for (const [id, board] of boards) {
+      if (!wanted.has(id)) {
+        board.wrap.remove();
+        boards.delete(id);
+      }
+    }
+    for (const artboard of next.artboards) {
+      const existing = boards.get(artboard.id);
+      if (!existing) {
+        boards.set(artboard.id, createBoard(artboard));
+        continue;
+      }
+      const ours = existing.selfVersion !== null && artboard.version === existing.selfVersion;
+      const reload = !ours && (existing.view.version !== artboard.version || existing.view.html !== artboard.html);
+      const resized = existing.view.width !== artboard.width || existing.view.height !== artboard.height;
+      existing.view = artboard;
+      boardLabel(existing);
+      if (existing.frame) existing.frame.style.width = `${artboard.width}px`;
+      if (artboard.height) existing.height = artboard.height;
+      if (reload) loadFrame(existing);
+      if (resized || reload) queueLayout();
+    }
+    queueLayout();
+    if (selection && !boards.has(selection.boardId)) selection = null;
+    renderTree();
+  }
+
+  function focusBoard(boardId: string): void {
+    const board = boards.get(boardId);
+    if (!board?.placed) return;
+    for (const other of boards.values()) other.wrap.classList.toggle("dc-focus", other === board);
+    const { width, height } = viewportSize();
+    const top = { ...board.placed, height: Math.min(board.placed.height, height / view.zoom) };
+    setView(centerOn(view, top, width, height), true);
+    setTimeout(() => board.wrap.classList.remove("dc-focus"), 1600);
+  }
+
+  // ---- Pins and comments -------------------------------------------------------------------
+
+  function visibleComments(): Comment[] {
+    return comments.filter((comment) => showResolved || isOpen(comment));
+  }
+
+  function sendPins(): void {
+    const selectedId = popover?.state.kind === "existing" ? popover.state.id : null;
+    for (const board of boards.values()) {
+      if (!board.ready) continue;
+      const pins: Pin[] = visibleComments()
+        .filter((comment) => comment.anchor.artboardId === board.view.id)
+        .map((comment) => ({
+          id: comment.id,
+          number: comment.number,
+          status: comment.status,
+          ...(comment.anchor.dcId ? { dcId: comment.anchor.dcId } : {}),
+          path: comment.anchor.path,
+          rect: comment.anchor.rect,
+        }));
+      post(board, { type: "pins", pins, selectedId });
+    }
+  }
+
+  function pending(): Comment[] {
+    return comments.filter((comment) => comment.status === "pending");
+  }
+
+  function renderSide(): void {
+    sideList.innerHTML = "";
+    const sections: Array<[CommentStatus, string]> = [
+      ["pending", t("sectionPending")],
+      ["sent", t("sectionSent")],
+      ["resolved", t("sectionResolved")],
+    ];
+    let shown = 0;
+    for (const [statusName, title] of sections) {
+      if (statusName === "resolved" && !showResolved) continue;
+      const items = comments.filter((comment) => comment.status === statusName);
+      if (items.length === 0) continue;
+      sideList.append(el("div", "dc-side-section", `${title} · ${items.length}`));
+      for (const comment of items) {
+        shown++;
+        const item = el("div", "dc-item");
+        item.dataset.comment = comment.id;
+        if (popover?.state.kind === "existing" && popover.state.id === comment.id) item.classList.add("dc-on");
+        const head = el("div", "dc-item-head");
+        const artboard = design?.artboards.find((candidate) => candidate.id === comment.anchor.artboardId);
+        head.append(el("span", `dc-num ${comment.status}`, String(comment.number)), el("span", "", artboard?.title ?? comment.anchor.artboardId));
+        const meta = el("div", "dc-item-meta", comment.anchor.text || comment.anchor.dcId || `<${comment.anchor.tag}>`);
+        item.append(head, el("div", "dc-item-body", comment.body), meta);
+        if (comment.resolution) item.append(el("div", "dc-item-meta", `✓ ${comment.resolution}`));
+        item.addEventListener("click", () => revealComment(comment.id));
+        sideList.append(item);
+      }
+    }
+    if (shown === 0) sideList.append(el("div", "dc-side-empty", t(mode === "comment" ? "noCommentsYetComment" : "noCommentsYet")));
+
+    const ro = isReadOnly();
+    const count = pending().length;
+    const resolution = currentTarget();
+    const targetBusy =
+      resolution.agent?.status === "running" ||
+      resolution.agent?.status === "initializing" ||
+      (!resolution.agent && (agentStatus === "running" || agentStatus === "initializing"));
+
+    sendLabel.textContent = count ? t("sendComments", { count: String(count) }) : t("sendNone");
+    sendButton.hidden = ro;
+    sendButton.disabled = ro || count === 0 || sending || !slug || !resolution.agent;
+    if (ro) {
+      sendHint.textContent = "";
+    } else if (resolution.stalePinned) {
+      sendHint.textContent = t("sendTargetStale");
+    } else if (!resolution.agent) {
+      sendHint.textContent = t("sendTargetMissing");
+    } else if (targetBusy && count > 0) {
+      sendHint.textContent = t("queuedHint");
+    } else {
+      sendHint.textContent = "";
+    }
+
+    const open = comments.filter(isOpen).length;
+    commentBadge.textContent = String(open);
+    commentBadge.hidden = open === 0;
+    renderTweakButtons();
+  }
+
+  function refreshComments(): void {
+    renderSide();
+    sendPins();
+    if (popover?.state.kind === "existing" && !comments.some((comment) => popover?.state.kind === "existing" && comment.id === popover.state.id)) {
+      closePopover();
+    } else if (popover?.state.kind === "existing") {
+      renderPopover();
+    }
+  }
+
+  function revealComment(id: string): void {
+    const comment = comments.find((candidate) => candidate.id === id);
+    if (!comment) return;
+    const board = boards.get(comment.anchor.artboardId);
+    if (!board?.placed) return;
+    const { width, height } = viewportSize();
+    const rect = comment.anchor.rect;
+    setView(centerOn(view, { x: board.placed.x + rect.x, y: board.placed.y + rect.y, width: rect.width, height: rect.height }, width, height), true);
+    openPopover({ kind: "existing", id, boardId: board.view.id, viewport: rect, editing: false });
+  }
+
+  // ---- Popover -----------------------------------------------------------------------------
+
+  function closePopover(): void {
+    if (!popover) return;
+    popover.node.remove();
+    popover = null;
+    broadcast({ type: "clear-selection" });
+    sendPins();
+    renderSide();
+  }
+
+  function openPopover(state: Popover): void {
+    if (state.kind === "new" && isReadOnly()) return;
+    popover?.node.remove();
+    popover = { state, node: el("div", "dc-popover") };
+    popover.node.dataset.testid = "design-canvas-popover";
+    popover.node.addEventListener("pointerdown", (event) => event.stopPropagation());
+    popover.node.addEventListener("wheel", (event) => event.stopPropagation());
+    viewport.append(popover.node);
+    renderPopover();
+    sendPins();
+    renderSide();
+  }
+
+  function positionPopover(): void {
+    if (!popover) return;
+    const screen = toScreen(popover.state.boardId, popover.state.viewport);
+    if (!screen) return;
+    const { width, height } = viewportSize();
+    const boxWidth = 300;
+    const boxHeight = popover.node.offsetHeight || 160;
+    const left = Math.min(Math.max(8, screen.x), Math.max(8, width - boxWidth - 8));
+    let top = screen.y + screen.height + 8;
+    if (top + boxHeight > height - 8) top = Math.max(8, screen.y - boxHeight - 8);
+    popover.node.style.left = `${left}px`;
+    popover.node.style.top = `${top}px`;
+  }
+
+  function composer(initial: string, submitLabel: string, onSubmit: (text: string) => Promise<void>, onCancel: () => void): HTMLElement {
+    const wrap = el("div");
+    const area = el("textarea", "dc-textarea");
+    area.value = initial;
+    area.placeholder = t("commentPlaceholder");
+    const row = el("div", "dc-row");
+    const hint = el("span", "dc-hint", t("submitHint"));
+    const cancel = button(t("cancel"), null, onCancel);
+    const submit = button(submitLabel, null, () => void go(), "dc-btn dc-primary");
+    async function go(): Promise<void> {
+      const text = area.value.trim();
+      if (!text || submit.disabled) return;
+      submit.disabled = true;
+      try {
+        await onSubmit(text);
+      } catch (error) {
+        submit.disabled = false;
+        fail(error);
+      }
+    }
+    area.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        void go();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        onCancel();
+      }
+    });
+    row.append(hint, cancel, submit);
+    wrap.append(area, row);
+    setTimeout(() => area.focus(), 0);
+    return wrap;
+  }
+
+  function renderPopover(): void {
+    if (!popover) return;
+    const { state, node } = popover;
+    node.innerHTML = "";
+    if (state.kind === "new") {
+      const head = el("div", "dc-popover-head");
+      const target = state.picked.dcId ? state.picked.dcId : `<${state.picked.tag}>`;
+      head.append(el("b", "", t("newComment")), el("span", "", target));
+      node.append(
+        head,
+        composer(
+          "",
+          t("addComment"),
+          async (text) => {
+            if (!slug) return;
+            const comment = await api.addComment(slug, text, { artboardId: state.boardId, ...state.picked });
+            comments = [...comments, comment];
+            closePopover();
+            refreshComments();
+          },
+          closePopover,
+        ),
+      );
+    } else {
+      const comment = comments.find((candidate) => candidate.id === state.id);
+      if (!comment) return;
+      const head = el("div", "dc-popover-head");
+      head.append(el("span", `dc-num ${comment.status}`, String(comment.number)), el("b", "", t(`status_${comment.status}`)));
+      head.append(el("span", "dc-spacer"), button(t("close"), "close", closePopover, "dc-btn dc-icon"));
+      node.append(head);
+      if (state.editing && !isReadOnly()) {
+        node.append(
+          composer(
+            comment.body,
+            t("save"),
+            async (text) => {
+              if (!slug) return;
+              const patch = comment.status === "sent" ? { body: text, status: "pending" as const } : { body: text };
+              const updated = await api.updateComment(slug, comment.id, patch);
+              comments = comments.map((candidate) => (candidate.id === updated.id ? updated : candidate));
+              state.editing = false;
+              refreshComments();
+            },
+            () => {
+              state.editing = false;
+              renderPopover();
+            },
+          ),
+        );
+      } else {
+        node.append(el("div", "dc-popover-body", comment.body));
+        if (comment.resolution) node.append(el("div", "dc-resolution", `✓ ${comment.resolution}`));
+        if (!isReadOnly()) {
+          const row = el("div", "dc-row");
+          const change = async (patch: { status: CommentStatus }) => {
+            if (!slug) return;
+            try {
+              const updated = await api.updateComment(slug, comment.id, patch);
+              comments = comments.map((candidate) => (candidate.id === updated.id ? updated : candidate));
+              refreshComments();
+            } catch (error) {
+              fail(error);
+            }
+          };
+          row.append(
+            button(
+              t("delete"),
+              "trash",
+              () => {
+                if (!slug) return;
+                api.deleteComment(slug, comment.id).then(() => {
+                  comments = comments.filter((candidate) => candidate.id !== comment.id);
+                  closePopover();
+                  refreshComments();
+                }, fail);
+              },
+              "dc-btn dc-icon",
+            ),
+            el("span", "dc-spacer"),
+          );
+          if (comment.status !== "resolved") {
+            row.append(
+              button(t("edit"), "edit", () => {
+                state.editing = true;
+                renderPopover();
+              }),
+              button(t("resolve"), "check", () => void change({ status: "resolved" })),
+            );
+          } else {
+            row.append(button(t("reopen"), "reopen", () => void change({ status: "pending" })));
+          }
+          node.append(row);
+        }
+      }
+    }
+    positionPopover();
+  }
+
+  // ---- Sending -----------------------------------------------------------------------------
+
+  async function sendComments(): Promise<void> {
+    const batch = pending();
+    const resolution = currentTarget();
+    if (isReadOnly() || !slug || batch.length === 0 || sending || !resolution.agent) return;
+    const target = resolution.agent;
+    sending = true;
+    renderSide();
+    try {
+      const prompt = commentsPrompt(slug, design?.manifest ?? null, batch, design?.storagePath ?? list?.storagePath);
+      const messageId = buildStableMessageId("comments", slug, [
+        target.id,
+        ...batch.map((comment) => `${comment.id}:${comment.body.length}`),
+      ]);
+      await api.sendToAgent(target.id, prompt, messageId);
+      await api.markSent(slug, batch.map((comment) => comment.id));
+      const sentIds = new Set(batch.map((comment) => comment.id));
+      const now = Date.now();
+      comments = comments.map((comment) => (sentIds.has(comment.id) ? { ...comment, status: "sent" as const, sentAt: now } : comment));
+      toast(t("sentTo", { count: String(batch.length), agent: target.title }));
+    } catch (error) {
+      fail(error);
+    } finally {
+      sending = false;
+      refreshComments();
+    }
+  }
+
+  // ---- Modes -------------------------------------------------------------------------------
+
+  function setMode(next: CanvasMode): void {
+    if (next === "comment" && mode !== "comment") {
+      const before = side.hidden ? null : sideTab;
+      setSide("comments");
+      sideBeforeComment = before;
+    } else if (next !== "comment" && mode === "comment" && sideBeforeComment !== undefined) {
+      setSide(sideBeforeComment);
+      sideBeforeComment = undefined;
+    }
+    mode = next;
+    root.dataset.mode = mode;
+    for (const [name, node] of tools) node.classList.toggle("dc-on", name === mode);
+    const panning = mode === "hand" || spaceHeld;
+    viewport.classList.toggle("dc-grab", panning);
+    world.classList.toggle("dc-panning", panning);
+    broadcast({ type: "mode", mode });
+    if (mode !== "comment" && popover?.state.kind === "new") closePopover();
+    renderSide();
+  }
+
+  function setGuides(on: boolean): void {
+    guides = on;
+    guidesButton.classList.toggle("dc-on", on);
+    broadcast({ type: "guides", on });
+  }
+
+  function setSide(tab: SideTab | null): void {
+    side.hidden = tab === null;
+    if (tab) sideTab = tab;
+    commentsPane.hidden = sideTab !== "comments";
+    tweaksPane.hidden = sideTab !== "tweaks";
+    propertiesPane.hidden = sideTab !== "properties";
+    panelButton.classList.toggle("dc-on", tab !== null);
+    sideButton.classList.toggle("dc-on", sideTab === "comments");
+    tweaksButton.classList.toggle("dc-on", sideTab === "tweaks");
+    propertiesButton.classList.toggle("dc-on", sideTab === "properties");
+    sendTweakScan();
+    sendLayers();
+    renderTree();
+  }
+
+  function chooseSide(tab: SideTab | null): void {
+    sideBeforeComment = undefined;
+    setSide(tab);
+  }
+
+  function togglePanel(): void {
+    chooseSide(side.hidden ? sideTab : null);
+  }
+
+  function closeSide(): void {
+    chooseSide(null);
+  }
+
+  // ---- Properties --------------------------------------------------------------------------
+
+  function propertiesShown(): boolean {
+    return !side.hidden && sideTab === "properties";
+  }
+
+  function sendLayers(board?: Board): void {
+    const on = propertiesShown();
+    if (board) post(board, { type: "layers", on });
+    else broadcast({ type: "layers", on });
+  }
+
+  function selectLayer(board: Board, id: string): void {
+    if (mode !== "move") setMode("move");
+    for (const other of boards.values()) if (other !== board && other.ready) post(other, { type: "select", id: null });
+    post(board, { type: "select", id });
+    board.frame?.focus({ preventScroll: true });
+  }
+
+  function onSelection(board: Board, node: Selection | null): void {
+    if (node) {
+      const before = selection && selection.boardId !== board.view.id ? boards.get(selection.boardId) : undefined;
+      if (before?.ready) post(before, { type: "select", id: null });
+      selection = { boardId: board.view.id, node };
+    } else if (selection?.boardId === board.view.id) selection = null;
+    renderTree(true);
+  }
+
+  function treeRow(depth: number, key: string, kids: boolean, onClick: () => void): HTMLElement {
+    const row = el("div", "dc-tree-row");
+    row.style.paddingLeft = `${6 + depth * 14}px`;
+    const fold = el("button", "dc-tree-fold");
+    fold.type = "button";
+    fold.tabIndex = -1;
+    if (kids) {
+      fold.innerHTML = icon("chevron");
+      fold.classList.toggle("dc-folded", folded.has(key));
+      fold.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (folded.has(key)) folded.delete(key);
+        else folded.add(key);
+        renderTree();
+      });
+    } else fold.disabled = true;
+    row.append(fold);
+    row.addEventListener("click", onClick);
+    return row;
+  }
+
+  function renderTree(reveal = false): void {
+    if (!propertiesShown()) return;
+    const scroll = tree.scrollTop;
+    const hadFocus = tree.contains(doc.activeElement);
+    tree.innerHTML = "";
+    let named = 0;
+    for (const artboard of design?.artboards ?? []) {
+      const board = boards.get(artboard.id);
+      if (!board) continue;
+      const nodes = board.layers ?? [];
+      named += nodes.length;
+      const children = new Map<number, number[]>();
+      nodes.forEach((node, index) => {
+        const list = children.get(node.parent) ?? [];
+        list.push(index);
+        children.set(node.parent, list);
+      });
+      const head = treeRow(0, artboard.id, nodes.length > 0, () => focusBoard(artboard.id));
+      head.classList.add("dc-tree-board");
+      head.append(el("span", "dc-tree-name", artboard.title));
+      tree.append(head);
+      if (folded.has(artboard.id)) continue;
+      const add = (index: number, depth: number) => {
+        const node = nodes[index]!;
+        const key = `${artboard.id}/${node.id}`;
+        const kids = children.get(index) ?? [];
+        const row = treeRow(depth, key, kids.length > 0, () => selectLayer(board, node.id));
+        row.dataset.layer = key;
+        row.append(el("span", "dc-tree-name", node.id), el("span", "dc-tree-tag", node.tag));
+        const on = selection?.boardId === artboard.id && selection.node.id === node.id;
+        row.classList.toggle("dc-on", on);
+        row.addEventListener("pointerenter", () => post(board, { type: "point", id: node.id }));
+        row.addEventListener("pointerleave", () => post(board, { type: "point", id: null }));
+        tree.append(row);
+        if (!folded.has(key)) for (const kid of kids) add(kid, depth + 1);
+      };
+      for (const rootNode of children.get(-1) ?? []) add(rootNode, 1);
+    }
+    if (named === 0 && (design?.artboards.length ?? 0) > 0) tree.append(el("div", "dc-side-empty", t("noLayers")));
+    if (hadFocus) root.focus({ preventScroll: true });
+    renderProps();
+    tree.scrollTop = scroll;
+    if (reveal) tree.querySelector<HTMLElement>(".dc-tree-row.dc-on")?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function renderProps(): void {
+    props.innerHTML = "";
+    props.hidden = !selection;
+    if (!selection) return;
+    const { node } = selection;
+    const styleVal = (name: string) => (node.styles[name] ?? "").replace(/\d+\.\d{2,}/g, (n) => String(Math.round(Number(n) * 10) / 10));
+    const round = (n: number) => String(Math.round(n));
+    const head = el("div", "dc-props-head");
+    head.append(el("span", "", node.id), el("span", "dc-tree-tag", node.tag));
+    const grid = el("div", "dc-props-grid");
+    const row = (key: string, value: string, swatch?: string) => {
+      if (!value) return;
+      const cell = el("span", "dc-props-value");
+      if (swatch) {
+        const chip = el("span", "dc-swatch");
+        chip.style.background = swatch;
+        cell.append(chip);
+      }
+      cell.append(doc.createTextNode(value));
+      grid.append(el("span", "dc-props-label", t(key)), cell);
+    };
+    const blank = (value: string) => !value || /^(0px\s*)+$/.test(value) || value === "rgba(0, 0, 0, 0)" || value === "transparent";
+    row("propPosition", `${round(node.rect.x)}, ${round(node.rect.y)}`);
+    row("propSize", `${round(node.rect.width)} × ${round(node.rect.height)}`);
+    row("propText", node.text);
+    const family = (styleVal("font-family").split(",")[0] ?? "").replace(/["']/g, "").trim();
+    row("propFont", [family, styleVal("font-size"), styleVal("font-weight")].filter(Boolean).join(" · "));
+    if (styleVal("line-height") !== "normal") row("propLineHeight", styleVal("line-height"));
+    row("propColor", styleVal("color"), styleVal("color"));
+    if (!blank(styleVal("background-color"))) row("propBackground", styleVal("background-color"), styleVal("background-color"));
+    if (!blank(styleVal("padding"))) row("propPadding", styleVal("padding"));
+    if (!blank(styleVal("margin"))) row("propMargin", styleVal("margin"));
+    if (!blank(styleVal("border-radius"))) row("propRadius", styleVal("border-radius"));
+    if (styleVal("opacity") && styleVal("opacity") !== "1") row("propOpacity", styleVal("opacity"));
+    row("propDisplay", styleVal("display"));
+    props.append(head, grid);
+  }
+
+  function handleKey(key: string, meta: boolean, shift: boolean): boolean {
+    if (meta && (key === "=" || key === "+")) zoomStep(1);
+    else if (meta && key === "-") zoomStep(-1);
+    else if (meta && key === "0") fit();
+    else if (shift && (key === "G" || key === "g")) setGuides(!guides);
+    else if (meta && (key === "z" || key === "Z")) void (shift ? redo() : undo());
+    else if (!meta && !shift && key === "v") setMode("move");
+    else if (!meta && !shift && key === "h") setMode("hand");
+    else if (!meta && !shift && key === "c") setMode("comment");
+    else if (!meta && !shift && key === "p") setMode("preview");
+    else if (key === "Escape") {
+      if (menu) closeMenu();
+      else if (modal) closeModal();
+      else if (popover) closePopover();
+      else if (mode === "comment") setMode("move");
+      else return false;
+    } else return false;
+    return true;
+  }
+
+  // ---- Moving & Editing --------------------------------------------------------------------
+
+  function writePage(
+    board: Board,
+    write: (expected: string) => Promise<{ source: string; version: string }>,
+    revert: () => void,
+    errors: { conflict: string; failed: string },
+  ): Promise<boolean> {
+    const run = async (): Promise<boolean> => {
+      if (!slug || isReadOnly()) return false;
+      try {
+        const result = await write(board.view.source);
+        board.view = { ...board.view, source: result.source };
+        board.selfVersion = result.version;
+        return true;
+      } catch (error) {
+        revert();
+        const message = describe(error);
+        toast(/changed on disk/.test(message) ? t(errors.conflict, { file: board.view.file }) : t(errors.failed, { error: message }));
+        void loadDesign();
+        return false;
+      }
+    };
+    const next = board.writing.then(run, run);
+    board.writing = next.then(() => undefined);
+    return next;
+  }
+
+  function writeElement(board: Board, dcId: string, stylePatch: MoveStyle, revert: MoveStyle): Promise<boolean> {
+    return writePage(
+      board,
+      (expected) => api.moveElement(slug!, board.view.id, dcId, stylePatch, expected),
+      () => post(board, { type: "set-style", dcId, style: revert }),
+      { conflict: "moveConflict", failed: "moveFailed" },
+    );
+  }
+
+  function writeText(board: Board, target: TextTarget, from: string, to: string): Promise<boolean> {
+    return writePage(
+      board,
+      (expected) => api.editText(slug!, board.view.id, target, from, to, expected),
+      () => post(board, { type: "set-text", target, text: from }),
+      { conflict: "textConflict", failed: "textFailed" },
+    );
+  }
+
+  async function textEdited(board: Board, target: TextTarget, before: string, after: string): Promise<void> {
+    if (isReadOnly()) return;
+    if (await writeText(board, target, before, after)) {
+      undoStack.push({ kind: "text", boardId: board.view.id, target, before, after });
+      redoStack.length = 0;
+    }
+  }
+
+  function queueMove(board: Board, dcId: string, before: MoveStyle, after: MoveStyle): void {
+    if (isReadOnly()) return;
+    const key = `${board.view.id}\u0000${dcId}`;
+    const existing = pendingMoves.get(key);
+    if (existing) clearTimeout(existing.timer);
+    const entry = { board, dcId, before: existing?.before ?? before, after, timer: setTimeout(() => void flush(key), 250) };
+    pendingMoves.set(key, entry);
+  }
+
+  async function flush(key: string): Promise<void> {
+    const entry = pendingMoves.get(key);
+    if (!entry) return;
+    pendingMoves.delete(key);
+    if (await writeElement(entry.board, entry.dcId, entry.after, entry.before)) {
+      undoStack.push({ kind: "element", boardId: entry.board.view.id, dcId: entry.dcId, before: entry.before, after: entry.after });
+      redoStack.length = 0;
+    }
+  }
+
+  async function applyEntry(entry: UndoEntry, sideKind: "before" | "after"): Promise<boolean> {
+    const board = boards.get(entry.boardId);
+    if (!board || !slug || isReadOnly()) return false;
+    if (entry.kind === "element") {
+      const stylePatch = entry[sideKind];
+      post(board, { type: "set-style", dcId: entry.dcId, style: stylePatch as Record<string, string> });
+      return writeElement(board, entry.dcId, stylePatch, sideKind === "before" ? entry.after : entry.before);
+    }
+    if (entry.kind === "text") {
+      const [from, to] = sideKind === "before" ? [entry.after, entry.before] : [entry.before, entry.after];
+      post(board, { type: "set-text", target: entry.target, text: to });
+      return writeText(board, entry.target, from, to);
+    }
+    if (entry.kind === "inserted-image") {
+      if (sideKind === "before" && api.removeInsertedImage) {
+        const ok = await writePage(
+          board,
+          (expected) => api.removeInsertedImage!(slug!, board.view.id, entry.dcId, expected),
+          () => {},
+          { conflict: "moveConflict", failed: "moveFailed" },
+        );
+        if (ok) void loadDesign();
+        return ok;
+      }
+      return false;
+    }
+    const position = entry[sideKind];
+    try {
+      await api.moveArtboard(slug, entry.boardId, position);
+      setBoardPosition(board, position);
+      return true;
+    } catch (error) {
+      toast(t("moveFailed", { error: describe(error) }));
+      return false;
+    }
+  }
+
+  async function undo(): Promise<void> {
+    if (isReadOnly()) return;
+    const entry = undoStack.pop();
+    if (!entry) return;
+    if (await applyEntry(entry, "before")) {
+      if (entry.kind !== "inserted-image") redoStack.push(entry);
+    }
+  }
+
+  async function redo(): Promise<void> {
+    if (isReadOnly()) return;
+    const entry = redoStack.pop();
+    if (!entry) return;
+    if (await applyEntry(entry, "after")) undoStack.push(entry);
+  }
+
+  function setBoardPosition(board: Board, position: { x: number; y: number } | null): void {
+    const { x: _x, y: _y, ...rest } = board.view;
+    board.view = position ? { ...rest, x: position.x, y: position.y } : rest;
+    queueLayout();
+  }
+
+  function startBoardDrag(board: Board, event: PointerEvent): void {
+    if (event.button !== 0) return;
+    event.stopPropagation();
+    if (mode !== "move" || !board.placed || isReadOnly()) {
+      if (mode !== "hand") focusBoard(board.view.id);
+      return;
+    }
+    event.preventDefault();
+    const start = { x: board.placed.x, y: board.placed.y };
+    const before = board.view.x !== undefined && board.view.y !== undefined ? { x: board.view.x, y: board.view.y } : null;
+    const from = { x: event.clientX, y: event.clientY };
+    let moved = false;
+    board.label.setPointerCapture(event.pointerId);
+    world.classList.add("dc-panning");
+    const move = (next: PointerEvent) => {
+      const dx = (next.clientX - from.x) / view.zoom;
+      const dy = (next.clientY - from.y) / view.zoom;
+      if (!moved && Math.abs(dx) + Math.abs(dy) < 3 / view.zoom) return;
+      moved = true;
+      if (!board.placed) return;
+      board.placed = { ...board.placed, x: Math.round(start.x + dx), y: Math.round(start.y + dy) };
+      board.wrap.style.left = `${board.placed.x}px`;
+      board.wrap.style.top = `${board.placed.y}px`;
+      positionPopover();
+    };
+    const up = () => {
+      board.label.removeEventListener("pointermove", move);
+      board.label.removeEventListener("pointerup", up);
+      board.label.removeEventListener("pointercancel", up);
+      if (mode !== "hand" && !spaceHeld) world.classList.remove("dc-panning");
+      if (!moved) {
+        focusBoard(board.view.id);
+        return;
+      }
+      if (!board.placed || !slug) return;
+      const after = { x: board.placed.x, y: board.placed.y };
+      userMoved = true;
+      setBoardPosition(board, after);
+      api.moveArtboard(slug, board.view.id, after).then(
+        () => {
+          undoStack.push({ kind: "artboard", boardId: board.view.id, before, after });
+          redoStack.length = 0;
+        },
+        (error) => {
+          setBoardPosition(board, before);
+          toast(t("moveFailed", { error: describe(error) }));
+        },
+      );
+    };
+    board.label.addEventListener("pointermove", move);
+    board.label.addEventListener("pointerup", up);
+    board.label.addEventListener("pointercancel", up);
+  }
+
+  // ---- Tweaks ------------------------------------------------------------------------------
+
+  function declaredTweaks(): Tweak[] {
+    return design?.manifest?.tweaks ?? [];
+  }
+
+  const sentVars = new Set<string>();
+
+  function sendTweaks(board?: Board): void {
+    const vars: Record<string, string> = Object.fromEntries([...sentVars].map((name) => [name, ""]));
+    Object.assign(vars, overrides(declaredTweaks(), tweakValues));
+    for (const name of Object.keys(vars)) sentVars.add(name);
+    if (board) post(board, { type: "tweaks", vars });
+    else broadcast({ type: "tweaks", vars });
+  }
+
+  function colorHex(value: string): string | null {
+    const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(value);
+    if (short) return `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`.toLowerCase();
+    return /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+  }
+
+  function tweakRow(tweak: Tweak): HTMLElement {
+    const ro = isReadOnly();
+    const row = el("div", "dc-tweak");
+    row.dataset.tweak = tweak.id;
+    const head = el("div", "dc-tweak-head");
+    const valueLabel = el("span", "dc-tweak-value");
+    head.append(el("span", "dc-tweak-name", tweak.label), valueLabel);
+    row.append(head);
+    const show = (value: TweakValue) => {
+      valueLabel.textContent = tweak.type === "toggle" ? "" : formatValue(tweak, value);
+      row.classList.toggle("dc-changed", value !== tweak.default);
+    };
+    const value = effectiveValue(tweak, tweakValues);
+    show(value);
+    const change = (next: TweakValue) => {
+      if (ro) return null;
+      const checked = setTweak(tweak, next);
+      if (checked !== null) show(checked);
+      return checked;
+    };
+    if (tweak.type === "color") {
+      const wrap = el("div", "dc-tweak-color");
+      const swatch = el("input");
+      swatch.type = "color";
+      swatch.disabled = ro;
+      swatch.value = colorHex(String(value)) ?? "#000000";
+      const field = el("input", "dc-input");
+      field.value = String(value);
+      field.disabled = ro;
+      field.spellcheck = false;
+      swatch.addEventListener("input", () => {
+        field.value = swatch.value;
+        change(swatch.value);
+      });
+      field.addEventListener("change", () => {
+        const checked = change(field.value.trim());
+        if (checked === null) field.value = String(effectiveValue(tweak, tweakValues));
+        else swatch.value = colorHex(String(checked)) ?? swatch.value;
+      });
+      wrap.append(swatch, field);
+      row.append(wrap);
+    } else if (tweak.type === "range") {
+      const range = el("input", "dc-range");
+      range.type = "range";
+      range.disabled = ro;
+      range.min = String(tweak.min);
+      range.max = String(tweak.max);
+      range.step = String(tweak.step ?? "any");
+      range.value = String(value);
+      range.addEventListener("input", () => change(Number(range.value)));
+      row.append(range);
+    } else if (tweak.type === "toggle") {
+      const label = el("label", "dc-switch");
+      const box = el("input");
+      box.type = "checkbox";
+      box.disabled = ro;
+      box.checked = value === true;
+      box.addEventListener("change", () => change(box.checked));
+      label.append(box, el("span"));
+      head.append(label);
+    } else if (tweak.options.length <= 4) {
+      const group = el("div", "dc-segments");
+      const buttons = tweak.options.map((option) => {
+        const node = button(
+          option.label,
+          null,
+          () => {
+            if (change(option.value) === null) return;
+            for (const other of buttons) other.classList.toggle("dc-on", other === node);
+          },
+          "dc-segment",
+        );
+        node.disabled = ro;
+        node.classList.toggle("dc-on", option.value === value);
+        return node;
+      });
+      group.append(...buttons);
+      row.append(group);
+    } else {
+      const select = el("select", "dc-select");
+      select.disabled = ro;
+      for (const option of tweak.options) {
+        const node = el("option", "", option.label);
+        node.value = option.value;
+        select.append(node);
+      }
+      select.value = String(value);
+      select.addEventListener("change", () => change(select.value));
+      row.append(select);
+    }
+    const uses = el("div", "dc-tweak-uses");
+    row.append(uses);
+    tweakRows.set(tweak.var, { row, uses, tweak });
+    row.addEventListener("mouseenter", () => showTweak(tweak.var));
+    row.addEventListener("mouseleave", () => {
+      if (!tweakDragging) showTweak(null);
+    });
+    row.addEventListener("pointerdown", (event) => {
+      if ((event.target as HTMLElement).closest("input")) tweakDragging = true;
+    });
+    return row;
+  }
+
+  function renderTweakButtons(): void {
+    const ro = isReadOnly();
+    const tweaks = declaredTweaks();
+    const changed = Object.keys(prune(tweaks, tweakValues)).length > 0;
+    const resolution = currentTarget();
+    const targetBusy =
+      resolution.agent?.status === "running" ||
+      resolution.agent?.status === "initializing";
+    resetButton.disabled = ro || !changed;
+    applyButton.disabled = ro || !changed || !resolution.agent;
+    tweakActions.hidden = ro || tweaks.length === 0;
+    suggestButton.hidden = ro;
+    suggestButton.disabled = ro || !slug || !design?.manifest || !resolution.agent;
+    if (ro) tweakHint.textContent = "";
+    else if (resolution.stalePinned) tweakHint.textContent = t("sendTargetStale");
+    else if (!resolution.agent) tweakHint.textContent = t("sendTargetMissing");
+    else if (targetBusy) tweakHint.textContent = t("queuedHint");
+    else tweakHint.textContent = tweaks.length ? t("tweaksHint") : "";
+  }
+
+  function renderTweaks(force = false): void {
+    const tweaks = declaredTweaks();
+    const signature = JSON.stringify([tweaks, tweakValues, isReadOnly(), design?.artboards.map((artboard) => artboard.version)]);
+    if (force || signature !== tweaksRendered) {
+      tweaksRendered = signature;
+      tweakList.innerHTML = "";
+      tweakRows.clear();
+      if (tweaks.length === 0) tweakList.append(el("div", "dc-side-empty", t("tweaksEmpty")));
+      for (const tweak of tweaks) tweakList.append(tweakRow(tweak));
+      renderUses();
+    }
+    renderTweakButtons();
+  }
+
+  function countText(kind: "elements" | "artboards" | "openComments", n: number): string {
+    return t(`${kind}_${n === 1 ? "one" : "other"}`, { count: String(n) });
+  }
+
+  function renderUses(): void {
+    for (const { row, uses, tweak } of tweakRows.values()) {
+      const reported = [...boards.values()].filter((board) => board.tweakCounts && tweak.var in board.tweakCounts);
+      let total = 0;
+      let onBoards = 0;
+      for (const board of reported) {
+        const n = board.tweakCounts![tweak.var]!;
+        total += n;
+        if (n > 0) onBoards++;
+      }
+      const unused = reported.length
+        ? total === 0
+        : !design?.artboards.some((artboard) => artboard.html !== null && usesVariable(artboard.html, tweak.var));
+      uses.className = unused ? "dc-tweak-warn" : "dc-tweak-uses";
+      uses.textContent = unused
+        ? t("tweakUnused", { var: tweak.var })
+        : reported.length
+          ? `${countText("elements", total)} · ${countText("artboards", onBoards)}`
+          : "";
+      row.classList.toggle("dc-linked", tweakHoverNames.includes(tweak.var));
+    }
+  }
+
+  function tweaksVisible(): boolean {
+    return !side.hidden && sideTab === "tweaks" && declaredTweaks().length > 0;
+  }
+
+  function sendTweakScan(board?: Board): void {
+    const names = tweaksVisible() ? declaredTweaks().map((tweak) => tweak.var) : [];
+    if (!names.length) {
+      tweakHoverNames = [];
+      showTweak(null);
+    }
+    if (board) post(board, { type: "tweak-scan", names });
+    else broadcast({ type: "tweak-scan", names });
+  }
+
+  function refreshBadges(): void {
+    for (const board of boards.values()) {
+      if (!board.badge) continue;
+      const n = tweakShown && board.tweakCounts ? board.tweakCounts[tweakShown] ?? 0 : 0;
+      board.badge.textContent = String(n);
+      board.badge.classList.toggle("dc-on", n > 0);
+    }
+  }
+
+  function showTweak(name: string | null): void {
+    if (tweakShown === name) return;
+    tweakShown = name;
+    broadcast({ type: "tweak-show", name });
+    refreshBadges();
+  }
+
+  function setTweak(tweak: Tweak, value: TweakValue): TweakValue | null {
+    const checked = checkValue(tweak, value);
+    if (checked === null) return null;
+    tweakValues = { ...tweakValues, [tweak.id]: checked };
+    tweaksRendered = JSON.stringify([declaredTweaks(), tweakValues, isReadOnly(), design?.artboards.map((artboard) => artboard.version)]);
+    sendTweaks();
+    renderTweakButtons();
+    if (tweakSave) clearTimeout(tweakSave);
+    tweakSave = setTimeout(() => {
+      tweakSave = null;
+      void persistTweaks();
+    }, 400);
+    return checked;
+  }
+
+  function persistTweaks(): Promise<boolean> {
+    if (tweakSave) {
+      clearTimeout(tweakSave);
+      tweakSave = null;
+    }
+    const wanted = slug;
+    if (!wanted || isReadOnly()) return Promise.resolve(false);
+    const values = prune(declaredTweaks(), tweakValues);
+    tweaksInFlight++;
+    const run = async (): Promise<boolean> => {
+      try {
+        const result = await api.saveTweaks(wanted, values);
+        if (slug === wanted) {
+          for (const [id, version] of Object.entries(result.versions)) {
+            const board = boards.get(id);
+            if (board) board.selfVersion = version;
+          }
+        }
+        return true;
+      } catch (error) {
+        toast(t("tweaksSaveFailed", { error: describe(error) }));
+        return false;
+      } finally {
+        tweaksInFlight--;
+      }
+    };
+    const next = tweakSaving.then(run, run);
+    tweakSaving = next.then(() => undefined);
+    return next;
+  }
+
+  async function resetTweaks(): Promise<void> {
+    if (isReadOnly()) return;
+    tweakValues = {};
+    sendTweaks();
+    renderTweaks(true);
+    await persistTweaks();
+  }
+
+  async function applyTweaks(): Promise<void> {
+    const resolution = currentTarget();
+    if (isReadOnly() || !slug || !design?.manifest || !resolution.agent) return;
+    applyButton.disabled = true;
+    try {
+      await persistTweaks();
+      const prompt = applyTweaksPrompt(slug, design.manifest, tweakValues, design.storagePath);
+      const messageId = buildStableMessageId("tweaks-apply", slug, [
+        resolution.agent.id,
+        JSON.stringify(tweakValues),
+      ]);
+      await api.sendToAgent(resolution.agent.id, prompt, messageId);
+      toast(t("tweaksApplying"));
+    } catch (error) {
+      fail(error);
+    } finally {
+      renderTweakButtons();
+    }
+  }
+
+  async function suggestTweaks(): Promise<void> {
+    const resolution = currentTarget();
+    if (isReadOnly() || !slug || !resolution.agent) return;
+    suggestButton.disabled = true;
+    try {
+      const prompt = tweaksPrompt(slug, design?.manifest ?? null, design?.storagePath);
+      const messageId = buildStableMessageId("tweaks-suggest", slug, [resolution.agent.id, design?.version ?? "0"]);
+      await api.sendToAgent(resolution.agent.id, prompt, messageId);
+      toast(t("tweaksAsked"));
+    } catch (error) {
+      fail(error);
+    } finally {
+      renderTweakButtons();
+    }
+  }
+
+  // ---- Designs -----------------------------------------------------------------------------
+
+  function clearBoards(): void {
+    for (const board of boards.values()) board.wrap.remove();
+    boards.clear();
+    closePopover();
+  }
+
+  function showBanner(message: string | null): void {
+    banner?.remove();
+    banner = null;
+    if (!message) return;
+    banner = el("div", "dc-banner", message);
+    viewport.append(banner);
+  }
+
+  function renderPicker(): void {
+    const designs = list?.designs ?? [];
+    const current = designs.find((summary) => summary.slug === slug);
+    pickerLabel.textContent = current ? (current.error ? `${current.slug} ⚠` : current.title) : "";
+    picker.hidden = designs.length === 0;
+    if (menu) renderMenu();
+  }
+
+  // ---- Design menu -------------------------------------------------------------------------
+
+  function openMenu(): void {
+    closeMenu();
+    menuRenaming = null;
+    menuAsking = null;
+    menu = el("div", "dc-menu");
+    menu.setAttribute("role", "menu");
+    menu.dataset.testid = "design-canvas-menu";
+    menu.addEventListener("pointerdown", (event) => event.stopPropagation());
+    menu.addEventListener("keydown", menuKey);
+    root.append(menu);
+    renderMenu();
+    const at = picker.getBoundingClientRect();
+    const box = root.getBoundingClientRect();
+    menu.style.left = `${at.left - box.left}px`;
+    menu.style.top = `${at.bottom - box.top + 4}px`;
+    picker.classList.add("dc-on");
+    picker.setAttribute("aria-expanded", "true");
+    (menu.querySelector<HTMLElement>(".dc-current .dc-menu-pick") ?? menu.querySelector<HTMLElement>(".dc-menu-pick"))?.focus();
+  }
+
+  function closeMenu(): void {
+    closeRowMenu();
+    if (!menu) return;
+    menu.remove();
+    menu = null;
+    menuRenaming = null;
+    menuAsking = null;
+    picker.classList.remove("dc-on");
+    picker.setAttribute("aria-expanded", "false");
+  }
+
+  function titleOf(summary: DesignSummary): string {
+    return summary.error ? summary.slug : summary.title;
+  }
+
+  function menuRow(summary: DesignSummary): HTMLElement {
+    const current = summary.slug === slug;
+    const item = el("div", "dc-menu-item");
+    item.dataset.design = summary.slug;
+    item.classList.toggle("dc-current", current);
+    item.classList.toggle("dc-open", rowMenu?.slug === summary.slug);
+    const mark = el("span", "dc-menu-icon");
+
+    if (menuAsking === summary.slug) {
+      item.classList.add("dc-asking");
+      mark.innerHTML = icon("alert");
+      const no = button(
+        t("cancel"),
+        null,
+        () => {
+          menuAsking = null;
+          renderMenu();
+        },
+        "dc-btn dc-mini",
+      );
+      const yes = button(t("deleteConfirm"), null, () => void deleteFromMenu(summary, yes), "dc-btn dc-mini dc-mini-danger");
+      item.append(mark, el("span", "dc-menu-title", t("deleteDesignTitle", { title: titleOf(summary) })), no, yes);
+      setTimeout(() => yes.focus(), 0);
+      return item;
+    }
+
+    if (current) mark.innerHTML = icon("check");
+    if (menuRenaming === summary.slug) {
+      item.classList.add("dc-renaming");
+      const field = el("input", "dc-menu-field");
+      field.value = titleOf(summary);
+      field.setAttribute("aria-label", t("renameDesign"));
+      let done = false;
+      const finish = (keep: boolean) => {
+        if (done) return;
+        done = true;
+        const title = field.value.trim();
+        menuRenaming = null;
+        if (keep && title && title !== titleOf(summary)) void renameFromMenu(summary, title);
+        else renderMenu();
+      };
+      field.addEventListener("keydown", (event) => {
+        event.stopPropagation();
+        if (event.key === "Enter") {
+          event.preventDefault();
+          finish(true);
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          finish(false);
+          menu?.querySelector<HTMLElement>(`[data-design="${summary.slug}"] .dc-menu-pick`)?.focus();
+        }
+      });
+      field.addEventListener("blur", () => finish(true));
+      item.append(mark, field);
+      setTimeout(() => {
+        field.focus();
+        field.select();
+      }, 0);
+      return item;
+    }
+
+    const pick = el("button", "dc-menu-pick");
+    pick.type = "button";
+    pick.setAttribute("role", "menuitemradio");
+    pick.setAttribute("aria-checked", String(current));
+    pick.append(mark, el("span", "dc-menu-title", titleOf(summary)));
+    pick.addEventListener("click", () => {
+      closeMenu();
+      void selectDesign(summary.slug);
+    });
+    const actions = el("span", "dc-menu-actions");
+    const more = button(t("moreActions"), "more", () => openRowMenu(summary, more), "dc-btn dc-icon dc-act dc-more");
+    more.setAttribute("aria-haspopup", "menu");
+    more.setAttribute("aria-expanded", String(rowMenu?.slug === summary.slug));
+    if (rowMenu?.slug === summary.slug) rowMenu.anchor = more;
+    actions.append(more);
+    item.append(pick, actions);
+    return item;
+  }
+
+  function openRowMenu(summary: DesignSummary, anchor: HTMLElement): void {
+    if (rowMenu?.slug === summary.slug) {
+      closeRowMenu();
+      return;
+    }
+    closeRowMenu();
+    const node = el("div", "dc-menu dc-row-menu");
+    node.setAttribute("role", "menu");
+    node.dataset.testid = "design-canvas-row-menu";
+    node.addEventListener("pointerdown", (event) => event.stopPropagation());
+    node.addEventListener("keydown", rowMenuKey);
+    const entry = (label: string, iconName: IconName, onPick: () => void, danger = false) => {
+      const pick = el("button", "dc-menu-pick");
+      pick.type = "button";
+      pick.setAttribute("role", "menuitem");
+      const mark = el("span", "dc-menu-icon");
+      mark.innerHTML = icon(iconName);
+      pick.append(mark, el("span", "dc-menu-title", label));
+      pick.addEventListener("click", (event) => {
+        event.stopPropagation();
+        closeRowMenu();
+        onPick();
+      });
+      const row = el("div", danger ? "dc-menu-item dc-menu-danger" : "dc-menu-item");
+      row.append(pick);
+      return row;
+    };
+    const ro = isReadOnly();
+    if (!ro) node.append(entry(t("renameDesign"), "edit", () => startRename(summary.slug)));
+    node.append(entry(t("exportDesign"), "download", () => void exportFromMenu(summary)));
+    if (api.exportAllPngs) {
+      node.append(entry(t("exportAllPngs"), "camera", () => void exportAllPngsFromMenu(summary)));
+    }
+    if (!ro) {
+      node.append(
+        el("div", "dc-menu-sep"),
+        entry(
+          t("deleteConfirm"),
+          "trash",
+          () => {
+            menuAsking = summary.slug;
+            renderMenu();
+          },
+          true,
+        ),
+      );
+    }
+    root.append(node);
+    rowMenu = { slug: summary.slug, node, anchor };
+    const box = root.getBoundingClientRect();
+    const at = anchor.getBoundingClientRect();
+    const beside = (menu?.getBoundingClientRect().right ?? at.right) - box.left + 4;
+    const width = node.offsetWidth;
+    node.style.left = `${beside + width <= box.width ? beside : Math.max(4, at.right - box.left - width)}px`;
+    node.style.top = `${Math.min(at.top - box.top - 4, Math.max(4, box.height - node.offsetHeight - 4))}px`;
+    const row = anchor.closest(".dc-menu-item");
+    row?.classList.add("dc-open");
+    anchor.setAttribute("aria-expanded", "true");
+    node.querySelector<HTMLElement>(".dc-menu-pick")?.focus();
+  }
+
+  function closeRowMenu(): void {
+    if (!rowMenu) return;
+    rowMenu.node.remove();
+    rowMenu.anchor.closest(".dc-menu-item")?.classList.remove("dc-open");
+    rowMenu.anchor.setAttribute("aria-expanded", "false");
+    rowMenu = null;
+  }
+
+  function rowMenuKey(event: KeyboardEvent): void {
+    if (!rowMenu) return;
+    event.stopPropagation();
+    const items = [...rowMenu.node.querySelectorAll<HTMLElement>(".dc-menu-pick")];
+    const at = items.indexOf(doc.activeElement as HTMLElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(at + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
+    } else if (event.key === "Escape" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      const anchor = rowMenu.anchor;
+      closeRowMenu();
+      anchor.focus();
+    }
+  }
+
+  async function exportFromMenu(summary: DesignSummary): Promise<void> {
+    if (!win) return;
+    try {
+      const { fileName, base64 } = await api.exportDesign(summary.slug);
+      downloadBase64File(win, doc, root, fileName, base64, "application/zip");
+      toast(t("designExported", { file: fileName }));
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  function startRename(target: string): void {
+    if (isReadOnly()) return;
+    menuAsking = null;
+    menuRenaming = target;
+    renderMenu();
+  }
+
+  function renderMenu(): void {
+    if (!menu) return;
+    menu.innerHTML = "";
+    for (const summary of list?.designs ?? []) menu.append(menuRow(summary));
+    if (isReadOnly()) return;
+    menu.append(el("div", "dc-menu-sep"));
+    const add = el("button", "dc-menu-pick dc-menu-new");
+    add.type = "button";
+    add.setAttribute("role", "menuitem");
+    const plus = el("span", "dc-menu-icon");
+    plus.innerHTML = icon("plus");
+    add.append(plus, el("span", "dc-menu-title", t("newDesign")));
+    add.addEventListener("click", () => {
+      closeMenu();
+      openNewDesign();
+    });
+    const load = el("button", "dc-menu-pick dc-menu-new");
+    load.type = "button";
+    load.setAttribute("role", "menuitem");
+    load.dataset.testid = "design-canvas-import";
+    const arrow = el("span", "dc-menu-icon");
+    arrow.innerHTML = icon("upload");
+    load.append(arrow, el("span", "dc-menu-title", t("importDesign")));
+    load.addEventListener("click", () => {
+      closeMenu();
+      void importFromFile();
+    });
+    for (const action of [add, load]) {
+      const row = el("div", "dc-menu-item");
+      row.append(action);
+      menu.append(row);
+    }
+  }
+
+  let importing = false;
+  async function importFromFile(): Promise<void> {
+    if (importing || isReadOnly()) return;
+    const file = await api.pickZip();
+    if (!file) return;
+    importing = true;
+    try {
+      const { slug: imported, title, kept } = await api.importDesign(await fileToBase64(file));
+      toast(kept.length ? t("designImportedKept", { title, files: kept.join(", ") }) : t("designImported", { title }));
+      await loadList();
+      hideEmpty();
+      await selectDesign(imported);
+    } catch (error) {
+      fail(error);
+    } finally {
+      importing = false;
+    }
+  }
+
+  async function renameFromMenu(summary: DesignSummary, title: string): Promise<void> {
+    try {
+      await api.renameDesign(summary.slug, title);
+      if (list) list = { ...list, designs: list.designs.map((d) => (d.slug === summary.slug ? { ...d, title } : d)) };
+      renderPicker();
+      await loadList();
+    } catch (error) {
+      fail(error);
+      renderMenu();
+    }
+  }
+
+  async function deleteFromMenu(summary: DesignSummary, confirm: HTMLButtonElement): Promise<void> {
+    if (confirm.disabled) return;
+    confirm.disabled = true;
+    try {
+      const where = await api.deleteDesign(summary.slug);
+      menuAsking = null;
+      toast(t("designDeleted", { title: titleOf(summary), path: where }));
+      if (slug === summary.slug) await selectDesign(null);
+      await loadList();
+      renderMenu();
+    } catch (error) {
+      confirm.disabled = false;
+      fail(error);
+    }
+  }
+
+  function menuKey(event: KeyboardEvent): void {
+    if (!menu) return;
+    event.stopPropagation();
+    if (event.target instanceof win!.HTMLInputElement) return;
+    const items = [...menu.querySelectorAll<HTMLElement>(".dc-menu-pick")];
+    const at = items.indexOf(doc.activeElement as HTMLElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(at + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
+    } else if (event.key === "F2" && at >= 0 && !isReadOnly()) {
+      const targetDesign = items[at]!.closest<HTMLElement>(".dc-menu-item")?.dataset.design;
+      if (targetDesign) {
+        event.preventDefault();
+        startRename(targetDesign);
+      }
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      if (rowMenu) closeRowMenu();
+      else if (menuAsking) {
+        menuAsking = null;
+        renderMenu();
+      } else {
+        closeMenu();
+        picker.focus();
+      }
+    }
+  }
+
+  function showEmpty(): void {
+    if (empty || isReadOnly()) return;
+    empty = el("div", "dc-empty");
+    empty.append(newDesignCard(false));
+    viewport.append(empty);
+  }
+
+  function hideEmpty(): void {
+    empty?.remove();
+    empty = null;
+  }
+
+  function newDesignCard(inModal: boolean): HTMLElement {
+    const card = el("div", "dc-card");
+    card.dataset.testid = "design-canvas-new";
+    card.append(el("h2", "", t(inModal ? "newDesignTitle" : "emptyTitle")));
+    const area = el("textarea", "dc-textarea");
+    const row = el("div", "dc-row");
+    const submit = button(t("startDesign"), "sparkles", () => void go(), "dc-btn dc-primary");
+    async function go(): Promise<void> {
+      const brief = area.value.trim();
+      const target = currentTarget().agent;
+      if (!brief || submit.disabled || !target) {
+        if (!target) toast(t("sendTargetMissing"));
+        return;
+      }
+      submit.disabled = true;
+      try {
+        await api.startDesign(target.id, brief);
+        expectingNew = new Set(list?.designs.map((summary) => summary.slug) ?? []);
+        closeModal();
+        toast(t("startedDesign"));
+        area.value = "";
+      } catch (error) {
+        fail(error);
+      } finally {
+        submit.disabled = false;
+      }
+    }
+    area.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        void go();
+      } else if (event.key === "Escape" && inModal) closeModal();
+    });
+    if (inModal) row.append(el("span", "dc-hint", t("submitHint")), button(t("cancel"), null, closeModal), submit);
+    else row.append(el("span", "dc-hint", t("submitHint")), button(t("importDesign"), "upload", () => void importFromFile()), submit);
+    card.append(area, row);
+    setTimeout(() => area.focus(), 0);
+    return card;
+  }
+
+  function openNewDesign(): void {
+    if (isReadOnly()) return;
+    closeModal();
+    modal = el("div", "dc-modal");
+    modal.addEventListener("pointerdown", (event) => {
+      if (event.target === modal) closeModal();
+    });
+    modal.append(newDesignCard(true));
+    root.append(modal);
+  }
+
+  function closeModal(): void {
+    modal?.remove();
+    modal = null;
+  }
+
+  async function selectDesign(next: string | null): Promise<void> {
+    if (next === slug && design) return;
+    slug = next;
+    options.onSlugChange(next);
+    design = null;
+    comments = [];
+    tweakValues = {};
+    sentVars.clear();
+    tweaksRendered = "";
+    tweakShown = null;
+    tweakHoverNames = [];
+    clearBoards();
+    userMoved = false;
+    renderPicker();
+    renderSide();
+    if (!next) return;
+    await loadDesign();
+  }
+
+  async function loadDesign(): Promise<void> {
+    if (!slug) return;
+    const wanted = slug;
+    try {
+      const next = await api.getDesign(wanted);
+      if (destroyed || slug !== wanted) return;
+      design = next;
+      comments = next.comments;
+      if (!tweakSave && tweaksInFlight === 0) tweakValues = next.tweakValues;
+      syncReadOnlyUi();
+      showBanner(next.error);
+      if (next.manifest) syncBoards(next);
+      else clearBoards();
+      refreshComments();
+      renderTweaks();
+      sendTweaks();
+      sendTweakScan();
+    } catch (error) {
+      if (slug === wanted) showBanner(describe(error));
+    }
+  }
+
+  async function loadList(): Promise<void> {
+    const next = await api.listDesigns();
+    if (destroyed) return;
+    const changed = list?.version !== next.version;
+    list = next;
+    syncReadOnlyUi();
+    if (changed) renderPicker();
+    const slugs = next.designs.map((summary) => summary.slug);
+    if (slugs.length === 0) {
+      showEmpty();
+      if (slug) await selectDesign(null);
+      return;
+    }
+    hideEmpty();
+    const known = expectingNew;
+    const added = known ? slugs.find((candidate) => !known.has(candidate)) : undefined;
+    if (added) {
+      expectingNew = null;
+      await selectDesign(added);
+    } else if (!slug || !slugs.includes(slug)) {
+      await selectDesign(slugs[0] ?? null);
+    } else if (changed) {
+      await loadDesign();
+    }
+  }
+
+  // ---- Polling -----------------------------------------------------------------------------
+
+  let ticking = false;
+  let tickCount = 0;
+  async function tick(): Promise<void> {
+    if (ticking || destroyed || doc.hidden) return;
+    ticking = true;
+    try {
+      if (tickCount++ % 3 === 0) await loadList();
+      if (slug && design && !popoverEditing() && ![...boards.values()].some((board) => board.editing)) {
+        const version = await api.getDesignVersion(slug);
+        if (!destroyed && version !== design.version) await loadDesign();
+      }
+    } catch {
+      // A failed poll is retried on the next tick.
+    } finally {
+      ticking = false;
+    }
+  }
+
+  function popoverEditing(): boolean {
+    return popover?.state.kind === "new" || (popover?.state.kind === "existing" && popover.state.editing);
+  }
+
+  // ---- Events ------------------------------------------------------------------------------
+
+  function boardFor(source: unknown): Board | null {
+    for (const board of boards.values()) if (board.frame && board.frame.contentWindow === source) return board;
+    return null;
+  }
+
+  function onMessage(event: MessageEvent): void {
+    const board = boardFor(event.source);
+    if (!board) return;
+    const parsed = fromRuntimeSchema.safeParse(event.data);
+    if (!parsed.success) return;
+    handle(board, parsed.data);
+  }
+
+  function handle(board: Board, message: FromRuntime): void {
+    switch (message.type) {
+      case "ready":
+        board.ready = true;
+        post(board, { type: "mode", mode });
+        post(board, { type: "guides", on: guides });
+        post(board, { type: "zoom", zoom: view.zoom });
+        sendTweaks(board);
+        sendTweakScan(board);
+        sendLayers(board);
+        if (tweakShown) post(board, { type: "tweak-show", name: tweakShown });
+        sendPins();
+        resize(board, message.height);
+        break;
+      case "size":
+        resize(board, message.height);
+        break;
+      case "pick":
+        if (mode === "comment" && !isReadOnly()) {
+          openPopover({ kind: "new", boardId: board.view.id, picked: message.picked, viewport: message.viewport });
+        }
+        break;
+      case "pin":
+        openPopover({ kind: "existing", id: message.id, boardId: board.view.id, viewport: message.viewport, editing: false });
+        break;
+      case "wheel": {
+        const screen = toScreen(board.view.id, { x: message.x, y: message.y, width: 0, height: 0 });
+        if (screen) wheel(message.deltaX, message.deltaY, message.zoom, screen.x, screen.y);
+        break;
+      }
+      case "pan":
+        if (message.phase === "start") panFrom(board, message.x, message.y);
+        else if (drag?.pointer === null) stopDrag();
+        break;
+      case "key":
+        handleKey(message.key, message.meta, message.shift);
+        break;
+      case "moved":
+        if (mode === "move" && !isReadOnly()) queueMove(board, message.dcId, message.before, message.after);
+        break;
+      case "text-edited":
+        if (mode === "move" && !isReadOnly()) void textEdited(board, message.target, message.before, message.after);
+        break;
+      case "editing":
+        board.editing = message.on;
+        break;
+      case "tweak-uses":
+        board.tweakCounts = message.counts;
+        renderUses();
+        refreshBadges();
+        break;
+      case "tweak-hover":
+        tweakHoverNames = message.names;
+        renderUses();
+        break;
+      case "uneditable": {
+        const now = Date.now();
+        if (now - unmovableToastAt > 3000) toast(t(message.reason === "svg" ? "notEditableSvg" : "notEditable"));
+        unmovableToastAt = now;
+        break;
+      }
+      case "layers":
+        board.layers = message.nodes;
+        renderTree();
+        break;
+      case "selection":
+        onSelection(board, message.node);
+        break;
+      case "unmovable": {
+        const now = Date.now();
+        if (now - unmovableToastAt > 3000) toast(t(message.reason === "unit" ? "notMovableUnit" : "notMovable"));
+        unmovableToastAt = now;
+        break;
+      }
+      case "navigate": {
+        const target = design?.artboards.find((artboard) => artboard.file === message.file);
+        if (target) focusBoard(target.id);
+        else toast(t("noSuchPage", { file: message.file }));
+        break;
+      }
+    }
+  }
+
+  function resize(board: Board, height: number): void {
+    if (board.view.height) return;
+    const next = Math.min(MAX_PAGE_HEIGHT, Math.max(120, Math.ceil(height)));
+    if (Math.abs(next - board.height) < 1) return;
+    board.height = next;
+    queueLayout();
+  }
+
+  win.addEventListener("message", onMessage);
+
+  const onPaste = (event: ClipboardEvent) => {
+    if (isReadOnly() || !api.uploadAsset) return;
+    if (typing(event.target)) return;
+    if ([...boards.values()].some((board) => board.editing)) return;
+    const file = extractClipboardImage(event);
+    if (!file) return;
+    const board = targetBoardForPasteOrPick();
+    if (!board) return;
+    event.preventDefault();
+    void uploadImageToBoard(board, file);
+  };
+  root.addEventListener("paste", onPaste);
+
+  viewport.addEventListener(
+    "wheel",
+    (event) => {
+      event.preventDefault();
+      const rect = viewport.getBoundingClientRect();
+      wheel(event.deltaX, event.deltaY, event.ctrlKey || event.metaKey, event.clientX - rect.left, event.clientY - rect.top);
+    },
+    { passive: false },
+  );
+
+  let drag: { x: number; y: number; view: View; pointer: number | null } | null = null;
+  function startDrag(x: number, y: number, pointer: number | null): void {
+    drag = { x, y, view, pointer };
+    viewport.classList.add("dc-grabbing");
+    world.classList.add("dc-panning");
+    root.focus({ preventScroll: true });
+  }
+  function dragTo(x: number, y: number): void {
+    if (drag) setView({ ...drag.view, x: drag.view.x + x - drag.x, y: drag.view.y + y - drag.y }, true);
+  }
+  function stopDrag(): void {
+    drag = null;
+    viewport.classList.remove("dc-grabbing");
+    if (!spaceHeld && mode !== "hand") world.classList.remove("dc-panning");
+  }
+  function panFrom(board: Board, x: number, y: number): void {
+    if (drag) return;
+    const screen = toScreen(board.view.id, { x, y, width: 0, height: 0 });
+    if (!screen) return;
+    const rect = viewport.getBoundingClientRect();
+    startDrag(rect.left + screen.x, rect.top + screen.y, null);
+  }
+  viewport.addEventListener("pointerdown", (event) => {
+    const onBackground = event.target === viewport || event.target === world;
+    if (!(onBackground || spaceHeld || mode === "hand" || event.button === 1)) return;
+    if (event.button !== 0 && event.button !== 1) return;
+    if (popover && onBackground && !spaceHeld && mode !== "hand") closePopover();
+    startDrag(event.clientX, event.clientY, event.pointerId);
+    viewport.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  const followPan = (event: PointerEvent) => {
+    if (drag?.pointer !== null || event.pointerType !== "mouse") return;
+    if (event.buttons & 4) dragTo(event.clientX, event.clientY);
+    else stopDrag();
+  };
+  const endPan = (event: PointerEvent) => {
+    if (drag?.pointer !== null || event.button !== 1) return;
+    dragTo(event.clientX, event.clientY);
+    stopDrag();
+  };
+  win.addEventListener("pointermove", followPan);
+  win.addEventListener("pointerup", endPan);
+  let hoverClearedAt = 0;
+  root.addEventListener("pointermove", () => {
+    if (mode !== "comment" && mode !== "move") return;
+    const now = Date.now();
+    if (now - hoverClearedAt < 200) return;
+    hoverClearedAt = now;
+    broadcast({ type: "clear-hover" });
+  });
+  viewport.addEventListener("pointermove", (event) => {
+    if (!drag || event.pointerId !== drag.pointer) return;
+    dragTo(event.clientX, event.clientY);
+  });
+  const endDrag = (event: PointerEvent) => {
+    if (!drag || event.pointerId !== drag.pointer) return;
+    stopDrag();
+  };
+  viewport.addEventListener("pointerup", endDrag);
+  viewport.addEventListener("pointercancel", endDrag);
+
+  function typing(target: EventTarget | null): boolean {
+    return target instanceof win!.HTMLElement && !!target.closest("textarea, input, select, [contenteditable]");
+  }
+
+  root.addEventListener("keydown", (event) => {
+    if (typing(event.target)) return;
+    if (event.key === " " && !event.repeat) {
+      spaceHeld = true;
+      viewport.classList.add("dc-grab");
+      world.classList.add("dc-panning");
+      event.preventDefault();
+      return;
+    }
+    if (handleKey(event.key, event.metaKey || event.ctrlKey, event.shiftKey)) event.preventDefault();
+  });
+  root.addEventListener("keyup", (event) => {
+    if (event.key !== " ") return;
+    spaceHeld = false;
+    if (mode === "hand") return;
+    viewport.classList.remove("dc-grab");
+    if (!drag) world.classList.remove("dc-panning");
+  });
+
+  const closeMenuOutside = (event: PointerEvent) => {
+    const target = event.target as Node;
+    if (rowMenu && !rowMenu.node.contains(target) && !rowMenu.anchor.contains(target)) closeRowMenu();
+    if (rowMenu?.node.contains(target)) return;
+    if (menu && !menu.contains(target) && !picker.contains(target)) closeMenu();
+  };
+  doc.addEventListener("pointerdown", closeMenuOutside, true);
+  win.addEventListener("blur", closeMenu);
+  const endTweakDrag = (event: PointerEvent) => {
+    if (!tweakDragging) return;
+    tweakDragging = false;
+    const row = (doc.elementFromPoint(event.clientX, event.clientY) as HTMLElement | null)?.closest?.(".dc-tweak");
+    const over = [...tweakRows.values()].find((entry) => entry.row === row);
+    showTweak(over ? over.tweak.var : null);
+  };
+  win.addEventListener("pointerup", endTweakDrag);
+  resolvedBox.addEventListener("change", () => {
+    showResolved = resolvedBox.checked;
+    refreshComments();
+  });
+
+  const resizeObserver = new win.ResizeObserver(() => {
+    if (!userMoved) fit();
+    else positionPopover();
+  });
+  resizeObserver.observe(viewport);
+
+  setMode("move");
+  if (!doc.activeElement || doc.activeElement === doc.body) root.focus({ preventScroll: true });
+  setSide(host.clientWidth >= 900 ? "comments" : null);
+  syncReadOnlyUi();
+  renderSide();
+  applyView();
+  void tick();
+  const timer = setInterval(() => void tick(), options.pollMs ?? 1500);
+
+  function renderStatus(): void {
+    status.innerHTML = "";
+    const target = currentTarget().agent;
+    const busy =
+      target?.status === "running" ||
+      target?.status === "initializing" ||
+      (!target && (agentStatus === "running" || agentStatus === "initializing"));
+    if (busy) {
+      status.append(el("span", "dc-dot"), doc.createTextNode(t("agentWorking")));
+    }
+  }
+
+  return {
+    setTheme(colors) {
+      applyTheme(root, colors);
+    },
+    setAgentStatus(next) {
+      agentStatus = next;
+      renderStatus();
+      renderSide();
+    },
+    setAgents(agents, nextActiveLeft) {
+      liveAgents = [...agents];
+      activeLeftAgentId = nextActiveLeft;
+      renderTargetSelects();
+      renderStatus();
+      renderSide();
+    },
+    select(next) {
+      expectingNew = null;
+      void selectDesign(next);
+    },
+    expectNew(known) {
+      expectingNew = new Set(known);
+      void loadList().catch(() => {});
+    },
+    destroy() {
+      destroyed = true;
+      for (const key of [...pendingMoves.keys()]) void flush(key);
+      clearInterval(timer);
+      if (toastTimer) clearTimeout(toastTimer);
+      resizeObserver.disconnect();
+      win.removeEventListener("message", onMessage);
+      root.removeEventListener("paste", onPaste);
+      doc.removeEventListener("pointerdown", closeMenuOutside, true);
+      win.removeEventListener("blur", closeMenu);
+      win.removeEventListener("pointerup", endTweakDrag);
+      win.removeEventListener("pointermove", followPan);
+      win.removeEventListener("pointerup", endPan);
+      root.remove();
+    },
+  };
+}
