@@ -24,6 +24,7 @@ import {
   parseReplyQuestions,
   summarizeQuestionTitle,
 } from "../shared/question-parser";
+import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import {
   isNoReplyText,
   parseReportBlocks,
@@ -116,8 +117,11 @@ export class AskNotifier {
     const dedupeKey = `ask-card:${agent.id}:${card.cardId}`;
     if (!this.rememberKey(dedupeKey)) return;
 
+    const firstQuestion = card.questions[0];
     const firstTitle = summarizeQuestionTitle(
-      card.questions[0]?.title ?? card.summary ?? "有新问题等你确认",
+      firstQuestion
+        ? stripQuestionNumberPrefix(firstQuestion.title, firstQuestion.number)
+        : card.summary ?? "有新问题等你确认",
     );
     const title = agent.title?.trim() || "收件箱 · 待答";
     const body =
@@ -213,8 +217,11 @@ export class AskNotifier {
       const dedupeKey = `ask-text:${agent.id}:${digest}`;
       if (!this.rememberKey(dedupeKey)) return;
 
+      const firstParsed = parsed.questions[0];
       const firstTitle = summarizeQuestionTitle(
-        parsed.questions[0]?.title ?? parsed.replyPromptSummary ?? "有新问题等你确认",
+        firstParsed
+          ? stripQuestionNumberPrefix(firstParsed.title, firstParsed.number)
+          : parsed.replyPromptSummary ?? "有新问题等你确认",
       );
       const rawTitle = agent.title?.trim() || "收件箱 · 待答";
       const title = scheduleId
@@ -352,11 +359,12 @@ export class AskNotifier {
           : null;
       const rawQuestions = input && Array.isArray(input.questions) ? input.questions : [];
       const first = rawQuestions[0] as { question?: unknown; title?: unknown } | undefined;
-      const firstText =
+      const firstRaw =
         (typeof first?.question === "string" && first.question.trim()) ||
         (typeof first?.title === "string" && first.title.trim()) ||
         request.description?.trim() ||
         "有新的原生提问等你回复";
+      const firstText = stripQuestionNumberPrefix(firstRaw, 1);
 
       const title = agent.title?.trim() || "收件箱 · 待答";
       const body =

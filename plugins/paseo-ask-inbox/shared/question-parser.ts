@@ -1,4 +1,9 @@
 import { collectCompactionTurnIds, isCompactionUserMessage } from "./compaction";
+import {
+  formatLabeledOptionText,
+  stripOptionLetterPrefix,
+  stripQuestionNumberPrefix,
+} from "./question-prefix";
 import type {
   InboxAnswerDraft,
   ParsedOption,
@@ -263,12 +268,13 @@ export function parseReplyQuestions(source: string): ParsedReplyQuestions | null
     if (invalid || options.length < 2) continue;
 
     for (let i = 0; i < options.length; i++) {
-      const fullText = optionLines[i]!.join("\n").trim();
+      const letter = options[i]!.letter;
+      const fullText = stripOptionLetterPrefix(optionLines[i]!.join("\n").trim(), letter);
       const rec = hasRecommendedMarker(fullText);
       const split = splitOptionLabelAndDescription(fullText);
       options[i] = {
-        letter: options[i]!.letter,
-        label: split.label,
+        letter,
+        label: stripOptionLetterPrefix(split.label, letter),
         description: split.description,
         recommended: rec,
       };
@@ -297,10 +303,12 @@ export function parseReplyQuestions(source: string): ParsedReplyQuestions | null
 
     const combinedText = `${title}\n${afterLines.join("\n")}`;
     const qNumber = section.number;
+    const normalizedTitle =
+      qNumber !== null ? stripQuestionNumberPrefix(title, qNumber) : title;
     questions.push({
       id: `q-${questions.length + 1}`,
       number: qNumber,
-      title: title || replyPromptSummary || "待确认问题",
+      title: normalizedTitle || replyPromptSummary || "待确认问题",
       options,
       multiSelect: isMultiSelectCue(combinedText),
       allowCustom: true,
@@ -362,7 +370,7 @@ function formatLabeledOptionChoices(question: ParsedQuestion, letters: readonly 
     .map((letter) => {
       const matched = question.options.find((opt) => opt.letter === letter);
       const label = matched?.label.trim();
-      return label ? `${letter}. ${label}` : letter;
+      return label ? formatLabeledOptionText(letter, label) : letter;
     })
     .join(" + ");
 }
@@ -380,9 +388,9 @@ export function formatAnswerText(
       const selection = draft[question.id];
       if (!selection) continue;
 
-      const numPrefix =
-        question.number !== null ? `${question.number}. ` : multiple ? `${i + 1}. ` : "";
-      const numLabel = question.number !== null ? String(question.number) : multiple ? String(i + 1) : "";
+      const effectiveNumber = question.number !== null ? question.number : multiple ? i + 1 : null;
+      const numPrefix = effectiveNumber !== null ? `${effectiveNumber}. ` : "";
+      const numLabel = effectiveNumber !== null ? String(effectiveNumber) : "";
 
       if (selection.skipped) {
         lines.push(numLabel ? `${numLabel}：跳过` : "跳过");
@@ -423,7 +431,8 @@ export function formatAnswerText(
     const selection = draft[question.id];
     if (!selection) continue;
 
-    const prefix = question.number !== null ? String(question.number) : multiple ? String(i + 1) : "";
+    const effectiveNumber = question.number !== null ? question.number : multiple ? i + 1 : null;
+    const prefix = effectiveNumber !== null ? String(effectiveNumber) : "";
     if (selection.skipped) {
       detailLines.push(prefix ? `${prefix}：跳过` : "跳过");
       continue;

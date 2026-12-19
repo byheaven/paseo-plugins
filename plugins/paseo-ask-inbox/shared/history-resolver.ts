@@ -2,6 +2,11 @@ import { askUserAsyncInputSchema, normalizeAskUserQuestions } from "./ask-card";
 import { collectCompactionTurnIds, isCompactionUserMessage } from "./compaction";
 import { parseNativeQuestionRequest } from "./native-questions";
 import { isSystemEnvelope, parseReplyQuestions } from "./question-parser";
+import {
+  formatQuestionHeading,
+  stripOptionLetterPrefix,
+  stripQuestionNumberPrefix,
+} from "./question-prefix";
 import type {
   InboxItemKind,
   ParsedOption,
@@ -45,14 +50,14 @@ export function formatQuestionSnapshotMarkdown(
 
   for (let i = 0; i < item.questions.length; i++) {
     const q = item.questions[i]!;
-    const numPrefix =
-      q.number !== null ? `${q.number}. ` : item.questions.length > 1 ? `${i + 1}. ` : "";
-    const lines = [`**${numPrefix}${q.title}**`];
+    const displayNumber = q.number !== null ? q.number : item.questions.length > 1 ? i + 1 : null;
+    const lines = [`**${formatQuestionHeading(q.title, displayNumber)}**`];
     for (const opt of q.options) {
-      const hasRecText = /推荐|recommended/i.test(opt.label);
+      const cleanLabel = stripOptionLetterPrefix(opt.label, opt.letter);
+      const hasRecText = /推荐|recommended/i.test(cleanLabel);
       const rec = opt.recommended && !hasRecText ? "（推荐）" : "";
       const desc = opt.description ? `：${opt.description}` : "";
-      lines.push(`- **${opt.letter}.** ${opt.label}${rec}${desc}`);
+      lines.push(`- **${opt.letter}.** ${cleanLabel}${rec}${desc}`);
     }
     sections.push(lines.join("\n"));
   }
@@ -188,7 +193,7 @@ export function parseQuestionsFromHistoryMarkdown(markdown: string): {
           break;
         }
         const letter = optMatch[1]!;
-        let rest = optMatch[2]!.trim();
+        let rest = stripOptionLetterPrefix(optMatch[2]!.trim(), letter);
         let description: string | undefined;
         const descSep = rest.indexOf("：");
         if (descSep > 0) {
@@ -196,7 +201,12 @@ export function parseQuestionsFromHistoryMarkdown(markdown: string): {
           rest = rest.slice(0, descSep).trim();
         }
         const recommended = /（推荐）|\(recommended\)/i.test(rest);
-        const label = rest.replace(/\s*(?:（推荐）|\(recommended\))\s*$/i, "").trim() || rest;
+        const withoutRec =
+          rest
+            .replace(/^\s*(?:（推荐）|\(recommended\))\s*/i, "")
+            .replace(/\s*(?:（推荐）|\(recommended\))\s*$/i, "")
+            .trim() || rest;
+        const label = stripOptionLetterPrefix(withoutRec, letter);
         options.push({
           letter,
           label,
@@ -206,12 +216,14 @@ export function parseQuestionsFromHistoryMarkdown(markdown: string): {
       }
       if (allOptionsValid && options.length > 0) {
         const num = headerMatch[1] ? Number(headerMatch[1]) : questions.length + 1;
+        const resolvedNum = Number.isFinite(num) && num > 0 ? num : questions.length + 1;
+        const cleanTitle = stripQuestionNumberPrefix(headerMatch[2]!.trim(), resolvedNum);
         questions.push({
           id: `q-${questions.length + 1}`,
-          number: Number.isFinite(num) && num > 0 ? num : questions.length + 1,
-          title: headerMatch[2]!.trim(),
+          number: resolvedNum,
+          title: cleanTitle,
           options,
-          multiSelect: /(?:可多选|多选)/i.test(headerMatch[2]!),
+          multiSelect: /(?:可多选|多选)/i.test(cleanTitle),
           allowCustom: true,
         });
         continue;

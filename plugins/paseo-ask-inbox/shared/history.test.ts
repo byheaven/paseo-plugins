@@ -6,6 +6,7 @@ import {
   inferHistoryAnswersFromResponseText,
   isValidHistoryAction,
   mergeHostHistoryEntries,
+  normalizeHistoryLedgerRecord,
 } from "./history";
 import {
   formatQuestionSnapshotMarkdown,
@@ -387,4 +388,90 @@ test("history finds the marked question before a later unmarked recommendation l
   ], { kind: "text-question", replyAtIso: null, handledAtMs: Date.parse("2026-01-02T00:03:00Z") });
   expect(result?.askedText).toBe(prompt);
   expect(result?.userReplyText).toBe("1A");
+});
+
+test("history snapshot formatting, markdown recovery, and ledger normalization deduplicate legacy prefixes", () => {
+  const legacyQuestions: ParsedQuestion[] = [
+    {
+      id: "q-1",
+      number: 1,
+      title: "1. 确认处理方案",
+      multiSelect: false,
+      allowCustom: true,
+      options: [
+        { letter: "A", label: "A. 全链路根修", recommended: true },
+        { letter: "B", label: "B. B. 继续用现有方案", recommended: false },
+      ],
+    },
+    {
+      id: "q-2",
+      number: 2,
+      title: "1.0 模式要不要开启？",
+      multiSelect: false,
+      allowCustom: true,
+      options: [
+        { letter: "A", label: "A/B test", recommended: false },
+        { letter: "B", label: "AI 助手", recommended: false },
+      ],
+    },
+  ];
+
+  const snapshot = formatQuestionSnapshotMarkdown({
+    questions: legacyQuestions,
+    precedingContext: "",
+  });
+  expect(snapshot).toContain("**1. 确认处理方案**");
+  expect(snapshot).not.toContain("1. 1.");
+  expect(snapshot).toContain("- **A.** 全链路根修（推荐）");
+  expect(snapshot).toContain("- **B.** 继续用现有方案");
+  expect(snapshot).not.toContain("**B.** B.");
+  expect(snapshot).toContain("**2. 1.0 模式要不要开启？**");
+  expect(snapshot).toContain("- **A.** A/B test");
+
+  const recoveredFromDirtyMarkdown = parseQuestionsFromHistoryMarkdown(
+    "**1. 1. 确认处理方案**\n- **A.** A. 全链路根修（推荐）：彻底去重\n- **B.** B. 继续用现有方案",
+  );
+  expect(recoveredFromDirtyMarkdown?.questions[0]?.title).toBe("确认处理方案");
+  expect(recoveredFromDirtyMarkdown?.questions[0]?.options).toEqual([
+    { letter: "A", label: "全链路根修", description: "彻底去重", recommended: true },
+    { letter: "B", label: "继续用现有方案", recommended: false },
+  ]);
+
+  const normalizedRecord = normalizeHistoryLedgerRecord({
+    id: "agent-1:card-legacy:answered",
+    agentId: "agent-1",
+    workspaceId: "ws-1",
+    provider: "claude",
+    kind: "structured-question",
+    action: "answered",
+    handledAtMs: 1_700_000_000_000,
+    replyAtIso: "2026-12-19T00:00:00.000Z",
+    title: "旧记录",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    summary: "1. 确认处理方案",
+    responsePreview: "B. B. 继续用现有方案",
+    responseText: "B. B. 继续用现有方案",
+    contextText: "",
+    askedPromptText: "",
+    questions: legacyQuestions,
+    isBot: false,
+    scheduleId: null,
+  });
+  expect(normalizedRecord.summary).toBe("确认处理方案");
+  expect(normalizedRecord.responsePreview).toBe("B. 继续用现有方案");
+  expect(normalizedRecord.responseText).toBe("B. B. 继续用现有方案");
+  expect(normalizedRecord.questions?.[0]?.title).toBe("确认处理方案");
+  expect(normalizedRecord.questions?.[0]?.options.map((o) => o.label)).toEqual([
+    "全链路根修",
+    "继续用现有方案",
+  ]);
+  expect(normalizedRecord.questions?.[1]?.title).toBe("1.0 模式要不要开启？");
+  expect(normalizedRecord.questions?.[1]?.options.map((o) => o.label)).toEqual([
+    "A/B test",
+    "AI 助手",
+  ]);
+
+  const inferred = inferHistoryAnswersFromResponseText([legacyQuestions[0]!], "继续用现有方案");
+  expect(inferred["q-1"]).toEqual({ letters: ["B"], customText: "" });
 });

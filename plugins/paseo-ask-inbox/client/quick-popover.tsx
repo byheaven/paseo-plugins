@@ -3,6 +3,7 @@ import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
+import { formatQuestionHeading, stripOptionLetterPrefix } from "../shared/question-prefix";
 import { parseDailyBoard } from "../shared/daily-board";
 import {
   ASK_INBOX_SCREEN_ID,
@@ -729,8 +730,7 @@ function QuickPreviewItem({
 
               <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
                 <Text style={{ flex: 1, color: colors.foreground, fontSize: type.content, fontWeight: "600", lineHeight: type.lineHeight(type.content, 1.45)}}>
-                  {question.number !== null ? `${question.number}. ` : ""}
-                  {question.title}
+                  {formatQuestionHeading(question.title, question.number)}
                 </Text>
                 {deck.currentSkipped ? (
                   <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600", marginTop: 4 }}>
@@ -773,18 +773,23 @@ function QuickPreviewItem({
                           {option.letter}
                         </Text>
                         <View style={{ flex: 1, gap: 2 }}>
-                          <Text
-                            numberOfLines={2}
-                            style={{
-                              color: colors.foreground,
-                              fontSize: type.base,
-                              lineHeight: type.lineHeight(type.base, 1.45),
-                              fontWeight: selected ? "600" : "500",
-                            }}
-                          >
-                            {option.label}
-                            {option.recommended ? "（推荐）" : ""}
-                          </Text>
+                          {(() => {
+                            const cleanLabel = stripOptionLetterPrefix(option.label, option.letter);
+                            return (
+                              <Text
+                                numberOfLines={2}
+                                style={{
+                                  color: colors.foreground,
+                                  fontSize: type.base,
+                                  lineHeight: type.lineHeight(type.base, 1.45),
+                                  fontWeight: selected ? "600" : "500",
+                                }}
+                              >
+                                {cleanLabel}
+                                {option.recommended && !/推荐|recommended/i.test(cleanLabel) ? "（推荐）" : ""}
+                              </Text>
+                            );
+                          })()}
                           {option.description ? (
                             <Text
                               numberOfLines={2}

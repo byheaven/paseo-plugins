@@ -1,4 +1,5 @@
 import { fingerprintString } from "./question-parser";
+import { stripOptionLetterPrefix, stripQuestionNumberPrefix } from "./question-prefix";
 import type {
   NativeQuestionInboxItem,
   ParsedOption,
@@ -44,7 +45,69 @@ function hasRecommendedText(text: string): boolean {
   return /(?:推荐|recommended)/i.test(text);
 }
 
-export function parseNativeQuestionRequest(
+function findRawNativeQuestionEntry(
+  rawInput: unknown,
+  questionId: string,
+  index: number,
+): RawNativeQuestion | null {
+  const input = asRecord(rawInput);
+  const rawList = input && Array.isArray(input.questions) ? input.questions : [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const candidate = asRecord(rawList[i]) as RawNativeQuestion | null;
+    if (!candidate) continue;
+    const candidateId = asString(candidate.id) || String(i);
+    if (candidateId === questionId) {
+      return candidate;
+    }
+  }
+  if (index >= 0 && index < rawList.length) {
+    return asRecord(rawList[index]) as RawNativeQuestion | null;
+  }
+  return null;
+}
+
+/**
+ * Resolves the original unmodified question text from a native permission request payload so
+ * upstream protocol keys (e.g. Claude Code `AskUserQuestion` `answers[rawQuestion]`) stay intact
+ * even after display-time prefix stripping.
+ */
+export function findRawNativeQuestionTitle(
+  rawInput: unknown,
+  questionId: string,
+  index: number,
+): string | null {
+  const matched = findRawNativeQuestionEntry(rawInput, questionId, index);
+  if (!matched) return null;
+  return asString(matched.question) || asString(matched.title) || asString(matched.header) || null;
+}
+
+/**
+ * Extracts raw unmodified option labels keyed by assigned option letter (`A–H`) from a native
+ * permission request payload, matching `parseNativeQuestionRequest` slot assignment exactly.
+ */
+export function extractRawNativeOptionLabelsByLetter(
+  rawInput: unknown,
+  questionId: string,
+  questionIndex: number,
+): Map<string, string> {
+  const matched = findRawNativeQuestionEntry(rawInput, questionId, questionIndex);
+  const byLetter = new Map<string, string>();
+  if (!matched || !Array.isArray(matched.options)) return byLetter;
+  for (let j = 0; j < matched.options.length && j < 8; j += 1) {
+    const entry = matched.options[j];
+    const letter = String.fromCharCode(65 + j);
+    if (typeof entry === "string" && entry.trim()) {
+      byLetter.set(letter, entry.trim());
+    } else {
+      const optObj = asRecord(entry) as RawNativeOption | null;
+      const rawLabel = optObj ? asString(optObj.label) : "";
+      if (rawLabel) byLetter.set(letter, rawLabel);
+    }
+  }
+  return byLetter;
+}
+
+function parseRawNativeQuestionRequest(
   request: NativePermissionRequestLike,
 ): ParsedQuestion[] {
   const input = asRecord(request.input);
@@ -112,6 +175,28 @@ export function parseNativeQuestionRequest(
   return questions;
 }
 
+function normalizeNativeQuestionsForDisplay(
+  rawQuestions: readonly ParsedQuestion[],
+): ParsedQuestion[] {
+  return rawQuestions.map((q, qIndex) => {
+    const questionNumber = q.number ?? qIndex + 1;
+    return {
+      ...q,
+      title: stripQuestionNumberPrefix(q.title, questionNumber),
+      options: q.options.map((opt) => ({
+        ...opt,
+        label: stripOptionLetterPrefix(opt.label, opt.letter),
+      })),
+    };
+  });
+}
+
+export function parseNativeQuestionRequest(
+  request: NativePermissionRequestLike,
+): ParsedQuestion[] {
+  return normalizeNativeQuestionsForDisplay(parseRawNativeQuestionRequest(request));
+}
+
 export function buildNativeQuestionItem(params: {
   serverId: string;
   hostLabel: string;
@@ -127,10 +212,12 @@ export function buildNativeQuestionItem(params: {
   request: NativePermissionRequestLike;
 }): NativeQuestionInboxItem | null {
   if (params.request.kind !== "question") return null;
-  const questions = parseNativeQuestionRequest(params.request);
+  const rawQuestions = parseRawNativeQuestionRequest(params.request);
+  const questions = normalizeNativeQuestionsForDisplay(rawQuestions);
   const rawInput = asRecord(params.request.input) ?? {};
+  // Keep fingerprint anchored to pre-normalization questions so persisted drafts survive upgrades.
   const fingerprint = `native:${params.serverId}:${params.agentId}:${params.request.id}:${fingerprintString(
-    JSON.stringify(questions),
+    JSON.stringify(rawQuestions),
   )}`;
 
   return {

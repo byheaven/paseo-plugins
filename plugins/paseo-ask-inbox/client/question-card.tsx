@@ -11,6 +11,7 @@ import { Pressable, Text, View } from "react-native";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { extractFileLinks } from "../shared/file-links";
 import { formatAnswerText } from "../shared/question-parser";
+import { formatQuestionHeading, stripOptionLetterPrefix } from "../shared/question-prefix";
 import type {
   InboxAnswerDraft,
   LinkedFileRef,
@@ -171,9 +172,16 @@ function InboxQuestion({
         return;
       }
       markInboxItemAnswered(item.fingerprint);
-      const chosenHint = item.kind === "native-question" && letter
-        ? item.questions[0]?.options.find((option) => option.letter === letter)?.label ?? letter
-        : letter;
+      const matchedNativeOpt =
+        item.kind === "native-question" && letter
+          ? item.questions[0]?.options.find((option) => option.letter === letter)
+          : undefined;
+      const chosenHint =
+        item.kind === "native-question" && letter
+          ? matchedNativeOpt
+            ? stripOptionLetterPrefix(matchedNativeOpt.label, matchedNativeOpt.letter)
+            : letter
+          : letter;
       toast.show(
         chosenHint
           ? `已发送 ${chosenHint} 给 ${item.agentTitle}`
@@ -232,12 +240,12 @@ function InboxQuestion({
 
   const renderQuestionBody = (question: ParsedQuestion, qIndex: number) => {
     const selection = answerFor(draft, question);
-    const headingPrefix =
+    const displayNumber =
       question.number !== null
-        ? `${question.number}. `
+        ? question.number
         : item.questions.length > 1
-          ? `${qIndex + 1}. `
-          : "";
+          ? qIndex + 1
+          : null;
     const hasSelectedLetters = selection.letters.length > 0;
 
     return (
@@ -252,8 +260,7 @@ function InboxQuestion({
               flex: 1,
             }}
           >
-            {headingPrefix}
-            {question.title}
+            {formatQuestionHeading(question.title, displayNumber)}
           </Text>
           {isSkipped(question, draft) ? (
             <View
@@ -405,7 +412,7 @@ function InboxQuestion({
                           flexShrink: 1,
                         }}
                       >
-                        {option.label}
+                        {stripOptionLetterPrefix(option.label, option.letter)}
                       </Text>
                       {option.recommended ? (
                         <View

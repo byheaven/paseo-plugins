@@ -7,11 +7,14 @@ import {
   PENDING_CARDS_METADATA_KEY,
   PENDING_CARDS_SYNC_METADATA_KEY,
   STRUCTURED_CARD_TURNS_METADATA_KEY,
+  askUserAsyncOptionInputSchema,
+  askUserAsyncQuestionInputSchema,
   cardMatchesReplyTurn,
   formatCardAnchorLabel,
   formatCardAnswerWithAnchor,
   isPendingCardVisible,
   isReplyOwnedByStructuredCard,
+  normalizeAskUserQuestions,
   parseDismissedCardsMetadata,
   parsePendingCardsMetadata,
   selectFooterActiveCard,
@@ -208,4 +211,133 @@ test("normalizes legacy origin.turnId and tracks structured card turns across di
     isReplyOwnedByStructuredCard(metaAfterArchive, "turn-other", Date.parse("2026-12-19T05:00:10.000Z")),
     false,
   );
+});
+
+test("normalizeAskUserQuestions strips duplicate option letters and question numbers without harming normal copy", () => {
+  const normalized = normalizeAskUserQuestions([
+    {
+      title: "1. 1. 选哪条修复路线？",
+      options: [
+        { label: "A. A. 全链路根修（推荐）" },
+        { label: "B. 继续用现有方案" },
+        { label: "ｃ、全角小写标号" },
+        { label: "**D.** 粗体包裹标号" },
+        { label: "（E）全角括号标号" },
+        { label: "F：全角冒号标号" },
+      ],
+    },
+    {
+      title: "Q2：多选需要覆盖哪些场景？",
+      multiSelect: true,
+      options: [
+        { label: "（推荐）A. 前置推荐后接标号" },
+        { label: "B.（推荐）标号后接推荐" },
+        { label: "**C. 整段粗体选项**" },
+      ],
+    },
+    {
+      title: "３. 全角数字加半角句点",
+      options: [
+        { label: "A/B test" },
+        { label: "B-tree 索引" },
+        { label: "C++ 运行时" },
+        { label: "D 方案" },
+        { label: "E." },
+        { label: "**F.**" },
+      ],
+    },
+    {
+      title: "1.0 模式要不要默认开启？",
+      options: [
+        { label: "AI 助手" },
+        { label: "A-B 切换" },
+        { label: "C:\\Data\\demo" },
+      ],
+    },
+  ]);
+
+  assert.equal(normalized[0]?.title, "选哪条修复路线？");
+  assert.deepEqual(
+    normalized[0]?.options.map((opt) => [opt.letter, opt.label, opt.recommended]),
+    [
+      ["A", "全链路根修", true],
+      ["B", "继续用现有方案", false],
+      ["C", "全角小写标号", false],
+      ["D", "粗体包裹标号", false],
+      ["E", "全角括号标号", false],
+      ["F", "全角冒号标号", false],
+    ],
+  );
+
+  assert.equal(normalized[1]?.title, "多选需要覆盖哪些场景？");
+  assert.deepEqual(
+    normalized[1]?.options.map((opt) => [opt.letter, opt.label, opt.recommended]),
+    [
+      ["A", "前置推荐后接标号", true],
+      ["B", "标号后接推荐", true],
+      ["C", "**整段粗体选项**", false],
+    ],
+  );
+
+  assert.equal(normalized[2]?.title, "全角数字加半角句点");
+  assert.deepEqual(
+    normalized[2]?.options.map((opt) => opt.label),
+    ["A/B test", "B-tree 索引", "C++ 运行时", "D 方案", "E.", "**F.**"],
+  );
+
+  assert.equal(normalized[3]?.title, "1.0 模式要不要默认开启？");
+  assert.deepEqual(
+    normalized[3]?.options.map((opt) => opt.label),
+    ["AI 助手", "A-B 切换", "C:\\Data\\demo"],
+  );
+
+  const antiTitles = normalizeAskUserQuestions([
+    { title: "1.5x 倍速默认开启吗？" },
+    { title: "2026 年是否升级？" },
+    { title: "100% 覆盖率是否必须？" },
+    { title: "Q4 目标怎么定？" },
+    { title: "5." },
+  ]);
+  assert.deepEqual(
+    antiTitles.map((q) => q.title),
+    ["1.5x 倍速默认开启吗？", "2026 年是否升级？", "100% 覆盖率是否必须？", "Q4 目标怎么定？", "5."],
+  );
+});
+
+test("formatCardAnchorLabel preserves version numbers and decimals while stripping matching question prefixes", () => {
+  const versionCard = makeCard({
+    cardId: "c-ver",
+    createdAt: "2026-12-19T05:00:00.000Z",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "1.0 模式要不要默认开启？",
+        options: [],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+  });
+  const decimalCard = makeCard({
+    cardId: "c-dec",
+    createdAt: "2026-12-19T05:01:00.000Z",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "1.5x 倍速播放",
+        options: [],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+  });
+  assert.equal(formatCardAnchorLabel(versionCard), "1.0 模式要不要默认开启？");
+  assert.equal(formatCardAnchorLabel(decimalCard), "1.5x 倍速播放");
+});
+
+test("askUserAsync input schemas remind callers not to duplicate letter or number prefixes", () => {
+  assert.match(askUserAsyncOptionInputSchema.shape.label.description ?? "", /A\./);
+  assert.match(askUserAsyncQuestionInputSchema.shape.title.description ?? "", /1\./);
 });

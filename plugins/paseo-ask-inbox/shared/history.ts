@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { estimateUtf8Bytes } from "./drafts";
+import {
+  dedupeAnswerDisplayPrefixes,
+  stripOptionLetterPrefix,
+  stripQuestionNumberPrefix,
+} from "./question-prefix";
 import { CALENDAR_TIME_BUCKETS, resolveCalendarTimeBucket } from "./time-buckets";
 import {
   HISTORY_WINDOW_MS,
@@ -214,7 +219,10 @@ function parseAnswerSegmentForQuestion(
       }
       const normPiece = normalizeTextForCompare(piece);
       const exactLabelMatch = question.options.find(
-        (opt) => normalizeTextForCompare(opt.label) === normPiece,
+        (opt) =>
+          normalizeTextForCompare(opt.label) === normPiece ||
+          normalizeTextForCompare(stripOptionLetterPrefix(opt.label, opt.letter)) ===
+            normalizeTextForCompare(stripOptionLetterPrefix(piece, opt.letter)),
       );
       if (exactLabelMatch) {
         addLetter(exactLabelMatch.letter);
@@ -246,7 +254,10 @@ function parseAnswerSegmentForQuestion(
       for (const token of candidateLabelsRaw.split(/\s*,\s*/)) {
         const normTok = normalizeTextForCompare(token);
         const found = question.options.find(
-          (opt) => normalizeTextForCompare(opt.label) === normTok,
+          (opt) =>
+            normalizeTextForCompare(opt.label) === normTok ||
+            normalizeTextForCompare(stripOptionLetterPrefix(opt.label, opt.letter)) ===
+              normalizeTextForCompare(stripOptionLetterPrefix(token, opt.letter)),
         );
         if (found && !matchedFromList.includes(found.letter)) {
           matchedFromList.push(found.letter);
@@ -410,26 +421,45 @@ function clampNonEmpty(value: string, maxLen: number, fallback: string): string 
  */
 export function normalizeHistoryLedgerRecord(record: HistoryLedgerRecord): HistoryLedgerRecord {
   const normalizedQuestions = Array.isArray(record.questions)
-    ? record.questions.slice(0, 16).map((q, idx) => ({
-        id: clampNonEmpty(q.id, 64, `q-${idx + 1}`),
-        number:
+    ? record.questions.slice(0, 16).map((q, idx) => {
+        const number =
           typeof q.number === "number" && Number.isInteger(q.number) && q.number > 0
             ? q.number
-            : null,
-        title: clampNonEmpty(q.title, 800, `问题 ${idx + 1}`),
-        options: Array.isArray(q.options)
-          ? q.options.slice(0, 16).map((opt, optIdx) => ({
-              letter: clampNonEmpty(opt.letter, 8, String.fromCharCode(65 + (optIdx % 26))),
-              label: clampNonEmpty(opt.label, 320, `选项 ${optIdx + 1}`),
-              ...(typeof opt.description === "string"
-                ? { description: clampText(opt.description, 1_200) }
-                : {}),
-              recommended: Boolean(opt.recommended),
-            }))
-          : [],
-        multiSelect: Boolean(q.multiSelect),
-        allowCustom: Boolean(q.allowCustom),
-      }))
+            : null;
+        const displayNumber = number ?? (record.questions!.length > 1 ? idx + 1 : null);
+        return {
+          id: clampNonEmpty(q.id, 64, `q-${idx + 1}`),
+          number,
+          title: clampNonEmpty(
+            stripQuestionNumberPrefix(q.title, displayNumber),
+            800,
+            `问题 ${idx + 1}`,
+          ),
+          options: Array.isArray(q.options)
+            ? q.options.slice(0, 16).map((opt, optIdx) => {
+                const letter = clampNonEmpty(
+                  opt.letter,
+                  8,
+                  String.fromCharCode(65 + (optIdx % 26)),
+                );
+                return {
+                  letter,
+                  label: clampNonEmpty(
+                    stripOptionLetterPrefix(opt.label, letter),
+                    320,
+                    `选项 ${optIdx + 1}`,
+                  ),
+                  ...(typeof opt.description === "string"
+                    ? { description: clampText(opt.description, 1_200) }
+                    : {}),
+                  recommended: Boolean(opt.recommended),
+                };
+              })
+            : [],
+          multiSelect: Boolean(q.multiSelect),
+          allowCustom: Boolean(q.allowCustom),
+        };
+      })
     : undefined;
 
   let normalizedAnswers: Record<string, HistoryQuestionAnswer> | undefined;
@@ -476,8 +506,16 @@ export function normalizeHistoryLedgerRecord(record: HistoryLedgerRecord): Histo
     title: clampText(record.title ?? "", 160),
     projectKey: clampText(record.projectKey ?? "", 64),
     projectLabel: clampText(record.projectLabel ?? "", 64),
-    summary: clampText(record.summary ?? "", 240),
-    responsePreview: clampText(record.responsePreview ?? "", 400),
+    summary: clampText(
+      normalizedQuestions?.[0]
+        ? stripQuestionNumberPrefix(record.summary ?? "", normalizedQuestions[0].number ?? 1)
+        : (record.summary ?? ""),
+      240,
+    ),
+    responsePreview: clampText(
+      dedupeAnswerDisplayPrefixes(record.responsePreview ?? ""),
+      400,
+    ),
     responseText: clampText(record.responseText ?? "", 16_000),
     contextText: clampText(record.contextText ?? "", 8_000),
     askedPromptText: clampText(record.askedPromptText ?? "", 16_000),

@@ -2530,3 +2530,257 @@ test("card history preserves paseo-bots workspace name and keeps long custom bot
   const norm2 = normalizeHistoryLedgerRecord(recorded[2]!);
   assert.notEqual(norm1.projectKey, norm2.projectKey);
 });
+
+test("recordResolvedPermissionHistory matches raw-title-keyed native answers even after question prefix normalization", async () => {
+  const agent: StubAgent = {
+    id: "agent-native-prefix",
+    workspaceId: "ws-1",
+    title: "Native prefix test",
+    cwd: "/repo/test",
+    provider: "claude",
+    status: "idle",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+  const recorded: HistoryLedgerRecord[] = [];
+  const { paseo } = createHarness([agent]);
+  const rawInput = {
+    questions: [
+      {
+        question: "1. 选择部署方式？",
+        options: [
+          { label: "A. 灰度发布" },
+          { label: "B. 直接全量" },
+        ],
+      },
+    ],
+  };
+
+  const record = await recordResolvedPermissionHistory(
+    {
+      agent: agent as never,
+      requestId: "perm-prefix-1",
+      resolution: {
+        behavior: "allow",
+        updatedInput: {
+          ...rawInput,
+          answers: {
+            "1. 选择部署方式？": "B. 直接全量",
+          },
+        },
+      } as never,
+      rawRequest: {
+        id: "perm-prefix-1",
+        kind: "question",
+        name: "AskUserQuestion",
+        title: "Question",
+        input: rawInput,
+      } as never,
+    },
+    paseo as never,
+    { onHistoryRecorded: (r) => recorded.push(r) },
+  );
+
+  assert.ok(record);
+  assert.equal(record.questions?.[0]?.title, "选择部署方式？");
+  assert.equal(record.questions?.[0]?.options[1]?.label, "直接全量");
+  assert.deepEqual(record.answers?.["0"], { letters: ["B"], customText: "" });
+  assert.equal(record.responseText, "B. 直接全量");
+});
+
+test("recordResolvedPermissionHistory distinguishes colliding native option labels and colliding normalized question titles", async () => {
+  const agent: StubAgent = {
+    id: "agent-native-collide",
+    workspaceId: "ws-1",
+    title: "Native collision test",
+    cwd: "/repo/test",
+    provider: "claude",
+    status: "idle",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+  const { paseo } = createHarness([agent]);
+
+  // Case 1: two options normalize to the same label ("允许"), user picks B ("B. 允许").
+  const dupOptionInput = {
+    questions: [
+      {
+        question: "1. 是否允许？",
+        options: [
+          { label: "A. 允许", description: "仅此一次" },
+          { label: "B. 允许", description: "以后全部" },
+        ],
+      },
+    ],
+  };
+  const dupOptRecord = await recordResolvedPermissionHistory(
+    {
+      agent: agent as never,
+      requestId: "perm-dup-opt",
+      resolution: {
+        behavior: "allow",
+        updatedInput: {
+          ...dupOptionInput,
+          answers: { "1. 是否允许？": "B. 允许" },
+        },
+      } as never,
+      rawRequest: {
+        id: "perm-dup-opt",
+        kind: "question",
+        name: "AskUserQuestion",
+        title: "Question",
+        input: dupOptionInput,
+      } as never,
+    },
+    paseo as never,
+  );
+  assert.deepEqual(dupOptRecord?.answers?.["0"], { letters: ["B"], customText: "" });
+
+  // Case 1b: multi-select colliding native options ("A. 允许, B. 允许") records both letters.
+  const multiDupInput = {
+    questions: [
+      {
+        question: "1. 可多选允许范围？",
+        multiSelect: true,
+        options: [
+          { label: "A. 允许", description: "仅此一次" },
+          { label: "B. 允许", description: "以后全部" },
+        ],
+      },
+    ],
+  };
+  const multiDupRecord = await recordResolvedPermissionHistory(
+    {
+      agent: agent as never,
+      requestId: "perm-dup-opt-multi",
+      resolution: {
+        behavior: "allow",
+        updatedInput: {
+          ...multiDupInput,
+          answers: { "1. 可多选允许范围？": "A. 允许, B. 允许" },
+        },
+      } as never,
+      rawRequest: {
+        id: "perm-dup-opt-multi",
+        kind: "question",
+        name: "AskUserQuestion",
+        title: "Question",
+        input: multiDupInput,
+      } as never,
+    },
+    paseo as never,
+  );
+  assert.deepEqual(multiDupRecord?.answers?.["0"], { letters: ["A", "B"], customText: "" });
+
+  // Case 2: two questions normalize to the same title ("1. 要部署吗？" vs "要部署吗？").
+  const dupTitleInput = {
+    questions: [
+      {
+        question: "1. 要部署吗？",
+        options: [{ label: "A" }, { label: "B" }],
+      },
+      {
+        question: "要部署吗？",
+        options: [{ label: "A" }, { label: "B" }],
+      },
+    ],
+  };
+  const dupTitleRecord = await recordResolvedPermissionHistory(
+    {
+      agent: agent as never,
+      requestId: "perm-dup-title",
+      resolution: {
+        behavior: "allow",
+        updatedInput: {
+          ...dupTitleInput,
+          answers: {
+            "1. 要部署吗？": "B",
+            "要部署吗？": "A",
+          },
+        },
+      } as never,
+      rawRequest: {
+        id: "perm-dup-title",
+        kind: "question",
+        name: "AskUserQuestion",
+        title: "Question",
+        input: dupTitleInput,
+      } as never,
+    },
+    paseo as never,
+  );
+  assert.deepEqual(dupTitleRecord?.answers?.["0"], { letters: ["B"], customText: "" });
+  assert.deepEqual(dupTitleRecord?.answers?.["1"], { letters: ["A"], customText: "" });
+});
+
+test("actOnAskCard allows retrying a failed legacy B. B. submission with the deduplicated B. answer while rejecting different choices", async () => {
+  const legacyCard = {
+    cardId: "card-legacy-retry",
+    createdAt: "2026-12-19T00:00:00.000Z",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "1. 选择发布方式",
+        multiSelect: false,
+        allowCustom: true,
+        options: [
+          { letter: "A", label: "A. 灰度发布", recommended: false },
+          { letter: "B", label: "B. 直接全量", recommended: true },
+        ],
+      },
+    ],
+    status: "pending",
+    submission: "B. B. 直接全量",
+    submissionDisplayText: "B. B. 直接全量",
+    submissionAnswers: { "q-1": { letters: ["B"], customText: "" } },
+  };
+  const agent: StubAgent = {
+    id: "agent-legacy-retry",
+    workspaceId: "ws-1",
+    title: "Legacy retry",
+    cwd: "/repo/test",
+    provider: "claude",
+    status: "idle",
+    archivedAt: null,
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: [legacyCard],
+    },
+    entries: [],
+  };
+  const { paseo, sentMessages } = createHarness([agent]);
+
+  // A genuinely different answer must still be rejected.
+  await assert.rejects(
+    () =>
+      actOnAskCard(
+        {
+          action: "answer",
+          agentId: agent.id,
+          cardId: "card-legacy-retry",
+          answerText: "A. 灰度发布",
+          answers: { "q-1": { letters: ["A"], customText: "" } },
+        },
+        paseo as never,
+      ),
+    /已有另一份回复等待确认/,
+  );
+  assert.equal(sentMessages.length, 0);
+
+  // Retrying the same choice with the deduplicated label succeeds and sends the clean text.
+  const res = await actOnAskCard(
+    {
+      action: "answer",
+      agentId: agent.id,
+      cardId: "card-legacy-retry",
+      answerText: "B. 直接全量",
+      answers: { "q-1": { letters: ["B"], customText: "" } },
+    },
+    paseo as never,
+  );
+  assert.equal(res.status, "answered");
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0]?.text, "B. 直接全量");
+});

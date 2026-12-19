@@ -67,6 +67,11 @@ import {
   summarizeQuestionTitle,
 } from "../shared/question-parser";
 import {
+  dedupeAnswerDisplayPrefixes,
+  stripOptionLetterPrefix,
+  stripQuestionNumberPrefix,
+} from "../shared/question-prefix";
+import {
   extractLatestAssistantReply,
   isNoReplyText,
   parseReportBlocks,
@@ -1534,7 +1539,14 @@ function buildHistoryRecords(params: {
         ? params.item.description || params.item.inputPreview || params.item.requestTitle
         : params.item.kind === "error"
           ? params.item.errorMessage
-          : summarizeQuestionTitle(params.item.questions[0]?.title ?? "已回复"),
+          : summarizeQuestionTitle(
+              params.item.questions[0]
+                ? stripQuestionNumberPrefix(
+                    params.item.questions[0].title,
+                    params.item.questions[0].number,
+                  )
+                : "已回复",
+            ),
     180,
   );
 
@@ -1664,7 +1676,19 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
       .map((q) => historyQuestionSchema.safeParse(q))
       .filter((r) => r.success)
       .map((r) => r.data);
-    if (parsedQuestions.length > 0) questions = parsedQuestions;
+    if (parsedQuestions.length > 0) {
+      questions = parsedQuestions.map((q, idx) => {
+        const displayNumber = q.number ?? (parsedQuestions.length > 1 ? idx + 1 : null);
+        return {
+          ...q,
+          title: stripQuestionNumberPrefix(q.title, displayNumber),
+          options: q.options.map((opt) => ({
+            ...opt,
+            label: stripOptionLetterPrefix(opt.label, opt.letter),
+          })),
+        };
+      });
+    }
   }
 
   let answers: InboxHistoryMetadataRecord["answers"];
@@ -1685,8 +1709,15 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
     title: typeof obj.title === "string" ? obj.title : "",
     projectKey: typeof obj.projectKey === "string" ? obj.projectKey : "other",
     projectLabel: typeof obj.projectLabel === "string" ? obj.projectLabel : "其他",
-    summary: typeof obj.summary === "string" ? obj.summary : "",
-    ...(typeof obj.responsePreview === "string" ? { responsePreview: obj.responsePreview } : {}),
+    summary:
+      typeof obj.summary === "string"
+        ? questions?.[0]
+          ? stripQuestionNumberPrefix(obj.summary, questions[0].number ?? 1)
+          : obj.summary
+        : "",
+    ...(typeof obj.responsePreview === "string"
+      ? { responsePreview: dedupeAnswerDisplayPrefixes(obj.responsePreview) }
+      : {}),
     ...(typeof obj.responseText === "string" ? { responseText: obj.responseText } : {}),
     ...(typeof obj.contextText === "string" ? { contextText: obj.contextText } : {}),
     ...(typeof obj.askedPromptText === "string" ? { askedPromptText: obj.askedPromptText } : {}),

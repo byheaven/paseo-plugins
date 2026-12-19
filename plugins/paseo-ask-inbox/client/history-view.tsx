@@ -19,6 +19,12 @@ import {
   isQuestionHistoryKind,
 } from "../shared/history";
 import { parseQuestionsFromHistoryMarkdown } from "../shared/history-resolver";
+import {
+  dedupeAnswerDisplayPrefixes,
+  formatQuestionHeading,
+  stripOptionLetterPrefix,
+  stripQuestionNumberPrefix,
+} from "../shared/question-prefix";
 import { formatContextualTimestamp } from "../shared/time-buckets";
 import type {
   HistoryGroupMode,
@@ -424,9 +430,12 @@ export function HistoryView({
   const renderRow = (entry: InboxHistoryEntry) => {
     const selected = activeEntry?.id === entry.id;
     const questionCount = entry.questions?.length ?? 0;
-    const previewLine = entry.responsePreview
-      ? `回复：${entry.responsePreview}`
+    const displaySummary = entry.questions?.[0]
+      ? stripQuestionNumberPrefix(entry.summary, entry.questions[0].number ?? 1)
       : entry.summary;
+    const previewLine = entry.responsePreview
+      ? `回复：${dedupeAnswerDisplayPrefixes(entry.responsePreview)}`
+      : displaySummary;
 
     return (
       <Pressable
@@ -699,8 +708,7 @@ export function HistoryView({
                     fontWeight: "600",
                   }}
                 >
-                  {numLabel !== null ? `${numLabel}. ` : ""}
-                  {question.title}
+                  {formatQuestionHeading(question.title, numLabel)}
                 </Text>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 5, marginTop: 2 }}>
                   {question.multiSelect ? (
@@ -806,7 +814,7 @@ export function HistoryView({
                                 fontWeight: isChosen ? "600" : "500",
                               }}
                             >
-                              {opt.label}
+                              {stripOptionLetterPrefix(opt.label, opt.letter)}
                             </Text>
                             {isChosen ? (
                               <View
@@ -1208,7 +1216,7 @@ export function HistoryView({
                   selectable
                   style={{ color: colors.foreground, fontSize: type.content, lineHeight: type.lineHeight(type.content, 1.45)}}
                 >
-                  {displayedResponse}
+                  {dedupeAnswerDisplayPrefixes(displayedResponse)}
                 </Text>
               </View>
             ) : null}

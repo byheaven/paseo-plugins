@@ -40,7 +40,11 @@ import {
   type HistoryLedgerRecord,
 } from "../shared/history";
 import { formatQuestionSnapshotMarkdown } from "../shared/history-resolver";
-import { parseNativeQuestionRequest } from "../shared/native-questions";
+import {
+  extractRawNativeOptionLabelsByLetter,
+  findRawNativeQuestionTitle,
+  parseNativeQuestionRequest,
+} from "../shared/native-questions";
 import {
   PARENT_AGENT_ID_LABEL_KEY,
   isHiddenHelperAgent,
@@ -59,6 +63,11 @@ import {
   type HumanReply,
 } from "../shared/human-reply";
 import { parseReplyQuestions, summarizeQuestionTitle } from "../shared/question-parser";
+import {
+  dedupeAnswerDisplayPrefixes,
+  stripOptionLetterPrefix,
+  stripQuestionNumberPrefix,
+} from "../shared/question-prefix";
 import { extractPriorUnreadReport, parseReportBlocks, summarizeReport } from "../shared/report-blocks";
 import type { actOnAskCardRpc, resolveAskCardRpc, settleReportRpc } from "../shared/rpc";
 import type { ProjectGroupRule } from "../shared/settings";
@@ -465,7 +474,10 @@ function buildCardHistoryRecords(
     promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
   });
   const title = (agent.title?.trim() || agent.id.slice(0, 8)).slice(0, 120);
-  const summary = summarizeQuestionTitle(card.questions[0]!.title);
+  const firstQuestion = card.questions[0]!;
+  const summary = summarizeQuestionTitle(
+    stripQuestionNumberPrefix(firstQuestion.title, firstQuestion.number),
+  );
   const scheduleId = extractScheduleId(agent.labels);
   const handledAtMs = Date.parse(handledAt) || Date.now();
   const contextText = (card.context ?? "").trim();
@@ -1194,7 +1206,12 @@ function buildTextQuestionHistoryRecords(params: {
         promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
       });
   const title = (tracked.agentTitle || agent.title?.trim() || agent.id.slice(0, 8)).slice(0, 120);
-  const summary = summarizeQuestionTitle(tracked.questions[0]?.title ?? "待回复");
+  const firstTrackedQuestion = tracked.questions[0];
+  const summary = summarizeQuestionTitle(
+    firstTrackedQuestion
+      ? stripQuestionNumberPrefix(firstTrackedQuestion.title, firstTrackedQuestion.number)
+      : "待回复",
+  );
   const responseText = params.responseText.trim();
   const responsePreview = responseText ? trimHistoryPreview(responseText) : "";
   const contextText = tracked.precedingContext.trim();
@@ -1322,6 +1339,7 @@ function buildErrorRetriedHistoryRecords(params: {
 function extractNativeResolutionAnswers(
   questions: readonly ParsedQuestion[],
   resolution: PluginHookEvents["agent.permission.after"]["resolution"],
+  rawInput?: unknown,
 ): {
   responseText: string;
   answers?: Record<string, HistoryQuestionAnswer>;
@@ -1345,23 +1363,90 @@ function extractNativeResolutionAnswers(
   const structured: Record<string, HistoryQuestionAnswer> = {};
   for (let i = 0; i < questions.length; i += 1) {
     const q = questions[i]!;
-    const candidates = [rawAnswers[q.id], rawAnswers[q.title], rawAnswers[String(i)]];
+    const rawTitleFromUpdated = findRawNativeQuestionTitle(updated, q.id, i);
+    const rawTitleFromRequest = findRawNativeQuestionTitle(rawInput, q.id, i);
+    // Prefer exact upstream raw question titles before the normalized title fallback so two
+    // questions that normalize to the same text (e.g. "1. 要部署吗？" and "要部署吗？") never collide.
+    const candidates = [
+      rawAnswers[q.id],
+      ...(rawTitleFromUpdated ? [rawAnswers[rawTitleFromUpdated]] : []),
+      ...(rawTitleFromRequest ? [rawAnswers[rawTitleFromRequest]] : []),
+      rawAnswers[q.title],
+      rawAnswers[String(i)],
+    ];
     const matchedRaw = candidates.find((v) => typeof v === "string" && v.trim().length > 0);
     if (typeof matchedRaw !== "string") continue;
     const value = matchedRaw.trim();
     parts.push(questions.length > 1 ? `${i + 1}. ${value}` : value);
 
-    const exactOpt = q.options.find(
-      (opt) => opt.label.trim().toLowerCase() === value.toLowerCase() || opt.letter === value,
+    const rawOptionLabels = extractRawNativeOptionLabelsByLetter(updated, q.id, i);
+    for (const [letter, rawLabel] of extractRawNativeOptionLabelsByLetter(rawInput, q.id, i)) {
+      if (!rawOptionLabels.has(letter)) rawOptionLabels.set(letter, rawLabel);
+    }
+
+    const lowerValue = value.toLowerCase();
+    const rawLabelMatches = q.options.filter((opt) => {
+      const rawOpt = rawOptionLabels.get(opt.letter);
+      return rawOpt !== undefined && rawOpt.toLowerCase() === lowerValue;
+    });
+    const exactLetterOrLabelMatches = q.options.filter(
+      (opt) => opt.letter === value || opt.label.trim().toLowerCase() === lowerValue,
     );
+    const prefixedLabelMatches = q.options.filter((opt) => {
+      const strippedVal = stripOptionLetterPrefix(value, opt.letter);
+      if (strippedVal === value) return false;
+      return strippedVal.toLowerCase() === stripOptionLetterPrefix(opt.label, opt.letter).toLowerCase();
+    });
+    const uniqueCleanMatches = q.options.filter(
+      (opt) => stripOptionLetterPrefix(opt.label, opt.letter).toLowerCase() === lowerValue,
+    );
+
+    const exactOpt =
+      rawLabelMatches.length === 1
+        ? rawLabelMatches[0]
+        : exactLetterOrLabelMatches.length === 1
+          ? exactLetterOrLabelMatches[0]
+          : prefixedLabelMatches.length === 1
+            ? prefixedLabelMatches[0]
+            : uniqueCleanMatches.length === 1
+              ? uniqueCleanMatches[0]
+              : undefined;
+
     if (exactOpt) {
       structured[q.id] = { letters: [exactOpt.letter], customText: "" };
     } else {
-      const inferred = inferHistoryAnswersFromResponseText([q], value);
-      if (inferred[q.id]) {
-        structured[q.id] = inferred[q.id]!;
+      const parenNote = /^(.*?)\s*\(([^()]+)\)$/.exec(value);
+      const rawCandidateList = parenNote ? parenNote[1]!.trim() : value;
+      const rawTokens = rawCandidateList.split(/\s*,\s*/).filter(Boolean);
+      const matchedRawLetters: string[] = [];
+      let allRawTokensMatched = rawTokens.length > 1;
+      if (allRawTokensMatched) {
+        for (const tok of rawTokens) {
+          const lowerTok = tok.toLowerCase();
+          const matchedOpts = q.options.filter((opt) => {
+            const rawOpt = rawOptionLabels.get(opt.letter);
+            return rawOpt !== undefined && rawOpt.toLowerCase() === lowerTok;
+          });
+          if (matchedOpts.length === 1 && !matchedRawLetters.includes(matchedOpts[0]!.letter)) {
+            matchedRawLetters.push(matchedOpts[0]!.letter);
+          } else {
+            allRawTokensMatched = false;
+            break;
+          }
+        }
+      }
+      if (allRawTokensMatched && matchedRawLetters.length > 0) {
+        structured[q.id] = {
+          letters: matchedRawLetters,
+          customText: parenNote ? parenNote[2]!.trim() : "",
+        };
       } else {
-        structured[q.id] = { letters: [], customText: value };
+        const inferred = inferHistoryAnswersFromResponseText([q], value);
+        if (inferred[q.id]) {
+          structured[q.id] = inferred[q.id]!;
+        } else {
+          structured[q.id] = { letters: [], customText: value };
+        }
       }
     }
   }
@@ -1497,12 +1582,21 @@ export function recordResolvedPermissionHistory(
           ? trackedItem.precedingContext
           : (rawRequest?.description ?? "")
       ).trim();
-      const summary = summarizeQuestionTitle(questions[0]?.title ?? "原生提问");
+      const firstNativeQuestion = questions[0];
+      const summary = summarizeQuestionTitle(
+        firstNativeQuestion
+          ? stripQuestionNumberPrefix(firstNativeQuestion.title, firstNativeQuestion.number ?? 1)
+          : "原生提问",
+      );
       const askedPromptText = formatQuestionSnapshotMarkdown({
         questions,
         precedingContext: contextText,
       });
-      const extracted = extractNativeResolutionAnswers(questions, resolution);
+      const extracted = extractNativeResolutionAnswers(
+        questions,
+        resolution,
+        trackedItem?.kind === "native-question" ? trackedItem.rawInput : rawRequest?.input,
+      );
       const responseText = extracted.responseText;
       const responsePreview = responseText ? trimHistoryPreview(responseText) : "";
 
@@ -2111,17 +2205,26 @@ export function actOnAskCard(
 
     const answer = input.answerText.trim();
     if (!answer) throw new Error("请先选择选项或输入回复内容");
+    let upgradingLegacySubmission = false;
     if (card.submission) {
       const recordedDisplay = card.submissionDisplayText ?? stripCardAnchorPrefix(card.submission);
-      if (recordedDisplay !== answer && card.submission !== answer) {
+      const isEquivalentDeduplicated =
+        dedupeAnswerDisplayPrefixes(recordedDisplay) === dedupeAnswerDisplayPrefixes(answer);
+      if (recordedDisplay !== answer && card.submission !== answer && !isEquivalentDeduplicated) {
         throw new Error("已有另一份回复等待确认，请刷新");
       }
+      upgradingLegacySubmission = recordedDisplay !== answer && isEquivalentDeduplicated;
     }
     const needsAnchor =
       cards.length > 1 || (await hasLaterConversationActivity(handle, agent, card));
-    const outgoingText = card.submission ?? formatCardAnswerWithAnchor(card, answer, needsAnchor);
+    const hadSubmissionAnchor =
+      typeof card.submission === "string" && stripCardAnchorPrefix(card.submission) !== card.submission;
+    const outgoingText =
+      !card.submission || upgradingLegacySubmission
+        ? formatCardAnswerWithAnchor(card, answer, card.submission ? hadSubmissionAnchor : needsAnchor)
+        : card.submission;
     let workingCards = cards;
-    if (!card.submission) {
+    if (!card.submission || upgradingLegacySubmission) {
       const updatedCard: PendingCard = {
         ...card,
         submission: outgoingText,

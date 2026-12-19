@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View, type GestureResponderEvent } from "react-native";
 import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
+import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import { useCrossHostInbox } from "./inbox-data";
 import { useUnsentWork } from "./unsent-work";
@@ -26,7 +27,12 @@ function inlineSubtitle(item: InboxItem): string {
   if (item.kind === "error") {
     return `出错 · ${item.errorMessage}`;
   }
-  return summarizeQuestionTitle(item.questions[0]?.title ?? "待回复");
+  const firstQuestion = item.questions[0];
+  return summarizeQuestionTitle(
+    firstQuestion
+      ? stripQuestionNumberPrefix(firstQuestion.title, firstQuestion.number)
+      : "待回复",
+  );
 }
 
 export function AskInboxSidebarItem(props: PluginSidebarItemProps) {

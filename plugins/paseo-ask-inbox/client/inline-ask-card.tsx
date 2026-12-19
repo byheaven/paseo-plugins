@@ -21,6 +21,13 @@ import {
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { formatAnswerText } from "../shared/question-parser";
+import {
+  dedupeAnswerDisplayPrefixes,
+  formatLabeledOptionText,
+  formatQuestionHeading,
+  stripOptionLetterPrefix,
+  stripQuestionNumberPrefix,
+} from "../shared/question-prefix";
 import { HISTORY_METADATA_KEY, type InboxAnswerDraft } from "../shared/types";
 import { useEmbeddedChatSlot } from "./embedded-chat-slot";
 import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
@@ -287,14 +294,16 @@ function InlineQuestion({
                 numberOfLines={1}
                 style={{ flex: 1, color: colors.foreground, fontSize: type.base, fontWeight: "500" }}
               >
-                {effectiveAnswer.replace(/\n+/g, " · ")}
+                {dedupeAnswerDisplayPrefixes(effectiveAnswer).replace(/\n+/g, " · ")}
               </Text>
             ) : (
               <Text
                 numberOfLines={1}
                 style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.sm}}
               >
-                {data.questions[0]?.title ?? data.summary ?? ""}
+                {data.questions[0]
+                  ? stripQuestionNumberPrefix(data.questions[0].title, data.questions[0].number)
+                  : data.summary ?? ""}
               </Text>
             )}
           </View>
@@ -319,19 +328,23 @@ function InlineQuestion({
             {data.questions.map((q) => (
               <View key={q.id} style={{ gap: 4 }}>
                 <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "600" }}>
-                  {data.questions.length > 1 ? `${q.number}. ` : ""}
-                  {q.title}
+                  {data.questions.length > 1
+                    ? formatQuestionHeading(q.title, q.number)
+                    : stripQuestionNumberPrefix(q.title, q.number)}
                 </Text>
-                {q.options.map((opt) => (
-                  <Text
-                    key={opt.letter}
-                    style={{ color: colors.foregroundMuted, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
-                  >
-                    {opt.letter}. {opt.label}
-                    {opt.recommended && !/推荐|recommended/i.test(opt.label) ? "（推荐）" : ""}
-                    {opt.description ? `：${opt.description}` : ""}
-                  </Text>
-                ))}
+                {q.options.map((opt) => {
+                  const cleanLabel = stripOptionLetterPrefix(opt.label, opt.letter);
+                  return (
+                    <Text
+                      key={opt.letter}
+                      style={{ color: colors.foregroundMuted, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
+                    >
+                      {formatLabeledOptionText(opt.letter, opt.label)}
+                      {opt.recommended && !/推荐|recommended/i.test(cleanLabel) ? "（推荐）" : ""}
+                      {opt.description ? `：${opt.description}` : ""}
+                    </Text>
+                  );
+                })}
               </View>
             ))}
           </View>
@@ -674,8 +687,9 @@ function InlineQuestion({
             fontWeight: "600",
           }}
         >
-          {isDeck ? `${currentQuestion.number}. ` : ""}
-          {currentQuestion.title}
+          {isDeck
+            ? formatQuestionHeading(currentQuestion.title, currentQuestion.number)
+            : stripQuestionNumberPrefix(currentQuestion.title, currentQuestion.number)}
         </Text>
         {deck.currentSkipped ? (
           <View
@@ -757,7 +771,7 @@ function InlineQuestion({
                         flexShrink: 1,
                       }}
                     >
-                      {opt.label}
+                      {stripOptionLetterPrefix(opt.label, opt.letter)}
                     </Text>
                     {opt.recommended ? (
                       <View

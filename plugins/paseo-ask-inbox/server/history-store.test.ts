@@ -278,4 +278,73 @@ describe("ServerHistoryStore", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("deduplicates legacy persisted history.json option and question prefixes on reload without harming anti-cases", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-history-prefix-"));
+    const filePath = join(dir, "history.json");
+    const nowMs = 1_700_000_000_000;
+    try {
+      const { writeFile } = await import("node:fs/promises");
+      await writeFile(
+        filePath,
+        JSON.stringify({
+          version: 1,
+          entries: [
+            makeRecord({
+              id: "agent-1:legacy-prefix:answered",
+              handledAtMs: nowMs - 1_000,
+              summary: "1. 旧卡题干",
+              responsePreview: "B. B. 继续用旧方案",
+              responseText: "B. B. 继续用旧方案",
+              questions: [
+                {
+                  id: "q-1",
+                  number: 1,
+                  title: "1. 旧卡题干",
+                  multiSelect: false,
+                  allowCustom: true,
+                  options: [
+                    { letter: "A", label: "A. A. 旧卡选项一", recommended: true },
+                    { letter: "B", label: "B. 继续用旧方案", recommended: false },
+                  ],
+                },
+                {
+                  id: "q-2",
+                  number: 2,
+                  title: "2026 年是否切换到 1.5x？",
+                  multiSelect: false,
+                  allowCustom: true,
+                  options: [
+                    { letter: "A", label: "A/B test", recommended: false },
+                  ],
+                },
+              ],
+            }),
+          ],
+        }),
+        "utf8",
+      );
+
+      const store = new ServerHistoryStore({
+        filePath,
+        serverId: "srv-test",
+        hostLabel: "TestHost",
+        now: () => nowMs,
+      });
+      const snapshot = await store.getSnapshot();
+      expect(snapshot.entries[0]?.summary).toBe("旧卡题干");
+      expect(snapshot.entries[0]?.responsePreview).toBe("B. 继续用旧方案");
+      expect(snapshot.entries[0]?.responseText).toBe("B. B. 继续用旧方案");
+      expect(snapshot.entries[0]?.questions?.[0]?.title).toBe("旧卡题干");
+      expect(snapshot.entries[0]?.questions?.[0]?.options.map((o) => o.label)).toEqual([
+        "旧卡选项一",
+        "继续用旧方案",
+      ]);
+      expect(snapshot.entries[0]?.questions?.[1]?.title).toBe("2026 年是否切换到 1.5x？");
+      expect(snapshot.entries[0]?.questions?.[1]?.options[0]?.label).toBe("A/B test");
+      store.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

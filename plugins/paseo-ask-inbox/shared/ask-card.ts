@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { stripOptionLetterPrefix, stripQuestionNumberPrefix } from "./question-prefix";
 import type { ParsedOption, ParsedQuestion } from "./types";
 
 export const ASK_CARD_TIMELINE_KIND = "ask-card";
@@ -65,14 +66,22 @@ export const askCardDataSchema = z.object({
 export type AskCardData = z.output<typeof askCardDataSchema>;
 
 export const askUserAsyncOptionInputSchema = z.object({
-  label: z.string().min(1).max(160),
+  label: z
+    .string()
+    .min(1)
+    .max(160)
+    .describe("Option text without a leading letter prefix like 'A.' (assigned automatically)."),
   description: z.string().max(400).optional(),
   recommended: z.boolean().optional(),
 });
 
 export const askUserAsyncQuestionInputSchema = z.object({
   id: z.string().min(1).max(48).optional(),
-  title: z.string().min(1).max(400),
+  title: z
+    .string()
+    .min(1)
+    .max(400)
+    .describe("Question text without a leading question number like '1.' (assigned automatically)."),
   multiSelect: z.boolean().optional(),
   allowCustom: z.boolean().optional(),
   options: z.array(askUserAsyncOptionInputSchema).max(8).optional(),
@@ -115,6 +124,7 @@ export function normalizeAskUserQuestions(
   rawQuestions: AskUserAsyncInput["questions"],
 ): ParsedQuestion[] {
   return rawQuestions.map((raw, qIndex) => {
+    const questionNumber = qIndex + 1;
     const rawOptions = raw.options ?? [];
     const options: ParsedOption[] = rawOptions.slice(0, 8).map((opt, oIndex) => {
       const letter = String.fromCharCode(65 + oIndex);
@@ -124,7 +134,11 @@ export function normalizeAskUserQuestions(
         opt.recommended === true ||
         hasRecommendedCue(rawLabel) ||
         (description ? hasRecommendedCue(description) : false);
-      const label = recommended ? stripRecommendedLabelCue(rawLabel) : rawLabel;
+      let label = recommended ? stripRecommendedLabelCue(rawLabel) : rawLabel;
+      label = stripOptionLetterPrefix(label, letter);
+      if (recommended) {
+        label = stripRecommendedLabelCue(label);
+      }
       return {
         letter,
         label,
@@ -134,9 +148,9 @@ export function normalizeAskUserQuestions(
     });
 
     return {
-      id: raw.id?.trim() || `q-${qIndex + 1}`,
-      number: qIndex + 1,
-      title: raw.title.trim(),
+      id: raw.id?.trim() || `q-${questionNumber}`,
+      number: questionNumber,
+      title: stripQuestionNumberPrefix(raw.title, questionNumber),
       options,
       multiSelect: raw.multiSelect === true,
       allowCustom: raw.allowCustom !== false,
@@ -502,10 +516,12 @@ export function formatCardAnchorLabel(
   card: Pick<AskCardData, "summary" | "questions">,
   maxLen = 48,
 ): string {
-  const raw = (card.summary?.trim() || card.questions[0]?.title?.trim() || "待确认问题")
-    .replace(/\s+/g, " ")
-    .replace(/^(?:Q?\d+[.)）、:：]\s*)+/i, "")
-    .trim();
+  const firstQuestion = card.questions[0];
+  const rawCandidate = (card.summary?.trim() || firstQuestion?.title?.trim() || "待确认问题").replace(
+    /\s+/g,
+    " ",
+  );
+  const raw = stripQuestionNumberPrefix(rawCandidate, firstQuestion?.number ?? 1).trim();
   const base = raw || "待确认问题";
   if (base.length <= maxLen) return base;
   return `${base.slice(0, Math.max(1, maxLen - 1))}…`;

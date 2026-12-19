@@ -5,6 +5,7 @@ import { Pressable, Text, View } from "react-native";
 import { countHistoryTypes } from "../shared/history";
 import { resolveEntryParamViewMode } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
+import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import type {
   HistoryGroupMode,
   HistoryTypeFilter,
@@ -63,7 +64,12 @@ function previewRowSubtitle(item: InboxItem): string {
   if (item.kind === "error") {
     return item.errorMessage;
   }
-  return summarizeQuestionTitle(item.questions[0]?.title ?? "待回复");
+  const firstQuestion = item.questions[0];
+  return summarizeQuestionTitle(
+    firstQuestion
+      ? stripQuestionNumberPrefix(firstQuestion.title, firstQuestion.number)
+      : "待回复",
+  );
 }
 
 function matchesTypeFilter(candidate: InboxItem, filter: InboxTypeFilter): boolean {
