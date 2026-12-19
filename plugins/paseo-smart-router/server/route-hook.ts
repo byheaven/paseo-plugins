@@ -288,7 +288,6 @@ export async function handleAgentCreateBefore(
       !isNativeModeGuardExcludedHelper({
         internal: request.config.internal,
         background: requestWithRuntimeFields.background,
-        cwd: request.config.cwd,
         metadata: request.metadata,
         labels: requestWithRuntimeFields.labels,
       }) &&
@@ -834,7 +833,6 @@ export async function handleAgentCreateBefore(
           internal: request.config.internal,
           background: requestWithRuntimeFields.background,
           workspaceBackground,
-          cwd: request.config.cwd,
           metadata: request.metadata,
           labels: requestWithRuntimeFields.labels,
         });

@@ -6,8 +6,6 @@ import {
   type ReportBlock,
 } from "./types";
 
-const PERSONAL_ASSISTANT_PATH_FRAGMENT = "/plugin-data/personal-assistants/bots/";
-
 export const PARENT_AGENT_ID_LABEL_KEY = "paseo.parent-agent-id";
 export const PARENT_SERVER_ID_LABEL_KEY = "paseo.parent-server-id";
 
@@ -72,31 +70,20 @@ export function isHiddenHelperAgent(agent: {
   internal?: boolean;
   metadata?: Readonly<Record<string, unknown>> | null;
 }): boolean {
-  const botId = agent.metadata?.[BOT_ID_METADATA_KEY];
   const extractor = agent.metadata?.["personal-assistants.memory-extractor"];
   return (
     agent.internal === true ||
     Boolean(extractor) ||
-    (agent.background === true && !(typeof botId === "string" && botId.trim()))
+    (agent.background === true && extractBotId(agent) === null)
   );
 }
 
+// Tasks can inherit a resident bot's workspace without inheriting its identity.
 export function extractBotId(input: {
-  metadata?: Record<string, unknown> | null;
-  cwd?: string | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
 }): string | null {
   const raw = input.metadata?.[BOT_ID_METADATA_KEY];
-  if (typeof raw === "string" && raw.trim()) {
-    return raw.trim();
-  }
-  const cwd = input.cwd ?? "";
-  const markerIndex = cwd.indexOf(PERSONAL_ASSISTANT_PATH_FRAGMENT);
-  if (markerIndex >= 0) {
-    const rest = cwd.slice(markerIndex + PERSONAL_ASSISTANT_PATH_FRAGMENT.length);
-    const botId = rest.split("/")[0]?.trim();
-    return botId || "bot";
-  }
-  return null;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 export function extractScheduleId(labels?: Record<string, string> | null): string | null {

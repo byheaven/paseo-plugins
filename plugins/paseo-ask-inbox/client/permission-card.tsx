@@ -34,6 +34,7 @@ export interface PermissionCardProps {
   hasNext: boolean;
   onOpenAgent: (item: PermissionInboxItem) => void;
   onHandled: (item: PermissionInboxItem) => void;
+  onBusyChange: (busy: boolean) => void;
   onSkip: (item: PermissionInboxItem) => void;
 }
 
@@ -44,6 +45,7 @@ export function PermissionCard({
   hasNext,
   onOpenAgent,
   onHandled,
+  onBusyChange,
   onSkip,
 }: PermissionCardProps) {
   const colors = theme.colors;
@@ -86,6 +88,7 @@ export function PermissionCard({
   const handleDecision = async (behavior: "allow" | "deny") => {
     if (busyRef.current) return;
     busyRef.current = true;
+    onBusyChange(true);
     setBusy(behavior);
     setErrorText(null);
     try {
@@ -108,6 +111,7 @@ export function PermissionCard({
     } finally {
       busyRef.current = false;
       setBusy(null);
+      onBusyChange(false);
     }
   };
 

@@ -563,7 +563,7 @@ export function checkErrorRetryEligibility(input: {
   if (agent.archivedAt) return { eligible: false, reason: "archived" };
   if (isHiddenHelperAgent(agent)) return { eligible: false, reason: "hidden_helper" };
 
-  const isBot = extractBotId({ metadata: agent.metadata, cwd: agent.cwd }) !== null;
+  const isBot = extractBotId(agent) !== null;
   if (!isBot && (agent.background === true || workspaceBackground)) {
     return { eligible: false, reason: "background" };
   }

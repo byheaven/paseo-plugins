@@ -480,7 +480,7 @@ async function scanHostInboxFallbackSnapshot(
     if (agent.archivedAt) continue;
 
     const meta = getAgentMetadata(agent);
-    const botId = extractBotId({ metadata: meta, cwd: agent.cwd });
+    const botId = extractBotId(agent);
     const isBot = botId !== null;
     if (isHiddenHelperAgent(agent)) continue;
 
@@ -715,7 +715,7 @@ async function scanHostInboxFallbackSnapshot(
     }): Promise<InboxItem | null> => {
       const agentKey = `${host.serverId}/${agent.id}`;
       const knownSchedule = scheduleId ? scheduleMap.get(scheduleId) : undefined;
-      const cacheKey = `${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}`;
+      const cacheKey = `${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}`;
       const cached = timelineScanCache.get(agentKey);
       if (cached && cached.cacheKey === cacheKey) {
         return cached.item
@@ -834,7 +834,7 @@ async function scanHostInboxFallbackSnapshot(
             projectName,
             workspaceTitle: resolvedWsTitle,
             agentTitle: resolvedTitle,
-            botId: extractBotId({ metadata: getAgentMetadata(agent), cwd: agent.cwd }),
+            botId: extractBotId(agent),
             promptText: promptString,
             contentPreview: latestReply.replyText,
           });
@@ -891,7 +891,7 @@ async function scanHostInboxFallbackSnapshot(
               projectName,
               workspaceTitle: resolvedWsTitle,
               agentTitle: resolvedTitle,
-              botId: extractBotId({ metadata: getAgentMetadata(agent), cwd: agent.cwd }),
+              botId: extractBotId(agent),
               promptText: promptString,
               contentPreview: latestReply.replyText,
             });
@@ -956,6 +956,8 @@ function runHostFallbackScan(host: PluginHostSummary): Promise<void> {
         scanHostInboxFallbackSnapshot(host, Date.now()),
         HOST_SYNC_SOFT_TIMEOUT_MS,
       );
+      // A subscription may have caught up while the slower timeline scan was running.
+      if (getHostInboxSlot(host.serverId)?.source === "subscription" && isHostSubscriptionActive(host.serverId)) return;
       receiveHostSnapshot(snapshot, "fallback");
       reconcileLocalDraftsWithActiveItems(
         snapshot.serverId,
@@ -1560,6 +1562,7 @@ export async function fetchHostHistoryEntries(
 
   const effectiveHostLabel = ledgerSnapshot?.hostLabel || hostDisplay;
   const archivedByAgentId = new Map<string, boolean>();
+  const isBotByAgentId = new Map<string, boolean>();
   const rawHistoryRows: Array<{
     entry: InboxHistoryEntry;
     needsTimelineResolve: boolean;
@@ -1573,6 +1576,8 @@ export async function fetchHostHistoryEntries(
   for (const row of agentListResult?.entries ?? []) {
     const agent = row.agent;
     archivedByAgentId.set(agent.id, Boolean(agent.archivedAt));
+    const botId = extractBotId(agent);
+    isBotByAgentId.set(agent.id, botId !== null);
     if (isHiddenHelperAgent(agent)) continue;
     const meta = getAgentMetadata(agent);
     const record = parseHistoryRecord(meta?.[HISTORY_METADATA_KEY]);
@@ -1587,7 +1592,6 @@ export async function fetchHostHistoryEntries(
     const handledAtMs = record ? parseIsoMs(record.handledAt) : readAtMs;
     if (handledAtMs <= 0 || nowMs - handledAtMs > HISTORY_WINDOW_MS) continue;
 
-    const botId = extractBotId({ metadata: meta, cwd: agent.cwd });
     const scheduleId = record?.scheduleId ?? extractScheduleId(agent.labels);
     const scheduleName = scheduleId ? scheduleMap.get(scheduleId)?.name : undefined;
     const rawTitle = agent.title?.trim() || row.project.workspaceName?.trim() || agent.id.slice(0, 8);
@@ -1634,7 +1638,7 @@ export async function fetchHostHistoryEntries(
         ...(record?.questions ? { questions: record.questions } : {}),
         ...(record?.answers ? { answers: record.answers } : {}),
         ...(record?.cardId ? { cardId: record.cardId } : {}),
-        isBot: record?.isBot ?? botId !== null,
+        isBot: botId !== null,
         scheduleId,
         archived: Boolean(agent.archivedAt),
       },
@@ -1736,7 +1740,7 @@ export async function fetchHostHistoryEntries(
     ...(rec.questions ? { questions: rec.questions } : {}),
     ...(rec.answers ? { answers: rec.answers } : {}),
     ...(rec.cardId ? { cardId: rec.cardId } : {}),
-    isBot: rec.isBot,
+    isBot: isBotByAgentId.get(rec.agentId) ?? rec.isBot,
     scheduleId: rec.scheduleId,
     archived: archivedByAgentId.get(rec.agentId) ?? false,
   }));

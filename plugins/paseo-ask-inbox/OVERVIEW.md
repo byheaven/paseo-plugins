@@ -8,6 +8,8 @@ Unified Inbox adds a non-blocking `ask_user_async` tool to interactive agent ses
 
 Each connected daemon runs a persistent incremental indexer (`<PASEO_HOME>/plugin-data/paseo-ask-inbox/index-cache.json`) that streams snapshots on connect with per-host fault isolation, so offline or sleeping hosts degrade to a non-blocking status banner while online hosts stay interactive. Pending items are prioritized as approvals, errors, questions, and unread `--no-archive-on-finish` scheduled summaries, grouped automatically by project directory or bot name (with optional custom grouping rules in Settings).
 
+Only a non-empty `personal-assistants.bot-id` in agent metadata identifies a resident bot. Tasks can share its directory. Clearing the last pending item and using the empty inbox’s return button both open the primary bot from a live online snapshot. Cached cards remain readable during startup, but a cached destination cannot trigger navigation.
+
 Additional workflows built into the plugin:
 
 - **Multi-question deck & cross-device drafts**: Single-choice questions can auto-send on tap; multi-question cards support per-question skips, previewing recommended defaults, supplementary notes, and persistent drafts synchronized through `<PASEO_HOME>/plugin-data/paseo-ask-inbox/drafts.json`.

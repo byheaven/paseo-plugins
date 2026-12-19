@@ -249,7 +249,6 @@ export class NativeModeGuardCoordinator {
       (agent.parentAgentId &&
       !isNativeModeGuardExcludedHelper({
         background: agent.background,
-        cwd: agent.cwd,
         metadata: agent.metadata,
       }) &&
       !hasNativeModeGuardOptOut({ metadata: agent.metadata })
@@ -314,7 +313,6 @@ export class NativeModeGuardCoordinator {
         internal,
         background,
         workspaceBackground,
-        cwd: snapshot.cwd ?? agent.cwd,
         metadata,
         labels,
       }) ||
@@ -377,7 +375,6 @@ export class NativeModeGuardCoordinator {
             internal: postInternal,
             background: postBackground,
             workspaceBackground,
-            cwd: postSnap.cwd ?? snapshot.cwd ?? agent.cwd,
             metadata: postMetadata,
             labels: postLabels,
           }) &&
@@ -460,7 +457,6 @@ export class NativeModeGuardCoordinator {
     if (
       isNativeModeGuardExcludedHelper({
         background: agent.background,
-        cwd: agent.cwd,
         metadata: agent.metadata,
       }) ||
       hasNativeModeGuardOptOut({ metadata: agent.metadata })
@@ -488,7 +484,6 @@ export class NativeModeGuardCoordinator {
       isNativeModeGuardExcludedHelper({
         internal: Boolean(live.internal),
         background: Boolean(live.background ?? agent.background),
-        cwd: live.cwd ?? agent.cwd,
         metadata: liveMetadata,
         labels: liveLabels,
       }) ||

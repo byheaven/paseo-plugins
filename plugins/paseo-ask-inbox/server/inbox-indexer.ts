@@ -620,7 +620,7 @@ export class InboxIndexer {
       if (agent.archivedAt) continue;
 
       const meta = getAgentMetadata(agent);
-      const botId = extractBotId({ metadata: meta, cwd: agent.cwd });
+      const botId = extractBotId(agent);
       const isBot = botId !== null;
       if (isHiddenHelperAgent(agent)) continue;
 
@@ -858,7 +858,7 @@ export class InboxIndexer {
           listDismissedAtRaw,
         } = candidate;
         const knownSchedule = scheduleId ? scheduleMap.get(scheduleId) : undefined;
-        const cacheKey = `${identity.serverId}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${agentTitle}|${workspaceTitle ?? ""}`;
+        const cacheKey = `${identity.serverId}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${agentTitle}|${workspaceTitle ?? ""}`;
         if (!bypassCache) {
           const cached = this.scanCache.get(agent.id);
           if (cached && cached.cacheKey === cacheKey) {
@@ -1143,7 +1143,7 @@ export class InboxIndexer {
           projectName,
           workspaceTitle: resolvedWsTitle,
           agentTitle: resolvedTitle,
-          botId: extractBotId({ metadata: getAgentMetadata(agent), cwd: agent.cwd }),
+          botId: extractBotId(agent),
           promptText: promptString,
           contentPreview: latestReply.replyText,
           rules: config.projectRules,
@@ -1204,7 +1204,7 @@ export class InboxIndexer {
             projectName,
             workspaceTitle: resolvedWsTitle,
             agentTitle: resolvedTitle,
-            botId: extractBotId({ metadata: getAgentMetadata(agent), cwd: agent.cwd }),
+            botId: extractBotId(agent),
             promptText: promptString,
             contentPreview: latestReply.replyText,
             rules: config.projectRules,

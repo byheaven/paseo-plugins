@@ -414,7 +414,7 @@ export function checkAgentEligibility(input: {
   const { agent, workspaceBackground } = input;
   if (agent.archivedAt) return { eligible: false, reason: "archived" };
   if (isHiddenHelperAgent(agent)) return { eligible: false, reason: "hidden_helper" };
-  if (extractBotId({ metadata: agent.metadata, cwd: agent.cwd }) !== null) {
+  if (extractBotId(agent) !== null) {
     return { eligible: false, reason: "bot" };
   }
   if (agent.background === true || workspaceBackground) {

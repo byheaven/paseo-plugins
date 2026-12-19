@@ -101,6 +101,7 @@ export interface ErrorCardProps {
   hasNext: boolean;
   onOpenAgent: (item: ErrorInboxItem) => void;
   onHandled: (item: ErrorInboxItem) => void;
+  onBusyChange: (busy: boolean) => void;
   onSkip: (item: ErrorInboxItem) => void;
 }
 
@@ -111,6 +112,7 @@ export function ErrorCard({
   hasNext,
   onOpenAgent,
   onHandled,
+  onBusyChange,
   onSkip,
 }: ErrorCardProps) {
   const colors = theme.colors;
@@ -155,6 +157,7 @@ export function ErrorCard({
   const handleRetry = async () => {
     if (busyRef.current) return;
     busyRef.current = true;
+    onBusyChange(true);
     setBusy("retry");
     setErrorText(null);
     try {
@@ -175,12 +178,14 @@ export function ErrorCard({
     } finally {
       busyRef.current = false;
       setBusy(null);
+      onBusyChange(false);
     }
   };
 
   const handleHandoff = async () => {
     if (busyRef.current) return;
     busyRef.current = true;
+    onBusyChange(true);
     setBusy("handoff");
     setErrorText(null);
     try {
@@ -200,12 +205,14 @@ export function ErrorCard({
     } finally {
       busyRef.current = false;
       setBusy(null);
+      onBusyChange(false);
     }
   };
 
   const handleAck = async () => {
     if (busyRef.current) return;
     busyRef.current = true;
+    onBusyChange(true);
     setBusy("ack");
     setErrorText(null);
     try {
@@ -226,6 +233,7 @@ export function ErrorCard({
     } finally {
       busyRef.current = false;
       setBusy(null);
+      onBusyChange(false);
     }
   };
 

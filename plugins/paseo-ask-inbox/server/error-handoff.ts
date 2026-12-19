@@ -139,10 +139,7 @@ export async function handoffErroredAgentToBot(
   if (snapshot.archivedAt || isHiddenHelperAgent(snapshot)) {
     throw new Error("此会话当前不支持交办切模");
   }
-  const botId = extractBotId({
-    metadata: (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-    cwd: snapshot.cwd,
-  });
+  const botId = extractBotId(snapshot);
   if (botId !== null) {
     throw new Error("Bot 会话本身不支持再次交办给 Bot");
   }

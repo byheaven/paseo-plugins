@@ -220,7 +220,7 @@ async function isEligibleForErrorRetry(
   sweeping = false,
 ): Promise<boolean> {
   if (isEnded(agent)) return false;
-  const isBot = extractBotId({ metadata: agent.metadata, cwd: agent.cwd }) !== null;
+  const isBot = extractBotId(agent) !== null;
   let workspaceBackground = false;
   if ((!isBot || sweeping) && agent.workspaceId) {
     const workspace = await paseo.workspaces

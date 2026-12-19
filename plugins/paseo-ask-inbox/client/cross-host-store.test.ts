@@ -608,3 +608,53 @@ test("enforces cache staleness TTL and storage byte/item bounds", () => {
     "oversized host snapshot must trim lower-priority items to stay within byte bound",
   );
 });
+
+test("cached cards survive startup but never supply a navigation destination", () => {
+  const now = 100_000;
+  const host = THREE_HOSTS[0]!;
+  const { serverId, label } = host;
+  const child = { serverId, agentId: "child", label: "Task" };
+  const stale = makeSnapshot(serverId, label, [makeErrorItem(serverId, label, "task", now)], now, child);
+  const oldCache = {
+    hosts: { [serverId]: { savedAtMs: now, snapshot: stale } }, settledAt: {}, dismissedAgents: {},
+  };
+  resetCrossHostStoreForTests({ now: () => now });
+  hydrateDeviceInboxCache(oldCache);
+  const view = (status: PluginHostSummary["status"]) => deriveCrossHostInboxView({
+    hosts: [{ ...host, status }], slots: getAllHostInboxSlots(), nowMs: now,
+  });
+  for (const status of ["online", "connecting", "offline"] as const) {
+    assert.equal(view(status).items.length, 1);
+    assert.equal(view(status).primaryReturnTarget, null);
+  }
+  const bot = { serverId, agentId: "resident", label: "Assistant" };
+  receiveHostSnapshot(makeSnapshot(serverId, label, [], now + 1, bot), "subscription");
+  hydrateDeviceInboxCache(oldCache);
+  assert.deepEqual(view("online").primaryReturnTarget, bot);
+  assert.equal(view("offline").primaryReturnTarget, null);
+  assert.deepEqual(exportDeviceInboxCache().hosts[serverId]?.snapshot.primaryReturnTarget, bot);
+  receiveHostSnapshot(makeSnapshot(serverId, label, [], now + 2), "subscription");
+  hydrateDeviceInboxCache(oldCache);
+  assert.equal(view("online").primaryReturnTarget, null);
+});
+
+test("a changed live return target replaces persisted data immediately, including removal", () => {
+  const { serverId, label } = THREE_HOSTS[0]!;
+  const now = 100_000;
+  const web = makeMemoryWebCacheAdapter();
+  resetCrossHostStoreForTests({ now: () => now, webAdapter: web.adapter });
+  const release = attachWebInboxCacheLifecycle(web.adapter);
+  try {
+    const old = { serverId, agentId: "old", label: "Task" };
+    const bot = { serverId, agentId: "resident", label: "Assistant" };
+    const readTarget = () => JSON.parse(web.getRaw()!).hosts[serverId].snapshot.primaryReturnTarget;
+    receiveHostSnapshot(makeSnapshot(serverId, label, [], now, old), "subscription");
+    flushInboxSnapshotCache();
+    receiveHostSnapshot(makeSnapshot(serverId, label, [], now + 1, bot), "subscription");
+    assert.deepEqual(readTarget(), bot);
+    receiveHostSnapshot(makeSnapshot(serverId, label, [], now + 2), "subscription");
+    assert.equal(readTarget(), null);
+  } finally {
+    release();
+  }
+});

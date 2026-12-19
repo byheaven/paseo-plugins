@@ -90,7 +90,7 @@ interface CrossHostStoreState {
   dismissedAgents: Map<string, number>;
   subscriptionUnsupported: Set<string>;
   subscriptionActive: Set<string>;
-  listeners: Set<() => void>;
+  listeners: Set<(flushNow: boolean) => void>;
   webHydrated: boolean;
   webWriteTimer: ReturnType<typeof setTimeout> | null;
   webLifecycleRefs: number;
@@ -160,13 +160,13 @@ function getStore(): CrossHostStoreState {
   return store;
 }
 
-function emit(store: CrossHostStoreState, markCacheDirty = false): void {
+function emit(store: CrossHostStoreState, markCacheDirty = false, flushNow = false): void {
   store.version += 1;
   if (markCacheDirty) {
     store.cacheDirtyVersion += 1;
   }
   for (const listener of store.listeners) {
-    listener();
+    listener(flushNow);
   }
 }
 
@@ -328,7 +328,7 @@ function hydrateFromWebRaw(store: CrossHostStoreState, raw: string | null): bool
   return applyDeviceCacheMerge(store, cache);
 }
 
-export function subscribeCrossHostStore(listener: () => void): () => void {
+export function subscribeCrossHostStore(listener: (flushNow: boolean) => void): () => void {
   const store = getStore();
   store.listeners.add(listener);
   return () => {
@@ -694,6 +694,10 @@ export function receiveHostSnapshot(
     const previous = store.slots.get(snapshot.serverId)?.snapshot?.workspaceActivityAtMs;
     if (previous) snapshot = { ...snapshot, workspaceActivityAtMs: previous };
   }
+  const previousTarget = store.slots.get(snapshot.serverId)?.snapshot?.primaryReturnTarget;
+  const target = snapshot.primaryReturnTarget;
+  const targetChanged = previousTarget?.agentId !== target?.agentId ||
+    previousTarget?.serverId !== target?.serverId || previousTarget?.label !== target?.label;
   store.slots.set(snapshot.serverId, {
     serverId: snapshot.serverId,
     phase: "ready",
@@ -704,8 +708,8 @@ export function receiveHostSnapshot(
     startedAtMs: ts,
     updatedAtMs: ts,
   });
-  emit(store, true);
-  scheduleLocalCachePersistence(store, false);
+  emit(store, true, targetChanged);
+  scheduleLocalCachePersistence(store, targetChanged);
 }
 
 export function markHostSyncTimeout(serverId: string, nowMs?: number): void {
@@ -808,7 +812,6 @@ export function deriveCrossHostInboxView(params: {
   const hostStates = new Map<string, DerivedHostState>();
   const workspaceActivityByHost = new Map<string, HostWorkspaceActivity>();
   let livePrimaryReturnTarget: PrimaryReturnTarget | null = null;
-  let cachedPrimaryReturnTarget: PrimaryReturnTarget | null = null;
   let hasReadyOnlineHost = false;
   let hasHydratedCache = false;
   let isFetching = false;
@@ -863,9 +866,6 @@ export function deriveCrossHostInboxView(params: {
         for (const item of usable.snapshot.items) {
           items.push({ ...item, hostLabel: label });
         }
-        if (!cachedPrimaryReturnTarget && usable.snapshot.primaryReturnTarget) {
-          cachedPrimaryReturnTarget = usable.snapshot.primaryReturnTarget;
-        }
       }
       hostIssues.push({
         serverId: host.serverId,
@@ -891,9 +891,6 @@ export function deriveCrossHostInboxView(params: {
       if (usable.snapshot) {
         for (const item of usable.snapshot.items) {
           items.push({ ...item, hostLabel: label });
-        }
-        if (!cachedPrimaryReturnTarget && usable.snapshot.primaryReturnTarget) {
-          cachedPrimaryReturnTarget = usable.snapshot.primaryReturnTarget;
         }
       }
 
@@ -939,12 +936,10 @@ export function deriveCrossHostInboxView(params: {
       for (const item of usable.snapshot.items) {
         items.push({ ...item, hostLabel: label });
       }
-      if (usable.freshness === "live") {
-        if (!livePrimaryReturnTarget && usable.snapshot.primaryReturnTarget) {
-          livePrimaryReturnTarget = usable.snapshot.primaryReturnTarget;
-        }
-      } else if (!cachedPrimaryReturnTarget && usable.snapshot.primaryReturnTarget) {
-        cachedPrimaryReturnTarget = usable.snapshot.primaryReturnTarget;
+      // Older device caches can name a child as the primary bot. Only route on live data.
+      const target = usable.snapshot.primaryReturnTarget;
+      if (usable.freshness === "live" && target?.serverId === host.serverId) {
+        livePrimaryReturnTarget ??= target;
       }
     }
 
@@ -1007,7 +1002,7 @@ export function deriveCrossHostInboxView(params: {
 
   return {
     items,
-    primaryReturnTarget: livePrimaryReturnTarget ?? cachedPrimaryReturnTarget,
+    primaryReturnTarget: livePrimaryReturnTarget,
     onlineHostLabels,
     syncingHostLabels,
     syncingHosts,

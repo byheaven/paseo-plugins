@@ -218,9 +218,10 @@ function NativeDeviceSnapshotBridgeLeader() {
           const refreshed = latestSettingsRef.current;
           if ((!disposed || allowAfterDispose) && refreshed.status === "ready") {
             hydrateDeviceInboxCache(refreshed.values);
+            const retryVersion = getSnapshotCacheDirtyVersion();
             const retried = await refreshed.save(exportDeviceInboxCache(), refreshed.revision);
             if (retried) {
-              lastSavedVersionRef.current = getSnapshotCacheDirtyVersion();
+              lastSavedVersionRef.current = retryVersion;
             }
           }
         }
@@ -234,10 +235,15 @@ function NativeDeviceSnapshotBridgeLeader() {
       }
     };
 
-    const scheduleSave = () => {
+    const scheduleSave = (flushNow = false) => {
       if (disposed) return;
       if (getSnapshotCacheDirtyVersion() === lastSavedVersionRef.current) return;
       if (timer !== null) clearTimeout(timer);
+      if (flushNow) {
+        timer = null;
+        void runSave();
+        return;
+      }
       timer = setTimeout(() => {
         timer = null;
         void runSave();
@@ -246,7 +252,7 @@ function NativeDeviceSnapshotBridgeLeader() {
 
     const unsubscribe = subscribeCrossHostStore(scheduleSave);
     if (settings.status === "ready") {
-      scheduleSave();
+      scheduleSave(true);
     }
 
     return () => {

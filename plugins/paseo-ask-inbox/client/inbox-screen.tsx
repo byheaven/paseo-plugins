@@ -1,6 +1,6 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { countHistoryTypes } from "../shared/history";
 import { resolveEntryParamViewMode } from "../shared/inbox-navigation";
@@ -16,6 +16,7 @@ import type {
   LinkedFileRef,
 } from "../shared/types";
 import {
+  HOST_SYNC_SOFT_TIMEOUT_MS,
   formatHostIssueLabel,
   formatSyncingHostNotice,
   shouldHoldAbsentSelectedFingerprint,
@@ -50,6 +51,7 @@ import type { InboxPaneMode } from "../shared/drafts";
 import { typeScale } from "./theme";
 
 const SPLIT_MIN_WIDTH = 980;
+const RETURN_TRANSITION_MS = 600;
 
 interface ItemSection {
   key: string;
@@ -133,6 +135,8 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     () => initialView.selectedFingerprint ?? inbox.items[0]?.fingerprint ?? null,
   );
   const [pendingFocusAgentId, setPendingFocusAgentId] = useState<string | null>(null);
+  const [processingItem, setProcessingItem] = useState<InboxItem | null>(null);
+  const [returnState, setReturnState] = useState<"idle" | "pending" | "opening">("idle");
   const [skippedOrder, setSkippedOrder] = useState<string[]>([]);
   const [mobileListOpen, setMobileListOpen] = useState(false);
   const [fileTarget, setFileTarget] = useState<FilePreviewTarget | null>(null);
@@ -265,6 +269,8 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   );
 
   const filteredItems = useMemo(() => {
+    // Settlement can remove the last card before the action RPC finishes.
+    if (processingItem && !inbox.items.length) return [processingItem];
     const byType =
       typeFilter === "all"
         ? inbox.items
@@ -292,7 +298,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
       if (rb === undefined) return 1;
       return ra - rb;
     });
-  }, [inbox.items, typeFilter, skippedOrder]);
+  }, [inbox.items, typeFilter, skippedOrder, processingItem]);
 
   const sections = useMemo(
     () => buildGroupedSections(filteredItems, groupMode),
@@ -449,15 +455,34 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     });
   };
 
-  const navigateHome = () => {
-    const target = inbox.primaryReturnTarget;
+  const target = inbox.primaryReturnTarget;
+  const navigateHome = useCallback(() => {
     if (target && navigation?.openAgent) {
-      navigation.openAgent({
-        agentId: target.agentId,
-        serverId: target.serverId,
-      });
+      navigation.openAgent({ agentId: target.agentId, serverId: target.serverId });
     }
-  };
+  }, [target, navigation]);
+
+  useLayoutEffect(() => {
+    if (returnState !== "pending") return;
+    if (viewMode === "pending" && !inbox.items.length && navigation?.openAgent) {
+      if (!target && inbox.isFetching) return;
+      if (target) {
+        setReturnState("opening");
+        toast.show(`收件箱已清空，返回 ${target.label}`, { variant: "success" });
+        navigateHome();
+        return;
+      }
+    }
+    setReturnState("idle");
+  }, [returnState, viewMode, inbox.items.length, inbox.isFetching, target, navigation, toast, navigateHome]);
+
+  useEffect(() => {
+    if (returnState === "idle") return;
+    // Navigation can leave this screen mounted during a transition or on the back stack.
+    const delay = returnState === "opening" ? RETURN_TRANSITION_MS : HOST_SYNC_SOFT_TIMEOUT_MS;
+    const timeout = setTimeout(() => setReturnState("idle"), delay);
+    return () => clearTimeout(timeout);
+  }, [returnState]);
 
   const handleItemCleared = (item: InboxItem) => {
     setSkippedOrder((prev) => prev.filter((fp) => fp !== item.fingerprint));
@@ -471,17 +496,10 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     inbox.refetch();
     history.refetch();
 
+    // Recheck the latest unfiltered inbox and live target after the async action.
+    setReturnState("pending");
     if (remainingAll.length === 0) {
       setSelectedFingerprint(null);
-      if (inbox.primaryReturnTarget && navigation?.openAgent) {
-        toast.show(`收件箱已清空，返回 ${inbox.primaryReturnTarget.label}`, {
-          variant: "success",
-        });
-        navigation.openAgent({
-          agentId: inbox.primaryReturnTarget.agentId,
-          serverId: inbox.primaryReturnTarget.serverId,
-        });
-      }
       return;
     }
 
@@ -763,6 +781,9 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
       : null;
 
   const renderActionCard = (item: InboxItem, isCompactCard: boolean) => {
+    const onBusyChange = (busy: boolean) => {
+      setProcessingItem((current) => busy ? item : current?.fingerprint === item.fingerprint ? null : current);
+    };
     const cardBody =
       item.kind === "report" ? (
         <ReportCard
@@ -773,6 +794,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           onOpenAgent={handleOpenAgent}
           onOpenFile={(ref) => handleOpenItemFile(item, ref)}
           onHandled={handleItemCleared}
+          onBusyChange={onBusyChange}
           onSkip={handleSkip}
         />
       ) : item.kind === "permission" ? (
@@ -783,6 +805,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           hasNext={orderedItems.length > 1}
           onOpenAgent={handleOpenAgent}
           onHandled={handleItemCleared}
+          onBusyChange={onBusyChange}
           onSkip={handleSkip}
         />
       ) : item.kind === "error" ? (
@@ -793,6 +816,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           hasNext={orderedItems.length > 1}
           onOpenAgent={handleOpenAgent}
           onHandled={handleItemCleared}
+          onBusyChange={onBusyChange}
           onSkip={handleSkip}
         />
       ) : (
@@ -804,6 +828,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           onOpenAgent={handleOpenAgent}
           onOpenFile={(ref) => handleOpenItemFile(item, ref)}
           onAnsweredOrStale={handleItemCleared}
+          onBusyChange={onBusyChange}
           onSkip={handleSkip}
         />
       );
@@ -1278,7 +1303,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
           onOpenFile={handleOpenHistoryFile}
           onMarkedUnread={handleHistoryMarkedUnread}
         />
-      ) : inbox.isLoading && orderedItems.length === 0 ? (
+      ) : (inbox.isLoading || returnState !== "idle") && orderedItems.length === 0 ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
           <Loading />
         </View>
@@ -1320,7 +1345,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 查看历史记录
               </Text>
             </Pressable>
-            {inbox.primaryReturnTarget && navigation?.openAgent ? (
+            {target && navigation?.openAgent ? (
               <Pressable
                 accessibilityRole="button"
                 onPress={navigateHome}
@@ -1338,7 +1363,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
               >
                 <Icon name="Home" size={14} color={colors.foreground} />
                 <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
-                  返回 {inbox.primaryReturnTarget.label}
+                  返回 {target.label}
                 </Text>
               </Pressable>
             ) : null}

@@ -57,6 +57,7 @@ export interface ReportCardProps {
   onOpenAgent: (item: ReportInboxItem) => void;
   onOpenFile: (ref: LinkedFileRef) => void;
   onHandled: (item: ReportInboxItem) => void;
+  onBusyChange: (busy: boolean) => void;
   onSkip: (item: ReportInboxItem) => void;
 }
 
@@ -82,6 +83,7 @@ export function ReportCard({
   onOpenAgent,
   onOpenFile,
   onHandled,
+  onBusyChange,
   onSkip,
 }: ReportCardProps) {
   const toast = useToast();
@@ -269,6 +271,7 @@ export function ReportCard({
   const handleSendAnnotations = async () => {
     if (busyRef.current || !hasOutgoingContent) return;
     busyRef.current = true;
+    onBusyChange(true);
     setBusy("sending");
     setErrorText(null);
     try {
@@ -295,12 +298,14 @@ export function ReportCard({
     } finally {
       busyRef.current = false;
       setBusy(null);
+      onBusyChange(false);
     }
   };
 
   const handleMarkRead = async () => {
     if (busyRef.current) return;
     busyRef.current = true;
+    onBusyChange(true);
     setBusy("reading");
     setErrorText(null);
     try {
@@ -321,6 +326,7 @@ export function ReportCard({
     } finally {
       busyRef.current = false;
       setBusy(null);
+      onBusyChange(false);
     }
   };
 

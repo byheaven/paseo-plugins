@@ -67,6 +67,7 @@ export interface QuestionCardProps {
   onOpenAgent: (item: QuestionInboxItem) => void;
   onOpenFile: (ref: LinkedFileRef) => void;
   onAnsweredOrStale: (item: QuestionInboxItem) => void;
+  onBusyChange: (busy: boolean) => void;
   onSkip: (item: QuestionInboxItem) => void;
 }
 
@@ -82,6 +83,7 @@ function InboxQuestion({
   onOpenAgent,
   onOpenFile,
   onAnsweredOrStale,
+  onBusyChange,
   onSkip,
 }: QuestionCardProps) {
   const toast = useToast();
@@ -139,6 +141,7 @@ function InboxQuestion({
   async function submitDraft(targetDraft: InboxAnswerDraft, letter?: string) {
     if (sendingRef.current || dismissing) return;
     sendingRef.current = true;
+    onBusyChange(true);
     setSending(true);
     setErrorText(null);
     try {
@@ -168,11 +171,13 @@ function InboxQuestion({
     } finally {
       sendingRef.current = false;
       setSending(false);
+      onBusyChange(false);
     }
   }
 
   const handleDismiss = async () => {
     if (sendingRef.current || dismissing) return;
+    onBusyChange(true);
     setDismissing(true);
     setErrorText(null);
     try {
@@ -195,6 +200,7 @@ function InboxQuestion({
       toast.error(message);
     } finally {
       setDismissing(false);
+      onBusyChange(false);
     }
   };
 

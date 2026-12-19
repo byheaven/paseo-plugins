@@ -666,3 +666,38 @@ test("InboxIndexer surfaces Paseo 0.20.3 structured mcp server.tool identity on 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("the return target and card badges follow bot metadata across shared workspaces", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "inbox-identity-"));
+  const now = new Date().toISOString();
+  const task: MockAgentRecord = {
+    id: "task", workspaceId: "wks-1", title: "Task", provider: "mock", status: "idle",
+    cwd: "/plugin-data/personal-assistants/bots/primary/workspace",
+    updatedAt: now, lastUserMessageAt: now, createdAt: now, archivedAt: null,
+    labels: {}, metadata: {}, rows: [],
+    pendingPermissions: [{ id: "approval", kind: "tool", name: "read", input: {} }],
+  };
+  const primary = {
+    ...task, id: "resident", title: "Assistant", metadata: { "personal-assistants.bot-id": "primary" },
+  };
+  const harness = createIndexerHarness([
+    { ...task, id: "child", labels: { "paseo.parent-agent-id": task.id } },
+    { ...task, id: "delegated", metadata: { "personal-assistants.delegated-bot-id": "primary" } },
+    task, primary,
+  ]);
+  const indexer = new InboxIndexer({
+    cacheFilePath: join(dir, "index-cache.json"), loadSchedules: async () => [], reconcileIntervalMs: 0,
+  });
+  try {
+    const read = async () => hostInboxSnapshotSchema.parse(await indexer.refresh(harness.paseo as never));
+    const snapshot = await read();
+    assert.equal(snapshot.primaryReturnTarget?.agentId, primary.id);
+    assert.equal(snapshot.items.length, 4);
+    assert.deepEqual(snapshot.items.filter((item) => item.isBot).map((item) => item.agentId), [primary.id]);
+    harness.agents.delete(primary.id);
+    assert.equal((await read()).primaryReturnTarget, null);
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

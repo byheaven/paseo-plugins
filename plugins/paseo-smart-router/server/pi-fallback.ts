@@ -78,7 +78,7 @@ function extractTurnErrorTexts(entries: readonly unknown[], turnId: string | nul
 
 async function isEligibleForPiFallback(paseo: Paseo, agent: ResumeAgent): Promise<boolean> {
   if (isEnded(agent)) return false;
-  const isBot = extractBotId({ metadata: agent.metadata, cwd: agent.cwd }) !== null;
+  const isBot = extractBotId(agent) !== null;
   let workspaceBackground = false;
   if (!isBot && agent.workspaceId) {
     const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh().catch(() => null);

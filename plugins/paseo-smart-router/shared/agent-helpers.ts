@@ -1,8 +1,6 @@
 import { BOT_ID_METADATA_KEY } from "./route-metadata";
 import type { BotMatchRule } from "./settings";
 
-const PERSONAL_ASSISTANT_PATH_FRAGMENT = "/plugin-data/personal-assistants/bots/";
-
 export const PARENT_AGENT_ID_LABEL_KEY = "paseo.parent-agent-id";
 export const PARENT_SERVER_ID_LABEL_KEY = "paseo.parent-server-id";
 export const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
@@ -81,7 +79,6 @@ export function isNativeModeGuardExcludedHelper(input: {
   internal?: boolean;
   background?: boolean;
   workspaceBackground?: boolean;
-  cwd?: string | null;
   metadata?: Readonly<Record<string, unknown>> | null;
   labels?: Readonly<Record<string, string>> | null;
 }): boolean {
@@ -90,7 +87,7 @@ export function isNativeModeGuardExcludedHelper(input: {
   if (input.labels && hasNonEmptyString(input.labels["cheapskate.owner"])) return true;
   if (input.workspaceBackground === true) {
     const hasBotOrDelegation =
-      extractBotId({ metadata: input.metadata, cwd: input.cwd }) !== null ||
+      extractBotId(input) !== null ||
       Boolean(
         input.metadata &&
           (hasNonEmptyString(input.metadata[DELEGATED_BOT_ID_METADATA_KEY]) ||
@@ -162,31 +159,20 @@ export function isHiddenHelperAgent(agent: {
   internal?: boolean;
   metadata?: Readonly<Record<string, unknown>> | null;
 }): boolean {
-  const botId = agent.metadata?.[BOT_ID_METADATA_KEY];
   const extractor = agent.metadata?.["personal-assistants.memory-extractor"];
   return (
     agent.internal === true ||
     Boolean(extractor) ||
-    (agent.background === true && !(typeof botId === "string" && botId.trim()))
+    (agent.background === true && extractBotId(agent) === null)
   );
 }
 
+// Tasks can inherit a resident bot's workspace without inheriting its identity.
 export function extractBotId(input: {
   metadata?: Readonly<Record<string, unknown>> | null;
-  cwd?: string | null;
 }): string | null {
   const raw = input.metadata?.[BOT_ID_METADATA_KEY];
-  if (typeof raw === "string" && raw.trim()) {
-    return raw.trim();
-  }
-  const cwd = (input.cwd ?? "").replace(/\\/g, "/");
-  const markerIndex = cwd.indexOf(PERSONAL_ASSISTANT_PATH_FRAGMENT);
-  if (markerIndex >= 0) {
-    const rest = cwd.slice(markerIndex + PERSONAL_ASSISTANT_PATH_FRAGMENT.length);
-    const botId = rest.split("/")[0]?.trim();
-    return botId || "bot";
-  }
-  return null;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 export function extractParentAgentLink(agent: {

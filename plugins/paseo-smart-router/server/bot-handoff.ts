@@ -1,5 +1,5 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { extractBotId, findMatchingBotRule } from "../shared/agent-helpers";
+import { extractBotId, isHiddenHelperAgent, findMatchingBotRule } from "../shared/agent-helpers";
 import type { BotMatchRule } from "../shared/settings";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -38,11 +38,8 @@ export async function findBotOnApi(
   if (options.preferredAgentId) {
     const refreshed = await api.agents.ref(options.preferredAgentId).refresh().catch(() => null);
     const parent = refreshed?.agent;
-    if (parent && !parent.archivedAt) {
-      const botId = extractBotId({
-        metadata: (parent.metadata as Record<string, unknown> | null | undefined) ?? null,
-        cwd: parent.cwd,
-      });
+    if (parent && !parent.archivedAt && !isHiddenHelperAgent(parent)) {
+      const botId = extractBotId(parent);
       if (botId !== null) {
         const botName = parent.title?.trim() || (botId === "primary" ? "Primary Bot" : "Bot");
         return { agentId: parent.id, botName };
@@ -50,44 +47,45 @@ export async function findBotOnApi(
     }
   }
 
-  const list = await api.agents
-    .list({ includeBackground: true, page: { limit: 200 } })
-    .catch(() => null);
-  if (!list) return null;
-
-  let primaryBot: BotTarget | null = null;
-  let explicitMatchBot: BotTarget | null = null;
-  let repoMatchBot: BotTarget | null = null;
-  let fallbackSecondaryBot: BotTarget | null = null;
-
   const preferredMatch = options.preferredBotMatch?.trim() || "";
   const repoToken = options.repoToken?.trim().toLowerCase() || "";
+  let primaryBot: BotTarget | null = null;
+  let fallbackSecondaryBot: BotTarget | null = null;
+  let cursor: string | undefined;
 
-  for (const { agent } of list.entries) {
-    if (agent.archivedAt) continue;
-    const botId = extractBotId({
-      metadata: (agent.metadata as Record<string, unknown> | null | undefined) ?? null,
-      cwd: agent.cwd,
-    });
-    if (botId === null) continue;
-    const title = agent.title?.trim() || "";
-    const target: BotTarget = {
-      agentId: agent.id,
-      botName: title || (botId === "primary" ? "Primary Bot" : "Bot"),
-    };
-    if (botId === "primary") {
-      primaryBot = target;
-      continue;
+  for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
+    const page = await api.agents.list({
+      includeBackground: true,
+      sort: [{ key: "created_at", direction: "desc" }],
+      page: { limit: 200, ...(cursor ? { cursor } : {}) },
+    }).catch(() => null);
+    if (!page) break;
+
+    for (const { agent } of page.entries) {
+      if (agent.archivedAt || isHiddenHelperAgent(agent)) continue;
+      const botId = extractBotId(agent);
+      if (botId === null) continue;
+      const title = agent.title?.trim() || "";
+      const target = {
+        agentId: agent.id,
+        botName: title || (botId === "primary" ? "Primary Bot" : "Bot"),
+      };
+      if (botId === "primary") {
+        if (!preferredMatch && !repoToken) return target;
+        primaryBot ??= target;
+        continue;
+      }
+      const matchesOwner = preferredMatch
+        ? matchesBotHint(agent, preferredMatch)
+        : repoToken && title.toLowerCase() === repoToken;
+      if (matchesOwner) return target;
+      fallbackSecondaryBot ??= target;
     }
-    if (!fallbackSecondaryBot) fallbackSecondaryBot = target;
-    if (preferredMatch && !explicitMatchBot && matchesBotHint(agent, preferredMatch)) {
-      explicitMatchBot = target;
-    } else if (!preferredMatch && repoToken && !repoMatchBot && title.toLowerCase() === repoToken) {
-      repoMatchBot = target;
-    }
+    if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) break;
+    cursor = page.pageInfo.nextCursor;
   }
 
-  return explicitMatchBot ?? repoMatchBot ?? primaryBot ?? fallbackSecondaryBot;
+  return primaryBot ?? fallbackSecondaryBot;
 }
 
 export async function deliverPromptToOwningBot(params: {
