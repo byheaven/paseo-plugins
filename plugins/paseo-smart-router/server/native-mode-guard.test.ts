@@ -1858,3 +1858,208 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
     }
   });
 });
+describe("late dispatch during the first turn", () => {
+  function dispatch(provider = "better-paseo-antigravity", modeId = "plan", target = "full-access") {
+    const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+    const agent = {
+      id: "review", provider, currentModeId: modeId, background: false,
+      availableModes: [{ id: modeId }, { id: target, isUnattended: true }],
+      labels: { "paseo.parent-agent-id": "parent" } as Record<string, string>,
+      metadata: {} as Record<string, unknown>,
+      options: { plan_mode: provider === "codex" },
+      activeTurn: { turnId: "first" } as { turnId: string } | null,
+      pendingPermissions: [] as { id: string; kind: string; name: string }[],
+    };
+    const allowed: string[] = [];
+    const handle = {
+      refresh: async () => ({ agent: structuredClone(agent) }),
+      setMetadata: async (patch: Record<string, unknown>) => { Object.assign(agent.metadata, patch); },
+      setOptions: async (patch: Record<string, unknown>) => {
+        if (agent.activeTurn) throw new Error("options locked");
+        Object.assign(agent.options, patch);
+      },
+      respondToPermission: async ({ requestId, response }: { requestId: string; response: { behavior: string } }) => {
+        if (response.behavior === "allow") allowed.push(requestId);
+        agent.pendingPermissions = agent.pendingPermissions.filter(p => p.id !== requestId);
+      },
+    };
+    const paseo = { agents: {
+      ref: () => handle,
+      list: async () => ({ entries: [{ agent: structuredClone(agent) }] }),
+    } } as never;
+    let now = NOW;
+    const deps = {
+      getConfig: () => config, now: () => now,
+      setAgentMode: async ({ modeId }: { modeId: string }) => {
+        if (agent.activeTurn) throw new Error(provider === "better-paseo-antigravity"
+          ? "Finish or stop the current turn before switching to or from Full access." : "busy");
+        agent.currentModeId = modeId;
+        return { notice: null };
+      },
+    };
+    const guard = new NativeModeGuardCoordinator(deps);
+    const hook = () => ({
+      id: agent.id, provider, metadata: structuredClone(agent.metadata), background: false,
+      parentAgentId: agent.labels["paseo.parent-agent-id"] ?? null,
+    });
+    const open = () => guard.onOpenBefore({
+      agentId: agent.id, provider, purpose: "interactive", reason: "create",
+      metadata: agent.metadata, labels: agent.labels,
+    });
+    const create = () => guard.onCreateAfter(hook() as never, paseo);
+    const queue = (id: string, kind = "tool") => {
+      const request = { id, kind, name: "run_command" };
+      agent.pendingPermissions.push(request);
+      return request;
+    };
+    const notify = (request: ReturnType<typeof queue>, owner = guard) =>
+      owner.onPermissionBefore({ agent: hook(), request } as never, paseo);
+    const finish = async (owner = guard) => {
+      agent.activeTurn = null;
+      await owner.onTurnAfter(agent.id, "first");
+    };
+    return { agent, deps, config, guard, handle, paseo, open, create, queue, notify, finish, allowed,
+      advance: () => { now += 45 * 60_000; } };
+  }
+
+  test("a missing parent at create.before, locked Full access and immediate run_command burst", async () => {
+    const d = dispatch();
+    const dir = await mkdtemp(join(tmpdir(), "router-first-turn-"));
+    try {
+      const config = { provider: d.agent.provider, cwd: ".", modeId: "plan" };
+      const before = await handleAgentCreateBefore({ request: { config, workspaceId: "ws", metadata: {} } }, {
+        paseo: FULL_CATALOG_PASEO as never, getConfig: d.deps.getConfig,
+        usageCache: new SmartRouterUsageCache({
+          statePath: join(dir, "state.json"),
+          readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+        }),
+        decisionLog: new DecisionLogStore(join(dir, "decisions.json")), now: d.deps.now,
+      });
+      expect((before?.config ?? config).modeId).toBe("plan");
+      d.open();
+      d.guard.onTurnBefore(d.agent.id, "first");
+      d.queue("queued");
+      d.queue("ask", "question");
+      await d.create();
+      expect(d.allowed).toEqual(["queued"]);
+      expect(d.agent.metadata[NATIVE_MODE_GUARD_METADATA_KEY]).toBeUndefined();
+      await Promise.all(["one", "two", "three"].map(id => d.notify(d.queue(id))));
+      d.advance();
+      await d.notify(d.queue("late"));
+      expect(d.allowed.sort()).toEqual(["late", "one", "queued", "three", "two"]);
+      expect(d.agent.pendingPermissions.map(p => p.id)).toEqual(["ask"]);
+      d.agent.pendingPermissions = [];
+      await d.finish();
+      expect(d.agent.currentModeId).toBe("full-access");
+      expect(d.agent.metadata[NATIVE_MODE_GUARD_METADATA_KEY]).toMatchObject({
+        fromModeId: "plan", toModeId: "full-access", reason: "dispatched_unattended",
+      });
+      d.agent.activeTurn = { turnId: "second" };
+      await d.notify(d.queue("next"));
+      expect(d.allowed).not.toContain("next");
+    } finally {
+      d.guard.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  for (const [provider, mode, target] of [
+    ["claude", "default", "bypassPermissions"], ["codex", "auto", "full-access"],
+    ["omp", "ask", "full"], ["custom-slot", "ask", "unattended"],
+  ]) {
+    test(provider + " scheduled dispatch covers non-question requests and retries both settings", async () => {
+      const d = dispatch(provider, mode, target);
+      d.agent.labels = { "paseo.schedule-id": "schedule" };
+      d.open();
+      d.queue("before", "other");
+      await d.create();
+      for (const kind of ["tool", "mode", "plan", "question"]) await d.notify(d.queue(kind, kind));
+      await d.notify({ id: "question", kind: "tool", name: "run_command" });
+      expect(d.allowed).toEqual(["before", "tool", "mode", "plan"]);
+      d.agent.pendingPermissions = [];
+      await d.finish();
+      expect(d.agent.currentModeId).toBe(target);
+      expect(d.agent.options.plan_mode).toBe(false);
+      d.guard.dispose();
+    });
+  }
+
+  test("a delayed rejection cannot block the sweep, double-answer or miss the idle edge", async () => {
+    const d = dispatch();
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const original = d.deps.setAgentMode;
+    d.deps.setAgentMode = async args => {
+      if (!d.agent.activeTurn) return original(args);
+      await wait;
+      throw new Error("busy");
+    };
+    d.open();
+    const first = d.queue("queued");
+    const starting = d.create();
+    await Bun.sleep(0);
+    expect(d.allowed).toEqual(["queued"]);
+    const next = d.queue("live");
+    await Promise.all([d.notify(first), d.notify(next), d.notify(next)]);
+    expect(d.allowed).toEqual(["queued", "live"]);
+    const ended = d.finish();
+    release();
+    await Promise.all([starting, ended]);
+    expect(d.agent.currentModeId).toBe("full-access");
+    d.guard.dispose();
+  });
+
+  test("manual Plan and Default, keepMode and helpers never get permission or idle upgrades", async () => {
+    for (const kind of ["plan", "default", "metadata", "label", "helper"]) {
+      const d = dispatch("better-paseo-antigravity", kind === "default" ? "default" : "plan");
+      if (kind === "plan" || kind === "default") d.agent.labels = {};
+      if (kind === "metadata") d.agent.metadata["smart-router.keepMode"] = true;
+      if (kind === "label") d.agent.labels["smart-router.keep-mode"] = "true";
+      if (kind === "helper") d.agent.metadata["personal-assistants.event-run"] = true;
+      d.open();
+      await d.create();
+      await d.notify(d.queue(kind));
+      await d.finish();
+      expect(d.allowed).toEqual([]);
+      expect(d.agent.currentModeId).toBe(kind === "default" ? "default" : "plan");
+      d.guard.dispose();
+    }
+  });
+
+  test("revocation, detach, changed provider, downgrade and close disarm a failed switch", async () => {
+    for (const change of ["opt-out", "policy", "detach", "provider", "manual", "close"]) {
+      const d = dispatch();
+      d.open();
+      await d.create();
+      await d.notify(d.queue("before"));
+      if (change === "opt-out") d.agent.metadata["smart-router.keepMode"] = true;
+      if (change === "policy") d.config.policy.nativeUnattendedModeGuard = false;
+      if (change === "detach") d.agent.labels = {};
+      if (change === "provider") d.agent.provider = "claude";
+      if (change === "manual") d.agent.currentModeId = "default";
+      if (change === "close") d.guard.onAgentEnded(d.agent.id);
+      await d.notify(d.queue("after"));
+      await d.finish();
+      expect(d.allowed).toEqual(["before"]);
+      expect(d.agent.currentModeId).toBe(change === "manual" ? "default" : "plan");
+      d.guard.dispose();
+    }
+  });
+
+  test("reload resumes only the recorded turn and completes the deferred change", async () => {
+    for (const turn of ["first", "other", null]) {
+      const d = dispatch();
+      d.open();
+      await d.create();
+      d.guard.dispose();
+      d.agent.activeTurn = turn ? { turnId: turn } : null;
+      if (turn) d.queue("while-reloading");
+      const next = new NativeModeGuardCoordinator(d.deps);
+      await next.recover(d.paseo);
+      expect(d.allowed).toEqual(turn === "first" ? ["while-reloading"] : []);
+      if (turn === "first") await d.finish(next);
+      if (turn !== "other") expect(d.agent.currentModeId).toBe("full-access");
+      next.dispose();
+    }
+  });
+});
