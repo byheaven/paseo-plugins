@@ -36,11 +36,12 @@ All behavior works out of the box with zero configuration. Under **Settings → 
 - **Extra allowed directories**: Additional absolute or `~/` paths allowed for in-inbox file preview beyond the host's registered Paseo projects.
 - **Bot handoff guidance**: Extra routing instructions appended when delegating errored sessions to the bot that owns them.
 - **Custom project grouping rules & title markers**: JSON rules to map repositories, paths, keywords, or bots into custom Inbox groups and optional per-group bot routing.
+- **Optional local schedule titles**. In the host settings file `plugin-settings/paseo-ask-inbox/ask-inbox.json`, `values.localScheduleWorkspaceTitles` maps exact working directories to short display names. Each new local run gets that name and its start time in the schedule’s time zone. This keeps a generated prompt summary from describing unrelated work that later shares the workspace. The plugin matches the opening agent to a live run and its workspace ID. Existing titles, worktrees, agent names, report delivery, and archive policies are unchanged. Omit the mapping to keep native naming.
 
 ## Permissions and limits
 
 Runs inside each local Paseo daemon subprocess and the Paseo client app with no external network destinations outside connected Paseo hosts:
 
 - **Reads**: Agent metadata, labels, pending permissions, tail timeline entries, local schedule metadata, host usage summaries, and text files inside registered Paseo projects (plus configured extra directories, capped at 256 KiB per file and blocking `.env`, `.envrc`, private keys, credentials/service-account files, `.git`, `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.paseo`, `.codex`, `.claude`, `.gemini`, `.omp`, `.pi`, and `plugin-data` paths even across symlinks).
-- **Writes**: Agent metadata for card state, dismissals, read receipts, terminal error records, and legacy history; atomic JSON cache, draft, annotation, and history ledger files under `<PASEO_HOME>/plugin-data/paseo-ask-inbox/`; and plugin settings under `<PASEO_HOME>/plugin-settings/paseo-ask-inbox/`.
+- **Writes**: Opted-in schedule workspace titles, agent metadata for card state, dismissals, read receipts, terminal error records, and legacy history; atomic JSON cache, draft, annotation, and history ledger files under `<PASEO_HOME>/plugin-data/paseo-ask-inbox/`; and plugin settings under `<PASEO_HOME>/plugin-settings/paseo-ask-inbox/`.
 - **Actions**: Sends user-confirmed replies, permission approvals/denials, and optional bot-handoff prompts through the owning Paseo host; archives superseded idle `--no-archive-on-finish` schedule runs only when no pending decisions, open tabs, pins, or errors remain.

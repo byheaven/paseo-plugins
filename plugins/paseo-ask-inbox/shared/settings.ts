@@ -18,6 +18,7 @@ export const askInboxSettingsSchema = z.object({
   inlineChatAnnotations: z.boolean().default(true),
   hostLabelStripPrefix: z.string().max(64).default(""),
   extraAllowedRoots: z.array(z.string().trim().min(1).max(512)).default([]),
+  localScheduleWorkspaceTitles: z.record(z.string(), z.string().trim().min(1).max(56)).optional(),
   projectRules: z.array(projectGroupRuleSchema).default([]),
   handoffGuidance: z.string().max(2000).default(""),
   promptTitlePathMarkers: z.array(z.string().trim().min(1).max(256)).default([]),
