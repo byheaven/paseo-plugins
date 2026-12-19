@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { LAST_ERROR_METADATA_KEY, PENDING_CARD_METADATA_KEY } from "../shared/ask-card";
+import {
+  DISMISSED_CARDS_METADATA_KEY,
+  LAST_ERROR_METADATA_KEY,
+  PENDING_CARD_METADATA_KEY,
+  PENDING_CARDS_METADATA_KEY,
+  STRUCTURED_CARD_TURNS_METADATA_KEY,
+} from "../shared/ask-card";
 import { hostInboxSnapshotSchema } from "../shared/inbox-snapshot";
 import {
   LEGACY_ERROR_RETRY_METADATA_KEY,
@@ -696,6 +702,380 @@ test("the return target and card badges follow bot metadata across shared worksp
     assert.deepEqual(snapshot.items.filter((item) => item.isBot).map((item) => item.agentId), [primary.id]);
     harness.agents.delete(primary.id);
     assert.equal((await read()).primaryReturnTarget, null);
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("InboxIndexer surfaces multiple pending structured cards independently, hides streaming-turn card while keeping older cards visible during side runs, and coexists with later scheduled reports", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "inbox-multi-card-"));
+  const nowMs = Date.parse("2026-12-19T08:10:00.000Z");
+  const runningBot: MockAgentRecord = {
+    id: "bot-running",
+    workspaceId: "wks-bot",
+    title: "Worker Bot",
+    cwd: "/project",
+    provider: "better-paseo-antigravity",
+    status: "running",
+    createdAt: "2026-12-19T05:00:00.000Z",
+    updatedAt: "2026-12-19T08:05:00.000Z",
+    lastUserMessageAt: "2026-12-19T08:04:00.000Z",
+    archivedAt: null,
+    labels: {},
+    metadata: {
+      "personal-assistants.bot-id": "worker-bot",
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-finished",
+          createdAt: "2026-12-19T07:50:00.000Z",
+          summary: "已完成的旧卡",
+          questions: [
+            {
+              id: "q-1",
+              number: 1,
+              title: "旧卡问题？",
+              options: [{ letter: "A", label: "是", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+          originTurnId: "t-old",
+        },
+        {
+          cardId: "card-streaming",
+          createdAt: "2026-12-19T08:05:00.000Z",
+          summary: "本轮流式生成的新卡",
+          questions: [
+            {
+              id: "q-2",
+              number: 1,
+              title: "新卡问题？",
+              options: [{ letter: "A", label: "是", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+          originTurnId: "t-running",
+          awaitingTurnEnd: true,
+        },
+      ],
+    },
+    pendingPermissions: [],
+    rows: [],
+  };
+
+  const schedWithCardAndReport: MockAgentRecord = {
+    id: "sched-both",
+    workspaceId: "wks-1",
+    title: "每日简报",
+    cwd: "/project",
+    provider: "better-paseo-antigravity",
+    status: "idle",
+    createdAt: "2026-12-19T06:00:00.000Z",
+    updatedAt: "2026-12-19T08:00:00.000Z",
+    lastUserMessageAt: "2026-12-19T06:00:00.000Z",
+    archivedAt: null,
+    labels: { "paseo.schedule-id": "sched-daily" },
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-old-decision",
+          createdAt: "2026-12-19T06:05:00.000Z",
+          summary: "旧决策卡",
+          questions: [
+            {
+              id: "q-old",
+              number: 1,
+              title: "旧决策？",
+              options: [{ letter: "A", label: "好", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+          originTurnId: "t-card",
+        },
+      ],
+    },
+    pendingPermissions: [],
+    rows: [
+      {
+        seqStart: 1,
+        turnId: "t-report",
+        timestamp: "2026-12-19T08:00:00.000Z",
+        item: { type: "assistant_message", text: "# 每日巡检\n\n全部绿灯。" },
+      },
+    ],
+  };
+
+  const harness = createIndexerHarness([runningBot, schedWithCardAndReport]);
+  const indexer = new InboxIndexer({
+    cacheFilePath: join(dir, "index-cache.json"),
+    loadSchedules: async () => [{ id: "sched-daily", name: "每日简报", archiveOnFinish: false }],
+    reconcileIntervalMs: 0,
+    now: () => nowMs,
+  });
+
+  try {
+    const snap1 = await indexer.refresh(harness.paseo as never);
+    // Running bot shows only its finished older card (not streaming card-streaming).
+    assert.deepEqual(
+      snap1.items.filter((item) => item.agentId === "bot-running").map((item) => item.fingerprint),
+      ["card:srv_test_host_a:bot-running:card-finished"],
+    );
+    // Schedule agent surfaces BOTH its pending structured card AND the independent later report.
+    assert.deepEqual(
+      snap1.items
+        .filter((item) => item.agentId === "sched-both")
+        .map((item) => item.kind)
+        .sort(),
+      ["report", "structured-question"],
+    );
+
+    // Once bot-running becomes idle, both cards surface independently.
+    runningBot.status = "idle";
+    const snap2 = await indexer.refresh(harness.paseo as never);
+    assert.deepEqual(
+      snap2.items
+        .filter((item) => item.agentId === "bot-running")
+        .map((item) => item.fingerprint),
+      [
+        "card:srv_test_host_a:bot-running:card-finished",
+        "card:srv_test_host_a:bot-running:card-streaming",
+      ],
+    );
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("InboxIndexer never resurrects dismissed or archived structured cards as text-question while preserving unrelated text-questions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "inbox-no-resurrect-text-"));
+  const nowMs = Date.parse("2026-12-19T08:10:00.000Z");
+
+  // Agent 1: Card B was dismissed while Card A remains pending; latest reply still carries ❓ 待你回复 from Card B's turn.
+  const agentDismissedB: MockAgentRecord = {
+    id: "agent-dismissed-b",
+    workspaceId: "wks-1",
+    title: "Dismissed Card B",
+    cwd: "/project",
+    provider: "better-paseo-antigravity",
+    status: "idle",
+    createdAt: "2026-12-19T07:00:00.000Z",
+    updatedAt: "2026-12-19T08:02:00.000Z",
+    lastUserMessageAt: "2026-12-19T08:00:00.000Z",
+    archivedAt: null,
+    labels: {},
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-a",
+          createdAt: "2026-12-19T07:50:00.000Z",
+          originTurnId: "turn-a",
+          questions: [
+            {
+              id: "q-a",
+              number: 1,
+              title: "问题 A？",
+              options: [{ letter: "A", label: "好", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+        },
+      ],
+      [DISMISSED_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-b",
+          createdAt: "2026-12-19T08:01:00.000Z",
+          originTurnId: "turn-b",
+          questions: [
+            {
+              id: "q-b",
+              number: 1,
+              title: "问题 B？",
+              options: [{ letter: "A", label: "好", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+        },
+      ],
+      [STRUCTURED_CARD_TURNS_METADATA_KEY]: [
+        { cardId: "card-a", turnId: "turn-a", createdAt: "2026-12-19T07:50:00.000Z" },
+        { cardId: "card-b", turnId: "turn-b", createdAt: "2026-12-19T08:01:00.000Z" },
+      ],
+    },
+    pendingPermissions: [],
+    rows: [
+      {
+        seqStart: 2,
+        turnId: "turn-b",
+        timestamp: "2026-12-19T08:01:30.000Z",
+        item: {
+          type: "assistant_message",
+          text: "方案 B 说明。\n\n❓ 待你回复\n1. 问题 B？\nA. 好（推荐）",
+        },
+      },
+    ],
+  };
+
+  // Agent 2: Card A was dismissed, AND a later independent text-question turn exists without a structured card.
+  const agentIndependentText: MockAgentRecord = {
+    id: "agent-independent-text",
+    workspaceId: "wks-1",
+    title: "Independent Text Question",
+    cwd: "/project",
+    provider: "better-paseo-antigravity",
+    status: "idle",
+    createdAt: "2026-12-19T07:00:00.000Z",
+    updatedAt: "2026-12-19T08:05:00.000Z",
+    lastUserMessageAt: "2026-12-19T08:03:00.000Z",
+    archivedAt: null,
+    labels: {},
+    metadata: {
+      [STRUCTURED_CARD_TURNS_METADATA_KEY]: [
+        { cardId: "card-a", turnId: "turn-card-a", createdAt: "2026-12-19T07:50:00.000Z" },
+      ],
+    },
+    pendingPermissions: [],
+    rows: [
+      {
+        seqStart: 3,
+        turnId: "turn-independent-text",
+        timestamp: "2026-12-19T08:04:00.000Z",
+        item: {
+          type: "assistant_message",
+          text: "独立文字追问。\n\n❓ 待你回复\n1. 是否需要补充日志？\nA. 需要（推荐）\nB. 不需要",
+        },
+      },
+    ],
+  };
+
+  // Agent 3: Unarchived after archive cleared pendingCards/dismissedCards while keeping structuredCardTurns.
+  const agentUnarchived: MockAgentRecord = {
+    id: "agent-unarchived",
+    workspaceId: "wks-1",
+    title: "Unarchived Card Turn",
+    cwd: "/project",
+    provider: "better-paseo-antigravity",
+    status: "idle",
+    createdAt: "2026-12-19T07:00:00.000Z",
+    updatedAt: "2026-12-19T08:05:00.000Z",
+    lastUserMessageAt: "2026-12-19T08:00:00.000Z",
+    archivedAt: null,
+    labels: {},
+    metadata: {
+      [STRUCTURED_CARD_TURNS_METADATA_KEY]: [
+        { cardId: "card-archived", turnId: "turn-archived", createdAt: "2026-12-19T07:55:00.000Z" },
+      ],
+    },
+    pendingPermissions: [],
+    rows: [
+      {
+        seqStart: 1,
+        turnId: "turn-archived",
+        timestamp: "2026-12-19T07:56:00.000Z",
+        item: {
+          type: "assistant_message",
+          text: "归档前卡片。\n\n❓ 待你回复\n1. 是否继续？\nA. 是（推荐）",
+        },
+      },
+    ],
+  };
+
+  const harness = createIndexerHarness([agentDismissedB, agentIndependentText, agentUnarchived]);
+  const indexer = new InboxIndexer({
+    cacheFilePath: join(dir, "index-cache.json"),
+    loadSchedules: async () => [],
+    reconcileIntervalMs: 0,
+    now: () => nowMs,
+  });
+
+  try {
+    const snap = await indexer.refresh(harness.paseo as never);
+    // Agent 1 shows ONLY Card A (no resurrected text-question from dismissed Card B).
+    assert.deepEqual(
+      snap.items.filter((i) => i.agentId === "agent-dismissed-b").map((i) => i.kind),
+      ["structured-question"],
+    );
+    // Agent 2 preserves its independent later text-question.
+    assert.deepEqual(
+      snap.items.filter((i) => i.agentId === "agent-independent-text").map((i) => i.kind),
+      ["text-question"],
+    );
+    // Agent 3 does NOT resurrect its archive-cleared structured card as a text-question.
+    assert.deepEqual(
+      snap.items.filter((i) => i.agentId === "agent-unarchived"),
+      [],
+    );
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("InboxIndexer paginates past 1,000 agents so cards on later pages are never dropped", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "inbox-pagination-1001-"));
+  const nowMs = Date.parse("2026-12-19T08:10:00.000Z");
+  const agents: MockAgentRecord[] = Array.from({ length: 1_005 }, (_, index) => ({
+    id: `agent-${String(index).padStart(4, "0")}`,
+    workspaceId: "wks-1",
+    title: `Agent ${index}`,
+    cwd: "/project",
+    provider: "better-paseo-antigravity",
+    status: "idle",
+    createdAt: new Date(nowMs - index * 1000).toISOString(),
+    updatedAt: new Date(nowMs - index * 1000).toISOString(),
+    lastUserMessageAt: new Date(nowMs - index * 1000).toISOString(),
+    archivedAt: null,
+    labels: {},
+    metadata:
+      index === 1_004
+        ? {
+            [PENDING_CARDS_METADATA_KEY]: [
+              {
+                cardId: "card-1005",
+                createdAt: new Date(nowMs - 5_000).toISOString(),
+                questions: [
+                  {
+                    id: "q-1005",
+                    number: 1,
+                    title: "第 1005 个会话的待答卡？",
+                    options: [{ letter: "A", label: "确认", recommended: true }],
+                    multiSelect: false,
+                    allowCustom: true,
+                  },
+                ],
+                status: "pending",
+              },
+            ],
+          }
+        : {},
+    pendingPermissions: [],
+    rows: [],
+  }));
+
+  const harness = createIndexerHarness(agents);
+  const indexer = new InboxIndexer({
+    cacheFilePath: join(dir, "index-cache.json"),
+    loadSchedules: async () => [],
+    reconcileIntervalMs: 0,
+    now: () => nowMs,
+  });
+
+  try {
+    const snap = await indexer.refresh(harness.paseo as never);
+    assert.deepEqual(
+      snap.items.map((item) => item.fingerprint),
+      ["card:srv_test_host_a:agent-1004:card-1005"],
+    );
   } finally {
     indexer.dispose();
     await rm(dir, { recursive: true, force: true });

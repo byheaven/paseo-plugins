@@ -3,13 +3,15 @@ import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
-  PENDING_CARD_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
+  isPendingCardVisible,
   isQuestionReplyDismissed,
+  isReplyOwnedByStructuredCard,
   parseMetadataTimestampMs,
-  parsePendingCardMetadata,
+  parsePendingCardsMetadata,
+  type AskCardData,
   type PermissionTitleLike,
 } from "../shared/ask-card";
 import { collectCompactionTurnIds, isCompactionUserMessage } from "../shared/compaction";
@@ -96,7 +98,7 @@ export interface InboxIndexerOptions {
 }
 
 const PAGE_LIMIT = 200;
-const MAX_PAGES = 5;
+const MAX_PAGES = 100;
 const TIMELINE_CONCURRENCY = 8;
 const ACTIVITY_RETRY_MS = 5 * 60_000;
 const TAIL_LIMIT = 15;
@@ -205,6 +207,7 @@ async function runWithConcurrency<T, R>(
 
 async function listAllAgents(paseo: ServerPaseo) {
   const entries: Awaited<ReturnType<ServerPaseo["agents"]["list"]>>["entries"] = [];
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await paseo.agents.list({
@@ -213,14 +216,17 @@ async function listAllAgents(paseo: ServerPaseo) {
       page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
     });
     entries.push(...result.entries);
-    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
-    if (!cursor) break;
+    const nextCursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return entries;
 }
 
 async function listActiveWorkspaceMap(paseo: ServerPaseo): Promise<Map<string, string> | null> {
   const map = new Map<string, string>();
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await paseo.workspaces.list({
@@ -231,8 +237,11 @@ async function listActiveWorkspaceMap(paseo: ServerPaseo): Promise<Map<string, s
       const wsObj = ws as { id: string; title?: string | null; name?: string | null };
       map.set(wsObj.id, wsObj.title?.trim() || wsObj.name?.trim() || "");
     }
-    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
-    if (!cursor) return map;
+    const nextCursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor) return map;
+    if (seenCursors.has(nextCursor)) return null;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return null;
 }
@@ -652,6 +661,7 @@ export class InboxIndexer {
       project: ProjectClassification;
       isBot: boolean;
       scheduleId: string | null;
+      pendingCards: readonly AskCardData[];
       listReadAtRaw: string;
       listDismissedAtRaw: string;
     }> = [];
@@ -794,8 +804,9 @@ export class InboxIndexer {
       }
 
       const activityAt = agentActivityMs(agent);
-      const pendingCard = parsePendingCardMetadata(meta?.[PENDING_CARD_METADATA_KEY]);
-      if (pendingCard) {
+      const pendingCards = parsePendingCardsMetadata(meta);
+      for (const pendingCard of pendingCards) {
+        if (!isPendingCardVisible(pendingCard, agent.status)) continue;
         const cardCreatedMs = parseIsoMs(pendingCard.createdAt) || activityAt || nowMs;
         const structuredItem: StructuredQuestionInboxItem = {
           fingerprint: `card:${identity.serverId}:${agent.id}:${pendingCard.cardId}`,
@@ -868,7 +879,6 @@ export class InboxIndexer {
         continue;
       }
 
-      if (pendingCard) continue;
       textCandidates.push({
         agent,
         agentTitle,
@@ -877,6 +887,7 @@ export class InboxIndexer {
         project,
         isBot,
         scheduleId,
+        pendingCards,
         listReadAtRaw: rawTimestampString(meta?.[READ_AT_METADATA_KEY]),
         listDismissedAtRaw: rawTimestampString(meta?.[QUESTION_DISMISSED_AT_METADATA_KEY]),
       });
@@ -895,11 +906,15 @@ export class InboxIndexer {
           project,
           isBot,
           scheduleId,
+          pendingCards,
           listReadAtRaw,
           listDismissedAtRaw,
         } = candidate;
         const knownSchedule = scheduleId ? scheduleMap.get(scheduleId) : undefined;
-        const cacheKey = `${identity.serverId}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${agentTitle}|${workspaceTitle ?? ""}`;
+        const pendingCardIdsKey = pendingCards
+          .map((card) => `${card.cardId}:${card.originTurnId ?? ""}`)
+          .join(",");
+        const cacheKey = `${identity.serverId}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}|${agentTitle}|${workspaceTitle ?? ""}`;
         if (!bypassCache) {
           const cached = this.scanCache.get(agent.id);
           if (cached && cached.cacheKey === cacheKey) {
@@ -926,6 +941,7 @@ export class InboxIndexer {
           project,
           isBot,
           scheduleId,
+          pendingCards,
         });
         if (scanned.cacheable) {
           this.setCacheEntry(agent.id, { cacheKey, item: scanned.item });
@@ -1092,6 +1108,7 @@ export class InboxIndexer {
     project: ProjectClassification;
     isBot: boolean;
     scheduleId: string | null;
+    pendingCards: readonly AskCardData[];
   }): Promise<{ cacheable: boolean; item: InboxItem | null }> {
     const {
       paseo,
@@ -1105,6 +1122,7 @@ export class InboxIndexer {
       project,
       isBot,
       scheduleId,
+      pendingCards,
     } = params;
 
     try {
@@ -1174,10 +1192,15 @@ export class InboxIndexer {
 
       const parsedQuestion = parseReplyQuestions(latestReply.replyText);
       if (parsedQuestion) {
-        const dismissedAtMs = readPersistedQuestionDismissedAtMs(
-          getAgentMetadata(page.agent as ListedAgent | undefined),
-          getAgentMetadata(agent),
-        );
+        const liveMeta = getAgentMetadata(page.agent as ListedAgent | undefined);
+        const listMeta = getAgentMetadata(agent);
+        if (
+          isReplyOwnedByStructuredCard(liveMeta, latestReply.turnId, latestReply.repliedAtMs) ||
+          isReplyOwnedByStructuredCard(listMeta, latestReply.turnId, latestReply.repliedAtMs)
+        ) {
+          return { cacheable: true, item: null };
+        }
+        const dismissedAtMs = readPersistedQuestionDismissedAtMs(liveMeta, listMeta);
         if (isQuestionReplyDismissed(latestReply.repliedAtMs, dismissedAtMs)) {
           return { cacheable: true, item: null };
         }

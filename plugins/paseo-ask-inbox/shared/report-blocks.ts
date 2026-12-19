@@ -182,6 +182,7 @@ export interface ExtractedAssistantReply {
   replyText: string;
   seqStart?: number;
   messageId?: string;
+  turnId?: string | null;
 }
 
 export function extractLatestAssistantReply(
@@ -195,6 +196,7 @@ export function extractLatestAssistantReply(
   let lastAssistantText = "";
   let lastAssistantSeqStart: number | undefined;
   let lastAssistantMessageId: string | undefined;
+  let lastAssistantTurnId: string | null | undefined;
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
@@ -213,6 +215,7 @@ export function extractLatestAssistantReply(
       lastAssistantSeqStart = typeof entry.seqStart === "number" ? entry.seqStart : undefined;
       lastAssistantMessageId =
         typeof item.messageId === "string" && item.messageId.trim() ? item.messageId : undefined;
+      lastAssistantTurnId = entry.turnId ?? null;
     }
   }
 
@@ -254,6 +257,7 @@ export function extractLatestAssistantReply(
     replyText: lastAssistantText,
     ...(lastAssistantSeqStart !== undefined ? { seqStart: lastAssistantSeqStart } : {}),
     ...(lastAssistantMessageId ? { messageId: lastAssistantMessageId } : {}),
+    ...(lastAssistantTurnId !== undefined ? { turnId: lastAssistantTurnId } : {}),
   };
 }
 

@@ -155,12 +155,18 @@ export function isInboxItemSuppressedByLocalState(params: {
 
   const settledTs = lookupTimestamp(settledAt, item.fingerprint);
   if (settledTs !== undefined && settledTs > 0) {
-    if (!isLiveSnapshot || nowMs - settledTs <= liveGraceMs) {
+    const reopenedMs =
+      item.kind === "structured-question" && typeof item.cardData.reopenedAt === "string"
+        ? Date.parse(item.cardData.reopenedAt)
+        : 0;
+    const reopenedAfterLocalSettle =
+      isLiveSnapshot && Number.isFinite(reopenedMs) && reopenedMs > 0 && reopenedMs >= settledTs;
+    if (!reopenedAfterLocalSettle && (!isLiveSnapshot || nowMs - settledTs <= liveGraceMs)) {
       return true;
     }
   }
 
-  if (isQuestionInboxItemKind(item.kind)) {
+  if (item.kind === "text-question") {
     const key = agentDismissalKey(item.serverId, item.agentId);
     const dismissedUntil = lookupTimestamp(dismissedAgents, key);
     if (dismissedUntil !== undefined && dismissedUntil > 0 && item.askedAt <= dismissedUntil) {

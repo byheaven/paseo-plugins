@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   LAST_ERROR_METADATA_KEY,
+  PENDING_CARDS_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
 } from "../shared/ask-card.ts";
 import {
@@ -23,12 +24,30 @@ interface MockAgentRecord {
 
 function createNotifierHarness(selfServerId: string, records: MockAgentRecord[]) {
   const agents = new Map(records.map((record) => [record.id, record]));
-  const notifications: Array<{ title: string; body: string; key: string }> = [];
+  const notifications: Array<{
+    title: string;
+    body: string;
+    key: string;
+    open?: Record<string, unknown>;
+    data?: Record<string, unknown>;
+  }> = [];
 
   const server = {
     notifications: {
-      async send(payload: { title: string; body: string; key: string }) {
-        notifications.push({ title: payload.title, body: payload.body, key: payload.key });
+      async send(payload: {
+        title: string;
+        body: string;
+        key: string;
+        open?: Record<string, unknown>;
+        data?: Record<string, unknown>;
+      }) {
+        notifications.push({
+          title: payload.title,
+          body: payload.body,
+          key: payload.key,
+          ...(payload.open ? { open: payload.open } : {}),
+          ...(payload.data ? { data: payload.data } : {}),
+        });
       },
     },
   };
@@ -370,4 +389,88 @@ test("a scheduled warning waits for recovery and only notifies if still a report
   await notifier.onTurnCompleted(agent, turnId, paseo, (check) => pending.push(check));
   assert.equal(pending.length, 0);
   assert.equal(notifications.length, 2);
+});
+
+test("AskNotifier.onTurnCompleted skips duplicate notification for a pending card's own turn while still notifying later independent turns", async () => {
+  const { notifier, notifications } = createNotifierHarness("host", []);
+  const agent = {
+    id: "agent-multi-turn-notify",
+    title: "Worker Bot",
+    provider: "better-paseo-antigravity",
+    labels: {},
+    metadata: {
+      [PENDING_CARDS_METADATA_KEY]: [
+        {
+          cardId: "card-turn-1",
+          createdAt: "2026-12-19T06:00:00.000Z",
+          originTurnId: "turn-1",
+          questions: [
+            {
+              id: "q-1",
+              number: 1,
+              title: "旧问题？",
+              options: [{ letter: "A", label: "是", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          status: "pending",
+        },
+      ],
+    } as Record<string, unknown>,
+  };
+
+  let currentTurn = "turn-1";
+  let currentTs = "2026-12-19T06:00:05.000Z";
+  let currentText = "方案说明。\n\n❓ 待你回复\n请在下方卡片确认。";
+  const paseo = {
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async () => ({
+            agent,
+            entries: [
+              {
+                turnId: currentTurn,
+                timestamp: currentTs,
+                item: { type: "assistant_message", text: currentText },
+              },
+            ],
+          }),
+        },
+      }),
+    },
+  } as never;
+
+  // Structured card push notification carries cardId for exact multi-card deep linking.
+  await notifier.onStructuredCardPosted(agent, {
+    cardId: "card-turn-1",
+    createdAt: "2026-12-19T06:00:00.000Z",
+    originTurnId: "turn-1",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "旧问题？",
+        options: [{ letter: "A", label: "是", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    status: "pending",
+  });
+  assert.equal(notifications.length, 1);
+  assert.equal((notifications[0]?.data as { cardId?: string })?.cardId, "card-turn-1");
+  notifications.length = 0;
+
+  // Same originTurnId as pending card: already notified via onStructuredCardPosted, so skip duplicate.
+  await notifier.onTurnCompleted(agent, "turn-1", paseo);
+  assert.equal(notifications.length, 0);
+
+  // Later independent turn without a structured card still notifies cleanly.
+  currentTurn = "turn-2";
+  currentTs = "2026-12-19T06:05:00.000Z";
+  currentText = "补充问题如下：\n\n❓ 待你回复\n是否继续推进？";
+  await notifier.onTurnCompleted(agent, "turn-2", paseo);
+  assert.equal(notifications.length, 1);
 });

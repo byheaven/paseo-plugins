@@ -1,13 +1,13 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   LAST_ERROR_METADATA_KEY,
-  PENDING_CARD_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
   isQuestionReplyDismissed,
+  isReplyOwnedByStructuredCard,
   parseLastErrorMetadata,
-  parsePendingCardMetadata,
+  parsePendingCardsMetadata,
   type AskCardData,
   type PermissionMcpIdentity,
 } from "../shared/ask-card";
@@ -131,9 +131,9 @@ export class AskNotifier {
       open: {
         type: "screen",
         screenId: ASK_INBOX_SCREEN_ID,
-        params: { agentId: agent.id },
+        params: { agentId: agent.id, cardId: card.cardId },
       },
-      data: { agentId: agent.id },
+      data: { agentId: agent.id, cardId: card.cardId },
     });
   }
 
@@ -158,7 +158,8 @@ export class AskNotifier {
         ? (page.agent.metadata as Record<string, unknown>)
         : agent.metadata ?? null;
 
-    if (parsePendingCardMetadata(agentMeta?.[PENDING_CARD_METADATA_KEY])) {
+    const pendingCards = parsePendingCardsMetadata(agentMeta);
+    if (pendingCards.some((card) => card.originTurnId === turnId)) {
       return;
     }
 
@@ -177,6 +178,9 @@ export class AskNotifier {
       }
     }
     if (!replyText.trim()) return;
+    if (isReplyOwnedByStructuredCard(agentMeta, turnId, replyAtMs)) {
+      return;
+    }
 
     const scheduleId = extractScheduleId(page.agent?.labels);
     const parsed = parseReplyQuestions(replyText);

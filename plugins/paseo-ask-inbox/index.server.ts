@@ -3,6 +3,8 @@ import { ServerAnnotationStore } from "./server/annotation-store";
 import { createAskUserAsyncTool } from "./server/ask-tool";
 import {
   actOnAskCard,
+  clearPendingCardsForWorkspaceOnArchive,
+  clearPendingCardsOnArchive,
   reconcileTurn,
   resolveLegacyCard,
   restorePendingCards,
@@ -295,8 +297,8 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(historyListRpc, async (_, { paseo }) => historyStore.getSnapshot(paseo));
   server.handle(historyAppendRpc, async ({ record }) => historyStore.append(record));
-  server.handle(historyRemoveDismissedRpc, async ({ agentId, cardId }) =>
-    historyStore.removeDismissed(agentId, cardId),
+  server.handle(historyRemoveDismissedRpc, async ({ agentId, cardId, entryId, kind, replyAtIso }) =>
+    historyStore.removeDismissed(agentId, { cardId, entryId, kind, replyAtIso }),
   );
   server.handle(settleReportRpc, async (input, { paseo }) =>
     settleReportOnServer(input, paseo, makeCardCallbacks(paseo)),
@@ -435,14 +437,31 @@ export default function contribute(server: PluginServerContext) {
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     cancelPendingFailureSettle(agent.id);
-    await draftStore.deleteForAgent(agent.id, undefined, paseo);
+    const cleared = await clearPendingCardsOnArchive(paseo, agent.id, makeCardCallbacks(paseo), {
+      archivedAt: (agent as { archivedAt?: string | null }).archivedAt ?? null,
+    }).catch(() => false);
+    if (cleared) {
+      await draftStore.deleteForAgent(agent.id, undefined, paseo);
+    }
     inboxIndexer.invalidateAgent(agent.id);
     inboxIndexer.scheduleRefresh(paseo, 120);
   });
   const stopWorkspaceArchive = server.addHook(
     "workspace.archive.after",
     async ({ workspace }, { paseo }) => {
-      await draftStore.deleteForWorkspace(workspace.id, paseo);
+      await clearPendingCardsForWorkspaceOnArchive(
+        paseo,
+        workspace.id,
+        makeCardCallbacks(paseo),
+        { archivedAt: workspace.archivedAt },
+      ).catch(() => {});
+      const liveWorkspace = await paseo.workspaces
+        .ref(workspace.id)
+        .refresh()
+        .catch(() => undefined);
+      if (liveWorkspace === null || Boolean(liveWorkspace?.archivingAt)) {
+        await draftStore.deleteForWorkspace(workspace.id, paseo);
+      }
       inboxIndexer.scheduleRefresh(paseo, 120);
     },
   );

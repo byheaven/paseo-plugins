@@ -47,7 +47,7 @@ import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { PermissionCard } from "./permission-card";
 import { QuestionCard } from "./question-card";
 import { ReportPane } from "./report-pane";
-import type { InboxPaneMode } from "../shared/drafts";
+import { buildStructuredCardFingerprint, type InboxPaneMode } from "../shared/drafts";
 import { formatShortWait, typeScale } from "./theme";
 import { useUnsentWork } from "./unsent-work";
 
@@ -125,7 +125,11 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   const [selectedFingerprint, setSelectedFingerprintState] = useState<string | null>(
     () => initialView.selectedFingerprint ?? inbox.items[0]?.fingerprint ?? null,
   );
-  const [pendingFocusAgentId, setPendingFocusAgentId] = useState<string | null>(null);
+  const [pendingFocusTarget, setPendingFocusTarget] = useState<{
+    readonly serverId?: string;
+    readonly agentId: string;
+    readonly cardId?: string;
+  } | null>(null);
   const [processingItem, setProcessingItem] = useState<InboxItem | null>(null);
   const [heldReport, setHeldReport] = useState<ReportInboxItem | null>(null);
   const [returnState, setReturnState] = useState<"idle" | "pending" | "opening">("idle");
@@ -346,16 +350,26 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     const targetFingerprint = typeof params.fingerprint === "string" ? params.fingerprint : null;
     const targetServerId = typeof params.serverId === "string" ? params.serverId : null;
     const targetAgentId = typeof params.agentId === "string" ? params.agentId : null;
+    const targetCardId = typeof params.cardId === "string" ? params.cardId : null;
     const focusAt = typeof params.focusAt === "string" ? params.focusAt : "";
 
-    if (!targetFingerprint && !targetAgentId) {
+    if (!targetFingerprint && !targetAgentId && !targetCardId) {
       consumedParamAgentRef.current = null;
     } else {
-      const paramKey = `${targetFingerprint ?? ""}:${targetServerId ?? ""}:${targetAgentId ?? ""}:${focusAt}`;
+      const paramKey = `${targetFingerprint ?? ""}:${targetServerId ?? ""}:${targetAgentId ?? ""}:${targetCardId ?? ""}:${focusAt}`;
       if (consumedParamAgentRef.current !== paramKey) {
         const match =
           (targetFingerprint
             ? inbox.items.find((item) => item.fingerprint === targetFingerprint)
+            : undefined) ??
+          (targetCardId
+            ? inbox.items.find(
+                (item) =>
+                  item.kind === "structured-question" &&
+                  item.cardId === targetCardId &&
+                  (!targetAgentId || item.agentId === targetAgentId) &&
+                  (!targetServerId || item.serverId === targetServerId),
+              )
             : undefined) ??
           (targetAgentId && targetServerId
             ? inbox.items.find(
@@ -379,11 +393,23 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
       }
     }
 
-    if (pendingFocusAgentId) {
-      const pendingMatch = inbox.items.find((item) => item.agentId === pendingFocusAgentId);
+    if (pendingFocusTarget) {
+      const pendingMatch = pendingFocusTarget.cardId
+        ? inbox.items.find(
+            (item) =>
+              item.kind === "structured-question" &&
+              item.cardId === pendingFocusTarget.cardId &&
+              item.agentId === pendingFocusTarget.agentId &&
+              (!pendingFocusTarget.serverId || item.serverId === pendingFocusTarget.serverId),
+          )
+        : inbox.items.find(
+            (item) =>
+              item.agentId === pendingFocusTarget.agentId &&
+              (!pendingFocusTarget.serverId || item.serverId === pendingFocusTarget.serverId),
+          );
       if (pendingMatch) {
         setSelectedFingerprint(pendingMatch.fingerprint);
-        setPendingFocusAgentId(null);
+        setPendingFocusTarget(null);
         return;
       }
     }
@@ -403,8 +429,9 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     params.fingerprint,
     params.serverId,
     params.agentId,
+    params.cardId,
     params.focusAt,
-    pendingFocusAgentId,
+    pendingFocusTarget,
     inbox.items,
     inbox.isLoading,
     inbox.syncingHosts,
@@ -669,12 +696,26 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     history.refetch();
     setViewMode("pending");
     setTypeFilter("all");
-    const match = inbox.items.find((item) => item.agentId === entry.agentId);
+    const match = entry.cardId
+      ? inbox.items.find(
+          (item) =>
+            item.kind === "structured-question" &&
+            item.cardId === entry.cardId &&
+            item.agentId === entry.agentId &&
+            item.serverId === entry.serverId,
+        )
+      : inbox.items.find(
+          (item) => item.agentId === entry.agentId && item.serverId === entry.serverId,
+        );
     if (match) {
       setSelectedFingerprint(match.fingerprint);
-      setPendingFocusAgentId(null);
+      setPendingFocusTarget(null);
     } else {
-      setPendingFocusAgentId(entry.agentId);
+      setPendingFocusTarget({
+        serverId: entry.serverId,
+        agentId: entry.agentId,
+        ...(entry.cardId ? { cardId: entry.cardId } : {}),
+      });
     }
   };
 
@@ -1641,6 +1682,12 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                 hostLabel={activeItem.hostLabel}
                 title={activeItem.agentTitle}
                 provider={activeItem.provider}
+                preferredCardId={activeItem.kind === "structured-question" ? activeItem.cardId : null}
+                onSelectCard={(cardId) =>
+                  setSelectedFingerprint(
+                    buildStructuredCardFingerprint(activeItem.serverId, activeItem.agentId, cardId),
+                  )
+                }
                 theme={theme}
                 compact
                 composerMode="none"
@@ -1709,6 +1756,16 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                     agentId={activeItem.agentId}
                     serverId={activeItem.serverId}
                     hostLabel={activeItem.hostLabel}
+                    preferredCardId={activeItem.kind === "structured-question" ? activeItem.cardId : null}
+                    onSelectCard={(cardId) =>
+                      setSelectedFingerprint(
+                        buildStructuredCardFingerprint(
+                          activeItem.serverId,
+                          activeItem.agentId,
+                          cardId,
+                        ),
+                      )
+                    }
                     theme={theme}
                     compact={false}
                     composerMode="none"
@@ -1762,6 +1819,16 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
                   hostLabel={activeItem.hostLabel}
                   title={activeItem.agentTitle}
                   provider={activeItem.provider}
+                  preferredCardId={activeItem.kind === "structured-question" ? activeItem.cardId : null}
+                  onSelectCard={(cardId) =>
+                    setSelectedFingerprint(
+                      buildStructuredCardFingerprint(
+                        activeItem.serverId,
+                        activeItem.agentId,
+                        cardId,
+                      ),
+                    )
+                  }
                   theme={theme}
                   compact={false}
                   composerMode="all"

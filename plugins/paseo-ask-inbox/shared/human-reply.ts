@@ -215,3 +215,151 @@ export async function firstHumanReply(
   }
   return undefined;
 }
+
+function extractExplicitCardAnswerId(
+  item: TimelineItem,
+  pendingByExpectedId: ReadonlyMap<string, unknown>,
+): string | null {
+  if (item.type !== "user_message" || typeof item.text !== "string") return null;
+  if (item.clientMessageId && pendingByExpectedId.has(item.clientMessageId)) {
+    return item.clientMessageId;
+  }
+  if (item.messageId && pendingByExpectedId.has(item.messageId)) {
+    return item.messageId;
+  }
+  return null;
+}
+
+export interface ExplicitCardAnswerTarget {
+  readonly cardId: string;
+  readonly createdAt: string;
+  readonly cursor?: TimelineCursor;
+}
+
+/**
+ * Finds explicit interactive-card submissions (`ask-inbox:answer:<cardId>`) for a batch of cards
+ * in a single shared timeline scan. Never matches annotations, bare quotes, or freeform messages.
+ */
+export async function findExplicitCardAnswers(
+  timeline: TimelineReader,
+  targets: readonly ExplicitCardAnswerTarget[],
+): Promise<Map<string, HumanReply>> {
+  const matches = new Map<string, HumanReply>();
+  if (targets.length === 0) return matches;
+
+  const pendingByExpectedId = new Map<
+    string,
+    ExplicitCardAnswerTarget & { readonly createdMs: number }
+  >();
+  for (const target of targets) {
+    pendingByExpectedId.set(`ask-inbox:answer:${target.cardId}`, {
+      ...target,
+      createdMs: Date.parse(target.createdAt),
+    });
+  }
+
+  // Fast path: when every card shares one cursor epoch, walk forward once from the earliest cursor.
+  const firstEpoch = targets[0]?.cursor?.epoch;
+  if (firstEpoch && targets.every((t) => t.cursor?.epoch === firstEpoch)) {
+    let earliestSeq = targets[0]!.cursor!.seq;
+    for (const target of targets) {
+      if (target.cursor!.seq < earliestSeq) earliestSeq = target.cursor!.seq;
+    }
+    let page = await timeline.refetch({
+      direction: "after",
+      projection: "projected",
+      cursor: { epoch: firstEpoch, seq: earliestSeq },
+      limit: 128,
+    });
+    if (page.error) throw new Error(page.error);
+    let intact = !page.staleCursor && !page.gap && page.epoch === firstEpoch;
+    while (intact) {
+      for (const row of page.entries) {
+        const expectedId = extractExplicitCardAnswerId(row.item, pendingByExpectedId);
+        if (!expectedId) continue;
+        const target = pendingByExpectedId.get(expectedId)!;
+        if (target.cursor && row.seqStart <= target.cursor.seq) continue;
+        matches.set(target.cardId, toHumanReply(row, (row.item as { text: string }).text));
+        pendingByExpectedId.delete(expectedId);
+      }
+      if (pendingByExpectedId.size === 0 || !page.hasNewer || !page.endCursor) {
+        return matches;
+      }
+      page = await timeline.refetch({
+        direction: "after",
+        projection: "projected",
+        cursor: page.endCursor,
+        limit: 128,
+      });
+      if (page.error) throw new Error(page.error);
+      intact = !page.staleCursor && !page.gap && page.epoch === firstEpoch;
+    }
+  }
+
+  // Shared tail-backward fallback pass for all remaining unfound cards.
+  let page = await timeline.refetch({ direction: "tail", projection: "projected", limit: 128 });
+  if (page.error) throw new Error(page.error);
+  if (page.staleCursor || page.gap) {
+    throw new Error("Timeline tail is incomplete");
+  }
+  const tailEpoch = page.epoch;
+
+  for (;;) {
+    let minSeqOnPage = Number.POSITIVE_INFINITY;
+    for (const row of page.entries) {
+      if (row.seqStart < minSeqOnPage) minSeqOnPage = row.seqStart;
+      const expectedId = extractExplicitCardAnswerId(row.item, pendingByExpectedId);
+      if (!expectedId) continue;
+      const target = pendingByExpectedId.get(expectedId)!;
+      if (target.cursor && target.cursor.epoch === tailEpoch && row.seqStart <= target.cursor.seq) {
+        continue;
+      }
+      matches.set(target.cardId, toHumanReply(row, (row.item as { text: string }).text));
+      pendingByExpectedId.delete(expectedId);
+    }
+    if (pendingByExpectedId.size === 0 || !page.hasOlder || !page.startCursor) {
+      break;
+    }
+    const allRemainingPastBoundary =
+      page.entries.length > 0 &&
+      Array.from(pendingByExpectedId.values()).every((target) => {
+        if (target.cursor && target.cursor.epoch === tailEpoch) {
+          return minSeqOnPage <= target.cursor.seq;
+        }
+        return (
+          Number.isFinite(target.createdMs) &&
+          page.entries.every((row) => {
+            const ts = Date.parse(row.timestamp);
+            return Number.isFinite(ts) && ts < target.createdMs - 60_000;
+          })
+        );
+      });
+    if (allRemainingPastBoundary) {
+      break;
+    }
+    page = await timeline.refetch({
+      direction: "before",
+      projection: "projected",
+      cursor: page.startCursor,
+      limit: 128,
+    });
+    if (page.error) throw new Error(page.error);
+    if (page.staleCursor || page.gap || page.epoch !== tailEpoch) {
+      throw new Error("Timeline changed while scanning");
+    }
+  }
+
+  return matches;
+}
+
+/**
+ * Finds an explicit interactive-card submission (`ask-inbox:answer:<cardId>`) recorded in the
+ * timeline. Never matches annotations, bare quotes, or freeform chat messages.
+ */
+export async function findExplicitCardAnswer(
+  timeline: TimelineReader,
+  target: ExplicitCardAnswerTarget,
+): Promise<HumanReply | undefined> {
+  const results = await findExplicitCardAnswers(timeline, [target]);
+  return results.get(target.cardId);
+}

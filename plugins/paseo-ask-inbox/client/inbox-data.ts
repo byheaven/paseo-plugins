@@ -3,16 +3,18 @@ import { focusManager, useQueries } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   ERROR_ACK_AT_METADATA_KEY,
-  PENDING_CARD_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
+  isPendingCardVisible,
   isQuestionReplyDismissed,
+  isReplyOwnedByStructuredCard,
   parseMetadataTimestampMs,
-  parsePendingCardMetadata,
+  parsePendingCardsMetadata,
   type AskCardData,
   type PermissionTitleLike,
 } from "../shared/ask-card";
+import { LIVE_SETTLEMENT_GRACE_MS } from "../shared/inbox-cache";
 import { isCompactionUserMessage } from "../shared/compaction";
 import { hasActiveRecoveryMetadata } from "../shared/recovery-contract";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
@@ -157,7 +159,7 @@ type PaseoApi = ReturnType<typeof getPaseoClient>;
 type PaseoAgent = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
 
 const PAGE_LIMIT = 200;
-const MAX_PAGES = 5;
+const MAX_PAGES = 100;
 const TIMELINE_CONCURRENCY = 4;
 const TIMELINE_CACHE_LIMIT = 200;
 const TAIL_SLICE_LIMIT = 15;
@@ -174,8 +176,8 @@ interface CachedTimelineScan {
 
 const timelineScanCache = new Map<string, CachedTimelineScan>();
 const fallbackInFlight = new Map<string, Promise<void>>();
-const dismissedFingerprints = new Set<string>();
-const optimisticHandledFingerprints = new Set<string>();
+const dismissedFingerprints = new Map<string, number>();
+const optimisticHandledFingerprints = new Map<string, number>();
 const optimisticDismissedAgents = new Map<string, number>();
 const storeListeners = new Set<() => void>();
 let localStoreVersion = 0;
@@ -183,10 +185,6 @@ let localStoreVersion = 0;
 function notifyLocalStore() {
   localStoreVersion += 1;
   for (const listener of storeListeners) listener();
-}
-
-function isQuestionKind(kind: InboxItemKind): boolean {
-  return kind === "structured-question" || kind === "text-question" || kind === "native-question";
 }
 
 function agentSuppressionKey(serverId: string, agentId: string): string {
@@ -213,20 +211,31 @@ function restoreAgentQuestionSuppression(
   notifyLocalStore();
 }
 
-function clearAgentQuestionClientState(serverId: string, agentId: string): void {
+function clearAgentQuestionClientState(
+  serverId: string,
+  agentId: string,
+  cardId?: string,
+): void {
   const key = agentSuppressionKey(serverId, agentId);
   optimisticDismissedAgents.delete(key);
   timelineScanCache.delete(key);
-  const prefixes = [
-    `card:${serverId}:${agentId}:`,
-    `text:${serverId}:${agentId}:`,
-    `native:${serverId}:${agentId}:`,
-  ];
-  for (const fp of Array.from(dismissedFingerprints)) {
-    if (prefixes.some((prefix) => fp.startsWith(prefix))) dismissedFingerprints.delete(fp);
+  const prefixes = cardId
+    ? [`card:${serverId}:${agentId}:${cardId}`, `text:${serverId}:${agentId}:`]
+    : [
+        `card:${serverId}:${agentId}:`,
+        `text:${serverId}:${agentId}:`,
+        `native:${serverId}:${agentId}:`,
+      ];
+  const matchesTarget = (fp: string) =>
+    cardId
+      ? fp === `card:${serverId}:${agentId}:${cardId}` ||
+        fp.startsWith(`text:${serverId}:${agentId}:`)
+      : prefixes.some((prefix) => fp.startsWith(prefix));
+  for (const fp of Array.from(dismissedFingerprints.keys())) {
+    if (matchesTarget(fp)) dismissedFingerprints.delete(fp);
   }
-  for (const fp of Array.from(optimisticHandledFingerprints)) {
-    if (prefixes.some((prefix) => fp.startsWith(prefix))) optimisticHandledFingerprints.delete(fp);
+  for (const fp of Array.from(optimisticHandledFingerprints.keys())) {
+    if (matchesTarget(fp)) optimisticHandledFingerprints.delete(fp);
   }
   clearSettledInboxItems({
     serverId,
@@ -248,12 +257,18 @@ function getLocalStoreVersion(): number {
 }
 
 export function dismissInboxItem(fingerprint: string): void {
-  dismissedFingerprints.add(fingerprint);
+  dismissedFingerprints.set(fingerprint, Date.now());
   notifyLocalStore();
 }
 
+export function clearDismissedInboxItem(fingerprint: string): void {
+  if (dismissedFingerprints.delete(fingerprint)) {
+    notifyLocalStore();
+  }
+}
+
 export function markInboxItemAnswered(fingerprint: string): void {
-  optimisticHandledFingerprints.add(fingerprint);
+  optimisticHandledFingerprints.set(fingerprint, Date.now());
   notifyLocalStore();
 }
 
@@ -261,6 +276,24 @@ export function clearOptimisticAnswered(fingerprint: string): void {
   if (optimisticHandledFingerprints.delete(fingerprint)) {
     notifyLocalStore();
   }
+}
+
+function isLocallySuppressed(
+  map: ReadonlyMap<string, number>,
+  item: InboxItem,
+  isLiveHost: boolean,
+  nowMs: number,
+): boolean {
+  const ts = map.get(item.fingerprint);
+  if (ts === undefined) return false;
+  if (!isLiveHost) return true;
+  if (item.kind === "structured-question") {
+    const reopenedMs = parseMetadataTimestampMs(item.cardData.reopenedAt);
+    if (reopenedMs > 0 && reopenedMs >= ts) {
+      return false;
+    }
+  }
+  return nowMs - ts <= LIVE_SETTLEMENT_GRACE_MS;
 }
 
 export function clearDismissedItems(): void {
@@ -388,6 +421,7 @@ function withSoftTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> 
 
 async function listAllAgents(client: PaseoApi) {
   const entries: Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] = [];
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await client.agents.list({
@@ -396,14 +430,17 @@ async function listAllAgents(client: PaseoApi) {
       page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
     });
     entries.push(...result.entries);
-    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
-    if (!cursor) break;
+    const nextCursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return entries;
 }
 
 async function listActiveWorkspaceMap(client: PaseoApi): Promise<Map<string, string> | null> {
   const map = new Map<string, string>();
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await client.workspaces.list({
@@ -414,8 +451,11 @@ async function listActiveWorkspaceMap(client: PaseoApi): Promise<Map<string, str
       const wsObj = ws as { id: string; title?: string | null; name?: string | null };
       map.set(wsObj.id, wsObj.title?.trim() || wsObj.name?.trim() || "");
     }
-    cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
-    if (!cursor) return map;
+    const nextCursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor) return map;
+    if (seenCursors.has(nextCursor)) return null;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return null;
 }
@@ -477,6 +517,7 @@ export async function scanHostInboxFallbackSnapshot(
     project: ProjectClassification;
     isBot: boolean;
     scheduleId: string | null;
+    pendingCards: readonly AskCardData[];
     listReadAtRaw: string;
     listDismissedAtRaw: string;
   }> = [];
@@ -604,8 +645,9 @@ export async function scanHostInboxFallbackSnapshot(
     }
 
     const activityAt = agentActivityMs(agent);
-    const pendingCard = parsePendingCardMetadata(meta?.[PENDING_CARD_METADATA_KEY]);
-    if (pendingCard) {
+    const pendingCards = parsePendingCardsMetadata(meta);
+    for (const pendingCard of pendingCards) {
+      if (!isPendingCardVisible(pendingCard, agent.status)) continue;
       const cardCreatedMs = parseIsoMs(pendingCard.createdAt) || activityAt || nowMs;
       const structuredItem: StructuredQuestionInboxItem = {
         fingerprint: `card:${host.serverId}:${agent.id}:${pendingCard.cardId}`,
@@ -678,7 +720,6 @@ export async function scanHostInboxFallbackSnapshot(
       continue;
     }
 
-    if (pendingCard) continue;
     const listReadAtRaw =
       typeof meta?.[READ_AT_METADATA_KEY] === "string"
         ? (meta[READ_AT_METADATA_KEY] as string)
@@ -700,6 +741,7 @@ export async function scanHostInboxFallbackSnapshot(
       project,
       isBot,
       scheduleId,
+      pendingCards,
       listReadAtRaw,
       listDismissedAtRaw,
     });
@@ -716,12 +758,16 @@ export async function scanHostInboxFallbackSnapshot(
       project,
       isBot,
       scheduleId,
+      pendingCards,
       listReadAtRaw,
       listDismissedAtRaw,
     }): Promise<InboxItem | null> => {
       const agentKey = `${host.serverId}/${agent.id}`;
       const knownSchedule = scheduleId ? scheduleMap.get(scheduleId) : undefined;
-      const cacheKey = `${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}`;
+      const pendingCardIdsKey = pendingCards
+        .map((card) => `${card.cardId}:${card.originTurnId ?? ""}`)
+        .join(",");
+      const cacheKey = `${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}`;
       const cached = timelineScanCache.get(agentKey);
       if (cached && cached.cacheKey === cacheKey) {
         return cached.item
@@ -819,10 +865,16 @@ export async function scanHostInboxFallbackSnapshot(
 
         const parsedQuestion = parseReplyQuestions(latestReply.replyText);
         if (parsedQuestion) {
-          const dismissedAtMs = readPersistedQuestionDismissedAtMs(
-            getAgentMetadata(tail.agent as PaseoAgent | undefined),
-            getAgentMetadata(agent),
-          );
+          const liveMeta = getAgentMetadata(tail.agent as PaseoAgent | undefined);
+          const listMeta = getAgentMetadata(agent);
+          if (
+            isReplyOwnedByStructuredCard(liveMeta, latestReply.turnId, latestReply.repliedAtMs) ||
+            isReplyOwnedByStructuredCard(listMeta, latestReply.turnId, latestReply.repliedAtMs)
+          ) {
+            setBoundedCache(agentKey, { cacheKey, item: null });
+            return null;
+          }
+          const dismissedAtMs = readPersistedQuestionDismissedAtMs(liveMeta, listMeta);
           if (isQuestionReplyDismissed(latestReply.repliedAtMs, dismissedAtMs)) {
             setBoundedCache(agentKey, { cacheKey, item: null });
             return null;
@@ -1300,24 +1352,81 @@ export function useCrossHostInbox(): CrossHostInboxState {
 
   const visibleItems = useMemo(() => {
     void localVersion;
+    const nowMs = Date.now();
     return derived.items.filter((item) => {
+      const isLiveHost = derived.hostStates.get(item.serverId)?.snapshotFreshness === "live";
       if (
-        dismissedFingerprints.has(item.fingerprint) ||
-        optimisticHandledFingerprints.has(item.fingerprint)
+        isLocallySuppressed(dismissedFingerprints, item, isLiveHost, nowMs) ||
+        isLocallySuppressed(optimisticHandledFingerprints, item, isLiveHost, nowMs)
       ) {
         return false;
       }
-      if (isQuestionKind(item.kind)) {
+      if (item.kind === "text-question") {
         const suppressedUntil = optimisticDismissedAgents.get(
           agentSuppressionKey(item.serverId, item.agentId),
         );
-        if (suppressedUntil !== undefined && item.askedAt <= suppressedUntil) {
+        if (
+          suppressedUntil !== undefined &&
+          item.askedAt <= suppressedUntil &&
+          (!isLiveHost || nowMs - suppressedUntil <= LIVE_SETTLEMENT_GRACE_MS)
+        ) {
           return false;
         }
       }
       return true;
     });
-  }, [derived.items, localVersion]);
+  }, [derived.items, derived.hostStates, localVersion]);
+
+  useEffect(() => {
+    const nowMs = Date.now();
+    let earliestRemainingMs = Number.POSITIVE_INFINITY;
+    let pruned = false;
+    for (const item of derived.items) {
+      const isLiveHost = derived.hostStates.get(item.serverId)?.snapshotFreshness === "live";
+      if (!isLiveHost) continue;
+      for (const map of [dismissedFingerprints, optimisticHandledFingerprints]) {
+        const ts = map.get(item.fingerprint);
+        if (ts === undefined) continue;
+        const reopenedMs =
+          item.kind === "structured-question"
+            ? parseMetadataTimestampMs(item.cardData.reopenedAt)
+            : 0;
+        if ((reopenedMs > 0 && reopenedMs >= ts) || nowMs - ts > LIVE_SETTLEMENT_GRACE_MS) {
+          map.delete(item.fingerprint);
+          pruned = true;
+        } else {
+          const remaining = ts + LIVE_SETTLEMENT_GRACE_MS - nowMs;
+          if (remaining > 0 && remaining < earliestRemainingMs) {
+            earliestRemainingMs = remaining;
+          }
+        }
+      }
+      if (item.kind === "text-question") {
+        const key = agentSuppressionKey(item.serverId, item.agentId);
+        const ts = optimisticDismissedAgents.get(key);
+        if (ts !== undefined && item.askedAt <= ts) {
+          if (nowMs - ts > LIVE_SETTLEMENT_GRACE_MS) {
+            optimisticDismissedAgents.delete(key);
+            pruned = true;
+          } else {
+            const remaining = ts + LIVE_SETTLEMENT_GRACE_MS - nowMs;
+            if (remaining > 0 && remaining < earliestRemainingMs) {
+              earliestRemainingMs = remaining;
+            }
+          }
+        }
+      }
+    }
+    if (pruned) {
+      notifyLocalStore();
+      return;
+    }
+    if (!Number.isFinite(earliestRemainingMs)) return;
+    const timer = setTimeout(() => {
+      notifyLocalStore();
+    }, Math.max(20, Math.ceil(earliestRemainingMs) + 25));
+    return () => clearTimeout(timer);
+  }, [derived.items, derived.hostStates, localVersion]);
 
   useEffect(() => {
     if (derived.isLoading && visibleItems.length === 0) return;
@@ -1915,10 +2024,10 @@ export async function markHistoryReportUnread(entry: InboxHistoryEntry): Promise
   await handle.setMetadata({ [READ_AT_METADATA_KEY]: null });
 
   const prefix = `report:${entry.serverId}:${entry.agentId}:`;
-  for (const fp of Array.from(optimisticHandledFingerprints)) {
+  for (const fp of Array.from(optimisticHandledFingerprints.keys())) {
     if (fp.startsWith(prefix)) optimisticHandledFingerprints.delete(fp);
   }
-  for (const fp of Array.from(dismissedFingerprints)) {
+  for (const fp of Array.from(dismissedFingerprints.keys())) {
     if (fp.startsWith(prefix)) dismissedFingerprints.delete(fp);
   }
   clearSettledInboxItems({
@@ -2465,27 +2574,24 @@ export async function dismissInlineAskCard(params: {
 }) {
   const { serverId, agentId, cardData } = params;
   assertHostOnlineForMutation(serverId);
-  const createdMs = parseIsoMs(cardData.createdAt);
-  const dismissedAtMs = Math.max(Date.now(), createdMs);
-  const previous = suppressAgentQuestions(serverId, agentId, dismissedAtMs);
+  const cardFp = buildStructuredCardFingerprint(serverId, agentId, cardData.cardId);
+  markInboxItemAnswered(cardFp);
   try {
     const { status } = await actOnCardOnHost(serverId, {
       agentId,
       cardId: cardData.cardId,
       action: "dismiss",
     });
-    const cardFp = buildStructuredCardFingerprint(serverId, agentId, cardData.cardId);
     deleteLocalDraft(cardFp, {
       serverId,
       skipRemoteSync: true,
     });
     recordSettledInboxItem(serverId, cardFp);
-    recordDismissedAgentQuestions(serverId, agentId, dismissedAtMs);
     timelineScanCache.delete(agentSuppressionKey(serverId, agentId));
     refreshHostById(serverId, true);
     return status === "stale" ? "stale" : "dismissed";
   } catch (error) {
-    restoreAgentQuestionSuppression(serverId, agentId, previous);
+    clearOptimisticAnswered(cardFp);
     throw error;
   }
 }
@@ -2498,11 +2604,12 @@ export async function restoreDismissedHistoryQuestion(
     const { status } = await actOnCardOnHost(entry.serverId, {
       agentId: entry.agentId,
       action: "reopen",
+      ...(entry.cardId ? { cardId: entry.cardId } : {}),
     });
     if (status !== "reopened") {
       return { status: "stale", message: "该对话已有新进展，可直接打开对话查看" };
     }
-    clearAgentQuestionClientState(entry.serverId, entry.agentId);
+    clearAgentQuestionClientState(entry.serverId, entry.agentId, entry.cardId);
     refreshHostById(entry.serverId, true);
     return { status: "restored" };
   }
@@ -2523,11 +2630,27 @@ export async function restoreDismissedHistoryQuestion(
     if (!latestReply || !parseReplyQuestions(latestReply.replyText)) {
       return { status: "stale", message: "该对话已有新进展，无需恢复待办" };
     }
-    await handle.setMetadata({
+    const metaPatch: Record<string, MetadataJsonValue> = {
       [QUESTION_DISMISSED_AT_METADATA_KEY]: null,
-      [HISTORY_METADATA_KEY]: null,
-    });
-    void removeDismissedHistoryOnHost(entry.serverId, entry.agentId).catch(() => false);
+    };
+    const latestHistory = getAgentMetadata(tail.agent as PaseoAgent | undefined)?.[
+      HISTORY_METADATA_KEY
+    ];
+    if (
+      latestHistory &&
+      typeof latestHistory === "object" &&
+      !Array.isArray(latestHistory) &&
+      (latestHistory as Record<string, unknown>).kind === "text-question" &&
+      (latestHistory as Record<string, unknown>).action === "dismissed"
+    ) {
+      metaPatch[HISTORY_METADATA_KEY] = null;
+    }
+    await handle.setMetadata(metaPatch);
+    void removeDismissedHistoryOnHost(entry.serverId, entry.agentId, {
+      entryId: entry.id,
+      kind: "text-question",
+      ...(entry.replyAtIso ? { replyAtIso: entry.replyAtIso } : {}),
+    }).catch(() => false);
     clearAgentQuestionClientState(entry.serverId, entry.agentId);
     refreshHostById(entry.serverId, true);
     return { status: "restored" };
