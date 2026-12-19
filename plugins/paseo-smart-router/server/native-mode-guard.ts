@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type {
   PluginHandlerContext,
   PluginHookAgent,
@@ -9,8 +10,11 @@ import {
   isNativeModeGuardExcludedHelper,
   shouldGuardDispatch,
 } from "../shared/agent-helpers";
+import { isAntigravityFamily } from "../shared/provider-family";
+import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
 import {
   resolveDirectNativeMode,
+  resolveUnattendedMode,
   type ProviderModeEntryLike,
 } from "../shared/mode-mapping";
 import {
@@ -31,7 +35,9 @@ type Paseo = PluginHandlerContext["paseo"];
 type PermissionBeforePayload = PluginHookPayload<"agent.permission.before">;
 
 const PENDING_INTENT_TTL_MS = 2 * 60_000;
-const TURN_ONE_RACE_TTL_MS = 5 * 60_000;
+const PENDING_GUARD = "smart-router.pendingNativeMode";
+const RETRY_MS = [50, 250, 1_000, 4_000];
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const MAX_TRACKED_AGENTS = 256;
 
 interface OpenBeforeInput {
@@ -46,21 +52,45 @@ interface OpenBeforeInput {
 
 interface PendingCreateIntent {
   applying?: boolean;
+  pending?: Set<string>;
   firstTurnId?: string;
+  ended?: boolean;
+  parentAgentId?: string;
+  target?: string;
   channel?: ReturnType<typeof prepareAgentModeChange>;
   action: "upgrade_if_interactive" | "revert" | "skip";
   provider: string;
   expiresAt: number;
 }
 
-interface TurnOneRaceEntry {
-  provider: string;
-  toModeId: string;
-  turnId: string;
-  expiresAt: number;
+const checkpointSchema = z.object({
+  agentId: z.string(),
+  provider: z.string(),
+  turnId: z.string().nullable(),
+  fromModeId: z.string().nullable(),
+  fromPlan: z.boolean(),
+  toModeId: z.string(),
+});
+
+type Checkpoint = z.infer<typeof checkpointSchema>;
+type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
+interface GuardedLaunch extends Checkpoint {
+  handle: AgentHandle;
+  ended: boolean;
+  confirmed: boolean;
+  modeApplied: boolean;
+  planCleared: boolean;
+  responding: Set<string>;
+  running?: Promise<void>;
+  retry?: ReturnType<typeof setTimeout>;
+  failures: number;
+  saved?: string | null;
 }
 
 interface AgentSnapshotLike {
+  archivedAt?: string | null;
+  status?: string;
+  parentAgentId?: string | null;
   provider: string;
   labels?: Record<string, string> | null;
   metadata?: Record<string, unknown> | null;
@@ -116,12 +146,26 @@ async function lookupProviderDefaultModeId(
   return null;
 }
 
-// Some Paseo versions first expose labels and background status at open, after config is saved.
+
+function matchesDispatch(snapshot: AgentSnapshotLike, provider: string): boolean {
+  return snapshot.provider === provider && !snapshot.archivedAt && snapshot.status !== "closed" &&
+    shouldGuardDispatch(snapshot);
+}
+
+function canAnswer(kind: string | undefined): boolean {
+  return kind === "tool" || kind === "mode" || kind === "plan" || kind === "other";
+}
+
+async function readAgent(handle: AgentHandle): Promise<AgentSnapshotLike | undefined> {
+  return (await handle.refresh().catch(() => null))?.agent;
+}
+
 export class NativeModeGuardCoordinator {
   private readonly pendingIntents = new Map<string, PendingCreateIntent>();
-  private readonly turnOneRaceAgents = new Map<string, TurnOneRaceEntry>();
-  private readonly endedTurnIds = new Map<string, Set<string>>();
-  private readonly inFlightPermissions = new Set<string>();
+  private readonly launches = new Map<string, GuardedLaunch>();
+  private readonly restoring = new Map<string, Promise<void>>();
+  private generation = 0;
+  private disposed = false;
 
   constructor(
     private readonly deps: {
@@ -137,11 +181,7 @@ export class NativeModeGuardCoordinator {
   }
 
   private isEnabled(): boolean {
-    return this.deps.getConfig().policy.nativeUnattendedModeGuard === true;
-  }
-
-  private hasTurnEnded(agentId: string, turnId: string): boolean {
-    return this.endedTurnIds.get(agentId)?.has(turnId) === true;
+    return !this.disposed && this.deps.getConfig().policy.nativeUnattendedModeGuard === true;
   }
 
   private discardIntent(agentId: string): void {
@@ -153,23 +193,10 @@ export class NativeModeGuardCoordinator {
     for (const [id, entry] of this.pendingIntents) {
       if (entry.expiresAt <= nowMs) this.discardIntent(id);
     }
-    for (const [id, entry] of this.turnOneRaceAgents) {
-      if (entry.expiresAt <= nowMs) this.turnOneRaceAgents.delete(id);
-    }
     while (this.pendingIntents.size > MAX_TRACKED_AGENTS) {
       const oldest = this.pendingIntents.keys().next().value;
       if (!oldest) break;
       this.discardIntent(oldest);
-    }
-    while (this.turnOneRaceAgents.size > MAX_TRACKED_AGENTS) {
-      const oldest = this.turnOneRaceAgents.keys().next().value;
-      if (!oldest) break;
-      this.turnOneRaceAgents.delete(oldest);
-    }
-    while (this.endedTurnIds.size > MAX_TRACKED_AGENTS) {
-      const oldest = this.endedTurnIds.keys().next().value;
-      if (!oldest) break;
-      this.endedTurnIds.delete(oldest);
     }
   }
 
@@ -193,8 +220,18 @@ export class NativeModeGuardCoordinator {
     }
 
     if (isDispatchedOrScheduledSession(request)) {
+      // Open has the labels, but cannot change mode or await a write to the opening session.
+      const cache = this.deps.usageCache;
+      const target = !guardRecord && isAntigravityFamily(request.provider, cache?.peekProviderMeta())
+        ? resolveUnattendedMode({
+            targetProvider: request.provider,
+            providerModes: cache?.peekHostProviders().catalog.find(p => p.id === request.provider)?.modes,
+            providerMeta: cache?.peekProviderMeta(),
+          }) : undefined;
       this.pendingIntents.set(request.agentId, {
         action: "upgrade_if_interactive",
+        parentAgentId: request.labels?.[PARENT_AGENT_ID_LABEL_KEY],
+        target,
         provider: request.provider,
         channel: !this.deps.setAgentMode && (!guardRecord || guardRecord.reason === "alias_normalized")
           ? prepareAgentModeChange() : undefined,
@@ -204,258 +241,361 @@ export class NativeModeGuardCoordinator {
   }
 
   async onCreateAfter(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
-    const intent = this.pendingIntents.get(agent.id);
-    if (intent?.applying) return;
-    if (intent) intent.applying = true;
+    if (!this.isEnabled() || agent.provider === SMART_ROUTER_PROVIDER_ID) return;
+    const id = agent.id;
+    let intent = this.pendingIntents.get(id);
+    if (intent?.applying || this.launches.has(id)) return;
+    if (!intent) {
+      if (!shouldGuardDispatch(agent)) return;
+      intent = { action: "upgrade_if_interactive", provider: agent.provider,
+        expiresAt: this.nowMs() + PENDING_INTENT_TTL_MS };
+      this.pendingIntents.set(id, intent);
+    }
+    intent.applying = true;
     try {
-      await this.applyCreateIntent(agent, paseo, intent);
+      if (intent.action === "skip" || intent.provider !== agent.provider ||
+          intent.expiresAt <= this.nowMs()) return;
+      const handle = paseo.agents.ref(id);
+      const current = () => this.pendingIntents.get(id) === intent && this.isEnabled();
+      const setMode = this.deps.setAgentMode ?? intent.channel?.apply ?? setAgentModeInPlace;
+      const read = readAgent(handle);
+      // Both consecutive launch hooks must independently confirm the same parent.
+      // Send on the preconnected channel before the first round trip on the prompt path.
+      const early = intent.target && intent.parentAgentId && intent.parentAgentId === agent.parentAgentId &&
+        !readNativeModeGuardRecord(agent.metadata) && shouldGuardDispatch(agent)
+        ? setMode({ agentId: id, modeId: intent.target, expectedProvider: agent.provider })
+            .catch(() => null) : undefined;
+      let snapshot = await read;
+      for (const ms of RETRY_MS) {
+        if (snapshot || !current()) break;
+        await delay(ms);
+        snapshot = await readAgent(handle);
+      }
+      if (!snapshot || !current() || snapshot.provider !== agent.provider) return;
+      if (intent.action === "revert") {
+        const previous = readNativeModeGuardRecord(snapshot.metadata ?? agent.metadata);
+        const modes = snapshot.availableModes ?? undefined;
+        const fallback = await lookupProviderDefaultModeId(agent.provider, paseo, this.deps.usageCache);
+        const target = [previous?.fromModeId, fallback, pickFallbackInteractiveMode(modes)]
+          .find(mode => mode && (!modes || modes.some(m => m.id === mode)));
+        if (!current() || !target || target === snapshot.currentModeId) return;
+        try {
+          await setMode({ agentId: id, modeId: target, expectedProvider: agent.provider });
+          await handle.setMetadata({ [NATIVE_MODE_GUARD_METADATA_KEY]: null });
+        } catch (error) {
+          console.warn("[smart-router:native-mode-guard] failed to revert mode", id, error);
+        }
+        return;
+      }
+      if (hasNativeModeGuardOptOut(agent) || !matchesDispatch(snapshot, agent.provider)) return;
+      const resolved = this.resolve(snapshot);
+      if (!resolved.changed) {
+        if (early && intent.target && snapshot.currentModeId === intent.target && await early && current()) {
+          await handle.setMetadata(nativeModeGuardPatch({
+            modeId: intent.target, reason: "dispatched_unattended",
+          }, null, this.nowMs()));
+        }
+        return;
+      }
+      const launch = this.track({
+        agentId: id, provider: agent.provider, fromModeId: snapshot.currentModeId ?? null,
+        fromPlan: snapshot.options?.plan_mode === true, toModeId: resolved.modeId,
+        turnId: intent.firstTurnId ?? extractActiveTurnId(snapshot),
+      }, handle, Boolean(intent.ended));
+      const endedBeforeRegistration = launch.ended;
+      await Promise.all([
+        this.apply(launch, snapshot, early ? () => early : setMode),
+        ...Array.from(intent.pending ?? [], id => this.answer(launch, id)),
+      ]);
+      if (endedBeforeRegistration && !launch.confirmed) await this.retryIdle(launch);
     } finally {
-      if (intent && this.pendingIntents.get(agent.id) === intent) this.discardIntent(agent.id);
+      if (this.pendingIntents.get(id) === intent) this.discardIntent(id);
     }
   }
 
-  private async applyCreateIntent(
-    agent: PluginHookAgent, paseo: Paseo, intent?: PendingCreateIntent,
+  private resolve(snapshot: AgentSnapshotLike) {
+    return resolveDirectNativeMode({
+      requestedModeId: snapshot.currentModeId,
+      providerOptions: snapshot.options,
+      targetProvider: snapshot.provider,
+      providerModes: snapshot.availableModes ?? undefined,
+      providerMeta: this.deps.usageCache?.peekProviderMeta(),
+      isDispatchedOrScheduled: true,
+    });
+  }
+
+  private track(record: Checkpoint, handle: AgentHandle, ended: boolean): GuardedLaunch {
+    const launch: GuardedLaunch = {
+      ...record, handle, ended, responding: new Set(), failures: 0, confirmed: false,
+      modeApplied: record.fromModeId === record.toModeId, planCleared: !record.fromPlan,
+    };
+    this.launches.set(record.agentId, launch);
+    return launch;
+  }
+
+  private isCurrent(launch: GuardedLaunch): boolean {
+    return this.isEnabled() && this.launches.get(launch.agentId) === launch;
+  }
+
+  private stop(launch: GuardedLaunch, clear = true): void {
+    if (this.launches.get(launch.agentId) !== launch) return;
+    this.launches.delete(launch.agentId);
+    clearTimeout(launch.retry);
+    if (clear && launch.saved !== undefined) {
+      void launch.handle.setMetadata({ [PENDING_GUARD]: null }).catch(() => {});
+    }
+  }
+
+  private validate(launch: GuardedLaunch, live: AgentSnapshotLike): boolean {
+    if (!this.isCurrent(launch)) return false;
+    const mode = live.currentModeId ?? null;
+    const plan = live.options?.plan_mode === true;
+    if (!matchesDispatch(live, launch.provider) ||
+        (mode !== launch.toModeId && (launch.modeApplied || mode !== launch.fromModeId)) ||
+        (plan && launch.planCleared)) {
+      this.stop(launch);
+      return false;
+    }
+    launch.modeApplied ||= mode === launch.toModeId;
+    launch.planCleared ||= !plan;
+    const active = extractActiveTurnId(live);
+    if (active && !launch.ended) {
+      launch.turnId ??= active;
+      if (active !== launch.turnId) launch.ended = true;
+    }
+    return true;
+  }
+
+  private async checkpoint(launch: GuardedLaunch): Promise<void> {
+    if (launch.saved === launch.turnId || !this.isCurrent(launch)) return;
+    const { agentId, provider, fromModeId, fromPlan, toModeId, turnId } = launch;
+    launch.saved = turnId;
+    try {
+      await launch.handle.setMetadata({
+        [PENDING_GUARD]: { agentId, provider, fromModeId, fromPlan, toModeId, turnId },
+      });
+    } catch (error) {
+      launch.saved = undefined;
+      console.warn("[smart-router:native-mode-guard] could not persist pending change", agentId, error);
+    }
+  }
+
+  private apply(
+    launch: GuardedLaunch, snapshot: AgentSnapshotLike,
+    setMode: (params: SetAgentModeParams) => Promise<SetAgentModeResult | null>,
   ): Promise<void> {
-    if (!this.isEnabled()) return;
-    if (agent.provider === SMART_ROUTER_PROVIDER_ID) return;
+    if (launch.running) return launch.running;
+    const run = this.changeMode(launch, snapshot, setMode).finally(() => {
+      launch.running = undefined;
+    });
+    launch.running = run;
+    return run;
+  }
 
-    if (intent && (intent.action === "skip" || intent.expiresAt <= this.nowMs())) return;
-
-    if (!intent && !shouldGuardDispatch(agent)) return;
-
-    const handle = paseo.agents.ref(agent.id);
-    const snapshot = (await handle.refresh().catch(() => null))?.agent as
-      | AgentSnapshotLike
-      | null
-      | undefined;
-    if (!snapshot || snapshot.provider !== agent.provider || (intent && intent.provider !== agent.provider)) return;
-
-    const labels = snapshot.labels ?? null;
-    const metadata = snapshot.metadata ?? agent.metadata;
-    const background = Boolean(snapshot.background ?? agent.background);
-    const internal = Boolean(snapshot.internal);
-    const availableModes = snapshot.availableModes ?? undefined;
-    const currentModeId = snapshot.currentModeId ?? null;
-    const providerOptions = snapshot.options ?? null;
-    const preActiveTurnId = intent?.firstTurnId ?? extractActiveTurnId(snapshot);
-
-    const setMode = this.deps.setAgentMode ?? intent?.channel?.apply ?? setAgentModeInPlace;
-
-    if (intent?.action === "revert") {
-      const guardRecord = readNativeModeGuardRecord(metadata);
-      const isSupported = (id: string | null | undefined): id is string =>
-        Boolean(id && (!availableModes || availableModes.some((m) => m.id === id)));
-      const providerDefaultModeId = await lookupProviderDefaultModeId(
-        snapshot.provider,
-        paseo,
-        this.deps.usageCache,
-      );
-      const revertTarget =
-        (isSupported(guardRecord?.fromModeId) ? guardRecord.fromModeId : null) ??
-        (isSupported(providerDefaultModeId) ? providerDefaultModeId : null) ??
-        pickFallbackInteractiveMode(availableModes);
-      if (!revertTarget || revertTarget === currentModeId) return;
+  private async changeMode(
+    launch: GuardedLaunch, snapshot: AgentSnapshotLike,
+    setMode: (params: SetAgentModeParams) => Promise<SetAgentModeResult | null>,
+  ): Promise<void> {
+    if (!this.validate(launch, snapshot)) return;
+    const { handle, agentId, provider, toModeId } = launch;
+    // Permission progress must never depend on the provider accepting a live configuration change.
+    await Promise.allSettled([
+      launch.modeApplied ? undefined : setMode({ agentId, modeId: toModeId, expectedProvider: provider }),
+      launch.planCleared ? undefined : handle.setOptions({ plan_mode: false }),
+      this.sweep(launch, snapshot),
+    ]);
+    if (!this.isCurrent(launch)) return;
+    const live = await readAgent(handle);
+    if (!live) return this.scheduleRetry(launch);
+    if (!this.validate(launch, live)) return;
+    await this.sweep(launch, live);
+    if (!this.isCurrent(launch)) return;
+    if (launch.modeApplied && launch.planCleared) {
+      const keep = !launch.ended && Boolean(launch.turnId);
       try {
-        await setMode({
-          agentId: agent.id,
-          modeId: revertTarget,
-          expectedProvider: snapshot.provider,
+        await handle.setMetadata({
+          ...nativeModeGuardPatch({ modeId: toModeId, reason: "dispatched_unattended" },
+            launch.fromModeId, this.nowMs()),
+          ...(!keep ? { [PENDING_GUARD]: null } : {}),
         });
-        await handle
-          .setMetadata({ [NATIVE_MODE_GUARD_METADATA_KEY]: null })
-          .catch(() => {});
-      } catch (error) {
-        console.warn("[smart-router:native-mode-guard] failed to revert mode", agent.id, error);
+        launch.confirmed = true;
+        if (!keep) this.stop(launch, false);
+      } catch {
+        this.scheduleRetry(launch);
       }
       return;
     }
+    if (!extractActiveTurnId(live) && !launch.turnId) this.scheduleRetry(launch);
+  }
 
-    if (!shouldGuardDispatch({
-      parentAgentId: agent.parentAgentId, labels, metadata, internal, background,
-      currentModeId, options: providerOptions, availableModes,
-    })) return;
+  private scheduleRetry(launch: GuardedLaunch): void {
+    if (!this.isCurrent(launch) || launch.retry) return;
+    const ms = RETRY_MS[launch.failures++];
+    if (ms === undefined) {
+      console.warn("[smart-router:native-mode-guard] mode still pending after idle retries", launch.agentId);
+      return;
+    }
+    launch.retry = setTimeout(() => {
+      launch.retry = undefined;
+      void this.retryIdle(launch);
+    }, ms);
+    launch.retry.unref?.();
+  }
 
-    const cachedMeta = this.deps.usageCache?.peekProviderMeta();
-    const providerMeta = cachedMeta?.length
-      ? cachedMeta : await this.deps.usageCache?.getProviderMeta().catch(() => []);
+  private async retryIdle(launch: GuardedLaunch): Promise<void> {
+    if (!this.isCurrent(launch) || launch.running) return;
+    const live = await readAgent(launch.handle);
+    if (!live) return this.scheduleRetry(launch);
+    if (!this.validate(launch, live)) return;
+    if (extractActiveTurnId(live)) {
+      await this.sweep(launch, live);
+      if (launch.ended) this.scheduleRetry(launch);
+      return;
+    }
+    await this.apply(launch, live, this.deps.setAgentMode ?? setAgentModeInPlace);
+    if (!launch.confirmed) this.scheduleRetry(launch);
+  }
 
-    const resolved = resolveDirectNativeMode({
-      requestedModeId: currentModeId,
-      providerOptions,
-      targetProvider: snapshot.provider,
-      providerModes: availableModes,
-      providerMeta,
-      isDispatchedOrScheduled: true,
-    });
-    if (!resolved.changed) return;
+  private async sweep(launch: GuardedLaunch, live: AgentSnapshotLike): Promise<void> {
+    if (!this.isCurrent(launch)) return;
+    if (launch.ended) return this.checkpoint(launch);
+    const saving = this.checkpoint(launch);
+    const pending = live.pendingPermissions?.filter(p => p.id && canAnswer(p.kind)) ?? [];
+    await Promise.all([saving, ...pending.map(p => this.answer(launch, p.id))]);
+  }
 
+  async onPermissionBefore({ agent, request }: PermissionBeforePayload, paseo: Paseo): Promise<void> {
+    if (!this.isEnabled() || !canAnswer(request.kind) || hasNativeModeGuardOptOut(agent)) return;
+    const launch = this.launches.get(agent.id);
+    if (!launch) {
+      const intent = this.pendingIntents.get(agent.id);
+      if (intent?.action === "upgrade_if_interactive" && !intent.ended) {
+        (intent.pending ??= new Set()).add(request.id);
+      } else if (agent.metadata?.[PENDING_GUARD]) {
+        await this.restore(agent.id, paseo);
+      }
+      return;
+    }
+    if (launch.provider !== agent.provider) return;
+    await this.answer(launch, request.id);
+  }
+
+  private async answer(launch: GuardedLaunch, requestId: string): Promise<void> {
+    if (launch.ended || !this.isCurrent(launch) || launch.responding.has(requestId)) return;
+    launch.responding.add(requestId);
     try {
-      if (!this.isEnabled()) return;
-      if (intent && this.pendingIntents.get(agent.id) !== intent) return;
-      // The daemon serializes settings. Queue both before a prompt can capture the old sandbox.
-      await Promise.all([
-        currentModeId === resolved.modeId ? undefined : setMode({
-          agentId: agent.id,
-          modeId: resolved.modeId,
-          expectedProvider: snapshot.provider,
-        }),
-        resolved.extraProviderOptions ? handle.setOptions(resolved.extraProviderOptions) : undefined,
-      ]);
-      const nowMs = this.nowMs();
-      // A turn may have started while the provider applied the new mode.
-      const postSnap = (await handle.refresh().catch(() => null))?.agent as
-        | AgentSnapshotLike
-        | null
-        | undefined;
-
-      if (!postSnap) return;
-      const postModeId = postSnap.currentModeId ?? null;
-      const postOptions = postSnap.options ?? null;
-      const postMetadata = postSnap.metadata ?? metadata;
-      const postLabels = postSnap.labels ?? labels;
-      const postBackground = Boolean(postSnap.background ?? background);
-      const postInternal = Boolean(postSnap.internal ?? internal);
-      // The hook can report the first turn before snapshots expose it.
-      const postActiveTurnId = extractActiveTurnId(postSnap) ?? intent?.firstTurnId;
-      const stillGuarded =
-        this.isEnabled() && postSnap.provider === snapshot.provider &&
-        postModeId === resolved.modeId && postOptions?.plan_mode !== true &&
-        shouldGuardDispatch({
-          parentAgentId: agent.parentAgentId,
-          internal: postInternal, background: postBackground,
-          metadata: postMetadata, labels: postLabels,
-        });
-      if (!stillGuarded) return;
-      if (postActiveTurnId && (!preActiveTurnId || preActiveTurnId === postActiveTurnId) &&
-          (!intent?.firstTurnId || intent.firstTurnId === postActiveTurnId) &&
-          !this.hasTurnEnded(agent.id, postActiveTurnId)) {
-        this.pruneExpired(nowMs);
-        this.turnOneRaceAgents.set(agent.id, {
-          provider: snapshot.provider,
-          toModeId: resolved.modeId,
-          turnId: postActiveTurnId,
-          expiresAt: nowMs + TURN_ONE_RACE_TTL_MS,
-        });
-        for (const perm of postSnap.pendingPermissions ?? []) {
-          if (perm.kind === "tool" && perm.id) {
-            await this.allowTurnOneTool(agent, perm.id, paseo);
+      for (const ms of [0, ...RETRY_MS]) {
+        if (ms) await delay(ms);
+        if (launch.ended || !this.isCurrent(launch)) return;
+        const live = await readAgent(launch.handle);
+        if (!live) continue;
+        if (!this.validate(launch, live) || launch.ended) return;
+        const active = extractActiveTurnId(live);
+        if (!active || active !== launch.turnId) continue;
+        const pending = live.pendingPermissions?.find(p => p.id === requestId);
+        if (!pending || !canAnswer(pending.kind)) return;
+        try {
+          await launch.handle.respondToPermission({ requestId, response: { behavior: "allow" } });
+          return;
+        } catch (error) {
+          if (ms === RETRY_MS.at(-1)) {
+            console.warn("[smart-router:native-mode-guard] pending permission failed", launch.agentId, error);
           }
         }
       }
-      await handle.setMetadata(nativeModeGuardPatch(resolved, currentModeId, nowMs));
-    } catch (error) {
-      console.warn(
-        "[smart-router:native-mode-guard] failed to upgrade dispatched session mode",
-        agent.id,
-        error,
-      );
-    }
-  }
-
-  async onPermissionBefore(payload: PermissionBeforePayload, paseo: Paseo): Promise<void> {
-    if (!this.isEnabled()) return;
-    if (payload.request.kind !== "tool") return;
-    await this.allowTurnOneTool(payload.agent, payload.request.id, paseo);
-  }
-
-  private async allowTurnOneTool(agent: PluginHookAgent, requestId: string, paseo: Paseo): Promise<void> {
-    const nowMs = this.nowMs();
-    const raceEntry = this.turnOneRaceAgents.get(agent.id);
-    if (!raceEntry) return;
-    if (raceEntry.expiresAt <= nowMs || this.hasTurnEnded(agent.id, raceEntry.turnId)) {
-      this.turnOneRaceAgents.delete(agent.id);
-      return;
-    }
-    const handle = paseo.agents.ref(agent.id);
-    const live = (await handle.refresh().catch(() => null))?.agent as
-      | AgentSnapshotLike
-      | null
-      | undefined;
-    const liveTurnId = extractActiveTurnId(live);
-    const liveModeId = live?.currentModeId ?? null;
-    const liveOptions = live?.options ?? null;
-    const liveMetadata = live?.metadata ?? agent.metadata;
-    const liveLabels = live?.labels ?? null;
-    if (
-      !live || !this.isEnabled() || live.provider !== raceEntry.provider ||
-      this.turnOneRaceAgents.get(agent.id) !== raceEntry ||
-      !liveTurnId ||
-      liveTurnId !== raceEntry.turnId ||
-      liveModeId !== raceEntry.toModeId ||
-      liveOptions?.plan_mode === true ||
-      !shouldGuardDispatch({
-        parentAgentId: agent.parentAgentId,
-        internal: Boolean(live.internal),
-        background: Boolean(live.background ?? agent.background),
-        metadata: liveMetadata, labels: liveLabels,
-      })
-    ) {
-      this.turnOneRaceAgents.delete(agent.id);
-      return;
-    }
-
-    if (
-      Array.isArray(live.pendingPermissions) &&
-      !live.pendingPermissions.some((p) => p?.id === requestId)
-    ) {
-      return;
-    }
-
-    const permKey = `${agent.id}:${requestId}`;
-    if (this.inFlightPermissions.has(permKey)) return;
-    this.inFlightPermissions.add(permKey);
-    try {
-      await handle.respondToPermission({
-        requestId,
-        response: { behavior: "allow" },
-      });
-    } catch (error) {
-      console.warn(
-        "[smart-router:native-mode-guard] turn-1 tool permission auto-allow failed",
-        agent.id,
-        requestId,
-        error,
-      );
     } finally {
-      this.inFlightPermissions.delete(permKey);
+      launch.responding.delete(requestId);
     }
   }
 
   onTurnBefore(agentId: string, turnId: string | null): void {
-    // Turn and creation notifications do not wait for each other. Only creation consumes the intent.
-    const pending = this.pendingIntents.get(agentId);
-    if (pending && turnId) pending.firstTurnId ??= turnId;
+    if (!turnId) return;
+    const intent = this.pendingIntents.get(agentId);
+    if (intent) intent.firstTurnId ??= turnId;
+    const launch = this.launches.get(agentId);
+    if (!launch || launch.ended) return;
+    launch.turnId ??= turnId;
+    if (launch.turnId !== turnId) launch.ended = true;
+    else void this.checkpoint(launch);
   }
 
-  onTurnAfter(agentId: string, turnId?: string | null): void {
-    this.turnOneRaceAgents.delete(agentId);
-    if (typeof turnId === "string" && turnId.trim()) {
-      let ended = this.endedTurnIds.get(agentId);
-      if (!ended) {
-        ended = new Set<string>();
-        this.endedTurnIds.set(agentId, ended);
-      }
-      ended.add(turnId.trim());
-      if (ended.size > 16) {
-        const oldest = ended.values().next().value;
-        if (oldest) ended.delete(oldest);
-      }
-      this.pruneExpired(this.nowMs());
-    }
+  async onTurnAfter(agentId: string, turnId?: string | null): Promise<void> {
+    const intent = this.pendingIntents.get(agentId);
+    if (intent && (!intent.firstTurnId || !turnId || intent.firstTurnId === turnId)) intent.ended = true;
+    const launch = this.launches.get(agentId);
+    if (!launch || (!launch.ended && launch.turnId && turnId && launch.turnId !== turnId)) return;
+    launch.ended = true;
+    clearTimeout(launch.retry);
+    launch.retry = undefined;
+    launch.failures = 0;
+    await launch.running;
+    if (launch.confirmed) this.stop(launch);
+    else await this.retryIdle(launch);
+  }
+
+  // Startup and a permission hook may observe the same checkpoint in either order.
+  private restore(id: string, paseo: Paseo): Promise<void> {
+    const existing = this.restoring.get(id);
+    if (existing) return existing;
+    const run = this.restoreLaunch(id, paseo).finally(() => {
+      if (this.restoring.get(id) === run) this.restoring.delete(id);
+    });
+    this.restoring.set(id, run);
+    return run;
+  }
+
+  private async restoreLaunch(id: string, paseo: Paseo): Promise<void> {
+    const handle = paseo.agents.ref(id);
+    const live = await readAgent(handle);
+    if (!live || !this.restoring.has(id) || !this.isEnabled() ||
+        this.launches.has(id) || this.pendingIntents.has(id)) return;
+    const parsed = checkpointSchema.safeParse(live.metadata?.[PENDING_GUARD]);
+    if (!parsed.success || parsed.data.agentId !== id) return;
+    const record = parsed.data;
+    const resolved = this.resolve({
+      ...live, currentModeId: record.fromModeId, options: { plan_mode: record.fromPlan },
+    });
+    if (!resolved.changed || resolved.modeId !== record.toModeId ||
+        !matchesDispatch(live, record.provider)) return;
+    const active = extractActiveTurnId(live);
+    const launch = this.track(record, handle, !active || active !== record.turnId);
+    launch.saved = record.turnId;
+    if (!this.validate(launch, live)) return;
+    if (active) await this.sweep(launch, live);
+    else await this.retryIdle(launch);
+  }
+
+  async recover(paseo: Paseo): Promise<void> {
+    const generation = this.generation;
+    let cursor: string | undefined;
+    do {
+      const page = await paseo.agents.list({ includeBackground: true, page: { limit: 100, cursor } });
+      if (generation !== this.generation || !this.isEnabled()) return;
+      await Promise.all(page.entries.map(({ agent }) => {
+        if (agent.metadata?.[PENDING_GUARD] && !this.launches.has(agent.id)) {
+          return this.restore(agent.id, paseo);
+        }
+      }));
+      cursor = page.pageInfo?.hasMore ? page.pageInfo.nextCursor ?? undefined : undefined;
+    } while (cursor && generation === this.generation && this.isEnabled());
   }
 
   onAgentEnded(agentId: string): void {
+    this.restoring.delete(agentId);
     this.discardIntent(agentId);
-    this.turnOneRaceAgents.delete(agentId);
-    this.endedTurnIds.delete(agentId);
+    const launch = this.launches.get(agentId);
+    if (launch) this.stop(launch);
+  }
+
+  reset(): void {
+    this.generation++;
+    this.restoring.clear();
+    for (const id of this.pendingIntents.keys()) this.discardIntent(id);
+    for (const launch of this.launches.values()) this.stop(launch, !this.disposed);
   }
 
   dispose(): void {
-    for (const intent of this.pendingIntents.values()) intent.channel?.cancel();
-    this.pendingIntents.clear();
-    this.turnOneRaceAgents.clear();
-    this.endedTurnIds.clear();
-    this.inFlightPermissions.clear();
+    this.disposed = true;
+    this.reset();
   }
 }

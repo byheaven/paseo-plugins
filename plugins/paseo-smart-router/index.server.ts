@@ -295,6 +295,10 @@ export function createSmartRouterServer(
   };
 
   let recoveryStarted = false;
+  let guardRecoveryStarted = false;
+  const needsRecovery = () =>
+    (currentConfig.policy.nativeUnattendedModeGuard && !guardRecoveryStarted) ||
+    (currentConfig.recovery.enabled && !recoveryStarted);
   let bootstrapping = false;
   let disposed = false;
   let stopPermissionBefore: (() => void) | null = null;
@@ -307,13 +311,23 @@ export function createSmartRouterServer(
         await nativeModeGuard.onPermissionBefore(payload, paseo);
       });
     } else if (!shouldRegister && stopPermissionBefore) {
+      guardRecoveryStarted = false;
+      nativeModeGuard.reset();
       const stop = stopPermissionBefore;
       stopPermissionBefore = null;
       stop();
     }
   };
   const startRecovery = (paseo: Paseo) => {
-    if (disposed || !settingsReady || recoveryStarted || !currentConfig.recovery.enabled) return;
+    if (disposed || !settingsReady) return;
+    if (currentConfig.policy.nativeUnattendedModeGuard && !guardRecoveryStarted) {
+      guardRecoveryStarted = true;
+      void nativeModeGuard.recover(paseo).catch(error => {
+        guardRecoveryStarted = false;
+        console.warn("[smart-router:native-mode-guard] startup recovery failed", error);
+      });
+    }
+    if (recoveryStarted || !currentConfig.recovery.enabled) return;
     recoveryStarted = true;
     void Promise.all([
       autoResume.recover(paseo),
@@ -422,7 +436,7 @@ export function createSmartRouterServer(
     }
     if (lastPaseo) {
       startRecovery(lastPaseo);
-    } else if (settingsReady && currentConfig.recovery.enabled && !bootstrapping) {
+    } else if (settingsReady && needsRecovery() && !bootstrapping) {
       bootstrapping = true;
       void bootstrapRecovery().finally(() => {
         bootstrapping = false;
@@ -439,7 +453,7 @@ export function createSmartRouterServer(
   const bootstrapRecovery = async () => {
     for (const wait of [250, 750, 2_000, 5_000]) {
       await delay(wait);
-      if (disposed || !settingsReady || recoveryStarted || !currentConfig.recovery.enabled) return;
+      if (disposed || !settingsReady || !needsRecovery()) return;
       if (lastPaseo) return startRecovery(lastPaseo);
       try {
         await invokePluginRpc({
@@ -454,7 +468,7 @@ export function createSmartRouterServer(
         // The daemon can still be registering plugins during cold start.
       }
     }
-    if (!disposed && !recoveryStarted) {
+    if (!disposed && needsRecovery()) {
       console.warn("[smart-router] waiting for a Paseo handler to start recovery");
     }
   };
@@ -883,7 +897,7 @@ export function createSmartRouterServer(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
       bindPaseo(paseo);
-      nativeModeGuard.onTurnAfter(agent.id, turnId);
+      await nativeModeGuard.onTurnAfter(agent.id, turnId);
       if (!settingsReady || !currentConfig.recovery.enabled) return;
 
       const claimActive = outcome.kind === "failed" && !isHiddenHelperAgent(agent);
