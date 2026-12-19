@@ -411,7 +411,7 @@ export class AskNotifier {
 
       this.permissionNotices.delete(key);
       const pending = live?.pendingPermissions;
-      if (afterGrace && Array.isArray(pending) && !pending.some(p => p.id === request.id)) return;
+      if (Array.isArray(pending) && !pending.some(p => p.id === request.id)) return;
       await this.sendPermissionNotice(agent, request);
     };
     await check(false);

@@ -203,3 +203,13 @@ test("resolution during the first read and plugin shutdown during a recheck prev
     assert.deepEqual(inbox.notifications, []);
   });
 });
+
+test("a live resolution can beat the after hook even for immediate alerts", async () => {
+  const manual = session("manual");
+  manual.refresh = async () => ({ agent: { ...manual.agent, pendingPermissions: [] } });
+  await withInbox([manual], async inbox => {
+    await inbox.request(manual, "gone");
+    await inbox.request(manual, "answered", "question");
+    assert.deepEqual(inbox.notifications, []);
+  });
+});
