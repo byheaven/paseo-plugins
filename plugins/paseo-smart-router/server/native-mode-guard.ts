@@ -10,7 +10,7 @@ import {
   isNativeModeGuardExcludedHelper,
   shouldGuardDispatch,
 } from "../shared/agent-helpers";
-import { isAntigravityFamily } from "../shared/provider-family";
+import { isAntigravityFamily, isClaudeFamily, isCodexFamily } from "../shared/provider-family";
 import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
 import {
   resolveDirectNativeMode,
@@ -70,13 +70,14 @@ const checkpointSchema = z.object({
   fromModeId: z.string().nullable(),
   fromPlan: z.boolean(),
   toModeId: z.string(),
+  planExited: z.boolean().optional(),
 });
 
 type Checkpoint = z.infer<typeof checkpointSchema>;
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
 interface RestoringLaunch {
   pending: Set<string>;
-  ended: boolean;
+  endedTurn?: string | null;
   done: Promise<void>;
 }
 
@@ -86,6 +87,8 @@ interface GuardedLaunch extends Checkpoint {
   confirmed: boolean;
   modeApplied: boolean;
   planCleared: boolean;
+  exitingPlan?: boolean;
+  finishPlan?: boolean;
   responding: Set<string>;
   running?: Promise<void>;
   retry?: ReturnType<typeof setTimeout>;
@@ -93,7 +96,10 @@ interface GuardedLaunch extends Checkpoint {
   saved?: string | null;
 }
 
+type PendingRequest = { id: string; kind?: string; name?: string; metadata?: Record<string, unknown> };
+
 interface AgentSnapshotLike {
+  id?: string;
   archivedAt?: string | null;
   status?: string;
   parentAgentId?: string | null;
@@ -106,7 +112,7 @@ interface AgentSnapshotLike {
   currentModeId?: string | null;
   options?: Record<string, unknown> | null;
   activeTurn?: { turnId?: string | null } | null;
-  pendingPermissions?: readonly { id: string; kind?: string }[] | null;
+  pendingPermissions?: readonly PendingRequest[] | null;
 }
 
 function extractActiveTurnId(snapshot: AgentSnapshotLike | null | undefined): string | null {
@@ -159,6 +165,11 @@ function matchesDispatch(snapshot: AgentSnapshotLike, provider: string): boolean
 
 function canAnswer(kind: string | undefined): boolean {
   return kind === "tool" || kind === "mode" || kind === "plan" || kind === "other";
+}
+
+function isCodexPlan(request: PendingRequest): boolean {
+  return request.kind === "plan" && request.name === "CodexPlanApproval" &&
+    request.metadata?.source === "codex_plan_approval";
 }
 
 async function readAgent(handle: AgentHandle): Promise<AgentSnapshotLike | undefined> {
@@ -276,7 +287,8 @@ export class NativeModeGuardCoordinator {
         await delay(ms);
         snapshot = await readAgent(handle);
       }
-      if (!snapshot || !current() || snapshot.provider !== agent.provider) return;
+      if (!snapshot || !current() || (snapshot.id && snapshot.id !== id) ||
+          snapshot.provider !== agent.provider) return;
       if (intent.action === "revert") {
         const previous = readNativeModeGuardRecord(snapshot.metadata ?? agent.metadata);
         const modes = snapshot.availableModes ?? undefined;
@@ -307,6 +319,7 @@ export class NativeModeGuardCoordinator {
         fromPlan: snapshot.options?.plan_mode === true, toModeId: resolved.modeId,
         turnId: intent.firstTurnId ?? extractActiveTurnId(snapshot),
       }, handle, Boolean(intent.ended));
+      if (intent.ended && intent.firstTurnId) launch.finishPlan = true;
       const endedBeforeRegistration = launch.ended;
       await Promise.all([
         this.apply(launch, snapshot, early ? () => early : setMode),
@@ -355,8 +368,13 @@ export class NativeModeGuardCoordinator {
     if (!this.isCurrent(launch)) return false;
     const mode = live.currentModeId ?? null;
     const plan = live.options?.plan_mode === true;
-    if (!matchesDispatch(live, launch.provider) ||
-        (mode !== launch.toModeId && (launch.modeApplied || mode !== launch.fromModeId)) ||
+    if (launch.exitingPlan && !launch.modeApplied && mode === "acceptEdits" && !launch.planExited) {
+      launch.planExited = true;
+      launch.saved = undefined;
+    }
+    const previous = launch.planExited ? "acceptEdits" : launch.fromModeId;
+    if ((live.id && live.id !== launch.agentId) || !matchesDispatch(live, launch.provider) ||
+        (mode !== launch.toModeId && (launch.modeApplied || mode !== previous)) ||
         (plan && launch.planCleared)) {
       this.stop(launch);
       return false;
@@ -364,9 +382,12 @@ export class NativeModeGuardCoordinator {
     launch.modeApplied ||= mode === launch.toModeId;
     launch.planCleared ||= !plan;
     const active = extractActiveTurnId(live);
-    if (active && !launch.ended) {
+    if (active) {
       launch.turnId ??= active;
-      if (active !== launch.turnId) launch.ended = true;
+      if (active !== launch.turnId) {
+        launch.ended = true;
+        launch.finishPlan = false;
+      }
     }
     return true;
   }
@@ -377,7 +398,8 @@ export class NativeModeGuardCoordinator {
     launch.saved = turnId;
     try {
       await launch.handle.setMetadata({
-        [PENDING_GUARD]: { agentId, provider, fromModeId, fromPlan, toModeId, turnId },
+        [PENDING_GUARD]: { agentId, provider, fromModeId, fromPlan, toModeId, turnId,
+          ...(launch.planExited ? { planExited: true } : {}) },
       });
     } catch (error) {
       launch.saved = undefined;
@@ -404,7 +426,7 @@ export class NativeModeGuardCoordinator {
     if (!this.validate(launch, snapshot)) return;
     const { handle, agentId, provider, toModeId } = launch;
     // Permission progress must never depend on the provider accepting a live configuration change.
-    await Promise.allSettled([
+    const [mode] = await Promise.allSettled([
       launch.modeApplied ? undefined : setMode({ agentId, modeId: toModeId, expectedProvider: provider }),
       launch.planCleared ? undefined : handle.setOptions({ plan_mode: false }),
       this.sweep(launch, snapshot),
@@ -416,15 +438,20 @@ export class NativeModeGuardCoordinator {
     await this.sweep(launch, live);
     if (!this.isCurrent(launch)) return;
     if (launch.modeApplied && launch.planCleared) {
-      const keep = !launch.ended && Boolean(launch.turnId);
+      // A provider can already have started the prompt before Paseo publishes its turn ID.
+      const deferred = mode.status === "fulfilled" && Boolean(mode.value?.notice);
+      const keep = !launch.ended && (Boolean(launch.turnId) || deferred);
       try {
         await handle.setMetadata({
           ...nativeModeGuardPatch({ modeId: toModeId, reason: "dispatched_unattended" },
             launch.fromModeId, this.nowMs()),
-          ...(!keep ? { [PENDING_GUARD]: null } : {}),
+          ...(!keep && !launch.ended ? { [PENDING_GUARD]: null } : {}),
         });
         launch.confirmed = true;
-        if (!keep) this.stop(launch, false);
+        if (!keep) {
+          if (launch.ended) await this.finishIdle(launch);
+          else this.stop(launch, false);
+        }
       } catch {
         this.scheduleRetry(launch);
       }
@@ -449,6 +476,7 @@ export class NativeModeGuardCoordinator {
 
   private async retryIdle(launch: GuardedLaunch): Promise<void> {
     if (!this.isCurrent(launch) || launch.running) return;
+    if (launch.confirmed && launch.ended) return this.finishIdle(launch);
     const live = await readAgent(launch.handle);
     if (!live) return this.scheduleRetry(launch);
     if (!this.validate(launch, live)) return;
@@ -459,6 +487,27 @@ export class NativeModeGuardCoordinator {
     }
     await this.apply(launch, live, this.deps.setAgentMode ?? setAgentModeInPlace);
     if (!launch.confirmed) this.scheduleRetry(launch);
+  }
+
+  private async finishIdle(launch: GuardedLaunch): Promise<void> {
+    if (!this.isCurrent(launch) || launch.retry) return;
+    // Codex emits this request directly before turn_completed. Allowing it starts a new turn.
+    if (launch.finishPlan && launch.fromPlan &&
+        isCodexFamily(launch.provider, this.deps.usageCache?.peekProviderMeta())) {
+      const live = await readAgent(launch.handle);
+      if (!live) return this.scheduleRetry(launch);
+      if (!this.validate(launch, live)) return;
+      if (launch.finishPlan && extractActiveTurnId(live)) return this.scheduleRetry(launch);
+      const plan = live.pendingPermissions?.find(isCodexPlan);
+      if (launch.finishPlan && plan) {
+        try {
+          await launch.handle.respondToPermission({ requestId: plan.id, response: { behavior: "allow" } });
+        } catch {
+          return this.scheduleRetry(launch);
+        }
+      }
+    }
+    this.stop(launch);
   }
 
   private async sweep(launch: GuardedLaunch, live: AgentSnapshotLike): Promise<void> {
@@ -503,14 +552,31 @@ export class NativeModeGuardCoordinator {
           if (ms < RETRY_MS[1]) continue;
           return;
         }
-        if (!canAnswer(pending.kind)) return;
+        if (!canAnswer(pending.kind) || isCodexPlan(pending)) return;
+        const claude = isClaudeFamily(launch.provider, this.deps.usageCache?.peekProviderMeta());
+        const exitPlan = claude && pending.kind === "plan" && pending.name === "ExitPlanMode";
+        // In Bypass, Claude forwards explicit user/organization rules and hooks to the user.
+        if (claude && launch.modeApplied && !(exitPlan && launch.fromModeId === "plan")) return;
+        if (exitPlan) launch.exitingPlan = true;
         try {
-          await launch.handle.respondToPermission({ requestId, response: { behavior: "allow" } });
+          await launch.handle.respondToPermission({
+            requestId,
+            response: {
+              behavior: "allow",
+              ...(exitPlan && launch.modeApplied ? { selectedActionId: "implement_resume" } : {}),
+            },
+          });
+          if (exitPlan && this.isCurrent(launch) && !launch.modeApplied) {
+            const after = await readAgent(launch.handle);
+            if (after && this.validate(launch, after)) await this.checkpoint(launch);
+          }
           return;
         } catch (error) {
           if (ms === RETRY_MS.at(-1)) {
             console.warn("[smart-router:native-mode-guard] pending permission failed", launch.agentId, error);
           }
+        } finally {
+          if (exitPlan) launch.exitingPlan = false;
         }
       }
     } finally {
@@ -522,11 +588,15 @@ export class NativeModeGuardCoordinator {
     if (!turnId) return;
     const intent = this.pendingIntents.get(agentId);
     if (intent) intent.firstTurnId ??= turnId;
+    const loading = this.restoring.get(agentId);
+    if (loading?.endedTurn && loading.endedTurn !== turnId) loading.endedTurn = null;
     const launch = this.launches.get(agentId);
-    if (!launch || launch.ended) return;
+    if (!launch) return;
     launch.turnId ??= turnId;
-    if (launch.turnId !== turnId) launch.ended = true;
-    else void this.checkpoint(launch);
+    if (launch.turnId !== turnId) {
+      launch.ended = true;
+      launch.finishPlan = false;
+    } else if (!launch.ended) void this.checkpoint(launch);
   }
 
   async onTurnAfter(agentId: string, turnId?: string | null): Promise<void> {
@@ -535,17 +605,17 @@ export class NativeModeGuardCoordinator {
     const launch = this.launches.get(agentId);
     if (!launch) {
       const loading = this.restoring.get(agentId);
-      if (loading) loading.ended = true;
+      if (loading) loading.endedTurn = turnId ?? null;
       return;
     }
     if (!launch.ended && launch.turnId && turnId && launch.turnId !== turnId) return;
+    if (!launch.ended && turnId && launch.turnId === turnId) launch.finishPlan = true;
     launch.ended = true;
     clearTimeout(launch.retry);
     launch.retry = undefined;
     launch.failures = 0;
     await launch.running;
-    if (launch.confirmed) this.stop(launch);
-    else await this.retryIdle(launch);
+    await this.retryIdle(launch);
   }
 
   // Startup and a permission hook may observe the same checkpoint in either order.
@@ -556,7 +626,7 @@ export class NativeModeGuardCoordinator {
       return existing.done;
     }
     const loading: RestoringLaunch = {
-      pending: new Set(requestId ? [requestId] : []), ended: false,
+      pending: new Set(requestId ? [requestId] : []),
       done: Promise.resolve().then(() => this.restoreLaunch(id, paseo, loading)).finally(() => {
         if (this.restoring.get(id) === loading) this.restoring.delete(id);
       }),
@@ -576,18 +646,27 @@ export class NativeModeGuardCoordinator {
     if (!live || this.restoring.get(id) !== loading || !this.isEnabled() ||
         this.launches.has(id) || this.pendingIntents.has(id)) return;
     const parsed = checkpointSchema.safeParse(live.metadata?.[PENDING_GUARD]);
-    if (!parsed.success || parsed.data.agentId !== id) return;
+    const retire = () => handle.setMetadata({ [PENDING_GUARD]: null }).catch(() => {});
+    if (!parsed.success || parsed.data.agentId !== id) {
+      if (live.metadata?.[PENDING_GUARD] != null) await retire();
+      return;
+    }
     const record = parsed.data;
     const resolved = this.resolve({
       ...live, currentModeId: record.fromModeId, options: { plan_mode: record.fromPlan },
     });
     if (!resolved.changed || resolved.modeId !== record.toModeId ||
-        !matchesDispatch(live, record.provider)) return;
+        !matchesDispatch(live, record.provider)) {
+      await retire();
+      return;
+    }
     const active = extractActiveTurnId(live);
-    const launch = this.track(record, handle, loading.ended || !active || active !== record.turnId);
+    const ended = loading.endedTurn !== undefined;
+    const launch = this.track(record, handle, ended || !active || active !== record.turnId);
+    launch.finishPlan = Boolean(record.turnId && loading.endedTurn === record.turnId);
     launch.saved = record.turnId;
     if (!this.validate(launch, live)) return;
-    if (!active || loading.ended) return this.retryIdle(launch);
+    if (!active || ended) return this.retryIdle(launch);
     await Promise.all([
       this.sweep(launch, live),
       ...Array.from(loading.pending, requestId => this.answer(launch, requestId)),
