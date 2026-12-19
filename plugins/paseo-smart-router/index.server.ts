@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { defineRpc } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { isHiddenHelperAgent } from "./shared/agent-helpers";
+import { isHiddenHelperAgent } from "./shared/bot-identity";
 import { appendAgySubagentWaitPromptIfStamped } from "./shared/agy-subagent-wait-guard";
 import {
   RECOVERY_CLAIM_METADATA_KEY,

@@ -5,10 +5,8 @@ import {
   PENDING_CARDS_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
 } from "../shared/ask-card.ts";
-import {
-  PARENT_AGENT_ID_LABEL_KEY,
-  PARENT_SERVER_ID_LABEL_KEY,
-} from "../shared/project-classifier.ts";
+import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity.ts";
+import { PARENT_SERVER_ID_LABEL_KEY } from "../shared/project-classifier.ts";
 import { AskNotifier } from "./notifier.ts";
 
 interface MockAgentRecord {

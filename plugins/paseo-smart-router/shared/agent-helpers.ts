@@ -1,14 +1,17 @@
-import { BOT_ID_METADATA_KEY, readNativeModeGuardRecord } from "./route-metadata";
+import {
+  PARENT_AGENT_ID_LABEL_KEY,
+  identifyBot,
+  isHiddenHelperAgent,
+  type BotIdentity,
+  type BotRole,
+  type BotSession,
+} from "./bot-identity";
+import { readNativeModeGuardRecord } from "./route-metadata";
 import type { BotMatchRule } from "./settings";
 
-export const PARENT_AGENT_ID_LABEL_KEY = "paseo.parent-agent-id";
 export const PARENT_SERVER_ID_LABEL_KEY = "paseo.parent-server-id";
 export const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
 export const SCHEDULE_RUN_LABEL_KEY = "paseo.schedule-run";
-
-export const DELEGATED_BOT_ID_METADATA_KEY = "personal-assistants.delegated-bot-id";
-export const DELEGATION_TASK_ID_METADATA_KEY = "personal-assistants.delegation-task-id";
-export const EVENT_RUN_METADATA_KEY = "personal-assistants.event-run";
 
 export const NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY = "smart-router.keep-mode";
 export const NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY = "smart-router.keepMode";
@@ -49,6 +52,13 @@ export function hasNativeModeGuardOptOut(input: {
   return false;
 }
 
+// A declared identity must never change what a session may do without asking, so approvals
+// follow only the plugin whose dispatch markers this guard already relies on.
+function roleTrustedForApprovals(session: BotSession): BotRole | null {
+  const bot = identifyBot(session);
+  return bot?.source === "personal-assistants" ? bot.role : null;
+}
+
 export function isDispatchedOrScheduledSession(input: {
   parentAgentId?: string | null;
   metadata?: Readonly<Record<string, unknown>> | null;
@@ -64,15 +74,7 @@ export function isDispatchedOrScheduledSession(input: {
   ) {
     return true;
   }
-  const meta = input.metadata;
-  if (
-    meta &&
-    (hasNonEmptyString(meta[DELEGATED_BOT_ID_METADATA_KEY]) ||
-      hasNonEmptyString(meta[DELEGATION_TASK_ID_METADATA_KEY]))
-  ) {
-    return true;
-  }
-  return false;
+  return roleTrustedForApprovals(input) === "delegated";
 }
 
 export interface GuardSession {
@@ -88,11 +90,13 @@ export interface GuardSession {
 }
 
 export function isNativeModeGuardExcludedHelper(input: GuardSession): boolean {
-  if (isHiddenHelperAgent({ internal: input.internal, metadata: input.metadata })) return true;
-  if (hasNonEmptyString(input.metadata?.[EVENT_RUN_METADATA_KEY])) return true;
+  const { internal, metadata, labels } = input;
+  if (isHiddenHelperAgent({ internal, metadata, labels })) return true;
+  const role = roleTrustedForApprovals(input);
+  if (role === "routine") return true;
   if (hasNonEmptyString(input.labels?.["cheapskate.owner"])) return true;
   return (input.background === true || input.workspaceBackground === true) &&
-    !isDispatchedOrScheduledSession(input) && extractBotId(input) === null;
+    !isDispatchedOrScheduledSession(input) && role !== "resident";
 }
 
 export function wasGuardedModeDowngraded(input: GuardSession): boolean {
@@ -172,27 +176,6 @@ function matchesPathFragment(cwd: string, fragment: string): boolean {
   return after === undefined || after === "/";
 }
 
-export function isHiddenHelperAgent(agent: {
-  background?: boolean;
-  internal?: boolean;
-  metadata?: Readonly<Record<string, unknown>> | null;
-}): boolean {
-  const extractor = agent.metadata?.["personal-assistants.memory-extractor"];
-  return (
-    agent.internal === true ||
-    Boolean(extractor) ||
-    (agent.background === true && extractBotId(agent) === null)
-  );
-}
-
-// Tasks can inherit a resident bot's workspace without inheriting its identity.
-export function extractBotId(input: {
-  metadata?: Readonly<Record<string, unknown>> | null;
-}): string | null {
-  const raw = input.metadata?.[BOT_ID_METADATA_KEY];
-  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
-}
-
 export function extractParentAgentLink(agent: {
   readonly parentAgentId?: string | null;
   readonly labels?: Readonly<Record<string, string>> | null;
@@ -240,7 +223,7 @@ export async function resolveSameWorkspaceChild(params: {
 export function findMatchingBotRule(input: {
   cwd?: string | null;
   agentTitle?: string | null;
-  botId?: string | null;
+  bot?: BotIdentity | null;
   rules?: readonly BotMatchRule[];
 }): BotMatchRule | null {
   const rules = input.rules;
@@ -251,7 +234,7 @@ export function findMatchingBotRule(input: {
   const repoToken = basenameOfPath(cwd).toLowerCase();
 
   for (const rule of rules) {
-    if (rule.matchPrimaryBot && input.botId === "primary") {
+    if (rule.matchPrimaryBot && input.bot?.isPrimary) {
       return rule;
     }
     if (repoToken && rule.repoNames.some((name) => name.trim().toLowerCase() === repoToken)) {

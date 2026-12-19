@@ -2,7 +2,7 @@ import { isMonthlyAllowanceError, ultraMonthlyWindow } from "../shared/omp-quota
 import { randomBytes } from "node:crypto";
 import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import { extractBotId, isHiddenHelperAgent } from "../shared/agent-helpers";
+import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
 import { isCompactionTurn } from "../shared/compaction";
 import {
   checkErrorRetryEligibility,
@@ -87,10 +87,10 @@ async function isEligibleForPiFallback(
   if (isEnded(agent)) return false;
   if (agent.provider === "omp" && (reason === "oauth_expired" || monthly)) {
     // Account-wide stops affect background work and children too.
-    return !isHiddenHelperAgent({ internal: agent.internal, metadata: agent.metadata }) &&
-      !hasPendingUserInput(agent);
+    const { internal, metadata, labels } = agent;
+    return !isHiddenHelperAgent({ internal, metadata, labels }) && !hasPendingUserInput(agent);
   }
-  const isBot = extractBotId(agent) !== null;
+  const isBot = residentBot(agent) !== null;
   let workspaceBackground = false;
   if (!isBot && agent.workspaceId) {
     const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh().catch(() => null);

@@ -4,7 +4,7 @@ Automatically runs native `/compact` on long-lived Paseo Bot conversations after
 
 ## How it works
 
-Automatic idle compaction applies by default only to interactive chat sessions belonging to Paseo Bots (`personal-assistants` primary and secondary chat sessions, excluding background helpers, delegated subagents, and schedules). Normal task workspaces and scheduled tasks (`paseo.schedule-id`) stay passive by default while keeping their cache-status composer pill, popover controls, and manual `/compact` action.
+Automatic idle compaction applies by default only to interactive chat sessions belonging to bots: `personal-assistants`, `oliexe/paseo-bots`, and any chat carrying the [`bot-identity.*` markers](https://github.com/byheaven/paseo-plugins/blob/main/docs/bot-identity.md). Background helpers, delegated subagents, routines and schedules are excluded, as are tasks that only share a bot's folder. Normal task workspaces and scheduled tasks (`paseo.schedule-id`) stay passive by default while keeping their cache-status composer pill, popover controls, and manual `/compact` action.
 
 Each session has a persistent per-session automatic compaction switch in its composer pill popover, stored in agent metadata (`idle-compact.auto`), so you can opt in an individual long-running task or opt out a specific Bot chat without changing global defaults.
 

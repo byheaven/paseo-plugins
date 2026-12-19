@@ -30,7 +30,6 @@ export const LEGACY_DISMISSED_RETRY_METADATA_KEY = "ask-inbox.dismissedErrorRetr
 export const LAST_ERROR_METADATA_KEY = "ask-inbox.lastError";
 export const ERROR_ACK_AT_METADATA_KEY = "ask-inbox.errorAckAt";
 export const PENDING_CARD_METADATA_KEY = "ask-inbox.pendingCard";
-export const BOT_ID_METADATA_KEY = "personal-assistants.bot-id";
 
 export const AUTO_RESUME_MESSAGE_PREFIX = "smart-router:auto-resume:";
 export const LEGACY_AUTO_RESUME_MESSAGE_PREFIX = "ask-inbox:auto-resume:";

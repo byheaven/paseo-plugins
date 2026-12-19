@@ -10,6 +10,16 @@ permissions:
   contents: read
 
 jobs:
+  check-common:
+    name: Check shared source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Plugin copies match the original
+        run: node scripts/sync-common.mjs --check
+      - name: Unit tests
+        run: bun test common
   check-plugin:
     name: Check ${{ matrix.plugin }}
     runs-on: ubuntu-latest
@@ -51,6 +61,11 @@ jobs:
             echo "OVERVIEW.md must not include installation commands" >&2
             exit 1
           fi
-      - name: Package dry run
+      - name: Packed plugin resolves on its own
         working-directory: plugins/${{ matrix.plugin }}
-        run: npm pack --dry-run --ignore-scripts
+        run: |
+          out="$(mktemp -d)"
+          npm pack --ignore-scripts --pack-destination "$out"
+          tar -xzf "$out"/*.tgz -C "$out"
+          cd "$out/package"
+          bun build index.server.ts index.client.tsx --packages external --outdir "$out/build"

@@ -7,10 +7,16 @@ import {
   parseLastErrorMetadata,
 } from "../shared/ask-card";
 import {
-  classifyBusinessProject,
-  extractBotId,
-  extractScheduleId,
+  PARENT_AGENT_ID_LABEL_KEY,
   isHiddenHelperAgent,
+  reportTargetChatId,
+  residentBot,
+} from "../shared/bot-identity";
+import {
+  PARENT_SERVER_ID_LABEL_KEY,
+  classifyBusinessProject,
+  extractScheduleId,
+  findMatchingProjectRule,
 } from "../shared/project-classifier";
 import {
   ERROR_RETRY_WARN_DISK_BYTES,
@@ -139,8 +145,7 @@ export async function handoffErroredAgentToBot(
   if (snapshot.archivedAt || isHiddenHelperAgent(snapshot)) {
     throw new Error("此会话当前不支持交办切模");
   }
-  const botId = extractBotId(snapshot);
-  if (botId !== null) {
+  if (residentBot(snapshot)) {
     throw new Error("Bot 会话本身不支持再次交办给 Bot");
   }
   if (snapshot.activeTurn || snapshot.status === "running" || snapshot.status === "initializing") {
@@ -216,15 +221,20 @@ export async function handoffErroredAgentToBot(
   );
 
   const deliver = deps?.deliverToBot ?? deliverPromptToOwningBot;
+  const ownerRule = findMatchingProjectRule({
+    cwd: snapshot.cwd,
+    agentTitle: title,
+    rules: config.projectRules,
+  });
   const handoff = await deliver({
     paseo,
     cwd: snapshot.cwd ?? null,
-    title,
-    parentAgentId: labels["paseo.parent-agent-id"] ?? null,
-    parentServerId: labels["paseo.parent-server-id"] ?? null,
+    parentAgentId: labels[PARENT_AGENT_ID_LABEL_KEY] ?? null,
+    parentServerId: labels[PARENT_SERVER_ID_LABEL_KEY] ?? null,
+    reportToChatId: reportTargetChatId(snapshot),
+    preferredBotMatch: ownerRule?.botMatch ?? null,
     prompt: lines.join("\n"),
     messageId: `ask-inbox:error-handoff:${snapshot.id}:${nowMs.toString(36)}`,
-    projectRules: config.projectRules,
   });
 
   const project = classifyBusinessProject({

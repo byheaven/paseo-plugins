@@ -12,9 +12,9 @@ import {
   type PermissionMcpIdentity,
 } from "../shared/ask-card";
 import { isCompactionTurn } from "../shared/compaction";
+import { isHiddenHelperAgent } from "../shared/bot-identity";
 import {
   extractScheduleId,
-  isHiddenHelperAgent,
   resolveSameWorkspaceChild,
   resolveScheduledDisplayTitle,
   type SameWorkspaceChildCandidate,

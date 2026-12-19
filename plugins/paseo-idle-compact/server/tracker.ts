@@ -577,12 +577,7 @@ export class IdleCompactTracker {
       return;
     }
     if (this.tracked.has(agent.id)) return;
-    const policy = resolveSessionPolicy({
-      cwd: agent.cwd,
-      background: agent.background,
-      parentAgentId: agent.parentAgentId,
-      metadata: agent.metadata,
-    });
+    const policy = resolveSessionPolicy(agent);
     this.tracked.set(agent.id, {
       agentId: agent.id,
       workspaceId: agent.workspaceId ?? null,
@@ -684,12 +679,7 @@ export class IdleCompactTracker {
       if (typeof agent === "string" || agent.background || !agent.provider.trim()) {
         return;
       }
-      const policy = resolveSessionPolicy({
-        cwd: agent.cwd,
-        background: agent.background,
-        parentAgentId: agent.parentAgentId,
-        metadata: agent.metadata,
-      });
+      const policy = resolveSessionPolicy(agent);
       this.tracked.set(agent.id, {
         agentId: agent.id,
         workspaceId: agent.workspaceId ?? null,
@@ -880,12 +870,7 @@ export class IdleCompactTracker {
       existing.reason = reason;
       this.pushAction(existing, outcomeKind, reason);
     } else {
-      const policy = resolveSessionPolicy({
-        cwd: agent.cwd,
-        background: agent.background,
-        parentAgentId: agent.parentAgentId,
-        metadata: agent.metadata,
-      });
+      const policy = resolveSessionPolicy(agent);
       const created: TrackedEntry = {
         agentId: agent.id,
         workspaceId: agent.workspaceId ?? null,
@@ -962,7 +947,6 @@ export class IdleCompactTracker {
     }
 
     const policy = resolveSessionPolicy({
-      cwd: snap?.cwd ?? agent.cwd,
       background: snap?.background ?? agent.background,
       parentAgentId: agent.parentAgentId,
       labels: snap?.labels,

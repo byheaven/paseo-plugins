@@ -15,6 +15,7 @@ import {
   hasOpenAgentTab,
   hasPersistedAsyncQuestions,
   isNoReplyTimelineClean,
+  isTopLevelScheduledAgent,
   type ScheduleCleanupAgent,
   type ScheduleCleanupWorkspace,
   type TimelineEntryLike,
@@ -1141,4 +1142,15 @@ test("blocked, canceled, or failing workspace archive on NO_REPLY never falls th
     assert.deepEqual(h.archivedAgentCalls, [], `${tc.name} must not archive the agent`);
     assert.equal(h.agentMap.get(noReplyAgent.id)?.archivedAt, null, tc.name);
   }
+});
+
+test("schedule cleanup never claims a resident bot's chat, whichever plugin runs the bot", () => {
+  const scheduled = (markers: Partial<ScheduleCleanupAgent> = {}) => isTopLevelScheduledAgent({
+    id: "agent", status: "idle", ...markers, labels: { [SCHEDULE_ID_LABEL_KEY]: "daily", ...markers.labels },
+  });
+  assert.equal(scheduled(), "daily");
+  assert.equal(scheduled({ labels: { "paseo-bots.bot": "r", "paseo-bots.routine": "daily" } }), "daily");
+  assert.equal(scheduled({ metadata: { "personal-assistants.bot-id": "primary" } }), null);
+  assert.equal(scheduled({ labels: { "paseo-bots.bot": "r" } }), null);
+  assert.equal(scheduled({ metadata: { "bot-identity.id": "acme:42" } }), null);
 });

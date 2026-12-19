@@ -31,7 +31,7 @@ import {
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
 import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
-import { isHiddenHelperAgent } from "./shared/project-classifier";
+import { isHiddenHelperAgent } from "./shared/bot-identity";
 import {
   askInboxSettings,
   DEFAULT_ASK_INBOX_CONFIG,

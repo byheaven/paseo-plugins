@@ -28,13 +28,17 @@ Native creation-time multi-provider smart routing and unified session recovery p
 
 ### Idle Compact (`paseo-idle-compact`)
 
-Automatically runs native `/compact` on idle long-context Paseo Bot conversations (`personal-assistants`, with a per-session opt-in toggle in the composer pill for any normal workspace conversation) after per-provider prompt-cache windows expire, displays live entry-call cache hit ratio and idle duration above the composer across Antigravity, Claude Code, and Codex, and tracks compaction impact and cache-hit trends in a cross-host dashboard (currently Chinese UI copy).
+Automatically runs native `/compact` on idle long-context bot conversations (with a per-session opt-in toggle in the composer pill for any normal workspace conversation) after per-provider prompt-cache windows expire, displays live entry-call cache hit ratio and idle duration above the composer across Antigravity, Claude Code, and Codex, and tracks compaction impact and cache-hit trends in a cross-host dashboard (currently Chinese UI copy).
 
 - **Install from Git**:
   ```sh
   paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-idle-compact
   ```
 - **Overview & capabilities**: [plugins/paseo-idle-compact/OVERVIEW.md](plugins/paseo-idle-compact/OVERVIEW.md)
+
+## Bots
+
+All three plugins recognise bot chats from [`zwmmm/personal-assistants`](https://github.com/zwmmm/personal-assistants) and [`oliexe/paseo-bots`](https://github.com/oliexe/paseo-bots). Any other plugin or plain Paseo chat can opt in with the markers in [Bot identity](docs/bot-identity.md).
 
 ## Updating Installed Plugins
 
@@ -63,6 +67,13 @@ Each plugin is self-contained with zero non-host runtime dependencies (`@getpase
 
 # Smart Router
 (cd plugins/paseo-smart-router && npm ci --ignore-scripts && npm run typecheck && npm test)
+```
+
+Source shared by several plugins lives in `common/`. Each plugin carries a copy so it can be installed and packed on its own. Edit the original, then sync and test it:
+
+```sh
+node scripts/sync-common.mjs
+bun test common
 ```
 
 ## License

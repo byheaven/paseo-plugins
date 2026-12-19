@@ -208,6 +208,25 @@ test("defers Antigravity ledger recording until turn completion and marks async 
   }
 });
 
+test("a finished turn recognises bots that Paseo hooks cannot identify by label", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-tracker-"));
+  try {
+    const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(tmpDir, "ledger.json")));
+    const chat = { ...makeBotAgent("topic", "codex"), metadata: {}, labels: { "paseo-bots.bot": "r" } };
+    const asked = { ...chat, id: "asked", labels: { ...chat.labels, "paseo-bots.asked-by": "other" } };
+    const paseo = createFakePaseo(new Map([[chat.id, chat], [asked.id, asked]]));
+    for (const agent of [chat, asked]) {
+      tracker.onTurnStarted(hookAgent(agent));
+      await tracker.onTurnEnded(hookAgent(agent), { kind: "completed" }, "turn-1", paseo);
+    }
+    const kinds = Object.fromEntries(tracker.snapshot().tracked.map((entry) => [entry.agentId, [entry.sessionKind, entry.autoEnabled]]));
+    assert.deepEqual(kinds, { topic: ["bot", true], asked: ["task", false] });
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("records compacted outcome and post-compact tokens when Antigravity /compact completes", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-tracker-"));
   const ledgerPath = path.join(tmpDir, "ledger.json");

@@ -6,6 +6,7 @@ import {
   type IdleCompactConfig,
   type SessionKind,
 } from "../shared/config";
+import { identifyBot, type BotSession } from "../shared/bot-identity";
 
 export const AUTO_COMPACT_OVERRIDE_METADATA_KEY = "idle-compact.auto";
 
@@ -18,12 +19,9 @@ export interface TailTimelineEntry {
   };
 }
 
-export interface SessionIdentity {
-  cwd?: string | null;
-  background?: boolean;
-  parentAgentId?: string | null;
-  labels?: Readonly<Record<string, string>> | null;
-  metadata?: Readonly<Record<string, unknown>> | null;
+export interface SessionIdentity extends BotSession {
+  readonly background?: boolean;
+  readonly labels?: Readonly<Record<string, string>> | null;
 }
 
 export interface CompactionCandidate {
@@ -51,54 +49,13 @@ export const COMPACT_COMMAND = "/compact";
 export const PLUGIN_COMPACT_MESSAGE_PREFIX = "paseo-idle-compact:";
 
 const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
-const PARENT_AGENT_LABEL_KEY = "paseo.parent-agent-id";
-const BOT_ID_METADATA_KEY = "personal-assistants.bot-id";
-const BOT_EXTRACTOR_METADATA_KEY = "personal-assistants.memory-extractor";
-const BOT_EVENT_RUN_METADATA_KEY = "personal-assistants.event-run";
-const BOT_DELEGATION_TASK_METADATA_KEY = "personal-assistants.delegation-task-id";
-const BOT_DELEGATION_BOT_METADATA_KEY = "personal-assistants.delegated-bot-id";
-const BOT_UNVERIFIED_HUB_METADATA_KEY = "personal-assistants.unverified-hub-launch";
-const BOT_WORKSPACE_PATH_PATTERN =
-  /(?:^|[\\/])plugin-data[\\/]personal-assistants[\\/]bots[\\/][^\\/]+[\\/]workspace(?:[\\/]|$)/;
 
-function hasNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
-export function classifySession(identity: SessionIdentity): SessionKind {
-  if (hasNonEmptyString(identity.labels?.[SCHEDULE_ID_LABEL_KEY])) {
-    return "scheduled";
-  }
-
-  const metadata = identity.metadata;
-  const isInternalBotHelper =
-    Boolean(identity.background) ||
-    hasNonEmptyString(metadata?.[BOT_EXTRACTOR_METADATA_KEY]) ||
-    metadata?.[BOT_EVENT_RUN_METADATA_KEY] !== undefined ||
-    metadata?.[BOT_DELEGATION_TASK_METADATA_KEY] !== undefined ||
-    metadata?.[BOT_DELEGATION_BOT_METADATA_KEY] !== undefined ||
-    metadata?.[BOT_UNVERIFIED_HUB_METADATA_KEY] === true;
-
-  if (isInternalBotHelper) {
-    return "task";
-  }
-
-  const hasParentAgent =
-    hasNonEmptyString(identity.parentAgentId) ||
-    hasNonEmptyString(identity.labels?.[PARENT_AGENT_LABEL_KEY]);
-
-  if (hasParentAgent) {
-    return "task";
-  }
-
-  if (
-    hasNonEmptyString(metadata?.[BOT_ID_METADATA_KEY]) ||
-    (typeof identity.cwd === "string" && BOT_WORKSPACE_PATH_PATTERN.test(identity.cwd))
-  ) {
-    return "bot";
-  }
-
-  return "task";
+export function classifySession(session: SessionIdentity): SessionKind {
+  if (session.labels?.[SCHEDULE_ID_LABEL_KEY]?.trim()) return "scheduled";
+  if (session.background) return "task";
+  const role = identifyBot(session)?.role;
+  if (role === "routine") return "scheduled";
+  return role === "resident" ? "bot" : "task";
 }
 
 export function readAutoOverride(

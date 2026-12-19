@@ -708,6 +708,49 @@ test("the return target and card badges follow bot metadata across shared worksp
   }
 });
 
+test("every bot source gets inbox badges, and only an unambiguous primary becomes the return target", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "inbox-sources-"));
+  const now = new Date().toISOString();
+  const session = (id: string, markers: Partial<MockAgentRecord> = {}): MockAgentRecord => ({
+    id, workspaceId: "wks-1", title: id, provider: "mock", status: "idle", cwd: "/shared",
+    updatedAt: now, lastUserMessageAt: now, createdAt: now, archivedAt: null,
+    labels: {}, metadata: {}, rows: [],
+    pendingPermissions: [{ id: "approval", kind: "tool", name: "read", input: {} }],
+    ...markers,
+  });
+  const declared = (id: string) =>
+    session(id, { metadata: { "bot-identity.id": `acme:${id}`, "bot-identity.primary": true } });
+  const harness = createIndexerHarness([
+    session("topic", { workspaceId: "wks-archived", labels: { "paseo-bots.bot": "r" } }),
+    session("asked", { labels: { "paseo-bots.bot": "r", "paseo-bots.asked-by": "other" } }),
+    session("routine", { labels: { "paseo-bots.bot": "r", "paseo-bots.routine": "daily" } }),
+    session("titler", { labels: { "paseo-bots.helper": "auto-rename" } }),
+    session("custom-helper", { metadata: { "bot-identity.id": "acme:lead", "bot-identity.role": "helper" } }),
+    session("child", { labels: { "paseo.parent-agent-id": "lead", "bot-identity.id": "acme:lead" } }),
+    session("neighbour"),
+    declared("lead"),
+  ]);
+  const indexer = new InboxIndexer({
+    cacheFilePath: join(dir, "index-cache.json"), loadSchedules: async () => [], reconcileIntervalMs: 0,
+  });
+  try {
+    const read = async () => hostInboxSnapshotSchema.parse(await indexer.refresh(harness.paseo as never));
+    const snapshot = await read();
+    assert.deepEqual(snapshot.items.map((item) => item.agentId).sort(),
+      ["asked", "child", "lead", "neighbour", "routine", "topic"]);
+    assert.deepEqual(snapshot.items.filter((item) => item.isBot).map((item) => item.agentId).sort(), ["lead", "topic"]);
+    assert.equal(snapshot.primaryReturnTarget?.agentId, "lead");
+
+    harness.agents.set("rival", declared("rival"));
+    assert.equal((await read()).primaryReturnTarget, null);
+    harness.agents.set("assistant", session("assistant", { metadata: { "personal-assistants.bot-id": "primary" } }));
+    assert.equal((await read()).primaryReturnTarget?.agentId, "assistant");
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("InboxIndexer surfaces multiple pending structured cards independently, hides streaming-turn card while keeping older cards visible during side runs, and coexists with later scheduled reports", async () => {
   const dir = await mkdtemp(join(tmpdir(), "inbox-multi-card-"));
   const nowMs = Date.parse("2026-12-19T08:10:00.000Z");

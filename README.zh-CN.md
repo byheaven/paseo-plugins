@@ -28,13 +28,17 @@
 
 ### 闲置压缩（`paseo-idle-compact`）
 
-默认对 Paseo Bots（`personal-assistants`）长上下文会话在超过各引擎提示词缓存窗口且持续闲置后自动触发原生 `/compact`（普通任务会话可在输入框上方胶囊弹层按会话一键开启），同时在输入框上方实时展示上轮入口缓存命中率与闲置时长（支持 Antigravity、Claude Code、Codex），并提供跨主机缓存命中趋势与压缩节省统计看板。
+默认对 Bot 的长上下文会话在超过各引擎提示词缓存窗口且持续闲置后自动触发原生 `/compact`（普通任务会话可在输入框上方胶囊弹层按会话一键开启），同时在输入框上方实时展示上轮入口缓存命中率与闲置时长（支持 Antigravity、Claude Code、Codex），并提供跨主机缓存命中趋势与压缩节省统计看板。
 
 - **从 Git 安装**：
   ```sh
   paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-idle-compact
   ```
 - **功能与权限说明**：[plugins/paseo-idle-compact/OVERVIEW.md](plugins/paseo-idle-compact/OVERVIEW.md)
+
+## Bot 识别
+
+三个插件都能识别 [`zwmmm/personal-assistants`](https://github.com/zwmmm/personal-assistants) 和 [`oliexe/paseo-bots`](https://github.com/oliexe/paseo-bots) 的 Bot 会话。其他插件或普通 Paseo 会话可以按 [Bot identity](docs/bot-identity.md) 里的标记接入。
 
 ## 更新方式
 
@@ -69,6 +73,13 @@ cd ../paseo-smart-router
 npm ci --ignore-scripts
 npm run typecheck
 npm test
+```
+
+多个插件共用的源码放在 `common/`，每个插件各带一份副本，以便单独安装和打包。改动时先改原件，再同步并测试：
+
+```sh
+node scripts/sync-common.mjs
+bun test common
 ```
 
 ## 许可协议

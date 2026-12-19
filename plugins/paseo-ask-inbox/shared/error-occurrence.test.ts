@@ -6,10 +6,8 @@ import {
   classifyInboxError,
   unacknowledgedError,
 } from "./error-occurrence";
-import {
-  PARENT_AGENT_ID_LABEL_KEY,
-  PARENT_SERVER_ID_LABEL_KEY,
-} from "./project-classifier";
+import { PARENT_AGENT_ID_LABEL_KEY } from "./bot-identity";
+import { PARENT_SERVER_ID_LABEL_KEY } from "./project-classifier";
 import { ACTIVE_WINDOW_MS } from "./types";
 
 const stoppedAt = "2026-12-07T08:27:03.000Z";

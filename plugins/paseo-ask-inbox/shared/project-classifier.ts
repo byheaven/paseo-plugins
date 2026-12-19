@@ -1,12 +1,16 @@
+import {
+  PARENT_AGENT_ID_LABEL_KEY,
+  botDisplayName,
+  botGroupKey,
+  type BotIdentity,
+} from "./bot-identity";
 import type { ProjectGroupRule } from "./settings";
 import {
-  BOT_ID_METADATA_KEY,
   SCHEDULE_ID_LABEL_KEY,
   type ProjectClassification,
   type ReportBlock,
 } from "./types";
 
-export const PARENT_AGENT_ID_LABEL_KEY = "paseo.parent-agent-id";
 export const PARENT_SERVER_ID_LABEL_KEY = "paseo.parent-server-id";
 
 export interface ParentAgentLink {
@@ -26,7 +30,7 @@ export interface ClassifyProjectInput {
   projectName?: string | null;
   workspaceTitle?: string | null;
   agentTitle?: string | null;
-  botId?: string | null;
+  bot?: BotIdentity | null;
   promptText?: string | null;
   contentPreview?: string | null;
   rules?: readonly ProjectGroupRule[];
@@ -63,27 +67,6 @@ function matchesPathFragment(cwd: string, fragment: string): boolean {
   if (idx < 0) return false;
   const after = normalizedCwd[idx + normalizedFragment.length];
   return after === undefined || after === "/";
-}
-
-export function isHiddenHelperAgent(agent: {
-  background?: boolean;
-  internal?: boolean;
-  metadata?: Readonly<Record<string, unknown>> | null;
-}): boolean {
-  const extractor = agent.metadata?.["personal-assistants.memory-extractor"];
-  return (
-    agent.internal === true ||
-    Boolean(extractor) ||
-    (agent.background === true && extractBotId(agent) === null)
-  );
-}
-
-// Tasks can inherit a resident bot's workspace without inheriting its identity.
-export function extractBotId(input: {
-  metadata?: Readonly<Record<string, unknown>> | null;
-}): string | null {
-  const raw = input.metadata?.[BOT_ID_METADATA_KEY];
-  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 export function extractScheduleId(labels?: Record<string, string> | null): string | null {
@@ -222,7 +205,7 @@ export function findMatchingProjectRule(input: ClassifyProjectInput): ProjectGro
   const repoToken = (projectName || pathBase).toLowerCase();
 
   for (const rule of rules) {
-    if (rule.matchPrimaryBot && input.botId === "primary") {
+    if (rule.matchPrimaryBot && input.bot?.isPrimary) {
       return rule;
     }
     if (
@@ -258,11 +241,10 @@ export function classifyBusinessProject(input: ClassifyProjectInput): ProjectCla
   const agentTitle = (input.agentTitle ?? "").trim();
   const pathBase = basenameOfPath(cwd);
 
-  if (input.botId) {
-    const botLabel = agentTitle || (input.botId === "primary" ? "Primary Bot" : "Bot");
+  if (input.bot) {
     return {
-      key: `bot:${input.botId}`,
-      label: botLabel,
+      key: botGroupKey(input.bot),
+      label: botDisplayName(input.bot, { agentTitle, workspaceTitle }),
       order: 45,
     };
   }

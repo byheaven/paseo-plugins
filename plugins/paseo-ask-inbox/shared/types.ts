@@ -18,7 +18,6 @@ export const HISTORY_METADATA_KEY = "ask-inbox.history";
 
 export const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
 
-export const BOT_ID_METADATA_KEY = "personal-assistants.bot-id";
 
 export const ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 

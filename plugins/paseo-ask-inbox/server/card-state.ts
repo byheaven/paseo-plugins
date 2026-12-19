@@ -43,11 +43,10 @@ import { formatQuestionSnapshotMarkdown } from "../shared/history-resolver";
 import { parseNativeQuestionRequest } from "../shared/native-questions";
 import {
   PARENT_AGENT_ID_LABEL_KEY,
-  classifyBusinessProject,
-  extractBotId,
-  extractScheduleId,
   isHiddenHelperAgent,
-} from "../shared/project-classifier";
+  residentBot,
+} from "../shared/bot-identity";
+import { classifyBusinessProject, extractScheduleId } from "../shared/project-classifier";
 import {
   collectCompactionTurnIds,
   isCompactionTurn,
@@ -430,11 +429,11 @@ function buildCardHistoryRecords(
   metadataRecord: Record<string, MetadataJsonValue>;
   ledgerRecord: HistoryLedgerRecord;
 } {
-  const botId = extractBotId(agent);
+  const bot = residentBot(agent);
   const project = classifyBusinessProject({
     cwd: agent.cwd,
     agentTitle: agent.title,
-    botId,
+    bot,
     rules: callbacks?.getProjectRules?.(),
     promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
   });
@@ -465,7 +464,7 @@ function buildCardHistoryRecords(
     title,
     projectKey: project.key,
     projectLabel: project.label,
-    isBot: Boolean(botId),
+    isBot: bot !== null,
     scheduleId,
     summary,
     cardId: card.cardId,
@@ -497,7 +496,7 @@ function buildCardHistoryRecords(
     questions: card.questions,
     ...(hasAnswers ? { answers: resolvedAnswers } : {}),
     cardId: card.cardId,
-    isBot: Boolean(botId),
+    isBot: bot !== null,
     scheduleId,
   };
 
@@ -807,12 +806,12 @@ function buildReportHistoryRecords(params: {
 } {
   const { agent, action, replyAtIso, handledAtMs, callbacks } = params;
   const handledAt = new Date(handledAtMs).toISOString();
-  const botId = extractBotId(agent);
+  const bot = residentBot(agent);
   const scheduleId = extractScheduleId(agent.labels);
   const project = classifyBusinessProject({
     cwd: agent.cwd,
     agentTitle: params.reportTitle ?? agent.title,
-    botId,
+    bot,
     contentPreview: params.reportText,
     rules: callbacks?.getProjectRules?.(),
     promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
@@ -838,7 +837,7 @@ function buildReportHistoryRecords(params: {
     title,
     projectKey: project.key,
     projectLabel: project.label,
-    isBot: Boolean(botId),
+    isBot: bot !== null,
     scheduleId,
     summary,
     ...(responsePreview ? { responsePreview } : {}),
@@ -863,7 +862,7 @@ function buildReportHistoryRecords(params: {
     responseText: responseText.slice(0, 16_000),
     contextText: "",
     askedPromptText: rawReportText.slice(0, 24_000),
-    isBot: Boolean(botId),
+    isBot: bot !== null,
     scheduleId,
   };
 
@@ -1123,13 +1122,13 @@ function buildTextQuestionHistoryRecords(params: {
   const { agent, tracked, handledAtMs, callbacks } = params;
   const handledAt = new Date(handledAtMs).toISOString();
   const askedAtIso = new Date(tracked.askedAt).toISOString();
-  const botId = extractBotId(agent);
+  const bot = residentBot(agent);
   const project = tracked.projectKey
     ? { key: tracked.projectKey, label: tracked.projectLabel }
     : classifyBusinessProject({
         cwd: agent.cwd,
         agentTitle: tracked.agentTitle || agent.title,
-        botId,
+        bot,
         contentPreview: tracked.replyText,
         rules: callbacks?.getProjectRules?.(),
         promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
@@ -1202,12 +1201,12 @@ function buildErrorRetriedHistoryRecords(params: {
 } {
   const { agent, lastError, handledAtMs, callbacks } = params;
   const handledAt = new Date(handledAtMs).toISOString();
-  const botId = extractBotId(agent);
+  const bot = residentBot(agent);
   const scheduleId = extractScheduleId(agent.labels);
   const project = classifyBusinessProject({
     cwd: agent.cwd,
     agentTitle: agent.title,
-    botId,
+    bot,
     rules: callbacks?.getProjectRules?.(),
     promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
   });
@@ -1225,7 +1224,7 @@ function buildErrorRetriedHistoryRecords(params: {
     title,
     projectKey: project.key,
     projectLabel: project.label,
-    isBot: Boolean(botId),
+    isBot: bot !== null,
     scheduleId,
     summary,
     ...(responsePreview ? { responsePreview } : {}),
@@ -1250,7 +1249,7 @@ function buildErrorRetriedHistoryRecords(params: {
     responseText: responseText.slice(0, 16_000),
     contextText: "",
     askedPromptText: askedPromptText.slice(0, 16_000),
-    isBot: Boolean(botId),
+    isBot: bot !== null,
     scheduleId,
   };
 
@@ -1403,14 +1402,14 @@ export function recordResolvedPermissionHistory(
 
     const handledAtMs = Date.now();
     const handledAt = new Date(handledAtMs).toISOString();
-    const botId = extractBotId(agent);
+    const bot = residentBot(agent);
     const scheduleId = trackedItem?.scheduleId ?? extractScheduleId(agent.labels);
     const project = trackedItem
       ? { key: trackedItem.projectKey, label: trackedItem.projectLabel }
       : classifyBusinessProject({
           cwd: agent.cwd,
           agentTitle: agent.title,
-          botId,
+          bot,
           rules: callbacks?.getProjectRules?.(),
           promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
         });
@@ -1447,7 +1446,7 @@ export function recordResolvedPermissionHistory(
         title,
         projectKey: project.key,
         projectLabel: project.label,
-        isBot: trackedItem?.isBot ?? Boolean(botId),
+        isBot: trackedItem?.isBot ?? bot !== null,
         scheduleId,
         summary,
         cardId: requestId,
@@ -1481,7 +1480,7 @@ export function recordResolvedPermissionHistory(
         ...(questions.length > 0 ? { questions } : {}),
         ...(extracted.answers ? { answers: extracted.answers } : {}),
         cardId: requestId,
-        isBot: trackedItem?.isBot ?? Boolean(botId),
+        isBot: trackedItem?.isBot ?? bot !== null,
         scheduleId,
       });
 
@@ -1531,7 +1530,7 @@ export function recordResolvedPermissionHistory(
       title,
       projectKey: project.key,
       projectLabel: project.label,
-      isBot: trackedItem?.isBot ?? Boolean(botId),
+      isBot: trackedItem?.isBot ?? bot !== null,
       scheduleId,
       summary: requestTitle,
       cardId: requestId,
@@ -1558,7 +1557,7 @@ export function recordResolvedPermissionHistory(
       contextText: "",
       askedPromptText: askedPromptText.slice(0, 16_000),
       cardId: requestId,
-      isBot: trackedItem?.isBot ?? Boolean(botId),
+      isBot: trackedItem?.isBot ?? bot !== null,
       scheduleId,
     });
 

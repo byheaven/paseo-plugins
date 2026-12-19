@@ -1,10 +1,6 @@
 import { z } from "zod";
-import {
-  extractBotId,
-  formatMcpIdentity,
-  isHiddenHelperAgent,
-  type PermissionMcpIdentity,
-} from "./agent-helpers";
+import { formatMcpIdentity, type PermissionMcpIdentity } from "./agent-helpers";
+import { isHiddenHelperAgent, residentBot } from "./bot-identity";
 import { detectRateLimitStop } from "./auto-resume";
 import {
   ERROR_RETRY_MESSAGE_PREFIX,
@@ -566,6 +562,7 @@ export function checkErrorRetryEligibility(input: {
     pendingPermissions?: readonly unknown[];
     attentionReason?: string | null;
     metadata?: Record<string, unknown> | null;
+    labels?: Readonly<Record<string, string>> | null;
   };
   workspaceBackground: boolean;
 }): ErrorRetryEligibility {
@@ -573,7 +570,7 @@ export function checkErrorRetryEligibility(input: {
   if (agent.archivedAt) return { eligible: false, reason: "archived" };
   if (isHiddenHelperAgent(agent)) return { eligible: false, reason: "hidden_helper" };
 
-  const isBot = extractBotId(agent) !== null;
+  const isBot = residentBot(agent) !== null;
   if (!isBot && (agent.background === true || workspaceBackground)) {
     return { eligible: false, reason: "background" };
   }

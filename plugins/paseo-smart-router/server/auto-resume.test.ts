@@ -246,6 +246,59 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
     }
   });
 
+  test.each([
+    [{ labels: { "paseo.parent-agent-id": "researcher" } }, "researcher"],
+    [{ metadata: { "paseo-bots.report-to": { chatId: "researcher", markedAt: "2026-12-14T11:00:00.000Z" } } }, "researcher"],
+    [{ metadata: {} }, "assistant"],
+  ])("a long quota stop is handed to the bot that owns the task (%j)", async (owner, expected) => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-owner-"));
+    const { agent, paseo, reporter, failures } = createMockEnv(owner);
+    const resetsAt = new Date(NOW + 100 * HOUR).toISOString();
+    const reports: NormalizedUsageReport[] = [{
+      sourceId: "better-paseo-antigravity", status: "available", planLabel: null, balances: [],
+      windows: [{ id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 100, remainingPct: 0, resetsAt }],
+    }];
+    const bots = [
+      { id: "researcher", title: "Fix login", labels: { "paseo-bots.bot": "r" }, metadata: {} },
+      { id: "assistant", title: "Assistant", labels: {}, metadata: { "personal-assistants.bot-id": "primary" } },
+    ];
+    const sent: string[] = [];
+    const coord = new AutoResumeCoordinator(reporter, {
+      indexPath: join(dir, "index.json"),
+      legacyIndexPath: join(dir, "legacy-index.json"),
+      now: () => NOW,
+      getConfig: () => config,
+      probeUsage: async () => reports,
+    });
+    const taskRef = paseo.agents.ref;
+    const directory = {
+      ...paseo,
+      agents: {
+        ...paseo.agents,
+        list: async () => ({ entries: [agent, ...bots].map((entry) => ({ agent: entry })), pageInfo: { hasMore: false } }),
+        ref: (id: string) => {
+          const bot = bots.find((entry) => entry.id === id);
+          return bot ? { refresh: async () => ({ agent: bot }), send: async () => { sent.push(id); } } : taskRef();
+        },
+      },
+    };
+    try {
+      await coord.onTurnAfter({
+        agent: {
+          id: agent.id, workspaceId: agent.workspaceId, parentAgentId: null, provider: agent.provider,
+          cwd: agent.cwd, title: agent.title, background: false, metadata: agent.metadata as never,
+        },
+        outcome: { kind: "failed", error: { message: "You have reached your weekly usage limit", code: "rate_limit_exceeded" } },
+        turnId: "turn-1",
+      }, directory as never);
+      expect(failures).toEqual([]);
+      expect(sent).toEqual([expected]);
+    } finally {
+      coord.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("failover into credits uses standard speed without replacing the slot's pace state", async () => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-fast-"));
     const target = { provider: "codex", model: "gpt-6.3-astra", tier: "primary" };

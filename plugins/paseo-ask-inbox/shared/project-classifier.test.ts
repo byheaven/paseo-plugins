@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { residentBot } from "./bot-identity";
 import { parseDailyBoard } from "./daily-board";
 import { shortHostLabel } from "./inbox-snapshot";
 import {
@@ -18,10 +19,17 @@ test("classifyBusinessProject defaults to generic repo and bot grouping with zer
   assert.deepEqual(repoGroup, { key: "repo:alpha-app", label: "alpha-app", order: 100 });
 
   const botGroup = classifyBusinessProject({
-    botId: "primary",
+    bot: residentBot({ metadata: { "personal-assistants.bot-id": "primary" } }),
     agentTitle: "Companion",
   });
   assert.deepEqual(botGroup, { key: "bot:primary", label: "Companion", order: 45 });
+
+  const topicChat = classifyBusinessProject({
+    bot: residentBot({ labels: { "paseo-bots.bot": "r" } }),
+    agentTitle: "Fix login",
+    workspaceTitle: "Researcher",
+  });
+  assert.deepEqual(topicChat, { key: "bot:paseo-bots:r", label: "Researcher", order: 45 });
 
   const managedNamed = classifyBusinessProject({
     cwd: "/sandbox/managed/wks_01abc",
@@ -74,12 +82,19 @@ test("classifyBusinessProject applies configured projectRules in order and prese
   });
   assert.equal(matchedRule?.botMatch, "AlphaBot");
 
-  const primaryBot = classifyBusinessProject({
-    botId: "primary",
-    agentTitle: "Main Assistant",
-    rules,
-  });
-  assert.deepEqual(primaryBot, { key: "ops", label: "Ops", order: 20 });
+  for (const metadata of [
+    { "personal-assistants.bot-id": "primary" },
+    { "bot-identity.id": "acme:42", "bot-identity.primary": true },
+  ]) {
+    const primaryBot = classifyBusinessProject({
+      bot: residentBot({ metadata }),
+      agentTitle: "Main Assistant",
+      rules,
+    });
+    assert.deepEqual(primaryBot, { key: "ops", label: "Ops", order: 20 });
+  }
+  const unrelatedId = residentBot({ metadata: { "bot-identity.id": "primary" } });
+  assert.equal(classifyBusinessProject({ bot: unrelatedId, agentTitle: "Other", rules }).key, "bot:custom:primary");
 
   // ASCII keyword uses word boundaries so "alphabet" does not falsely match "alpha".
   const nonMatch = classifyBusinessProject({
