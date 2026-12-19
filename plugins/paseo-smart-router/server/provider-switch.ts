@@ -66,12 +66,34 @@ export interface SetAgentModeParams {
   resolveTarget?: () => Promise<{ wsUrl: string; credential: string }>;
 }
 
-export async function setAgentModeInPlace(
-  params: SetAgentModeParams,
+export function setAgentModeInPlace(params: SetAgentModeParams): Promise<SetAgentModeResult> {
+  return sendAgentModeChange(Promise.resolve(params), params.resolveTarget);
+}
+
+// Antigravity locks Full access once a prompt starts. Only the handshake can run before creation.
+export function prepareAgentModeChange(resolveTarget = resolveLocalDaemonTarget) {
+  let release!: (change: SetAgentModeParams | null) => void;
+  const request = new Promise<SetAgentModeParams | null>((resolve) => { release = resolve; });
+  let expired = false;
+  const result = sendAgentModeChange(request, resolveTarget);
+  void result.catch(() => { expired = true; });
+  return {
+    apply(params: SetAgentModeParams) {
+      if (expired) return setAgentModeInPlace({ ...params, resolveTarget });
+      release(params);
+      return result;
+    },
+    cancel() { release(null); },
+  };
+}
+
+async function sendAgentModeChange(
+  request: Promise<SetAgentModeParams | null>,
+  resolveTarget = resolveLocalDaemonTarget,
 ): Promise<SetAgentModeResult> {
-  const { wsUrl, credential } = await (params.resolveTarget ?? resolveLocalDaemonTarget)();
+  const { wsUrl, credential } = await resolveTarget();
   const requestId = randomUUID();
-  const clientId = `paseo-smart-router-mode-${Date.now().toString(36)}`;
+  const clientId = `paseo-smart-router-mode-${requestId}`;
 
   return await new Promise<SetAgentModeResult>((resolve, reject) => {
     let settled = false;
@@ -125,8 +147,11 @@ export async function setAgentModeInPlace(
         const payload = msg.payload as Record<string, unknown> | undefined;
         if (payload?.status !== "server_info") return;
         sent = true;
-        ws.send(
-          JSON.stringify({
+        void request.then((params) => {
+          if (settled) return;
+          if (!params) return finish();
+          timer.refresh();
+          ws.send(JSON.stringify({
             type: "session",
             message: {
               type: "set_agent_mode_request",
@@ -135,8 +160,8 @@ export async function setAgentModeInPlace(
               modeId: params.modeId,
               ...(params.expectedProvider ? { expectedProvider: params.expectedProvider } : {}),
             },
-          }),
-        );
+          }));
+        }).catch(finish);
         return;
       }
 

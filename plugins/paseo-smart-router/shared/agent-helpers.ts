@@ -1,4 +1,4 @@
-import { BOT_ID_METADATA_KEY } from "./route-metadata";
+import { BOT_ID_METADATA_KEY, readNativeModeGuardRecord } from "./route-metadata";
 import type { BotMatchRule } from "./settings";
 
 export const PARENT_AGENT_ID_LABEL_KEY = "paseo.parent-agent-id";
@@ -75,27 +75,45 @@ export function isDispatchedOrScheduledSession(input: {
   return false;
 }
 
-export function isNativeModeGuardExcludedHelper(input: {
+export interface GuardSession {
+  parentAgentId?: string | null;
+  currentModeId?: string | null;
+  availableModes?: readonly { id: string; isUnattended?: boolean }[] | null;
+  options?: Readonly<Record<string, unknown>> | null;
   internal?: boolean;
   background?: boolean;
   workspaceBackground?: boolean;
   metadata?: Readonly<Record<string, unknown>> | null;
   labels?: Readonly<Record<string, string>> | null;
-}): boolean {
-  if (isHiddenHelperAgent(input)) return true;
-  if (input.metadata && hasNonEmptyString(input.metadata[EVENT_RUN_METADATA_KEY])) return true;
-  if (input.labels && hasNonEmptyString(input.labels["cheapskate.owner"])) return true;
-  if (input.workspaceBackground === true) {
-    const hasBotOrDelegation =
-      extractBotId(input) !== null ||
-      Boolean(
-        input.metadata &&
-          (hasNonEmptyString(input.metadata[DELEGATED_BOT_ID_METADATA_KEY]) ||
-            hasNonEmptyString(input.metadata[DELEGATION_TASK_ID_METADATA_KEY])),
-      );
-    if (!hasBotOrDelegation) return true;
-  }
-  return false;
+}
+
+export function isNativeModeGuardExcludedHelper(input: GuardSession): boolean {
+  if (isHiddenHelperAgent({ internal: input.internal, metadata: input.metadata })) return true;
+  if (hasNonEmptyString(input.metadata?.[EVENT_RUN_METADATA_KEY])) return true;
+  if (hasNonEmptyString(input.labels?.["cheapskate.owner"])) return true;
+  return (input.background === true || input.workspaceBackground === true) &&
+    !isDispatchedOrScheduledSession(input) && extractBotId(input) === null;
+}
+
+export function wasGuardedModeDowngraded(input: GuardSession): boolean {
+  const guard = readNativeModeGuardRecord(input.metadata);
+  if (!guard?.toModeId) return false;
+  const modeId = input.currentModeId?.trim();
+  // A provider switch can change the spelling of unattended access before metadata catches up.
+  if (modeId && modeId !== guard.toModeId &&
+      !["full-access", "bypassPermissions", "full"].includes(modeId) &&
+      !input.availableModes?.some((mode) => mode.id === modeId && mode.isUnattended)) return true;
+  // An initial Codex Plan alias has not yet passed the late-label guard.
+  const initialPlanAlias = guard.reason === "alias_normalized" &&
+    guard.fromModeId === "plan" && guard.toModeId === "auto";
+  return input.options?.plan_mode === true && !initialPlanAlias;
+}
+
+export function shouldGuardDispatch(input: GuardSession): boolean {
+  return isDispatchedOrScheduledSession(input) &&
+    !hasNativeModeGuardOptOut(input) &&
+    !isNativeModeGuardExcludedHelper(input) &&
+    !wasGuardedModeDowngraded(input);
 }
 
 export interface PermissionMcpIdentity {

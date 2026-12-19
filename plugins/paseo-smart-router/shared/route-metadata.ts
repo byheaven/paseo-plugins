@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { DirectNativeModeChangeReason } from "./mode-mapping";
 import { routeTierSchema } from "./settings";
 
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
@@ -232,6 +233,21 @@ export interface NativeModeGuardMetadataRecord {
   reason?: string;
   fromModeId?: string | null;
   toModeId?: string | null;
+}
+
+export function nativeModeGuardPatch(
+  change: { modeId: string; reason: DirectNativeModeChangeReason },
+  fromModeId: string | null | undefined,
+  nowMs: number,
+) {
+  return {
+    [NATIVE_MODE_GUARD_METADATA_KEY]: {
+      reason: change.reason,
+      fromModeId: fromModeId ?? null,
+      toModeId: change.modeId,
+      at: new Date(nowMs).toISOString(),
+    },
+  };
 }
 
 export function readNativeModeGuardRecord(

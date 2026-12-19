@@ -4,15 +4,14 @@ import { z } from "zod";
 import { BOT_SWITCH_MESSAGE_PREFIX } from "../shared/auto-resume";
 import { hostHealthSnapshotSchema, type HostHealthSnapshot } from "../shared/cluster";
 import {
-  resolveDirectNativeMode,
-  resolveSafeFailoverMode,
+  resolveProviderSwitchMode,
   type ProviderModeEntryLike,
 } from "../shared/mode-mapping";
 import {
   inferBaseFamilyFromId,
   isFamilyDisabled,
   resolveKnownFamilyOrFailClosed,
-  type ProviderRuntimeMeta,
+  type ProviderFamilyLookup,
 } from "../shared/provider-family";
 import type { SmartRouterConfig } from "../shared/settings";
 import { invokePluginRpc } from "./host-rpc";
@@ -135,6 +134,7 @@ export function createSwitchAgentProviderTool(deps?: {
         }
       };
 
+      let remoteHealth: HostHealthSnapshot | null = null;
       if (!targetServerId || (selfServerId !== null && targetServerId === selfServerId)) {
         await enforceLocalPolicy();
       } else {
@@ -142,7 +142,7 @@ export function createSwitchAgentProviderTool(deps?: {
         if (selfServerId === null) {
           await enforceLocalPolicy();
         }
-        const remoteHealth = await fetchRemoteHealth(targetServerId);
+        remoteHealth = await fetchRemoteHealth(targetServerId);
         if (!remoteHealth) {
           throw new Error(
             `无法确认目标主机「${targetServerId}」的权威策略与能力状态，已拒绝切换至「${input.provider}」。`,
@@ -184,10 +184,9 @@ export function createSwitchAgentProviderTool(deps?: {
           }
         }
 
-        const localProviderMeta: readonly ProviderRuntimeMeta[] =
-          !isRemoteTarget && deps?.usageCache
-            ? await deps.usageCache.getProviderMeta().catch(() => [])
-            : [];
+        const providerMeta: ProviderFamilyLookup = remoteHealth
+          ? Object.entries(remoteHealth.providerFamilies ?? {}).map(([id, baseFamily]) => ({ id, baseFamily }))
+          : await deps?.usageCache?.getProviderMeta().catch(() => []) ?? [];
         let targetProviderModes: readonly ProviderModeEntryLike[] | undefined;
         if (!isRemoteTarget && deps?.usageCache) {
           const hostProviders = await deps.usageCache.getHostProviders(paseo).catch(() => null);
@@ -203,66 +202,35 @@ export function createSwitchAgentProviderTool(deps?: {
           )?.modes;
         }
 
-        let effectiveModeId: string | null = input.modeId?.trim() || null;
-        let mergedProviderOptions: Record<string, unknown> | null = input.providerOptions
-          ? { ...input.providerOptions }
+        const handle = targetClient?.agents?.ref?.(input.agentId);
+        const guardEnabled = () => isRemoteTarget
+          ? remoteHealth?.nativeUnattendedModeGuard === true
+          : deps?.getConfig?.().policy.nativeUnattendedModeGuard === true;
+        const source = handle && (guardEnabled() || !input.modeId?.trim())
+          ? (await handle.refresh().catch(() => null))?.agent ?? null
           : null;
-
-        if (effectiveModeId) {
-          const normalized = resolveDirectNativeMode({
-            requestedModeId: effectiveModeId,
-            providerOptions: mergedProviderOptions,
-            targetProvider: input.provider,
-            providerModes: targetProviderModes,
-            providerMeta: localProviderMeta,
-            isDispatchedOrScheduled: false,
-          });
-          if (normalized.changed) {
-            effectiveModeId = normalized.modeId;
-            if (normalized.extraProviderOptions) {
-              mergedProviderOptions = {
-                ...(mergedProviderOptions ?? {}),
-                ...normalized.extraProviderOptions,
-              };
-            }
-          }
-        } else {
-          // Omitted modeId: preserve & translate the source session's mode across engines so
-          // unattended sessions stay unattended and restrictive sessions never silently escalate.
-          const sourceSnapshot =
-            targetClient && typeof targetClient.agents?.ref === "function"
-              ? (await targetClient.agents.ref(input.agentId).refresh().catch(() => null))?.agent ?? null
-              : null;
-          if (!sourceSnapshot) {
-            throw new Error(
-              `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
-            );
-          }
-          const sourceModeId =
-            (sourceSnapshot as { currentModeId?: string | null }).currentModeId ?? null;
-          const sourceOptions =
-            (sourceSnapshot as { options?: Record<string, unknown> | null }).options ?? null;
-          const safeMode = resolveSafeFailoverMode({
-            sourceModeId,
-            sourceProvider: sourceSnapshot.provider,
-            sourceProviderOptions: sourceOptions,
-            targetProvider: input.provider,
-            targetProviderModes,
-            providerMeta: localProviderMeta,
-          });
-          if (!safeMode) {
-            throw new Error(
-              `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${sourceModeId ?? "unknown"}」，请显式指定 modeId。`,
-            );
-          }
-          effectiveModeId = safeMode.modeId ?? null;
-          if (safeMode.extraProviderOptions && Object.keys(safeMode.extraProviderOptions).length > 0) {
-            mergedProviderOptions = {
-              ...(mergedProviderOptions ?? {}),
-              ...safeMode.extraProviderOptions,
-            };
-          }
+        if (!source && !input.modeId?.trim()) {
+          throw new Error(
+            `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
+          );
         }
+        const mode = resolveProviderSwitchMode({
+          source,
+          guardEnabled: guardEnabled(),
+          explicitModeId: input.modeId,
+          targetProvider: input.provider,
+          targetProviderOptions: input.providerOptions,
+          targetProviderModes,
+          providerMeta,
+          nowMs: Date.now(),
+        });
+        if (!mode) {
+          throw new Error(
+            `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${source?.currentModeId ?? "unknown"}」，请显式指定 modeId。`,
+          );
+        }
+        const effectiveModeId = mode.modeId ?? null;
+        const mergedProviderOptions = { ...input.providerOptions, ...mode.extraProviderOptions };
 
         await (deps?.switchProvider ?? switchAgentProviderInPlace)({
           agentId: input.agentId,
@@ -270,11 +238,16 @@ export function createSwitchAgentProviderTool(deps?: {
           model: input.model,
           modeId: effectiveModeId,
           thinkingOptionId: input.thinkingOptionId ?? null,
-          providerOptions: mergedProviderOptions,
+          providerOptions: Object.keys(mergedProviderOptions).length ? mergedProviderOptions : null,
           text: input.prompt,
           messageId,
           serverId: targetServerId,
         });
+        if (mode.guardPatch && handle) {
+          await handle.setMetadata(mode.guardPatch).catch((error) => {
+            console.warn("[smart-router:switch] failed to record dispatched mode", input.agentId, error);
+          });
+        }
 
         return {
           text: `Switched agent ${input.agentId}${targetServerId ? ` on ${targetServerId}` : ""} in-place to ${input.provider}/${input.model} and queued continuation prompt.`,

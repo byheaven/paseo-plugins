@@ -27,7 +27,7 @@ import {
   SMART_ROUTER_ROUTE_METADATA_KEY,
   parseRouteProvenance,
 } from "../shared/route-metadata";
-import { resolveSafeFailoverMode } from "../shared/mode-mapping";
+import { resolveProviderSwitchMode } from "../shared/mode-mapping";
 import { isFamilyDisabled } from "../shared/provider-family";
 import type { SmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
@@ -234,18 +234,15 @@ export class PiFallbackCoordinator {
         return { handled: false };
       }
 
-      const currentModeId = (snapshot as { currentModeId?: string | null }).currentModeId ?? null;
-      const sourceProviderOptions =
-        (snapshot as { options?: Record<string, unknown> | null }).options ?? null;
       const [providerMeta, hostProviders] = await Promise.all([
         this.deps?.usageCache ? this.deps.usageCache.getProviderMeta().catch(() => []) : Promise.resolve([]),
         this.deps?.usageCache ? this.deps.usageCache.getHostProviders(paseo).catch(() => null) : Promise.resolve(null),
       ]);
       const targetCatalog = hostProviders?.catalog.find((c) => c.id === target.provider);
-      const safeMode = resolveSafeFailoverMode({
-        sourceModeId: currentModeId,
-        sourceProvider: snapshot.provider,
-        sourceProviderOptions,
+      const safeMode = resolveProviderSwitchMode({
+        source: snapshot,
+        guardEnabled: this.deps?.getConfig?.().policy.nativeUnattendedModeGuard === true,
+        nowMs,
         targetProvider: target.provider,
         targetCandidateModeId: target.modeId,
         targetProviderModes: targetCatalog?.modes,
@@ -292,6 +289,7 @@ export class PiFallbackCoordinator {
       }
 
       const metaPatch: Record<string, JsonValue> = {
+        ...safeMode.guardPatch,
         [PI_FALLBACK_METADATA_KEY]: record as unknown as JsonValue,
         [LEGACY_PI_FALLBACK_METADATA_KEY]: null,
         [LAST_ERROR_METADATA_KEY]: null,

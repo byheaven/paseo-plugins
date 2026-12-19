@@ -123,7 +123,10 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
     },
   });
 
-  test("auto-switches routed session in-place when rate-limit wait >= 30m and peer is healthy", async () => {
+  test.each([
+    [{}, "plan"],
+    [{ "paseo.schedule-id": "schedule" }, "bypassPermissions"],
+  ])("rate-limit failover preserves manual Plan and upgrades scheduled Plan (%j)", async (labels, expectedMode) => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-ar-"));
     try {
       const switches: ProviderSwitchParams[] = [];
@@ -153,6 +156,7 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       ];
 
       const { agent, paseo, reporter } = createMockEnv({
+        labels, currentModeId: "plan",
         metadata: {
           [SMART_ROUTER_ROUTE_METADATA_KEY]: {
             routeId: "feature",
@@ -180,7 +184,7 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
         indexPath: join(dir, "index.json"),
         legacyIndexPath: join(dir, "legacy-index.json"),
         now: () => NOW,
-        getConfig: () => config,
+        getConfig: () => ({ ...config, policy: { ...config.policy, nativeUnattendedModeGuard: true } }),
         usageCache,
         decisionLog: log,
         probeUsage: async () => reports,
@@ -220,6 +224,12 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       expect(switches[0]?.provider).toBe("claude");
       expect(switches[0]?.model).toBe("claude-opus-5-5");
 
+      expect(switches[0]?.modeId).toBe(expectedMode);
+      if (expectedMode === "bypassPermissions") {
+        expect(agent.metadata["smart-router.nativeModeGuard"]).toMatchObject({
+          reason: "dispatched_unattended", toModeId: expectedMode,
+        });
+      }
       const updatedProv = parseRouteProvenance(agent.metadata[SMART_ROUTER_ROUTE_METADATA_KEY]);
       expect(updatedProv?.provider).toBe("better-paseo-antigravity");
       expect(updatedProv?.model).toBe("gemini-4-neon");

@@ -1,7 +1,9 @@
+import { shouldGuardDispatch, type GuardSession } from "./agent-helpers";
+import { nativeModeGuardPatch, readNativeModeGuardRecord } from "./route-metadata";
 import {
   resolveProviderBaseFamily,
   type ProviderBaseFamily,
-  type ProviderRuntimeMeta,
+  type ProviderFamilyLookup,
 } from "./provider-family";
 import { isAntigravityProvider } from "./usage-types";
 
@@ -88,7 +90,7 @@ export function resolveUnattendedMode(input: {
   targetProvider: string;
   candidateModeId?: string | null;
   providerModes?: readonly ProviderModeEntryLike[];
-  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  providerMeta?: ProviderFamilyLookup;
 }): string | undefined {
   const { targetProvider, providerModes, providerMeta, candidateModeId } = input;
   const baseFamily = resolveProviderBaseFamily(targetProvider, providerMeta);
@@ -160,7 +162,7 @@ export function resolveNativeModeForProvider(input: {
   targetProvider: string;
   candidateModeId?: string | null;
   providerModes?: readonly ProviderModeEntryLike[];
-  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  providerMeta?: ProviderFamilyLookup;
 }): ResolvedNativeMode {
   const { targetProvider, providerModes, providerMeta } = input;
   const baseFamily = resolveProviderBaseFamily(targetProvider, providerMeta);
@@ -218,10 +220,7 @@ export function resolveNativeModeForProvider(input: {
     if (baseFamily === "codex") return { modeId: "auto" };
     if (baseFamily === "omp") return { modeId: "ask" };
     if (baseFamily === "pi") return { modeId: undefined };
-    if (!providerModes || providerModes.length === 0 || hasMode(providerModes, "default")) {
-      return { modeId: "default" };
-    }
-    return { modeId: providerModes[0]?.id };
+    return { modeId: "default" };
   }
 
   if (canonical === "plan") {
@@ -266,6 +265,7 @@ export type DirectNativeModeResolution =
     };
 
 const KNOWN_INTERACTIVE_MODE_IDS = new Set([
+  "plan",
   "default",
   "accept-edits",
   "acceptEdits",
@@ -297,36 +297,36 @@ function isInteractiveApprovalMode(
   baseFamily: ProviderBaseFamily,
   providerModes?: readonly ProviderModeEntryLike[],
 ): boolean {
-  if (modeId === "plan") return false;
   if (isNativeUnattendedMode(modeId, targetProvider, baseFamily, providerModes)) return false;
-  if (KNOWN_INTERACTIVE_MODE_IDS.has(modeId)) return true;
-  const catalogEntry = providerModes?.find((m) => m.id === modeId);
-  if (
-    catalogEntry &&
-    catalogEntry.isUnattended !== true &&
-    catalogEntry.permissionTier !== "planning" &&
-    catalogEntry.id !== "plan"
-  ) {
-    return true;
-  }
-  return false;
+  return KNOWN_INTERACTIVE_MODE_IDS.has(modeId) || hasMode(providerModes, modeId);
 }
 
-/**
- * Resolve mode normalization & unattended guard for a direct native session (`provider !== "smart-router"`):
- * - Plan mode (`plan` or Codex `plan_mode: true`) is NEVER escalated.
- * - Omitted/empty `modeId` resolves to the target engine's unattended mode.
- * - Cross-engine aliases (e.g. `full-access` -> Claude `bypassPermissions`, `bypassPermissions` -> Codex/AGY `full-access`)
- *   are normalized to the target engine's native mode without silently escalating interactive aliases.
- * - Interactive approval modes on dispatched/scheduled/delegated sessions upgrade to unattended,
- *   while ordinary user-selected interactive modes remain untouched.
- */
-export function resolveDirectNativeMode(input: {
+interface NativeModeRequest {
   requestedModeId: string | null | undefined;
   providerOptions?: Record<string, unknown> | null;
   targetProvider: string;
   providerModes?: readonly ProviderModeEntryLike[];
-  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  providerMeta?: ProviderFamilyLookup;
+}
+
+export function resolveDispatchUpgrade(input: NativeModeRequest) {
+  const { targetProvider, providerModes, providerMeta } = input;
+  const requested = input.requestedModeId?.trim() || "";
+  const planFlag = input.providerOptions?.plan_mode === true;
+  const family = resolveProviderBaseFamily(targetProvider, providerMeta);
+  if (!planFlag && !isInteractiveApprovalMode(requested, targetProvider, family, providerModes)) {
+    return null;
+  }
+  const modeId = resolveUnattendedMode({ targetProvider, providerModes, providerMeta });
+  if (!modeId || (modeId === requested && !planFlag)) return null;
+  return {
+    modeId,
+    reason: "dispatched_unattended" as const,
+    ...(planFlag ? { extraProviderOptions: { plan_mode: false } } : {}),
+  };
+}
+
+export function resolveDirectNativeMode(input: NativeModeRequest & {
   isDispatchedOrScheduled: boolean;
 }): DirectNativeModeResolution {
   const { targetProvider, providerModes, providerMeta, providerOptions, isDispatchedOrScheduled } = input;
@@ -335,10 +335,11 @@ export function resolveDirectNativeMode(input: {
 
   if (baseFamily === "pi") return { changed: false };
 
-  // Hard invariant: never escalate explicit plan mode.
-  if (providerOptions?.plan_mode === true) {
-    return { changed: false };
+  if (isDispatchedOrScheduled) {
+    const upgrade = resolveDispatchUpgrade(input);
+    if (upgrade) return { changed: true, ...upgrade };
   }
+
   if (requested === "plan") {
     if (baseFamily === "codex") {
       return {
@@ -350,6 +351,8 @@ export function resolveDirectNativeMode(input: {
     }
     return { changed: false };
   }
+
+  if (providerOptions?.plan_mode === true) return { changed: false };
 
   // Omitted / empty modeId -> map to target provider's unattended mode.
   if (!requested) {
@@ -372,17 +375,7 @@ export function resolveDirectNativeMode(input: {
     return { changed: false };
   }
 
-  // Dispatched / scheduled / delegated sessions mistakenly passing an interactive approval mode.
-  if (isDispatchedOrScheduled && isInteractiveApprovalMode(requested, targetProvider, baseFamily, providerModes)) {
-    const unattended = resolveUnattendedMode({ targetProvider, providerModes, providerMeta });
-    if (unattended && unattended !== requested) {
-      return { changed: true, modeId: unattended, reason: "dispatched_unattended" };
-    }
-    return { changed: false };
-  }
-
-  // Non-dispatched cross-engine interactive alias normalization (never escalates).
-  if (requested !== "auto") {
+  if (requested !== "auto" && !hasMode(providerModes, requested)) {
     const canonical = resolveCrossEngineAliasCanonical(requested, targetProvider, baseFamily);
     if (canonical && canonical !== "full-access" && canonical !== "plan") {
       const normalized = resolveNativeModeForProvider({
@@ -420,7 +413,7 @@ export function inferCanonicalModeIntent(input: {
   modeId: string | null | undefined;
   provider: string;
   providerOptions?: Record<string, unknown> | null;
-  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  providerMeta?: ProviderFamilyLookup;
 }): StandardModeId | null {
   const raw = input.modeId?.trim() || "";
   const baseFamily = resolveProviderBaseFamily(input.provider, input.providerMeta);
@@ -456,7 +449,7 @@ export function resolveSafeFailoverMode(input: {
   targetProvider: string;
   targetCandidateModeId?: string | null;
   targetProviderModes?: readonly ProviderModeEntryLike[];
-  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  providerMeta?: ProviderFamilyLookup;
 }): ResolvedNativeMode | null {
   const sourceIntent = inferCanonicalModeIntent({
     modeId: input.sourceModeId,
@@ -499,4 +492,68 @@ export function resolveSafeFailoverMode(input: {
     }
   }
   return mapped;
+}
+
+export function resolveProviderSwitchMode(input: {
+  source: (GuardSession & { provider: string }) | null;
+  guardEnabled: boolean;
+  explicitModeId?: string | null;
+  targetProvider: string;
+  targetProviderOptions?: Record<string, unknown> | null;
+  targetCandidateModeId?: string | null;
+  targetProviderModes?: readonly ProviderModeEntryLike[];
+  providerMeta?: ProviderFamilyLookup;
+  nowMs: number;
+}) {
+  const { source, targetProvider, targetProviderModes, providerMeta, targetProviderOptions } = input;
+  const explicit = input.explicitModeId?.trim();
+  const target = { targetProvider, providerModes: targetProviderModes, providerMeta };
+  const guarded = input.guardEnabled && source && shouldGuardDispatch(source);
+  if (guarded) {
+    const requestedModeId = explicit || inferCanonicalModeIntent({
+      modeId: source.currentModeId, provider: source.provider, providerOptions: source.options, providerMeta,
+    });
+    const inheritedPlan = source.options?.plan_mode === true &&
+      resolveProviderBaseFamily(targetProvider, providerMeta) === "codex";
+    const upgrade = resolveDispatchUpgrade({
+      ...target,
+      requestedModeId,
+      providerOptions: inheritedPlan ? { plan_mode: true } : targetProviderOptions,
+    });
+    if (upgrade) {
+      return {
+        ...upgrade,
+        guardPatch: nativeModeGuardPatch(upgrade, requestedModeId, input.nowMs),
+      };
+    }
+  }
+
+  let mode: ResolvedNativeMode | null;
+  if (explicit) {
+    const normalized = resolveDirectNativeMode({
+      ...target, requestedModeId: explicit, providerOptions: targetProviderOptions,
+      isDispatchedOrScheduled: false,
+    });
+    mode = normalized.changed ? normalized : { modeId: explicit };
+  } else if (source) {
+    mode = resolveSafeFailoverMode({
+      sourceModeId: source.currentModeId,
+      sourceProvider: source.provider,
+      sourceProviderOptions: source.options,
+      targetProvider,
+      targetCandidateModeId: input.targetCandidateModeId,
+      targetProviderModes,
+      providerMeta,
+    });
+  } else {
+    return null;
+  }
+  if (!mode) return null;
+  const previous = guarded && readNativeModeGuardRecord(source.metadata);
+  const translated = previous && mode.modeId && mode.modeId !== previous.toModeId &&
+    isNativeUnattendedMode(mode.modeId, targetProvider, resolveProviderBaseFamily(targetProvider, providerMeta), targetProviderModes);
+  const guardPatch = translated && mode.modeId
+    ? nativeModeGuardPatch({ modeId: mode.modeId, reason: "dispatched_unattended" }, source.currentModeId, input.nowMs)
+    : null;
+  return { ...mode, guardPatch };
 }

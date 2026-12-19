@@ -4,8 +4,10 @@ import {
   hasNativeModeGuardOptOut,
   isDispatchedOrScheduledSession,
   isNativeModeGuardExcludedHelper,
+  shouldGuardDispatch,
+  wasGuardedModeDowngraded,
 } from "../shared/agent-helpers";
-import { resolveDirectNativeMode, resolveNativeModeForProvider } from "../shared/mode-mapping";
+import { resolveDirectNativeMode, resolveDispatchUpgrade, resolveNativeModeForProvider } from "../shared/mode-mapping";
 import {
   buildProviderMetaMap,
   deriveAccountLifecycleState,
@@ -26,7 +28,7 @@ import {
 } from "../shared/agy-subagent-wait-guard";
 import {
   AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY,
-  NATIVE_MODE_GUARD_METADATA_KEY,
+  nativeModeGuardPatch,
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
@@ -34,7 +36,6 @@ import {
   isDraftOverrideEligibleStatus,
   parseDraftRouteOverride,
   parseRouteProvenance,
-  readNativeModeGuardRecord,
   type DraftRouteOverride,
   type RouteProvenance,
 } from "../shared/route-metadata";
@@ -272,6 +273,21 @@ export async function handleAgentCreateBefore(
     ? context.isAgySubagentWaitGuardEnabled()
     : config.policy.antigravitySubagentWaitGuard === true;
 
+  const runtime = request as typeof request & {
+    background?: boolean;
+    labels?: Record<string, string>;
+    parentAgentId?: string | null;
+  };
+  const session = {
+    internal: request.config.internal,
+    background: runtime.background,
+    parentAgentId: runtime.parentAgentId,
+    metadata: request.metadata,
+    labels: runtime.labels,
+    currentModeId: request.config.modeId,
+    options: request.config.providerOptions,
+  };
+
   if (request.config.provider !== SMART_ROUTER_PROVIDER_ID) {
     const rawRequestEnv = request.env;
     const rawLegacyConfigEnv = (request.config as { env?: Record<string, string> }).env;
@@ -279,22 +295,8 @@ export async function handleAgentCreateBefore(
       Boolean(rawRequestEnv && Object.keys(rawRequestEnv).length > 0) ||
       Boolean(rawLegacyConfigEnv && Object.keys(rawLegacyConfigEnv).length > 0);
     const guardEnabled = config.policy.nativeUnattendedModeGuard === true;
-    const requestWithRuntimeFields = request as typeof request & {
-      background?: boolean;
-      labels?: Record<string, string>;
-    };
-    const guardSyncEligible =
-      guardEnabled &&
-      !isNativeModeGuardExcludedHelper({
-        internal: request.config.internal,
-        background: requestWithRuntimeFields.background,
-        metadata: request.metadata,
-        labels: requestWithRuntimeFields.labels,
-      }) &&
-      !hasNativeModeGuardOptOut({
-        metadata: request.metadata,
-        labels: requestWithRuntimeFields.labels,
-      });
+    const guardSyncEligible = guardEnabled && !isNativeModeGuardExcludedHelper(session) &&
+      !hasNativeModeGuardOptOut(session) && !wasGuardedModeDowngraded(session);
 
     const hasInheritedRouteProvenance = Boolean(
       parseRouteProvenance(request.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]),
@@ -544,14 +546,8 @@ export async function handleAgentCreateBefore(
 
     // Complete workspace-background and host-provider probes BEFORE the final synchronous barrier
     // so zero awaits remain after authorization is evaluated (P0 #2).
-    const existingGuard = readNativeModeGuardRecord(request.metadata);
-    const requestedMode =
-      typeof request.config.modeId === "string" ? request.config.modeId.trim() : "";
-    const userDowngradedPreviouslyGuarded = Boolean(
-      existingGuard?.toModeId && requestedMode && requestedMode !== existingGuard.toModeId,
-    );
     let workspaceBackground = false;
-    if (guardSyncEligible && !userDowngradedPreviouslyGuarded) {
+    if (guardSyncEligible) {
       workspaceBackground = await isWorkspaceBackground(context.paseo, request.workspaceId);
       if (!hostProvidersForDirect) {
         hostProvidersForDirect = await context.usageCache
@@ -825,56 +821,29 @@ export async function handleAgentCreateBefore(
 
     const effectiveGuardEnabled =
       finalSettingsUsable && finalConfig.policy.nativeUnattendedModeGuard === true;
-    const effectiveGuardSyncEligible = guardSyncEligible && effectiveGuardEnabled;
-    if (effectiveGuardSyncEligible) {
-      const excludedByWorkspace =
-        !userDowngradedPreviouslyGuarded &&
-        isNativeModeGuardExcludedHelper({
-          internal: request.config.internal,
-          background: requestWithRuntimeFields.background,
-          workspaceBackground,
-          metadata: request.metadata,
-          labels: requestWithRuntimeFields.labels,
-        });
-
-      if (!userDowngradedPreviouslyGuarded && !excludedByWorkspace) {
-        const targetCatalog = hostProvidersForDirect?.catalog.find(
-          (c) => c.id === effectiveProvider,
-        );
-        const isDispatched = isDispatchedOrScheduledSession({
-          metadata: request.metadata,
-          labels: requestWithRuntimeFields.labels,
-        });
-        const resolvedDirectMode = resolveDirectNativeMode({
-          requestedModeId: request.config.modeId,
-          providerOptions: nextConfig.providerOptions,
-          targetProvider: effectiveProvider,
-          providerModes: targetCatalog?.modes,
-          providerMeta: finalProviderMeta,
-          isDispatchedOrScheduled: isDispatched,
-        });
-        if (resolvedDirectMode.changed) {
-          modified = true;
-          nextConfig.modeId = resolvedDirectMode.modeId;
-          if (
-            resolvedDirectMode.extraProviderOptions &&
-            Object.keys(resolvedDirectMode.extraProviderOptions).length > 0
-          ) {
-            nextConfig.providerOptions = {
-              ...(nextConfig.providerOptions ?? {}),
-              ...resolvedDirectMode.extraProviderOptions,
-            };
-          }
-          nextMetadata = {
-            ...(nextMetadata ?? {}),
-            [NATIVE_MODE_GUARD_METADATA_KEY]: {
-              reason: resolvedDirectMode.reason,
-              fromModeId: request.config.modeId ?? null,
-              toModeId: resolvedDirectMode.modeId,
-              at: new Date(finalNowMs).toISOString(),
-            } as unknown as JsonValue,
-          };
+    if (guardSyncEligible && effectiveGuardEnabled &&
+        !isNativeModeGuardExcludedHelper({ ...session, workspaceBackground })) {
+      const targetCatalog = hostProvidersForDirect?.catalog.find(
+        (c) => c.id === effectiveProvider,
+      );
+      const resolvedDirectMode = resolveDirectNativeMode({
+        requestedModeId: request.config.modeId,
+        providerOptions: nextConfig.providerOptions,
+        targetProvider: effectiveProvider,
+        providerModes: targetCatalog?.modes,
+        providerMeta: finalProviderMeta,
+        isDispatchedOrScheduled: isDispatchedOrScheduledSession(session),
+      });
+      if (resolvedDirectMode.changed) {
+        modified = true;
+        nextConfig.modeId = resolvedDirectMode.modeId;
+        if (resolvedDirectMode.extraProviderOptions) {
+          nextConfig.providerOptions = { ...nextConfig.providerOptions, ...resolvedDirectMode.extraProviderOptions };
         }
+        nextMetadata = {
+          ...nextMetadata,
+          ...nativeModeGuardPatch(resolvedDirectMode, request.config.modeId, finalNowMs),
+        };
       }
     }
 
@@ -888,7 +857,7 @@ export async function handleAgentCreateBefore(
         provider: effectiveProvider,
         providerMeta: finalProviderMeta,
         internal: request.config.internal,
-        background: requestWithRuntimeFields.background,
+        background: runtime.background,
         metadata: nextMetadata,
       }) &&
       !nextMetadata?.[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]
@@ -1097,13 +1066,26 @@ export async function handleAgentCreateBefore(
   }
 
   const targetProviderCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
-  const resolvedMode = resolveNativeModeForProvider({
-    requestedModeId: request.config.modeId,
+  const target = {
     targetProvider: winner.provider,
-    candidateModeId: winner.modeId,
     providerModes: targetProviderCatalog?.modes,
     providerMeta,
+  };
+  const requestedModeId = session.options?.plan_mode === true ? "plan" : session.currentModeId;
+  const mapped = resolveNativeModeForProvider({
+    ...target,
+    requestedModeId,
+    candidateModeId: winner.modeId,
   });
+  const upgrade = latestConfig.policy.nativeUnattendedModeGuard &&
+    (context.isSettingsUsable?.() ?? true) && shouldGuardDispatch(session)
+    ? resolveDispatchUpgrade({
+        ...target,
+        requestedModeId: mapped.modeId,
+        providerOptions: { ...winner.providerOptions, ...mapped.extraProviderOptions },
+      })
+    : null;
+  const resolvedMode = upgrade ?? mapped;
 
   const supportedThinkingIds = lookupModelThinkingOptionIds(
     hostProviders.catalog,
@@ -1209,9 +1191,9 @@ export async function handleAgentCreateBefore(
   const nextMetadata: Record<string, JsonValue> = {
     ...(request.metadata ?? {}),
     [SMART_ROUTER_ROUTE_METADATA_KEY]: provenance as unknown as JsonValue,
+    ...(upgrade ? nativeModeGuardPatch(upgrade, requestedModeId ?? mapped.modeId, nowMs) : {}),
   };
   delete nextMetadata[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY];
-  const routedRequestWithRuntimeFields = request as typeof request & { background?: boolean };
   if (
     shouldStampAgySubagentWaitGuard({
       settingsReady: true,
@@ -1219,7 +1201,7 @@ export async function handleAgentCreateBefore(
       provider: winner.provider,
       providerMeta,
       internal: request.config.internal,
-      background: routedRequestWithRuntimeFields.background,
+      background: runtime.background,
       metadata: nextMetadata,
     }) &&
     !nextMetadata[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]

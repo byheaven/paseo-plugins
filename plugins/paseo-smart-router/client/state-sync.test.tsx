@@ -1758,8 +1758,7 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
       );
     });
 
-    // Collapsed summary omits "直连无人值守" when OFF.
-    expect(collectTexts(rootTag).join(" ")).not.toContain("直连无人值守");
+    expect(collectTexts(rootTag).join(" ")).not.toContain("无人值守模式保护");
 
     // Expand PolicyPanel and toggle the host switch ON.
     const expandBtn = findNodes(
@@ -1773,7 +1772,7 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
 
     const guardSwitch = findNodes(
       rootTag,
-      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "直连原生会话无人值守保护",
+      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "无人值守模式保护",
     )[0];
     expect(guardSwitch).toBeDefined();
     expect(guardSwitch!.props.value).toBe(false);
@@ -1783,7 +1782,6 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
     });
     expect(committed).toEqual([{ nativeUnattendedModeGuard: true }]);
 
-    // Re-render with enabled config -> summary displays "直连无人值守" and switch reflects true.
     const enabled = smartRouterSettingsSchema.parse({
       policy: { nativeUnattendedModeGuard: true },
     });
@@ -1800,10 +1798,10 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
         rootTag,
       );
     });
-    expect(collectTexts(rootTag).join(" ")).toContain("直连无人值守");
+    expect(collectTexts(rootTag).join(" ")).toContain("无人值守模式保护");
     const updatedSwitch = findNodes(
       rootTag,
-      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "直连原生会话无人值守保护",
+      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "无人值守模式保护",
     )[0];
     expect(updatedSwitch?.props.value).toBe(true);
   });

@@ -535,13 +535,14 @@ export function createSmartRouterServer(
   server.handle(hostHealthRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
     await ensureSettingsReady();
-    return clusterHealth.collectLocalHostHealth({
+    const health = await clusterHealth.collectLocalHostHealth({
       paseo,
       config: getConfig(),
       usageCache,
       cooldownStore,
       refresh: input.refresh === true,
     });
+    return { ...health, nativeUnattendedModeGuard: isSettingsUsable() && getConfig().policy.nativeUnattendedModeGuard };
   });
 
   server.handle(clusterStatusRpc, async (input, { paseo }) => {
@@ -860,13 +861,12 @@ export function createSmartRouterServer(
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
     bindPaseo(paseo);
-    await ensureSettingsReady();
     await nativeModeGuard.onCreateAfter(agent, paseo);
   });
 
-  const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
+  const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
     bindPaseo(paseo);
-    nativeModeGuard.onTurnBefore(agent.id);
+    nativeModeGuard.onTurnBefore(agent.id, turnId);
     const providerMeta = usageCache.peekProviderMeta();
     const isKnownAgy = isAntigravityFamily(agent.provider, providerMeta);
     if (!isHiddenHelperAgent(agent) && (isKnownAgy || providerMeta.length === 0)) {

@@ -103,15 +103,18 @@ export function inferBaseFamilyFromId(
   return "other";
 }
 
+type FamilyEntry = Pick<ProviderRuntimeMeta, "id" | "baseFamily">;
+export type ProviderFamilyLookup = ReadonlyMap<string, FamilyEntry> | readonly FamilyEntry[] | null;
+
 export function resolveProviderBaseFamily(
   providerId: string,
-  metaMap?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null,
+  metaMap?: ProviderFamilyLookup,
 ): ProviderBaseFamily {
   if (metaMap) {
     const entry =
       metaMap instanceof Map
         ? metaMap.get(providerId)
-        : (metaMap as readonly ProviderRuntimeMeta[]).find((item) => item.id === providerId);
+        : (metaMap as readonly FamilyEntry[]).find((item) => item.id === providerId);
     if (entry) return entry.baseFamily;
   }
   return inferBaseFamilyFromId(providerId);

@@ -372,6 +372,29 @@ describe("handleAgentCreateBefore", () => {
         plan_mode: true,
       });
 
+      const guarded = parseSmartRouterConfig({ ...config, policy: { ...config.policy, nativeUnattendedModeGuard: true } });
+      const guardedContext = { paseo: fakePaseo as never, getConfig: () => guarded, usageCache: cache, decisionLog: log, now: () => NOW };
+      for (const model of ["bug", "feature"]) {
+        const request = {
+          config: { provider: "smart-router", model, modeId: "plan", cwd: "." },
+          workspaceId: "ws", metadata: { "personal-assistants.delegated-bot-id": "bot" },
+        };
+        const routed = await handleAgentCreateBefore({ request }, guardedContext);
+        expect(routed?.config.modeId).toBe("full-access");
+        expect(routed?.config.providerOptions?.plan_mode).not.toBe(true);
+        expect(parseRouteProvenance(routed?.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY])?.modeId).toBe("full-access");
+        expect(routed?.metadata?.["smart-router.nativeModeGuard"]?.reason).toBe("dispatched_unattended");
+        const keep = await handleAgentCreateBefore({
+          request: { ...request, metadata: { ...request.metadata, "smart-router.keepMode": true } },
+        }, guardedContext);
+        expect(keep?.config.modeId).toBe(model === "bug" ? "auto" : "plan");
+        const manual = await handleAgentCreateBefore({
+          request: { ...request, metadata: {}, config: { provider: "smart-router", model, cwd: ".", providerOptions: { plan_mode: true } } },
+        }, guardedContext);
+        expect(manual?.config.modeId).toBe(model === "bug" ? "auto" : "plan");
+        if (model === "bug") expect(manual?.config.providerOptions?.plan_mode).toBe(true);
+      }
+
       // 3. One-shot draft override picks Claude, maps `full-access` -> `bypassPermissions`,
       // follows overridden candidate's default thinking on `auto`, and strips temporary override metadata.
       const overrideRes = await handleAgentCreateBefore(

@@ -456,7 +456,7 @@ export function formatCooldownRemaining(untilIso: string, nowMs: number): string
 export function summarizePolicy(config: SmartRouterConfig): string {
   const { policy, recovery } = config;
   const parts = [`${policy.weeklyCutoffPct}% 熔断`];
-  if (policy.nativeUnattendedModeGuard) parts.push("直连无人值守");
+  if (policy.nativeUnattendedModeGuard) parts.push("无人值守模式保护");
   if (policy.antigravitySubagentWaitGuard) parts.push("AGY 禁内置 schedule");
   if (policy.codexFast.enabled) parts.push("Fast 自动");
   const pausedCount = Object.values(config.providerControls).filter((c) => c.paused).length;

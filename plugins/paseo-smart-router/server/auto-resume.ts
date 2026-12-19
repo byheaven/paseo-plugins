@@ -44,7 +44,7 @@ import {
   parseLastErrorMetadata,
   parseRouteProvenance,
 } from "../shared/route-metadata";
-import { resolveSafeFailoverMode } from "../shared/mode-mapping";
+import { resolveProviderSwitchMode } from "../shared/mode-mapping";
 import {
   isCodexFamily,
   isFamilyDisabled,
@@ -757,19 +757,12 @@ export class AutoResumeCoordinator {
 
     const { winner } = resolved;
 
-    // Preserve the source session's permission intent so mid-session failover can NEVER
-    // escalate a restrictive (`plan` / `default` / `accept-edits`) session to `full-access`.
-    const currentModeId =
-      (params.snapshot as { currentModeId?: string | null }).currentModeId ??
-      routeMeta.modeId ??
-      null;
-    const sourceProviderOptions =
-      (params.snapshot as { options?: Record<string, unknown> | null }).options ?? null;
     const targetCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
-    const safeMode = resolveSafeFailoverMode({
-      sourceModeId: currentModeId,
-      sourceProvider: params.snapshot.provider,
-      sourceProviderOptions,
+    const safeMode = resolveProviderSwitchMode({
+      source: { ...params.snapshot, currentModeId: params.snapshot.currentModeId ?? routeMeta.modeId },
+      guardEnabled: this.getConfig().policy.nativeUnattendedModeGuard,
+      nowMs: params.nowMs,
+      targetProviderOptions: winner.providerOptions,
       targetProvider: winner.provider,
       targetCandidateModeId: winner.modeId,
       targetProviderModes: targetCatalog?.modes,
@@ -841,6 +834,7 @@ export class AutoResumeCoordinator {
 
     await params.handle
       .setMetadata({
+        ...safeMode.guardPatch,
         [SMART_ROUTER_ROUTE_METADATA_KEY]: updatedProvenance as unknown as JsonValue,
         [AUTO_RESUME_METADATA_KEY]: null,
         [LEGACY_AUTO_RESUME_METADATA_KEY]: null,

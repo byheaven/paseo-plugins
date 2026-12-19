@@ -387,8 +387,8 @@ export function PolicyPanel({
             <GroupLabel theme={theme}>会话执行与等待保护</GroupLabel>
             <SettingsCard>
               <SettingsSwitch
-                label="直连原生会话无人值守保护"
-                hint="未指定模式、跨引擎别名或派发/定时子会话误传交互审批模式时，自动映射为该引擎无人值守模式；保留 Plan、后台工作区辅助与显式排除标记（推荐 metadata smart-router.keepMode），不覆盖手动交互选择"
+                label="无人值守模式保护"
+                hint="派发、定时和 Bot 委派的任务即使传入 Plan 也会免审批执行。手动新建会话保留你选的模式。直连时若未选模式，默认免审批。后台辅助任务和标记 smart-router.keepMode 的会话除外"
                 value={policy.nativeUnattendedModeGuard}
                 onValueChange={(next) =>
                   savePolicy("nativeUnattendedModeGuard", { nativeUnattendedModeGuard: next })
