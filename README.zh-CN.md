@@ -66,7 +66,7 @@ paseo --host <host:port> plugin update --all --yes
 
 ## 本地开发与验证
 
-每个插件均独立提供类型检查与单元测试：`paseo-ask-inbox` 与 `paseo-idle-compact` 无非宿主运行时依赖（`@getpaseo/plugin`、`react`、`react-native`、`@tanstack/react-query`、`zod` 均由 Paseo 宿主提供）；`paseo-smart-router` 额外依赖 `@getpaseo/client`，通过随包附带的 `npm-shrinkwrap.json` 与 `paseo-plugin.json` 中的 `build` 步骤独立安装。
+每个插件均独立提供类型检查与单元测试：`paseo-ask-inbox` 与 `paseo-idle-compact` 无非宿主运行时依赖（`@getpaseo/plugin`、`react`、`react-native`、`@tanstack/react-query`、`zod` 均由 Paseo 宿主提供）；`paseo-smart-router` 额外依赖 `@getpaseo/client`，通过仓库内的 `package-lock.json` 与 `paseo-plugin.json` 中的 `build` 步骤独立安装。
 
 ```sh
 cd plugins/paseo-design-canvas
