@@ -113,6 +113,7 @@ export interface CardStateCallbacks {
   readonly getTrackedTextQuestion?: (agentId: string) => TextQuestionInboxItem | null;
   readonly getTrackedError?: (agentId: string) => ErrorInboxItem | null;
   readonly isMaybeReportAgent?: (agentId: string) => boolean;
+  readonly getScheduleName?: (scheduleId: string) => Promise<string | undefined>;
   readonly isReportSchedule?: (scheduleId: string) => Promise<boolean> | boolean;
   readonly onHistoryRecorded?: (record: HistoryLedgerRecord) => unknown;
   readonly onHistoryDismissedReopened?: (agentId: string, cardId?: string) => unknown;
@@ -450,6 +451,12 @@ async function findExplicitCardSubmission(
   return undefined;
 }
 
+async function historyAgent(agent: Agent, callbacks?: CardStateCallbacks): Promise<Agent> {
+  const id = extractScheduleId(agent.labels);
+  const title = id && await callbacks?.getScheduleName?.(id);
+  return title ? { ...agent, title } : agent;
+}
+
 function buildCardHistoryRecords(
   agent: Agent,
   card: PendingCard,
@@ -578,7 +585,7 @@ async function settleCard(
 
   if (answer && (status === "answered" || status === "superseded")) {
     const built = buildCardHistoryRecords(
-      agent,
+      await historyAgent(agent, callbacks),
       card,
       "answered",
       answeredAt,
@@ -601,7 +608,7 @@ async function settleCard(
       ...reopenable
     } = card;
     const built = buildCardHistoryRecords(
-      agent,
+      await historyAgent(agent, callbacks),
       card,
       "dismissed",
       answeredAt,
@@ -978,7 +985,7 @@ async function settleReportSerialized(
         ? input.replyAtIso
         : existingRead.iso || input.replyAtIso;
     const { metadataRecord, ledgerRecord } = buildReportHistoryRecords({
-      agent,
+      agent: await historyAgent(agent, callbacks),
       action: "read",
       replyAtIso: input.replyAtIso,
       reportTitle: input.reportTitle,
@@ -1042,7 +1049,7 @@ async function settleReportSerialized(
       : existingRead.iso || input.replyAtIso;
   const handledAtMs = parseMetadataIsoMs(reply.repliedAt) || Date.now();
   const { metadataRecord, ledgerRecord } = buildReportHistoryRecords({
-    agent,
+    agent: await historyAgent(agent, callbacks),
     action: "annotated",
     replyAtIso: input.replyAtIso,
     reportTitle: input.reportTitle,
@@ -1528,7 +1535,8 @@ export function recordResolvedPermissionHistory(
     const handle = paseo.agents.ref(params.agent.id);
     const refreshed = await refreshAgentContext(handle).catch(() => null);
     if (!refreshed) return null;
-    const { agent, projectMeta } = refreshed;
+    const { projectMeta } = refreshed;
+    const agent = trackedItem ? refreshed.agent : await historyAgent(refreshed.agent, callbacks);
     if (agent.archivedAt || isHiddenHelperAgent(agent) || hasParentAgent(agent)) return null;
 
     const isQuestion = trackedItem
@@ -1857,7 +1865,7 @@ export function reconcileTurn(
           !historyRecordsEvent(agent, "error", activeError.occurredAt)
         ) {
           const built = buildErrorRetriedHistoryRecords({
-            agent,
+            agent: await historyAgent(agent, callbacks),
             lastError: { message: activeError.message, occurredAt: activeError.occurredAt },
             responseText: humanReplyForError.text,
             handledAtMs: parseMetadataIsoMs(humanReplyForError.repliedAt) || Date.now(),

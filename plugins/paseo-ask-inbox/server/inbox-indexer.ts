@@ -431,15 +431,22 @@ export class InboxIndexer {
     this.trackedPermissions.delete(`${agentId}:${requestId}`);
   }
 
-  async isReportSchedule(scheduleId: string): Promise<boolean> {
+  private async resolveSchedule(scheduleId: string): Promise<ScheduleMetaEntry | undefined> {
     const cached = this.scheduleMetaCache.get(scheduleId);
-    if (cached) return !cached.archiveOnFinish;
+    if (cached) return cached;
     const loaded = await this.loadSchedules(false).catch(() => [] as readonly ScheduleMetaEntry[]);
     for (const entry of loaded) {
       this.scheduleMetaCache.set(entry.id, entry);
     }
-    const found = this.scheduleMetaCache.get(scheduleId);
-    return found ? !found.archiveOnFinish : true;
+    return this.scheduleMetaCache.get(scheduleId);
+  }
+
+  async getScheduleName(scheduleId: string): Promise<string | undefined> {
+    return (await this.resolveSchedule(scheduleId))?.name;
+  }
+
+  async isReportSchedule(scheduleId: string): Promise<boolean> {
+    return !(await this.resolveSchedule(scheduleId))?.archiveOnFinish;
   }
 
   scheduleRefreshIfKnown(delayMs = 150): void {
@@ -745,8 +752,11 @@ export class InboxIndexer {
         entry.project?.projectName?.trim() ||
         null;
       const wsTitle = isBot && rawWsTitle?.toLowerCase() === "bot" ? null : rawWsTitle;
-      const agentTitle = agent.title?.trim() || wsTitle || agent.id.slice(0, 8);
       const scheduleId = extractScheduleId(agent.labels);
+      const rawTitle = agent.title?.trim() || wsTitle || agent.id.slice(0, 8);
+      const agentTitle = scheduleId
+        ? resolveScheduledDisplayTitle({ rawTitle, scheduleName: scheduleMap.get(scheduleId)?.name })
+        : rawTitle;
 
       if (bot && isLiveBotChat(agent)) {
         botChats.push({

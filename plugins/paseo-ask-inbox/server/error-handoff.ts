@@ -134,6 +134,7 @@ export async function handoffErroredAgentToBot(
     checkDiskFreeBytes?: (targetPath?: string | null) => Promise<number | null>;
     deliverToBot?: typeof deliverPromptToOwningBot;
     getConfig?: () => AskInboxConfig;
+    getScheduleName?: (id: string) => Promise<string | undefined>;
     onHistoryRecorded?: (record: HistoryLedgerRecord) => unknown;
     now?: () => number;
   },
@@ -245,9 +246,11 @@ export async function handoffErroredAgentToBot(
     abortedMessage: "该会话状态已变化，无法交办切模",
   });
 
+  const scheduleId = extractScheduleId(snapshot.labels);
+  const historyTitle = (scheduleId && await deps?.getScheduleName?.(scheduleId)) || title;
   const project = classifyBusinessProject({
     cwd: snapshot.cwd,
-    agentTitle: title,
+    agentTitle: historyTitle,
     rules: config.projectRules,
     promptTitlePathMarkers: config.promptTitlePathMarkers,
   });
@@ -262,7 +265,6 @@ export async function handoffErroredAgentToBot(
   const responsePreview = trimHistoryPreview(responseText);
   const askedPromptText = `**执行出错**\n\n${input.errorMessage.trim()}`;
   const replyAtIso = input.occurredAtIso || storedErr?.occurredAt || nowIso;
-  const scheduleId = extractScheduleId(snapshot.labels);
 
   await handle.setMetadata({
     [SMART_ROUTER_ERROR_RETRY_METADATA_KEY]: null,
@@ -274,7 +276,7 @@ export async function handoffErroredAgentToBot(
       action: "delegated",
       handledAt: nowIso,
       replyAtIso,
-      title: title.slice(0, 120),
+      title: historyTitle.slice(0, 120),
       projectKey: project.key,
       projectLabel: project.label,
       isBot: false,
@@ -296,7 +298,7 @@ export async function handoffErroredAgentToBot(
       action: "delegated",
       handledAtMs: nowMs,
       replyAtIso,
-      title: title.slice(0, 120),
+      title: historyTitle.slice(0, 120),
       projectKey: project.key,
       projectLabel: project.label,
       summary: input.errorMessage.trim().slice(0, 140),

@@ -357,7 +357,7 @@ function ReadyAskInboxSettings({
           />
           <SettingsAction
             label="恢复默认设置"
-            hint="清空当前主机上的自定义分组规则与附加目录"
+            hint="重置当前主机的所有设置，包括分组规则、附加目录和定时工作区命名"
             actionLabel="重置"
             disabled={settings.saving}
             onPress={() => void handleReset()}

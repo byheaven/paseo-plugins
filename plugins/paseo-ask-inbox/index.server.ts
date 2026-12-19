@@ -134,6 +134,7 @@ export default function contribute(server: PluginServerContext) {
     void draftStore.reconcileWithActiveFingerprints(activeFingerprints, snapshot.serverId);
   });
 
+  const getScheduleName = (scheduleId: string) => inboxIndexer.getScheduleName(scheduleId);
   const makeCardCallbacks = (
     paseo: Parameters<typeof restorePendingCards>[0],
   ): CardStateCallbacks => ({
@@ -159,6 +160,7 @@ export default function contribute(server: PluginServerContext) {
     getTrackedTextQuestion: (agentId) => inboxIndexer.getTrackedTextQuestion(agentId),
     getTrackedError: (agentId) => inboxIndexer.getTrackedError(agentId),
     isMaybeReportAgent: (agentId) => inboxIndexer.isMaybeReportAgent(agentId),
+    getScheduleName,
     isReportSchedule: (scheduleId) => inboxIndexer.isReportSchedule(scheduleId),
     onHistoryRecorded: (record) => historyStore.append(record),
     onHistoryDismissedReopened: (agentId, cardId) =>
@@ -301,6 +303,7 @@ export default function contribute(server: PluginServerContext) {
     cancelPendingFailureSettle(input.agentId);
     const result = await handoffErroredAgentToBot(input, paseo, {
       getConfig,
+      getScheduleName,
       onHistoryRecorded: (record) => historyStore.append(record),
     });
     await draftStore.deleteForAgent(input.agentId, ["error"], paseo).catch(() => {});
@@ -321,12 +324,24 @@ export default function contribute(server: PluginServerContext) {
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
     const workspaceId = request.workspaceId;
     if (workspaceId && request.reason === "create" && request.labels["paseo.schedule-run"]) {
-      // Title maintenance must never hold up the provider or fail the open.
-      void (async () => {
+      // Read the unbound run before the daemon records the agent. Never fail the open.
+      const deadline = new AbortController();
+      const timer = setTimeout(() => deadline.abort(), 1500);
+      const nameWorkspace = async () => {
         await settingsReady;
         const title = await localScheduleTitle(request, getConfig());
-        if (title && !disposed) await paseo.workspaces.ref(workspaceId).setTitle(title);
-      })().catch((error) => console.warn("Could not name scheduled workspace", workspaceId, error));
+        if (title && !disposed && !deadline.signal.aborted) {
+          await paseo.workspaces.ref(workspaceId).setTitle(title);
+        }
+      };
+      await Promise.race([
+        nameWorkspace(),
+        new Promise<never>((_, reject) => {
+          deadline.signal.addEventListener("abort", () => reject(new Error("Title update timed out")), { once: true });
+        }),
+      ])
+        .catch((error) => console.warn("Could not name scheduled workspace", workspaceId, error))
+        .finally(() => clearTimeout(timer));
     }
     return {
       ...request,

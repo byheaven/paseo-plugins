@@ -38,7 +38,9 @@ export async function localScheduleTitle(
   config: AskInboxConfig,
   home = resolvePaseoHome(),
 ): Promise<string | null> {
-  const prefix = config.localScheduleWorkspaceTitles?.[request.cwd];
+  const titles = config.localScheduleWorkspaceTitles;
+  if (!titles || !Object.hasOwn(titles, request.cwd)) return null;
+  const prefix = titles[request.cwd];
   const id = request.labels[SCHEDULE_ID_LABEL_KEY];
   const runId = request.labels["paseo.schedule-run"];
   if (
@@ -48,7 +50,7 @@ export async function localScheduleTitle(
   ) return null;
 
   // Labels can be copied. Paseo records the workspace before launching the owner,
-  // then fills in its agent ID. Never use the directory to select a workspace.
+  // then binds the agent. Provider switches also say "create" but already have an owner.
   const raw = await readFile(join(home, "schedules", id + ".json"), "utf8");
   const schedule = JSON.parse(raw);
   const target = schedule?.target;
@@ -60,7 +62,7 @@ export async function localScheduleTitle(
   const run = schedule.runs.find((entry: { id: string }) => entry?.id === runId);
   if (
     run?.status !== "running" || run.workspaceId !== request.workspaceId ||
-    (run.agentId !== null && run.agentId !== request.agentId) || !run.startedAt
+    run.agentId !== null || !run.startedAt
   ) return null;
 
   const stamp = new Intl.DateTimeFormat("sv-SE", {

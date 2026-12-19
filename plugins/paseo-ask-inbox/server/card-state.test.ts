@@ -729,6 +729,29 @@ test("plugin and manual /compact turns do not settle pending ask cards, block re
   assert.equal(agents.get(agent.id)?.metadata[PENDING_CARDS_METADATA_KEY], undefined);
 });
 
+test("scheduled questions keep the schedule and project in history after dismissal", async () => {
+  const agent: StubAgent = {
+    id: "questions", status: "idle", archivedAt: null, metadata: {}, entries: [],
+    title: "Follow /project/routines/", labels: { [SCHEDULE_ID_LABEL_KEY]: "books" },
+  };
+  const { paseo } = createHarness([agent]);
+  const recorded: HistoryLedgerRecord[] = [];
+  const callbacks = {
+    getScheduleName: async (id: string) => id === "books" ? "Reading list" : undefined,
+    getProjectRules: () => [{
+      key: "library", label: "Library", order: 1, keywords: ["Reading"],
+      repoNames: [], pathFragments: [], matchPrimaryBot: false,
+    }],
+    onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record),
+  };
+  await registerAskCard(paseo as never, agent.id, {
+    cardId: "books-question", createdAt: new Date().toISOString(), status: "pending",
+    questions: [{ id: "q", number: 1, title: "Continue?", options: [], allowCustom: true, multiSelect: false }],
+  }, callbacks);
+  await actOnAskCard({ action: "dismiss", agentId: agent.id, cardId: "books-question" }, paseo as never, callbacks);
+  assert.deepEqual(recorded.map(r => [r.title, r.projectKey]), [["Reading list", "library"]]);
+});
+
 test("multi-round structured cards on the same agent emit distinct history ledger records with full questions and structured answers", async () => {
   const agent: StubAgent = {
     id: "agent-multi-round",

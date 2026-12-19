@@ -18,6 +18,7 @@ import {
 } from "../shared/recovery-contract";
 import { resolveHistoryDetailFromTimeline } from "../shared/history-resolver";
 import { extractPendingReplyFromTimeline } from "../shared/question-parser";
+import { parseAskInboxConfig } from "../shared/settings";
 import { InboxIndexer } from "./inbox-indexer";
 import { listScheduleMeta, resetScheduleMetaCache } from "./schedule-meta";
 
@@ -1162,6 +1163,52 @@ function replyAgent(id: string, text: string, parent?: string, server?: string):
     rows: [{ timestamp, turnId: "review", item: { type: "assistant_message", text } }],
   };
 }
+
+test("schedule names distinguish pending work in the same directory", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-projects-"));
+  const make = (id: string) => ({
+    ...replyAgent(id, ""), title: "Follow /project/routines/",
+    labels: { "paseo.schedule-id": id }, rows: [],
+  });
+  const requests = make("summary");
+  requests.pendingPermissions.push(
+    { id: "approve", kind: "tool", name: "read", input: {} },
+    { id: "ask", kind: "question", name: "ask", input: { questions: [{ question: "Continue?" }] } },
+  );
+  const card = make("books");
+  card.metadata[PENDING_CARD_METADATA_KEY] = {
+    cardId: "card", createdAt: card.createdAt, status: "pending",
+    questions: [{ id: "q", number: 1, title: "Continue?", options: [], allowCustom: true, multiSelect: false }],
+  };
+  const failed = { ...make("exports"), status: "error", lastError: "Export failed" };
+  failed.metadata[LAST_ERROR_METADATA_KEY] = { message: failed.lastError, occurredAt: failed.createdAt };
+  const harness = createIndexerHarness([requests, card, failed]);
+  const indexer = new InboxIndexer({
+    cacheFilePath: join(dir, "cache.json"),
+    reconcileIntervalMs: 0,
+    loadSchedules: async () => [
+      { id: "summary", name: "Budget summary", archiveOnFinish: false },
+      { id: "books", name: "Books", archiveOnFinish: false },
+      { id: "exports", name: "Budget export", archiveOnFinish: true },
+    ],
+    getConfig: () => parseAskInboxConfig({ projectRules: [
+      { key: "finance", label: "Finance", keywords: ["Budget"] },
+      { key: "library", label: "Library", keywords: ["Books"] },
+    ] }),
+  });
+  try {
+    const snapshot = await indexer.refresh(harness.paseo as never);
+    assert.deepEqual(snapshot.items.map(i => [i.kind, i.agentTitle, i.projectKey]).sort(), [
+      ["error", "Budget export", "finance"],
+      ["native-question", "Budget summary", "finance"],
+      ["permission", "Budget summary", "finance"],
+      ["structured-question", "Books", "library"],
+    ]);
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 async function withReplies(records: MockAgentRecord[], run: (
   indexer: InboxIndexer, harness: ReturnType<typeof createIndexerHarness>, path: string,

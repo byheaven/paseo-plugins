@@ -47,8 +47,11 @@ test("only the initial local schedule open can name its own workspace, even with
     expect(await localScheduleTitle(request, config, home)).toBeNull();
     await save({}, { cwd: "/other" });
     expect(await localScheduleTitle(request, config, home)).toBeNull();
-    await save({ agentId: request.agentId }, { isolation: "local", archiveOnFinish: false });
+    await save({}, { isolation: "local", archiveOnFinish: false });
     expect(await localScheduleTitle(request, config, home)).toBe("Project · 2025-03-09 03:30");
+    // Switching providers reopens the same agent with reason "create".
+    await save({ agentId: request.agentId });
+    expect(await localScheduleTitle(request, config, home)).toBeNull();
   } finally {
     await rm(home, { recursive: true, force: true });
   }
