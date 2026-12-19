@@ -435,6 +435,8 @@ export interface InstallBundleOptions {
   allowOverwriteShared?: boolean;
   /** Optional final precondition check invoked inside the exclusive design lock right before swapping live targetDir. */
   beforeSwap?: () => Promise<void>;
+  /** Optional post-swap commit step invoked before removing backupDir; throwing rolls targetDir back from backupDir. */
+  afterSwap?: () => Promise<void>;
   meta?: store.CanvasMetaUpdate;
 }
 
@@ -462,12 +464,15 @@ export async function installBundleAtomically(
       "expectedExistingDigest" in options ||
       "allowOverwriteShared" in options ||
       "beforeSwap" in options ||
+      "afterSwap" in options ||
       "meta" in options)
       ? (options as InstallBundleOptions)
       : { meta: options as store.CanvasMetaUpdate | undefined };
 
   const validated = parseRemoteDesignBundle(slug, rawFiles);
-  await store.initCanvas(storageRoot, opts.meta);
+  if (opts.mode !== "replace-existing") {
+    await store.initCanvas(storageRoot, opts.meta);
+  }
 
   return store.withDesignLock(storageRoot, slug, async () => {
     const realBase = await realpath(storageRoot);
@@ -588,13 +593,24 @@ export async function installBundleAtomically(
       if (opts.beforeSwap) {
         await opts.beforeSwap();
       }
+      if (opts.mode === "replace-existing") {
+        await store.initCanvas(storageRoot, opts.meta);
+      }
 
       if (hadExisting) {
         await rename(targetDir, backupDir);
       }
+      let swapped = false;
       try {
         await rename(stagingDir, targetDir);
+        swapped = true;
+        if (opts.afterSwap) {
+          await opts.afterSwap();
+        }
       } catch (swapError) {
+        if (swapped) {
+          await rename(targetDir, stagingDir).catch(() => {});
+        }
         if (hadExisting) {
           await rename(backupDir, targetDir).catch(() => {});
         }

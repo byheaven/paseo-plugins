@@ -128,12 +128,19 @@ export async function isLivingCandidateReady(
     });
     if (!files) return false;
     const parsed = parseRemoteDesignBundle(slug, files);
+    const stateDesignId = state.designId ?? null;
     if (storageRoot) {
       const liveRead = await store.readManifest(storageRoot, slug);
-      const liveDesignId = liveRead.manifest?.designId ?? null;
-      if (liveDesignId && parsed.designId && parsed.designId !== liveDesignId) {
+      if (!liveRead.manifest) return false;
+      const liveDesignId = liveRead.manifest.designId ?? null;
+      if (liveDesignId) {
+        if (parsed.designId !== liveDesignId) return false;
+        if (stateDesignId && stateDesignId !== liveDesignId) return false;
+      } else if (stateDesignId && parsed.designId !== stateDesignId) {
         return false;
       }
+    } else if (stateDesignId && parsed.designId !== stateDesignId) {
+      return false;
     }
     return true;
   } catch {
@@ -693,6 +700,8 @@ export async function installLivingCandidate(input: {
   allowRunningState?: boolean;
   /** Internal: binds auto-settle authorization to the exact confirmed running instance (`runId`). */
   expectedRunId?: string | null;
+  /** Internal: binds auto-settle authorization to the exact confirmed-exited background agent ID. */
+  expectedBackgroundAgentId?: string | null;
   /** Internal: live origin ref resolver checked inside the design lock before installing. */
   verifyCurrentOriginSha?: () => Promise<string | null>;
   /** Allows explicit user confirmation to override `blocked_by_local_changes`; NEVER bypasses open/corrupt comments. */
@@ -740,16 +749,21 @@ export async function installLivingCandidate(input: {
       normalizedStateCandidateDir && (!input.candidateDir || normalizedCandidateDir === normalizedStateCandidateDir),
     );
 
+    const isRunningAuthorized = (state: LivingRuntimeState | null | undefined): boolean =>
+      Boolean(
+        input.allowRunningState &&
+          state?.status === "running" &&
+          state.runId &&
+          input.expectedRunId &&
+          state.runId === input.expectedRunId &&
+          state.backgroundAgentId &&
+          input.expectedBackgroundAgentId &&
+          state.backgroundAgentId === input.expectedBackgroundAgentId,
+      );
+
     // Always enforce persisted state status when a state entry exists so explicit candidateDir paths cannot bypass running/failed/superseded/applied states.
     if (existingState) {
-      const runningAuthorized = Boolean(
-        input.allowRunningState &&
-          existingState.status === "running" &&
-          existingState.backgroundAgentId &&
-          input.expectedRunId !== undefined &&
-          input.expectedRunId === existingState.runId,
-      );
-      const statusAllowed = APPLYABLE_CANDIDATE_STATUSES.has(existingState.status) || runningAuthorized;
+      const statusAllowed = APPLYABLE_CANDIDATE_STATUSES.has(existingState.status) || isRunningAuthorized(existingState);
       if (!statusAllowed) {
         return {
           status: safeRefusalStatus("failed"),
@@ -785,24 +799,31 @@ export async function installLivingCandidate(input: {
       };
     }
 
-    const verifyOriginForAutoInstall = async (): Promise<{
-      status: LivingRuntimeStatus;
-      appliedCommit: null;
-      reason: string;
-    } | null> => {
-      if (!input.verifyCurrentOriginSha) return null;
-      const liveOriginSha = await input.verifyCurrentOriginSha().catch(() => null);
-      if (!liveOriginSha) {
+    const matchesOwnedState = (freshState: LivingRuntimeState | undefined): boolean => {
+      if (!existingState && !freshState) return true;
+      if (!freshState) return false;
+      const freshDir = freshState.candidateDir ? path.resolve(freshState.candidateDir) : null;
+      const freshStatusAllowed =
+        APPLYABLE_CANDIDATE_STATUSES.has(freshState.status) || isRunningAuthorized(freshState);
+      const sameTarget = freshState.targetCommit === targetCommit;
+      const sameRunId = !existingState || freshState.runId === existingState.runId;
+      const sameBgId = !existingState || freshState.backgroundAgentId === existingState.backgroundAgentId;
+      return Boolean(freshStatusAllowed && freshDir && freshDir === normalizedCandidateDir && sameTarget && sameRunId && sameBgId);
+    };
+
+    const handleOriginMismatchIfOwned = async (
+      liveOriginSha: string,
+      freshState: LivingRuntimeState | undefined,
+    ): Promise<{ status: LivingRuntimeStatus; appliedCommit: null; reason: string }> => {
+      if (!matchesOwnedState(freshState)) {
         return {
-          status: safeRefusalStatus("failed"),
+          status: freshState?.status && freshState.status !== "applied" ? freshState.status : "failed",
           appliedCommit: null,
-          reason: "Origin tracking ref is unavailable; keeping candidate parked.",
+          reason: "Candidate state or run identity changed before superseding.",
         };
       }
-      if (liveOriginSha === targetCommit) return null;
       const msg = `Candidate for ${targetCommit.slice(0, 7)} was superseded by ${liveOriginSha.slice(0, 7)}.`;
-      let persisted = true;
-      await persistLivingState(
+      const persisted = await tryPersistLivingState(
         input.storageRoot,
         input.slug,
         {
@@ -820,9 +841,7 @@ export async function installLivingCandidate(input: {
           updatedAt: now(),
         },
         meta,
-      ).catch(() => {
-        persisted = false;
-      });
+      );
       if (!persisted) {
         return {
           status: safeRefusalStatus("failed"),
@@ -833,8 +852,35 @@ export async function installLivingCandidate(input: {
       return { status: "superseded", appliedCommit: null, reason: msg };
     };
 
-    const originBlockBeforeRead = await verifyOriginForAutoInstall();
-    if (originBlockBeforeRead) return originBlockBeforeRead;
+    if (input.verifyCurrentOriginSha) {
+      const liveOriginSha = await input.verifyCurrentOriginSha().catch(() => null);
+      const freshRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
+      if (freshRead.unreadable) {
+        return {
+          status: "blocked_by_unreadable_state",
+          appliedCommit: null,
+          reason: "Canvas metadata became unreadable before installation.",
+        };
+      }
+      const freshState = freshRead.canvas?.livingState?.[input.slug];
+      if (!matchesOwnedState(freshState)) {
+        return {
+          status: freshState?.status && freshState.status !== "applied" ? freshState.status : "failed",
+          appliedCommit: null,
+          reason: "Candidate state, targetCommit, or run identity changed before installation.",
+        };
+      }
+      if (!liveOriginSha) {
+        return {
+          status: safeRefusalStatus("failed"),
+          appliedCommit: null,
+          reason: "Origin tracking ref is unavailable; keeping candidate parked.",
+        };
+      }
+      if (liveOriginSha !== targetCommit) {
+        return handleOriginMismatchIfOwned(liveOriginSha, freshState);
+      }
+    }
 
     let candidateFiles: Map<string, Buffer> | null = null;
     try {
@@ -952,10 +998,14 @@ export async function installLivingCandidate(input: {
       return { status: safety.status, appliedCommit: null, reason: safety.reason };
     }
 
-    // Refuse mismatched design identity so a candidate can never replace a recreated design.
+    // Refuse mismatched or missing design identity whenever live design (or staged state) carries a designId.
     const liveDesignId = safety.manifest.designId ?? null;
-    if (liveDesignId && parsed.designId && parsed.designId !== liveDesignId) {
-      const msg = `Candidate designId (${parsed.designId}) does not match live design (${liveDesignId}).`;
+    const stateDesignId = existingState?.designId ?? null;
+    const designIdMismatch =
+      (liveDesignId && (parsed.designId !== liveDesignId || (stateDesignId && stateDesignId !== liveDesignId))) ||
+      (!liveDesignId && stateDesignId && parsed.designId !== stateDesignId);
+    if (designIdMismatch) {
+      const msg = `Candidate designId (${parsed.designId ?? "missing"}) does not match live design (${liveDesignId ?? stateDesignId}).`;
       if (input.allowRunningState) {
         const persisted = await tryPersistLivingState(
           input.storageRoot,
@@ -1020,11 +1070,10 @@ export async function installLivingCandidate(input: {
         expectedExistingDigest: safety.liveDigest,
         allowOverwriteShared: false,
         beforeSwap: async () => {
-          // Run async origin ref check FIRST so subsequent persisted-state & marker checks close any post-await window.
-          const originBlockBeforeSwap = await verifyOriginForAutoInstall();
-          if (originBlockBeforeSwap) {
-            throw new CandidateSwapAbortedError(originBlockBeforeSwap);
-          }
+          // Run async origin ref query FIRST (read-only) so all state, marker, and live-safety checks close the post-await window.
+          const liveOriginSha = input.verifyCurrentOriginSha
+            ? await input.verifyCurrentOriginSha().catch(() => null)
+            : undefined;
           const freshRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
           if (freshRead.unreadable) {
             throw new CandidateSwapAbortedError({
@@ -1034,26 +1083,23 @@ export async function installLivingCandidate(input: {
             });
           }
           const freshState = freshRead.canvas?.livingState?.[input.slug];
-          if (existingState || freshState) {
-            const freshDir = freshState?.candidateDir ? path.resolve(freshState.candidateDir) : null;
-            const freshRunningAuthorized = Boolean(
-              input.allowRunningState &&
-                freshState?.status === "running" &&
-                freshState.backgroundAgentId &&
-                input.expectedRunId !== undefined &&
-                input.expectedRunId === freshState.runId,
-            );
-            const freshStatusAllowed =
-              Boolean(freshState) &&
-              (APPLYABLE_CANDIDATE_STATUSES.has(freshState!.status) || freshRunningAuthorized);
-            const sameTarget = freshState?.targetCommit === targetCommit;
-            const sameRunId = !existingState || freshState?.runId === existingState.runId;
-            if (!freshState || !freshStatusAllowed || !freshDir || freshDir !== normalizedCandidateDir || !sameTarget || !sameRunId) {
+          if (!matchesOwnedState(freshState)) {
+            throw new CandidateSwapAbortedError({
+              status: freshState?.status && freshState.status !== "applied" ? freshState.status : "failed",
+              appliedCommit: null,
+              reason: "Candidate state, targetCommit, or run identity changed before installation.",
+            });
+          }
+          if (input.verifyCurrentOriginSha) {
+            if (!liveOriginSha) {
               throw new CandidateSwapAbortedError({
-                status: freshState?.status && freshState.status !== "applied" ? freshState.status : "failed",
+                status: safeRefusalStatus("failed"),
                 appliedCommit: null,
-                reason: "Candidate state, targetCommit, or run identity changed before installation.",
+                reason: "Origin tracking ref is unavailable; keeping candidate parked.",
               });
+            }
+            if (liveOriginSha !== targetCommit) {
+              throw new CandidateSwapAbortedError(await handleOriginMismatchIfOwned(liveOriginSha, freshState));
             }
           }
           const confirmedMarker = await readCandidateReadyMarker(candidateDir);
@@ -1064,6 +1110,47 @@ export async function installLivingCandidate(input: {
               reason: "Candidate ready marker changed before installation.",
             });
           }
+          // Re-verify live content digest, comments, and sync conflicts right before swap (catches concurrent edits during origin query).
+          const finalSafety = await evaluateAutoInstallSafety(input.storageRoot, input.slug, expectedStartDigest, {
+            requireStartDigest: !input.force,
+            allowOverrideLocalChanges: Boolean(input.force),
+          });
+          if (!finalSafety.safe) {
+            throw new CandidateSwapAbortedError({
+              status: finalSafety.status,
+              appliedCommit: null,
+              reason: finalSafety.reason,
+            });
+          }
+          if (finalSafety.liveDigest !== safety.liveDigest) {
+            throw new CandidateSwapAbortedError({
+              status: "blocked_by_local_changes",
+              appliedCommit: null,
+              reason: "Live design changed concurrently before installation swap.",
+            });
+          }
+        },
+        afterSwap: async () => {
+          // Persist applied state BEFORE backupDir cleanup; if persistence fails, installBundleAtomically rolls targetDir back from backupDir.
+          await persistLivingState(
+            input.storageRoot,
+            input.slug,
+            {
+              status: "applied",
+              designId: liveDesignId,
+              runId: null,
+              targetCommit,
+              startDigest: null,
+              candidateDir: null,
+              changedPaths: [],
+              lastCheckedAt: now(),
+              lastError: null,
+              attempts: 0,
+              backgroundAgentId: null,
+              updatedAt: now(),
+            },
+            meta,
+          );
         },
         meta,
       });
@@ -1071,29 +1158,13 @@ export async function installLivingCandidate(input: {
       if (err instanceof CandidateSwapAbortedError) {
         return err.result;
       }
-      throw err;
+      return {
+        status: safeRefusalStatus("failed"),
+        appliedCommit: null,
+        reason: `Candidate installation failed and was rolled back: ${describe(err)}`,
+      };
     }
     await safeRemoveCandidateDir(candidateDir, paseoHome);
-
-    await persistLivingState(
-      input.storageRoot,
-      input.slug,
-      {
-        status: "applied",
-        designId: liveDesignId,
-        runId: null,
-        targetCommit,
-        startDigest: null,
-        candidateDir: null,
-        changedPaths: [],
-        lastCheckedAt: now(),
-        lastError: null,
-        attempts: 0,
-        backgroundAgentId: null,
-        updatedAt: now(),
-      },
-      meta,
-    );
 
     return { status: "applied", appliedCommit: targetCommit, reason: null };
   });
@@ -1113,9 +1184,6 @@ export async function discardLivingCandidate(input: {
   return store.withDesignLock(input.storageRoot, input.slug, async () => {
     const canvas = await store.readCanvasFileStrict(input.storageRoot).catch(() => null);
     const existing = canvas?.livingState?.[input.slug];
-    if (existing?.candidateDir) {
-      await safeRemoveCandidateDir(existing.candidateDir, paseoHome);
-    }
     await persistLivingState(
       input.storageRoot,
       input.slug,
@@ -1135,6 +1203,9 @@ export async function discardLivingCandidate(input: {
       },
       { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot },
     );
+    if (existing?.candidateDir) {
+      await safeRemoveCandidateDir(existing.candidateDir, paseoHome);
+    }
     return { status: "stale" };
   });
 }
@@ -1259,76 +1330,134 @@ export async function checkLivingDesigns(
       );
       const canSettleStatus =
         prevState?.status === "candidate_ready" ||
-        (prevState?.status === "running" && Boolean(prevState.backgroundAgentId) && bgAgentState === "exited");
+        (prevState?.status === "running" && Boolean(prevState.runId) && Boolean(prevState.backgroundAgentId) && bgAgentState === "exited");
       if (prevState?.candidateDir && candidateMatchesOrigin && canSettleStatus) {
         const candidateFiles = await readCandidateDirectoryFiles(prevState.candidateDir, {
           expectedTargetCommit: prevState.targetCommit!,
         }).catch(() => null);
         if (candidateFiles) {
           if (!input.config.livingCatchupEnabled) {
-            // Respect user's disabled catch-up toggle: park as candidate_ready instead of auto-installing!
-            const persisted = await tryPersistLivingState(
-              input.storageRoot,
+            // Validate bundle + designId BEFORE parking so incomplete/mismatched candidates are never parked as candidate_ready!
+            let candidateValid = true;
+            try {
+              const parsedCandidate = parseRemoteDesignBundle(slug, candidateFiles);
+              const liveDesignId = read.manifest.designId ?? null;
+              const stateDesignId = prevState.designId ?? null;
+              if (
+                (liveDesignId && (parsedCandidate.designId !== liveDesignId || (stateDesignId && stateDesignId !== liveDesignId))) ||
+                (!liveDesignId && stateDesignId && parsedCandidate.designId !== stateDesignId)
+              ) {
+                candidateValid = false;
+              }
+            } catch {
+              candidateValid = false;
+            }
+            if (candidateValid) {
+              // Respect user's disabled catch-up toggle: park as candidate_ready inside design lock only if run identity still matches!
+              const parkResult = await store.withDesignLock(input.storageRoot, slug, async () => {
+                const liveRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
+                if (liveRead.unreadable) {
+                  return {
+                    status: "blocked_by_unreadable_state" as LivingRuntimeStatus,
+                    targetCommit: prevState.targetCommit ?? originTargetSha,
+                    changedPaths: prevState.changedPaths ?? [],
+                    ready: false,
+                    error: "Canvas metadata is unreadable or corrupt.",
+                  };
+                }
+                const liveState = liveRead.canvas?.livingState?.[slug];
+                const sameRun =
+                  liveState &&
+                  liveState.status === prevState.status &&
+                  liveState.runId === prevState.runId &&
+                  liveState.backgroundAgentId === prevState.backgroundAgentId &&
+                  liveState.targetCommit === prevState.targetCommit &&
+                  liveState.candidateDir === prevState.candidateDir;
+                if (!sameRun) {
+                  const ready = liveState ? await isLivingCandidateReady(liveState, slug, input.storageRoot) : false;
+                  return {
+                    status: liveState?.status ?? prevState.status,
+                    targetCommit: liveState?.targetCommit ?? prevState.targetCommit ?? originTargetSha,
+                    changedPaths: liveState?.changedPaths ?? prevState.changedPaths ?? [],
+                    ready,
+                    error: liveState?.lastError ?? null,
+                  };
+                }
+                const persisted = await tryPersistLivingState(
+                  input.storageRoot,
+                  slug,
+                  {
+                    ...liveState,
+                    status: "candidate_ready",
+                    lastCheckedAt: now(),
+                    updatedAt: now(),
+                  },
+                  meta,
+                );
+                const latestRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
+                const latestState = latestRead.canvas?.livingState?.[slug] ?? null;
+                const ready =
+                  persisted && !latestRead.unreadable && latestState
+                    ? await isLivingCandidateReady(latestState, slug, input.storageRoot)
+                    : false;
+                return {
+                  status: latestState?.status ?? liveState.status,
+                  targetCommit: latestState?.targetCommit ?? liveState.targetCommit ?? originTargetSha,
+                  changedPaths: latestState?.changedPaths ?? liveState.changedPaths ?? [],
+                  ready,
+                  error:
+                    persisted && !latestRead.unreadable && latestState
+                      ? null
+                      : "Could not persist or verify candidate_ready state.",
+                };
+              });
+              items.push({
+                slug,
+                status: parkResult.status,
+                reflectedCommit: living.reflectedCommit,
+                targetCommit: parkResult.targetCommit,
+                changedPaths: parkResult.changedPaths,
+                dirtyPaths: [],
+                candidateReady: parkResult.ready,
+                error: parkResult.error,
+              });
+              continue;
+            }
+          } else {
+            const settled = await installLivingCandidate({
+              storageRoot: input.storageRoot,
+              workspaceRoot: input.workspaceRoot,
+              workspaceId: input.workspaceId,
               slug,
-              {
-                ...prevState,
-                status: "candidate_ready",
-                lastCheckedAt: now(),
-                updatedAt: now(),
-              },
-              meta,
-            );
+              candidateDir: prevState.candidateDir,
+              targetCommit: prevState.targetCommit,
+              expectedStartDigest: prevState.startDigest,
+              requireReadyMarker: true,
+              allowRunningState: true,
+              expectedRunId: prevState.runId ?? null,
+              expectedBackgroundAgentId: prevState.backgroundAgentId ?? null,
+              verifyCurrentOriginSha: () => resolveOriginBranchSha(targetBranch, { fresh: true }),
+              paseoHome,
+              now,
+            });
             const latestRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
             const latestState = latestRead.canvas?.livingState?.[slug] ?? null;
             const ready =
-              persisted && !latestRead.unreadable && latestState
+              !latestRead.unreadable && latestState
                 ? await isLivingCandidateReady(latestState, slug, input.storageRoot)
                 : false;
             items.push({
               slug,
-              status: latestState?.status ?? prevState.status,
-              reflectedCommit: living.reflectedCommit,
+              status: settled.status,
+              reflectedCommit: settled.appliedCommit ?? living.reflectedCommit,
               targetCommit: latestState?.targetCommit ?? prevState.targetCommit ?? originTargetSha,
               changedPaths: latestState?.changedPaths ?? prevState.changedPaths ?? [],
               dirtyPaths: [],
               candidateReady: ready,
-              error: persisted && !latestRead.unreadable && latestState ? null : "Could not persist or verify candidate_ready state.",
+              error: settled.reason,
             });
             continue;
           }
-
-          const settled = await installLivingCandidate({
-            storageRoot: input.storageRoot,
-            workspaceRoot: input.workspaceRoot,
-            workspaceId: input.workspaceId,
-            slug,
-            candidateDir: prevState.candidateDir,
-            targetCommit: prevState.targetCommit,
-            expectedStartDigest: prevState.startDigest,
-            requireReadyMarker: true,
-            allowRunningState: true,
-            expectedRunId: prevState.runId ?? null,
-            verifyCurrentOriginSha: () => resolveOriginBranchSha(targetBranch, { fresh: true }),
-            paseoHome,
-            now,
-          });
-          const latestRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
-          const latestState = latestRead.canvas?.livingState?.[slug] ?? null;
-          const ready =
-            !latestRead.unreadable && latestState
-              ? await isLivingCandidateReady(latestState, slug, input.storageRoot)
-              : false;
-          items.push({
-            slug,
-            status: settled.status,
-            reflectedCommit: settled.appliedCommit ?? living.reflectedCommit,
-            targetCommit: latestState?.targetCommit ?? prevState.targetCommit ?? originTargetSha,
-            changedPaths: latestState?.changedPaths ?? prevState.changedPaths ?? [],
-            dirtyPaths: [],
-            candidateReady: ready,
-            error: settled.reason,
-          });
-          continue;
         }
       }
 
@@ -1453,10 +1582,15 @@ export async function checkLivingDesigns(
           };
         }
         const liveState = freshCanvasRead.canvas?.livingState?.[slug];
-        const manifestChanged = freshLiving?.reflectedCommit !== living.reflectedCommit;
+        const manifestChanged =
+          !freshManifestRead.manifest ||
+          freshManifestRead.manifest.designId !== read.manifest!.designId ||
+          JSON.stringify(freshLiving ?? null) !== JSON.stringify(living);
         const stateChanged =
           liveState?.updatedAt !== prevState?.updatedAt ||
           liveState?.status !== prevState?.status ||
+          liveState?.runId !== prevState?.runId ||
+          liveState?.backgroundAgentId !== prevState?.backgroundAgentId ||
           liveState?.candidateDir !== prevState?.candidateDir;
         if (manifestChanged || stateChanged) {
           const liveReflected = freshLiving?.reflectedCommit ?? living.reflectedCommit;
@@ -1484,9 +1618,9 @@ export async function checkLivingDesigns(
             : 0;
 
         // Preserve / persist terminal retry-exhausted state BEFORE catch-up scheduling checks so it stays stable
-        // regardless of triggerCatchup or concurrent activeRunning on sibling designs.
+        // regardless of triggerCatchup, sibling activeRunning, or whether a failed attempt left candidateDir set.
         if (originTargetSha && liveState?.targetCommit === originTargetSha && sameTargetAttempts >= MAX_ATTEMPTS_PER_TARGET) {
-          if (liveState.status === "failed" && !liveState.candidateDir) {
+          if (liveState.status === "failed") {
             return {
               kind: "done" as const,
               item: {
@@ -1501,7 +1635,7 @@ export async function checkLivingDesigns(
               },
             };
           }
-          if (liveState.candidateDir && APPLYABLE_CANDIDATE_STATUSES.has(liveState.status)) {
+          if (liveState.candidateDir && (APPLYABLE_CANDIDATE_STATUSES.has(liveState.status) || liveState.status === "running")) {
             const exhaustedMsg = "Candidate is invalid and retry limit for this target commit has been reached.";
             const persisted = await tryPersistLivingState(
               input.storageRoot,
@@ -1750,33 +1884,70 @@ export async function checkLivingDesigns(
         if (!firstProvider || !pickedModel?.id) {
           throw new Error("No available AI model is configured on this host for background catch-up.");
         }
-        const created = await input.paseo!.workspaces.ref(input.workspaceId!).agents.create({
-          title: `Living refresh: ${read.manifest.title}`,
-          background: true,
-          autoArchive: true,
-          labels: { "design-canvas/living-refresh": "true" },
-          config: { provider: `${firstProvider.provider}/${pickedModel.id}` },
-          prompt,
+        // Re-verify reservation and Living config inside design lock right before spawning so discarded/edited runs don't launch orphan agents.
+        const stillReserved = await store.withDesignLock(input.storageRoot, slug, async () => {
+          const checkCanvas = await readCanvasFileDistinguishingMissing(input.storageRoot);
+          const checkManifest = await store.readManifest(input.storageRoot, slug);
+          const cur = checkCanvas.canvas?.livingState?.[slug];
+          return Boolean(
+            !checkCanvas.unreadable &&
+              cur &&
+              cur.status === "running" &&
+              cur.runId === runId &&
+              cur.candidateDir === candidateDir &&
+              cur.targetCommit === spawnTargetSha &&
+              checkManifest.manifest &&
+              checkManifest.manifest.designId === read.manifest!.designId &&
+              JSON.stringify(checkManifest.manifest.living ?? null) === JSON.stringify(living),
+          );
         });
-        await tryPersistLivingState(
-          input.storageRoot,
-          slug,
-          {
-            status: "running",
-            designId: read.manifest.designId ?? null,
-            runId,
-            targetCommit: spawnTargetSha,
-            startDigest: liveDigest,
-            candidateDir,
-            changedPaths: originChangedPaths,
-            lastCheckedAt: now(),
-            lastError: null,
-            attempts: sameTargetAttempts + 1,
-            backgroundAgentId: created.id,
-            updatedAt: now(),
-          },
-          meta,
-        );
+        if (!stillReserved) {
+          activeRunning = Math.max(0, activeRunning - 1);
+          const latestRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
+          const latestState = latestRead.canvas?.livingState?.[slug];
+          reportedStatus = latestState?.status ?? "stale";
+          reportedTarget = latestState?.targetCommit ?? spawnTargetSha;
+          reportedError = "Background refresh reservation was discarded or superseded before launch.";
+        } else {
+          const created = await input.paseo!.workspaces.ref(input.workspaceId!).agents.create({
+            title: `Living refresh: ${read.manifest.title}`,
+            background: true,
+            autoArchive: true,
+            labels: { "design-canvas/living-refresh": "true" },
+            config: { provider: `${firstProvider.provider}/${pickedModel.id}` },
+            prompt,
+          });
+          const bindOutcome = await store.withDesignLock(input.storageRoot, slug, async () => {
+            const checkCanvas = await readCanvasFileDistinguishingMissing(input.storageRoot);
+            const cur = checkCanvas.canvas?.livingState?.[slug];
+            if (checkCanvas.unreadable || !cur || cur.status !== "running" || cur.runId !== runId) {
+              return { persisted: false, reason: "Reservation changed while launching background agent." };
+            }
+            const ok = await tryPersistLivingState(
+              input.storageRoot,
+              slug,
+              {
+                status: "running",
+                designId: read.manifest!.designId ?? null,
+                runId,
+                targetCommit: spawnTargetSha,
+                startDigest: liveDigest,
+                candidateDir,
+                changedPaths: originChangedPaths,
+                lastCheckedAt: now(),
+                lastError: null,
+                attempts: sameTargetAttempts + 1,
+                backgroundAgentId: created.id,
+                updatedAt: now(),
+              },
+              meta,
+            );
+            return { persisted: ok, reason: ok ? null : "Could not persist backgroundAgentId for running Living refresh." };
+          });
+          if (!bindOutcome.persisted) {
+            reportedError = bindOutcome.reason;
+          }
+        }
       } catch (spawnErr) {
         activeRunning = Math.max(0, activeRunning - 1);
         const spawnMsg = `Could not start background refresh: ${describe(spawnErr)}`;

@@ -51,6 +51,7 @@ import {
   syncWorkspaceDesigns,
 } from "./github-sync";
 import {
+  APPLYABLE_CANDIDATE_STATUSES,
   checkLivingDesigns,
   discardLivingCandidate,
   evaluateAutoInstallSafety,
@@ -535,15 +536,21 @@ export function registerHandlers(
         const ready = await isLivingCandidateReady(living, slug, storage.storageRoot);
         let livingStatus = living?.status ?? null;
         let livingLastError = living?.lastError ?? null;
-        if (ready && livingStatus === "candidate_ready") {
+        if (ready && livingStatus && APPLYABLE_CANDIDATE_STATUSES.has(livingStatus)) {
           const liveSafety = await evaluateAutoInstallSafety(
             storage.storageRoot,
             slug,
             living?.startDigest ?? null,
+            { requireStartDigest: true },
           ).catch(() => null);
-          if (liveSafety && !liveSafety.safe) {
-            livingStatus = liveSafety.status;
-            livingLastError = liveSafety.reason;
+          if (liveSafety) {
+            if (liveSafety.safe) {
+              livingStatus = "candidate_ready";
+              livingLastError = null;
+            } else {
+              livingStatus = liveSafety.status;
+              livingLastError = liveSafety.reason;
+            }
           }
         }
         return {

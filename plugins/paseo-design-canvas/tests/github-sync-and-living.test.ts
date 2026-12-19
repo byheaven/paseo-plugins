@@ -1497,12 +1497,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       "utf8",
     );
     // Intentionally omit CANDIDATE_READY_MARKER while background agent is still running.
+    const checkoutDesignId_1 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "running",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_1,
           runId: "run1",
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
@@ -1606,12 +1607,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const commitC = await runGit(worktreeA, ["rev-parse", "HEAD"]);
 
     // Park candidate B as candidate_ready before checking against C
+    const checkoutDesignId_2 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "candidate_ready",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_2,
           runId: "runb",
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
@@ -1658,12 +1660,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect((await store.readManifest(storage, "checkout")).manifest?.living?.reflectedCommit).toBe(initialCommit);
 
     // T2b: even with livingCatchupEnabled=true, auto-settle must NOT auto-apply B after origin advanced to C.
+    const checkoutDesignId_3 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "candidate_ready",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_3,
           runId: "runb",
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
@@ -1690,12 +1693,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect((await store.readManifest(storage, "checkout")).manifest?.living?.reflectedCommit).toBe(initialCommit);
 
     // T2c: running candidate B when origin advances to C must never keep candidateDirB paired with targetCommit C.
+    const checkoutDesignId_4 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "running",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_4,
           runId: "runb",
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
@@ -1763,12 +1767,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
       "utf8",
     );
+    const checkoutDesignId_5 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "candidate_ready",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_5,
           runId: "runm",
           targetCommit: commitC,
           startDigest: startSnap.contentDigest,
@@ -1915,12 +1920,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       JSON.stringify({ targetCommit: commitB, completedAt: 2000 }),
       "utf8",
     );
+    const checkoutDesignId_6 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "candidate_ready",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_6,
           runId: "runok",
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
@@ -2004,12 +2010,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     );
 
     for (const nonApplyableStatus of ["running", "failed"] as const) {
+      const checkoutDesignId_7 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
       await store.updateCanvasMetadata(storage, (c) => ({
         ...c,
         livingState: {
           checkout: {
             status: nonApplyableStatus,
-            designId: "dc-checkout",
+            designId: checkoutDesignId_7,
             runId: "runb1",
             targetCommit: commitB,
             startDigest: startSnap.contentDigest,
@@ -2086,12 +2093,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       "utf8",
     );
 
+    const checkoutDesignId_8 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "running",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_8,
           runId: "runb3",
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
@@ -2180,12 +2188,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       "utf8",
     );
 
+    const checkoutDesignId_9 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "candidate_ready",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_9,
           runId: "runb5",
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
@@ -2272,12 +2281,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
       "utf8",
     );
+    const checkoutDesignId_10 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "candidate_ready",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_10,
           runId: "runb2",
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
@@ -2366,12 +2376,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     );
 
     // B3: running candidate whose agent refresh throws MUST NOT auto-install.
+    const checkoutDesignId_11 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
         checkout: {
           status: "running",
-          designId: "dc-checkout",
+          designId: checkoutDesignId_11,
           runId: "runb9",
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
@@ -2512,12 +2523,12 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect(statusAfterLocalEdit.designs[0]?.livingCandidateReady).toBe(true);
     expect(statusAfterLocalEdit.designs[0]?.livingStatus).toBe("blocked_by_local_changes");
 
-    // B7: mismatched designId candidate MUST report livingCandidateReady=false in getSyncStatus.
+    // B7: schema-valid mismatched designId AND missing designId on a candidate for a designId-bearing live design MUST report livingCandidateReady=false.
     const wrongIdDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runwrongid");
     const liveManifest = (await store.readManifest(storage, "checkout")).manifest!;
     await writeFile(
       path.join(wrongIdDir, MANIFEST_FILE),
-      JSON.stringify({ ...liveManifest, designId: "d-other-design-id" }, null, 2),
+      JSON.stringify({ ...liveManifest, designId: "d-bbbbbbbbbbbb" }, null, 2),
       "utf8",
     );
     await writeFile(
@@ -2545,6 +2556,39 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       slug: "checkout",
     });
     expect(wrongIdStatus.designs[0]?.livingCandidateReady).toBe(false);
+
+    const missingIdDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runnoid");
+    const { designId: _omitted, ...manifestWithoutId } = liveManifest;
+    await writeFile(
+      path.join(missingIdDir, MANIFEST_FILE),
+      JSON.stringify(manifestWithoutId, null, 2),
+      "utf8",
+    );
+    await writeFile(
+      path.join(missingIdDir, "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Missing DesignId</main></body></html>\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(missingIdDir, CANDIDATE_READY_MARKER),
+      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      "utf8",
+    );
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          ...c.livingState!.checkout!,
+          status: "candidate_ready",
+          candidateDir: missingIdDir,
+        },
+      },
+    }));
+    const missingIdStatus = await rpcLocal.call<{ designs: Array<{ livingCandidateReady: boolean }> }>(getSyncStatus, {
+      workspaceId: rpcLocal.workspaceId,
+      slug: "checkout",
+    });
+    expect(missingIdStatus.designs[0]?.livingCandidateReady).toBe(false);
 
     // B5 (retry-exhausted stability): terminal failed state stays failed when triggerCatchup=false.
     await store.updateCanvasMetadata(storage, (c) => ({
