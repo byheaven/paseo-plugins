@@ -433,6 +433,8 @@ export interface InstallBundleOptions {
   expectedExistingDigest?: string | null;
   /** When true, overwrites differing shared dependencies instead of throwing SharedDependencyConflictError. */
   allowOverwriteShared?: boolean;
+  /** Optional check invoked inside the exclusive design lock before writing any live shared dependencies. */
+  beforeSharedWrites?: () => Promise<void>;
   /** Optional final precondition check invoked inside the exclusive design lock right before swapping live targetDir. */
   beforeSwap?: () => Promise<void>;
   /** Optional post-swap commit step invoked before removing backupDir; throwing rolls targetDir back from backupDir. */
@@ -463,6 +465,7 @@ export async function installBundleAtomically(
     ("mode" in options ||
       "expectedExistingDigest" in options ||
       "allowOverwriteShared" in options ||
+      "beforeSharedWrites" in options ||
       "beforeSwap" in options ||
       "afterSwap" in options ||
       "meta" in options)
@@ -574,9 +577,9 @@ export async function installBundleAtomically(
         await writeFile(filePath, file.data, { flag: "wx" });
       }
 
-      // Run beforeSwap BEFORE writing any live shared files or mutating canvas.json so snapshot checks never see our own shared writes.
-      if (opts.beforeSwap) {
-        await opts.beforeSwap();
+      // Run beforeSharedWrites BEFORE writing any live shared files or mutating canvas.json so snapshot checks never see our own shared writes.
+      if (opts.beforeSharedWrites) {
+        await opts.beforeSharedWrites();
       }
       if (opts.mode === "replace-existing") {
         await store.initCanvas(storageRoot, opts.meta);
@@ -596,6 +599,11 @@ export async function installBundleAtomically(
         await rename(item.dest, item.backupPath);
         backedUpShared.push({ dest: item.dest, backupPath: item.backupPath });
         await writeFile(item.dest, item.data, { flag: "wx" });
+      }
+
+      // Final identity check right before live directory rename (if rejected, outer catch rolls back any shared writes cleanly).
+      if (opts.beforeSwap) {
+        await opts.beforeSwap();
       }
 
       if (hadExisting) {

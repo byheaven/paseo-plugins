@@ -761,13 +761,29 @@ export async function installLivingCandidate(input: {
           state.backgroundAgentId === input.expectedBackgroundAgentId,
       );
 
-    // Auto-settle paths require the staged state entry to still exist on disk.
-    if (input.allowRunningState && !existingState) {
-      return {
-        status: "failed",
-        appliedCommit: null,
-        reason: "Staged candidate state is no longer present.",
-      };
+    // Auto-settle paths require the staged state entry AND its persisted startDigest baseline to still match on disk.
+    if (input.allowRunningState) {
+      if (!existingState) {
+        return {
+          status: "failed",
+          appliedCommit: null,
+          reason: "Staged candidate state is no longer present.",
+        };
+      }
+      if (!existingState.startDigest) {
+        return {
+          status: "blocked_by_unreadable_state",
+          appliedCommit: null,
+          reason: "Persisted startDigest baseline is missing; refusing auto-install.",
+        };
+      }
+      if (input.expectedStartDigest !== undefined && existingState.startDigest !== input.expectedStartDigest) {
+        return {
+          status: "blocked_by_local_changes",
+          appliedCommit: null,
+          reason: "Persisted startDigest baseline changed while awaiting background agent exit.",
+        };
+      }
     }
 
     // Always enforce persisted state status when a state entry exists so explicit candidateDir paths cannot bypass running/failed/superseded/applied states.
@@ -1088,53 +1104,56 @@ export async function installLivingCandidate(input: {
     };
     filesToInstall.set(MANIFEST_FILE, Buffer.from(`${JSON.stringify(updatedManifest, null, 2)}\n`, "utf8"));
 
+    const verifyStateOriginAndMarker = async (): Promise<void> => {
+      const liveOriginSha = input.verifyCurrentOriginSha
+        ? await input.verifyCurrentOriginSha().catch(() => null)
+        : undefined;
+      const freshRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
+      if (freshRead.unreadable) {
+        throw new CandidateSwapAbortedError({
+          status: "blocked_by_unreadable_state",
+          appliedCommit: null,
+          reason: "Canvas metadata became unreadable before installation.",
+        });
+      }
+      const freshState = freshRead.canvas?.livingState?.[input.slug];
+      if (!matchesOwnedState(freshState)) {
+        throw new CandidateSwapAbortedError({
+          status: freshState?.status && freshState.status !== "applied" ? freshState.status : "failed",
+          appliedCommit: null,
+          reason: "Candidate state, targetCommit, or run identity changed before installation.",
+        });
+      }
+      if (input.verifyCurrentOriginSha) {
+        if (!liveOriginSha) {
+          throw new CandidateSwapAbortedError({
+            status: safeRefusalStatus("failed"),
+            appliedCommit: null,
+            reason: "Origin tracking ref is unavailable; keeping candidate parked.",
+          });
+        }
+        if (liveOriginSha !== targetCommit) {
+          throw new CandidateSwapAbortedError(await handleOriginMismatchIfOwned(liveOriginSha, freshState));
+        }
+      }
+      const confirmedMarker = await readCandidateReadyMarker(candidateDir);
+      if (!sameMarkerIdentity(marker, confirmedMarker)) {
+        throw new CandidateSwapAbortedError({
+          status: safeRefusalStatus("failed"),
+          appliedCommit: null,
+          reason: "Candidate ready marker changed before installation.",
+        });
+      }
+    };
+
     try {
       await installBundleAtomically(input.storageRoot, input.slug, filesToInstall, {
         mode: "replace-existing",
         expectedExistingDigest: safety.liveDigest,
         allowOverwriteShared: false,
-        beforeSwap: async () => {
-          // Run async origin ref query FIRST (read-only) so all state, marker, and live-safety checks close the post-await window.
-          const liveOriginSha = input.verifyCurrentOriginSha
-            ? await input.verifyCurrentOriginSha().catch(() => null)
-            : undefined;
-          const freshRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
-          if (freshRead.unreadable) {
-            throw new CandidateSwapAbortedError({
-              status: "blocked_by_unreadable_state",
-              appliedCommit: null,
-              reason: "Canvas metadata became unreadable before installation.",
-            });
-          }
-          const freshState = freshRead.canvas?.livingState?.[input.slug];
-          if (!matchesOwnedState(freshState)) {
-            throw new CandidateSwapAbortedError({
-              status: freshState?.status && freshState.status !== "applied" ? freshState.status : "failed",
-              appliedCommit: null,
-              reason: "Candidate state, targetCommit, or run identity changed before installation.",
-            });
-          }
-          if (input.verifyCurrentOriginSha) {
-            if (!liveOriginSha) {
-              throw new CandidateSwapAbortedError({
-                status: safeRefusalStatus("failed"),
-                appliedCommit: null,
-                reason: "Origin tracking ref is unavailable; keeping candidate parked.",
-              });
-            }
-            if (liveOriginSha !== targetCommit) {
-              throw new CandidateSwapAbortedError(await handleOriginMismatchIfOwned(liveOriginSha, freshState));
-            }
-          }
-          const confirmedMarker = await readCandidateReadyMarker(candidateDir);
-          if (!sameMarkerIdentity(marker, confirmedMarker)) {
-            throw new CandidateSwapAbortedError({
-              status: safeRefusalStatus("failed"),
-              appliedCommit: null,
-              reason: "Candidate ready marker changed before installation.",
-            });
-          }
-          // Re-verify live content digest, comments, and sync conflicts right before swap (catches concurrent edits during origin query).
+        beforeSharedWrites: async () => {
+          // Verify origin, state, marker, and live content/comments/conflicts BEFORE writing any shared files or mutating canvas.json.
+          await verifyStateOriginAndMarker();
           const finalSafety = await evaluateAutoInstallSafety(input.storageRoot, input.slug, expectedStartDigest, {
             requireStartDigest: !input.force,
             allowOverrideLocalChanges: Boolean(input.force),
@@ -1153,6 +1172,10 @@ export async function installLivingCandidate(input: {
               reason: "Live design changed concurrently before installation swap.",
             });
           }
+        },
+        beforeSwap: async () => {
+          // Re-verify origin, persisted state, and marker AFTER shared writes and immediately before live directory swap.
+          await verifyStateOriginAndMarker();
         },
         afterSwap: async () => {
           // Persist applied state BEFORE backupDir cleanup; if persistence fails, installBundleAtomically rolls targetDir back from backupDir.
@@ -2034,6 +2057,7 @@ export async function checkLivingDesigns(
         const spawnMsg = `Could not start background refresh: ${describe(spawnErr)}`;
         const failOutcome = await store.withDesignLock(input.storageRoot, slug, async () => {
           const checkCanvas = await readCanvasFileDistinguishingMissing(input.storageRoot);
+          const checkManifest = await store.readManifest(input.storageRoot, slug);
           const cur = checkCanvas.canvas?.livingState?.[slug];
           const stillOwned = Boolean(
             !checkCanvas.unreadable &&
@@ -2041,7 +2065,10 @@ export async function checkLivingDesigns(
               cur.status === "running" &&
               cur.runId === runId &&
               cur.candidateDir === candidateDir &&
-              cur.targetCommit === spawnTargetSha,
+              cur.targetCommit === spawnTargetSha &&
+              checkManifest.manifest?.living &&
+              checkManifest.manifest.designId === read.manifest!.designId &&
+              JSON.stringify(checkManifest.manifest.living) === JSON.stringify(living),
           );
           if (!stillOwned) {
             return {
