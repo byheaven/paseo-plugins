@@ -3,9 +3,13 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { AgentRecordObject } from "../shared/design";
 import {
   addComment,
+  applyLivingCandidate,
+  checkLivingDesigns as checkLivingDesignsRpc,
   createDesignAgent as createDesignAgentRpc,
   deleteComment,
   deleteDesign,
+  deleteRemoteDesign as deleteRemoteDesignRpc,
+  type DesignSyncItem,
   editText,
   exportAllPngs,
   exportArtboardPng,
@@ -14,6 +18,7 @@ import {
   getCoverImage,
   getDesign,
   getDesignVersion,
+  getSyncStatus,
   type HomeProject,
   importDesign,
   initCanvas,
@@ -24,17 +29,30 @@ import {
   markCommentsSent,
   moveArtboard,
   moveElement,
+  publishPrDecisionCard as publishPrDecisionCardRpc,
   rememberDesignAgentRpc,
   removeInsertedImage,
   renameDesign,
+  resolveSyncConflict as resolveSyncConflictRpc,
   restoreDesignAgent as restoreDesignAgentRpc,
   saveTweaks,
+  syncDesigns as syncDesignsRpc,
   updateComment,
   uploadAsset,
   usesCanvas,
 } from "../shared/rpc";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
+import { checkRepoPublishPolicy, detectActivePullRequest, detectGitHubRepo } from "./github-guard";
+import {
+  deleteRemoteDesignBundle,
+  hasUnresolvedConflict,
+  resolveDesignConflict,
+  scheduleAutoSync,
+  syncWorkspaceDesigns,
+} from "./github-sync";
+import { checkLivingDesigns, discardLivingCandidate, installLivingCandidate } from "./living";
 import { listExternalStorageEntries, type ResolvedStorage, resolveStorageLocation } from "./paths";
+import { publishPrDecisionCard } from "./pr-card";
 import * as store from "./store";
 import {
   createDesignAgent,
@@ -59,10 +77,25 @@ export function registerHandlers(
   options?: {
     now?: () => number;
     getConfig?: () => DesignCanvasConfig;
+    getReadyConfig?: () => Promise<DesignCanvasConfig>;
   },
 ): void {
   const now = options?.now ?? Date.now;
   const getConfig = options?.getConfig ?? (() => DEFAULT_DESIGN_CANVAS_CONFIG);
+  const getReadyConfig = options?.getReadyConfig ?? (async () => getConfig());
+
+  function queueMutationSync(storage: ResolvedStorage, slug?: string): void {
+    if (storage.readOnly || !storage.workspaceRoot) return;
+    scheduleAutoSync({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      slug,
+      getConfig,
+      getReadyConfig,
+      reason: "mutation",
+    });
+  }
 
   server.handle(listDesigns, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
@@ -97,53 +130,63 @@ export function registerHandlers(
   server.handle(addComment, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return { comment: await store.addComment(storage.storageRoot, input.slug, input.body, input.anchor, now()) };
+    const comment = await store.addComment(storage.storageRoot, input.slug, input.body, input.anchor, now());
+    queueMutationSync(storage, input.slug);
+    return { comment };
   });
 
   server.handle(updateComment, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return {
-      comment: await store.editComment(
-        storage.storageRoot,
-        input.slug,
-        input.id,
-        { body: input.body, status: input.status },
-        now(),
-      ),
-    };
+    const comment = await store.editComment(
+      storage.storageRoot,
+      input.slug,
+      input.id,
+      { body: input.body, status: input.status },
+      now(),
+    );
+    queueMutationSync(storage, input.slug);
+    return { comment };
   });
 
   server.handle(deleteComment, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
     await store.deleteComment(storage.storageRoot, input.slug, input.id);
+    queueMutationSync(storage, input.slug);
     return {};
   });
 
   server.handle(markCommentsSent, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return store.markSent(storage.storageRoot, input.slug, input.ids, now(), input.expectedBodies);
+    const result = await store.markSent(storage.storageRoot, input.slug, input.ids, now(), input.expectedBodies);
+    if ((result.markedIds?.length ?? 0) > 0) queueMutationSync(storage, input.slug);
+    return result;
   });
 
   server.handle(moveElement, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return store.moveElement(storage.storageRoot, input.slug, input.artboardId, input.dcId, input.style, input.expected);
+    const res = await store.moveElement(storage.storageRoot, input.slug, input.artboardId, input.dcId, input.style, input.expected);
+    queueMutationSync(storage, input.slug);
+    return res;
   });
 
   server.handle(moveArtboard, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
     await store.moveArtboard(storage.storageRoot, input.slug, input.artboardId, input.position);
+    queueMutationSync(storage, input.slug);
     return {};
   });
 
   server.handle(renameDesign, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return store.renameDesign(storage.storageRoot, input.slug, input.title);
+    const res = await store.renameDesign(storage.storageRoot, input.slug, input.title);
+    queueMutationSync(storage, input.slug);
+    return res;
   });
 
   server.handle(deleteDesign, async (input, { paseo }) => {
@@ -191,7 +234,7 @@ export function registerHandlers(
   server.handle(uploadAsset, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return store.uploadAsset(storage.storageRoot, input.slug, {
+    const res = await store.uploadAsset(storage.storageRoot, input.slug, {
       fileName: input.fileName,
       mimeType: input.mimeType,
       data: Buffer.from(input.base64, "base64"),
@@ -201,30 +244,36 @@ export function registerHandlers(
       position: input.position,
       expected: input.expected,
     });
+    queueMutationSync(storage, input.slug);
+    return res;
   });
 
   server.handle(removeInsertedImage, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return store.removeInsertedImage(storage.storageRoot, input.slug, input.artboardId, input.dcId, input.expected);
+    const res = await store.removeInsertedImage(storage.storageRoot, input.slug, input.artboardId, input.dcId, input.expected);
+    queueMutationSync(storage, input.slug);
+    return res;
   });
 
   server.handle(importDesign, async ({ workspaceId, base64 }, { paseo }) => {
     const config = getConfig();
     const meta = await workspaceInfo(paseo, workspaceId);
     const storage = await resolveStorageLocation({ workspaceRoot: meta.directory, workspaceId: meta.id, config });
-    return store.importDesign(storage.storageRoot, Buffer.from(base64, "base64"), {
+    const res = await store.importDesign(storage.storageRoot, Buffer.from(base64, "base64"), {
       workspaceId: meta.id,
       workspaceRoot: meta.directory,
       project: meta.project,
       workspaceName: meta.name,
     });
+    queueMutationSync(storage, res.slug);
+    return res;
   });
 
   server.handle(editText, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return store.editText(
+    const res = await store.editText(
       storage.storageRoot,
       input.slug,
       input.artboardId,
@@ -233,12 +282,16 @@ export function registerHandlers(
       input.after,
       input.expected,
     );
+    queueMutationSync(storage, input.slug);
+    return res;
   });
 
   server.handle(saveTweaks, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return store.saveTweaks(storage.storageRoot, input.slug, input.values);
+    const res = await store.saveTweaks(storage.storageRoot, input.slug, input.values);
+    queueMutationSync(storage, input.slug);
+    return res;
   });
 
   server.handle(listHome, async (_input, { paseo }) => {
@@ -430,5 +483,188 @@ export function registerHandlers(
         : undefined,
     );
     return {};
+  });
+
+  // ---- GitHub Sync, PR Decision Card, and Living Design RPCs ------------------------------
+
+  server.handle(getSyncStatus, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, input, config);
+    const workspaceDir = storage.workspaceRoot;
+    const repo = workspaceDir ? await detectGitHubRepo(workspaceDir).catch(() => null) : null;
+    const policy = await checkRepoPublishPolicy(repo, config, {
+      now,
+      refreshVisibility: Boolean(input.refreshVisibility),
+      localOnly: !input.refreshVisibility,
+    });
+    const activePr =
+      workspaceDir && repo && input.refreshVisibility
+        ? await detectActivePullRequest(workspaceDir, repo).catch(() => null)
+        : null;
+
+    // Schedule at most one throttled (60s cooldown) background auto-sync on canvas open when auto-private is enabled.
+    if (workspaceDir && !storage.readOnly && config.githubSyncMode === "auto-private" && !input.refreshVisibility) {
+      scheduleAutoSync({
+        storageRoot: storage.storageRoot,
+        workspaceRoot: workspaceDir,
+        workspaceId: storage.workspaceId,
+        getConfig,
+        getReadyConfig,
+        reason: "open",
+      });
+    }
+
+    const canvas = await store.readCanvasFileStrict(storage.storageRoot).catch(() => null);
+    const slugs = input.slug ? [input.slug] : await store.listSlugs(storage.storageRoot).catch(() => []);
+    const designs: DesignSyncItem[] = slugs.map((slug) => {
+      const sync = canvas?.syncState?.[slug];
+      const living = canvas?.livingState?.[slug];
+      const conflicted = hasUnresolvedConflict(sync);
+      const defaultStatus = conflicted
+        ? "conflict"
+        : policy.policy === "blocked_public"
+          ? "public_blocked"
+          : (sync?.lastStatus ?? "local_only");
+      return {
+        slug,
+        status: defaultStatus,
+        baseCommit: sync?.baseCommit ?? null,
+        lastSuccessfulSyncAt: sync?.lastSuccessfulSyncAt ?? null,
+        lastError: sync?.lastError ?? null,
+        unresolvedConflict: conflicted,
+        conflictReason: sync?.conflictReason ?? null,
+        conflictLocalDigest: sync?.conflictLocalDigest ?? null,
+        conflictRemoteCommit: sync?.conflictRemoteCommit ?? null,
+        conflictRemoteDigest: sync?.conflictRemoteDigest ?? null,
+        livingStatus: living?.status ?? null,
+        livingChangedPaths: living?.changedPaths ?? [],
+        livingCandidateReady: Boolean(living?.candidateDir),
+        livingLastError: living?.lastError ?? null,
+      };
+    });
+
+    return {
+      repositoryId: repo?.nameWithOwner ?? null,
+      defaultBranch: policy.defaultBranch ?? repo?.defaultBranch ?? null,
+      policy: policy.policy,
+      policyReason: policy.reason,
+      activePrNumber: activePr?.number ?? null,
+      activePrUrl: activePr?.url ?? null,
+      designs,
+    };
+  });
+
+  server.handle(syncDesignsRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    return syncWorkspaceDesigns({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      config,
+      getConfig,
+      slug: input.slug,
+      allowPullNew: input.allowPullNew,
+      now,
+    });
+  });
+
+  server.handle(resolveSyncConflictRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    return resolveDesignConflict({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      config,
+      getConfig,
+      slug: input.slug,
+      strategy: input.strategy,
+      expectedRemoteCommit: input.expectedRemoteCommit,
+      expectedRemoteDigest: input.expectedRemoteDigest,
+      expectedLocalDigest: input.expectedLocalDigest,
+      now,
+    });
+  });
+
+  server.handle(deleteRemoteDesignRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    return deleteRemoteDesignBundle({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      config,
+      getConfig,
+      slug: input.slug,
+      expectedRemoteCommit: input.expectedRemoteCommit,
+      now,
+    });
+  });
+
+  server.handle(publishPrDecisionCardRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    return publishPrDecisionCard({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      config,
+      getConfig,
+      slug: input.slug,
+      prNumber: input.prNumber,
+      now,
+    });
+  });
+
+  server.handle(checkLivingDesignsRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    return checkLivingDesigns({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      config,
+      slug: input.slug,
+      fetchOrigin: input.fetchOrigin,
+      triggerCatchup: input.triggerCatchup,
+      paseo,
+      now,
+    });
+  });
+
+  server.handle(applyLivingCandidate, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (input.action === "discard") {
+      const res = await discardLivingCandidate({
+        storageRoot: storage.storageRoot,
+        workspaceRoot: storage.workspaceRoot,
+        workspaceId: storage.workspaceId,
+        slug: input.slug,
+        now,
+      });
+      return { slug: input.slug, status: res.status, appliedCommit: null };
+    }
+    const res = await installLivingCandidate({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      slug: input.slug,
+      force: Boolean(input.force),
+      now,
+    });
+    return { slug: input.slug, status: res.status, appliedCommit: res.appliedCommit };
   });
 }

@@ -28,6 +28,39 @@ export const slugSchema = z
   .string()
   .regex(SLUG, "Use lowercase letters, digits and dashes, starting with a letter or digit (at most 63)");
 
+export const designIdSchema = z
+  .string()
+  .regex(/^d-[a-z0-9]{6,32}$/, "Design ID must match d-<alphanumeric>");
+
+export const safeWatchPathSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .transform((value) => {
+    const trimmed = value.trim().replace(/^\.\//, "");
+    return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+  })
+  .refine(
+    (value) =>
+      value.length > 0 &&
+      !value.startsWith("/") &&
+      !value.includes("\\") &&
+      !value.includes("\0") &&
+      !value.split("/").some((segment) => segment === "" || segment === "." || segment === "..") &&
+      /^[A-Za-z0-9._/*?@+-][A-Za-z0-9._/*?@+/-]*$/.test(value),
+    "Watch path must be a safe repository-relative path or glob",
+  );
+
+export const livingDesignSchema = z.object({
+  watchPaths: z.array(safeWatchPathSchema).min(1).max(32),
+  sourceRef: z.string().min(1).max(120).optional(),
+  reflectedCommit: z
+    .string()
+    .regex(/^[a-f0-9]{7,40}$/)
+    .nullable(),
+});
+export type LivingDesign = z.infer<typeof livingDesignSchema>;
+
 export const storageKeySchema = z
   .string()
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/, "Invalid external storage key");
@@ -54,13 +87,15 @@ export const artboardSchema = z.object({
 export type Artboard = z.infer<typeof artboardSchema>;
 
 export const manifestSchema = z
-  .object({
+  .looseObject({
     version: z.literal(1),
+    designId: designIdSchema.optional(),
     title: z.string().min(1).max(200),
     kind: designKindSchema,
     description: z.string().max(4000).optional(),
     artboards: z.array(artboardSchema).min(1).max(48),
     tweaks: tweaksListSchema.optional(),
+    living: livingDesignSchema.optional(),
   })
   .superRefine((manifest, ctx) => {
     const ids = new Set<string>();
@@ -163,6 +198,85 @@ export function normalizeAgentRecord(record: AgentRecord | undefined): AgentReco
   return record;
 }
 
+export const designSyncStatusSchema = z.enum([
+  "local_only",
+  "pending_sync",
+  "synced",
+  "conflict",
+  "public_blocked",
+  "offline",
+  "error",
+]);
+export type DesignSyncStatus = z.infer<typeof designSyncStatusSchema>;
+
+export const designSyncStateSchema = z.object({
+  repositoryId: z.string().min(1),
+  designId: z.string().min(1).optional(),
+  baseCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable(),
+  baseContentDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  lastSuccessfulSyncAt: z.number().nullable(),
+  lastStatus: designSyncStatusSchema.optional(),
+  lastError: z.string().max(500).nullable().optional(),
+  /** Explicitly tracks unresolved sync conflicts independently of transient offline/error states. */
+  unresolvedConflict: z.boolean().optional(),
+  conflictReason: z.string().max(500).nullable().optional(),
+  conflictLocalDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+  conflictRemoteCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable().optional(),
+  conflictRemoteDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+});
+export type DesignSyncState = z.infer<typeof designSyncStateSchema>;
+
+export const prCardDesignRecordSchema = z.object({
+  commit: z.string().regex(/^[a-f0-9]{7,40}$/),
+  publishedAt: z.number(),
+  title: z.string().max(200),
+});
+export type PrCardDesignRecord = z.infer<typeof prCardDesignRecordSchema>;
+
+export const prCardStateSchema = z.object({
+  repositoryId: z.string().min(1),
+  prNumber: z.number().int().min(1),
+  commentId: z.number().int().min(1),
+  commentUrl: z.string().max(500).optional(),
+  lastCommit: z.string().regex(/^[a-f0-9]{7,40}$/).optional(),
+  lastPublishedAt: z.number(),
+  publishedDesigns: z.record(z.string(), prCardDesignRecordSchema).optional(),
+});
+export type PrCardState = z.infer<typeof prCardStateSchema>;
+
+export const livingRuntimeStatusSchema = z.enum([
+  "fresh",
+  "stale",
+  "queued",
+  "running",
+  "candidate_ready",
+  "applied",
+  "blocked_by_open_comments",
+  "blocked_by_local_changes",
+  "blocked_by_conflict",
+  "blocked_by_unreadable_state",
+  "failed",
+  "superseded",
+  "unknown",
+]);
+export type LivingRuntimeStatus = z.infer<typeof livingRuntimeStatusSchema>;
+
+export const livingRuntimeStateSchema = z.object({
+  status: livingRuntimeStatusSchema,
+  designId: z.string().min(1).nullable().optional(),
+  runId: z.string().max(64).nullable().optional(),
+  targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable().optional(),
+  startDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+  candidateDir: z.string().max(1024).nullable().optional(),
+  changedPaths: z.array(z.string().max(512)).max(64).optional(),
+  lastCheckedAt: z.number().nullable().optional(),
+  lastError: z.string().max(500).nullable().optional(),
+  attempts: z.number().int().min(0).optional(),
+  backgroundAgentId: z.string().max(128).nullable().optional(),
+  updatedAt: z.number(),
+});
+export type LivingRuntimeState = z.infer<typeof livingRuntimeStateSchema>;
+
 export const canvasFileSchema = z.looseObject({
   version: z.literal(1),
   canvasId: z.string().min(1).optional(),
@@ -171,6 +285,9 @@ export const canvasFileSchema = z.looseObject({
   project: z.string().max(200).optional(),
   workspaceName: z.string().max(200).optional(),
   agents: z.record(z.string(), agentRecordSchema).optional(),
+  syncState: z.record(z.string(), designSyncStateSchema).optional(),
+  prCards: z.record(z.string(), prCardStateSchema).optional(),
+  livingState: z.record(z.string(), livingRuntimeStateSchema).optional(),
 });
 export type CanvasFile = z.infer<typeof canvasFileSchema>;
 

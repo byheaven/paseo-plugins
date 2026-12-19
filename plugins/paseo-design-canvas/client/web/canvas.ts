@@ -1,6 +1,15 @@
 import { type Anchor, type Comment, type CommentStatus, isOpen, type MoveStyle, type TextTarget } from "../../shared/design";
 import { applyTweaksPrompt, buildStableMessageId, commentsPrompt, tweaksPrompt } from "../../shared/prompts";
-import type { ArtboardView, DesignSummary, DesignView, WorkspaceAgentSummary } from "../../shared/rpc";
+import type {
+  ArtboardView,
+  DesignSummary,
+  DesignSyncItem,
+  DesignView,
+  LivingCheckItem,
+  RepoPolicyStatus,
+  SyncDesignOutcome,
+  WorkspaceAgentSummary,
+} from "../../shared/rpc";
 import {
   type CanvasMode,
   type FromRuntime,
@@ -113,6 +122,55 @@ export interface CanvasApi {
   ): Promise<{ source: string; version: string }>;
   pickImage?(): Promise<File | null>;
   createSession?(slug: string): Promise<{ agentId: string }>;
+  getSyncStatus?(options?: { slug?: string; refreshVisibility?: boolean }): Promise<{
+    repositoryId: string | null;
+    defaultBranch: string | null;
+    policy: RepoPolicyStatus;
+    policyReason: string | null;
+    activePrNumber: number | null;
+    activePrUrl: string | null;
+    designs: DesignSyncItem[];
+  }>;
+  syncDesigns?(options?: { slug?: string; allowPullNew?: boolean }): Promise<{
+    repositoryId: string | null;
+    policy: RepoPolicyStatus;
+    policyReason: string | null;
+    remoteCommit: string | null;
+    results: SyncDesignOutcome[];
+  }>;
+  resolveSyncConflict?(
+    slug: string,
+    strategy: "keep-local" | "accept-remote",
+    expected?: {
+      expectedRemoteCommit?: string | null;
+      expectedRemoteDigest?: string | null;
+      expectedLocalDigest?: string | null;
+    },
+  ): Promise<{
+    slug: string;
+    action: "pushed" | "pulled" | "noop";
+    commit: string | null;
+  }>;
+  publishPrDecisionCard?(slug: string, prNumber?: number): Promise<{
+    repositoryId: string;
+    prNumber: number;
+    prUrl: string | null;
+    commit: string;
+    commentId: number;
+    commentUrl: string | null;
+    renderedArtboards: number;
+    reusedArtboards: number;
+    warnings: string[];
+  }>;
+  checkLivingDesigns?(options?: { slug?: string; fetchOrigin?: boolean; triggerCatchup?: boolean }): Promise<{
+    defaultBranch: string | null;
+    items: LivingCheckItem[];
+  }>;
+  applyLivingCandidate?(slug: string, action: "apply" | "discard", force?: boolean): Promise<{
+    slug: string;
+    status: string;
+    appliedCommit: string | null;
+  }>;
 }
 
 export interface PersistedCommentDraft {
@@ -262,6 +320,13 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   insertImageButton.dataset.testid = "design-canvas-insert-image";
   insertImageButton.hidden = !api.uploadAsset || Boolean(options.readOnly);
   const status = el("span", "dc-status");
+  const syncPill = el("button", "dc-sync-pill");
+  syncPill.type = "button";
+  syncPill.hidden = true;
+  syncPill.dataset.testid = "design-canvas-sync-pill";
+  syncPill.addEventListener("click", () => {
+    void triggerSync(slug ?? undefined);
+  });
   const panelButton = button(t("panel"), "sliders", () => togglePanel(), "dc-btn dc-icon");
   panelButton.dataset.testid = "design-canvas-panel";
   const sideTabButton = (tab: SideTab) => {
@@ -287,9 +352,14 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     guidesButton,
     insertImageButton,
     el("span", "dc-spacer"),
+    syncPill,
     status,
     panelButton,
   );
+
+  const syncBar = el("div", "dc-sync-bar");
+  syncBar.hidden = true;
+  syncBar.dataset.testid = "design-canvas-sync-bar";
 
   const body = el("div", "dc-body");
   const viewport = el("div", "dc-viewport");
@@ -361,7 +431,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   propertiesPane.append(tree, props);
   side.append(sideHead, commentsPane, tweaksPane, propertiesPane);
   body.append(viewport, side);
-  root.append(toolbar, body);
+  root.append(toolbar, syncBar, body);
   host.append(root);
 
   // ---- State -------------------------------------------------------------------------------
@@ -418,6 +488,279 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   );
   let pinnedAgentId: string | null = options.initialSlug ? (pinnedBySlug.get(options.initialSlug) ?? null) : null;
   let sending = false;
+  let syncBusy = false;
+  let syncStatusSeq = 0;
+  let syncStateSnapshot: {
+    repositoryId: string | null;
+    policy: RepoPolicyStatus;
+    policyReason: string | null;
+    bySlug: Map<string, DesignSyncItem>;
+  } | null = null;
+
+  async function flushBeforeSyncOrPublish(targetSlug?: string): Promise<void> {
+    const slugsToFlush = targetSlug ? [targetSlug] : [...new Set([...pendingMoves.values()].map((m) => m.slug).concat(pendingTweakSave ? [pendingTweakSave.slug] : []))];
+    for (const s of slugsToFlush) {
+      flushPendingEditsFor(s);
+    }
+    const inFlight: Array<Promise<unknown>> = [];
+    for (const s of slugsToFlush) {
+      const w = writesBySlug.get(s);
+      if (w) inFlight.push(w);
+      const tw = tweakSavingBySlug.get(s);
+      if (tw) inFlight.push(tw);
+    }
+    if (inFlight.length > 0) await Promise.allSettled(inFlight);
+  }
+
+  function renderSyncUi(): void {
+    if (!api.getSyncStatus || isReadOnly() || !syncStateSnapshot) {
+      syncPill.hidden = true;
+      syncBar.hidden = true;
+      return;
+    }
+    const { repositoryId, policy, bySlug } = syncStateSnapshot;
+    const item = slug ? (bySlug.get(slug) ?? null) : null;
+    const showGitHubSync = Boolean(repositoryId && policy !== "non_github" && policy !== "sync_off");
+    const isConflicted = Boolean(item?.unresolvedConflict || item?.status === "conflict");
+
+    if (!showGitHubSync) {
+      syncPill.hidden = true;
+    } else {
+      syncPill.hidden = false;
+      syncPill.disabled = syncBusy;
+      syncPill.classList.toggle("dc-sync-danger", isConflicted || item?.status === "error");
+      if (syncBusy) {
+        syncPill.textContent = t("syncingGithub");
+      } else if (isConflicted) {
+        syncPill.textContent = t("syncStatusConflict");
+      } else if (policy === "blocked_public" || item?.status === "public_blocked") {
+        syncPill.textContent = t("syncStatusPublicBlocked");
+      } else if (item?.status === "error") {
+        syncPill.textContent = t("syncStatusError");
+      } else if (item?.status === "synced") {
+        syncPill.textContent = t("syncStatusSynced");
+      } else if (item?.status === "offline") {
+        syncPill.textContent = t("syncStatusOffline");
+      } else {
+        syncPill.textContent = t("syncStatusLocal");
+      }
+    }
+
+    syncBar.innerHTML = "";
+    if (showGitHubSync && slug && isConflicted && api.resolveSyncConflict) {
+      syncBar.hidden = false;
+      syncBar.classList.add("dc-sync-conflict");
+      const text = el("span", "dc-sync-bar-text", item?.conflictReason || t("syncConflictBanner"));
+      const expected = {
+        expectedRemoteCommit: item?.conflictRemoteCommit ?? null,
+        expectedRemoteDigest: item?.conflictRemoteDigest ?? null,
+        expectedLocalDigest: item?.conflictLocalDigest ?? null,
+      };
+      const keepBtn = button(
+        t("syncKeepLocal"),
+        "upload",
+        () => void resolveConflictFromUi(slug!, "keep-local", expected),
+        "dc-btn dc-primary",
+      );
+      const remoteBtn = button(
+        t("syncAcceptRemote"),
+        "download",
+        () => void resolveConflictFromUi(slug!, "accept-remote", expected),
+      );
+      syncBar.append(text, keepBtn, remoteBtn);
+      return;
+    }
+
+    // Living Design banner renders independently of GitHub sync settings so local-only users stay informed.
+    if (slug && item?.livingCandidateReady && api.applyLivingCandidate) {
+      syncBar.hidden = false;
+      syncBar.classList.remove("dc-sync-conflict");
+      const st = item.livingStatus;
+      if (st === "blocked_by_open_comments") {
+        const text = el("span", "dc-sync-bar-text", t("livingBlockedOpenComments"));
+        const discardBtn = button(t("livingDiscardCandidate"), "close", () => void handleLivingCandidate(slug!, "discard", false));
+        syncBar.append(text, discardBtn);
+        return;
+      }
+      if (st === "blocked_by_local_changes") {
+        const text = el("span", "dc-sync-bar-text", t("livingBlockedBanner"));
+        const overwriteBtn = button(t("livingOverwriteApply"), "check", () => void handleLivingCandidate(slug!, "apply", true), "dc-btn dc-primary");
+        const discardBtn = button(t("livingDiscardCandidate"), "close", () => void handleLivingCandidate(slug!, "discard", false));
+        syncBar.append(text, overwriteBtn, discardBtn);
+        return;
+      }
+      if (st === "blocked_by_conflict" || st === "blocked_by_unreadable_state") {
+        const text = el("span", "dc-sync-bar-text", item.livingLastError || t("livingBlockedBanner"));
+        const discardBtn = button(t("livingDiscardCandidate"), "close", () => void handleLivingCandidate(slug!, "discard", false));
+        syncBar.append(text, discardBtn);
+        return;
+      }
+      const text = el("span", "dc-sync-bar-text", t("livingCandidateBanner"));
+      const applyBtn = button(t("livingApplyCandidate"), "check", () => void handleLivingCandidate(slug!, "apply", false), "dc-btn dc-primary");
+      const discardBtn = button(t("livingDiscardCandidate"), "close", () => void handleLivingCandidate(slug!, "discard", false));
+      syncBar.append(text, applyBtn, discardBtn);
+      return;
+    }
+
+    if (slug && item?.livingStatus === "stale") {
+      syncBar.hidden = false;
+      syncBar.classList.remove("dc-sync-conflict");
+      syncBar.append(el("span", "dc-sync-bar-text", t("livingStaleBanner")));
+      return;
+    }
+
+    syncBar.hidden = true;
+  }
+
+  async function refreshSyncStatus(refreshVisibility = false): Promise<void> {
+    if (!api.getSyncStatus || isReadOnly()) return;
+    const seq = ++syncStatusSeq;
+    try {
+      const res = await api.getSyncStatus({ refreshVisibility });
+      if (destroyed || seq !== syncStatusSeq) return;
+      syncStateSnapshot = {
+        repositoryId: res.repositoryId,
+        policy: res.policy,
+        policyReason: res.policyReason,
+        bySlug: new Map(res.designs.map((d) => [d.slug, d])),
+      };
+      renderSyncUi();
+    } catch {
+      // Non-blocking status check; leave local editing uninterrupted.
+    }
+  }
+
+  async function triggerSync(targetSlug?: string): Promise<void> {
+    if (!api.syncDesigns || syncBusy || isReadOnly()) return;
+    syncBusy = true;
+    renderSyncUi();
+    try {
+      await flushBeforeSyncOrPublish(targetSlug);
+      const res = await api.syncDesigns({ slug: targetSlug, allowPullNew: !targetSlug });
+      if (destroyed) return;
+      if (res.policy !== "allowed_private" && res.policy !== "allowed_public") {
+        toast(t("syncResultBlocked", { reason: res.policyReason ?? res.policy }));
+      } else {
+        const errors = res.results.filter((r) => r.action === "error");
+        const conflicts = res.results.filter((r) => r.action === "conflict");
+        const localMissing = res.results.filter((r) => r.action === "local_missing_remote_exists");
+        const pushed = res.results.filter((r) => r.action === "pushed");
+        const pulled = res.results.filter((r) => r.action === "pulled");
+
+        if (pulled.length > 0) {
+          await loadList();
+          if (slug) await loadDesign();
+        }
+
+        if (errors.length > 0) {
+          toast(t("syncResultError", { error: errors[0]!.error ?? "unknown error" }));
+        } else if (conflicts.length > 0) {
+          toast(t("syncResultConflict"));
+        } else if (localMissing.length > 0 && pushed.length === 0 && pulled.length === 0) {
+          toast(t("syncResultLocalMissing"));
+        } else if (pushed.length + pulled.length > 1) {
+          toast(t("syncResultBatch", { pushed: String(pushed.length), pulled: String(pulled.length) }));
+        } else if (pushed.length === 1 && pushed[0]!.commit) {
+          const s = pushed[0]!.slug;
+          const title = s === slug ? (design?.manifest?.title ?? s) : s;
+          toast(t("syncResultPushed", { title, commit: pushed[0]!.commit.slice(0, 7) }));
+        } else if (pulled.length === 1 && pulled[0]!.commit) {
+          const s = pulled[0]!.slug;
+          const title = s === slug ? (design?.manifest?.title ?? s) : s;
+          toast(t("syncResultPulled", { title, commit: pulled[0]!.commit.slice(0, 7) }));
+        } else {
+          toast(t("syncResultUpToDate"));
+        }
+      }
+      await refreshSyncStatus(false);
+    } catch (error) {
+      fail(error);
+    } finally {
+      syncBusy = false;
+      renderSyncUi();
+    }
+  }
+
+  async function resolveConflictFromUi(
+    targetSlug: string,
+    strategy: "keep-local" | "accept-remote",
+    expected?: {
+      expectedRemoteCommit?: string | null;
+      expectedRemoteDigest?: string | null;
+      expectedLocalDigest?: string | null;
+    },
+  ): Promise<void> {
+    if (!api.resolveSyncConflict || syncBusy) return;
+    syncBusy = true;
+    renderSyncUi();
+    try {
+      await flushBeforeSyncOrPublish(targetSlug);
+      const res = await api.resolveSyncConflict(targetSlug, strategy, expected);
+      toast(t("syncConflictResolved", { action: res.action }));
+      if (strategy === "accept-remote") {
+        await loadList();
+        if (slug === targetSlug) await loadDesign();
+      }
+      await refreshSyncStatus(false);
+    } catch (error) {
+      fail(error);
+      await refreshSyncStatus(false);
+    } finally {
+      syncBusy = false;
+      renderSyncUi();
+    }
+  }
+
+  async function publishPrFromMenu(summary: DesignSummary): Promise<void> {
+    if (!api.publishPrDecisionCard || syncBusy || isReadOnly()) return;
+    syncBusy = true;
+    renderSyncUi();
+    toast(t("publishingPr"));
+    try {
+      await flushBeforeSyncOrPublish(summary.slug);
+      const res = await api.publishPrDecisionCard(summary.slug);
+      toast(
+        t("prPublished", {
+          pr: String(res.prNumber),
+          count: String(res.renderedArtboards + res.reusedArtboards),
+        }),
+      );
+      await refreshSyncStatus(false);
+    } catch (error) {
+      fail(error);
+      await refreshSyncStatus(false);
+    } finally {
+      syncBusy = false;
+      renderSyncUi();
+    }
+  }
+
+  async function handleLivingCandidate(targetSlug: string, action: "apply" | "discard", force: boolean): Promise<void> {
+    if (!api.applyLivingCandidate || syncBusy) return;
+    syncBusy = true;
+    renderSyncUi();
+    try {
+      await flushBeforeSyncOrPublish(targetSlug);
+      const res = await api.applyLivingCandidate(targetSlug, action, force);
+      if (action === "discard") {
+        toast(t("livingCandidateDiscarded"));
+      } else if (res.status === "applied") {
+        toast(t("livingCandidateApplied"));
+        await loadList();
+        if (slug === targetSlug) await loadDesign();
+      } else if (res.status === "blocked_by_open_comments") {
+        toast(t("livingBlockedOpenComments"));
+      } else {
+        toast(t("livingBlockedBanner"));
+      }
+      await refreshSyncStatus(false);
+    } catch (error) {
+      fail(error);
+    } finally {
+      syncBusy = false;
+      renderSyncUi();
+    }
+  }
   let creatingSession = false;
   let expectingNew: Set<string> | null = null;
   let spaceHeld = false;
@@ -2415,6 +2758,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     if (api.exportAllPngs) {
       node.append(entry(t("exportAllPngs"), "camera", () => void exportAllPngsFromMenu(summary)));
     }
+    if (!ro && api.syncDesigns) {
+      node.append(entry(t("syncWithGithub"), "refresh", () => void triggerSync(summary.slug)));
+    }
+    if (!ro && api.publishPrDecisionCard) {
+      node.append(entry(t("publishToPr"), "gitPr", () => void publishPrFromMenu(summary)));
+    }
     if (!ro) {
       node.append(
         el("div", "dc-menu-sep"),
@@ -2505,6 +2854,22 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const row = el("div", "dc-menu-item");
     row.append(load);
     menu.append(row);
+    if (api.syncDesigns) {
+      const syncBtn = el("button", "dc-menu-pick dc-menu-new");
+      syncBtn.type = "button";
+      syncBtn.setAttribute("role", "menuitem");
+      syncBtn.dataset.testid = "design-canvas-sync-all";
+      const sIcon = el("span", "dc-menu-icon");
+      sIcon.innerHTML = icon("refresh");
+      syncBtn.append(sIcon, el("span", "dc-menu-title", t("syncWithGithub")));
+      syncBtn.addEventListener("click", () => {
+        closeMenu();
+        void triggerSync();
+      });
+      const syncRow = el("div", "dc-menu-item");
+      syncRow.append(syncBtn);
+      menu.append(syncRow);
+    }
   }
 
   let importing = false;
@@ -2598,6 +2963,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     card.append(el("h2", "", t("emptyTitle")), el("p", "", t("emptyGuide")));
     if (!isReadOnly()) {
       const row = el("div", "dc-row");
+      if (api.syncDesigns) {
+        row.append(button(t("syncWithGithub"), "refresh", () => void triggerSync()));
+      }
       row.append(button(t("importDesign"), "upload", () => void importFromFile()));
       card.append(row);
     }
@@ -2642,6 +3010,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     renderTweaks(true);
     renderTree();
     renderProps();
+    renderSyncUi();
     if (!next) return;
     await loadDesign();
   }
@@ -2728,6 +3097,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     } else if (changed) {
       await loadDesign();
     }
+    if (changed) void refreshSyncStatus(false);
   }
 
   // ---- Polling -----------------------------------------------------------------------------
@@ -3008,6 +3378,13 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   renderSide();
   applyView();
   void tick();
+  void refreshSyncStatus(false);
+  if (api.checkLivingDesigns && !isReadOnly()) {
+    void api
+      .checkLivingDesigns({ fetchOrigin: false, triggerCatchup: true })
+      .then(() => refreshSyncStatus(false))
+      .catch(() => {});
+  }
   const timer = setInterval(() => void tick(), options.pollMs ?? 1500);
 
   function renderStatus(): void {

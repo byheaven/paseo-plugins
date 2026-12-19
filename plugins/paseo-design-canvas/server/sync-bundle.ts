@@ -1,0 +1,619 @@
+import { createHash, randomBytes } from "node:crypto";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  CANVAS_FILE,
+  COMMENTS_FILE,
+  type CommentsFile,
+  commentsFileSchema,
+  EMPTY_COMMENTS,
+  type Manifest,
+  MANIFEST_FILE,
+  manifestSchema,
+  README_FILE,
+  TRASH_DIR,
+} from "../shared/design";
+import { TWEAKS_FILE, tweaksFileSchema } from "../shared/tweaks";
+import { inlineHtml } from "./inline";
+import { assertSafeDesignDir, resolveInsideExisting, resolveInsideForCreate } from "./paths";
+import * as store from "./store";
+
+export const MAX_BUNDLE_FILES = 2000;
+export const MAX_BUNDLE_BYTES = 20 * 1024 * 1024;
+export const SHARED_PREFIX = ".shared/";
+const MAX_SNAPSHOT_ATTEMPTS = 3;
+
+export class SnapshotUnstableError extends Error {}
+export class BundleValidationError extends Error {}
+export class TargetDirectoryCollisionError extends Error {}
+export class SharedDependencyConflictError extends Error {
+  readonly paths: string[];
+  constructor(paths: string[]) {
+    super(`Shared dependencies differ locally and require explicit resolution: ${paths.join(", ")}`);
+    this.paths = paths;
+  }
+}
+
+export interface SnapshotArtboard {
+  id: string;
+  title: string;
+  file: string;
+  width: number;
+  height: number | null;
+  inlinedHtml: string | null;
+  contentHash: string | null;
+  error: string | null;
+}
+
+export interface DesignSnapshot {
+  slug: string;
+  designId: string | null;
+  manifest: Manifest;
+  comments: CommentsFile;
+  /** Portable files keyed by path relative to `designs/<slug>/` (including `.shared/<relPath>` for shared deps). */
+  files: ReadonlyMap<string, Buffer>;
+  /** Canonical SHA-256 digest over all portable files; excludes volatile timestamps and local-only runtime state. */
+  contentDigest: string;
+  /** Pre-inlined artboards rendered from the exact same verified snapshot bytes. */
+  artboards: SnapshotArtboard[];
+  capturedAt: number;
+}
+
+export interface ParsedRemoteBundle {
+  slug: string;
+  designId: string | null;
+  manifest: Manifest;
+  comments: CommentsFile;
+  files: ReadonlyMap<string, Buffer>;
+  contentDigest: string;
+}
+
+function isMissing(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function formatZodError(error: { issues: ReadonlyArray<{ path: PropertyKey[]; message: string }> }): string {
+  return error.issues
+    .map((issue) => (issue.path.length ? `${issue.path.map(String).join(".")}: ${issue.message}` : issue.message))
+    .join("; ");
+}
+
+/** Validates a relative file path inside a portable design bundle, blocking traversal and control characters. */
+export function splitSafeBundlePath(relPath: string): string[] | null {
+  if (
+    !relPath ||
+    relPath.includes("\\") ||
+    relPath.startsWith("/") ||
+    /^[a-z]:/i.test(relPath) ||
+    /[\x00-\x1f\x7f]/.test(relPath)
+  ) {
+    return null;
+  }
+  const segments = relPath.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) return null;
+  if (segments[0] === CANVAS_FILE || segments[0] === README_FILE || segments[0] === TRASH_DIR) return null;
+  if (relPath.endsWith(".tmp") || segments.at(-1) === ".DS_Store") return null;
+  return segments;
+}
+
+/** Deterministic SHA-256 over canonical sorted portable file paths and contents. */
+export function computeCanonicalDigest(files: ReadonlyMap<string, Buffer>): string {
+  const keys = [...files.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const hash = createHash("sha256");
+  for (const key of keys) {
+    const fileHash = createHash("sha256").update(files.get(key)!).digest("hex");
+    hash.update(key);
+    hash.update("\0");
+    hash.update(fileHash);
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
+interface CapturedFileRecord {
+  absPath: string;
+  bundlePath: string;
+  size: number;
+  mtimeMs: number;
+  data: Buffer;
+}
+
+async function collectDesignFilesStrict(
+  designRoot: string,
+  currentDir: string,
+  out: Array<{ absPath: string; bundlePath: string }>,
+): Promise<void> {
+  const entries = await readdir(currentDir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name === ".DS_Store" || entry.name.endsWith(".tmp")) continue;
+    const full = path.join(currentDir, entry.name);
+    const info = await lstat(full);
+    if (info.isSymbolicLink()) {
+      throw new BundleValidationError(`Refusing symlink inside design directory: ${path.relative(designRoot, full)}`);
+    }
+    if (info.isDirectory()) {
+      if (entry.name.startsWith(".")) continue;
+      await collectDesignFilesStrict(designRoot, full, out);
+    } else if (info.isFile()) {
+      if (out.length >= MAX_BUNDLE_FILES) {
+        throw new BundleValidationError(`Design exceeds ${MAX_BUNDLE_FILES} file limit`);
+      }
+      const rel = path.relative(designRoot, full).split(path.sep).join("/");
+      if (!splitSafeBundlePath(rel)) {
+        throw new BundleValidationError(`Unsafe design file path: ${rel}`);
+      }
+      out.push({ absPath: full, bundlePath: rel });
+    }
+  }
+}
+
+async function readCheckedRecord(
+  absPath: string,
+  bundlePath: string,
+  remainingBytes: number,
+): Promise<CapturedFileRecord> {
+  const info = await lstat(absPath);
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new BundleValidationError(`Expected regular file for ${bundlePath}`);
+  }
+  if (info.size > remainingBytes) {
+    throw new BundleValidationError(`Bundle exceeds ${MAX_BUNDLE_BYTES / 1024 / 1024} MB portable sync limit`);
+  }
+  const data = await readFile(absPath);
+  if (data.length > remainingBytes) {
+    throw new BundleValidationError(`Bundle exceeds ${MAX_BUNDLE_BYTES / 1024 / 1024} MB portable sync limit`);
+  }
+  return { absPath, bundlePath, size: info.size, mtimeMs: info.mtimeMs, data };
+}
+
+async function verifyUnchanged(records: readonly CapturedFileRecord[]): Promise<boolean> {
+  for (const rec of records) {
+    try {
+      const info = await lstat(rec.absPath);
+      if (info.isSymbolicLink() || !info.isFile()) return false;
+      if (info.size !== rec.size || info.mtimeMs !== rec.mtimeMs) return false;
+      const latest = await readFile(rec.absPath);
+      if (!latest.equals(rec.data)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Validates raw portable bundle files (read from a remote Git tree or candidate staging dir)
+ * and computes their canonical digest. Refuses corrupt manifests/comments/tweaks, missing
+ * declared artboard HTML files, and unsafe paths.
+ */
+export function parseRemoteDesignBundle(
+  slug: string,
+  rawFiles: ReadonlyMap<string, Buffer>,
+  options?: { allowMissingArtboards?: boolean },
+): ParsedRemoteBundle {
+  const files = new Map<string, Buffer>();
+  let totalBytes = 0;
+  for (const [key, data] of rawFiles.entries()) {
+    const segments = splitSafeBundlePath(key);
+    if (!segments) throw new BundleValidationError(`Unsafe bundle path in ${slug}: ${key}`);
+    if (segments[0] === ".shared" && segments.length < 3) {
+      throw new BundleValidationError(`Invalid shared dependency path in ${slug}: ${key}`);
+    }
+    if (segments[0] !== ".shared" && segments.some((seg) => seg.startsWith("."))) {
+      throw new BundleValidationError(`Disallowed hidden path in ${slug}: ${key}`);
+    }
+    totalBytes += data.length;
+    if (totalBytes > MAX_BUNDLE_BYTES) {
+      throw new BundleValidationError(`Bundle ${slug} exceeds ${MAX_BUNDLE_BYTES / 1024 / 1024} MB limit`);
+    }
+    if (files.size >= MAX_BUNDLE_FILES) {
+      throw new BundleValidationError(`Bundle ${slug} exceeds ${MAX_BUNDLE_FILES} file limit`);
+    }
+    files.set(key, data);
+  }
+
+  const manifestBytes = files.get(MANIFEST_FILE);
+  if (!manifestBytes) {
+    throw new BundleValidationError(`Bundle ${slug} is missing ${MANIFEST_FILE}`);
+  }
+  let manifestJson: unknown;
+  try {
+    manifestJson = JSON.parse(manifestBytes.toString("utf8"));
+  } catch (error) {
+    throw new BundleValidationError(`${slug}/${MANIFEST_FILE} contains invalid JSON: ${describe(error)}`);
+  }
+  const parsedManifest = manifestSchema.safeParse(manifestJson);
+  if (!parsedManifest.success) {
+    throw new BundleValidationError(`${slug}/${MANIFEST_FILE}: ${formatZodError(parsedManifest.error)}`);
+  }
+
+  if (!options?.allowMissingArtboards) {
+    for (const board of parsedManifest.data.artboards) {
+      if (!files.has(board.file)) {
+        throw new BundleValidationError(`Bundle ${slug} is missing declared artboard file ${board.file}`);
+      }
+    }
+  }
+
+  let comments: CommentsFile = EMPTY_COMMENTS;
+  const commentsBytes = files.get(COMMENTS_FILE);
+  if (commentsBytes) {
+    let commentsJson: unknown;
+    try {
+      commentsJson = JSON.parse(commentsBytes.toString("utf8"));
+    } catch (error) {
+      throw new BundleValidationError(`${slug}/${COMMENTS_FILE} contains invalid JSON: ${describe(error)}`);
+    }
+    const parsedComments = commentsFileSchema.safeParse(commentsJson);
+    if (!parsedComments.success) {
+      throw new BundleValidationError(`${slug}/${COMMENTS_FILE}: ${formatZodError(parsedComments.error)}`);
+    }
+    comments = parsedComments.data;
+  }
+
+  const tweaksBytes = files.get(TWEAKS_FILE);
+  if (tweaksBytes) {
+    let tweaksJson: unknown;
+    try {
+      tweaksJson = JSON.parse(tweaksBytes.toString("utf8"));
+    } catch (error) {
+      throw new BundleValidationError(`${slug}/${TWEAKS_FILE} contains invalid JSON: ${describe(error)}`);
+    }
+    const parsedTweaks = tweaksFileSchema.safeParse(tweaksJson);
+    if (!parsedTweaks.success) {
+      throw new BundleValidationError(`${slug}/${TWEAKS_FILE}: ${formatZodError(parsedTweaks.error)}`);
+    }
+  }
+
+  return {
+    slug,
+    designId: parsedManifest.data.designId ?? null,
+    manifest: parsedManifest.data,
+    comments,
+    files,
+    contentDigest: computeCanonicalDigest(files),
+  };
+}
+
+/**
+ * Captures a verified, immutable in-memory snapshot of `<storageRoot>/<slug>` under the per-design
+ * exclusive lock. Uses one shared read cache across both portable bundle files and `inlineHtml()`
+ * so exported sources, rendered PNG inputs, and canonical digests are guaranteed identical.
+ */
+export async function captureDesignSnapshot(
+  storageRoot: string,
+  slug: string,
+  options?: { maxAttempts?: number; now?: () => number },
+): Promise<DesignSnapshot> {
+  return store.withDesignLock(storageRoot, slug, async () => {
+    const maxAttempts = options?.maxAttempts ?? MAX_SNAPSHOT_ATTEMPTS;
+    const now = options?.now ?? Date.now;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      await store.waitForDesignIdle(storageRoot, slug);
+      const realBase = await realpath(storageRoot);
+      const dir = await assertSafeDesignDir(storageRoot, slug);
+
+      const fileList: Array<{ absPath: string; bundlePath: string }> = [];
+      await collectDesignFilesStrict(dir, dir, fileList);
+
+      const records: CapturedFileRecord[] = [];
+      const recordByRealAbs = new Map<string, CapturedFileRecord>();
+      const seenBundlePaths = new Set<string>();
+      let totalBytes = 0;
+
+      for (const item of fileList) {
+        const rec = await readCheckedRecord(item.absPath, item.bundlePath, MAX_BUNDLE_BYTES - totalBytes);
+        totalBytes += rec.data.length;
+        seenBundlePaths.add(rec.bundlePath);
+        records.push(rec);
+        recordByRealAbs.set(await realpath(item.absPath), rec);
+      }
+
+      const preliminaryMap = new Map<string, Buffer>(records.map((r) => [r.bundlePath, r.data]));
+      const preliminary = parseRemoteDesignBundle(slug, preliminaryMap, { allowMissingArtboards: true });
+
+      // Single-source reader shared with inlineHtml so inlined CSS/assets match uploaded snapshot bytes 1:1.
+      const readLocalCached = async (absPath: string): Promise<Buffer> => {
+        const info = await lstat(absPath);
+        if (info.isSymbolicLink() || !info.isFile()) {
+          throw new BundleValidationError(`Refusing non-regular or symlinked dependency: ${path.basename(absPath)}`);
+        }
+        const realAbs = await realpath(absPath);
+        const existing = recordByRealAbs.get(realAbs);
+        if (existing) return existing.data;
+
+        const relFromBase = path.relative(realBase, realAbs);
+        if (relFromBase.startsWith("..") || path.isAbsolute(relFromBase)) {
+          throw new BundleValidationError(`Dependency escapes storage root: ${relFromBase}`);
+        }
+        const normalizedRel = relFromBase.split(path.sep).join("/");
+        const relFromDesign = path.relative(dir, realAbs);
+        const isOutsideDesign = relFromDesign.startsWith("..") || path.isAbsolute(relFromDesign);
+        const bundlePath = isOutsideDesign ? `${SHARED_PREFIX}${normalizedRel}` : relFromDesign.split(path.sep).join("/");
+
+        const rec = await readCheckedRecord(realAbs, bundlePath, MAX_BUNDLE_BYTES - totalBytes);
+        totalBytes += rec.data.length;
+        recordByRealAbs.set(realAbs, rec);
+        if (!seenBundlePaths.has(bundlePath)) {
+          seenBundlePaths.add(bundlePath);
+          records.push(rec);
+        }
+        return rec.data;
+      };
+
+      const artboards: SnapshotArtboard[] = [];
+      for (const board of preliminary.manifest.artboards) {
+        const htmlBuf = preliminaryMap.get(board.file);
+        if (!htmlBuf) {
+          artboards.push({
+            id: board.id,
+            title: board.title,
+            file: board.file,
+            width: board.width,
+            height: board.height ?? null,
+            inlinedHtml: null,
+            contentHash: null,
+            error: `Missing ${board.file}`,
+          });
+          continue;
+        }
+        try {
+          const htmlPath = await resolveInsideExisting(dir, dir, board.file);
+          const inlined = await inlineHtml(htmlBuf.toString("utf8"), htmlPath, realBase, {
+            readLocalFile: readLocalCached,
+          });
+          artboards.push({
+            id: board.id,
+            title: board.title,
+            file: board.file,
+            width: board.width,
+            height: board.height ?? null,
+            inlinedHtml: inlined.html,
+            contentHash: createHash("sha256")
+              .update(`${board.width}x${board.height ?? "auto"}\0${inlined.html}`)
+              .digest("hex"),
+            error: null,
+          });
+        } catch (error) {
+          if (error instanceof BundleValidationError) throw error;
+          artboards.push({
+            id: board.id,
+            title: board.title,
+            file: board.file,
+            width: board.width,
+            height: board.height ?? null,
+            inlinedHtml: null,
+            contentHash: null,
+            error: describe(error),
+          });
+        }
+      }
+
+      const postList: Array<{ absPath: string; bundlePath: string }> = [];
+      await collectDesignFilesStrict(dir, dir, postList);
+      const sameFileSet =
+        postList.length === fileList.length &&
+        postList.every((item, i) => item.bundlePath === fileList[i]!.bundlePath);
+
+      if (sameFileSet && (await verifyUnchanged(records))) {
+        const finalFiles = new Map<string, Buffer>(records.map((r) => [r.bundlePath, r.data]));
+        const validated = parseRemoteDesignBundle(slug, finalFiles, { allowMissingArtboards: true });
+        return {
+          slug,
+          designId: validated.designId,
+          manifest: validated.manifest,
+          comments: validated.comments,
+          files: validated.files,
+          contentDigest: validated.contentDigest,
+          artboards,
+          capturedAt: now(),
+        };
+      }
+
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 40 * attempt));
+      }
+    }
+
+    throw new SnapshotUnstableError(`Design "${slug}" changed continuously during snapshot capture; try again.`);
+  });
+}
+
+export interface InstallBundleOptions {
+  /** `"create-new"` refuses any pre-existing directory; `"replace-existing"` requires an existing design folder. */
+  mode?: "create-new" | "replace-existing";
+  /** When replacing an existing design, re-verifies its live digest inside the exclusive design lock before swap. */
+  expectedExistingDigest?: string | null;
+  /** When true, overwrites differing shared dependencies instead of throwing SharedDependencyConflictError. */
+  allowOverwriteShared?: boolean;
+  meta?: store.CanvasMetaUpdate;
+}
+
+export interface InstallBundleResult {
+  slug: string;
+  manifest: Manifest;
+  contentDigest: string;
+  keptShared: string[];
+}
+
+/**
+ * Atomically installs a validated portable bundle into `<storageRoot>/<slug>` under the per-design
+ * exclusive lock. Verifies target identity/preconditions and shared dependency conflicts BEFORE
+ * mutating disk, and rolls back both the design directory and any newly written shared files on error.
+ */
+export async function installBundleAtomically(
+  storageRoot: string,
+  slug: string,
+  rawFiles: ReadonlyMap<string, Buffer>,
+  options?: InstallBundleOptions | store.CanvasMetaUpdate,
+): Promise<InstallBundleResult> {
+  const opts: InstallBundleOptions =
+    options && ("mode" in options || "expectedExistingDigest" in options || "allowOverwriteShared" in options || "meta" in options)
+      ? (options as InstallBundleOptions)
+      : { meta: options as store.CanvasMetaUpdate | undefined };
+
+  const validated = parseRemoteDesignBundle(slug, rawFiles);
+  await store.initCanvas(storageRoot, opts.meta);
+
+  return store.withDesignLock(storageRoot, slug, async () => {
+    const realBase = await realpath(storageRoot);
+    const targetDir = path.join(realBase, slug);
+    const stagingDir = path.join(realBase, `.sync-stage-${slug}-${randomBytes(4).toString("hex")}`);
+    const backupDir = path.join(realBase, `.sync-backup-${slug}-${randomBytes(4).toString("hex")}`);
+
+    let hadExisting = false;
+    try {
+      const existingInfo = await lstat(targetDir);
+      if (existingInfo.isSymbolicLink()) {
+        throw new BundleValidationError(`Refusing to overwrite symlinked design directory: ${targetDir}`);
+      }
+      hadExisting = true;
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+
+    if (opts.mode === "create-new" && hadExisting) {
+      throw new TargetDirectoryCollisionError(
+        `Cannot install new design "${slug}": a local directory "${slug}/" already exists.`,
+      );
+    }
+
+    if (hadExisting) {
+      // Never blindly overwrite a non-design directory (e.g. a local `systems/` folder without design.json).
+      const existingManifest = await lstat(path.join(targetDir, MANIFEST_FILE)).catch(() => null);
+      if (!existingManifest || !existingManifest.isFile()) {
+        throw new TargetDirectoryCollisionError(
+          `Refusing to overwrite local directory "${slug}/" because it is not a Design Canvas folder.`,
+        );
+      }
+      if (opts.expectedExistingDigest) {
+        const liveSnap = await captureDesignSnapshot(storageRoot, slug);
+        if (liveSnap.contentDigest !== opts.expectedExistingDigest) {
+          throw new SnapshotUnstableError(
+            `Design "${slug}" changed locally before installation completed; preserving local copy.`,
+          );
+        }
+      }
+    }
+
+    const sharedEntries: Array<{ segments: string[]; relName: string; data: Buffer }> = [];
+    const ownEntries: Array<{ segments: string[]; data: Buffer }> = [];
+    for (const [bundlePath, data] of validated.files.entries()) {
+      const segments = splitSafeBundlePath(bundlePath)!;
+      if (segments[0] === ".shared") {
+        const inner = segments.slice(1);
+        sharedEntries.push({ segments: inner, relName: inner.join("/"), data });
+      } else {
+        ownEntries.push({ segments, data });
+      }
+    }
+
+    // Check ALL shared dependencies BEFORE mutating any file on disk.
+    const conflictingShared: string[] = [];
+    const sharedToCreate: Array<{ segments: string[]; relName: string; data: Buffer }> = [];
+    const sharedToOverwrite: Array<{ dest: string; backupPath: string; data: Buffer }> = [];
+
+    for (const shared of sharedEntries) {
+      const dest = path.join(realBase, ...shared.segments);
+      let info = null;
+      try {
+        info = await lstat(dest);
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+      }
+      if (!info) {
+        sharedToCreate.push(shared);
+      } else if (info.isSymbolicLink() || !info.isFile()) {
+        conflictingShared.push(shared.relName);
+      } else {
+        const existingBytes = await readFile(dest);
+        if (!existingBytes.equals(shared.data)) {
+          if (opts.allowOverwriteShared) {
+            sharedToOverwrite.push({
+              dest,
+              backupPath: `${dest}.sync-bak-${randomBytes(4).toString("hex")}`,
+              data: shared.data,
+            });
+          } else {
+            conflictingShared.push(shared.relName);
+          }
+        }
+      }
+    }
+
+    if (conflictingShared.length > 0) {
+      throw new SharedDependencyConflictError(conflictingShared);
+    }
+
+    const createdSharedFiles: string[] = [];
+    const backedUpShared: Array<{ dest: string; backupPath: string }> = [];
+
+    try {
+      await mkdir(stagingDir, { recursive: true });
+      for (const file of ownEntries) {
+        const { filePath } = await resolveInsideForCreate(stagingDir, file.segments.slice(0, -1), file.segments.at(-1)!);
+        await writeFile(filePath, file.data, { flag: "wx" });
+      }
+
+      for (const shared of sharedToCreate) {
+        const { filePath } = await resolveInsideForCreate(
+          realBase,
+          shared.segments.slice(0, -1),
+          shared.segments.at(-1)!,
+        );
+        await writeFile(filePath, shared.data, { flag: "wx" });
+        createdSharedFiles.push(filePath);
+      }
+
+      for (const item of sharedToOverwrite) {
+        await rename(item.dest, item.backupPath);
+        backedUpShared.push({ dest: item.dest, backupPath: item.backupPath });
+        await writeFile(item.dest, item.data, { flag: "wx" });
+      }
+
+      if (hadExisting) {
+        await rename(targetDir, backupDir);
+      }
+      try {
+        await rename(stagingDir, targetDir);
+      } catch (swapError) {
+        if (hadExisting) {
+          await rename(backupDir, targetDir).catch(() => {});
+        }
+        throw swapError;
+      }
+
+      // Clean up backups only after the swap succeeded cleanly.
+      if (hadExisting) {
+        await rm(backupDir, { recursive: true, force: true }).catch(() => {});
+      }
+      for (const bak of backedUpShared) {
+        await rm(bak.backupPath, { force: true }).catch(() => {});
+      }
+
+      return {
+        slug,
+        manifest: validated.manifest,
+        contentDigest: validated.contentDigest,
+        keptShared: [],
+      };
+    } catch (error) {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      for (const created of createdSharedFiles) {
+        await rm(created, { force: true }).catch(() => {});
+      }
+      for (const bak of backedUpShared) {
+        await rm(bak.dest, { force: true }).catch(() => {});
+        await rename(bak.backupPath, bak.dest).catch(() => {});
+      }
+      throw error;
+    }
+  });
+}

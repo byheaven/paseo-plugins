@@ -12,6 +12,8 @@ import { Platform, View } from "react-native";
 import { z } from "zod";
 import {
   addComment,
+  applyLivingCandidate,
+  checkLivingDesigns,
   createDesignAgent,
   deleteComment,
   deleteDesign,
@@ -21,6 +23,7 @@ import {
   exportDesign,
   getDesign,
   getDesignVersion,
+  getSyncStatus,
   importDesign,
   initCanvas,
   listDesigns,
@@ -28,10 +31,13 @@ import {
   markCommentsSent,
   moveArtboard,
   moveElement,
+  publishPrDecisionCard,
   rememberDesignAgentRpc,
   removeInsertedImage,
   renameDesign,
+  resolveSyncConflict,
   saveTweaks,
+  syncDesigns,
   updateComment,
   uploadAsset,
 } from "../shared/rpc";
@@ -124,6 +130,12 @@ export function DesignPanel({
     importDesign: useRpc(importDesign),
     rememberDesignAgent: useRpc(rememberDesignAgentRpc),
     createDesignAgent: useRpc(createDesignAgent),
+    getSyncStatus: useRpc(getSyncStatus),
+    syncDesigns: useRpc(syncDesigns),
+    resolveSyncConflict: useRpc(resolveSyncConflict),
+    publishPrDecisionCard: useRpc(publishPrDecisionCard),
+    checkLivingDesigns: useRpc(checkLivingDesigns),
+    applyLivingCandidate: useRpc(applyLivingCandidate),
   };
 
   const latest = useRef({ calls, paseo, setTabState, liveAgents, activeLeftAgentId });
@@ -235,6 +247,20 @@ export function DesignPanel({
         await agentsQuery.refetch();
         return { agentId: created.agentId };
       },
+      getSyncStatus: (opts) => latest.current.calls.getSyncStatus({ workspaceId, ...(opts ?? {}) }),
+      syncDesigns: (opts) => latest.current.calls.syncDesigns({ workspaceId, ...(opts ?? {}) }),
+      resolveSyncConflict: (slug, strategy, expected) =>
+        latest.current.calls.resolveSyncConflict({
+          workspaceId,
+          slug,
+          strategy,
+          ...(expected ?? {}),
+        }),
+      publishPrDecisionCard: (slug, prNumber) =>
+        latest.current.calls.publishPrDecisionCard({ workspaceId, slug, ...(prNumber ? { prNumber } : {}) }),
+      checkLivingDesigns: (opts) => latest.current.calls.checkLivingDesigns({ workspaceId, ...(opts ?? {}) }),
+      applyLivingCandidate: (slug, action, force) =>
+        latest.current.calls.applyLivingCandidate({ workspaceId, slug, action, ...(force ? { force } : {}) }),
       startDesign: (targetAgentId, brief) =>
         startDesign({
           paseo: latest.current.paseo,

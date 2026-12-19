@@ -6,7 +6,9 @@ import {
   commentSchema,
   commentStatusSchema,
   designKindSchema,
+  designSyncStatusSchema,
   editTextSchema,
+  livingRuntimeStatusSchema,
   manifestSchema,
   moveStyleSchema,
   slugSchema,
@@ -390,4 +392,176 @@ export const rememberDesignAgentRpc = defineRpc({
     agentId: z.string().min(1),
   }),
   output: z.object({}),
+});
+
+// ---- GitHub Sync, PR Decision Card, and Living Design ------------------------------------
+
+export const repoPolicyStatusSchema = z.enum([
+  "allowed_private",
+  "allowed_public",
+  "blocked_public",
+  "blocked_unknown",
+  "non_github",
+  "sync_off",
+]);
+export type RepoPolicyStatus = z.infer<typeof repoPolicyStatusSchema>;
+
+export const designSyncItemSchema = z.object({
+  slug: slugSchema,
+  status: designSyncStatusSchema,
+  baseCommit: z.string().nullable(),
+  lastSuccessfulSyncAt: z.number().nullable(),
+  lastError: z.string().nullable(),
+  unresolvedConflict: z.boolean().optional(),
+  conflictReason: z.string().nullable().optional(),
+  conflictLocalDigest: z.string().nullable().optional(),
+  conflictRemoteCommit: z.string().nullable(),
+  conflictRemoteDigest: z.string().nullable().optional(),
+  livingStatus: livingRuntimeStatusSchema.nullable(),
+  livingChangedPaths: z.array(z.string()),
+  livingCandidateReady: z.boolean(),
+  livingLastError: z.string().nullable().optional(),
+});
+export type DesignSyncItem = z.infer<typeof designSyncItemSchema>;
+
+export const getSyncStatus = defineRpc({
+  name: "get_sync_status",
+  input: storageInput.extend({
+    slug: slugSchema.optional(),
+    refreshVisibility: z.boolean().optional(),
+  }),
+  output: z.object({
+    repositoryId: z.string().nullable(),
+    defaultBranch: z.string().nullable(),
+    policy: repoPolicyStatusSchema,
+    policyReason: z.string().nullable(),
+    activePrNumber: z.number().int().nullable(),
+    activePrUrl: z.string().nullable(),
+    designs: z.array(designSyncItemSchema),
+  }),
+});
+
+export const syncDesignOutcomeSchema = z.object({
+  slug: slugSchema,
+  action: z.enum([
+    "noop",
+    "pushed",
+    "pulled",
+    "baseline_aligned",
+    "conflict",
+    "local_missing_remote_exists",
+    "blocked",
+    "error",
+  ]),
+  commit: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type SyncDesignOutcome = z.infer<typeof syncDesignOutcomeSchema>;
+
+export const syncDesigns = defineRpc({
+  name: "sync_designs",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema.optional(),
+    allowPullNew: z.boolean().optional(),
+  }),
+  output: z.object({
+    repositoryId: z.string().nullable(),
+    policy: repoPolicyStatusSchema,
+    policyReason: z.string().nullable(),
+    remoteCommit: z.string().nullable(),
+    results: z.array(syncDesignOutcomeSchema),
+  }),
+});
+
+export const resolveSyncConflict = defineRpc({
+  name: "resolve_sync_conflict",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    strategy: z.enum(["keep-local", "accept-remote"]),
+    expectedRemoteCommit: z.string().nullable().optional(),
+    expectedRemoteDigest: z.string().nullable().optional(),
+    expectedLocalDigest: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    slug: slugSchema,
+    action: z.enum(["pushed", "pulled", "noop"]),
+    commit: z.string().nullable(),
+  }),
+});
+
+export const deleteRemoteDesign = defineRpc({
+  name: "delete_remote_design",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    expectedRemoteCommit: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    slug: slugSchema,
+    deleted: z.boolean(),
+    commit: z.string().nullable(),
+  }),
+});
+
+export const publishPrDecisionCard = defineRpc({
+  name: "publish_pr_decision_card",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    prNumber: z.number().int().min(1).optional(),
+  }),
+  output: z.object({
+    repositoryId: z.string(),
+    prNumber: z.number().int(),
+    prUrl: z.string().nullable(),
+    commit: z.string(),
+    commentId: z.number().int(),
+    commentUrl: z.string().nullable(),
+    renderedArtboards: z.number().int(),
+    reusedArtboards: z.number().int(),
+    warnings: z.array(z.string()),
+  }),
+});
+
+export const livingCheckItemSchema = z.object({
+  slug: slugSchema,
+  status: livingRuntimeStatusSchema,
+  reflectedCommit: z.string().nullable(),
+  targetCommit: z.string().nullable(),
+  changedPaths: z.array(z.string()),
+  dirtyPaths: z.array(z.string()),
+  candidateReady: z.boolean(),
+  error: z.string().nullable(),
+});
+export type LivingCheckItem = z.infer<typeof livingCheckItemSchema>;
+
+export const checkLivingDesigns = defineRpc({
+  name: "check_living_designs",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema.optional(),
+    fetchOrigin: z.boolean().optional(),
+    triggerCatchup: z.boolean().optional(),
+  }),
+  output: z.object({
+    defaultBranch: z.string().nullable(),
+    items: z.array(livingCheckItemSchema),
+  }),
+});
+
+export const applyLivingCandidate = defineRpc({
+  name: "apply_living_candidate",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    action: z.enum(["apply", "discard"]),
+    force: z.boolean().optional(),
+  }),
+  output: z.object({
+    slug: slugSchema,
+    status: livingRuntimeStatusSchema,
+    appliedCommit: z.string().nullable(),
+  }),
 });

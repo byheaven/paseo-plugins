@@ -125,6 +125,16 @@ export const CANVAS_CSS = `
   background: var(--dc-surface); color: var(--dc-danger); border: 1px dashed var(--dc-border); font-size: 14px; }
 .dc-banner { margin: 8px; padding: 8px 12px; border-radius: 6px; background: color-mix(in srgb, var(--dc-danger) 14%, var(--dc-surface));
   color: var(--dc-fg); border: 1px solid color-mix(in srgb, var(--dc-danger) 40%, transparent); position: absolute; left: 0; right: 0; top: 0; z-index: 3; }
+.dc-sync-bar { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--dc-border);
+  background: color-mix(in srgb, var(--dc-accent) 10%, var(--dc-surface)); font-size: 12px; flex-wrap: wrap; }
+.dc-sync-bar[hidden] { display: none; }
+.dc-sync-bar.dc-sync-conflict { background: color-mix(in srgb, var(--dc-danger) 12%, var(--dc-surface)); }
+.dc-sync-bar-text { flex: 1; min-width: 160px; color: var(--dc-fg); }
+.dc-sync-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border-radius: 999px;
+  border: 1px solid var(--dc-border); background: var(--dc-bg); color: var(--dc-muted); font-size: 11px; cursor: pointer; white-space: nowrap; }
+.dc-sync-pill:hover { color: var(--dc-fg); border-color: var(--dc-accent); }
+.dc-sync-pill[hidden] { display: none; }
+.dc-sync-pill.dc-sync-danger { color: var(--dc-danger); border-color: color-mix(in srgb, var(--dc-danger) 50%, transparent); }
 .dc-empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; z-index: 2; }
 .dc-card { width: min(520px, 100%); padding: 20px; border-radius: 10px; background: var(--dc-surface); border: 1px solid var(--dc-border);
   box-shadow: 0 12px 32px rgba(0,0,0,.18); }
