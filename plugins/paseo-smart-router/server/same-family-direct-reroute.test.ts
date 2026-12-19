@@ -1983,7 +1983,7 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
     }
   });
 
-  test("11. Red-First: 60s–300s cached burning-credits slot stays Preferred + keeps Codex Fast, never prints contradictory 'none healthy (slot: healthy)', and hook handles >1.5s live refresh cleanly", async () => {
+  test("11. Red-First: 60s–300s cached burning-credits slot stays Preferred with Fast off, never prints contradictory 'none healthy (slot: healthy)', and hook handles >1.5s live refresh cleanly", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-optb-freshness-"));
     try {
       const burnDir = join(dir, ".ai-accounts/codex/burn");
@@ -2107,7 +2107,7 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         const codexFast = details.find((d) => d.id === "codex-fast");
         expect(codexFast).toBeDefined();
         expect(codexFast?.label).toContain("burn");
-        expect(codexFast?.value).toContain("priority");
+        expect(codexFast?.value).toMatch(/^default .*credits.*Fast/);
       }
 
       // 11b: Structural anti-contradiction — when a `healthy` slot is legitimately excluded (e.g. model incompatible),

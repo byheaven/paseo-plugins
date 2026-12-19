@@ -606,6 +606,7 @@ function ReadySmartRouterSettings({
                           theme={theme}
                           compact={compact}
                           entry={entry}
+                          fastValue={fastValue}
                           providers={providers}
                           nowMs={nowMs}
                         />

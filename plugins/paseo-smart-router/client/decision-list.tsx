@@ -1,6 +1,6 @@
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
-import type { RouteDecisionEntry } from "../shared/route-metadata";
+import { CREDITS_BURN_FAST_SUMMARY, type RouteDecisionEntry } from "../shared/route-metadata";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   DECISION_KIND,
@@ -9,6 +9,7 @@ import {
   modelLabel,
   providerLabel,
   reasonLabel,
+  serviceTierLabel,
 } from "./format";
 import { Badge } from "./primitives";
 import { typeScale, type Theme } from "./theme";
@@ -18,12 +19,14 @@ export function DecisionRow({
   compact,
   entry,
   providers,
+  fastValue,
   nowMs,
 }: {
   theme: Theme;
   compact: boolean;
   entry: RouteDecisionEntry;
   providers: readonly HostProviderCatalogEntry[];
+  fastValue: string;
   nowMs: number;
 }) {
   const { colors } = theme;
@@ -38,12 +41,13 @@ export function DecisionRow({
   const target = [
     providerLabel(providers, entry.provider),
     entry.tier ? TIER_LABEL[entry.tier] : null,
-    entry.serviceTier ? `Fast:${entry.serviceTier}` : null,
+    serviceTierLabel(entry.serviceTier, fastValue),
   ]
     .filter(Boolean)
     .join(" · ");
   const reasonBadge = isDirectReroute ? reasonLabel(entry.reason) : null;
   const detailLine = [
+    entry.codexFastReason === "credits_burn_no_fast" ? CREDITS_BURN_FAST_SUMMARY : null,
     entry.agentTitle,
     entry.reasonSummary,
     isDirectReroute && entry.quotaSummary ? entry.quotaSummary : null,

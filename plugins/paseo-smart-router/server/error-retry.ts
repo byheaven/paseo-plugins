@@ -11,6 +11,7 @@ import {
   hasConflictingUsageReports,
   hasPaidSubscriptionCredits,
   isProtectedPaidCreditsReport,
+  type NormalizedUsageReport,
 } from "../shared/usage-types";
 import { isCompactionTurn } from "../shared/compaction";
 import {
@@ -55,6 +56,7 @@ import type { SmartRouterUsageCache } from "./usage-cache";
 import { resolveLegacyAskInboxDataDir, resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import {
   agentModel,
+  applyRecoveryFastTier,
   hasManualUserTakeover,
   isEnded,
   isSameWorkspaceChild,
@@ -1195,9 +1197,11 @@ export class ErrorRetryCoordinator {
         return false;
       }
 
-      const isProviderBlockedByPolicy = async (providerId: string): Promise<boolean> => {
+      const checkRetryPolicy = async (providerId: string): Promise<
+        "blocked" | "allowed" | { report: NormalizedUsageReport; usingCreditsBurn: boolean }
+      > => {
         const retryConfig = this.deps?.getConfig?.();
-        if (retryConfig?.providerControls[providerId]?.paused) return true;
+        if (retryConfig?.providerControls[providerId]?.paused) return "blocked";
         const disabledFamilies = retryConfig?.cluster.disabledFamilies ?? [];
         const providerMeta = this.deps?.usageCache
           ? await this.deps.usageCache.getProviderMeta().catch(() => [])
@@ -1205,7 +1209,7 @@ export class ErrorRetryCoordinator {
         const metaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
         const family = resolveKnownFamilyOrFailClosed(providerId, providerMeta, metaUnavailable);
         if (disabledFamilies.length > 0 && (family === null || isFamilyDisabled(family, disabledFamilies))) {
-          return true;
+          return "blocked";
         }
         // Guard against conflicting duplicate reports (any family) AND Codex free/credits spillover
         // before auto-retrying so transient retries cannot burn protected credits above subscription
@@ -1216,7 +1220,7 @@ export class ErrorRetryCoordinator {
             targetMeta?.hasApiKeyEnv === true || targetMeta?.billingMode === "metered";
           let reports = this.deps.usageCache.peekReports();
           const initialMatching = reports.filter((r) => r.sourceId === providerId);
-          if (hasConflictingUsageReports(initialMatching)) return true;
+          if (hasConflictingUsageReports(initialMatching)) return "blocked";
 
           if (family === "codex" && !isRealMetered) {
             const allowBurnPre = retryConfig.providerControls[providerId]?.allowCreditsBurn === true;
@@ -1234,13 +1238,13 @@ export class ErrorRetryCoordinator {
               this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
             ]);
             const matching = reports.filter((r) => r.sourceId === providerId);
-            if (hasConflictingUsageReports(matching)) return true;
+            if (hasConflictingUsageReports(matching)) return "blocked";
             if (
               retryConfig.policy.excludeFreePlans !== false &&
               (knownProtected.has(providerId) ||
                 matching.some((r) => isProtectedPaidCreditsReport(r)))
             ) {
-              return true;
+              return "blocked";
             }
             const allowBurn = retryConfig.providerControls[providerId]?.allowCreditsBurn === true;
             const hasCredits =
@@ -1261,14 +1265,15 @@ export class ErrorRetryCoordinator {
                 snapshotFetchedAtMs: retrySnap.fetchedAtMs,
                 creditsBurnFreshTtlMs: 60_000,
               });
-              if (readiness.status !== "ready") return true;
+              if (readiness.status !== "ready" || !matching[0]) return "blocked";
+              return { report: matching[0], usingCreditsBurn: readiness.usingCreditsBurn === true };
             }
           }
         }
-        return false;
+        return "allowed";
       };
 
-      if (await isProviderBlockedByPolicy(snapshot.provider)) {
+      if ((await checkRetryPolicy(snapshot.provider)) === "blocked") {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
         return false;
       }
@@ -1337,7 +1342,8 @@ export class ErrorRetryCoordinator {
         }
       }
       if (stopped()) return false;
-      if (await isProviderBlockedByPolicy(snapshot.provider)) {
+      const policyCheck = await checkRetryPolicy(snapshot.provider);
+      if (policyCheck === "blocked") {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
         return false;
       }
@@ -1356,6 +1362,17 @@ export class ErrorRetryCoordinator {
       await this.track(snapshot, retryingState, paseo);
 
       try {
+        const config = this.deps?.getConfig?.();
+        if (config && policyCheck !== "allowed") {
+          await applyRecoveryFastTier({
+            handle,
+            agent: snapshot,
+            config,
+            cache: this.deps?.usageCache,
+            nowMs,
+            ...policyCheck,
+          });
+        }
         await handle.send(selectRetryPrompt(job.category), {
           messageId: buildErrorRetryMessageId(job.jobId, nextAttempts),
           activeTurnBehavior: "queue",

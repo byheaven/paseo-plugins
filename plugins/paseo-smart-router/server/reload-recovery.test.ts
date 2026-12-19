@@ -5,12 +5,15 @@ import { join } from "node:path";
 import { buildErrorRetryMessageId } from "../shared/error-retry";
 import {
   AUTO_RESUME_METADATA_KEY,
+  CODEX_CREDITS_TIER_PROVIDER_KEY,
   DISMISSED_RETRY_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   ERROR_RETRY_METADATA_KEY,
   HANDLED_DISCONNECT_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
 } from "../shared/route-metadata";
+import { parseSmartRouterConfig } from "../shared/settings";
+import { SmartRouterUsageCache } from "./usage-cache";
 import { AutoResumeCoordinator } from "./auto-resume";
 import { ErrorRetryCoordinator } from "./error-retry";
 import { createFailureReporter } from "./failure-reporter";
@@ -24,12 +27,18 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function setup(options: { isEnabled?: () => boolean; backoffMs?: number[] } = {}) {
+async function setup(options: {
+  isEnabled?: () => boolean;
+  backoffMs?: number[];
+  codexUsage?: number;
+  tierUnavailable?: boolean;
+} = {}) {
   const dir = await mkdtemp(join(tmpdir(), "router-reload-"));
   const metadata: Record<string, unknown> = {};
   const agent = {
     id: "agent",
-    provider: "example",
+    provider: options.codexUsage === undefined ? "example" : "codex",
+    options: { service_tier: "priority" },
     model: "basic",
     workspaceId: "workspace",
     cwd: dir,
@@ -76,6 +85,7 @@ async function setup(options: { isEnabled?: () => boolean; backoffMs?: number[] 
   let providers: ((event: unknown) => void) | undefined;
   let reports = 0;
   const sends: string[] = [];
+  const sentTiers: string[] = [];
   const handle = {
     async refresh() {
       if (unavailable-- > 0) {
@@ -92,7 +102,12 @@ async function setup(options: { isEnabled?: () => boolean; backoffMs?: number[] 
         else metadata[key] = value;
       }
     },
+    async setOptions(patch: Record<string, unknown>) {
+      if (options.tierUnavailable) throw new Error("Cannot change tier");
+      Object.assign(agent.options, patch);
+    },
     async send(text: string) {
+      sentTiers.push(agent.options.service_tier);
       sends.push(text);
     },
     timeline: {
@@ -123,7 +138,27 @@ async function setup(options: { isEnabled?: () => boolean; backoffMs?: number[] 
     hosts: { list: async () => ({ self: { serverId: "host" } }) },
   } as never;
   const reporter = createFailureReporter({ notifications: { send: async () => {} } } as never);
+  const config = parseSmartRouterConfig({
+    providerControls: { codex: { allowCreditsBurn: true } },
+  });
+  const cache = new SmartRouterUsageCache({
+    statePath: join(dir, "usage.json"),
+    homeOverride: dir,
+    now: () => NOW,
+    readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    probeExtendedProfiles: async () => [],
+    readDisabledProviders: async () => new Set(),
+    probeUsage: async () => [{
+      sourceId: "codex", status: "available", planLabel: "plus",
+      windows: [
+        { id: "five_hour", label: "5h", usedPct: options.codexUsage, durationSeconds: 18000, resetsAt: at(60000) },
+        { id: "weekly", label: "Weekly", usedPct: 10, durationSeconds: 604800, resetsAt: at(3600000) },
+      ],
+      balances: [{ id: "credits", label: "Credits", remaining: 12, unit: "credits" }],
+    }],
+  });
   const deps = {
+    ...(options.codexUsage === undefined ? {} : { usageCache: cache, getConfig: () => config }),
     ...options,
     jitterMaxMs: 0,
     now: () => NOW,
@@ -135,7 +170,7 @@ async function setup(options: { isEnabled?: () => boolean; backoffMs?: number[] 
   const resume = new AutoResumeCoordinator(reporter, {
     ...deps,
     indexPath: join(dir, "resume"),
-    probeUsage: async () => [],
+    ...(options.codexUsage === undefined ? { probeUsage: async () => [] } : {}),
   });
   const event = {
     agent: { ...agent, metadata: {} },
@@ -143,6 +178,7 @@ async function setup(options: { isEnabled?: () => boolean; backoffMs?: number[] 
     outcome: { kind: "failed" as const, error: { message } },
   };
   cleanups.push(async () => {
+    cache.dispose();
     retry.dispose();
     resume.dispose();
     await rm(dir, { recursive: true, force: true });
@@ -156,6 +192,7 @@ async function setup(options: { isEnabled?: () => boolean; backoffMs?: number[] 
     event,
     paseo,
     sends,
+    sentTiers,
     addRisk,
     reports: () => reports,
     lists: () => lists,
@@ -174,6 +211,53 @@ async function setup(options: { isEnabled?: () => boolean; backoffMs?: number[] 
 }
 
 describe("provider reload recovery", () => {
+  for (const path of ["retry", "resume"]) {
+    for (const [used, tierUnavailable, expected] of [
+      [100, false, ["default"]],
+      [15, true, ["priority"]],
+      [100, true, []],
+    ] as const) {
+      test(`Codex ${path} checks the tier before sending at ${used}% usage (tier unavailable: ${tierUnavailable})`, async () => {
+        const f = await setup({ codexUsage: used, tierUnavailable });
+        await f.retry.onTurnAfter(f.event, f.paseo);
+        const job = f.retry.snapshot().entries[0]!.state;
+        if (path === "retry") {
+          await f.retry.triggerNow({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+        } else {
+          await f.retry.cancel({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+          f.metadata[AUTO_RESUME_METADATA_KEY] = {
+            ...job, jobId: "resume", dueAt: at(-1), windowId: null, windowLabel: null,
+            resetAt: null, verifyChecks: 0,
+          };
+          await f.resume.recover(f.paseo);
+          await f.resume.tick(f.paseo);
+        }
+        expect(f.sentTiers).toEqual(expected);
+      });
+    }
+  }
+
+  for (const tierUnavailable of [true, false]) {
+    test(`recovery sends after reset even if restoring Fast is unsupported (tier unavailable: ${tierUnavailable})`, async () => {
+      const options = { codexUsage: 100, tierUnavailable: false };
+      const f = await setup(options);
+      await f.retry.onTurnAfter(f.event, f.paseo);
+      const job = f.retry.snapshot().entries[0]!.state;
+      await f.retry.triggerNow({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+      expect(f.metadata[CODEX_CREDITS_TIER_PROVIDER_KEY]).toBe("codex");
+      options.codexUsage = 0;
+      options.tierUnavailable = tierUnavailable;
+      f.metadata[AUTO_RESUME_METADATA_KEY] = {
+        ...job, jobId: "reset", dueAt: at(-1), windowId: null, windowLabel: null,
+        resetAt: null, verifyChecks: 0,
+      };
+      await f.resume.recover(f.paseo);
+      await f.resume.tick(f.paseo);
+      expect(f.sentTiers).toEqual(["default", tierUnavailable ? "default" : "priority"]);
+      expect(f.metadata[CODEX_CREDITS_TIER_PROVIDER_KEY]).toBeUndefined();
+    });
+  }
+
   test("an early subscription cannot consume the first enabled recovery scan", async () => {
     let enabled = false;
     const f = await setup({ isEnabled: () => enabled });

@@ -5,6 +5,7 @@ import { routeTierSchema } from "./settings";
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
 export const SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY = "smart-router.directReroute";
 export const SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY = "smart-router.draftOverride";
+export const CODEX_CREDITS_TIER_PROVIDER_KEY = "smart-router.creditsTierProvider";
 export const NATIVE_MODE_GUARD_METADATA_KEY = "smart-router.nativeModeGuard";
 export const AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY = "smart-router.agySubagentWaitGuard";
 export const HANDLED_DISCONNECT_AT_METADATA_KEY = "smart-router.handledDisconnectAt";
@@ -60,7 +61,10 @@ export const routeReasonCodeSchema = z.enum([
 
 export type RouteReasonCode = z.output<typeof routeReasonCodeSchema>;
 
+export const CREDITS_BURN_FAST_SUMMARY = "正在消耗 credits，已关闭 Fast";
+
 export const codexFastReasonSchema = z.enum([
+  "credits_burn_no_fast",
   "expiring_sprint",
   "pace_throttled",
   "used_cutoff",
@@ -115,6 +119,7 @@ export const routeDecisionEntrySchema = z.object({
   model: z.string().min(1).max(128),
   thinkingOptionId: z.string().max(64).nullable().optional(),
   serviceTier: z.string().max(32).nullable().optional(),
+  codexFastReason: codexFastReasonSchema.nullable().optional(),
   tier: routeTierSchema.nullable().optional(),
   reason: routeReasonCodeSchema,
   reasonSummary: z.string().min(1).max(240),

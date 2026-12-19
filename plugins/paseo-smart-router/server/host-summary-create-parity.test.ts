@@ -5,7 +5,9 @@ import { join } from "node:path";
 import type { ProviderRuntimeMeta } from "../shared/provider-family";
 import { parseSmartRouterConfig } from "../shared/settings";
 import { DecisionLogStore } from "./decision-log";
-import { handleAgentCreateBefore } from "./route-hook";
+import { SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY, SMART_ROUTER_ROUTE_METADATA_KEY } from "../shared/route-metadata";
+import { routerPreviewOutputSchema } from "../shared/rpc";
+import { buildRouterPreview, handleAgentCreateBefore } from "./route-hook";
 import { SmartRouterUsageCache, parseCliUsageJsonForTest } from "./usage-cache";
 import { createSmartRouterUsageSource } from "./usage-source";
 
@@ -56,6 +58,9 @@ function makeCodexMeta(
 }
 
 interface DualClockHarnessOptions {
+  singleSlot?: boolean;
+  sessionUsedPct?: number;
+  weeklyUsedPct?: number;
   upstreamAgeMs: number;
   pluginCacheAgeMs: number;
   allowCreditsBurn?: boolean;
@@ -145,7 +150,7 @@ async function createDualClockHarness(options: DualClockHarnessOptions) {
                   durationSeconds: 604800,
                 },
               ],
-              balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+              balances: [{ id: "credits", label: "Credits", remaining: options.singleSlot ? credits : 0, unit: "credits" }],
             },
           },
           {
@@ -160,16 +165,16 @@ async function createDualClockHarness(options: DualClockHarnessOptions) {
                 {
                   id: "five_hour",
                   label: "5-hour",
-                  usedPct: 100,
-                  remainingPct: 0,
+                  usedPct: options.sessionUsedPct ?? 100,
+                  remainingPct: 100 - (options.sessionUsedPct ?? 100),
                   resetsAt: isoAfterHours(now, 2),
                   durationSeconds: 18000,
                 },
                 {
                   id: "weekly",
                   label: "Weekly",
-                  usedPct: 16,
-                  remainingPct: 84,
+                  usedPct: options.weeklyUsedPct ?? 16,
+                  remainingPct: 100 - (options.weeklyUsedPct ?? 16),
                   resetsAt: isoAfterHours(now, 150),
                   durationSeconds: 604800,
                 },
@@ -227,7 +232,7 @@ async function createDualClockHarness(options: DualClockHarnessOptions) {
       return buildCliReports(sampledAtMs);
     },
     readDisabledProviders: async () => new Set(),
-    readProviderMetaResult: async () => ({ readError: false, meta }),
+    readProviderMetaResult: async () => ({ readError: false, meta: options.singleSlot ? meta.slice(0, 1) : meta }),
     probeExtendedProfiles: async () => [],
   });
 
@@ -256,7 +261,7 @@ async function createDualClockHarness(options: DualClockHarnessOptions) {
       },
     ],
     providerControls: {
-      "codex-a": {
+      [options.singleSlot ? "codex" : "codex-a"]: {
         paused: false,
         billingMode: "auto",
         allowCreditsBurn: options.allowCreditsBurn ?? true,
@@ -362,6 +367,8 @@ describe("Dual-clock parity: smart-router:host-summary vs agent.create.before", 
         const preferredProvider = prefOpenAI?.value.split(" ")[0];
         expect(createResult?.config?.provider).toBe("codex-a");
         expect(createResult?.config?.provider).toBe(preferredProvider);
+        expect(createResult?.config.providerOptions?.service_tier).toBe("default");
+        expect(details.find((d) => d.id === "codex-fast")?.value).toMatch(/^default .*credits.*Fast/);
         expect(harness.forceFlags).toEqual(expectRefresh ? [true] : []);
       } finally {
         await harness.cleanup();
@@ -505,6 +512,140 @@ describe("Dual-clock parity: smart-router:host-summary vs agent.create.before", 
       expect(prefOpenAI?.value).toContain("burning credits · refreshing");
     } finally {
       await harness.cleanup();
+    }
+  });
+});
+
+describe("Codex Fast during credits burn", () => {
+  async function setup(options: DualClockHarnessOptions) {
+    const h = await createDualClockHarness(options);
+    const context = {
+      paseo: h.fakePaseo as never,
+      usageCache: h.cache,
+      getConfig: () => h.config,
+      decisionLog: h.decisionLog,
+      now: h.getNow,
+    };
+    const model = "gpt-6.3-astra";
+    const create = (provider: string, overrides = {}, extra = {}) => handleAgentCreateBefore({
+      request: {
+        workspaceId: "workspace",
+        config: { provider: provider as never, cwd: process.cwd(), model: provider === "smart-router" ? "bug" : model, ...overrides },
+        ...extra,
+      },
+    }, context);
+    const preview = async () => routerPreviewOutputSchema.parse(
+      await buildRouterPreview({ ...context, config: h.config }),
+    );
+    return { ...h, create, preview, model };
+  }
+
+  test("a cached upstream sample still previews the tier that creation must revalidate", async () => {
+    const h = await setup({ upstreamAgeMs: 90_000, pluginCacheAgeMs: 0 });
+    try {
+      const result = await h.preview();
+      expect(result.codexFastByProvider["codex-a"]).toMatchObject({
+        serviceTier: "default", reason: "credits_burn_no_fast",
+      });
+      expect(result.routes[0]?.winner).toMatchObject({
+        provider: "codex-a", serviceTier: "default", codexFastReason: "credits_burn_no_fast",
+      });
+      expect(h.forceFlags).toEqual([]);
+      expect((await h.create("smart-router"))?.config.providerOptions?.service_tier).toBe("default");
+      expect(h.forceFlags).toEqual([true]);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("draft pin and per-slot preview preserve the pre-burn hysteresis state through a reset", async () => {
+    const options = { upstreamAgeMs: 0, pluginCacheAgeMs: 0, weeklyUsedPct: 31, sessionUsedPct: 5 };
+    const h = await setup(options);
+    try {
+      expect((await h.create("smart-router"))?.config.providerOptions?.service_tier).toBe("priority");
+      options.sessionUsedPct = 100;
+      await h.cache.refreshUsage(h.fakePaseo as never, { forceRefresh: true });
+      const draft = await h.create("smart-router", {}, { metadata: {
+        [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: {
+          routeId: "bug", candidateIndex: 0, provider: "codex-a", model: h.model,
+        },
+      } });
+      expect(draft?.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]).toMatchObject({
+        reason: "manual_override", codexFastReason: "credits_burn_no_fast", serviceTier: "default",
+      });
+      expect(draft?.config.providerOptions?.service_tier).toBe("default");
+      const result = await h.preview();
+      expect(result.routes[0]?.winner?.serviceTier).toBe("default");
+      expect(result.codexFastByProvider["codex-a"]).toMatchObject({
+        fastOn: false, serviceTier: "default", reason: "credits_burn_no_fast",
+      });
+      expect(result.codexFast?.reason).toBe("used_cutoff");
+      expect((await h.create("smart-router"))?.config.providerOptions?.service_tier).toBe("default");
+      options.sessionUsedPct = 0;
+      await h.cache.refreshUsage(h.fakePaseo as never, { forceRefresh: true });
+      expect((await h.preview()).codexFastByProvider["codex-a"]).toMatchObject({
+        fastOn: true, serviceTier: "priority", reason: "hysteresis_hold",
+      });
+      expect(await h.create("codex-a")).toBeUndefined();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("the only native subscription slot also overrides local Fast and drives the primary preview", async () => {
+    const h = await setup({ upstreamAgeMs: 0, pluginCacheAgeMs: 0, singleSlot: true });
+    try {
+      expect((await h.create("codex"))?.config.providerOptions?.service_tier).toBe("default");
+      expect((await h.preview()).codexFast?.reason).toBe("credits_burn_no_fast");
+      expect(h.forceFlags).toEqual([]);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  for (const provider of ["codex", "codex-a"]) {
+    test(`direct ${provider} refreshes a stale burn once and overrides native Fast on the effective slot`, async () => {
+      const h = await setup({ upstreamAgeMs: 60_001, pluginCacheAgeMs: 0 });
+      try {
+        const result = await h.create(provider, { providerOptions: { plan_mode: false } });
+        expect(result?.config.provider).toBe("codex-a");
+        expect(result?.config.providerOptions).toMatchObject({ service_tier: "default", plan_mode: false });
+        expect(h.forceFlags).toEqual([true]);
+        expect((await h.cache.getCodexFastPrevStateByProvider())["codex-a"]).toBeUndefined();
+      } finally {
+        await h.cleanup();
+      }
+    });
+  }
+
+  test("a healthy native subscription with credits avoids a synchronous burn refresh", async () => {
+    const h = await setup({ upstreamAgeMs: 90_000, pluginCacheAgeMs: 0, sessionUsedPct: 5 });
+    try {
+      expect(await h.create("codex-a")).toBeUndefined();
+      expect(h.forceFlags).toEqual([]);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test("native tier pins, internal and API sessions, disabled policy and unverified burn stay untouched", async () => {
+    const h = await setup({ upstreamAgeMs: 0, pluginCacheAgeMs: 0 });
+    try {
+      expect(await h.create("codex-a", { internal: true })).toBeUndefined();
+      expect(await h.create("codex-a", { providerOptions: { service_tier: "priority" } })).toBeUndefined();
+      expect((await h.create("codex-a", {}, { env: { OPENAI_API_KEY: "test" } }))?.config.providerOptions).toBeUndefined();
+      expect((await h.create("codex-a", { env: { OPENAI_BASE_URL: "https://example.invalid" } }))?.config.providerOptions).toBeUndefined();
+      h.config.policy.codexFast.enabled = false;
+      expect(await h.create("codex-a")).toBeUndefined();
+    } finally {
+      await h.cleanup();
+    }
+    const stale = await setup({ upstreamAgeMs: 61_000, pluginCacheAgeMs: 0, keepStaleOnForceRefresh: true });
+    try {
+      expect(await stale.create("codex-a")).toBeUndefined();
+      expect(stale.forceFlags).toEqual([true]);
+    } finally {
+      await stale.cleanup();
     }
   });
 });

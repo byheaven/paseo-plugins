@@ -246,6 +246,64 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
     }
   });
 
+  test("failover into credits uses standard speed without replacing the slot's pace state", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-fast-"));
+    const target = { provider: "codex", model: "gpt-6.3-astra", tier: "primary" };
+    const cfg = parseSmartRouterConfig({
+      ...config,
+      routes: [{ ...config.routes[0], candidates: [config.routes[0]!.candidates[0], target] }],
+      providerControls: { codex: { allowCreditsBurn: true } },
+    });
+    const { agent, paseo, reporter } = createMockEnv({});
+    agent.metadata[SMART_ROUTER_ROUTE_METADATA_KEY] = {
+      routeId: "feature", routeName: "Feature", decidedAt: new Date(NOW - HOUR).toISOString(),
+      provider: agent.provider, model: agent.model, serviceTier: null, reason: "burn_urgency",
+      reasonSummary: "initial", switches: [],
+    };
+    const reports: NormalizedUsageReport[] = [
+      {
+        sourceId: agent.provider, status: "available", planLabel: "pro", balances: [],
+        windows: [{ id: "gemini-5h", label: "5h", usedPct: 100, resetsAt: new Date(NOW + 2 * HOUR).toISOString() }],
+      },
+      {
+        sourceId: "codex", status: "available", planLabel: "plus",
+        windows: [
+          { id: "five_hour", label: "5h", usedPct: 100, resetsAt: new Date(NOW + HOUR).toISOString() },
+          { id: "weekly", label: "Weekly", usedPct: 10, resetsAt: new Date(NOW + HOUR).toISOString() },
+        ],
+        balances: [{ id: "credits", label: "Credits", remaining: 20, unit: "credits" }],
+      },
+    ];
+    const usageCache = new SmartRouterUsageCache({
+      statePath: join(dir, "state.json"), homeOverride: dir, now: () => NOW,
+      probeUsage: async () => reports, readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    });
+    const log = new DecisionLogStore(join(dir, "decisions.json"));
+    const switches: ProviderSwitchParams[] = [];
+    const coord = new AutoResumeCoordinator(reporter, {
+      indexPath: join(dir, "index.json"), legacyIndexPath: join(dir, "legacy.json"),
+      now: () => NOW, getConfig: () => cfg, usageCache, decisionLog: log,
+      probeUsage: async () => reports,
+      switchProvider: async (params) => { switches.push(params); },
+    });
+    try {
+      await coord.onTurnAfter({
+        agent: agent as never,
+        outcome: { kind: "failed", error: { message: "You have reached your 5-hour usage limit", code: "rate_limit_exceeded" } },
+        turnId: "turn",
+      }, paseo as never);
+      const [decision] = await log.list(1);
+      expect(switches[0]).toMatchObject({ provider: "codex", providerOptions: { service_tier: "default" } });
+      expect(decision?.serviceTier).toBe("default");
+      expect(await usageCache.getCodexFastPrevState()).toBeUndefined();
+    } finally {
+      coord.dispose();
+      usageCache.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("stays on same engine to preserve prompt cache when wait < 30m", async () => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-ar-"));
     try {

@@ -12,6 +12,7 @@ import {
 } from "../shared/auto-resume";
 import { isCompactionUserMessage } from "../shared/compaction";
 import {
+  CODEX_CREDITS_TIER_PROVIDER_KEY,
   DISMISSED_STOP_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
@@ -20,9 +21,55 @@ import {
   parseLastErrorMetadata,
 } from "../shared/route-metadata";
 
+import { evaluateCodexFastDecision } from "../shared/routing-engine";
+import type { SmartRouterConfig } from "../shared/settings";
+import type { NormalizedUsageReport } from "../shared/usage-types";
+import type { SmartRouterUsageCache } from "./usage-cache";
+
 type Paseo = PluginHandlerContext["paseo"];
 export type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
 export type ResumeAgent = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
+
+// Paseo persists live option patches. Revisit only tiers the router forced on this slot.
+export async function applyRecoveryFastTier(input: {
+  handle: AgentHandle;
+  agent: ResumeAgent;
+  config: SmartRouterConfig;
+  cache?: SmartRouterUsageCache;
+  report: NormalizedUsageReport | undefined;
+  usingCreditsBurn?: boolean;
+  nowMs: number;
+}): Promise<void> {
+  const { handle, agent, config, cache, report, usingCreditsBurn } = input;
+  const policy = config.policy.codexFast;
+  const provider = agent.provider;
+  const forced = agent.metadata?.[CODEX_CREDITS_TIER_PROVIDER_KEY] === provider;
+  if (!policy.enabled || (!usingCreditsBurn && !forced)) return;
+  if (usingCreditsBurn && config.providerControls[provider]?.allowCreditsBurn !== true) {
+    throw new Error("已停用 credits，取消本次续跑");
+  }
+  const decision = evaluateCodexFastDecision({
+    policy,
+    report,
+    nowMs: input.nowMs,
+    usingCreditsBurn,
+    prevFastOn: cache?.peekCodexFastPrevStateByProvider()[provider] ??
+      (provider === "codex" ? cache?.peekCodexFastPrevState() : undefined),
+  });
+  if (usingCreditsBurn) {
+    await handle.setOptions({ service_tier: decision.serviceTier });
+  } else if (agent.options?.service_tier === policy.normalValue && decision.fastOn) {
+    // Restoring Fast is optional. Models without a Fast tier can still resume normally.
+    try {
+      await handle.setOptions({ service_tier: decision.serviceTier });
+    } catch {
+      console.warn("[smart-router] Could not restore Codex Fast, continuing at the standard tier");
+    }
+  }
+  if (forced !== Boolean(usingCreditsBurn)) {
+    await handle.setMetadata({ [CODEX_CREDITS_TIER_PROVIDER_KEY]: usingCreditsBurn ? provider : null });
+  }
+}
 
 export function timeMs(value: unknown): number {
   return typeof value === "string" ? Date.parse(value) || 0 : 0;

@@ -333,6 +333,30 @@ const THEME = {
   },
 };
 
+test("a credits-burn decision explains the standard tier without exposing policy identifiers", async () => {
+  const { DecisionRow } = await import("./decision-list");
+  const { evaluateCodexFastDecision } = await import("../shared/routing-engine");
+  const { parseSmartRouterConfig } = await import("../shared/settings");
+  const policy = parseSmartRouterConfig({}).policy.codexFast;
+  const fast = evaluateCodexFastDecision({ policy, report: undefined, nowMs: Date.now(), usingCreditsBurn: true });
+  const entry = {
+    id: "decision", at: new Date().toISOString(), kind: "create" as const, provider: "codex",
+    model: "model", routeId: "route", routeName: "Route", reason: "primary_order" as const,
+    reasonSummary: "按顺位选中", serviceTier: fast.serviceTier, codexFastReason: fast.reason,
+  };
+  const { rootTag } = mountTree(React.createElement("RNView"));
+  await act(async () => {
+    rnRenderer.render(
+      <DecisionRow theme={THEME} compact entry={entry} providers={[]} nowMs={Date.now()} fastValue={policy.fastValue} />,
+      rootTag,
+    );
+  });
+  const text = collectTexts(rootTag).join(" ");
+  expect(text).toContain("标准");
+  expect(text).toContain("credits");
+  expect(text).not.toMatch(/credits_burn_no_fast|Fast:default|priority/);
+});
+
 function makePreview(overrides: Partial<RouterPreviewOutput> = {}): RouterPreviewOutput {
   return {
     generatedAt: "2026-12-15T10:00:00.000Z",

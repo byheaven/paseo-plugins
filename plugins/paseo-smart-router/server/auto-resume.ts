@@ -35,6 +35,7 @@ import {
   type TimelineToolRowLike,
 } from "../shared/error-retry";
 import {
+  CODEX_CREDITS_TIER_PROVIDER_KEY,
   DISMISSED_STOP_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
@@ -46,7 +47,6 @@ import {
 } from "../shared/route-metadata";
 import { resolveProviderSwitchMode } from "../shared/mode-mapping";
 import {
-  isCodexFamily,
   isFamilyDisabled,
   resolveKnownFamilyOrFailClosed,
   resolveProviderBaseFamily,
@@ -63,6 +63,7 @@ import { resolveLegacyAskInboxDataDir, resolvePluginDataDir } from "./paths";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import {
   agentModel,
+  applyRecoveryFastTier,
   dismissedStop,
   isEligible,
   isEnded,
@@ -804,12 +805,8 @@ export class AutoResumeCoordinator {
       return { switched: false };
     }
 
-    if (
-      winner.codexFast &&
-      isCodexFamily(winner.provider, providerMeta) &&
-      config.policy.codexFast.enabled
-    ) {
-      void this.deps?.usageCache?.setCodexFastState(winner.codexFast.fastOn, winner.provider);
+    if (winner.codexFast) {
+      void this.deps?.usageCache?.rememberCodexFastPace(winner.codexFast, winner.provider);
     }
 
     // Preserve creation-time provenance fields immutably; append failover event to switches.
@@ -836,6 +833,8 @@ export class AutoResumeCoordinator {
       .setMetadata({
         ...safeMode.guardPatch,
         [SMART_ROUTER_ROUTE_METADATA_KEY]: updatedProvenance as unknown as JsonValue,
+        [CODEX_CREDITS_TIER_PROVIDER_KEY]:
+          winner.codexFast?.reason === "credits_burn_no_fast" ? winner.provider : null,
         [AUTO_RESUME_METADATA_KEY]: null,
         [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
         [LAST_ERROR_METADATA_KEY]: null,
@@ -856,7 +855,8 @@ export class AutoResumeCoordinator {
       provider: winner.provider,
       model: winner.model,
       thinkingOptionId: winner.thinkingOptionId,
-      serviceTier: updatedProvenance.serviceTier,
+      serviceTier: typeof mergedOptions.service_tier === "string" ? mergedOptions.service_tier : null,
+      codexFastReason: winner.codexFast?.reason,
       tier: winner.tier,
       reason: "mid_session_failover",
       reasonSummary: `同路由限额自动切模（${winner.reasonSummary}）`,
@@ -1606,6 +1606,15 @@ export class AutoResumeCoordinator {
             return;
           }
           try {
+            await applyRecoveryFastTier({
+              handle,
+              agent: snapshot,
+              config: this.getConfig(),
+              cache: this.deps?.usageCache,
+              report: cachedReports.find((r) => r.sourceId === snapshot.provider),
+              usingCreditsBurn: readiness.usingCreditsBurn,
+              nowMs,
+            });
             await handle.send(AUTO_RESUME_DEFAULT_PROMPT, {
               messageId: buildAutoResumeMessageId(job.jobId, nextAttempts),
               activeTurnBehavior: "queue",

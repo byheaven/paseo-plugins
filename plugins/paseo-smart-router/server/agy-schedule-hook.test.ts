@@ -544,10 +544,6 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
 
     expect(DEFAULT_SMART_ROUTER_CONFIG.policy.antigravitySubagentWaitGuard).toBe(true);
     initialResolve({ status: "ready", values: parseSmartRouterConfig({}) });
-    await new Promise((r) => setTimeout(r, 30));
-
-    // Must NOT register agent.permission.before when nativeUnattendedModeGuard is false
-    expect(hooks.get("agent.permission.before")?.length ?? 0).toBe(0);
 
     // Root PreToolUse hook + per-instance marker MUST be installed automatically on startup
     const hooksPath = join(home, ".gemini", "config", "hooks.json");
@@ -558,9 +554,28 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
       AGY_SCHEDULE_SENTINEL_DIRNAME,
     );
     const { readdir } = await import("node:fs/promises");
-    const hooksJson = JSON.parse(await readFile(hooksPath, "utf8")) as Record<string, unknown>;
-    expect(hooksJson[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
-    expect((await readdir(sentinelDir)).filter((f) => f.endsWith(".enabled")).length).toBe(1);
+    // Settings and turn hooks schedule file updates in the background.
+    const eventually = async (check: () => Promise<void>) => {
+      const deadline = performance.now() + 1_000;
+      for (;;) {
+        try {
+          return await check();
+        } catch (error) {
+          if (performance.now() >= deadline) throw error;
+          await Bun.sleep(10);
+        }
+      }
+    };
+    const expectHook = async () => {
+      const doc = JSON.parse(await readFile(hooksPath, "utf8")) as Record<string, unknown>;
+      expect(doc[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+    };
+    const expectMarkers = async (count: number) => {
+      expect((await readdir(sentinelDir)).filter((f) => f.endsWith(".enabled"))).toHaveLength(count);
+    };
+    await eventually(expectHook);
+    await expectMarkers(1);
+    expect(hooks.get("agent.permission.before")?.length ?? 0).toBe(0);
 
     // Layer 1: new AGY session stamped; pre-existing legacy session gets NO appendSystemPrompt
     const createBefore = hooks.get("agent.create.before")?.[0]!;
@@ -621,26 +636,23 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     expect(openedStamped?.appendSystemPrompt?.[0]).toContain(AGY_SUBAGENT_WAIT_GUARD_MARKER);
     expect(openedStamped?.appendSystemPrompt?.[0]).toContain("create_heartbeat");
     expect(openedStamped?.appendSystemPrompt?.[0]).toContain("subscribe_change_request");
-    const healedImmediately = JSON.parse(await readFile(hooksPath, "utf8")) as Record<
-      string,
-      unknown
-    >;
-    expect(healedImmediately[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+    await expectHook();
 
     // Toggling policy OFF removes marker immediately
     settingsListener?.({
       status: "ready",
       values: parseSmartRouterConfig({ policy: { antigravitySubagentWaitGuard: false } }),
     });
-    await new Promise((r) => setTimeout(r, 30));
-    expect((await readdir(sentinelDir)).filter((f) => f.endsWith(".enabled")).length).toBe(0);
+    await eventually(() => expectMarkers(0));
 
-    // Toggling policy ON again + external hooks.json wipe -> agent.turn.before heals hooks.json
+    // Observe the enable write before testing a second, independent wipe on the turn.
+    await writeFile(hooksPath, "{}\n");
     settingsListener?.({
       status: "ready",
       values: parseSmartRouterConfig({ policy: { antigravitySubagentWaitGuard: true } }),
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await eventually(expectHook);
+    await expectMarkers(1);
     await writeFile(hooksPath, "{}\n");
     const turnBefore = hooks.get("agent.turn.before")?.[0]!;
     await turnBefore(
@@ -659,9 +671,7 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
       },
       { paseo: mockPaseo },
     );
-    await new Promise((r) => setTimeout(r, 30));
-    const healedHooks = JSON.parse(await readFile(hooksPath, "utf8")) as Record<string, unknown>;
-    expect(healedHooks[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+    await eventually(expectHook);
 
     cleanup();
   });

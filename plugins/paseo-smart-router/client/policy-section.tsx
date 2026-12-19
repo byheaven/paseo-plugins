@@ -412,7 +412,7 @@ export function PolicyPanel({
             <SettingsCard>
               <SettingsSwitch
                 label="按本周进度自动切换 Fast"
-                hint="用得偏快时降为标准档，进度健康或临近重置时开启 Fast"
+                hint="订阅额度消耗过快时降为标准档。消耗 credits 期间始终关闭 Fast，恢复订阅额度后重新按周进度判断。"
                 value={fastOn}
                 onValueChange={(next) => saveFast("codexFast.enabled", { enabled: next })}
                 disabled={saving}
@@ -449,7 +449,7 @@ export function PolicyPanel({
                   />
                   <SettingsSelect
                     label="临近重置冲刺"
-                    hint="离周重置不到这个时长且余量够时，无论进度都开启 Fast"
+                    hint="周重置前进入冲刺期，订阅额度充足时可提前开启 Fast"
                     value={String(policy.codexFast.sprintHours)}
                     options={presetOptions([0, 12, 24, 36, 48, 72], policy.codexFast.sprintHours, (h) => (h === 0 ? "不冲刺" : formatHours(h)))}
                     onValueChange={(next) => saveFast("codexFast.sprintHours", { sprintHours: Number(next) })}

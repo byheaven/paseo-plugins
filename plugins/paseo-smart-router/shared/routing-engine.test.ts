@@ -457,6 +457,16 @@ describe("evaluateCodexFastDecision", () => {
     };
   }
 
+  test("credits burn overrides sprint and missing pace without changing subscription decisions", () => {
+    for (const report of [makeCodexReport(10, 8), undefined]) {
+      const input = { policy: { ...fastPolicy, normalValue: "standard" }, report, nowMs: NOW };
+      expect(evaluateCodexFastDecision({ ...input, usingCreditsBurn: true })).toMatchObject({
+        fastOn: false, serviceTier: "standard", reason: "credits_burn_no_fast",
+      });
+      expect(evaluateCodexFastDecision({ ...input, usingCreditsBurn: false }).fastOn).toBe(true);
+    }
+  });
+
   test("turns Fast OFF when weekly ahead >= +25pp", () => {
     const d = evaluateCodexFastDecision({
       policy: fastPolicy,

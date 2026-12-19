@@ -28,6 +28,7 @@ import {
 } from "../shared/agy-subagent-wait-guard";
 import {
   AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY,
+  CODEX_CREDITS_TIER_PROVIDER_KEY,
   nativeModeGuardPatch,
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
@@ -41,6 +42,7 @@ import {
 } from "../shared/route-metadata";
 import {
   evaluateCodexFastDecision,
+  evaluateSameFamilySlots,
   isReportObservedAtStale,
   resolveProviderBillingMode,
   resolveSmartRoute,
@@ -200,6 +202,7 @@ function resolveDraftOverrideWinner(params: {
       report: codexReport,
       nowMs,
       prevFastOn: providerPrevFast,
+      usingCreditsBurn: matched.usingCreditsBurn,
     });
     if (config.policy.codexFast.enabled) {
       mergedOptions.service_tier = codexFast.serviceTier;
@@ -302,6 +305,12 @@ export async function handleAgentCreateBefore(
       parseRouteProvenance(request.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]),
     );
     const settingsUsableInitial = context.isSettingsUsable ? context.isSettingsUsable() : true;
+    const callerOptions = request.config.providerOptions ?? {};
+    const pinnedTier = callerOptions.service_tier ?? request.config.featureValues?.service_tier;
+    const checkNativeFast =
+      config.policy.codexFast.enabled &&
+      config.providerControls[request.config.provider]?.allowCreditsBurn === true &&
+      typeof pinnedTier !== "string";
     const needMeta =
       disabledFamilies.length > 0 ||
       hasAnyEnv ||
@@ -309,7 +318,7 @@ export async function handleAgentCreateBefore(
       agyWaitGuardEnabled ||
       (settingsUsableInitial &&
         !request.config.internal &&
-        !hasDirectRerouteOptOut(request.metadata) &&
+        (checkNativeFast || !hasDirectRerouteOptOut(request.metadata)) &&
         !hasInheritedRouteProvenance);
     let providerMeta = needMeta ? await context.usageCache.getProviderMeta() : [];
 
@@ -364,18 +373,21 @@ export async function handleAgentCreateBefore(
         (baseFamilyMeta.enabled &&
           !baseFamilyMeta.hasApiKeyEnv &&
           baseFamilyMeta.billingMode !== "metered"));
-    const canAttemptDirectReroute =
+    const eligibleSubscription =
       settingsUsableInitial &&
       verifiedInitialFamily !== null &&
       SAME_FAMILY_REROUTE_FAMILIES.has(verifiedInitialFamily) &&
       !request.config.internal &&
-      !hasDirectRerouteOptOut(request.metadata) &&
       !hasCallerApiOverride &&
       !hasInheritedRouteProvenance &&
       !initialTargetMeta?.hasApiKeyEnv &&
-      initialTargetMeta?.billingMode !== "metered" &&
+      initialTargetMeta?.billingMode !== "metered";
+    const canAttemptDirectReroute =
+      eligibleSubscription &&
+      !hasDirectRerouteOptOut(request.metadata) &&
       (hasOtherMetaSibling || hasImplicitBaseSibling);
 
+    const guardNativeFast = eligibleSubscription && verifiedInitialFamily === "codex" && checkNativeFast;
     let usageSnapshot: UsageSnapshot | null = null;
     let hostProvidersForDirect: Awaited<
       ReturnType<SmartRouterUsageCache["getHostProviders"]>
@@ -385,13 +397,15 @@ export async function handleAgentCreateBefore(
     let knownProtectedProviders = new Set<string>();
     let knownCreditsProviders = new Set<string>();
 
-    if (canAttemptDirectReroute && verifiedInitialFamily !== null) {
+    if ((canAttemptDirectReroute || guardNativeFast) && verifiedInitialFamily !== null) {
       const probeNowMs = context.now ? context.now() : Date.now();
       const [snap, hp, fastPrev, fastPrevMap] = await Promise.all([
         context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
           skipBackgroundRefresh: true,
         }),
-        context.usageCache.getHostProviders(context.paseo),
+        canAttemptDirectReroute
+          ? context.usageCache.getHostProviders(context.paseo)
+          : context.usageCache.peekHostProviders(),
         context.usageCache.getCodexFastPrevState(),
         context.usageCache.getCodexFastPrevStateByProvider(),
         context.cooldownStore ? context.cooldownStore.listActive(probeNowMs) : Promise.resolve([]),
@@ -412,7 +426,7 @@ export async function handleAgentCreateBefore(
       // If the cached host snapshot came from cold-start loading / `listAvailable` fallback or has
       // empty models on an available same-family slot, force one fresh snapshot before the final
       // synchronous barrier so explicit-model compatibility checks use live model lists.
-      if (request.config.model?.trim()) {
+      if (canAttemptDirectReroute && request.config.model?.trim()) {
         const preliminaryMetaMap = buildProviderMetaMap(providerMeta);
         const missingSameFamilyModels =
           hostProvidersForDirect.catalogSource !== "snapshot" ||
@@ -434,11 +448,8 @@ export async function handleAgentCreateBefore(
         }
       }
 
-      // Only pay a bounded live refresh when the requested slot ACTUALLY triggers reroute, no
-      // fresh non-burning sibling is available, and the prospective credits-burn target's data is
-      // stale (>60s or stale upstream observedAt). Gives real Paseo hosts (~5s CLI probe) enough
-      // budget to verify live credits while imposing zero extra wait on healthy or non-burning calls.
-      if (usageSnapshot && !usageSnapshot.isExpired && hostProvidersForDirect.snapshotLoaded) {
+      // Both native and rerouted slots use the same bounded refresh, only for a prospective burn.
+      if (!usageSnapshot.isExpired && (hostProvidersForDirect.snapshotLoaded || guardNativeFast)) {
         const preConfig = context.getConfig();
         const preMetaUnavailable = context.usageCache.peekProviderMetaUnavailable();
         const preMetaMap = buildProviderMetaMap(providerMeta);
@@ -499,11 +510,13 @@ export async function handleAgentCreateBefore(
           requestedProvider: request.config.provider,
           requestedModel: request.config.model,
           baseFamily: verifiedInitialFamily,
-          slotIds: Array.from(preSlotIds),
+          slotIds: canAttemptDirectReroute ? Array.from(preSlotIds) : [],
           routes: preConfig.routes,
           policy: preConfig.policy,
           reports: usageSnapshot.reports,
-          availableProviders: hostProvidersForDirect.availableProviders,
+          availableProviders: hostProvidersForDirect.snapshotLoaded
+            ? hostProvidersForDirect.availableProviders
+            : null,
           disabledProviders: hostProvidersForDirect.disabledProviders,
           disabledFamilies: preConfig.cluster.disabledFamilies,
           providerControls: preConfig.providerControls,
@@ -592,7 +605,7 @@ export async function handleAgentCreateBefore(
     let envChanged = false;
     let nextMetadata = request.metadata;
     let reroutedDirect = false;
-    let pendingFastStateCommit: { fastOn: boolean; provider: string } | null = null;
+    let directFast: CodexFastDecision | null = null;
     let pendingDecisionLogEntry: Parameters<DecisionLogStore["append"]>[0] | null = null;
 
     const finalVerifiedFamily = resolveVerifiedSameFamily({
@@ -606,16 +619,14 @@ export async function handleAgentCreateBefore(
     const liveHostProvidersForDirect = hostProvidersForDirect
       ? context.usageCache.peekHostProviders()
       : null;
-    const finalHostProvidersForDirect = liveHostProvidersForDirect?.snapshotLoaded
-      ? liveHostProvidersForDirect
-      : null;
+    const canReroute = canAttemptDirectReroute && liveHostProvidersForDirect?.snapshotLoaded === true;
 
     if (
-      canAttemptDirectReroute &&
+      (canReroute || guardNativeFast) &&
+      liveHostProvidersForDirect &&
       finalSettingsUsable &&
       finalVerifiedFamily !== null &&
       !isFamilyDisabled(finalVerifiedFamily, finalDisabledFamilies) &&
-      finalHostProvidersForDirect?.snapshotLoaded &&
       usageSnapshot !== null
     ) {
       // If background refresh updated the cache while we waited, switch atomically to the latest snapshot (P0 #3).
@@ -649,7 +660,7 @@ export async function handleAgentCreateBefore(
           sameFamilySlotIds.add(m.id);
         }
       }
-      for (const availId of finalHostProvidersForDirect.availableProviders) {
+      for (const availId of liveHostProvidersForDirect.availableProviders) {
         const verifiedAvail = resolveVerifiedSameFamily({
           providerId: availId,
           metaMap: finalMetaMap,
@@ -664,7 +675,7 @@ export async function handleAgentCreateBefore(
       }
 
       const supportedModelsByProvider = new Map<string, ReadonlySet<string>>();
-      for (const entry of finalHostProvidersForDirect.catalog) {
+      for (const entry of liveHostProvidersForDirect.catalog) {
         if (entry.models.length > 0) {
           supportedModelsByProvider.set(
             entry.id,
@@ -705,12 +716,14 @@ export async function handleAgentCreateBefore(
         requestedProvider: request.config.provider,
         requestedModel: request.config.model,
         baseFamily: finalVerifiedFamily,
-        slotIds: Array.from(sameFamilySlotIds),
+        slotIds: canReroute ? Array.from(sameFamilySlotIds) : [],
         routes: finalConfig.routes,
         policy: finalConfig.policy,
         reports: finalSnapshot.reports,
-        availableProviders: finalHostProvidersForDirect.availableProviders,
-        disabledProviders: finalHostProvidersForDirect.disabledProviders,
+        availableProviders: liveHostProvidersForDirect.snapshotLoaded
+          ? liveHostProvidersForDirect.availableProviders
+          : null,
+        disabledProviders: liveHostProvidersForDirect.disabledProviders,
         disabledFamilies: finalDisabledFamilies,
         providerControls: finalConfig.providerControls,
         providerMeta: finalProviderMeta,
@@ -731,39 +744,32 @@ export async function handleAgentCreateBefore(
         nextConfig.provider = effectiveProvider as typeof nextConfig.provider;
         modified = true;
         reroutedDirect = true;
+      }
 
-        // Update Codex Fast service_tier for the rerouted slot only if caller didn't explicitly pin it.
-        const callerOptions = (nextConfig.providerOptions ?? {}) as Record<string, unknown>;
-        let resolvedServiceTier: string | null =
-          typeof callerOptions.service_tier === "string" ? callerOptions.service_tier : null;
-        if (
-          finalVerifiedFamily === "codex" &&
-          finalConfig.policy.codexFast.enabled &&
-          typeof callerOptions.service_tier !== "string"
-        ) {
-          const targetMatching = finalSnapshot.reports.filter(
-            (r) => r.sourceId === effectiveProvider,
-          );
-          const targetReport = targetMatching.length === 1 ? targetMatching[0] : undefined;
-          const targetPrevFast = Object.hasOwn(prevFastOnByProvider, effectiveProvider)
-            ? prevFastOnByProvider[effectiveProvider]
-            : effectiveProvider === "codex"
-              ? prevFastOn
-              : undefined;
-          const fastDecision = evaluateCodexFastDecision({
-            policy: finalConfig.policy.codexFast,
-            report: targetReport,
-            nowMs: finalNowMs,
-            prevFastOn: targetPrevFast,
-          });
-          resolvedServiceTier = fastDecision.serviceTier;
-          nextConfig.providerOptions = {
-            ...callerOptions,
-            service_tier: fastDecision.serviceTier,
-          };
-          pendingFastStateCommit = { fastOn: fastDecision.fastOn, provider: effectiveProvider };
+      const target = reroute.reroute ? reroute.targetEvaluation : reroute.requestedEvaluation;
+      if (
+        finalVerifiedFamily === "codex" &&
+        finalConfig.policy.codexFast.enabled &&
+        typeof pinnedTier !== "string" &&
+        (reroute.reroute || target?.usingCreditsBurn === true)
+      ) {
+        const matches = finalSnapshot.reports.filter((r) => r.sourceId === effectiveProvider);
+        directFast = evaluateCodexFastDecision({
+          policy: finalConfig.policy.codexFast,
+          report: matches.length === 1 ? matches[0] : undefined,
+          nowMs: finalNowMs,
+          usingCreditsBurn: target?.usingCreditsBurn,
+          prevFastOn: prevFastOnByProvider[effectiveProvider] ??
+            (effectiveProvider === "codex" ? prevFastOn : undefined),
+        });
+        nextConfig.providerOptions = { ...callerOptions, service_tier: directFast.serviceTier };
+        if (directFast.reason === "credits_burn_no_fast") {
+          nextMetadata = { ...nextMetadata, [CODEX_CREDITS_TIER_PROVIDER_KEY]: effectiveProvider };
         }
+        modified = true;
+      }
 
+      if (reroute.reroute) {
         const decidedAt = new Date(finalNowMs).toISOString();
         nextMetadata = {
           ...(nextMetadata ?? {}),
@@ -785,7 +791,8 @@ export async function handleAgentCreateBefore(
           provider: effectiveProvider,
           model: loggedModel,
           thinkingOptionId: nextConfig.thinkingOptionId ?? null,
-          serviceTier: resolvedServiceTier,
+          serviceTier: directFast?.serviceTier ?? (typeof pinnedTier === "string" ? pinnedTier : null),
+          codexFastReason: directFast?.reason,
           tier: null,
           reason: "direct_same_family_reroute",
           reasonSummary: `直连 ${request.config.provider} 不可用（${reroute.triggerReason}），已同家族切换至 ${effectiveProvider}`,
@@ -872,11 +879,8 @@ export async function handleAgentCreateBefore(
     }
 
     // Commit side effects ONLY after final synchronous verification succeeded (P0 #2).
-    if (pendingFastStateCommit) {
-      void context.usageCache.setCodexFastState(
-        pendingFastStateCommit.fastOn,
-        pendingFastStateCommit.provider,
-      );
+    if (directFast) {
+      void context.usageCache.rememberCodexFastPace(directFast, effectiveProvider);
     }
     if (pendingDecisionLogEntry) {
       void context.decisionLog.append(pendingDecisionLogEntry);
@@ -1057,12 +1061,8 @@ export async function handleAgentCreateBefore(
   }
 
   const winner = manualWinner ?? (resolved.ok ? resolved.winner : null)!;
-  if (
-    winner.codexFast &&
-    isCodexFamily(winner.provider, providerMeta) &&
-    latestConfig.policy.codexFast.enabled
-  ) {
-    void context.usageCache.setCodexFastState(winner.codexFast.fastOn, winner.provider);
+  if (winner.codexFast) {
+    void context.usageCache.rememberCodexFastPace(winner.codexFast, winner.provider);
   }
 
   const targetProviderCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
@@ -1193,6 +1193,9 @@ export async function handleAgentCreateBefore(
     [SMART_ROUTER_ROUTE_METADATA_KEY]: provenance as unknown as JsonValue,
     ...(upgrade ? nativeModeGuardPatch(upgrade, requestedModeId ?? mapped.modeId, nowMs) : {}),
   };
+  if (winner.codexFast?.reason === "credits_burn_no_fast") {
+    nextMetadata[CODEX_CREDITS_TIER_PROVIDER_KEY] = winner.provider;
+  }
   delete nextMetadata[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY];
   if (
     shouldStampAgySubagentWaitGuard({
@@ -1221,6 +1224,7 @@ export async function handleAgentCreateBefore(
     model: winner.model,
     thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
     serviceTier: provenance.serviceTier ?? null,
+    codexFastReason: provenance.codexFastReason,
     tier: winner.tier,
     reason: winner.reason,
     reasonSummary: finalReasonSummary,
@@ -1267,7 +1271,6 @@ export async function buildRouterPreview(params: {
     const activeConfig = params.getConfig ? params.getConfig() : params.config;
     const nowMs = params.now ? params.now() : Date.now();
     const [
-      reports,
       hostProviders,
       prevFastOn,
       prevFastOnByProvider,
@@ -1275,7 +1278,6 @@ export async function buildRouterPreview(params: {
       recentDecisions,
       retainedAccountDirs,
     ] = await Promise.all([
-      params.usageCache.refreshUsage(params.paseo, { forceRefresh: forceUsage }),
       params.usageCache.getHostProviders(params.paseo),
       params.usageCache.getCodexFastPrevState(),
       params.usageCache.getCodexFastPrevStateByProvider(),
@@ -1284,6 +1286,7 @@ export async function buildRouterPreview(params: {
       params.discoverRetainedDirs
         ? params.discoverRetainedDirs().catch(() => [] as RetainedAccountDir[])
         : Promise.resolve([] as RetainedAccountDir[]),
+      params.usageCache.refreshUsage(params.paseo, { forceRefresh: forceUsage }),
     ]);
     // Resolve persisted protection/credits state and providerMeta AFTER usage & host provider
     // snapshots settle so fresh reports and healed state are reflected consistently (H10).
@@ -1292,6 +1295,7 @@ export async function buildRouterPreview(params: {
       params.usageCache.getKnownCreditsProviders(),
       params.usageCache.getProviderMeta(forceUsage),
     ]);
+    const { usageSnapshot, displayCredits } = params.usageCache.peekUsageForDisplay();
     const endEpoch = params.stateEpoch?.currentEpoch();
     const effectiveDisabledFamilies = resolveDisabledFamilies(activeConfig);
     return {
@@ -1299,7 +1303,8 @@ export async function buildRouterPreview(params: {
       endEpoch,
       activeConfig,
       nowMs,
-      reports,
+      reports: usageSnapshot.reports,
+      displayCredits,
       hostProviders,
       prevFastOn,
       prevFastOnByProvider,
@@ -1330,6 +1335,7 @@ export async function buildRouterPreview(params: {
     activeConfig,
     nowMs,
     reports,
+    displayCredits,
     hostProviders,
     prevFastOn,
     prevFastOnByProvider,
@@ -1378,23 +1384,26 @@ export async function buildRouterPreview(params: {
     }
   }
 
-  const availableSet = hostProviders.snapshotLoaded ? hostProviders.availableProviders : null;
+  const previewInputs = {
+    policy: activeConfig.policy,
+    reports,
+    availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
+    disabledProviders: hostProviders.disabledProviders,
+    disabledFamilies: effectiveDisabledFamilies,
+    providerControls: activeConfig.providerControls,
+    providerMeta,
+    providerMetaUnavailable: params.usageCache.peekProviderMetaUnavailable(),
+    knownProtectedProviders,
+    knownCreditsProviders,
+    cooldowns,
+    nowMs,
+    ...displayCredits,
+  };
 
   const routes: RoutePreview[] = activeConfig.routes.map((route) => {
     const resolved = resolveSmartRoute({
       route,
-      policy: activeConfig.policy,
-      reports,
-      availableProviders: availableSet,
-      disabledProviders: hostProviders.disabledProviders,
-      disabledFamilies: effectiveDisabledFamilies,
-      providerControls: activeConfig.providerControls,
-      providerMeta,
-      providerMetaUnavailable: params.usageCache.peekProviderMetaUnavailable(),
-      knownProtectedProviders,
-      knownCreditsProviders,
-      cooldowns,
-      nowMs,
+      ...previewInputs,
       codexFastPrevState: prevFastOn,
       codexFastPrevStateByProvider: prevFastOnByProvider,
     });
@@ -1488,6 +1497,15 @@ export async function buildRouterPreview(params: {
     })
     .sort((a, b) => (a.sourceId === "codex" ? -1 : b.sourceId === "codex" ? 1 : 0));
 
+  // A slot may be absent from every route, or lose to a healthy subscription peer.
+  const codexSlots = evaluateSameFamilySlots({
+    baseFamily: "codex",
+    slotIds: codexCandidates.map((r) => r.sourceId),
+    routes: activeConfig.routes,
+    ...previewInputs,
+    providerMeta: metaMap,
+  });
+  const burning = new Set(codexSlots.filter((s) => s.evaluation.usingCreditsBurn).map((s) => s.provider));
   const codexFastByProvider: Record<string, CodexFastSummary> = {};
   for (const r of codexCandidates) {
     if (Object.hasOwn(codexFastByProvider, r.sourceId)) continue;
@@ -1499,6 +1517,7 @@ export async function buildRouterPreview(params: {
     const d = evaluateCodexFastDecision({
       policy: activeConfig.policy.codexFast,
       report: r,
+      usingCreditsBurn: burning.has(r.sourceId),
       nowMs,
       prevFastOn: providerPrevFast,
     });

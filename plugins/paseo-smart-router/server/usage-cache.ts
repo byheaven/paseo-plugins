@@ -13,6 +13,7 @@ import {
   type ProviderBaseFamily,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
+import type { CodexFastDecision } from "../shared/routing-engine";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   getCodexCreditsRemaining,
@@ -993,6 +994,19 @@ export class SmartRouterUsageCache {
     };
   }
 
+  // Display the expected route while the host cache is usable. Only a dispatch can
+  // force a fresh upstream credits probe, and it must still enforce the 60s limit.
+  peekUsageForDisplay() {
+    const usageSnapshot = this.peekUsageSnapshot();
+    return {
+      usageSnapshot,
+      displayCredits: {
+        creditsBurnStale: usageSnapshot.isExpired || this.isStale(STALE_TTL_MS - 15_000),
+        creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
+      },
+    };
+  }
+
   peekHostProviders(): HostProvidersState {
     if (this.hostProvidersCache) return this.hostProvidersCache;
     return {
@@ -1379,7 +1393,10 @@ export class SmartRouterUsageCache {
     return chained;
   }
 
-  async setCodexFastState(fastOn: boolean, providerId = "codex"): Promise<void> {
+  async rememberCodexFastPace(decision: CodexFastDecision, providerId: string): Promise<void> {
+    // A temporary billing override must not change the slot's weekly hysteresis.
+    if (decision.reason === "credits_burn_no_fast" || decision.reason === "disabled") return;
+    const { fastOn } = decision;
     if (!this.stateLoaded) {
       await this.loadState();
     }

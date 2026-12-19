@@ -17,7 +17,7 @@ import {
   isCodexFamily,
   type ProviderRuntimeMeta,
 } from "./provider-family";
-import { isCreditsBurnReportFresh } from "./routing-engine";
+import { isCreditsBurnReportFresh, selectPoolWindows } from "./routing-engine";
 import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
@@ -112,7 +112,7 @@ export type EligibilityVerdict =
     };
 
 export type UsageReadiness =
-  | { status: "ready"; windowLabel: string | null }
+  | { status: "ready"; windowLabel: string | null; usingCreditsBurn?: boolean }
   | { status: "exhausted"; windowId: string; windowLabel: string; resetsAtMs: number | null }
   | { status: "blocked"; reason: "protected_credits"; detail: string }
   | { status: "unverifiable"; detail: string };
@@ -573,13 +573,6 @@ export function evaluateUsageReadiness(input: {
     creditsRemaining !== null &&
     creditsRemaining > 0;
 
-  if (canBurnCreditsNow) {
-    return {
-      status: "ready",
-      windowLabel: "Credits",
-    };
-  }
-
   // Paid-subscription credits cutoff protection is decoupled from `excludeFreePlans` and remains
   // active whenever verified positive credits cannot be burned (including when `allowCreditsBurn`
   // is enabled but credits dropped to 0).
@@ -598,7 +591,14 @@ export function evaluateUsageReadiness(input: {
     const threshold = isSession ? sessionThreshold : weeklyThreshold;
     return entry.usedPct >= threshold;
   });
-  if (exhausted.length > 0) {
+  if (canBurnCreditsNow) {
+    const { weekly, session } = selectPoolWindows(provider, model ?? "", report.windows, "codex");
+    const usingCreditsBurn =
+      (weekly && (resolveUsedPct(weekly) ?? 0) >= weeklyThreshold) ||
+      (session && (resolveUsedPct(session) ?? 0) >= sessionThreshold);
+    if (usingCreditsBurn) return { status: "ready", windowLabel: "Credits", usingCreditsBurn: true };
+  }
+  if (exhausted.length > 0 && !canBurnCreditsNow) {
     let chosen = exhausted[0]!;
     let latestResetMs = parseFutureResetMs(chosen.window.resetsAt, nowMs);
     for (const candidate of exhausted.slice(1)) {

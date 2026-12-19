@@ -149,13 +149,12 @@ export function createSmartRouterUsageSource(params: {
     const nowMs = now ? now() : Date.now();
     // Read atomic cached snapshot and host provider state synchronously without blocking inside
     // discover/fetch so the daemon's usage collector never stalls or deadlocks on itself.
-    const usageSnapshot = usageCache.peekUsageSnapshot();
+    const { usageSnapshot, displayCredits } = usageCache.peekUsageForDisplay();
     const reports = usageSnapshot.reports;
     if (usageCache.isStale()) {
       usageCache.scheduleBackgroundRefresh(200);
     }
-    const isUsageExpired =
-      usageSnapshot.isExpired || usageCache.isStale(5 * 60_000 - 15_000);
+    const isUsageExpired = displayCredits.creditsBurnStale;
     const hostProviders = usageCache.peekHostProviders();
     if (usageCache.isHostProvidersStale()) {
       usageCache.scheduleBackgroundHostProvidersRefresh();
@@ -291,8 +290,7 @@ export function createSmartRouterUsageSource(params: {
           nowMs,
           codexFastPrevState: prevFastOn,
           codexFastPrevStateByProvider: prevFastOnByProvider,
-          creditsBurnStale: isUsageExpired,
-          creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
+          ...displayCredits,
         });
         const cleanRouteName = sanitizeSummaryText(route.name) || sanitizeSummaryId(route.id);
         if (resolved.ok) {
@@ -372,7 +370,7 @@ export function createSmartRouterUsageSource(params: {
         return { accountId, accountLabel };
       };
 
-      let preferredHealthyCodexId: string | null = null;
+      let preferredCodex: SameFamilySlotEvaluation | undefined;
       for (const famSpec of PREFERRED_NATIVE_FAMILIES) {
         if (isFamilyDisabled(famSpec.baseFamily, disabledFamilies)) continue;
         const slotSet = slotIdsByFamily.get(famSpec.baseFamily);
@@ -402,8 +400,7 @@ export function createSmartRouterUsageSource(params: {
           cooldowns,
           nowMs,
           enforceFreeBan: true,
-          creditsBurnStale: isUsageExpired,
-          creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
+          ...displayCredits,
         });
 
         // Emit per-slot pool details when a family has multiple non-free slots OR a slot carries positive credits.
@@ -466,13 +463,12 @@ export function createSmartRouterUsageSource(params: {
           requireModelCompatibility: requireModelProof,
           getSlotAccountIdentity,
           reportsExpired: isUsageExpired,
-          creditsBurnStale: isUsageExpired,
-          creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
+          ...displayCredits,
         });
         const best = healthySorted[0];
         if (best) {
           if (famSpec.baseFamily === "codex") {
-            preferredHealthyCodexId = best.provider;
+            preferredCodex = best;
           }
           const allowBurn = config.providerControls[best.provider]?.allowCreditsBurn === true;
           const brief = formatSlotQuotaBrief(best, allowBurn);
@@ -509,11 +505,11 @@ export function createSmartRouterUsageSource(params: {
       }
 
       // Compute Codex Fast strictly from the verified preferred healthy Codex slot (P2 #17).
-      const codexList = preferredHealthyCodexId
-        ? (reportsBySource.get(preferredHealthyCodexId) ?? [])
+      const codexList = preferredCodex
+        ? (reportsBySource.get(preferredCodex.provider) ?? [])
         : [];
       const codexReport =
-        preferredHealthyCodexId &&
+        preferredCodex &&
         !hasConflictingUsageReports(codexList) &&
         codexList[0]?.status === "available"
           ? codexList[0]
@@ -527,6 +523,7 @@ export function createSmartRouterUsageSource(params: {
         const fast = evaluateCodexFastDecision({
           policy: config.policy.codexFast,
           report: codexReport,
+          usingCreditsBurn: preferredCodex?.evaluation.usingCreditsBurn === true,
           nowMs,
           prevFastOn: providerPrevFast,
         });

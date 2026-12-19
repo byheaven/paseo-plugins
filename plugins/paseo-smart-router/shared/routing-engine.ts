@@ -24,7 +24,7 @@ import {
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "./usage-types";
-import type { CodexFastReason, RouteReasonCode } from "./route-metadata";
+import { CREDITS_BURN_FAST_SUMMARY, type CodexFastReason, type RouteReasonCode } from "./route-metadata";
 import type {
   CodexFastPolicyConfig,
   ProviderControlConfig,
@@ -304,18 +304,19 @@ export function evaluateCodexFastDecision(input: {
   report: NormalizedUsageReport | undefined;
   nowMs: number;
   prevFastOn?: boolean;
+  usingCreditsBurn?: boolean;
 }): CodexFastDecision {
   const { policy, report, nowMs, prevFastOn } = input;
-  if (!policy.enabled) {
+  if (!policy.enabled || input.usingCreditsBurn === true) {
     return {
       fastOn: false,
       serviceTier: policy.normalValue,
-      reason: "disabled",
+      reason: policy.enabled ? "credits_burn_no_fast" : "disabled",
       aheadPp: null,
       usedPct: null,
       elapsedPct: null,
       remainingHours: null,
-      summary: "动态 Codex Fast 已关闭",
+      summary: policy.enabled ? CREDITS_BURN_FAST_SUMMARY : "动态 Codex Fast 已关闭",
     };
   }
 
@@ -860,6 +861,7 @@ function buildWinner(
     codexFast = evaluateCodexFastDecision({
       policy: input.policy.codexFast,
       report: codexReport,
+      usingCreditsBurn: chosen.usingCreditsBurn,
       nowMs: input.nowMs,
       prevFastOn,
     });

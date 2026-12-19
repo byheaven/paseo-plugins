@@ -1674,11 +1674,13 @@ export function AccountsSection({
                             lineHeight: 17,
                           }}
                         >
-                          {quotaState === "weekly_exhausted"
-                            ? "Fast 不可用 · 周额度已耗尽"
-                            : quotaState === "weekly_cutoff"
-                              ? "Fast 不可用 · 已达周熔断线"
-                              : `Fast ${codexFast.fastOn ? "开启" : "暂停"} · ${codexFast.summary}`}
+                          {codexFast.reason === "credits_burn_no_fast"
+                            ? codexFast.summary
+                            : quotaState === "weekly_exhausted"
+                              ? "Fast 不可用 · 周额度已耗尽"
+                              : quotaState === "weekly_cutoff"
+                                ? "Fast 不可用 · 已达周熔断线"
+                                : `Fast ${codexFast.fastOn ? "开启" : "暂停"} · ${codexFast.summary}`}
                         </Text>
                       </View>
                     ) : null}
