@@ -29,6 +29,8 @@ import {
   type AutoResumeState,
   type TrackedAutoResumeEntry,
 } from "../shared/auto-resume";
+import { findMatchingBotRule } from "../shared/agent-helpers";
+import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
 import { isCompactionTurn } from "../shared/compaction";
 import {
   detectUnsettledHighRiskTool,
@@ -56,7 +58,7 @@ import {
 import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
 import { isAntigravityProvider, type NormalizedUsageReport } from "../shared/usage-types";
 import { resolveHostRoute } from "./omp-auth";
-import { deliverPromptToOwningBot } from "./bot-handoff";
+import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import type { FailureReporter } from "./failure-reporter";
@@ -95,6 +97,7 @@ export interface BotHandoffParams {
   currentModeId: string | null;
   parentAgentId: string | null;
   parentServerId: string | null;
+  reportToChatId: string | null;
   windowLabel: string | null;
   resetAtIso: string | null;
   resetCountdown: string | null;
@@ -585,15 +588,21 @@ export class AutoResumeCoordinator {
       return this.deps.handoffToBot(paseo, params, canSend);
     }
     const config = this.getConfig();
+    const ownerRule = findMatchingBotRule({
+      cwd: params.cwd,
+      agentTitle: params.title,
+      rules: config.botHandoff.botRules,
+    });
     return deliverPromptToOwningBot({
       paseo,
+      sourceAgentId: params.agentId,
       cwd: params.cwd,
-      title: params.title,
       parentAgentId: params.parentAgentId,
       parentServerId: params.parentServerId,
+      reportToChatId: params.reportToChatId,
+      preferredBotMatch: ownerRule?.botMatch ?? null,
       prompt: formatBotHandoffPrompt(params, config.botHandoff.handoffGuidance),
       messageId: `smart-router:bot-handoff:${params.jobId}`,
-      botRules: config.botHandoff.botRules,
       canSend,
       abortedMessage: "这次限额等待已结束",
     });
@@ -604,6 +613,7 @@ export class AutoResumeCoordinator {
     const handle = paseo.agents.ref(agentId);
     const snapshot = await refreshForRecovery(handle);
     if (!snapshot || isEnded(snapshot)) return false;
+    if (isHiddenHelperAgent(snapshot) || residentBot(snapshot)) return false;
     const job = readAgentAutoResumeState(
       (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
     );
@@ -1280,6 +1290,7 @@ export class AutoResumeCoordinator {
         let handoff: BotHandoffResult;
         try {
           if (!(await this.canDelegate(paseo, snapshot.id, jobId))) return { handled: true };
+          const reportToChatId = await resolveReportToChatId(paseo, snapshot);
           handoff = await this.runHandoff(
             paseo,
             {
@@ -1293,6 +1304,7 @@ export class AutoResumeCoordinator {
               currentModeId: (snapshot as { currentModeId?: string | null }).currentModeId ?? null,
               parentAgentId: labels["paseo.parent-agent-id"] ?? null,
               parentServerId: labels["paseo.parent-server-id"] ?? null,
+              reportToChatId,
               windowLabel: readiness.windowLabel,
               resetAtIso: resetAtMs !== null ? new Date(resetAtMs).toISOString() : null,
               resetCountdown:

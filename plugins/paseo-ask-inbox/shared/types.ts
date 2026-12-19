@@ -1,5 +1,6 @@
 import type { ParentAgentLink } from "./project-classifier";
 import type { AskCardData } from "./ask-card";
+import type { BotSource } from "./bot-identity";
 import type { ErrorRetrySummary } from "./recovery-contract";
 
 export type MetadataJsonValue =
@@ -18,7 +19,6 @@ export const HISTORY_METADATA_KEY = "ask-inbox.history";
 
 export const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
 
-export const BOT_ID_METADATA_KEY = "personal-assistants.bot-id";
 
 export const ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -257,6 +257,10 @@ export interface PrimaryReturnTarget {
   serverId: string;
   agentId: string;
   label: string;
+}
+
+export interface PrimaryReturnCandidate extends PrimaryReturnTarget {
+  source: BotSource;
 }
 
 export interface HostIssue {

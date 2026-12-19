@@ -8,7 +8,7 @@ Unified Inbox adds a non-blocking `ask_user_async` tool to interactive agent ses
 
 Each connected daemon runs a persistent incremental indexer (`<PASEO_HOME>/plugin-data/paseo-ask-inbox/index-cache.json`) that streams snapshots on connect with per-host fault isolation, so offline or sleeping hosts degrade to a non-blocking status banner while online hosts stay interactive. Pending items are prioritized as approvals, errors, questions, and unread `--no-archive-on-finish` scheduled summaries, grouped automatically by project directory or bot name (with optional custom grouping rules in Settings).
 
-Only a non-empty `personal-assistants.bot-id` in agent metadata identifies a resident bot. Tasks can share its directory. Clearing the last pending item and using the empty inbox’s return button both open the primary bot from a live online snapshot. Cached cards remain readable during startup, but a cached destination cannot trigger navigation.
+Bot chats from `personal-assistants`, `oliexe/paseo-bots` and any chat carrying the [`bot-identity.*` markers](https://github.com/byheaven/paseo-plugins/blob/main/docs/bot-identity.md) are recognised without configuration. Tasks that share a bot’s directory stay tasks. Clearing the last pending item and using the empty inbox’s return button both open the primary bot from a live online snapshot. That is the `personal-assistants` primary, or otherwise the one chat marked `bot-identity.primary`; with neither, the inbox stays open. Cached cards remain readable during startup, but a cached destination cannot trigger navigation.
 
 Plain-text questions require `❓ 待你回复` on its own line outside quotes and code fences. Put numbered questions and lettered options above the marker, or follow it with a short prompt for a free-form answer. Unmarked recommendations and review lists stay out of the question queue.
 
@@ -32,7 +32,7 @@ All behavior works out of the box with zero configuration. Under **Settings → 
 - **Inline chat paragraph annotations**: Toggle per-paragraph annotation on completed assistant messages on or off (enabled by default; turning off immediately restores native Paseo message rendering and hides existing annotations until it is turned back on).
 - **Host label prefix to strip**: Trim a repeated prefix from this host's display name.
 - **Extra allowed directories**: Additional absolute or `~/` paths allowed for in-inbox file preview beyond the host's registered Paseo projects.
-- **Bot handoff guidance**: Extra routing instructions appended when delegating errored sessions to an owning Paseo Bot (`personal-assistants`).
+- **Bot handoff guidance**: Extra routing instructions appended when delegating errored sessions to the bot that owns them.
 - **Custom project grouping rules & title markers**: JSON rules to map repositories, paths, keywords, or bots into custom Inbox groups and optional per-group bot routing.
 
 ## Permissions and limits

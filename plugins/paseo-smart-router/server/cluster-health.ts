@@ -16,7 +16,7 @@ import {
   type ProviderBaseFamily,
 } from "../shared/provider-family";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
-import { isHiddenHelperAgent } from "../shared/agent-helpers";
+import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { evaluateUsageReadiness } from "../shared/auto-resume";
 import {
   hasConflictingUsageReports,

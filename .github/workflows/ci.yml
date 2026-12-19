@@ -10,6 +10,16 @@ permissions:
   contents: read
 
 jobs:
+  check-common:
+    name: Check shared source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Plugin copies match the original
+        run: node scripts/sync-common.mjs --check
+      - name: Unit tests
+        run: bun test common
   check-plugin:
     name: Check ${{ matrix.plugin }}
     runs-on: ubuntu-latest
@@ -26,7 +36,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: plugins/${{ matrix.plugin }}/package-lock.json
+          cache-dependency-path: |
+            plugins/${{ matrix.plugin }}/package-lock.json
+            plugins/${{ matrix.plugin }}/npm-shrinkwrap.json
       - uses: oven-sh/setup-bun@v2
       - name: Install devDependencies
         working-directory: plugins/${{ matrix.plugin }}
@@ -51,6 +63,27 @@ jobs:
             echo "OVERVIEW.md must not include installation commands" >&2
             exit 1
           fi
-      - name: Package dry run
+      - name: Packed plugin builds and resolves on its own
         working-directory: plugins/${{ matrix.plugin }}
-        run: npm pack --dry-run --ignore-scripts
+        run: |
+          out="$(mktemp -d)"
+          npm pack --ignore-scripts --pack-destination "$out"
+          tar -xzf "$out"/*.tgz -C "$out"
+          cd "$out/package"
+          node -e '
+            const fs = require("node:fs");
+            const cp = require("node:child_process");
+            const manifest = JSON.parse(fs.readFileSync("paseo-plugin.json", "utf8"));
+            for (const [cmd, ...args] of manifest.build ?? []) {
+              cp.execFileSync(cmd, args, { stdio: "inherit" });
+            }
+          '
+          bun build index.server.ts --target node \
+            --external @getpaseo/plugin --external '@getpaseo/plugin/*' --external zod \
+            --outdir "$out/build/server"
+          bun build index.client.tsx --target browser \
+            --external @getpaseo/plugin --external '@getpaseo/plugin/*' \
+            --external react --external 'react/*' \
+            --external react-native --external 'react-native/*' \
+            --external @tanstack/react-query --external zod \
+            --outdir "$out/build/client"

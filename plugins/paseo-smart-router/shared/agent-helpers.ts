@@ -1,14 +1,20 @@
-import { BOT_ID_METADATA_KEY, readNativeModeGuardRecord } from "./route-metadata";
+import {
+  PARENT_AGENT_ID_LABEL_KEY,
+  type BotIdentity,
+} from "./bot-identity";
+import { readNativeModeGuardRecord } from "./route-metadata";
 import type { BotMatchRule } from "./settings";
 
-export const PARENT_AGENT_ID_LABEL_KEY = "paseo.parent-agent-id";
 export const PARENT_SERVER_ID_LABEL_KEY = "paseo.parent-server-id";
 export const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
 export const SCHEDULE_RUN_LABEL_KEY = "paseo.schedule-run";
 
-export const DELEGATED_BOT_ID_METADATA_KEY = "personal-assistants.delegated-bot-id";
-export const DELEGATION_TASK_ID_METADATA_KEY = "personal-assistants.delegation-task-id";
-export const EVENT_RUN_METADATA_KEY = "personal-assistants.event-run";
+const PA_BOT_ID_METADATA_KEY = "personal-assistants.bot-id";
+const PA_MEMORY_EXTRACTOR_METADATA_KEY = "personal-assistants.memory-extractor";
+const PA_EVENT_RUN_METADATA_KEY = "personal-assistants.event-run";
+const PA_DELEGATED_BOT_ID_METADATA_KEY = "personal-assistants.delegated-bot-id";
+const PA_DELEGATION_TASK_ID_METADATA_KEY = "personal-assistants.delegation-task-id";
+const PA_UNVERIFIED_HUB_METADATA_KEY = "personal-assistants.unverified-hub-launch";
 
 export const NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY = "smart-router.keep-mode";
 export const NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY = "smart-router.keepMode";
@@ -49,6 +55,8 @@ export function hasNativeModeGuardOptOut(input: {
   return false;
 }
 
+// Approval decisions stay completely isolated from generic bot-identity and third-party
+// bot markers: only Paseo native dispatch signals and Personal Assistants' existing markers apply.
 export function isDispatchedOrScheduledSession(input: {
   parentAgentId?: string | null;
   metadata?: Readonly<Record<string, unknown>> | null;
@@ -65,14 +73,11 @@ export function isDispatchedOrScheduledSession(input: {
     return true;
   }
   const meta = input.metadata;
-  if (
+  return Boolean(
     meta &&
-    (hasNonEmptyString(meta[DELEGATED_BOT_ID_METADATA_KEY]) ||
-      hasNonEmptyString(meta[DELEGATION_TASK_ID_METADATA_KEY]))
-  ) {
-    return true;
-  }
-  return false;
+      (hasNonEmptyString(meta[PA_DELEGATED_BOT_ID_METADATA_KEY]) ||
+        hasNonEmptyString(meta[PA_DELEGATION_TASK_ID_METADATA_KEY])),
+  );
 }
 
 export interface GuardSession {
@@ -88,11 +93,17 @@ export interface GuardSession {
 }
 
 export function isNativeModeGuardExcludedHelper(input: GuardSession): boolean {
-  if (isHiddenHelperAgent({ internal: input.internal, metadata: input.metadata })) return true;
-  if (hasNonEmptyString(input.metadata?.[EVENT_RUN_METADATA_KEY])) return true;
+  const meta = input.metadata;
+  if (input.internal === true) return true;
+  // Preserve conservative Boolean() checks for malformed PA extractor / event-run markers.
+  if (Boolean(meta?.[PA_MEMORY_EXTRACTOR_METADATA_KEY])) return true;
+  if (Boolean(meta?.[PA_EVENT_RUN_METADATA_KEY])) return true;
   if (hasNonEmptyString(input.labels?.["cheapskate.owner"])) return true;
+  const isPaResident =
+    !Boolean(meta?.[PA_UNVERIFIED_HUB_METADATA_KEY]) &&
+    hasNonEmptyString(meta?.[PA_BOT_ID_METADATA_KEY]);
   return (input.background === true || input.workspaceBackground === true) &&
-    !isDispatchedOrScheduledSession(input) && extractBotId(input) === null;
+    !isDispatchedOrScheduledSession(input) && !isPaResident;
 }
 
 export function wasGuardedModeDowngraded(input: GuardSession): boolean {
@@ -172,27 +183,6 @@ function matchesPathFragment(cwd: string, fragment: string): boolean {
   return after === undefined || after === "/";
 }
 
-export function isHiddenHelperAgent(agent: {
-  background?: boolean;
-  internal?: boolean;
-  metadata?: Readonly<Record<string, unknown>> | null;
-}): boolean {
-  const extractor = agent.metadata?.["personal-assistants.memory-extractor"];
-  return (
-    agent.internal === true ||
-    Boolean(extractor) ||
-    (agent.background === true && extractBotId(agent) === null)
-  );
-}
-
-// Tasks can inherit a resident bot's workspace without inheriting its identity.
-export function extractBotId(input: {
-  metadata?: Readonly<Record<string, unknown>> | null;
-}): string | null {
-  const raw = input.metadata?.[BOT_ID_METADATA_KEY];
-  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
-}
-
 export function extractParentAgentLink(agent: {
   readonly parentAgentId?: string | null;
   readonly labels?: Readonly<Record<string, string>> | null;
@@ -240,7 +230,7 @@ export async function resolveSameWorkspaceChild(params: {
 export function findMatchingBotRule(input: {
   cwd?: string | null;
   agentTitle?: string | null;
-  botId?: string | null;
+  bot?: BotIdentity | null;
   rules?: readonly BotMatchRule[];
 }): BotMatchRule | null {
   const rules = input.rules;
@@ -251,7 +241,7 @@ export function findMatchingBotRule(input: {
   const repoToken = basenameOfPath(cwd).toLowerCase();
 
   for (const rule of rules) {
-    if (rule.matchPrimaryBot && input.botId === "primary") {
+    if (rule.matchPrimaryBot && input.bot?.isPrimary) {
       return rule;
     }
     if (repoToken && rule.repoNames.some((name) => name.trim().toLowerCase() === repoToken)) {

@@ -1,6 +1,6 @@
 import { isOmpUltra, matchesUsage, ultraMonthlyWindow } from "./omp-quota";
 import { z } from "zod";
-import { extractBotId, isHiddenHelperAgent } from "./agent-helpers";
+import { isHiddenHelperAgent, residentBot } from "./bot-identity";
 import {
   AUTO_RESUME_MESSAGE_PREFIX,
   AUTO_RESUME_METADATA_KEY,
@@ -409,15 +409,14 @@ export function checkAgentEligibility(input: {
     pendingPermissions?: readonly unknown[];
     attentionReason?: string | null;
     metadata?: Record<string, unknown> | null;
+    labels?: Readonly<Record<string, string>> | null;
   };
   workspaceBackground: boolean;
 }): EligibilityVerdict {
   const { agent, workspaceBackground } = input;
   if (agent.archivedAt) return { eligible: false, reason: "archived" };
   if (isHiddenHelperAgent(agent)) return { eligible: false, reason: "hidden_helper" };
-  if (extractBotId(agent) !== null) {
-    return { eligible: false, reason: "bot" };
-  }
+  if (residentBot(agent)) return { eligible: false, reason: "bot" };
   if (agent.background === true || workspaceBackground) {
     return { eligible: false, reason: "background" };
   }

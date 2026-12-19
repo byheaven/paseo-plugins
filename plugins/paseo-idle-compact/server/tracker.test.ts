@@ -19,6 +19,7 @@ interface FakeAgentState {
   model: string | null;
   cwd: string;
   background: boolean;
+  internal?: boolean;
   archivedAt: string | null;
   activeTurn: { turnId: string } | null;
   status: string;
@@ -68,6 +69,7 @@ function createFakePaseo(agents: Map<string, FakeAgentState>): PaseoApi {
             model: a.model,
             cwd: a.cwd,
             background: a.background,
+            internal: a.internal ?? false,
             archivedAt: a.archivedAt,
             activeTurn: a.activeTurn,
             status: a.status,
@@ -202,6 +204,25 @@ test("defers Antigravity ledger recording until turn completion and marks async 
     assert.equal(records[0]!.trigger, "auto");
     assert.equal(tracker.snapshot().tracked[0]!.state, "failed");
     assert.equal(tracker.snapshot().tracked[0]!.reason, "quota exceeded");
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("a finished turn recognises bots that Paseo hooks cannot identify by label", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-tracker-"));
+  try {
+    const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(tmpDir, "ledger.json")));
+    const chat = { ...makeBotAgent("topic", "codex"), metadata: {}, labels: { "paseo-bots.bot": "r" } };
+    const asked = { ...chat, id: "asked", labels: { ...chat.labels, "paseo-bots.asked-by": "other" } };
+    const paseo = createFakePaseo(new Map([[chat.id, chat], [asked.id, asked]]));
+    for (const agent of [chat, asked]) {
+      tracker.onTurnStarted(hookAgent(agent));
+      await tracker.onTurnEnded(hookAgent(agent), { kind: "completed" }, "turn-1", paseo);
+    }
+    const kinds = Object.fromEntries(tracker.snapshot().tracked.map((entry) => [entry.agentId, [entry.sessionKind, entry.autoEnabled]]));
+    assert.deepEqual(kinds, { topic: ["bot", true], asked: ["task", false] });
     tracker.dispose();
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
@@ -635,6 +656,44 @@ test("tracks unknown providers for read-only pill visibility while blocking auto
     const compactRes = await tracker.compactNow(unknownBot.id, paseo);
     assert.equal(compactRes.ok, false);
     assert.equal(unknownBot.sentCommands.length, 0);
+
+    tracker.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("internal non-background custom bot sessions never get tracked or auto-compacted", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-internal-"));
+  const ledgerPath = path.join(tmpDir, "ledger.json");
+  try {
+    const ledger = new CompactionLedger(ledgerPath);
+    const tracker = new IdleCompactTracker(createFakeSettings(), ledger, async () => []);
+    const internalCustom: FakeAgentState = {
+      id: "internal-custom-bot",
+      workspaceId: "wks-1",
+      parentAgentId: null,
+      title: "Internal Helper",
+      provider: "claude",
+      model: "claude-sonnet",
+      cwd: "/tmp/repo",
+      background: false,
+      internal: true,
+      archivedAt: null,
+      activeTurn: null,
+      status: "idle",
+      usedTokens: 320_000,
+      metadata: { "bot-identity.id": "acme:42", "bot-identity.primary": true },
+      labels: {},
+      tailEntries: [{ turnId: "t1", item: { type: "user_message", text: "hi" } }],
+      sentCommands: [],
+    };
+    const agents = new Map([[internalCustom.id, internalCustom]]);
+    const paseo = createFakePaseo(agents);
+
+    await tracker.onTurnCompleted(hookAgent(internalCustom), "t1", paseo);
+    assert.equal(tracker.snapshot().tracked.length, 0);
+    assert.equal(internalCustom.sentCommands.length, 0);
 
     tracker.dispose();
   } finally {

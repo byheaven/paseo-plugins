@@ -1,0 +1,368 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  deliverPromptToOwningBot,
+  findBotOnApi,
+  readActivePaseoBotIds,
+  resolveReportToChatId,
+} from "./bot-handoff";
+
+const cwd = "/plugin-data/personal-assistants/bots/primary/workspace";
+const task = { id: "task", title: "Task", cwd, metadata: {}, labels: {} };
+const child = { ...task, id: "child", labels: { "paseo.parent-agent-id": task.id } };
+const delegated = { ...task, id: "delegated", metadata: { "personal-assistants.delegated-bot-id": "primary" } };
+const primary = { ...task, id: "resident", title: "Assistant", metadata: { "personal-assistants.bot-id": "primary" } };
+const secondary = { ...task, id: "other", title: "Project", metadata: { "personal-assistants.bot-id": "project" } };
+
+function directory(...pages: Array<(typeof task & { archivedAt?: string })[] | null>) {
+  const agents = {
+    ref: (id: string) => ({
+      refresh: async () => ({ agent: pages.flat().find((agent) => agent?.id === id) }),
+    }),
+    async list({ page }: { page: { cursor?: string } }) {
+      const index = Number(page.cursor ?? 0);
+      const rows = pages[index];
+      if (!rows) throw new Error("Directory page unavailable");
+      const hasMore = index + 1 < pages.length;
+      return {
+        entries: rows.map((agent) => ({ agent })),
+        pageInfo: { hasMore, nextCursor: hasMore ? String(index + 1) : null },
+      };
+    },
+  };
+  return { agents } as Parameters<typeof findBotOnApi>[0];
+}
+
+test("handoff never targets a shared-directory task, including a preferred parent", async () => {
+  for (const rows of [[child, primary, delegated, task], [task, delegated, primary, child]]) {
+    for (const preferredAgentId of [null, task.id, child.id, delegated.id]) {
+      const target = await findBotOnApi(directory(rows), { preferredAgentId });
+      assert.deepEqual(target, { agentId: primary.id, botName: primary.title });
+    }
+  }
+  const none = directory([child, task, delegated, { ...primary, archivedAt: "2026-01-01" }]);
+  assert.equal(await findBotOnApi(none, { preferredAgentId: primary.id }), null);
+});
+
+test("handoff considers later pages before falling back and preserves real owner priority", async () => {
+  const api = directory([secondary, child], [primary]);
+  assert.equal((await findBotOnApi(api, { preferredAgentId: null }))?.agentId, primary.id);
+  assert.equal((await findBotOnApi(api, { preferredAgentId: secondary.id }))?.agentId, secondary.id);
+  const byProject = await findBotOnApi(directory([primary], [secondary]), {
+    preferredAgentId: child.id, preferredBotMatch: "Project",
+  });
+  assert.equal(byProject?.agentId, secondary.id);
+  const byRepo = await findBotOnApi(directory([primary, secondary]), {
+    preferredAgentId: null, repoToken: "project",
+  });
+  assert.equal(byRepo?.agentId, secondary.id);
+});
+
+test("handoff retains a verified local bot when a later directory page fails", async () => {
+  const options = { preferredAgentId: null, repoToken: "unmatched" };
+  for (const bot of [primary, secondary]) {
+    const target = await findBotOnApi(directory([child, bot], null), options);
+    assert.equal(target?.agentId, bot.id);
+  }
+  assert.equal(await findBotOnApi(directory([task, delegated], null), options), null);
+  assert.equal(await findBotOnApi(directory(null), options), null);
+});
+
+const labelled = (id: string, botId: string, title = id) =>
+  ({ ...task, id, title, labels: { "paseo-bots.bot": botId } }) as unknown as typeof task;
+const declared = (id: string, primary = false, title = id) =>
+  ({ ...task, id, title, metadata: { "bot-identity.id": id, "bot-identity.primary": primary } }) as unknown as typeof task;
+
+function named(rows: Array<[typeof task, string]>, hasMore = false) {
+  const entries = rows.map(([agent, workspaceName]) => ({ agent, project: { workspaceName } }));
+  return {
+    agents: {
+      ref: (id: string) => ({ refresh: async () => entries.find(({ agent }) => agent.id === id) ?? null }),
+      list: async () => ({ entries, pageInfo: { hasMore, nextCursor: null } }),
+    },
+  } as unknown as Parameters<typeof findBotOnApi>[0];
+}
+
+test("a child of any resident bot goes back to that bot", async () => {
+  const rows: Array<[typeof task, string]> = [[labelled("chat", "bot", "Fix login"), "Researcher"], [declared("acme"), "repo"], [primary, ""]];
+  assert.deepEqual(await findBotOnApi(named(rows), { preferredAgentId: "chat" }), { agentId: "chat", botName: "Researcher" });
+  assert.deepEqual(await findBotOnApi(named(rows), { preferredAgentId: "acme" }), { agentId: "acme", botName: "acme" });
+});
+
+test("a report target receives work only while it is an active paseo-bots resident bot", async () => {
+  const chat = labelled("chat", "bot");
+  const customChat = declared("chat", false, "Custom");
+  const find = (agent: typeof task, active = new Set(["bot"])) => findBotOnApi(
+    named([[agent, "Researcher"], [primary, ""]]),
+    { preferredAgentId: null, reportToChatId: "chat", repoToken: "other", isActivePaseoBot: (id) => active.has(id) },
+  );
+  assert.equal((await find(chat))?.agentId, "chat");
+  assert.equal((await find(chat, new Set()))?.agentId, primary.id);
+  assert.equal((await find(customChat))?.agentId, primary.id);
+  for (const invalid of [
+    { ...chat, archivedAt: "2026-01-01" },
+    { ...chat, status: "closed", persistence: null },
+    { ...chat, labels: { ...chat.labels, "paseo-bots.asked-by": "other" } },
+    { ...task, id: "chat" },
+  ]) {
+    assert.equal((await find(invalid as typeof task))?.agentId, primary.id);
+  }
+  const resumableClosed = { ...chat, status: "closed", persistence: { sessionId: "sess-1" } };
+  assert.equal((await find(resumableClosed as typeof task))?.agentId, "chat");
+});
+
+test("readActivePaseoBotIds excludes archived, deleted, and missing settings bots", async () => {
+  const home = await mkdtemp(join(tmpdir(), "ubi-bots-settings-"));
+  try {
+    assert.deepEqual([...(await readActivePaseoBotIds(home))], []);
+    const dir = join(home, "plugin-settings", "paseo-bots");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "bots.json"),
+      JSON.stringify({
+        version: 3,
+        values: {
+          bots: [
+            { id: "active-bot", archived: false },
+            { id: "implicit-active" },
+            { id: "archived-bot", archived: true },
+          ],
+        },
+      }),
+    );
+    const active = await readActivePaseoBotIds(home);
+    assert.equal(active.has("active-bot"), true);
+    assert.equal(active.has("implicit-active"), true);
+    assert.equal(active.has("archived-bot"), false);
+    assert.equal(active.has("deleted-bot"), false);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("resolveReportToChatId reads worktree workspace markers only for later sessions in real worktrees", async () => {
+  const markedAt = "2026-12-14T11:00:00.000Z";
+  const workspaces: Record<string, Record<string, unknown>> = {
+    wt: {
+      id: "wt",
+      projectRootPath: "/repo",
+      workspaceDirectory: "/repo-wt",
+      metadata: { "paseo-bots.report-to": { chatId: "bot-chat", markedAt } },
+    },
+    main: {
+      id: "main",
+      projectRootPath: "/repo",
+      workspaceDirectory: "/repo",
+      metadata: { "paseo-bots.report-to": { chatId: "bot-chat", markedAt } },
+    },
+  };
+  const paseo = {
+    workspaces: { ref: (id: string) => ({ refresh: async () => workspaces[id] ?? null }) },
+  } as unknown as Parameters<typeof resolveReportToChatId>[0];
+
+  assert.equal(
+    await resolveReportToChatId(paseo, { id: "a1", workspaceId: "wt", createdAt: "2026-12-14T11:05:00.000Z", metadata: {}, labels: {} }),
+    "bot-chat",
+  );
+  assert.equal(
+    await resolveReportToChatId(paseo, { id: "a2", workspaceId: "wt", createdAt: "2026-12-14T10:55:00.000Z", metadata: {}, labels: {} }),
+    null,
+  );
+  assert.equal(
+    await resolveReportToChatId(paseo, { id: "a3", workspaceId: "main", createdAt: "2026-12-14T11:05:00.000Z", metadata: {}, labels: {} }),
+    null,
+  );
+});
+
+test("other bots receive work by configured name only when one bot matches", async () => {
+  const researcher: [typeof task, string] = [labelled("new", "r"), "Researcher"];
+  const older: [typeof task, string] = [labelled("old", "r"), "Researcher"];
+  const impostor: [typeof task, string] = [labelled("twin", "x"), "Researcher 2"];
+  const options = { preferredAgentId: null, preferredBotMatch: "researcher" };
+  assert.equal((await findBotOnApi(named([researcher, older, [primary, ""]]), options))?.agentId, "new");
+  assert.equal((await findBotOnApi(named([researcher, impostor, [primary, ""]]), options))?.agentId, primary.id);
+  assert.equal(await findBotOnApi(named([researcher, impostor]), options), null);
+  assert.equal(await findBotOnApi(named([researcher], true), options), null);
+  const owned = { ...secondary, title: "Researcher" };
+  assert.equal((await findBotOnApi(named([researcher, [owned, ""]]), options))?.agentId, owned.id);
+});
+
+test("other bots are never guessed from a repository name or recency", async () => {
+  const options = { preferredAgentId: null, repoToken: "project" };
+  assert.equal(await findBotOnApi(named([[labelled("project", "b"), "project"], [declared("acme", false, "project"), ""]]), options), null);
+});
+
+test("a declared primary is the default only when it is unambiguous", async () => {
+  const options = { preferredAgentId: null, repoToken: "other" };
+  const one: [typeof task, string] = [declared("one", true), ""];
+  const two: [typeof task, string] = [declared("two", true), ""];
+  assert.equal((await findBotOnApi(named([one, [secondary, ""]]), options))?.agentId, "one");
+  assert.equal((await findBotOnApi(named([one, [primary, ""]]), options))?.agentId, primary.id);
+  assert.equal((await findBotOnApi(named([one, two, [secondary, ""]]), options))?.agentId, secondary.id);
+  assert.equal(await findBotOnApi(named([one], true), options), null);
+});
+
+test("nominating a paseo-bots chat as primary keeps its workspace name routing", async () => {
+  const nominated = {
+    ...labelled("chat", "r", "Topic"),
+    metadata: { "bot-identity.id": "r", "bot-identity.primary": true },
+  } as unknown as typeof task;
+  const target = await findBotOnApi(named([[nominated, "Researcher"], [primary, ""]]), {
+    preferredAgentId: null,
+    preferredBotMatch: "Researcher",
+  });
+  assert.deepEqual(target, { agentId: "chat", botName: "Researcher" });
+});
+
+test("cross-host handoff scopes parent by (serverId, agentId), excludes self, and enforces cross-host primary rules", async () => {
+  function hostApi(rows: Array<[Record<string, unknown>, string]>, sent: Array<{ host: string; agentId: string }>, hostId: string) {
+    const entries = rows.map(([agent, workspaceName]) => ({ agent, project: { workspaceName } }));
+    return {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => entries.find(({ agent }) => agent.id === id) ?? null,
+          send: async () => { sent.push({ host: hostId, agentId: id }); },
+        }),
+        list: async () => ({ entries, pageInfo: { hasMore: false, nextCursor: null } }),
+      },
+      dispose: async () => {},
+    };
+  }
+
+  // Case 1: parent on B is archived; B has custom primary; C has unrelated custom bot with same ID + PA primary -> must route to C's PA primary.
+  const sent1: Array<{ host: string; agentId: string }> = [];
+  const remoteB = hostApi(
+    [
+      [{ ...primary, id: "parent-id", archivedAt: "2026-01-01" }, ""],
+      [declared("custom-b", true, "Custom B"), ""],
+    ],
+    sent1,
+    "host-b",
+  );
+  const remoteC = hostApi(
+    [
+      [declared("parent-id", false, "Unrelated C"), ""],
+      [primary, ""],
+    ],
+    sent1,
+    "host-c",
+  );
+  const local1 = {
+    ...hostApi([], sent1, "host-a"),
+    hosts: {
+      list: async () => ({
+        self: { serverId: "host-a" },
+        hosts: [
+          { serverId: "host-b", enabled: true, status: "online" },
+          { serverId: "host-c", enabled: true, status: "online" },
+        ],
+      }),
+      client: async (serverId: string) => (serverId === "host-b" ? remoteB : remoteC),
+    },
+  };
+  const res1 = await deliverPromptToOwningBot({
+    paseo: local1 as never,
+    sourceAgentId: "task-1",
+    cwd: "/repo/app",
+    parentAgentId: "parent-id",
+    parentServerId: "host-b",
+    reportToChatId: null,
+    preferredBotMatch: null,
+    prompt: "handoff",
+    messageId: "m1",
+  });
+  assert.equal(res1.botAgentId, primary.id);
+  assert.deepEqual(sent1, [{ host: "host-c", agentId: primary.id }]);
+
+  // Case 2: parent on B is archived; B has custom primary; local has valid report-to -> must pick local report-to over B's custom primary.
+  const sent2: Array<{ host: string; agentId: string }> = [];
+  const local2 = {
+    ...hostApi([[labelled("local-pb", "r", "Topic"), "Researcher"]], sent2, "host-a"),
+    hosts: {
+      list: async () => ({
+        self: { serverId: "host-a" },
+        hosts: [{ serverId: "host-b", enabled: true, status: "online" }],
+      }),
+      client: async () => hostApi(
+        [
+          [{ ...primary, id: "parent-id", archivedAt: "2026-01-01" }, ""],
+          [declared("custom-b", true, "Custom B"), ""],
+        ],
+        sent2,
+        "host-b",
+      ),
+    },
+  };
+  const res2 = await deliverPromptToOwningBot({
+    paseo: local2 as never,
+    sourceAgentId: "task-2",
+    cwd: "/repo/app",
+    parentAgentId: "parent-id",
+    parentServerId: "host-b",
+    reportToChatId: "local-pb",
+    preferredBotMatch: null,
+    prompt: "handoff",
+    messageId: "m2",
+    isActivePaseoBot: (id) => id === "r",
+  });
+  assert.equal(res2.botAgentId, "local-pb");
+  assert.deepEqual(sent2, [{ host: "host-a", agentId: "local-pb" }]);
+
+  // Case 3: two remote hosts each have a custom primary -> ambiguous, must fail instead of picking first host.
+  const sent3: Array<{ host: string; agentId: string }> = [];
+  const local3 = {
+    ...hostApi([], sent3, "host-a"),
+    hosts: {
+      list: async () => ({
+        self: { serverId: "host-a" },
+        hosts: [
+          { serverId: "host-b", enabled: true, status: "online" },
+          { serverId: "host-c", enabled: true, status: "online" },
+        ],
+      }),
+      client: async (serverId: string) =>
+        hostApi([[declared(`custom-${serverId}`, true, `Custom ${serverId}`), ""]], sent3, serverId),
+    },
+  };
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: local3 as never,
+      sourceAgentId: "task-3",
+      cwd: "/repo/app",
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: null,
+      prompt: "handoff",
+      messageId: "m3",
+    }),
+    /未找到归属 Bot/,
+  );
+  assert.deepEqual(sent3, []);
+
+  // Case 4: source task acquired custom primary markers mid-flight -> must never send to itself.
+  const sent4: Array<{ host: string; agentId: string }> = [];
+  const selfMutated = declared("task-4", true, "Mutated Task");
+  const local4 = {
+    ...hostApi([[selfMutated, ""]], sent4, "host-a"),
+    hosts: { list: async () => ({ self: { serverId: "host-a" }, hosts: [] }), client: async () => null },
+  };
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: local4 as never,
+      sourceAgentId: "task-4",
+      cwd: "/repo/app",
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: null,
+      prompt: "handoff",
+      messageId: "m4",
+    }),
+    /未找到归属 Bot/,
+  );
+  assert.deepEqual(sent4, []);
+});

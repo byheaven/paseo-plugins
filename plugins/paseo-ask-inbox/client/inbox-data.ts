@@ -44,10 +44,16 @@ import {
   type HostInboxSnapshot,
 } from "../shared/inbox-snapshot";
 import {
-  classifyBusinessProject,
-  extractBotId,
-  extractScheduleId,
+  botDisplayName,
   isHiddenHelperAgent,
+  isLiveBotChat,
+  pickPrimary,
+  residentBot,
+  type BotIdentity,
+} from "../shared/bot-identity";
+import {
+  classifyBusinessProject,
+  extractScheduleId,
   isTruncatedPromptTitle,
   resolveScheduledDisplayTitle,
 } from "../shared/project-classifier";
@@ -519,7 +525,7 @@ export async function scanHostInboxFallbackSnapshot(
     workspaceByAgentId.set(entry.agent.id, entry.agent.workspaceId ?? null);
   }
   const items: InboxItem[] = [];
-  let primaryReturnTarget: PrimaryReturnTarget | null = null;
+  const botChats: Array<{ bot: BotIdentity; target: PrimaryReturnTarget }> = [];
   const textCandidates: Array<{
     agent: PaseoAgent;
     agentTitle: string;
@@ -538,8 +544,8 @@ export async function scanHostInboxFallbackSnapshot(
     if (agent.archivedAt) continue;
 
     const meta = getAgentMetadata(agent);
-    const botId = extractBotId(agent);
-    const isBot = botId !== null;
+    const bot = residentBot(agent);
+    const isBot = bot !== null;
     if (isHiddenHelperAgent(agent)) continue;
 
     if (!isBot && activeWorkspaces && agent.workspaceId && !activeWorkspaces.has(agent.workspaceId)) {
@@ -555,12 +561,15 @@ export async function scanHostInboxFallbackSnapshot(
     const agentTitle = agent.title?.trim() || wsTitle || agent.id.slice(0, 8);
     const scheduleId = extractScheduleId(agent.labels);
 
-    if (botId === "primary" && !primaryReturnTarget) {
-      primaryReturnTarget = {
-        serverId: host.serverId,
-        agentId: agent.id,
-        label: agentTitle,
-      };
+    if (bot && isLiveBotChat(agent)) {
+      botChats.push({
+        bot,
+        target: {
+          serverId: host.serverId,
+          agentId: agent.id,
+          label: botDisplayName(bot, { agentTitle, workspaceTitle: wsTitle }),
+        },
+      });
     }
 
     const project = classifyBusinessProject({
@@ -568,7 +577,7 @@ export async function scanHostInboxFallbackSnapshot(
       projectName: entry.project?.projectName,
       workspaceTitle: wsTitle,
       agentTitle,
-      botId,
+      bot,
     });
 
     const pendingApprovals = (agent.pendingPermissions ?? []).filter(
@@ -919,7 +928,7 @@ export async function scanHostInboxFallbackSnapshot(
             projectName,
             workspaceTitle: resolvedWsTitle,
             agentTitle: resolvedTitle,
-            botId: extractBotId(agent),
+            bot: residentBot(agent),
             promptText: promptString,
             contentPreview: latestReply.replyText,
           });
@@ -977,7 +986,7 @@ export async function scanHostInboxFallbackSnapshot(
               projectName,
               workspaceTitle: resolvedWsTitle,
               agentTitle: resolvedTitle,
-              botId: extractBotId(agent),
+              bot: residentBot(agent),
               promptText: promptString,
               contentPreview: latestReply.replyText,
             });
@@ -1030,7 +1039,10 @@ export async function scanHostInboxFallbackSnapshot(
     generatedAtMs: nowMs,
     revision: nowMs,
     items,
-    primaryReturnTarget,
+    primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
+    primaryReturnCandidates: botChats
+      .filter(({ bot }) => bot.isPrimary)
+      .map(({ bot, target }) => ({ ...target, source: bot.source })),
   };
 }
 
@@ -1734,15 +1746,15 @@ export async function fetchHostHistoryEntries(
     agent: PaseoAgent;
     projectName: string | null;
     workspaceName: string | null;
-    botId: string | null;
+    bot: BotIdentity | null;
     scheduleName?: string;
   }> = [];
 
   for (const row of agentListResult?.entries ?? []) {
     const agent = row.agent;
     archivedByAgentId.set(agent.id, Boolean(agent.archivedAt));
-    const botId = extractBotId(agent);
-    isBotByAgentId.set(agent.id, botId !== null);
+    const bot = residentBot(agent);
+    isBotByAgentId.set(agent.id, bot !== null);
     if (isHiddenHelperAgent(agent)) continue;
     const meta = getAgentMetadata(agent);
     const record = parseHistoryRecord(meta?.[HISTORY_METADATA_KEY]);
@@ -1766,7 +1778,7 @@ export async function fetchHostHistoryEntries(
       projectName: row.project?.projectName,
       workspaceTitle: row.project?.workspaceName,
       agentTitle: fallbackTitle,
-      botId,
+      bot,
     });
 
     const resolvedTitle =
@@ -1777,7 +1789,7 @@ export async function fetchHostHistoryEntries(
       agent,
       projectName: row.project?.projectName ?? null,
       workspaceName: row.project?.workspaceName ?? null,
-      botId,
+      bot,
       scheduleName,
       entry: {
         id: record?.cardId
@@ -1803,7 +1815,7 @@ export async function fetchHostHistoryEntries(
         ...(record?.questions ? { questions: record.questions } : {}),
         ...(record?.answers ? { answers: record.answers } : {}),
         ...(record?.cardId ? { cardId: record.cardId } : {}),
-        isBot: botId !== null,
+        isBot: bot !== null,
         scheduleId,
         archived: Boolean(agent.archivedAt),
       },
@@ -1859,7 +1871,7 @@ export async function fetchHostHistoryEntries(
                   ? itemRow.workspaceName
                   : null,
               agentTitle: title,
-              botId: itemRow.botId,
+              bot: itemRow.bot,
               promptText,
               contentPreview: latestAssistant,
             });

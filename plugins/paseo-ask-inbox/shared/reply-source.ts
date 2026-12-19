@@ -1,5 +1,5 @@
+import { residentBot } from "./bot-identity";
 import {
-  extractBotId,
   extractParentAgentLink,
   type SameWorkspaceChildCandidate,
 } from "./project-classifier";
@@ -8,6 +8,8 @@ import type { InboxItem, TextQuestionInboxItem } from "./types";
 interface ReplyParent {
   readonly id: string;
   readonly workspaceId?: string | null;
+  readonly parentAgentId?: string | null;
+  readonly labels?: Readonly<Record<string, string>> | null;
   readonly metadata?: Readonly<Record<string, unknown>> | null;
 }
 
@@ -80,7 +82,7 @@ export function createReplySourceResolver(
       parent = await pending.get(key);
     }
     if (!parent) return undefined;
-    if (parent.id !== id || !extractBotId(parent)) return null;
+    if (parent.id !== id || !residentBot(parent)) return null;
     if (!remote && (!parent.workspaceId || parent.workspaceId === agent.workspaceId)) return null;
     return link;
   };

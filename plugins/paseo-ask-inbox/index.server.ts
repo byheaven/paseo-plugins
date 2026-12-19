@@ -31,7 +31,7 @@ import {
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
 import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
-import { isHiddenHelperAgent } from "./shared/project-classifier";
+import { isHiddenHelperAgent } from "./shared/bot-identity";
 import {
   askInboxSettings,
   DEFAULT_ASK_INBOX_CONFIG,
@@ -496,7 +496,7 @@ export default function contribute(server: PluginServerContext) {
         const oldestKey = pendingPermissionRequests.keys().next().value;
         if (oldestKey) pendingPermissionRequests.delete(oldestKey);
       }
-      await notifier.onPermissionRequested(agent, request);
+      await notifier.onPermissionRequested(agent, request, paseo);
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);
     },

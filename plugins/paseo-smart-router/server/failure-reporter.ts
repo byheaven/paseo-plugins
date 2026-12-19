@@ -1,6 +1,6 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import { isHiddenHelperAgent } from "../shared/agent-helpers";
+import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { formatDiskBytes, type ErrorRetrySummary } from "../shared/error-retry";
 import { LAST_ERROR_METADATA_KEY } from "../shared/route-metadata";
 import { isSameWorkspaceChild } from "./resume-lifecycle";

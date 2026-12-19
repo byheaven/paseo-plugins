@@ -6,11 +6,10 @@ import {
   isRecoverySyntheticMessageId,
 } from "../shared/recovery-contract";
 import { unacknowledgedError } from "../shared/error-occurrence";
+import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
 import {
-  extractBotId,
   extractParentAgentLink,
   extractScheduleId,
-  isHiddenHelperAgent,
   resolveSameWorkspaceChild,
 } from "../shared/project-classifier";
 import {
@@ -109,6 +108,7 @@ function parseTimestampMs(value: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+
 export function hasOpenAgentTab(labels?: Readonly<Record<string, string>> | null): boolean {
   if (!labels) return false;
   for (const [key, value] of Object.entries(labels)) {
@@ -144,9 +144,7 @@ export function isAgentIdle(agent: Pick<ScheduleCleanupAgent, "status" | "active
 export function isTopLevelScheduledAgent(agent: ScheduleCleanupAgent): string | null {
   if (agent.archivedAt || agent.background || isHiddenHelperAgent(agent)) return null;
   if (extractParentAgentLink(agent)) return null;
-  if (extractBotId(agent)) {
-    return null;
-  }
+  if (residentBot(agent)) return null;
   return extractScheduleId(agent.labels as Record<string, string> | null);
 }
 
@@ -296,6 +294,29 @@ export function classifyCompletedScheduleTurn(params: {
   return { kind: "substantive" };
 }
 
+function hasAnyBotIdentityMarker(agent: Pick<ScheduleCleanupAgent, "metadata" | "labels">): boolean {
+  const meta = agent.metadata;
+  const labels = agent.labels;
+  return Boolean(
+    meta?.["personal-assistants.bot-id"] ||
+      meta?.["bot-identity.id"] ||
+      labels?.["paseo-bots.bot"] ||
+      labels?.["bot-identity.id"],
+  );
+}
+
+// External helper labels never grant permission to ignore another session during workspace archival.
+// Only daemon-internal unparented helpers carrying no bot identity markers may be ignored.
+function isDisposableWorkspaceHelper(member: ScheduleCleanupAgent): boolean {
+  return (
+    member.internal === true &&
+    !extractParentAgentLink(member) &&
+    !hasAnyBotIdentityMarker(member) &&
+    !hasBlockingAgentState(member) &&
+    !hasOpenAgentTab(member.labels)
+  );
+}
+
 export function canArchiveWorkspaceForAgent(
   workspaceAgents: readonly ScheduleCleanupAgent[],
   targetAgentId: string,
@@ -303,15 +324,15 @@ export function canArchiveWorkspaceForAgent(
   for (const member of workspaceAgents) {
     if (member.archivedAt) continue;
     if (member.id === targetAgentId) {
-      if (hasBlockingAgentState(member) || hasOpenAgentTab(member.labels)) return false;
+      if (residentBot(member) || hasBlockingAgentState(member) || hasOpenAgentTab(member.labels)) {
+        return false;
+      }
       continue;
     }
-    if (isHiddenHelperAgent(member)) {
-      if (!isAgentIdle(member)) return false;
-      continue;
-    }
-    if (extractParentAgentLink(member)?.parentAgentId !== targetAgentId) return false;
     if (hasBlockingAgentState(member) || hasOpenAgentTab(member.labels)) return false;
+    if (extractParentAgentLink(member)?.parentAgentId === targetAgentId) continue;
+    if (isDisposableWorkspaceHelper(member)) continue;
+    return false;
   }
   return true;
 }
@@ -376,14 +397,7 @@ export function selectSupersededScheduleCandidates(params: {
     const visibleMembers: ScheduleCleanupAgent[] = [];
 
     for (const member of members) {
-      if (isHiddenHelperAgent(member)) {
-        if (!isAgentIdle(member)) {
-          eligible = false;
-          break;
-        }
-        continue;
-      }
-      if (extractBotId(member)) {
+      if (residentBot(member)) {
         eligible = false;
         break;
       }
@@ -391,6 +405,7 @@ export function selectSupersededScheduleCandidates(params: {
       const parentId = extractParentAgentLink(member)?.parentAgentId;
       const isOwnedChild = Boolean(parentId && scheduleOwnerIds.has(parentId));
       if (!isScheduleMember && !isOwnedChild) {
+        if (isDisposableWorkspaceHelper(member)) continue;
         eligible = false;
         break;
       }
@@ -398,7 +413,9 @@ export function selectSupersededScheduleCandidates(params: {
         eligible = false;
         break;
       }
-      visibleMembers.push(member);
+      if (!isHiddenHelperAgent(member)) {
+        visibleMembers.push(member);
+      }
     }
 
     if (!eligible || visibleMembers.length === 0) continue;

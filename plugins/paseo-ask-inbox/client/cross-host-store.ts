@@ -13,6 +13,7 @@ import {
   type DeviceInboxCache,
   type PendingReportReadOp,
 } from "../shared/inbox-cache";
+import { pickPrimary, type BotSource } from "../shared/bot-identity";
 import {
   shortHostLabel,
   sortInboxItems,
@@ -838,10 +839,15 @@ export function receiveHostSnapshot(
     const previous = store.slots.get(snapshot.serverId)?.snapshot?.workspaceActivityAtMs;
     if (previous) snapshot = { ...snapshot, workspaceActivityAtMs: previous };
   }
-  const previousTarget = store.slots.get(snapshot.serverId)?.snapshot?.primaryReturnTarget;
+  const previousSlotSnapshot = store.slots.get(snapshot.serverId)?.snapshot;
+  const previousTarget = previousSlotSnapshot?.primaryReturnTarget;
   const target = snapshot.primaryReturnTarget;
-  const targetChanged = previousTarget?.agentId !== target?.agentId ||
-    previousTarget?.serverId !== target?.serverId || previousTarget?.label !== target?.label;
+  const targetChanged =
+    previousTarget?.agentId !== target?.agentId ||
+    previousTarget?.serverId !== target?.serverId ||
+    previousTarget?.label !== target?.label ||
+    JSON.stringify(previousSlotSnapshot?.primaryReturnCandidates ?? []) !==
+      JSON.stringify(snapshot.primaryReturnCandidates ?? []);
   store.slots.set(snapshot.serverId, {
     serverId: snapshot.serverId,
     phase: "ready",
@@ -1017,7 +1023,10 @@ export function deriveCrossHostInboxView(params: {
   const hostStates = new Map<string, DerivedHostState>();
   const workspaceActivityByHost = new Map<string, HostWorkspaceActivity>();
   const pendingAnnotationAgentKeys = new Set<string>();
-  let livePrimaryReturnTarget: PrimaryReturnTarget | null = null;
+  const livePrimaryCandidates: Array<{
+    readonly bot: { readonly source: BotSource; readonly isPrimary: true };
+    readonly target: PrimaryReturnTarget;
+  }> = [];
   let hasReadyOnlineHost = false;
   let hasHydratedCache = false;
   let isFetching = false;
@@ -1147,9 +1156,29 @@ export function deriveCrossHostInboxView(params: {
         items.push({ ...item, hostLabel: label });
       }
       // Older device caches can name a child as the primary bot. Only route on live data.
-      const target = usable.snapshot.primaryReturnTarget;
-      if (usable.freshness === "live" && target?.serverId === host.serverId) {
-        livePrimaryReturnTarget ??= target;
+      if (usable.freshness === "live") {
+        if (usable.snapshot.primaryReturnCandidates !== undefined) {
+          for (const candidate of usable.snapshot.primaryReturnCandidates) {
+            if (candidate.serverId !== host.serverId) continue;
+            livePrimaryCandidates.push({
+              bot: { source: candidate.source, isPrimary: true },
+              target: {
+                serverId: candidate.serverId,
+                agentId: candidate.agentId,
+                label: candidate.label,
+              },
+            });
+          }
+        } else {
+          // Legacy daemons without primaryReturnCandidates only recognised Personal Assistants primaries.
+          const target = usable.snapshot.primaryReturnTarget;
+          if (target?.serverId === host.serverId) {
+            livePrimaryCandidates.push({
+              bot: { source: "personal-assistants", isPrimary: true },
+              target,
+            });
+          }
+        }
       }
     }
 
@@ -1209,6 +1238,8 @@ export function deriveCrossHostInboxView(params: {
   const canRefreshOnlineHosts =
     hostIssues.length > 0 ||
     (onlineHostLabels.length > 0 && onlineSyncingCount < onlineHostLabels.length);
+
+  const livePrimaryReturnTarget = pickPrimary(livePrimaryCandidates)?.target ?? null;
 
   return {
     items,

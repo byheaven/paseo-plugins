@@ -5,10 +5,8 @@ import {
   PENDING_CARDS_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
 } from "../shared/ask-card.ts";
-import {
-  PARENT_AGENT_ID_LABEL_KEY,
-  PARENT_SERVER_ID_LABEL_KEY,
-} from "../shared/project-classifier.ts";
+import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity.ts";
+import { PARENT_SERVER_ID_LABEL_KEY } from "../shared/project-classifier.ts";
 import { AskNotifier } from "./notifier.ts";
 
 interface MockAgentRecord {
@@ -496,4 +494,31 @@ test("turn notifications check the parent's role and workspace without silencing
   parent.metadata["personal-assistants.bot-id"] = "owner";
   await notifier.onTurnCompleted(agent, "turn", paseo);
   assert.ok(notifications.at(-1)?.key.startsWith("ask-text:"));
+});
+
+test("foreground helpers declared only through labels never send turn or permission notifications", async () => {
+  for (const helperLabels of [
+    { "bot-identity.id": "acme:1", "bot-identity.role": "helper" },
+    { "paseo-bots.helper": "auto-rename" },
+  ]) {
+    const { notifier, notifications } = createNotifierHarness("local", []);
+    const fullAgent = { id: "fg-helper", workspaceId: "wks-1", title: "Helper", labels: helperLabels, metadata: {} };
+    const hookAgent = { id: "fg-helper", workspaceId: "wks-1", title: "Helper", background: false, metadata: {} };
+    const item = { type: "assistant_message", text: "1. 选择\nA. 是（推荐）\nB. 否\n❓ 待你回复\n确认？" };
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: "local" } }) },
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: fullAgent }),
+          setMetadata: async () => {},
+          timeline: { refetch: async () => ({ agent: fullAgent, entries: [{ turnId: "t1", item }] }) },
+        }),
+      },
+    } as never;
+
+    await notifier.onTurnCompleted(hookAgent, "t1", paseo);
+    await notifier.onPermissionRequested(hookAgent, { id: "perm-1", kind: "tool", name: "read" }, paseo);
+    await notifier.onTurnFailed(hookAgent, "t1", "boom", paseo);
+    assert.deepEqual(notifications, []);
+  }
 });

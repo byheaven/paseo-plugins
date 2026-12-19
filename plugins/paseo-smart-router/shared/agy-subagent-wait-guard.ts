@@ -1,4 +1,4 @@
-import { isHiddenHelperAgent } from "./agent-helpers";
+import { isHiddenHelperAgent } from "./bot-identity";
 import { isAntigravityFamily, type ProviderRuntimeMeta } from "./provider-family";
 import { readAgySubagentWaitGuardStamp } from "./route-metadata";
 
@@ -46,6 +46,7 @@ export function appendAgySubagentWaitPromptIfStamped(
     readonly background?: boolean;
     readonly internal?: boolean;
     readonly metadata?: Readonly<Record<string, unknown>> | null;
+    readonly labels?: Readonly<Record<string, string>> | null;
     readonly capabilities?: { readonly appendSystemPrompt?: boolean } | null;
     readonly appendSystemPrompt?: readonly string[];
   },
@@ -58,6 +59,7 @@ export function appendAgySubagentWaitPromptIfStamped(
       background: request.background,
       internal: request.internal,
       metadata: request.metadata,
+      labels: request.labels,
     })
   ) {
     return null;

@@ -7,10 +7,15 @@ import {
   parseLastErrorMetadata,
 } from "../shared/ask-card";
 import {
-  classifyBusinessProject,
-  extractBotId,
-  extractScheduleId,
+  PARENT_AGENT_ID_LABEL_KEY,
   isHiddenHelperAgent,
+  residentBot,
+} from "../shared/bot-identity";
+import {
+  PARENT_SERVER_ID_LABEL_KEY,
+  classifyBusinessProject,
+  extractScheduleId,
+  findMatchingProjectRule,
 } from "../shared/project-classifier";
 import {
   ERROR_RETRY_WARN_DISK_BYTES,
@@ -23,7 +28,7 @@ import {
 import { trimHistoryPreview, type HistoryLedgerRecord } from "../shared/history";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { HISTORY_METADATA_KEY } from "../shared/types";
-import { deliverPromptToOwningBot } from "./bot-handoff";
+import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -139,8 +144,7 @@ export async function handoffErroredAgentToBot(
   if (snapshot.archivedAt || isHiddenHelperAgent(snapshot)) {
     throw new Error("此会话当前不支持交办切模");
   }
-  const botId = extractBotId(snapshot);
-  if (botId !== null) {
+  if (residentBot(snapshot)) {
     throw new Error("Bot 会话本身不支持再次交办给 Bot");
   }
   if (snapshot.activeTurn || snapshot.status === "running" || snapshot.status === "initializing") {
@@ -216,15 +220,29 @@ export async function handoffErroredAgentToBot(
   );
 
   const deliver = deps?.deliverToBot ?? deliverPromptToOwningBot;
+  const ownerRule = findMatchingProjectRule({
+    cwd: snapshot.cwd,
+    agentTitle: title,
+    rules: config.projectRules,
+  });
+  const reportToChatId = await resolveReportToChatId(paseo, snapshot);
   const handoff = await deliver({
     paseo,
+    sourceAgentId: snapshot.id,
     cwd: snapshot.cwd ?? null,
-    title,
-    parentAgentId: labels["paseo.parent-agent-id"] ?? null,
-    parentServerId: labels["paseo.parent-server-id"] ?? null,
+    parentAgentId: labels[PARENT_AGENT_ID_LABEL_KEY] ?? null,
+    parentServerId: labels[PARENT_SERVER_ID_LABEL_KEY] ?? null,
+    reportToChatId,
+    preferredBotMatch: ownerRule?.botMatch ?? null,
     prompt: lines.join("\n"),
     messageId: `ask-inbox:error-handoff:${snapshot.id}:${nowMs.toString(36)}`,
-    projectRules: config.projectRules,
+    canSend: async () => {
+      const live = (await handle.refresh().catch(() => null))?.agent;
+      if (!live || live.archivedAt || isHiddenHelperAgent(live) || residentBot(live)) return false;
+      if (live.activeTurn || live.status === "running" || live.status === "initializing") return false;
+      return true;
+    },
+    abortedMessage: "该会话状态已变化，无法交办切模",
   });
 
   const project = classifyBusinessProject({

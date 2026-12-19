@@ -28,11 +28,17 @@ import {
   extractPersistedCodexAsyncQuestions,
 } from "../shared/native-questions";
 import {
+  botDisplayName,
+  isHiddenHelperAgent,
+  isLiveBotChat,
+  pickPrimary,
+  residentBot,
+  type BotIdentity,
+} from "../shared/bot-identity";
+import {
   classifyBusinessProject,
-  extractBotId,
   extractParentAgentLink,
   extractScheduleId,
-  isHiddenHelperAgent,
   isSameWorkspaceParentMatch,
   isTruncatedPromptTitle,
   resolveScheduledDisplayTitle,
@@ -255,6 +261,7 @@ function snapshotSignature(snapshot: HostInboxSnapshot, latestPromptMs: number):
     serverId: snapshot.serverId,
     hostLabel: snapshot.hostLabel,
     primaryReturnTarget: snapshot.primaryReturnTarget,
+    primaryReturnCandidates: snapshot.primaryReturnCandidates ?? [],
     workspaceActivityAtMs: snapshot.workspaceActivityAtMs,
     pendingAnnotationAgentIds: snapshot.pendingAnnotationAgentIds,
     items: snapshot.items,
@@ -692,7 +699,7 @@ export class InboxIndexer {
 
     const items: InboxItem[] = [];
     const workspaceAgents: ListedAgent[] = [];
-    let primaryReturnTarget: PrimaryReturnTarget | null = null;
+    const botChats: Array<{ bot: BotIdentity; target: PrimaryReturnTarget }> = [];
     const textCandidates: Array<{
       agent: ListedAgent;
       agentTitle: string;
@@ -711,8 +718,8 @@ export class InboxIndexer {
       if (agent.archivedAt) continue;
 
       const meta = getAgentMetadata(agent);
-      const botId = extractBotId(agent);
-      const isBot = botId !== null;
+      const bot = residentBot(agent);
+      const isBot = bot !== null;
       if (isHiddenHelperAgent(agent)) continue;
 
       if (!isBot && activeWorkspaces && agent.workspaceId && !activeWorkspaces.has(agent.workspaceId)) {
@@ -741,12 +748,15 @@ export class InboxIndexer {
       const agentTitle = agent.title?.trim() || wsTitle || agent.id.slice(0, 8);
       const scheduleId = extractScheduleId(agent.labels);
 
-      if (botId === "primary" && !primaryReturnTarget) {
-        primaryReturnTarget = {
-          serverId: identity.serverId,
-          agentId: agent.id,
-          label: agentTitle,
-        };
+      if (bot && isLiveBotChat(agent)) {
+        botChats.push({
+          bot,
+          target: {
+            serverId: identity.serverId,
+            agentId: agent.id,
+            label: botDisplayName(bot, { agentTitle, workspaceTitle: wsTitle }),
+          },
+        });
       }
 
       const config = this.getConfig();
@@ -755,7 +765,7 @@ export class InboxIndexer {
         projectName: entry.project?.projectName,
         workspaceTitle: wsTitle,
         agentTitle,
-        botId,
+        bot,
         rules: config.projectRules,
         promptTitlePathMarkers: config.promptTitlePathMarkers,
       });
@@ -1097,7 +1107,10 @@ export class InboxIndexer {
       workspaceActivityAtMs: Object.fromEntries([...activity].sort(([a], [b]) => a.localeCompare(b))),
       ...(pendingAnnotationAgentIds.length > 0 ? { pendingAnnotationAgentIds } : {}),
       items,
-      primaryReturnTarget,
+      primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
+      primaryReturnCandidates: botChats
+        .filter(({ bot }) => bot.isPrimary)
+        .map(({ bot, target }) => ({ ...target, source: bot.source })),
     };
     const nextSignature = snapshotSignature(draft, latestPromptMs);
     const changed = !this.currentSnapshot || nextSignature !== this.currentSignature;
@@ -1317,7 +1330,7 @@ export class InboxIndexer {
           projectName,
           workspaceTitle: resolvedWsTitle,
           agentTitle: resolvedTitle,
-          botId: extractBotId(agent),
+          bot: residentBot(agent),
           promptText: promptString,
           contentPreview: latestReply.replyText,
           rules: config.projectRules,
@@ -1380,7 +1393,7 @@ export class InboxIndexer {
             projectName,
             workspaceTitle: resolvedWsTitle,
             agentTitle: resolvedTitle,
-            botId: extractBotId(agent),
+            bot: residentBot(agent),
             promptText: promptString,
             contentPreview: latestReply.replyText,
             rules: config.projectRules,

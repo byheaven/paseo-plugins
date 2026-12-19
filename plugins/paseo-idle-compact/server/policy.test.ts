@@ -114,51 +114,34 @@ function makeTracked(overrides: Partial<TrackedSession> = {}): TrackedSession {
   };
 }
 
-test("classifies Bot chats separately from normal tasks, scheduled tasks, and Bot internal helpers", () => {
-  assert.equal(
-    classifySession({
-      cwd: "/Users/demo/.paseo/plugin-data/personal-assistants/bots/primary/workspace",
-      metadata: { "personal-assistants.bot-id": "primary" },
-      labels: {},
-      background: false,
-    }),
-    "bot",
-  );
-  assert.equal(
-    classifySession({
-      cwd: "/Users/demo/.paseo/plugin-data/personal-assistants/bots/00000000-0000-4000-8000-000000000001/workspace",
-      metadata: {},
-      labels: {},
-      background: false,
-    }),
-    "bot",
-  );
-  assert.equal(
-    classifySession({
-      cwd: "/Users/demo/notes",
-      metadata: {},
-      labels: { "paseo.parent-agent-id": "00000000-0000-4000-8000-000000000002" },
-      background: false,
-    }),
-    "task",
-  );
-  assert.equal(
-    classifySession({
-      cwd: "/Users/demo/notes",
-      metadata: {},
-      labels: { "paseo.schedule-id": "sched-weekly-demo" },
-      background: false,
-    }),
-    "scheduled",
-  );
-  assert.equal(
-    classifySession({
-      cwd: "/Users/demo/.paseo/plugin-data/personal-assistants/bots/primary/workspace",
-      metadata: { "personal-assistants.memory-extractor": "primary" },
-      background: true,
-    }),
-    "task",
-  );
+test("classifies each bot source's own chats separately from tasks, routines and helpers", () => {
+  const botFolder = "/plugin-data/personal-assistants/bots/primary/workspace";
+  const cases: Array<[SessionKind, Parameters<typeof classifySession>[0] & { cwd?: string }]> = [
+    ["bot", { cwd: botFolder, metadata: { "personal-assistants.bot-id": "primary" }, labels: {}, background: false }],
+    ["bot", { labels: { "paseo-bots.bot": "bot" } }],
+    ["bot", { metadata: { "bot-identity.id": "acme:42" } }],
+    ["task", { cwd: botFolder, metadata: {}, labels: {} }],
+    ["task", { labels: { "paseo.parent-agent-id": "parent", "paseo-bots.bot": "bot" } }],
+    ["task", { parentAgentId: "parent", metadata: { "personal-assistants.bot-id": "primary" } }],
+    ["task", { metadata: { "personal-assistants.memory-extractor": "primary" }, background: true }],
+    ["task", { metadata: { "personal-assistants.event-run": "run" }, background: true }],
+    ["task", { metadata: { "personal-assistants.delegated-bot-id": "primary" } }],
+    ["task", { metadata: { "personal-assistants.delegation-task-id": "task" } }],
+    ["task", { metadata: { "personal-assistants.bot-id": "primary", "personal-assistants.unverified-hub-launch": true } }],
+    ["task", { labels: { "paseo-bots.helper": "auto-rename" } }],
+    ["task", { labels: { "paseo-bots.bot": "bot", "paseo-bots.asked-by": "other" } }],
+    ["task", { metadata: { "bot-identity.id": "acme:42", "bot-identity.role": "helper" } }],
+    ["task", { metadata: { "bot-identity.id": "acme:42", "bot-identity.role": null, "bot-identity.primary": true } }],
+    ["task", { metadata: { "personal-assistants.bot-id": "primary", "personal-assistants.delegation-task-id": 123 } }],
+    ["task", { metadata: { "bot-identity.id": "acme:42" }, internal: true, background: false }],
+    ["scheduled", { labels: { "paseo.schedule-id": "sched-weekly-demo" } }],
+    ["scheduled", { metadata: { "personal-assistants.bot-id": "primary", "personal-assistants.event-run": {} } }],
+    ["scheduled", { labels: { "paseo-bots.bot": "bot", "paseo-bots.routine": "daily" } }],
+    ["scheduled", { metadata: { "bot-identity.id": "acme:42", "bot-identity.role": "routine" } }],
+  ];
+  for (const [kind, session] of cases) {
+    assert.equal(classifySession(session), kind, JSON.stringify(session));
+  }
 });
 
 test("resolves default auto-compaction by session kind and round-trips metadata overrides", () => {

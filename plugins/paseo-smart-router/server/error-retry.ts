@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import { extractBotId } from "../shared/agent-helpers";
+import { residentBot } from "../shared/bot-identity";
 import { evaluateUsageReadiness, readAgentAutoResumeState } from "../shared/auto-resume";
 import { isReportObservedAtStale } from "../shared/routing-engine";
 import {
@@ -223,7 +223,7 @@ async function isEligibleForErrorRetry(
   sweeping = false,
 ): Promise<boolean> {
   if (isEnded(agent)) return false;
-  const isBot = extractBotId(agent) !== null;
+  const isBot = residentBot(agent) !== null;
   let workspaceBackground = false;
   if ((!isBot || sweeping) && agent.workspaceId) {
     const workspace = await paseo.workspaces
