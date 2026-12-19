@@ -142,6 +142,7 @@ interface Board {
   ready: boolean;
   placed: Placed | null;
   selfVersion: string | null;
+  forceReload: boolean;
   writing: Promise<void>;
   editing: boolean;
   tweakCounts: Record<string, number> | null;
@@ -154,10 +155,10 @@ interface Board {
 type SideTab = "comments" | "tweaks" | "properties";
 
 type UndoEntry =
-  | { kind: "element"; boardId: string; dcId: string; before: MoveStyle; after: MoveStyle }
-  | { kind: "text"; boardId: string; target: TextTarget; before: string; after: string }
-  | { kind: "artboard"; boardId: string; before: { x: number; y: number } | null; after: { x: number; y: number } | null }
-  | { kind: "inserted-image"; boardId: string; dcId: string };
+  | { kind: "element"; slug: string; boardId: string; dcId: string; before: MoveStyle; after: MoveStyle }
+  | { kind: "text"; slug: string; boardId: string; target: TextTarget; before: string; after: string }
+  | { kind: "artboard"; slug: string; boardId: string; before: { x: number; y: number } | null; after: { x: number; y: number } | null }
+  | { kind: "inserted-image"; slug: string; boardId: string; dcId: string };
 
 type Popover =
   | { kind: "new"; boardId: string; picked: Picked; viewport: { x: number; y: number; width: number; height: number } }
@@ -356,7 +357,16 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   let mode: CanvasMode = "move";
   const undoStack: UndoEntry[] = [];
   const redoStack: UndoEntry[] = [];
-  const pendingMoves = new Map<string, { board: Board; dcId: string; before: MoveStyle; after: MoveStyle; timer: ReturnType<typeof setTimeout> }>();
+  const pendingMoves = new Map<
+    string,
+    { slug: string; originEpoch: number; board: Board; dcId: string; before: MoveStyle; after: MoveStyle; timer: ReturnType<typeof setTimeout> }
+  >();
+  const writesBySlug = new Map<string, Promise<void>>();
+  const writeGenBySlug = new Map<string, number>();
+  const slugGeneration = new Map<string, number>();
+  const deletingSlugs = new Set<string>();
+  let selectionEpoch = 0;
+  let loadEpoch = 0;
   let unmovableToastAt = 0;
   let guides = false;
   let showResolved = false;
@@ -365,9 +375,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   let selection: { boardId: string; node: Selection } | null = null;
   const folded = new Set<string>();
   let tweakValues: TweakValues = {};
-  let tweakSave: ReturnType<typeof setTimeout> | null = null;
-  let tweakSaving: Promise<void> = Promise.resolve();
-  let tweaksInFlight = 0;
+  let pendingTweakSave: { slug: string; values: TweakValues; timer: ReturnType<typeof setTimeout> } | null = null;
+  const tweakSavingBySlug = new Map<string, Promise<void>>();
+  const tweaksInFlightBySlug = new Map<string, number>();
   let tweaksRendered = "";
   let tweakShown: string | null = null;
   let tweakDragging = false;
@@ -446,6 +456,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   function toast(message: string): void {
+    if (destroyed) return;
     root.querySelector(".dc-toast")?.remove();
     const node = el("div", "dc-toast", message);
     root.append(node);
@@ -632,35 +643,47 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   async function pickAndUploadImage(): Promise<void> {
-    if (isReadOnly() || !api.uploadAsset) return;
+    const currentSlug = slug;
+    if (!currentSlug || deletingSlugs.has(currentSlug) || isReadOnly() || !api.uploadAsset) return;
+    const originEpoch = selectionEpoch;
     const board = targetBoardForPasteOrPick();
     if (!board) return;
+    const selectedImg =
+      selection && selection.boardId === board.view.id && selection.node.tag.toLowerCase() === "img"
+        ? selection.node.id
+        : undefined;
     const file = await (api.pickImage ? api.pickImage() : pickImage());
-    if (!file) return;
-    await uploadImageToBoard(board, file);
+    if (!file || destroyed || slug !== currentSlug || selectionEpoch !== originEpoch || deletingSlugs.has(currentSlug)) return;
+    await uploadImageToBoard(board, file, undefined, { targetSlug: currentSlug, originEpoch, selectedImg });
   }
 
   async function uploadImageToBoard(
     board: Board,
     file: File,
     position?: { x: number; y: number },
+    captured?: { targetSlug: string; originEpoch: number; selectedImg?: string },
   ): Promise<void> {
-    if (isReadOnly() || !slug || !api.uploadAsset) return;
+    const currentSlug = captured?.targetSlug ?? slug;
+    if (!currentSlug || deletingSlugs.has(currentSlug) || isReadOnly() || !api.uploadAsset) return;
+    const originEpoch = captured?.originEpoch ?? selectionEpoch;
     const mimeType = inferImageMime(file);
     if (!mimeType) {
       toast(t("imageOnly"));
       return;
     }
-    const selectedImg =
-      selection && selection.boardId === board.view.id && selection.node.tag.toLowerCase() === "img"
+    const selectedImg = captured
+      ? captured.selectedImg
+      : selection && selection.boardId === board.view.id && selection.node.tag.toLowerCase() === "img"
         ? selection.node.id
         : undefined;
     const modeKind = selectedImg ? "replace" : "insert";
-    const currentSlug = slug;
+    const writeGen = slugGeneration.get(currentSlug) ?? 0;
 
+    let shouldReload = false;
     const task = async () => {
       try {
         const base64 = await fileToBase64(file);
+        if (deletingSlugs.has(currentSlug) || (slugGeneration.get(currentSlug) ?? 0) !== writeGen) return;
         const result = await api.uploadAsset!(currentSlug, {
           fileName: file.name || "pasted-image.png",
           mimeType,
@@ -674,25 +697,31 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         if (result.source) {
           board.view = { ...board.view, source: result.source };
         }
+        board.forceReload = true;
         if (modeKind === "insert" && result.dcId) {
-          undoStack.push({ kind: "inserted-image", boardId: board.view.id, dcId: result.dcId });
-          redoStack.length = 0;
+          if (!destroyed && slug === currentSlug && selectionEpoch === originEpoch) {
+            undoStack.push({ kind: "inserted-image", slug: currentSlug, boardId: board.view.id, dcId: result.dcId });
+            redoStack.length = 0;
+          }
           toast(t("imageInserted", { path: result.assetPath }));
         } else if (modeKind === "replace" && selectedImg) {
           toast(t("imageReplaced", { id: selectedImg, path: result.assetPath }));
         } else {
           toast(t("imageUploaded", { path: result.assetPath }));
         }
-        await loadDesign();
+        shouldReload = true;
       } catch (error) {
         const msg = describe(error);
         toast(/changed on disk/.test(msg) ? t("moveConflict", { file: board.view.file }) : t("imageUploadFailed", { error: msg }));
-        void loadDesign();
+        shouldReload = true;
       }
     };
-    const next = board.writing.then(task, task);
+    const next = trackWrite(currentSlug, board.writing.then(task, task));
     board.writing = next;
     await next;
+    if (shouldReload && !destroyed && slug === currentSlug && selectionEpoch === originEpoch) {
+      await loadDesign();
+    }
   }
 
   function showBoardDropHighlight(board: Board, active: boolean): void {
@@ -822,6 +851,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       ready: false,
       placed: null,
       selfVersion: null,
+      forceReload: false,
       writing: Promise.resolve(),
       editing: false,
       tweakCounts: null,
@@ -852,13 +882,16 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         continue;
       }
       const ours = existing.selfVersion !== null && artboard.version === existing.selfVersion;
-      const reload = !ours && (existing.view.version !== artboard.version || existing.view.html !== artboard.html);
+      const reload = existing.forceReload || (!ours && (existing.view.version !== artboard.version || existing.view.html !== artboard.html));
       const resized = existing.view.width !== artboard.width || existing.view.height !== artboard.height;
       existing.view = artboard;
       boardLabel(existing);
       if (existing.frame) existing.frame.style.width = `${artboard.width}px`;
       if (artboard.height) existing.height = artboard.height;
-      if (reload) loadFrame(existing);
+      if (reload) {
+        existing.forceReload = false;
+        loadFrame(existing);
+      }
       if (resized || reload) queueLayout();
     }
     queueLayout();
@@ -1400,107 +1433,258 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   // ---- Moving & Editing --------------------------------------------------------------------
 
+  function bumpSlugGeneration(targetSlug: string): void {
+    slugGeneration.set(targetSlug, (slugGeneration.get(targetSlug) ?? 0) + 1);
+  }
+
+  function trackWrite<T>(targetSlug: string, promise: Promise<T>): Promise<T> {
+    writeGenBySlug.set(targetSlug, (writeGenBySlug.get(targetSlug) ?? 0) + 1);
+    const prev = writesBySlug.get(targetSlug) ?? Promise.resolve();
+    const settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    const tail = prev.then(() => settled);
+    writesBySlug.set(targetSlug, tail);
+    void tail.finally(() => {
+      if (writesBySlug.get(targetSlug) === tail) writesBySlug.delete(targetSlug);
+    });
+    return promise;
+  }
+
   function writePage(
+    targetSlug: string,
     board: Board,
     write: (expected: string) => Promise<{ source: string; version: string }>,
     revert: () => void,
     errors: { conflict: string; failed: string },
+    originEpoch = selectionEpoch,
   ): Promise<boolean> {
+    const writeGen = slugGeneration.get(targetSlug) ?? 0;
     const run = async (): Promise<boolean> => {
-      if (!slug || isReadOnly()) return false;
+      if (
+        !targetSlug ||
+        deletingSlugs.has(targetSlug) ||
+        (slugGeneration.get(targetSlug) ?? 0) !== writeGen ||
+        options.readOnly ||
+        list?.readOnly ||
+        (slug === targetSlug && design?.readOnly)
+      ) {
+        return false;
+      }
       try {
         const result = await write(board.view.source);
         board.view = { ...board.view, source: result.source };
         board.selfVersion = result.version;
         return true;
       } catch (error) {
-        revert();
+        if (slug === targetSlug && selectionEpoch === originEpoch) revert();
         const message = describe(error);
         toast(/changed on disk/.test(message) ? t(errors.conflict, { file: board.view.file }) : t(errors.failed, { error: message }));
-        void loadDesign();
+        if (slug === targetSlug && selectionEpoch === originEpoch) void loadDesign();
         return false;
       }
     };
     const next = board.writing.then(run, run);
     board.writing = next.then(() => undefined);
-    return next;
+    return trackWrite(targetSlug, next);
   }
 
-  function writeElement(board: Board, dcId: string, stylePatch: MoveStyle, revert: MoveStyle): Promise<boolean> {
+  function writeElement(
+    targetSlug: string,
+    board: Board,
+    dcId: string,
+    stylePatch: MoveStyle,
+    revert: MoveStyle,
+    originEpoch = selectionEpoch,
+  ): Promise<boolean> {
     return writePage(
+      targetSlug,
       board,
-      (expected) => api.moveElement(slug!, board.view.id, dcId, stylePatch, expected),
+      (expected) => api.moveElement(targetSlug, board.view.id, dcId, stylePatch, expected),
       () => post(board, { type: "set-style", dcId, style: revert }),
       { conflict: "moveConflict", failed: "moveFailed" },
+      originEpoch,
     );
   }
 
-  function writeText(board: Board, target: TextTarget, from: string, to: string): Promise<boolean> {
+  function writeText(
+    targetSlug: string,
+    board: Board,
+    target: TextTarget,
+    from: string,
+    to: string,
+    originEpoch = selectionEpoch,
+  ): Promise<boolean> {
     return writePage(
+      targetSlug,
       board,
-      (expected) => api.editText(slug!, board.view.id, target, from, to, expected),
+      (expected) => api.editText(targetSlug, board.view.id, target, from, to, expected),
       () => post(board, { type: "set-text", target, text: from }),
       { conflict: "textConflict", failed: "textFailed" },
+      originEpoch,
     );
   }
 
   async function textEdited(board: Board, target: TextTarget, before: string, after: string): Promise<void> {
-    if (isReadOnly()) return;
-    if (await writeText(board, target, before, after)) {
-      undoStack.push({ kind: "text", boardId: board.view.id, target, before, after });
-      redoStack.length = 0;
+    const targetSlug = slug;
+    if (!targetSlug || deletingSlugs.has(targetSlug) || isReadOnly()) return;
+    const originEpoch = selectionEpoch;
+    if (await writeText(targetSlug, board, target, before, after, originEpoch)) {
+      if (!destroyed && slug === targetSlug && selectionEpoch === originEpoch) {
+        undoStack.push({ kind: "text", slug: targetSlug, boardId: board.view.id, target, before, after });
+        redoStack.length = 0;
+      }
     }
   }
 
   function queueMove(board: Board, dcId: string, before: MoveStyle, after: MoveStyle): void {
-    if (isReadOnly()) return;
-    const key = `${board.view.id}\u0000${dcId}`;
+    const targetSlug = slug;
+    if (!targetSlug || deletingSlugs.has(targetSlug) || isReadOnly()) return;
+    const originEpoch = selectionEpoch;
+    const key = `${targetSlug}\u0000${board.view.id}\u0000${dcId}`;
     const existing = pendingMoves.get(key);
     if (existing) clearTimeout(existing.timer);
-    const entry = { board, dcId, before: existing?.before ?? before, after, timer: setTimeout(() => void flush(key), 250) };
+    const entry = {
+      slug: targetSlug,
+      originEpoch: existing?.originEpoch ?? originEpoch,
+      board,
+      dcId,
+      before: existing?.before ?? before,
+      after,
+      timer: setTimeout(() => void flush(key), 250),
+    };
     pendingMoves.set(key, entry);
   }
 
   async function flush(key: string): Promise<void> {
     const entry = pendingMoves.get(key);
     if (!entry) return;
+    clearTimeout(entry.timer);
     pendingMoves.delete(key);
-    if (await writeElement(entry.board, entry.dcId, entry.after, entry.before)) {
-      undoStack.push({ kind: "element", boardId: entry.board.view.id, dcId: entry.dcId, before: entry.before, after: entry.after });
-      redoStack.length = 0;
+    if (await writeElement(entry.slug, entry.board, entry.dcId, entry.after, entry.before, entry.originEpoch)) {
+      if (!destroyed && slug === entry.slug && selectionEpoch === entry.originEpoch) {
+        undoStack.push({
+          kind: "element",
+          slug: entry.slug,
+          boardId: entry.board.view.id,
+          dcId: entry.dcId,
+          before: entry.before,
+          after: entry.after,
+        });
+        redoStack.length = 0;
+      }
     }
   }
 
-  async function applyEntry(entry: UndoEntry, sideKind: "before" | "after"): Promise<boolean> {
+  function flushPendingEditsFor(targetSlug: string): void {
+    for (const [key, entry] of [...pendingMoves.entries()]) {
+      if (entry.slug === targetSlug) void flush(key);
+    }
+    void flushPendingTweakSave(targetSlug);
+  }
+
+  interface SuspendedEdits {
+    slug: string;
+    moves: Array<{ key: string; originEpoch: number; board: Board; dcId: string; before: MoveStyle; after: MoveStyle }>;
+    tweak: { slug: string; values: TweakValues } | null;
+  }
+
+  function suspendPendingEditsFor(targetSlug: string): SuspendedEdits {
+    const moves: SuspendedEdits["moves"] = [];
+    for (const [key, entry] of [...pendingMoves.entries()]) {
+      if (entry.slug !== targetSlug) continue;
+      clearTimeout(entry.timer);
+      pendingMoves.delete(key);
+      moves.push({
+        key,
+        originEpoch: entry.originEpoch,
+        board: entry.board,
+        dcId: entry.dcId,
+        before: entry.before,
+        after: entry.after,
+      });
+    }
+    const tweak = cancelPendingTweakSave(targetSlug);
+    return { slug: targetSlug, moves, tweak };
+  }
+
+  function restorePendingEdits(suspended: SuspendedEdits): void {
+    for (const item of suspended.moves) {
+      if (pendingMoves.has(item.key)) continue;
+      if (slug === suspended.slug && !destroyed) {
+        pendingMoves.set(item.key, {
+          slug: suspended.slug,
+          originEpoch: item.originEpoch,
+          board: item.board,
+          dcId: item.dcId,
+          before: item.before,
+          after: item.after,
+          timer: setTimeout(() => void flush(item.key), 250),
+        });
+      } else {
+        void writeElement(suspended.slug, item.board, item.dcId, item.after, item.before, item.originEpoch);
+      }
+    }
+    if (suspended.tweak) {
+      if (slug === suspended.slug && !destroyed && !pendingTweakSave) {
+        const targetSlug = suspended.tweak.slug;
+        pendingTweakSave = {
+          slug: targetSlug,
+          values: suspended.tweak.values,
+          timer: setTimeout(() => {
+            void flushPendingTweakSave(targetSlug);
+          }, 400),
+        };
+      } else {
+        void persistTweaks(suspended.tweak.slug, suspended.tweak.values);
+      }
+    }
+  }
+
+  function discardPendingEditsFor(targetSlug: string): void {
+    void suspendPendingEditsFor(targetSlug);
+  }
+
+  async function applyEntry(entry: UndoEntry, sideKind: "before" | "after", originEpoch: number): Promise<boolean> {
+    if (entry.slug !== slug || selectionEpoch !== originEpoch || deletingSlugs.has(entry.slug) || isReadOnly()) return false;
+    const targetSlug = entry.slug;
     const board = boards.get(entry.boardId);
-    if (!board || !slug || isReadOnly()) return false;
+    if (!board) return false;
     if (entry.kind === "element") {
       const stylePatch = entry[sideKind];
       post(board, { type: "set-style", dcId: entry.dcId, style: stylePatch as Record<string, string> });
-      return writeElement(board, entry.dcId, stylePatch, sideKind === "before" ? entry.after : entry.before);
+      return writeElement(targetSlug, board, entry.dcId, stylePatch, sideKind === "before" ? entry.after : entry.before, originEpoch);
     }
     if (entry.kind === "text") {
       const [from, to] = sideKind === "before" ? [entry.after, entry.before] : [entry.before, entry.after];
       post(board, { type: "set-text", target: entry.target, text: to });
-      return writeText(board, entry.target, from, to);
+      return writeText(targetSlug, board, entry.target, from, to, originEpoch);
     }
     if (entry.kind === "inserted-image") {
       if (sideKind === "before" && api.removeInsertedImage) {
         const ok = await writePage(
+          targetSlug,
           board,
-          (expected) => api.removeInsertedImage!(slug!, board.view.id, entry.dcId, expected),
+          (expected) => api.removeInsertedImage!(targetSlug, board.view.id, entry.dcId, expected),
           () => {},
           { conflict: "moveConflict", failed: "moveFailed" },
+          originEpoch,
         );
-        if (ok) void loadDesign();
+        if (ok && !destroyed && slug === targetSlug && selectionEpoch === originEpoch) {
+          board.forceReload = true;
+          void loadDesign();
+        }
         return ok;
       }
       return false;
     }
     const position = entry[sideKind];
+    const writeGen = slugGeneration.get(targetSlug) ?? 0;
     try {
-      await api.moveArtboard(slug, entry.boardId, position);
-      setBoardPosition(board, position);
+      if (deletingSlugs.has(targetSlug) || (slugGeneration.get(targetSlug) ?? 0) !== writeGen) return false;
+      await trackWrite(targetSlug, api.moveArtboard(targetSlug, entry.boardId, position));
+      if (!destroyed && slug === targetSlug && selectionEpoch === originEpoch) setBoardPosition(board, position);
       return true;
     } catch (error) {
       toast(t("moveFailed", { error: describe(error) }));
@@ -1509,19 +1693,25 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   async function undo(): Promise<void> {
-    if (isReadOnly()) return;
+    if (!slug || deletingSlugs.has(slug) || isReadOnly()) return;
+    const originEpoch = selectionEpoch;
     const entry = undoStack.pop();
     if (!entry) return;
-    if (await applyEntry(entry, "before")) {
-      if (entry.kind !== "inserted-image") redoStack.push(entry);
+    if (await applyEntry(entry, "before", originEpoch)) {
+      if (entry.kind !== "inserted-image" && !destroyed && slug === entry.slug && selectionEpoch === originEpoch) {
+        redoStack.push(entry);
+      }
     }
   }
 
   async function redo(): Promise<void> {
-    if (isReadOnly()) return;
+    if (!slug || deletingSlugs.has(slug) || isReadOnly()) return;
+    const originEpoch = selectionEpoch;
     const entry = redoStack.pop();
     if (!entry) return;
-    if (await applyEntry(entry, "after")) undoStack.push(entry);
+    if (await applyEntry(entry, "after", originEpoch)) {
+      if (!destroyed && slug === entry.slug && selectionEpoch === originEpoch) undoStack.push(entry);
+    }
   }
 
   function setBoardPosition(board: Board, position: { x: number; y: number } | null): void {
@@ -1533,7 +1723,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   function startBoardDrag(board: Board, event: PointerEvent): void {
     if (event.button !== 0) return;
     event.stopPropagation();
-    if (mode !== "move" || !board.placed || isReadOnly()) {
+    const dragSlug = slug;
+    const originEpoch = selectionEpoch;
+    if (mode !== "move" || !board.placed || !dragSlug || deletingSlugs.has(dragSlug) || isReadOnly()) {
       if (mode !== "hand") focusBoard(board.view.id);
       return;
     }
@@ -1564,19 +1756,24 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         focusBoard(board.view.id);
         return;
       }
-      if (!board.placed || !slug) return;
+      if (!board.placed || slug !== dragSlug || selectionEpoch !== originEpoch || deletingSlugs.has(dragSlug)) return;
       const after = { x: board.placed.x, y: board.placed.y };
       userMoved = true;
       setBoardPosition(board, after);
-      api.moveArtboard(slug, board.view.id, after).then(
-        () => {
-          undoStack.push({ kind: "artboard", boardId: board.view.id, before, after });
-          redoStack.length = 0;
-        },
-        (error) => {
-          setBoardPosition(board, before);
-          toast(t("moveFailed", { error: describe(error) }));
-        },
+      void trackWrite(
+        dragSlug,
+        api.moveArtboard(dragSlug, board.view.id, after).then(
+          () => {
+            if (!destroyed && slug === dragSlug && selectionEpoch === originEpoch) {
+              undoStack.push({ kind: "artboard", slug: dragSlug, boardId: board.view.id, before, after });
+              redoStack.length = 0;
+            }
+          },
+          (error) => {
+            if (!destroyed && slug === dragSlug && selectionEpoch === originEpoch) setBoardPosition(board, before);
+            toast(t("moveFailed", { error: describe(error) }));
+          },
+        ),
       );
     };
     board.label.addEventListener("pointermove", move);
@@ -1618,10 +1815,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       valueLabel.textContent = tweak.type === "toggle" ? "" : formatValue(tweak, value);
       row.classList.toggle("dc-changed", value !== tweak.default);
     };
+    const rowSlug = slug;
+    const rowEpoch = selectionEpoch;
     const value = effectiveValue(tweak, tweakValues);
     show(value);
     const change = (next: TweakValue) => {
-      if (ro) return null;
+      if (ro || !rowSlug || slug !== rowSlug || selectionEpoch !== rowEpoch) return null;
       const checked = setTweak(tweak, next);
       if (checked !== null) show(checked);
       return checked;
@@ -1800,34 +1999,58 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     refreshBadges();
   }
 
+  function cancelPendingTweakSave(targetSlug?: string): { slug: string; values: TweakValues } | null {
+    if (!pendingTweakSave) return null;
+    if (targetSlug !== undefined && pendingTweakSave.slug !== targetSlug) return null;
+    const saved = pendingTweakSave;
+    clearTimeout(saved.timer);
+    pendingTweakSave = null;
+    return { slug: saved.slug, values: saved.values };
+  }
+
+  function flushPendingTweakSave(targetSlug?: string): Promise<boolean> {
+    const pending = cancelPendingTweakSave(targetSlug);
+    if (!pending) return Promise.resolve(false);
+    return persistTweaks(pending.slug, pending.values);
+  }
+
   function setTweak(tweak: Tweak, value: TweakValue): TweakValue | null {
+    const targetSlug = slug;
+    if (!targetSlug || !design || design.slug !== targetSlug || deletingSlugs.has(targetSlug) || isReadOnly()) return null;
+    if (!declaredTweaks().some((candidate) => candidate.id === tweak.id)) return null;
     const checked = checkValue(tweak, value);
     if (checked === null) return null;
     tweakValues = { ...tweakValues, [tweak.id]: checked };
     tweaksRendered = JSON.stringify([declaredTweaks(), tweakValues, isReadOnly(), design?.artboards.map((artboard) => artboard.version)]);
     sendTweaks();
     renderTweakButtons();
-    if (tweakSave) clearTimeout(tweakSave);
-    tweakSave = setTimeout(() => {
-      tweakSave = null;
-      void persistTweaks();
-    }, 400);
+    const snapshot = prune(declaredTweaks(), tweakValues);
+    if (pendingTweakSave && pendingTweakSave.slug !== targetSlug) {
+      void flushPendingTweakSave(pendingTweakSave.slug);
+    } else {
+      cancelPendingTweakSave(targetSlug);
+    }
+    pendingTweakSave = {
+      slug: targetSlug,
+      values: snapshot,
+      timer: setTimeout(() => {
+        void flushPendingTweakSave(targetSlug);
+      }, 400),
+    };
     return checked;
   }
 
-  function persistTweaks(): Promise<boolean> {
-    if (tweakSave) {
-      clearTimeout(tweakSave);
-      tweakSave = null;
+  function persistTweaks(targetSlug: string, values: TweakValues): Promise<boolean> {
+    if (!targetSlug || deletingSlugs.has(targetSlug) || options.readOnly || list?.readOnly || (slug === targetSlug && design?.readOnly)) {
+      return Promise.resolve(false);
     }
-    const wanted = slug;
-    if (!wanted || isReadOnly()) return Promise.resolve(false);
-    const values = prune(declaredTweaks(), tweakValues);
-    tweaksInFlight++;
+    const writeGen = slugGeneration.get(targetSlug) ?? 0;
+    tweaksInFlightBySlug.set(targetSlug, (tweaksInFlightBySlug.get(targetSlug) ?? 0) + 1);
     const run = async (): Promise<boolean> => {
       try {
-        const result = await api.saveTweaks(wanted, values);
-        if (slug === wanted) {
+        if (deletingSlugs.has(targetSlug) || (slugGeneration.get(targetSlug) ?? 0) !== writeGen) return false;
+        const result = await api.saveTweaks(targetSlug, values);
+        if (slug === targetSlug) {
           for (const [id, version] of Object.entries(result.versions)) {
             const board = boards.get(id);
             if (board) board.selfVersion = version;
@@ -1838,20 +2061,30 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         toast(t("tweaksSaveFailed", { error: describe(error) }));
         return false;
       } finally {
-        tweaksInFlight--;
+        const remaining = (tweaksInFlightBySlug.get(targetSlug) ?? 1) - 1;
+        if (remaining <= 0) tweaksInFlightBySlug.delete(targetSlug);
+        else tweaksInFlightBySlug.set(targetSlug, remaining);
       }
     };
-    const next = tweakSaving.then(run, run);
-    tweakSaving = next.then(() => undefined);
-    return next;
+    const prev = tweakSavingBySlug.get(targetSlug) ?? Promise.resolve();
+    const next = prev.then(run, run);
+    const tail = next.then(() => undefined);
+    tweakSavingBySlug.set(targetSlug, tail);
+    void tail.finally(() => {
+      if (tweakSavingBySlug.get(targetSlug) === tail) tweakSavingBySlug.delete(targetSlug);
+    });
+    return trackWrite(targetSlug, next);
   }
 
   async function resetTweaks(): Promise<void> {
-    if (isReadOnly()) return;
+    const targetSlug = slug;
+    if (!targetSlug || !design || design.slug !== targetSlug || deletingSlugs.has(targetSlug) || isReadOnly()) return;
+    const snapshot = prune(declaredTweaks(), {});
+    cancelPendingTweakSave(targetSlug);
     tweakValues = {};
     sendTweaks();
     renderTweaks(true);
-    await persistTweaks();
+    await persistTweaks(targetSlug, snapshot);
   }
 
   async function applyTweaks(): Promise<void> {
@@ -1860,11 +2093,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const frozenManifest = design?.manifest ?? null;
     const frozenValues = { ...tweakValues };
     const frozenStoragePath = design?.storagePath ?? list?.storagePath;
-    if (isReadOnly() || !frozenSlug || !frozenManifest || !resolution.agent) return;
+    if (isReadOnly() || !frozenSlug || deletingSlugs.has(frozenSlug) || !frozenManifest || !resolution.agent) return;
     const frozenTarget = resolution.agent;
     applyButton.disabled = true;
     try {
-      await persistTweaks();
+      cancelPendingTweakSave(frozenSlug);
+      await persistTweaks(frozenSlug, prune(frozenManifest.tweaks ?? [], frozenValues));
       const prompt = applyTweaksPrompt(frozenSlug, frozenManifest, frozenValues, frozenStoragePath);
       const messageId = buildStableMessageId("tweaks-apply", frozenSlug, [
         frozenTarget.id,
@@ -2212,14 +2446,22 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   async function deleteFromMenu(summary: DesignSummary, confirm: HTMLButtonElement): Promise<void> {
     if (confirm.disabled) return;
     confirm.disabled = true;
+    deletingSlugs.add(summary.slug);
+    const suspended = suspendPendingEditsFor(summary.slug);
     try {
+      const inFlight = writesBySlug.get(summary.slug);
+      if (inFlight) await inFlight;
       const where = await api.deleteDesign(summary.slug);
+      bumpSlugGeneration(summary.slug);
+      deletingSlugs.delete(summary.slug);
       menuAsking = null;
       toast(t("designDeleted", { title: titleOf(summary), path: where }));
-      if (slug === summary.slug) await selectDesign(null);
+      if (slug === summary.slug) await selectDesign(null, { flush: false });
       await loadList();
       renderMenu();
     } catch (error) {
+      deletingSlugs.delete(summary.slug);
+      restorePendingEdits(suspended);
       confirm.disabled = false;
       fail(error);
     }
@@ -2322,12 +2564,19 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     modal = null;
   }
 
-  async function selectDesign(next: string | null): Promise<void> {
+  async function selectDesign(next: string | null, opts?: { flush?: boolean }): Promise<void> {
     if (next === slug && design) return;
+    const previousSlug = slug;
+    if (previousSlug && opts?.flush !== false) flushPendingEditsFor(previousSlug);
+    selectionEpoch++;
+    loadEpoch++;
+    undoStack.length = 0;
+    redoStack.length = 0;
     slug = next;
     options.onSlugChange(next);
     design = null;
     comments = [];
+    selection = null;
     tweakValues = {};
     sentVars.clear();
     tweaksRendered = "";
@@ -2337,6 +2586,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     userMoved = false;
     renderPicker();
     renderSide();
+    renderTweaks(true);
+    renderTree();
+    renderProps();
     if (!next) return;
     await loadDesign();
   }
@@ -2344,12 +2596,27 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   async function loadDesign(): Promise<void> {
     if (!slug) return;
     const wanted = slug;
+    const mySelectEpoch = selectionEpoch;
+    const myLoadEpoch = ++loadEpoch;
+    while (true) {
+      const pendingWrite = writesBySlug.get(wanted);
+      if (!pendingWrite) break;
+      await pendingWrite;
+      if (destroyed || slug !== wanted || selectionEpoch !== mySelectEpoch || loadEpoch !== myLoadEpoch) return;
+    }
+    const writeGenBeforeGet = writeGenBySlug.get(wanted) ?? 0;
     try {
       const next = await api.getDesign(wanted);
-      if (destroyed || slug !== wanted) return;
+      if (destroyed || slug !== wanted || selectionEpoch !== mySelectEpoch || loadEpoch !== myLoadEpoch) return;
+      if ((writeGenBySlug.get(wanted) ?? 0) !== writeGenBeforeGet) {
+        void loadDesign();
+        return;
+      }
       design = next;
       comments = next.comments;
-      if (!tweakSave && tweaksInFlight === 0) tweakValues = next.tweakValues;
+      if (pendingTweakSave?.slug !== wanted && !tweaksInFlightBySlug.has(wanted)) {
+        tweakValues = next.tweakValues;
+      }
       syncReadOnlyUi();
       showBanner(next.error);
       if (next.manifest) syncBoards(next);
@@ -2359,7 +2626,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       sendTweaks();
       sendTweakScan();
     } catch (error) {
-      if (slug === wanted) showBanner(describe(error));
+      if (!destroyed && slug === wanted && selectionEpoch === mySelectEpoch && loadEpoch === myLoadEpoch) {
+        showBanner(describe(error));
+      }
     }
   }
 
@@ -2373,7 +2642,11 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const slugs = next.designs.map((summary) => summary.slug);
     if (slugs.length === 0) {
       showEmpty();
-      if (slug) await selectDesign(null);
+      if (slug) {
+        bumpSlugGeneration(slug);
+        discardPendingEditsFor(slug);
+        await selectDesign(null, { flush: false });
+      }
       return;
     }
     hideEmpty();
@@ -2383,7 +2656,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       expectingNew = null;
       await selectDesign(added);
     } else if (!slug || !slugs.includes(slug)) {
-      await selectDesign(slugs[0] ?? null);
+      const vanished = Boolean(slug && !slugs.includes(slug));
+      if (vanished && slug) {
+        bumpSlugGeneration(slug);
+        discardPendingEditsFor(slug);
+      }
+      await selectDesign(slugs[0] ?? null, { flush: !vanished });
     } else if (changed) {
       await loadDesign();
     }
@@ -2399,8 +2677,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     try {
       if (tickCount++ % 3 === 0) await loadList();
       if (slug && design && !popoverEditing() && ![...boards.values()].some((board) => board.editing)) {
-        const version = await api.getDesignVersion(slug);
-        if (!destroyed && version !== design.version) await loadDesign();
+        const wanted = slug;
+        const myEpoch = selectionEpoch;
+        const version = await api.getDesignVersion(wanted);
+        if (!destroyed && slug === wanted && selectionEpoch === myEpoch && design && version !== design.version) {
+          await loadDesign();
+        }
       }
     } catch {
       // A failed poll is retried on the next tick.
@@ -2704,6 +2986,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     destroy() {
       destroyed = true;
       for (const key of [...pendingMoves.keys()]) void flush(key);
+      void flushPendingTweakSave();
       clearInterval(timer);
       if (toastTimer) clearTimeout(toastTimer);
       resizeObserver.disconnect();
