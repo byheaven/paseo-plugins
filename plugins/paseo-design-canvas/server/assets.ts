@@ -8,13 +8,13 @@ export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 export const MAX_IMAGE_DIMENSION = 8192;
 export const MAX_IMAGE_PIXELS = 33_554_432; // 32 MP
 
+/** Raster-only allowlist (SVG intentionally excluded to eliminate active XML/script XSS surfaces). */
 const ALLOWED_MIME: Record<string, string> = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
   "image/jpg": ".jpg",
   "image/webp": ".webp",
   "image/gif": ".gif",
-  "image/svg+xml": ".svg",
 };
 
 export interface ImageDimensions {
@@ -86,16 +86,6 @@ function parseWebpDimensions(buf: Buffer): ImageDimensions | null {
   return null;
 }
 
-function validateSvg(buf: Buffer): void {
-  const text = buf.toString("utf8");
-  if (!/<svg\b/i.test(text)) throw new Error("SVG image does not contain an <svg> root element");
-  if (/<script\b/i.test(text)) throw new Error("SVG files containing <script> are not allowed");
-  if (/<foreignObject\b/i.test(text)) throw new Error("SVG files containing <foreignObject> are not allowed");
-  if (/\son[a-z]+\s*=/i.test(text)) throw new Error("SVG files containing inline event handlers are not allowed");
-  if (/\b(?:javascript|vbscript)\s*:/i.test(text)) throw new Error("SVG files containing script URLs are not allowed");
-  if (/data\s*:\s*text\/html/i.test(text)) throw new Error("SVG files containing HTML data URLs are not allowed");
-}
-
 function assertDimensions(dims: ImageDimensions | null, mime: string): void {
   if (!dims || dims.width <= 0 || dims.height <= 0) {
     throw new Error(`Invalid or corrupted ${mime} image data`);
@@ -112,7 +102,7 @@ export function validateImageUpload(mimeType: string, data: Buffer): { ext: stri
   const mime = mimeType.trim().toLowerCase();
   const ext = ALLOWED_MIME[mime];
   if (!ext) {
-    throw new Error(`Unsupported image type: ${mimeType}. Allowed: PNG, JPEG, WebP, GIF, SVG.`);
+    throw new Error(`Unsupported image type: ${mimeType}. Allowed: PNG, JPEG, WebP, GIF.`);
   }
   if (data.length === 0) throw new Error("Uploaded image is empty");
   if (data.length > MAX_UPLOAD_BYTES) {
@@ -131,9 +121,6 @@ export function validateImageUpload(mimeType: string, data: Buffer): { ext: stri
     case ".webp":
       assertDimensions(parseWebpDimensions(data), mime);
       break;
-    case ".svg":
-      validateSvg(data);
-      break;
   }
   return { ext };
 }
@@ -150,7 +137,7 @@ function sanitizeStem(fileName: string): string {
 }
 
 /**
- * Validates and exclusively writes a local uploaded image into `<designDirectory>/assets/<stem>-<hex>.<ext>`.
+ * Validates and exclusively writes a local uploaded raster image into `<designDirectory>/assets/<stem>-<hex>.<ext>`.
  * Returns the relative asset path (`assets/<file>`) safe for `<img src="...">`.
  */
 export async function saveDesignAsset(

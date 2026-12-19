@@ -283,13 +283,11 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
           ? {
               workspaceId: sessionPrompt.info.workspaceArchived ? null : sessionPrompt.info.workspaceId,
               storageKey: sessionPrompt.info.storageKey,
-              directory: sessionPrompt.info.directory,
               slug: sessionPrompt.info.slug,
             }
           : {
               workspaceId: null,
               storageKey: sessionPrompt.storageKey,
-              directory: sessionPrompt.directory,
               slug: sessionPrompt.slug,
             };
       await createSessionAndOpenDesign({

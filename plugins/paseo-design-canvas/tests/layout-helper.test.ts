@@ -90,19 +90,24 @@ describe("cross-model target resolution & safe queued send (Red-Team #5)", () =>
     { id: "agt_codex", title: "Codex Review", provider: "codex", model: "gpt-6.3", status: "running", updatedAt: null },
   ];
 
-  test("tracks active left agent in auto mode and refuses silent drift when a pinned agent disappears", () => {
+  test("tracks active left agent in auto mode and refuses silent drift when left or pinned agent disappears", () => {
     expect(
       resolveEffectiveTargetAgent({ pinnedAgentId: null, activeLeftAgentId: "agt_codex", fallbackAgentId: "agt_claude", liveAgents: agents }),
-    ).toEqual({ agent: agents[1]!, mode: "auto", stalePinned: false });
+    ).toEqual({ agent: agents[1]!, mode: "auto", stalePinned: false, staleLeft: false });
 
     expect(
       resolveEffectiveTargetAgent({ pinnedAgentId: "agt_claude", activeLeftAgentId: "agt_codex", fallbackAgentId: null, liveAgents: agents }),
-    ).toEqual({ agent: agents[0]!, mode: "pinned", stalePinned: false });
+    ).toEqual({ agent: agents[0]!, mode: "pinned", stalePinned: false, staleLeft: false });
 
-    // Pinned agent gone -> stalePinned: true, agent: null (never silently drifts to agt_codex!)
+    // Pinned agent gone -> stalePinned: true, agent: null (never silently drifts!)
     expect(
       resolveEffectiveTargetAgent({ pinnedAgentId: "agt_archived", activeLeftAgentId: "agt_codex", fallbackAgentId: null, liveAgents: agents }),
-    ).toEqual({ agent: null, mode: "missing", stalePinned: true });
+    ).toEqual({ agent: null, mode: "missing", stalePinned: true, staleLeft: false });
+
+    // Active left agent gone -> staleLeft: true, agent: null (never silently jumps to another agent!)
+    expect(
+      resolveEffectiveTargetAgent({ pinnedAgentId: null, activeLeftAgentId: "agt_archived", fallbackAgentId: "agt_claude", liveAgents: agents }),
+    ).toEqual({ agent: null, mode: "missing", stalePinned: false, staleLeft: true });
   });
 
   test("sendQueuedToAgent passes activeTurnBehavior=queue + messageId, falls back ONLY on unsupported option, never retries on timeout", async () => {
@@ -148,6 +153,21 @@ describe("cross-model target resolution & safe queued send (Red-Team #5)", () =>
     };
     await expect(sendQueuedToAgent(timeoutPaseo as never, "agt_1", "hi", "msg-3")).rejects.toThrow(/timed out/);
     expect(timeoutAttempts).toBe(1);
+
+    // Generic error mentioning activeTurnBehavior without unsupported-option semantics -> MUST NOT retry
+    let deliveryAttempts = 0;
+    const deliveryFailPaseo = {
+      agents: {
+        ref: () => ({
+          send: async () => {
+            deliveryAttempts++;
+            throw new Error("Timed out waiting for activeTurnBehavior acknowledgement");
+          },
+        }),
+      },
+    };
+    await expect(sendQueuedToAgent(deliveryFailPaseo as never, "agt_1", "hi", "msg-4")).rejects.toThrow(/Timed out/);
+    expect(deliveryAttempts).toBe(1);
   });
 
   test("buildStableMessageId is deterministic regardless of token order", () => {

@@ -72,7 +72,7 @@ export interface CanvasApi {
   editText(slug: string, artboardId: string, target: TextTarget, before: string, after: string, expected: string): Promise<{ source: string; version: string }>;
   saveTweaks(slug: string, values: TweakValues): Promise<{ values: TweakValues; versions: Record<string, string> }>;
   moveArtboard(slug: string, artboardId: string, position: { x: number; y: number } | null): Promise<void>;
-  sendToAgent(agentId: string, text: string, messageId: string): Promise<void>;
+  sendToAgent(agentId: string, text: string, messageId: string, targetSlug: string): Promise<void>;
   startDesign(agentId: string, brief: string): Promise<void>;
   renameDesign(slug: string, title: string): Promise<void>;
   deleteDesign(slug: string): Promise<string>;
@@ -409,10 +409,11 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   function renderTargetSelects(): void {
-    const autoAgent =
-      (activeLeftAgentId ? liveAgents.find((agent) => agent.id === activeLeftAgentId) : null) ??
-      liveAgents[0] ??
-      null;
+    const autoAgent = activeLeftAgentId
+      ? (liveAgents.find((agent) => agent.id === activeLeftAgentId) ?? null)
+      : liveAgents.length === 1
+        ? liveAgents[0]!
+        : null;
     const resolution = currentTarget();
 
     for (const control of [commentTarget, tweakTarget]) {
@@ -946,7 +947,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     sendButton.disabled = ro || count === 0 || sending || !slug || !resolution.agent;
     if (ro) {
       sendHint.textContent = "";
-    } else if (resolution.stalePinned) {
+    } else if (resolution.stalePinned || resolution.staleLeft) {
       sendHint.textContent = t("sendTargetStale");
     } else if (!resolution.agent) {
       sendHint.textContent = t("sendTargetMissing");
@@ -1158,24 +1159,29 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   // ---- Sending -----------------------------------------------------------------------------
 
   async function sendComments(): Promise<void> {
-    const batch = pending();
+    const frozenBatch = pending();
     const resolution = currentTarget();
-    if (isReadOnly() || !slug || batch.length === 0 || sending || !resolution.agent) return;
-    const target = resolution.agent;
+    const frozenSlug = slug;
+    if (isReadOnly() || !frozenSlug || frozenBatch.length === 0 || sending || !resolution.agent) return;
+    const frozenTarget = resolution.agent;
+    const frozenManifest = design?.manifest ?? null;
+    const frozenStoragePath = design?.storagePath ?? list?.storagePath;
     sending = true;
     renderSide();
     try {
-      const prompt = commentsPrompt(slug, design?.manifest ?? null, batch, design?.storagePath ?? list?.storagePath);
-      const messageId = buildStableMessageId("comments", slug, [
-        target.id,
-        ...batch.map((comment) => `${comment.id}:${comment.body.length}`),
+      const prompt = commentsPrompt(frozenSlug, frozenManifest, frozenBatch, frozenStoragePath);
+      const messageId = buildStableMessageId("comments", frozenSlug, [
+        frozenTarget.id,
+        ...frozenBatch.map((comment) => `${comment.id}:${comment.body}`),
       ]);
-      await api.sendToAgent(target.id, prompt, messageId);
-      await api.markSent(slug, batch.map((comment) => comment.id));
-      const sentIds = new Set(batch.map((comment) => comment.id));
-      const now = Date.now();
-      comments = comments.map((comment) => (sentIds.has(comment.id) ? { ...comment, status: "sent" as const, sentAt: now } : comment));
-      toast(t("sentTo", { count: String(batch.length), agent: target.title }));
+      await api.sendToAgent(frozenTarget.id, prompt, messageId, frozenSlug);
+      await api.markSent(frozenSlug, frozenBatch.map((comment) => comment.id));
+      if (slug === frozenSlug) {
+        const sentIds = new Set(frozenBatch.map((comment) => comment.id));
+        const now = Date.now();
+        comments = comments.map((comment) => (sentIds.has(comment.id) ? { ...comment, status: "sent" as const, sentAt: now } : comment));
+      }
+      toast(t("sentTo", { count: String(frozenBatch.length), agent: frozenTarget.title }));
     } catch (error) {
       fail(error);
     } finally {
@@ -1717,7 +1723,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     suggestButton.hidden = ro;
     suggestButton.disabled = ro || !slug || !design?.manifest || !resolution.agent;
     if (ro) tweakHint.textContent = "";
-    else if (resolution.stalePinned) tweakHint.textContent = t("sendTargetStale");
+    else if (resolution.stalePinned || resolution.staleLeft) tweakHint.textContent = t("sendTargetStale");
     else if (!resolution.agent) tweakHint.textContent = t("sendTargetMissing");
     else if (targetBusy) tweakHint.textContent = t("queuedHint");
     else tweakHint.textContent = tweaks.length ? t("tweaksHint") : "";
@@ -1850,16 +1856,21 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   async function applyTweaks(): Promise<void> {
     const resolution = currentTarget();
-    if (isReadOnly() || !slug || !design?.manifest || !resolution.agent) return;
+    const frozenSlug = slug;
+    const frozenManifest = design?.manifest ?? null;
+    const frozenValues = { ...tweakValues };
+    const frozenStoragePath = design?.storagePath ?? list?.storagePath;
+    if (isReadOnly() || !frozenSlug || !frozenManifest || !resolution.agent) return;
+    const frozenTarget = resolution.agent;
     applyButton.disabled = true;
     try {
       await persistTweaks();
-      const prompt = applyTweaksPrompt(slug, design.manifest, tweakValues, design.storagePath);
-      const messageId = buildStableMessageId("tweaks-apply", slug, [
-        resolution.agent.id,
-        JSON.stringify(tweakValues),
+      const prompt = applyTweaksPrompt(frozenSlug, frozenManifest, frozenValues, frozenStoragePath);
+      const messageId = buildStableMessageId("tweaks-apply", frozenSlug, [
+        frozenTarget.id,
+        JSON.stringify(frozenValues),
       ]);
-      await api.sendToAgent(resolution.agent.id, prompt, messageId);
+      await api.sendToAgent(frozenTarget.id, prompt, messageId, frozenSlug);
       toast(t("tweaksApplying"));
     } catch (error) {
       fail(error);
@@ -1870,12 +1881,17 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   async function suggestTweaks(): Promise<void> {
     const resolution = currentTarget();
-    if (isReadOnly() || !slug || !resolution.agent) return;
+    const frozenSlug = slug;
+    const frozenManifest = design?.manifest ?? null;
+    const frozenVersion = design?.version ?? "0";
+    const frozenStoragePath = design?.storagePath ?? list?.storagePath;
+    if (isReadOnly() || !frozenSlug || !resolution.agent) return;
+    const frozenTarget = resolution.agent;
     suggestButton.disabled = true;
     try {
-      const prompt = tweaksPrompt(slug, design?.manifest ?? null, design?.storagePath);
-      const messageId = buildStableMessageId("tweaks-suggest", slug, [resolution.agent.id, design?.version ?? "0"]);
-      await api.sendToAgent(resolution.agent.id, prompt, messageId);
+      const prompt = tweaksPrompt(frozenSlug, frozenManifest, frozenStoragePath);
+      const messageId = buildStableMessageId("tweaks-suggest", frozenSlug, [frozenTarget.id, frozenVersion]);
+      await api.sendToAgent(frozenTarget.id, prompt, messageId, frozenSlug);
       toast(t("tweaksAsked"));
     } catch (error) {
       fail(error);

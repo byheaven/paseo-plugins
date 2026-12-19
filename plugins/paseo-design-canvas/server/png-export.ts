@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { prepareHtmlForPngExport } from "./inline";
+import { PNG_EXPORT_CSP, prepareHtmlForPngExport } from "./inline";
 import { writeZip, type ZipEntry } from "./zip";
 
 const execFileAsync = promisify(execFile);
@@ -79,8 +82,47 @@ export interface PngRenderResult {
 }
 
 /**
- * Rasterizes an offline-inlined artboard HTML page to PNG via sandboxed, script-disabled headless
- * Chrome on the daemon host. Always cleans up its temporary profile directory.
+ * Starts a short-lived loopback-only HTTP server serving one sanitized HTML page with a real HTTP
+ * Content-Security-Policy header (`script-src 'none'; default-src 'none'; ...`) so Chromium enforces
+ * script and network blocking BEFORE parsing any HTML byte, with no `file://` origin at all.
+ */
+async function startSingleShotCspServer(html: string): Promise<{ url: string; close: () => Promise<void> }> {
+  const token = randomBytes(16).toString("hex");
+  const expectedPath = `/${token}`;
+  const body = Buffer.from(html, "utf8");
+  const server = http.createServer((req, res) => {
+    if (req.method !== "GET" || req.url !== expectedPath) {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Not found");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Length": String(body.length),
+      "Content-Security-Policy": PNG_EXPORT_CSP,
+      "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Cache-Control": "no-store",
+    });
+    res.end(body);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${addr.port}${expectedPath}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+/**
+ * Rasterizes an offline-inlined artboard HTML page to PNG via sandboxed headless Chrome.
+ * Enforces script and network isolation via BOTH an HTTP-header Content-Security-Policy on a
+ * loopback single-shot server AND `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`
+ * AND token-aware HTML sanitization. Always cleans up its temporary profile directory.
  */
 export async function renderArtboardToPng(input: {
   inlinedHtml: string;
@@ -100,11 +142,10 @@ export async function renderArtboardToPng(input: {
 
   return withRenderSlot(async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paseo-dc-png-"));
+    const singleShot = await startSingleShotCspServer(safeHtml);
     try {
-      const htmlPath = path.join(tmpDir, "artboard.html");
       const outPath = path.join(tmpDir, "artboard.png");
       const profileDir = path.join(tmpDir, "profile");
-      await writeFile(htmlPath, safeHtml, "utf8");
 
       const args = [
         "--headless=new",
@@ -115,11 +156,12 @@ export async function renderArtboardToPng(input: {
         "--disable-background-networking",
         "--disable-sync",
         "--metrics-recording-only",
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
         `--user-data-dir=${profileDir}`,
         `--force-device-scale-factor=${budget.scale}`,
         `--window-size=${budget.width},${budget.height}`,
         `--screenshot=${outPath}`,
-        `file://${htmlPath}`,
+        singleShot.url,
       ];
 
       await execFileAsync(chrome, args, {
@@ -134,6 +176,7 @@ export async function renderArtboardToPng(input: {
       }
       return { png, width: budget.width, height: budget.height, scale: budget.scale };
     } finally {
+      await singleShot.close().catch(() => {});
       await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });

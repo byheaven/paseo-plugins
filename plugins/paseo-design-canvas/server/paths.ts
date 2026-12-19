@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   CANVAS_FILE,
+  type CanvasFile,
   canvasFileSchema,
   DESIGN_DIR,
   EXTERNAL_DESIGN_DIR,
@@ -63,7 +64,8 @@ export interface ResolvedStorage {
 }
 
 function isMissing(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
 }
 
 function within(base: string, target: string): boolean {
@@ -71,30 +73,87 @@ function within(base: string, target: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-async function hasCanvasMarkerStrict(dir: string): Promise<boolean> {
+/**
+ * Ensures `storageRoot` itself is not a symlink and resolves strictly inside `trustedParent`
+ * (preventing a symlinked `design/` or `<externalBase>/<key>` from hijacking the trust boundary).
+ */
+export async function assertSafeStorageRoot(storageRoot: string, trustedParent: string): Promise<void> {
+  let parentBase: string;
   try {
-    return (await stat(path.join(dir, CANVAS_FILE))).isFile();
+    parentBase = await realpath(trustedParent);
   } catch (error) {
-    if (isMissing(error)) return false;
+    if (isMissing(error)) {
+      parentBase = path.resolve(trustedParent);
+    } else {
+      throw error;
+    }
+  }
+  const resolvedCandidate = path.resolve(storageRoot);
+  if (!within(parentBase, resolvedCandidate) && !within(path.resolve(trustedParent), resolvedCandidate)) {
+    throw new PathError(`Storage root ${storageRoot} escapes trusted root ${trustedParent}`);
+  }
+  try {
+    const info = await lstat(storageRoot);
+    if (info.isSymbolicLink()) {
+      throw new PathError(`Refusing to use symlinked storage root: ${storageRoot}`);
+    }
+    if (!info.isDirectory()) {
+      throw new PathError(`Storage root is not a directory: ${storageRoot}`);
+    }
+    const realCandidate = await realpath(storageRoot);
+    if (!within(parentBase, realCandidate)) {
+      throw new PathError(`Storage root ${storageRoot} resolves outside ${trustedParent}`);
+    }
+  } catch (error) {
+    if (isMissing(error)) return;
     throw error;
   }
 }
 
-async function readCanvasMetaSafe(dir: string): Promise<ReturnType<typeof canvasFileSchema.safeParse> | null> {
+type CanvasMetaStatus =
+  | { status: "missing" }
+  | { status: "ok"; data: CanvasFile }
+  | { status: "corrupt"; error: string }
+  | { status: "unreadable"; error: string };
+
+async function readCanvasMetaStatus(dir: string): Promise<CanvasMetaStatus> {
+  const marker = path.join(dir, CANVAS_FILE);
+  let text: string;
   try {
-    const raw = await readFile(path.join(dir, CANVAS_FILE), "utf8");
-    return canvasFileSchema.safeParse(JSON.parse(raw));
+    const info = await lstat(marker);
+    if (info.isSymbolicLink()) {
+      return { status: "unreadable", error: `${marker} is a symbolic link` };
+    }
+    if (!info.isFile()) {
+      return { status: "unreadable", error: `${marker} is not a regular file` };
+    }
+    text = await readFile(marker, "utf8");
   } catch (error) {
-    if (isMissing(error)) return null;
-    return null;
+    if (isMissing(error)) return { status: "missing" };
+    return { status: "unreadable", error: error instanceof Error ? error.message : String(error) };
   }
+  try {
+    const parsed = canvasFileSchema.safeParse(JSON.parse(text));
+    if (!parsed.success) {
+      return { status: "corrupt", error: `${marker} has an invalid schema` };
+    }
+    return { status: "ok", data: parsed.data };
+  } catch (error) {
+    return { status: "corrupt", error: `${marker} contains invalid JSON: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+function assertMarkerHealthy(status: CanvasMetaStatus): CanvasFile | null {
+  if (status.status === "missing") return null;
+  if (status.status === "ok") return status.data;
+  throw new PathError(status.error);
 }
 
 /**
  * Resolves the storage root for a workspace or an orphaned external storageKey.
  *
  * External mode (default):
- * 1. Explicit storageKey -> <externalBase>/<storageKey> (readOnly unless bound to an active workspace).
+ * 1. Explicit storageKey -> <externalBase>/<storageKey> (verified non-symlink, readOnly unless bound).
  * 2. Existing external directory matched by workspaceId (survives workspace folder renames).
  * 3. Deterministic external directory for realpath(workspaceRoot) (when matching or new).
  * 4. Legacy <workspaceRoot>/design/ ONLY when <workspaceRoot>/design/canvas.json already exists
@@ -115,12 +174,10 @@ export async function resolveStorageLocation(input: {
       throw new PathError(`Invalid storageKey: ${input.storageKey}`);
     }
     const candidate = path.join(externalBase, input.storageKey);
-    if (!within(path.resolve(externalBase), path.resolve(candidate))) {
-      throw new PathError(`storageKey escapes external storage root: ${input.storageKey}`);
-    }
-    const meta = await readCanvasMetaSafe(candidate);
-    const knownRoot = meta?.success ? (meta.data.workspaceRoot ?? null) : null;
-    const knownWorkspaceId = meta?.success ? (meta.data.workspaceId ?? null) : null;
+    await assertSafeStorageRoot(candidate, externalBase);
+    const meta = assertMarkerHealthy(await readCanvasMetaStatus(candidate));
+    const knownRoot = meta?.workspaceRoot ?? null;
+    const knownWorkspaceId = meta?.workspaceId ?? null;
     const bound = Boolean(input.workspaceRoot);
     return {
       storageRoot: candidate,
@@ -139,8 +196,10 @@ export async function resolveStorageLocation(input: {
   const normalizedRoot = await normalizeWorkspacePath(input.workspaceRoot);
 
   if (config.storageMode === "workspace") {
+    const legacy = legacyDesignRoot(normalizedRoot);
+    await assertSafeStorageRoot(legacy, normalizedRoot);
     return {
-      storageRoot: legacyDesignRoot(normalizedRoot),
+      storageRoot: legacy,
       storageKey: null,
       mode: "workspace",
       readOnly: false,
@@ -153,6 +212,7 @@ export async function resolveStorageLocation(input: {
   if (input.workspaceId) {
     const byId = await findExternalByWorkspaceId(externalBase, input.workspaceId);
     if (byId) {
+      await assertSafeStorageRoot(byId.dir, externalBase);
       return {
         storageRoot: byId.dir,
         storageKey: byId.key,
@@ -167,11 +227,12 @@ export async function resolveStorageLocation(input: {
   // 2. Deterministic external folder for this normalized workspace path.
   const key = externalStorageKey(normalizedRoot);
   const externalDir = path.join(externalBase, key);
+  await assertSafeStorageRoot(externalDir, externalBase);
+  const extMeta = assertMarkerHealthy(await readCanvasMetaStatus(externalDir));
   let pathKeyCollision = false;
-  if (await hasCanvasMarkerStrict(externalDir)) {
-    const meta = await readCanvasMetaSafe(externalDir);
-    const recordedRoot = meta?.success ? meta.data.workspaceRoot : undefined;
-    const recordedWsId = meta?.success ? meta.data.workspaceId : undefined;
+  if (extMeta) {
+    const recordedRoot = extMeta.workspaceRoot;
+    const recordedWsId = extMeta.workspaceId;
     const sameRoot = !recordedRoot || (await normalizeWorkspacePath(recordedRoot)) === normalizedRoot;
     const conflictingWorkspace = Boolean(input.workspaceId && recordedWsId && recordedWsId !== input.workspaceId);
     if (sameRoot && !conflictingWorkspace) {
@@ -189,7 +250,18 @@ export async function resolveStorageLocation(input: {
 
   // 3. Legacy workspace `design/` directory ONLY if it explicitly carries `canvas.json`.
   const legacyDir = legacyDesignRoot(normalizedRoot);
-  if (await hasCanvasMarkerStrict(legacyDir)) {
+  let legacyStatus: CanvasMetaStatus = { status: "missing" };
+  try {
+    const legacyInfo = await lstat(legacyDir);
+    if (!legacyInfo.isSymbolicLink() && legacyInfo.isDirectory()) {
+      legacyStatus = await readCanvasMetaStatus(legacyDir);
+    }
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
+  const legacyMeta = assertMarkerHealthy(legacyStatus);
+  if (legacyMeta) {
+    await assertSafeStorageRoot(legacyDir, normalizedRoot);
     return {
       storageRoot: legacyDir,
       storageKey: null,
@@ -205,8 +277,10 @@ export async function resolveStorageLocation(input: {
     pathKeyCollision && input.workspaceId
       ? `${key}-${createHash("sha1").update(input.workspaceId).digest("hex").slice(0, 6)}`
       : key;
+  const finalDir = path.join(externalBase, finalKey);
+  await assertSafeStorageRoot(finalDir, externalBase);
   return {
-    storageRoot: path.join(externalBase, finalKey),
+    storageRoot: finalDir,
     storageKey: finalKey,
     mode: "external",
     readOnly: false,
@@ -230,8 +304,8 @@ async function findExternalByWorkspaceId(
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     if (!storageKeySchema.safeParse(entry.name).success) continue;
     const dir = path.join(externalBase, entry.name);
-    const meta = await readCanvasMetaSafe(dir);
-    if (meta?.success && meta.data.workspaceId === workspaceId) {
+    const status = await readCanvasMetaStatus(dir);
+    if (status.status === "ok" && status.data.workspaceId === workspaceId) {
       return { key: entry.name, dir };
     }
   }
@@ -240,7 +314,16 @@ async function findExternalByWorkspaceId(
 
 export async function listExternalStorageEntries(
   config: DesignCanvasConfig = DEFAULT_DESIGN_CANVAS_CONFIG,
-): Promise<Array<{ key: string; storageRoot: string; workspaceId: string | null; workspaceRoot: string | null; project: string | null; workspaceName: string | null }>> {
+): Promise<
+  Array<{
+    key: string;
+    storageRoot: string;
+    workspaceId: string | null;
+    workspaceRoot: string | null;
+    project: string | null;
+    workspaceName: string | null;
+  }>
+> {
   const externalBase = resolveExternalBase(config);
   let entries;
   try {
@@ -261,15 +344,15 @@ export async function listExternalStorageEntries(
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     if (!storageKeySchema.safeParse(entry.name).success) continue;
     const dir = path.join(externalBase, entry.name);
-    if (!(await hasCanvasMarkerStrict(dir))) continue;
-    const meta = await readCanvasMetaSafe(dir);
+    const status = await readCanvasMetaStatus(dir);
+    if (status.status !== "ok") continue;
     out.push({
       key: entry.name,
       storageRoot: dir,
-      workspaceId: meta?.success ? (meta.data.workspaceId ?? null) : null,
-      workspaceRoot: meta?.success ? (meta.data.workspaceRoot ?? null) : null,
-      project: meta?.success ? (meta.data.project ?? null) : null,
-      workspaceName: meta?.success ? (meta.data.workspaceName ?? null) : null,
+      workspaceId: status.data.workspaceId ?? null,
+      workspaceRoot: status.data.workspaceRoot ?? null,
+      project: status.data.project ?? null,
+      workspaceName: status.data.workspaceName ?? null,
     });
   }
   return out;
@@ -280,18 +363,18 @@ export function designDir(storageRoot: string, slug: string): string {
   return path.join(storageRoot, slug);
 }
 
-/** Verifies `storageRoot/<slug>` does not escape `storageRoot` via symlinks when it exists. */
+/** Verifies `storageRoot` itself and `storageRoot/<slug>` are not symlinks escaping bounds. */
 export async function assertSafeDesignDir(storageRoot: string, slug: string): Promise<string> {
   const dir = designDir(storageRoot, slug);
+  const rootInfo = await lstat(storageRoot);
+  if (rootInfo.isSymbolicLink()) {
+    throw new PathError(`Refusing to access symlinked storage root: ${storageRoot}`);
+  }
   const realRoot = await realpath(storageRoot);
   try {
     const info = await lstat(dir);
     if (info.isSymbolicLink()) {
-      const realDir = await realpath(dir);
-      if (!within(realRoot, realDir)) {
-        throw new PathError(`Design folder ${slug} links outside ${storageRoot}`);
-      }
-      return realDir;
+      throw new PathError(`Refusing to access symlinked design folder: ${slug}`);
     }
     const realDir = await realpath(dir);
     if (!within(realRoot, realDir)) {
@@ -304,12 +387,6 @@ export async function assertSafeDesignDir(storageRoot: string, slug: string): Pr
   }
 }
 
-/**
- * Resolves an existing file reference against `fromDir` inside `allowedRoot`.
- * Resolves `realpath(allowedRoot)` and `realpath(fromDir)` first so symlinked workspace roots
- * (such as macOS `/var/folders` -> `/private/var/folders` or symlinked worktree roots) work
- * cleanly while still rejecting any escape or outbound symlink.
- */
 export async function resolveInsideExisting(
   allowedRoot: string,
   fromDir: string,
@@ -326,10 +403,6 @@ export async function resolveInsideExisting(
   return realTarget;
 }
 
-/**
- * Resolves a lexical target inside `allowedRoot` when the file may not exist yet (for tracking
- * missing local stylesheets such as `tweaks.css` without throwing false positives on symlinks).
- */
 export async function resolveLexicalInside(
   allowedRoot: string,
   fromDir: string,
@@ -344,10 +417,6 @@ export async function resolveLexicalInside(
   return target;
 }
 
-/**
- * Prepares and validates a destination path for creating a NEW file exclusively inside `allowedRoot`.
- * Rejects any existing symlink parent segment that leaves `allowedRoot` and rejects unsafe basenames.
- */
 export async function resolveInsideForCreate(
   allowedRoot: string,
   subDirs: readonly string[],
@@ -355,6 +424,10 @@ export async function resolveInsideForCreate(
 ): Promise<{ dir: string; filePath: string }> {
   if (!fileName || fileName === "." || fileName === ".." || /[\\/\0]/.test(fileName)) {
     throw new PathError(`Invalid file name: ${fileName}`);
+  }
+  const rootInfo = await lstat(allowedRoot);
+  if (rootInfo.isSymbolicLink()) {
+    throw new PathError(`Refusing to create file inside symlinked root: ${allowedRoot}`);
   }
   const realRoot = await realpath(allowedRoot);
   let current = realRoot;
@@ -392,5 +465,4 @@ export async function resolveInsideForCreate(
   return { dir: current, filePath };
 }
 
-/** Backwards-compatible alias for existing callers/tests. */
 export const resolveInside = resolveInsideExisting;

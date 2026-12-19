@@ -384,7 +384,7 @@ export function registerHandlers(
 
   server.handle(createDesignAgentRpc, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
-    return createDesignAgent(paseo, storage, input.slug, input.directory);
+    return createDesignAgent(paseo, storage, input.slug);
   });
 
   server.handle(rememberDesignAgentRpc, async (input, { paseo }) => {

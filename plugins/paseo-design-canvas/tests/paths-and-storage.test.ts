@@ -188,13 +188,46 @@ describe("macOS symlink resolution & traversal protection (P0 + Red-Team #2)", (
 });
 
 describe("corrupt canvas.json preservation & strict initialization checks (Red-Team #3)", () => {
-  test("refuses to overwrite corrupt canvas.json and preserves unknown fields on valid updates", async () => {
+  test("rejects symlinked storage root itself and refuses silent fallback on corrupt canvas.json (Blocking #3)", async () => {
+    const repo = path.join(root, "symlinked-design-repo");
+    const outside = path.join(root, "outside-target");
+    await mkdir(repo, { recursive: true });
+    await mkdir(outside, { recursive: true });
+    await symlink(outside, path.join(repo, "design"));
+
+    await expect(
+      resolveStorageLocation({
+        workspaceRoot: repo,
+        workspaceId: "wks_sym",
+        config: { storageMode: "workspace", externalRoot, defaultPlacement: "explorer", pngScale: 2 },
+      }),
+    ).rejects.toThrow(PathError);
+
+    // Symlinked external storage key is also rejected
+    await symlink(outside, path.join(externalRoot, "hijacked-key"));
+    await expect(
+      resolveStorageLocation({ storageKey: "hijacked-key", config: extConfig() }),
+    ).rejects.toThrow(PathError);
+
+    // Corrupt canvas.json throws on resolveStorageLocation instead of silently falling through
+    const corruptRepo = path.join(root, "corrupt-marker-repo");
+    await mkdir(corruptRepo, { recursive: true });
+    const first = await resolveStorageLocation({ workspaceRoot: corruptRepo, workspaceId: "wks_corrupt", config: extConfig() });
+    await mkdir(first.storageRoot, { recursive: true });
+    await writeFile(path.join(first.storageRoot, "canvas.json"), "{bad", "utf8");
+    await expect(
+      resolveStorageLocation({ workspaceRoot: corruptRepo, workspaceId: "wks_corrupt", config: extConfig() }),
+    ).rejects.toThrow(PathError);
+  });
+
+  test("refuses to overwrite corrupt canvas.json, writes no partial README, and preserves unknown fields on valid updates", async () => {
     const storage = path.join(root, "corrupt-test");
     await mkdir(storage, { recursive: true });
     const marker = path.join(storage, "canvas.json");
     await writeFile(marker, "{ broken json", "utf8");
 
     await expect(store.initCanvas(storage)).rejects.toThrow(store.CorruptCanvasFileError);
+    await expect(stat(path.join(storage, "README.md"))).rejects.toThrow();
     await expect(store.rememberDesignAgent(storage, "demo", "agt_1")).rejects.toThrow(store.CorruptCanvasFileError);
     // Original corrupt content was NOT clobbered.
     expect(await readFile(marker, "utf8")).toBe("{ broken json");

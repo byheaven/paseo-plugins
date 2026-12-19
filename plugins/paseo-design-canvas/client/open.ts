@@ -172,6 +172,10 @@ export async function openDesignFromHome(input: {
     };
   }
 
+  if (inspected.state === "error") {
+    throw new Error(`Could not inspect original session (${inspected.message}). Please try again.`);
+  }
+
   // state === "missing"
   const activeWsId = inspected.workspaceId ?? workspaceId;
   if (activeWsId) {
@@ -224,14 +228,11 @@ export async function createSessionAndOpenDesign(input: {
   navigation: Navigation;
   workspaceId: string | null;
   storageKey: string | null;
-  directory: string;
   slug: string;
   placement?: PanelPlacement;
 }): Promise<void> {
-  const { client, navigation, workspaceId, storageKey, directory, slug, placement } = input;
-  const target = workspaceId
-    ? { workspaceId, slug, directory }
-    : { storageKey: storageKey!, slug, directory };
+  const { client, navigation, workspaceId, storageKey, slug, placement } = input;
+  const target = workspaceId ? { workspaceId, slug } : { storageKey: storageKey!, slug };
   const created = await client.rpc(createDesignAgent, target);
   handOff(created.workspaceId, { kind: "design", slug });
   await showWorkspaceCanvas(client, navigation, {

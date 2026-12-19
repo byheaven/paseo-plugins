@@ -31,20 +31,13 @@ afterEach(async () => {
 });
 
 describe("local image upload validation & atomic patching (P1 + Red-Team #2 & #6)", () => {
-  test("validates PNG/GIF/SVG and rejects fake magic bytes, oversized dimensions, and unsafe SVGs", () => {
+  test("validates PNG/GIF raster images and rejects fake magic bytes, oversized dimensions, and SVG", () => {
     expect(validateImageUpload("image/png", makePng(640, 480))).toEqual({ ext: ".png" });
     expect(() => validateImageUpload("image/png", Buffer.from("not a png"))).toThrow(/Invalid or corrupted/);
     expect(() => validateImageUpload("image/png", makePng(9000, 100))).toThrow(/exceed 8192px/);
     expect(() => validateImageUpload("image/png", makePng(7000, 7000))).toThrow(/32MP/);
     expect(() => validateImageUpload("application/pdf", Buffer.from("%PDF"))).toThrow(/Unsupported image type/);
-
-    expect(validateImageUpload("image/svg+xml", Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>'))).toEqual({
-      ext: ".svg",
-    });
-    expect(() => validateImageUpload("image/svg+xml", Buffer.from("<svg><script>alert(1)</script></svg>"))).toThrow(/<script>/);
-    expect(() => validateImageUpload("image/svg+xml", Buffer.from("<svg><foreignObject></foreignObject></svg>"))).toThrow(/foreignObject/);
-    expect(() => validateImageUpload("image/svg+xml", Buffer.from('<svg onload="alert(1)"></svg>'))).toThrow(/event handlers/);
-    expect(() => validateImageUpload("image/svg+xml", Buffer.from('<svg><a href="javascript:alert(1)"></a></svg>'))).toThrow(/script URLs/);
+    expect(() => validateImageUpload("image/svg+xml", Buffer.from("<svg></svg>"))).toThrow(/Unsupported image type/);
   });
 
   test("refuses writing into a symlinked assets/ directory", async () => {
@@ -106,6 +99,19 @@ describe("local image upload validation & atomic patching (P1 + Red-Team #2 & #6
     ).rejects.toThrow(store.ConflictError);
     expect(await readdir(path.join(dir, "assets"))).toEqual(assetsBeforeConflict);
 
+    // 2b. Missing expected hash fails BEFORE writing any asset file (zero orphan files)
+    const assetsBeforeMissingExpected = await readdir(path.join(dir, "assets"));
+    await expect(
+      store.uploadAsset(root, "card", {
+        fileName: "no-hash.png",
+        mimeType: "image/png",
+        data: makePng(100, 100),
+        artboardId: "main",
+        mode: "insert",
+      }),
+    ).rejects.toThrow(/Expected artboard source hash/);
+    expect(await readdir(path.join(dir, "assets"))).toEqual(assetsBeforeMissingExpected);
+
     // 3. Undo inserted image via removeInsertedImage
     const undone = await store.removeInsertedImage(root, "card", "main", inserted.dcId!, inserted.source!);
     expect(await readFile(path.join(dir, "main.html"), "utf8")).not.toContain(inserted.dcId!);
@@ -145,21 +151,25 @@ describe("PNG export isolation & budget (P1 + Red-Team #6)", () => {
     expect(resolveRenderBudget(4096, 6000, 2)).toEqual({ width: 4096, height: 6000, scale: 1 });
   });
 
-  test("renders a valid PNG via sandboxed headless Chrome when available on host", async () => {
-    const chrome = await findChromeBinary();
-    if (!chrome) return; // Skip cleanly on CI runners without Chrome installed
-    const html =
-      '<!doctype html><html><head><style>body{margin:0;background:#1e293b;color:#fff;font:24px sans-serif;padding:24px}</style></head><body><h1>PNG OK</h1><script>document.body.style.background="red";</script></body></html>';
-    const rendered = await renderArtboardToPng({
-      inlinedHtml: html,
-      width: 390,
-      height: 200,
-      scale: 2,
-      chromeBinary: chrome,
-    });
-    // PNG magic header
-    expect(rendered.png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
-    expect(rendered.png.readUInt32BE(16)).toBe(780); // 390 * 2x
-    expect(rendered.png.readUInt32BE(20)).toBe(400); // 200 * 2x
-  });
+  test(
+    "renders a valid PNG via sandboxed headless Chrome with HTTP CSP when available on host",
+    async () => {
+      const chrome = await findChromeBinary();
+      if (!chrome) return; // Skip cleanly on hosts without Chrome installed
+      const html =
+        '<!doctype html><html><head><style>body{margin:0;background:#1e293b;color:#fff;font:24px sans-serif;padding:24px}</style></head><body><h1>PNG OK</h1><script>document.body.style.background="red";</script></body></html>';
+      const rendered = await renderArtboardToPng({
+        inlinedHtml: html,
+        width: 390,
+        height: 200,
+        scale: 2,
+        chromeBinary: chrome,
+      });
+      // PNG magic header
+      expect(rendered.png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expect(rendered.png.readUInt32BE(16)).toBe(780); // 390 * 2x
+      expect(rendered.png.readUInt32BE(20)).toBe(400); // 200 * 2x
+    },
+    20_000,
+  );
 });

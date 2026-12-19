@@ -150,11 +150,10 @@ export function DesignPanel({ theme, workspaceId, params, revision, tab }: Plugi
       moveArtboard: async (slug, artboardId, position) => {
         await latest.current.calls.moveArtboard({ workspaceId, slug, artboardId, position });
       },
-      sendToAgent: async (targetAgentId, text, messageId) => {
+      sendToAgent: async (targetAgentId, text, messageId, targetSlug) => {
         await sendQueuedToAgent(latest.current.paseo, targetAgentId, text, messageId);
-        const currentSlug = initialSlug.current;
-        if (currentSlug) {
-          void latest.current.calls.rememberDesignAgent({ workspaceId, slug: currentSlug, agentId: targetAgentId }).catch(() => {});
+        if (targetSlug) {
+          void latest.current.calls.rememberDesignAgent({ workspaceId, slug: targetSlug, agentId: targetAgentId }).catch(() => {});
         }
       },
       startDesign: (targetAgentId, brief) =>

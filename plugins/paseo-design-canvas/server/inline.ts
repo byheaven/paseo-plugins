@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { scanStartTags } from "./html-patch";
 import { resolveInsideExisting, resolveLexicalInside } from "./paths";
 
 /** An asset bigger than this keeps its URL, which the canvas CSP then blocks. */
@@ -194,29 +195,82 @@ export async function inlineHtml(html: string, htmlFile: string, allowedRoot: st
   return { html: out, files: [...files] };
 }
 
-const PNG_EXPORT_CSP =
-  `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline' data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; script-src 'none';">`;
+export const PNG_EXPORT_CSP =
+  "default-src 'none'; img-src data:; style-src 'unsafe-inline' data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; script-src 'none';";
+
+const PNG_EXPORT_META = `<meta http-equiv="Content-Security-Policy" content="${PNG_EXPORT_CSP}">`;
+
+const STRIP_BLOCK_TAGS = new Set(["script", "iframe", "object", "embed", "noscript"]);
 
 /**
- * Strips executable scripts and meta refreshes and prepends a strict offline script-free CSP
- * before passing an inlined artboard to headless Chrome for PNG rasterization.
+ * Token-aware HTML sanitizer for PNG rasterization: removes executable/embedded tags, meta refreshes,
+ * `<base>` tags, and inline `on*` attributes using the HTML start-tag scanner (not regexes), and
+ * injects a strict offline script-free CSP meta (in addition to the HTTP CSP header in png-export.ts).
  */
 export function prepareHtmlForPngExport(inlinedHtml: string): string {
-  let clean = inlinedHtml
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
-    .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "")
-    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe\s*>/gi, "")
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+  const tags = scanStartTags(inlinedHtml);
+  const lower = inlinedHtml.toLowerCase();
+  const ranges: Array<{ start: number; end: number }> = [];
 
-  const headTag = /<head\b[^>]*>/i.exec(clean);
+  for (const tag of tags) {
+    if (STRIP_BLOCK_TAGS.has(tag.name)) {
+      if (tag.selfClosing || tag.name === "embed") {
+        ranges.push({ start: tag.start, end: tag.end });
+      } else {
+        const closeNeedle = `</${tag.name}`;
+        const closeStart = lower.indexOf(closeNeedle, tag.end);
+        const closeEnd = closeStart >= 0 ? inlinedHtml.indexOf(">", closeStart) : -1;
+        ranges.push({ start: tag.start, end: closeEnd >= 0 ? closeEnd + 1 : inlinedHtml.length });
+      }
+      continue;
+    }
+    if (tag.name === "base") {
+      ranges.push({ start: tag.start, end: tag.end });
+      continue;
+    }
+    if (tag.name === "meta") {
+      const httpEquiv = tag.attributes.find((a) => a.name === "http-equiv")?.value.trim().toLowerCase();
+      if (httpEquiv === "refresh" || httpEquiv === "content-security-policy") {
+        ranges.push({ start: tag.start, end: tag.end });
+        continue;
+      }
+    }
+    for (const attr of tag.attributes) {
+      if (attr.name.startsWith("on") && attr.name.length > 2) {
+        let start = attr.start;
+        while (start > tag.start && /\s/.test(inlinedHtml[start - 1]!)) start--;
+        ranges.push({ start, end: attr.end });
+      }
+    }
+  }
+
+  // Merge overlapping/nested removal ranges and rebuild cleanly.
+  ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const r of ranges) {
+    const prev = merged.at(-1);
+    if (prev && r.start <= prev.end) {
+      if (r.end > prev.end) prev.end = r.end;
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  let clean = "";
+  let cursor = 0;
+  for (const r of merged) {
+    clean += inlinedHtml.slice(cursor, r.start);
+    cursor = r.end;
+  }
+  clean += inlinedHtml.slice(cursor);
+
+  const cleanTags = scanStartTags(clean);
+  const headTag = cleanTags.find((tag) => tag.name === "head");
   if (headTag) {
-    const at = headTag.index + headTag[0].length;
-    return `${clean.slice(0, at)}\n${PNG_EXPORT_CSP}\n${clean.slice(at)}`;
+    return `${clean.slice(0, headTag.end)}\n${PNG_EXPORT_META}\n${clean.slice(headTag.end)}`;
   }
-  const htmlTag = /<html\b[^>]*>/i.exec(clean);
+  const htmlTag = cleanTags.find((tag) => tag.name === "html");
   if (htmlTag) {
-    const at = htmlTag.index + htmlTag[0].length;
-    return `${clean.slice(0, at)}<head>${PNG_EXPORT_CSP}</head>${clean.slice(at)}`;
+    return `${clean.slice(0, htmlTag.end)}<head>${PNG_EXPORT_META}</head>${clean.slice(htmlTag.end)}`;
   }
-  return `<!doctype html><html><head>${PNG_EXPORT_CSP}</head><body>${clean}</body></html>`;
+  return `<!doctype html><html><head>${PNG_EXPORT_META}</head><body>${clean}</body></html>`;
 }

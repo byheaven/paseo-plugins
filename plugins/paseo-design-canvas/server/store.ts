@@ -152,11 +152,21 @@ export interface CanvasMetaUpdate {
  * corrupt `canvas.json`.
  */
 export async function initCanvas(storageRoot: string, meta?: CanvasMetaUpdate): Promise<boolean> {
-  await mkdir(storageRoot, { recursive: true });
-  await refreshGuide(storageRoot);
+  // Refuse symlinked storage roots before creating or writing anything.
+  try {
+    const info = await lstat(storageRoot);
+    if (info.isSymbolicLink()) {
+      throw new Error(`Refusing to initialize symlinked storage root: ${storageRoot}`);
+    }
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
   const marker = path.join(storageRoot, CANVAS_FILE);
   return serialize(marker, async () => {
+    // Validate existing canvas.json strictly BEFORE refreshing README.md so corrupt markers cause zero writes.
     const existing = await readCanvasFileStrict(storageRoot);
+    await mkdir(storageRoot, { recursive: true });
+    await refreshGuide(storageRoot);
     if (!existing) {
       const next: CanvasFile = {
         version: 1,
@@ -881,33 +891,42 @@ export async function uploadAsset(
     expected?: string;
   },
 ): Promise<{ assetPath: string; dcId: string | null; source: string | null; version: string | null }> {
+  const mode = input.mode ?? "upload-only";
+  // Validate all patch preconditions BEFORE writing the asset file so invalid calls leave zero orphan files.
+  if (mode !== "upload-only" && input.artboardId) {
+    if (!input.expected) {
+      throw new Error("Expected artboard source hash is required when patching HTML with an uploaded image");
+    }
+    if (mode === "replace" && !input.targetDcId) {
+      throw new Error("targetDcId is required to replace an image");
+    }
+  }
   const read = await readManifest(storageRoot, slug);
   if (!read.manifest) throw new Error(read.error);
+  if (mode !== "upload-only" && input.artboardId) {
+    const artboard = read.manifest.artboards.find((candidate) => candidate.id === input.artboardId);
+    if (!artboard) throw new Error(`No artboard ${input.artboardId}`);
+  }
   const dir = await assertSafeDesignDir(storageRoot, slug);
   const saved = await saveDesignAsset(dir, input.fileName, input.mimeType, input.data);
-  const mode = input.mode ?? "upload-only";
   if (mode === "upload-only" || !input.artboardId) {
     return { assetPath: saved.assetPath, dcId: null, source: null, version: null };
-  }
-  if (!input.expected) {
-    throw new Error("Expected artboard source hash is required when patching HTML with an uploaded image");
   }
   const alt = path.basename(input.fileName, path.extname(input.fileName)) || "Uploaded image";
   try {
     if (mode === "replace") {
-      if (!input.targetDcId) throw new Error("targetDcId is required to replace an image");
-      const patched = await patchPage(storageRoot, slug, input.artboardId, input.expected, (text, artboard) => {
+      const patched = await patchPage(storageRoot, slug, input.artboardId, input.expected!, (text, artboard) => {
         const tags = findByDcId(text, input.targetDcId!);
         if (tags.length === 0) throw new Error(`No element with data-dc-id="${input.targetDcId}" in ${artboard.file}`);
         if (tags.length > 1) throw new Error(`${tags.length} elements share data-dc-id="${input.targetDcId}" in ${artboard.file}`);
         if (tags[0]!.name !== "img") throw new Error(`Element "${input.targetDcId}" is <${tags[0]!.name}>, not <img>`);
         return setTagAttribute(text, tags[0]!, "src", saved.assetPath);
       });
-      return { assetPath: saved.assetPath, dcId: input.targetDcId, source: patched.source, version: patched.version };
+      return { assetPath: saved.assetPath, dcId: input.targetDcId!, source: patched.source, version: patched.version };
     }
 
     const dcId = `img-${randomBytes(4).toString("hex")}`;
-    const patched = await patchPage(storageRoot, slug, input.artboardId, input.expected, (text) =>
+    const patched = await patchPage(storageRoot, slug, input.artboardId, input.expected!, (text) =>
       insertImageElement(text, {
         dcId,
         src: saved.assetPath,

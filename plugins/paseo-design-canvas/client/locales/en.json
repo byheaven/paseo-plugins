@@ -154,7 +154,7 @@
   "imageReplaced": "Replaced {{id}} with {{path}}",
   "imageInserted": "Inserted image from {{path}}",
   "imageUploadFailed": "Couldn't upload image: {{error}}",
-  "imageOnly": "Only PNG, JPEG, WebP, GIF, or SVG images can be dropped onto an artboard.",
+  "imageOnly": "Only PNG, JPEG, WebP, or GIF images can be dropped onto an artboard.",
   "readOnlyBanner": "Read-only archive preview: this design's workspace is archived or removed. Reopen or create a session from Design Home to edit.",
   "archivedModalTitle": "Original session is archived",
   "archivedModalBody": "This design was created with “{{title}}” ({{provider}}), which has been archived.",

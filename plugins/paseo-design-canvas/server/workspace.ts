@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { AgentRecordObject } from "../shared/design";
@@ -11,7 +12,7 @@ import {
   restoreLocalWorkspace,
   unarchiveOrResumeLocalAgent,
 } from "./local-daemon-rpc";
-import { normalizeWorkspacePath, type ResolvedStorage, resolveStorageLocation } from "./paths";
+import { externalStorageKey, normalizeWorkspacePath, type ResolvedStorage, resolveStorageLocation } from "./paths";
 import * as store from "./store";
 
 export type PaseoApi = PluginHandlerContext["paseo"];
@@ -26,7 +27,15 @@ export interface WorkspaceEntry {
   name: string;
 }
 
-function fallbackProjectName(projectDisplayName: string | null | undefined, workspaceName: string | null | undefined, directory: string): string {
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function fallbackProjectName(
+  projectDisplayName: string | null | undefined,
+  workspaceName: string | null | undefined,
+  directory: string,
+): string {
   const cleanProject = projectDisplayName?.trim();
   if (cleanProject) return cleanProject;
   const cleanWorkspace = workspaceName?.trim();
@@ -80,6 +89,17 @@ export async function listWorkspaces(paseo: PaseoApi): Promise<WorkspaceEntry[]>
   return out;
 }
 
+/**
+ * Checks that a directory path matches the deterministic external storageKey prefix when validating
+ * orphaned external storage bindings (so tampered canvas.json cannot point an external folder at
+ * an unrelated repo or agent).
+ */
+async function directoryMatchesStorageKey(directory: string, storageKey: string): Promise<boolean> {
+  const normalized = await normalizeWorkspacePath(directory);
+  const expectedKey = externalStorageKey(normalized);
+  return storageKey === expectedKey || storageKey.startsWith(`${expectedKey}-`);
+}
+
 /** Resolves either an active workspaceId or an orphaned external storageKey into a concrete storage root. */
 export async function resolveRpcStorage(
   paseo: PaseoApi,
@@ -99,15 +119,17 @@ export async function resolveRpcStorage(
     throw new Error("Either workspaceId or storageKey is required");
   }
   const initial = await resolveStorageLocation({ storageKey: input.storageKey, config });
-  // Check if an active workspace matches the stored workspaceId or normalized root; if so, bind it.
+  // Bind an external storageKey to an active workspace ONLY when daemon workspace matches BOTH
+  // the verified storageKey (or recorded workspaceId + directory consistency).
   if (initial.workspaceId || initial.workspaceRoot) {
     const active = await listWorkspaces(paseo).catch(() => [] as WorkspaceEntry[]);
     const normalizedRecorded = initial.workspaceRoot ? await normalizeWorkspacePath(initial.workspaceRoot) : null;
     for (const ws of active) {
-      if (initial.workspaceId && ws.id === initial.workspaceId) {
-        return { ...initial, readOnly: false, workspaceId: ws.id, workspaceRoot: ws.directory, meta: ws };
-      }
-      if (normalizedRecorded && (await normalizeWorkspacePath(ws.directory)) === normalizedRecorded) {
+      const wsDirNorm = await normalizeWorkspacePath(ws.directory);
+      const keyMatch = await directoryMatchesStorageKey(ws.directory, input.storageKey);
+      const idMatch = Boolean(initial.workspaceId && ws.id === initial.workspaceId);
+      const dirMatch = Boolean(normalizedRecorded && wsDirNorm === normalizedRecorded);
+      if ((idMatch && (dirMatch || keyMatch)) || (keyMatch && dirMatch)) {
         return { ...initial, readOnly: false, workspaceId: ws.id, workspaceRoot: ws.directory, meta: ws };
       }
     }
@@ -136,23 +158,40 @@ export async function listWorkspaceAgents(paseo: PaseoApi, workspaceId: string):
 
 /**
  * Verifies that a daemon agent genuinely belongs to the design's workspace/directory before
- * inspecting or restoring it (prevents tampered `canvas.json` from restoring unrelated agents).
+ * inspecting or restoring it. When both workspaceId and workspaceRoot are known, BOTH must agree
+ * (and for orphaned external storage, the agent's cwd must also match the external storageKey).
  */
 export async function verifyAgentOwnership(
-  agent: { workspaceId: string | null; cwd: string | null; internal?: boolean },
-  expected: { workspaceId?: string | null; workspaceRoot?: string | null },
+  agent: { workspaceId: string | null; cwd: string | null; internal?: boolean; background?: boolean },
+  expected: { workspaceId?: string | null; workspaceRoot?: string | null; storageKey?: string | null },
 ): Promise<boolean> {
-  if (agent.internal) return false;
-  if (expected.workspaceId && agent.workspaceId && agent.workspaceId === expected.workspaceId) {
-    return true;
-  }
-  if (expected.workspaceRoot && agent.cwd) {
+  if (agent.internal || agent.background) return false;
+  if (!expected.workspaceId && !expected.workspaceRoot) return false;
+
+  const hasIdCheck = Boolean(expected.workspaceId && agent.workspaceId);
+  const idMatches = hasIdCheck ? agent.workspaceId === expected.workspaceId : false;
+
+  const hasDirCheck = Boolean(expected.workspaceRoot && agent.cwd);
+  let dirMatches = false;
+  if (hasDirCheck) {
     const [expectedNorm, agentNorm] = await Promise.all([
-      normalizeWorkspacePath(expected.workspaceRoot),
-      normalizeWorkspacePath(agent.cwd),
+      normalizeWorkspacePath(expected.workspaceRoot!),
+      normalizeWorkspacePath(agent.cwd!),
     ]);
-    if (expectedNorm === agentNorm) return true;
+    dirMatches = expectedNorm === agentNorm;
   }
+
+  // If an orphaned external storageKey is being verified, the agent's cwd MUST cryptographically match it.
+  if (expected.storageKey) {
+    if (!agent.cwd || !(await directoryMatchesStorageKey(agent.cwd, expected.storageKey))) {
+      return false;
+    }
+  }
+
+  // If both ID and directory are present on both sides, require BOTH to agree (no mismatch bypass).
+  if (hasIdCheck && hasDirCheck) return idMatches && dirMatches;
+  if (hasIdCheck) return idMatches;
+  if (hasDirCheck) return dirMatches;
   return false;
 }
 
@@ -194,6 +233,11 @@ export type InspectDesignAgentResult =
       workspaceId: string | null;
       directory: string | null;
       fallbackAgentId: string | null;
+    }
+  | {
+      state: "error";
+      agentId: string;
+      message: string;
     };
 
 async function findFallbackAgent(paseo: PaseoApi, workspaceId: string | null, directory: string | null): Promise<string | null> {
@@ -229,8 +273,9 @@ async function isWorkspaceActive(paseo: PaseoApi, workspaceId: string | null): P
 }
 
 /**
- * Inspects the agent recorded for a historical design so the Home screen can either jump right
- * into its live chat + right-side canvas, or prompt the user to restore an archived session vs start new.
+ * Inspects the agent recorded for a historical design.
+ * Returns `"error"` (instead of `"missing"`) when the daemon probe fails or times out, so Design Home
+ * never accidentally auto-creates a duplicate session during a transient daemon hiccup.
  */
 export async function inspectDesignAgent(
   paseo: PaseoApi,
@@ -243,64 +288,78 @@ export async function inspectDesignAgent(
   const expected = {
     workspaceId: storage.workspaceId ?? recorded?.workspaceId ?? null,
     workspaceRoot: storage.workspaceRoot,
+    storageKey: storage.readOnly ? storage.storageKey : null,
   };
 
   if (recorded?.agentId) {
-    // 1. Check via standard Paseo SDK first for active or archived snapshot.
+    // 1. Fast path via standard Paseo SDK for an already-live agent.
     try {
       const refreshed = await paseo.agents.ref(recorded.agentId).refresh();
       const agent = refreshed?.agent ?? null;
-      if (agent && (await verifyAgentOwnership({ workspaceId: agent.workspaceId ?? null, cwd: agent.cwd, internal: agent.internal }, expected))) {
-        if (!agent.archivedAt && agent.workspaceId) {
-          return {
-            state: "active",
-            agentId: agent.id,
-            workspaceId: agent.workspaceId,
-            title: agent.title?.trim() || recorded.title || agent.provider,
-            provider: agent.provider,
-            model: agent.model ?? null,
-          };
-        }
-      }
-    } catch {
-      // Archived agents may not refresh via standard SDK on some daemon builds; fall through to local daemon RPC.
-    }
-
-    // 2. Inspect full local daemon record (including archivedAt, persistence handle, and host capabilities).
-    try {
-      const { agent, features } = await deps.fetchLocalAgentRecord(recorded.agentId);
-      if (agent && (await verifyAgentOwnership(agent, expected))) {
-        const wsId = agent.workspaceId ?? expected.workspaceId;
-        const wsActive = await isWorkspaceActive(paseo, wsId);
-        if (!agent.archivedAt && wsId && wsActive) {
-          return {
-            state: "active",
-            agentId: agent.id,
-            workspaceId: wsId,
-            title: agent.title?.trim() || recorded.title || agent.provider,
-            provider: agent.provider,
-            model: agent.model ?? null,
-          };
-        }
-        const canRestore = Boolean(features.unarchiveAgent || agent.persistence);
-        const restoreReason = canRestore
-          ? null
-          : "This host does not support in-place unarchive and the archived session has no resumable handle.";
+      if (
+        agent &&
+        !agent.archivedAt &&
+        agent.workspaceId &&
+        (await verifyAgentOwnership(
+          { workspaceId: agent.workspaceId, cwd: agent.cwd, internal: agent.internal, background: agent.background },
+          expected,
+        ))
+      ) {
         return {
-          state: "archived",
+          state: "active",
           agentId: agent.id,
-          workspaceId: wsId,
-          workspaceArchived: Boolean(wsId && !wsActive),
+          workspaceId: agent.workspaceId,
           title: agent.title?.trim() || recorded.title || agent.provider,
           provider: agent.provider,
-          model: agent.model ?? recorded.model ?? null,
-          archivedAt: agent.archivedAt,
-          canRestore,
-          restoreReason,
+          model: agent.model ?? null,
         };
       }
     } catch {
-      // Local daemon RPC unavailable or agent no longer exists on host; treat as missing.
+      // Fall through to local daemon IPC lookup for archived agents or richer state.
+    }
+
+    // 2. Authoritative local daemon lookup: distinguishes not-found vs archived vs transient error.
+    let fetched: { agent: DaemonAgentRecord | null; features: DaemonFeatures };
+    try {
+      fetched = await deps.fetchLocalAgentRecord(recorded.agentId);
+    } catch (error) {
+      return {
+        state: "error",
+        agentId: recorded.agentId,
+        message: describe(error),
+      };
+    }
+
+    const { agent, features } = fetched;
+    if (agent && (await verifyAgentOwnership(agent, expected))) {
+      const wsId = agent.workspaceId ?? expected.workspaceId;
+      const wsActive = await isWorkspaceActive(paseo, wsId);
+      if (!agent.archivedAt && wsId && wsActive) {
+        return {
+          state: "active",
+          agentId: agent.id,
+          workspaceId: wsId,
+          title: agent.title?.trim() || recorded.title || agent.provider,
+          provider: agent.provider,
+          model: agent.model ?? null,
+        };
+      }
+      const canRestore = Boolean(features.unarchiveAgent || agent.persistence);
+      const restoreReason = canRestore
+        ? null
+        : "This host does not support in-place unarchive and the archived session has no resumable handle.";
+      return {
+        state: "archived",
+        agentId: agent.id,
+        workspaceId: wsId,
+        workspaceArchived: Boolean(wsId && !wsActive),
+        title: agent.title?.trim() || recorded.title || agent.provider,
+        provider: agent.provider,
+        model: agent.model ?? recorded.model ?? null,
+        archivedAt: agent.archivedAt,
+        canRestore,
+        restoreReason,
+      };
     }
   }
 
@@ -314,8 +373,11 @@ export async function inspectDesignAgent(
 }
 
 /**
- * Restores an archived session (and its workspace if archived) after re-verifying ownership on the
- * daemon host. Never creates a silent duplicate session on timeout or failure.
+ * Restores an archived session (and its workspace if archived) after strictly verifying:
+ * 1. `canvas.json` has a recorded binding for `slug` matching `agentId`.
+ * 2. The daemon's agent snapshot is owned by this design's workspace/storageKey.
+ * 3. The agent (or its workspace) is actually archived.
+ * 4. After restore, the live daemon agent and workspace are re-verified before updating `canvas.json`.
  */
 export async function restoreDesignAgent(
   paseo: PaseoApi,
@@ -326,13 +388,14 @@ export async function restoreDesignAgent(
 ): Promise<{ agentId: string; workspaceId: string; restoredInPlace: boolean }> {
   const agents = await store.readDesignAgents(storage.storageRoot);
   const recorded = agents[slug];
-  if (recorded && recorded.agentId !== agentId) {
-    throw new Error(`Agent ${agentId} is not the recorded agent for design "${slug}"`);
+  if (!recorded || recorded.agentId !== agentId) {
+    throw new Error(`Agent ${agentId} is not a recorded session for design "${slug}"`);
   }
 
   const expected = {
-    workspaceId: storage.workspaceId ?? recorded?.workspaceId ?? null,
+    workspaceId: storage.workspaceId ?? recorded.workspaceId ?? null,
     workspaceRoot: storage.workspaceRoot,
+    storageKey: storage.readOnly ? storage.storageKey : null,
   };
   const { agent } = await deps.fetchLocalAgentRecord(agentId);
   if (!agent) {
@@ -348,7 +411,13 @@ export async function restoreDesignAgent(
     throw new Error("Cannot restore session because the original workspace directory is unknown");
   }
 
-  if (targetWorkspaceId && !(await isWorkspaceActive(paseo, targetWorkspaceId))) {
+  const wsActive = await isWorkspaceActive(paseo, targetWorkspaceId);
+  if (!agent.archivedAt && targetWorkspaceId && wsActive) {
+    // Already active: return directly without mutating or duplicating.
+    return { agentId: agent.id, workspaceId: targetWorkspaceId, restoredInPlace: true };
+  }
+
+  if (targetWorkspaceId && !wsActive) {
     await deps.restoreLocalWorkspace(targetWorkspaceId);
     cache.delete(targetWorkspaceId);
   } else if (!targetWorkspaceId) {
@@ -356,19 +425,32 @@ export async function restoreDesignAgent(
     targetWorkspaceId = opened.id;
   }
 
-  const restored = await deps.unarchiveOrResumeLocalAgent({
-    agentId: agent.id,
-    workspaceId: targetWorkspaceId,
-    cwd: targetCwd,
-    persistence: agent.persistence,
-    labels: { [ENABLED_LABEL]: "true" },
-  });
+  const restored = agent.archivedAt
+    ? await deps.unarchiveOrResumeLocalAgent({
+        agentId: agent.id,
+        workspaceId: targetWorkspaceId,
+        cwd: targetCwd,
+        persistence: agent.persistence,
+        labels: { [ENABLED_LABEL]: "true" },
+      })
+    : { agentId: agent.id, restoredInPlace: true };
 
-  // Re-query the daemon to verify the restored agent is genuinely live and resolve its real workspaceId.
+  // Re-verify live restored agent & workspace ownership before writing back to canvas.json.
   const verified = await paseo.agents.ref(restored.agentId).refresh();
   const liveAgent = verified?.agent;
-  const finalWorkspaceId = liveAgent?.workspaceId ?? targetWorkspaceId;
-  const wsMeta = await workspaceInfo(paseo, finalWorkspaceId).catch(() => null);
+  if (!liveAgent || liveAgent.archivedAt) {
+    throw new Error(`Restored session ${restored.agentId} is not active on the host`);
+  }
+  const finalWorkspaceId = liveAgent.workspaceId ?? targetWorkspaceId;
+  const liveWs = await workspaceInfo(paseo, finalWorkspaceId);
+  if (
+    !(await verifyAgentOwnership(
+      { workspaceId: finalWorkspaceId, cwd: liveAgent.cwd, internal: liveAgent.internal, background: liveAgent.background },
+      { workspaceId: finalWorkspaceId, workspaceRoot: liveWs.directory, storageKey: storage.readOnly ? storage.storageKey : null },
+    ))
+  ) {
+    throw new Error("Restored agent workspace verification failed");
+  }
 
   await store.rememberDesignAgent(
     storage.storageRoot,
@@ -376,19 +458,17 @@ export async function restoreDesignAgent(
     {
       agentId: restored.agentId,
       workspaceId: finalWorkspaceId,
-      title: liveAgent?.title ?? agent.title ?? undefined,
-      provider: liveAgent?.provider ?? agent.provider,
-      model: liveAgent?.model ?? agent.model ?? undefined,
+      title: liveAgent.title ?? agent.title ?? undefined,
+      provider: liveAgent.provider,
+      model: liveAgent.model ?? undefined,
       updatedAt: Date.now(),
     },
-    wsMeta
-      ? {
-          workspaceId: wsMeta.id,
-          workspaceRoot: wsMeta.directory,
-          project: wsMeta.project,
-          workspaceName: wsMeta.name,
-        }
-      : { workspaceId: finalWorkspaceId, workspaceRoot: targetCwd },
+    {
+      workspaceId: liveWs.id,
+      workspaceRoot: liveWs.directory,
+      project: liveWs.project,
+      workspaceName: liveWs.name,
+    },
   );
 
   return {
@@ -411,24 +491,35 @@ async function defaultAgentConfig(paseo: PaseoApi): Promise<{ provider: string; 
   };
 }
 
-/** Creates a brand-new canvas-enabled agent for a design and updates canvas.json provenance. */
+/**
+ * Creates a brand-new canvas-enabled agent for a design and updates `canvas.json` provenance.
+ * Never accepts arbitrary caller-supplied directories: for orphaned external canvases, ONLY rebinds
+ * when the recorded `workspaceRoot` exists on disk as a real directory matching `storageKey`.
+ */
 export async function createDesignAgent(
   paseo: PaseoApi,
   storage: ResolvedStorage,
   slug: string,
-  directoryOverride?: string,
 ): Promise<{ agentId: string; workspaceId: string }> {
   let workspaceId = storage.workspaceId;
-  const directory = directoryOverride ?? storage.workspaceRoot;
 
-  if (!workspaceId) {
+  if (storage.readOnly || !workspaceId) {
+    const directory = storage.workspaceRoot;
     if (!directory) {
-      throw new Error("Cannot create a new session: the design has no bound workspace or directory");
+      throw new Error("Cannot create a new session: the design has no verified workspace directory");
+    }
+    if (storage.storageKey && !(await directoryMatchesStorageKey(directory, storage.storageKey))) {
+      throw new Error("Refusing to rebind orphaned design: recorded directory does not match storage identity");
+    }
+    const info = await lstat(directory).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error(`Original workspace directory is no longer available on disk: ${directory}`);
     }
     const opened = await paseo.workspaces.open({ cwd: directory });
     workspaceId = opened.id;
   }
 
+  const wsMeta = await workspaceInfo(paseo, workspaceId);
   const read = await store.readManifest(storage.storageRoot, slug);
   const title = read.manifest?.title ? `Design: ${read.manifest.title}` : `Design: ${slug}`;
   const config = await defaultAgentConfig(paseo);
@@ -437,7 +528,6 @@ export async function createDesignAgent(
     title,
     labels: { [ENABLED_LABEL]: "true" },
   });
-  const wsMeta = await workspaceInfo(paseo, workspaceId).catch(() => null);
   const refreshed = await created.refresh().catch(() => null);
   const liveAgent = refreshed?.agent;
 
@@ -446,21 +536,19 @@ export async function createDesignAgent(
     slug,
     {
       agentId: created.id,
-      workspaceId,
+      workspaceId: wsMeta.id,
       title: liveAgent?.title ?? title,
       provider: liveAgent?.provider ?? config.provider.split("/")[0],
       model: liveAgent?.model ?? config.provider.split("/")[1],
       updatedAt: Date.now(),
     },
-    wsMeta
-      ? {
-          workspaceId: wsMeta.id,
-          workspaceRoot: wsMeta.directory,
-          project: wsMeta.project,
-          workspaceName: wsMeta.name,
-        }
-      : undefined,
+    {
+      workspaceId: wsMeta.id,
+      workspaceRoot: wsMeta.directory,
+      project: wsMeta.project,
+      workspaceName: wsMeta.name,
+    },
   );
 
-  return { agentId: created.id, workspaceId };
+  return { agentId: created.id, workspaceId: wsMeta.id };
 }

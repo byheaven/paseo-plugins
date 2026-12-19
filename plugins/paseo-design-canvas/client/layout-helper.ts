@@ -104,10 +104,12 @@ export function openCanvasInWorkspace(
 
 export function isUnsupportedQueueError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
-  return (
-    /activeTurnBehavior/i.test(msg) ||
-    (/queue/i.test(msg) && /unsupported|unknown|invalid|unrecognized|not supported/i.test(msg))
-  );
+  const mentionsParam = /activeTurnBehavior|active_turn_behavior/i.test(msg);
+  const isSchemaOrUnsupported =
+    /unrecognized key|unknown (?:option|parameter|field|key)|unsupported|not supported|invalid (?:option|parameter|field|key)/i.test(
+      msg,
+    );
+  return mentionsParam && isSchemaOrUnsupported;
 }
 
 /**
@@ -134,11 +136,15 @@ export interface TargetResolution {
   agent: WorkspaceAgentSummary | null;
   mode: "pinned" | "auto" | "missing";
   stalePinned: boolean;
+  staleLeft: boolean;
 }
 
 /**
- * Resolves the concrete agent that comments/tweaks will be sent to, pinning an explicit user
- * selection when still alive, otherwise tracking the active left-pane conversation.
+ * Resolves the concrete agent that comments/tweaks will be sent to:
+ * - If the user explicitly pinned an agent, require that exact agent to be alive (never drift).
+ * - In auto mode, if a left-pane agent tab is active, require that exact agent to be alive (never
+ *   silently jump to another agent if the left session disappeared/archived).
+ * - Only when no left agent tab is active, fall back to fallbackAgentId or the sole live agent.
  */
 export function resolveEffectiveTargetAgent(input: {
   pinnedAgentId: string | null;
@@ -149,13 +155,18 @@ export function resolveEffectiveTargetAgent(input: {
   const byId = new Map(input.liveAgents.map((agent) => [agent.id, agent]));
   if (input.pinnedAgentId) {
     const pinned = byId.get(input.pinnedAgentId);
-    if (pinned) return { agent: pinned, mode: "pinned", stalePinned: false };
-    return { agent: null, mode: "missing", stalePinned: true };
+    if (pinned) return { agent: pinned, mode: "pinned", stalePinned: false, staleLeft: false };
+    return { agent: null, mode: "missing", stalePinned: true, staleLeft: false };
   }
-  const active = input.activeLeftAgentId ? byId.get(input.activeLeftAgentId) : undefined;
-  if (active) return { agent: active, mode: "auto", stalePinned: false };
+  if (input.activeLeftAgentId) {
+    const active = byId.get(input.activeLeftAgentId);
+    if (active) return { agent: active, mode: "auto", stalePinned: false, staleLeft: false };
+    return { agent: null, mode: "missing", stalePinned: false, staleLeft: true };
+  }
   const fallback = input.fallbackAgentId ? byId.get(input.fallbackAgentId) : undefined;
-  if (fallback) return { agent: fallback, mode: "auto", stalePinned: false };
-  if (input.liveAgents.length > 0) return { agent: input.liveAgents[0]!, mode: "auto", stalePinned: false };
-  return { agent: null, mode: "missing", stalePinned: false };
+  if (fallback) return { agent: fallback, mode: "auto", stalePinned: false, staleLeft: false };
+  if (input.liveAgents.length === 1) {
+    return { agent: input.liveAgents[0]!, mode: "auto", stalePinned: false, staleLeft: false };
+  }
+  return { agent: null, mode: "missing", stalePinned: false, staleLeft: false };
 }

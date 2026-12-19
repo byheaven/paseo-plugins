@@ -1,14 +1,13 @@
 /** Whether this client can open a file picker: the web and desktop apps, not the phone apps. */
 export const canPickFiles = typeof document !== "undefined" && typeof document.createElement === "function";
 
-const IMAGE_EXT = /\.(?:png|jpe?g|webp|gif|svg)$/i;
+const IMAGE_EXT = /\.(?:png|jpe?g|webp|gif)$/i;
 export const ALLOWED_IMAGE_MIMES = new Set([
   "image/png",
   "image/jpeg",
   "image/jpg",
   "image/webp",
   "image/gif",
-  "image/svg+xml",
 ]);
 
 export function inferImageMime(file: File): string | null {
@@ -19,7 +18,6 @@ export function inferImageMime(file: File): string | null {
   if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
   if (lower.endsWith(".webp")) return "image/webp";
   if (lower.endsWith(".gif")) return "image/gif";
-  if (lower.endsWith(".svg")) return "image/svg+xml";
   return null;
 }
 
@@ -34,7 +32,7 @@ export function pickZip(): Promise<File | null> {
 
 /** Asks the user for a local image file to insert or replace on an artboard. */
 export function pickImage(): Promise<File | null> {
-  return pickSingleFile("image/png,image/jpeg,image/webp,image/gif,image/svg+xml,.png,.jpg,.jpeg,.webp,.gif,.svg");
+  return pickSingleFile("image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif");
 }
 
 function pickSingleFile(accept: string): Promise<File | null> {

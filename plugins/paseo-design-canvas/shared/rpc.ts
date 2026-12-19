@@ -337,6 +337,11 @@ export const inspectDesignAgent = defineRpc({
       directory: z.string().nullable(),
       fallbackAgentId: z.string().nullable(),
     }),
+    z.object({
+      state: z.literal("error"),
+      agentId: z.string(),
+      message: z.string(),
+    }),
   ]),
 });
 
@@ -354,9 +359,7 @@ export const restoreDesignAgent = defineRpc({
 
 export const createDesignAgent = defineRpc({
   name: "create_design_agent",
-  input: designInput.extend({
-    directory: z.string().min(1).optional(),
-  }),
+  input: designInput,
   output: z.object({
     agentId: z.string(),
     workspaceId: z.string(),

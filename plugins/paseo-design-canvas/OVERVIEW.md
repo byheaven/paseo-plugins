@@ -9,8 +9,8 @@ Collaborative HTML artboard canvas for Paseo desktop and web apps, originally de
 - Sends comments and tweak requests using queued delivery (`activeTurnBehavior: "queue"`) with a stable `messageId` so running turns are not interrupted and double-clicks do not duplicate prompts.
 - Stores new designs outside your Git working trees by default (`<PASEO_HOME>/design-canvas/<workspace-key>/`) so product repositories and existing `design/` folders stay untouched, while still reading legacy `<workspace>/design/canvas.json` directories when present.
 - Opens historical designs from the sidebar **Design** home screen together with their originating agent; when the original session or workspace has been archived, lets you choose whether to restore/resume the archived session or start a fresh agent.
-- Exports individual artboards as 2x Retina PNG screenshots (or all artboards as a PNG archive) using sandboxed, script-disabled headless Chrome on the daemon host.
-- Accepts local image drag-and-drop and clipboard paste onto artboards, validating MIME type, magic bytes, pixel dimensions, and SVG safety before saving under `assets/` and inserting or replacing an `<img>` element with conflict checks and undo support.
+- Exports individual artboards as 2x Retina PNG screenshots (or all artboards as a PNG archive) using sandboxed headless Chrome over a single-shot loopback HTTP CSP server (`script-src 'none'`, DNS blocked).
+- Accepts local raster image (PNG, JPEG, WebP, GIF) drag-and-drop and clipboard paste onto artboards, validating MIME type, magic bytes, and pixel dimensions before saving under `assets/` and inserting or replacing an `<img>` element with conflict checks and undo support.
 
 ## Setup and settings
 

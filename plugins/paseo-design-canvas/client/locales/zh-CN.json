@@ -154,7 +154,7 @@
   "imageReplaced": "已将 {{id}} 替换为 {{path}}",
   "imageInserted": "已插入图片（{{path}}）",
   "imageUploadFailed": "图片上传失败：{{error}}",
-  "imageOnly": "仅支持拖入 PNG、JPEG、WebP、GIF 或 SVG 图片。",
+  "imageOnly": "仅支持拖入 PNG、JPEG、WebP 或 GIF 图片。",
   "readOnlyBanner": "只读归档预览：该设计所属工作区已归档或移除，请从左侧“设计”首页恢复或新开会话后再编辑。",
   "archivedModalTitle": "原会话已归档",
   "archivedModalBody": "该设计稿由「{{title}}」（{{provider}}）创建，原会话目前处于归档状态。",

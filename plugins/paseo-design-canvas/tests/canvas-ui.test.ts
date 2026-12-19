@@ -44,7 +44,7 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
     Object.defineProperty(host, "clientHeight", { value: 700 });
     win.document.body.append(host as never);
 
-    const sentCalls: Array<{ agentId: string; text: string; messageId: string }> = [];
+    const sentCalls: Array<{ agentId: string; text: string; messageId: string; targetSlug: string }> = [];
     const pngCalls: Array<{ slug: string; artboardId: string; height: number }> = [];
     const comments: Comment[] = overrides?.comments ?? [
       {
@@ -112,8 +112,8 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
       editText: async () => ({ source: "s2", version: "v2" }),
       saveTweaks: async () => ({ values: {}, versions: {} }),
       moveArtboard: async () => {},
-      sendToAgent: async (agentId, text, messageId) => {
-        sentCalls.push({ agentId, text, messageId });
+      sendToAgent: async (agentId, text, messageId, targetSlug) => {
+        sentCalls.push({ agentId, text, messageId, targetSlug });
       },
       startDesign: async () => {},
       renameDesign: async () => {},

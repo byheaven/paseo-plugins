@@ -2,8 +2,8 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { parseLoopbackDaemonWsUrl } from "../server/local-daemon-rpc";
-import type { ResolvedStorage } from "../server/paths";
+import { parseLoopbackDaemonEndpoint } from "../server/local-daemon-rpc";
+import { externalStorageKey, normalizeWorkspacePath, type ResolvedStorage } from "../server/paths";
 import * as store from "../server/store";
 import {
   type AgentRestoreDeps,
@@ -31,10 +31,10 @@ afterEach(async () => {
 });
 
 describe("loopback daemon URL safety & archived session ownership (P1 + Red-Team #4)", () => {
-  test("parseLoopbackDaemonWsUrl accepts only loopback endpoints and ignores unix/remote hosts", () => {
-    expect(parseLoopbackDaemonWsUrl("/tmp/paseo.sock, 127.0.0.1:16767")).toBe("ws://127.0.0.1:16767/ws");
-    expect(parseLoopbackDaemonWsUrl("0.0.0.0:6767, 198.51.100.42:6767")).toBe("ws://127.0.0.1:6767/ws");
-    expect(parseLoopbackDaemonWsUrl("localhost:6768")).toBe("ws://localhost:6768/ws");
+  test("parseLoopbackDaemonEndpoint accepts only loopback bindings and ignores unix/remote hosts", () => {
+    expect(parseLoopbackDaemonEndpoint("/tmp/paseo.sock, 127.0.0.1:16767")).toBe("127.0.0.1:16767");
+    expect(parseLoopbackDaemonEndpoint("198.51.100.42:6767")).toBeNull();
+    expect(parseLoopbackDaemonEndpoint("localhost:6768")).toBe("127.0.0.1:6768");
   });
 
   test("verifyAgentOwnership rejects internal agents and agents from other workspaces/directories", async () => {
@@ -98,6 +98,7 @@ describe("loopback daemon URL safety & archived session ownership (P1 + Red-Team
           currentModeId: null,
           archivedAt: "2026-12-19T00:00:00Z",
           internal: false,
+          background: false,
           persistence: { provider: "claude", sessionId: "s-1" },
         },
         features: { unarchiveAgent: true },
@@ -114,6 +115,42 @@ describe("loopback daemon URL safety & archived session ownership (P1 + Red-Team
     );
   });
 
+  test("inspectDesignAgent returns error (never missing) on daemon timeout, and restore refuses unrecorded agent IDs", async () => {
+    await store.rememberDesignAgent(storageRoot, "profile", "agt_recorded");
+    const storage: ResolvedStorage = {
+      storageRoot,
+      storageKey: externalStorageKey(await normalizeWorkspacePath(workspaceDir)),
+      mode: "external",
+      readOnly: false,
+      workspaceRoot: workspaceDir,
+      workspaceId: "wks_owned",
+    };
+
+    const fakePaseo = {
+      agents: { ref: () => ({ refresh: async () => null }), list: async () => ({ entries: [] }) },
+      workspaces: { ref: () => ({ refresh: async () => null }) },
+    } as unknown as PaseoApi;
+
+    const timeoutDeps: AgentRestoreDeps = {
+      fetchLocalAgentRecord: async () => {
+        throw new Error("Timed out communicating with local Paseo daemon");
+      },
+      restoreLocalWorkspace: async () => {},
+      unarchiveOrResumeLocalAgent: async () => ({ agentId: "x", restoredInPlace: true }),
+    };
+
+    const inspected = await inspectDesignAgent(fakePaseo, storage, "profile", timeoutDeps);
+    expect(inspected).toEqual({
+      state: "error",
+      agentId: "agt_recorded",
+      message: "Timed out communicating with local Paseo daemon",
+    });
+
+    await expect(restoreDesignAgent(fakePaseo, storage, "unrecorded-slug", "agt_arbitrary", timeoutDeps)).rejects.toThrow(
+      /not a recorded session/,
+    );
+  });
+
   test("restoreDesignAgent restores archived workspace first, resumes agent, re-queries live ID, and updates canvas.json", async () => {
     await store.rememberDesignAgent(storageRoot, "profile", {
       agentId: "agt_old",
@@ -124,7 +161,7 @@ describe("loopback daemon URL safety & archived session ownership (P1 + Red-Team
 
     const storage: ResolvedStorage = {
       storageRoot,
-      storageKey: "my-app-1234",
+      storageKey: externalStorageKey(await normalizeWorkspacePath(workspaceDir)),
       mode: "external",
       readOnly: true,
       workspaceRoot: workspaceDir,
@@ -177,6 +214,7 @@ describe("loopback daemon URL safety & archived session ownership (P1 + Red-Team
           currentModeId: "full-access",
           archivedAt: "2026-12-19T00:00:00Z",
           internal: false,
+          background: false,
           persistence: { provider: "claude", sessionId: "sess-123" },
         },
         features: { unarchiveAgent: false },
@@ -238,6 +276,7 @@ describe("loopback daemon URL safety & archived session ownership (P1 + Red-Team
           currentModeId: null,
           archivedAt: "2026-12-19T00:00:00Z",
           internal: false,
+          background: false,
           persistence: { provider: "codex", sessionId: "s" },
         },
         features: { unarchiveAgent: true },
