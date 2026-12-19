@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   CANVAS_FILE,
@@ -433,6 +433,12 @@ export interface InstallBundleOptions {
   expectedExistingDigest?: string | null;
   /** When true, overwrites differing shared dependencies instead of throwing SharedDependencyConflictError. */
   allowOverwriteShared?: boolean;
+  /** Optional check invoked inside the exclusive design lock before writing any live shared dependencies. */
+  beforeSharedWrites?: () => Promise<void>;
+  /** Optional final precondition check invoked inside the exclusive design lock right before swapping live targetDir. */
+  beforeSwap?: () => Promise<void>;
+  /** Optional post-swap commit step invoked before removing backupDir; throwing rolls targetDir back from backupDir. */
+  afterSwap?: () => Promise<void>;
   meta?: store.CanvasMetaUpdate;
 }
 
@@ -455,12 +461,21 @@ export async function installBundleAtomically(
   options?: InstallBundleOptions | store.CanvasMetaUpdate,
 ): Promise<InstallBundleResult> {
   const opts: InstallBundleOptions =
-    options && ("mode" in options || "expectedExistingDigest" in options || "allowOverwriteShared" in options || "meta" in options)
+    options &&
+    ("mode" in options ||
+      "expectedExistingDigest" in options ||
+      "allowOverwriteShared" in options ||
+      "beforeSharedWrites" in options ||
+      "beforeSwap" in options ||
+      "afterSwap" in options ||
+      "meta" in options)
       ? (options as InstallBundleOptions)
       : { meta: options as store.CanvasMetaUpdate | undefined };
 
   const validated = parseRemoteDesignBundle(slug, rawFiles);
-  await store.initCanvas(storageRoot, opts.meta);
+  if (opts.mode !== "replace-existing") {
+    await store.initCanvas(storageRoot, opts.meta);
+  }
 
   return store.withDesignLock(storageRoot, slug, async () => {
     const realBase = await realpath(storageRoot);
@@ -553,6 +568,7 @@ export async function installBundleAtomically(
     }
 
     const createdSharedFiles: string[] = [];
+    const createdSharedDirs: string[] = [];
     const backedUpShared: Array<{ dest: string; backupPath: string }> = [];
 
     try {
@@ -562,12 +578,20 @@ export async function installBundleAtomically(
         await writeFile(filePath, file.data, { flag: "wx" });
       }
 
+      // Run beforeSharedWrites BEFORE writing any live shared files or mutating canvas.json so snapshot checks never see our own shared writes.
+      if (opts.beforeSharedWrites) {
+        await opts.beforeSharedWrites();
+      }
+
       for (const shared of sharedToCreate) {
-        const { filePath } = await resolveInsideForCreate(
+        const { filePath, createdDirs } = await resolveInsideForCreate(
           realBase,
           shared.segments.slice(0, -1),
           shared.segments.at(-1)!,
         );
+        for (const createdDir of createdDirs) {
+          if (!createdSharedDirs.includes(createdDir)) createdSharedDirs.push(createdDir);
+        }
         await writeFile(filePath, shared.data, { flag: "wx" });
         createdSharedFiles.push(filePath);
       }
@@ -578,12 +602,28 @@ export async function installBundleAtomically(
         await writeFile(item.dest, item.data, { flag: "wx" });
       }
 
+      // Final identity check right before canvas metadata init & live directory swap (if rejected, outer catch rolls back any shared writes cleanly).
+      if (opts.beforeSwap) {
+        await opts.beforeSwap();
+      }
+      if (opts.mode === "replace-existing") {
+        await store.initCanvas(storageRoot, opts.meta);
+      }
+
       if (hadExisting) {
         await rename(targetDir, backupDir);
       }
+      let swapped = false;
       try {
         await rename(stagingDir, targetDir);
+        swapped = true;
+        if (opts.afterSwap) {
+          await opts.afterSwap();
+        }
       } catch (swapError) {
+        if (swapped) {
+          await rename(targetDir, stagingDir).catch(() => {});
+        }
         if (hadExisting) {
           await rename(backupDir, targetDir).catch(() => {});
         }
@@ -608,6 +648,9 @@ export async function installBundleAtomically(
       await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
       for (const created of createdSharedFiles) {
         await rm(created, { force: true }).catch(() => {});
+      }
+      for (const createdDir of [...createdSharedDirs].reverse()) {
+        await rmdir(createdDir).catch(() => {});
       }
       for (const bak of backedUpShared) {
         await rm(bak.dest, { force: true }).catch(() => {});
