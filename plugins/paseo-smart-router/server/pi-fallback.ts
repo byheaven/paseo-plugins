@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import { extractBotId } from "../shared/agent-helpers";
+import { extractBotId, isHiddenHelperAgent } from "../shared/agent-helpers";
 import { isCompactionTurn } from "../shared/compaction";
 import {
   checkErrorRetryEligibility,
   detectUnsettledHighRiskTool,
+  hasPendingUserInput,
   type TimelineToolRowLike,
 } from "../shared/error-retry";
 import {
@@ -20,6 +21,7 @@ import {
   parsePiFallbackRecord,
   selectAntigravityFallbackTarget,
   type PiFallbackRecord,
+  type PiFallbackReason,
 } from "../shared/pi-fallback";
 import {
   ERROR_ACK_AT_METADATA_KEY,
@@ -76,8 +78,15 @@ function extractTurnErrorTexts(entries: readonly unknown[], turnId: string | nul
   return { errorMessages, closingAssistantText };
 }
 
-async function isEligibleForPiFallback(paseo: Paseo, agent: ResumeAgent): Promise<boolean> {
+async function isEligibleForPiFallback(
+  paseo: Paseo, agent: ResumeAgent, reason: PiFallbackReason,
+): Promise<boolean> {
   if (isEnded(agent)) return false;
+  if (agent.provider === "omp" && reason === "oauth_expired") {
+    // Losing the grant affects background work and children as well as foreground turns.
+    return !isHiddenHelperAgent({ internal: agent.internal, metadata: agent.metadata }) &&
+      !hasPendingUserInput(agent);
+  }
   const isBot = extractBotId(agent) !== null;
   let workspaceBackground = false;
   if (!isBot && agent.workspaceId) {
@@ -149,7 +158,11 @@ export class PiFallbackCoordinator {
         .catch(() => null);
       const entries = Array.isArray(page?.entries) ? page.entries : [];
       const lastUserIndex = entries.findLastIndex((row) => row.item.type === "user_message");
-      const effectiveTurnId = event.turnId ?? entries[lastUserIndex]?.turnId ?? null;
+      const latestTurnId = entries[lastUserIndex]?.turnId;
+      if (!page || (event.turnId && latestTurnId && event.turnId !== latestTurnId)) {
+        return { handled: false };
+      }
+      const effectiveTurnId = event.turnId ?? latestTurnId ?? null;
 
       const compactionTurn = isCompactionTurn(entries, effectiveTurnId);
       const { errorMessages, closingAssistantText } = extractTurnErrorTexts(entries, effectiveTurnId);
@@ -167,7 +180,7 @@ export class PiFallbackCoordinator {
       if (
         snapshot.provider !== event.agent.provider ||
         (snapshot.activeTurn && snapshot.activeTurn.turnId !== effectiveTurnId) ||
-        !(await isEligibleForPiFallback(paseo, snapshot))
+        !(await isEligibleForPiFallback(paseo, snapshot, detected.reason))
       ) {
         return { handled: false };
       }

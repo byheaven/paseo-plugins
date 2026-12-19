@@ -123,6 +123,7 @@ export type RouteResolutionResult =
     };
 
 export interface ResolveRouteInput {
+  unauthenticatedCandidates?: readonly RouteCandidate[];
   route: SmartRouteConfig;
   policy: RoutingPolicyConfig;
   reports: readonly NormalizedUsageReport[];
@@ -616,6 +617,7 @@ function evaluateCandidate(
   }
 
   const explicitUnauthenticated =
+    input.unauthenticatedCandidates?.includes(candidate) ||
     meta?.authStatus === "unauthenticated" ||
     matchingReports.some((r) => r.authStatus === "unauthenticated");
   const unverifiedCustomIsolated =
@@ -894,8 +896,9 @@ function pickFromHealthy(
   const subscriptions = healthy.filter((e) => !e.isMetered);
   let pool = subscriptions.length > 0 ? subscriptions : healthy;
 
-  // During mid-session failover, prefer switching to another healthy account of the same provider family first.
-  if (preferSameFamily) {
+  // Secondary is an explicit escape order, including during in-route failover.
+  const secondary = pool[0]!.candidate.tier === "secondary";
+  if (!secondary && preferSameFamily) {
     const sameFamily = pool.filter((e) => e.baseFamily === preferSameFamily);
     if (sameFamily.length > 0) {
       pool = sameFamily;
@@ -909,7 +912,7 @@ function pickFromHealthy(
     pool = nonCreditsBurn;
   }
 
-  if (strategy === "priority" || (pool.length === 1 && !narrowedByCreditsBurn)) {
+  if (secondary || strategy === "priority" || (pool.length === 1 && !narrowedByCreditsBurn)) {
     const chosen = pool[0]!;
     const reason: RouteReasonCode =
       chosen.candidate.tier === "primary"

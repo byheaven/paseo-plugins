@@ -41,7 +41,7 @@ const PI_OAUTH_EXPIRED_PATTERNS = [
   /run\s+`?\/login(?:\s+google-ai-ultra)?`?/i,
   /sign in again/i,
   /oauth[\s_-]*(?:token\s+)?(?:expired|revoked|invalid)/i,
-  /invalid_grant/i,
+  /\b(?:invalid_grant|unauthorized_client)\b|Google sign-in ended/i,
   /(?:access|refresh|auth)\s+token\s+(?:has\s+)?expired/i,
   /authentication failed|not authenticated|login required|requires sign-in/i,
   /\b(?:http|status|error|api error:?)\s*401\b|\bunauthorized\b/i,
@@ -86,7 +86,8 @@ export function detectPiGoogleUltraFallback(input: {
   if (input.isCompactionTurn || input.outcome.kind === "canceled") return null;
 
   const primary = input.outcome.kind === "failed" ? (input.outcome.error?.message ?? "").trim() : "";
-  const candidates = [primary, ...input.errorMessages].filter((m) => m.length > 0);
+  const code = input.outcome.kind === "failed" ? (input.outcome.error?.code ?? "") : "";
+  const candidates = [primary, code, ...input.errorMessages].filter((m) => m.length > 0);
   const combined = candidates.join("\n").trim();
   const display = (primary || input.errorMessages[0] || "").slice(0, 600);
 
@@ -190,7 +191,7 @@ export function buildPiFallbackPrompt(params: {
 }): string {
   const isOmp = params.sourceProvider === "omp";
   const label = isOmp ? "OMP" : "Pi";
-  const loginCmd = isOmp ? "omp /login google-ai-ultra" : "pi /login google-ai-ultra";
+  const loginCmd = isOmp ? "omp login google-ai-ultra && touch ~/.omp/agent/google-ai-ultra.login" : "pi /login google-ai-ultra";
   if (params.reason === "oauth_expired") {
     return `[系统自动回退] ${label} 的 google-ai-ultra OAuth 登录已过期（7 天有效期），已自动原地切换至 ${params.targetProvider}/${params.targetModel} 继续执行。请先核对当前上下文与磁盘最新状态，严格继续未完成步骤，严禁重复已完成的写入或外部副作用；请在合适时机提醒用户在终端执行 \`${loginCmd}\` 续期。请沿用当前对话语言继续。`;
   }

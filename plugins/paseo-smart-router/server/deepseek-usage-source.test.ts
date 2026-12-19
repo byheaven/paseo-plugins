@@ -8,8 +8,8 @@ import {
   createDeepSeekUsageSource,
 } from "./deepseek-usage-source";
 
-const TEST_SECRET = "sk-deepseek-test-secret-9876543210abcdef";
-const OTHER_SECRET = "sk-deepseek-other-secret-0000000000fedcba";
+const TEST_SECRET = `sk-fixture-${crypto.randomUUID()}`;
+const OTHER_SECRET = `sk-fixture-${crypto.randomUUID()}`;
 
 type MockRoute = (req: Request) => Response | Promise<Response>;
 

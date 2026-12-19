@@ -52,9 +52,9 @@ import {
   resolveProviderBaseFamily,
   sanitizeCooldownReason,
 } from "../shared/provider-family";
-import { resolveSmartRoute } from "../shared/routing-engine";
 import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
 import { isAntigravityProvider, type NormalizedUsageReport } from "../shared/usage-types";
+import { resolveHostRoute } from "./omp-auth";
 import { deliverPromptToOwningBot } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
@@ -730,7 +730,7 @@ export class AutoResumeCoordinator {
         ? params.nowMs - failoverSnap.fetchedAtMs > 60_000
         : undefined;
 
-    const resolved = resolveSmartRoute({
+    const resolved = resolveHostRoute({
       route,
       policy: config.policy,
       reports: params.reports,

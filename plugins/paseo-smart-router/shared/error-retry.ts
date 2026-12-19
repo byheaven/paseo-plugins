@@ -545,6 +545,16 @@ export function detectUnsettledHighRiskTool(
   return { blocked: false };
 }
 
+export function hasPendingUserInput(agent: {
+  pendingPermissions?: readonly unknown[];
+  attentionReason?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return Boolean(agent.pendingPermissions?.length) ||
+    agent.attentionReason === "permission" ||
+    hasPendingAskCard(agent.metadata?.[PENDING_CARD_METADATA_KEY]);
+}
+
 export function checkErrorRetryEligibility(input: {
   agent: {
     provider: string;
@@ -568,13 +578,7 @@ export function checkErrorRetryEligibility(input: {
     return { eligible: false, reason: "background" };
   }
   if (agent.parentAgentId) return { eligible: false, reason: "subagent" };
-  if (
-    (agent.pendingPermissions && agent.pendingPermissions.length > 0) ||
-    agent.attentionReason === "permission" ||
-    hasPendingAskCard(agent.metadata?.[PENDING_CARD_METADATA_KEY])
-  ) {
-    return { eligible: false, reason: "pending_user" };
-  }
+  if (hasPendingUserInput(agent)) return { eligible: false, reason: "pending_user" };
   return { eligible: true, isBot };
 }
 

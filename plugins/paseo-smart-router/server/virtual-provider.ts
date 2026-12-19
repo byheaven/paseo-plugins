@@ -16,7 +16,6 @@ import {
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import { shortProviderName } from "../shared/route-metadata";
-import { resolveSmartRoute } from "../shared/routing-engine";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
 import {
@@ -24,6 +23,7 @@ import {
   buildRouteThinkingOptions,
 } from "../shared/thinking-mapping";
 import type { NormalizedUsageReport } from "../shared/usage-types";
+import { resolveHostRoute } from "./omp-auth";
 import type { CooldownStore } from "./cooldown-store";
 import type { HostProvidersState, SmartRouterUsageCache } from "./usage-cache";
 
@@ -127,7 +127,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
       : null;
 
   return config.routes.map((route) => {
-    const resolved = resolveSmartRoute({
+    const resolved = resolveHostRoute({
       route,
       policy: config.policy,
       reports,

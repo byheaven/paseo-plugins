@@ -20,7 +20,6 @@ import {
   evaluateSameFamilySlots,
   isReportObservedAtStale,
   partitionSameFamilyTargets,
-  resolveSmartRoute,
   resolveVerifiedSameFamily,
   type SameFamilySlotEvaluation,
   type SlotAccountIdentity,
@@ -31,6 +30,7 @@ import {
   hasConflictingUsageReports,
   isProtectedPaidCreditsReport,
 } from "../shared/usage-types";
+import { resolveHostRoute } from "./omp-auth";
 import type { ClusterHealthCollector } from "./cluster-health";
 import type { CooldownStore } from "./cooldown-store";
 import type { SmartRouterUsageCache } from "./usage-cache";
@@ -274,7 +274,7 @@ export function createSmartRouterUsageSource(params: {
           : null;
 
       for (const route of config.routes) {
-        const resolved = resolveSmartRoute({
+        const resolved = resolveHostRoute({
           route,
           policy: config.policy,
           reports,

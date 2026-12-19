@@ -25,6 +25,7 @@ export const normalizedUsageReportSchema = z.object({
   status: z.enum(["available", "unavailable", "error"]),
   planLabel: z.string().nullable(),
   accountLabel: z.string().nullable().optional(),
+  ompGoogleProblem: z.enum(["rejected", "expired"]).optional(),
   authStatus: z.enum(["authenticated", "unauthenticated", "unknown"]).optional(),
   billingHint: z.enum(["subscription", "metered"]).optional(),
   hasUnknownCredits: z.boolean().optional(),

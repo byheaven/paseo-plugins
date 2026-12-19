@@ -1305,3 +1305,36 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
     expect(creditsVsMeteredRes.winner.provider).toBe("codex-alt");
   });
 });
+
+test("Feature uses configured secondary order after both primaries fill even when Codex is expiring", () => {
+  const agy = "better-paseo-antigravity";
+  const route = smartRouteConfigSchema.parse({
+    id: "feature", name: "Feature", strategy: "expiring",
+    candidates: [
+      { provider: "omp", model: "google-ai-ultra/gemini-4-neon", tier: "primary" },
+      { provider: "claude", model: "claude-opus-5-5", tier: "primary" },
+      { provider: agy, model: "gemini-4-neon", tier: "secondary" },
+      { provider: "codex", model: "gpt-6.3-astra", tier: "secondary" },
+    ],
+  });
+  const quota = (sourceId: string, id: string, usedPct: number, hours: number): NormalizedUsageReport => ({
+    sourceId, status: "available", planLabel: null, balances: [],
+    windows: [{ id, label: id, usedPct, remainingPct: 100 - usedPct, resetsAt: isoAfterHours(hours) }],
+  });
+  const reports = [
+    quota("omp", "monthly", 100, 240), quota("claude", "weekly", 96, 84),
+    quota(agy, "gemini-weekly", 30, 96), quota("codex", "weekly", 10, 2),
+  ];
+  const input = { route, policy: defaultPolicy, reports, nowMs: NOW };
+  for (const preferSameFamily of [null, "codex"] as const) {
+    expect(resolveSmartRoute({ ...input, preferSameFamily })).toMatchObject({
+      ok: true, winner: { provider: agy, reason: "secondary_fallback" },
+    });
+  }
+  expect(resolveSmartRoute({ ...input, disabledProviders: new Set([agy]) })).toMatchObject({
+    ok: true, winner: { provider: "codex", reason: "secondary_fallback" },
+  });
+  expect(resolveSmartRoute({
+    ...input, route: { ...route, candidates: [...route.candidates].reverse() },
+  })).toMatchObject({ ok: true, winner: { provider: "codex", reason: "secondary_fallback" } });
+});

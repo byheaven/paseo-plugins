@@ -45,7 +45,6 @@ import {
   evaluateSameFamilySlots,
   isReportObservedAtStale,
   resolveProviderBillingMode,
-  resolveSmartRoute,
   resolveVerifiedSameFamily,
   selectSameFamilyDirectReroute,
   type CandidateEvaluation,
@@ -64,6 +63,7 @@ import {
   resolveEffectiveThinkingOption,
 } from "../shared/thinking-mapping";
 import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
+import { resolveHostRoute } from "./omp-auth";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import {
@@ -932,7 +932,7 @@ export async function handleAgentCreateBefore(
   );
   if (preRoute && !routeSnap.isExpired) {
     const preCooldowns = context.cooldownStore ? context.cooldownStore.peekActive(nowMs) : [];
-    const preResolved = resolveSmartRoute({
+    const preResolved = resolveHostRoute({
       route: preRoute,
       policy: preConfig.policy,
       reports: routeSnap.reports,
@@ -1018,7 +1018,7 @@ export async function handleAgentCreateBefore(
       : Number.POSITIVE_INFINITY;
   const routeCreditsBurnStale = finalRouteSnap.reports.length === 0 || routeSnapAgeMs > 60_000;
 
-  const resolved = resolveSmartRoute({
+  const resolved = resolveHostRoute({
     route: latestRoute,
     policy: latestConfig.policy,
     reports,
@@ -1401,7 +1401,7 @@ export async function buildRouterPreview(params: {
   };
 
   const routes: RoutePreview[] = activeConfig.routes.map((route) => {
-    const resolved = resolveSmartRoute({
+    const resolved = resolveHostRoute({
       route,
       ...previewInputs,
       codexFastPrevState: prevFastOn,

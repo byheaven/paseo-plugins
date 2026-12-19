@@ -85,6 +85,7 @@ const cliUsageEntrySchema = z.object({
   report: z
     .object({
       status: z.string(),
+      problem: z.unknown().optional(),
       planLabel: z.string().nullable().optional(),
       observedAt: z.string().nullable().optional(),
       windows: z.array(usageWindowSchema).optional(),
@@ -133,6 +134,7 @@ function stripInternalUsageFields(report: AttributedUsageReport): NormalizedUsag
     status: report.status,
     planLabel: report.planLabel,
     ...(report.accountLabel !== undefined ? { accountLabel: report.accountLabel } : {}),
+    ...(report.ompGoogleProblem ? { ompGoogleProblem: report.ompGoogleProblem } : {}),
     ...(report.authStatus !== undefined ? { authStatus: report.authStatus } : {}),
     ...(report.billingHint !== undefined ? { billingHint: report.billingHint } : {}),
     ...(report.hasUnknownCredits !== undefined
@@ -205,6 +207,10 @@ function parseCliUsageJson(stdout: string): AttributedUsageReport[] | null {
       parsed.data.map((entry) => {
         const status = normalizeStatus(entry.report?.status);
         const entryId = entry.id?.trim() || null;
+        const problem = entry.report?.problem;
+        const kind = problem && typeof problem === "object" && "kind" in problem ? problem.kind : null;
+        const googleProblem = entry.sourceId === "omp" && entryId?.startsWith("omp:google-ai-ultra.") &&
+          status === "unavailable" && (kind === "rejected" || kind === "expired") ? kind : null;
         const accountId =
           entry.sourceId === "codex" || entry.sourceId === "claude"
             ? extractExplicitAccountId(entry.sourceId, entryId)
@@ -223,7 +229,9 @@ function parseCliUsageJson(stdout: string): AttributedUsageReport[] | null {
           planLabel: entry.report?.planLabel?.trim() || null,
           accountLabel: entry.account?.label?.trim() || null,
           authStatus: status === "available" ? ("authenticated" as const) : ("unknown" as const),
-          ...(observedAt ? { observedAt } : {}),
+          ...(googleProblem
+            ? { ompGoogleProblem: googleProblem, observedAt: entry.fetchedAt ?? observedAt }
+            : observedAt ? { observedAt } : {}),
           windows: normalizeWindows(entry.report?.windows),
           balances: normalizeBalances(entry.report?.balances),
           ...(entryId ? { _entryId: entryId } : {}),

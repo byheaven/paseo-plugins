@@ -43,6 +43,7 @@ import {
   verifyExistingPrivateDirNoSymlink,
   writeFileAtomicExclusive,
 } from "./isolated-home-guard";
+import { OMP_DATABASE, ompDatabasePath } from "./omp-auth";
 import { resolvePaseoHome } from "./paths";
 
 let configWriteTail: Promise<void> = Promise.resolve();
@@ -171,6 +172,7 @@ export async function readHostProviderMetaResult(
     }
 
     result.push({
+      ...(id === "omp" ? { [OMP_DATABASE]: ompDatabasePath(env, entry.command) } : {}),
       id,
       label,
       extendsProvider,
