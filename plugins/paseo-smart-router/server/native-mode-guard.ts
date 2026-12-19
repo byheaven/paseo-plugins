@@ -36,7 +36,7 @@ type PermissionBeforePayload = PluginHookPayload<"agent.permission.before">;
 
 const PENDING_INTENT_TTL_MS = 2 * 60_000;
 const PENDING_GUARD = "smart-router.pendingNativeMode";
-const RETRY_MS = [50, 250, 1_000, 4_000];
+const RETRY_MS = [50, 250, 1_000, 4_000] as const;
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const MAX_TRACKED_AGENTS = 256;
 
@@ -74,6 +74,12 @@ const checkpointSchema = z.object({
 
 type Checkpoint = z.infer<typeof checkpointSchema>;
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
+interface RestoringLaunch {
+  pending: Set<string>;
+  ended: boolean;
+  done: Promise<void>;
+}
+
 interface GuardedLaunch extends Checkpoint {
   handle: AgentHandle;
   ended: boolean;
@@ -146,7 +152,6 @@ async function lookupProviderDefaultModeId(
   return null;
 }
 
-
 function matchesDispatch(snapshot: AgentSnapshotLike, provider: string): boolean {
   return snapshot.provider === provider && !snapshot.archivedAt && snapshot.status !== "closed" &&
     shouldGuardDispatch(snapshot);
@@ -163,7 +168,7 @@ async function readAgent(handle: AgentHandle): Promise<AgentSnapshotLike | undef
 export class NativeModeGuardCoordinator {
   private readonly pendingIntents = new Map<string, PendingCreateIntent>();
   private readonly launches = new Map<string, GuardedLaunch>();
-  private readonly restoring = new Map<string, Promise<void>>();
+  private readonly restoring = new Map<string, RestoringLaunch>();
   private generation = 0;
   private disposed = false;
 
@@ -471,8 +476,8 @@ export class NativeModeGuardCoordinator {
       const intent = this.pendingIntents.get(agent.id);
       if (intent?.action === "upgrade_if_interactive" && !intent.ended) {
         (intent.pending ??= new Set()).add(request.id);
-      } else if (agent.metadata?.[PENDING_GUARD]) {
-        await this.restore(agent.id, paseo);
+      } else if (agent.metadata?.[PENDING_GUARD] || this.restoring.has(agent.id)) {
+        await this.restore(agent.id, paseo, request.id);
       }
       return;
     }
@@ -493,7 +498,12 @@ export class NativeModeGuardCoordinator {
         const active = extractActiveTurnId(live);
         if (!active || active !== launch.turnId) continue;
         const pending = live.pendingPermissions?.find(p => p.id === requestId);
-        if (!pending || !canAnswer(pending.kind)) return;
+        if (!pending) {
+          // A hook can arrive before the corresponding snapshot update.
+          if (ms < RETRY_MS[1]) continue;
+          return;
+        }
+        if (!canAnswer(pending.kind)) return;
         try {
           await launch.handle.respondToPermission({ requestId, response: { behavior: "allow" } });
           return;
@@ -523,7 +533,12 @@ export class NativeModeGuardCoordinator {
     const intent = this.pendingIntents.get(agentId);
     if (intent && (!intent.firstTurnId || !turnId || intent.firstTurnId === turnId)) intent.ended = true;
     const launch = this.launches.get(agentId);
-    if (!launch || (!launch.ended && launch.turnId && turnId && launch.turnId !== turnId)) return;
+    if (!launch) {
+      const loading = this.restoring.get(agentId);
+      if (loading) loading.ended = true;
+      return;
+    }
+    if (!launch.ended && launch.turnId && turnId && launch.turnId !== turnId) return;
     launch.ended = true;
     clearTimeout(launch.retry);
     launch.retry = undefined;
@@ -534,20 +549,31 @@ export class NativeModeGuardCoordinator {
   }
 
   // Startup and a permission hook may observe the same checkpoint in either order.
-  private restore(id: string, paseo: Paseo): Promise<void> {
+  private restore(id: string, paseo: Paseo, requestId?: string): Promise<void> {
     const existing = this.restoring.get(id);
-    if (existing) return existing;
-    const run = this.restoreLaunch(id, paseo).finally(() => {
-      if (this.restoring.get(id) === run) this.restoring.delete(id);
-    });
-    this.restoring.set(id, run);
-    return run;
+    if (existing) {
+      if (requestId) existing.pending.add(requestId);
+      return existing.done;
+    }
+    const loading: RestoringLaunch = {
+      pending: new Set(requestId ? [requestId] : []), ended: false,
+      done: Promise.resolve().then(() => this.restoreLaunch(id, paseo, loading)).finally(() => {
+        if (this.restoring.get(id) === loading) this.restoring.delete(id);
+      }),
+    };
+    this.restoring.set(id, loading);
+    return loading.done;
   }
 
-  private async restoreLaunch(id: string, paseo: Paseo): Promise<void> {
+  private async restoreLaunch(id: string, paseo: Paseo, loading: RestoringLaunch): Promise<void> {
     const handle = paseo.agents.ref(id);
-    const live = await readAgent(handle);
-    if (!live || !this.restoring.has(id) || !this.isEnabled() ||
+    let live = await readAgent(handle);
+    for (const ms of RETRY_MS) {
+      if (live || this.restoring.get(id) !== loading) break;
+      await delay(ms);
+      live = await readAgent(handle);
+    }
+    if (!live || this.restoring.get(id) !== loading || !this.isEnabled() ||
         this.launches.has(id) || this.pendingIntents.has(id)) return;
     const parsed = checkpointSchema.safeParse(live.metadata?.[PENDING_GUARD]);
     if (!parsed.success || parsed.data.agentId !== id) return;
@@ -558,11 +584,14 @@ export class NativeModeGuardCoordinator {
     if (!resolved.changed || resolved.modeId !== record.toModeId ||
         !matchesDispatch(live, record.provider)) return;
     const active = extractActiveTurnId(live);
-    const launch = this.track(record, handle, !active || active !== record.turnId);
+    const launch = this.track(record, handle, loading.ended || !active || active !== record.turnId);
     launch.saved = record.turnId;
     if (!this.validate(launch, live)) return;
-    if (active) await this.sweep(launch, live);
-    else await this.retryIdle(launch);
+    if (!active || loading.ended) return this.retryIdle(launch);
+    await Promise.all([
+      this.sweep(launch, live),
+      ...Array.from(loading.pending, requestId => this.answer(launch, requestId)),
+    ]);
   }
 
   async recover(paseo: Paseo): Promise<void> {

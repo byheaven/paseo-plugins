@@ -2118,6 +2118,56 @@ describe("late dispatch during the first turn", () => {
     next.dispose();
   });
 
+  test("a permission or idle edge during the restart read survives the stale snapshot", async () => {
+    for (const edge of ["permission", "idle"]) {
+      const d = dispatch();
+      d.open();
+      await d.create();
+      d.guard.dispose();
+      const next = new NativeModeGuardCoordinator(d.deps);
+      const read = d.handle.refresh;
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      d.handle.refresh = async () => {
+        const snapshot = await read();
+        await gate;
+        return snapshot;
+      };
+      const scan = next.recover(d.paseo);
+      await Bun.sleep(0);
+      const during = edge === "permission" ? d.notify(d.queue("during"), next) : d.finish(next);
+      release();
+      await Promise.all([scan, during]);
+      if (edge === "permission") {
+        expect(d.allowed).toEqual(["during"]);
+        await d.finish(next);
+      }
+      expect(d.agent.currentModeId).toBe("full-access");
+      next.dispose();
+    }
+  });
+
+  test("a stale first permission read waits for a matching request and rechecks its kind", async () => {
+    const d = dispatch();
+    d.open();
+    await d.create();
+    const read = d.handle.refresh;
+    let stale = true;
+    d.handle.refresh = async () => {
+      const snapshot = await read();
+      if (stale) snapshot.agent.pendingPermissions = [];
+      return snapshot;
+    };
+    const tool = d.notify(d.queue("late-tool"));
+    const question = d.notify({ ...d.queue("late-question", "question"), kind: "tool" });
+    await Bun.sleep(0);
+    stale = false;
+    await Promise.all([tool, question]);
+    expect(d.allowed).toEqual(["late-tool"]);
+    await d.finish();
+    d.guard.dispose();
+  });
+
   test("a turn ending during a permission refresh fences the stale result", async () => {
     const d = dispatch();
     d.open();
