@@ -6,6 +6,16 @@ A monorepo of independently installable [Paseo](https://paseo.sh) plugins for mu
 
 ## Plugins
 
+### Design Canvas (`paseo-design-canvas`)
+
+An interactive multi-model design canvas for Paseo (English & Simplified Chinese UI; forked from MIT-licensed `961853266hyt/paseo-plugins:plugins/design-canvas`): renders offline HTML/CSS/SVG artboards beside your conversation in the right Explorer sidebar by default, supports pinned element comments, visual tweaks, inline text/move edits, cross-model target-agent selection with non-interrupting queued delivery, archived session restoration from Design Home, one-click Retina PNG export (single artboard & batch `.zip`), local image drag-and-drop / clipboard paste, and external zero-pollution storage (`~/.paseo/design-canvas/`).
+
+- **Install from Git**:
+  ```sh
+  paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-design-canvas
+  ```
+- **Overview & capabilities**: [plugins/paseo-design-canvas/OVERVIEW.md](plugins/paseo-design-canvas/OVERVIEW.md)
+
 ### Unified Inbox (`paseo-ask-inbox`)
 
 Cross-host inbox and inline chat card plugin for Paseo (currently Chinese UI copy): aggregates non-blocking `ask_user_async` question cards, plain-text reply markers, native tool permission approvals, terminal error alerts, and unread scheduled reports across connected hosts—with embedded live chat, cross-device persistent drafts, block-level report annotations, an optional inbox-first sidebar view, and one-tap bot handoff for terminal failures.
@@ -59,6 +69,9 @@ paseo --host <host:port> plugin update --all --yes
 Each plugin is self-contained and includes its own typecheck and unit test suite. `paseo-ask-inbox` and `paseo-idle-compact` have zero non-host runtime dependencies (`@getpaseo/plugin`, `react`, `react-native`, `@tanstack/react-query`, and `zod` are provided by Paseo); `paseo-smart-router` also depends on `@getpaseo/client`, installed from its bundled `npm-shrinkwrap.json` via `paseo-plugin.json`'s `build` step.
 
 ```sh
+# Design Canvas
+(cd plugins/paseo-design-canvas && npm ci --ignore-scripts && npm run typecheck && npm test)
+
 # Unified Inbox
 (cd plugins/paseo-ask-inbox && npm ci --ignore-scripts && npm run typecheck && npm test)
 

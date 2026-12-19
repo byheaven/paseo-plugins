@@ -28,6 +28,7 @@ jobs:
       matrix:
         plugin:
           - paseo-ask-inbox
+          - paseo-design-canvas
           - paseo-idle-compact
           - paseo-smart-router
     steps:
@@ -52,7 +53,7 @@ jobs:
       - name: Cross-platform client audit
         working-directory: plugins/${{ matrix.plugin }}
         run: |
-          if grep -rnE "document\.|window\.|localStorage|navigator\.|className=|onClick=" client/ --exclude="web.ts" --exclude="*.test.ts" --exclude="*.test.tsx" --exclude="dock-badge.ts" --exclude="draft-store.ts" --exclude="cross-host-store.ts"; then
+          if grep -rnE "document\.|window\.|localStorage|navigator\.|className=|onClick=" client/ --exclude-dir="web" --exclude="web.ts" --exclude="*.test.ts" --exclude="*.test.tsx" --exclude="dock-badge.ts" --exclude="draft-store.ts" --exclude="cross-host-store.ts"; then
             echo "Unexpected DOM/browser global outside gated web helpers" >&2
             exit 1
           fi

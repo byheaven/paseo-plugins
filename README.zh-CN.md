@@ -6,6 +6,16 @@
 
 ## 插件列表
 
+### 设计画布（`paseo-design-canvas`）
+
+面向 Paseo 多模型 Agent 的交互式共享设计画布插件（支持中英文界面，基于 MIT 协议的 `961853266hyt/paseo-plugins:plugins/design-canvas` 演进）：默认在右侧栏（Explorer）打开并与左侧会话窗口联动，支持离线 HTML/CSS/SVG 多画板渲染、定点插针评论、微调面板、画布直改文字/拖拽、可选任意在场 Agent 跨模型队列发送（不打断当前回合）、从左侧栏「设计」首页打开历史作品时自动联开原会话（已归档会话可选恢复原会话或新开会话）、单画板/批量 Retina PNG 一键导出、本地图片拖放/粘贴，以及默认仓库外存储（`~/.paseo/design-canvas/`，零污染代码仓库）。
+
+- **从 Git 安装**：
+  ```sh
+  paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-design-canvas
+  ```
+- **功能与权限说明**：[plugins/paseo-design-canvas/OVERVIEW.md](plugins/paseo-design-canvas/OVERVIEW.md)
+
 ### 收件箱（`paseo-ask-inbox`）
 
 跨主机统一收件箱与对话内交互卡片插件：在同一界面聚合非阻塞 `ask_user_async` 提问卡、文本待回复、权限审批、终态执行报错与未读定时汇报；内置实时对话分屏、跨设备持久化草稿、汇报分块批注、可选「收件箱优先」侧栏视图，以及终态报错一键交办 Bot 切模；支持在插件设置中自定义项目分组、Bot 交办路由、文件预览扩展目录与主机名前缀裁剪。
@@ -59,7 +69,12 @@ paseo --host <host:port> plugin update --all --yes
 每个插件均独立提供类型检查与单元测试：`paseo-ask-inbox` 与 `paseo-idle-compact` 无非宿主运行时依赖（`@getpaseo/plugin`、`react`、`react-native`、`@tanstack/react-query`、`zod` 均由 Paseo 宿主提供）；`paseo-smart-router` 额外依赖 `@getpaseo/client`，通过随包附带的 `npm-shrinkwrap.json` 与 `paseo-plugin.json` 中的 `build` 步骤独立安装。
 
 ```sh
-cd plugins/paseo-ask-inbox
+cd plugins/paseo-design-canvas
+npm ci --ignore-scripts
+npm run typecheck
+npm test
+
+cd ../paseo-ask-inbox
 npm ci --ignore-scripts
 npm run typecheck
 npm test
