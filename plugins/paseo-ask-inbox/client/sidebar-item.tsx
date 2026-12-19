@@ -5,8 +5,8 @@ import { Pressable, Text, View, type GestureResponderEvent } from "react-native"
 import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
-import { hasVisibleDraft, useDraftStoreVersion } from "./draft-store";
 import { useCrossHostInbox } from "./inbox-data";
+import { useUnsentWork } from "./unsent-work";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuickInboxPopover } from "./quick-popover";
 import { useInboxPreview } from "./hover-preview";
@@ -44,8 +44,8 @@ function AskInboxSidebarHeaderContent({
   theme,
 }: PluginSidebarItemProps) {
   const inbox = useCrossHostInbox();
-  useDraftStoreVersion();
   const { items } = inbox;
+  const unsentWork = useUnsentWork(items, inbox.pendingAnnotationAgentKeys);
   const preview = useInboxPreview(!layout.compact && layout.platform === "web", items);
   const count = items.length;
   const colors = theme.colors;
@@ -179,7 +179,7 @@ function AskInboxSidebarHeaderContent({
         >
           {visibleInline.map((item) => {
             const isPreviewed = preview.target?.fingerprint === item.fingerprint;
-            const itemHasDraft = hasVisibleDraft(item.fingerprint);
+            const itemHasDraft = unsentWork.has(item.fingerprint);
             const itemHostState = inbox.hostStates.get(item.serverId);
             const itemIsCached = itemHostState?.isCachedDisplay === true;
             return (
@@ -192,11 +192,13 @@ function AskInboxSidebarHeaderContent({
                   accessibilityRole="button"
                   onPress={() => {
                     preview.close();
-                    if (itemHostState && itemHostState.status !== "online") {
+                    if (item.kind === "report" || (itemHostState && itemHostState.status !== "online")) {
                       openScreen({
                         screenId: ASK_INBOX_SCREEN_ID,
                         params: {
                           agentId: item.agentId,
+                          serverId: item.serverId,
+                          fingerprint: item.fingerprint,
                           focusAt: String(Date.now()),
                         },
                       });

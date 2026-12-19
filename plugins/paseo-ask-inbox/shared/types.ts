@@ -224,12 +224,19 @@ export interface ErrorInboxItem extends InboxItemBase {
   retrySummary?: ErrorRetrySummary;
 }
 
+export interface ReportTimelineCursor {
+  epoch: string;
+  seq: number;
+}
+
 export interface ReportInboxItem extends InboxItemBase {
   kind: "report";
   replyText: string;
   summary: string;
   blocks: ReportBlock[];
   lastReplyAtIso: string;
+  cursor?: ReportTimelineCursor;
+  replyMessageId?: string;
 }
 
 export type QuestionInboxItem =
@@ -273,6 +280,7 @@ export interface QuestionAnswerSelection {
 export type InboxAnswerDraft = Record<string, QuestionAnswerSelection>;
 
 export interface ProjectedTimelineRow {
+  seqStart?: number;
   timestamp: string;
   turnId?: string | null;
   item: {

@@ -25,10 +25,44 @@ export const cachedHostInboxRecordSchema = z.object({
 
 export type CachedHostInboxRecord = z.output<typeof cachedHostInboxRecordSchema>;
 
+export const pendingReportReadOpSchema = z.object({
+  fingerprint: z.string().min(1).max(320),
+  serverId: z.string().min(1).max(128),
+  hostLabel: z.string().max(128).default(""),
+  agentId: z.string().min(1).max(128),
+  workspaceId: z.string().max(128).nullable().default(null),
+  provider: z.string().max(64).default(""),
+  agentTitle: z.string().max(240).default(""),
+  projectKey: z.string().max(128).default("general"),
+  projectLabel: z.string().max(128).default("General"),
+  scheduleId: z.string().max(128).nullable().default(null),
+  isBot: z.boolean().default(false),
+  askedAt: z.number().int().nonnegative(),
+  lastReplyAtIso: z.string().max(64),
+  summary: z.string().max(400).default(""),
+  replyText: z.string().max(16_000).default(""),
+  cursor: z
+    .object({
+      epoch: z.string().min(1).max(128),
+      seq: z.number().int().nonnegative(),
+    })
+    .optional(),
+  readAtMs: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+
+export type PendingReportReadOp = z.output<typeof pendingReportReadOpSchema>;
+
 export const deviceInboxCacheSchema = z.object({
   hosts: z.record(z.string(), cachedHostInboxRecordSchema).default({}),
   settledAt: z.record(z.string(), z.number().int().nonnegative()).default({}),
   dismissedAgents: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  /** Legacy timestamp-only pending reads map kept optional for smooth upgrade. */
+  pendingReads: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  /** Self-contained offline report read operations awaiting explicit host confirmation. */
+  pendingReadOps: z.record(z.string(), pendingReportReadOpSchema).default({}),
+  /** Monotonic consumed/cancelled tombstones for pending read operations across tabs. */
+  pendingReadTombstones: z.record(z.string(), z.number().int().nonnegative()).default({}),
 });
 
 export type DeviceInboxCache = z.output<typeof deviceInboxCacheSchema>;
@@ -87,16 +121,37 @@ function lookupTimestamp(
   return (source as Readonly<Record<string, number>>)[key];
 }
 
+function hasPendingReadOp(
+  source:
+    | ReadonlyMap<string, PendingReportReadOp>
+    | Readonly<Record<string, PendingReportReadOp>>
+    | undefined,
+  key: string,
+): boolean {
+  if (!source) return false;
+  if ("has" in source && typeof source.has === "function") {
+    return (source as ReadonlyMap<string, PendingReportReadOp>).has(key);
+  }
+  return Boolean((source as Readonly<Record<string, PendingReportReadOp>>)[key]);
+}
+
 export function isInboxItemSuppressedByLocalState(params: {
   readonly item: InboxItem;
   readonly isLiveSnapshot: boolean;
   readonly settledAt: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
   readonly dismissedAgents: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  readonly pendingReadOps?:
+    | ReadonlyMap<string, PendingReportReadOp>
+    | Readonly<Record<string, PendingReportReadOp>>;
   readonly nowMs: number;
   readonly liveGraceMs?: number;
 }): boolean {
-  const { item, isLiveSnapshot, settledAt, dismissedAgents, nowMs } = params;
+  const { item, isLiveSnapshot, settledAt, dismissedAgents, pendingReadOps, nowMs } = params;
   const liveGraceMs = params.liveGraceMs ?? LIVE_SETTLEMENT_GRACE_MS;
+
+  if (hasPendingReadOp(pendingReadOps, item.fingerprint)) {
+    return true;
+  }
 
   const settledTs = lookupTimestamp(settledAt, item.fingerprint);
   if (settledTs !== undefined && settledTs > 0) {
@@ -123,6 +178,9 @@ export function filterSnapshotItemsForLocalState(params: {
   readonly isLiveSnapshot: boolean;
   readonly settledAt: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
   readonly dismissedAgents: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  readonly pendingReadOps?:
+    | ReadonlyMap<string, PendingReportReadOp>
+    | Readonly<Record<string, PendingReportReadOp>>;
   readonly nowMs: number;
   readonly liveGraceMs?: number;
 }): HostInboxSnapshot {
@@ -133,6 +191,7 @@ export function filterSnapshotItemsForLocalState(params: {
         isLiveSnapshot: params.isLiveSnapshot,
         settledAt: params.settledAt,
         dismissedAgents: params.dismissedAgents,
+        pendingReadOps: params.pendingReadOps,
         nowMs: params.nowMs,
         liveGraceMs: params.liveGraceMs,
       }),
@@ -211,6 +270,31 @@ export function pruneDeviceInboxCache(
     .slice(0, maxTombstones);
   const settledAt = Object.fromEntries(settledEntries);
 
+  const pendingReads = Object.fromEntries(
+    Object.entries(input.pendingReads ?? {})
+      .filter(([, ts]) => Number.isFinite(ts) && ts >= tombstoneCutoff)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, maxTombstones),
+  );
+
+  const pendingReadTombstones = Object.fromEntries(
+    Object.entries(input.pendingReadTombstones ?? {})
+      .filter(([, ts]) => Number.isFinite(ts) && ts > 0 && ts >= tombstoneCutoff)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, maxTombstones),
+  );
+
+  const pendingReadOps = Object.fromEntries(
+    Object.entries(input.pendingReadOps ?? {})
+      .filter(([fp, op]) => {
+        if (!Number.isFinite(op.updatedAt) || op.updatedAt < tombstoneCutoff) return false;
+        const tombstone = pendingReadTombstones[fp] ?? 0;
+        return op.updatedAt > tombstone;
+      })
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, maxTombstones),
+  );
+
   const dismissedEntries = Object.entries(input.dismissedAgents)
     .filter(([, ts]) => Number.isFinite(ts) && ts > 0 && ts >= tombstoneCutoff)
     .sort((a, b) => b[1] - a[1])
@@ -227,6 +311,7 @@ export function pruneDeviceInboxCache(
         isLiveSnapshot: false,
         settledAt,
         dismissedAgents,
+        pendingReadOps,
         nowMs,
       });
       const bounded = boundSnapshotForCache(stripped, {
@@ -243,7 +328,14 @@ export function pruneDeviceInboxCache(
     });
 
   const hosts: Record<string, CachedHostInboxRecord> = {};
-  const metaOverhead = estimateUtf8Bytes({ hosts: {}, settledAt, dismissedAgents });
+  const metaOverhead = estimateUtf8Bytes({
+    hosts: {},
+    settledAt,
+    dismissedAgents,
+    pendingReads,
+    pendingReadOps,
+    pendingReadTombstones,
+  });
   let runningBytes = metaOverhead;
   for (const [serverId, record] of freshHosts) {
     const entryBytes = estimateUtf8Bytes({ [serverId]: record });
@@ -267,5 +359,8 @@ export function pruneDeviceInboxCache(
     hosts,
     settledAt,
     dismissedAgents,
+    pendingReads,
+    pendingReadOps,
+    pendingReadTombstones,
   };
 }

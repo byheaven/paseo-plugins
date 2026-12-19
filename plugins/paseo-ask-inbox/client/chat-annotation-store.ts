@@ -95,6 +95,7 @@ interface SessionRecord {
   readonly editingId: string | null;
   readonly editingBaseline: EditingBaseline | null;
   readonly sending: boolean;
+  readonly hydratedFromHost: boolean;
   readonly view: AnnotationSession;
 }
 
@@ -210,6 +211,7 @@ function getSession(
       editingId: null,
       editingBaseline: null,
       sending: false,
+      hydratedFromHost: false,
       view: EMPTY_SESSION,
     }
   );
@@ -219,7 +221,10 @@ function updateSession(
   store: ChatAnnotationStoreState,
   session: SessionRecord,
   changes: Partial<
-    Pick<SessionRecord, "entries" | "deletedAt" | "editingId" | "editingBaseline" | "sending">
+    Pick<
+      SessionRecord,
+      "entries" | "deletedAt" | "editingId" | "editingBaseline" | "sending" | "hydratedFromHost"
+    >
   >,
 ): void {
   const next = { ...session, ...changes };
@@ -485,6 +490,7 @@ function receiveSessionEvent(
     deletedAt,
     editingId: keepEditing ? stillEditing!.id : null,
     editingBaseline: keepEditing ? session.editingBaseline : null,
+    ...(event.kind === "snapshot" ? { hydratedFromHost: true } : {}),
   });
 }
 
@@ -636,7 +642,7 @@ export function attachChatAnnotationStorage(adapter: ChatAnnotationStorageAdapte
     }) ?? null;
 }
 
-function subscribe(listener: () => void): () => void {
+export function subscribeChatAnnotations(listener: () => void): () => void {
   const store = getStore();
   store.listeners.add(listener);
   return () => {
@@ -649,11 +655,66 @@ export function readAnnotationSession(serverId: string, agentId: string): Annota
   return getSession(getStore(), serverId, agentId).view;
 }
 
+export function hasHydratedAnnotationSession(serverId: string, agentId: string): boolean {
+  return getStore().sessions.get(sessionKeyOf(serverId, agentId))?.hydratedFromHost === true;
+}
+
+export function hasUnsyncedPendingAnnotations(serverId: string, agentId: string): boolean {
+  const store = getStore();
+  const prefix = opKeyOf(serverId, agentId, "");
+  for (const [key, op] of store.unsynced.entries()) {
+    if (!key.startsWith(prefix)) continue;
+    if (op.kind === "upsert" && !isSentAnnotation(op.entry) && hasText(op.entry)) return true;
+  }
+  return false;
+}
+
+/**
+ * Stages migrated legacy report annotations into the chat-annotation session and its unsynced
+ * queue, persisting before confirming so the caller can safely drop the legacy draft copy.
+ */
+export function importMigratedReportAnnotations(
+  serverId: string,
+  agentId: string,
+  incoming: readonly ChatAnnotationEntry[],
+): boolean {
+  const nonEmpty = incoming.filter((entry) => !isSentAnnotation(entry) && hasText(entry));
+  if (nonEmpty.length === 0) return false;
+  const store = getStore();
+  const session = getSession(store, serverId, agentId);
+  const entries = new Map(session.entries);
+  const deletedAt = new Map(session.deletedAt);
+  const previousUnsynced = new Map(store.unsynced);
+  const applied = applyAnnotationOpsToState(
+    { entries, deletedAt },
+    { upserts: [...nonEmpty], deletes: [] },
+    { agentId, serverId },
+  );
+  for (const entry of nonEmpty) {
+    const resolved = entries.get(entry.id) ?? entry;
+    store.unsynced.set(opKeyOf(serverId, agentId, resolved.id), {
+      kind: "upsert",
+      entry: resolved,
+    });
+  }
+  const hasDurableStorage = store.storage !== noopStorageAdapter;
+  const persisted = persistUnsynced(store);
+  if (hasDurableStorage && !persisted && !store.transports.has(serverId)) {
+    store.unsynced = previousUnsynced;
+    return false;
+  }
+  if (applied.changed || !store.sessions.has(sessionKeyOf(serverId, agentId))) {
+    updateSession(store, session, { entries, deletedAt });
+  }
+  scheduleFlush(store, serverId, agentId, 0);
+  return true;
+}
+
 /** The session's annotations, kept in step with its host for as long as a component uses them. */
 export function useAnnotationSession(serverId: string, agentId: string): AnnotationSession {
   useEffect(() => retainAnnotationSession(serverId, agentId), [serverId, agentId]);
   const read = useCallback(() => readAnnotationSession(serverId, agentId), [serverId, agentId]);
-  return useSyncExternalStore(subscribe, read, read);
+  return useSyncExternalStore(subscribeChatAnnotations, read, read);
 }
 
 export function isInlineChatAnnotationsEnabled(serverId: string): boolean {
@@ -662,7 +723,7 @@ export function isInlineChatAnnotationsEnabled(serverId: string): boolean {
 
 export function useInlineChatAnnotationsEnabled(serverId: string): boolean {
   const read = useCallback(() => isInlineChatAnnotationsEnabled(serverId), [serverId]);
-  return useSyncExternalStore(subscribe, read, read);
+  return useSyncExternalStore(subscribeChatAnnotations, read, read);
 }
 
 export function registerInlineChatAnnotationsController(

@@ -98,6 +98,13 @@ export const inboxItemSchema: z.ZodType<InboxItem> = z.discriminatedUnion("kind"
     summary: z.string(),
     blocks: z.array(reportBlockSchema),
     lastReplyAtIso: z.string(),
+    cursor: z
+      .object({
+        epoch: z.string(),
+        seq: z.number().int().nonnegative(),
+      })
+      .optional(),
+    replyMessageId: z.string().optional(),
   }),
 ]);
 
@@ -114,6 +121,7 @@ export const hostInboxSnapshotSchema = z.object({
   revision: z.number().int().nonnegative(),
   items: z.array(inboxItemSchema),
   workspaceActivityAtMs: z.record(z.string(), z.number().int().positive()).optional(),
+  pendingAnnotationAgentIds: z.array(z.string()).optional(),
   primaryReturnTarget: primaryReturnTargetSchema.nullable(),
 });
 

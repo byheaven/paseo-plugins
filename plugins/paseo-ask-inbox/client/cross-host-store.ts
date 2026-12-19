@@ -11,6 +11,7 @@ import {
   pruneDeviceInboxCache,
   type CachedHostInboxRecord,
   type DeviceInboxCache,
+  type PendingReportReadOp,
 } from "../shared/inbox-cache";
 import {
   shortHostLabel,
@@ -21,6 +22,7 @@ import type {
   HostIssue,
   InboxItem,
   PrimaryReturnTarget,
+  ReportInboxItem,
   SyncingHostNotice,
 } from "../shared/types";
 import type { HostWorkspaceActivity, WorkspaceActivityByHost } from "../shared/workspace-sidebar-groups";
@@ -55,6 +57,7 @@ export interface DerivedHostState {
 
 export interface DerivedCrossHostInbox {
   readonly workspaceActivityByHost: WorkspaceActivityByHost;
+  readonly pendingAnnotationAgentKeys: ReadonlySet<string>;
   readonly items: InboxItem[];
   readonly primaryReturnTarget: PrimaryReturnTarget | null;
   readonly onlineHostLabels: Array<{ serverId: string; label: string }>;
@@ -88,6 +91,8 @@ interface CrossHostStoreState {
   connectingTimedOut: Set<string>;
   settledAt: Map<string, number>;
   dismissedAgents: Map<string, number>;
+  pendingReadOps: Map<string, PendingReportReadOp>;
+  pendingReadTombstones: Map<string, number>;
   subscriptionUnsupported: Set<string>;
   subscriptionActive: Set<string>;
   listeners: Set<(flushNow: boolean) => void>;
@@ -116,6 +121,8 @@ function createInitialState(): CrossHostStoreState {
     connectingTimedOut: new Set<string>(),
     settledAt: new Map<string, number>(),
     dismissedAgents: new Map<string, number>(),
+    pendingReadOps: new Map<string, PendingReportReadOp>(),
+    pendingReadTombstones: new Map<string, number>(),
     subscriptionUnsupported: new Set<string>(),
     subscriptionActive: new Set<string>(),
     listeners: new Set<() => void>(),
@@ -142,6 +149,8 @@ function getStore(): CrossHostStoreState {
   if (!raw.connectingTimedOut) raw.connectingTimedOut = new Set<string>();
   if (!raw.settledAt) raw.settledAt = new Map<string, number>();
   if (!raw.dismissedAgents) raw.dismissedAgents = new Map<string, number>();
+  if (!raw.pendingReadOps) raw.pendingReadOps = new Map<string, PendingReportReadOp>();
+  if (!raw.pendingReadTombstones) raw.pendingReadTombstones = new Map<string, number>();
   if (!raw.subscriptionUnsupported) raw.subscriptionUnsupported = new Set<string>();
   if (!raw.subscriptionActive) raw.subscriptionActive = new Set<string>();
   if (!raw.listeners) raw.listeners = new Set<() => void>();
@@ -197,6 +206,9 @@ function buildDeviceInboxCache(store: CrossHostStoreState): DeviceInboxCache {
       hosts,
       settledAt: Object.fromEntries(store.settledAt.entries()),
       dismissedAgents: Object.fromEntries(store.dismissedAgents.entries()),
+      pendingReads: {},
+      pendingReadOps: Object.fromEntries(store.pendingReadOps.entries()),
+      pendingReadTombstones: Object.fromEntries(store.pendingReadTombstones.entries()),
     },
     nowMs,
   );
@@ -261,6 +273,32 @@ function applyDeviceCacheMerge(store: CrossHostStoreState, cache: DeviceInboxCac
     }
   }
 
+  for (const [fp, ts] of Object.entries(pruned.pendingReadTombstones)) {
+    const prev = store.pendingReadTombstones.get(fp) ?? 0;
+    if (ts > prev) {
+      store.pendingReadTombstones.set(fp, ts);
+      changed = true;
+    }
+  }
+
+  for (const [fp, op] of Array.from(store.pendingReadOps.entries())) {
+    const tombstone = store.pendingReadTombstones.get(fp) ?? 0;
+    if (op.updatedAt <= tombstone) {
+      store.pendingReadOps.delete(fp);
+      changed = true;
+    }
+  }
+
+  for (const [fp, op] of Object.entries(pruned.pendingReadOps)) {
+    const tombstone = store.pendingReadTombstones.get(fp) ?? 0;
+    if (op.updatedAt <= tombstone) continue;
+    const existing = store.pendingReadOps.get(fp);
+    if (!existing || op.updatedAt > existing.updatedAt) {
+      store.pendingReadOps.set(fp, op);
+      changed = true;
+    }
+  }
+
   // Strip newly merged tombstones from any existing cached slots.
   for (const [serverId, slot] of store.slots.entries()) {
     if (!slot.snapshot || slotFreshness(slot) === "live") continue;
@@ -269,6 +307,7 @@ function applyDeviceCacheMerge(store: CrossHostStoreState, cache: DeviceInboxCac
       isLiveSnapshot: false,
       settledAt: store.settledAt,
       dismissedAgents: store.dismissedAgents,
+      pendingReadOps: store.pendingReadOps,
       nowMs,
     });
     if (filtered !== slot.snapshot) {
@@ -296,6 +335,7 @@ function applyDeviceCacheMerge(store: CrossHostStoreState, cache: DeviceInboxCac
       isLiveSnapshot: false,
       settledAt: store.settledAt,
       dismissedAgents: store.dismissedAgents,
+      pendingReadOps: store.pendingReadOps,
       nowMs,
     });
 
@@ -481,6 +521,10 @@ export function getDismissedAgentsMap(): ReadonlyMap<string, number> {
   return getStore().dismissedAgents;
 }
 
+export function getPendingReadOpsMap(): ReadonlyMap<string, PendingReportReadOp> {
+  return getStore().pendingReadOps;
+}
+
 export function recordSettledInboxItem(
   serverId: string,
   fingerprint: string,
@@ -514,6 +558,70 @@ export function recordSettledInboxItem(
     emit(store, true);
     scheduleLocalCachePersistence(store, true);
   }
+}
+
+/**
+ * Persists a self-contained offline report read operation until the owning host explicitly
+ * confirms it (or the user cancels it by marking unread). Never tied to cached snapshots.
+ */
+export function recordPendingReportRead(item: ReportInboxItem, readAtMs?: number): void {
+  const store = getStore();
+  const nowMs = store.now();
+  const prevOp = store.pendingReadOps.get(item.fingerprint);
+  const prevTombstone = store.pendingReadTombstones.get(item.fingerprint) ?? 0;
+  const updatedAt = Math.max(nowMs, prevTombstone + 1, (prevOp?.updatedAt ?? 0) + 1);
+  const op: PendingReportReadOp = {
+    fingerprint: item.fingerprint,
+    serverId: item.serverId,
+    hostLabel: item.hostLabel,
+    agentId: item.agentId,
+    workspaceId: item.workspaceId,
+    provider: item.provider,
+    agentTitle: item.agentTitle,
+    projectKey: item.projectKey,
+    projectLabel: item.projectLabel,
+    scheduleId: item.scheduleId,
+    isBot: item.isBot,
+    askedAt: item.askedAt,
+    lastReplyAtIso: item.lastReplyAtIso,
+    summary: item.summary.slice(0, 400),
+    replyText: item.replyText.slice(0, 16_000),
+    ...(item.cursor ? { cursor: item.cursor } : {}),
+    readAtMs: readAtMs ?? prevOp?.readAtMs ?? nowMs,
+    updatedAt,
+  };
+  store.pendingReadOps.set(item.fingerprint, op);
+  recordSettledInboxItem(item.serverId, item.fingerprint, nowMs);
+}
+
+/** Consumes a pending report read after explicit host confirmation or explicit unread cancellation. */
+export function clearPendingReportRead(fingerprint: string, resolvedAtMs?: number): void {
+  const store = getStore();
+  const existing = store.pendingReadOps.get(fingerprint);
+  const nowMs = resolvedAtMs ?? store.now();
+  const prevTombstone = store.pendingReadTombstones.get(fingerprint) ?? 0;
+  const nextTombstone = Math.max(nowMs, prevTombstone, existing ? existing.updatedAt + 1 : 0);
+  const deleted = store.pendingReadOps.delete(fingerprint);
+  const tombstoneAdvanced = nextTombstone > prevTombstone;
+  if (tombstoneAdvanced) {
+    store.pendingReadTombstones.set(fingerprint, nextTombstone);
+  }
+  if (!deleted && !tombstoneAdvanced) return;
+  emit(store, true);
+  scheduleLocalCachePersistence(store, true);
+}
+
+/** Self-contained pending report reads whose owning host is currently online. */
+export function getPendingReportReadOps(): PendingReportReadOp[] {
+  const store = getStore();
+  if (store.pendingReadOps.size === 0) return [];
+  const pending: PendingReportReadOp[] = [];
+  for (const op of store.pendingReadOps.values()) {
+    const summary = store.hostSummaries.get(op.serverId);
+    if (summary && summary.status !== "online") continue;
+    pending.push(op);
+  }
+  return pending;
 }
 
 export function recordDismissedAgentQuestions(
@@ -570,6 +678,15 @@ export function clearSettledInboxItems(params: {
   for (const fp of Array.from(store.settledAt.keys())) {
     if (params.fingerprintPrefixes.some((prefix) => fp.startsWith(prefix))) {
       store.settledAt.delete(fp);
+      changed = true;
+    }
+  }
+  const nowMs = store.now();
+  for (const [fp, op] of Array.from(store.pendingReadOps.entries())) {
+    if (params.fingerprintPrefixes.some((prefix) => fp.startsWith(prefix))) {
+      store.pendingReadOps.delete(fp);
+      const prevTombstone = store.pendingReadTombstones.get(fp) ?? 0;
+      store.pendingReadTombstones.set(fp, Math.max(nowMs, op.updatedAt + 1, prevTombstone));
       changed = true;
     }
   }
@@ -661,7 +778,9 @@ export function receiveHostSnapshot(
   for (const item of snapshot.items) {
     activeFingerprints.add(item.fingerprint);
     const settledTs = store.settledAt.get(item.fingerprint);
-    if (settledTs !== undefined && ts - settledTs > LIVE_SETTLEMENT_GRACE_MS) {
+    if (store.pendingReadOps.has(item.fingerprint)) {
+      store.settledAt.set(item.fingerprint, ts);
+    } else if (settledTs !== undefined && ts - settledTs > LIVE_SETTLEMENT_GRACE_MS) {
       store.settledAt.delete(item.fingerprint);
     }
     if (isQuestionInboxItemKind(item.kind)) {
@@ -789,6 +908,7 @@ export function deriveCrossHostInboxView(params: {
   readonly connectingTimedOut?: ReadonlySet<string>;
   readonly settledAt?: ReadonlyMap<string, number>;
   readonly dismissedAgents?: ReadonlyMap<string, number>;
+  readonly pendingReadOps?: ReadonlyMap<string, PendingReportReadOp>;
   readonly nowMs?: number;
   readonly connectingTimeoutMs?: number;
   readonly cacheTtlMs?: number;
@@ -799,6 +919,7 @@ export function deriveCrossHostInboxView(params: {
   const emptyNumberMap = new Map<string, number>();
   const settledAt = params.settledAt ?? emptyNumberMap;
   const dismissedAgents = params.dismissedAgents ?? emptyNumberMap;
+  const pendingReadOps = params.pendingReadOps;
 
   const sortedHosts = params.hosts
     .slice()
@@ -811,6 +932,7 @@ export function deriveCrossHostInboxView(params: {
   const hostIssues: HostIssue[] = [];
   const hostStates = new Map<string, DerivedHostState>();
   const workspaceActivityByHost = new Map<string, HostWorkspaceActivity>();
+  const pendingAnnotationAgentKeys = new Set<string>();
   let livePrimaryReturnTarget: PrimaryReturnTarget | null = null;
   let hasReadyOnlineHost = false;
   let hasHydratedCache = false;
@@ -841,6 +963,7 @@ export function deriveCrossHostInboxView(params: {
       isLiveSnapshot: freshness === "live",
       settledAt,
       dismissedAgents,
+      pendingReadOps,
       nowMs,
     });
     return { snapshot: filtered, freshness, cachedAtMs };
@@ -854,6 +977,9 @@ export function deriveCrossHostInboxView(params: {
         generatedAtMs: slot?.source === "fallback" ? 0 : usable.snapshot.generatedAtMs,
         byWorkspace: usable.snapshot.workspaceActivityAtMs,
       });
+    }
+    for (const agentId of usable.snapshot?.pendingAnnotationAgentIds ?? []) {
+      pendingAnnotationAgentKeys.add(`${host.serverId}/${agentId}`);
     }
     const label = usable.snapshot?.hostLabel?.trim() || shortHostLabel(host.label);
     if (usable.snapshot && usable.freshness === "cached") {
@@ -978,8 +1104,8 @@ export function deriveCrossHostInboxView(params: {
       });
     }
 
-    const isStaleOnlineCache =
-      usable.freshness === "cached" && (slot?.phase === "timeout" || slot?.phase === "failed");
+    const syncUnreachable = slot?.phase === "timeout" || slot?.phase === "failed";
+    const isStaleOnlineCache = usable.snapshot !== null && syncUnreachable;
 
     hostStates.set(host.serverId, {
       serverId: host.serverId,
@@ -989,7 +1115,7 @@ export function deriveCrossHostInboxView(params: {
       snapshotFreshness: usable.freshness,
       cachedAtMs: usable.cachedAtMs,
       isCachedDisplay: isStaleOnlineCache,
-      canMutate: true,
+      canMutate: !syncUnreachable,
     });
   }
 
@@ -1009,6 +1135,7 @@ export function deriveCrossHostInboxView(params: {
     hostIssues,
     hostStates,
     workspaceActivityByHost,
+    pendingAnnotationAgentKeys,
     hasReadyOnlineHost,
     hasHydratedCache,
     isLoading,

@@ -89,6 +89,7 @@ export interface InboxIndexerOptions {
   readonly paseoHome?: string;
   readonly cacheFilePath?: string;
   readonly loadSchedules?: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
+  readonly getPendingAnnotationAgentIds?: () => Promise<readonly string[]>;
   readonly reconcileIntervalMs?: number;
   readonly getConfig?: () => AskInboxConfig;
   readonly now?: () => number;
@@ -243,6 +244,7 @@ function snapshotSignature(snapshot: HostInboxSnapshot, latestPromptMs: number):
     hostLabel: snapshot.hostLabel,
     primaryReturnTarget: snapshot.primaryReturnTarget,
     workspaceActivityAtMs: snapshot.workspaceActivityAtMs,
+    pendingAnnotationAgentIds: snapshot.pendingAnnotationAgentIds,
     items: snapshot.items,
   });
 }
@@ -291,10 +293,13 @@ export class InboxIndexer {
   private readonly paseoHome: string;
   private readonly cacheFilePath: string;
   private readonly loadSchedules: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
+  private readonly getPendingAnnotationAgentIds?: () => Promise<readonly string[]>;
   private readonly reconcileIntervalMs: number;
   private readonly getConfig: () => AskInboxConfig;
   private readonly now: () => number;
   private readonly scanCache = new Map<string, CachedAgentScan>();
+  private readonly trackedReports = new Map<string, ReportInboxItem>();
+  private readonly scheduleMetaCache = new Map<string, ScheduleMetaEntry>();
   private readonly activityByAgent = new Map<string, CachedActivity>();
   private readonly listeners = new Set<(snapshot: HostInboxSnapshot) => void>();
 
@@ -318,6 +323,7 @@ export class InboxIndexer {
     this.cacheFilePath = options.cacheFilePath ??
       join(this.paseoHome, "plugin-data", "paseo-ask-inbox", "index-cache.json");
     this.loadSchedules = options.loadSchedules ?? listScheduleMeta;
+    this.getPendingAnnotationAgentIds = options.getPendingAnnotationAgentIds;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS;
     this.getConfig = options.getConfig ?? (() => DEFAULT_ASK_INBOX_CONFIG);
     this.now = options.now ?? Date.now;
@@ -357,6 +363,36 @@ export class InboxIndexer {
     if (activity) activity.cacheKey = "";
     if (this.scanCache.delete(agentId)) {
       this.markDiskDirty();
+    }
+  }
+
+  getTrackedReport(agentId: string): ReportInboxItem | null {
+    return this.trackedReports.get(agentId) ?? null;
+  }
+
+  /** True when this agent is a known unread report, or before the first scan populates the index. */
+  isMaybeReportAgent(agentId: string): boolean {
+    return this.trackedReports.has(agentId) || !this.currentSnapshot;
+  }
+
+  clearTrackedReport(agentId: string): void {
+    this.trackedReports.delete(agentId);
+  }
+
+  async isReportSchedule(scheduleId: string): Promise<boolean> {
+    const cached = this.scheduleMetaCache.get(scheduleId);
+    if (cached) return !cached.archiveOnFinish;
+    const loaded = await this.loadSchedules(false).catch(() => [] as readonly ScheduleMetaEntry[]);
+    for (const entry of loaded) {
+      this.scheduleMetaCache.set(entry.id, entry);
+    }
+    const found = this.scheduleMetaCache.get(scheduleId);
+    return found ? !found.archiveOnFinish : true;
+  }
+
+  scheduleRefreshIfKnown(delayMs = 150): void {
+    if (this.lastPaseo) {
+      this.scheduleRefresh(this.lastPaseo, delayMs);
     }
   }
 
@@ -505,6 +541,9 @@ export class InboxIndexer {
       if (oldest !== undefined) this.scanCache.delete(oldest);
     }
     this.scanCache.set(agentId, entry);
+    if (entry.item?.kind === "report") {
+      this.trackedReports.set(agentId, entry.item);
+    }
   }
 
   private markDiskDirty(): void {
@@ -589,8 +628,10 @@ export class InboxIndexer {
     ]);
 
     const scheduleMap = new Map<string, ScheduleMetaEntry>();
+    this.scheduleMetaCache.clear();
     for (const schedule of schedules) {
       scheduleMap.set(schedule.id, schedule);
+      this.scheduleMetaCache.set(schedule.id, schedule);
     }
 
     const activeAgentIds = new Set<string>();
@@ -924,9 +965,22 @@ export class InboxIndexer {
         pruned = true;
       }
     }
+    for (const trackedId of this.trackedReports.keys()) {
+      if (!activeAgentIds.has(trackedId)) {
+        this.trackedReports.delete(trackedId);
+      }
+    }
     if (pruned) this.markDiskDirty();
 
     sortInboxItems(items);
+
+    const itemAgentIds = new Set(items.map((item) => item.agentId));
+    const allPendingAnnotationAgents = this.getPendingAnnotationAgentIds
+      ? await this.getPendingAnnotationAgentIds().catch(() => [] as readonly string[])
+      : [];
+    const pendingAnnotationAgentIds = allPendingAnnotationAgents
+      .filter((id) => itemAgentIds.has(id))
+      .sort();
 
     const draft: HostInboxSnapshot = {
       serverId: identity.serverId,
@@ -934,6 +988,7 @@ export class InboxIndexer {
       generatedAtMs: nowMs,
       revision: this.revision,
       workspaceActivityAtMs: Object.fromEntries([...activity].sort(([a], [b]) => a.localeCompare(b))),
+      ...(pendingAnnotationAgentIds.length > 0 ? { pendingAnnotationAgentIds } : {}),
       items,
       primaryReturnTarget,
     };
@@ -1183,6 +1238,7 @@ export class InboxIndexer {
           getAgentMetadata(agent),
         );
         if (readAtMs > 0 && latestReply.repliedAtMs <= readAtMs + 1000) {
+          this.trackedReports.delete(agent.id);
           return { cacheable: true, item: null };
         }
 
@@ -1230,7 +1286,12 @@ export class InboxIndexer {
             summary: summarizeReport(blocks, latestReply.replyText),
             blocks,
             lastReplyAtIso: latestReply.repliedAtIso,
+            ...(page.epoch && latestReply.seqStart !== undefined
+              ? { cursor: { epoch: page.epoch, seq: latestReply.seqStart } }
+              : {}),
+            ...(latestReply.messageId ? { replyMessageId: latestReply.messageId } : {}),
           };
+          this.trackedReports.set(agent.id, reportItem);
           return { cacheable: true, item: reportItem };
         }
       }

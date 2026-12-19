@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { mock, test } from "bun:test";
 import type { PluginClientContext, PluginHostSummary } from "@getpaseo/plugin/client";
+import type { HistoryLedgerRecord } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import {
   actOnAskCardRpc,
   handoffErroredAgentRpc,
+  historyAppendRpc,
   inboxEventsSub,
   inboxSnapshotRpc,
   listSchedulesMetaRpc,
@@ -42,9 +44,11 @@ mock.module("@getpaseo/plugin/client", () => ({
 
 const {
   deriveCrossHostInboxView,
+  exportDeviceInboxCache,
   getAllHostInboxSlots,
   getDismissedAgentsMap,
   getSettledAtMap,
+  hydrateDeviceInboxCache,
   isHostSubscriptionActive,
   receiveHostSnapshot,
   resetCrossHostStoreForTests,
@@ -69,8 +73,10 @@ const {
   restoreDismissedHistoryQuestion,
   retryErroredAgent,
   sendInboxAnswer,
-  sendReportAnnotations,
+  settleReportIfReplied,
   submitInlineAskCardAnswer,
+  syncPendingReportReads,
+  watchReportConversation,
 } = await import("./inbox-data");
 const {
   actOnCardOnHost,
@@ -144,6 +150,9 @@ function createFakeHostClient(options: {
       }
       if (contract === restorePendingCardsRpc) {
         return { failed: 0 };
+      }
+      if (contract === historyAppendRpc) {
+        return { ok: true };
       }
       return {};
     },
@@ -557,8 +566,7 @@ test("offline and connecting host mutation guards block every mutating action wi
     await assert.rejects(() => dismissTextQuestion(textItem), /Host C 当前离线/);
     await assert.rejects(() => dismissNativeQuestion(nativeItem), /Host B 正在连接中/);
     await assert.rejects(() => respondPermissionApproval(permItem, "allow"), /Host C 当前离线/);
-    await assert.rejects(() => markReportAsRead(reportItem), /Host C 当前离线/);
-    await assert.rejects(() => sendReportAnnotations(reportItem, {}, "note"), /Host C 当前离线/);
+    assert.equal((await markReportAsRead(reportItem)).status, "queued");
     await assert.rejects(() => retryErroredAgent(errorItem), /Host C 当前离线/);
     await assert.rejects(() => handoffErroredAgentToBotAction(errorItem), /Host C 当前离线/);
     await assert.rejects(() => acknowledgeErrorItem(errorItem), /Host C 当前离线/);
@@ -918,5 +926,477 @@ test("connectInboxHostRpc automatically resubscribes after stream close and deli
     assert.equal(view.items[0]?.fingerprint, newCard.fingerprint);
   } finally {
     disconnect();
+  }
+});
+
+function makeReport(agentId: string, repliedAtMs: number): ReportInboxItem {
+  return {
+    fingerprint: `report:srv_host_a:${agentId}:${repliedAtMs}:r`,
+    kind: "report",
+    serverId: "srv_host_a",
+    hostLabel: "Host A",
+    agentId,
+    workspaceId: "w1",
+    agentTitle: "Daily report",
+    workspaceTitle: "Output",
+    provider: "claude",
+    projectKey: "output",
+    projectLabel: "Reading",
+    projectOrder: 30,
+    isBot: false,
+    scheduleId: "sched-1",
+    askedAt: repliedAtMs,
+    replyText: "Daily",
+    summary: "Daily",
+    blocks: [{ id: "b-1", kind: "paragraph", markdown: "Daily", quoteText: "Daily" }],
+    lastReplyAtIso: new Date(repliedAtMs).toISOString(),
+  };
+}
+
+interface FakeConversation {
+  readonly metadata: Record<string, unknown>;
+  archivedAt: string | null;
+  error: string | null;
+  readonly entries: Array<{ seqStart: number; timestamp: string; item: Record<string, unknown> }>;
+}
+
+/** One online host holding a report, its conversation, and the history it was asked to record. */
+function openReportHost(report: ReportInboxItem) {
+  mockPaseoClients.clear();
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  resetDraftStoreForTests();
+
+  const hosts: PluginHostSummary[] = [{ serverId: "srv_host_a", label: "Host A", status: "online" }];
+  syncKnownHostSummaries(hosts);
+  receiveHostSnapshot(
+    {
+      serverId: "srv_host_a",
+      hostLabel: "Host A",
+      generatedAtMs: Date.now(),
+      revision: 1,
+      items: [report],
+      primaryReturnTarget: null,
+    },
+    "subscription",
+  );
+
+  const conversation: FakeConversation = { metadata: {}, archivedAt: null, error: null, entries: [] };
+  const say = (afterMs: number, item: Record<string, unknown>) => {
+    conversation.entries.push({
+      seqStart: conversation.entries.length + 1,
+      timestamp: new Date(report.askedAt + afterMs).toISOString(),
+      item,
+    });
+  };
+  say(-60_000, { type: "user_message", text: "写一份日报", clientMessageId: "msg_prompt" });
+  say(0, { type: "assistant_message", text: report.replyText });
+
+  mockPaseoClients.set("srv_host_a", {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({
+          agent: {
+            id: report.agentId,
+            archivedAt: conversation.archivedAt,
+            metadata: { ...conversation.metadata },
+          },
+        }),
+        setMetadata: async (patch: Record<string, unknown>) => {
+          Object.assign(conversation.metadata, patch);
+        },
+        timeline: {
+          refetch: async () => ({
+            error: conversation.error,
+            epoch: "1",
+            staleCursor: false,
+            gap: false,
+            hasOlder: false,
+            hasNewer: false,
+            startCursor: null,
+            endCursor: null,
+            entries: conversation.entries,
+          }),
+        },
+      }),
+    },
+  });
+
+  const ledger: HistoryLedgerRecord[] = [];
+  const disconnect = connectInboxHostRpc(
+    createFakeHostClient({
+      serverId: "srv_host_a",
+      onRpc: (name, input) => {
+        if (name === historyAppendRpc.name) ledger.push((input as { record: HistoryLedgerRecord }).record);
+      },
+    }),
+  );
+  const pendingFingerprints = () =>
+    deriveCrossHostInboxView({
+      hosts,
+      slots: getAllHostInboxSlots(),
+      settledAt: getSettledAtMap(),
+      dismissedAgents: getDismissedAgentsMap(),
+      nowMs: Date.now(),
+    }).items.map((item) => item.fingerprint);
+
+  return { conversation, say, ledger, disconnect, pendingFingerprints };
+}
+
+test("a message the user sent in the report's conversation settles that report once, with what they wrote", async () => {
+  const report = makeReport("rep-replied", Date.now() - 60_000);
+  const host = openReportHost(report);
+  try {
+    host.say(20_000, { type: "user_message", text: "> Daily\n\n展开讲讲", clientMessageId: "ask-inbox-note-1" });
+    host.say(21_000, { type: "assistant_message", text: "补充如下" });
+
+    assert.equal(await settleReportIfReplied(report), "replied");
+    assert.equal(host.conversation.metadata[READ_AT_METADATA_KEY], report.lastReplyAtIso);
+    assert.deepEqual(host.pendingFingerprints(), []);
+    assert.equal(host.ledger.length, 1);
+    assert.equal(host.ledger[0]?.action, "annotated");
+    assert.equal(host.ledger[0]?.responseText, "> Daily\n\n展开讲讲");
+    assert.equal(host.ledger[0]?.handledAtMs, report.askedAt + 20_000);
+
+    // A second device showing the same report reaches the same verdict without recording it twice.
+    assert.equal(await settleReportIfReplied(report), "replied");
+    assert.equal(host.ledger.length, 1);
+  } finally {
+    host.disconnect();
+    mockPaseoClients.clear();
+  }
+});
+
+test("a report stays open when the conversation moved on without the user", async () => {
+  const report = makeReport("rep-machine", Date.now() - 60_000);
+  const host = openReportHost(report);
+  try {
+    host.say(1_000, { type: "tool_call", agentMessage: { event: "message" } });
+    host.say(2_000, { type: "user_message", text: "继续", clientMessageId: "smart-router:auto-resume:1" });
+    host.say(3_000, { type: "user_message", text: "/compact", clientMessageId: "paseo-idle-compact:acp:1" });
+    host.say(4_000, {
+      type: "user_message",
+      text: '<paseo-message kind="agent-notification" message-id="n1">done</paseo-message>',
+    });
+
+    assert.equal(await settleReportIfReplied(report), "open");
+    assert.deepEqual(host.conversation.metadata, {});
+    assert.deepEqual(host.pendingFingerprints(), [report.fingerprint]);
+    assert.equal(host.ledger.length, 0);
+
+    host.conversation.error = "timeline unavailable";
+    await assert.rejects(() => settleReportIfReplied(report), /timeline unavailable/);
+    assert.deepEqual(host.pendingFingerprints(), [report.fingerprint]);
+  } finally {
+    host.disconnect();
+    mockPaseoClients.clear();
+  }
+});
+
+test("a report read or archived elsewhere is closed without rewriting its record", async () => {
+  const report = makeReport("rep-closed", Date.now() - 60_000);
+  const host = openReportHost(report);
+  try {
+    const newerRead = new Date(report.askedAt + 30_000).toISOString();
+    host.conversation.metadata[READ_AT_METADATA_KEY] = newerRead;
+    assert.equal(await settleReportIfReplied(report), "closed");
+    assert.equal(host.conversation.metadata[READ_AT_METADATA_KEY], newerRead);
+
+    delete host.conversation.metadata[READ_AT_METADATA_KEY];
+    host.conversation.archivedAt = new Date().toISOString();
+    assert.equal(await settleReportIfReplied(report), "closed");
+    assert.equal(host.ledger.length, 0);
+  } finally {
+    host.disconnect();
+    mockPaseoClients.clear();
+  }
+});
+
+test("marking a report read while its host is away survives a restart and lands once the host returns", async () => {
+  const report = makeReport("rep-offline", Date.now() - 60_000);
+  const host = openReportHost(report);
+  host.disconnect();
+  const away: PluginHostSummary[] = [{ serverId: "srv_host_a", label: "Host A", status: "offline" }];
+  syncKnownHostSummaries(away);
+  const visible = (hosts: PluginHostSummary[], nowMs: number) =>
+    deriveCrossHostInboxView({
+      hosts,
+      slots: getAllHostInboxSlots(),
+      settledAt: getSettledAtMap(),
+      dismissedAgents: getDismissedAgentsMap(),
+      nowMs,
+    }).items.map((item) => item.fingerprint);
+
+  assert.deepEqual(visible(away, Date.now()), [report.fingerprint]);
+  const readAtMs = Date.now();
+  assert.equal((await markReportAsRead(report)).status, "queued");
+  assert.deepEqual(visible(away, Date.now()), []);
+  assert.deepEqual(host.conversation.metadata, {});
+
+  const savedCache = JSON.parse(JSON.stringify(exportDeviceInboxCache()));
+  const later = readAtMs + 3 * 60 * 60 * 1000;
+  resetCrossHostStoreForTests({ now: () => later });
+  hydrateDeviceInboxCache(savedCache);
+  const back: PluginHostSummary[] = [{ serverId: "srv_host_a", label: "Host A", status: "online" }];
+  syncKnownHostSummaries(back);
+  receiveHostSnapshot(
+    {
+      serverId: "srv_host_a",
+      hostLabel: "Host A",
+      generatedAtMs: later,
+      revision: 2,
+      items: [report],
+      primaryReturnTarget: null,
+    },
+    "subscription",
+  );
+  assert.deepEqual(visible(back, later), [], "the host still lists it, but the user already read it");
+
+  try {
+    await syncPendingReportReads();
+    assert.equal(host.conversation.metadata[READ_AT_METADATA_KEY], report.lastReplyAtIso);
+    const recorded = host.conversation.metadata[HISTORY_METADATA_KEY] as { handledAt: string };
+    assert.ok(Math.abs(Date.parse(recorded.handledAt) - readAtMs) < 5_000, "history keeps when it was read");
+
+    delete host.conversation.metadata[READ_AT_METADATA_KEY];
+    await syncPendingReportReads();
+    assert.equal(host.conversation.metadata[READ_AT_METADATA_KEY], undefined, "synced exactly once");
+  } finally {
+    mockPaseoClients.clear();
+  }
+});
+
+test("watchReportConversation triggers on live human-reply or closure signals and ignores idle assistant noise", () => {
+  mockPaseoClients.clear();
+  const report = makeReport("rep-watch", Date.now() - 60_000);
+  let timelineHandler: ((event: Record<string, unknown>) => void) | null = null;
+  let agentHandler: ((update: Record<string, unknown>) => void) | null = null;
+  let unsubscribedTimeline = false;
+  let unsubscribedAgent = false;
+
+  mockPaseoClients.set("srv_host_a", {
+    agents: {
+      ref: () => ({
+        timeline: {
+          subscribe: (handler: (event: Record<string, unknown>) => void) => {
+            timelineHandler = handler;
+            return () => {
+              unsubscribedTimeline = true;
+              timelineHandler = null;
+            };
+          },
+        },
+        subscribe: (handler: (update: Record<string, unknown>) => void) => {
+          agentHandler = handler;
+          return () => {
+            unsubscribedAgent = true;
+            agentHandler = null;
+          };
+        },
+      }),
+    },
+  });
+
+  let activityCount = 0;
+  const stop = watchReportConversation(report, () => {
+    activityCount += 1;
+  });
+  try {
+    // Assistant output and idle metadata churn without read/user-message progress stay silent.
+    timelineHandler?.({ event: { type: "timeline", item: { type: "assistant_message", text: "hi" } } });
+    agentHandler?.({
+      kind: "upsert",
+      agent: { id: report.agentId, lastUserMessageAt: new Date(report.askedAt - 5_000).toISOString(), metadata: {} },
+    });
+    assert.equal(activityCount, 0);
+
+    // User message, turn start, and restored stream wake up settlement immediately.
+    timelineHandler?.({ event: { type: "timeline", item: { type: "user_message", text: "ok" } } });
+    timelineHandler?.({ event: { type: "turn_started" } });
+    timelineHandler?.({ event: { type: "subscription_restored" } });
+    assert.equal(activityCount, 3);
+
+    // Agent update reflecting read metadata, newer user message, archive, or removal wakes up too.
+    agentHandler?.({
+      kind: "upsert",
+      agent: { id: report.agentId, lastUserMessageAt: new Date(report.askedAt + 5_000).toISOString(), metadata: {} },
+    });
+    agentHandler?.({
+      kind: "upsert",
+      agent: { id: report.agentId, metadata: { [READ_AT_METADATA_KEY]: report.lastReplyAtIso } },
+    });
+    agentHandler?.({ kind: "upsert", agent: { id: report.agentId, archivedAt: new Date().toISOString() } });
+    agentHandler?.({ kind: "remove", agentId: report.agentId });
+    assert.equal(activityCount, 7);
+  } finally {
+    stop();
+    mockPaseoClients.clear();
+  }
+  assert.equal(unsubscribedTimeline, true);
+  assert.equal(unsubscribedAgent, true);
+});
+
+test("settleReportIfReplied fails instead of claiming settled on write/refresh failure and never regresses newer readAt", async () => {
+  const report = makeReport("rep-write-fail", Date.now() - 60_000);
+  const host = openReportHost(report);
+  try {
+    host.say(20_000, { type: "user_message", text: "收到，补充明细" });
+    mockPaseoClients.set("srv_host_a", {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: { id: report.agentId, archivedAt: null, metadata: {} },
+          }),
+          setMetadata: async () => {
+            throw new Error("network disconnected");
+          },
+          timeline: {
+            refetch: async () => ({
+              error: null,
+              epoch: "1",
+              staleCursor: false,
+              gap: false,
+              hasOlder: false,
+              hasNewer: false,
+              startCursor: null,
+              endCursor: null,
+              entries: host.conversation.entries,
+            }),
+          },
+        }),
+      },
+    });
+    await assert.rejects(() => settleReportIfReplied(report), /network disconnected/);
+    assert.deepEqual(host.pendingFingerprints(), [report.fingerprint]);
+
+    // Refresh failure must reject instead of blindly overwriting a newer readAt.
+    mockPaseoClients.set("srv_host_a", {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            throw new Error("refresh timeout");
+          },
+          setMetadata: async () => {
+            throw new Error("must not write when refresh failed");
+          },
+          timeline: {
+            refetch: async () => ({
+              error: null,
+              epoch: "1",
+              staleCursor: false,
+              gap: false,
+              hasOlder: false,
+              hasNewer: false,
+              startCursor: null,
+              endCursor: null,
+              entries: host.conversation.entries,
+            }),
+          },
+        }),
+      },
+    });
+    await assert.rejects(() => settleReportIfReplied(report), /refresh timeout/);
+  } finally {
+    host.disconnect();
+    mockPaseoClients.clear();
+  }
+});
+
+test("markReportAsRead queues on transport drop or missing client, survives reconnect omission, and still throws on business errors", async () => {
+  const report = makeReport("rep-queue-edge", Date.now() - 60_000);
+  const host = openReportHost(report);
+  try {
+    // Missing client queues offline rather than failing.
+    mockPaseoClients.clear();
+    const noClientRes = await markReportAsRead(report);
+    assert.equal(noClientRes.status, "queued");
+
+    // Reconnect snapshot that temporarily omits the report MUST NOT drop the pending op.
+    receiveHostSnapshot(
+      {
+        serverId: "srv_host_a",
+        hostLabel: "Host A",
+        generatedAtMs: Date.now(),
+        revision: 99,
+        items: [],
+        primaryReturnTarget: null,
+      },
+      "subscription",
+    );
+
+    let setMetadataCalls = 0;
+    mockPaseoClients.set("srv_host_a", {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: { id: report.agentId, archivedAt: null, metadata: {} },
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            setMetadataCalls += 1;
+            Object.assign(host.conversation.metadata, patch);
+          },
+        }),
+      },
+    });
+    await syncPendingReportReads();
+    assert.equal(setMetadataCalls, 1);
+    assert.equal(host.conversation.metadata[READ_AT_METADATA_KEY], report.lastReplyAtIso);
+
+    // Transport failure during online mark-read queues idempotently; business error surfaces.
+    const report2 = makeReport("rep-transport-vs-biz", Date.now() - 30_000);
+    mockPaseoClients.set("srv_host_a", {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: { id: report2.agentId, archivedAt: null, metadata: {} },
+          }),
+          setMetadata: async () => {
+            throw new Error("WebSocket closed mid-write");
+          },
+        }),
+      },
+    });
+    assert.equal((await markReportAsRead(report2)).status, "queued");
+
+    const report3 = makeReport("rep-biz-err", Date.now() - 20_000);
+    mockPaseoClients.set("srv_host_a", {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: { id: report3.agentId, archivedAt: null, metadata: {} },
+          }),
+          setMetadata: async () => {
+            throw new Error("Permission denied by policy");
+          },
+        }),
+      },
+    });
+    await assert.rejects(() => markReportAsRead(report3), /Permission denied by policy/);
+  } finally {
+    host.disconnect();
+    mockPaseoClients.clear();
+  }
+});
+
+test("mixed-version host bundle without settleReport falls back cleanly to legacy metadata settlement", async () => {
+  const report = makeReport("rep-mixed-version", Date.now() - 45_000);
+  const host = openReportHost(report);
+  try {
+    await Promise.resolve();
+    await Promise.resolve();
+    // Simulate a remote host whose older bundle registered onto the shared bridge without settleReport.
+    const bridge = (globalThis as Record<symbol, { hosts: Map<string, Record<string, unknown>> }>)[
+      Symbol.for("paseo-ask-inbox.rpc-bridge.v6")
+    ];
+    const bundle = bridge?.hosts.get("srv_host_a");
+    assert.ok(bundle);
+    delete bundle.settleReport;
+
+    const res = await markReportAsRead(report);
+    assert.equal(res.status, "sent");
+    assert.equal(host.conversation.metadata[READ_AT_METADATA_KEY], report.lastReplyAtIso);
+  } finally {
+    host.disconnect();
+    mockPaseoClients.clear();
   }
 });

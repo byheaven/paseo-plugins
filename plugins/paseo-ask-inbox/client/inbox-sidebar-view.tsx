@@ -29,8 +29,8 @@ import {
   type WorkspaceStatusBucketKey,
 } from "../shared/workspace-sidebar-groups";
 import { formatHostIssueLabel, formatSyncingHostNotice } from "./cross-host-store";
-import { hasVisibleDraft, useDraftStoreVersion } from "./draft-store";
 import { useInboxPreview } from "./hover-preview";
+import { useUnsentWork } from "./unsent-work";
 import { useCrossHostInbox } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuickInboxPopover } from "./quick-popover";
@@ -233,10 +233,10 @@ export function createInboxSidebarView(
     const compact = layout.compact;
     const type = typeScale(theme, compact);
     const inbox = useCrossHostInbox();
-    useDraftStoreVersion();
     const sidebarPrefs = useSidebarWorkspacesPrefs();
     const { workspacesOpen, expandedBuckets, collapsedDoneTimeGroups } = sidebarPrefs;
     const { items, workspaceActivityByHost } = inbox;
+    const unsentWork = useUnsentWork(items, inbox.pendingAnnotationAgentKeys);
     const preview = useInboxPreview(!compact && layout.platform === "web", items);
     const { close: closePreview } = preview;
     const [nowMs, setNowMs] = useState(() => Date.now());
@@ -318,6 +318,8 @@ export function createInboxSidebarView(
             screenId: ASK_INBOX_SCREEN_ID,
             params: {
               agentId: item.agentId,
+              serverId: item.serverId,
+              fingerprint: item.fingerprint,
               focusAt: String(Date.now()),
             },
           });
@@ -616,7 +618,7 @@ export function createInboxSidebarView(
                 const isActiveAgent =
                   active.agent?.hostId === item.serverId && active.agent?.id === item.agentId;
                 const waitAge = formatInboxWaitAge(item.askedAt, nowMs);
-                const itemHasDraft = hasVisibleDraft(item.fingerprint);
+                const itemHasDraft = unsentWork.has(item.fingerprint);
                 const itemIsCached = inbox.hostStates.get(item.serverId)?.isCachedDisplay === true;
 
                 return (

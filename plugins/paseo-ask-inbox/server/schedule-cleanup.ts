@@ -256,8 +256,16 @@ export function isNoReplyTimelineClean(
     if (!isNoReplyText(text)) return false;
   }
 
-  if (untaggedAssistants.length > 0 && !currentTurnId) {
-    for (let i = 0; i < untaggedAssistants.length - 1; i++) {
+  if (currentTurnId) {
+    for (const text of untaggedAssistants) {
+      if (!isNoReplyText(text)) return false;
+    }
+  } else if (untaggedAssistants.length > 0) {
+    const priorCount =
+      finalAssistantByTurn.size > 0
+        ? untaggedAssistants.length
+        : untaggedAssistants.length - 1;
+    for (let i = 0; i < priorCount; i++) {
       if (!isNoReplyText(untaggedAssistants[i]!)) return false;
     }
   }

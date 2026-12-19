@@ -1,0 +1,200 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { firstHumanReply } from "./human-reply";
+
+interface PageSpec {
+  readonly epoch?: string;
+  readonly staleCursor?: boolean;
+  readonly gap?: boolean;
+  readonly error?: string | null;
+  readonly hasOlder?: boolean;
+  readonly hasNewer?: boolean;
+  readonly startCursor?: { epoch: string; seq: number } | null;
+  readonly endCursor?: { epoch: string; seq: number } | null;
+  readonly entries: ReadonlyArray<{
+    readonly seqStart: number;
+    readonly timestamp: string;
+    readonly item: {
+      readonly type: string;
+      readonly text?: string;
+      readonly messageId?: string | null;
+      readonly clientMessageId?: string | null;
+    };
+  }>;
+}
+
+function makePage(spec: PageSpec) {
+  return {
+    error: spec.error ?? null,
+    epoch: spec.epoch ?? "e1",
+    staleCursor: spec.staleCursor ?? false,
+    gap: spec.gap ?? false,
+    startCursor: spec.startCursor ?? null,
+    endCursor: spec.endCursor ?? null,
+    hasOlder: spec.hasOlder ?? false,
+    hasNewer: spec.hasNewer ?? false,
+    entries: spec.entries,
+  };
+}
+
+test("cursor scan catches same-millisecond human reply and ignores machine envelopes even with clientMessageId", async () => {
+  const sameTs = "2026-12-18T10:00:00.000Z";
+  const reply = await firstHumanReply(
+    {
+      refetch: async () =>
+        makePage({
+          epoch: "e1",
+          entries: [
+            {
+              seqStart: 10,
+              timestamp: sameTs,
+              item: { type: "assistant_message", text: "日报正文" },
+            },
+            {
+              seqStart: 11,
+              timestamp: sameTs,
+              item: {
+                type: "user_message",
+                text: '<paseo-message kind="agent-notification" message-id="m1">done</paseo-message>',
+                clientMessageId: "auto-client-id-1",
+              },
+            },
+            {
+              seqStart: 12,
+              timestamp: sameTs,
+              item: {
+                type: "user_message",
+                text: "<system-reminder>system note</system-reminder>",
+                clientMessageId: "auto-client-id-2",
+              },
+            },
+            {
+              seqStart: 13,
+              timestamp: sameTs,
+              item: {
+                type: "user_message",
+                text: "同一毫秒真人回复",
+                clientMessageId: "human-msg-1",
+              },
+            },
+          ],
+        }),
+    },
+    {
+      createdAt: sameTs,
+      cursor: { epoch: "e1", seq: 10 },
+      anchorText: "日报正文",
+    },
+  );
+
+  assert.equal(reply?.text, "同一毫秒真人回复");
+  assert.equal(reply?.repliedAt, sameTs);
+});
+
+test("falls back to anchor-based tail scan if a subsequent forward page breaks continuity", async () => {
+  const calls: string[] = [];
+  const reply = await firstHumanReply(
+    {
+      refetch: async (opts) => {
+        calls.push(`${opts.direction}:${opts.cursor?.seq ?? "tail"}`);
+        if (opts.direction === "after" && opts.cursor?.seq === 5) {
+          return makePage({
+            epoch: "e1",
+            hasNewer: true,
+            endCursor: { epoch: "e1", seq: 6 },
+            entries: [
+              { seqStart: 6, timestamp: "2026-12-18T10:00:01.000Z", item: { type: "tool_call" } },
+            ],
+          });
+        }
+        if (opts.direction === "after" && opts.cursor?.seq === 6) {
+          // Subsequent page reports epoch rotation / gap.
+          return makePage({ epoch: "e2", gap: true, entries: [] });
+        }
+        return makePage({
+          epoch: "e2",
+          entries: [
+            {
+              seqStart: 1,
+              // Clock skew: earlier prompt has a later timestamp than the report!
+              timestamp: "2026-12-18T10:05:00.000Z",
+              item: { type: "user_message", text: "旧定时提示（时间倒序）" },
+            },
+            {
+              seqStart: 2,
+              timestamp: "2026-12-18T10:00:00.000Z",
+              item: { type: "assistant_message", text: "今日汇报" },
+            },
+            {
+              seqStart: 3,
+              // Same millisecond as report!
+              timestamp: "2026-12-18T10:00:00.000Z",
+              item: { type: "user_message", text: "已阅，再补充一条数据" },
+            },
+          ],
+        });
+      },
+    },
+    {
+      createdAt: "2026-12-18T10:00:00.000Z",
+      cursor: { epoch: "e1", seq: 5 },
+      anchorText: "今日汇报",
+    },
+  );
+
+  assert.deepEqual(calls, ["after:5", "after:6", "tail:tail"]);
+  assert.equal(reply?.text, "已阅，再补充一条数据");
+});
+
+test("anchor scan ignores clock-skewed prompts that precede the report when no reply exists", async () => {
+  const reply = await firstHumanReply(
+    {
+      refetch: async () =>
+        makePage({
+          epoch: "e1",
+          entries: [
+            {
+              seqStart: 1,
+              timestamp: "2026-12-18T10:09:00.000Z",
+              item: { type: "user_message", text: "定时前触发词" },
+            },
+            {
+              seqStart: 2,
+              timestamp: "2026-12-18T10:00:00.000Z",
+              item: { type: "assistant_message", text: "今日汇报" },
+            },
+          ],
+        }),
+    },
+    {
+      createdAt: "2026-12-18T10:00:00.000Z",
+      anchorText: "今日汇报",
+    },
+  );
+  assert.equal(reply, undefined);
+});
+
+test("throws when backward pagination hits a gap or epoch change instead of silently dropping replies", async () => {
+  await assert.rejects(
+    () =>
+      firstHumanReply(
+        {
+          refetch: async (opts) => {
+            if (opts.direction === "tail") {
+              return makePage({
+                epoch: "e1",
+                hasOlder: true,
+                startCursor: { epoch: "e1", seq: 50 },
+                entries: [
+                  { seqStart: 50, timestamp: "2026-12-18T10:02:00.000Z", item: { type: "tool_call" } },
+                ],
+              });
+            }
+            return makePage({ epoch: "e2", staleCursor: true, entries: [] });
+          },
+        },
+        { createdAt: "2026-12-18T10:00:00.000Z" },
+      ),
+    /Timeline changed while scanning/,
+  );
+});

@@ -201,3 +201,26 @@ export const applyAnnotationOpsRpc = defineRpc({
   input: annotationOpsSchema.extend({ agentId: annotationAgentIdSchema }),
   output: annotationApplyResultSchema,
 });
+
+export const settleReportRpc = defineRpc({
+  name: "ask-inbox.settle-report",
+  input: z.object({
+    agentId: z.string().min(1).max(128),
+    action: z.enum(["read", "replied"]),
+    replyAtIso: z.string().min(1).max(64),
+    cursor: z
+      .object({
+        epoch: z.string().min(1).max(128),
+        seq: z.number().int().nonnegative(),
+      })
+      .optional(),
+    reportTitle: z.string().max(240).optional(),
+    reportSummary: z.string().max(400).optional(),
+    reportText: z.string().max(64_000).optional(),
+    handledAtMs: z.number().int().nonnegative().optional(),
+  }),
+  output: z.object({
+    status: z.enum(["replied", "read", "already-settled", "open", "not-found"]),
+    readAtIso: z.string().optional(),
+  }),
+});

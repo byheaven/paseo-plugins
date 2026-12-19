@@ -1,10 +1,11 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import {
   applyAnnotationOpsToState,
   chatAnnotationEntrySchema,
+  isSentAnnotation,
   type AnnotationApplyResult,
   type AnnotationOps,
   type AnnotationSessionEvent,
@@ -31,6 +32,7 @@ export interface ServerAnnotationStoreOptions {
   readonly directory?: string;
   readonly now?: () => number;
   readonly getServerId?: () => string | undefined;
+  readonly onPendingAgentsChanged?: () => void;
 }
 
 function defaultDirectory(): string {
@@ -42,6 +44,13 @@ function isMissingFile(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
 }
 
+function sessionHasPendingNote(entries: Iterable<ChatAnnotationEntry>): boolean {
+  for (const entry of entries) {
+    if (!isSentAnnotation(entry) && entry.note.trim().length > 0) return true;
+  }
+  return false;
+}
+
 /**
  * Annotations live per session on the session's own host, one file per session. An `apply`
  * resolves only once the change is atomically on disk and returns authoritative post-apply state
@@ -51,14 +60,24 @@ export class ServerAnnotationStore {
   private readonly directory: string;
   private readonly now: () => number;
   private readonly getServerId: () => string | undefined;
+  private readonly onPendingAgentsChanged?: () => void;
   private readonly sessions = new Map<string, Promise<SessionRecord>>();
   private readonly writes = new Map<string, Promise<unknown>>();
   private readonly listeners = new Map<string, Set<SessionListener>>();
+  private readonly pendingAgents = new Set<string>();
+  private pendingScanPromise: Promise<void> | null = null;
+  private pendingIndexLoaded = false;
 
   constructor(options: ServerAnnotationStoreOptions = {}) {
     this.directory = options.directory ?? defaultDirectory();
     this.now = options.now ?? Date.now;
     this.getServerId = options.getServerId ?? (() => undefined);
+    this.onPendingAgentsChanged = options.onPendingAgentsChanged;
+  }
+
+  async listPendingAgentIds(): Promise<string[]> {
+    await this.ensurePendingIndexLoaded();
+    return [...this.pendingAgents].sort();
   }
 
   async snapshot(agentId: string): Promise<AnnotationSessionEvent> {
@@ -177,6 +196,10 @@ export class ServerAnnotationStore {
     if (merged.changed) {
       await this.writeSession(agentId, { entries, deletedAt });
       this.touchCache(agentId, Promise.resolve({ entries, deletedAt }));
+      const hasPending = sessionHasPendingNote(entries.values());
+      const hadPending = this.pendingAgents.has(agentId);
+      if (hasPending) this.pendingAgents.add(agentId);
+      else this.pendingAgents.delete(agentId);
       if (merged.appliedUpserts.length > 0 || merged.appliedDeletes.length > 0) {
         for (const listener of this.listeners.get(agentId) ?? []) {
           listener({
@@ -186,6 +209,9 @@ export class ServerAnnotationStore {
           });
         }
       }
+      if (hasPending !== hadPending) {
+        this.onPendingAgentsChanged?.();
+      }
     }
 
     return {
@@ -193,6 +219,50 @@ export class ServerAnnotationStore {
       upserts: merged.resolvedUpserts,
       deletes: merged.resolvedDeletes,
     };
+  }
+
+  private async ensurePendingIndexLoaded(): Promise<void> {
+    if (this.pendingIndexLoaded) return;
+    if (!this.pendingScanPromise) {
+      this.pendingScanPromise = (async () => {
+        let names: string[];
+        try {
+          names = await readdir(this.directory);
+        } catch (error) {
+          if (isMissingFile(error)) {
+            this.pendingIndexLoaded = true;
+            return;
+          }
+          throw error;
+        }
+        await Promise.all(
+          names
+            .filter((name) => name.endsWith(SESSION_FILE_SUFFIX))
+            .map(async (name) => {
+              const agentId = name.slice(0, -SESSION_FILE_SUFFIX.length);
+              if (!agentId) return;
+              try {
+                const raw = await readFile(this.filePath(agentId), "utf8");
+                const parsed = sessionFileSchema.safeParse(JSON.parse(raw));
+                if (!parsed.success) return;
+                const deleted = parsed.data.deletedAt;
+                const liveEntries = parsed.data.entries.filter((entry) => {
+                  const tombstone = deleted[entry.id] ?? Number.NEGATIVE_INFINITY;
+                  return entry.updatedAt > tombstone;
+                });
+                if (sessionHasPendingNote(liveEntries)) {
+                  this.pendingAgents.add(agentId);
+                }
+              } catch {
+              }
+            }),
+        );
+        this.pendingIndexLoaded = true;
+      })().finally(() => {
+        this.pendingScanPromise = null;
+      });
+    }
+    await this.pendingScanPromise;
   }
 
   private async writeSession(agentId: string, session: SessionRecord): Promise<void> {
