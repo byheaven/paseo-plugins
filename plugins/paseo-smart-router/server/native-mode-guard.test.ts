@@ -119,9 +119,9 @@ const EXTENDED_META = [
     billingMode: "subscription" as const,
     hasApiKeyEnv: false,
     baseUrlHost: null,
-    isolatedHomePath: "/Users/example/.ai-accounts/codex/alt",
+    isolatedHomePath: "/fixtures/.ai-accounts/codex/alt",
     authStatus: "authenticated" as const,
-    accountLabel: "alt@example.com",
+    accountLabel: "Alt",
   },
 ];
 
@@ -712,7 +712,7 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
 });
 
 describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -> turn-1 race guard)", () => {
-  test("upgrades dispatched child (paseo.parent-agent-id) and schedule (paseo.schedule-id) with interactive mode, and handles Codex Turn-1 tool permission race without touching plan/question/Turn-2", async () => {
+  test("upgrades dispatched child (paseo.parent-agent-id) and schedule (paseo.schedule-id) with interactive mode, and handles Codex Turn-1 tool permission race without touching questions or Turn 2", async () => {
     const modeChanges: Array<{ agentId: string; modeId: string; expectedProvider?: string | null }> = [];
     const permissionResponses: Array<{ agentId: string; requestId: string; behavior: string }> = [];
     const metadataPatches: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
@@ -721,6 +721,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
       "child-codex": {
         id: "child-codex",
         provider: "codex",
+        pendingPermissions: [],
         currentModeId: "auto",
         activeTurn: { turnId: "turn-1" },
         availableModes: [
@@ -867,7 +868,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
       ...FULL_CATALOG_PASEO,
       agents: {
         ref: (agentId: string) => ({
-          refresh: async () => (agentsById[agentId] ? { agent: agentsById[agentId] } : null),
+          refresh: async () => (agentsById[agentId] ? { agent: structuredClone(agentsById[agentId]) } : null),
           setMetadata: async (patch: Record<string, unknown>) => {
             metadataPatches.push({ agentId, patch });
           },
@@ -911,7 +912,8 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
     expect(agentsById["scheduled-plan"].options).toMatchObject({ service_tier: "priority" });
     expect(agentsById["scheduled-plan"].options.plan_mode).not.toBe(true);
     expect(agentsById["manual-plan"].options.plan_mode).toBe(true);
-    expect(metadataPatches.find((p) => p.agentId === "child-agy")?.patch[NATIVE_MODE_GUARD_METADATA_KEY])
+    expect(metadataPatches.find(p => p.agentId === "child-agy" && p.patch[NATIVE_MODE_GUARD_METADATA_KEY])
+      ?.patch[NATIVE_MODE_GUARD_METADATA_KEY])
       .toMatchObject({ reason: "dispatched_unattended", fromModeId: "plan", toModeId: "full-access" });
     expect(modeChanges).toEqual([
       { agentId: "child-codex", modeId: "full-access", expectedProvider: "codex" },
@@ -922,7 +924,9 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
       { agentId: "bg-helper-revert", modeId: "auto", expectedProvider: "claude" },
     ]);
 
-    // Turn-1 permission race on child-codex: tool allowed, question/plan NOT auto-approved
+    agentsById["child-codex"].pendingPermissions = [
+      { id: "perm-tool-1", kind: "tool" }, { id: "perm-q-1", kind: "question" },
+    ];
     await coord.onPermissionBefore(
       {
         agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
@@ -950,7 +954,9 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
     ]);
 
     // After Turn 1 completes, child-codex is cleared so Turn 2+ is never auto-approved via hook
-    coord.onTurnAfter("child-codex", "turn-1");
+    await coord.onTurnAfter("child-codex", "turn-1");
+    agentsById["child-codex"].activeTurn = { turnId: "turn-2" };
+    agentsById["child-codex"].pendingPermissions = [{ id: "perm-tool-2", kind: "tool" }];
     await coord.onPermissionBefore(
       {
         agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
@@ -1367,7 +1373,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
           request: {
             config: {
               provider: "claude" as never,
-              cwd: "/home/user/.paseo/plugin-data/personal-assistants/bots/bot-1/workspace",
+              cwd: "/fixtures/.paseo/plugin-data/personal-assistants/bots/bot-1/workspace",
               model: "claude-opus-5-5",
             },
             metadata: { "personal-assistants.bot-id": "bot-1" },
@@ -2044,6 +2050,83 @@ describe("late dispatch during the first turn", () => {
       expect(d.agent.currentModeId).toBe(change === "manual" ? "default" : "plan");
       d.guard.dispose();
     }
+  });
+
+  test("a transient idle refusal retries, while archive cancels the retry", async () => {
+    for (const archive of [false, true]) {
+      const d = dispatch();
+      d.open();
+      await d.create();
+      const change = d.deps.setAgentMode;
+      let attempts = 0;
+      d.deps.setAgentMode = async args => {
+        if (!attempts++) throw new Error("provider still settling");
+        return change(args);
+      };
+      await d.finish();
+      if (archive) d.guard.onAgentEnded(d.agent.id);
+      const deadline = Date.now() + 1200;
+      while (attempts < 2 && Date.now() < deadline && !archive) await Bun.sleep(10);
+      await Bun.sleep(100);
+      expect(d.agent.currentModeId).toBe(archive ? "plan" : "full-access");
+      expect(attempts).toBe(archive ? 1 : 2);
+      d.guard.dispose();
+    }
+  });
+
+  test("a permission arriving before the first read finishes is not blocked on the mode call", async () => {
+    const d = dispatch();
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const original = d.deps.setAgentMode;
+    let started = false;
+    d.deps.setAgentMode = async args => {
+      started = true;
+      await wait;
+      return original(args);
+    };
+    const read = d.handle.refresh;
+    d.handle.refresh = async () => {
+      const result = await read();
+      await Bun.sleep(5);
+      return result;
+    };
+    d.open();
+    const starting = d.create();
+    expect(started).toBe(true);
+    await d.notify(d.queue("between"));
+    const deadline = Date.now() + 1000;
+    while (!d.allowed.length && Date.now() < deadline) await Bun.sleep(5);
+    expect(d.allowed).toEqual(["between"]);
+    release();
+    await starting;
+    await d.finish();
+    expect(d.agent.currentModeId).toBe("full-access");
+    d.guard.dispose();
+  });
+
+  test("a just-reloaded permission can recover before the directory scan", async () => {
+    const d = dispatch();
+    d.open();
+    await d.create();
+    d.guard.dispose();
+    const next = new NativeModeGuardCoordinator(d.deps);
+    await d.notify(d.queue("before-scan"), next);
+    expect(d.allowed).toEqual(["before-scan"]);
+    await d.finish(next);
+    expect(d.agent.currentModeId).toBe("full-access");
+    next.dispose();
+  });
+
+  test("a turn ending during a permission refresh fences the stale result", async () => {
+    const d = dispatch();
+    d.open();
+    await d.create();
+    const reply = d.notify(d.queue("stale"));
+    await d.finish();
+    await reply;
+    expect(d.allowed).toEqual([]);
+    d.guard.dispose();
   });
 
   test("reload resumes only the recorded turn and completes the deferred change", async () => {
