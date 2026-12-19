@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   CANVAS_FILE,
@@ -568,6 +568,7 @@ export async function installBundleAtomically(
     }
 
     const createdSharedFiles: string[] = [];
+    const createdSharedDirs: string[] = [];
     const backedUpShared: Array<{ dest: string; backupPath: string }> = [];
 
     try {
@@ -581,11 +582,16 @@ export async function installBundleAtomically(
       if (opts.beforeSharedWrites) {
         await opts.beforeSharedWrites();
       }
-      if (opts.mode === "replace-existing") {
-        await store.initCanvas(storageRoot, opts.meta);
-      }
 
       for (const shared of sharedToCreate) {
+        let probe = realBase;
+        for (const seg of shared.segments.slice(0, -1)) {
+          probe = path.join(probe, seg);
+          const exists = await lstat(probe).then(() => true, () => false);
+          if (!exists && !createdSharedDirs.includes(probe)) {
+            createdSharedDirs.push(probe);
+          }
+        }
         const { filePath } = await resolveInsideForCreate(
           realBase,
           shared.segments.slice(0, -1),
@@ -601,9 +607,12 @@ export async function installBundleAtomically(
         await writeFile(item.dest, item.data, { flag: "wx" });
       }
 
-      // Final identity check right before live directory rename (if rejected, outer catch rolls back any shared writes cleanly).
+      // Final identity check right before canvas metadata init & live directory swap (if rejected, outer catch rolls back any shared writes cleanly).
       if (opts.beforeSwap) {
         await opts.beforeSwap();
+      }
+      if (opts.mode === "replace-existing") {
+        await store.initCanvas(storageRoot, opts.meta);
       }
 
       if (hadExisting) {
@@ -644,6 +653,9 @@ export async function installBundleAtomically(
       await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
       for (const created of createdSharedFiles) {
         await rm(created, { force: true }).catch(() => {});
+      }
+      for (const createdDir of [...createdSharedDirs].reverse()) {
+        await rmdir(createdDir).catch(() => {});
       }
       for (const bak of backedUpShared) {
         await rm(bak.dest, { force: true }).catch(() => {});

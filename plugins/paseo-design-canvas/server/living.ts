@@ -899,6 +899,13 @@ export async function installLivingCandidate(input: {
         };
       }
       const freshState = freshRead.canvas?.livingState?.[input.slug];
+      if (hasUnresolvedConflict(freshRead.canvas?.syncState?.[input.slug])) {
+        throw new CandidateSwapAbortedError({
+          status: "blocked_by_conflict",
+          appliedCommit: null,
+          reason: "Design has an unresolved GitHub sync conflict; resolve the sync conflict before installing.",
+        });
+      }
       if (!matchesOwnedState(freshState)) {
         return {
           status: freshState?.status && freshState.status !== "applied" ? freshState.status : "failed",
@@ -1117,6 +1124,13 @@ export async function installLivingCandidate(input: {
         });
       }
       const freshState = freshRead.canvas?.livingState?.[input.slug];
+      if (hasUnresolvedConflict(freshRead.canvas?.syncState?.[input.slug])) {
+        throw new CandidateSwapAbortedError({
+          status: "blocked_by_conflict",
+          appliedCommit: null,
+          reason: "Design has an unresolved GitHub sync conflict; resolve the sync conflict before installing.",
+        });
+      }
       if (!matchesOwnedState(freshState)) {
         throw new CandidateSwapAbortedError({
           status: freshState?.status && freshState.status !== "applied" ? freshState.status : "failed",
@@ -1558,8 +1572,10 @@ export async function checkLivingDesigns(
         }
       }
 
-      // Preserve active running state (also when agent exit is unconfirmed or origin ref is temporarily unavailable).
+      // Preserve active running state ONLY when it belongs to the current designId (also when agent exit is unconfirmed or origin ref is temporarily unavailable).
+      const prevMatchesDesign = !read.manifest.designId || !prevState?.designId || prevState.designId === read.manifest.designId;
       const stillRunningSameTarget =
+        prevMatchesDesign &&
         prevState?.status === "running" &&
         (bgAgentState === "running" ||
           (now() - prevState.updatedAt < STALE_RUNNING_MS && bgAgentState !== "exited") ||
@@ -1670,13 +1686,24 @@ export async function checkLivingDesigns(
           };
         }
 
+        const liveMatchesDesign =
+          !read.manifest!.designId || !liveState?.designId || liveState.designId === read.manifest!.designId;
+        const effectiveActiveRunning =
+          !liveMatchesDesign && liveState?.status === "running" && now() - liveState.updatedAt < STALE_RUNNING_MS
+            ? Math.max(0, activeRunning - 1)
+            : activeRunning;
         const sameTargetAttempts =
-          liveState?.targetCommit && originTargetSha && liveState.targetCommit === originTargetSha
+          liveMatchesDesign && liveState?.targetCommit && originTargetSha && liveState.targetCommit === originTargetSha
             ? (liveState.attempts ?? 0)
             : 0;
 
         // Preserve retry-exhausted failed state when originTargetSha is temporarily unavailable (never reset attempts until a new target is confirmed).
-        if (originTargetSha === null && liveState?.status === "failed" && (liveState.attempts ?? 0) >= MAX_ATTEMPTS_PER_TARGET) {
+        if (
+          liveMatchesDesign &&
+          originTargetSha === null &&
+          liveState?.status === "failed" &&
+          (liveState.attempts ?? 0) >= MAX_ATTEMPTS_PER_TARGET
+        ) {
           return {
             kind: "done" as const,
             item: {
@@ -1694,7 +1721,12 @@ export async function checkLivingDesigns(
 
         // Preserve / persist terminal retry-exhausted state BEFORE catch-up scheduling checks so it stays stable
         // regardless of triggerCatchup, sibling activeRunning, or whether a failed attempt left candidateDir set.
-        if (originTargetSha && liveState?.targetCommit === originTargetSha && sameTargetAttempts >= MAX_ATTEMPTS_PER_TARGET) {
+        if (
+          liveMatchesDesign &&
+          originTargetSha &&
+          liveState?.targetCommit === originTargetSha &&
+          sameTargetAttempts >= MAX_ATTEMPTS_PER_TARGET
+        ) {
           if (liveState.status === "failed") {
             return {
               kind: "done" as const,
@@ -1756,7 +1788,7 @@ export async function checkLivingDesigns(
           originChangedPaths.length > 0 &&
           input.paseo &&
           input.workspaceId &&
-          activeRunning < MAX_ACTIVE_PER_REPO &&
+          effectiveActiveRunning < MAX_ACTIVE_PER_REPO &&
           sameTargetAttempts < MAX_ATTEMPTS_PER_TARGET
         ) {
           const safety = await evaluateAutoInstallSafety(input.storageRoot, slug);
