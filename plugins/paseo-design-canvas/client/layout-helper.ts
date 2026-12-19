@@ -12,6 +12,14 @@ type Paseo = PluginCommandCapabilities["paseo"];
 
 export const PANEL_ID = "design";
 
+/**
+ * React.forwardRef returns a component object (`$$typeof`), not a function. Check both shapes so
+ * live Paseo hosts hosting `HtmlFrame` are recognized while older apps degrade gracefully.
+ */
+export function isRenderableComponent(value: unknown): boolean {
+  return typeof value === "function" || (typeof value === "object" && value !== null && "$$typeof" in value);
+}
+
 let cachedPlacement: PanelPlacement = "explorer";
 
 export function getCachedPlacement(): PanelPlacement {

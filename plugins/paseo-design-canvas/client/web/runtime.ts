@@ -324,16 +324,32 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     return !!(editing && el && (el === editing.span || editing.span.contains(el)));
   }
 
-  /** Tweak values: custom properties on the root, which beat the page's own :root rules. */
+  /** Tweak values: take over any pre-inlined tweaks.css so resetting returns cleanly to author defaults. */
+  var liveTweakStyle = null;
+  var tweaksTakenOver = false;
   function applyTweaks(vars) {
-    var root = document.documentElement;
-    if (!root || !vars) return;
-    Object.keys(vars).forEach(function (name) {
-      if (!/^--[A-Za-z0-9_-]{1,60}$/.test(name)) return;
-      var value = String(vars[name] || "");
-      if (value) root.style.setProperty(name, value);
-      else root.style.removeProperty(name);
-    });
+    if (!tweaksTakenOver) {
+      tweaksTakenOver = true;
+      var baked = document.querySelectorAll("style[data-dc-href]");
+      for (var i = 0; i < baked.length; i++) {
+        var href = baked[i].getAttribute("data-dc-href") || "";
+        if (/(?:^|\/)tweaks\.css(?:[?#].*)?$/i.test(href)) baked[i].textContent = "";
+      }
+    }
+    if (!liveTweakStyle) {
+      liveTweakStyle = document.createElement("style");
+      liveTweakStyle.setAttribute("data-dc-live-tweaks", "");
+      (document.head || document.documentElement).appendChild(liveTweakStyle);
+    }
+    var decls = [];
+    if (vars && typeof vars === "object") {
+      Object.keys(vars).forEach(function (name) {
+        if (!/^--[A-Za-z0-9_-]{1,60}$/.test(name)) return;
+        var value = String(vars[name] || "").trim();
+        if (value) decls.push("  " + name + ": " + value + ";");
+      });
+    }
+    liveTweakStyle.textContent = decls.length ? ":root {\n" + decls.join("\n") + "\n}" : "";
   }
 
   function describe(el) {
@@ -849,7 +865,8 @@ export const RUNTIME_SOURCE = String.raw`(function () {
   });
 
   // Comment and Move own the pointer: the page's own buttons, links and forms do nothing.
-  ["mousedown", "mouseup", "pointerdown", "pointerup", "dblclick", "submit", "touchstart"].forEach(function (type) {
+  // Omit touchstart so touch screens still emit synthetic click events for comment pinning.
+  ["mousedown", "mouseup", "pointerdown", "pointerup", "dblclick", "submit"].forEach(function (type) {
     document.addEventListener(type, function (event) {
       if ((mode !== "comment" && mode !== "move") || isOurs(event.target)) return;
       // The text being edited takes the pointer like any text field: caret, selection, double click.

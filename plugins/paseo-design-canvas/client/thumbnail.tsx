@@ -1,22 +1,38 @@
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef } from "react";
-import { Platform, View } from "react-native";
+import { Image, Platform, Text, View } from "react-native";
 import type { ArtboardView } from "../shared/rpc";
+import { PLUGIN_ICON_SVG } from "./icons";
 import { mountThumbnailFrame } from "./web/thumbnail-frame";
 
 /**
- * A design's first artboard drawn small, as the page itself in a sandboxed frame. Fixed-height
- * artboards are fitted whole; full-length pages show their top. Web only: native draws the box.
+ * Renders a design's first artboard cover:
+ * - On Web: lightweight isolated sandboxed iframe scaled to fit.
+ * - On Native (iOS/Android): cached server-rendered PNG cover via `<Image>`, falling back to a
+ *   clean typographic metadata card while loading or when Chrome is unavailable on the host.
  */
 export function Thumbnail({
   cover,
+  coverImageUrl,
   width,
   height,
   background,
+  foreground,
+  muted,
+  border,
+  kindLabel,
+  artboardsLabel,
 }: {
   cover: ArtboardView | null;
+  coverImageUrl?: string | null;
   width: number;
   height: number;
   background: string;
+  foreground?: string;
+  muted?: string;
+  border?: string;
+  kindLabel?: string | null;
+  artboardsLabel?: string | null;
 }) {
   const hostRef = useRef<View>(null);
   const html = cover?.html ?? null;
@@ -29,6 +45,62 @@ export function Thumbnail({
     if (!host) return;
     return mountThumbnailFrame({ host, html, pageWidth, pageHeight, width, height });
   }, [html, pageWidth, pageHeight, width, height]);
+
+  if (Platform.OS !== "web") {
+    if (coverImageUrl) {
+      return (
+        <View style={{ width, height, overflow: "hidden", backgroundColor: background }}>
+          <Image source={{ uri: coverImageUrl }} style={{ width, height }} resizeMode="contain" />
+        </View>
+      );
+    }
+    return (
+      <View
+        style={{
+          width,
+          height,
+          overflow: "hidden",
+          backgroundColor: background,
+          padding: 16,
+          justifyContent: "space-between",
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+          <View
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: border ?? "rgba(128,128,128,0.22)",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Icon icon={{ svg: PLUGIN_ICON_SVG }} size={16} color={muted ?? "#888"} />
+          </View>
+          {kindLabel ? (
+            <View
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: border ?? "rgba(128,128,128,0.22)",
+              }}
+            >
+              <Text style={{ color: muted ?? "#888", fontSize: 11, fontWeight: "500" }}>{kindLabel}</Text>
+            </View>
+          ) : null}
+        </View>
+        {artboardsLabel ? (
+          <Text style={{ color: foreground ?? muted ?? "#666", fontSize: 12, fontWeight: "500", opacity: 0.72 }}>
+            {artboardsLabel}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }
 
   return <View ref={hostRef} style={{ width, height, overflow: "hidden", backgroundColor: background }} />;
 }

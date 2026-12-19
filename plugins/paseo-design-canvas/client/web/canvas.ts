@@ -67,13 +67,17 @@ export interface CanvasApi {
   addComment(slug: string, body: string, anchor: Anchor): Promise<Comment>;
   updateComment(slug: string, id: string, patch: { body?: string; status?: CommentStatus }): Promise<Comment>;
   deleteComment(slug: string, id: string): Promise<void>;
-  markSent(slug: string, ids: string[]): Promise<void>;
+  markSent(
+    slug: string,
+    ids: string[],
+    expectedBodies?: Record<string, string>,
+  ): Promise<{ markedIds?: string[]; skippedIds?: string[] } | void>;
   moveElement(slug: string, artboardId: string, dcId: string, style: MoveStyle, expected: string): Promise<{ source: string; version: string }>;
   editText(slug: string, artboardId: string, target: TextTarget, before: string, after: string, expected: string): Promise<{ source: string; version: string }>;
   saveTweaks(slug: string, values: TweakValues): Promise<{ values: TweakValues; versions: Record<string, string> }>;
   moveArtboard(slug: string, artboardId: string, position: { x: number; y: number } | null): Promise<void>;
   sendToAgent(agentId: string, text: string, messageId: string, targetSlug: string): Promise<void>;
-  startDesign(agentId: string, brief: string): Promise<void>;
+  startDesign?(agentId: string, brief: string): Promise<void>;
   renameDesign(slug: string, title: string): Promise<void>;
   deleteDesign(slug: string): Promise<string>;
   exportDesign(slug: string): Promise<{ fileName: string; base64: string }>;
@@ -108,6 +112,14 @@ export interface CanvasApi {
     expected: string,
   ): Promise<{ source: string; version: string }>;
   pickImage?(): Promise<File | null>;
+  createSession?(slug: string): Promise<{ agentId: string }>;
+}
+
+export interface PersistedCommentDraft {
+  boardId: string;
+  artboardTitle: string;
+  picked: Picked;
+  text: string;
 }
 
 export interface CanvasOptions {
@@ -119,6 +131,10 @@ export interface CanvasOptions {
   onSlugChange(slug: string | null): void;
   initialAgents?: readonly WorkspaceAgentSummary[];
   initialActiveLeftAgentId?: string | null;
+  initialPinnedBySlug?: Readonly<Record<string, string | null>>;
+  onPinnedAgentChange?(slug: string, agentId: string | null): void;
+  initialCommentDraftBySlug?: Readonly<Record<string, PersistedCommentDraft | null>>;
+  onCommentDraftChange?(slug: string, draft: PersistedCommentDraft | null): void;
   readOnly?: boolean;
   pollMs?: number;
 }
@@ -297,6 +313,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     select.setAttribute("aria-label", t("sendTargetLabel"));
     select.addEventListener("change", () => {
       pinnedAgentId = select.value === "__auto__" ? null : select.value;
+      if (slug) {
+        pinnedBySlug.set(slug, pinnedAgentId);
+        options.onPinnedAgentChange?.(slug, pinnedAgentId);
+      }
       renderTargetSelects();
       renderSide();
     });
@@ -391,9 +411,14 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   let agentStatus: AgentStatus = null;
   let liveAgents: WorkspaceAgentSummary[] = [...(options.initialAgents ?? [])];
   let activeLeftAgentId: string | null = options.initialActiveLeftAgentId ?? null;
-  /** null tracks the active left conversation automatically; a string pins a specific target agent. */
-  let pinnedAgentId: string | null = null;
+  /** Per-design explicit target agent; null tracks the active left conversation automatically. */
+  const pinnedBySlug = new Map<string, string | null>(Object.entries(options.initialPinnedBySlug ?? {}));
+  const draftBySlug = new Map<string, PersistedCommentDraft | null>(
+    Object.entries(options.initialCommentDraftBySlug ?? {}),
+  );
+  let pinnedAgentId: string | null = options.initialSlug ? (pinnedBySlug.get(options.initialSlug) ?? null) : null;
   let sending = false;
+  let creatingSession = false;
   let expectingNew: Set<string> | null = null;
   let spaceHeld = false;
   let banner: HTMLDivElement | null = null;
@@ -882,7 +907,15 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         continue;
       }
       const ours = existing.selfVersion !== null && artboard.version === existing.selfVersion;
-      const reload = existing.forceReload || (!ours && (existing.view.version !== artboard.version || existing.view.html !== artboard.html));
+      const contentUnchanged =
+        Boolean(existing.view.contentVersion) &&
+        Boolean(artboard.contentVersion) &&
+        existing.view.contentVersion === artboard.contentVersion;
+      const reload =
+        existing.forceReload ||
+        (!ours &&
+          !contentUnchanged &&
+          (existing.view.version !== artboard.version || existing.view.html !== artboard.html));
       const resized = existing.view.width !== artboard.width || existing.view.height !== artboard.height;
       existing.view = artboard;
       boardLabel(existing);
@@ -975,9 +1008,14 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       resolution.agent?.status === "initializing" ||
       (!resolution.agent && (agentStatus === "running" || agentStatus === "initializing"));
 
-    sendLabel.textContent = count ? t("sendComments", { count: String(count) }) : t("sendNone");
+    const canCreateSession = !ro && !resolution.agent && Boolean(api.createSession);
+    sendLabel.textContent = count
+      ? canCreateSession
+        ? t("mobileStartAndSend", { count: String(count) })
+        : t("sendComments", { count: String(count) })
+      : t("sendNone");
     sendButton.hidden = ro;
-    sendButton.disabled = ro || count === 0 || sending || !slug || !resolution.agent;
+    sendButton.disabled = ro || count === 0 || sending || creatingSession || !slug || (!resolution.agent && !canCreateSession);
     if (ro) {
       sendHint.textContent = "";
     } else if (resolution.stalePinned || resolution.staleLeft) {
@@ -1055,11 +1093,20 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     popover.node.style.top = `${top}px`;
   }
 
-  function composer(initial: string, submitLabel: string, onSubmit: (text: string) => Promise<void>, onCancel: () => void): HTMLElement {
+  function composer(
+    initial: string,
+    submitLabel: string,
+    onSubmit: (text: string) => Promise<void>,
+    onCancel: () => void,
+    onChange?: (text: string) => void,
+  ): HTMLElement {
     const wrap = el("div");
     const area = el("textarea", "dc-textarea");
     area.value = initial;
     area.placeholder = t("commentPlaceholder");
+    if (onChange) {
+      area.addEventListener("input", () => onChange(area.value));
+    }
     const row = el("div", "dc-row");
     const hint = el("span", "dc-hint", t("submitHint"));
     const cancel = button(t("cancel"), null, onCancel);
@@ -1099,19 +1146,39 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       const head = el("div", "dc-popover-head");
       const target = state.picked.dcId ? state.picked.dcId : `<${state.picked.tag}>`;
       head.append(el("b", "", t("newComment")), el("span", "", target));
+      const existingDraft = slug ? draftBySlug.get(slug) : null;
+      const initialText =
+        existingDraft && existingDraft.boardId === state.boardId && existingDraft.picked.path === state.picked.path
+          ? existingDraft.text
+          : "";
+      const boardTitle = design?.artboards.find((a) => a.id === state.boardId)?.title ?? state.boardId;
       node.append(
         head,
         composer(
-          "",
+          initialText,
           t("addComment"),
           async (text) => {
             if (!slug) return;
             const comment = await api.addComment(slug, text, { artboardId: state.boardId, ...state.picked });
             comments = [...comments, comment];
+            draftBySlug.delete(slug);
+            options.onCommentDraftChange?.(slug, null);
             closePopover();
             refreshComments();
           },
-          closePopover,
+          () => {
+            if (slug) {
+              draftBySlug.delete(slug);
+              options.onCommentDraftChange?.(slug, null);
+            }
+            closePopover();
+          },
+          (text) => {
+            if (!slug) return;
+            const nextDraft: PersistedCommentDraft = { boardId: state.boardId, artboardTitle: boardTitle, picked: state.picked, text };
+            draftBySlug.set(slug, nextDraft);
+            options.onCommentDraftChange?.(slug, nextDraft);
+          },
         ),
       );
     } else {
@@ -1195,29 +1262,57 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const frozenBatch = pending();
     const resolution = currentTarget();
     const frozenSlug = slug;
-    if (isReadOnly() || !frozenSlug || frozenBatch.length === 0 || sending || !resolution.agent) return;
-    const frozenTarget = resolution.agent;
+    const frozenEpoch = selectionEpoch;
+    if (isReadOnly() || !frozenSlug || frozenBatch.length === 0 || sending || creatingSession) return;
+    if (!resolution.agent && !api.createSession) return;
     const frozenManifest = design?.manifest ?? null;
     const frozenStoragePath = design?.storagePath ?? list?.storagePath;
+    let frozenTarget: { id: string; title: string } | null = resolution.agent;
     sending = true;
     renderSide();
     try {
+      if (!frozenTarget && api.createSession) {
+        creatingSession = true;
+        renderSide();
+        const created = await api.createSession(frozenSlug);
+        creatingSession = false;
+        if (destroyed || slug !== frozenSlug || selectionEpoch !== frozenEpoch) return;
+        pinnedAgentId = created.agentId;
+        pinnedBySlug.set(frozenSlug, created.agentId);
+        options.onPinnedAgentChange?.(frozenSlug, created.agentId);
+        frozenTarget = { id: created.agentId, title: frozenManifest?.title ?? frozenSlug };
+      }
+      if (!frozenTarget) return;
       const prompt = commentsPrompt(frozenSlug, frozenManifest, frozenBatch, frozenStoragePath);
       const messageId = buildStableMessageId("comments", frozenSlug, [
         frozenTarget.id,
         ...frozenBatch.map((comment) => `${comment.id}:${comment.body}`),
       ]);
+      const expectedBodies = Object.fromEntries(frozenBatch.map((comment) => [comment.id, comment.body]));
       await api.sendToAgent(frozenTarget.id, prompt, messageId, frozenSlug);
-      await api.markSent(frozenSlug, frozenBatch.map((comment) => comment.id));
-      if (slug === frozenSlug) {
-        const sentIds = new Set(frozenBatch.map((comment) => comment.id));
+      let markedIds = new Set(frozenBatch.map((comment) => comment.id));
+      try {
+        const result = await api.markSent(
+          frozenSlug,
+          frozenBatch.map((comment) => comment.id),
+          expectedBodies,
+        );
+        if (result && Array.isArray(result.markedIds)) {
+          markedIds = new Set(result.markedIds);
+        }
+      } catch (markErr) {
+        toast(t("sentMarkFailed", { agent: frozenTarget.title, error: describe(markErr) }));
+        return;
+      }
+      if (slug === frozenSlug && selectionEpoch === frozenEpoch) {
         const now = Date.now();
-        comments = comments.map((comment) => (sentIds.has(comment.id) ? { ...comment, status: "sent" as const, sentAt: now } : comment));
+        comments = comments.map((comment) => (markedIds.has(comment.id) ? { ...comment, status: "sent" as const, sentAt: now } : comment));
       }
       toast(t("sentTo", { count: String(frozenBatch.length), agent: frozenTarget.title }));
     } catch (error) {
       fail(error);
     } finally {
+      creatingSession = false;
       sending = false;
       refreshComments();
     }
@@ -1916,8 +2011,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const targetBusy =
       resolution.agent?.status === "running" ||
       resolution.agent?.status === "initializing";
+    const canCreateSession = !ro && !resolution.agent && Boolean(api.createSession);
     resetButton.disabled = ro || !changed;
-    applyButton.disabled = ro || !changed || !resolution.agent;
+    applyButton.textContent = canCreateSession ? t("mobileStartAndApply") : t("applyTweaks");
+    applyButton.disabled = ro || !changed || creatingSession || (!resolution.agent && !canCreateSession);
     tweakActions.hidden = ro || tweaks.length === 0;
     suggestButton.hidden = ro;
     suggestButton.disabled = ro || !slug || !design?.manifest || !resolution.agent;
@@ -2049,13 +2146,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const run = async (): Promise<boolean> => {
       try {
         if (deletingSlugs.has(targetSlug) || (slugGeneration.get(targetSlug) ?? 0) !== writeGen) return false;
-        const result = await api.saveTweaks(targetSlug, values);
-        if (slug === targetSlug) {
-          for (const [id, version] of Object.entries(result.versions)) {
-            const board = boards.get(id);
-            if (board) board.selfVersion = version;
-          }
-        }
+        await api.saveTweaks(targetSlug, values);
         return true;
       } catch (error) {
         toast(t("tweaksSaveFailed", { error: describe(error) }));
@@ -2090,15 +2181,30 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   async function applyTweaks(): Promise<void> {
     const resolution = currentTarget();
     const frozenSlug = slug;
+    const frozenEpoch = selectionEpoch;
     const frozenManifest = design?.manifest ?? null;
     const frozenValues = { ...tweakValues };
     const frozenStoragePath = design?.storagePath ?? list?.storagePath;
-    if (isReadOnly() || !frozenSlug || deletingSlugs.has(frozenSlug) || !frozenManifest || !resolution.agent) return;
-    const frozenTarget = resolution.agent;
+    if (isReadOnly() || !frozenSlug || deletingSlugs.has(frozenSlug) || !frozenManifest || creatingSession) return;
+    if (!resolution.agent && !api.createSession) return;
+    let frozenTarget: { id: string; title: string } | null = resolution.agent;
     applyButton.disabled = true;
     try {
       cancelPendingTweakSave(frozenSlug);
-      await persistTweaks(frozenSlug, prune(frozenManifest.tweaks ?? [], frozenValues));
+      const saved = await persistTweaks(frozenSlug, prune(frozenManifest.tweaks ?? [], frozenValues));
+      if (!saved) return;
+      if (!frozenTarget && api.createSession) {
+        creatingSession = true;
+        renderTweakButtons();
+        const created = await api.createSession(frozenSlug);
+        creatingSession = false;
+        if (destroyed || slug !== frozenSlug || selectionEpoch !== frozenEpoch) return;
+        pinnedAgentId = created.agentId;
+        pinnedBySlug.set(frozenSlug, created.agentId);
+        options.onPinnedAgentChange?.(frozenSlug, created.agentId);
+        frozenTarget = { id: created.agentId, title: frozenManifest.title };
+      }
+      if (!frozenTarget) return;
       const prompt = applyTweaksPrompt(frozenSlug, frozenManifest, frozenValues, frozenStoragePath);
       const messageId = buildStableMessageId("tweaks-apply", frozenSlug, [
         frozenTarget.id,
@@ -2109,6 +2215,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     } catch (error) {
       fail(error);
     } finally {
+      creatingSession = false;
       renderTweakButtons();
     }
   }
@@ -2384,16 +2491,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     for (const summary of list?.designs ?? []) menu.append(menuRow(summary));
     if (isReadOnly()) return;
     menu.append(el("div", "dc-menu-sep"));
-    const add = el("button", "dc-menu-pick dc-menu-new");
-    add.type = "button";
-    add.setAttribute("role", "menuitem");
-    const plus = el("span", "dc-menu-icon");
-    plus.innerHTML = icon("plus");
-    add.append(plus, el("span", "dc-menu-title", t("newDesign")));
-    add.addEventListener("click", () => {
-      closeMenu();
-      openNewDesign();
-    });
     const load = el("button", "dc-menu-pick dc-menu-new");
     load.type = "button";
     load.setAttribute("role", "menuitem");
@@ -2405,11 +2502,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       closeMenu();
       void importFromFile();
     });
-    for (const action of [add, load]) {
-      const row = el("div", "dc-menu-item");
-      row.append(action);
-      menu.append(row);
-    }
+    const row = el("div", "dc-menu-item");
+    row.append(load);
+    menu.append(row);
   }
 
   let importing = false;
@@ -2496,67 +2591,23 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   function showEmpty(): void {
-    if (empty || isReadOnly()) return;
+    if (empty) return;
     empty = el("div", "dc-empty");
-    empty.append(newDesignCard(false));
+    const card = el("div", "dc-card");
+    card.dataset.testid = "design-canvas-empty";
+    card.append(el("h2", "", t("emptyTitle")), el("p", "", t("emptyGuide")));
+    if (!isReadOnly()) {
+      const row = el("div", "dc-row");
+      row.append(button(t("importDesign"), "upload", () => void importFromFile()));
+      card.append(row);
+    }
+    empty.append(card);
     viewport.append(empty);
   }
 
   function hideEmpty(): void {
     empty?.remove();
     empty = null;
-  }
-
-  function newDesignCard(inModal: boolean): HTMLElement {
-    const card = el("div", "dc-card");
-    card.dataset.testid = "design-canvas-new";
-    card.append(el("h2", "", t(inModal ? "newDesignTitle" : "emptyTitle")));
-    const area = el("textarea", "dc-textarea");
-    const row = el("div", "dc-row");
-    const submit = button(t("startDesign"), "sparkles", () => void go(), "dc-btn dc-primary");
-    async function go(): Promise<void> {
-      const brief = area.value.trim();
-      const target = currentTarget().agent;
-      if (!brief || submit.disabled || !target) {
-        if (!target) toast(t("sendTargetMissing"));
-        return;
-      }
-      submit.disabled = true;
-      try {
-        await api.startDesign(target.id, brief);
-        expectingNew = new Set(list?.designs.map((summary) => summary.slug) ?? []);
-        closeModal();
-        toast(t("startedDesign"));
-        area.value = "";
-      } catch (error) {
-        fail(error);
-      } finally {
-        submit.disabled = false;
-      }
-    }
-    area.addEventListener("keydown", (event) => {
-      event.stopPropagation();
-      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-        event.preventDefault();
-        void go();
-      } else if (event.key === "Escape" && inModal) closeModal();
-    });
-    if (inModal) row.append(el("span", "dc-hint", t("submitHint")), button(t("cancel"), null, closeModal), submit);
-    else row.append(el("span", "dc-hint", t("submitHint")), button(t("importDesign"), "upload", () => void importFromFile()), submit);
-    card.append(area, row);
-    setTimeout(() => area.focus(), 0);
-    return card;
-  }
-
-  function openNewDesign(): void {
-    if (isReadOnly()) return;
-    closeModal();
-    modal = el("div", "dc-modal");
-    modal.addEventListener("pointerdown", (event) => {
-      if (event.target === modal) closeModal();
-    });
-    modal.append(newDesignCard(true));
-    root.append(modal);
   }
 
   function closeModal(): void {
@@ -2573,6 +2624,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     undoStack.length = 0;
     redoStack.length = 0;
     slug = next;
+    pinnedAgentId = next ? (pinnedBySlug.get(next) ?? null) : null;
     options.onSlugChange(next);
     design = null;
     comments = [];
@@ -2584,6 +2636,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     tweakHoverNames = [];
     clearBoards();
     userMoved = false;
+    renderTargetSelects();
     renderPicker();
     renderSide();
     renderTweaks(true);
@@ -2619,8 +2672,18 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       }
       syncReadOnlyUi();
       showBanner(next.error);
-      if (next.manifest) syncBoards(next);
-      else clearBoards();
+      if (next.manifest) {
+        syncBoards(next);
+        const restoredDraft = draftBySlug.get(wanted);
+        if (restoredDraft && !popover && !isReadOnly() && boards.has(restoredDraft.boardId)) {
+          openPopover({
+            kind: "new",
+            boardId: restoredDraft.boardId,
+            picked: restoredDraft.picked,
+            viewport: restoredDraft.picked.rect,
+          });
+        }
+      } else clearBoards();
       refreshComments();
       renderTweaks();
       sendTweaks();

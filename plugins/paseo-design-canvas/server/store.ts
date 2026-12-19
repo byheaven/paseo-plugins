@@ -38,6 +38,7 @@ import {
   usesVariable,
 } from "../shared/tweaks";
 import { saveDesignAsset } from "./assets";
+import { getCachedCoverDataUrl } from "./cover-cache";
 import { DESIGN_GUIDE } from "./guide";
 import {
   findByDcId,
@@ -353,15 +354,22 @@ export function editComment(
   return updateComments(storageRoot, slug, (file) =>
     replaceComment(file, id, (comment) => {
       const next: Comment = { ...comment };
+      const bodyChanged = edit.body !== undefined && edit.body !== comment.body;
       if (edit.body !== undefined) next.body = edit.body;
-      if (edit.status !== undefined && edit.status !== comment.status) {
-        next.status = edit.status;
-        if (edit.status === "resolved") next.resolvedAt = now;
+      const effectiveStatus: CommentStatus | undefined =
+        edit.status !== undefined
+          ? edit.status
+          : bodyChanged && comment.status === "sent"
+            ? "pending"
+            : undefined;
+      if (effectiveStatus !== undefined && effectiveStatus !== comment.status) {
+        next.status = effectiveStatus;
+        if (effectiveStatus === "resolved") next.resolvedAt = now;
         else {
           delete next.resolvedAt;
           delete next.resolution;
         }
-        if (edit.status === "pending") delete next.sentAt;
+        if (effectiveStatus === "pending") delete next.sentAt;
       }
       return next;
     }),
@@ -375,17 +383,35 @@ export function deleteComment(storageRoot: string, slug: string, id: string): Pr
   });
 }
 
-export function markSent(storageRoot: string, slug: string, ids: readonly string[], now: number): Promise<void> {
+export function markSent(
+  storageRoot: string,
+  slug: string,
+  ids: readonly string[],
+  now: number,
+  expectedBodies?: Readonly<Record<string, string>>,
+): Promise<{ markedIds: string[]; skippedIds: string[] }> {
   const wanted = new Set(ids);
-  return updateComments(storageRoot, slug, (file) => ({
-    file: {
-      ...file,
-      comments: file.comments.map((comment) =>
-        wanted.has(comment.id) && comment.status === "pending" ? { ...comment, status: "sent" as const, sentAt: now } : comment,
-      ),
-    },
-    result: undefined,
-  }));
+  return updateComments(storageRoot, slug, (file) => {
+    const markedIds: string[] = [];
+    const skippedIds: string[] = [];
+    const comments = file.comments.map((comment) => {
+      if (!wanted.has(comment.id)) return comment;
+      if (comment.status !== "pending") {
+        skippedIds.push(comment.id);
+        return comment;
+      }
+      if (expectedBodies && comment.id in expectedBodies && comment.body !== expectedBodies[comment.id]) {
+        skippedIds.push(comment.id);
+        return comment;
+      }
+      markedIds.push(comment.id);
+      return { ...comment, status: "sent" as const, sentAt: now };
+    });
+    return {
+      file: { ...file, comments },
+      result: { markedIds, skippedIds },
+    };
+  });
 }
 
 export interface Resolution {
@@ -733,6 +759,27 @@ export async function coverView(storageRoot: string, slug: string): Promise<Artb
   return first ? renderArtboard(storageRoot, slug, first) : null;
 }
 
+export async function coverImage(
+  storageRoot: string,
+  slug: string,
+  options?: { paseoHome?: string; chromeBinary?: string | null },
+): Promise<{ dataUrl: string | null; version: string | null }> {
+  const cover = await coverView(storageRoot, slug);
+  if (!cover || !cover.html) return { dataUrl: null, version: cover?.version ?? null };
+  const dataUrl = await getCachedCoverDataUrl({
+    storageRoot,
+    slug,
+    artboardId: cover.id,
+    version: cover.version,
+    inlinedHtml: cover.html,
+    width: cover.width,
+    height: cover.height ?? null,
+    paseoHome: options?.paseoHome,
+    chromeBinary: options?.chromeBinary,
+  });
+  return { dataUrl, version: cover.version };
+}
+
 export async function listVersion(storageRoot: string): Promise<string> {
   const slugs = await listSlugs(storageRoot);
   const keys = await Promise.all(slugs.map((slug) => statKey(path.join(designDir(storageRoot, slug), MANIFEST_FILE))));
@@ -809,11 +856,21 @@ async function renderArtboard(storageRoot: string, slug: string, artboard: Artbo
     const file = await resolveInsideExisting(dir, dir, artboard.file);
     const source = await readFile(file, "utf8");
     const { html, files } = await inlineHtml(source, file, storageRoot);
+    const tweaksPath = path.resolve(dir, TWEAKS_CSS);
     const keys = await Promise.all([file, ...files].map(statKey));
-    return { ...artboard, html, error: null, version: hash(keys), source: contentHash(source) };
+    const nonTweakFiles = [file, ...files.filter((candidate) => path.resolve(candidate) !== tweaksPath)];
+    const contentKeys = await Promise.all(nonTweakFiles.map(statKey));
+    return {
+      ...artboard,
+      html,
+      error: null,
+      version: hash(keys),
+      contentVersion: hash(contentKeys),
+      source: contentHash(source),
+    };
   } catch (error) {
     const message = isMissing(error) ? `${artboard.file} is missing` : describe(error);
-    return { ...artboard, html: null, error: message, version: "missing", source: "missing" };
+    return { ...artboard, html: null, error: message, version: "missing", contentVersion: "missing", source: "missing" };
   }
 }
 

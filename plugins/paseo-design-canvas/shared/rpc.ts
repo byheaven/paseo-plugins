@@ -56,6 +56,8 @@ export const artboardViewSchema = artboardSchema.extend({
   html: z.string().nullable(),
   error: z.string().nullable(),
   version: z.string(),
+  /** Hash of HTML and non-tweaks local assets; unchanged by tweaks.css writes alone. */
+  contentVersion: z.string().optional(),
   source: z.string(),
 });
 export type ArtboardView = z.infer<typeof artboardViewSchema>;
@@ -109,8 +111,14 @@ export const deleteComment = defineRpc({
 
 export const markCommentsSent = defineRpc({
   name: "mark_comments_sent",
-  input: designInput.extend({ ids: z.array(z.string()).min(1) }),
-  output: z.object({}),
+  input: designInput.extend({
+    ids: z.array(z.string()).min(1),
+    expectedBodies: z.record(z.string(), z.string()).optional(),
+  }),
+  output: z.object({
+    markedIds: z.array(z.string()).optional(),
+    skippedIds: z.array(z.string()).optional(),
+  }),
 });
 
 export const initCanvas = defineRpc({
@@ -176,6 +184,7 @@ export const saveTweaks = defineRpc({
 
 export const homeDesignSchema = designSummarySchema.extend({
   updatedAt: z.number(),
+  coverVersion: z.string().optional(),
   agentId: z.string().nullable(),
   agentTitle: z.string().nullable(),
   agentProvider: z.string().nullable(),
@@ -205,6 +214,15 @@ export const getCover = defineRpc({
   name: "get_cover",
   input: designInput,
   output: z.object({ cover: artboardViewSchema.nullable() }),
+});
+
+export const getCoverImage = defineRpc({
+  name: "get_cover_image",
+  input: designInput,
+  output: z.object({
+    dataUrl: z.string().nullable(),
+    version: z.string().nullable(),
+  }),
 });
 
 export const exportDesign = defineRpc({

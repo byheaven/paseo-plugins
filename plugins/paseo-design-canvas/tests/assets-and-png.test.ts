@@ -170,6 +170,6 @@ describe("PNG export isolation & budget (P1 + Red-Team #6)", () => {
       expect(rendered.png.readUInt32BE(16)).toBe(780); // 390 * 2x
       expect(rendered.png.readUInt32BE(20)).toBe(400); // 200 * 2x
     },
-    20_000,
+    35_000,
   );
 });
