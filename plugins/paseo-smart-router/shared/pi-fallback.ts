@@ -131,7 +131,7 @@ export function mapPiGoogleUltraToAntigravity(
     : trimmed;
 
   const model =
-    stripped === "gemini-3.5-flash-lite" ? "gemini-4-hydrogen" : stripped || "gemini-4-neon";
+    stripped === "gemini-3.5-flash-lite" ? "gemini-helium" : stripped || "gemini-4-neon";
 
   const normalizedThinking = thinkingOptionId?.trim().toLowerCase() || null;
   if (!normalizedThinking || normalizedThinking === "off") {

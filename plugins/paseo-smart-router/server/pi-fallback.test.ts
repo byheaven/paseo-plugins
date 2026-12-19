@@ -24,7 +24,7 @@ describe("pi-fallback", () => {
       thinkingOptionId: "xhigh",
     });
     expect(mapPiGoogleUltraToAntigravity("google-ai-ultra/gemini-3.5-flash-lite", "high")).toEqual({
-      model: "gemini-4-hydrogen",
+      model: "gemini-helium",
       thinkingOptionId: "high",
     });
 
