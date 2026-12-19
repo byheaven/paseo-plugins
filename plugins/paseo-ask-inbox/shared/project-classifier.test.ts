@@ -22,6 +22,22 @@ test("classifyBusinessProject defaults to generic repo and bot grouping with zer
     agentTitle: "Companion",
   });
   assert.deepEqual(botGroup, { key: "bot:primary", label: "Companion", order: 45 });
+
+  const managedNamed = classifyBusinessProject({
+    cwd: "/sandbox/managed/wks_01abc",
+    projectName: null,
+    workspaceTitle: "Managed Scratch",
+    agentTitle: "Scratch Task",
+  });
+  assert.deepEqual(managedNamed, { key: "repo:managed scratch", label: "Managed Scratch", order: 100 });
+
+  const managedUntitled = classifyBusinessProject({
+    cwd: "/sandbox/managed/wks_02def",
+    projectName: null,
+    workspaceTitle: null,
+    agentTitle: "Scratch Task",
+  });
+  assert.deepEqual(managedUntitled, { key: "repo:无项目", label: "无项目", order: 100 });
 });
 
 test("classifyBusinessProject applies configured projectRules in order and preserves botMatch", () => {

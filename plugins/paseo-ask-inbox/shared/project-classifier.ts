@@ -267,7 +267,8 @@ export function classifyBusinessProject(input: ClassifyProjectInput): ProjectCla
     };
   }
 
-  const fallbackLabel = projectName || pathBase || workspaceTitle || "其他";
+  const effectivePathBase = /^wks_/i.test(pathBase) ? "" : pathBase;
+  const fallbackLabel = projectName || effectivePathBase || workspaceTitle || "无项目";
   return {
     key: `repo:${fallbackLabel.toLowerCase()}`,
     label: fallbackLabel,

@@ -447,7 +447,7 @@ function setBoundedCache(key: string, value: CachedTimelineScan) {
   timelineScanCache.set(key, value);
 }
 
-async function scanHostInboxFallbackSnapshot(
+export async function scanHostInboxFallbackSnapshot(
   host: PluginHostSummary,
   nowMs: number,
 ): Promise<HostInboxSnapshot> {
@@ -496,8 +496,8 @@ async function scanHostInboxFallbackSnapshot(
 
     const rawWsTitle =
       (agent.workspaceId ? activeWorkspaces?.get(agent.workspaceId) : undefined) ||
-      entry.project.workspaceName?.trim() ||
-      entry.project.projectName?.trim() ||
+      entry.project?.workspaceName?.trim() ||
+      entry.project?.projectName?.trim() ||
       null;
     const wsTitle = isBot && rawWsTitle?.toLowerCase() === "bot" ? null : rawWsTitle;
     const agentTitle = agent.title?.trim() || wsTitle || agent.id.slice(0, 8);
@@ -513,7 +513,7 @@ async function scanHostInboxFallbackSnapshot(
 
     const project = classifyBusinessProject({
       cwd: agent.cwd,
-      projectName: entry.project.projectName,
+      projectName: entry.project?.projectName,
       workspaceTitle: wsTitle,
       agentTitle,
       botId,
@@ -696,7 +696,7 @@ async function scanHostInboxFallbackSnapshot(
       agent,
       agentTitle,
       workspaceTitle: wsTitle,
-      projectName: entry.project.projectName ?? null,
+      projectName: entry.project?.projectName ?? null,
       project,
       isBot,
       scheduleId,
@@ -1612,12 +1612,12 @@ export async function fetchHostHistoryEntries(
 
     const scheduleId = record?.scheduleId ?? extractScheduleId(agent.labels);
     const scheduleName = scheduleId ? scheduleMap.get(scheduleId)?.name : undefined;
-    const rawTitle = agent.title?.trim() || row.project.workspaceName?.trim() || agent.id.slice(0, 8);
+    const rawTitle = agent.title?.trim() || row.project?.workspaceName?.trim() || agent.id.slice(0, 8);
     const fallbackTitle = resolveScheduledDisplayTitle({ rawTitle, scheduleName });
     const fallbackProject = classifyBusinessProject({
       cwd: agent.cwd,
-      projectName: row.project.projectName,
-      workspaceTitle: row.project.workspaceName,
+      projectName: row.project?.projectName,
+      workspaceTitle: row.project?.workspaceName,
       agentTitle: fallbackTitle,
       botId,
     });
@@ -1628,8 +1628,8 @@ export async function fetchHostHistoryEntries(
     rawHistoryRows.push({
       needsTimelineResolve: isTruncatedPromptTitle(resolvedTitle),
       agent,
-      projectName: row.project.projectName ?? null,
-      workspaceName: row.project.workspaceName ?? null,
+      projectName: row.project?.projectName ?? null,
+      workspaceName: row.project?.workspaceName ?? null,
       botId,
       scheduleName,
       entry: {
