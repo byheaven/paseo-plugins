@@ -10,6 +10,10 @@ Each connected daemon runs a persistent incremental indexer (`<PASEO_HOME>/plugi
 
 Only a non-empty `personal-assistants.bot-id` in agent metadata identifies a resident bot. Tasks can share its directory. Clearing the last pending item and using the empty inbox’s return button both open the primary bot from a live online snapshot. Cached cards remain readable during startup, but a cached destination cannot trigger navigation.
 
+Plain-text questions require `❓ 待你回复` on its own line outside quotes and code fences. Put numbered questions and lettered options above the marker, or follow it with a short prompt for a free-form answer. Unmarked recommendations and review lists stay out of the question queue.
+
+Standalone agents and tasks dispatched by a verified resident bot into a separate workspace can ask this way, including across hosts. The inbox checks the parent on its own host. During an outage, it keeps an existing verified question while the workspace and parent remain unchanged. New questions wait for verification on a later scan. Internal child replies stay with their parent. Explicit `ask_user_async` cards, native questions and permission requests remain visible.
+
 Additional workflows built into the plugin:
 
 - **Multi-question deck & cross-device drafts**: Single-choice questions can auto-send on tap; multi-question cards support per-question skips, previewing recommended defaults, supplementary notes, and persistent drafts synchronized through `<PASEO_HOME>/plugin-data/paseo-ask-inbox/drafts.json`.

@@ -20,6 +20,7 @@ import {
   formatCardAnswerWithAnchor,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
+  isReplyOwnedByStructuredCard,
   normalizeAskCardOriginTurnId,
   parseLastErrorMetadata,
   parseMetadataTimestampMs,
@@ -75,6 +76,7 @@ import {
   type ReportTimelineCursor,
   type TextQuestionInboxItem,
 } from "../shared/types";
+import { isUserFacingReply } from "../shared/reply-source";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
@@ -1073,7 +1075,7 @@ async function reconcileReportOnTurn(
     page.entries as unknown as Parameters<typeof extractPriorUnreadReport>[0],
     existingRead.ms,
   );
-  if (!prior) return;
+  if (!prior || isReplyOwnedByStructuredCard(agent.metadata, prior.turnId, prior.repliedAtMs)) return;
   if (parseReplyQuestions(prior.replyText) || parseReportBlocks(prior.replyText).length === 0) {
     return;
   }
@@ -1725,6 +1727,9 @@ export function reconcileTurn(
         error instanceof Error ? error.message : String(error),
       );
     }
+    if (!hasTrackedTextQuestion && !maybeReport && !extractScheduleId(agent.labels)) return;
+    const tracked = callbacks?.getTrackedTextQuestion?.(agent.id);
+    if (!(await isUserFacingReply(paseo, agent, { tracked }))) return;
     if (await reconcileTextQuestionOnTurn(handle, agent, callbacks)) {
       return;
     }

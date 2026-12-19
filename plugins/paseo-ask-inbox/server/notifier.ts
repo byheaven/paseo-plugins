@@ -35,6 +35,7 @@ import {
   type ErrorRetrySummary,
 } from "../shared/recovery-contract";
 import { ASK_INBOX_SCREEN_ID, type ProjectedTimelineRow } from "../shared/types";
+import { isUserFacingReply } from "../shared/reply-source";
 import { getScheduleMetaById } from "./schedule-meta";
 
 type TurnAfterHandler = Parameters<PluginServerContext["addHook"]>[1];
@@ -150,6 +151,14 @@ export class AskNotifier {
       .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
     if (!page || page.error || !Array.isArray(page.entries)) return;
     if (page.agent?.archivedAt) return;
+
+    const source = {
+      id: agent.id,
+      parentAgentId: agent.parentAgentId,
+      workspaceId: page.agent?.workspaceId ?? agent.workspaceId,
+      labels: page.agent?.labels ?? agent.labels,
+    };
+    if (!(await isUserFacingReply(paseo, source))) return;
 
     const agentMeta =
       page.agent?.metadata &&

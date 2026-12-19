@@ -474,3 +474,26 @@ test("AskNotifier.onTurnCompleted skips duplicate notification for a pending car
   await notifier.onTurnCompleted(agent, "turn-2", paseo);
   assert.equal(notifications.length, 1);
 });
+
+test("turn notifications check the parent's role and workspace without silencing native requests", async () => {
+  const { notifier, notifications } = createNotifierHarness("local", []);
+  const agent = { id: "review", workspaceId: "task", labels: { "paseo.parent-agent-id": "owner" } };
+  const parent = { id: "owner", workspaceId: "task", metadata: {} as Record<string, string> };
+  const item = { type: "assistant_message", text: "1. 选择\nA. 继续（推荐）\nB. 停止\n❓ 待你回复\n请选择。" };
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "local" } }) },
+    agents: { ref: (id: string) => ({
+      refresh: async () => ({ agent: id === "owner" ? parent : agent }),
+      timeline: { refetch: async () => ({ agent, entries: [{ turnId: "turn", item }] }) },
+    }) },
+  } as never;
+  await notifier.onTurnCompleted({ id: agent.id }, "turn", paseo);
+  parent.workspaceId = "other";
+  await notifier.onTurnCompleted(agent, "turn", paseo);
+  await notifier.onPermissionRequested(agent, { id: "q", kind: "question" });
+  await notifier.onPermissionRequested(agent, { id: "tool", kind: "tool", name: "read" });
+  assert.deepEqual(notifications.map(n => n.key.split(":")[0]), ["ask-native", "ask-perm"]);
+  parent.metadata["personal-assistants.bot-id"] = "owner";
+  await notifier.onTurnCompleted(agent, "turn", paseo);
+  assert.ok(notifications.at(-1)?.key.startsWith("ask-text:"));
+});

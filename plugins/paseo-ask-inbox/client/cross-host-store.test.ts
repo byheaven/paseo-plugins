@@ -77,6 +77,7 @@ function makeTextQuestionItem(
   return {
     fingerprint: `text:${serverId}:${agentId}:${askedAt}:qhash`,
     kind: "text-question",
+    replySource: "standalone",
     serverId,
     hostLabel,
     agentId,
@@ -102,7 +103,7 @@ function makeTextQuestionItem(
     ],
     precedingContext: "",
     replyPromptSummary: "",
-    replyText: "Proceed?",
+    replyText: "❓ 待你回复\nProceed?",
   };
 }
 
@@ -849,4 +850,18 @@ test("dismissing agent text-question watermark never suppresses sibling structur
     afterFastReopen.items.map((item) => item.fingerprint),
     [structuredCardA.fingerprint, structuredCardB.fingerprint],
   );
+});
+
+test("an offline launch cannot resurrect text from an unverified legacy scan", () => {
+  const now = 100_000;
+  resetCrossHostStoreForTests({ now: () => now });
+  const legacy = makeTextQuestionItem("s", "Host", "old-review", now);
+  delete legacy.replySource;
+  legacy.replyText = "❓ 待你回复\nReview this.";
+  const error = makeErrorItem("s", "Host", "error", now);
+  hydrateDeviceInboxCache({
+    hosts: { s: { savedAtMs: now, snapshot: makeSnapshot("s", "Host", [legacy, error], now) } },
+    settledAt: {}, dismissedAgents: {}, pendingReads: {}, pendingReadOps: {}, pendingReadTombstones: {},
+  });
+  assert.deepEqual(getAllHostInboxSlots().get("s")?.snapshot?.items.map(i => i.agentId), ["error"]);
 });

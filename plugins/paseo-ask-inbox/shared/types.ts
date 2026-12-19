@@ -1,3 +1,4 @@
+import type { ParentAgentLink } from "./project-classifier";
 import type { AskCardData } from "./ask-card";
 import type { ErrorRetrySummary } from "./recovery-contract";
 
@@ -194,6 +195,7 @@ export interface StructuredQuestionInboxItem extends QuestionInboxItemBase {
 
 export interface TextQuestionInboxItem extends QuestionInboxItemBase {
   kind: "text-question";
+  replySource?: "standalone" | ParentAgentLink;
   replyText: string;
   cursor?: ReportTimelineCursor;
 }

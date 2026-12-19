@@ -8,8 +8,10 @@ import {
 import { unacknowledgedError } from "../shared/error-occurrence";
 import {
   extractBotId,
+  extractParentAgentLink,
   extractScheduleId,
   isHiddenHelperAgent,
+  resolveSameWorkspaceChild,
 } from "../shared/project-classifier";
 import {
   extractPendingReplyFromTimeline,
@@ -30,7 +32,6 @@ type AgentSnapshot = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["a
 const ACTIVE_AGENT_STATUSES = new Set(["running", "initializing"]);
 const ACTIVE_WORKSPACE_STATUSES = new Set(["running", "needs_input"]);
 const OPEN_AGENT_TAB_PREFIX = "paseo.open-agent-tab.";
-const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 const AGENT_LIST_PAGE_SIZE = 100;
 const MAX_AGENT_LIST_PAGES = 20;
 const DEFAULT_NO_REPLY_SETTLE_DELAY_MS = 500;
@@ -108,14 +109,6 @@ function parseTimestampMs(value: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function resolveParentAgentId(agent: Pick<ScheduleCleanupAgent, "parentAgentId" | "labels">): string | null {
-  if (typeof agent.parentAgentId === "string" && agent.parentAgentId.trim()) {
-    return agent.parentAgentId.trim();
-  }
-  const fromLabel = agent.labels?.[PARENT_AGENT_ID_LABEL];
-  return typeof fromLabel === "string" && fromLabel.trim() ? fromLabel.trim() : null;
-}
-
 export function hasOpenAgentTab(labels?: Readonly<Record<string, string>> | null): boolean {
   if (!labels) return false;
   for (const [key, value] of Object.entries(labels)) {
@@ -150,7 +143,7 @@ export function isAgentIdle(agent: Pick<ScheduleCleanupAgent, "status" | "active
 
 export function isTopLevelScheduledAgent(agent: ScheduleCleanupAgent): string | null {
   if (agent.archivedAt || agent.background || isHiddenHelperAgent(agent)) return null;
-  if (resolveParentAgentId(agent)) return null;
+  if (extractParentAgentLink(agent)) return null;
   if (extractBotId(agent)) {
     return null;
   }
@@ -317,7 +310,7 @@ export function canArchiveWorkspaceForAgent(
       if (!isAgentIdle(member)) return false;
       continue;
     }
-    if (resolveParentAgentId(member) !== targetAgentId) return false;
+    if (extractParentAgentLink(member)?.parentAgentId !== targetAgentId) return false;
     if (hasBlockingAgentState(member) || hasOpenAgentTab(member.labels)) return false;
   }
   return true;
@@ -395,7 +388,7 @@ export function selectSupersededScheduleCandidates(params: {
         break;
       }
       const isScheduleMember = scheduleOwnerIds.has(member.id);
-      const parentId = resolveParentAgentId(member);
+      const parentId = extractParentAgentLink(member)?.parentAgentId;
       const isOwnedChild = Boolean(parentId && scheduleOwnerIds.has(parentId));
       if (!isScheduleMember && !isOwnedChild) {
         eligible = false;
@@ -445,6 +438,7 @@ async function listActiveHostAgents(paseo: Paseo): Promise<ScheduleCleanupAgent[
 async function hasUnansweredTimelineQuestionOrLiveBlocker(
   paseo: Paseo,
   agent: ScheduleCleanupAgent,
+  members: readonly ScheduleCleanupAgent[] = [],
 ): Promise<boolean> {
   const page = await paseo.agents.ref(agent.id).timeline.refetch({
     direction: "tail",
@@ -457,6 +451,14 @@ async function hasUnansweredTimelineQuestionOrLiveBlocker(
   if (liveAgent.archivedAt) return false;
   if (hasBlockingAgentState(liveAgent) || hasOpenAgentTab(liveAgent.labels)) return true;
 
+  // Only a confirmed child of this workspace's schedule may skip the text check.
+  const ownedChild = await resolveSameWorkspaceChild({
+    agent: liveAgent,
+    hostServerId: async () => (await paseo.hosts.list()).self?.serverId ?? null,
+    lookupParentWorkspaceId: async id =>
+      members.find(member => member.id === id && isTopLevelScheduledAgent(member))?.workspaceId ?? null,
+  });
+  if (ownedChild) return false;
   const rows = page.entries as unknown as TimelineEntryLike[];
   const lastUserMs = parseTimestampMs(liveAgent.lastUserMessageAt ?? agent.lastUserMessageAt);
   const pendingQuestion = extractPendingReplyFromTimeline(rows, lastUserMs);
@@ -743,7 +745,7 @@ export class ScheduleCleanupCoordinator {
 
       let blocked = false;
       for (const member of candidate.agents) {
-        if (await hasUnansweredTimelineQuestionOrLiveBlocker(paseo, member)) {
+        if (await hasUnansweredTimelineQuestionOrLiveBlocker(paseo, member, candidate.agents)) {
           blocked = true;
           break;
         }

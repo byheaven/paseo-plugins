@@ -167,6 +167,8 @@ export function isInboxItemSuppressedByLocalState(params: {
   }
 
   if (item.kind === "text-question") {
+    // Older snapshots cannot distinguish a marked internal review from a user question.
+    if (!item.replySource) return true;
     const key = agentDismissalKey(item.serverId, item.agentId);
     const dismissedUntil = lookupTimestamp(dismissedAgents, key);
     if (dismissedUntil !== undefined && dismissedUntil > 0 && item.askedAt <= dismissedUntil) {

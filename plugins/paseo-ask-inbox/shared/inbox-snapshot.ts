@@ -62,6 +62,10 @@ export const inboxItemSchema: z.ZodType<InboxItem> = z.discriminatedUnion("kind"
   z.object({
     ...questionBaseShape,
     kind: z.literal("text-question"),
+    replySource: z.union([
+      z.literal("standalone"),
+      z.object({ parentAgentId: z.string().min(1), parentServerId: z.string().nullable() }),
+    ]).optional(),
     replyText: z.string(),
     cursor: z
       .object({

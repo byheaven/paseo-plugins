@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1080,4 +1080,206 @@ test("InboxIndexer paginates past 1,000 agents so cards on later pages are never
     indexer.dispose();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+const review = "7. 回答兼容性审查\nA. 共享契约（推荐）\nB. 隔离\nC. 记录\nD. 回退";
+const marked = review + "\n\n❓ 待你回复\n确认方案。";
+
+function replyAgent(id: string, text: string, parent?: string, server?: string): MockAgentRecord {
+  const timestamp = new Date().toISOString();
+  return {
+    id, workspaceId: "wks-1", title: id, cwd: "/project", provider: "mock", status: "idle",
+    updatedAt: timestamp, createdAt: timestamp, lastUserMessageAt: null, archivedAt: null,
+    labels: parent ? { "paseo.parent-agent-id": parent, ...(server ? { "paseo.parent-server-id": server } : {}) } : {},
+    metadata: {}, pendingPermissions: [],
+    rows: [{ timestamp, turnId: "review", item: { type: "assistant_message", text } }],
+  };
+}
+
+async function withReplies(records: MockAgentRecord[], run: (
+  indexer: InboxIndexer, harness: ReturnType<typeof createIndexerHarness>, path: string,
+) => Promise<void>) {
+  const dir = await mkdtemp(join(tmpdir(), "reply-scan-"));
+  const path = join(dir, "cache.json");
+  const indexer = new InboxIndexer({ cacheFilePath: path, loadSchedules: async () => [], reconcileIntervalMs: 0 });
+  try {
+    await run(indexer, createIndexerHarness(records), path);
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("technical reviews with numbered recommendations stay out of both parent and child inboxes", async () => {
+  await withReplies([replyAgent("task", review), replyAgent("review", review, "task")], async (indexer, h) => {
+    const snapshot = await indexer.refresh(h.paseo as never);
+    assert.deepEqual(snapshot.items.map(item => item.agentId).sort(), []);
+    assert.equal(h.getTimelineCalls(), 1);
+  });
+});
+
+test("only independent bot tasks and standalone agents can ask by text, including after reattachment", async () => {
+  const bot = { ...replyAgent("bot", ""), background: true, workspaceId: "bot-space",
+    metadata: { "personal-assistants.bot-id": "alpha" } };
+  const owner = { ...replyAgent("owner", ""), workspaceId: "other" };
+  const task = replyAgent("independent", marked, "bot");
+  const sharedBot = { ...bot, id: "shared-bot", workspaceId: "wks-1" };
+  const local = replyAgent("standalone", "❓ 待你回复\nWhich date?");
+  await withReplies([
+    bot, owner, sharedBot, task, local, replyAgent("same", marked, local.id),
+    replyAgent("shared", marked, sharedBot.id), replyAgent("nested", marked, owner.id),
+    replyAgent("unknown", marked, "missing"),
+  ], async (indexer, h) => {
+    const read = async () => (await indexer.refresh(h.paseo as never)).items.map(i => i.agentId).sort();
+    assert.deepEqual(await read(), ["independent", "standalone"]);
+    task.labels["paseo.parent-agent-id"] = owner.id;
+    assert.deepEqual(await read(), ["standalone"]);
+    task.labels = {};
+    assert.deepEqual(await read(), ["independent", "standalone"]);
+  });
+});
+
+test("a remote bot is resolved on its own host, with retry after temporary unavailability", async () => {
+  const localBot = { ...replyAgent("parent", ""), metadata: { "personal-assistants.bot-id": "local" } };
+  const task = replyAgent("remote-task", marked, "parent", "remote");
+  await withReplies([localBot, task,
+    replyAgent("remote-review", marked, "other", "remote")], async (indexer, h) => {
+    let online = false;
+    let released = 0;
+    const hosts = {
+      ...h.paseo.hosts,
+      async client(serverId: string) {
+        if (!online || serverId !== "remote") throw new Error("offline");
+        return {
+          agents: { ref: (id: string) => ({ refresh: async () => ({ agent: {
+            id, workspaceId: "wks-1", metadata: id === "parent" ? { "personal-assistants.bot-id": "alpha" } : {},
+          } }) }) },
+          async dispose() { released++; },
+        };
+      },
+    };
+    const read = async () => (await indexer.refresh({ ...h.paseo, hosts } as never)).items.map(i => i.agentId);
+    assert.deepEqual(await read(), []);
+    online = true;
+    assert.deepEqual(await read(), ["remote-task"]);
+    assert.ok(released > 0);
+    online = false;
+    assert.deepEqual(await read(), [task.id]);
+    assert.equal(indexer.getTrackedTextQuestion(task.id)?.replyText, marked);
+    task.rows[0]!.item.text = marked + " Changed.";
+    task.updatedAt = new Date(Date.now() + 1000).toISOString();
+    assert.deepEqual(await read(), []);
+    online = true;
+    assert.deepEqual(await read(), [task.id]);
+    online = false;
+    task.labels["paseo.parent-agent-id"] = "other";
+    assert.deepEqual(await read(), []);
+  });
+});
+
+test("a child keeps explicit cards, permission approvals and live and dormant native questions", async () => {
+  const card = replyAgent("ask", marked, "owner");
+  card.metadata[PENDING_CARD_METADATA_KEY] = {
+    cardId: "card", createdAt: card.createdAt, status: "pending",
+    questions: [{ id: "q", number: 1, title: "Continue?", options: [], allowCustom: true, multiSelect: false }],
+  };
+  const permissions = replyAgent("permissions", marked, "owner");
+  permissions.pendingPermissions.push(
+    { id: "approve", kind: "tool", name: "read", input: {} },
+    { id: "ask", kind: "question", name: "ask", input: { questions: [{ question: "Continue?" }] } },
+  );
+  const closed = { ...replyAgent("dormant", marked, "owner"), status: "closed", provider: "codex" };
+  await withReplies([replyAgent("owner", ""), card, permissions, closed], async (indexer, h) => {
+    const ref = h.paseo.agents.ref;
+    h.paseo.agents.ref = (id) => id !== closed.id ? ref(id) : {
+      ...ref(id), refresh: async () => ({ agent: { ...closed, persistence: { metadata: {
+        asyncQuestions: [{ item: { id: "sleeping", questions: [{ title: "Continue?" }] } }],
+      } } } }),
+    };
+    const snapshot = await indexer.refresh(h.paseo as never);
+    assert.deepEqual(snapshot.items.map(i => i.agentId + "/" + i.kind).sort(), [
+      "ask/structured-question", "dormant/native-question", "permissions/native-question", "permissions/permission",
+    ]);
+  });
+});
+
+test("a warm cache cannot keep a text question after the author becomes a child", async () => {
+  const agent = replyAgent("author", marked);
+  await withReplies([agent, replyAgent("owner", "")], async (indexer, h, path) => {
+    const snapshot = await indexer.refresh(h.paseo as never);
+    assert.equal(snapshot.items[0]?.kind, "text-question");
+    await indexer.flushDiskCache();
+    indexer.dispose();
+    agent.labels["paseo.parent-agent-id"] = "owner";
+    const next = new InboxIndexer({ cacheFilePath: path, loadSchedules: async () => [], reconcileIntervalMs: 0 });
+    try {
+      assert.deepEqual((await next.refresh(h.paseo as never)).items, []);
+      await next.flushDiskCache();
+      const disk = JSON.parse(await readFile(path, "utf8"));
+      assert.ok(!disk.entries.some((row: { item?: { kind?: string } }) => row.item?.kind === "text-question"));
+    } finally {
+      next.dispose();
+    }
+  });
+});
+
+test("unmarked scheduled lists remain reports unless the turn already belongs to an ask card", async () => {
+  const report = replyAgent("digest", review);
+  report.labels["paseo.schedule-id"] = "daily";
+  const card = replyAgent("explicit", review);
+  card.labels["paseo.schedule-id"] = "daily";
+  card.metadata[PENDING_CARD_METADATA_KEY] = {
+    cardId: "choice", createdAt: card.createdAt, status: "pending", originTurnId: "review",
+    questions: [{ id: "q", number: 1, title: "Confirm?", options: [], allowCustom: true, multiSelect: false }],
+  };
+  await withReplies([report, card], async (indexer, h) => {
+    const snapshot = await indexer.refresh(h.paseo as never);
+    assert.deepEqual(snapshot.items.map(i => i.agentId + "/" + i.kind).sort(), [
+      "digest/report", "explicit/structured-question",
+    ]);
+  });
+});
+
+test("same-workspace children do not keep obsolete negative scans or workspace timestamps on disk", async () => {
+  const author = replyAgent("review", "No action needed.");
+  await withReplies([author, replyAgent("parent", "")], async (indexer, h, path) => {
+    const onDisk = async () => {
+      await indexer.flushDiskCache();
+      const disk = JSON.parse(await readFile(path, "utf8"));
+      return [...disk.entries, ...disk.activity].filter(row => row.agentId === author.id);
+    };
+    await indexer.refresh(h.paseo as never);
+    assert.ok((await onDisk()).length > 0);
+    author.labels["paseo.parent-agent-id"] = "parent";
+    await indexer.refresh(h.paseo as never);
+    assert.deepEqual(await onDisk(), []);
+  });
+});
+
+test("a closed child drops settled native requests and caches successful empty refreshes", async () => {
+  const child = { ...replyAgent("paused", marked, "parent"), status: "closed", provider: "codex" };
+  await withReplies([replyAgent("parent", ""), child], async (indexer, h, path) => {
+    const ref = h.paseo.agents.ref;
+    let pending = true;
+    let calls = 0;
+    h.paseo.agents.ref = id => id !== child.id ? ref(id) : {
+      ...ref(id),
+      async refresh() {
+        calls++;
+        const pendingPermissions = pending
+          ? [{ id: "ask", kind: "question", name: "ask", input: { questions: [{ question: "Continue?" }] } }]
+          : [];
+        return { agent: { ...child, pendingPermissions } };
+      },
+    };
+    const read = (bypassCache = false) => indexer.refresh(h.paseo as never, { bypassCache });
+    assert.equal((await read()).items[0]?.kind, "native-question");
+    pending = false;
+    assert.deepEqual((await read(true)).items, []);
+    assert.deepEqual((await read()).items, []);
+    assert.equal(calls, 2);
+    await indexer.flushDiskCache();
+    const disk = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(disk.entries.find((row: { agentId: string }) => row.agentId === child.id)?.item, null);
+  });
 });

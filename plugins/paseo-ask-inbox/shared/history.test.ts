@@ -377,3 +377,14 @@ describe("history domain logic", () => {
     ).toEqual({ settled: true, viewMode: "pending" });
   });
 });
+
+test("history finds the marked question before a later unmarked recommendation list", () => {
+  const prompt = "1. Release?\nA. Now\nB. Later\n\n❓ 待你回复\nConfirm release.";
+  const result = resolveHistoryDetailFromTimeline([
+    { timestamp: "2026-01-02T00:00:00Z", item: { type: "assistant_message", text: prompt } },
+    { timestamp: "2026-01-02T00:01:00Z", item: { type: "user_message", text: "1A" } },
+    { timestamp: "2026-01-02T00:02:00Z", item: { type: "assistant_message", text: "1. 回答\nA. 记录（推荐）\nB. 暂缓" } },
+  ], { kind: "text-question", replyAtIso: null, handledAtMs: Date.parse("2026-01-02T00:03:00Z") });
+  expect(result?.askedText).toBe(prompt);
+  expect(result?.userReplyText).toBe("1A");
+});

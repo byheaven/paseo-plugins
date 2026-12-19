@@ -296,6 +296,7 @@ export function extractPriorUnreadReport(
         repliedAtMs: ts,
         repliedAtIso: entry.timestamp || new Date(ts).toISOString(),
         replyText: item.text,
+        ...(entry.turnId ? { turnId: entry.turnId } : {}),
         ...(typeof entry.seqStart === "number" ? { seqStart: entry.seqStart } : {}),
         ...(typeof item.messageId === "string" && item.messageId.trim()
           ? { messageId: item.messageId }

@@ -1653,12 +1653,17 @@ test("long-lived pending card does not block settling a subsequent unread schedu
   );
 });
 
-test("reconcileTurn records text-question history with inferred answers and clears tracked state idempotently", async () => {
+test("reconcileTurn records a standalone text answer once", () => checkTextSettlement(false));
+test("reconcileTurn records an answer when a verified bot parent is offline", () => checkTextSettlement(true));
+
+async function checkTextSettlement(remote: boolean) {
   const askedAt = "2026-12-18T12:00:00.000Z";
   const replyAt = "2026-12-18T12:02:00.000Z";
   const replyText = "请选择发布策略。\n\n❓ 待你回复\n1. 选择哪套发布方案？\nA. 灰度发布（推荐）\nB. 全量发布";
   const agent: StubAgent = {
     id: "agent-text-q",
+    workspaceId: "ws-1",
+    labels: remote ? { "paseo.parent-agent-id": "bot", "paseo.parent-server-id": "remote" } : {},
     status: "running",
     archivedAt: null,
     metadata: {},
@@ -1681,6 +1686,7 @@ test("reconcileTurn records text-question history with inferred answers and clea
   let tracked: TextQuestionInboxItem | null = {
     fingerprint: "text:srv-1:agent-text-q:1",
     kind: "text-question",
+    replySource: remote ? { parentAgentId: "bot", parentServerId: "remote" } : "standalone",
     serverId: "srv-1",
     hostLabel: "M4",
     agentId: "agent-text-q",
@@ -1724,7 +1730,14 @@ test("reconcileTurn records text-question history with inferred answers and clea
     onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record),
   };
 
-  await reconcileTurn(paseo as never, agent as never, "t-2", false, undefined, callbacks);
+  const host = {
+    ...paseo,
+    hosts: {
+      list: async () => ({ self: { serverId: "srv-1" } }),
+      client: async () => { throw new Error("parent offline"); },
+    },
+  };
+  await reconcileTurn(host as never, agent as never, "t-2", false, undefined, callbacks);
   assert.equal(recorded.length, 1);
   assert.equal(recorded[0]?.id, `agent-text-q:${askedAt}:answered`);
   assert.equal(recorded[0]?.kind, "text-question");
@@ -1738,9 +1751,9 @@ test("reconcileTurn records text-question history with inferred answers and clea
   );
 
   // Repeat call after settlement is a no-op
-  await reconcileTurn(paseo as never, agent as never, "t-2", true, "completed", callbacks);
+  await reconcileTurn(host as never, agent as never, "t-2", true, "completed", callbacks);
   assert.equal(recorded.length, 1);
-});
+}
 
 test("reconcileTurn records retried history when a human message resumes a stored error without duplicating", async () => {
   const errorAt = "2026-12-18T13:00:00.000Z";

@@ -589,6 +589,7 @@ test("never archives non-scheduled sessions, archiveOnFinish=true schedules, or 
       withForeignSibling,
       foreignSibling,
       safeOldReport,
+      makeAgent({ id: "reviewer", workspaceId: "wks_safe", labels: { "paseo.parent-agent-id": safeOldReport.id } }),
       newReport,
     ],
     workspaces: [
@@ -619,7 +620,8 @@ test("never archives non-scheduled sessions, archiveOnFinish=true schedules, or 
       "old-auto-resume": { entries: makeTurnTimeline({ turnId: "tar", reply: SUBSTANTIVE_REPORT }) },
       "old-shared": { entries: makeTurnTimeline({ turnId: "tsh", reply: SUBSTANTIVE_REPORT }) },
       "manual-in-shared": { entries: makeTurnTimeline({ turnId: "tms", reply: "Working notes" }) },
-      "old-safe": { entries: makeTurnTimeline({ turnId: "tsafe", reply: SUBSTANTIVE_REPORT }) },
+      "old-safe": { entries: makeTurnTimeline({ turnId: "tsafe", reply: "1. 选择\nA. 执行（推荐）\nB. 忽略" }) },
+      "reviewer": { entries: makeTurnTimeline({ turnId: "tr", reply: "❓ 待你回复\nNext step?" }) },
       "new-report": { entries: makeTurnTimeline({ turnId: "tnew", reply: NEXT_SUBSTANTIVE_REPORT }) },
     },
   });

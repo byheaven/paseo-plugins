@@ -108,10 +108,6 @@ function isMultiSelectCue(text: string): boolean {
   return /(?:可多选|多选|select all that apply|choose multiple|pick multiple)/i.test(text);
 }
 
-function isReplyHintText(text: string): boolean {
-  return /(?:回复|回答|选择|请选|选\s*[A-H]|which option|pick one|choose|reply with)/i.test(text);
-}
-
 function stripFencedAndQuotedLines(source: string): {
   lines: IndexedLine[];
   rawLines: string[];
@@ -198,7 +194,7 @@ export function parseReplyQuestions(source: string): ParsedReplyQuestions | null
 
   const { lines, rawLines, markerLineIndex, replyPromptSummary } =
     stripFencedAndQuotedLines(source);
-  const hasReplyMarker = markerLineIndex >= 0;
+  if (markerLineIndex < 0) return null;
 
   const sections: RawSection[] = [];
   let current: RawSection = { number: null, lines: [] };
@@ -326,41 +322,35 @@ export function parseReplyQuestions(source: string): ParsedReplyQuestions | null
   }
 
   if (questions.length > 0) {
-    const hasSignal = hasReplyMarker || recommendedFound || isReplyHintText(source);
-    if (!hasSignal) return null;
     return {
       questions,
       precedingContext: buildContextExcerpt(rawLines, firstQuestionLineIndex),
       replyPromptSummary,
-      hasReplyMarker,
+      hasReplyMarker: true,
       recommendedFound,
     };
   }
 
-  if (hasReplyMarker) {
-    const contextBeforeMarker = rawLines
-      .slice(0, markerLineIndex)
-      .join("\n")
-      .trim();
-    return {
-      questions: [
-        {
-          id: "q-open",
-          number: null,
-          title: replyPromptSummary || "等待你的回复",
-          options: [],
-          multiSelect: false,
-          allowCustom: true,
-        },
-      ],
-      precedingContext: contextBeforeMarker,
-      replyPromptSummary,
-      hasReplyMarker: true,
-      recommendedFound: false,
-    };
-  }
-
-  return null;
+  const contextBeforeMarker = rawLines
+    .slice(0, markerLineIndex)
+    .join("\n")
+    .trim();
+  return {
+    questions: [
+      {
+        id: "q-open",
+        number: null,
+        title: replyPromptSummary || "等待你的回复",
+        options: [],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: contextBeforeMarker,
+    replyPromptSummary,
+    hasReplyMarker: true,
+    recommendedFound: false,
+  };
 }
 
 export interface FormatAnswerTextOptions {

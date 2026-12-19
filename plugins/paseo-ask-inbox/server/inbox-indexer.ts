@@ -62,6 +62,7 @@ import {
   type StructuredQuestionInboxItem,
   type TextQuestionInboxItem,
 } from "../shared/types";
+import { createReplySourceResolver, previouslyVerifiedQuestion } from "../shared/reply-source";
 import { listScheduleMeta, type ScheduleMetaEntry } from "./schedule-meta";
 
 type ServerPaseo = PluginHandlerContext["paseo"];
@@ -570,6 +571,10 @@ export class InboxIndexer {
           continue;
         }
         const validated = inboxItemSchema.safeParse(entry.item);
+        if (validated.success && validated.data.kind === "text-question" && !validated.data.replySource) {
+          this.markDiskDirty();
+          continue;
+        }
         if (validated.success) {
           this.setCacheEntry(entry.agentId, { cacheKey: entry.cacheKey, item: validated.data });
         }
@@ -722,6 +727,7 @@ export class InboxIndexer {
         parentLink,
         parentWorkspaceId: parentLink && workspaceByAgentId.get(parentLink.parentAgentId),
       });
+      if (sameWorkspaceChild && this.activityByAgent.delete(agent.id)) this.markDiskDirty();
       if (agent.workspaceId && !agent.background && !sameWorkspaceChild) {
         workspaceAgents.push(agent);
       }
@@ -928,6 +934,7 @@ export class InboxIndexer {
       });
     }
 
+    const replySourceFor = createReplySourceResolver(paseo, identity.serverId, agentEntries);
     const failedScans = new Set<string>();
     const textResults = await runWithConcurrency(
       textCandidates,
@@ -945,13 +952,26 @@ export class InboxIndexer {
           listReadAtRaw,
           listDismissedAtRaw,
         } = candidate;
+        const source = await replySourceFor(agent);
+        const cached = this.scanCache.get(agent.id);
+        const retained = source === undefined
+          ? previouslyVerifiedQuestion(agent, cached?.item ?? this.getTrackedTextQuestion(agent.id))
+          : null;
+        const replySource = source ?? retained?.replySource ?? null;
+        const needsNativeRefresh = agent.status === "closed" && agent.provider === "codex" &&
+          (agent as ListedAgent & { persistence?: unknown }).persistence === undefined;
+        if (!replySource && (!needsNativeRefresh || cached?.item?.kind === "text-question" ||
+            cached?.item?.kind === "report")) {
+          if (this.scanCache.delete(agent.id)) this.markDiskDirty();
+          this.trackedReports.delete(agent.id);
+          if (!needsNativeRefresh) return null;
+        }
         const knownSchedule = scheduleId ? scheduleMap.get(scheduleId) : undefined;
         const pendingCardIdsKey = pendingCards
           .map((card) => `${card.cardId}:${card.originTurnId ?? ""}`)
           .join(",");
-        const cacheKey = `${identity.serverId}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}|${agentTitle}|${workspaceTitle ?? ""}`;
+        const cacheKey = `${identity.serverId}|${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}|${agentTitle}|${workspaceTitle ?? ""}`;
         if (!bypassCache) {
-          const cached = this.scanCache.get(agent.id);
           if (cached && cached.cacheKey === cacheKey) {
             return cached.item
               ? {
@@ -965,6 +985,9 @@ export class InboxIndexer {
         }
 
         const scanned = await this.scanAgentTail({
+          replySource,
+          retained,
+          needsNativeRefresh,
           paseo,
           identity,
           nowMs,
@@ -978,11 +1001,12 @@ export class InboxIndexer {
           scheduleId,
           pendingCards,
         });
-        if (scanned.cacheable) {
+        if (scanned.cacheable && (source !== undefined || scanned.item?.kind === "native-question")) {
           this.setCacheEntry(agent.id, { cacheKey, item: scanned.item });
           this.markDiskDirty();
-        } else {
+        } else if (!scanned.cacheable) {
           failedScans.add(agent.id);
+          if (retained) return retained;
         }
         return scanned.item;
       },
@@ -1164,6 +1188,9 @@ export class InboxIndexer {
   }
 
   private async scanAgentTail(params: {
+    replySource: TextQuestionInboxItem["replySource"] | null;
+    retained: TextQuestionInboxItem | null;
+    needsNativeRefresh: boolean;
     paseo: ServerPaseo;
     identity: HostIdentity;
     nowMs: number;
@@ -1194,14 +1221,11 @@ export class InboxIndexer {
 
     try {
       const handle = paseo.agents.ref(agent.id);
-      if (
-        agent.status === "closed" &&
-        agent.provider === "codex" &&
-        (agent as ListedAgent & { persistence?: unknown }).persistence === undefined
-      ) {
-        const refreshed = await handle.refresh().catch(() => null);
+      if (params.needsNativeRefresh) {
+        const refreshed = await handle.refresh();
         const fullAgent = refreshed?.agent;
-        if (fullAgent && !fullAgent.archivedAt) {
+        if (!fullAgent) return { cacheable: false, item: null };
+        if (!fullAgent.archivedAt) {
           const liveReq = (fullAgent.pendingPermissions ?? []).find(
             (req) => req.kind === "question",
           );
@@ -1240,6 +1264,8 @@ export class InboxIndexer {
         }
       }
 
+      // Closed Codex agents can expose native requests only through refresh().
+      if (!params.replySource) return { cacheable: true, item: null };
       const tail = await this.readAgentTail(paseo, agent);
       if (!tail) return { cacheable: false, item: null };
       const { page, timelineRows } = tail;
@@ -1247,7 +1273,9 @@ export class InboxIndexer {
         timelineRows,
         parseIsoMs(page.agent?.lastUserMessageAt ?? agent.lastUserMessageAt),
       );
-      if (!latestReply) {
+      if (!latestReply || (params.retained && (
+        params.retained.askedAt !== latestReply.repliedAtMs || params.retained.replyText !== latestReply.replyText
+      ))) {
         return { cacheable: true, item: null };
       }
 
@@ -1257,16 +1285,17 @@ export class InboxIndexer {
         : undefined;
       const promptString = findFirstPromptText(timelineRows);
 
+      const liveMeta = getAgentMetadata(page.agent as ListedAgent | undefined);
+      const listMeta = getAgentMetadata(agent);
+      if (
+        isReplyOwnedByStructuredCard(liveMeta, latestReply.turnId, latestReply.repliedAtMs) ||
+        isReplyOwnedByStructuredCard(listMeta, latestReply.turnId, latestReply.repliedAtMs)
+      ) {
+        return { cacheable: true, item: null };
+      }
+
       const parsedQuestion = parseReplyQuestions(latestReply.replyText);
       if (parsedQuestion) {
-        const liveMeta = getAgentMetadata(page.agent as ListedAgent | undefined);
-        const listMeta = getAgentMetadata(agent);
-        if (
-          isReplyOwnedByStructuredCard(liveMeta, latestReply.turnId, latestReply.repliedAtMs) ||
-          isReplyOwnedByStructuredCard(listMeta, latestReply.turnId, latestReply.repliedAtMs)
-        ) {
-          return { cacheable: true, item: null };
-        }
         const dismissedAtMs = readPersistedQuestionDismissedAtMs(liveMeta, listMeta);
         if (isQuestionReplyDismissed(latestReply.repliedAtMs, dismissedAtMs)) {
           return { cacheable: true, item: null };
@@ -1297,6 +1326,7 @@ export class InboxIndexer {
         const item: TextQuestionInboxItem = {
           fingerprint: `text:${identity.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(latestReply.replyText)}`,
           kind: "text-question",
+          replySource: params.replySource,
           serverId: identity.serverId,
           hostLabel: identity.hostLabel,
           agentId: agent.id,
@@ -1326,10 +1356,7 @@ export class InboxIndexer {
         !effectiveSchedule?.archiveOnFinish &&
         !isNoReplyText(latestReply.replyText)
       ) {
-        const readAtMs = readPersistedReadAtMs(
-          getAgentMetadata(page.agent as ListedAgent | undefined),
-          getAgentMetadata(agent),
-        );
+        const readAtMs = readPersistedReadAtMs(liveMeta, listMeta);
         if (readAtMs > 0 && latestReply.repliedAtMs <= readAtMs + 1000) {
           this.trackedReports.delete(agent.id);
           return { cacheable: true, item: null };

@@ -416,6 +416,7 @@ test("offline and connecting host mutation guards block every mutating action wi
   const textItem: TextQuestionInboxItem = {
     fingerprint: "text:srv_host_c:a2:100:h",
     kind: "text-question",
+    replySource: "standalone",
     serverId: "srv_host_c",
     hostLabel: "Host C",
     agentId: "a2",
@@ -432,7 +433,7 @@ test("offline and connecting host mutation guards block every mutating action wi
     questions: structuredItem.questions,
     precedingContext: "",
     replyPromptSummary: "",
-    replyText: "Choose?",
+    replyText: "❓ 待你回复\nChoose?",
   };
   const nativeItem: NativeQuestionInboxItem = {
     fingerprint: "native:srv_host_b:a3:req-1",
@@ -1531,6 +1532,7 @@ test("probeLiveItemSettlement settles text-question, structured-question, permis
   const textQuestion: TextQuestionInboxItem = {
     fingerprint: "text:srv_host_a:a-tq:1",
     kind: "text-question",
+    replySource: "standalone",
     serverId: "srv_host_a",
     hostLabel: "M4",
     agentId: "a-tq",
@@ -1951,6 +1953,7 @@ test("review regressions: permission timeout preserves draft, stale error/dismis
   const supersededTextQ: TextQuestionInboxItem = {
     fingerprint: "text:srv_host_a:a-tq-sup:1",
     kind: "text-question",
+    replySource: "standalone",
     serverId: "srv_host_a",
     hostLabel: "M4",
     agentId: "a-tq-sup",
@@ -2253,6 +2256,96 @@ test("review regressions: permission timeout preserves draft, stale error/dismis
     assert.equal(await probeLiveItemSettlement(structuredItem), "closed");
     sqState = "replied";
     assert.equal(await probeLiveItemSettlement(structuredItem), "replied");
+  } finally {
+    mockPaseoClients.clear();
+  }
+});
+
+test("fallback snapshots recheck agent relationships before reusing cached text questions", async () => {
+  const host = { serverId: "fallback", label: "Host", status: "online" } as const;
+  const now = new Date().toISOString();
+  const make = (id: string, parent?: string) => ({
+    id, title: id, workspaceId: "task", provider: "mock", status: "idle", updatedAt: now,
+    metadata: {}, labels: parent ? { "paseo.parent-agent-id": parent } : {} as Record<string, string>,
+  });
+  const bot = { ...make("owner"), workspaceId: "bot", metadata: { "personal-assistants.bot-id": "alpha" } as Record<string, string> };
+  const independent = make("independent", bot.id);
+  const child = make("review", independent.id);
+  const records = [bot, independent, child, make("report")];
+  let online = true;
+  let answered = false;
+  let recorded: Record<string, unknown> | undefined;
+  const client = {
+    hosts: {
+      async client(serverId: string) {
+        if (!online || serverId !== "parent-host") throw new Error("offline");
+        return {
+          agents: { ref: (id: string) => ({ refresh: async () => ({
+            agent: { id, workspaceId: "bot", metadata: { "personal-assistants.bot-id": "remote" } },
+          }) }) },
+          dispose: async () => {},
+        };
+      },
+    },
+    agents: {
+      list: async () => ({ entries: records.map(agent => ({ agent })), pageInfo: { hasMore: false } }),
+      ref: (id: string) => {
+        const agent = records.find(row => row.id === id);
+        const text = id === bot.id ? "Done." : id === "report" ? "1. 选择\nA. 兼容（推荐）\nB. 重构" : "❓ 待你回复\nChoose a date.";
+        return {
+          refresh: async () => ({ agent }),
+          setMetadata: async (value: Record<string, unknown>) => { recorded = value; },
+          timeline: { refetch: async () => ({
+            agent, entries: [
+              { seqStart: 1, timestamp: now, item: { type: "assistant_message", text } },
+              ...(answered ? [{
+                seqStart: 2, timestamp: new Date(Date.parse(now) + 2000).toISOString(),
+                item: { type: "user_message", text: "Thursday" },
+              }] : []),
+            ],
+          }) },
+        };
+      },
+    },
+    workspaces: { list: async () => ({ entries: [{ id: "task" }], pageInfo: { hasMore: false } }) },
+  };
+  mockPaseoClients.set(host.serverId, client);
+  try {
+    const read = async () => (await scanHostInboxFallbackSnapshot(host, Date.now())).items;
+    const items = await read();
+    assert.deepEqual(items.map(i => i.agentId), [independent.id]);
+    const { fingerprint, agentId } = items[0]!;
+    upsertLocalDraft({
+      fingerprint, agentId, serverId: host.serverId,
+      payload: {
+        kind: "question", activeIndex: 0, holdBeforeSend: false,
+        answers: { q: { letters: [], customText: "Monday", useCustom: true } },
+      },
+      immediate: true, skipRemoteSync: true,
+    });
+    assert.ok(getDraftPayload(fingerprint, "question"));
+    bot.metadata = {};
+    assert.deepEqual(await read(), []);
+    assert.equal(await probeLiveItemSettlement(items[0]!), "closed");
+    assert.equal(getDraftPayload(fingerprint, "question"), null);
+    assert.ok(getSettledAtMap().has(fingerprint));
+    const history = { ...items[0], kind: "text-question" } as InboxHistoryEntry;
+    assert.equal((await restoreDismissedHistoryQuestion(history)).status, "stale");
+
+    // The app knows only the task host. That daemon has a route to the bot.
+    independent.labels["paseo.parent-server-id"] = "parent-host";
+    const routed = await read();
+    assert.deepEqual(routed.map(i => i.agentId), [independent.id]);
+    assert.equal(await probeLiveItemSettlement(routed[0]!), "open");
+    online = false;
+    assert.equal(await probeLiveItemSettlement(routed[0]!), "open");
+    assert.deepEqual((await read()).map(i => i.agentId), [independent.id]);
+    answered = true;
+    assert.equal(await probeLiveItemSettlement(routed[0]!), "replied");
+    assert.equal((recorded?.[HISTORY_METADATA_KEY] as { responseText: string }).responseText, "Thursday");
+    independent.labels["paseo.parent-agent-id"] = child.id;
+    assert.deepEqual(await read(), []);
+    assert.equal(await probeLiveItemSettlement(routed[0]!), "closed");
   } finally {
     mockPaseoClients.clear();
   }

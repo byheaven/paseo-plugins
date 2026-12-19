@@ -51,6 +51,7 @@ import {
   isTruncatedPromptTitle,
   resolveScheduledDisplayTitle,
 } from "../shared/project-classifier";
+import { createReplySourceResolver, isUserFacingReply, previouslyVerifiedQuestion } from "../shared/reply-source";
 import { findExplicitCardAnswer, firstHumanReply } from "../shared/human-reply";
 import { completeAnswerText } from "../shared/question-deck";
 import {
@@ -757,6 +758,7 @@ export async function scanHostInboxFallbackSnapshot(
     });
   }
 
+  const replySourceFor = createReplySourceResolver(client, host.serverId, agentEntries, borrowClient);
   const textResults = await runWithConcurrency(
     textCandidates,
     TIMELINE_CONCURRENCY,
@@ -773,12 +775,15 @@ export async function scanHostInboxFallbackSnapshot(
       listDismissedAtRaw,
     }): Promise<InboxItem | null> => {
       const agentKey = `${host.serverId}/${agent.id}`;
+      const source = await replySourceFor(agent);
+      const cached = timelineScanCache.get(agentKey);
+      const retained = source === undefined ? previouslyVerifiedQuestion(agent, cached?.item) : null;
+      const replySource = source ?? retained?.replySource ?? null;
       const knownSchedule = scheduleId ? scheduleMap.get(scheduleId) : undefined;
       const pendingCardIdsKey = pendingCards
         .map((card) => `${card.cardId}:${card.originTurnId ?? ""}`)
         .join(",");
-      const cacheKey = `${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}`;
-      const cached = timelineScanCache.get(agentKey);
+      const cacheKey = `${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}`;
       if (cached && cached.cacheKey === cacheKey) {
         return cached.item
           ? {
@@ -797,9 +802,10 @@ export async function scanHostInboxFallbackSnapshot(
           agent.provider === "codex" &&
           (agent as PaseoAgent & { persistence?: unknown }).persistence === undefined
         ) {
-          const refreshed = await handle.refresh().catch(() => null);
+          const refreshed = await handle.refresh();
           const fullAgent = refreshed?.agent;
-          if (fullAgent && !fullAgent.archivedAt) {
+          if (!fullAgent) return null;
+          if (!fullAgent.archivedAt) {
             const liveReq = (fullAgent.pendingPermissions ?? []).find(
               (req) => req.kind === "question",
             );
@@ -844,8 +850,13 @@ export async function scanHostInboxFallbackSnapshot(
           }
         }
 
+        if (!replySource) {
+          if (source === null) setBoundedCache(agentKey, { cacheKey, item: null });
+          else timelineScanCache.delete(agentKey);
+          return null;
+        }
         const tail = await fetchSlimTailTimeline(handle);
-        if (!tail) return null;
+        if (!tail) return retained;
         if (tail.agent?.archivedAt || tail.agent?.status === "running") {
           setBoundedCache(agentKey, { cacheKey, item: null });
           return null;
@@ -856,6 +867,11 @@ export async function scanHostInboxFallbackSnapshot(
           timelineRows,
           parseIsoMs(tail.agent?.lastUserMessageAt ?? agent.lastUserMessageAt),
         );
+        if (retained && (!latestReply || retained.askedAt !== latestReply.repliedAtMs ||
+            retained.replyText !== latestReply.replyText)) {
+          timelineScanCache.delete(agentKey);
+          return null;
+        }
         if (!latestReply) {
           setBoundedCache(agentKey, { cacheKey, item: null });
           return null;
@@ -873,17 +889,18 @@ export async function scanHostInboxFallbackSnapshot(
           ? scheduleMap.get(effectiveScheduleId)
           : undefined;
 
+        const liveMeta = getAgentMetadata(tail.agent as PaseoAgent | undefined);
+        const listMeta = getAgentMetadata(agent);
+        if (
+          isReplyOwnedByStructuredCard(liveMeta, latestReply.turnId, latestReply.repliedAtMs) ||
+          isReplyOwnedByStructuredCard(listMeta, latestReply.turnId, latestReply.repliedAtMs)
+        ) {
+          setBoundedCache(agentKey, { cacheKey, item: null });
+          return null;
+        }
+
         const parsedQuestion = parseReplyQuestions(latestReply.replyText);
         if (parsedQuestion) {
-          const liveMeta = getAgentMetadata(tail.agent as PaseoAgent | undefined);
-          const listMeta = getAgentMetadata(agent);
-          if (
-            isReplyOwnedByStructuredCard(liveMeta, latestReply.turnId, latestReply.repliedAtMs) ||
-            isReplyOwnedByStructuredCard(listMeta, latestReply.turnId, latestReply.repliedAtMs)
-          ) {
-            setBoundedCache(agentKey, { cacheKey, item: null });
-            return null;
-          }
           const dismissedAtMs = readPersistedQuestionDismissedAtMs(liveMeta, listMeta);
           if (isQuestionReplyDismissed(latestReply.repliedAtMs, dismissedAtMs)) {
             setBoundedCache(agentKey, { cacheKey, item: null });
@@ -909,6 +926,7 @@ export async function scanHostInboxFallbackSnapshot(
           const item: TextQuestionInboxItem = {
             fingerprint: `text:${host.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(latestReply.replyText)}`,
             kind: "text-question",
+            replySource,
             serverId: host.serverId,
             hostLabel: hostDisplay,
             agentId: agent.id,
@@ -939,10 +957,7 @@ export async function scanHostInboxFallbackSnapshot(
           !effectiveSchedule?.archiveOnFinish &&
           !isNoReplyText(latestReply.replyText)
         ) {
-          const readAtMs = readPersistedReadAtMs(
-            getAgentMetadata(tail.agent as PaseoAgent | undefined),
-            getAgentMetadata(agent),
-          );
+          const readAtMs = readPersistedReadAtMs(liveMeta, listMeta);
           if (readAtMs > 0 && latestReply.repliedAtMs <= readAtMs + 1000) {
             setBoundedCache(agentKey, { cacheKey, item: null });
             return null;
@@ -999,7 +1014,7 @@ export async function scanHostInboxFallbackSnapshot(
         setBoundedCache(agentKey, { cacheKey, item: null });
         return null;
       } catch {
-        return null;
+        return retained;
       }
     },
   );
@@ -2380,27 +2395,27 @@ export async function probeLiveItemSettlementDetails(
   }
   const handle = client.agents.ref(item.agentId);
 
+  const closeItem = (): LiveItemSettlementResult => {
+    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    recordSettledInboxItem(item.serverId, item.fingerprint);
+    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+    refreshHostById(item.serverId, true);
+    return { outcome: "closed" };
+  };
+
   let refreshed: Awaited<ReturnType<typeof handle.refresh>> | null;
   try {
     refreshed = await handle.refresh();
   } catch (error) {
     if (isNotFoundError(error)) {
-      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
-      recordSettledInboxItem(item.serverId, item.fingerprint);
-      timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-      refreshHostById(item.serverId, true);
-      return { outcome: "closed" };
+      return closeItem();
     }
     throw error;
   }
 
   const agent = refreshed?.agent as PaseoAgent | undefined;
   if (!agent || agent.archivedAt) {
-    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
-    recordSettledInboxItem(item.serverId, item.fingerprint);
-    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-    refreshHostById(item.serverId, true);
-    return { outcome: "closed" };
+    return closeItem();
   }
 
   const meta = getAgentMetadata(agent);
@@ -2467,6 +2482,11 @@ export async function probeLiveItemSettlementDetails(
   }
 
   if (item.kind === "text-question") {
+    if (!parseReplyQuestions(item.replyText) || !(await isUserFacingReply(client, agent, {
+      hostServerId: item.serverId, connectedClient: borrowClient, tracked: item,
+    }))) {
+      return closeItem();
+    }
     const askedAtIso = new Date(item.askedAt).toISOString();
     const reply = await firstHumanReply(handle.timeline, {
       createdAt: askedAtIso,
@@ -2503,11 +2523,7 @@ export async function probeLiveItemSettlementDetails(
     }
     const dismissedAtMs = readPersistedQuestionDismissedAtMs(meta, null);
     if (isQuestionReplyDismissed(item.askedAt, dismissedAtMs)) {
-      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
-      recordSettledInboxItem(item.serverId, item.fingerprint);
-      timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-      refreshHostById(item.serverId, true);
-      return { outcome: "closed" };
+      return closeItem();
     }
     // Check whether a machine follow-up produced a newer non-question assistant reply,
     // superseding the original text-question without a human reply.
@@ -2523,11 +2539,7 @@ export async function probeLiveItemSettlementDetails(
           latestReply.replyText.trim() !== item.replyText.trim()) &&
         !parseReplyQuestions(latestReply.replyText)
       ) {
-        deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
-        recordSettledInboxItem(item.serverId, item.fingerprint);
-        timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-        refreshHostById(item.serverId, true);
-        return { outcome: "closed" };
+        return closeItem();
       }
     }
     return { outcome: "open" };
@@ -2583,11 +2595,7 @@ export async function probeLiveItemSettlementDetails(
     Date.now(),
   );
   if (!ack) {
-    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
-    recordSettledInboxItem(item.serverId, item.fingerprint);
-    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-    refreshHostById(item.serverId, true);
-    return { outcome: "closed" };
+    return closeItem();
   }
   return { outcome: "open" };
 }
@@ -3089,7 +3097,10 @@ export async function restoreDismissedHistoryQuestion(
       tail.rows,
       parseIsoMs(tail.agent?.lastUserMessageAt),
     );
-    if (!latestReply || !parseReplyQuestions(latestReply.replyText)) {
+    if (
+      !latestReply || !parseReplyQuestions(latestReply.replyText) ||
+      !tail.agent || !(await isUserFacingReply(client, tail.agent, { hostServerId: entry.serverId, connectedClient: borrowClient }))
+    ) {
       return { status: "stale", message: "该对话已有新进展，无需恢复待办" };
     }
     const metaPatch: Record<string, MetadataJsonValue> = {
