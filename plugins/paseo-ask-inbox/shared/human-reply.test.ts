@@ -198,3 +198,38 @@ test("throws when backward pagination hits a gap or epoch change instead of sile
     /Timeline changed while scanning/,
   );
 });
+
+test("identical consecutive text questions within 60s match their own answer instead of jumping to the later duplicate", async () => {
+  const qText = "❓ 待你回复\n1. 是否继续？\nA. 是\nB. 否";
+  const entriesWithBothAnswered = [
+    { seqStart: 1, timestamp: "2026-12-18T10:00:00.000Z", item: { type: "assistant_message", text: qText } },
+    { seqStart: 2, timestamp: "2026-12-18T10:00:05.000Z", item: { type: "user_message", text: "A" } },
+    { seqStart: 3, timestamp: "2026-12-18T10:00:16.000Z", item: { type: "assistant_message", text: qText } },
+    { seqStart: 4, timestamp: "2026-12-18T10:00:20.000Z", item: { type: "user_message", text: "B" } },
+  ];
+
+  const firstAnswerViaFallback = await firstHumanReply(
+    { refetch: async () => makePage({ epoch: "e1", entries: entriesWithBothAnswered }) },
+    { createdAt: "2026-12-18T10:00:00.000Z", anchorText: qText },
+  );
+  assert.equal(firstAnswerViaFallback?.text, "A");
+
+  const secondAnswerViaFallback = await firstHumanReply(
+    { refetch: async () => makePage({ epoch: "e1", entries: entriesWithBothAnswered }) },
+    { createdAt: "2026-12-18T10:00:16.000Z", anchorText: qText },
+  );
+  assert.equal(secondAnswerViaFallback?.text, "B");
+
+  const entriesWithSecondUnanswered = entriesWithBothAnswered.slice(0, 3);
+  const firstAnswerWhileSecondPending = await firstHumanReply(
+    { refetch: async () => makePage({ epoch: "e1", entries: entriesWithSecondUnanswered }) },
+    { createdAt: "2026-12-18T10:00:00.000Z", anchorText: qText },
+  );
+  assert.equal(firstAnswerWhileSecondPending?.text, "A");
+
+  const firstAnswerViaCursor = await firstHumanReply(
+    { refetch: async () => makePage({ epoch: "e1", entries: entriesWithBothAnswered }) },
+    { createdAt: "2026-12-18T10:00:00.000Z", cursor: { epoch: "e1", seq: 1 }, anchorText: qText },
+  );
+  assert.equal(firstAnswerViaCursor?.text, "A");
+});

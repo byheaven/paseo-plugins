@@ -1,5 +1,9 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import type { PluginHandlerContext, PluginHookAgent } from "@getpaseo/plugin/server";
+import type {
+  PluginHandlerContext,
+  PluginHookAgent,
+  PluginHookEvents,
+} from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
   DISMISSED_CARD_METADATA_KEY,
@@ -14,6 +18,8 @@ import {
   STRUCTURED_CARD_TURNS_METADATA_KEY,
   askCardDataSchema,
   formatCardAnswerWithAnchor,
+  formatPermissionDisplayTitle,
+  formatPermissionInputPreview,
   normalizeAskCardOriginTurnId,
   parseLastErrorMetadata,
   parseMetadataTimestampMs,
@@ -22,15 +28,18 @@ import {
   reconcilePendingCardsWithLegacyMirror,
   sortPendingCardsChronologically,
   type AskCardData,
+  type PermissionTitleLike,
   type StructuredCardTurnRecord,
 } from "../shared/ask-card";
 import {
   historyQuestionAnswerSchema,
   inferHistoryAnswersFromResponseText,
+  normalizeHistoryLedgerRecord,
   trimHistoryPreview,
   type HistoryLedgerRecord,
 } from "../shared/history";
 import { formatQuestionSnapshotMarkdown } from "../shared/history-resolver";
+import { parseNativeQuestionRequest } from "../shared/native-questions";
 import {
   classifyBusinessProject,
   extractBotId,
@@ -46,6 +55,7 @@ import {
   findExplicitCardAnswer,
   findExplicitCardAnswers,
   firstHumanReply,
+  type HumanReply,
 } from "../shared/human-reply";
 import { parseReplyQuestions, summarizeQuestionTitle } from "../shared/question-parser";
 import { extractPriorUnreadReport, parseReportBlocks, summarizeReport } from "../shared/report-blocks";
@@ -54,10 +64,15 @@ import type { ProjectGroupRule } from "../shared/settings";
 import {
   HISTORY_METADATA_KEY,
   READ_AT_METADATA_KEY,
+  type ErrorInboxItem,
   type HistoryQuestionAnswer,
   type MetadataJsonValue,
+  type NativeQuestionInboxItem,
+  type ParsedQuestion,
+  type PermissionInboxItem,
   type ReportInboxItem,
   type ReportTimelineCursor,
+  type TextQuestionInboxItem,
 } from "../shared/types";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -82,7 +97,10 @@ export interface CardStateCallbacks {
   readonly onCardSettled?: (agentId: string, cardId: string, status: SettledStatus) => void;
   readonly onErrorCleared?: (agentId: string) => void;
   readonly onReportSettled?: (agentId: string) => void;
+  readonly onTextQuestionSettled?: (agentId: string, fingerprint: string) => void;
   readonly getTrackedReport?: (agentId: string) => ReportInboxItem | null;
+  readonly getTrackedTextQuestion?: (agentId: string) => TextQuestionInboxItem | null;
+  readonly getTrackedError?: (agentId: string) => ErrorInboxItem | null;
   readonly isMaybeReportAgent?: (agentId: string) => boolean;
   readonly isReportSchedule?: (scheduleId: string) => Promise<boolean> | boolean;
   readonly onHistoryRecorded?: (record: HistoryLedgerRecord) => unknown;
@@ -875,7 +893,12 @@ async function settleReportSerialized(
     readonly handledAtMs?: number;
   },
   callbacks?: CardStateCallbacks,
-): Promise<{ status: "replied" | "read" | "already-settled" | "open"; readAtIso?: string }> {
+): Promise<{
+  status: "replied" | "read" | "already-settled" | "open";
+  readAtIso?: string;
+  replyText?: string;
+  replyClientMessageId?: string | null;
+}> {
   const existingRead = readAgentReadAt(agent);
   const targetReplyMs = parseMetadataIsoMs(input.replyAtIso);
   const alreadyRead =
@@ -915,19 +938,25 @@ async function settleReportSerialized(
   // action === "replied"
   if (alreadyRead) {
     callbacks?.onReportSettled?.(agent.id);
-    if (historyRecordsReportReply(agent, input.replyAtIso)) {
-      return {
-        status: "replied",
-        ...(existingRead.iso ? { readAtIso: existingRead.iso } : {}),
-      };
-    }
     const reply = await firstHumanReply(handle.timeline, {
       createdAt: input.replyAtIso,
       cursor: input.cursor,
       anchorText: input.reportText,
     }).catch(() => undefined);
+    if (reply || historyRecordsReportReply(agent, input.replyAtIso)) {
+      return {
+        status: "replied",
+        ...(existingRead.iso ? { readAtIso: existingRead.iso } : {}),
+        ...(reply
+          ? {
+              replyText: reply.text,
+              replyClientMessageId: reply.clientMessageId ?? reply.messageId ?? null,
+            }
+          : {}),
+      };
+    }
     return {
-      status: reply ? "replied" : "already-settled",
+      status: "already-settled",
       ...(existingRead.iso ? { readAtIso: existingRead.iso } : {}),
     };
   }
@@ -967,14 +996,24 @@ async function settleReportSerialized(
   });
   await callbacks?.onHistoryRecorded?.(ledgerRecord);
   callbacks?.onReportSettled?.(agent.id);
-  return { status: "replied", readAtIso: nextReadAtIso };
+  return {
+    status: "replied",
+    readAtIso: nextReadAtIso,
+    replyText: reply.text,
+    replyClientMessageId: reply.clientMessageId ?? reply.messageId ?? null,
+  };
 }
 
 export function settleReportOnServer(
   input: RpcInput<typeof settleReportRpc>,
   paseo: Paseo,
   callbacks?: CardStateCallbacks,
-): Promise<{ status: "replied" | "read" | "already-settled" | "open" | "not-found"; readAtIso?: string }> {
+): Promise<{
+  status: "replied" | "read" | "already-settled" | "open" | "not-found";
+  readAtIso?: string;
+  replyText?: string;
+  replyClientMessageId?: string | null;
+}> {
   return serialize(input.agentId, async () => {
     const handle = paseo.agents.ref(input.agentId);
     let snapshot: Awaited<ReturnType<AgentHandle["refresh"]>> | null;
@@ -1052,6 +1091,496 @@ async function reconcileReportOnTurn(
   );
 }
 
+function historyRecordsEvent(
+  agent: Agent,
+  kind: string,
+  replyAtIso: string,
+): boolean {
+  const raw = agent.metadata?.[HISTORY_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const record = raw as Record<string, unknown>;
+  if (record.kind !== kind) return false;
+  if (!replyAtIso || typeof record.replyAtIso !== "string") return false;
+  if (record.replyAtIso === replyAtIso) return true;
+  const recordedMs = parseMetadataIsoMs(record.replyAtIso);
+  const targetMs = parseMetadataIsoMs(replyAtIso);
+  return recordedMs > 0 && targetMs > 0 && Math.abs(recordedMs - targetMs) <= 1000;
+}
+
+function buildTextQuestionHistoryRecords(params: {
+  agent: Agent;
+  tracked: TextQuestionInboxItem;
+  responseText: string;
+  handledAtMs: number;
+  callbacks?: CardStateCallbacks;
+}): {
+  metadataRecord: Record<string, MetadataJsonValue>;
+  ledgerRecord: HistoryLedgerRecord;
+} {
+  const { agent, tracked, handledAtMs, callbacks } = params;
+  const handledAt = new Date(handledAtMs).toISOString();
+  const askedAtIso = new Date(tracked.askedAt).toISOString();
+  const botId = extractBotId(agent);
+  const project = tracked.projectKey
+    ? { key: tracked.projectKey, label: tracked.projectLabel }
+    : classifyBusinessProject({
+        cwd: agent.cwd,
+        agentTitle: tracked.agentTitle || agent.title,
+        botId,
+        contentPreview: tracked.replyText,
+        rules: callbacks?.getProjectRules?.(),
+        promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
+      });
+  const title = (tracked.agentTitle || agent.title?.trim() || agent.id.slice(0, 8)).slice(0, 120);
+  const summary = summarizeQuestionTitle(tracked.questions[0]?.title ?? "待回复");
+  const responseText = params.responseText.trim();
+  const responsePreview = responseText ? trimHistoryPreview(responseText) : "";
+  const contextText = tracked.precedingContext.trim();
+  const askedPromptText = formatQuestionSnapshotMarkdown(tracked);
+  const inferred = responseText
+    ? inferHistoryAnswersFromResponseText(tracked.questions, responseText)
+    : undefined;
+  const hasAnswers = Boolean(inferred && Object.keys(inferred).length > 0);
+
+  const metadataRecord: Record<string, MetadataJsonValue> = {
+    kind: "text-question",
+    action: "answered",
+    handledAt,
+    replyAtIso: askedAtIso,
+    title,
+    projectKey: project.key,
+    projectLabel: project.label,
+    isBot: tracked.isBot,
+    scheduleId: tracked.scheduleId,
+    summary,
+    questions: tracked.questions as unknown as MetadataJsonValue,
+    ...(hasAnswers ? { answers: inferred as unknown as MetadataJsonValue } : {}),
+    ...(contextText ? { contextText: contextText.slice(0, 2400) } : {}),
+    ...(responsePreview ? { responsePreview } : {}),
+    ...(responseText ? { responseText: responseText.slice(0, 4000) } : {}),
+    askedPromptText,
+  };
+
+  const ledgerRecord: HistoryLedgerRecord = {
+    id: `${agent.id}:${askedAtIso}:answered`,
+    agentId: agent.id,
+    workspaceId: agent.workspaceId ?? tracked.workspaceId ?? null,
+    provider: agent.provider || tracked.provider,
+    kind: "text-question",
+    action: "answered",
+    handledAtMs,
+    replyAtIso: askedAtIso,
+    title,
+    projectKey: project.key,
+    projectLabel: project.label,
+    summary,
+    responsePreview,
+    responseText: responseText.slice(0, 16_000),
+    contextText: contextText.slice(0, 8_000),
+    askedPromptText: askedPromptText.slice(0, 16_000),
+    questions: tracked.questions,
+    ...(hasAnswers ? { answers: inferred } : {}),
+    isBot: tracked.isBot,
+    scheduleId: tracked.scheduleId,
+  };
+
+  return { metadataRecord, ledgerRecord };
+}
+
+function buildErrorRetriedHistoryRecords(params: {
+  agent: Agent;
+  lastError: { readonly message: string; readonly occurredAt: string };
+  responseText: string;
+  handledAtMs: number;
+  callbacks?: CardStateCallbacks;
+}): {
+  metadataRecord: Record<string, MetadataJsonValue>;
+  ledgerRecord: HistoryLedgerRecord;
+} {
+  const { agent, lastError, handledAtMs, callbacks } = params;
+  const handledAt = new Date(handledAtMs).toISOString();
+  const botId = extractBotId(agent);
+  const scheduleId = extractScheduleId(agent.labels);
+  const project = classifyBusinessProject({
+    cwd: agent.cwd,
+    agentTitle: agent.title,
+    botId,
+    rules: callbacks?.getProjectRules?.(),
+    promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
+  });
+  const title = (agent.title?.trim() || agent.id.slice(0, 8)).slice(0, 120);
+  const summary = lastError.message.slice(0, 180);
+  const responseText = params.responseText.trim();
+  const responsePreview = responseText ? trimHistoryPreview(responseText) : "";
+  const askedPromptText = `**执行出错**\n\n${lastError.message}`;
+
+  const metadataRecord: Record<string, MetadataJsonValue> = {
+    kind: "error",
+    action: "retried",
+    handledAt,
+    replyAtIso: lastError.occurredAt,
+    title,
+    projectKey: project.key,
+    projectLabel: project.label,
+    isBot: Boolean(botId),
+    scheduleId,
+    summary,
+    ...(responsePreview ? { responsePreview } : {}),
+    ...(responseText ? { responseText: responseText.slice(0, 4000) } : {}),
+    askedPromptText: askedPromptText.slice(0, 4000),
+  };
+
+  const ledgerRecord: HistoryLedgerRecord = {
+    id: `${agent.id}:${lastError.occurredAt || String(handledAtMs)}:retried`,
+    agentId: agent.id,
+    workspaceId: agent.workspaceId ?? null,
+    provider: agent.provider,
+    kind: "error",
+    action: "retried",
+    handledAtMs,
+    replyAtIso: lastError.occurredAt || null,
+    title,
+    projectKey: project.key,
+    projectLabel: project.label,
+    summary,
+    responsePreview,
+    responseText: responseText.slice(0, 16_000),
+    contextText: "",
+    askedPromptText: askedPromptText.slice(0, 16_000),
+    isBot: Boolean(botId),
+    scheduleId,
+  };
+
+  return { metadataRecord, ledgerRecord };
+}
+
+function extractNativeResolutionAnswers(
+  questions: readonly ParsedQuestion[],
+  resolution: PluginHookEvents["agent.permission.after"]["resolution"],
+): {
+  responseText: string;
+  answers?: Record<string, HistoryQuestionAnswer>;
+} {
+  if (resolution.behavior !== "allow") {
+    return { responseText: "" };
+  }
+  const updated =
+    resolution.updatedInput &&
+    typeof resolution.updatedInput === "object" &&
+    !Array.isArray(resolution.updatedInput)
+      ? (resolution.updatedInput as Record<string, unknown>)
+      : null;
+  const rawAnswers =
+    updated?.answers && typeof updated.answers === "object" && !Array.isArray(updated.answers)
+      ? (updated.answers as Record<string, unknown>)
+      : null;
+  if (!rawAnswers) return { responseText: "" };
+
+  const parts: string[] = [];
+  const structured: Record<string, HistoryQuestionAnswer> = {};
+  for (let i = 0; i < questions.length; i += 1) {
+    const q = questions[i]!;
+    const candidates = [rawAnswers[q.id], rawAnswers[q.title], rawAnswers[String(i)]];
+    const matchedRaw = candidates.find((v) => typeof v === "string" && v.trim().length > 0);
+    if (typeof matchedRaw !== "string") continue;
+    const value = matchedRaw.trim();
+    parts.push(questions.length > 1 ? `${i + 1}. ${value}` : value);
+
+    const exactOpt = q.options.find(
+      (opt) => opt.label.trim().toLowerCase() === value.toLowerCase() || opt.letter === value,
+    );
+    if (exactOpt) {
+      structured[q.id] = { letters: [exactOpt.letter], customText: "" };
+    } else {
+      const inferred = inferHistoryAnswersFromResponseText([q], value);
+      if (inferred[q.id]) {
+        structured[q.id] = inferred[q.id]!;
+      } else {
+        structured[q.id] = { letters: [], customText: value };
+      }
+    }
+  }
+
+  return {
+    responseText: parts.join(" · "),
+    ...(Object.keys(structured).length > 0 ? { answers: structured } : {}),
+  };
+}
+
+const SYSTEM_PERMISSION_CANCEL_MESSAGES = new Set([
+  "turn failed",
+  "interrupted",
+  "permission request canceled",
+  "permission request cancelled",
+  "permission request aborted",
+  "resolved by provider",
+  "session replaced after rewind",
+  "removed by rewind",
+  "turn canceled",
+  "turn cancelled",
+  "turn interrupted",
+  "agent closed",
+  "agent archived",
+  "session closed",
+  "omp closed the question.",
+  "opencode no longer has this request.",
+  "the user answered with a message instead of approving. their message follows.",
+  "the user sent a message instead of approving.",
+]);
+
+/**
+ * Paseo emits `agent.permission.after` with a synthetic `behavior: "deny"` when a turn fails,
+ * is interrupted, rewound, closed, or superseded by a chat message. Those are system lifecycle
+ * cancellations, never explicit user decisions.
+ */
+export function isSystemPermissionCancellation(
+  resolution: PluginHookEvents["agent.permission.after"]["resolution"],
+): boolean {
+  if (resolution.behavior !== "deny") return false;
+  const msg = typeof resolution.message === "string" ? resolution.message.trim().toLowerCase() : "";
+  if (!msg) return false;
+  return SYSTEM_PERMISSION_CANCEL_MESSAGES.has(msg);
+}
+
+export function recordResolvedPermissionHistory(
+  params: {
+    readonly agent: PluginHookAgent;
+    readonly requestId: string;
+    readonly resolution: PluginHookEvents["agent.permission.after"]["resolution"];
+    readonly trackedItem?: PermissionInboxItem | NativeQuestionInboxItem | null;
+    readonly rawRequest?: PluginHookEvents["agent.permission.before"]["request"] | null;
+  },
+  paseo: Paseo,
+  callbacks?: CardStateCallbacks,
+): Promise<HistoryLedgerRecord | null> {
+  if (isHiddenHelperAgent(params.agent)) return Promise.resolve(null);
+  const { requestId, resolution, trackedItem, rawRequest } = params;
+  if (!trackedItem && !rawRequest) return Promise.resolve(null);
+  if (isSystemPermissionCancellation(resolution)) return Promise.resolve(null);
+
+  return serialize(params.agent.id, async () => {
+    const handle = paseo.agents.ref(params.agent.id);
+    const agent = await refreshAgent(handle).catch(() => null);
+    if (!agent || agent.archivedAt || isHiddenHelperAgent(agent)) return null;
+
+    const isQuestion = trackedItem
+      ? trackedItem.kind === "native-question"
+      : rawRequest?.kind === "question";
+    const action = isQuestion
+      ? resolution.behavior === "allow"
+        ? ("answered" as const)
+        : ("dismissed" as const)
+      : resolution.behavior === "allow"
+        ? ("approved" as const)
+        : ("denied" as const);
+
+    const existingMeta = agent.metadata?.[HISTORY_METADATA_KEY];
+    if (existingMeta && typeof existingMeta === "object" && !Array.isArray(existingMeta)) {
+      const rec = existingMeta as Record<string, unknown>;
+      if (rec.cardId === requestId && rec.action === action) {
+        return null;
+      }
+    }
+
+    const handledAtMs = Date.now();
+    const handledAt = new Date(handledAtMs).toISOString();
+    const botId = extractBotId(agent);
+    const scheduleId = trackedItem?.scheduleId ?? extractScheduleId(agent.labels);
+    const project = trackedItem
+      ? { key: trackedItem.projectKey, label: trackedItem.projectLabel }
+      : classifyBusinessProject({
+          cwd: agent.cwd,
+          agentTitle: agent.title,
+          botId,
+          rules: callbacks?.getProjectRules?.(),
+          promptTitlePathMarkers: callbacks?.getPromptTitlePathMarkers?.(),
+        });
+    const title = (trackedItem?.agentTitle || agent.title?.trim() || agent.id.slice(0, 8)).slice(
+      0,
+      120,
+    );
+
+    if (isQuestion) {
+      const questions =
+        trackedItem?.kind === "native-question"
+          ? trackedItem.questions
+          : rawRequest
+            ? parseNativeQuestionRequest(rawRequest)
+            : [];
+      const contextText = (
+        trackedItem?.kind === "native-question"
+          ? trackedItem.precedingContext
+          : (rawRequest?.description ?? "")
+      ).trim();
+      const summary = summarizeQuestionTitle(questions[0]?.title ?? "原生提问");
+      const askedPromptText = formatQuestionSnapshotMarkdown({
+        questions,
+        precedingContext: contextText,
+      });
+      const extracted = extractNativeResolutionAnswers(questions, resolution);
+      const responseText = extracted.responseText;
+      const responsePreview = responseText ? trimHistoryPreview(responseText) : "";
+
+      const metadataRecord: Record<string, MetadataJsonValue> = {
+        kind: "native-question",
+        action,
+        handledAt,
+        title,
+        projectKey: project.key,
+        projectLabel: project.label,
+        isBot: trackedItem?.isBot ?? Boolean(botId),
+        scheduleId,
+        summary,
+        cardId: requestId,
+        ...(questions.length > 0 ? { questions: questions as unknown as MetadataJsonValue } : {}),
+        ...(extracted.answers
+          ? { answers: extracted.answers as unknown as MetadataJsonValue }
+          : {}),
+        ...(contextText ? { contextText: contextText.slice(0, 2400) } : {}),
+        ...(responsePreview ? { responsePreview } : {}),
+        ...(responseText ? { responseText: responseText.slice(0, 4000) } : {}),
+        askedPromptText,
+      };
+
+      const ledgerRecord = normalizeHistoryLedgerRecord({
+        id: `${agent.id}:${requestId}:${action}`,
+        agentId: agent.id,
+        workspaceId: agent.workspaceId ?? trackedItem?.workspaceId ?? null,
+        provider: agent.provider,
+        kind: "native-question",
+        action,
+        handledAtMs,
+        replyAtIso: null,
+        title,
+        projectKey: project.key,
+        projectLabel: project.label,
+        summary,
+        responsePreview,
+        responseText: responseText.slice(0, 16_000),
+        contextText: contextText.slice(0, 8_000),
+        askedPromptText: askedPromptText.slice(0, 16_000),
+        ...(questions.length > 0 ? { questions } : {}),
+        ...(extracted.answers ? { answers: extracted.answers } : {}),
+        cardId: requestId,
+        isBot: trackedItem?.isBot ?? Boolean(botId),
+        scheduleId,
+      });
+
+      await handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {});
+      await Promise.resolve(callbacks?.onHistoryRecorded?.(ledgerRecord)).catch(() => {});
+      return ledgerRecord;
+    }
+
+    const rawInput =
+      trackedItem?.kind === "permission"
+        ? trackedItem.rawInput
+        : rawRequest?.input && typeof rawRequest.input === "object" && !Array.isArray(rawRequest.input)
+          ? (rawRequest.input as Record<string, unknown>)
+          : {};
+    const requestTitle =
+      trackedItem?.kind === "permission"
+        ? trackedItem.requestTitle
+        : rawRequest
+          ? formatPermissionDisplayTitle(rawRequest as PermissionTitleLike)
+          : "权限审批";
+    const description =
+      trackedItem?.kind === "permission"
+        ? trackedItem.description
+        : (rawRequest?.description?.trim() ?? "");
+    const inputPreview =
+      trackedItem?.kind === "permission"
+        ? trackedItem.inputPreview
+        : formatPermissionInputPreview(requestTitle, rawInput);
+    const lines = [`**待审批：${requestTitle}**`];
+    if (description) lines.push(description);
+    if (inputPreview) lines.push(`\`\`\`\n${inputPreview}\n\`\`\``);
+    const askedPromptText = lines.join("\n\n");
+    const denyMessage =
+      resolution.behavior === "deny" && typeof resolution.message === "string"
+        ? resolution.message.trim()
+        : "";
+    const responseText =
+      resolution.behavior === "allow"
+        ? `允许 · ${requestTitle}`
+        : `拒绝 · ${denyMessage || requestTitle}`;
+    const responsePreview = trimHistoryPreview(responseText);
+
+    const metadataRecord: Record<string, MetadataJsonValue> = {
+      kind: "permission",
+      action,
+      handledAt,
+      title,
+      projectKey: project.key,
+      projectLabel: project.label,
+      isBot: trackedItem?.isBot ?? Boolean(botId),
+      scheduleId,
+      summary: requestTitle,
+      cardId: requestId,
+      responsePreview,
+      responseText: responseText.slice(0, 4000),
+      askedPromptText: askedPromptText.slice(0, 4000),
+    };
+
+    const ledgerRecord = normalizeHistoryLedgerRecord({
+      id: `${agent.id}:${requestId}:${action}`,
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? trackedItem?.workspaceId ?? null,
+      provider: agent.provider,
+      kind: "permission",
+      action,
+      handledAtMs,
+      replyAtIso: null,
+      title,
+      projectKey: project.key,
+      projectLabel: project.label,
+      summary: requestTitle,
+      responsePreview,
+      responseText: responseText.slice(0, 16_000),
+      contextText: "",
+      askedPromptText: askedPromptText.slice(0, 16_000),
+      cardId: requestId,
+      isBot: trackedItem?.isBot ?? Boolean(botId),
+      scheduleId,
+    });
+
+    await handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {});
+    await Promise.resolve(callbacks?.onHistoryRecorded?.(ledgerRecord)).catch(() => {});
+    return ledgerRecord;
+  });
+}
+
+async function reconcileTextQuestionOnTurn(
+  handle: AgentHandle,
+  agent: Agent,
+  callbacks?: CardStateCallbacks,
+): Promise<boolean> {
+  if (agent.archivedAt || isHiddenHelperAgent(agent)) return false;
+  const tracked = callbacks?.getTrackedTextQuestion?.(agent.id) ?? null;
+  if (!tracked) return false;
+  const askedAtIso = new Date(tracked.askedAt).toISOString();
+  const reply = await firstHumanReply(handle.timeline, {
+    createdAt: askedAtIso,
+    ...(tracked.cursor ? { cursor: tracked.cursor } : {}),
+    anchorText: tracked.replyText,
+  });
+  if (!reply) return false;
+
+  if (!historyRecordsEvent(agent, "text-question", askedAtIso)) {
+    const handledAtMs = parseMetadataIsoMs(reply.repliedAt) || Date.now();
+    const { metadataRecord, ledgerRecord } = buildTextQuestionHistoryRecords({
+      agent,
+      tracked,
+      responseText: reply.text,
+      handledAtMs,
+      callbacks,
+    });
+    await handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {});
+    await Promise.resolve(callbacks?.onHistoryRecorded?.(ledgerRecord)).catch(() => {});
+  }
+  callbacks?.onTextQuestionSettled?.(agent.id, tracked.fingerprint);
+  return true;
+}
+
 export function reconcileTurn(
   paseo: Paseo,
   eventAgent: PluginHookAgent,
@@ -1068,33 +1597,102 @@ export function reconcileTurn(
     eventAgent.metadata?.[PENDING_CARDS_METADATA_KEY] ||
       eventAgent.metadata?.[PENDING_CARD_METADATA_KEY],
   );
+  const hasTrackedTextQuestion = Boolean(callbacks?.getTrackedTextQuestion?.(eventAgent.id));
+  const hasTrackedError = Boolean(callbacks?.getTrackedError?.(eventAgent.id));
   if (
     !finished &&
     !hasPendingCardMetadata &&
     !eventAgent.metadata?.[LAST_ERROR_METADATA_KEY] &&
-    !maybeReport
+    !maybeReport &&
+    !hasTrackedTextQuestion &&
+    !hasTrackedError
   )
     return;
   return serialize(eventAgent.id, async () => {
     const handle = paseo.agents.ref(eventAgent.id);
     const agent = await refreshAgent(handle);
     const lastError = parseLastErrorMetadata(agent.metadata?.[LAST_ERROR_METADATA_KEY]);
-    const compactionTurn = lastError ? await isCurrentCompactionTurn(handle, turnId) : false;
-    if (
-      lastError &&
-      !compactionTurn &&
-      (shouldClearStoredErrorOnTurn({
-        storedTurnId: lastError.turnId,
-        turnId,
-        finished,
-        outcomeKind,
-      }) ||
-        (finished && outcomeKind === "completed" && (!turnId || !lastError.turnId) &&
-          (await hasLaterRecoveredReply(handle, lastError))) ||
-        (await firstUserReply(handle, { createdAt: lastError.occurredAt })))
-    ) {
-      await handle.setMetadata({ [LAST_ERROR_METADATA_KEY]: null });
-      callbacks?.onErrorCleared?.(agent.id);
+    const trackedError = callbacks?.getTrackedError?.(eventAgent.id) ?? null;
+    const activeError = lastError
+      ? {
+          source: "stored" as const,
+          message: lastError.message,
+          occurredAt: lastError.occurredAt,
+          turnId: lastError.turnId,
+        }
+      : trackedError
+        ? {
+            source: "tracked" as const,
+            message: trackedError.errorMessage,
+            occurredAt:
+              trackedError.occurredAtIso ||
+              (trackedError.askedAt > 0 ? new Date(trackedError.askedAt).toISOString() : ""),
+            turnId: trackedError.turnId,
+          }
+        : null;
+    const compactionTurn = activeError ? await isCurrentCompactionTurn(handle, turnId) : false;
+    if (activeError && !compactionTurn) {
+      const occurredMs = Date.parse(activeError.occurredAt);
+      let humanReplyForError: HumanReply | undefined;
+      let replyLookupFailed = false;
+      if (Number.isFinite(occurredMs) && occurredMs > 0) {
+        try {
+          humanReplyForError = await firstUserReply(handle, {
+            createdAt: activeError.occurredAt,
+          });
+        } catch {
+          replyLookupFailed = true;
+        }
+      }
+      const turnRecovered =
+        shouldClearStoredErrorOnTurn({
+          storedTurnId: activeError.turnId,
+          turnId,
+          finished,
+          outcomeKind,
+        }) ||
+        (finished &&
+          outcomeKind === "completed" &&
+          (!turnId || !activeError.turnId) &&
+          Number.isFinite(occurredMs) &&
+          occurredMs > 0 &&
+          (await hasLaterRecoveredReply(handle, {
+            turnId: activeError.turnId,
+            occurredAt: activeError.occurredAt,
+          })));
+      // If timeline lookup transiently failed while the turn is only starting (not yet finished),
+      // keep stored error metadata intact so the next finished turn can still capture the user's
+      // reply into Decision History instead of wiping metadata silently.
+      const shouldClear =
+        Boolean(humanReplyForError) || (turnRecovered && (!replyLookupFailed || finished));
+      if (shouldClear) {
+        const patch: Record<string, MetadataJsonValue> = {};
+        if (lastError) {
+          patch[LAST_ERROR_METADATA_KEY] = null;
+        }
+        let retriedLedger: HistoryLedgerRecord | null = null;
+        if (
+          humanReplyForError &&
+          !historyRecordsEvent(agent, "error", activeError.occurredAt)
+        ) {
+          const built = buildErrorRetriedHistoryRecords({
+            agent,
+            lastError: { message: activeError.message, occurredAt: activeError.occurredAt },
+            responseText: humanReplyForError.text,
+            handledAtMs: parseMetadataIsoMs(humanReplyForError.repliedAt) || Date.now(),
+            callbacks,
+          });
+          patch[HISTORY_METADATA_KEY] = built.metadataRecord;
+          retriedLedger = built.ledgerRecord;
+        }
+        if (Object.keys(patch).length > 0) {
+          await handle.setMetadata(patch);
+        }
+        if (retriedLedger) {
+          await Promise.resolve(callbacks?.onHistoryRecorded?.(retriedLedger)).catch(() => {});
+        }
+        callbacks?.onErrorCleared?.(agent.id);
+      }
     }
     try {
       await reconcilePendingCardsList(handle, agent, {
@@ -1109,6 +1707,9 @@ export function reconcileTurn(
         agent.id,
         error instanceof Error ? error.message : String(error),
       );
+    }
+    if (await reconcileTextQuestionOnTurn(handle, agent, callbacks)) {
+      return;
     }
     await reconcileReportOnTurn(handle, agent, callbacks);
   });

@@ -9,6 +9,13 @@ export interface EmbeddedChatConnection {
   readonly canSend: boolean;
 }
 
+export interface EmbeddedCardSettledEvent {
+  readonly fingerprint: string;
+  readonly status: "answered" | "dismissed" | "stale";
+  readonly answerText?: string;
+  readonly message?: string;
+}
+
 export interface EmbeddedChatSlot {
   /** False where the pane cannot place a bar over the chat; the chat then shows its own. */
   readonly pinsBar: boolean;
@@ -19,6 +26,10 @@ export interface EmbeddedChatSlot {
   readonly preferredCardId?: string | null;
   /** Syncs footer card tab switches back into the surrounding Inbox selection. */
   readonly onSelectCard?: (cardId: string) => void;
+  /** Notifies an enclosing Inbox pane when an inline ask card settles inside embedded chat. */
+  readonly onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
+  /** Registers in-flight submit/dismiss activity on an inline ask card so live settlement pauses. */
+  readonly onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
 }
 
 const SLOT_CONTEXT_KEY = Symbol.for("paseo-ask-inbox.embedded-chat-slot.v1");

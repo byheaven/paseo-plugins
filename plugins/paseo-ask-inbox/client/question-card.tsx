@@ -29,7 +29,7 @@ import {
 import { resolveNativeAnswerValue } from "./native-questions";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { useQuestionDeck } from "./use-question-deck";
-import { typeScale } from "./theme";
+import { accentTextColor, typeScale } from "./theme";
 
 function formatWaitAge(askedAt: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - askedAt) / 1000));
@@ -64,6 +64,7 @@ export interface QuestionCardProps {
   theme: PluginTheme;
   compact: boolean;
   hasNext: boolean;
+  offline?: boolean;
   onOpenAgent: (item: QuestionInboxItem) => void;
   onOpenFile: (ref: LinkedFileRef) => void;
   onAnsweredOrStale: (item: QuestionInboxItem) => void;
@@ -80,6 +81,7 @@ function InboxQuestion({
   theme,
   compact,
   hasNext,
+  offline = false,
   onOpenAgent,
   onOpenFile,
   onAnsweredOrStale,
@@ -88,6 +90,7 @@ function InboxQuestion({
 }: QuestionCardProps) {
   const toast = useToast();
   const colors = theme.colors;
+  const accentText = accentTextColor(theme);
   const type = typeScale(theme, compact);
   const [contextOpen, setContextOpen] = useState(true);
   const [sending, setSending] = useState(false);
@@ -112,15 +115,26 @@ function InboxQuestion({
     sending || dismissing,
     submitDraft,
     () => setErrorText(null),
+    { disableQuickAutoSend: offline },
   );
   const { draft, index: safeActiveIndex, holdBeforeSend, supportsQuickAutoSend, answeredCount, skippedCount } = deck;
   const currentQuestion = item.questions[safeActiveIndex]!;
-  const primaryLabel = !isDeck && hasNext ? "发送并下一条" : deck.action.label;
+  const primaryDisabled = offline && deck.action.kind === "send" ? true : !deck.enabled;
+  const primaryLabel =
+    offline && deck.action.kind === "send"
+      ? "上线后可发送"
+      : !isDeck && hasNext
+        ? "发送并下一条"
+        : deck.action.label;
   const fillRecLabel = answeredCount + skippedCount === 0 ? "全选推荐" : "其余按推荐";
 
   const previewText = useMemo(() => previewOutgoingAnswer(item, draft), [item, draft]);
-  let footerHint = deck.quickSend ? "点选选项即自动发送，或先填补充说明再点选" : "点选选项并可补充说明，或直接输入回复";
-  if (isDeck) {
+  let footerHint = offline
+    ? "主机离线 · 点选和输入已自动存为本地草稿，上线后可提交"
+    : deck.quickSend
+      ? "点选选项即自动发送，或先填补充说明再点选"
+      : "点选选项并可补充说明，或直接输入回复";
+  if (isDeck && !offline) {
     footerHint =
       skippedCount === item.questions.length
         ? "已跳过全部题目，改答任一题或点忽略"
@@ -128,7 +142,11 @@ function InboxQuestion({
           ? `已答 ${answeredCount} · 跳过 ${skippedCount} / ${item.questions.length}`
           : `已答 ${answeredCount} / ${item.questions.length}`;
   }
-  if (deck.action.kind === "send" && deck.action.enabled && previewText) footerHint = `将发送：${previewText}`;
+  if (!offline && deck.action.kind === "send" && deck.action.enabled && previewText) {
+    footerHint = `将发送：${previewText}`;
+  } else if (offline && previewText) {
+    footerHint = `已暂存草稿：${previewText}`;
+  }
   const contextLinks = useMemo(
     () => extractFileLinks(item.precedingContext),
     [item.precedingContext],
@@ -182,7 +200,11 @@ function InboxQuestion({
     setErrorText(null);
     try {
       if (item.kind === "native-question") {
-        await dismissNativeQuestion(item);
+        if ((await dismissNativeQuestion(item)) === "stale") {
+          toast.show("此题已处理", { variant: "info" });
+          onAnsweredOrStale(item);
+          return;
+        }
       } else if (item.kind === "structured-question") {
         if (await dismissStructuredQuestion(item) === "stale") {
           toast.show("此题已处理", { variant: "info" });
@@ -262,6 +284,22 @@ function InboxQuestion({
                 可多选
               </Text>
             </View>
+          ) : offline ? (
+            <View
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface0,
+                marginTop: 2,
+              }}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
+                离线暂存
+              </Text>
+            </View>
           ) : supportsQuickAutoSend ? (
             <Pressable
               accessibilityRole="button"
@@ -272,14 +310,14 @@ function InboxQuestion({
                 paddingVertical: 3,
                 borderRadius: 6,
                 borderWidth: 1,
-                borderColor: holdBeforeSend ? colors.accent : colors.border,
+                borderColor: holdBeforeSend ? accentText : colors.border,
                 backgroundColor: pressed ? colors.surface2 : colors.surface0,
                 marginTop: 2,
               })}
             >
               <Text
                 style={{
-                  color: holdBeforeSend ? colors.accent : colors.foregroundMuted,
+                  color: holdBeforeSend ? accentText : colors.foregroundMuted,
                   fontSize: type.caption,
                   fontWeight: "500",
                 }}
@@ -411,7 +449,7 @@ function InboxQuestion({
         {question.allowCustom || question.options.length === 0 ? (
           <View style={{ gap: 6 }}>
             {hasSelectedLetters ? (
-              <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
+              <Text style={{ color: accentText, fontSize: type.caption, fontWeight: "600" }}>
                 已选 {selection.letters.join("+")} · 可继续在下方补充说明
               </Text>
             ) : null}
@@ -473,7 +511,12 @@ function InboxQuestion({
           }}
         >
           <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <ProviderIcon provider={item.provider} size={17} />
+            <ProviderIcon
+              provider={item.provider}
+              hostId={item.serverId}
+              size={17}
+              color={colors.foregroundMuted}
+            />
             <Text
               numberOfLines={1}
               style={{
@@ -511,7 +554,7 @@ function InboxQuestion({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="忽略本轮"
-              disabled={sending || dismissing}
+              disabled={offline || sending || dismissing}
               onPress={() => void handleDismiss()}
               style={({ pressed }) => ({
                 minHeight: 34,
@@ -521,7 +564,7 @@ function InboxQuestion({
                 borderColor: colors.border,
                 backgroundColor: pressed ? colors.surface2 : colors.surface0,
                 justifyContent: "center",
-                opacity: sending || dismissing ? 0.5 : 1,
+                opacity: offline || sending || dismissing ? 0.45 : 1,
               })}
             >
               <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>忽略</Text>
@@ -565,10 +608,12 @@ function InboxQuestion({
                 backgroundColor: colors.surface2,
               }}
             >
-              <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>Bot</Text>
+              <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>Bot</Text>
             </View>
           ) : null}
-          {item.workspaceTitle && item.workspaceTitle !== item.agentTitle ? (
+          {item.workspaceTitle &&
+          item.workspaceTitle !== item.agentTitle &&
+          item.workspaceTitle !== item.projectLabel ? (
             <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: type.caption}}>
               {item.workspaceTitle}
             </Text>
@@ -582,7 +627,7 @@ function InboxQuestion({
                 backgroundColor: colors.surface2,
               }}
             >
-              <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
+              <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
                 原生提问
               </Text>
             </View>
@@ -726,7 +771,7 @@ function InboxQuestion({
                         <Icon
                           name="Check"
                           size={12}
-                          color={active ? colors.accentForeground : colors.accent}
+                          color={active ? colors.accentForeground : accentText}
                         />
                       ) : skipped ? (
                         <Icon
@@ -752,14 +797,14 @@ function InboxQuestion({
                       paddingHorizontal: 10,
                       borderRadius: 7,
                       borderWidth: 1,
-                      borderColor: colors.accent,
+                      borderColor: accentText,
                       backgroundColor: pressed ? colors.surface2 : colors.surface0,
                       alignItems: "center",
                       justifyContent: "center",
                       opacity: sending || dismissing ? 0.5 : 1,
                     })}
                   >
-                    <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
+                    <Text style={{ color: accentText, fontSize: type.caption, fontWeight: "600" }}>
                       {fillRecLabel}
                     </Text>
                   </Pressable>
@@ -919,7 +964,7 @@ function InboxQuestion({
                 paddingHorizontal: 12,
                 borderRadius: 8,
                 borderWidth: 1,
-                borderColor: deck.currentSkipped ? colors.accent : colors.border,
+                borderColor: deck.currentSkipped ? accentText : colors.border,
                 backgroundColor: pressed ? colors.surface2 : colors.surface0,
                 justifyContent: "center",
                 opacity: sending || dismissing ? 0.5 : 1,
@@ -927,7 +972,7 @@ function InboxQuestion({
             >
               <Text
                 style={{
-                  color: deck.currentSkipped ? colors.accent : colors.foregroundMuted,
+                  color: deck.currentSkipped ? accentText : colors.foregroundMuted,
                   fontSize: type.base,
                   fontWeight: "500",
                 }}
@@ -940,7 +985,7 @@ function InboxQuestion({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={sending ? "发送中…" : primaryLabel}
-            disabled={!deck.enabled}
+            disabled={primaryDisabled}
             {...deck.primaryButtonProps}
             style={({ pressed }) => ({
               minHeight: 40,
@@ -951,7 +996,7 @@ function InboxQuestion({
               alignItems: "center",
               flexDirection: "row",
               gap: 6,
-              opacity: !deck.enabled ? 0.4 : pressed ? 0.85 : 1,
+              opacity: primaryDisabled ? 0.4 : pressed ? 0.85 : 1,
             })}
           >
             <Icon name={deck.action.kind === "send" ? "Send" : "ArrowRight"} size={14} color={colors.accentForeground} />

@@ -27,7 +27,7 @@ import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { useQuestionDeck } from "./use-question-deck";
-import { typeScale } from "./theme";
+import { accentTextColor, typeScale } from "./theme";
 
 let chatFooterActiveCount = 0;
 
@@ -195,8 +195,10 @@ function InlineQuestion({
   onCardLocallySettled,
 }: InlineQuestionProps) {
   const colors = theme.colors;
-  const type = typeScale(theme);
+  const accentText = accentTextColor(theme);
+  const type = typeScale(theme, compact);
   const toast = useToast();
+  const slot = useEmbeddedChatSlot();
 
   const [sending, setSending] = useState(false);
   const [dismissing, setDismissing] = useState(false);
@@ -341,6 +343,7 @@ function InlineQuestion({
   async function submitDraft(targetDraft: InboxAnswerDraft) {
     if (sendingRef.current || dismissing) return;
     sendingRef.current = true;
+    slot?.onCardBusyChange?.(cardFingerprint, true);
     setSending(true);
     setErrorText(null);
     try {
@@ -351,13 +354,26 @@ function InlineQuestion({
         draft: targetDraft,
       });
       if (result.status === "stale") {
-        toast.show(result.message ?? "该对话已更新", { variant: "info" });
         setLocalSettled({ status: "stale" });
         onCardLocallySettled?.(data.cardId);
+        if (slot?.onCardSettled) {
+          slot.onCardSettled({
+            fingerprint: cardFingerprint,
+            status: "stale",
+            message: result.message ?? "该对话已更新",
+          });
+        } else {
+          toast.show(result.message ?? "该对话已更新", { variant: "info" });
+        }
         return;
       }
       setLocalSettled({ status: "answered", answeredText: result.answerText });
       onCardLocallySettled?.(data.cardId);
+      slot?.onCardSettled?.({
+        fingerprint: cardFingerprint,
+        status: "answered",
+        answerText: result.answerText,
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : "发送失败";
       setErrorText(message);
@@ -365,20 +381,27 @@ function InlineQuestion({
     } finally {
       sendingRef.current = false;
       setSending(false);
+      slot?.onCardBusyChange?.(cardFingerprint, false);
     }
   }
 
   const handleDismiss = async () => {
     if (sendingRef.current || dismissing) return;
+    slot?.onCardBusyChange?.(cardFingerprint, true);
     setDismissing(true);
     try {
       const status = await dismissInlineAskCard({ serverId: hostId, agentId, cardData: data });
       setLocalSettled({ status });
       onCardLocallySettled?.(data.cardId);
+      slot?.onCardSettled?.({
+        fingerprint: cardFingerprint,
+        status,
+      });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "操作失败");
     } finally {
       setDismissing(false);
+      slot?.onCardBusyChange?.(cardFingerprint, false);
     }
   };
 
@@ -387,13 +410,13 @@ function InlineQuestion({
   return (
     <View
       style={{
-        marginVertical: 8,
-        borderRadius: 14,
+        marginVertical: compact ? 4 : 8,
+        borderRadius: compact ? 12 : 14,
         borderWidth: 1,
         borderColor: colors.border,
         backgroundColor: colors.surface1,
-        padding: compact ? 14 : 16,
-        gap: 12,
+        padding: compact ? 10 : 16,
+        gap: compact ? 8 : 12,
       }}
     >
       <NativeDeviceDraftBridge />
@@ -501,7 +524,7 @@ function InlineQuestion({
               width: 8,
               height: 8,
               borderRadius: 4,
-              backgroundColor: colors.accent,
+              backgroundColor: accentText,
             }}
           />
           <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
@@ -529,16 +552,18 @@ function InlineQuestion({
               disabled={sending || dismissing}
               {...deck.fillRecommendedButtonProps}
               style={({ pressed }) => ({
-                paddingHorizontal: 8,
+                minHeight: compact ? 30 : 26,
+                paddingHorizontal: 9,
                 paddingVertical: 4,
                 borderRadius: 6,
                 borderWidth: 1,
-                borderColor: colors.accent,
+                borderColor: accentText,
                 backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                justifyContent: "center",
                 opacity: sending || dismissing ? 0.5 : 1,
               })}
             >
-              <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
+              <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
                 {fillRecLabel}
               </Text>
             </Pressable>
@@ -548,17 +573,19 @@ function InlineQuestion({
               accessibilityRole="button"
               onPress={() => deck.setHoldBeforeSend((prev) => !prev)}
               style={({ pressed }) => ({
-                paddingHorizontal: 8,
+                minHeight: compact ? 30 : 26,
+                paddingHorizontal: 9,
                 paddingVertical: 4,
                 borderRadius: 6,
                 borderWidth: 1,
-                borderColor: holdBeforeSend ? colors.accent : colors.border,
+                borderColor: holdBeforeSend ? accentText : colors.border,
                 backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                justifyContent: "center",
               })}
             >
               <Text
                 style={{
-                  color: holdBeforeSend ? colors.accent : colors.foregroundMuted,
+                  color: holdBeforeSend ? accentText : colors.foregroundMuted,
                   fontSize: type.badge,
                   fontWeight: "600",
                 }}
@@ -573,10 +600,12 @@ function InlineQuestion({
             disabled={sending || dismissing}
             onPress={() => void handleDismiss()}
             style={({ pressed }) => ({
+              minHeight: compact ? 30 : 26,
               paddingHorizontal: 8,
               paddingVertical: 4,
               borderRadius: 6,
               backgroundColor: pressed ? colors.surface2 : "transparent",
+              justifyContent: "center",
               opacity: sending || dismissing ? 0.5 : 1,
             })}
           >
@@ -600,14 +629,17 @@ function InlineQuestion({
                 disabled={sending || dismissing}
                 onPress={() => deck.goTo(idx)}
                 style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
+                  minWidth: compact ? 34 : 28,
+                  minHeight: compact ? 34 : 28,
+                  paddingHorizontal: compact ? 10 : 10,
+                  paddingVertical: compact ? 6 : 5,
                   borderRadius: 8,
                   borderWidth: 1,
-                  borderColor: active ? colors.accent : colors.border,
+                  borderColor: active ? accentText : colors.border,
                   backgroundColor: active ? colors.surface2 : colors.surface0,
                   flexDirection: "row",
                   alignItems: "center",
+                  justifyContent: "center",
                   gap: 4,
                   opacity: skipped && !active ? 0.72 : 1,
                 }}
@@ -622,7 +654,7 @@ function InlineQuestion({
                   {q.number ?? idx + 1}
                 </Text>
                 {done ? (
-                  <Icon name="Check" size={12} color={colors.statusSuccess} />
+                  <Icon name="Check" size={12} color={accentText} />
                 ) : skipped ? (
                   <Icon name="MinusCircle" size={12} color={colors.foregroundMuted} />
                 ) : null}
@@ -637,8 +669,8 @@ function InlineQuestion({
           style={{
             flex: 1,
             color: colors.foreground,
-            fontSize: type.lg,
-            lineHeight: type.lineHeight(type.lg, 1.5),
+            fontSize: compact ? type.base : type.lg,
+            lineHeight: type.lineHeight(compact ? type.base : type.lg, 1.42),
             fontWeight: "600",
           }}
         >
@@ -663,7 +695,7 @@ function InlineQuestion({
       </View>
 
       {currentQuestion.options.length > 0 ? (
-        <View style={{ gap: 8 }}>
+        <View style={{ gap: compact ? 6 : 8 }}>
           {currentQuestion.options.map((opt) => {
             const selected = selection.letters.includes(opt.letter);
             return (
@@ -674,11 +706,11 @@ function InlineQuestion({
                 disabled={sending || dismissing}
                 {...deck.optionButtonProps(opt.letter)}
                 style={({ pressed }) => ({
-                  paddingHorizontal: 12,
-                  paddingVertical: 11,
+                  paddingHorizontal: compact ? 10 : 12,
+                  paddingVertical: compact ? 8 : 11,
                   borderRadius: 10,
                   borderWidth: 1,
-                  borderColor: selected ? colors.accent : colors.border,
+                  borderColor: selected ? accentText : colors.border,
                   backgroundColor: selected
                     ? colors.surface2
                     : pressed
@@ -686,7 +718,7 @@ function InlineQuestion({
                       : colors.surface0,
                   flexDirection: "row",
                   alignItems: "flex-start",
-                  gap: 10,
+                  gap: compact ? 8 : 10,
                   opacity: sending || dismissing ? 0.6 : 1,
                 })}
               >
@@ -735,10 +767,10 @@ function InlineQuestion({
                           borderRadius: 5,
                           backgroundColor: colors.surface2,
                           borderWidth: 1,
-                          borderColor: colors.accent,
+                          borderColor: accentText,
                         }}
                       >
-                        <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
+                        <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
                           推荐
                         </Text>
                       </View>
@@ -748,8 +780,8 @@ function InlineQuestion({
                     <Text
                       style={{
                         color: colors.foregroundMuted,
-                        fontSize: type.base,
-                        lineHeight: type.lineHeight(type.base, 1.45),
+                        fontSize: compact ? type.sm : type.base,
+                        lineHeight: type.lineHeight(compact ? type.sm : type.base, 1.4),
                       }}
                     >
                       {opt.description}
@@ -776,17 +808,17 @@ function InlineQuestion({
           placeholderTextColor={colors.foregroundMuted}
           editable={!sending && !dismissing}
           style={{
-            minHeight: 42,
-            maxHeight: 120,
-            paddingHorizontal: 12,
-            paddingVertical: 9,
+            minHeight: compact ? 36 : 42,
+            maxHeight: compact ? 84 : 120,
+            paddingHorizontal: compact ? 10 : 12,
+            paddingVertical: compact ? 7 : 9,
             borderRadius: 9,
             borderWidth: 1,
-            borderColor: selection.customText.trim() ? colors.accent : colors.border,
+            borderColor: selection.customText.trim() ? accentText : colors.border,
             backgroundColor: colors.surface0,
             color: colors.foreground,
-            fontSize: type.content,
-            lineHeight: type.lineHeight(type.content, 1.45),
+            fontSize: compact ? type.sm : type.content,
+            lineHeight: type.lineHeight(compact ? type.sm : type.content, 1.4),
           }}
         />
       ) : null}
@@ -833,7 +865,7 @@ function InlineQuestion({
                   paddingHorizontal: 12,
                   borderRadius: 9,
                   borderWidth: 1,
-                  borderColor: deck.currentSkipped ? colors.accent : colors.border,
+                  borderColor: deck.currentSkipped ? accentText : colors.border,
                   backgroundColor: pressed ? colors.surface2 : colors.surface0,
                   alignItems: "center",
                   justifyContent: "center",
@@ -842,7 +874,7 @@ function InlineQuestion({
               >
                 <Text
                   style={{
-                    color: deck.currentSkipped ? colors.accent : colors.foregroundMuted,
+                    color: deck.currentSkipped ? accentText : colors.foregroundMuted,
                     fontSize: type.sm,
                     fontWeight: "500",
                   }}
@@ -857,8 +889,8 @@ function InlineQuestion({
               disabled={!deck.enabled}
               {...deck.primaryButtonProps}
               style={({ pressed }) => ({
-                minHeight: 38,
-                paddingHorizontal: 16,
+                minHeight: compact ? 34 : 38,
+                paddingHorizontal: compact ? 14 : 16,
                 borderRadius: 9,
                 backgroundColor: colors.accent,
                 alignItems: "center",

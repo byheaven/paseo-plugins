@@ -40,7 +40,6 @@ export const ASK_INBOX_ACTIONS = {
   open: "open",
   next: "inbox.next",
   prev: "inbox.prev",
-  toggleChat: "inbox.chat",
   openAgent: "inbox.open",
 } as const;
 

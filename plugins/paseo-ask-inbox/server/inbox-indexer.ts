@@ -51,7 +51,9 @@ import {
 import {
   ACTIVE_WINDOW_MS,
   READ_AT_METADATA_KEY,
+  type ErrorInboxItem,
   type InboxItem,
+  type NativeQuestionInboxItem,
   type PermissionInboxItem,
   type PrimaryReturnTarget,
   type ProjectClassification,
@@ -308,6 +310,12 @@ export class InboxIndexer {
   private readonly now: () => number;
   private readonly scanCache = new Map<string, CachedAgentScan>();
   private readonly trackedReports = new Map<string, ReportInboxItem>();
+  private readonly trackedTextQuestions = new Map<string, TextQuestionInboxItem>();
+  private readonly trackedErrors = new Map<string, ErrorInboxItem>();
+  private readonly trackedPermissions = new Map<
+    string,
+    PermissionInboxItem | NativeQuestionInboxItem
+  >();
   private readonly scheduleMetaCache = new Map<string, ScheduleMetaEntry>();
   private readonly activityByAgent = new Map<string, CachedActivity>();
   private readonly listeners = new Set<(snapshot: HostInboxSnapshot) => void>();
@@ -386,6 +394,33 @@ export class InboxIndexer {
 
   clearTrackedReport(agentId: string): void {
     this.trackedReports.delete(agentId);
+  }
+
+  getTrackedTextQuestion(agentId: string): TextQuestionInboxItem | null {
+    return this.trackedTextQuestions.get(agentId) ?? null;
+  }
+
+  clearTrackedTextQuestion(agentId: string): void {
+    this.trackedTextQuestions.delete(agentId);
+  }
+
+  getTrackedError(agentId: string): ErrorInboxItem | null {
+    return this.trackedErrors.get(agentId) ?? null;
+  }
+
+  clearTrackedError(agentId: string): void {
+    this.trackedErrors.delete(agentId);
+  }
+
+  getTrackedPermission(
+    agentId: string,
+    requestId: string,
+  ): PermissionInboxItem | NativeQuestionInboxItem | null {
+    return this.trackedPermissions.get(`${agentId}:${requestId}`) ?? null;
+  }
+
+  clearTrackedPermission(agentId: string, requestId: string): void {
+    this.trackedPermissions.delete(`${agentId}:${requestId}`);
   }
 
   async isReportSchedule(scheduleId: string): Promise<boolean> {
@@ -957,6 +992,38 @@ export class InboxIndexer {
       if (item) items.push(item);
     }
 
+    const activePermissionKeys = new Set<string>();
+    const activeTextQuestionAgents = new Set<string>();
+    const activeErrorAgents = new Set<string>();
+    for (const item of items) {
+      if (item.kind === "permission" || item.kind === "native-question") {
+        const key = `${item.agentId}:${item.requestId}`;
+        activePermissionKeys.add(key);
+        this.trackedPermissions.set(key, item);
+      } else if (item.kind === "text-question") {
+        activeTextQuestionAgents.add(item.agentId);
+        this.trackedTextQuestions.set(item.agentId, item);
+      } else if (item.kind === "error") {
+        activeErrorAgents.add(item.agentId);
+        this.trackedErrors.set(item.agentId, item);
+      }
+    }
+    for (const key of Array.from(this.trackedPermissions.keys())) {
+      if (!activePermissionKeys.has(key)) {
+        this.trackedPermissions.delete(key);
+      }
+    }
+    for (const agentId of Array.from(this.trackedTextQuestions.keys())) {
+      if (!activeTextQuestionAgents.has(agentId)) {
+        this.trackedTextQuestions.delete(agentId);
+      }
+    }
+    for (const agentId of Array.from(this.trackedErrors.keys())) {
+      if (!activeErrorAgents.has(agentId)) {
+        this.trackedErrors.delete(agentId);
+      }
+    }
+
     await this.backfillActivity(paseo, workspaceAgents, failedScans, nowMs);
     const activity = new Map<string, number>();
     let latestPromptMs = 0;
@@ -1247,6 +1314,9 @@ export class InboxIndexer {
           precedingContext: parsedQuestion.precedingContext,
           replyPromptSummary: parsedQuestion.replyPromptSummary,
           replyText: latestReply.replyText,
+          ...(page.epoch && latestReply.seqStart !== undefined
+            ? { cursor: { epoch: page.epoch, seq: latestReply.seqStart } }
+            : {}),
         };
         return { cacheable: true, item };
       }

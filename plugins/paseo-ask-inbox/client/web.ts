@@ -1389,3 +1389,125 @@ export function placeWebCaretAtEnd(containerNode: unknown): void {
   } catch {
   }
 }
+
+const UTILITY_BUTTON_LABELS = new Set([
+  "复制消息",
+  "复制回合",
+  "分叉消息",
+  "查看轮次详情",
+  "回合统计",
+  "添加附件",
+  "开始听写",
+  "启用语音模式",
+  "停止 agent",
+  "取消归档",
+  "打开菜单",
+  "全选推荐",
+  "全选推荐（仅填入预览，不自动发送）",
+  "忽略",
+  "跳过此题",
+  "下一题",
+  "发送",
+  "详情",
+  "收起",
+]);
+
+interface DomEventTargetLike {
+  closest?: (selector: string) => DomElementButtonLike | null;
+}
+
+interface DomElementButtonLike extends WebDomElementLike {
+  disabled?: boolean;
+  value?: string;
+}
+
+interface DomKeyEventLike extends WebDomEventLike {
+  key?: string;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  isComposing?: boolean;
+}
+
+function readComposerTextInRoot(composerRoot: WebDomElementLike | null | undefined): string {
+  const input = composerRoot?.querySelector?.("textarea, input") as FocusableInputElement | null;
+  return typeof input?.value === "string" ? input.value.trim() : "";
+}
+
+function isUtilityButton(btn: DomElementButtonLike): boolean {
+  const aria = (btn.getAttribute?.("aria-label") ?? "").trim().toLowerCase();
+  const text = (btn.textContent ?? "").trim().toLowerCase();
+  if (aria && (UTILITY_BUTTON_LABELS.has(aria) || aria.startsWith("选择模型") || aria.startsWith("上下文窗口") || aria.startsWith("工作了"))) {
+    return true;
+  }
+  if (text && (UTILITY_BUTTON_LABELS.has(text) || text.startsWith("工作了"))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Observes explicit local submission actions inside an embedded AgentChat pane on web:
+ * - Enter / Send inside the composer captures the exact text being submitted.
+ * - Clicking an enabled non-utility button outside the composer (e.g. Paseo's native
+ *   PermissionRequestCard / QuestionFormCard buttons) records an explicit local approval intent.
+ * Casual scrolling, text selection, or clicking message/composer chrome never fires either hook.
+ */
+export function observeEmbeddedLocalIntents(
+  paneNode: unknown,
+  callbacks: {
+    readonly onComposerSubmit: (text: string) => void;
+    readonly onPermissionAction: () => void;
+  },
+): () => void {
+  if (Platform.OS !== "web") return () => {};
+  const pane = asDomElement(paneNode);
+  if (!pane?.addEventListener || !pane?.removeEventListener) return () => {};
+
+  const onKeyDown = (raw: WebDomEventLike) => {
+    const event = raw as DomKeyEventLike;
+    if (
+      event.key !== "Enter" ||
+      event.shiftKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.isComposing
+    ) {
+      return;
+    }
+    const target = event.target as DomEventTargetLike | null | undefined;
+    const composerRoot = target?.closest?.('[data-testid="message-input-root"]');
+    if (!composerRoot) return;
+    const text = readComposerTextInRoot(composerRoot);
+    if (text) callbacks.onComposerSubmit(text);
+  };
+
+  const onClick = (raw: WebDomEventLike) => {
+    const target = raw.target as DomEventTargetLike | null | undefined;
+    const btn = target?.closest?.('button, [role="button"]');
+    if (!btn) return;
+    if (btn.disabled || btn.getAttribute?.("aria-disabled") === "true") return;
+    const role = btn.getAttribute?.("role");
+    if (role === "tab" || role === "radio") return;
+
+    const composerRoot = (btn as DomEventTargetLike).closest?.('[data-testid="message-input-root"]');
+    if (composerRoot) {
+      if (isUtilityButton(btn)) return;
+      const text = readComposerTextInRoot(composerRoot);
+      if (text) callbacks.onComposerSubmit(text);
+      return;
+    }
+
+    if (isUtilityButton(btn)) return;
+    callbacks.onPermissionAction();
+  };
+
+  pane.addEventListener("keydown", onKeyDown, true);
+  pane.addEventListener("click", onClick, true);
+  return () => {
+    pane.removeEventListener?.("keydown", onKeyDown, true);
+    pane.removeEventListener?.("click", onClick, true);
+  };
+}

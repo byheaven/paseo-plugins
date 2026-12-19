@@ -69,6 +69,8 @@ const {
   handoffErroredAgentToBotAction,
   markHistoryReportUnread,
   markReportAsRead,
+  probeLiveItemSettlement,
+  reloadAgentForNativeQuestion,
   respondPermissionApproval,
   restoreDismissedHistoryQuestion,
   retryErroredAgent,
@@ -77,6 +79,7 @@ const {
   settleReportIfReplied,
   submitInlineAskCardAnswer,
   syncPendingReportReads,
+  watchLiveItemConversation,
   watchReportConversation,
 } = await import("./inbox-data");
 const {
@@ -1510,6 +1513,746 @@ test("projectless workspaces (project: null) do not crash history or fallback in
     assert.equal(fallbackSnapshot.items[0]?.kind, "permission");
     assert.equal(fallbackSnapshot.items[0]?.agentTitle, "Managed Scratch");
     assert.equal(fallbackSnapshot.items[0]?.projectLabel, "Managed Scratch");
+  } finally {
+    mockPaseoClients.clear();
+  }
+});
+
+test("probeLiveItemSettlement settles text-question, structured-question, permission, native-question, and error in live chat", async () => {
+  resetRpcBridgeForTests();
+  resetCrossHostStoreForTests();
+  resetDraftStoreForTests();
+  syncKnownHostSummaries([{ serverId: "srv_host_a", label: "M4", status: "online" }]);
+
+  const askedAt = Date.parse("2026-12-18T16:00:00.000Z");
+  const repliedAt = "2026-12-18T16:01:00.000Z";
+  const writtenMetadata: Array<Record<string, unknown>> = [];
+
+  const textQuestion: TextQuestionInboxItem = {
+    fingerprint: "text:srv_host_a:a-tq:1",
+    kind: "text-question",
+    serverId: "srv_host_a",
+    hostLabel: "M4",
+    agentId: "a-tq",
+    workspaceId: "ws-1",
+    agentTitle: "单栏验证",
+    workspaceTitle: "单栏",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt,
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "选择方案？",
+        options: [
+          { letter: "A", label: "方案 A", recommended: true },
+          { letter: "B", label: "方案 B", recommended: false },
+        ],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: "",
+    replyPromptSummary: "",
+    replyText: "❓ 待你回复\n1. 选择方案？\nA. 方案 A（推荐）\nB. 方案 B",
+  };
+
+  const permItem: PermissionInboxItem = {
+    fingerprint: "perm:srv_host_a:a-perm:req-1",
+    kind: "permission",
+    serverId: "srv_host_a",
+    hostLabel: "M4",
+    agentId: "a-perm",
+    workspaceId: "ws-1",
+    agentTitle: "审批会话",
+    workspaceTitle: "审批",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt,
+    requestId: "req-1",
+    requestKind: "tool",
+    requestName: "Bash",
+    requestTitle: "执行测试",
+    description: "",
+    inputPreview: "bun test",
+    rawInput: { command: "bun test" },
+  };
+
+  const dormantNativeQ: NativeQuestionInboxItem = {
+    fingerprint: "native:srv_host_a:a-codex:permission-q1:hash",
+    kind: "native-question",
+    serverId: "srv_host_a",
+    hostLabel: "M4",
+    agentId: "a-codex",
+    workspaceId: "ws-1",
+    agentTitle: "Codex 异步提问",
+    workspaceTitle: "Codex",
+    provider: "codex",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt,
+    questions: [
+      {
+        id: "0",
+        number: 1,
+        title: "继续吗？",
+        options: [{ letter: "A", label: "继续", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: "",
+    replyPromptSummary: "",
+    requestId: "permission-q1",
+    requestName: "request_user_input_async",
+    rawInput: {},
+    requiresReloadBeforeRespond: true,
+  };
+
+  const errorItem: ErrorInboxItem = {
+    fingerprint: "err:srv_host_a:a-err:1",
+    kind: "error",
+    serverId: "srv_host_a",
+    hostLabel: "M4",
+    agentId: "a-err",
+    workspaceId: "ws-1",
+    agentTitle: "失败会话",
+    workspaceTitle: "失败",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt,
+    errorMessage: "CLI exited 1",
+    occurredAtIso: new Date(askedAt).toISOString(),
+    turnId: "turn-err",
+  };
+
+  let permStillPending = true;
+  let codexReloadPending = true;
+
+  mockPaseoClients.set("srv_host_a", {
+    workspaces: {
+      list: async () => ({ workspaces: [], pageInfo: { hasMore: false, nextCursor: null } }),
+    },
+    agents: {
+      list: async () => ({ agents: [], pageInfo: { hasMore: false, nextCursor: null } }),
+      ref: (agentId: string) => {
+        if (agentId === "a-tq") {
+          return {
+            refresh: async () => ({
+              agent: { id: "a-tq", archivedAt: null, status: "running", metadata: {} },
+            }),
+            setMetadata: async (patch: Record<string, unknown>) => {
+              writtenMetadata.push(patch);
+            },
+            timeline: {
+              refetch: async () => ({
+                error: null,
+                epoch: "e1",
+                entries: [
+                  {
+                    seqStart: 1,
+                    timestamp: new Date(askedAt).toISOString(),
+                    item: { type: "assistant_message", text: textQuestion.replyText },
+                  },
+                  {
+                    seqStart: 2,
+                    timestamp: repliedAt,
+                    item: { type: "user_message", text: "A，确认单栏" },
+                  },
+                ],
+              }),
+            },
+          };
+        }
+        if (agentId === "a-perm") {
+          return {
+            refresh: async () => ({
+              agent: {
+                id: "a-perm",
+                archivedAt: null,
+                status: "running",
+                pendingPermissions: permStillPending ? [{ id: "req-1", kind: "tool" }] : [],
+              },
+            }),
+          };
+        }
+        if (agentId === "a-codex") {
+          return {
+            refresh: async () => ({
+              agent: {
+                id: "a-codex",
+                archivedAt: null,
+                status: "closed",
+                pendingPermissions: [],
+                persistence: {
+                  metadata: {
+                    asyncQuestions: [
+                      {
+                        item: {
+                          id: "q1",
+                          questions: [{ title: "继续吗？", options: ["继续"] }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            reload: async () => ({
+              agent: {
+                id: "a-codex",
+                status: "idle",
+                pendingPermissions: codexReloadPending
+                  ? [{ id: "permission-q1", kind: "question" }]
+                  : [],
+              },
+            }),
+          };
+        }
+        return {
+          refresh: async () => ({
+            agent: {
+              id: "a-err",
+              archivedAt: null,
+              status: "running",
+              lastError: null,
+              metadata: {},
+            },
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            writtenMetadata.push(patch);
+          },
+          timeline: {
+            refetch: async () => ({
+              error: null,
+              epoch: "e1",
+              entries: [
+                {
+                  seqStart: 2,
+                  timestamp: repliedAt,
+                  item: { type: "user_message", text: "请重试并输出日志" },
+                },
+              ],
+            }),
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    assert.equal(await probeLiveItemSettlement(textQuestion), "replied");
+    assert.equal(writtenMetadata.length, 1);
+    assert.equal(
+      (writtenMetadata[0]?.[HISTORY_METADATA_KEY] as { kind?: string; action?: string })?.action,
+      "answered",
+    );
+
+    assert.equal(await probeLiveItemSettlement(permItem), "open");
+    permStillPending = false;
+    assert.equal(await probeLiveItemSettlement(permItem), "resolved");
+
+    assert.equal(await probeLiveItemSettlement(dormantNativeQ), "open");
+    assert.equal(await reloadAgentForNativeQuestion(dormantNativeQ), "live");
+    codexReloadPending = false;
+    assert.equal(await reloadAgentForNativeQuestion(dormantNativeQ), "stale");
+
+    assert.equal(await probeLiveItemSettlement(errorItem), "replied");
+  } finally {
+    mockPaseoClients.clear();
+  }
+});
+
+test("watchLiveItemConversation ignores dormant closed Codex permissions and fires on live permission resolution", () => {
+  let agentHandler: ((update: { kind: string; agent?: unknown }) => void) | null = null;
+  mockPaseoClients.set("srv_host_a", {
+    agents: {
+      ref: () => ({
+        subscribe: (cb: (update: { kind: string; agent?: unknown }) => void) => {
+          agentHandler = cb;
+          return () => {
+            agentHandler = null;
+          };
+        },
+      }),
+    },
+  });
+
+  try {
+    let calls = 0;
+    const dormantQ: NativeQuestionInboxItem = {
+      fingerprint: "native:srv_host_a:a-c:permission-q1:h",
+      kind: "native-question",
+      serverId: "srv_host_a",
+      hostLabel: "M4",
+      agentId: "a-c",
+      workspaceId: null,
+      agentTitle: "Dormant",
+      workspaceTitle: null,
+      provider: "codex",
+      projectKey: "workflow",
+      projectLabel: "Workflow",
+      projectOrder: 1,
+      isBot: false,
+      scheduleId: null,
+      askedAt: Date.now(),
+      questions: [],
+      precedingContext: "",
+      replyPromptSummary: "",
+      requestId: "permission-q1",
+      requestName: "request_user_input_async",
+      rawInput: {},
+      requiresReloadBeforeRespond: true,
+    };
+    const stop = watchLiveItemConversation(dormantQ, () => {
+      calls += 1;
+    });
+    assert.ok(agentHandler);
+    agentHandler!({
+      kind: "update",
+      agent: { id: "a-c", status: "closed", archivedAt: null, pendingPermissions: [] },
+    });
+    assert.equal(calls, 0);
+    agentHandler!({
+      kind: "update",
+      agent: { id: "a-c", status: "running", archivedAt: null, pendingPermissions: [] },
+    });
+    assert.equal(calls, 1);
+    stop();
+  } finally {
+    mockPaseoClients.clear();
+  }
+});
+
+test("review regressions: permission timeout preserves draft, stale error/dismiss preserve truth, superseded text-question closes, and native error reply records history", async () => {
+  resetRpcBridgeForTests();
+  resetCrossHostStoreForTests();
+  resetDraftStoreForTests();
+  syncKnownHostSummaries([{ serverId: "srv_host_a", label: "M4", status: "online" }]);
+
+  const now = Date.parse("2026-12-18T16:10:00.000Z");
+  const writtenMeta: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+  let respondCalls = 0;
+
+  const permItem: PermissionInboxItem = {
+    fingerprint: "perm:srv_host_a:a-perm-net:req-net-1",
+    kind: "permission",
+    serverId: "srv_host_a",
+    hostLabel: "M4",
+    agentId: "a-perm-net",
+    workspaceId: "ws-1",
+    agentTitle: "超时审批",
+    workspaceTitle: "Alpha",
+    provider: "claude",
+    projectKey: "alpha",
+    projectLabel: "Alpha",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: now,
+    requestId: "req-net-1",
+    requestKind: "tool",
+    requestName: "Bash",
+    requestTitle: "npm pack",
+    description: "",
+    inputPreview: "npm pack",
+    rawInput: {},
+  };
+
+  upsertLocalDraft({
+    fingerprint: permItem.fingerprint,
+    serverId: "srv_host_a",
+    agentId: permItem.agentId,
+    payload: { kind: "permission", denyReason: "先别跑，等我确认" },
+    immediate: true,
+    skipRemoteSync: true,
+  });
+
+  const staleErrItem: ErrorInboxItem = {
+    fingerprint: "err:srv_host_a:a-err-stale:2026-12-18T16:00:00.000Z:h",
+    kind: "error",
+    serverId: "srv_host_a",
+    hostLabel: "M4",
+    agentId: "a-err-stale",
+    workspaceId: "ws-1",
+    agentTitle: "过期错误",
+    workspaceTitle: "Alpha",
+    provider: "claude",
+    projectKey: "alpha",
+    projectLabel: "Alpha",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse("2026-12-18T16:00:00.000Z"),
+    errorMessage: "old crash",
+    occurredAtIso: "2026-12-18T16:00:00.000Z",
+    turnId: "t-old",
+  };
+
+  upsertLocalDraft({
+    fingerprint: staleErrItem.fingerprint,
+    serverId: "srv_host_a",
+    agentId: staleErrItem.agentId,
+    payload: { kind: "error", followUp: "还没发出去的排查草稿" },
+    immediate: true,
+    skipRemoteSync: true,
+  });
+
+  const staleNativeQ: NativeQuestionInboxItem = {
+    fingerprint: "native:srv_host_a:a-nq-stale:req-done:h",
+    kind: "native-question",
+    serverId: "srv_host_a",
+    hostLabel: "M4",
+    agentId: "a-nq-stale",
+    workspaceId: "ws-1",
+    agentTitle: "已答休眠原生题",
+    workspaceTitle: "Alpha",
+    provider: "codex",
+    projectKey: "alpha",
+    projectLabel: "Alpha",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: now,
+    requestId: "req-done",
+    requestName: "request_user_input_async",
+    rawInput: {},
+    questions: [
+      {
+        id: "q1",
+        number: 1,
+        title: "选哪个？",
+        options: [{ letter: "A", label: "选项 A", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: "",
+    replyPromptSummary: "",
+    requiresReloadBeforeRespond: true,
+  };
+
+  const supersededTextQ: TextQuestionInboxItem = {
+    fingerprint: "text:srv_host_a:a-tq-sup:1",
+    kind: "text-question",
+    serverId: "srv_host_a",
+    hostLabel: "M4",
+    agentId: "a-tq-sup",
+    workspaceId: "ws-1",
+    agentTitle: "被后续回复替代的文本题",
+    workspaceTitle: "Alpha",
+    provider: "claude",
+    projectKey: "alpha",
+    projectLabel: "Alpha",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse("2026-12-18T16:00:00.000Z"),
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "是否继续？",
+        options: [{ letter: "A", label: "继续", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: "",
+    replyPromptSummary: "",
+    replyText: "❓ 待你回复\n1. 是否继续？\nA. 继续（推荐）",
+  };
+
+  const undatedErrItem: ErrorInboxItem = {
+    ...staleErrItem,
+    fingerprint: "err:srv_host_a:a-err-undated::h",
+    agentId: "a-err-undated",
+    askedAt: 0,
+    occurredAtIso: "",
+    turnId: null,
+  };
+
+  const nativeErrItem: ErrorInboxItem = {
+    ...staleErrItem,
+    fingerprint: "err:srv_host_a:a-err-native:2026-12-18T16:05:00.000Z:h",
+    agentId: "a-err-native",
+    askedAt: Date.parse("2026-12-18T16:05:00.000Z"),
+    occurredAtIso: "2026-12-18T16:05:00.000Z",
+    turnId: null,
+  };
+
+  const structuredItem: StructuredQuestionInboxItem = {
+    fingerprint: "card:srv_host_a:a-sq:card-live-1",
+    kind: "structured-question",
+    serverId: "srv_host_a",
+    hostLabel: "M4",
+    agentId: "a-sq",
+    workspaceId: "ws-1",
+    agentTitle: "结构化卡片",
+    workspaceTitle: "Alpha",
+    provider: "claude",
+    projectKey: "alpha",
+    projectLabel: "Alpha",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse("2026-12-18T16:00:00.000Z"),
+    cardId: "card-live-1",
+    createdAtIso: "2026-12-18T16:00:00.000Z",
+    cardData: {
+      cardId: "card-live-1",
+      createdAt: "2026-12-18T16:00:00.000Z",
+      status: "pending",
+      questions: [
+        {
+          id: "q1",
+          number: 1,
+          title: "确认？",
+          options: [{ letter: "A", label: "好", recommended: true }],
+          multiSelect: false,
+          allowCustom: true,
+        },
+      ],
+    },
+    questions: [
+      {
+        id: "q1",
+        number: 1,
+        title: "确认？",
+        options: [{ letter: "A", label: "好", recommended: true }],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: "",
+    replyPromptSummary: "",
+  };
+
+  let sqState: "open" | "dismissed" | "replied" = "open";
+
+  mockPaseoClients.set("srv_host_a", {
+    agents: {
+      ref: (agentId: string) => ({
+        refresh: async () => {
+          if (agentId === "a-perm-net") {
+            throw new Error("WebSocket request timed out");
+          }
+          if (agentId === "a-err-stale") {
+            return {
+              agent: {
+                id: agentId,
+                status: "idle",
+                archivedAt: null,
+                lastError: null,
+                metadata: {},
+              },
+            };
+          }
+          if (agentId === "a-nq-stale") {
+            return {
+              agent: {
+                id: agentId,
+                status: "closed",
+                archivedAt: null,
+                pendingPermissions: [],
+                metadata: {},
+              },
+            };
+          }
+          if (agentId === "a-err-undated") {
+            return {
+              agent: {
+                id: agentId,
+                status: "error",
+                archivedAt: null,
+                lastError: { message: "old crash" },
+                metadata: {},
+              },
+            };
+          }
+          if (agentId === "a-sq") {
+            return {
+              agent: {
+                id: agentId,
+                status: "idle",
+                archivedAt: null,
+                metadata:
+                  sqState === "open"
+                    ? { "ask-inbox.pendingCard": structuredItem.cardData }
+                    : {},
+              },
+            };
+          }
+          return {
+            agent: {
+              id: agentId,
+              status: "idle",
+              archivedAt: null,
+              pendingPermissions: [],
+              metadata: {},
+            },
+          };
+        },
+        reload: async () => ({
+          agent: {
+            id: agentId,
+            status: "idle",
+            archivedAt: null,
+            pendingPermissions: [],
+            metadata: {},
+          },
+        }),
+        respondToPermission: async () => {
+          respondCalls += 1;
+        },
+        setMetadata: async (patch: Record<string, unknown>) => {
+          writtenMeta.push({ agentId, patch });
+        },
+        timeline: {
+          refetch: async () => {
+            if (agentId === "a-tq-sup") {
+              return {
+                error: null,
+                epoch: "e1",
+                entries: [
+                  {
+                    seqStart: 1,
+                    timestamp: "2026-12-18T16:00:00.000Z",
+                    item: { type: "assistant_message", text: supersededTextQ.replyText },
+                  },
+                  {
+                    seqStart: 2,
+                    timestamp: "2026-12-18T16:01:00.000Z",
+                    item: {
+                      type: "user_message",
+                      text: '<paseo-message kind="agent-message" source-agent-id="bot-1"/>',
+                    },
+                  },
+                  {
+                    seqStart: 3,
+                    timestamp: "2026-12-18T16:02:00.000Z",
+                    item: { type: "assistant_message", text: "All done." },
+                  },
+                ],
+              };
+            }
+            if (agentId === "a-err-undated") {
+              return {
+                error: null,
+                epoch: "e1",
+                entries: [
+                  {
+                    seqStart: 1,
+                    timestamp: "2026-12-18T15:00:00.000Z",
+                    item: { type: "user_message", text: "Original task prompt" },
+                  },
+                ],
+              };
+            }
+            if (agentId === "a-err-native") {
+              return {
+                error: null,
+                epoch: "e1",
+                entries: [
+                  {
+                    seqStart: 2,
+                    timestamp: "2026-12-18T16:06:00.000Z",
+                    item: { type: "user_message", text: "换个镜像重试" },
+                  },
+                ],
+              };
+            }
+            if (agentId === "a-sq" && sqState === "open") {
+              return {
+                error: null,
+                epoch: "e1",
+                entries: [
+                  {
+                    seqStart: 2,
+                    timestamp: "2026-12-18T16:00:30.000Z",
+                    item: { type: "user_message", text: "补充问一下背景，先别关卡片" },
+                  },
+                ],
+              };
+            }
+            if (agentId === "a-sq" && sqState === "replied") {
+              return {
+                error: null,
+                epoch: "e1",
+                entries: [
+                  {
+                    seqStart: 2,
+                    timestamp: "2026-12-18T16:01:00.000Z",
+                    item: {
+                      type: "user_message",
+                      text: "A",
+                      clientMessageId: "ask-inbox:answer:card-live-1",
+                    },
+                  },
+                ],
+              };
+            }
+            return { error: null, epoch: "e1", entries: [] };
+          },
+        },
+      }),
+    },
+  });
+
+  try {
+    // 1. Network timeout on permission refresh rethrows instead of misclassifying as stale & deleting denyReason draft.
+    await assert.rejects(() => respondPermissionApproval(permItem, "deny", "先别跑，等我确认"), /timed out/);
+    assert.equal(respondCalls, 0);
+    assert.equal(getDraftPayload(permItem.fingerprint, "permission")?.denyReason, "先别跑，等我确认");
+
+    // 2. Stale error retry preserves local error follow-up draft.
+    const staleRetry = await retryErroredAgent(staleErrItem, "未发出的排查文本");
+    assert.equal(staleRetry.status, "stale");
+    assert.equal(getDraftPayload(staleErrItem.fingerprint, "error")?.followUp, "还没发出去的排查草稿");
+
+    // 3. Stale dismissNativeQuestion returns "stale" without calling respondToPermission or writing dismissed history.
+    const dismissResult = await dismissNativeQuestion(staleNativeQ);
+    assert.equal(dismissResult, "stale");
+    assert.equal(respondCalls, 0);
+    assert.equal(writtenMeta.some((m) => m.agentId === "a-nq-stale"), false);
+
+    // 4. Superseded text-question (machine message -> non-question reply) settles as "closed", not infinite "open".
+    assert.equal(await probeLiveItemSettlement(supersededTextQ), "closed");
+
+    // 5. Undated error does NOT treat the earlier original task prompt as a recovery reply.
+    assert.equal(await probeLiveItemSettlement(undatedErrItem), "open");
+
+    // 6. Native error direct reply settles AND writes deterministic retried history metadata.
+    assert.equal(await probeLiveItemSettlement(nativeErrItem), "replied");
+    const nativeErrHist = writtenMeta.find((m) => m.agentId === "a-err-native")?.patch[
+      HISTORY_METADATA_KEY
+    ] as { kind?: string; action?: string; responseText?: string } | undefined;
+    assert.equal(nativeErrHist?.kind, "error");
+    assert.equal(nativeErrHist?.action, "retried");
+    assert.equal(nativeErrHist?.responseText, "换个镜像重试");
+
+    // 7. Structured-question probe exercises open, closed (dismissed), and replied states.
+    assert.equal(await probeLiveItemSettlement(structuredItem), "open");
+    sqState = "dismissed";
+    assert.equal(await probeLiveItemSettlement(structuredItem), "closed");
+    sqState = "replied";
+    assert.equal(await probeLiveItemSettlement(structuredItem), "replied");
   } finally {
     mockPaseoClients.clear();
   }

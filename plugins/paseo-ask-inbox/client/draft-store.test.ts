@@ -54,16 +54,17 @@ test("persists question/report/permission/error drafts and InboxViewState cleanl
     immediate: true,
   });
 
-  setInboxViewState({ selectedFingerprint: cardFp, paneMode: "split" });
+  setInboxViewState({ selectedFingerprint: cardFp, groupMode: "host" });
 
   assert.equal(hasVisibleDraft(cardFp), true);
   assert.equal(getInboxViewState().selectedFingerprint, cardFp);
-  assert.equal(getInboxViewState().paneMode, "split");
+  assert.equal(getInboxViewState().groupMode, "host");
   assert.ok(mem.getRaw());
 
-  // Simulate app reload reading back from persisted web storage
-  const persistedRaw = mem.getRaw();
-  const memReload = makeMemoryWebAdapter(persistedRaw);
+  // Simulate app reload reading back from persisted web storage (including stale legacy paneMode)
+  const persistedObj = JSON.parse(mem.getRaw()!) as { viewState: Record<string, unknown> };
+  persistedObj.viewState.paneMode = "split";
+  const memReload = makeMemoryWebAdapter(JSON.stringify(persistedObj));
   resetDraftStoreForTests({
     now: () => clock + 500,
     webAdapter: memReload.adapter,
@@ -75,6 +76,8 @@ test("persists question/report/permission/error drafts and InboxViewState cleanl
   assert.equal(restored.answers["q-1"]?.customText, "先做方案 A");
   assert.equal(restored.activeIndex, 1);
   assert.equal(getInboxViewState().selectedFingerprint, cardFp);
+  assert.equal(getInboxViewState().groupMode, "host");
+  assert.equal("paneMode" in getInboxViewState(), false);
 
   // Clearing text & options auto-deletes empty draft
   upsertLocalDraft({

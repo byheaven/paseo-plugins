@@ -36,7 +36,7 @@ import {
   restoreDismissedHistoryQuestion,
 } from "./inbox-data";
 import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
-import { typeScale } from "./theme";
+import { accentTextColor, typeScale } from "./theme";
 
 function actionLabel(action: InboxHistoryAction): string {
   if (action === "answered") return "已回答";
@@ -50,21 +50,22 @@ function actionLabel(action: InboxHistoryAction): string {
   return "已读";
 }
 
-function actionColor(action: InboxHistoryAction, colors: PluginTheme["colors"]): string {
+function actionColor(action: InboxHistoryAction, theme: PluginTheme): string {
+  const colors = theme.colors;
   if (action === "dismissed" || action === "read" || action === "acknowledged") {
     return colors.foregroundMuted;
   }
   if (action === "denied") return colors.statusDanger;
-  if (action === "approved") return colors.statusSuccess;
-  return colors.accent;
+  return accentTextColor(theme);
 }
 
-function entryDotColor(entry: InboxHistoryEntry, colors: PluginTheme["colors"]): string {
+function entryDotColor(entry: InboxHistoryEntry, theme: PluginTheme): string {
+  const colors = theme.colors;
   if (entry.action === "dismissed") return colors.foregroundMuted;
   if (entry.kind === "permission") return colors.statusWarning;
   if (entry.kind === "error") return colors.statusDanger;
   if (entry.kind === "report") return colors.foregroundMuted;
-  return colors.accent;
+  return accentTextColor(theme);
 }
 
 function responseBannerTitle(entry: InboxHistoryEntry): string {
@@ -157,6 +158,7 @@ export function HistoryView({
   onMarkedUnread,
 }: HistoryViewProps) {
   const colors = theme.colors;
+  const accentText = accentTextColor(theme);
   const type = typeScale(theme, compact);
   const toast = useToast();
   const [searchQuery, setSearchQuery] = useState("");
@@ -460,7 +462,7 @@ export function HistoryView({
                 width: 6,
                 height: 6,
                 borderRadius: 3,
-                backgroundColor: entryDotColor(entry, colors),
+                backgroundColor: entryDotColor(entry, theme),
               }}
             />
             <Text
@@ -540,7 +542,7 @@ export function HistoryView({
           ) : null}
           <Text
             style={{
-              color: actionColor(entry.action, colors),
+              color: actionColor(entry.action, theme),
               fontSize: type.badge,
               fontWeight: "600",
             }}
@@ -728,7 +730,7 @@ export function HistoryView({
                     >
                       <Text
                         style={{
-                          color: statusTag.accent ? colors.accent : colors.foregroundMuted,
+                          color: statusTag.accent ? accentText : colors.foregroundMuted,
                           fontSize: type.badge,
                           fontWeight: "600",
                         }}
@@ -837,13 +839,13 @@ export function HistoryView({
                                   paddingVertical: 1,
                                   borderRadius: 5,
                                   borderWidth: 1,
-                                  borderColor: colors.accent,
+                                  borderColor: accentText,
                                   backgroundColor: colors.surface1,
                                 }}
                               >
                                 <Text
                                   style={{
-                                    color: colors.accent,
+                                    color: accentText,
                                     fontSize: type.badge,
                                     fontWeight: "600",
                                   }}
@@ -885,7 +887,7 @@ export function HistoryView({
                     gap: 3,
                   }}
                 >
-                  <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
+                  <Text style={{ color: accentText, fontSize: type.caption, fontWeight: "600" }}>
                     {chosenLetters.length > 0 ? "补充说明" : "自定义回复"}
                   </Text>
                   <Text
@@ -933,7 +935,12 @@ export function HistoryView({
             }}
           >
             <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-              <ProviderIcon provider={entry.provider} size={17} />
+              <ProviderIcon
+                provider={entry.provider}
+                hostId={entry.serverId}
+                size={17}
+                color={colors.foregroundMuted}
+              />
               <Text
                 numberOfLines={1}
                 style={{
@@ -1106,7 +1113,7 @@ export function HistoryView({
             >
               <Text
                 style={{
-                  color: actionColor(entry.action, colors),
+                  color: actionColor(entry.action, theme),
                   fontSize: type.badge,
                   fontWeight: "600",
                 }}
@@ -1133,10 +1140,8 @@ export function HistoryView({
           <LiveChatPane
             agentId={entry.agentId}
             serverId={entry.serverId}
-            hostLabel={entry.hostLabel}
             theme={theme}
             compact={compact}
-            hideHeader
             composerMode="none"
             placeholder="继续追问该历史会话…"
             onOpenAgent={() => onOpenAgent(entry.serverId, entry.agentId)}
@@ -1190,13 +1195,13 @@ export function HistoryView({
                 style={{
                   borderRadius: 11,
                   borderWidth: 1,
-                  borderColor: colors.accent,
+                  borderColor: accentText,
                   backgroundColor: colors.surface1,
                   padding: 14,
                   gap: 6,
                 }}
               >
-                <Text style={{ color: colors.accent, fontSize: type.caption, fontWeight: "600" }}>
+                <Text style={{ color: accentText, fontSize: type.caption, fontWeight: "600" }}>
                   {responseBannerTitle(entry)}
                 </Text>
                 <Text
@@ -1488,7 +1493,7 @@ export function HistoryView({
                       backgroundColor: colors.surface2,
                     }}
                   >
-                    <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
+                    <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
                       {activeFilterLabel ?? "已搜索"}
                     </Text>
                   </View>

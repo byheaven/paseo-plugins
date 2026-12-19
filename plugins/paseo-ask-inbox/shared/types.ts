@@ -195,6 +195,7 @@ export interface StructuredQuestionInboxItem extends QuestionInboxItemBase {
 export interface TextQuestionInboxItem extends QuestionInboxItemBase {
   kind: "text-question";
   replyText: string;
+  cursor?: ReportTimelineCursor;
 }
 
 export interface NativeQuestionInboxItem extends QuestionInboxItemBase {

@@ -22,6 +22,7 @@ import {
   sortChatAnnotations,
   type ChatBlockKind,
 } from "../shared/chat-annotations";
+import { recordLocalReplyIntent } from "./local-action-tracker";
 
 const TYPING_FLUSH_DELAY_MS = 400;
 const RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
@@ -1129,6 +1130,11 @@ export async function sendAnnotations(params: {
 
   updateSession(store, getSession(store, serverId, agentId), { sending: true });
   try {
+    recordLocalReplyIntent(serverId, agentId, {
+      text,
+      clientMessageId: messageId,
+      nowMs: store.now(),
+    });
     await params.paseo.agents.ref(agentId).send(text, {
       activeTurnBehavior: "queue",
       messageId,

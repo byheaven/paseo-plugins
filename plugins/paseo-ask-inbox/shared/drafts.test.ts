@@ -16,6 +16,25 @@ test("deviceDraftsCacheSchema parses empty object cleanly for first-run Paseo de
   assert.deepEqual(parsed.drafts, {});
   assert.deepEqual(parsed.deletedAt, {});
   assert.deepEqual(parsed.viewState, DEFAULT_INBOX_VIEW_STATE);
+  assert.equal("paneMode" in parsed.viewState, false);
+});
+
+test("deviceDraftsCacheSchema strips legacy paneMode cleanly when upgrading stored device settings", () => {
+  const parsed = deviceDraftsCacheSchema.parse({
+    drafts: {},
+    deletedAt: {},
+    viewState: {
+      selectedFingerprint: "card:host-a:a1:c1",
+      paneMode: "split",
+      viewMode: "pending",
+      groupMode: "host",
+      typeFilter: "questions",
+    },
+  });
+  assert.equal(parsed.viewState.selectedFingerprint, "card:host-a:a1:c1");
+  assert.equal(parsed.viewState.groupMode, "host");
+  assert.equal(parsed.viewState.typeFilter, "questions");
+  assert.equal("paneMode" in parsed.viewState, false);
 });
 
 test("distinguishes UI-only state from visible draft badge content and empty payloads", () => {

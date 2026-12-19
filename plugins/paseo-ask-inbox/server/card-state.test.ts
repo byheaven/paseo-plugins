@@ -21,13 +21,21 @@ import {
   actOnAskCard,
   clearPendingCardsForWorkspaceOnArchive,
   clearPendingCardsOnArchive,
+  isSystemPermissionCancellation,
   reconcileTurn,
+  recordResolvedPermissionHistory,
   registerAskCard,
   restorePendingCards,
   settleReportOnServer,
   shouldClearStoredErrorOnTurn,
 } from "./card-state.ts";
 import type { HistoryLedgerRecord } from "../shared/history.ts";
+import type {
+  ErrorInboxItem,
+  NativeQuestionInboxItem,
+  PermissionInboxItem,
+  TextQuestionInboxItem,
+} from "../shared/types.ts";
 
 interface StubTimelineRow {
   seqStart: number;
@@ -1639,4 +1647,412 @@ test("long-lived pending card does not block settling a subsequent unread schedu
       ?.cardId,
     "card-older",
   );
+});
+
+test("reconcileTurn records text-question history with inferred answers and clears tracked state idempotently", async () => {
+  const askedAt = "2026-12-18T12:00:00.000Z";
+  const replyAt = "2026-12-18T12:02:00.000Z";
+  const replyText = "请选择发布策略。\n\n❓ 待你回复\n1. 选择哪套发布方案？\nA. 灰度发布（推荐）\nB. 全量发布";
+  const agent: StubAgent = {
+    id: "agent-text-q",
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    entries: [
+      {
+        seqStart: 1,
+        turnId: "t-1",
+        timestamp: askedAt,
+        item: { type: "assistant_message", text: replyText },
+      },
+      {
+        seqStart: 2,
+        turnId: "t-2",
+        timestamp: replyAt,
+        item: { type: "user_message", text: "A，先灰度 10%" },
+      },
+    ],
+  };
+
+  let tracked: TextQuestionInboxItem | null = {
+    fingerprint: "text:srv-1:agent-text-q:1",
+    kind: "text-question",
+    serverId: "srv-1",
+    hostLabel: "M4",
+    agentId: "agent-text-q",
+    workspaceId: "ws-1",
+    agentTitle: "发布助手",
+    workspaceTitle: "发布",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse(askedAt),
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "选择哪套发布方案？",
+        options: [
+          { letter: "A", label: "灰度发布", recommended: true },
+          { letter: "B", label: "全量发布", recommended: false },
+        ],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: "请选择发布策略。",
+    replyPromptSummary: "",
+    replyText,
+  };
+
+  const recorded: HistoryLedgerRecord[] = [];
+  const settled: string[] = [];
+  const { agents, paseo } = createHarness([agent]);
+  const callbacks = {
+    getTrackedTextQuestion: (agentId: string) => (agentId === "agent-text-q" ? tracked : null),
+    onTextQuestionSettled: (agentId: string, fingerprint: string) => {
+      settled.push(`${agentId}:${fingerprint}`);
+      tracked = null;
+    },
+    onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record),
+  };
+
+  await reconcileTurn(paseo as never, agent as never, "t-2", false, undefined, callbacks);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]?.id, `agent-text-q:${askedAt}:answered`);
+  assert.equal(recorded[0]?.kind, "text-question");
+  assert.equal(recorded[0]?.action, "answered");
+  assert.deepEqual(recorded[0]?.answers?.["q-1"]?.letters, ["A"]);
+  assert.equal(recorded[0]?.responseText, "A，先灰度 10%");
+  assert.deepEqual(settled, ["agent-text-q:text:srv-1:agent-text-q:1"]);
+  assert.equal(
+    (agents.get("agent-text-q")?.metadata[HISTORY_METADATA_KEY] as { action?: string })?.action,
+    "answered",
+  );
+
+  // Repeat call after settlement is a no-op
+  await reconcileTurn(paseo as never, agent as never, "t-2", true, "completed", callbacks);
+  assert.equal(recorded.length, 1);
+});
+
+test("reconcileTurn records retried history when a human message resumes a stored error without duplicating", async () => {
+  const errorAt = "2026-12-18T13:00:00.000Z";
+  const agent: StubAgent = {
+    id: "agent-err-live",
+    status: "running",
+    archivedAt: null,
+    metadata: {
+      [LAST_ERROR_METADATA_KEY]: {
+        turnId: "t-err",
+        message: "Rate limit exceeded",
+        occurredAt: errorAt,
+      },
+    },
+    entries: [
+      {
+        seqStart: 1,
+        turnId: "t-resume",
+        timestamp: "2026-12-18T13:01:00.000Z",
+        item: { type: "user_message", text: "换轻量模式继续执行" },
+      },
+    ],
+  };
+
+  const recorded: HistoryLedgerRecord[] = [];
+  const { agents, paseo } = createHarness([agent]);
+  await reconcileTurn(paseo as never, agent as never, "t-resume", false, undefined, {
+    onHistoryRecorded: (record) => recorded.push(record),
+  });
+
+  assert.equal(agents.get("agent-err-live")?.metadata[LAST_ERROR_METADATA_KEY], undefined);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]?.id, `agent-err-live:${errorAt}:retried`);
+  assert.equal(recorded[0]?.kind, "error");
+  assert.equal(recorded[0]?.action, "retried");
+  assert.equal(recorded[0]?.responseText, "换轻量模式继续执行");
+});
+
+test("recordResolvedPermissionHistory records native tool approvals and native questions with deterministic IDs", async () => {
+  const permAgent: StubAgent = {
+    id: "agent-perm",
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+  const nativeQAgent: StubAgent = {
+    id: "agent-nq",
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+
+  const trackedPerm: PermissionInboxItem = {
+    fingerprint: "perm:srv-1:agent-perm:req-perm-1",
+    kind: "permission",
+    serverId: "srv-1",
+    hostLabel: "M4",
+    agentId: "agent-perm",
+    workspaceId: "ws-1",
+    agentTitle: "部署脚本",
+    workspaceTitle: "部署",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse("2026-12-18T14:00:00.000Z"),
+    requestId: "req-perm-1",
+    requestKind: "tool",
+    requestName: "Bash",
+    requestTitle: "运行 bun test",
+    description: "Run unit tests",
+    inputPreview: "bun test",
+    rawInput: { command: "bun test" },
+  };
+
+  const trackedNativeQ: NativeQuestionInboxItem = {
+    fingerprint: "native:srv-1:agent-nq:req-q-1:abc",
+    kind: "native-question",
+    serverId: "srv-1",
+    hostLabel: "M4",
+    agentId: "agent-nq",
+    workspaceId: "ws-1",
+    agentTitle: "架构评审",
+    workspaceTitle: "架构",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse("2026-12-18T14:05:00.000Z"),
+    requestId: "req-q-1",
+    requestName: "AskUserQuestion",
+    rawInput: {},
+    precedingContext: "",
+    replyPromptSummary: "",
+    questions: [
+      {
+        id: "q-arch",
+        number: 1,
+        title: "采用单栏还是分屏？",
+        options: [
+          { letter: "A", label: "统一单栏", recommended: true },
+          { letter: "B", label: "保留分屏", recommended: false },
+        ],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+  };
+
+  const recorded: HistoryLedgerRecord[] = [];
+  const { agents, paseo } = createHarness([permAgent, nativeQAgent]);
+  const callbacks = {
+    onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record),
+  };
+
+  await recordResolvedPermissionHistory(
+    {
+      agent: permAgent as never,
+      requestId: "req-perm-1",
+      resolution: { behavior: "allow" } as never,
+      trackedItem: trackedPerm,
+    },
+    paseo as never,
+    callbacks,
+  );
+
+  await recordResolvedPermissionHistory(
+    {
+      agent: nativeQAgent as never,
+      requestId: "req-q-1",
+      resolution: {
+        behavior: "allow",
+        updatedInput: { answers: { "q-arch": "统一单栏" } },
+      } as never,
+      trackedItem: trackedNativeQ,
+    },
+    paseo as never,
+    callbacks,
+  );
+
+  assert.equal(recorded.length, 2);
+  assert.equal(recorded[0]?.id, "agent-perm:req-perm-1:approved");
+  assert.equal(recorded[0]?.kind, "permission");
+  assert.equal(recorded[0]?.action, "approved");
+  assert.equal(recorded[0]?.responsePreview, "允许 · 运行 bun test");
+
+  assert.equal(recorded[1]?.id, "agent-nq:req-q-1:answered");
+  assert.equal(recorded[1]?.kind, "native-question");
+  assert.equal(recorded[1]?.action, "answered");
+  assert.equal(recorded[1]?.responseText, "统一单栏");
+  assert.deepEqual(recorded[1]?.answers?.["q-arch"]?.letters, ["A"]);
+  assert.equal(
+    (agents.get("agent-nq")?.metadata[HISTORY_METADATA_KEY] as { action?: string })?.action,
+    "answered",
+  );
+});
+
+test("recordResolvedPermissionHistory ignores Paseo system auto-cancellations and keeps explicit user denials", async () => {
+  assert.equal(isSystemPermissionCancellation({ behavior: "deny", message: "Turn failed" } as never), true);
+  assert.equal(isSystemPermissionCancellation({ behavior: "deny", message: "Interrupted" } as never), true);
+  assert.equal(
+    isSystemPermissionCancellation({ behavior: "deny", message: "Permission request canceled" } as never),
+    true,
+  );
+  assert.equal(
+    isSystemPermissionCancellation({
+      behavior: "deny",
+      message: "The user answered with a message instead of approving. Their message follows.",
+    } as never),
+    true,
+  );
+  assert.equal(isSystemPermissionCancellation({ behavior: "deny", message: "不要执行这条命令" } as never), false);
+  assert.equal(isSystemPermissionCancellation({ behavior: "allow" } as never), false);
+
+  const permAgent: StubAgent = {
+    id: "agent-sys-cancel",
+    title: "系统取消测试",
+    cwd: "/tmp/demo",
+    provider: "claude",
+    status: "error",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+
+  const trackedPerm: PermissionInboxItem = {
+    fingerprint: "perm:srv-1:agent-sys-cancel:req-cancel",
+    kind: "permission",
+    serverId: "srv-1",
+    hostLabel: "M4",
+    agentId: "agent-sys-cancel",
+    workspaceId: "ws-1",
+    agentTitle: "系统取消测试",
+    workspaceTitle: "测试",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse("2026-12-18T14:00:00.000Z"),
+    requestId: "req-cancel",
+    requestKind: "tool",
+    requestName: "Bash",
+    requestTitle: "rm -rf /tmp/demo",
+    description: "",
+    inputPreview: "rm -rf /tmp/demo",
+    rawInput: {},
+  };
+
+  const recorded: HistoryLedgerRecord[] = [];
+  const { agents, paseo } = createHarness([permAgent]);
+  const callbacks = {
+    onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record),
+  };
+
+  const sysResult = await recordResolvedPermissionHistory(
+    {
+      agent: permAgent as never,
+      requestId: "req-cancel",
+      resolution: { behavior: "deny", message: "Turn failed" } as never,
+      trackedItem: trackedPerm,
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(sysResult, null);
+  assert.equal(recorded.length, 0);
+  assert.equal(agents.get("agent-sys-cancel")?.metadata[HISTORY_METADATA_KEY], undefined);
+
+  const userDenyResult = await recordResolvedPermissionHistory(
+    {
+      agent: permAgent as never,
+      requestId: "req-cancel",
+      resolution: { behavior: "deny", message: "风险太高，先别执行" } as never,
+      trackedItem: trackedPerm,
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.ok(userDenyResult);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]?.action, "denied");
+  assert.equal(recorded[0]?.responsePreview, "拒绝 · 风险太高，先别执行");
+});
+
+test("reconcileTurn records retried history for native tracked errors without LAST_ERROR_METADATA_KEY and survives transient timeline failures", async () => {
+  const occurredAt = "2026-12-18T15:00:00.000Z";
+  const repliedAt = "2026-12-18T15:01:00.000Z";
+  const nativeErrAgent: StubAgent = {
+    id: "agent-native-err",
+    title: "原生报错恢复",
+    cwd: "/tmp/demo",
+    provider: "claude",
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    entries: [
+      {
+        seqStart: 2,
+        turnId: "turn-2",
+        timestamp: repliedAt,
+        item: { type: "user_message", text: "切到备用源继续" },
+      },
+    ],
+  };
+
+  const trackedError: ErrorInboxItem = {
+    fingerprint: "err:srv-1:agent-native-err:2026-12-18T15:00:00.000Z:h",
+    kind: "error",
+    serverId: "srv-1",
+    hostLabel: "M4",
+    agentId: "agent-native-err",
+    workspaceId: "ws-1",
+    agentTitle: "原生报错恢复",
+    workspaceTitle: "测试",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse(occurredAt),
+    errorMessage: "upstream reset",
+    occurredAtIso: occurredAt,
+    turnId: "turn-1",
+  };
+
+  const recorded: HistoryLedgerRecord[] = [];
+  let clearedCount = 0;
+  const { paseo } = createHarness([nativeErrAgent]);
+  await reconcileTurn(
+    paseo as never,
+    nativeErrAgent as never,
+    "turn-2",
+    false,
+    undefined,
+    {
+      getTrackedError: (id) => (id === "agent-native-err" ? trackedError : null),
+      onErrorCleared: () => {
+        clearedCount += 1;
+      },
+      onHistoryRecorded: (record) => recorded.push(record),
+    },
+  );
+
+  assert.equal(clearedCount, 1);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]?.id, `agent-native-err:${occurredAt}:retried`);
+  assert.equal(recorded[0]?.kind, "error");
+  assert.equal(recorded[0]?.action, "retried");
+  assert.equal(recorded[0]?.responseText, "切到备用源继续");
 });

@@ -224,8 +224,8 @@ function parseAnswerSegmentForQuestion(
     }
 
     if (!allMatchedOptions && letters.length === 0) {
-      // Handle compact form like "A：自定义说明" or "A+B（补充）：说明" or "Label (custom)"
-      const colonNote = /^([A-HＡ-Ｈ](?:\s*\+\s*[A-HＡ-Ｈ])*)(?:[（(]补充[）)])?[：:]\s*([\s\S]+)$/i.exec(
+      // Handle compact form like "A：自定义说明", "A，补充说明", or "A+B（补充）：说明"
+      const colonNote = /^([A-HＡ-Ｈ](?:\s*\+\s*[A-HＡ-Ｈ])*)(?:[（(]补充[）)])?[：:，,]\s*([\s\S]+)$/i.exec(
         body,
       );
       if (colonNote) {
@@ -392,13 +392,118 @@ export function inferHistoryAnswersFromResponseText(
   return answers;
 }
 
+function clampText(value: string, maxLen: number): string {
+  if (value.length <= maxLen) return value;
+  return maxLen <= 1 ? value.slice(0, maxLen) : `${value.slice(0, maxLen - 1)}…`;
+}
+
+function clampNonEmpty(value: string, maxLen: number, fallback: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return fallback.slice(0, maxLen);
+  return clampText(trimmed, maxLen);
+}
+
+/**
+ * Normalizes a history ledger record so every field strictly satisfies `historyLedgerRecordSchema`
+ * constraints (e.g. long Codex native questions >800 chars, long option labels/descriptions, or
+ * oversized answer text) before persisting or reloading.
+ */
+export function normalizeHistoryLedgerRecord(record: HistoryLedgerRecord): HistoryLedgerRecord {
+  const normalizedQuestions = Array.isArray(record.questions)
+    ? record.questions.slice(0, 16).map((q, idx) => ({
+        id: clampNonEmpty(q.id, 64, `q-${idx + 1}`),
+        number:
+          typeof q.number === "number" && Number.isInteger(q.number) && q.number > 0
+            ? q.number
+            : null,
+        title: clampNonEmpty(q.title, 800, `问题 ${idx + 1}`),
+        options: Array.isArray(q.options)
+          ? q.options.slice(0, 16).map((opt, optIdx) => ({
+              letter: clampNonEmpty(opt.letter, 8, String.fromCharCode(65 + (optIdx % 26))),
+              label: clampNonEmpty(opt.label, 320, `选项 ${optIdx + 1}`),
+              ...(typeof opt.description === "string"
+                ? { description: clampText(opt.description, 1_200) }
+                : {}),
+              recommended: Boolean(opt.recommended),
+            }))
+          : [],
+        multiSelect: Boolean(q.multiSelect),
+        allowCustom: Boolean(q.allowCustom),
+      }))
+    : undefined;
+
+  let normalizedAnswers: Record<string, HistoryQuestionAnswer> | undefined;
+  if (record.answers && typeof record.answers === "object" && !Array.isArray(record.answers)) {
+    const entries = Object.entries(record.answers).slice(0, 32);
+    if (entries.length > 0) {
+      normalizedAnswers = {};
+      for (const [key, ans] of entries) {
+        if (!ans || typeof ans !== "object") continue;
+        const safeKey = clampNonEmpty(key, 64, "q");
+        normalizedAnswers[safeKey] = {
+          letters: Array.isArray(ans.letters)
+            ? ans.letters
+                .filter((l): l is string => typeof l === "string" && l.length > 0)
+                .slice(0, 16)
+                .map((l) => l.slice(0, 8))
+            : [],
+          customText: typeof ans.customText === "string" ? clampText(ans.customText, 8_000) : "",
+          ...(ans.skipped ? { skipped: true } : {}),
+        };
+      }
+      if (Object.keys(normalizedAnswers).length === 0) {
+        normalizedAnswers = undefined;
+      }
+    }
+  }
+
+  const candidate: HistoryLedgerRecord = {
+    id: clampNonEmpty(record.id, 180, `${record.agentId || "agent"}:${record.handledAtMs}`),
+    agentId: clampNonEmpty(record.agentId, 128, "unknown"),
+    workspaceId:
+      typeof record.workspaceId === "string" ? clampText(record.workspaceId, 128) : null,
+    provider: typeof record.provider === "string" ? clampText(record.provider, 64) : "",
+    kind: record.kind,
+    action: record.action,
+    handledAtMs:
+      typeof record.handledAtMs === "number" && Number.isFinite(record.handledAtMs) && record.handledAtMs >= 0
+        ? Math.floor(record.handledAtMs)
+        : 0,
+    replyAtIso:
+      typeof record.replyAtIso === "string" && record.replyAtIso.trim()
+        ? clampText(record.replyAtIso.trim(), 64)
+        : null,
+    title: clampText(record.title ?? "", 160),
+    projectKey: clampText(record.projectKey ?? "", 64),
+    projectLabel: clampText(record.projectLabel ?? "", 64),
+    summary: clampText(record.summary ?? "", 240),
+    responsePreview: clampText(record.responsePreview ?? "", 400),
+    responseText: clampText(record.responseText ?? "", 16_000),
+    contextText: clampText(record.contextText ?? "", 8_000),
+    askedPromptText: clampText(record.askedPromptText ?? "", 16_000),
+    ...(normalizedQuestions ? { questions: normalizedQuestions } : {}),
+    ...(normalizedAnswers ? { answers: normalizedAnswers } : {}),
+    ...(typeof record.cardId === "string" && record.cardId.trim()
+      ? { cardId: clampText(record.cardId.trim(), 96) }
+      : {}),
+    isBot: Boolean(record.isBot),
+    scheduleId:
+      typeof record.scheduleId === "string" && record.scheduleId.trim()
+        ? clampText(record.scheduleId.trim(), 128)
+        : null,
+  };
+
+  return historyLedgerRecordSchema.parse(candidate);
+}
+
 export function fitHistoryRecordWithinByteLimit(
   record: HistoryLedgerRecord,
   maxBytes = HISTORY_MAX_BYTES_PER_ENTRY,
 ): HistoryLedgerRecord {
-  if (estimateUtf8Bytes(record) <= maxBytes) return record;
+  const normalized = normalizeHistoryLedgerRecord(record);
+  if (estimateUtf8Bytes(normalized) <= maxBytes) return normalized;
 
-  let next: HistoryLedgerRecord = { ...record };
+  let next: HistoryLedgerRecord = { ...normalized };
   if (next.askedPromptText.length > 2_000) {
     next = { ...next, askedPromptText: `${next.askedPromptText.slice(0, 1_999)}…` };
     if (estimateUtf8Bytes(next) <= maxBytes) return next;
