@@ -65,10 +65,22 @@ function isHumanMessage(item: TimelineItem): item is TimelineItem & { readonly t
   );
 }
 
+const EXPLICIT_CARD_ANSWER_PREFIX = "ask-inbox:answer:";
+
+function extractCardAnswerId(item: TimelineItem): string | null {
+  if (item.clientMessageId?.startsWith(EXPLICIT_CARD_ANSWER_PREFIX)) {
+    return item.clientMessageId;
+  }
+  if (item.messageId?.startsWith(EXPLICIT_CARD_ANSWER_PREFIX)) {
+    return item.messageId;
+  }
+  return null;
+}
+
 function isMatchingReply(item: TimelineItem, cardId?: string): item is TimelineItem & { readonly text: string } {
   if (!isHumanMessage(item)) return false;
-  const replyId = item.clientMessageId ?? item.messageId;
-  if (cardId && replyId?.startsWith("ask-inbox:answer:") && replyId !== "ask-inbox:answer:" + cardId) {
+  const cardAnswerId = extractCardAnswerId(item);
+  if (cardAnswerId && (!cardId || cardAnswerId !== `${EXPLICIT_CARD_ANSWER_PREFIX}${cardId}`)) {
     return false;
   }
   return true;

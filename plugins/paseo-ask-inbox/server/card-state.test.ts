@@ -49,6 +49,10 @@ interface StubTimelineRow {
 interface StubAgent {
   id: string;
   workspaceId?: string | null;
+  parentAgentId?: string | null;
+  title?: string;
+  cwd?: string;
+  provider?: string;
   status: string;
   archivedAt: string | null;
   attentionReason?: string | null;
@@ -2055,4 +2059,347 @@ test("reconcileTurn records retried history for native tracked errors without LA
   assert.equal(recorded[0]?.kind, "error");
   assert.equal(recorded[0]?.action, "retried");
   assert.equal(recorded[0]?.responseText, "切到备用源继续");
+});
+
+test("recordResolvedPermissionHistory skips child-agent resolutions without actor provenance while keeping top-level user decisions", async () => {
+  const childByField: StubAgent = {
+    id: "agent-child-field",
+    parentAgentId: "agent-parent-1",
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+  const childByLabel: StubAgent = {
+    id: "agent-child-label",
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    labels: { "paseo.parent-agent-id": "agent-parent-1" },
+    entries: [],
+  };
+  const childRefreshedOnly: StubAgent = {
+    id: "agent-child-refreshed",
+    parentAgentId: "agent-parent-2",
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+  const childSelfLabelConflict: StubAgent = {
+    id: "agent-child-conflict",
+    parentAgentId: "agent-parent-3",
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    labels: { "paseo.parent-agent-id": " agent-child-conflict " },
+    entries: [],
+  };
+  const childHookOnly: StubAgent = {
+    id: "agent-child-hook-only",
+    parentAgentId: null,
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+  const topLevelAgent: StubAgent = {
+    id: "agent-top-level",
+    parentAgentId: null,
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    entries: [],
+  };
+
+  const makeTrackedPerm = (agentId: string, requestId: string): PermissionInboxItem => ({
+    fingerprint: `perm:srv-a:${agentId}:${requestId}`,
+    kind: "permission",
+    serverId: "srv-a",
+    hostLabel: "Host-A",
+    agentId,
+    workspaceId: "ws-1",
+    agentTitle: "Worker",
+    workspaceTitle: "Workspace",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse("2026-12-18T16:00:00.000Z"),
+    requestId,
+    requestKind: "tool",
+    requestName: "Bash",
+    requestTitle: "Run build",
+    description: "Run build script",
+    inputPreview: "npm run build",
+    rawInput: { command: "npm run build" },
+  });
+
+  const recorded: HistoryLedgerRecord[] = [];
+  const { agents, paseo } = createHarness([
+    childByField,
+    childByLabel,
+    childRefreshedOnly,
+    childSelfLabelConflict,
+    childHookOnly,
+    topLevelAgent,
+  ]);
+  const callbacks = {
+    onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record),
+  };
+
+  const resField = await recordResolvedPermissionHistory(
+    {
+      agent: childByField as never,
+      requestId: "req-child-1",
+      resolution: { behavior: "allow" } as never,
+      trackedItem: makeTrackedPerm(childByField.id, "req-child-1"),
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(resField, null);
+
+  const resLabel = await recordResolvedPermissionHistory(
+    {
+      agent: childByLabel as never,
+      requestId: "req-child-2",
+      resolution: { behavior: "allow" } as never,
+      trackedItem: makeTrackedPerm(childByLabel.id, "req-child-2"),
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(resLabel, null);
+
+  // Hook payload omits parentAgentId, but refreshed live agent snapshot has it.
+  const resRefreshed = await recordResolvedPermissionHistory(
+    {
+      agent: { id: childRefreshedOnly.id, status: "running", archivedAt: null, metadata: {} } as never,
+      requestId: "req-child-3",
+      resolution: { behavior: "allow" } as never,
+      trackedItem: makeTrackedPerm(childRefreshedOnly.id, "req-child-3"),
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(resRefreshed, null);
+
+  // Self-referencing label must not mask a valid non-self parentAgentId field.
+  const resConflict = await recordResolvedPermissionHistory(
+    {
+      agent: childSelfLabelConflict as never,
+      requestId: "req-child-4",
+      resolution: { behavior: "allow" } as never,
+      trackedItem: makeTrackedPerm(childSelfLabelConflict.id, "req-child-4"),
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(resConflict, null);
+
+  // Hook payload carries parentAgentId even when the refreshed snapshot no longer has it.
+  const resHookOnly = await recordResolvedPermissionHistory(
+    {
+      agent: { ...childHookOnly, parentAgentId: "agent-parent-4" } as never,
+      requestId: "req-child-5",
+      resolution: { behavior: "allow" } as never,
+      trackedItem: makeTrackedPerm(childHookOnly.id, "req-child-5"),
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(resHookOnly, null);
+
+  assert.equal(recorded.length, 0);
+  assert.equal(agents.get(childByField.id)?.metadata[HISTORY_METADATA_KEY], undefined);
+  assert.equal(agents.get(childByLabel.id)?.metadata[HISTORY_METADATA_KEY], undefined);
+  assert.equal(agents.get(childRefreshedOnly.id)?.metadata[HISTORY_METADATA_KEY], undefined);
+  assert.equal(agents.get(childSelfLabelConflict.id)?.metadata[HISTORY_METADATA_KEY], undefined);
+  assert.equal(agents.get(childHookOnly.id)?.metadata[HISTORY_METADATA_KEY], undefined);
+
+  // Control: top-level agent approval is still recorded in history.
+  const resTop = await recordResolvedPermissionHistory(
+    {
+      agent: topLevelAgent as never,
+      requestId: "req-top-1",
+      resolution: { behavior: "allow" } as never,
+      trackedItem: makeTrackedPerm(topLevelAgent.id, "req-top-1"),
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.ok(resTop);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]?.id, "agent-top-level:req-top-1:approved");
+  assert.equal(recorded[0]?.action, "approved");
+});
+
+test("structured card submission does not settle or backfill coexisting report, text-question, or error items", async () => {
+  const baseTs = "2026-12-18T17:00:00.000Z";
+  const cardAnswerTs = "2026-12-18T17:01:00.000Z";
+  const reportText = "Scheduled status digest";
+  const textQuestionBody = "Please confirm next step.\n\n❓ 待你回复\n1. Continue?\nA. Yes\nB. No";
+
+  const reportAgent: StubAgent = {
+    id: "agent-card-plus-report",
+    status: "idle",
+    archivedAt: null,
+    metadata: {},
+    labels: { [SCHEDULE_ID_LABEL_KEY]: "sched-digest" },
+    entries: [
+      { seqStart: 1, turnId: "t-1", timestamp: baseTs, item: { type: "assistant_message", text: reportText } },
+      {
+        seqStart: 2,
+        turnId: "t-2",
+        timestamp: cardAnswerTs,
+        item: {
+          type: "user_message",
+          text: "A. Yes",
+          clientMessageId: "ask-inbox:answer:card-coexist-1",
+        },
+      },
+    ],
+  };
+
+  const textQAgent: StubAgent = {
+    id: "agent-card-plus-textq",
+    status: "running",
+    archivedAt: null,
+    metadata: {},
+    entries: [
+      { seqStart: 1, turnId: "t-1", timestamp: baseTs, item: { type: "assistant_message", text: textQuestionBody } },
+      {
+        seqStart: 2,
+        turnId: "t-2",
+        timestamp: cardAnswerTs,
+        item: {
+          type: "user_message",
+          text: "A. Yes",
+          clientMessageId: "ask-inbox:answer:card-coexist-2",
+        },
+      },
+    ],
+  };
+
+  const errorAgent: StubAgent = {
+    id: "agent-card-plus-error",
+    status: "running",
+    archivedAt: null,
+    metadata: {
+      [LAST_ERROR_METADATA_KEY]: {
+        turnId: "t-err",
+        message: "Temporary upstream timeout",
+        occurredAt: baseTs,
+      },
+    },
+    entries: [
+      {
+        seqStart: 2,
+        turnId: "t-2",
+        timestamp: cardAnswerTs,
+        item: {
+          type: "user_message",
+          text: "A. Yes",
+          clientMessageId: "ask-inbox:answer:card-coexist-3",
+        },
+      },
+    ],
+  };
+
+  const trackedTextQ: TextQuestionInboxItem = {
+    fingerprint: "text:srv-a:agent-card-plus-textq:1",
+    kind: "text-question",
+    serverId: "srv-a",
+    hostLabel: "Host-A",
+    agentId: textQAgent.id,
+    workspaceId: "ws-1",
+    agentTitle: "Assistant",
+    workspaceTitle: "Workspace",
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.parse(baseTs),
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "Continue?",
+        options: [
+          { letter: "A", label: "Yes", recommended: true },
+          { letter: "B", label: "No", recommended: false },
+        ],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+    precedingContext: "Please confirm next step.",
+    replyPromptSummary: "",
+    replyText: textQuestionBody,
+  };
+
+  const recorded: HistoryLedgerRecord[] = [];
+  const settledTextQ: string[] = [];
+  const { agents, paseo } = createHarness([reportAgent, textQAgent, errorAgent]);
+  const callbacks = {
+    getTrackedTextQuestion: (id: string) => (id === textQAgent.id ? trackedTextQ : null),
+    onTextQuestionSettled: (id: string, fp: string) => settledTextQ.push(`${id}:${fp}`),
+    onHistoryRecorded: (record: HistoryLedgerRecord) => recorded.push(record),
+  };
+
+  // 1. Report must remain open/unread when only a structured card answer exists after it.
+  const reportResult = await settleReportOnServer(
+    {
+      agentId: reportAgent.id,
+      action: "replied",
+      replyAtIso: baseTs,
+      reportText,
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(reportResult.status, "open");
+  assert.equal(agents.get(reportAgent.id)?.metadata[READ_AT_METADATA_KEY], undefined);
+
+  // 2. Text-question must not be settled or backfilled from a structured card answer.
+  await reconcileTurn(paseo as never, textQAgent as never, "t-2", false, undefined, callbacks);
+  assert.deepEqual(settledTextQ, []);
+  assert.equal(agents.get(textQAgent.id)?.metadata[HISTORY_METADATA_KEY], undefined);
+
+  // 3. Error must not record a retried history entry from a structured card answer.
+  await reconcileTurn(paseo as never, errorAgent as never, "t-2", false, undefined, callbacks);
+  assert.equal(agents.get(errorAgent.id)?.metadata[HISTORY_METADATA_KEY], undefined);
+  assert.equal(recorded.length, 0);
+
+  // Control: a plain human follow-up message after the report still records an annotated entry.
+  reportAgent.entries.push({
+    seqStart: 3,
+    turnId: "t-3",
+    timestamp: "2026-12-18T17:02:00.000Z",
+    item: {
+      type: "user_message",
+      text: "Noted, please include latency tomorrow.",
+      clientMessageId: "plain-reply-1",
+    },
+  });
+  const plainReportResult = await settleReportOnServer(
+    {
+      agentId: reportAgent.id,
+      action: "replied",
+      replyAtIso: baseTs,
+      reportText,
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(plainReportResult.status, "replied");
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]?.kind, "report");
+  assert.equal(recorded[0]?.action, "annotated");
+  assert.equal(recorded[0]?.responseText, "Noted, please include latency tomorrow.");
 });
