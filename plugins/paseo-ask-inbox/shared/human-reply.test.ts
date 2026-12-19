@@ -233,3 +233,77 @@ test("identical consecutive text questions within 60s match their own answer ins
   );
   assert.equal(firstAnswerViaCursor?.text, "A");
 });
+
+test("firstHumanReply without cardId ignores structured card answers and matches only plain human replies", async () => {
+  const createdAt = "2026-12-18T11:00:00.000Z";
+  const reportText = "Daily summary report";
+  const entriesWithOnlyCardAnswers = [
+    { seqStart: 1, timestamp: createdAt, item: { type: "assistant_message", text: reportText } },
+    {
+      seqStart: 2,
+      timestamp: "2026-12-18T11:00:05.000Z",
+      item: {
+        type: "user_message",
+        text: "A. Proceed",
+        clientMessageId: "ask-inbox:answer:card-1",
+      },
+    },
+    {
+      seqStart: 3,
+      timestamp: "2026-12-18T11:00:08.000Z",
+      item: {
+        type: "user_message",
+        text: "B. Defer",
+        clientMessageId: "",
+        messageId: "ask-inbox:answer:card-2",
+      },
+    },
+  ];
+
+  // Cursor scan without cardId must not match structured card answers.
+  const viaCursor = await firstHumanReply(
+    { refetch: async () => makePage({ epoch: "e1", entries: entriesWithOnlyCardAnswers }) },
+    { createdAt, cursor: { epoch: "e1", seq: 1 }, anchorText: reportText },
+  );
+  assert.equal(viaCursor, undefined);
+
+  // Anchor tail scan without cardId must not match structured card answers.
+  const viaAnchor = await firstHumanReply(
+    { refetch: async () => makePage({ epoch: "e1", entries: entriesWithOnlyCardAnswers }) },
+    { createdAt, anchorText: reportText },
+  );
+  assert.equal(viaAnchor, undefined);
+
+  // Timestamp-only scan (e.g. error recovery) without cardId must not match structured card answers.
+  const viaTimestamp = await firstHumanReply(
+    { refetch: async () => makePage({ epoch: "e1", entries: entriesWithOnlyCardAnswers }) },
+    { createdAt },
+  );
+  assert.equal(viaTimestamp, undefined);
+
+  // Calling with a specific cardId matches only that card's explicit submission.
+  const matchingCard = await firstHumanReply(
+    { refetch: async () => makePage({ epoch: "e1", entries: entriesWithOnlyCardAnswers }) },
+    { createdAt, cursor: { epoch: "e1", seq: 1 }, cardId: "card-2" },
+  );
+  assert.equal(matchingCard?.text, "B. Defer");
+
+  // A subsequent plain human message still matches report/text/error callers.
+  const entriesWithPlainFollowUp = [
+    ...entriesWithOnlyCardAnswers,
+    {
+      seqStart: 4,
+      timestamp: "2026-12-18T11:00:15.000Z",
+      item: {
+        type: "user_message",
+        text: "Looks good, keep tracking this.",
+        clientMessageId: "plain-human-1",
+      },
+    },
+  ];
+  const plainReply = await firstHumanReply(
+    { refetch: async () => makePage({ epoch: "e1", entries: entriesWithPlainFollowUp }) },
+    { createdAt, cursor: { epoch: "e1", seq: 1 }, anchorText: reportText },
+  );
+  assert.equal(plainReply?.text, "Looks good, keep tracking this.");
+});

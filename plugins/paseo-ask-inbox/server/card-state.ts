@@ -41,6 +41,7 @@ import {
 import { formatQuestionSnapshotMarkdown } from "../shared/history-resolver";
 import { parseNativeQuestionRequest } from "../shared/native-questions";
 import {
+  PARENT_AGENT_ID_LABEL_KEY,
   classifyBusinessProject,
   extractBotId,
   extractScheduleId,
@@ -1342,6 +1343,19 @@ export function isSystemPermissionCancellation(
   return SYSTEM_PERMISSION_CANCEL_MESSAGES.has(msg);
 }
 
+function hasParentAgent(agent: {
+  readonly id: string;
+  readonly parentAgentId?: string | null;
+  readonly labels?: Readonly<Record<string, string>> | null;
+}): boolean {
+  const fromField =
+    typeof agent.parentAgentId === "string" ? agent.parentAgentId.trim() : "";
+  if (fromField && fromField !== agent.id) return true;
+  const fromLabelRaw = agent.labels?.[PARENT_AGENT_ID_LABEL_KEY];
+  const fromLabel = typeof fromLabelRaw === "string" ? fromLabelRaw.trim() : "";
+  return Boolean(fromLabel && fromLabel !== agent.id);
+}
+
 export function recordResolvedPermissionHistory(
   params: {
     readonly agent: PluginHookAgent;
@@ -1357,11 +1371,14 @@ export function recordResolvedPermissionHistory(
   const { requestId, resolution, trackedItem, rawRequest } = params;
   if (!trackedItem && !rawRequest) return Promise.resolve(null);
   if (isSystemPermissionCancellation(resolution)) return Promise.resolve(null);
+  // Parent agents can resolve descendant permissions/questions via respond_to_permission,
+  // and agent.permission.after carries no actor provenance.
+  if (hasParentAgent(params.agent)) return Promise.resolve(null);
 
   return serialize(params.agent.id, async () => {
     const handle = paseo.agents.ref(params.agent.id);
     const agent = await refreshAgent(handle).catch(() => null);
-    if (!agent || agent.archivedAt || isHiddenHelperAgent(agent)) return null;
+    if (!agent || agent.archivedAt || isHiddenHelperAgent(agent) || hasParentAgent(agent)) return null;
 
     const isQuestion = trackedItem
       ? trackedItem.kind === "native-question"
