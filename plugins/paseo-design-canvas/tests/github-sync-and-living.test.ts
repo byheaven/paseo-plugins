@@ -1470,7 +1470,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
     const storage = path.join(worktreeA, "design");
     const paseoHome = path.join(tempRoot, "t1-home");
-    const cfg: DesignCanvasConfig = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storage: "workspace" };
+    const cfg: DesignCanvasConfig = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "workspace" };
 
     await createSampleDesign(storage, "checkout", {
       title: "Checkout",
@@ -1524,7 +1524,19 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     });
     expect(status.designs[0]?.livingCandidateReady).toBe(false);
 
-    // Manual apply (both default and force=true) must refuse without mutating live bytes, state, or candidateDir.
+    // Manual apply (both force=false and force=true) must refuse without mutating live bytes, state, or candidateDir.
+    const resDefault = await rpc.call<{ slug: string; status: string; appliedCommit: string | null }>(
+      applyLivingCandidate,
+      {
+        workspaceId: rpc.workspaceId,
+        slug: "checkout",
+        action: "apply",
+        force: false,
+      },
+    );
+    expect(resDefault.appliedCommit).toBeNull();
+    expect(resDefault.status).toBe("running");
+
     const res = await rpc.call<{ slug: string; status: string; appliedCommit: string | null }>(applyLivingCandidate, {
       workspaceId: rpc.workspaceId,
       slug: "checkout",
@@ -1546,12 +1558,12 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const paseoHome = path.join(tempRoot, "t2-home");
     const cfgNoAuto: DesignCanvasConfig = {
       ...DEFAULT_DESIGN_CANVAS_CONFIG,
-      storage: "workspace",
+      storageMode: "workspace",
       livingCatchupEnabled: false,
     };
     const cfgAuto: DesignCanvasConfig = {
       ...DEFAULT_DESIGN_CANVAS_CONFIG,
-      storage: "workspace",
+      storageMode: "workspace",
       livingCatchupEnabled: true,
     };
 
@@ -1715,7 +1727,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
     const storage = path.join(worktreeA, "design");
     const paseoHome = path.join(tempRoot, "t3-home");
-    const cfg: DesignCanvasConfig = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storage: "workspace" };
+    const cfg: DesignCanvasConfig = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "workspace" };
 
     await createSampleDesign(storage, "checkout", {
       title: "Checkout",
@@ -1811,15 +1823,27 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect(missingCommit.appliedCommit).toBeNull();
     expect(missingCommit.status).toBe("candidate_ready");
 
-    // Symlink marker
+    // Symlink marker (uses a separate staging dir so no existing marker needs deletion)
+    const symlinkCandidateDir = await resolveCandidateDir(storage, "checkout", commitC, paseoHome, "runsym");
+    await writeFile(
+      path.join(symlinkCandidateDir, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(symlinkCandidateDir, "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Candidate Sym</main></body></html>\n',
+      "utf8",
+    );
     const externalMarker = path.join(tempRoot, "ext-marker.json");
     await writeFile(externalMarker, JSON.stringify({ targetCommit: commitC, completedAt: 1000 }), "utf8");
-    await rm(path.join(candidateDir, CANDIDATE_READY_MARKER));
-    await symlink(externalMarker, path.join(candidateDir, CANDIDATE_READY_MARKER));
+    await symlink(externalMarker, path.join(symlinkCandidateDir, CANDIDATE_READY_MARKER));
     const symlinkRes = await installLivingCandidate({
       storageRoot: storage,
       workspaceRoot: worktreeA,
       slug: "checkout",
+      candidateDir: symlinkCandidateDir,
+      targetCommit: commitC,
       paseoHome,
     });
     expect(symlinkRes.appliedCommit).toBeNull();
@@ -1831,7 +1855,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
     const storage = path.join(worktreeA, "design");
     const paseoHome = path.join(tempRoot, "t4-home");
-    const cfg: DesignCanvasConfig = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storage: "workspace" };
+    const cfg: DesignCanvasConfig = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "workspace" };
 
     await createSampleDesign(storage, "checkout", {
       title: "Checkout",
@@ -1920,5 +1944,374 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect((await store.readComments(storage, "checkout")).comments[0]?.status).toBe("resolved");
     expect(await readFile(path.join(storage, "checkout", TWEAKS_FILE), "utf8")).toContain('"gap":16');
     expect(await readFile(path.join(storage, "checkout", TWEAKS_CSS), "utf8")).toContain("--gap: 16px");
+
+    // Repeated apply after candidate has already been applied must NOT return status="applied" again.
+    const repeated = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
+      workspaceId: rpc.workspaceId,
+      slug: "checkout",
+      action: "apply",
+      force: false,
+    });
+    expect(repeated.appliedCommit).toBeNull();
+    expect(repeated.status).toBe("failed");
+  });
+
+  test("T5 (B1): manual apply refuses non-applyable statuses (running/failed) even when a matching ready marker exists", async () => {
+    const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
+    const storage = path.join(worktreeA, "design");
+    const paseoHome = path.join(tempRoot, "t5-home");
+    const cfg: DesignCanvasConfig = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "workspace" };
+
+    await createSampleDesign(storage, "checkout", {
+      title: "Checkout",
+      htmlBody: "Original Live A",
+      living: { watchPaths: ["src/ui/"], reflectedCommit: initialCommit },
+    });
+
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'B';\n", "utf8");
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "commit B"]);
+    await runGit(worktreeA, ["push", "origin", "main"]);
+    const commitB = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+
+    const startSnap = await captureDesignSnapshot(storage, "checkout");
+    const candidateDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runb1");
+    await writeFile(
+      path.join(candidateDir, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDir, "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Candidate B</main></body></html>\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDir, CANDIDATE_READY_MARKER),
+      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      "utf8",
+    );
+
+    for (const nonApplyableStatus of ["running", "failed"] as const) {
+      await store.updateCanvasMetadata(storage, (c) => ({
+        ...c,
+        livingState: {
+          checkout: {
+            status: nonApplyableStatus,
+            designId: "dc-checkout",
+            runId: "runb1",
+            targetCommit: commitB,
+            startDigest: startSnap.contentDigest,
+            candidateDir,
+            changedPaths: ["src/ui/Button.tsx"],
+            lastCheckedAt: 1000,
+            lastError: null,
+            attempts: 1,
+            backgroundAgentId: nonApplyableStatus === "running" ? "bg-1" : null,
+            updatedAt: Date.now(),
+          },
+        },
+      }));
+
+      const rpc = createRpcHarness(worktreeA, cfg);
+      const status = await rpc.call<{ designs: Array<{ livingCandidateReady: boolean }> }>(getSyncStatus, {
+        workspaceId: rpc.workspaceId,
+        slug: "checkout",
+      });
+      expect(status.designs[0]?.livingCandidateReady).toBe(false);
+
+      for (const force of [false, true]) {
+        const res = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
+          workspaceId: rpc.workspaceId,
+          slug: "checkout",
+          action: "apply",
+          force,
+        });
+        expect(res.appliedCommit).toBeNull();
+        expect(res.status).toBe(nonApplyableStatus);
+        expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
+        expect(await readFile(path.join(candidateDir, "desktop.html"), "utf8")).toContain("Candidate B");
+      }
+    }
+  });
+
+  test("T6 (B3 & B4): origin advancing while awaiting agent refresh supersedes B instead of auto-installing B", async () => {
+    const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
+    const storage = path.join(worktreeA, "design");
+    const paseoHome = path.join(tempRoot, "t6-home");
+    const cfgAuto: DesignCanvasConfig = {
+      ...DEFAULT_DESIGN_CANVAS_CONFIG,
+      storageMode: "workspace",
+      livingCatchupEnabled: true,
+    };
+
+    await createSampleDesign(storage, "checkout", {
+      title: "Checkout",
+      htmlBody: "Original Live A",
+      living: { watchPaths: ["src/ui/"], reflectedCommit: initialCommit },
+    });
+
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'B';\n", "utf8");
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "commit B"]);
+    await runGit(worktreeA, ["push", "origin", "main"]);
+    const commitB = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+
+    const startSnap = await captureDesignSnapshot(storage, "checkout");
+    const candidateDirB = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runb3");
+    await writeFile(
+      path.join(candidateDirB, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDirB, "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Candidate B</main></body></html>\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDirB, CANDIDATE_READY_MARKER),
+      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      "utf8",
+    );
+
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          status: "running",
+          designId: "dc-checkout",
+          runId: "runb3",
+          targetCommit: commitB,
+          startDigest: startSnap.contentDigest,
+          candidateDir: candidateDirB,
+          changedPaths: ["src/ui/Button.tsx"],
+          lastCheckedAt: 1000,
+          lastError: null,
+          attempts: 1,
+          backgroundAgentId: "bg-b3",
+          updatedAt: Date.now(),
+        },
+      },
+    }));
+
+    let commitC = "";
+    const fakePaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            // Advance origin/main from B -> C while checkLivingDesigns awaits agent status!
+            await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'C';\n", "utf8");
+            await runGit(worktreeA, ["add", "."]);
+            await runGit(worktreeA, ["commit", "-m", "commit C"]);
+            await runGit(worktreeA, ["push", "origin", "main"]);
+            commitC = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+            return { agent: { status: "idle" } };
+          },
+        }),
+      },
+    } as never;
+
+    const checked = await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: cfgAuto,
+      triggerCatchup: false,
+      paseo: fakePaseo,
+      paseoHome,
+    });
+    expect(commitC).toMatch(/^[a-f0-9]{40}$/);
+    expect(checked.items[0]?.status).toBe("superseded");
+    expect(checked.items[0]?.candidateReady).toBe(false);
+    expect(checked.items[0]?.targetCommit).toBe(commitC);
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
+    expect((await store.readManifest(storage, "checkout")).manifest?.living?.reflectedCommit).toBe(initialCommit);
+  });
+
+  test("T7 (B5 & NB2): temporarily missing origin preserves valid candidate_ready, while missing marker on known target recovers", async () => {
+    const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
+    const storage = path.join(worktreeA, "design");
+    const paseoHome = path.join(tempRoot, "t7-home");
+    const cfgNoAuto: DesignCanvasConfig = {
+      ...DEFAULT_DESIGN_CANVAS_CONFIG,
+      storageMode: "workspace",
+      livingCatchupEnabled: false,
+    };
+
+    await createSampleDesign(storage, "checkout", {
+      title: "Checkout",
+      htmlBody: "Original Live A",
+      living: { watchPaths: ["src/ui/"], reflectedCommit: initialCommit },
+    });
+
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'B';\n", "utf8");
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "commit B"]);
+    await runGit(worktreeA, ["push", "origin", "main"]);
+    const commitB = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+    const originUrl = await runGit(worktreeA, ["remote", "get-url", "origin"]);
+
+    const startSnap = await captureDesignSnapshot(storage, "checkout");
+    const candidateDirB = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runb5");
+    await writeFile(
+      path.join(candidateDirB, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDirB, "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Candidate B</main></body></html>\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDirB, CANDIDATE_READY_MARKER),
+      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      "utf8",
+    );
+
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          status: "candidate_ready",
+          designId: "dc-checkout",
+          runId: "runb5",
+          targetCommit: commitB,
+          startDigest: startSnap.contentDigest,
+          candidateDir: candidateDirB,
+          changedPaths: ["src/ui/Button.tsx"],
+          lastCheckedAt: 1000,
+          lastError: null,
+          attempts: 1,
+          backgroundAgentId: null,
+          updatedAt: Date.now(),
+        },
+      },
+    }));
+
+    // Temporarily remove origin remote so originTargetSha resolves to null
+    await runGit(worktreeA, ["remote", "remove", "origin"]);
+    const checkedOffline = await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: cfgNoAuto,
+      triggerCatchup: false,
+      paseoHome,
+    });
+    expect(checkedOffline.items[0]?.status).toBe("candidate_ready");
+    expect(checkedOffline.items[0]?.candidateReady).toBe(true);
+    const afterOfflineCanvas = await store.readCanvasFileStrict(storage);
+    expect(afterOfflineCanvas.livingState?.checkout?.candidateDir).toBe(candidateDirB);
+
+    // Restore origin remote: candidate remains intact and applyable!
+    await runGit(worktreeA, ["remote", "add", "origin", originUrl]);
+    await runGit(worktreeA, ["fetch", "origin"]);
+    const rpc = createRpcHarness(worktreeA, cfgNoAuto);
+    const statusRestored = await rpc.call<{ designs: Array<{ livingCandidateReady: boolean }> }>(getSyncStatus, {
+      workspaceId: rpc.workspaceId,
+      slug: "checkout",
+    });
+    expect(statusRestored.designs[0]?.livingCandidateReady).toBe(true);
+
+    // NB2: If marker becomes invalid on a known matching target, checkLivingDesigns falls through instead of staying stuck in candidate_ready.
+    await writeFile(path.join(candidateDirB, CANDIDATE_READY_MARKER), "{corrupt", "utf8");
+    const checkedCorrupt = await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      config: cfgNoAuto,
+      triggerCatchup: false,
+      paseoHome,
+    });
+    expect(checkedCorrupt.items[0]?.status).toBe("stale");
+    expect(checkedCorrupt.items[0]?.candidateReady).toBe(false);
+  });
+
+  test("T8 (B2): concurrent ready-marker swap during install aborts without stamping mismatched reflectedCommit", async () => {
+    const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
+    const storage = path.join(worktreeA, "design");
+    const paseoHome = path.join(tempRoot, "t8-home");
+
+    await createSampleDesign(storage, "checkout", {
+      title: "Checkout",
+      htmlBody: "Original Live A",
+      living: { watchPaths: ["src/ui/"], reflectedCommit: initialCommit },
+    });
+
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'B';\n", "utf8");
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "commit B"]);
+    const commitB = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+    await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'C';\n", "utf8");
+    await runGit(worktreeA, ["add", "."]);
+    await runGit(worktreeA, ["commit", "-m", "commit C"]);
+    const commitC = await runGit(worktreeA, ["rev-parse", "HEAD"]);
+
+    const startSnap = await captureDesignSnapshot(storage, "checkout");
+    const candidateDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runb2");
+    await writeFile(
+      path.join(candidateDir, MANIFEST_FILE),
+      await readFile(path.join(storage, "checkout", MANIFEST_FILE), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDir, "desktop.html"),
+      '<!doctype html><html><head></head><body><main data-dc-id="hero">Candidate B</main></body></html>\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(candidateDir, CANDIDATE_READY_MARKER),
+      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      "utf8",
+    );
+    await store.updateCanvasMetadata(storage, (c) => ({
+      ...c,
+      livingState: {
+        checkout: {
+          status: "candidate_ready",
+          designId: "dc-checkout",
+          runId: "runb2",
+          targetCommit: commitB,
+          startDigest: startSnap.contentDigest,
+          candidateDir,
+          changedPaths: ["src/ui/Button.tsx"],
+          lastCheckedAt: 1000,
+          lastError: null,
+          attempts: 1,
+          backgroundAgentId: null,
+          updatedAt: Date.now(),
+        },
+      },
+    }));
+
+    // Simulate a mid-install marker + content swap from B -> C right after the initial marker check.
+    let swapped = false;
+    const res = await installLivingCandidate({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      slug: "checkout",
+      candidateDir,
+      targetCommit: commitB,
+      expectedStartDigest: startSnap.contentDigest,
+      paseoHome,
+      verifyCurrentOriginSha: async () => {
+        if (!swapped) {
+          swapped = true;
+          await writeFile(
+            path.join(candidateDir, "desktop.html"),
+            '<!doctype html><html><head></head><body><main data-dc-id="hero">Swapped C Content</main></body></html>\n',
+            "utf8",
+          );
+          await writeFile(
+            path.join(candidateDir, CANDIDATE_READY_MARKER),
+            JSON.stringify({ targetCommit: commitC, completedAt: 2000 }),
+            "utf8",
+          );
+        }
+        return commitB;
+      },
+    });
+    expect(res.appliedCommit).toBeNull();
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
+    expect((await store.readManifest(storage, "checkout")).manifest?.living?.reflectedCommit).toBe(initialCommit);
   });
 });
