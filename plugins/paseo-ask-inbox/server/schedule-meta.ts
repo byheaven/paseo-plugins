@@ -1,7 +1,10 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { execCommand } from "@getpaseo/plugin/server";
+import { execCommand, type PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
+import type { AskInboxConfig } from "../shared/settings";
+import { SCHEDULE_ID_LABEL_KEY } from "../shared/types";
 
 export interface ScheduleMetaEntry {
   id: string;
@@ -11,6 +14,7 @@ export interface ScheduleMetaEntry {
 
 const CACHE_TTL_MS = 30_000;
 const CLI_TIMEOUT_MS = 5_000;
+const SCHEDULE_ID = /^[A-Za-z0-9_-]+$/;
 
 let cachedList: {
   paseoHome: string;
@@ -22,6 +26,48 @@ let cachedList: {
 function resolvePaseoHome(): string {
   const fromEnv = process.env.PASEO_HOME?.trim();
   return fromEnv || join(homedir(), ".paseo");
+}
+
+type Opening = Pick<
+  PluginSessionOpenRequest,
+  "agentId" | "workspaceId" | "cwd" | "reason" | "purpose" | "labels"
+>;
+
+export async function localScheduleTitle(
+  request: Opening,
+  config: AskInboxConfig,
+  home = resolvePaseoHome(),
+): Promise<string | null> {
+  const prefix = config.localScheduleWorkspaceTitles?.[request.cwd];
+  const id = request.labels[SCHEDULE_ID_LABEL_KEY];
+  const runId = request.labels["paseo.schedule-run"];
+  if (
+    !prefix || !id || !SCHEDULE_ID.test(id) || !runId || !request.workspaceId ||
+    request.reason !== "create" || request.purpose !== "interactive" ||
+    request.labels[PARENT_AGENT_ID_LABEL_KEY]
+  ) return null;
+
+  // Labels can be copied. Paseo records the workspace before launching the owner,
+  // then fills in its agent ID. Never use the directory to select a workspace.
+  const raw = await readFile(join(home, "schedules", id + ".json"), "utf8");
+  const schedule = JSON.parse(raw);
+  const target = schedule?.target;
+  if (
+    schedule?.id !== id || target?.type !== "new-agent" ||
+    target.config?.cwd !== request.cwd || (target.config.isolation ?? "local") !== "local" ||
+    !Array.isArray(schedule.runs)
+  ) return null;
+  const run = schedule.runs.find((entry: { id: string }) => entry?.id === runId);
+  if (
+    run?.status !== "running" || run.workspaceId !== request.workspaceId ||
+    (run.agentId !== null && run.agentId !== request.agentId) || !run.startedAt
+  ) return null;
+
+  const stamp = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: schedule.cadence?.timezone ?? "UTC",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  }).format(new Date(run.startedAt));
+  return `${prefix} · ${stamp}`;
 }
 
 export function cleanScheduleDisplayName(rawName: string): string {
@@ -172,7 +218,7 @@ export async function listScheduleMeta(forceRefresh = false): Promise<ScheduleMe
 
 export async function getScheduleMetaById(scheduleId: string): Promise<ScheduleMetaEntry | null> {
   const trimmed = scheduleId.trim();
-  if (!trimmed || !/^[A-Za-z0-9_-]+$/.test(trimmed)) return null;
+  if (!trimmed || !SCHEDULE_ID.test(trimmed)) return null;
 
   const paseoHome = resolvePaseoHome();
   const direct = await readScheduleFile(join(paseoHome, "schedules", `${trimmed}.json`));

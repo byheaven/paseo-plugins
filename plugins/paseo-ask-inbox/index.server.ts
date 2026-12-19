@@ -23,7 +23,7 @@ import { ServerHistoryStore } from "./server/history-store";
 import { InboxIndexer } from "./server/inbox-indexer";
 import { AskNotifier } from "./server/notifier";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
-import { listScheduleMeta } from "./server/schedule-meta";
+import { listScheduleMeta, localScheduleTitle } from "./server/schedule-meta";
 import {
   evaluateSettledFailure,
   FAILURE_CLAIM_POLL_INTERVAL_MS,
@@ -120,12 +120,7 @@ export default function contribute(server: PluginServerContext) {
     historyStore.invalidateHostIdentity();
   };
 
-  if (settings) {
-    void settings
-      .read()
-      .then(applySettingsState)
-      .catch(() => {});
-  }
+  const settingsReady = settings?.read().then(applySettingsState).catch(() => {});
 
   const stopSettings = settings
     ? settings.subscribe((state) => {
@@ -322,8 +317,17 @@ export default function contribute(server: PluginServerContext) {
     settleReportOnServer(input, paseo, makeCardCallbacks(paseo)),
   );
 
-  const stopOpenBefore = server.addHook("agent.open.before", async ({ request }) => {
+  const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
+    const workspaceId = request.workspaceId;
+    if (workspaceId && request.reason === "create" && request.labels["paseo.schedule-run"]) {
+      // Title maintenance must never hold up the provider or fail the open.
+      void (async () => {
+        await settingsReady;
+        const title = await localScheduleTitle(request, getConfig());
+        if (title && !disposed) await paseo.workspaces.ref(workspaceId).setTitle(title);
+      })().catch((error) => console.warn("Could not name scheduled workspace", workspaceId, error));
+    }
     return {
       ...request,
       tools: [...request.tools, askUserAsyncTool],

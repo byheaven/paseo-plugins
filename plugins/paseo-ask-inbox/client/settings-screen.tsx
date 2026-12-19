@@ -130,6 +130,7 @@ function ReadyAskInboxSettings({
     }
 
     const next: AskInboxConfig = {
+      ...settings.values,
       inlineChatAnnotations,
       hostLabelStripPrefix: stripPrefix,
       extraAllowedRoots: parseLines(extraRootsText),
