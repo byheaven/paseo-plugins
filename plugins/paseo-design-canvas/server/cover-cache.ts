@@ -20,7 +20,7 @@ const MAX_COVER_VIEWPORT_H = 2200;
 const MAX_COVER_BYTES = 1_500_000;
 const MAX_CACHED_FILES = 120;
 const MAX_QUEUE_DEPTH = 12;
-const RENDER_TIMEOUT_MS = 12_000;
+const RENDER_TIMEOUT_MS = 20_000;
 const CHROME_MISSING_TTL_MS = 60_000;
 
 let activeCoverRenders = 0;
@@ -297,6 +297,11 @@ export async function getCachedCoverDataUrl(input: {
         const args = [
           "--headless=new",
           "--disable-gpu",
+          "--disable-dev-shm-usage",
+          "--disable-component-update",
+          "--disable-breakpad",
+          "--password-store=basic",
+          "--use-mock-keychain",
           "--hide-scrollbars",
           "--disable-extensions",
           "--no-first-run",

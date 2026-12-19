@@ -292,7 +292,7 @@ describe("cover-cache: symlink safety, true-viewport cover rendering, and disk c
       });
       expect(third).toBeNull();
     },
-    20_000,
+    25_000,
   );
 });
 

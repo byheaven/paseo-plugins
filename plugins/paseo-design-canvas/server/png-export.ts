@@ -14,7 +14,7 @@ const execFileAsync = promisify(execFile);
 export const MAX_PNG_BYTES = 15 * 1024 * 1024;
 export const MAX_PNG_ZIP_BYTES = 30 * 1024 * 1024;
 export const MAX_RENDER_PIXELS = 67_108_864; // 64 MP
-const RENDER_TIMEOUT_MS = 15_000;
+const RENDER_TIMEOUT_MS = 30_000;
 const MAX_CONCURRENT = 2;
 
 let activeRenders = 0;
@@ -150,6 +150,11 @@ export async function renderArtboardToPng(input: {
       const args = [
         "--headless=new",
         "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--disable-component-update",
+        "--disable-breakpad",
+        "--password-store=basic",
+        "--use-mock-keychain",
         "--hide-scrollbars",
         "--disable-extensions",
         "--no-first-run",
@@ -164,12 +169,15 @@ export async function renderArtboardToPng(input: {
         singleShot.url,
       ];
 
-      await execFileAsync(chrome, args, {
+      const { stderr } = await execFileAsync(chrome, args, {
         timeout: RENDER_TIMEOUT_MS,
         maxBuffer: 2 * 1024 * 1024,
       });
 
-      const png = await readFile(outPath);
+      const png = await readFile(outPath).catch((err) => {
+        const detail = stderr?.trim() ? ` (${stderr.trim().slice(0, 240)})` : "";
+        throw new Error(`Headless Chrome did not write PNG output${detail}`, { cause: err });
+      });
       if (png.length === 0) throw new Error("Headless Chrome produced an empty PNG");
       if (png.length > MAX_PNG_BYTES) {
         throw new Error(`Exported PNG exceeds ${MAX_PNG_BYTES / 1024 / 1024} MB limit`);
