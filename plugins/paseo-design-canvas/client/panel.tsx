@@ -26,7 +26,10 @@ import {
   getSyncStatus,
   importDesign,
   initCanvas,
+  type LaunchModelOption,
+  type LaunchModelProviderGroup,
   listDesigns,
+  listLaunchModels,
   listWorkspaceAgents,
   markCommentsSent,
   moveArtboard,
@@ -40,9 +43,11 @@ import {
   syncDesigns,
   updateComment,
   uploadAsset,
+  verifyWorkspaceAgent,
+  type WorkspaceAgentSummary,
 } from "../shared/rpc";
 import { messages } from "./i18n";
-import { selectActiveMainAgentId, sendQueuedToAgent } from "./layout-helper";
+import { openAgentTabInLeftPane, selectActiveMainAgentId, sendQueuedToAgent } from "./layout-helper";
 import { MobileCanvas } from "./mobile-canvas";
 import { type Handoff, listenHandoff, takeHandoff } from "./open";
 import { startDesign } from "./start";
@@ -50,6 +55,8 @@ import {
   type AgentStatus,
   type CanvasApi,
   type CanvasHandle,
+  type CreateSessionOptions,
+  type LaunchModelsSnapshot,
   mountCanvas,
   type PersistedCommentDraft,
   type Translate,
@@ -63,6 +70,10 @@ export const designPanelParamsSchema = z.object({
 export type DesignPanelParams = z.infer<typeof designPanelParamsSchema>;
 
 const tabStateSchema = z.object({ slug: z.string().nullable() });
+
+function makeOperationId(): string {
+  return `dc-new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 export function DesignPanel({
   theme,
@@ -79,21 +90,89 @@ export function DesignPanel({
   const workspaceLayout = useWorkspaceLayout(workspaceId);
   const useMobileStage = Platform.OS !== "web" || layout.compact;
 
-  const activeLeftAgentId = useWorkspaceLayout(workspaceId, (state) =>
-    selectActiveMainAgentId(state, params.agentId ?? null),
+  // Desktop tracks strictly the active left main pane conversation tab (zero fallback drift to old params.agentId, B6).
+  // Mobile (no left split pane) falls back to explicit params.agentId when layout has no focused agent tab.
+  const layoutLeftAgentId = useWorkspaceLayout(workspaceId, (state) =>
+    selectActiveMainAgentId(state, useMobileStage ? (params.agentId ?? null) : null, tab.id),
   );
 
+  // Optimistic newly-created agent state (pruned once observed in server poll or after grace window, H11).
+  const [optimisticAgents, setOptimisticAgents] = useState<Array<{ agent: WorkspaceAgentSummary; createdAt: number }>>([]);
+  const [pendingNewLeftAgentId, setPendingNewLeftAgentId] = useState<string | null>(null);
+  const [mobileBoundAgentId, setMobileBoundAgentId] = useState<string | null>(null);
+  const [lastCreatedAgent, setLastCreatedAgent] = useState<{ id: string; title: string } | null>(null);
+
   const callListWorkspaceAgents = useRpc(listWorkspaceAgents);
+  const callListLaunchModels = useRpc(listLaunchModels);
+
   const agentsQuery = useQuery({
     queryKey: ["workspace-agents", workspaceId],
     queryFn: () => callListWorkspaceAgents({ workspaceId }),
     refetchInterval: 4000,
   });
-  const liveAgents = agentsQuery.data?.agents ?? [];
+
+  // Prune optimistic entries once the server poll returns them or after the short post-create grace period (H11).
+  useEffect(() => {
+    if (!agentsQuery.dataUpdatedAt) return;
+    const serverIds = new Set((agentsQuery.data?.agents ?? []).map((a) => a.id));
+    setOptimisticAgents((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter(
+        (entry) => !serverIds.has(entry.agent.id) && agentsQuery.dataUpdatedAt - entry.createdAt < 12_000,
+      );
+      return next.length === prev.length ? prev : next;
+    });
+  }, [agentsQuery.data?.agents, agentsQuery.dataUpdatedAt]);
+
+  const liveAgents = useMemo<WorkspaceAgentSummary[]>(() => {
+    const serverAgents = agentsQuery.data?.agents ?? [];
+    if (optimisticAgents.length === 0) return serverAgents;
+    const seen = new Set(serverAgents.map((a) => a.id));
+    const extras = optimisticAgents.filter((entry) => !seen.has(entry.agent.id)).map((entry) => entry.agent);
+    return extras.length > 0 ? [...extras, ...serverAgents] : serverAgents;
+  }, [agentsQuery.data?.agents, optimisticAgents]);
+
+  // Clear pending desktop override once workspaceLayout reflects the new tab OR user switched left tabs.
+  const prevLayoutLeftRef = useRef<string | null>(layoutLeftAgentId);
+  useEffect(() => {
+    if (pendingNewLeftAgentId && layoutLeftAgentId === pendingNewLeftAgentId) {
+      setPendingNewLeftAgentId(null);
+    } else if (
+      pendingNewLeftAgentId &&
+      layoutLeftAgentId &&
+      layoutLeftAgentId !== prevLayoutLeftRef.current &&
+      layoutLeftAgentId !== pendingNewLeftAgentId
+    ) {
+      setPendingNewLeftAgentId(null);
+    }
+    prevLayoutLeftRef.current = layoutLeftAgentId;
+  }, [layoutLeftAgentId, pendingNewLeftAgentId]);
+
+  const effectiveLeftAgentId = useMobileStage
+    ? (mobileBoundAgentId ?? layoutLeftAgentId)
+    : (pendingNewLeftAgentId ?? layoutLeftAgentId);
+
+  const launchModelsQuery = useQuery({
+    queryKey: ["launch-models", workspaceId, effectiveLeftAgentId ?? "none"],
+    queryFn: () =>
+      callListLaunchModels({
+        workspaceId,
+        activeLeftAgentId: effectiveLeftAgentId ?? null,
+      }),
+    staleTime: 30_000,
+  });
+
+  const launchModels = useMemo<LaunchModelsSnapshot>(
+    () => ({
+      inherited: (launchModelsQuery.data?.inherited ?? null) as LaunchModelOption | null,
+      routes: (launchModelsQuery.data?.routes ?? []) as LaunchModelOption[],
+      providers: (launchModelsQuery.data?.providers ?? []) as LaunchModelProviderGroup[],
+    }),
+    [launchModelsQuery.data],
+  );
 
   const activeStatus: AgentStatus = useMemo(() => {
-    const match =
-      (activeLeftAgentId ? liveAgents.find((a) => a.id === activeLeftAgentId) : undefined) ?? liveAgents[0];
+    const match = effectiveLeftAgentId ? liveAgents.find((a) => a.id === effectiveLeftAgentId) : undefined;
     if (!match) return null;
     if (
       match.status === "initializing" ||
@@ -105,7 +184,7 @@ export function DesignPanel({
       return match.status;
     }
     return null;
-  }, [liveAgents, activeLeftAgentId]);
+  }, [liveAgents, effectiveLeftAgentId]);
 
   const calls = {
     listDesigns: useRpc(listDesigns),
@@ -130,6 +209,8 @@ export function DesignPanel({
     importDesign: useRpc(importDesign),
     rememberDesignAgent: useRpc(rememberDesignAgentRpc),
     createDesignAgent: useRpc(createDesignAgent),
+    listWorkspaceAgents: callListWorkspaceAgents,
+    verifyWorkspaceAgent: useRpc(verifyWorkspaceAgent),
     getSyncStatus: useRpc(getSyncStatus),
     syncDesigns: useRpc(syncDesigns),
     resolveSyncConflict: useRpc(resolveSyncConflict),
@@ -138,28 +219,67 @@ export function DesignPanel({
     applyLivingCandidate: useRpc(applyLivingCandidate),
   };
 
-  const latest = useRef({ calls, paseo, setTabState, liveAgents, activeLeftAgentId });
-  latest.current = { calls, paseo, setTabState, liveAgents, activeLeftAgentId };
+  const latest = useRef({
+    calls,
+    paseo,
+    setTabState,
+    liveAgents,
+    effectiveLeftAgentId,
+    workspaceLayout,
+    tabId: tab.id,
+    useMobileStage,
+    launchModels,
+    refetchAgents: agentsQuery.refetch,
+    refetchLaunchModels: launchModelsQuery.refetch,
+  });
+  latest.current = {
+    calls,
+    paseo,
+    setTabState,
+    liveAgents,
+    effectiveLeftAgentId,
+    workspaceLayout,
+    tabId: tab.id,
+    useMobileStage,
+    launchModels,
+    refetchAgents: agentsQuery.refetch,
+    refetchLaunchModels: launchModelsQuery.refetch,
+  };
 
-  // Shared slug, per-design target agent, unsaved comment draft, and handoff state across
-  // desktop <-> mobile responsive switches.
+  const initialHandoffRef = useRef<Handoff | undefined>(undefined);
+  if (initialHandoffRef.current === undefined) {
+    initialHandoffRef.current = takeHandoff(workspaceId);
+  }
   const [selectedSlug, setSelectedSlug] = useState<string | null>(() => {
-    const handoff = takeHandoff(workspaceId);
+    const handoff = initialHandoffRef.current;
     if (handoff?.kind === "design") return handoff.slug;
     return params.slug ?? tabState.slug;
   });
-  const [pinnedBySlug, setPinnedBySlug] = useState<Record<string, string | null>>({});
+  const [remoteOpened, setRemoteOpened] = useState<boolean>(() => {
+    const handoff = initialHandoffRef.current;
+    return Boolean(handoff?.kind === "design" && handoff.remoteOpened);
+  });
   const [commentDraftBySlug, setCommentDraftBySlug] = useState<Record<string, PersistedCommentDraft | null>>({});
   const [expectNewKnown, setExpectNewKnown] = useState<readonly string[] | null>(null);
   const selectedSlugRef = useRef<string | null>(selectedSlug);
   selectedSlugRef.current = selectedSlug;
-  const pinnedBySlugRef = useRef(pinnedBySlug);
-  pinnedBySlugRef.current = pinnedBySlug;
+  const remoteOpenedRef = useRef<boolean>(remoteOpened);
+  remoteOpenedRef.current = remoteOpened;
   const commentDraftBySlugRef = useRef(commentDraftBySlug);
   commentDraftBySlugRef.current = commentDraftBySlug;
+  const createInFlightRef = useRef(false);
+  const pendingCreateOpRef = useRef<{
+    signature: string;
+    operationId: string;
+    created?: { agentId: string; title: string; provider: string; model: string | null };
+  } | null>(null);
+  const layoutWatchCleanupRef = useRef<(() => void) | null>(null);
 
-  const handlePinnedAgentChange = useCallback((slug: string, agentId: string | null) => {
-    setPinnedBySlug((prev) => (prev[slug] === agentId ? prev : { ...prev, [slug]: agentId }));
+  useEffect(() => {
+    return () => {
+      layoutWatchCleanupRef.current?.();
+      layoutWatchCleanupRef.current = null;
+    };
   }, []);
 
   const handleCommentDraftChange = useCallback((slug: string, draft: PersistedCommentDraft | null) => {
@@ -180,10 +300,12 @@ export function DesignPanel({
     const apply = (next: Handoff) => {
       if (next.kind === "design") {
         setExpectNewKnown(null);
+        setRemoteOpened(Boolean(next.remoteOpened));
         selectedSlugRef.current = next.slug;
         setSelectedSlug(next.slug);
         handleRef.current?.select(next.slug);
       } else {
+        setRemoteOpened(false);
         setExpectNewKnown(next.known);
         handleRef.current?.expectNew(next.known);
       }
@@ -199,6 +321,117 @@ export function DesignPanel({
     setSelectedSlug(params.slug);
     handleRef.current?.select(params.slug);
   }, [params.slug, revision]);
+
+  // Unified create-and-open-left-tab controller shared by Desktop & Mobile (2B + 1C + H12 + M2).
+  const createSessionInLeftPane = useCallback(
+    async (
+      slug: string,
+      options?: CreateSessionOptions,
+    ): Promise<{ agentId: string; title: string; openedInLeftPane: boolean }> => {
+      if (createInFlightRef.current) {
+        throw new Error("A new conversation is already being created.");
+      }
+      createInFlightRef.current = true;
+      try {
+        const signature = JSON.stringify({
+          slug,
+          provider: options?.provider ?? null,
+          modeId: options?.modeId ?? null,
+          thinkingOptionId: options?.thinkingOptionId ?? null,
+        });
+        let pending = pendingCreateOpRef.current;
+        if (!pending || pending.signature !== signature) {
+          pending = {
+            signature,
+            operationId: options?.operationId ?? makeOperationId(),
+          };
+          pendingCreateOpRef.current = pending;
+        }
+
+        let created = pending.created;
+        if (!created) {
+          const res = await latest.current.calls.createDesignAgent({
+            workspaceId,
+            slug,
+            operationId: pending.operationId,
+            ...(options?.provider ? { provider: options.provider } : {}),
+            ...(options?.modeId ? { modeId: options.modeId } : {}),
+            ...(options?.thinkingOptionId ? { thinkingOptionId: options.thinkingOptionId } : {}),
+            inheritFromAgentId: latest.current.effectiveLeftAgentId ?? null,
+          });
+          created = {
+            agentId: res.agentId,
+            title: res.title ?? `Design: ${slug}`,
+            provider: res.provider ?? "agent",
+            model: res.model ?? null,
+          };
+          pending.created = created;
+        }
+
+        const title = created.title;
+        const summary: WorkspaceAgentSummary = {
+          id: created.agentId,
+          title,
+          provider: created.provider,
+          model: created.model,
+          status: "idle",
+          updatedAt: new Date().toISOString(),
+        };
+
+        const nowMs = Date.now();
+        setOptimisticAgents((prev) => [
+          { agent: summary, createdAt: nowMs },
+          ...prev.filter((entry) => entry.agent.id !== created!.agentId),
+        ]);
+        setLastCreatedAgent({ id: created.agentId, title });
+
+        let openedInLeftPane = false;
+        if (latest.current.useMobileStage) {
+          setMobileBoundAgentId(created.agentId);
+        } else {
+          setPendingNewLeftAgentId(created.agentId);
+          layoutWatchCleanupRef.current?.();
+          const placed = openAgentTabInLeftPane(latest.current.workspaceLayout, {
+            agentId: created.agentId,
+            canvasTabId: latest.current.tabId,
+            compact: false,
+          });
+          openedInLeftPane = placed.openedInLeftPane;
+          layoutWatchCleanupRef.current = placed.cleanup;
+        }
+
+        // Clear pending logical op only after creation + placement completed cleanly.
+        pendingCreateOpRef.current = null;
+
+        void latest.current.refetchAgents();
+        void latest.current.refetchLaunchModels();
+        return { agentId: created.agentId, title, openedInLeftPane };
+      } finally {
+        createInFlightRef.current = false;
+      }
+    },
+    [workspaceId],
+  );
+
+  const openAgentChat = useCallback(
+    (agentId: string) => {
+      try {
+        workspaceLayout.explorer.hide();
+      } catch {
+        // Ignore if Explorer overlay is not active.
+      }
+      if (navigation?.openAgent) {
+        navigation.openAgent({ agentId });
+        return;
+      }
+      try {
+        workspaceLayout.open({ panelId: "paseo/agent", params: { agentId } }, { intent: "reveal" });
+      } catch {
+        // Ignore fallback failure if workspace layout is unavailable.
+      }
+    },
+    [navigation, workspaceLayout],
+  );
 
   const api = useMemo<CanvasApi>(
     () => ({
@@ -237,15 +470,35 @@ export function DesignPanel({
         await latest.current.calls.moveArtboard({ workspaceId, slug, artboardId, position });
       },
       sendToAgent: async (targetAgentId, text, messageId, targetSlug) => {
+        // Always perform live exact-ID verification before sending so archived/moved/closed sessions
+        // are NEVER resurrected or silently swapped (H11).
+        const check = await latest.current.calls.verifyWorkspaceAgent({ workspaceId, agentId: targetAgentId });
+        if (!check.valid) {
+          setOptimisticAgents((prev) => prev.filter((entry) => entry.agent.id !== targetAgentId));
+          setPendingNewLeftAgentId((prev) => (prev === targetAgentId ? null : prev));
+          setMobileBoundAgentId((prev) => (prev === targetAgentId ? null : prev));
+          void latest.current.refetchAgents();
+          throw new Error(
+            check.reason ??
+              "Target conversation is no longer active in this workspace. Focus an active left chat or click New chat.",
+          );
+        }
         await sendQueuedToAgent(latest.current.paseo, targetAgentId, text, messageId);
         if (targetSlug) {
           void latest.current.calls.rememberDesignAgent({ workspaceId, slug: targetSlug, agentId: targetAgentId }).catch(() => {});
         }
       },
-      createSession: async (slug) => {
-        const created = await latest.current.calls.createDesignAgent({ workspaceId, slug });
-        await agentsQuery.refetch();
-        return { agentId: created.agentId };
+      createSession: (slug, options) => createSessionInLeftPane(slug, options),
+      listLaunchModels: async () => {
+        const res = await callListLaunchModels({
+          workspaceId,
+          activeLeftAgentId: latest.current.effectiveLeftAgentId ?? null,
+        });
+        return {
+          inherited: res.inherited,
+          routes: res.routes,
+          providers: res.providers,
+        };
       },
       getSyncStatus: (opts) => latest.current.calls.getSyncStatus({ workspaceId, ...(opts ?? {}) }),
       syncDesigns: (opts) => latest.current.calls.syncDesigns({ workspaceId, ...(opts ?? {}) }),
@@ -270,7 +523,7 @@ export function DesignPanel({
         }),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [workspaceId],
+    [workspaceId, createSessionInLeftPane],
   );
 
   // Desktop wide web mounts the full infinite multi-artboard DOM canvas.
@@ -286,10 +539,11 @@ export function DesignPanel({
       theme: theme.colors,
       initialSlug: selectedSlugRef.current,
       initialAgents: latest.current.liveAgents,
-      initialActiveLeftAgentId: latest.current.activeLeftAgentId,
-      initialPinnedBySlug: pinnedBySlugRef.current,
-      onPinnedAgentChange: handlePinnedAgentChange,
+      initialActiveLeftAgentId: latest.current.effectiveLeftAgentId,
+      initialLaunchModels: latest.current.launchModels,
       initialCommentDraftBySlug: commentDraftBySlugRef.current,
+      remoteOpened: remoteOpenedRef.current,
+      onOpenAgent: openAgentChat,
       onCommentDraftChange: handleCommentDraftChange,
       onSlugChange: handleSlugChange,
     });
@@ -309,47 +563,24 @@ export function DesignPanel({
   }, [theme]);
 
   useEffect(() => {
-    handleRef.current?.setAgents(liveAgents, activeLeftAgentId);
-  }, [liveAgents, activeLeftAgentId, api, locale, useMobileStage]);
+    handleRef.current?.setAgents(liveAgents, effectiveLeftAgentId);
+  }, [liveAgents, effectiveLeftAgentId, api, locale, useMobileStage]);
+
+  useEffect(() => {
+    handleRef.current?.setLaunchModels?.(launchModels);
+  }, [launchModels, api, locale, useMobileStage]);
 
   useEffect(() => {
     handleRef.current?.setAgentStatus(activeStatus);
   }, [activeStatus, api, locale, useMobileStage]);
 
-  const activePinnedAgentId = selectedSlug ? (pinnedBySlug[selectedSlug] ?? null) : null;
   const chatTargetId =
-    (activePinnedAgentId && liveAgents.some((a) => a.id === activePinnedAgentId) ? activePinnedAgentId : null) ??
-    activeLeftAgentId ??
-    params.agentId ??
-    liveAgents[0]?.id ??
-    null;
-  const handleBackToChat = useCallback(() => {
-    try {
-      workspaceLayout.explorer.hide();
-    } catch {
-      // Ignore if Explorer overlay is not active.
-    }
-    if (chatTargetId && navigation?.openAgent) {
-      navigation.openAgent({ agentId: chatTargetId });
-      return;
-    }
-    if (chatTargetId) {
-      try {
-        workspaceLayout.open({ panelId: "paseo/agent", params: { agentId: chatTargetId } }, { intent: "reveal" });
-      } catch {
-        // Ignore fallback failure if workspace layout is unavailable.
-      }
-    }
-  }, [chatTargetId, navigation, workspaceLayout]);
+    (effectiveLeftAgentId && liveAgents.some((a) => a.id === effectiveLeftAgentId) ? effectiveLeftAgentId : null) ??
+    (lastCreatedAgent && liveAgents.some((a) => a.id === lastCreatedAgent.id) ? lastCreatedAgent.id : null);
 
-  const handleCreateSession = useCallback(
-    async (slug: string) => {
-      const created = await latest.current.calls.createDesignAgent({ workspaceId, slug });
-      await agentsQuery.refetch();
-      return { agentId: created.agentId };
-    },
-    [agentsQuery, workspaceId],
-  );
+  const handleBackToChat = useCallback(() => {
+    if (chatTargetId) openAgentChat(chatTargetId);
+  }, [chatTargetId, openAgentChat]);
 
   if (useMobileStage) {
     return (
@@ -362,14 +593,15 @@ export function DesignPanel({
         expectNewKnown={expectNewKnown}
         onExpectNewMatched={() => setExpectNewKnown(null)}
         liveAgents={liveAgents}
-        activeLeftAgentId={activeLeftAgentId}
-        pinnedBySlug={pinnedBySlug}
-        onPinnedAgentChange={handlePinnedAgentChange}
+        activeLeftAgentId={effectiveLeftAgentId}
+        launchModels={launchModels}
         commentDraftBySlug={commentDraftBySlug}
         onCommentDraftChange={handleCommentDraftChange}
         agentStatus={activeStatus}
+        remoteOpened={remoteOpened}
         onBackToChat={chatTargetId ? handleBackToChat : undefined}
-        onCreateSession={handleCreateSession}
+        onOpenAgent={openAgentChat}
+        onCreateSession={createSessionInLeftPane}
       />
     );
   }

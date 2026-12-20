@@ -14,6 +14,24 @@ export const README_FILE = "README.md";
 export const TRASH_DIR = ".trash";
 /** Uploaded local image assets live under <designDir>/assets/. */
 export const ASSETS_DIR = "assets";
+/** Local host mirror of Design Home organization state (pin, archive, category override). */
+export const HOME_CATALOG_FILE = "home-catalog.json";
+/** Portable repo-scoped organization catalog stored on the orphan design-canvas branch. */
+export const REMOTE_CATALOG_PATH = "catalog/home.json";
+/** Verified repository authorization cache stored under <PASEO_HOME>/design-canvas/. */
+export const REPO_AUTH_CACHE_FILE = "repo-auth-cache.json";
+
+export const designCategorySchema = z.enum(["live", "new"]);
+export type DesignCategory = z.infer<typeof designCategorySchema>;
+
+export const lwwStampSchema = z
+  .object({
+    ts: z.number().int().min(0),
+    seq: z.number().int().min(0),
+    deviceId: z.string().min(1).max(64),
+  })
+  .strict();
+export type LwwStamp = z.infer<typeof lwwStampSchema>;
 
 /** Artboard sizes in CSS pixels. */
 export const SIZE_PRESETS = {
@@ -31,6 +49,84 @@ export const slugSchema = z
 export const designIdSchema = z
   .string()
   .regex(/^d-[a-z0-9]{6,32}$/, "Design ID must match d-<alphanumeric>");
+
+export const idCatalogKeySchema = z
+  .string()
+  .regex(/^id:d-[a-z0-9]{6,32}$/, "Catalog ID key must match id:d-<alphanumeric>");
+
+export const slugCatalogKeySchema = z
+  .string()
+  .regex(/^slug:[a-z0-9][a-z0-9-]{0,62}$/, "Catalog slug key must match slug:<slug>");
+
+export const catalogEntryKeySchema = z.union([idCatalogKeySchema, slugCatalogKeySchema]);
+
+export const catalogScopeKeySchema = z
+  .string()
+  .regex(
+    /^(?:repo:[a-z0-9_.-]+\/[a-z0-9_.-]+|local:[A-Za-z0-9._-]+)$/,
+    "Catalog scope key must match repo:<owner/repo> or local:<scopeId>",
+  );
+
+export const homeCatalogEntrySchema = z
+  .object({
+    pinned: z.boolean().optional(),
+    pinnedStamp: lwwStampSchema.optional(),
+    archived: z.boolean().optional(),
+    archivedStamp: lwwStampSchema.optional(),
+    category: designCategorySchema.nullable().optional(),
+    categoryStamp: lwwStampSchema.optional(),
+    slug: slugSchema.optional(),
+    designId: designIdSchema.optional(),
+  })
+  .strict()
+  .superRefine((entry, ctx) => {
+    if ((entry.pinned !== undefined) !== (entry.pinnedStamp !== undefined)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "pinned and pinnedStamp must be paired" });
+    }
+    if ((entry.archived !== undefined) !== (entry.archivedStamp !== undefined)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "archived and archivedStamp must be paired" });
+    }
+    if ((entry.category !== undefined) !== (entry.categoryStamp !== undefined)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "category and categoryStamp must be paired" });
+    }
+  });
+export type HomeCatalogEntry = z.infer<typeof homeCatalogEntrySchema>;
+
+/** Portable catalog stored at `catalog/home.json` on the orphan `design-canvas` branch (zero local paths/IDs). */
+export const remoteCatalogFileSchema = z
+  .object({
+    version: z.literal(1),
+    entries: z.record(catalogEntryKeySchema, homeCatalogEntrySchema),
+    /** Maps legacy `slug:<slug>` keys to canonical `id:<designId>` keys so older devices never resurrect old state. */
+    migratedSlugs: z.record(slugCatalogKeySchema, idCatalogKeySchema),
+  })
+  .strict();
+export type RemoteCatalogFile = z.infer<typeof remoteCatalogFileSchema>;
+
+export const localHomeCatalogFileSchema = z
+  .object({
+    version: z.literal(1),
+    deviceId: z.string().min(1).max(64),
+    seq: z.number().int().min(0),
+    /** Keyed by `repo:<owner/repo>` (lowercased) or `local:<storageKey>`. */
+    scopes: z.record(catalogScopeKeySchema, remoteCatalogFileSchema),
+    /** Optional immutable GitHub repoNodeId bound to each repo scope to prevent cross-repo state leaks. */
+    scopeRepoNodeIds: z.record(catalogScopeKeySchema, z.string().min(1).max(128)).optional(),
+  })
+  .strict();
+export type LocalHomeCatalogFile = z.infer<typeof localHomeCatalogFileSchema>;
+
+/** Returns a typed canonical catalog key (`id:<designId>` or `slug:<slug>`) to prevent ID/slug collisions. */
+export function canonicalCatalogKey(input: { designId?: string | null; slug: string }): string {
+  if (input.designId && designIdSchema.safeParse(input.designId).success) {
+    return `id:${input.designId}`;
+  }
+  return `slug:${input.slug}`;
+}
+
+export function slugCatalogKey(slug: string): string {
+  return `slug:${slug}`;
+}
 
 export const safeWatchPathSchema = z
   .string()
@@ -211,6 +307,7 @@ export type DesignSyncStatus = z.infer<typeof designSyncStatusSchema>;
 
 export const designSyncStateSchema = z.object({
   repositoryId: z.string().min(1),
+  repoNodeId: z.string().min(1).nullable().optional(),
   designId: z.string().min(1).optional(),
   baseCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable(),
   baseContentDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
@@ -277,17 +374,33 @@ export const livingRuntimeStateSchema = z.object({
 });
 export type LivingRuntimeState = z.infer<typeof livingRuntimeStateSchema>;
 
+/** Host-local authorization for background Living Design catch-up execution (never synced to GitHub). */
+export const livingAuthRecordSchema = z.object({
+  authorized: z.boolean(),
+  repoNodeId: z.string().min(1).nullable().optional(),
+  repositoryId: z.string().min(1).nullable().optional(),
+  designId: z.string().min(1).nullable().optional(),
+  livingConfigHash: z.string().regex(/^[a-f0-9]{64}$/),
+  authorizedAt: z.number().int().min(0),
+  source: z.enum(["local_tool", "local_install", "remote_pull", "remote_sync"]),
+});
+export type LivingAuthRecord = z.infer<typeof livingAuthRecordSchema>;
+
 export const canvasFileSchema = z.looseObject({
   version: z.literal(1),
   canvasId: z.string().min(1).optional(),
   workspaceId: z.string().min(1).optional(),
   workspaceRoot: z.string().min(1).optional(),
+  projectId: z.string().min(1).optional(),
   project: z.string().max(200).optional(),
+  projectRootPath: z.string().min(1).optional(),
+  repositoryId: z.string().max(200).optional(),
   workspaceName: z.string().max(200).optional(),
   agents: z.record(z.string(), agentRecordSchema).optional(),
   syncState: z.record(z.string(), designSyncStateSchema).optional(),
   prCards: z.record(z.string(), prCardStateSchema).optional(),
   livingState: z.record(z.string(), livingRuntimeStateSchema).optional(),
+  livingAuth: z.record(z.string(), livingAuthRecordSchema).optional(),
 });
 export type CanvasFile = z.infer<typeof canvasFileSchema>;
 

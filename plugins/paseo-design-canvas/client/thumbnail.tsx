@@ -38,13 +38,14 @@ export function Thumbnail({
   const html = cover?.html ?? null;
   const pageWidth = cover?.width ?? 0;
   const pageHeight = cover?.height ?? null;
+  const staticOnly = Boolean(cover?.staticOnly);
 
   useEffect(() => {
     if (Platform.OS !== "web" || !html || width <= 0 || height <= 0) return;
     const host = hostRef.current as unknown as HTMLElement | null;
     if (!host) return;
-    return mountThumbnailFrame({ host, html, pageWidth, pageHeight, width, height });
-  }, [html, pageWidth, pageHeight, width, height]);
+    return mountThumbnailFrame({ host, html, pageWidth, pageHeight, width, height, staticOnly });
+  }, [html, pageWidth, pageHeight, width, height, staticOnly]);
 
   if (Platform.OS !== "web") {
     if (coverImageUrl) {

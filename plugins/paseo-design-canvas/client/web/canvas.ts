@@ -5,6 +5,8 @@ import type {
   DesignSummary,
   DesignSyncItem,
   DesignView,
+  LaunchModelOption,
+  LaunchModelProviderGroup,
   LivingCheckItem,
   RepoPolicyStatus,
   SyncDesignOutcome,
@@ -69,6 +71,19 @@ export interface DesignList {
 }
 
 /** Everything the canvas needs from Paseo, so it can run against fakes in tests. */
+export interface CreateSessionOptions {
+  operationId?: string;
+  provider?: string;
+  modeId?: string;
+  thinkingOptionId?: string;
+}
+
+export interface LaunchModelsSnapshot {
+  inherited: LaunchModelOption | null;
+  routes: readonly LaunchModelOption[];
+  providers: readonly LaunchModelProviderGroup[];
+}
+
 export interface CanvasApi {
   listDesigns(): Promise<DesignList>;
   getDesign(slug: string): Promise<DesignView>;
@@ -121,7 +136,11 @@ export interface CanvasApi {
     expected: string,
   ): Promise<{ source: string; version: string }>;
   pickImage?(): Promise<File | null>;
-  createSession?(slug: string): Promise<{ agentId: string }>;
+  createSession?(
+    slug: string,
+    options?: CreateSessionOptions,
+  ): Promise<{ agentId: string; title?: string; openedInLeftPane?: boolean }>;
+  listLaunchModels?(): Promise<LaunchModelsSnapshot>;
   getSyncStatus?(options?: { slug?: string; refreshVisibility?: boolean }): Promise<{
     repositoryId: string | null;
     defaultBranch: string | null;
@@ -189,10 +208,11 @@ export interface CanvasOptions {
   onSlugChange(slug: string | null): void;
   initialAgents?: readonly WorkspaceAgentSummary[];
   initialActiveLeftAgentId?: string | null;
-  initialPinnedBySlug?: Readonly<Record<string, string | null>>;
-  onPinnedAgentChange?(slug: string, agentId: string | null): void;
+  initialLaunchModels?: LaunchModelsSnapshot;
   initialCommentDraftBySlug?: Readonly<Record<string, PersistedCommentDraft | null>>;
   onCommentDraftChange?(slug: string, draft: PersistedCommentDraft | null): void;
+  onOpenAgent?(agentId: string): void;
+  remoteOpened?: boolean;
   readOnly?: boolean;
   pollMs?: number;
 }
@@ -201,6 +221,7 @@ export interface CanvasHandle {
   setTheme(colors: ThemeColors): void;
   setAgentStatus(status: AgentStatus): void;
   setAgents(agents: readonly WorkspaceAgentSummary[], activeLeftAgentId: string | null): void;
+  setLaunchModels?(models: LaunchModelsSnapshot): void;
   select(slug: string): void;
   expectNew(known: readonly string[]): void;
   destroy(): void;
@@ -240,12 +261,6 @@ type Popover =
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function formatAgentOption(agent: WorkspaceAgentSummary): string {
-  const modelTag = agent.model ? `${agent.provider}/${agent.model}` : agent.provider;
-  const busyMark = agent.status === "running" || agent.status === "initializing" ? " ●" : "";
-  return `${agent.title} (${modelTag})${busyMark}`;
 }
 
 export function mountCanvas(options: CanvasOptions): CanvasHandle {
@@ -374,24 +389,95 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   const sideClose = button(t("close"), "close", () => closeSide(), "dc-btn dc-icon");
   sideHead.append(propertiesButton, tweaksButton, sideButton, el("span", "dc-spacer"), sideClose);
 
-  function buildTargetControl(testId: string): { wrap: HTMLDivElement; select: HTMLSelectElement } {
+  interface SendModeControl {
+    wrap: HTMLDivElement;
+    autoBtn: HTMLButtonElement;
+    autoText: HTMLSpanElement;
+    newBtn: HTMLButtonElement;
+    newLabel: HTMLSpanElement;
+    modelBtn: HTMLButtonElement;
+    modelMenu: HTMLDivElement;
+  }
+
+  let openModelMenu: HTMLDivElement | null = null;
+
+  function closeModelMenus(): void {
+    if (openModelMenu) {
+      openModelMenu.hidden = true;
+      openModelMenu = null;
+    }
+  }
+
+  function buildTargetControl(testId: string): SendModeControl {
     const wrap = el("div", "dc-target-wrap");
-    const label = el("label", "dc-target-label");
+    const label = el("div", "dc-target-label");
     label.append(el("span", "", t("sendTargetLabel")));
-    const select = el("select", "dc-target-select");
-    select.dataset.testid = testId;
-    select.setAttribute("aria-label", t("sendTargetLabel"));
-    select.addEventListener("change", () => {
-      pinnedAgentId = select.value === "__auto__" ? null : select.value;
-      if (slug) {
-        pinnedBySlug.set(slug, pinnedAgentId);
-        options.onPinnedAgentChange?.(slug, pinnedAgentId);
-      }
+
+    const optionsRow = el("div", "dc-send-options");
+    optionsRow.dataset.testid = testId;
+
+    const autoBtn = el("button", "dc-send-auto dc-on");
+    autoBtn.type = "button";
+    autoBtn.dataset.testid = `${testId}-auto`;
+    const autoDot = el("span", "dc-send-auto-dot");
+    const autoText = el("span", "dc-send-auto-text", t("sendOptionAuto"));
+    autoBtn.append(autoDot, autoText);
+    autoBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeModelMenus();
       renderTargetSelects();
-      renderSide();
     });
-    wrap.append(label, select);
-    return { wrap, select };
+
+    const newSplit = el("div", "dc-send-new-split");
+    const newBtn = el("button", "dc-send-new-btn");
+    newBtn.type = "button";
+    newBtn.dataset.testid = `${testId}-new`;
+    newBtn.innerHTML = icon("plus");
+    const newLabel = el("span", "", t("sendOptionNew"));
+    newBtn.append(newLabel);
+    newBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeModelMenus();
+      void triggerCreateNewChat();
+    });
+
+    const modelBtn = el("button", "dc-send-model-btn");
+    modelBtn.type = "button";
+    modelBtn.dataset.testid = `${testId}-model`;
+    modelBtn.setAttribute("aria-label", t("sendNewModelMenuTitle"));
+    modelBtn.innerHTML = icon("chevron");
+    modelBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (openModelMenu === modelMenu) {
+        closeModelMenus();
+        return;
+      }
+      closeModelMenus();
+      openModelMenu = modelMenu;
+      modelMenu.hidden = false;
+      renderModelMenu(modelMenu);
+      if (api.listLaunchModels) {
+        void api
+          .listLaunchModels()
+          .then((fresh) => {
+            if (destroyed) return;
+            const changed = JSON.stringify(fresh) !== JSON.stringify(launchModels);
+            launchModels = fresh;
+            if (changed && openModelMenu === modelMenu) renderModelMenu(modelMenu);
+          })
+          .catch(() => {});
+      }
+    });
+
+    const modelMenu = el("div", "dc-model-menu");
+    modelMenu.hidden = true;
+    modelMenu.dataset.testid = `${testId}-model-menu`;
+    modelMenu.addEventListener("pointerdown", (event) => event.stopPropagation());
+
+    newSplit.append(newBtn, modelBtn);
+    optionsRow.append(autoBtn, newSplit);
+    wrap.append(label, optionsRow, modelMenu);
+    return { wrap, autoBtn, autoText, newBtn, newLabel, modelBtn, modelMenu };
   }
 
   const commentTarget = buildTargetControl("design-canvas-target-agent");
@@ -481,12 +567,14 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   let agentStatus: AgentStatus = null;
   let liveAgents: WorkspaceAgentSummary[] = [...(options.initialAgents ?? [])];
   let activeLeftAgentId: string | null = options.initialActiveLeftAgentId ?? null;
-  /** Per-design explicit target agent; null tracks the active left conversation automatically. */
-  const pinnedBySlug = new Map<string, string | null>(Object.entries(options.initialPinnedBySlug ?? {}));
+  let launchModels: LaunchModelsSnapshot = options.initialLaunchModels ?? {
+    inherited: null,
+    routes: [],
+    providers: [],
+  };
   const draftBySlug = new Map<string, PersistedCommentDraft | null>(
     Object.entries(options.initialCommentDraftBySlug ?? {}),
   );
-  let pinnedAgentId: string | null = options.initialSlug ? (pinnedBySlug.get(options.initialSlug) ?? null) : null;
   let sending = false;
   let syncBusy = false;
   let syncStatusSeq = 0;
@@ -779,57 +867,177 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   function currentTarget() {
     return resolveEffectiveTargetAgent({
-      pinnedAgentId,
+      pinnedAgentId: null,
       activeLeftAgentId,
       fallbackAgentId: null,
       liveAgents,
+      strictLeftOnly: true,
     });
   }
 
-  function renderTargetSelects(): void {
-    const autoAgent = activeLeftAgentId
-      ? (liveAgents.find((agent) => agent.id === activeLeftAgentId) ?? null)
-      : liveAgents.length === 1
-        ? liveAgents[0]!
-        : null;
-    const resolution = currentTarget();
-
-    for (const control of [commentTarget, tweakTarget]) {
-      control.wrap.hidden = isReadOnly();
-      const select = control.select;
-      select.innerHTML = "";
-      const autoOption = el("option");
-      autoOption.value = "__auto__";
-      autoOption.textContent = autoAgent
-        ? t("sendTargetAuto", { agent: autoAgent.title })
-        : t("sendTargetAutoNone");
-      select.append(autoOption);
-
-      for (const agent of liveAgents) {
-        const option = el("option");
-        option.value = agent.id;
-        option.textContent = formatAgentOption(agent);
-        select.append(option);
+  function renderModelMenu(menuNode: HTMLDivElement): void {
+    menuNode.innerHTML = "";
+    const inheritedValue = launchModels.inherited?.value ?? null;
+    const findHumanLabel = (val: string | null): string | null => {
+      if (!val) return null;
+      const route = launchModels.routes.find((r) => r.value === val);
+      if (route) return route.label;
+      for (const group of launchModels.providers) {
+        const hit = group.models.find((m) => m.value === val);
+        if (hit) return `${hit.label} · ${group.label}`;
       }
+      return launchModels.inherited?.label ?? val;
+    };
 
-      if (resolution.stalePinned && pinnedAgentId) {
-        const staleOption = el("option");
-        staleOption.value = pinnedAgentId;
-        staleOption.textContent = `⚠ ${t("sendTargetStale")}`;
-        select.append(staleOption);
+    const addOption = (title: string, subtitle: string | null, opts?: CreateSessionOptions, selected = false) => {
+      const btn = el("button", selected ? "dc-model-item dc-selected" : "dc-model-item");
+      btn.type = "button";
+      const head = el("span", "dc-model-item-head");
+      head.append(el("span", "dc-model-item-title", title));
+      if (selected) head.append(el("span", "dc-model-item-check", "✓"));
+      btn.append(head);
+      if (subtitle) btn.append(el("span", "dc-model-item-sub", subtitle));
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        closeModelMenus();
+        void triggerCreateNewChat(opts);
+      });
+      menuNode.append(btn);
+    };
+
+    const inheritSub = findHumanLabel(inheritedValue);
+    addOption(t("sendModelInherit"), inheritSub, undefined, true);
+
+    if (launchModels.routes.length > 0) {
+      menuNode.append(el("div", "dc-model-group", t("sendModelRoutesGroup")));
+      for (const route of launchModels.routes) {
+        addOption(
+          route.label,
+          route.description ?? null,
+          { provider: route.value },
+          Boolean(inheritedValue && route.value === inheritedValue),
+        );
       }
+    }
 
-      select.value = pinnedAgentId ?? "__auto__";
+    if (launchModels.providers.length > 0) {
+      for (const group of launchModels.providers) {
+        if (group.models.length === 0) continue;
+        menuNode.append(el("div", "dc-model-group", group.label));
+        for (const model of group.models) {
+          addOption(
+            model.label,
+            model.description ?? null,
+            { provider: model.value },
+            Boolean(inheritedValue && model.value === inheritedValue),
+          );
+        }
+      }
     }
   }
 
-  function toast(message: string): void {
+  async function triggerCreateNewChat(createOpts?: CreateSessionOptions): Promise<void> {
+    const frozenSlug = slug;
+    if (isReadOnly() || !frozenSlug || !api.createSession || creatingSession) return;
+    creatingSession = true;
+    renderTargetSelects();
+    renderSide();
+    renderTweakButtons();
+    try {
+      const created = await api.createSession(frozenSlug, createOpts);
+      if (destroyed) return;
+      const createdTitle = created.title ?? (design?.manifest?.title ?? frozenSlug);
+      if (!liveAgents.some((a) => a.id === created.agentId)) {
+        liveAgents = [
+          {
+            id: created.agentId,
+            title: createdTitle,
+            provider: createOpts?.provider?.split("/")[0] ?? "agent",
+            model: createOpts?.provider?.includes("/") ? createOpts.provider.slice(createOpts.provider.indexOf("/") + 1) : null,
+            status: "idle",
+            updatedAt: new Date().toISOString(),
+          },
+          ...liveAgents,
+        ];
+      }
+      activeLeftAgentId = created.agentId;
+      if (created.openedInLeftPane === false && options.onOpenAgent) {
+        const targetId = created.agentId;
+        toast(t("sendNewCreatedToast", { agent: createdTitle }), {
+          label: t("viewConversation"),
+          onClick: () => options.onOpenAgent?.(targetId),
+        });
+      } else {
+        toast(t("sendNewCreatedToast", { agent: createdTitle }));
+      }
+    } catch (error) {
+      fail(error);
+    } finally {
+      creatingSession = false;
+      renderTargetSelects();
+      renderStatus();
+      renderSide();
+      renderTweakButtons();
+    }
+  }
+
+  function renderTargetSelects(): void {
+    const resolution = currentTarget();
+    const ro = isReadOnly();
+    const canCreate = !ro && Boolean(slug) && Boolean(api.createSession);
+    const hasModels =
+      Boolean(api.listLaunchModels) ||
+      launchModels.routes.length > 0 ||
+      launchModels.providers.length > 0 ||
+      Boolean(launchModels.inherited);
+
+    for (const control of [commentTarget, tweakTarget]) {
+      control.wrap.hidden = ro;
+      if (resolution.agent) {
+        control.autoBtn.classList.add("dc-on");
+        control.autoBtn.classList.remove("dc-missing");
+        control.autoText.textContent = t("sendOptionAuto");
+        control.autoBtn.title = `${t("sendOptionAuto")}: ${resolution.agent.title}`;
+      } else {
+        control.autoBtn.classList.remove("dc-on");
+        control.autoBtn.classList.add("dc-missing");
+        control.autoText.textContent = t("sendOptionAutoNone");
+        control.autoBtn.title = t("sendNeedLeftChat");
+      }
+      control.newLabel.textContent = creatingSession ? t("sendOptionNewCreating") : t("sendOptionNew");
+      control.newBtn.disabled = !canCreate || creatingSession;
+      control.modelBtn.hidden = !canCreate || !hasModels;
+      control.modelBtn.disabled = !canCreate || creatingSession;
+      if (openModelMenu === control.modelMenu && !control.modelMenu.hidden) {
+        renderModelMenu(control.modelMenu);
+      }
+    }
+  }
+
+  function toast(message: string, action?: { label: string; onClick: () => void }): void {
     if (destroyed) return;
     root.querySelector(".dc-toast")?.remove();
     const node = el("div", "dc-toast", message);
+    if (action) {
+      const btn = el("button", "dc-toast-action", action.label);
+      btn.type = "button";
+      btn.style.marginLeft = "10px";
+      btn.style.padding = "2px 8px";
+      btn.style.borderRadius = "6px";
+      btn.style.border = "1px solid currentColor";
+      btn.style.background = "transparent";
+      btn.style.color = "inherit";
+      btn.style.cursor = "pointer";
+      btn.style.fontWeight = "600";
+      btn.addEventListener("click", () => {
+        node.remove();
+        action.onClick();
+      });
+      node.append(btn);
+    }
     root.append(node);
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => node.remove(), 3500);
+    toastTimer = setTimeout(() => node.remove(), action ? 6000 : 3500);
   }
 
   function fail(error: unknown): void {
@@ -892,7 +1100,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     }
     world.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.zoom})`;
     zoomLabel.textContent = `${Math.round(view.zoom * 100)}%`;
-    for (const board of boards.values()) board.label.style.transform = `scale(${1 / view.zoom})`;
+    for (const board of boards.values()) {
+      board.label.style.transform = `scale(${1 / view.zoom})`;
+      const screenWidth = Math.max(48, Math.floor(board.view.width * view.zoom));
+      board.label.style.maxWidth = `${screenWidth}px`;
+      board.label.classList.toggle("dc-board-label-compact", screenWidth < 210);
+    }
     positionPopover();
   }
 
@@ -1351,20 +1564,20 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       resolution.agent?.status === "initializing" ||
       (!resolution.agent && (agentStatus === "running" || agentStatus === "initializing"));
 
-    const canCreateSession = !ro && !resolution.agent && Boolean(api.createSession);
     sendLabel.textContent = count
-      ? canCreateSession
-        ? t("mobileStartAndSend", { count: String(count) })
+      ? resolution.agent
+        ? t("sendCommentsToTarget", { count: String(count), agent: resolution.agent.title })
         : t("sendComments", { count: String(count) })
       : t("sendNone");
+    sendButton.title = sendLabel.textContent ?? "";
     sendButton.hidden = ro;
-    sendButton.disabled = ro || count === 0 || sending || creatingSession || !slug || (!resolution.agent && !canCreateSession);
+    sendButton.disabled = ro || count === 0 || sending || creatingSession || !slug || !resolution.agent;
     if (ro) {
       sendHint.textContent = "";
-    } else if (resolution.stalePinned || resolution.staleLeft) {
+    } else if (resolution.staleLeft) {
       sendHint.textContent = t("sendTargetStale");
     } else if (!resolution.agent) {
-      sendHint.textContent = t("sendTargetMissing");
+      sendHint.textContent = t("sendNeedLeftChat");
     } else if (targetBusy && count > 0) {
       sendHint.textContent = t("queuedHint");
     } else {
@@ -1607,25 +1820,13 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const frozenSlug = slug;
     const frozenEpoch = selectionEpoch;
     if (isReadOnly() || !frozenSlug || frozenBatch.length === 0 || sending || creatingSession) return;
-    if (!resolution.agent && !api.createSession) return;
+    if (!resolution.agent) return;
     const frozenManifest = design?.manifest ?? null;
     const frozenStoragePath = design?.storagePath ?? list?.storagePath;
-    let frozenTarget: { id: string; title: string } | null = resolution.agent;
+    const frozenTarget = resolution.agent;
     sending = true;
     renderSide();
     try {
-      if (!frozenTarget && api.createSession) {
-        creatingSession = true;
-        renderSide();
-        const created = await api.createSession(frozenSlug);
-        creatingSession = false;
-        if (destroyed || slug !== frozenSlug || selectionEpoch !== frozenEpoch) return;
-        pinnedAgentId = created.agentId;
-        pinnedBySlug.set(frozenSlug, created.agentId);
-        options.onPinnedAgentChange?.(frozenSlug, created.agentId);
-        frozenTarget = { id: created.agentId, title: frozenManifest?.title ?? frozenSlug };
-      }
-      if (!frozenTarget) return;
       const prompt = commentsPrompt(frozenSlug, frozenManifest, frozenBatch, frozenStoragePath);
       const messageId = buildStableMessageId("comments", frozenSlug, [
         frozenTarget.id,
@@ -2354,16 +2555,15 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const targetBusy =
       resolution.agent?.status === "running" ||
       resolution.agent?.status === "initializing";
-    const canCreateSession = !ro && !resolution.agent && Boolean(api.createSession);
     resetButton.disabled = ro || !changed;
-    applyButton.textContent = canCreateSession ? t("mobileStartAndApply") : t("applyTweaks");
-    applyButton.disabled = ro || !changed || creatingSession || (!resolution.agent && !canCreateSession);
+    applyButton.textContent = t("applyTweaks");
+    applyButton.disabled = ro || !changed || creatingSession || !resolution.agent;
     tweakActions.hidden = ro || tweaks.length === 0;
     suggestButton.hidden = ro;
     suggestButton.disabled = ro || !slug || !design?.manifest || !resolution.agent;
     if (ro) tweakHint.textContent = "";
-    else if (resolution.stalePinned || resolution.staleLeft) tweakHint.textContent = t("sendTargetStale");
-    else if (!resolution.agent) tweakHint.textContent = t("sendTargetMissing");
+    else if (resolution.staleLeft) tweakHint.textContent = t("sendTargetStale");
+    else if (!resolution.agent) tweakHint.textContent = t("sendNeedLeftChat");
     else if (targetBusy) tweakHint.textContent = t("queuedHint");
     else tweakHint.textContent = tweaks.length ? t("tweaksHint") : "";
   }
@@ -2524,30 +2724,17 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   async function applyTweaks(): Promise<void> {
     const resolution = currentTarget();
     const frozenSlug = slug;
-    const frozenEpoch = selectionEpoch;
     const frozenManifest = design?.manifest ?? null;
     const frozenValues = { ...tweakValues };
     const frozenStoragePath = design?.storagePath ?? list?.storagePath;
     if (isReadOnly() || !frozenSlug || deletingSlugs.has(frozenSlug) || !frozenManifest || creatingSession) return;
-    if (!resolution.agent && !api.createSession) return;
-    let frozenTarget: { id: string; title: string } | null = resolution.agent;
+    if (!resolution.agent) return;
+    const frozenTarget = resolution.agent;
     applyButton.disabled = true;
     try {
       cancelPendingTweakSave(frozenSlug);
       const saved = await persistTweaks(frozenSlug, prune(frozenManifest.tweaks ?? [], frozenValues));
       if (!saved) return;
-      if (!frozenTarget && api.createSession) {
-        creatingSession = true;
-        renderTweakButtons();
-        const created = await api.createSession(frozenSlug);
-        creatingSession = false;
-        if (destroyed || slug !== frozenSlug || selectionEpoch !== frozenEpoch) return;
-        pinnedAgentId = created.agentId;
-        pinnedBySlug.set(frozenSlug, created.agentId);
-        options.onPinnedAgentChange?.(frozenSlug, created.agentId);
-        frozenTarget = { id: created.agentId, title: frozenManifest.title };
-      }
-      if (!frozenTarget) return;
       const prompt = applyTweaksPrompt(frozenSlug, frozenManifest, frozenValues, frozenStoragePath);
       const messageId = buildStableMessageId("tweaks-apply", frozenSlug, [
         frozenTarget.id,
@@ -2632,6 +2819,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   function closeMenu(): void {
     closeRowMenu();
+    closeModelMenus();
     if (!menu) return;
     menu.remove();
     menu = null;
@@ -2992,7 +3180,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     undoStack.length = 0;
     redoStack.length = 0;
     slug = next;
-    pinnedAgentId = next ? (pinnedBySlug.get(next) ?? null) : null;
     options.onSlugChange(next);
     design = null;
     comments = [];
@@ -3346,6 +3533,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   const closeMenuOutside = (event: PointerEvent) => {
     const target = event.target as Node;
+    if (openModelMenu && !openModelMenu.contains(target) && !commentTarget.modelBtn.contains(target) && !tweakTarget.modelBtn.contains(target)) {
+      closeModelMenus();
+    }
     if (rowMenu && !rowMenu.node.contains(target) && !rowMenu.anchor.contains(target)) closeRowMenu();
     if (rowMenu?.node.contains(target)) return;
     if (menu && !menu.contains(target) && !picker.contains(target)) closeMenu();
@@ -3365,13 +3555,20 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     refreshComments();
   });
 
+  const syncNarrowDrawer = () => {
+    const width = root.clientWidth || host.clientWidth;
+    root.classList.toggle("dc-narrow", width > 0 && width < 720);
+  };
   const resizeObserver = new win.ResizeObserver(() => {
+    syncNarrowDrawer();
     if (!userMoved) fit();
     else positionPopover();
   });
+  resizeObserver.observe(root);
   resizeObserver.observe(viewport);
 
   setMode("move");
+  syncNarrowDrawer();
   if (!doc.activeElement || doc.activeElement === doc.body) root.focus({ preventScroll: true });
   setSide(host.clientWidth >= 900 ? "comments" : null);
   syncReadOnlyUi();
@@ -3381,7 +3578,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   void refreshSyncStatus(false);
   if (api.checkLivingDesigns && !isReadOnly()) {
     void api
-      .checkLivingDesigns({ fetchOrigin: false, triggerCatchup: true })
+      .checkLivingDesigns({ fetchOrigin: false, triggerCatchup: !options.remoteOpened })
       .then(() => refreshSyncStatus(false))
       .catch(() => {});
   }
@@ -3414,6 +3611,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       renderTargetSelects();
       renderStatus();
       renderSide();
+    },
+    setLaunchModels(models) {
+      launchModels = models;
+      renderTargetSelects();
     },
     select(next) {
       expectingNew = null;

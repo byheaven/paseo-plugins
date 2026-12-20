@@ -17,6 +17,7 @@ import {
   type CommentStatus,
   EMPTY_COMMENTS,
   isOpen,
+  type LivingAuthRecord,
   type LivingDesign,
   type Manifest,
   MANIFEST_FILE,
@@ -209,7 +210,10 @@ export async function readCanvasFileStrict(storageRoot: string): Promise<CanvasF
 export interface CanvasMetaUpdate {
   workspaceId?: string | null;
   workspaceRoot?: string | null;
+  projectId?: string | null;
   project?: string | null;
+  projectRootPath?: string | null;
+  repositoryId?: string | null;
   workspaceName?: string | null;
 }
 
@@ -240,7 +244,10 @@ export async function initCanvas(storageRoot: string, meta?: CanvasMetaUpdate): 
         canvasId: `dc-${randomUUID()}`,
         ...(meta?.workspaceId ? { workspaceId: meta.workspaceId } : {}),
         ...(meta?.workspaceRoot ? { workspaceRoot: meta.workspaceRoot } : {}),
+        ...(meta?.projectId ? { projectId: meta.projectId } : {}),
         ...(meta?.project ? { project: meta.project } : {}),
+        ...(meta?.projectRootPath ? { projectRootPath: meta.projectRootPath } : {}),
+        ...(meta?.repositoryId ? { repositoryId: meta.repositoryId } : {}),
         ...(meta?.workspaceName ? { workspaceName: meta.workspaceName } : {}),
       };
       await writeFileAtomic(marker, `${JSON.stringify(next, null, 2)}\n`);
@@ -261,8 +268,20 @@ export async function initCanvas(storageRoot: string, meta?: CanvasMetaUpdate): 
       updated.workspaceRoot = meta.workspaceRoot;
       changed = true;
     }
+    if (meta?.projectId && updated.projectId !== meta.projectId) {
+      updated.projectId = meta.projectId;
+      changed = true;
+    }
     if (meta?.project && updated.project !== meta.project) {
       updated.project = meta.project;
+      changed = true;
+    }
+    if (meta?.projectRootPath && updated.projectRootPath !== meta.projectRootPath) {
+      updated.projectRootPath = meta.projectRootPath;
+      changed = true;
+    }
+    if (meta?.repositoryId && updated.repositoryId !== meta.repositoryId) {
+      updated.repositoryId = meta.repositoryId;
       changed = true;
     }
     if (meta?.workspaceName && updated.workspaceName !== meta.workspaceName) {
@@ -608,7 +627,10 @@ export function rememberDesignAgent(
       version: 1,
       ...(meta?.workspaceId ? { workspaceId: meta.workspaceId } : {}),
       ...(meta?.workspaceRoot ? { workspaceRoot: meta.workspaceRoot } : {}),
+      ...(meta?.projectId ? { projectId: meta.projectId } : {}),
       ...(meta?.project ? { project: meta.project } : {}),
+      ...(meta?.projectRootPath ? { projectRootPath: meta.projectRootPath } : {}),
+      ...(meta?.repositoryId ? { repositoryId: meta.repositoryId } : {}),
       ...(meta?.workspaceName ? { workspaceName: meta.workspaceName } : {}),
       agents,
     };
@@ -858,13 +880,26 @@ export async function summarize(storageRoot: string, slug: string): Promise<Desi
     readComments(storageRoot, slug).catch(() => EMPTY_COMMENTS),
   ]);
   const openComments = comments.comments.filter(isOpen).length;
-  if (!read.manifest) return { slug, title: slug, kind: null, artboards: 0, openComments, error: read.error };
+  if (!read.manifest) {
+    return {
+      slug,
+      designId: null,
+      title: slug,
+      kind: null,
+      artboards: 0,
+      openComments,
+      hasLiving: false,
+      error: read.error,
+    };
+  }
   return {
     slug,
+    designId: read.manifest.designId ?? null,
     title: read.manifest.title,
     kind: read.manifest.kind,
     artboards: read.manifest.artboards.length,
     openComments,
+    hasLiving: Boolean(read.manifest.living?.watchPaths?.length),
     error: null,
   };
 }
@@ -1192,10 +1227,48 @@ export function renameDesign(storageRoot: string, slug: string, title: string): 
   });
 }
 
+export function computeLivingConfigHash(living: LivingDesign): string {
+  const normalized = {
+    watchPaths: living.watchPaths
+      .map((p) => {
+        const trimmed = p.trim().replace(/^\.\//, "");
+        return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+      })
+      .sort(),
+    sourceRef: living.sourceRef?.trim() || null,
+  };
+  return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+}
+
+export async function recordLivingAuth(
+  storageRoot: string,
+  slug: string,
+  record: LivingAuthRecord | null,
+  meta?: CanvasMetaUpdate,
+): Promise<void> {
+  await updateCanvasMetadata(
+    storageRoot,
+    (current) => {
+      const nextAuth = { ...(current.livingAuth ?? {}) };
+      if (record) nextAuth[slug] = record;
+      else delete nextAuth[slug];
+      return { ...current, livingAuth: nextAuth };
+    },
+    meta,
+  );
+}
+
 export function setLivingDesign(
   storageRoot: string,
   slug: string,
   living: LivingDesign | null,
+  auth?: {
+    repositoryId?: string | null;
+    repoNodeId?: string | null;
+    source?: "local_tool" | "local_install";
+    meta?: CanvasMetaUpdate;
+    now?: number;
+  },
 ): Promise<Manifest> {
   return withDesignLock(storageRoot, slug, async () => {
     const read = await readManifest(storageRoot, slug);
@@ -1203,6 +1276,24 @@ export function setLivingDesign(
     const { living: _old, ...rest } = read.manifest;
     const next: Manifest = living ? { ...rest, living } : rest;
     await writeManifest(storageRoot, slug, next);
+    if (living) {
+      await recordLivingAuth(
+        storageRoot,
+        slug,
+        {
+          authorized: true,
+          repositoryId: auth?.repositoryId ?? null,
+          repoNodeId: auth?.repoNodeId ?? null,
+          designId: next.designId ?? null,
+          livingConfigHash: computeLivingConfigHash(living),
+          authorizedAt: auth?.now ?? Date.now(),
+          source: auth?.source ?? "local_tool",
+        },
+        auth?.meta,
+      );
+    } else {
+      await recordLivingAuth(storageRoot, slug, null, auth?.meta).catch(() => {});
+    }
     return next;
   });
 }

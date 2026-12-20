@@ -32,17 +32,25 @@ export function setCachedPlacement(next: PanelPlacement): void {
 
 /**
  * Selects the active `paseo/agent` conversation tab in the left/main pane of a workspace layout,
- * falling back to another main pane's active agent tab and then `fallbackAgentId`.
+ * preferring main panes other than the canvas's own pane (`canvasTabId`) so `beside` split layouts
+ * track the conversation pane instead of the canvas pane.
  */
 export function selectActiveMainAgentId(
   state: PluginWorkspaceLayoutState,
   fallbackAgentId?: string | null,
+  canvasTabId?: string | null,
 ): string | null {
   const tabsById = new Map(state.tabs.map((tab) => [tab.id, tab]));
+  const canvasTab = canvasTabId ? tabsById.get(canvasTabId) : undefined;
+  const canvasMainPaneId = canvasTab?.paneId ?? null;
+
   const mainPanes = state.panes.filter((pane) => pane.kind === "main");
+  const otherMainPanes = canvasMainPaneId ? mainPanes.filter((pane) => pane.id !== canvasMainPaneId) : mainPanes;
+  const candidatePanes = otherMainPanes.length > 0 ? otherMainPanes : mainPanes;
+
   const ordered = [
-    ...mainPanes.filter((pane) => pane.id === state.focusedPaneId),
-    ...mainPanes.filter((pane) => pane.id !== state.focusedPaneId),
+    ...candidatePanes.filter((pane) => pane.id === state.focusedPaneId),
+    ...candidatePanes.filter((pane) => pane.id !== state.focusedPaneId),
   ];
 
   for (const pane of ordered) {
@@ -62,6 +70,219 @@ export function selectActiveMainAgentId(
   }
 
   return fallbackAgentId ?? null;
+}
+
+export interface OpenLeftAgentTabResult {
+  openedInLeftPane: boolean;
+  tabId: string | null;
+  paneId: string | null;
+  cleanup: () => void;
+}
+
+/**
+ * Opens a newly created `paseo/agent` tab in the left/main conversation pane while keeping the
+ * Design Canvas visible on the right (handling Paseo 0.22's automatic parentless-agent tab
+ * insertion race via immediate lookup + `move` + bounded layout watcher).
+ * On compact/mobile layouts (`compact: true`), leaves the canvas on screen so the user can review
+ * and tap "Open chat" explicitly.
+ */
+export function openAgentTabInLeftPane(
+  layout: PluginWorkspaceLayout,
+  input: {
+    agentId: string;
+    canvasTabId?: string | null;
+    compact?: boolean;
+    watchTimeoutMs?: number;
+  },
+): OpenLeftAgentTabResult {
+  const noop = () => {};
+  if (input.compact) {
+    return { openedInLeftPane: false, tabId: null, paneId: null, cleanup: noop };
+  }
+
+  const state = layout.get();
+  const canvasTab = input.canvasTabId ? state.tabs.find((t) => t.id === input.canvasTabId) : undefined;
+  const canvasInExplorer = Boolean(
+    canvasTab?.paneId && state.panes.some((p) => p.id === canvasTab.paneId && p.kind === "explorer"),
+  );
+  const mainPanes = state.panes.filter((p) => p.kind === "main");
+  const otherMainPanes = canvasTab?.paneId
+    ? mainPanes.filter((p) => p.id !== canvasTab.paneId)
+    : mainPanes;
+
+  let targetPaneId: string | null = null;
+  let placement: PluginTabPlacement;
+
+  if (otherMainPanes.length > 0) {
+    const preferred =
+      otherMainPanes.find((p) => p.id === state.focusedPaneId) ?? otherMainPanes[0]!;
+    targetPaneId = preferred.id;
+    placement = { type: "pane", paneId: preferred.id };
+  } else if (canvasTab?.paneId && mainPanes.length === 1 && mainPanes[0]!.id === canvasTab.paneId) {
+    // Canvas occupies the sole main pane (`workspace` mode): split left so chat + canvas sit side by side.
+    placement = { type: "split", paneId: canvasTab.paneId, side: "left", size: 0.5 };
+  } else if (mainPanes.length > 0) {
+    targetPaneId = mainPanes[0]!.id;
+    placement = { type: "pane", paneId: targetPaneId };
+  } else {
+    placement = { type: "focused" };
+  }
+
+  const findAgentTab = (s: PluginWorkspaceLayoutState) =>
+    s.tabs.find((t) => t.panelId === "paseo/agent" && t.params.agentId === input.agentId) ?? null;
+
+  const anchorTab = (): PluginTabLocation | null => {
+    const nowState = layout.get();
+    const existing = findAgentTab(nowState);
+    if (existing) {
+      let loc: PluginTabLocation = { tabId: existing.id, paneId: existing.paneId };
+      const needsMoveToPane = Boolean(targetPaneId && existing.paneId && existing.paneId !== targetPaneId);
+      const needsSplitOut = Boolean(
+        !targetPaneId && placement.type === "split" && existing.paneId && existing.paneId === canvasTab?.paneId,
+      );
+      if (needsMoveToPane || needsSplitOut) {
+        try {
+          loc = layout.move(existing.id, targetPaneId ? { type: "pane", paneId: targetPaneId } : placement);
+          if (!targetPaneId && loc.paneId) targetPaneId = loc.paneId;
+        } catch {
+          // Keep current location if host refuses split/move (e.g. narrow window).
+        }
+      }
+      layout.focus(loc.tabId);
+      if (canvasInExplorer && !layout.get().explorer.visible) {
+        try {
+          layout.explorer.show();
+        } catch {
+          // Ignore explorer errors on compact transitions.
+        }
+      }
+      return loc;
+    }
+
+    let loc: PluginTabLocation;
+    try {
+      loc = layout.open({ panelId: "paseo/agent", params: { agentId: input.agentId } }, { placement, intent: "reveal" });
+    } catch {
+      loc = layout.open({ panelId: "paseo/agent", params: { agentId: input.agentId } }, { placement: { type: "focused" }, intent: "reveal" });
+    }
+
+    if (targetPaneId && loc.paneId && loc.paneId !== targetPaneId) {
+      try {
+        loc = layout.move(loc.tabId, { type: "pane", paneId: targetPaneId });
+      } catch {
+        // Ignore if target pane closed concurrently.
+      }
+    } else if (!targetPaneId && loc.paneId && loc.paneId !== canvasTab?.paneId) {
+      targetPaneId = loc.paneId;
+    }
+    layout.focus(loc.tabId);
+    if (canvasInExplorer && !layout.get().explorer.visible) {
+      try {
+        layout.explorer.show();
+      } catch {
+        // Ignore explorer errors.
+      }
+    }
+    return loc;
+  };
+
+  const initial = anchorTab();
+
+  // Re-read layout state to verify the new agent tab actually landed in a distinct left/main pane (M2).
+  const isPlacedInDistinctLeftPane = (curState: PluginWorkspaceLayoutState): { ok: boolean; tabId: string | null; paneId: string | null } => {
+    const actual = findAgentTab(curState);
+    if (!actual || !actual.paneId) return { ok: false, tabId: actual?.id ?? null, paneId: actual?.paneId ?? null };
+    const pane = curState.panes.find((p) => p.id === actual.paneId);
+    const inMainPane = pane?.kind === "main";
+    const collidesWithCanvasPane = Boolean(!canvasInExplorer && canvasTab?.paneId && actual.paneId === canvasTab.paneId);
+    return {
+      ok: Boolean(inMainPane && !collidesWithCanvasPane),
+      tabId: actual.id,
+      paneId: actual.paneId,
+    };
+  };
+
+  let verified = isPlacedInDistinctLeftPane(layout.get());
+  if (!verified.ok && !canvasInExplorer && canvasTab?.id) {
+    // Host refused split/move and placed the new tab over the canvas pane: keep canvas visible instead of obscuring it!
+    try {
+      layout.focus(canvasTab.id);
+    } catch {
+      // Ignore focus error if canvas tab closed.
+    }
+  }
+
+  // Bounded watcher for Paseo's asynchronous auto-tab-insertion on parentless agent creation (H4).
+  let settled = false;
+  let unsub: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const cleanup = () => {
+    if (settled) return;
+    settled = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    unsub?.();
+    unsub = null;
+  };
+
+  let correctedMisplacement = false;
+  try {
+    unsub = layout.subscribe(() => {
+      if (settled) return;
+      const cur = layout.get();
+      const found = findAgentTab(cur);
+      if (!found) return;
+      const misplacedInWrongPane = Boolean(targetPaneId && found.paneId && found.paneId !== targetPaneId);
+      const misplacedInCanvasPane = Boolean(
+        !targetPaneId &&
+          placement.type === "split" &&
+          canvasTab?.paneId &&
+          found.paneId === canvasTab.paneId,
+      );
+      if ((misplacedInWrongPane || misplacedInCanvasPane) && !correctedMisplacement) {
+        correctedMisplacement = true;
+        try {
+          const moved = layout.move(found.id, targetPaneId ? { type: "pane", paneId: targetPaneId } : placement);
+          if (!targetPaneId && moved.paneId && moved.paneId !== canvasTab?.paneId) targetPaneId = moved.paneId;
+          const postMove = isPlacedInDistinctLeftPane(layout.get());
+          if (postMove.ok) {
+            layout.focus(moved.tabId);
+          } else if (!canvasInExplorer && canvasTab?.id) {
+            layout.focus(canvasTab.id);
+          }
+        } catch {
+          if (!canvasInExplorer && canvasTab?.id) {
+            try {
+              layout.focus(canvasTab.id);
+            } catch {
+              // Ignore.
+            }
+          }
+        }
+      }
+      if (canvasInExplorer && !cur.explorer.visible) {
+        try {
+          layout.explorer.show();
+        } catch {
+          // Ignore.
+        }
+      }
+      if (correctedMisplacement) cleanup();
+    });
+    timer = setTimeout(cleanup, input.watchTimeoutMs ?? 1200);
+  } catch {
+    cleanup();
+  }
+
+  return {
+    openedInLeftPane: verified.ok,
+    tabId: verified.tabId ?? initial?.tabId ?? null,
+    paneId: verified.paneId ?? initial?.paneId ?? null,
+    cleanup,
+  };
 }
 
 export function toTabPlacement(placement: PanelPlacement): PluginTabPlacement {
@@ -159,6 +380,8 @@ export function resolveEffectiveTargetAgent(input: {
   activeLeftAgentId: string | null;
   fallbackAgentId: string | null;
   liveAgents: readonly WorkspaceAgentSummary[];
+  /** When true (desktop split mode), requires an active left chat or explicit binding; never falls back to a hidden agent. */
+  strictLeftOnly?: boolean;
 }): TargetResolution {
   const byId = new Map(input.liveAgents.map((agent) => [agent.id, agent]));
   if (input.pinnedAgentId) {
@@ -171,10 +394,10 @@ export function resolveEffectiveTargetAgent(input: {
     if (active) return { agent: active, mode: "auto", stalePinned: false, staleLeft: false };
     return { agent: null, mode: "missing", stalePinned: false, staleLeft: true };
   }
+  if (input.strictLeftOnly) {
+    return { agent: null, mode: "missing", stalePinned: false, staleLeft: false };
+  }
   const fallback = input.fallbackAgentId ? byId.get(input.fallbackAgentId) : undefined;
   if (fallback) return { agent: fallback, mode: "auto", stalePinned: false, staleLeft: false };
-  if (input.liveAgents.length === 1) {
-    return { agent: input.liveAgents[0]!, mode: "auto", stalePinned: false, staleLeft: false };
-  }
   return { agent: null, mode: "missing", stalePinned: false, staleLeft: false };
 }

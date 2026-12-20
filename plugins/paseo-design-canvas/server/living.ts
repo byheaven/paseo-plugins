@@ -19,6 +19,7 @@ import {
   defaultCommandRunner,
   detectDefaultBranchFromGit,
   detectGitHubRepo,
+  getBoundRepoNodeId,
 } from "./github-guard";
 import { hasUnresolvedConflict } from "./github-sync";
 import { PathError, resolvePaseoHome } from "./paths";
@@ -48,6 +49,65 @@ export const APPLYABLE_CANDIDATE_STATUSES: ReadonlySet<LivingRuntimeStatus> = ne
   "blocked_by_conflict",
   "blocked_by_unreadable_state",
 ]);
+
+/**
+ * Verifies host-local authorization before automatic Living Design background execution or
+ * auto-installation (C2). Remote pulls, remote replacements, repo identity changes, designId
+ * changes, or watchPaths/sourceRef edits never inherit automatic execution authority.
+ */
+export function evaluateLivingExecutionAuth(input: {
+  canvas: CanvasFile | null;
+  slug: string;
+  manifest: Manifest;
+  repositoryId: string | null;
+  repoNodeId: string | null;
+}): { authorized: boolean; reason: string | null } {
+  const living = input.manifest.living;
+  if (!living) return { authorized: false, reason: "Design does not have Living Design tracking enabled." };
+  const auth = input.canvas?.livingAuth?.[input.slug];
+  if (!auth || !auth.authorized) {
+    return {
+      authorized: false,
+      reason: "Background Living Design catch-up requires explicit local authorization on this host.",
+    };
+  }
+  const expectedHash = store.computeLivingConfigHash(living);
+  if (auth.livingConfigHash !== expectedHash) {
+    return {
+      authorized: false,
+      reason: "Living Design watchPaths or sourceRef changed since local authorization.",
+    };
+  }
+  if ((auth.designId ?? null) !== (input.manifest.designId ?? null)) {
+    return {
+      authorized: false,
+      reason: "Design identity changed since local Living Design authorization.",
+    };
+  }
+  const authRepoId = auth.repositoryId ?? null;
+  const curRepoId = input.repositoryId ?? null;
+  if (authRepoId !== curRepoId) {
+    return {
+      authorized: false,
+      reason: "Repository origin changed since local Living Design authorization.",
+    };
+  }
+  const authNodeId = auth.repoNodeId ?? null;
+  const curNodeId = input.repoNodeId ?? null;
+  if (authNodeId && curNodeId && authNodeId !== curNodeId) {
+    return {
+      authorized: false,
+      reason: "Immutable GitHub repository ID changed since local Living Design authorization.",
+    };
+  }
+  if (authNodeId && !curNodeId) {
+    return {
+      authorized: false,
+      reason: "Bound GitHub repository identity could not be verified for Living Design execution.",
+    };
+  }
+  return { authorized: true, reason: null };
+}
 
 export interface CandidateReadyMarker {
   targetCommit: string;
@@ -704,6 +764,8 @@ export async function installLivingCandidate(input: {
   expectedBackgroundAgentId?: string | null;
   /** Internal: live origin ref resolver checked inside the design lock before installing. */
   verifyCurrentOriginSha?: () => Promise<string | null>;
+  /** Internal: host-local authorization check required for automatic background installation (C2). */
+  verifyLocalAuth?: (canvas: CanvasFile | null, manifest: Manifest) => { authorized: boolean; reason: string | null };
   /** Allows explicit user confirmation to override `blocked_by_local_changes`; NEVER bypasses open/corrupt comments. */
   force?: boolean;
   paseoHome?: string;
@@ -1138,6 +1200,16 @@ export async function installLivingCandidate(input: {
           reason: "Candidate state, targetCommit, or run identity changed before installation.",
         });
       }
+      if (input.allowRunningState && input.verifyLocalAuth) {
+        const authCheck = input.verifyLocalAuth(freshRead.canvas, safety.manifest);
+        if (!authCheck.authorized) {
+          throw new CandidateSwapAbortedError({
+            status: "candidate_ready",
+            appliedCommit: null,
+            reason: authCheck.reason ?? "Local Living Design authorization is missing.",
+          });
+        }
+      }
       if (input.verifyCurrentOriginSha) {
         if (!liveOriginSha) {
           throw new CandidateSwapAbortedError({
@@ -1303,6 +1375,7 @@ export async function checkLivingDesigns(
     const meta: store.CanvasMetaUpdate = { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot };
 
     const repo = await detectGitHubRepo(input.workspaceRoot, { runner }).catch(() => null);
+    const repoNodeId = repo ? await getBoundRepoNodeId(repo.repositoryId, paseoHome) : null;
     const defaultBranch = repo?.defaultBranch ?? (await detectDefaultBranchFromGit(input.workspaceRoot, runner));
 
     const slugs = input.slug ? [input.slug] : await store.listSlugs(input.storageRoot).catch(() => []);
@@ -1397,7 +1470,14 @@ export async function checkLivingDesigns(
           expectedTargetCommit: prevState.targetCommit!,
         }).catch(() => null);
         if (candidateFiles) {
-          if (!input.config.livingCatchupEnabled) {
+          const autoExecAuth = evaluateLivingExecutionAuth({
+            canvas,
+            slug,
+            manifest: read.manifest,
+            repositoryId: repo?.repositoryId ?? null,
+            repoNodeId,
+          });
+          if (!input.config.livingCatchupEnabled || !autoExecAuth.authorized) {
             // Validate bundle + designId BEFORE parking so incomplete/mismatched candidates are never parked as candidate_ready!
             let candidateValid = true;
             try {
@@ -1509,6 +1589,14 @@ export async function checkLivingDesigns(
               expectedRunId: prevState.runId ?? null,
               expectedBackgroundAgentId: prevState.backgroundAgentId ?? null,
               verifyCurrentOriginSha: () => resolveOriginBranchSha(targetBranch, { fresh: true }),
+              verifyLocalAuth: (liveCanvas, liveManifest) =>
+                evaluateLivingExecutionAuth({
+                  canvas: liveCanvas,
+                  slug,
+                  manifest: liveManifest,
+                  repositoryId: repo?.repositoryId ?? null,
+                  repoNodeId,
+                }),
               paseoHome,
               now,
             });
@@ -1780,9 +1868,18 @@ export async function checkLivingDesigns(
           }
         }
 
+        const execAuth = evaluateLivingExecutionAuth({
+          canvas: freshCanvasRead.canvas,
+          slug,
+          manifest: freshManifestRead.manifest!,
+          repositoryId: repo?.repositoryId ?? null,
+          repoNodeId,
+        });
+
         if (
           input.triggerCatchup &&
           input.config.livingCatchupEnabled &&
+          execAuth.authorized &&
           originStatus === "stale" &&
           originTargetSha &&
           originChangedPaths.length > 0 &&
@@ -1991,22 +2088,31 @@ export async function checkLivingDesigns(
         if (!firstProvider || !pickedModel?.id) {
           throw new Error("No available AI model is configured on this host for background catch-up.");
         }
-        // Re-verify reservation and Living config inside design lock right before spawning so discarded/edited runs don't launch orphan agents.
+        // Re-verify reservation, Living config, and host-local authorization inside design lock right before spawning.
         const stillReserved = await store.withDesignLock(input.storageRoot, slug, async () => {
           const checkCanvas = await readCanvasFileDistinguishingMissing(input.storageRoot);
           const checkManifest = await store.readManifest(input.storageRoot, slug);
           const cur = checkCanvas.canvas?.livingState?.[slug];
-          return Boolean(
-            !checkCanvas.unreadable &&
-              cur &&
-              cur.status === "running" &&
-              cur.runId === runId &&
-              cur.candidateDir === candidateDir &&
-              cur.targetCommit === spawnTargetSha &&
-              checkManifest.manifest &&
-              checkManifest.manifest.designId === read.manifest!.designId &&
-              JSON.stringify(checkManifest.manifest.living ?? null) === JSON.stringify(living),
-          );
+          if (
+            checkCanvas.unreadable ||
+            !cur ||
+            cur.status !== "running" ||
+            cur.runId !== runId ||
+            cur.candidateDir !== candidateDir ||
+            cur.targetCommit !== spawnTargetSha ||
+            !checkManifest.manifest ||
+            checkManifest.manifest.designId !== read.manifest!.designId ||
+            JSON.stringify(checkManifest.manifest.living ?? null) !== JSON.stringify(living)
+          ) {
+            return false;
+          }
+          return evaluateLivingExecutionAuth({
+            canvas: checkCanvas.canvas,
+            slug,
+            manifest: checkManifest.manifest,
+            repositoryId: repo?.repositoryId ?? null,
+            repoNodeId,
+          }).authorized;
         });
         if (!stillReserved) {
           activeRunning = Math.max(0, activeRunning - 1);

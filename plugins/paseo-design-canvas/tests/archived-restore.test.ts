@@ -142,6 +142,8 @@ describe("loopback daemon URL safety & archived session ownership (P1 + Red-Team
     const inspected = await inspectDesignAgent(fakePaseo, storage, "profile", timeoutDeps);
     expect(inspected).toEqual({
       state: "error",
+      workspaceState: "archived",
+      workspaceId: null,
       agentId: "agt_recorded",
       message: "Timed out communicating with local Paseo daemon",
     });

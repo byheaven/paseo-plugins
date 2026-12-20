@@ -21,14 +21,17 @@ export function resolvePaseoHome(): string {
   return path.join(os.homedir(), ".paseo");
 }
 
-export function resolveExternalBase(config: DesignCanvasConfig = DEFAULT_DESIGN_CANVAS_CONFIG): string {
+export function resolveExternalBase(
+  config: DesignCanvasConfig = DEFAULT_DESIGN_CANVAS_CONFIG,
+  paseoHome?: string,
+): string {
   const configured = config.externalRoot.trim();
   if (configured) {
     if (configured === "~") return os.homedir();
     if (configured.startsWith("~/")) return path.join(os.homedir(), configured.slice(2));
     return path.resolve(configured);
   }
-  return path.join(resolvePaseoHome(), EXTERNAL_DESIGN_DIR);
+  return path.join(paseoHome ? path.resolve(paseoHome) : resolvePaseoHome(), EXTERNAL_DESIGN_DIR);
 }
 
 export async function normalizeWorkspacePath(workspaceRoot: string): Promise<string> {
@@ -165,9 +168,10 @@ export async function resolveStorageLocation(input: {
   workspaceId?: string | null;
   storageKey?: string | null;
   config?: DesignCanvasConfig;
+  paseoHome?: string;
 }): Promise<ResolvedStorage> {
   const config = input.config ?? DEFAULT_DESIGN_CANVAS_CONFIG;
-  const externalBase = resolveExternalBase(config);
+  const externalBase = resolveExternalBase(config, input.paseoHome);
 
   if (input.storageKey) {
     if (!storageKeySchema.safeParse(input.storageKey).success) {
@@ -314,17 +318,22 @@ async function findExternalByWorkspaceId(
 
 export async function listExternalStorageEntries(
   config: DesignCanvasConfig = DEFAULT_DESIGN_CANVAS_CONFIG,
+  paseoHome?: string,
 ): Promise<
   Array<{
     key: string;
     storageRoot: string;
     workspaceId: string | null;
     workspaceRoot: string | null;
+    projectId: string | null;
     project: string | null;
+    projectRootPath: string | null;
+    repositoryId: string | null;
     workspaceName: string | null;
+    syncRepositoryIds: string[];
   }>
 > {
-  const externalBase = resolveExternalBase(config);
+  const externalBase = resolveExternalBase(config, paseoHome);
   let entries;
   try {
     entries = await readdir(externalBase, { withFileTypes: true });
@@ -337,8 +346,12 @@ export async function listExternalStorageEntries(
     storageRoot: string;
     workspaceId: string | null;
     workspaceRoot: string | null;
+    projectId: string | null;
     project: string | null;
+    projectRootPath: string | null;
+    repositoryId: string | null;
     workspaceName: string | null;
+    syncRepositoryIds: string[];
   }> = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
@@ -346,13 +359,21 @@ export async function listExternalStorageEntries(
     const dir = path.join(externalBase, entry.name);
     const status = await readCanvasMetaStatus(dir);
     if (status.status !== "ok") continue;
+    const syncRepos = new Set<string>();
+    for (const s of Object.values(status.data.syncState ?? {})) {
+      if (s.repositoryId) syncRepos.add(s.repositoryId.trim().toLowerCase());
+    }
     out.push({
       key: entry.name,
       storageRoot: dir,
       workspaceId: status.data.workspaceId ?? null,
       workspaceRoot: status.data.workspaceRoot ?? null,
+      projectId: status.data.projectId ?? null,
       project: status.data.project ?? null,
+      projectRootPath: status.data.projectRootPath ?? null,
+      repositoryId: status.data.repositoryId?.trim().toLowerCase() ?? null,
       workspaceName: status.data.workspaceName ?? null,
+      syncRepositoryIds: [...syncRepos],
     });
   }
   return out;
