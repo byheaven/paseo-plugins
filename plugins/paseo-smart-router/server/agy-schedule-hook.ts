@@ -11,6 +11,7 @@ import {
   resolveMergedProviderEnv,
   writeFileAtomicExclusive,
 } from "./isolated-home-guard";
+import { dispatchToolHook } from "./scheduled-dispatch";
 import { resolvePaseoHome } from "./paths";
 
 export const AGY_SCHEDULE_HOOK_KEY = "paseo-smart-router-ban-schedule";
@@ -56,6 +57,7 @@ export const AGY_SCHEDULE_HOOK_ENTRY = {
         },
       ],
     },
+    dispatchToolHook(AGY_SCHEDULE_SENTINEL_DIRNAME),
     {
       matcher: "^run_command$",
       hooks: [{ type: "command", command: detachCommand, timeout: 5 }],

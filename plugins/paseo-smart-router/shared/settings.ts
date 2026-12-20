@@ -79,6 +79,7 @@ export const routingPolicySchema = z.object({
   exhaustionBehavior: exhaustionBehaviorSchema.default("fail_open_subscription"),
   nativeUnattendedModeGuard: z.boolean().default(false),
   antigravitySubagentWaitGuard: z.boolean().default(true),
+  antigravityScheduledDispatchOnly: z.boolean().optional(),
   codexFast: codexFastPolicySchema.default(() => codexFastPolicySchema.parse({})),
 });
 

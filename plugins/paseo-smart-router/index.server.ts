@@ -3,7 +3,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
-import { appendAgySubagentWaitPromptIfStamped } from "./shared/agy-subagent-wait-guard";
+import { appendAgySubagentWaitPromptIfStamped, isDispatchSchedule } from "./shared/agy-subagent-wait-guard";
 import {
   RECOVERY_CLAIM_METADATA_KEY,
   readAgySubagentWaitGuardStamp,
@@ -913,10 +913,13 @@ export function createSmartRouterServer(
       await agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
     }
     const nextAppendSystemPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
-    if (extras.length === 0 && !nextAppendSystemPrompt && !wrap) return;
+    const dispatchOnly = request.purpose === "interactive" &&
+      isAntigravityFamily(request.provider, providerMeta) && isDispatchSchedule(request);
+    if (extras.length === 0 && !nextAppendSystemPrompt && !wrap && !dispatchOnly) return;
     return {
       ...request,
       ...(wrap ? { wrap } : {}),
+      ...(dispatchOnly ? { env: { ...request.env, SMART_ROUTER_DISPATCH_AGENT: request.agentId } } : {}),
       ...(extras.length > 0 ? { tools: [...request.tools, ...extras] } : {}),
       ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
     };

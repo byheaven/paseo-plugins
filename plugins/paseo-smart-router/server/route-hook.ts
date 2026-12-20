@@ -882,6 +882,7 @@ export async function handleAgentCreateBefore(
         ...(nextMetadata ?? {}),
         [AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]: {
           version: AGY_SUBAGENT_WAIT_GUARD_VERSION,
+          ...(finalConfig.policy.antigravityScheduledDispatchOnly && { dispatchSchedules: true }),
         } as unknown as JsonValue,
       };
     }
@@ -1222,6 +1223,7 @@ export async function handleAgentCreateBefore(
   ) {
     nextMetadata[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY] = {
       version: AGY_SUBAGENT_WAIT_GUARD_VERSION,
+      ...(latestConfig.policy.antigravityScheduledDispatchOnly && { dispatchSchedules: true }),
     } as unknown as JsonValue;
   }
 

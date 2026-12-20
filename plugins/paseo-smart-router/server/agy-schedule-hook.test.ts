@@ -644,12 +644,108 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     expect(openedStamped?.appendSystemPrompt?.[0]).toContain("subscribe_change_request");
     await expectHook();
 
+    const dispatchLabels = { "paseo.schedule-id": "demo", "paseo.schedule-run": "run-a" };
+    const scheduleOpen = async (
+      metadata: Record<string, unknown> | undefined,
+      labels: Record<string, string> = dispatchLabels,
+      reason = "create",
+    ) => (await openBefore(
+      {
+        request: {
+          agentId: "run-a", provider: "better-paseo-antigravity", purpose: "interactive",
+          reason, labels, metadata, background: false, env: { PRESERVED: "yes" },
+          capabilities: { appendSystemPrompt: true }, tools: existingToolStubs, appendSystemPrompt: [],
+        },
+      },
+      { paseo: mockPaseo },
+    )) as { env?: Record<string, string>; appendSystemPrompt?: string[] };
+
+    const hookOutput = async (env: Record<string, string> | undefined, name: string,
+      args: Record<string, string> | null, agent = "run-a") => {
+      const installed = JSON.parse(await readFile(hooksPath, "utf8"))[AGY_SCHEDULE_HOOK_KEY];
+      const decisions = [];
+      for (const group of installed.PreToolUse) {
+        if (!new RegExp(group.matcher).test(name)) continue;
+        for (const { command } of group.hooks) {
+          const result = runPreToolHookCommand(command, { toolCall: { name, args } },
+            { ...env, PASEO_HOME: paseoHome, PASEO_AGENT_ID: agent });
+          expect(result.stderr).toBe("");
+          expect(result.status).toBe(0);
+          if (result.stdout) decisions.push(JSON.parse(result.stdout).decision);
+        }
+      }
+      return decisions;
+    };
+
+    const worktree = { CommandLine: 'mkdir -p out && git -C "a repo" worktree add --detach out HEAD' };
+    const prior = await scheduleOpen(createdAgy?.metadata);
+    expect(await hookOutput(prior.env, "run_command", worktree)).toEqual([]);
+    settingsListener?.({
+      status: "ready",
+      values: parseSmartRouterConfig({ policy: { antigravityScheduledDispatchOnly: true } }),
+    });
+    const opted = await createBefore(
+      { request: { config: { provider: "better-paseo-antigravity", cwd: home }, metadata: {} } },
+      { paseo: mockPaseo },
+    ) as { metadata: Record<string, unknown> };
+    expect((await scheduleOpen(createdAgy?.metadata, dispatchLabels, "refresh")).env).toEqual(prior.env);
+    const scoped = await scheduleOpen(opted.metadata);
+    expect(await hookOutput(scoped.env, "run_command", worktree)).toEqual(["deny"]);
+    expect(scoped.appendSystemPrompt?.join(" ")).toContain("Scheduled dispatcher");
+    expect(scoped.appendSystemPrompt?.join(" ")).not.toContain("subscribe_change_request");
+    expect(scoped.env?.PRESERVED).toBe("yes");
+    expect(await hookOutput({ ...scoped.env, PASEO_AGY_GUARD_ACTIVE: "1" }, "run_command", worktree))
+      .toContain("deny");
+    expect((await scheduleOpen(opted.metadata, dispatchLabels, "resume")).env).toEqual(scoped.env);
+    for (const labels of [{}, { "paseo.schedule-id": "demo" }, { "paseo.schedule-run": "run-a" }]) {
+      const plain = await scheduleOpen(opted.metadata, labels);
+      expect(await hookOutput(plain.env, "run_command", worktree)).toEqual([]);
+    }
+    expect(await hookOutput(scoped.env, "run_command", worktree, "another-agent")).toEqual([]);
+    const repo = join(home, "repo");
+    await mkdir(repo);
+    await writeFile(join(repo, ".git"), "gitdir: elsewhere");
+    await symlink(repo, join(home, "alias"));
+    for (const name of ["write_file", "edit_file"]) {
+      expect(await hookOutput(scoped.env, name, { Path: join(home, "alias", "lib", "src.ts") })).toEqual(["deny"]);
+      expect(await hookOutput(scoped.env, name, { Path: join(home, "report.md") })).toEqual([]);
+    }
+    for (const CommandLine of [
+      "gh pr create --fill", "gh -R org/repo pr merge 7", "git push origin HEAD",
+      "gh pr -R org/repo merge 7", "gh pr --repo org/repo create --fill",
+      "gh pr -R org/repo checks 7 --watch", "gh run -R org/repo watch 23",
+      "gh pr --repo=org/repo merge 7", "gh -R org/repo run watch 23",
+      "cat <<'REPORT'\ntext\nREPORT\ngit push",
+      "gh pr checks 7 --watch", "sleep 5 && gh run watch 23 --exit-status",
+      "cd repo && git add . && git commit -m task", "git -C repo worktree add -b work scratch",
+    ]) {
+      expect(await hookOutput(scoped.env, "run_command", { CommandLine })).toEqual(["deny"]);
+    }
+    for (const CommandLine of [
+      "cat <<'REPORT' >log\ngit push\ngh run watch 23\nREPORT\n",
+      "gh pr --repo org/repo checks 7", "gh run -R org/repo view 8",
+      "git -C repo log -n 10 && gh pr list", "gh pr view 7", "git worktree list",
+      'printf "%s" "git push"', "gh run view 9", "python3 report.py --apply",
+    ]) {
+      expect(await hookOutput(scoped.env, "run_command", { CommandLine })).toEqual([]);
+    }
+    expect(await hookOutput(scoped.env, "call_mcp_tool",
+      { ServerName: "paseo", ToolName: "subscribe_change_request" })).toEqual(["deny"]);
+    expect(await hookOutput(scoped.env, "edit_file", null)).toEqual([]);
+    expect(await hookOutput(scoped.env, "mcp_paseo_subscribe_change_request", {})).toEqual(["deny"]);
+    for (const ToolName of ["create_agent", "send_agent_prompt", "unsubscribe_change_request"]) {
+      expect(await hookOutput(scoped.env, "call_mcp_tool", { ServerName: "paseo", ToolName })).toEqual([]);
+    }
+    expect(await hookOutput(scoped.env, "call_mcp_tool",
+      { ServerName: "other", ToolName: "subscribe_change_request" })).toEqual([]);
+
     // Toggling policy OFF removes marker immediately
     settingsListener?.({
       status: "ready",
       values: parseSmartRouterConfig({ policy: { antigravitySubagentWaitGuard: false } }),
     });
     await eventually(() => expectMarkers(0));
+    expect(await hookOutput(scoped.env, "run_command", worktree)).toEqual([]);
 
     // Observe the enable write before testing a second, independent wipe on the turn.
     await writeFile(hooksPath, "{}\n");
