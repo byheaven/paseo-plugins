@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import type { AgentRecordObject, CanvasFile, RemoteCatalogFile } from "../shared/design";
+import { type AgentRecordObject, type CanvasFile, catalogScopeKeySchema, type RemoteCatalogFile } from "../shared/design";
 import type { HomeDesign, HomeProject, RepoPolicyStatus } from "../shared/rpc";
 import type { DesignCanvasConfig } from "../shared/settings";
 import {
@@ -610,9 +610,12 @@ export async function buildHomeIndex(
 
       const useRepoScope = Boolean(repoId && !project.unassigned);
       const scopeType: "repo" | "local" = useRepoScope ? "repo" : "local";
-      const scopeId = useRepoScope
-        ? repoId!
-        : (item.storageKey ?? item.workspaceId ?? createHash("sha1").update(item.storageRoot).digest("hex").slice(0, 12));
+      const rawLocalScopeId = item.storageKey ?? item.workspaceId ?? "";
+      const validLocalScopeId =
+        rawLocalScopeId && catalogScopeKeySchema.safeParse(catalogScopeKey("local", rawLocalScopeId)).success
+          ? rawLocalScopeId
+          : createHash("sha1").update(item.storageRoot).digest("hex").slice(0, 12);
+      const scopeId = useRepoScope ? repoId! : validLocalScopeId;
       const scopeCatalog = useRepoScope
         ? repoCatalog
         : localCatalog?.scopes[catalogScopeKey("local", scopeId)];
@@ -822,6 +825,11 @@ export async function refreshHomeRemoteRepos(
     while (cursor < targets.length) {
       const target = targets[cursor++]!;
       const repoId = target.repo.repositoryId;
+      const liveCfg = options?.getConfig?.() ?? config;
+      if (liveCfg.githubSyncMode === "off") {
+        skippedRepos.push({ repositoryId: repoId, reason: "GitHub sync is turned off." });
+        continue;
+      }
       const lastAt = getLastRepoFetchAt(repoId);
       if (!options?.force && lastAt && now() - lastAt < REMOTE_REFRESH_COOLDOWN_MS) {
         skippedRepos.push({ repositoryId: repoId, reason: "Recently refreshed." });

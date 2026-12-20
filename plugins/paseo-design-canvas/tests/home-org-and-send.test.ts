@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -264,21 +264,27 @@ describe("home-catalog: field-level LWW merge, tombstones, migration anti-resurr
     expect(merged.migratedSlugs["slug:billing"]).toBe("id:d-billing9");
   });
 
-  test("refuses corrupt local home-catalog.json and corrupt remote catalog JSON instead of resetting", async () => {
+  test("quarantines corrupt local home-catalog.json for recovery while refusing corrupt remote catalog JSON", async () => {
     const paseoHome = path.join(tempRoot, "paseo-corrupt");
-    await mkdir(path.join(paseoHome, EXTERNAL_DESIGN_DIR), { recursive: true });
-    await writeFile(path.join(paseoHome, EXTERNAL_DESIGN_DIR, HOME_CATALOG_FILE), "{bad json", "utf8");
+    const rootDir = path.join(paseoHome, EXTERNAL_DESIGN_DIR);
+    await mkdir(rootDir, { recursive: true });
+    await writeFile(path.join(rootDir, HOME_CATALOG_FILE), "{bad json", "utf8");
 
-    await expect(readLocalHomeCatalog(paseoHome)).rejects.toThrow(CorruptHomeCatalogError);
-    await expect(
-      mutateLocalHomeCatalog({
-        paseoHome,
-        scopeType: "local",
-        scopeId: "prj:test",
-        slug: "alpha",
-        patch: { pinned: true },
-      }),
-    ).rejects.toThrow(CorruptHomeCatalogError);
+    const recovered = await readLocalHomeCatalog(paseoHome);
+    expect(recovered.scopes).toEqual({});
+    const backups = (await readdir(rootDir)).filter((f) => f.startsWith("home-catalog.corrupt-") && f.endsWith(".json"));
+    expect(backups).toHaveLength(1);
+    expect(await readFile(path.join(rootDir, backups[0]!), "utf8")).toBe("{bad json");
+
+    const mutated = await mutateLocalHomeCatalog({
+      paseoHome,
+      scopeType: "local",
+      scopeId: "ws-recovered",
+      slug: "alpha",
+      patch: { pinned: true },
+    });
+    expect(mutated.entry.pinned).toBe(true);
+    expect((await lstat(path.join(rootDir, HOME_CATALOG_FILE))).isFile()).toBe(true);
 
     expect(() => parseRemoteCatalogStrict("{not json", "remote")).toThrow(CorruptHomeCatalogError);
     expect(() => parseRemoteCatalogStrict(JSON.stringify({ version: 99, entries: {} }), "remote")).toThrow(

@@ -51,6 +51,59 @@ const LOCK_RENEW_MS = 30_000;
 
 export class SyncTransportError extends Error {}
 
+export class SyncAbortedByConfigError extends Error {
+  constructor(
+    readonly policy: RepoPolicyStatus,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Synchronous config gate executed inside `withRepoLock` immediately before every push, PR comment,
+ * or pull install so flipping sync off (or disabling automatic/public sync) aborts in-flight work.
+ */
+export function checkSyncConfigGate(input: {
+  config: DesignCanvasConfig;
+  repositoryId: string;
+  visibility: "private" | "public" | "unknown";
+  automatic?: boolean;
+}): { allowed: true } | { allowed: false; policy: RepoPolicyStatus; reason: string } {
+  if (input.config.githubSyncMode === "off") {
+    return {
+      allowed: false,
+      policy: "sync_off",
+      reason: "GitHub sync is turned off in Design Canvas settings.",
+    };
+  }
+  if (input.automatic && input.config.githubSyncMode !== "auto-private") {
+    return {
+      allowed: false,
+      policy: input.visibility === "private" ? "allowed_private" : "allowed_public",
+      reason: "Automatic GitHub sync is disabled in manual sync mode.",
+    };
+  }
+  if (input.visibility === "public") {
+    const allowSet = new Set(input.config.allowedPublicRepos.map((item) => item.trim().toLowerCase()));
+    if (!allowSet.has(input.repositoryId.trim().toLowerCase())) {
+      return {
+        allowed: false,
+        policy: "blocked_public",
+        reason: `Public repository ${input.repositoryId} is protected unless allowlisted in Design Canvas settings.`,
+      };
+    }
+  }
+  if (input.visibility === "unknown") {
+    return {
+      allowed: false,
+      policy: "blocked_unknown",
+      reason: `Repository visibility for ${input.repositoryId} is unknown (fail-closed).`,
+    };
+  }
+  return { allowed: true };
+}
+
 export type ThreeWayDecision =
   | "noop"
   | "baseline_aligned"
@@ -437,6 +490,115 @@ async function recordRemoteLivingUnauth(
     },
     meta,
   );
+}
+
+/**
+ * Single locked remote-install chokepoint for all pull paths:
+ * - Re-checks lock ownership and latest sync config before staging, before writes, and before swap.
+ * - Revokes host-local Living auto-execution authority BEFORE writing shared files or installing
+ *   remote files into `<storageRoot>/<slug>` (so revocation failure installs zero remote files, and
+ *   post-revocation install failure leaves the slug explicitly unauthorized).
+ */
+async function installRemoteBundleLocked(input: {
+  storageRoot: string;
+  slug: string;
+  bundle: ParsedRemoteBundle;
+  repo: DetectedGitHubRepo;
+  repoNodeId: string | null;
+  visibility: "private" | "public" | "unknown";
+  source: "remote_pull" | "remote_sync";
+  mode: "create-new" | "replace-existing";
+  expectedExistingDigest?: string | null;
+  allowOverwriteShared?: boolean;
+  meta?: store.CanvasMetaUpdate;
+  assertHeld: () => Promise<void>;
+  getConfig: () => DesignCanvasConfig;
+  automatic?: boolean;
+  now: () => number;
+}) {
+  await input.assertHeld();
+  const preGate = checkSyncConfigGate({
+    config: input.getConfig(),
+    repositoryId: input.repo.repositoryId,
+    visibility: input.visibility,
+    automatic: input.automatic,
+  });
+  if (!preGate.allowed) {
+    throw new SyncAbortedByConfigError(preGate.policy, preGate.reason);
+  }
+
+  return installBundleAtomically(input.storageRoot, input.slug, input.bundle.files, {
+    mode: input.mode,
+    expectedExistingDigest: input.expectedExistingDigest,
+    allowOverwriteShared: input.allowOverwriteShared,
+    meta: input.meta,
+    beforeSharedWrites: async () => {
+      await input.assertHeld();
+      const liveGate = checkSyncConfigGate({
+        config: input.getConfig(),
+        repositoryId: input.repo.repositoryId,
+        visibility: input.visibility,
+        automatic: input.automatic,
+      });
+      if (!liveGate.allowed) {
+        throw new SyncAbortedByConfigError(liveGate.policy, liveGate.reason);
+      }
+      await recordRemoteLivingUnauth(
+        input.storageRoot,
+        input.slug,
+        input.bundle,
+        input.repo,
+        input.repoNodeId,
+        input.source,
+        input.meta,
+        input.now,
+      );
+    },
+    beforeSwap: async () => {
+      await input.assertHeld();
+      const swapGate = checkSyncConfigGate({
+        config: input.getConfig(),
+        repositoryId: input.repo.repositoryId,
+        visibility: input.visibility,
+        automatic: input.automatic,
+      });
+      if (!swapGate.allowed) {
+        throw new SyncAbortedByConfigError(swapGate.policy, swapGate.reason);
+      }
+    },
+  });
+}
+
+/**
+ * Final locked push chokepoint invoked AFTER `buildBareCommit` and immediately before `git push`
+ * with zero async gap between reading live config and spawning `git push`.
+ */
+async function pushBareCommitChecked(input: {
+  bareDir: string;
+  commitSha: string;
+  assertHeld: () => Promise<void>;
+  getConfig: () => DesignCanvasConfig;
+  repositoryId: string;
+  visibility: "private" | "public" | "unknown";
+  automatic?: boolean;
+  runner: CommandRunner;
+}): Promise<
+  | { status: "ok" }
+  | { status: "non_fast_forward" }
+  | { status: "aborted"; policy: RepoPolicyStatus; reason: string }
+> {
+  await input.assertHeld();
+  const gate = checkSyncConfigGate({
+    config: input.getConfig(),
+    repositoryId: input.repositoryId,
+    visibility: input.visibility,
+    automatic: input.automatic,
+  });
+  if (!gate.allowed) {
+    return { status: "aborted", policy: gate.policy, reason: gate.reason };
+  }
+  const pushed = await pushDesignBranchFastForward(input.bareDir, input.commitSha, input.runner);
+  return { status: pushed };
 }
 
 const REMOTE_BRANCH_REF = `refs/remotes/origin/${DESIGN_CANVAS_BRANCH}`;
@@ -1059,23 +1221,23 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
             continue;
           }
           try {
-            await installBundleAtomically(input.storageRoot, slug, remoteBundle.files, {
+            await installRemoteBundleLocked({
+              storageRoot: input.storageRoot,
+              slug,
+              bundle: remoteBundle,
+              repo,
+              repoNodeId: activeNodeId,
+              visibility: currentPolicy.visibility,
+              source: "remote_sync",
               mode: localSnap ? "replace-existing" : "create-new",
               expectedExistingDigest: localSnap?.contentDigest ?? null,
               allowOverwriteShared: false,
               meta,
-            });
-            // Never let a remotely pulled/synced bundle inherit local Living auto-execution authority (C2).
-            await recordRemoteLivingUnauth(
-              input.storageRoot,
-              slug,
-              remoteBundle,
-              repo,
-              activeNodeId,
-              "remote_sync",
-              meta,
+              assertHeld,
+              getConfig: readLatestConfig,
+              automatic: input.automatic,
               now,
-            );
+            });
             // Re-capture installed snapshot to verify local disk matches the exact remote digest before advancing baseline.
             const verified = await captureDesignSnapshot(input.storageRoot, slug, { now });
             if (verified.contentDigest !== remoteBundle.contentDigest) {
@@ -1114,6 +1276,17 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
             });
             outcomes.push({ slug, action: "pulled", commit: remoteCommit, error: null });
           } catch (error) {
+            if (error instanceof SyncAbortedByConfigError) {
+              outcomes.push({ slug, action: "blocked", commit: null, error: error.message });
+              await persistSyncStates(input.storageRoot, stateUpdates, meta).catch(() => {});
+              return {
+                repositoryId: repo.repositoryId,
+                policy: error.policy,
+                policyReason: error.message,
+                remoteCommit,
+                results: outcomes,
+              };
+            }
             const msg = describe(error);
             if (error instanceof SharedDependencyConflictError || error instanceof TargetDirectoryCollisionError) {
               stateUpdates.set(slug, {
@@ -1196,8 +1369,35 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         `design-canvas: sync ${slugList}`,
         runner,
       );
-      const pushRes = await pushDesignBranchFastForward(bareDir, newCommit, runner);
-      if (pushRes === "non_fast_forward") {
+      const pushRes = await pushBareCommitChecked({
+        bareDir,
+        commitSha: newCommit,
+        assertHeld,
+        getConfig: readLatestConfig,
+        repositoryId: repo.repositoryId,
+        visibility: finalAuth.policy.visibility,
+        automatic: input.automatic,
+        runner,
+      });
+      if (pushRes.status === "aborted") {
+        await persistSyncStates(input.storageRoot, stateUpdates, meta).catch(() => {});
+        return {
+          repositoryId: repo.repositoryId,
+          policy: pushRes.policy,
+          policyReason: pushRes.reason,
+          remoteCommit,
+          results: [
+            ...outcomes,
+            ...toPush.map(({ slug }) => ({
+              slug,
+              action: "blocked" as const,
+              commit: null,
+              error: pushRes.reason,
+            })),
+          ],
+        };
+      }
+      if (pushRes.status === "non_fast_forward") {
         if (attempt < MAX_PUSH_RETRIES) continue;
         for (const { slug, snapshot } of toPush) {
           const prevState = canvas?.syncState?.[slug];
@@ -1368,22 +1568,23 @@ export async function resolveDesignConflict(input: {
           throw new Error(`Design "${input.slug}" does not exist on remote branch ${DESIGN_CANVAS_BRANCH}.`);
         }
         const localExists = (await store.listSlugs(input.storageRoot).catch(() => [] as string[])).includes(input.slug);
-        await installBundleAtomically(input.storageRoot, input.slug, remoteBundle.files, {
+        await installRemoteBundleLocked({
+          storageRoot: input.storageRoot,
+          slug: input.slug,
+          bundle: remoteBundle,
+          repo,
+          repoNodeId: activeNodeId,
+          visibility: freshPolicy.visibility,
+          source: "remote_sync",
           mode: localExists ? "replace-existing" : "create-new",
           expectedExistingDigest: localExists ? expectedLocalDigest : null,
           allowOverwriteShared: true,
           meta,
-        });
-        await recordRemoteLivingUnauth(
-          input.storageRoot,
-          input.slug,
-          remoteBundle,
-          repo,
-          activeNodeId,
-          "remote_sync",
-          meta,
+          assertHeld,
+          getConfig: readLatestConfig,
+          automatic: false,
           now,
-        );
+        });
         await persistSyncStates(
           input.storageRoot,
           new Map([
@@ -1440,8 +1641,20 @@ export async function resolveDesignConflict(input: {
         `design-canvas: resolve conflict keeping local ${input.slug}`,
         runner,
       );
-      const pushed = await pushDesignBranchFastForward(bareDir, newCommit, runner);
-      if (pushed === "non_fast_forward") {
+      const pushed = await pushBareCommitChecked({
+        bareDir,
+        commitSha: newCommit,
+        assertHeld,
+        getConfig: readLatestConfig,
+        repositoryId: repo.repositoryId,
+        visibility: finalAuth.policy.visibility,
+        automatic: false,
+        runner,
+      });
+      if (pushed.status === "aborted") {
+        throw new SyncAbortedByConfigError(pushed.policy, pushed.reason);
+      }
+      if (pushed.status === "non_fast_forward") {
         if (attempt < MAX_PUSH_RETRIES) continue;
         throw new Error("Remote branch changed concurrently while resolving conflict; try again.");
       }
@@ -1554,8 +1767,20 @@ export async function deleteRemoteDesignBundle(input: {
         `design-canvas: delete ${input.slug}`,
         runner,
       );
-      const pushed = await pushDesignBranchFastForward(bareDir, newCommit, runner);
-      if (pushed === "non_fast_forward") {
+      const pushed = await pushBareCommitChecked({
+        bareDir,
+        commitSha: newCommit,
+        assertHeld,
+        getConfig: readLatestConfig,
+        repositoryId: repo.repositoryId,
+        visibility: finalAuth.policy.visibility,
+        automatic: false,
+        runner,
+      });
+      if (pushed.status === "aborted") {
+        throw new SyncAbortedByConfigError(pushed.policy, pushed.reason);
+      }
+      if (pushed.status === "non_fast_forward") {
         if (attempt < MAX_PUSH_RETRIES) continue;
         throw new Error("Remote branch changed concurrently during remote delete; try again.");
       }
@@ -1599,7 +1824,7 @@ export async function commitDesignAndSnapshotsLocked(input: {
   now?: () => number;
   assertHeld?: () => Promise<void>;
   remoteOverride?: { remoteUrl: string; nameWithOwner: string; defaultBranch?: string | null };
-}): Promise<{ commit: string; snapshot: DesignSnapshot }> {
+}): Promise<{ commit: string; snapshot: DesignSnapshot; visibility: "private" | "public" | "unknown" }> {
   const runner = input.runner ?? defaultCommandRunner;
   const now = input.now ?? Date.now;
   const paseoHome = input.paseoHome ?? resolvePaseoHome();
@@ -1714,8 +1939,20 @@ export async function commitDesignAndSnapshotsLocked(input: {
       input.message,
       runner,
     );
-    const pushed = await pushDesignBranchFastForward(bareDir, newCommit, runner);
-    if (pushed === "non_fast_forward") {
+    const pushed = await pushBareCommitChecked({
+      bareDir,
+      commitSha: newCommit,
+      assertHeld,
+      getConfig: input.getConfig,
+      repositoryId: input.repo.repositoryId,
+      visibility: finalAuth.policy.visibility,
+      automatic: false,
+      runner,
+    });
+    if (pushed.status === "aborted") {
+      throw new SyncAbortedByConfigError(pushed.policy, pushed.reason);
+    }
+    if (pushed.status === "non_fast_forward") {
       if (attempt < MAX_PUSH_RETRIES) continue;
       throw new Error("Remote design-canvas branch changed concurrently while publishing PR snapshot; retry.");
     }
@@ -1745,7 +1982,7 @@ export async function commitDesignAndSnapshotsLocked(input: {
       meta,
     );
 
-    return { commit: newCommit, snapshot };
+    return { commit: newCommit, snapshot, visibility: finalAuth.policy.visibility };
   }
   throw new Error("Exhausted fast-forward retries while publishing PR snapshot.");
 }
@@ -2189,6 +2426,25 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
       const fetched = await fetchDesignBranch(bareDir, runner);
       lastRepoFetchAt.set(input.repo.repositoryId, now());
 
+      const postFetchGate = checkSyncConfigGate({
+        config: readLatestConfig(),
+        repositoryId: input.repo.repositoryId,
+        visibility: livePolicy.visibility,
+        automatic: input.automatic,
+      });
+      if (!postFetchGate.allowed) {
+        return {
+          repositoryId: input.repo.repositoryId,
+          policy: postFetchGate.policy,
+          policyReason: postFetchGate.reason,
+          fetched: true,
+          pushed: false,
+          localChanged: false,
+          commit: fetched.commit,
+          error: null,
+        };
+      }
+
       let remoteCatalog: RemoteCatalogFile | null = null;
       if (fetched.commit) {
         const readRes = await readRemoteCatalogStrict(bareDir, fetched.commit, runner);
@@ -2263,8 +2519,29 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
         runner,
       );
 
-      const pushRes = await pushDesignBranchFastForward(bareDir, newCommit, runner);
-      if (pushRes === "ok") {
+      const pushRes = await pushBareCommitChecked({
+        bareDir,
+        commitSha: newCommit,
+        assertHeld,
+        getConfig: readLatestConfig,
+        repositoryId: input.repo.repositoryId,
+        visibility: finalAuth.policy.visibility,
+        automatic: input.automatic,
+        runner,
+      });
+      if (pushRes.status === "aborted") {
+        return {
+          repositoryId: input.repo.repositoryId,
+          policy: pushRes.policy,
+          policyReason: pushRes.reason,
+          fetched: true,
+          pushed: false,
+          localChanged: mergedRes.localChanged,
+          commit: fetched.commit,
+          error: null,
+        };
+      }
+      if (pushRes.status === "ok") {
         lastRepoFetchAt.set(input.repo.repositoryId, now());
         return {
           repositoryId: input.repo.repositoryId,
@@ -2438,8 +2715,14 @@ export async function pullRemoteDesignOnly(input: {
       );
     }
 
-    await assertHeld();
-    const installed = await installBundleAtomically(input.storageRoot, input.slug, bundle.files, {
+    const installed = await installRemoteBundleLocked({
+      storageRoot: input.storageRoot,
+      slug: input.slug,
+      bundle,
+      repo: wsRepo,
+      repoNodeId: activeNodeId,
+      visibility: livePolicy.visibility,
+      source: "remote_pull",
       mode: "create-new",
       meta: {
         ...input.meta,
@@ -2447,19 +2730,11 @@ export async function pullRemoteDesignOnly(input: {
         workspaceRoot: input.workspaceRoot,
         repositoryId: wsRepo.repositoryId,
       },
-    });
-
-    // Explicitly revoke local Living auto-execution authority for every remotely pulled bundle (C2).
-    await recordRemoteLivingUnauth(
-      input.storageRoot,
-      input.slug,
-      bundle,
-      wsRepo,
-      activeNodeId,
-      "remote_pull",
-      input.meta,
+      assertHeld,
+      getConfig: readLatestConfig,
+      automatic: false,
       now,
-    );
+    });
 
     await persistSyncStates(
       input.storageRoot,

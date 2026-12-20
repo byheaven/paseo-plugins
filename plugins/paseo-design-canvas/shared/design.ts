@@ -21,13 +21,17 @@ export const REMOTE_CATALOG_PATH = "catalog/home.json";
 /** Verified repository authorization cache stored under <PASEO_HOME>/design-canvas/. */
 export const REPO_AUTH_CACHE_FILE = "repo-auth-cache.json";
 
+/** Maximum allowed Lamport sequence / timestamp in home catalog LWW stamps (leaves room before MAX_SAFE_INTEGER). */
+export const MAX_CATALOG_SEQ = Number.MAX_SAFE_INTEGER - 1;
+export const MAX_CATALOG_TS = Number.MAX_SAFE_INTEGER - 1;
+
 export const designCategorySchema = z.enum(["live", "new"]);
 export type DesignCategory = z.infer<typeof designCategorySchema>;
 
 export const lwwStampSchema = z
   .object({
-    ts: z.number().int().min(0),
-    seq: z.number().int().min(0),
+    ts: z.number().int().min(0).max(MAX_CATALOG_TS),
+    seq: z.number().int().min(0).max(MAX_CATALOG_SEQ),
     deviceId: z.string().min(1).max(64),
   })
   .strict();
@@ -62,10 +66,24 @@ export const catalogEntryKeySchema = z.union([idCatalogKeySchema, slugCatalogKey
 
 export const catalogScopeKeySchema = z
   .string()
+  .max(206)
   .regex(
     /^(?:repo:[a-z0-9_.-]+\/[a-z0-9_.-]+|local:[A-Za-z0-9._-]+)$/,
     "Catalog scope key must match repo:<owner/repo> or local:<scopeId>",
-  );
+  )
+  .refine((value) => {
+    if (value.startsWith("repo:")) {
+      const [owner, repo] = value.slice(5).split("/");
+      return owner !== "." && owner !== ".." && repo !== "." && repo !== "..";
+    }
+    const id = value.slice(6);
+    return id !== "." && id !== "..";
+  }, "Catalog scope key must not use '.' or '..' segments");
+
+export function formatCatalogScopeKey(scopeType: "repo" | "local", scopeId: string): string {
+  const normalized = scopeType === "repo" ? scopeId.trim().toLowerCase() : scopeId.trim();
+  return `${scopeType}:${normalized}`;
+}
 
 export const homeCatalogEntrySchema = z
   .object({
@@ -107,7 +125,7 @@ export const localHomeCatalogFileSchema = z
   .object({
     version: z.literal(1),
     deviceId: z.string().min(1).max(64),
-    seq: z.number().int().min(0),
+    seq: z.number().int().min(0).max(MAX_CATALOG_SEQ),
     /** Keyed by `repo:<owner/repo>` (lowercased) or `local:<storageKey>`. */
     scopes: z.record(catalogScopeKeySchema, remoteCatalogFileSchema),
     /** Optional immutable GitHub repoNodeId bound to each repo scope to prevent cross-repo state leaks. */
@@ -382,7 +400,7 @@ export const livingAuthRecordSchema = z.object({
   designId: z.string().min(1).nullable().optional(),
   livingConfigHash: z.string().regex(/^[a-f0-9]{64}$/),
   authorizedAt: z.number().int().min(0),
-  source: z.enum(["local_tool", "local_install", "remote_pull", "remote_sync"]),
+  source: z.enum(["local_tool", "local_install", "local_import", "remote_pull", "remote_sync"]),
 });
 export type LivingAuthRecord = z.infer<typeof livingAuthRecordSchema>;
 

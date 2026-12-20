@@ -9,6 +9,7 @@ import {
   detectGitHubRepo,
 } from "./github-guard";
 import {
+  checkSyncConfigGate,
   commitDesignAndSnapshotsLocked,
   DESIGNS_TREE_PREFIX,
   readRemoteJsonBlob,
@@ -377,7 +378,7 @@ export async function publishPrDecisionCard(
     let reusedArtboards = 0;
     let builtManifest: SnapshotManifest | null = null;
 
-    const { commit, snapshot } = await commitDesignAndSnapshotsLocked({
+    const { commit, snapshot, visibility } = await commitDesignAndSnapshotsLocked({
       storageRoot: input.storageRoot,
       workspaceRoot: input.workspaceRoot,
       workspaceId: input.workspaceId,
@@ -551,7 +552,21 @@ export async function publishPrDecisionCard(
       },
     });
 
+    const assertCommentSyncAllowed = async () => {
+      await assertHeld();
+      const gate = checkSyncConfigGate({
+        config: readLatestConfig(),
+        repositoryId: repo.repositoryId,
+        visibility,
+        automatic: false,
+      });
+      if (!gate.allowed) {
+        throw new Error(gate.reason);
+      }
+    };
+
     // Upsert strictly ONE PR Decision Card comment on `pr.number` while STILL holding the repo lock.
+    await assertCommentSyncAllowed();
     const cardKey = `${repo.repositoryId}#${pr.number}`;
     const canvas = await store.readCanvasFileStrict(input.storageRoot).catch(() => null);
     const existingCardState: PrCardState | undefined = canvas?.prCards?.[cardKey];
@@ -579,6 +594,7 @@ export async function publishPrDecisionCard(
     const nextBody = upsertDesignSectionInCard(targetComment?.body ?? null, snapshot.slug, section);
     const payload = JSON.stringify({ body: nextBody });
 
+    await assertCommentSyncAllowed();
     let savedComment: GitHubIssueComment;
     if (targetComment) {
       const patch = await runner.run(

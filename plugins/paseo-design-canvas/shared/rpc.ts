@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   anchorSchema,
   artboardSchema,
+  catalogScopeKeySchema,
   commentSchema,
   commentStatusSchema,
   designCategorySchema,
@@ -10,6 +11,7 @@ import {
   designKindSchema,
   designSyncStatusSchema,
   editTextSchema,
+  formatCatalogScopeKey,
   homeCatalogEntrySchema,
   livingRuntimeStatusSchema,
   manifestSchema,
@@ -279,22 +281,33 @@ export const listHome = defineRpc({
 
 export const updateHomeDesignState = defineRpc({
   name: "update_home_design_state",
-  input: z.object({
-    scopeType: z.enum(["repo", "local"]),
-    scopeId: z.string().min(1).max(200),
-    designId: designIdSchema.nullable().optional(),
-    slug: slugSchema,
-    patch: z
-      .object({
-        pinned: z.boolean().optional(),
-        archived: z.boolean().optional(),
-        category: designCategorySchema.nullable().optional(),
-      })
-      .refine(
-        (v) => v.pinned !== undefined || v.archived !== undefined || v.category !== undefined,
-        "At least one state field must be updated",
-      ),
-  }),
+  input: z
+    .object({
+      scopeType: z.enum(["repo", "local"]),
+      scopeId: z.string().trim().min(1).max(200),
+      designId: designIdSchema.nullable().optional(),
+      slug: slugSchema,
+      patch: z
+        .object({
+          pinned: z.boolean().optional(),
+          archived: z.boolean().optional(),
+          category: designCategorySchema.nullable().optional(),
+        })
+        .refine(
+          (v) => v.pinned !== undefined || v.archived !== undefined || v.category !== undefined,
+          "At least one state field must be updated",
+        ),
+    })
+    .superRefine((value, ctx) => {
+      const checked = catalogScopeKeySchema.safeParse(formatCatalogScopeKey(value.scopeType, value.scopeId));
+      if (!checked.success) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["scopeId"],
+          message: checked.error.issues[0]?.message ?? "Invalid catalog scopeId",
+        });
+      }
+    }),
   output: z.object({
     entry: homeCatalogEntrySchema,
     synced: z.enum(["queued", "local_only"]),

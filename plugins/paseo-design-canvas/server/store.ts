@@ -768,6 +768,8 @@ function safeSegments(name: string): string[] | null {
 
 const RESERVED = new Set([TRASH_DIR, CANVAS_FILE, README_FILE]);
 
+const ZERO_LIVING_HASH = "0".repeat(64);
+
 export async function importDesign(storageRoot: string, zip: Buffer, meta?: CanvasMetaUpdate): Promise<ImportResult> {
   const entries = readZip(zip, { maxEntries: MAX_VERSIONED_FILES, maxBytes: MAX_IMPORT_BYTES })
     .filter((entry) => !entry.name.startsWith("__MACOSX/") && !entry.name.endsWith("/.DS_Store") && entry.name !== ".DS_Store");
@@ -798,40 +800,73 @@ export async function importDesign(storageRoot: string, zip: Buffer, meta?: Canv
   const realBase = await realpath(storageRoot);
   return serialize(path.join(storageRoot, "#import"), async () => {
     const stem = (slugSchema.safeParse(from).success ? from : slugify(manifest.data.title)).slice(0, 56);
-    let slug = stem;
-    for (let n = 2; await exists(designDir(storageRoot, slug)); n++) slug = `${stem}-${n}`;
+    for (let n = 1; ; n++) {
+      const slug = n === 1 ? stem : `${stem}-${n}`;
+      if (await exists(designDir(storageRoot, slug))) continue;
 
-    const kept: string[] = [];
-    for (const file of shared) {
-      const target = path.join(realBase, ...file.rel);
-      const name = file.rel.join("/");
-      let info;
-      try {
-        info = await lstat(target);
-      } catch (error) {
-        if (!isMissing(error)) throw error;
-      }
-      if (info) {
-        if (!info.isFile() || !(await readFile(target)).equals(file.data)) kept.push(name);
-        continue;
-      }
-      const { filePath } = await resolveInsideForCreate(realBase, file.rel.slice(0, -1), file.rel.at(-1)!);
-      await writeFile(filePath, file.data, { flag: "wx" });
-    }
-    const staging = path.join(realBase, `.import-${randomBytes(4).toString("hex")}`);
-    try {
-      await mkdir(staging, { recursive: true });
-      for (const file of own) {
-        const { filePath } = await resolveInsideForCreate(staging, file.rel.slice(0, -1), file.rel.at(-1)!);
-        await writeFile(filePath, file.data, { flag: "wx" });
-      }
-      await rename(staging, path.join(realBase, slug));
-    } catch (error) {
-      await rm(staging, { recursive: true, force: true });
-      throw error;
-    }
+      const imported = await withDesignLock(storageRoot, slug, async (): Promise<ImportResult | null> => {
+        if (await exists(designDir(storageRoot, slug))) return null;
 
-    return { slug, title: manifest.data.title, kept };
+        const staging = path.join(realBase, `.import-${randomBytes(4).toString("hex")}`);
+        const createdShared: string[] = [];
+        try {
+          await mkdir(staging, { recursive: true });
+          for (const file of own) {
+            const { filePath } = await resolveInsideForCreate(staging, file.rel.slice(0, -1), file.rel.at(-1)!);
+            await writeFile(filePath, file.data, { flag: "wx" });
+          }
+
+          // Explicitly record imported designs as unauthorized for Living auto-execution BEFORE installing files
+          // so reusing a previously authorized or trashed slug/designId can never inherit old Living auth.
+          await recordLivingAuth(
+            storageRoot,
+            slug,
+            {
+              authorized: false,
+              repositoryId: meta?.repositoryId ?? null,
+              repoNodeId: null,
+              designId: manifest.data.designId ?? null,
+              livingConfigHash: manifest.data.living
+                ? computeLivingConfigHash(manifest.data.living)
+                : ZERO_LIVING_HASH,
+              authorizedAt: Date.now(),
+              source: "local_import",
+            },
+            meta,
+          );
+
+          const kept: string[] = [];
+          for (const file of shared) {
+            const target = path.join(realBase, ...file.rel);
+            const name = file.rel.join("/");
+            let info;
+            try {
+              info = await lstat(target);
+            } catch (error) {
+              if (!isMissing(error)) throw error;
+            }
+            if (info) {
+              if (!info.isFile() || !(await readFile(target)).equals(file.data)) kept.push(name);
+              continue;
+            }
+            const { filePath } = await resolveInsideForCreate(realBase, file.rel.slice(0, -1), file.rel.at(-1)!);
+            await writeFile(filePath, file.data, { flag: "wx" });
+            createdShared.push(filePath);
+          }
+
+          await rename(staging, path.join(realBase, slug));
+          return { slug, title: manifest.data.title, kept };
+        } catch (error) {
+          await rm(staging, { recursive: true, force: true }).catch(() => {});
+          for (const filePath of createdShared) {
+            await rm(filePath, { force: true }).catch(() => {});
+          }
+          throw error;
+        }
+      });
+
+      if (imported) return imported;
+    }
   });
 }
 
@@ -1205,6 +1240,15 @@ export function trashDesign(storageRoot: string, slug: string, now: number): Pro
     let target = path.join(trash, `${slug}-${stamp}`);
     for (let n = 2; await exists(target); n++) target = path.join(trash, `${slug}-${stamp}-${n}`);
     await rename(dir, target);
+    // Clear host-local Living execution auth under the same design lock before freeing the slug.
+    if (await isInitialized(storageRoot)) {
+      try {
+        await recordLivingAuth(storageRoot, slug, null);
+      } catch (error) {
+        await rename(target, dir).catch(() => {});
+        throw error;
+      }
+    }
     return { trashedTo: path.relative(storageRoot, target) };
   });
 }
