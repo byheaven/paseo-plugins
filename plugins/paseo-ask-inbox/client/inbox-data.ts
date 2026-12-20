@@ -1,6 +1,6 @@
 import { getPaseoClient, useHosts, type PluginHostSummary } from "@getpaseo/plugin/client";
 import { focusManager, useQueries } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   ERROR_ACK_AT_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
@@ -118,6 +118,7 @@ import {
   getDismissedAgentsMap,
   getHostConnectingSinceMs,
   getHostInboxSlot,
+  getHostSnapshotPosition,
   getKnownHostDisplayLabel,
   getKnownHostSummary,
   getPendingReadOpsMap,
@@ -700,7 +701,6 @@ export async function scanHostInboxFallbackSnapshot(
       items.push(structuredItem);
     }
 
-    if (nativeCount > 0 || approvalCount > 0) continue;
     if (agent.status === "running" || agent.status === "initializing") continue;
     if (activityAt > 0 && nowMs - activityAt > ACTIVE_WINDOW_MS) continue;
 
@@ -745,6 +745,7 @@ export async function scanHostInboxFallbackSnapshot(
       continue;
     }
 
+    if (nativeCount > 0 || approvalCount > 0) continue;
     const listReadAtRaw =
       typeof meta?.[READ_AT_METADATA_KEY] === "string"
         ? (meta[READ_AT_METADATA_KEY] as string)
@@ -1051,26 +1052,30 @@ export async function scanHostInboxFallbackSnapshot(
   };
 }
 
-function runHostFallbackScan(host: PluginHostSummary): Promise<void> {
+function runHostFallbackScan(host: PluginHostSummary, force = false): Promise<void> {
   const existing = fallbackInFlight.get(host.serverId);
-  if (existing) return existing;
+  if (existing && !force) return existing;
 
   markHostSyncing(host.serverId, "fallback");
+  const start = getHostSnapshotPosition(host.serverId);
   let run!: Promise<void>;
+  const superseded = () =>
+    fallbackInFlight.get(host.serverId) !== run || start !== getHostSnapshotPosition(host.serverId);
   run = (async () => {
     try {
       const snapshot = await withSoftTimeout(
         scanHostInboxFallbackSnapshot(host, Date.now()),
         HOST_SYNC_SOFT_TIMEOUT_MS,
       );
-      // A subscription may have caught up while the slower timeline scan was running.
-      if (getHostInboxSlot(host.serverId)?.source === "subscription" && isHostSubscriptionActive(host.serverId)) return;
+      // An RPC or a push can overtake the slower local scan.
+      if (superseded()) return;
       receiveHostSnapshot(snapshot, "fallback");
       reconcileLocalDraftsWithActiveItems(
         snapshot.serverId,
         new Set(snapshot.items.map((item) => item.fingerprint)),
       );
     } catch (error) {
+      if (superseded()) return;
       if (error instanceof Error && error.message === "HOST_TIMEOUT") {
         markHostSyncTimeout(host.serverId);
       } else {
@@ -1093,10 +1098,13 @@ function runHostFallbackScan(host: PluginHostSummary): Promise<void> {
 
 async function refreshHostSlot(host: PluginHostSummary, force = true): Promise<void> {
   if (!isHostSubscriptionUnsupported(host.serverId) && hasHostRpcBundle(host.serverId)) {
-    markHostSyncing(host.serverId, "subscription");
+    markHostSyncing(host.serverId, "rpc");
+    const started = getHostInboxSlot(host.serverId);
     try {
       const snapshot = await refreshHostInboxOnServer(host.serverId, force, HOST_SYNC_SOFT_TIMEOUT_MS);
       if (snapshot) return;
+      const current = getHostInboxSlot(host.serverId);
+      if (current !== started && current?.phase === "ready") return;
     } catch (error) {
       if (error instanceof Error && error.message === "HOST_SNAPSHOT_TIMEOUT") {
         markHostSyncTimeout(host.serverId);
@@ -1104,7 +1112,39 @@ async function refreshHostSlot(host: PluginHostSummary, force = true): Promise<v
       }
     }
   }
-  await runHostFallbackScan(host);
+  await runHostFallbackScan(host, force);
+}
+
+export function noticeSnapshotUpdate(serverId: string, start: ReturnType<typeof getHostSnapshotPosition>) {
+  const latest = getHostSnapshotPosition(serverId);
+  if (!latest || latest === start) return "none";
+  if (!start || latest.instanceId !== start.instanceId || latest.revision !== start.revision ||
+      latest.generatedAtMs > start.generatedAtMs) return latest.source;
+  return latest.source === "subscription" ? "replay" : "none";
+}
+
+export async function refreshNoticeHost(host: PluginHostSummary): Promise<boolean> {
+  if (host.status !== "online") return false;
+  const { serverId } = host;
+  const before = getHostInboxSlot(serverId)?.snapshot;
+  ensureHostSubscription(serverId);
+  const snapshot = await refreshHostInboxOnServer(serverId, true, HOST_SYNC_SOFT_TIMEOUT_MS);
+  if (snapshot) return true;
+  if (hasHostRpcBundle(serverId) && !isHostSubscriptionUnsupported(serverId)) return false;
+  await runHostFallbackScan(host, true);
+  const current = getHostInboxSlot(serverId);
+  return current?.phase === "ready" && current.snapshot !== before;
+}
+
+// The sidebar and the open screen subscribe to the same foreground transition.
+const foregroundReads = new Set<string>();
+
+function refreshForegroundHost(host: PluginHostSummary) {
+  if (foregroundReads.has(host.serverId)) return;
+  foregroundReads.add(host.serverId);
+  void refreshNoticeHost(host)
+    .catch(() => {})
+    .finally(() => foregroundReads.delete(host.serverId));
 }
 
 function refreshHostById(serverId: string, force = true): void {
@@ -1219,6 +1259,7 @@ function attachLegacyHostInvalidation(host: PluginHostSummary): () => void {
 
 export function useCrossHostInbox(): CrossHostInboxState {
   const hosts = useHosts();
+  const inactiveHosts = useRef(new Set<string>());
   const localVersion = useSyncExternalStore(
     subscribeLocalStore,
     getLocalStoreVersion,
@@ -1280,15 +1321,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
   useEffect(() => {
     return focusManager.subscribe((focused) => {
       if (!focused) return;
-      for (const host of onlineHosts) {
-        if (isHostSubscriptionUnsupported(host.serverId)) continue;
-        if (!isHostSubscriptionActive(host.serverId)) {
-          ensureHostSubscription(host.serverId);
-          void refreshHostInboxOnServer(host.serverId, false, HOST_SYNC_SOFT_TIMEOUT_MS).catch(
-            () => {},
-          );
-        }
-      }
+      for (const host of onlineHosts) refreshForegroundHost(host);
     });
   }, [onlineHosts]);
 
@@ -1315,12 +1348,14 @@ export function useCrossHostInbox(): CrossHostInboxState {
       );
     }
 
+    const previousInactive = inactiveHosts.current;
+    inactiveHosts.current = new Set();
     for (const host of onlineHosts) {
       const slot = getHostInboxSlot(host.serverId);
       const unsupported = isHostSubscriptionUnsupported(host.serverId);
 
       if (unsupported) {
-        if (!slot || slot.phase === "cached" || (slot.phase !== "ready" && slot.phase !== "syncing")) {
+        if (!slot || slot.phase === "cached" || (slot.source !== "fallback" && slot.phase !== "ready")) {
           void runHostFallbackScan(host);
         }
         cleanups.push(attachLegacyHostInvalidation(host));
@@ -1332,8 +1367,9 @@ export function useCrossHostInbox(): CrossHostInboxState {
       }
 
       if (!isHostSubscriptionActive(host.serverId)) {
+        inactiveHosts.current.add(host.serverId);
         ensureHostSubscription(host.serverId);
-        if (slot && slot.phase === "ready") {
+        if (slot?.phase === "ready" && !previousInactive.has(host.serverId)) {
           void refreshHostInboxOnServer(host.serverId, false, HOST_SYNC_SOFT_TIMEOUT_MS).catch(
             () => {},
           );

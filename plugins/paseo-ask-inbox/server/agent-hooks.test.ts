@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import contribute from "../index.server.ts";
 import type { AskToolLaunch } from "./ask-tool.ts";
 import { inboxSnapshotRpc } from "../shared/rpc.ts";
@@ -101,7 +101,7 @@ function startInbox(sessions: Session[]) {
       emit("agent.permission.after", s, { requestId, resolution: { behavior: "allow" } }),
     async advance(ms: number) {
       mock.timers.tick(ms);
-      await setImmediate();
+      await delay(10);
     },
   };
 }

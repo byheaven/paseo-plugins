@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import * as PluginClient from "@getpaseo/plugin/client";
 import { Icon, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { appendAnnotationsToPrompt } from "../shared/chat-annotations";
 import { formatAnswerText } from "../shared/question-parser";
@@ -57,6 +57,8 @@ import { accentTextColor, typeScale } from "./theme";
 
 export interface InboxItemPaneProps {
   readonly item: InboxItem;
+  readonly notification?: "request" | "chat";
+  readonly noticeStatus?: ReactNode;
   /** The inbox snapshot no longer lists this item; live chat verifies whether the user settled it. */
   readonly departed: boolean;
   /** Another inbox item now active for the same conversation. */
@@ -907,7 +909,8 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   const hasUnsentNotes = useAnnotationSession(item.serverId, item.agentId).pending.length > 0;
   const errorDraft = useItemDraft(item.fingerprint, "error");
   const nativeDraft = useItemDraft(item.fingerprint, "question");
-  const canChat = useCanEmbedLiveChat(item, hostState);
+  const pinnedRequest = props.notification === "request";
+  const canChat = useCanEmbedLiveChat(item, hostState) && !pinnedRequest;
   const canWatch = isHostLiveForChat(item.serverId, hostState);
   const isOfflineHost = !canWatch;
 
@@ -1258,9 +1261,13 @@ export function InboxItemPane(props: InboxItemPaneProps) {
     }
   }, [finalizeEmbeddedSettlement, hasUnsentNotes, item, pendingEmbeddedSettlement]);
 
-  const showOfflineCardFallback = !canChat && item.kind !== "report";
+  // Keep the open conversation and its drafts until the settlement observer can close it.
+  const settlingNotice = Boolean(props.noticeStatus && departed && canChat && canWatch);
+  if (props.noticeStatus && !settlingNotice) return props.noticeStatus;
+
+  const showCard = !canChat && item.kind !== "report";
   const showOrPreserveLiveChat =
-    canChat || (mountedChatFp === item.fingerprint && isAgentChatSupported());
+    canChat || (!pinnedRequest && mountedChatFp === item.fingerprint && isAgentChatSupported());
 
   const showDormantWakeStrip =
     canChat &&
@@ -1327,7 +1334,9 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   return (
     <View
       testID={
-        showOfflineCardFallback
+        pinnedRequest
+          ? "inbox-notification-request"
+          : showCard
           ? "inbox-offline-fallback-pane"
           : item.kind === "report"
             ? "inbox-report-pane"
@@ -1335,9 +1344,9 @@ export function InboxItemPane(props: InboxItemPaneProps) {
       }
       style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}
     >
-      {showOfflineCardFallback ? (
+      {showCard ? (
         <View style={{ flex: 1, minHeight: 0 }}>
-          <View
+          {!pinnedRequest || isOfflineHost ? <View
             testID="inbox-cached-host-notice"
             style={{
               paddingHorizontal: compact ? 14 : 20,
@@ -1361,7 +1370,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
             >
               {chatUnavailableNotice(item, hostState)}
             </Text>
-          </View>
+          </View> : null}
           <View style={{ flex: 1, minHeight: 0 }}>
             {item.kind === "permission" ? (
               <PermissionCard
@@ -1421,7 +1430,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
             busy={busyAction !== null}
             onOpenAgent={() => onOpenAgent(item)}
             onSkip={() => onSkip(item)}
-            trailingAction={trailingAction}
+            trailingAction={settlingNotice ? null : trailingAction}
           />
 
           {item.kind === "report" ? (
@@ -1480,6 +1489,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
             composerMode="all"
             placeholder={composerPlaceholderFor(item)}
             preferredCardId={item.kind === "structured-question" ? item.cardId : null}
+            noticeCard={props.notification ? !departed && item.kind === "structured-question" ? item.cardData : null : undefined}
             onSelectCard={onSelectCard}
             onCardSettled={
               item.kind === "structured-question" ? handleEmbeddedCardSettled : undefined

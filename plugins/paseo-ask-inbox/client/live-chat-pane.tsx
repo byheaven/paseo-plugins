@@ -44,6 +44,7 @@ export interface LiveChatPaneProps {
   composerMode?: "none" | "all";
   placeholder?: string;
   preferredCardId?: string | null;
+  noticeCard?: EmbeddedChatSlot["noticeCard"];
   onSelectCard?: (cardId: string) => void;
   onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
   onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
@@ -57,6 +58,7 @@ function AnnotatedAgentChat({
   serverId,
   agentId,
   preferredCardId,
+  noticeCard,
   onSelectCard,
   theme,
   onCardSettled,
@@ -68,6 +70,7 @@ function AnnotatedAgentChat({
   serverId: string;
   agentId: string;
   preferredCardId?: string | null;
+  noticeCard?: EmbeddedChatSlot["noticeCard"];
   onSelectCard?: (cardId: string) => void;
   theme: PluginTheme;
   onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
@@ -120,6 +123,7 @@ function AnnotatedAgentChat({
       connect,
       focusComposer,
       preferredCardId,
+      noticeCard,
       onSelectCard,
       ...(onCardSettled ? { onCardSettled: handleCardSettled } : {}),
       ...(onCardBusyChange ? { onCardBusyChange: handleCardBusyChange } : {}),
@@ -134,6 +138,7 @@ function AnnotatedAgentChat({
       onSelectCard,
       pinsBar,
       preferredCardId,
+      noticeCard,
     ],
   );
 
@@ -162,6 +167,7 @@ export function LiveChatPane({
   composerMode = "all",
   placeholder = "直接回复，或在上文选段批注…",
   preferredCardId,
+  noticeCard,
   onSelectCard,
   onCardSettled,
   onCardBusyChange,
@@ -180,6 +186,7 @@ export function LiveChatPane({
           serverId={serverId}
           agentId={agentId}
           preferredCardId={preferredCardId}
+          noticeCard={noticeCard}
           onSelectCard={onSelectCard}
           theme={theme}
           onCardSettled={onCardSettled}

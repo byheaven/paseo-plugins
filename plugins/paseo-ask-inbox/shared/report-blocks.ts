@@ -1,5 +1,6 @@
 import { formatDailyBoardSummary, parseDailyBoard } from "./daily-board";
 import { collectCompactionTurnIds, isCompactionUserMessage } from "./compaction";
+import { asyncQuestionTool } from "./native-questions";
 import { fingerprintString, isSystemEnvelope } from "./question-parser";
 import { buildConciseBlockQuote, cleanPlainExcerpt } from "./quote-anchor";
 import type { ProjectedTimelineRow, ReportBlock, ReportBlockKind } from "./types";
@@ -185,6 +186,11 @@ export interface ExtractedAssistantReply {
   turnId?: string | null;
 }
 
+export function turnHasAsyncQuestion(entries: readonly ProjectedTimelineRow[], turnId?: string | null): boolean {
+  return Boolean(turnId && entries.some(row => row.turnId === turnId &&
+    row.item.type === "tool_call" && asyncQuestionTool(row.item) === "request_user_input_async"));
+}
+
 export function extractLatestAssistantReply(
   entries: readonly ProjectedTimelineRow[],
   lastUserMessageAtMs: number,
@@ -220,6 +226,7 @@ export function extractLatestAssistantReply(
   }
 
   if (lastAssistantIndex < 0 || !lastAssistantText.trim()) return null;
+  if (turnHasAsyncQuestion(entries, lastAssistantTurnId)) return null;
 
   let trailingIgnoredUserMs = 0;
   for (let i = lastAssistantIndex + 1; i < entries.length; i++) {

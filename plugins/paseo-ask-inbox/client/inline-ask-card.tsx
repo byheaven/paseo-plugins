@@ -110,7 +110,7 @@ export function ChatFooterAskCard({
     return visibleCards.filter((card) => !settled.has(cardInstanceKey(card)));
   }, [locallySettledKeys, visibleCards]);
 
-  const activeCard = useMemo(
+  const chosen = useMemo(
     () =>
       isControlledByInbox
         ? selectFooterActiveCard(activeVisibleCards, null, preferredCardId)
@@ -118,9 +118,11 @@ export function ChatFooterAskCard({
     [activeVisibleCards, isControlledByInbox, localSelectedCardId, preferredCardId],
   );
 
-  if (!snapshot || !activeCard) return null;
+  // The agent metadata stream can lag the refreshed inbox. Never substitute a sibling card.
+  const activeCard = slot?.noticeCard === undefined ? chosen : slot.noticeCard;
+  if (!activeCard || locallySettledKeys.includes(cardInstanceKey(activeCard))) return null;
 
-  const isAgentRunning = snapshot.status === "running" || snapshot.status === "initializing";
+  const isAgentRunning = snapshot?.status === "running" || snapshot?.status === "initializing";
   const activeInstanceKey = cardInstanceKey(activeCard);
   const handleSelectCard = (cardId: string) => {
     if (isControlledByInbox) {

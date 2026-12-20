@@ -21,16 +21,16 @@ import { handoffErroredAgentToBot } from "./server/error-handoff";
 import { readLinkedFile } from "./server/file-reader";
 import { ServerHistoryStore } from "./server/history-store";
 import { InboxIndexer } from "./server/inbox-indexer";
+import { NoticeQueue } from "./server/notice-queue";
 import { AskNotifier } from "./server/notifier";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { listScheduleMeta, localScheduleTitle } from "./server/schedule-meta";
 import {
-  evaluateSettledFailure,
-  FAILURE_CLAIM_POLL_INTERVAL_MS,
   FAILURE_SETTLE_DELAY_MS,
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
 import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
+import type { HostInboxSnapshot } from "./shared/inbox-snapshot";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
 import {
   askInboxSettings,
@@ -75,7 +75,6 @@ export default function contribute(server: PluginServerContext) {
   let currentConfig: AskInboxConfig = DEFAULT_ASK_INBOX_CONFIG;
   const getConfig = () => currentConfig;
 
-  const notifier = new AskNotifier(server);
   const scheduleCleanup = new ScheduleCleanupCoordinator();
   const draftStore = new ServerDraftStore();
   const historyStore = new ServerHistoryStore({ getConfig });
@@ -91,25 +90,22 @@ export default function contribute(server: PluginServerContext) {
     getServerId: () => hostServerId,
     onPendingAgentsChanged: () => triggerAnnotationIndexRefresh(),
   });
-  const inboxIndexer = new InboxIndexer({
+  const inboxIndexer: InboxIndexer = new InboxIndexer({
     getConfig,
     getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
+    waitForReply: (agent, id) =>
+      notifier.readingAsyncQuestion(agent.id, id) ||
+      notices.waitingForReply(agent.id, id, agent.status, agent.activeTurn?.turnId),
+    onPublished: (snapshot, paseo) => notices.published(snapshot, paseo),
   });
+  const notifier = new AskNotifier((notice, paseo) => notices.enqueue(notice, paseo));
+  const notices: NoticeQueue = new NoticeQueue(server.notifications, inboxIndexer, notifier);
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
-  const pendingFailureTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingPermissionRequests = new Map<
     string,
     PluginHookEvents["agent.permission.before"]["request"]
   >();
   let disposed = false;
-
-  const cancelPendingFailureSettle = (agentId: string) => {
-    const existing = pendingFailureTimers.get(agentId);
-    if (existing !== undefined) {
-      clearTimeout(existing);
-      pendingFailureTimers.delete(agentId);
-    }
-  };
 
   const applySettingsState = (state: { status: string; values?: AskInboxConfig }) => {
     currentConfig =
@@ -139,6 +135,7 @@ export default function contribute(server: PluginServerContext) {
     paseo: Parameters<typeof restorePendingCards>[0],
   ): CardStateCallbacks => ({
     onCardSettled: (agentId, cardId) => {
+      notices.cancelCard(agentId, cardId);
       void draftStore.deleteStructuredCard(agentId, cardId, paseo);
     },
     onErrorCleared: (agentId) => {
@@ -214,26 +211,33 @@ export default function contribute(server: PluginServerContext) {
     inboxIndexer.getSnapshot(paseo, { force: refresh === true }),
   );
   server.handle(inboxEventsSub, async (_input, { paseo, push, signal }) => {
-    const cached = inboxIndexer.peekSnapshot();
-    if (cached) {
-      await push(cached);
-      if (inboxIndexer.isStale()) {
-        inboxIndexer.scheduleRefresh(paseo, 30);
-      }
-    } else {
-      const initial = await inboxIndexer.ensureSnapshot(paseo);
-      if (!signal.aborted) {
-        await push(initial);
-      }
-    }
-    if (signal.aborted) return;
+    // Coalesce revisions while a push is in flight. A rejected push closes this subscription.
+    let latest: HostInboxSnapshot | null = null;
+    let wake: (() => void) | undefined;
+    const stop = () => wake?.();
+    signal.addEventListener("abort", stop);
     const unsubscribe = inboxIndexer.subscribe((snapshot) => {
-      if (!signal.aborted) {
-        void push(snapshot);
-      }
+      latest = snapshot;
+      wake?.();
     });
-    await untilAborted(signal);
-    unsubscribe();
+    try {
+      const initial = await inboxIndexer.ensureSnapshot(paseo);
+      if (inboxIndexer.isStale()) inboxIndexer.scheduleRefresh(paseo, 30);
+      latest ??= initial;
+      while (!signal.aborted) {
+        if (!latest) {
+          await new Promise<void>(resolve => { wake = resolve; });
+          wake = undefined;
+          continue;
+        }
+        const next: HostInboxSnapshot = latest;
+        latest = null;
+        await push(next);
+      }
+    } finally {
+      signal.removeEventListener("abort", stop);
+      unsubscribe();
+    }
   });
   server.handle(actOnAskCardRpc, async (input, { paseo }) => {
     const result = await actOnAskCard(input, paseo, makeCardCallbacks(paseo));
@@ -300,7 +304,7 @@ export default function contribute(server: PluginServerContext) {
     }
   });
   server.handle(handoffErroredAgentRpc, async (input, { paseo }) => {
-    cancelPendingFailureSettle(input.agentId);
+    notices.cancelTurn(input.agentId);
     const result = await handoffErroredAgentToBot(input, paseo, {
       getConfig,
       getScheduleName,
@@ -361,7 +365,7 @@ export default function contribute(server: PluginServerContext) {
   const stopTurnBefore = server.addHook(
     "agent.turn.before",
     async ({ agent, turnId }, { paseo }) => {
-      cancelPendingFailureSettle(agent.id);
+      notices.cancelTurn(agent.id);
       await reconcileTurn(paseo, agent, turnId, false, undefined, makeCardCallbacks(paseo));
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 60);
@@ -376,109 +380,41 @@ export default function contribute(server: PluginServerContext) {
       } catch (error) {
         console.warn("Ask Inbox could not reconcile turn", agent.id, turnId, error);
       }
+      const nativeReply = notices.releaseTurn(agent.id, turnId, outcome.kind === "completed");
+      inboxIndexer.invalidateAgent(agent.id);
+      inboxIndexer.scheduleRefresh(paseo, 40);
       if (outcome.kind === "completed") {
-        cancelPendingFailureSettle(agent.id);
+        notices.cancelTurn(agent.id);
         try {
-          await notifier.onTurnCompleted(agent, turnId, paseo, (check) => {
-            // Completed turns have no recovery claim to poll during a slow provider probe.
-            const timer = setTimeout(() => {
-              pendingFailureTimers.delete(agent.id);
-              if (disposed) return;
-              void check().catch((error) => {
-                console.warn("Ask Inbox warning check failed", agent.id, turnId, error);
-              });
-            }, MAX_FAILURE_SETTLE_WAIT_MS);
-            pendingFailureTimers.set(agent.id, timer);
-          });
-        } catch (error) {
-          console.warn("Ask Inbox notifier hook failed", agent.id, turnId, error);
+          if (!nativeReply) {
+            const result = await notifier.onTurnCompleted(agent, turnId, paseo, () => {
+              notices.deferTurn(agent.id, turnId, "completed", paseo, MAX_FAILURE_SETTLE_WAIT_MS);
+            });
+            if (result === "awaiting-reply") notices.deferTurn(agent.id, turnId, "completed", paseo, 500);
+          }
+        } catch {
+          notices.deferTurn(agent.id, turnId, "completed", paseo, 500);
         }
         try {
           await scheduleCleanup.onTurnCompleted(agent, turnId, paseo);
         } catch (error) {
           console.warn("Ask Inbox schedule cleanup hook failed", agent.id, turnId, error);
         }
-        inboxIndexer.invalidateAgent(agent.id);
-        inboxIndexer.scheduleRefresh(paseo, 40);
-        return;
+      } else if (outcome.kind === "failed") {
+        notices.deferTurn(agent.id, turnId, "failed", paseo, FAILURE_SETTLE_DELAY_MS, outcome.error?.message);
       }
-
-      if (outcome.kind === "failed") {
-        // Yield briefly so companion recovery plugins (e.g. paseo-smart-router) can
-        // claim auto-resume/failover/retry or attach retrySummary before we notify.
-        // If a synchronous recoveryClaim is still in progress (e.g. live quota probe),
-        // continue polling cleanly up to MAX_FAILURE_SETTLE_WAIT_MS.
-        const fallbackMessage =
-          outcome.error && typeof outcome.error.message === "string"
-            ? outcome.error.message
-            : "执行异常中断";
-        const failedAtMs = Date.now();
-        cancelPendingFailureSettle(agent.id);
-
-        const scheduleCheck = (delayMs: number) => {
-          const timer = setTimeout(() => {
-            pendingFailureTimers.delete(agent.id);
-            if (disposed) return;
-            void (async () => {
-              let rescheduled = false;
-              try {
-                const nowMs = Date.now();
-                const refreshed = (await paseo.agents.ref(agent.id).refresh().catch(() => null))
-                  ?.agent ?? null;
-                const timedOut = nowMs - failedAtMs >= MAX_FAILURE_SETTLE_WAIT_MS;
-                const decision = evaluateSettledFailure({
-                  refreshed,
-                  turnId,
-                  fallbackMessage,
-                  failedAtMs,
-                  nowMs,
-                  ignorePendingClaim: timedOut,
-                });
-                if (!decision.notify && decision.reason === "claim_pending" && !timedOut) {
-                  rescheduled = true;
-                  scheduleCheck(FAILURE_CLAIM_POLL_INTERVAL_MS);
-                  return;
-                }
-                if (decision.notify) {
-                  await notifier.onTurnFailed(
-                    refreshed ?? agent,
-                    turnId,
-                    decision.message,
-                    paseo,
-                    decision.retrySummary ? { retrySummary: decision.retrySummary } : undefined,
-                  );
-                }
-              } catch (error) {
-                console.warn("Ask Inbox settled failure check failed", agent.id, turnId, error);
-              } finally {
-                if (!disposed && !rescheduled) {
-                  inboxIndexer.invalidateAgent(agent.id);
-                  inboxIndexer.scheduleRefresh(paseo, 40);
-                }
-              }
-            })();
-          }, delayMs);
-          pendingFailureTimers.set(agent.id, timer);
-        };
-
-        scheduleCheck(FAILURE_SETTLE_DELAY_MS);
-        return;
-      }
-
-      inboxIndexer.invalidateAgent(agent.id);
-      inboxIndexer.scheduleRefresh(paseo, 40);
     },
   );
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
-    cancelPendingFailureSettle(agent.id);
     notifier.cancelPermissionNotices(agent.id);
+    notices.cancel(agent.id, undefined, true);
     inboxIndexer.invalidateAgent(agent.id);
     inboxIndexer.scheduleRefresh(paseo, 120);
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
-    cancelPendingFailureSettle(agent.id);
     notifier.cancelPermissionNotices(agent.id);
+    notices.cancel(agent.id);
     for (const key of Array.from(pendingPermissionRequests.keys())) {
       if (key.startsWith(`${agent.id}:`)) pendingPermissionRequests.delete(key);
     }
@@ -531,6 +467,7 @@ export default function contribute(server: PluginServerContext) {
     async ({ agent, requestId, resolution }, { paseo }) => {
       if (requestId) {
         notifier.cancelPermissionNotices(agent.id, requestId);
+        notices.cancel(agent.id, requestId);
         const reqKey = `${agent.id}:${requestId}`;
         const rawRequest = pendingPermissionRequests.get(reqKey) ?? null;
         pendingPermissionRequests.delete(reqKey);
@@ -555,10 +492,7 @@ export default function contribute(server: PluginServerContext) {
   return () => {
     disposed = true;
     notifier.cancelPermissionNotices();
-    for (const timer of pendingFailureTimers.values()) {
-      clearTimeout(timer);
-    }
-    pendingFailureTimers.clear();
+    notices.dispose();
     stopSettings();
     stopDraftReconcile();
     draftStore.dispose();

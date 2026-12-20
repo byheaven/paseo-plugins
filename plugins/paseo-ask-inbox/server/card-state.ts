@@ -809,6 +809,7 @@ export function registerAskCard(
       ...buildPendingCardsPatch(nextCards),
       ...buildStructuredCardTurnsPatch(page.agent.metadata, nextCards),
     });
+    return nextCard;
   });
 }
 

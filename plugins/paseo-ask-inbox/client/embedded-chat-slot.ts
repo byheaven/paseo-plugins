@@ -1,5 +1,6 @@
 import type { PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
 import { createContext, useContext, type Context } from "react";
+import type { AskCardData } from "../shared/ask-card";
 
 /** What only a component inside the conversation can reach: the host that owns it. */
 export interface EmbeddedChatConnection {
@@ -24,6 +25,7 @@ export interface EmbeddedChatSlot {
   readonly focusComposer?: () => boolean;
   /** Card id selected in the surrounding Inbox so multi-card chat footers stay in sync. */
   readonly preferredCardId?: string | null;
+  readonly noticeCard?: AskCardData | null;
   /** Syncs footer card tab switches back into the surrounding Inbox selection. */
   readonly onSelectCard?: (cardId: string) => void;
   /** Notifies an enclosing Inbox pane when an inline ask card settles inside embedded chat. */

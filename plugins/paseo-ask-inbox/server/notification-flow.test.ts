@@ -1,0 +1,479 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { mock } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import contribute from "../index.server.ts";
+import { inboxSnapshotRpc, inboxEventsSub } from "../shared/rpc.ts";
+import type { HostInboxSnapshot } from "../shared/inbox-snapshot.ts";
+import { fingerprintString } from "../shared/question-parser.ts";
+
+const finalReply = "The full decision.\n❓ 待你回复\nPlease decide.";
+const iso = () => new Date().toISOString();
+const page = (entries: unknown[]) => ({ entries, pageInfo: { hasMore: false } });
+
+function start(scheduled: boolean) {
+  const agent = {
+    id: "test", cwd: "/project", title: "Test", status: "running", workspaceId: "project",
+    activeTurn: { turnId: "origin" } as { turnId: string } | null,
+    labels: scheduled ? { "paseo.schedule-id": "job" } : {}, provider: "codex", metadata: {},
+    background: false, createdAt: iso(), updatedAt: iso(), lastUserMessageAt: iso(),
+    pendingPermissions: [] as { id: string; kind: string; name: string }[], archivedAt: null,
+  };
+  const entries: unknown[] = [];
+  const read = () => structuredClone(agent);
+  const handle = {
+    refresh: async () => ({ agent: read() }),
+    timeline: {
+      refetch: async () => ({
+        agent: read(), entries: structuredClone(entries), epoch: "test",
+        window: { minSeq: 0, maxSeq: entries.length, nextSeq: entries.length + 1 },
+      }),
+    },
+    setMetadata: async (patch: object) => { Object.assign(agent.metadata, structuredClone(patch)); },
+  };
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "host", label: "test" } }) },
+    agents: { list: async () => page([{ agent: read() }]), ref: () => handle },
+    workspaces: { list: async () => page([{ id: "project", title: "test" }]) },
+  };
+  const handlers = new Map<string, Function>();
+  const snapshot = async (refresh = false) =>
+    inboxSnapshotRpc.output.parse(await handlers.get(inboxSnapshotRpc.name)!({ refresh }, { paseo }));
+  const sent: { key: string; params: object; data: object; snapshot: HostInboxSnapshot }[] = [];
+  const responses: string[] = [];
+  const load = () => contribute({
+    handle(contract, handler) { handlers.set(contract.name, handler); },
+    addHook(name, handler) {
+      handlers.set(name, handler);
+      return () => handlers.delete(name);
+    },
+    notifications: {
+      async send(payload) {
+        const current = await snapshot();
+        sent.push({ key: payload.key!, params: payload.open.params, data: payload.data, snapshot: current });
+        const status = responses.shift() ?? "sent";
+        if (status === "offline") throw new Error("offline");
+        return { status, notificationId: "test" };
+      },
+    },
+  } as never);
+  let stop = load();
+  const emit = (name: string, data: object) => handlers.get(name)!({ agent: read(), ...data }, { paseo });
+  return {
+    agent, sent, snapshot, responses, paseo, entries, emit,
+    stop: () => stop(),
+    restart() { stop(); stop = load(); },
+    subscribe: (signal: AbortSignal, push: (s: HostInboxSnapshot) => Promise<void>) =>
+      handlers.get(inboxEventsSub.name)!({}, { paseo, signal, push }),
+    async post() {
+      const launch = await emit("agent.open.before", {
+        request: { ...read(), agentId: agent.id, tools: [], purpose: "interactive", reason: "create", mcpServers: {} },
+      });
+      const tool = launch.tools.find((t: { name: string }) => t.name === "ask_user_async");
+      const result = await tool.execute({
+        questions: [{ title: "Ready?", options: [{ label: "Yes" }] }],
+      }, { agent: read(), paseo });
+      return result.structuredContent.cardId;
+    },
+    async request(name: string, id = "permission-q") {
+      const request = {
+        id, kind: name === "read" ? "tool" : "question", name,
+        input: { questions: [{ id: "0", question: "Ready?" }] },
+      };
+      if (name === "request_user_input_async") entries.push({
+        turnId: "origin", timestamp: iso(), seqStart: 0, seqEnd: 0, item: { type: "tool_call", name, callId: id.slice("permission-".length) },
+      });
+      agent.pendingPermissions.push(request);
+      await emit("agent.permission.before", { request });
+    },
+    async end(text: string | null, kind = "completed") {
+      agent.status = kind === "failed" ? "error" : "idle";
+      agent.activeTurn = null;
+      agent.updatedAt = iso();
+      if (text) entries.push({
+        turnId: "origin", timestamp: iso(), seqStart: 1, seqEnd: 1, item: { type: "assistant_message", text },
+      });
+      await emit("agent.turn.after", { turnId: "origin", outcome: { kind, error: { message: "failed" } } });
+    },
+    check(kind: string, at = 0) {
+      const call = sent[at]!;
+      assert.ok(call, `expected ${kind} notification`);
+      const item = call.snapshot.items.find(item => item.kind === kind && item.agentId === agent.id);
+      assert.ok(item, `${kind} must already be in the published snapshot at send`);
+      assert.deepEqual(call.params, call.data);
+      assert.equal(call.data.fingerprint, item.fingerprint);
+      assert.equal(call.data.serverId, item.serverId);
+      assert.equal(call.data.agentId, agent.id);
+      assert.equal(call.data.notice, "1");
+      assert.ok(call.data.focusAt);
+      assert.ok(Buffer.byteLength(JSON.stringify(call.data)) <= 1024);
+      return item;
+    },
+  };
+}
+
+async function tick(ms: number) {
+  mock.timers.tick(ms);
+  await delay(10);
+}
+
+async function run(check: (h: ReturnType<typeof start>) => Promise<void>, scheduled = false) {
+  const previous = process.env.PASEO_HOME;
+  const home = await mkdtemp(join(tmpdir(), "notification-test-"));
+  process.env.PASEO_HOME = home;
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse("2026-01-01T00:00:00Z") });
+  const h = start(scheduled);
+  try {
+    assert.deepEqual((await h.snapshot()).items, []);
+    await tick(10);
+    await check(h);
+  } finally {
+    h.stop();
+    mock.timers.reset();
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    await rm(home, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+for (const kind of ["structured-question", "native-question"]) {
+  test(`${kind} waits through a long tail and targets the published item once`, () => run(async h => {
+    const cardId = kind === "structured-question" ? await h.post() : await h.request("request_user_input_async");
+    for (const ms of [40, 15_000, 30_000]) {
+      await tick(ms);
+      assert.deepEqual(h.sent.map(s => s.key), []);
+      assert.equal((await h.snapshot(true)).items.length, 0);
+    }
+    await h.end(finalReply);
+    await tick(100);
+    const item = h.check(kind);
+    if (cardId) assert.equal(h.sent[0].data.cardId, cardId);
+    await tick(30_000);
+    assert.equal(h.sent.length, 1);
+    assert.equal((await h.snapshot(true)).items[0]?.fingerprint, item.fingerprint);
+  }));
+}
+
+for (const kind of ["permission", "native-question", "text-question", "report", "error"]) {
+  test(`${kind} never races its index or waits for a blocked turn`, () => run(async h => {
+    if (kind === "permission") await h.request("read");
+    else if (kind === "native-question") await h.request("request_user_input");
+    else if (kind === "error") {
+      await h.end(null, "failed");
+      await tick(2_500);
+    } else await h.end(kind === "report" ? "Scheduled findings." : finalReply);
+    await tick(100);
+    h.check(kind);
+    assert.equal(h.sent.length, 1);
+  }, kind === "report"));
+}
+
+test("pending survives reload and interrupted turns, retry rechecks the exact target", () => run(async h => {
+  const cardId = await h.post();
+  h.restart();
+  await h.snapshot(true);
+  assert.equal(h.sent.length, 0);
+  h.responses.push("offline", "rate_limited");
+  await h.end(null, "cancelled");
+  for (const ms of [100, 1_000, 5_000, 65_000, 65_000]) await tick(ms);
+  assert.equal(h.sent.length, 3);
+  for (let i = 0; i < 3; i++) {
+    h.check("structured-question", i);
+    assert.equal(h.sent[i].data.cardId, cardId);
+  }
+  h.restart();
+  await h.snapshot(true);
+  await tick(60_000);
+  assert.equal(h.sent.length, 3);
+}));
+
+test("the subscription keeps a newer snapshot while its first push is blocked", () => run(async h => {
+  const abort = new AbortController();
+  const received: HostInboxSnapshot[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const sub = h.subscribe(abort.signal, async snapshot => {
+    received.push(snapshot);
+    if (received.length === 1) await pending;
+  });
+  try {
+    await tick(0);
+    await h.request("read");
+    await h.snapshot(true);
+    release();
+    await tick(0);
+    assert.equal(received[0]?.items.length, 0);
+    assert.equal(received.at(-1)?.items[0]?.kind, "permission");
+  } finally {
+    release();
+    abort.abort();
+    await sub;
+  }
+}));
+
+test("a terminal error survives plugin reload inside the recovery grace period", () => run(async h => {
+  await h.end(null, "failed");
+  await tick(500);
+  h.restart();
+  await h.snapshot(true);
+  assert.equal(h.sent.length, 0);
+  await tick(2_000);
+  await tick(100);
+  h.check("error");
+  assert.equal(h.sent.length, 1);
+}));
+
+test("a missed final timeline read does not drop the new text question", () => run(async h => {
+  const timeline = h.paseo.agents.ref().timeline;
+  const read = timeline.refetch;
+  let unavailable = true;
+  timeline.refetch = async () => {
+    if (unavailable) throw new Error("disconnected");
+    return read();
+  };
+  await h.end(finalReply);
+  await tick(100);
+  assert.equal(h.sent.length, 0);
+  unavailable = false;
+  await h.snapshot(true);
+  await tick(1_000);
+  h.check("text-question");
+  assert.equal(h.sent.length, 1);
+}));
+
+test("the host's focused suppression is final and a resolved item is never retried", () => run(async h => {
+  h.responses.push("suppressed");
+  await h.request("read");
+  await tick(100);
+  await tick(65_000);
+  assert.equal(h.sent.length, 1);
+  h.agent.pendingPermissions = [];
+  await h.snapshot(true);
+  h.responses.push("offline");
+  await h.request("request_user_input");
+  await tick(100);
+  h.agent.pendingPermissions = [];
+  await tick(1_000);
+  assert.equal(h.sent.length, 2);
+}));
+
+test("a large provider request ID stays within the SDK's tap payload limit", () => run(async h => {
+  const id = "q".repeat(1400);
+  await h.request("request_user_input", id);
+  await tick(100);
+  const call = h.sent[0];
+  assert.ok(call);
+  assert.ok(Buffer.byteLength(JSON.stringify(call.data)) <= 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify({ type: "screen", screenId: "inbox", params: call.params })) <= 1024);
+  assert.deepEqual(call.data, call.params);
+  assert.equal(call.data.fingerprint, `hash:${fingerprintString(call.snapshot.items[0].fingerprint)}`);
+  assert.ok(call.key.length <= 128);
+}));
+
+for (const kind of ["structured-question", "native-question"]) {
+  test(`${kind} waits for an actually readable final reply even after the completion hook`, () => run(async h => {
+    if (kind === "structured-question") await h.post();
+    else await h.request("request_user_input_async");
+    const timeline = h.paseo.agents.ref().timeline;
+    const read = timeline.refetch;
+    timeline.refetch = async () => ({ ...await read(), entries: [] });
+    await h.end(finalReply);
+    await tick(100);
+    await tick(350);
+    assert.equal(h.sent.length, 0);
+    timeline.refetch = read;
+    await tick(600);
+    h.check(kind);
+  }));
+}
+
+test("an unrelated history read cannot hold up an indexed blocking request", () => run(async h => {
+  const agents = h.paseo.agents;
+  const ref = agents.ref;
+  const other = { ...structuredClone(h.agent), id: "old", status: "idle", activeTurn: null, updatedAt: "2020-01-01" };
+  other.lastUserMessageAt = other.updatedAt;
+  other.createdAt = other.updatedAt;
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  agents.list = async () => page([{ agent: h.agent }, { agent: other }]);
+  agents.ref = id => id === other.id ? {
+    ...ref(), timeline: { refetch: async () => { await slow; return { agent: other, entries: [] }; } },
+  } : ref();
+  const request = h.request("read");
+  try {
+    await tick(0);
+    await tick(400);
+    h.check("permission");
+  } finally {
+    release();
+    await request;
+  }
+}));
+
+
+test("answering an asynchronous question before its tail never creates a second text notice", () => run(async h => {
+  await h.request("request_user_input_async");
+  h.agent.pendingPermissions = [];
+  await h.emit("agent.permission.after", { requestId: "permission-q", resolution: { behavior: "allow" } });
+  await h.end(finalReply);
+  await tick(100);
+  assert.deepEqual(h.sent.map(call => call.key), []);
+  assert.deepEqual((await h.snapshot(true)).items, []);
+}));
+
+test("a previous native request cannot mask a later terminal failure", () => run(async h => {
+  await h.request("request_user_input_async");
+  await h.end(finalReply);
+  await tick(100);
+  h.check("native-question");
+  h.agent.status = "error";
+  await h.emit("agent.turn.after", { turnId: "later", outcome: { kind: "failed", error: { message: "failure" } } });
+  await tick(2500);
+  await tick(100);
+  h.check("error", 1);
+}));
+
+test("a pre-tool message cannot be mistaken for the final body", () => run(async h => {
+  h.entries.push({
+    turnId: "origin", timestamp: iso(), seqStart: 1, seqEnd: 1, item: { type: "assistant_message", text: "Checking" },
+  });
+  await h.post();
+  await h.end(null);
+  await tick(100);
+  assert.equal(h.sent.length, 0);
+  h.entries.push({
+    turnId: "origin", timestamp: iso(), seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: finalReply },
+  });
+  await tick(500);
+  h.check("structured-question");
+}));
+
+test("reconnect recovers a released card after a missed interruption with no final body", () => run(async h => {
+  const cardId = await h.post();
+  h.restart();
+  h.agent.activeTurn = null;
+  h.agent.status = "idle";
+  Object.assign(h.agent, { attentionReason: "finished" });
+  await h.snapshot(true);
+  await tick(100);
+  await tick(400);
+  h.check("structured-question");
+  assert.equal(h.sent[0].data.cardId, cardId);
+}));
+
+test("a standalone native card among competing requests includes its own full reply", () => run(async h => {
+  await h.request("request_user_input_async");
+  await h.request("read", "other");
+  await h.end(finalReply);
+  await tick(100);
+  const item = h.check("native-question", 1);
+  assert.equal(item.precedingContext, finalReply);
+}));
+
+test("a previous turn in a lagging timeline cannot release this turn's card", () => run(async h => {
+  await h.post();
+  const timeline = h.paseo.agents.ref().timeline;
+  const read = timeline.refetch;
+  timeline.refetch = async () => ({
+    ...await read(),
+    entries: [{ turnId: "prior", timestamp: iso(), item: { type: "assistant_message", text: "Earlier" } }],
+  });
+  await h.end(finalReply);
+  await tick(100);
+  await tick(350);
+  assert.equal(h.sent.length, 0);
+  timeline.refetch = read;
+  await tick(600);
+  h.check("structured-question");
+}));
+
+test("a completed turn with a delayed timeline keeps its pending report", () => run(async h => {
+  const timeline = h.paseo.agents.ref().timeline;
+  const read = timeline.refetch;
+  timeline.refetch = async () => ({ ...await read(), entries: [] });
+  await h.end("Scheduled findings.");
+  await tick(600);
+  assert.equal(h.sent.length, 0);
+  timeline.refetch = read;
+  await tick(600);
+  h.check("report");
+}, true));
+
+test("a broken push closes the subscription so the client can reconnect", () => run(async h => {
+  const abort = new AbortController();
+  let pushed = false;
+  const sub = h.subscribe(abort.signal, async () => {
+    if (pushed) throw new Error("disconnected");
+    pushed = true;
+  }).then(() => "closed", (reason: Error) => reason.message);
+  try {
+    await h.request("read");
+    await tick(100);
+    assert.equal(await Promise.race([sub, delay(40, "stuck")]), "disconnected");
+  } finally {
+    abort.abort();
+    await sub;
+  }
+}));
+
+for (const kind of ["structured-question", "native-question"]) {
+  test(`${kind} with a stable tool-only ending is actionable without a final message`, () => run(async h => {
+    if (kind === "structured-question") await h.post();
+    else await h.request("request_user_input_async");
+    await h.end(null);
+    await tick(100);
+    assert.equal(h.sent.length, 0);
+    await tick(400);
+    h.check(kind);
+    h.restart();
+    await h.snapshot(true);
+    await tick(500);
+    assert.equal(h.sent.length, 1);
+  }));
+}
+
+for (const wrapper of ["missing", "mcp"]) {
+  test(`a ${wrapper} native tool projection cannot release pre-tool text`, () => run(async h => {
+    const prelude = { turnId: "origin", timestamp: iso(), item: { type: "assistant_message", text: "Preparing" } };
+    h.entries.push(prelude);
+    await h.request("request_user_input_async");
+    if (wrapper === "missing") h.entries.pop();
+    else h.entries[1] = {
+      turnId: "origin", timestamp: iso(),
+      item: { type: "tool_call", name: "proxy", callId: "q", mcp: { tool: "request_user_input_async" } },
+    };
+    await h.end(null);
+    await tick(100);
+    assert.equal(h.sent.length, 0);
+    if (wrapper === "missing") h.entries.push({
+      turnId: "origin", timestamp: iso(), item: { type: "tool_call", name: "request_user_input_async", callId: "q" },
+    });
+    h.entries.push({ turnId: "origin", timestamp: iso(), item: { type: "assistant_message", text: finalReply } });
+    await tick(400);
+    h.check("native-question");
+    h.agent.pendingPermissions = [];
+    assert.deepEqual((await h.snapshot(true)).items, []);
+  }));
+}
+
+test("a slow permission lookup cannot expose an asynchronous question in the streaming index", () => run(async h => {
+  const handle = h.paseo.agents.ref();
+  const refresh = handle.refresh;
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  handle.refresh = async () => { await blocked; return refresh(); };
+  const request = h.request("request_user_input_async");
+  try {
+    await tick(120);
+    assert.equal((await h.snapshot(true)).items.length, 0);
+    assert.equal(h.sent.length, 0);
+  } finally {
+    release();
+    await request;
+  }
+  await h.end(finalReply);
+  await tick(100);
+  h.check("native-question");
+}));

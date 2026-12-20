@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import test, { mock } from "node:test";
-import { setImmediate } from "node:timers/promises";
+import test from "node:test";
+import type { Notice } from "./notice-queue.ts";
 import {
   LAST_ERROR_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
@@ -23,33 +23,8 @@ interface MockAgentRecord {
 
 function createNotifierHarness(selfServerId: string, records: MockAgentRecord[]) {
   const agents = new Map(records.map((record) => [record.id, record]));
-  const notifications: Array<{
-    title: string;
-    body: string;
-    key: string;
-    open?: Record<string, unknown>;
-    data?: Record<string, unknown>;
-  }> = [];
-
-  const server = {
-    notifications: {
-      async send(payload: {
-        title: string;
-        body: string;
-        key: string;
-        open?: Record<string, unknown>;
-        data?: Record<string, unknown>;
-      }) {
-        notifications.push({
-          title: payload.title,
-          body: payload.body,
-          key: payload.key,
-          ...(payload.open ? { open: payload.open } : {}),
-          ...(payload.data ? { data: payload.data } : {}),
-        });
-      },
-    },
-  };
+  const notifications: Notice[] = [];
+  const notifier = new AskNotifier(async notice => { notifications.push(notice); });
 
   const paseo = {
     hosts: {
@@ -76,7 +51,6 @@ function createNotifierHarness(selfServerId: string, records: MockAgentRecord[])
     },
   };
 
-  const notifier = new AskNotifier(server as never);
   return { notifier, agents, notifications, paseo: paseo as never };
 }
 
@@ -175,7 +149,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
     h.paseo,
   );
   assert.equal(h.notifications.length, 1);
-  assert.equal(h.notifications[0]?.title, "#2207 iOS scroll jank");
+  assert.equal(h.notifications[0]?.agentId, "task-from-bot");
   assert.ok(h.agents.get("task-from-bot")?.metadata[LAST_ERROR_METADATA_KEY]);
 
   await h.notifier.onTurnFailed(
@@ -193,7 +167,7 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
     h.paseo,
   );
   assert.equal(h.notifications.length, 2);
-  assert.equal(h.notifications[1]?.title, "Standalone workflow task");
+  assert.equal(h.notifications[1]?.agentId, "task-standalone");
   assert.ok(h.agents.get("task-standalone")?.metadata[LAST_ERROR_METADATA_KEY]);
 
   const hostBHarness = createNotifierHarness(hostBServerId, [
@@ -237,19 +211,12 @@ test("AskNotifier.onTurnFailed suppresses same-workspace child errors and notifi
     hostBHarness.paseo,
   );
   assert.equal(hostBHarness.notifications.length, 1);
-  assert.equal(hostBHarness.notifications[0]?.title, "Cross-host Host B task");
+  assert.equal(hostBHarness.notifications[0]?.agentId, "cross-host-task");
   assert.ok(hostBHarness.agents.get("cross-host-task")?.metadata[LAST_ERROR_METADATA_KEY]);
 });
 
 test("AskNotifier.onTurnCompleted suppresses text-question notification when dismissedAt covers reply and notifies on newer turns", async () => {
-  const notifications: Array<{ title: string; body: string; key: string }> = [];
-  const server = {
-    notifications: {
-      async send(payload: { title: string; body: string; key: string }) {
-        notifications.push({ title: payload.title, body: payload.body, key: payload.key });
-      },
-    },
-  };
+  const { notifier, notifications } = createNotifierHarness("host", []);
   let replyTs = "2026-12-08T10:00:05.000Z";
   let replyText = "请选择。\n\n❓ 待你回复\n选 A 还是 B？";
   const agent = {
@@ -288,7 +255,6 @@ test("AskNotifier.onTurnCompleted suppresses text-question notification when dis
     },
   };
 
-  const notifier = new AskNotifier(server as never);
   await notifier.onTurnCompleted(agent as never, "turn-1", paseo as never);
   assert.equal(notifications.length, 0);
 
@@ -299,14 +265,7 @@ test("AskNotifier.onTurnCompleted suppresses text-question notification when dis
 });
 
 test("AskNotifier.onTurnCompleted ignores /compact turns even if provider emits assistant text", async () => {
-  const notifications: Array<{ title: string; body: string; key: string }> = [];
-  const server = {
-    notifications: {
-      async send(payload: { title: string; body: string; key: string }) {
-        notifications.push({ title: payload.title, body: payload.body, key: payload.key });
-      },
-    },
-  };
+  const { notifier, notifications } = createNotifierHarness("host", []);
   const agent = {
     id: "agent-compact-notify",
     workspaceId: "wks-1",
@@ -349,7 +308,6 @@ test("AskNotifier.onTurnCompleted ignores /compact turns even if provider emits 
     },
   };
 
-  const notifier = new AskNotifier(server as never);
   await notifier.onTurnCompleted(agent as never, "turn-compact", paseo as never);
   assert.equal(notifications.length, 0);
 });
@@ -441,7 +399,7 @@ test("AskNotifier.onTurnCompleted skips duplicate notification for a pending car
     },
   } as never;
 
-  // Structured card push notification carries cardId for exact multi-card deep linking.
+  // A tool call only registers intent. Delivery is tested against the published index.
   await notifier.onStructuredCardPosted(agent, {
     cardId: "card-turn-1",
     createdAt: "2026-12-19T06:00:00.000Z",
@@ -457,12 +415,11 @@ test("AskNotifier.onTurnCompleted skips duplicate notification for a pending car
       },
     ],
     status: "pending",
-  });
-  assert.equal(notifications.length, 1);
-  assert.equal((notifications[0]?.data as { cardId?: string })?.cardId, "card-turn-1");
+  }, paseo);
+  assert.deepEqual(notifications, [{ kind: "structured-question", agentId: agent.id, cardId: "card-turn-1" }]);
   notifications.length = 0;
 
-  // Same originTurnId as pending card: already notified via onStructuredCardPosted, so skip duplicate.
+  // The same turn already owns a pending card.
   await notifier.onTurnCompleted(agent, "turn-1", paseo);
   assert.equal(notifications.length, 0);
 
@@ -490,18 +447,11 @@ test("turn notifications check the parent's role and workspace without silencing
   parent.workspaceId = "other";
   await notifier.onTurnCompleted(agent, "turn", paseo);
   await notifier.onPermissionRequested(agent, { id: "q", kind: "question" }, paseo);
-  mock.timers.enable({ apis: ["setTimeout"] });
-  try {
-    await notifier.onPermissionRequested(agent, { id: "tool", kind: "tool", name: "read" }, paseo);
-    mock.timers.tick(20_000);
-    await setImmediate();
-  } finally {
-    mock.timers.reset();
-  }
-  assert.deepEqual(notifications.map(n => n.key.split(":")[0]), ["ask-native", "ask-perm"]);
+  await notifier.onPermissionRequested(agent, { id: "tool", kind: "tool", name: "read" }, paseo);
+  assert.deepEqual(notifications.map(n => n.kind), ["native-question", "permission"]);
   parent.metadata["personal-assistants.bot-id"] = "owner";
   await notifier.onTurnCompleted(agent, "turn", paseo);
-  assert.ok(notifications.at(-1)?.key.startsWith("ask-text:"));
+  assert.equal(notifications.at(-1)?.kind, "text-question");
 });
 
 test("foreground helpers declared only through labels never send turn or permission notifications", async () => {

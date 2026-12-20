@@ -83,9 +83,9 @@ export function createAskUserAsyncTool(
         status: "pending",
       };
 
-      await registerAskCard(paseo, agent.id, cardData, makeCallbacks?.(paseo));
+      const registered = await registerAskCard(paseo, agent.id, cardData, makeCallbacks?.(paseo));
       onCardRegistered?.(agent.id, paseo);
-      await notifier.onStructuredCardPosted(agent, cardData).catch(() => {});
+      await notifier.onStructuredCardPosted(agent, registered, paseo).catch(() => {});
 
       return {
         text: `Interactive question registered for display below your final reply after this turn (cardId: ${cardId}). Write all user-facing conclusions, analysis, comparison, and links in this final reply so Paseo keeps them expanded above the card (never before calling this tool, which Paseo folds into Steps); omit the card's options and option descriptions, and end with the line "❓ 待你回复" plus one short sentence stating what the user decides.`,

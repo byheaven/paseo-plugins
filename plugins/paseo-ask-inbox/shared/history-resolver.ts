@@ -1,6 +1,6 @@
 import { askUserAsyncInputSchema, normalizeAskUserQuestions } from "./ask-card";
 import { collectCompactionTurnIds, isCompactionUserMessage } from "./compaction";
-import { parseNativeQuestionRequest } from "./native-questions";
+import { asyncQuestionTool, parseNativeQuestionRequest } from "./native-questions";
 import { isSystemEnvelope, parseReplyQuestions } from "./question-parser";
 import {
   formatQuestionHeading,
@@ -116,12 +116,9 @@ function isQuestionToolCall(item: ProjectedTimelineRow["item"]): boolean {
   if (item.type !== "tool_call") return false;
   const toolName = (item.mcp?.tool || item.name || "").trim().toLowerCase();
   return (
-    toolName === "ask_user_async" ||
-    toolName === "request_user_input_async" ||
+    asyncQuestionTool(item) !== null ||
     toolName === "request_user_input" ||
-    toolName === "ask_user_question" ||
-    toolName.endsWith(":ask_user_async") ||
-    toolName.endsWith(".ask_user_async")
+    toolName === "ask_user_question"
   );
 }
 

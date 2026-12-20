@@ -68,6 +68,27 @@ function makeErrorItem(
   };
 }
 
+test("old host updates cannot restore resolved items across a daemon restart", () => {
+  resetCrossHostStoreForTests();
+  const hosts = [{ serverId: "local", label: "Office", status: "online" }] as const;
+  const item = makeErrorItem("local", "Office", "build", 50);
+  const visible = () => deriveCrossHostInboxView({ hosts, slots: getAllHostInboxSlots() }).items;
+  const snapshot = (instanceId: string, revision: number, generatedAtMs: number, items: HostInboxSnapshot["items"]) =>
+    ({ ...makeSnapshot("local", "Office", items, generatedAtMs), instanceId, revision });
+
+  receiveHostSnapshot(snapshot("first", 8, 300, [item]), "subscription");
+  receiveHostSnapshot(snapshot("first", 9, 300, []), "subscription");
+  receiveHostSnapshot(snapshot("first", 8, 301, [item]), "subscription");
+  assert.deepEqual(visible(), []);
+
+  receiveHostSnapshot(snapshot("second", 1, 100, [item]), "subscription");
+  assert.deepEqual(visible(), [item]);
+  receiveHostSnapshot(snapshot("first", 10, 400, []), "subscription");
+  assert.deepEqual(visible(), [item]);
+  receiveHostSnapshot(snapshot("second", 2, 101, []), "subscription");
+  assert.deepEqual(visible(), []);
+});
+
 function makeTextQuestionItem(
   serverId: string,
   hostLabel: string,

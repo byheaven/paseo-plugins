@@ -30,8 +30,16 @@ import type { HostWorkspaceActivity, WorkspaceActivityByHost } from "../shared/w
 
 export const HOST_SYNC_SOFT_TIMEOUT_MS = 5_000;
 
-export type HostSyncSource = "subscription" | "fallback" | "cache";
+export type HostSyncSource = "subscription" | "rpc" | "fallback" | "cache";
 export type HostSnapshotFreshness = "none" | "cached" | "live";
+
+interface SnapshotPosition {
+  readonly source: "subscription" | "rpc";
+  readonly instanceId?: string;
+  readonly revision: number;
+  readonly generatedAtMs: number;
+  readonly retired: Set<string>;
+}
 
 export interface HostInboxSlot {
   readonly serverId: string;
@@ -87,6 +95,7 @@ interface CrossHostStoreState {
   version: number;
   cacheDirtyVersion: number;
   slots: Map<string, HostInboxSlot>;
+  remotePositions: Map<string, SnapshotPosition>;
   authoritativeLiveFingerprints: Map<string, Set<string>>;
   hostSummaries: Map<string, PluginHostSummary>;
   connectingSinceMs: Map<string, number>;
@@ -119,6 +128,7 @@ function createInitialState(): CrossHostStoreState {
     version: 0,
     cacheDirtyVersion: 0,
     slots: new Map<string, HostInboxSlot>(),
+    remotePositions: new Map(),
     authoritativeLiveFingerprints: new Map<string, Set<string>>(),
     hostSummaries: new Map<string, PluginHostSummary>(),
     connectingSinceMs: new Map<string, number>(),
@@ -149,6 +159,7 @@ function getStore(): CrossHostStoreState {
   if (typeof raw.version !== "number") raw.version = 0;
   if (typeof raw.cacheDirtyVersion !== "number") raw.cacheDirtyVersion = 0;
   if (!raw.slots) raw.slots = new Map<string, HostInboxSlot>();
+  if (!raw.remotePositions) raw.remotePositions = new Map();
   if (!raw.authoritativeLiveFingerprints) {
     raw.authoritativeLiveFingerprints = new Map<string, Set<string>>();
   }
@@ -767,12 +778,39 @@ export function markHostSyncing(
   emit(store);
 }
 
+export function getHostSnapshotPosition(serverId: string): SnapshotPosition | undefined {
+  return getStore().remotePositions.get(serverId);
+}
+
+// Daemon revisions restart at zero. Local fallback scans and disk caches use unrelated clocks.
+function advancePosition(
+  store: CrossHostStoreState,
+  { serverId, instanceId, revision, generatedAtMs }: HostInboxSnapshot,
+  source: SnapshotPosition["source"],
+): boolean {
+  const prev = store.remotePositions.get(serverId);
+  const retired = prev?.retired ?? new Set<string>();
+  if (instanceId && retired.has(instanceId)) return false;
+  if (prev) {
+    if (instanceId && instanceId === prev.instanceId) {
+      if (revision < prev.revision) return false;
+    } else if (!instanceId || !prev.instanceId) {
+      if (generatedAtMs < prev.generatedAtMs) return false;
+      if (generatedAtMs === prev.generatedAtMs && revision < prev.revision) return false;
+    }
+    if (prev.instanceId && instanceId && prev.instanceId !== instanceId) retired.add(prev.instanceId);
+  }
+  store.remotePositions.set(serverId, { source, instanceId, revision, generatedAtMs, retired });
+  return true;
+}
+
 export function receiveHostSnapshot(
   snapshot: HostInboxSnapshot,
   source: Exclude<HostSyncSource, "cache">,
   nowMs?: number,
-): void {
+): boolean {
   const store = getStore();
+  if (source !== "fallback" && !advancePosition(store, snapshot, source)) return false;
   const ts = nowMs ?? store.now();
   if (source === "subscription") {
     store.subscriptionUnsupported.delete(snapshot.serverId);
@@ -861,6 +899,7 @@ export function receiveHostSnapshot(
   emit(store, true, targetChanged);
   scheduleLocalCachePersistence(store, targetChanged);
   scheduleGraceExpiryWakeup(store, ts);
+  return true;
 }
 
 function scheduleGraceExpiryWakeup(store: CrossHostStoreState, nowMs: number): void {
@@ -963,6 +1002,7 @@ export function markHostSyncFailed(
 export function clearHostSyncSlot(serverId: string): void {
   const store = getStore();
   const deleted = store.slots.delete(serverId);
+  store.remotePositions.delete(serverId);
   store.subscriptionActive.delete(serverId);
   store.connectingSinceMs.delete(serverId);
   store.connectingTimedOut.delete(serverId);

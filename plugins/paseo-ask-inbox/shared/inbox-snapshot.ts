@@ -135,6 +135,7 @@ export const hostInboxSnapshotSchema = z.object({
   serverId: z.string(),
   hostLabel: z.string(),
   generatedAtMs: z.number(),
+  instanceId: z.string().optional(),
   revision: z.number().int().nonnegative(),
   items: z.array(inboxItemSchema),
   workspaceActivityAtMs: z.record(z.string(), z.number().int().positive()).optional(),

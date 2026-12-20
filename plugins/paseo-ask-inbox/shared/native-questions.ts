@@ -7,6 +7,11 @@ import type {
   ProjectClassification,
 } from "./types";
 
+export function asyncQuestionTool(item: { name?: string; mcp?: { tool?: string | null } | null }) {
+  const name = (item.mcp?.tool || item.name || "").trim().toLowerCase().split(/__|[.:]/).at(-1);
+  return name === "request_user_input_async" || name === "ask_user_async" ? name : null;
+}
+
 export interface NativePermissionRequestLike {
   readonly id: string;
   readonly kind: string;

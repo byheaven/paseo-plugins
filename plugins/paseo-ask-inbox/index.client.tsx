@@ -33,6 +33,7 @@ import {
   chatAnnotationTimelineDataSchema,
 } from "./shared/chat-annotations";
 import { askInboxSettings, parseAskInboxConfig } from "./shared/settings";
+import { inboxNoticeParams } from "./shared/inbox-navigation";
 import { ASK_INBOX_SCREEN_ID } from "./shared/types";
 import { ASK_INBOX_SIDEBAR_VIEW_ID } from "./shared/workspace-sidebar-groups";
 
@@ -245,13 +246,9 @@ export default function contribute(client: PluginClientContext) {
     .catch(() => {});
 
   const removeNotificationOpen = client.onNotificationOpen(({ event, openScreen }) => {
-    const agentId = typeof event.data?.agentId === "string" ? event.data.agentId : undefined;
-    const cardId = typeof event.data?.cardId === "string" ? event.data.cardId : undefined;
     openScreen({
       screenId: ASK_INBOX_SCREEN_ID,
-      ...(agentId || cardId
-        ? { params: { ...(agentId ? { agentId } : {}), ...(cardId ? { cardId } : {}) } }
-        : {}),
+      params: inboxNoticeParams(event.data),
     });
   });
 

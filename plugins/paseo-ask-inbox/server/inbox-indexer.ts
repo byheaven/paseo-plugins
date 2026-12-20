@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
@@ -24,6 +25,7 @@ import {
   type HostInboxSnapshot,
 } from "../shared/inbox-snapshot";
 import {
+  asyncQuestionTool,
   buildNativeQuestionItem,
   extractPersistedCodexAsyncQuestions,
 } from "../shared/native-questions";
@@ -97,6 +99,8 @@ interface HostIdentity {
 }
 
 export interface InboxIndexerOptions {
+  readonly onPublished?: (snapshot: HostInboxSnapshot, paseo: ServerPaseo) => void;
+  readonly waitForReply?: (agent: ListedAgent, requestId: string) => boolean;
   readonly paseoHome?: string;
   readonly cacheFilePath?: string;
   readonly loadSchedules?: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
@@ -343,7 +347,10 @@ export class InboxIndexer {
   private pendingBypassCache = false;
   private disposed = false;
 
-  constructor(options: InboxIndexerOptions = {}) {
+  private readonly instanceId = randomUUID();
+  private backgroundActivity: Promise<void> | null = null;
+
+  constructor(private readonly options: InboxIndexerOptions = {}) {
     this.paseoHome = options.paseoHome ?? resolvePaseoHome();
     this.cacheFilePath = options.cacheFilePath ??
       join(this.paseoHome, "plugin-data", "paseo-ask-inbox", "index-cache.json");
@@ -706,6 +713,7 @@ export class InboxIndexer {
 
     const items: InboxItem[] = [];
     const workspaceAgents: ListedAgent[] = [];
+    const competingQuestions: NativeQuestionInboxItem[][] = [];
     const botChats: Array<{ bot: BotIdentity; target: PrimaryReturnTarget }> = [];
     const textCandidates: Array<{
       agent: ListedAgent;
@@ -821,8 +829,9 @@ export class InboxIndexer {
       const pendingQuestions = (agent.pendingPermissions ?? []).filter(
         (req) => req.kind === "question",
       );
-      let nativeCount = 0;
+      const nativeItems: NativeQuestionInboxItem[] = [];
       for (const req of pendingQuestions) {
+        if (this.options.waitForReply?.(agent, req.id)) continue;
         const nativeItem = buildNativeQuestionItem({
           serverId: identity.serverId,
           hostLabel: identity.hostLabel,
@@ -838,12 +847,11 @@ export class InboxIndexer {
           request: req,
         });
         if (nativeItem) {
-          items.push(nativeItem);
-          nativeCount += 1;
+          nativeItems.push(nativeItem);
         }
       }
 
-      if (nativeCount === 0 && agent.status === "closed") {
+      if (!nativeItems.length && agent.status === "closed") {
         const persisted = extractPersistedCodexAsyncQuestions({
           serverId: identity.serverId,
           hostLabel: identity.hostLabel,
@@ -858,10 +866,11 @@ export class InboxIndexer {
           askedAt: agentActivityMs(agent) || nowMs,
           persistence: (agent as ListedAgent & { persistence?: unknown }).persistence,
         });
-        for (const nativeItem of persisted) {
-          items.push(nativeItem);
-          nativeCount += 1;
-        }
+        nativeItems.push(...persisted);
+      }
+      items.push(...nativeItems);
+      if (nativeItems.length && nativeItems.length + approvalCount > 1) {
+        competingQuestions.push(nativeItems);
       }
 
       const activityAt = agentActivityMs(agent);
@@ -895,7 +904,6 @@ export class InboxIndexer {
         items.push(structuredItem);
       }
 
-      if (nativeCount > 0 || approvalCount > 0) continue;
       if (agent.status === "running" || agent.status === "initializing") continue;
       if (activityAt > 0 && nowMs - activityAt > ACTIVE_WINDOW_MS) continue;
 
@@ -940,6 +948,7 @@ export class InboxIndexer {
         continue;
       }
 
+      if (nativeItems.length || approvalCount > 0) continue;
       textCandidates.push({
         agent,
         agentTitle,
@@ -954,6 +963,24 @@ export class InboxIndexer {
       });
     }
 
+    // A conversation with competing requests opens an individual form instead of AgentChat.
+    await runWithConcurrency(competingQuestions, TIMELINE_CONCURRENCY, async (questions) => {
+      const asyncQuestions = questions.filter(q => asyncQuestionTool({ name: q.requestName }) === "request_user_input_async");
+      if (!asyncQuestions.length) return;
+      const page = await paseo.agents.ref(questions[0]!.agentId).timeline.refetch({
+        direction: "tail", projection: "projected", limit: BACKFILL_LIMIT,
+      }).catch(() => null);
+      if (!page || page.error || page.gap || page.staleCursor) return;
+      for (const question of asyncQuestions) {
+        const tool = page.entries.find(entry => entry.item.type === "tool_call" &&
+          asyncQuestionTool(entry.item) === "request_user_input_async" &&
+          `permission-${entry.item.callId}` === question.requestId);
+        if (!tool?.turnId) continue;
+        const reply = page.entries.findLast(entry =>
+          entry.turnId === tool.turnId && entry.seqStart > tool.seqEnd && entry.item.type === "assistant_message");
+        if (reply?.item.type === "assistant_message") question.precedingContext = reply.item.text;
+      }
+    });
     const replySourceFor = createReplySourceResolver(paseo, identity.serverId, agentEntries);
     const failedScans = new Set<string>();
     const textResults = await runWithConcurrency(
@@ -1068,7 +1095,21 @@ export class InboxIndexer {
       }
     }
 
-    await this.backfillActivity(paseo, workspaceAgents, failedScans, nowMs);
+    // Workspace sorting must not block delivery on an unrelated historical timeline.
+    if (!this.backgroundActivity) {
+      const backfill = this.backfillActivity(paseo, workspaceAgents, failedScans, nowMs);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = await Promise.race([
+        backfill.then(() => true),
+        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 100); }),
+      ]).finally(() => clearTimeout(timer));
+      if (!done) {
+        this.backgroundActivity = backfill.finally(() => {
+          this.backgroundActivity = null;
+          this.scheduleRefresh(paseo, 100);
+        });
+      }
+    }
     const activity = new Map<string, number>();
     let latestPromptMs = 0;
     for (const agent of workspaceAgents) {
@@ -1110,6 +1151,7 @@ export class InboxIndexer {
       .sort();
 
     const draft: HostInboxSnapshot = {
+      instanceId: this.instanceId,
       serverId: identity.serverId,
       hostLabel: identity.hostLabel,
       generatedAtMs: nowMs,
@@ -1134,6 +1176,7 @@ export class InboxIndexer {
     } else {
       this.currentSnapshot = { ...this.currentSnapshot!, generatedAtMs: nowMs };
     }
+    if (!this.disposed && this.hostIdentity) this.options.onPublished?.(this.currentSnapshot, paseo);
     return this.currentSnapshot;
   }
 

@@ -3,7 +3,13 @@ import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { countHistoryTypes } from "../shared/history";
-import { resolveEntryParamViewMode } from "../shared/inbox-navigation";
+import {
+  findInboxItem,
+  noticePresentation,
+  resolveEntryParamViewMode,
+  resolveInboxNotice,
+  type InboxNotice,
+} from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import type {
@@ -36,11 +42,13 @@ import {
   markInboxItemAnswered,
   useCrossHostInbox,
   useInboxHistory,
+  type CrossHostInboxState,
 } from "./inbox-data";
 import { InboxItemPane } from "./inbox-item-pane";
 import { isHostLiveForChat } from "./inbox-pane-header";
 import { isAgentChatSupported } from "./live-chat-pane";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
+import { NotificationStatus, useNotificationFocus } from "./notification-focus";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { accentTextColor, formatShortWait, typeScale } from "./theme";
 import { useUnsentWork } from "./unsent-work";
@@ -108,15 +116,28 @@ function buildGroupedSections(items: readonly InboxItem[], mode: InboxGroupMode)
   });
 }
 
-export function AskInboxScreen({ theme, layout, navigation, params }: PluginScreenProps) {
+export function AskInboxScreen(props: PluginScreenProps) {
+  const inbox = useCrossHostInbox();
+  const notice = resolveInboxNotice(props.params, props.host.id);
+  // A tap replaces any pending selection and previous action callbacks before the first paint.
+  const key = notice ? JSON.stringify([notice, props.params.focusAt]) : "inbox";
+  return <InboxScreen key={key} {...props} inbox={inbox} initialNotice={notice} />;
+}
+
+function InboxScreen({
+  theme, layout, navigation, params: route, inbox, initialNotice,
+}: PluginScreenProps & { inbox: CrossHostInboxState; initialNotice: InboxNotice | null }) {
+  const params: PluginScreenProps["params"] = initialNotice ? {} : route;
+  const [notice, setNotice] = useState(initialNotice);
+  const focus = useNotificationFocus(notice, inbox);
   const colors = theme.colors;
   const accentText = accentTextColor(theme);
   const removedFingerprintsRef = useRef<Set<string>>(new Set());
   const type = typeScale(theme, layout.compact);
   const toast = useToast();
-  const inbox = useCrossHostInbox();
   const initialView = useMemo(() => getInboxViewState(), []);
   const [viewMode, setViewModeState] = useState<InboxViewMode>(() => {
+    if (notice) return "pending";
     const resolved = resolveEntryParamViewMode({
       viewParam: params.view,
       hasAgentTarget: Boolean(params.agentId || params.jumpAgentId),
@@ -127,14 +148,14 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   });
   const history = useInboxHistory(viewMode === "history");
   const [groupMode, setGroupModeState] = useState<InboxGroupMode>(() => initialView.groupMode);
-  const [typeFilter, setTypeFilterState] = useState<InboxTypeFilter>(() => initialView.typeFilter);
+  const [typeFilter, setTypeFilterState] = useState<InboxTypeFilter>(() => notice ? "all" : initialView.typeFilter);
   const [historyGroupMode, setHistoryGroupModeState] = useState<HistoryGroupMode>(
     () => initialView.historyGroupMode,
   );
   const [historyTypeFilter, setHistoryTypeFilterState] = useState<HistoryTypeFilter>(
     () => initialView.historyTypeFilter,
   );
-  const [selectedFingerprint, setSelectedFingerprintState] = useState<string | null>(
+  const [storedFingerprint, setSelectedFingerprintState] = useState<string | null>(
     () => initialView.selectedFingerprint ?? inbox.items[0]?.fingerprint ?? null,
   );
   const [pendingFocusTarget, setPendingFocusTarget] = useState<{
@@ -144,6 +165,10 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   } | null>(null);
   const [processingItem, setProcessingItem] = useState<InboxItem | null>(null);
   const [heldItem, setHeldItem] = useState<InboxItem | null>(null);
+  const departedNotice = focus?.state === "missing" ? heldItem : null;
+  const selectedFingerprint = notice
+    ? focus?.item?.fingerprint ?? processingItem?.fingerprint ?? departedNotice?.fingerprint ?? null
+    : storedFingerprint;
   const [returnState, setReturnState] = useState<"idle" | "pending" | "opening">("idle");
   const [skippedOrder, setSkippedOrder] = useState<string[]>([]);
   const [mobileListOpen, setMobileListOpen] = useState(false);
@@ -156,6 +181,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   selectedFingerprintRef.current = selectedFingerprint;
 
   const setViewMode = (next: InboxViewMode) => {
+    if (next !== viewMode) setNotice(null);
     if (next !== "pending") setHeldItem(null);
     setViewModeState(next);
     setInboxViewState({ viewMode: next });
@@ -165,6 +191,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     setInboxViewState({ groupMode: next });
   };
   const setTypeFilter = (next: InboxTypeFilter) => {
+    if (next !== typeFilter) setNotice(null);
     setHeldItem((current) => (current && matchesTypeFilter(current, next) ? current : null));
     setTypeFilterState(next);
     setInboxViewState({ typeFilter: next });
@@ -178,6 +205,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     setInboxViewState({ historyTypeFilter: next });
   };
   const setSelectedFingerprint = (next: string | null) => {
+    setNotice(null);
     setHeldItem((current) => (current && current.fingerprint === next ? current : null));
     setSelectedFingerprintState(next);
     setInboxViewState({ selectedFingerprint: next });
@@ -338,6 +366,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   }, [viewMode, typeFilter, filteredItems.length, inbox.items.length]);
 
   useEffect(() => {
+    if (notice) return;
     const targetFingerprint = typeof params.fingerprint === "string" ? params.fingerprint : null;
     const targetServerId = typeof params.serverId === "string" ? params.serverId : null;
     const targetAgentId = typeof params.agentId === "string" ? params.agentId : null;
@@ -349,25 +378,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     } else {
       const paramKey = `${targetFingerprint ?? ""}:${targetServerId ?? ""}:${targetAgentId ?? ""}:${targetCardId ?? ""}:${focusAt}`;
       if (consumedParamAgentRef.current !== paramKey) {
-        const match =
-          (targetFingerprint
-            ? inbox.items.find((item) => item.fingerprint === targetFingerprint)
-            : undefined) ??
-          (targetCardId
-            ? inbox.items.find(
-                (item) =>
-                  item.kind === "structured-question" &&
-                  item.cardId === targetCardId &&
-                  (!targetAgentId || item.agentId === targetAgentId) &&
-                  (!targetServerId || item.serverId === targetServerId),
-              )
-            : undefined) ??
-          (targetAgentId && targetServerId
-            ? inbox.items.find(
-                (item) => item.agentId === targetAgentId && item.serverId === targetServerId,
-              )
-            : undefined) ??
-          (targetAgentId ? inbox.items.find((item) => item.agentId === targetAgentId) : undefined);
+        const match = findInboxItem(inbox.items, params);
         if (match) {
           consumedParamAgentRef.current = paramKey;
           setViewMode("pending");
@@ -385,19 +396,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     }
 
     if (pendingFocusTarget) {
-      const pendingMatch = pendingFocusTarget.cardId
-        ? inbox.items.find(
-            (item) =>
-              item.kind === "structured-question" &&
-              item.cardId === pendingFocusTarget.cardId &&
-              item.agentId === pendingFocusTarget.agentId &&
-              (!pendingFocusTarget.serverId || item.serverId === pendingFocusTarget.serverId),
-          )
-        : inbox.items.find(
-            (item) =>
-              item.agentId === pendingFocusTarget.agentId &&
-              (!pendingFocusTarget.serverId || item.serverId === pendingFocusTarget.serverId),
-          );
+      const pendingMatch = findInboxItem(inbox.items, pendingFocusTarget);
       if (pendingMatch) {
         setSelectedFingerprint(pendingMatch.fingerprint);
         setPendingFocusTarget(null);
@@ -417,6 +416,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     }
     setSelectedFingerprint(orderedItems[0]!.fingerprint);
   }, [
+    notice,
     params.fingerprint,
     params.serverId,
     params.agentId,
@@ -431,13 +431,14 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   ]);
 
   const activeItem = useMemo<InboxItem | null>(() => {
+    if (focus) return focus.item ?? processingItem ?? departedNotice;
     if (orderedItems.length === 0) return null;
     if (selectedFingerprint) {
       const found = orderedItems.find((item) => item.fingerprint === selectedFingerprint);
       if (found) return found;
     }
     return orderedItems[0] ?? null;
-  }, [orderedItems, selectedFingerprint]);
+  }, [focus, processingItem, departedNotice, orderedItems, selectedFingerprint]);
 
   useEffect(() => {
     if (!activeItem) return;
@@ -458,7 +459,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     : -1;
 
   const inboxScope = useOptionalActionScope("inbox", {
-    active: viewMode === "pending" && !fileTarget,
+    active: viewMode === "pending" && !fileTarget && !focus?.state,
   });
 
   useOptionalActionHandler(
@@ -563,6 +564,10 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     item: InboxItem,
     options: { refetchInbox: boolean; allowAutoReturn: boolean },
   ) => {
+    if (notice && !options.allowAutoReturn) {
+      setHeldItem(null);
+      return;
+    }
     if (removedFingerprintsRef.current.has(item.fingerprint)) {
       return;
     }
@@ -668,6 +673,7 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   };
 
   const handleItemSuperseded = (successor: InboxItem) => {
+    if (notice) return;
     if (typeFilter !== "all" && !matchesTypeFilter(successor, typeFilter)) {
       setTypeFilter("all");
     }
@@ -972,11 +978,29 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
     ...(reportCount > 0 ? [{ id: "reports" as const, label: "汇报", count: reportCount }] : []),
   ];
 
+  const noticeStatus = notice && focus?.state && !processingItem ? (
+    <NotificationStatus
+      theme={theme}
+      layout={layout}
+      state={focus.state}
+      onRetry={focus.retry}
+      onExit={() => {
+        setSelectedFingerprint(null);
+        setViewMode("pending");
+      }}
+      onOpen={navigation?.openAgent && notice.serverId && notice.agentId
+        ? () => openAgentById(notice.serverId, notice.agentId)
+        : undefined}
+    />
+  ) : null;
+
   const renderItemPane = (item: InboxItem, isCompactPane: boolean) => (
     <InboxItemPane
       item={item}
+      notification={notice ? noticePresentation(item, inbox.items) : undefined}
+      noticeStatus={noticeStatus}
       departed={holdingDepartedItem && heldItem?.fingerprint === item.fingerprint}
-      successor={holdingDepartedItem && heldItem?.fingerprint === item.fingerprint ? heldSuccessor : null}
+      successor={!notice && holdingDepartedItem && heldItem?.fingerprint === item.fingerprint ? heldSuccessor : null}
       hostState={inbox.hostStates.get(item.serverId)}
       theme={theme}
       compact={isCompactPane}
@@ -1013,6 +1037,15 @@ export function AskInboxScreen({ theme, layout, navigation, params }: PluginScre
   const isJumpingToAgent = Boolean(
     typeof params.jumpAgentId === "string" && params.jumpAgentId && navigation?.openAgent,
   );
+
+  if (noticeStatus && !departedNotice) {
+    return (
+      <>
+        <NativeDeviceDraftBridge />
+        {noticeStatus}
+      </>
+    );
+  }
 
   if (isJumpingToAgent) {
     return <View style={{ flex: 1, backgroundColor: colors.surface0 }} />;

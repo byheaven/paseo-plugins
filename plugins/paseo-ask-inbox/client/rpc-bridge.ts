@@ -25,6 +25,8 @@ import {
 import { registerAnnotationTransport, type AnnotationTransport } from "./chat-annotation-store";
 import {
   attachWebInboxCacheLifecycle,
+  getHostInboxSlot,
+  getHostSnapshotPosition,
   getKnownHostSummary,
   markHostSubscriptionActive,
   markHostSubscriptionUnsupported,
@@ -67,6 +69,8 @@ export interface ClientScheduleMeta {
 }
 
 interface HostRpcBundle {
+  registration: number;
+  inboxEpoch: number;
   readFile: ReadFileInvoker;
   listSchedules: ListSchedulesInvoker;
   actOnCard: CardActionInvoker;
@@ -92,6 +96,7 @@ interface HostRpcBundle {
 }
 
 interface SharedRpcBridgeState {
+  nextRegistration?: number;
   hosts: Map<string, HostRpcBundle>;
   connect: Set<() => Promise<void>>;
   scheduleCache: Map<string, { expiresAt: number; map: Map<string, ClientScheduleMeta> }>;
@@ -292,6 +297,7 @@ function openResilientSubscription<T>(params: {
 
   const handleFailure = (gen: number, error: unknown) => {
     if (gen !== generation || params.isDisposed()) return;
+    generation += 1;
     if (activeSub) {
       const stale = activeSub;
       activeSub = null;
@@ -326,7 +332,8 @@ function openResilientSubscription<T>(params: {
         handleFailure(gen, error);
       },
     );
-    activeSub = sub;
+    if (gen === generation) activeSub = sub;
+    else void sub.release().catch(() => {});
     void sub.ready.catch((error) => {
       handleFailure(gen, error);
     });
@@ -363,7 +370,6 @@ export function connectInboxHostRpc(
   let hostId: string | null = null;
   let disposed = false;
   let receivedInitialPush = false;
-  let inboxStreamClosed = false;
   let inboxStreamUnsupported = false;
   let restoredOnce = false;
   let releaseDraftTransport: (() => void) | null = null;
@@ -375,7 +381,10 @@ export function connectInboxHostRpc(
   let inboxResilient: ReturnType<typeof openResilientSubscription<HostInboxSnapshot>> | null = null;
   let draftsResilient: ReturnType<typeof openResilientSubscription<unknown>> | null = null;
 
+  state.nextRegistration = (state.nextRegistration ?? 0) + 1;
   const bundle: HostRpcBundle = {
+    registration: state.nextRegistration,
+    inboxEpoch: 0,
     readFile: (input) => client.rpc(readLinkedFileRpc, input),
     listSchedules: () => client.rpc(listSchedulesMetaRpc, {}),
     actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
@@ -434,50 +443,45 @@ export function connectInboxHostRpc(
     apply: (agentId, ops) => client.rpc(applyAnnotationOpsRpc, { agentId, ...ops }),
   };
 
-  const registerHost = (resolvedId: string) => {
-    if (disposed || !resolvedId) return;
-    if (hostId !== resolvedId) {
-      hostId = resolvedId;
-      state.hosts.set(resolvedId, bundle);
-      state.scheduleCache.delete(resolvedId);
-      releaseDraftTransport?.();
-      releaseDraftTransport = registerHostDraftTransport(resolvedId, {
-        upsertDraft: (input) => client.rpc(upsertDraftRpc, input),
-        deleteDraft: (input) => client.rpc(deleteDraftRpc, input),
-      });
-      releaseAnnotationTransport?.();
-      releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
-      if (inboxStreamUnsupported) {
-        markHostSubscriptionUnsupported(resolvedId);
-      } else if (inboxStreamClosed) {
-        markHostSubscriptionActive(resolvedId, false);
-      }
-      notifyHostWaiters(resolvedId, bundle);
-    }
+  const registerHost = (resolvedId: string): boolean => {
+    if (disposed || !resolvedId) return false;
+    const current = state.hosts.get(resolvedId);
+    if (hostId) return hostId === resolvedId && current === bundle;
+    if (current && current.registration > bundle.registration) return false;
+    hostId = resolvedId;
+    state.hosts.set(resolvedId, bundle);
+    state.scheduleCache.delete(resolvedId);
+    releaseDraftTransport = registerHostDraftTransport(resolvedId, {
+      upsertDraft: (input) => client.rpc(upsertDraftRpc, input),
+      deleteDraft: (input) => client.rpc(deleteDraftRpc, input),
+    });
+    releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
+    if (inboxStreamUnsupported) markHostSubscriptionUnsupported(resolvedId);
+    else markHostSubscriptionActive(resolvedId, false);
+    notifyHostWaiters(resolvedId, bundle);
+    return true;
   };
 
   inboxResilient = openResilientSubscription<HostInboxSnapshot>({
     start: (onEvent, onClosed) => client.subscribe(inboxEventsSub, {}, onEvent, { onClosed }),
     onEvent: (snapshot) => {
+      if (!registerHost(snapshot.serverId)) return;
+      if (!receiveHostSnapshot(snapshot, "subscription")) return;
       receivedInitialPush = true;
-      inboxStreamClosed = false;
-      registerHost(snapshot.serverId);
-      receiveHostSnapshot(snapshot, "subscription");
       reconcileLocalDraftsWithActiveItems(
         snapshot.serverId,
         new Set(snapshot.items.map((item) => item.fingerprint)),
       );
     },
     onDisconnected: () => {
-      inboxStreamClosed = true;
-      if (hostId) {
+      bundle.inboxEpoch += 1;
+      if (hostId && state.hosts.get(hostId) === bundle) {
         markHostSubscriptionActive(hostId, false);
       }
     },
     onUnsupported: () => {
-      inboxStreamClosed = true;
       inboxStreamUnsupported = true;
-      if (hostId) {
+      if (hostId && state.hosts.get(hostId) === bundle) {
         markHostSubscriptionUnsupported(hostId);
       }
     },
@@ -488,7 +492,7 @@ export function connectInboxHostRpc(
     start: (onEvent, onClosed) => client.subscribe(draftEventsSub, {}, onEvent, { onClosed }),
     onEvent: (snapshot) => {
       const typed = snapshot as Parameters<typeof mergeRemoteDraftsSnapshot>[0];
-      registerHost(typed.serverId);
+      if (!registerHost(typed.serverId)) return;
       mergeRemoteDraftsSnapshot(typed);
     },
     onDisconnected: () => {},
@@ -507,10 +511,8 @@ export function connectInboxHostRpc(
       const attempt = client.paseo.hosts
         .list()
         .then(({ self }) => {
-          if (disposed || !self?.serverId) return;
-          registerHost(self.serverId);
-          if (!receivedInitialPush && !inboxStreamClosed && !inboxStreamUnsupported) {
-            markHostSubscriptionActive(self.serverId, true);
+          if (!self?.serverId || !registerHost(self.serverId)) return;
+          if (!receivedInitialPush && !inboxStreamUnsupported && !getHostInboxSlot(self.serverId)) {
             markHostSyncing(self.serverId, "subscription");
           }
           if (!restoredOnce) {
@@ -556,11 +558,9 @@ export function connectInboxHostRpc(
     releaseWebDraftLifecycle();
     releaseWebInboxCacheLifecycle();
     state.connect.delete(connect);
-    if (hostId) {
+    if (hostId && state.hosts.get(hostId) === bundle) {
+      state.hosts.delete(hostId);
       markHostSubscriptionActive(hostId, false);
-      if (state.hosts.get(hostId) === bundle) {
-        state.hosts.delete(hostId);
-      }
     }
   };
 }
@@ -614,15 +614,30 @@ export async function refreshHostInboxOnServer(
     throw new Error("HOST_SNAPSHOT_TIMEOUT");
   }
 
+  const { bundle } = waited;
+  const { inboxEpoch } = bundle;
+  const start = getHostSnapshotPosition(serverId);
+  const replaced = () =>
+    getSharedState().hosts.get(serverId) !== bundle || bundle.inboxEpoch !== inboxEpoch;
+  if (replaced()) return null;
   try {
-    const snapshot = await withBoundedTimeout(
+    const snapshot: HostInboxSnapshot = await withBoundedTimeout(
       waited.bundle.fetchInboxSnapshot(force),
       remainingMs,
       "HOST_SNAPSHOT_TIMEOUT",
     );
-    receiveHostSnapshot(snapshot, "subscription");
+    if (replaced() || snapshot.serverId !== serverId) return null;
+    const latest = getHostSnapshotPosition(serverId);
+    // The first event of a new process can win before we ever learn the previous process ID.
+    if (
+      (latest !== start && latest?.instanceId !== snapshot.instanceId) ||
+      !receiveHostSnapshot(snapshot, "rpc")
+    ) {
+      return latest !== start ? getHostInboxSlot(serverId)?.snapshot ?? null : null;
+    }
     return snapshot;
   } catch (error) {
+    if (replaced() || start !== getHostSnapshotPosition(serverId)) return null;
     if (isUnsupportedSubscriptionError(error)) {
       markHostSubscriptionUnsupported(serverId);
       return null;
@@ -633,7 +648,7 @@ export async function refreshHostInboxOnServer(
     markHostSyncFailed(
       serverId,
       error instanceof Error ? error.message : "refresh failed",
-      "subscription",
+      "rpc",
     );
     return null;
   }
