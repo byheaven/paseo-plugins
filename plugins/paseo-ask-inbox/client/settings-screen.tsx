@@ -364,7 +364,7 @@ function ReadyAskInboxSettings({
             hint={
               settings.values.projectOverview.projects.length > 0
                 ? `已配置 ${settings.values.projectOverview.projects.length} 个项目 · writeMode: ${settings.values.projectOverview.writeMode}`
-                : "配置 overviewPath、capturePath、各项目 vision（direct / bot-pr）与可选只读 GitHub 投影"
+                : "配置 overviewPath、每日速记模板（captureDailyTemplate）或 capturePath、各项目 vision 与可选只读 GitHub 投影"
             }
             actionLabel={showOverviewConfig ? "收起" : "展开"}
             onPress={() => setShowOverviewConfig((prev) => !prev)}
@@ -372,7 +372,7 @@ function ReadyAskInboxSettings({
           {showOverviewConfig ? (
             <SettingsRow
               label="projectOverview 配置"
-              hint="字段：writeMode (primary|replica|readonly), overviewPath, capturePath, captureBotMatch, projects[]"
+              hint="字段：writeMode (primary|replica|readonly), overviewPath, captureDailyTemplate (如 ~/notes/daily/{YYYY-MM-DD}.md), captureTimeZone, captureSectionHeading, captureDispatchMode (immediate|scheduled), captureReservedTokens, capturePath, captureBotMatch, projects[]"
             >
               <View style={{ width: "100%", marginTop: 8 }}>
                 <TextInput

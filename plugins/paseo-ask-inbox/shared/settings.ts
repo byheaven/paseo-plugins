@@ -3,6 +3,21 @@ import { z } from "zod";
 
 export const GITHUB_REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 export const OVERVIEW_PROJECT_KEY_PATTERN = /^[A-Za-z0-9._-]+$/;
+const DAILY_TEMPLATE_PLACEHOLDER = "{YYYY-MM-DD}";
+const MARKDOWN_EXT_PATTERN = /\.(?:md|markdown)$/i;
+const ATX_HEADING_PATTERN = /^#{1,6}[ \t]+\S/;
+
+export const captureDispatchModeSchema = z.enum(["immediate", "scheduled"]);
+export type CaptureDispatchMode = z.output<typeof captureDispatchModeSchema>;
+
+function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const projectGroupRuleSchema = z.object({
   key: z.string().trim().min(1).max(64),
@@ -93,6 +108,11 @@ export const projectOverviewConfigSchema = z
     writeMode: z.enum(["primary", "replica", "readonly"]).default("readonly"),
     overviewPath: z.string().trim().max(512).default(""),
     capturePath: z.string().trim().max(512).default(""),
+    captureDailyTemplate: z.string().trim().max(512).default(""),
+    captureTimeZone: z.string().trim().min(1).max(64).optional(),
+    captureSectionHeading: z.string().trim().min(1).max(128).optional(),
+    captureDispatchMode: captureDispatchModeSchema.default("immediate"),
+    captureReservedTokens: z.array(z.string().trim().min(1).max(64)).max(16).default([]),
     captureBotMatch: z.string().trim().min(1).max(64).optional(),
     captureBotServerId: z.string().trim().min(1).max(128).optional(),
     captureMatchPrimaryBot: z.boolean().default(true),
@@ -111,6 +131,42 @@ export const projectOverviewConfigSchema = z
         });
       }
       seen.add(normalized);
+    }
+    if (val.captureDailyTemplate) {
+      const tpl = val.captureDailyTemplate;
+      const hasValidRoot = tpl.startsWith("/") || tpl.startsWith("~/") || tpl.startsWith("~\\");
+      const hasTraversal = /(?:^|[\\/])\.\.(?:$|[\\/])/.test(tpl) || tpl.includes("\0");
+      const expandedSample = tpl.replaceAll(DAILY_TEMPLATE_PLACEHOLDER, "2026-01-01");
+      if (
+        !tpl.includes(DAILY_TEMPLATE_PLACEHOLDER) ||
+        !hasValidRoot ||
+        hasTraversal ||
+        !MARKDOWN_EXT_PATTERN.test(expandedSample)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["captureDailyTemplate"],
+          message:
+            "captureDailyTemplate must be an absolute or ~/ Markdown path containing {YYYY-MM-DD} without '..'",
+        });
+      }
+    }
+    if (val.captureTimeZone && !isValidTimeZone(val.captureTimeZone)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["captureTimeZone"],
+        message: `Invalid IANA timeZone: ${val.captureTimeZone}`,
+      });
+    }
+    if (
+      val.captureSectionHeading &&
+      (/[\r\n]/.test(val.captureSectionHeading) || !ATX_HEADING_PATTERN.test(val.captureSectionHeading))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["captureSectionHeading"],
+        message: "captureSectionHeading must be a single-line ATX Markdown heading (e.g. '## Quick Capture')",
+      });
     }
   });
 

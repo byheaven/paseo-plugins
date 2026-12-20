@@ -22,6 +22,7 @@ function makeSnap(
     hostLabel: serverId,
     enabled: true,
     writeMode,
+    captureDispatchMode: "immediate",
     revision: `rev-${fetchedAtMs}`,
     fetchedAtMs,
     projects: [
@@ -82,6 +83,14 @@ test("B2: overview store prefers online primary and degrades replica strictly to
   assert.equal(sConflict.multiPrimaryConflict, true);
   assert.equal(sConflict.canWrite, false);
   assert.equal(sConflict.primaryHostId, null);
+
+  // Propagates captureDispatchMode from active snapshot
+  resetOverviewStoreForTests();
+  receiveHostOverviewSnapshot(
+    { ...makeSnap("srv-sched", "primary", 6000, "Scheduled Copy"), captureDispatchMode: "scheduled" },
+    4,
+  );
+  assert.equal(computeCrossHostOverviewState().captureDispatchMode, "scheduled");
 });
 
 test("a mounted v2 host stays readable and participates in primary selection during a rolling upgrade", () => {

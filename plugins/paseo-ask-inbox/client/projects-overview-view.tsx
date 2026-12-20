@@ -2,11 +2,13 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type {
-  OverviewExecutionItem,
-  OverviewGoal,
-  OverviewProject,
-  QuickCaptureItem,
+import {
+  formatOverviewGoalItemCount,
+  formatQuickCaptureReceipt,
+  type OverviewExecutionItem,
+  type OverviewGoal,
+  type OverviewProject,
+  type QuickCaptureItem,
 } from "../shared/project-overview";
 import { useCrossHostOverview } from "./overview-store";
 import {
@@ -34,18 +36,6 @@ function statusTagLabel(item: OverviewExecutionItem): string {
 
 function makeClientRequestId(): string {
   return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function formatCaptureReceipt(capture: QuickCaptureItem): string {
-  const preview = capture.text.replace(/\s+/g, " ").trim().slice(0, 32);
-  if (capture.status === "triaged") {
-    const dest = [capture.filedProjectLabel, capture.filedGoalTitle].filter(Boolean).join(" · ");
-    return `已归入${dest ? ` ${dest}` : ""}：「${preview}」`;
-  }
-  if (capture.status === "failed") {
-    return `归类失败：「${preview}」`;
-  }
-  return `已记下，交由 Agent 自动归类：「${preview}」`;
 }
 
 export function ProjectsOverviewView({
@@ -81,17 +71,22 @@ export function ProjectsOverviewView({
   const [captureText, setCaptureText] = useState("");
   const [captureSubmitting, setCaptureSubmitting] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [localReceipt, setLocalReceipt] = useState<QuickCaptureItem | null>(null);
+  const [localReceipt, setLocalReceipt] = useState<{
+    readonly item: QuickCaptureItem;
+    readonly createdAtMs: number;
+  } | null>(null);
   const [recoveryTick, setRecoveryTick] = useState(0);
   const pendingCaptureReqIdRef = useRef<string | null>(null);
   const lastRecoveredAttemptRef = useRef<{ key: string; atMs: number } | null>(null);
 
   const readHostId = overview.primaryHostId ?? overview.activeHostId;
   const writeHostId = overview.primaryHostId;
+  const captureDispatchMode = overview.captureDispatchMode;
 
-  // Trigger capture recovery only after all connected hosts report roles and a unique online primary is confirmed.
+  // Trigger capture recovery only after all connected hosts report roles and a unique online primary is confirmed (never in scheduled mode).
   useEffect(() => {
     if (
+      overview.captureDispatchMode === "scheduled" ||
       !overview.recoveryReady ||
       overview.multiPrimaryConflict ||
       !overview.primaryHostId ||
@@ -155,6 +150,7 @@ export function ProjectsOverviewView({
       if (fallbackTimer) clearTimeout(fallbackTimer);
     };
   }, [
+    overview.captureDispatchMode,
     overview.recoveryReady,
     overview.multiPrimaryConflict,
     overview.primaryHostId,
@@ -174,7 +170,14 @@ export function ProjectsOverviewView({
     return count;
   }, [overview.projects]);
 
-  const latestCapture = localReceipt ?? overview.recentCaptures[0] ?? null;
+  const latestCapture = useMemo(() => {
+    if (localReceipt) {
+      const liveMatch = overview.recentCaptures.find((c) => c.id === localReceipt.item.id);
+      if (liveMatch) return liveMatch;
+      if (overview.fetchedAtMs <= localReceipt.createdAtMs) return localReceipt.item;
+    }
+    return overview.recentCaptures[0] ?? null;
+  }, [localReceipt, overview.recentCaptures, overview.fetchedAtMs]);
 
   if (visionProjectKey && readHostId) {
     return (
@@ -212,7 +215,7 @@ export function ProjectsOverviewView({
       }
       pendingCaptureReqIdRef.current = null;
       setCaptureText("");
-      if (res.item) setLocalReceipt(res.item);
+      if (res.item) setLocalReceipt({ item: res.item, createdAtMs: Date.now() });
     } catch (err) {
       toast.show(err instanceof Error ? err.message : "速记保存失败", { variant: "error" });
     } finally {
@@ -226,7 +229,7 @@ export function ProjectsOverviewView({
     try {
       const res = await undoOverviewCaptureOnHost(writeHostId, captureId);
       if (res.ok && res.removed) {
-        setLocalReceipt((prev) => (prev?.id === captureId ? null : prev));
+        setLocalReceipt((prev) => (prev?.item.id === captureId ? null : prev));
         toast.show("已撤销该条速记", { variant: "success" });
       } else if (res.ok) {
         toast.show("未找到可撤销的速记记录", { variant: "error" });
@@ -528,9 +531,9 @@ export function ProjectsOverviewView({
                   交办
                 </Text>
               </Pressable>
-            ) : (
+            ) : item.kind !== "decision" ? (
               <Text style={{ color: colors.foregroundMuted, fontSize: type.badge }}>待拍板</Text>
-            )}
+            ) : null}
             {item.origin === "agent" && item.kind === "proposal" && goalId ? (
               <Pressable
                 accessibilityRole="button"
@@ -552,6 +555,7 @@ export function ProjectsOverviewView({
     const isEditing = editingGoal?.projectKey === project.key && editingGoal.goalId === goal.id;
     const idxLabel = String(index + 1).padStart(2, "0");
     const activeGoalItems = goal.items.filter((it) => it.status !== "dropped");
+    const itemCountLabel = formatOverviewGoalItemCount(goal.items);
     const expandedAll = showAllGoalItems[goalKey] === true;
     const visibleItems = expandedAll ? activeGoalItems : activeGoalItems.slice(0, 6);
 
@@ -615,6 +619,20 @@ export function ProjectsOverviewView({
                 落后
               </Text>
             </View>
+          ) : null}
+          {itemCountLabel ? (
+            <Text
+              testID={`overview-goal-count-${project.key}-${goal.id}`}
+              numberOfLines={1}
+              style={{
+                color: colors.foregroundMuted,
+                fontSize: type.badge,
+                fontVariant: ["tabular-nums"],
+                flexShrink: 0,
+              }}
+            >
+              {itemCountLabel}
+            </Text>
           ) : null}
           <Icon
             name={isExpanded ? "ChevronDown" : "ChevronRight"}
@@ -1160,7 +1178,9 @@ export function ProjectsOverviewView({
             overview.multiPrimaryConflict
               ? "检测到多个主写入主机在线 · 已切为只读"
               : overview.canWrite
-                ? "随手记一句闪念或速记，由 Agent 自动归入对应项目与目标"
+                ? captureDispatchMode === "scheduled"
+                  ? "随手记一句闪念，写入今日日记，每日定时统一处理"
+                  : "随手记一句闪念或速记，由 Agent 自动归入对应项目与目标"
                 : "主写入主机离线 · 当前为只读总览"
           }
           placeholderTextColor={colors.foregroundMuted}
@@ -1213,6 +1233,7 @@ export function ProjectsOverviewView({
           {latestCapture ? (
             <>
               <Text
+                testID="overview-quick-capture-receipt"
                 numberOfLines={1}
                 style={{
                   color: latestCapture.status === "failed" ? colors.statusWarning : colors.foregroundMuted,
@@ -1221,11 +1242,12 @@ export function ProjectsOverviewView({
                 }}
               >
                 {latestCapture.status === "failed" ? "! " : "✓ "}
-                {formatCaptureReceipt(latestCapture)}
+                {formatQuickCaptureReceipt(latestCapture, captureDispatchMode)}
               </Text>
               {(latestCapture.status === "pending" || latestCapture.status === "failed") && overview.canWrite ? (
                 <Pressable
                   accessibilityRole="button"
+                  testID="overview-quick-capture-undo"
                   disabled={busyKey === `undo:${latestCapture.id}`}
                   onPress={() => void handleUndoCapture(latestCapture.id)}
                 >
@@ -1326,14 +1348,21 @@ export function ProjectsOverviewView({
           {latestCapture ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Text
+                testID="overview-quick-capture-receipt-mobile"
                 numberOfLines={1}
-                style={{ color: colors.foregroundMuted, fontSize: type.badge, flex: 1 }}
+                style={{
+                  color: latestCapture.status === "failed" ? colors.statusWarning : colors.foregroundMuted,
+                  fontSize: type.badge,
+                  flex: 1,
+                }}
               >
-                ✓ {formatCaptureReceipt(latestCapture)}
+                {latestCapture.status === "failed" ? "! " : "✓ "}
+                {formatQuickCaptureReceipt(latestCapture, captureDispatchMode)}
               </Text>
               {(latestCapture.status === "pending" || latestCapture.status === "failed") && overview.canWrite ? (
                 <Pressable
                   accessibilityRole="button"
+                  testID="overview-quick-capture-undo-mobile"
                   onPress={() => void handleUndoCapture(latestCapture.id)}
                 >
                   <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
@@ -1371,7 +1400,9 @@ export function ProjectsOverviewView({
                 overview.multiPrimaryConflict
                   ? "多主冲突（只读）"
                   : overview.canWrite
-                    ? "记一句闪念，Agent 自动归类"
+                    ? captureDispatchMode === "scheduled"
+                      ? "记一句闪念，写入今日日记定时处理"
+                      : "记一句闪念，Agent 自动归类"
                     : "主写入主机离线（只读）"
               }
               placeholderTextColor={colors.foregroundMuted}

@@ -6,6 +6,7 @@ import {
   mkdir,
   open,
   readdir,
+  readFile,
   realpath,
   rename,
   rm,
@@ -13,7 +14,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   findMarkdownSection,
@@ -205,6 +206,89 @@ function slugForPath(realPath: string): string {
   return `${name}-${hash}`;
 }
 
+const LOCK_STALE_MS = 15_000;
+const LOCK_TIMEOUT_MS = 5_000;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+export async function withCrossProcessLock<T>(
+  lockKey: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const uidTag = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  const lockDir = join(tmpdir(), `paseo-ask-inbox-locks-${uidTag}`);
+  await mkdir(lockDir, { recursive: true, mode: 0o700 });
+  const lockPath = join(lockDir, `${slugForPath(lockKey)}.lock`);
+  const token = `${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let acquired = false;
+  let attempt = 0;
+
+  while (!acquired) {
+    try {
+      const fh = await open(
+        lockPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+        0o600,
+      );
+      try {
+        await fh.writeFile(JSON.stringify({ pid: process.pid, token, at: Date.now() }), "utf8");
+      } finally {
+        await fh.close();
+      }
+      acquired = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") throw err;
+
+      try {
+        const raw = await readFile(lockPath, "utf8");
+        const parsed = JSON.parse(raw) as { pid?: number; at?: number };
+        const ageMs = typeof parsed.at === "number" ? Date.now() - parsed.at : Number.POSITIVE_INFINITY;
+        const ownerDead = typeof parsed.pid === "number" && !isProcessAlive(parsed.pid);
+        if (ageMs > LOCK_STALE_MS || ownerDead) {
+          await unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch {
+        const st = await stat(lockPath).catch(() => null);
+        if (!st || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          await unlink(lockPath).catch(() => {});
+          continue;
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error("文件正被其他写入操作占用，请稍后重试");
+      }
+      attempt += 1;
+      const delayMs = Math.min(40, 4 * attempt) + Math.floor(Math.random() * 6);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+
+  try {
+    return await task();
+  } finally {
+    try {
+      const current = await readFile(lockPath, "utf8");
+      if (current.includes(token)) {
+        await unlink(lockPath).catch(() => {});
+      }
+    } catch {
+      // Already removed.
+    }
+  }
+}
+
 export class SerializedMarkdownWriter {
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly paseoHome?: string;
@@ -215,7 +299,10 @@ export class SerializedMarkdownWriter {
 
   private enqueue<T>(key: string, task: () => Promise<T>): Promise<T> {
     const prev = this.queues.get(key) ?? Promise.resolve();
-    const next = prev.then(task, task);
+    const next = prev.then(
+      () => withCrossProcessLock(key, task),
+      () => withCrossProcessLock(key, task),
+    );
     const tail = next.then(
       () => {
         if (this.queues.get(key) === tail) this.queues.delete(key);
@@ -256,21 +343,97 @@ export class SerializedMarkdownWriter {
     }
   }
 
-  private async atomicWrite(realPath: string, content: string, preserveMode?: number): Promise<void> {
+  private async atomicCreateExclusive(
+    realPath: string,
+    content: string,
+    preserveMode?: number,
+    guardBeforeCommit?: () => string | null,
+  ): Promise<
+    | { ok: true }
+    | { ok: false; kind: "conflict"; currentContent: string; currentFullRevision: string }
+    | { ok: false; kind: "error"; error: string }
+  > {
     const byteLen = Buffer.byteLength(content, "utf8");
     if (byteLen > MAX_MARKDOWN_BYTES) {
-      throw new Error(`写入内容超过大小上限（${Math.round(MAX_MARKDOWN_BYTES / 1024)} KiB）`);
+      return {
+        ok: false,
+        kind: "error",
+        error: `写入内容超过大小上限（${Math.round(MAX_MARKDOWN_BYTES / 1024)} KiB）`,
+      };
     }
-    const dir = dirname(realPath);
-    const tmpName = `.${basename(realPath)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
-    const tmpPath = join(dir, tmpName);
+    const lateGuard = guardBeforeCommit?.();
+    if (lateGuard) return { ok: false, kind: "error", error: lateGuard };
+
     const mode = typeof preserveMode === "number" ? preserveMode & 0o777 : 0o644;
-    await writeFile(tmpPath, content, { encoding: "utf8", mode });
-    if (typeof preserveMode === "number") {
+    try {
+      await writeFile(realPath, content, { encoding: "utf8", flag: "wx", mode });
+      return { ok: true };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        const latest = await readNoFollowFile(realPath);
+        return {
+          ok: false,
+          kind: "conflict",
+          currentContent: latest.content,
+          currentFullRevision: sha256Text(latest.content),
+        };
+      }
+      throw err;
+    }
+  }
+
+  private async atomicReplaceChecked(params: {
+    readonly realPath: string;
+    readonly content: string;
+    readonly preserveMode?: number;
+    readonly expectedFullRevision: string;
+    readonly expectedDev?: number;
+    readonly expectedIno?: number;
+    readonly guardBeforeCommit?: () => string | null;
+  }): Promise<
+    | { ok: true }
+    | { ok: false; kind: "conflict"; currentContent: string; currentFullRevision: string }
+    | { ok: false; kind: "error"; error: string }
+  > {
+    const byteLen = Buffer.byteLength(params.content, "utf8");
+    if (byteLen > MAX_MARKDOWN_BYTES) {
+      return {
+        ok: false,
+        kind: "error",
+        error: `写入内容超过大小上限（${Math.round(MAX_MARKDOWN_BYTES / 1024)} KiB）`,
+      };
+    }
+    const dir = dirname(params.realPath);
+    const tmpName = `.${basename(params.realPath)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+    const tmpPath = join(dir, tmpName);
+    const mode = typeof params.preserveMode === "number" ? params.preserveMode & 0o777 : 0o644;
+    await writeFile(tmpPath, params.content, { encoding: "utf8", mode });
+    if (typeof params.preserveMode === "number") {
       await chmod(tmpPath, mode).catch(() => {});
     }
     try {
-      await rename(tmpPath, realPath);
+      // Re-verify target file identity and digest AFTER staging temp file, right before atomic rename.
+      const latest = await readNoFollowFile(params.realPath);
+      const latestRev = sha256Text(latest.content);
+      const identityChanged =
+        (params.expectedDev !== undefined && latest.dev !== params.expectedDev) ||
+        (params.expectedIno !== undefined && latest.ino !== params.expectedIno);
+      if (identityChanged || latestRev !== params.expectedFullRevision) {
+        await unlink(tmpPath).catch(() => {});
+        return {
+          ok: false,
+          kind: "conflict",
+          currentContent: latest.content,
+          currentFullRevision: latestRev,
+        };
+      }
+      const lateGuard = params.guardBeforeCommit?.();
+      if (lateGuard) {
+        await unlink(tmpPath).catch(() => {});
+        return { ok: false, kind: "error", error: lateGuard };
+      }
+      await rename(tmpPath, params.realPath);
+      return { ok: true };
     } catch (err) {
       await unlink(tmpPath).catch(() => {});
       throw err;
@@ -369,23 +532,33 @@ export class SerializedMarkdownWriter {
         ? await this.saveBackup(checked.realPath, checked.content)
         : null;
 
-      if (checked.exists) {
-        const latest = await readNoFollowFile(checked.realPath);
-        const latestRev = sha256Text(latest.content);
-        if (latestRev !== params.expectedFullRevision) {
+      const writeOutcome = checked.exists
+        ? await this.atomicReplaceChecked({
+            realPath: checked.realPath,
+            content: params.nextContent,
+            preserveMode: checked.mode,
+            expectedFullRevision: params.expectedFullRevision,
+            expectedDev: checked.dev,
+            expectedIno: checked.ino,
+            guardBeforeCommit: params.guardBeforeCommit,
+          })
+        : await this.atomicCreateExclusive(
+            checked.realPath,
+            params.nextContent,
+            checked.mode,
+            params.guardBeforeCommit,
+          );
+      if (!writeOutcome.ok) {
+        if (writeOutcome.kind === "conflict") {
           return {
             status: "conflict",
-            currentContent: latest.content,
-            currentFullRevision: latestRev,
+            currentContent: writeOutcome.currentContent,
+            currentFullRevision: writeOutcome.currentFullRevision,
             error: "写入前检测到文件刚被外部修改，已中止覆盖",
           };
         }
+        return { status: "error", error: writeOutcome.error };
       }
-
-      const lateGuard = params.guardBeforeCommit?.();
-      if (lateGuard) return { status: "error", error: lateGuard };
-
-      await this.atomicWrite(checked.realPath, params.nextContent, checked.mode);
       return {
         status: "saved",
         fullRevision: sha256Text(params.nextContent),
@@ -454,23 +627,30 @@ export class SerializedMarkdownWriter {
 
       const backupPath = await this.saveBackup(checked.realPath, checked.content);
 
-      const latest = await readNoFollowFile(checked.realPath);
-      if (sha256Text(latest.content) !== checked.fullRevision) {
-        const latestSec = findMarkdownSection(latest.content, params.sectionHeading);
-        return {
-          status: "conflict",
-          currentContent: latestSec.status === "found" ? latestSec.body : "",
-          currentFullRevision: sha256Text(latest.content),
-          currentSectionRevision:
-            latestSec.status === "found" ? sha256Text(latestSec.sectionText) : "",
-          error: "写入前检测到文件刚被外部修改，已中止覆盖",
-        };
+      const writeOutcome = await this.atomicReplaceChecked({
+        realPath: checked.realPath,
+        content: spliced.content,
+        preserveMode: checked.mode,
+        expectedFullRevision: checked.fullRevision,
+        expectedDev: checked.dev,
+        expectedIno: checked.ino,
+        guardBeforeCommit: params.guardBeforeCommit,
+      });
+      if (!writeOutcome.ok) {
+        if (writeOutcome.kind === "conflict") {
+          const latestSec = findMarkdownSection(writeOutcome.currentContent, params.sectionHeading);
+          return {
+            status: "conflict",
+            currentContent: latestSec.status === "found" ? latestSec.body : "",
+            currentFullRevision: writeOutcome.currentFullRevision,
+            currentSectionRevision:
+              latestSec.status === "found" ? sha256Text(latestSec.sectionText) : "",
+            error: "写入前检测到文件刚被外部修改，已中止覆盖",
+          };
+        }
+        return { status: "error", error: writeOutcome.error };
       }
 
-      const lateGuard = params.guardBeforeCommit?.();
-      if (lateGuard) return { status: "error", error: lateGuard };
-
-      await this.atomicWrite(checked.realPath, spliced.content, checked.mode);
       const savedSec = findMarkdownSection(spliced.content, params.sectionHeading);
       return {
         status: "saved",
@@ -535,34 +715,36 @@ export class SerializedMarkdownWriter {
         ? await this.saveBackup(checked.realPath, checked.content)
         : null;
 
-      if (checked.exists) {
-        const latest = await readNoFollowFile(checked.realPath);
-        const latestRev = sha256Text(latest.content);
-        if (latestRev !== checked.fullRevision) {
+      const writeOutcome = checked.exists
+        ? await this.atomicReplaceChecked({
+            realPath: checked.realPath,
+            content: res.nextContent,
+            preserveMode: checked.mode,
+            expectedFullRevision: checked.fullRevision,
+            expectedDev: checked.dev,
+            expectedIno: checked.ino,
+            guardBeforeCommit: params.guardBeforeCommit,
+          })
+        : await this.atomicCreateExclusive(
+            checked.realPath,
+            res.nextContent,
+            checked.mode,
+            params.guardBeforeCommit,
+          );
+      if (!writeOutcome.ok) {
+        if (writeOutcome.kind === "conflict") {
           return {
             status: "conflict",
-            currentContent: latest.content,
-            currentFullRevision: latestRev,
-            error: "写入前检测到文件刚被外部修改，已中止覆盖",
+            currentContent: writeOutcome.currentContent,
+            currentFullRevision: writeOutcome.currentFullRevision,
+            error: checked.exists
+              ? "写入前检测到文件刚被外部修改，已中止覆盖"
+              : "文件在写入前已被创建，请重试",
           };
         }
-      } else {
-        const st = await stat(checked.realPath).catch(() => null);
-        if (st) {
-          const latest = await readNoFollowFile(checked.realPath);
-          return {
-            status: "conflict",
-            currentContent: latest.content,
-            currentFullRevision: sha256Text(latest.content),
-            error: "文件在写入前已被创建，请重试",
-          };
-        }
+        return { status: "error", error: writeOutcome.error };
       }
 
-      const lateGuard = params.guardBeforeCommit?.();
-      if (lateGuard) return { status: "error", error: lateGuard };
-
-      await this.atomicWrite(checked.realPath, res.nextContent, checked.mode);
       return {
         status: "saved",
         fullRevision: sha256Text(res.nextContent),

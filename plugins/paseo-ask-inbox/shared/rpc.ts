@@ -403,7 +403,12 @@ export const overviewCaptureAddRpc = defineRpc({
   name: "ask-inbox.overview.capture.add",
   input: z.object({
     text: z.string().trim().min(1).max(8_000),
-    clientRequestId: z.string().trim().min(1).max(96),
+    clientRequestId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(96)
+      .regex(/^[A-Za-z0-9._-]+$/, "Invalid clientRequestId format"),
   }),
   output: z.object({
     ok: z.boolean(),
