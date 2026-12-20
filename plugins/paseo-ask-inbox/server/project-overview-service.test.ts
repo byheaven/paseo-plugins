@@ -367,6 +367,16 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
     );
     assert.equal(dupProjDispatch.ok, false);
 
+    // 7b. BOM-prefixed duplicate project also fails closed in both snapshot and dispatch
+    await writeFile(overviewPath, `\uFEFF${dupProjRaw}`, "utf8");
+    const bomDupSnap = await service.getSnapshot(paseo);
+    assert.ok(bomDupSnap.overviewError?.includes("重复的项目区块"));
+    const bomDupDispatch = await service.dispatchExecutionItem(
+      { projectKey: "alpha", goalId: "g-1", itemKey: "md:alpha:u-1", title: "Second project task" },
+      paseo,
+    );
+    assert.equal(bomDupDispatch.ok, false);
+
     // 8. Full-queue pendingCaptureCount still reports pending entries buried behind >15 triaged entries
     const manyCaptures = [
       "# Quick Captures",

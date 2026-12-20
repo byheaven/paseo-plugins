@@ -1177,6 +1177,84 @@ export function updateGoalInOverviewMarkdown(
   };
 }
 
+/** BOM-aware read-only check for duplicate project keys (guards snapshot & dispatch without expanding delete scope). */
+export function findOverviewDuplicateProjectKeys(source: string): string[] {
+  const lines = scanLines(source);
+  const fmEnd = findFrontmatterEndLine(lines);
+  const allHeadings = scanMarkdownHeadings(lines, Math.max(0, fmEnd + 1), {
+    stripLeadingBom: true,
+  });
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const h of allHeadings) {
+    if (h.kind !== "atx" || h.level !== 2) continue;
+    const pm = h.cleanLine.match(PROJECT_HEADING_RE);
+    if (!pm) continue;
+    const key = pm[2]!.trim();
+    if (seen.has(key)) duplicates.add(key);
+    seen.add(key);
+  }
+  return Array.from(duplicates);
+}
+
+/** Counts goal headings matching goalId within the baseline ATX-H2 project span (outside fences) so delete never expands scope. */
+function countGoalHeadingsInAtxProjectSpan(
+  source: string,
+  projectKey: string,
+  goalId: string,
+): number {
+  const lines = scanLines(source);
+  const fmEnd = findFrontmatterEndLine(lines);
+  let fence: FenceState | null = null;
+  const h2Bounds: Array<{ lineIndex: number; text: string }> = [];
+  for (let i = Math.max(0, fmEnd + 1); i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (fence) {
+      if (isFenceClose(line.text, fence)) fence = null;
+      continue;
+    }
+    const opened = matchFenceOpen(line.text);
+    if (opened) {
+      fence = opened;
+      continue;
+    }
+    const atx = matchAtxHeading(line.text);
+    if (atx && atx.level <= 2) {
+      h2Bounds.push({ lineIndex: i, text: line.text });
+    }
+  }
+  const projectIndices: number[] = [];
+  for (let b = 0; b < h2Bounds.length; b += 1) {
+    const pm = h2Bounds[b]!.text.match(PROJECT_HEADING_RE);
+    if (pm && pm[2]!.trim() === projectKey) {
+      projectIndices.push(b);
+    }
+  }
+  if (projectIndices.length !== 1) return 0;
+  const b = projectIndices[0]!;
+  const startLine = h2Bounds[b]!.lineIndex + 1;
+  const endLine = b + 1 < h2Bounds.length ? h2Bounds[b + 1]!.lineIndex : lines.length;
+  let innerFence: FenceState | null = null;
+  let count = 0;
+  for (let i = startLine; i < endLine; i += 1) {
+    const line = lines[i]!;
+    if (innerFence) {
+      if (isFenceClose(line.text, innerFence)) innerFence = null;
+      continue;
+    }
+    const opened = matchFenceOpen(line.text);
+    if (opened) {
+      innerFence = opened;
+      continue;
+    }
+    const gm = line.text.match(GOAL_HEADING_RE);
+    if (gm && gm[1]!.trim() === goalId) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export function deleteGoalInOverviewMarkdown(
   source: string,
   params: { readonly projectKey: string; readonly goalId: string },
@@ -1187,6 +1265,14 @@ export function deleteGoalInOverviewMarkdown(
   if (!projRes.ok) return projRes;
   const goalRes = findUniqueGoal(projRes.project, params.goalId);
   if (!goalRes.ok) return goalRes;
+
+  // Reject if baseline ATX project span sees missing or duplicate goal IDs (e.g., across Setext split or NBSP heading).
+  if (countGoalHeadingsInAtxProjectSpan(source, params.projectKey, params.goalId) !== 1) {
+    return {
+      ok: false,
+      error: `存在重复或结构歧义的目标 ID（${params.goalId}），已停止删除以防误删`,
+    };
+  }
 
   const rawBefore = source.slice(0, goalRes.goal.startOffset);
   const rawAfter = source.slice(goalRes.goal.endOffset);
@@ -1209,8 +1295,14 @@ export function reorderGoalsInOverviewMarkdown(
   const projRes = findUniqueProject(doc, params.projectKey);
   if (!projRes.ok) return projRes;
   const goals = projRes.project.goals;
-  if (goals.length <= 1) return { ok: true, content: source };
 
+  // Validate unclosed fences and goal-set parity BEFORE any early return (an unclosed fence in goal 1 can hide goal 2!).
+  if (hasUnclosedCodeFence(source.slice(projRes.project.startOffset, projRes.project.endOffset))) {
+    return {
+      ok: false,
+      error: "项目区块包含未闭合的代码块，已停止重排以免吞掉后续内容，请先闭合代码块",
+    };
+  }
   const byId = new Map(goals.map((g) => [g.id, g]));
   if (
     params.orderedGoalIds.length !== goals.length ||
@@ -1219,6 +1311,7 @@ export function reorderGoalsInOverviewMarkdown(
   ) {
     return { ok: false, error: "排序列表与当前目标集合不匹配" };
   }
+  if (goals.length <= 1) return { ok: true, content: source };
 
   // Permute goal bodies strictly inside their existing slots so non-goal blocks between goals stay byte-identical.
   const slots = goals.map((g) => {

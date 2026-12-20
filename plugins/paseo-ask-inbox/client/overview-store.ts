@@ -149,6 +149,24 @@ export function receiveHostOverviewSnapshot(
   return true;
 }
 
+export function markHostOverviewUnsettled(serverId: string, registration = 0): void {
+  const cleanId = serverId?.trim();
+  if (!cleanId || cleanId === "local") return;
+  const s = getInternals();
+  const prev = s.slots.get(cleanId);
+  if (!prev) return;
+  if (registration > 0 && prev.registration > registration) return;
+  if (prev.online && !prev.reported && !prev.unsupported && prev.registration >= registration) return;
+  s.slots.set(cleanId, {
+    ...prev,
+    online: true,
+    reported: false,
+    unsupported: false,
+    registration: Math.max(prev.registration, registration),
+  });
+  notify();
+}
+
 export function markHostOverviewOffline(serverId: string, registration = 0): void {
   const s = getInternals();
   const prev = s.slots.get(serverId);

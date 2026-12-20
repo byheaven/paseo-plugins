@@ -55,6 +55,7 @@ import {
 import {
   computeCrossHostOverviewState,
   markHostOverviewOffline,
+  markHostOverviewUnsettled,
   markHostOverviewUnsupported,
   receiveHostOverviewSnapshot,
   registerOverviewHost,
@@ -485,12 +486,7 @@ export function connectInboxHostRpc(
           client.subscribe(annotationSessionEventsSub, { agentId }, push, { onClosed }),
         onEvent,
         onDisconnected: () => {},
-        onUnsupported: () => {
-      overviewStreamUnsupported = true;
-      if (hostId && state.hosts.get(hostId) === bundle) {
-        markHostOverviewUnsupported(hostId, bundle.registration);
-      }
-    },
+        onUnsupported: () => {},
         isDisposed: () => disposed,
       });
       annotationWatches.add(watch);
@@ -578,7 +574,8 @@ export function connectInboxHostRpc(
     },
     onDisconnected: () => {
       if (hostId && state.hosts.get(hostId) === bundle) {
-        markHostOverviewOffline(hostId, bundle.registration);
+        // Overview stream drop while host stays connected pauses recovery until role is re-confirmed.
+        markHostOverviewUnsettled(hostId, bundle.registration);
       }
     },
     onUnsupported: () => {

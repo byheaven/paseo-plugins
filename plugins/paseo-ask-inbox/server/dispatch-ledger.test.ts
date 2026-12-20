@@ -175,6 +175,41 @@ test("DispatchLedger pruning keeps active entries, never poisons cache on write 
     const badStateLedger = new DispatchLedger({ paseoHome: badStateHome });
     await assert.rejects(badStateLedger.list(), /损坏|无法读取/i);
 
+    // 4b. Invalid optional fields (botServerId number, prNumber string, unknown outcome) must fail closed
+    for (const [label, patch] of [
+      ["bad-botServerId", { botServerId: 12 }],
+      ["bad-prNumber", { prNumber: "no" }],
+      ["bad-outcome", { outcome: "no" }],
+    ] as const) {
+      const optHome = join(dir, label);
+      const optDir = join(optHome, "plugin-data", "paseo-ask-inbox");
+      await mkdir(optDir, { recursive: true });
+      await writeFile(
+        join(optDir, "overview-dispatches.json"),
+        JSON.stringify({
+          version: 1,
+          records: [
+            {
+              dispatchId: `d-${label}`,
+              generation: 1,
+              kind: "item",
+              itemKey: "md:alpha:i1",
+              projectKey: "alpha",
+              revision: "r1",
+              intendedTarget: "AlphaBot",
+              state: "done",
+              createdAt: "2026-12-20T00:00:00Z",
+              updatedAt: "2026-12-20T00:00:00Z",
+              ...patch,
+            },
+          ],
+        }),
+        "utf8",
+      );
+      const optLedger = new DispatchLedger({ paseoHome: optHome });
+      await assert.rejects(optLedger.list(), /损坏|无法读取/i);
+    }
+
     // 5. Capacity pruning drops superseded older generations FIRST and never re-exposes gen 1 delivery-unknown after gen 2 done
     const pruneHome = join(dir, "prune-gen-home");
     const pruneDir = join(pruneHome, "plugin-data", "paseo-ask-inbox");

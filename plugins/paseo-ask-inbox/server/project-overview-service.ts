@@ -5,6 +5,7 @@ import {
   canonicalMarkdownItemKey,
   computeProjectAutonomyBrake,
   deleteGoalInOverviewMarkdown,
+  findOverviewDuplicateProjectKeys,
   parseOverviewMarkdown,
   reorderGoalsInOverviewMarkdown,
   resetProjectBrakeInOverviewMarkdown,
@@ -223,12 +224,19 @@ export class ProjectOverviewService {
         ledger: this.ledger,
         writer: this.writer,
         deliverToBot: this.deliverToBot,
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (!this.disposed && res.attempted > 0) {
+            void this.getSnapshot(paseo, { force: false, recover: false }).catch(() => {});
+          }
+        })
+        .catch(() => {});
     }
 
     let overviewError: string | undefined;
     let revision = "";
     let parsedDoc = parseOverviewMarkdown("");
+    let bomDuplicateKeys: string[] = [];
     if (ov.overviewPath.trim()) {
       const checked = await this.writer.readFileChecked(ov.overviewPath, { allowMissing: true });
       if (!checked.ok) {
@@ -236,6 +244,7 @@ export class ProjectOverviewService {
       } else {
         revision = checked.fullRevision;
         parsedDoc = parseOverviewMarkdown(checked.content);
+        bomDuplicateKeys = findOverviewDuplicateProjectKeys(checked.content);
       }
     }
     const humanRevision = computeHumanGoalsRevision(parsedDoc);
@@ -256,8 +265,11 @@ export class ProjectOverviewService {
     ]);
     const recentCaptures = captureSummary.recentCaptures;
 
-    if (parsedDoc.duplicateProjectKeys.length > 0 && !overviewError) {
-      overviewError = `总览文件存在重复的项目区块（${Array.from(new Set(parsedDoc.duplicateProjectKeys)).join(", ")}），请去重后再执行项目交办`;
+    const allDuplicateKeys = Array.from(
+      new Set([...parsedDoc.duplicateProjectKeys, ...bomDuplicateKeys]),
+    );
+    if (allDuplicateKeys.length > 0 && !overviewError) {
+      overviewError = `总览文件存在重复的项目区块（${allDuplicateKeys.join(", ")}），请去重后再执行项目交办`;
     }
 
     const latestDispatchByKey = new Map<string, DispatchRecord>();
@@ -268,7 +280,7 @@ export class ProjectOverviewService {
       }
     }
 
-    const duplicateProjectSet = new Set(parsedDoc.duplicateProjectKeys);
+    const duplicateProjectSet = new Set(allDuplicateKeys);
     const parsedByKey = new Map<string, (typeof parsedDoc.projects)[number]>();
     for (const p of parsedDoc.projects) {
       if (duplicateProjectSet.has(p.key)) continue;
@@ -569,15 +581,20 @@ export class ProjectOverviewService {
       const checked = await this.writer.readFileChecked(params.overviewPath);
       if (!checked.ok) return { ok: false, error: checked.error };
       const doc = parseOverviewMarkdown(checked.content);
+      const bomDupKeys = findOverviewDuplicateProjectKeys(checked.content);
       const projMatches = doc.projects.filter((p) => p.key === params.projectKey);
-      if (projMatches.length === 0) {
-        return { ok: false, error: `未找到目标项目（${params.projectKey}）` };
-      }
-      if (projMatches.length > 1 || doc.duplicateProjectKeys.includes(params.projectKey)) {
+      if (
+        projMatches.length > 1 ||
+        doc.duplicateProjectKeys.includes(params.projectKey) ||
+        bomDupKeys.includes(params.projectKey)
+      ) {
         return {
           ok: false,
           error: `总览文件中存在重复的项目区块（${params.projectKey}），已停止交办以避免误派`,
         };
+      }
+      if (projMatches.length === 0) {
+        return { ok: false, error: `未找到目标项目（${params.projectKey}）` };
       }
       const proj = projMatches[0]!;
       const matches: Array<{
@@ -878,6 +895,31 @@ export class ProjectOverviewService {
       },
     });
     if (res.status !== "saved") return { ok: false, error: res.error };
+
+    // Post-write verification on disk: confirm no concurrent external writer clobbered the brake reset.
+    const onDisk = await this.writer.readFileChecked(check.overviewPath);
+    if (!onDisk.ok) {
+      return { ok: false, error: onDisk.error };
+    }
+    const diskDoc = parseOverviewMarkdown(onDisk.content);
+    const diskDupKeys = findOverviewDuplicateProjectKeys(onDisk.content);
+    const diskProjMatches = diskDoc.projects.filter((p) => p.key === projectKey);
+    const diskProj = diskProjMatches[0];
+    const diskItems = diskProj?.goals.flatMap((g) => g.items) ?? [];
+    const diskBrake = computeProjectAutonomyBrake(diskItems, diskProj?.brakeResetAt);
+    if (
+      diskProjMatches.length !== 1 ||
+      diskDupKeys.includes(projectKey) ||
+      !diskProj ||
+      diskProj.brakeResetAt !== resetAt ||
+      diskBrake.tripped
+    ) {
+      return {
+        ok: false,
+        error: "重置自主状态后被外部写入覆盖或文件结构变化，请刷新后重试",
+      };
+    }
+
     void this.getSnapshot(paseo).catch(() => {});
     return { ok: true };
   }

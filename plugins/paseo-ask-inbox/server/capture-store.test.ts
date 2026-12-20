@@ -419,6 +419,43 @@ test("Capture state machine: blocks in-flight & delivery-unknown undo, prevents 
       assert.equal(fenceRes.ok, false);
       assert.equal(await readFile(fencePath, "utf8"), seedText);
     }
+
+    // 6. Unclosed fence after valid pending entry blocks both undo and recovery; BOM headers never expand undo scope
+    const trailingFencePath = join(dir, "trailing-unclosed.md");
+    const trailingFenceSeed =
+      '# Quick Captures\n\n- [cap-tr-1] [pending] 2026-12-20T00:00:00Z <!-- capture:{"req":"tr-1"} -->\n  > Pending\n\n~~~\nunclosed\n';
+    await writeFile(trailingFencePath, trailingFenceSeed, "utf8");
+    const trailingCfg = makeCaptureConfig(trailingFencePath);
+    const undoTrailing = await undoQuickCapture({
+      config: trailingCfg,
+      captureId: "cap-tr-1",
+      ledger,
+      writer,
+    });
+    assert.equal(undoTrailing.ok, false);
+    const recoverTrailing = await recoverPendingCaptures({
+      config: trailingCfg,
+      paseo: {} as never,
+      ledger,
+      writer,
+      nowMs: Date.now() + 60_000,
+    });
+    assert.equal(recoverTrailing.attempted, 0);
+    assert.equal(await readFile(trailingFencePath, "utf8"), trailingFenceSeed);
+
+    const bomUndoPath = join(dir, "bom-undo.md");
+    const bomUndoSeed =
+      '\uFEFF- [cap-bom-1] [pending] 2026-12-20T00:00:00Z <!-- capture:{"req":"b-1"} -->\n  > Bom entry\n';
+    await writeFile(bomUndoPath, bomUndoSeed, "utf8");
+    const bomUndo = await undoQuickCapture({
+      config: makeCaptureConfig(bomUndoPath),
+      captureId: "cap-bom-1",
+      ledger,
+      writer,
+    });
+    assert.equal(bomUndo.ok, true);
+    if (bomUndo.ok) assert.equal(bomUndo.removed, false);
+    assert.equal(await readFile(bomUndoPath, "utf8"), bomUndoSeed);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -9,6 +9,7 @@ import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/setting
 import { ProjectOverviewService } from "../server/project-overview-service";
 import {
   computeCrossHostOverviewState,
+  markHostOverviewUnsettled,
   receiveHostOverviewSnapshot,
   registerOverviewHost,
   resetOverviewStoreForTests,
@@ -262,6 +263,13 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
     const blocked = await recoverOverviewCapturesOnPrimary("srv-a");
     expect(blocked).toBe(false);
     await new Promise((r) => setTimeout(r, 20));
+    expect(delivered.length).toBe(0);
+
+    // Overview-only disconnect on Host B MUST keep recovery blocked until role is re-confirmed!
+    markHostOverviewUnsettled("srv-b", 1);
+    expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
+    const blockedOnStreamDrop = await recoverOverviewCapturesOnPrimary("srv-a");
+    expect(blockedOnStreamDrop).toBe(false);
     expect(delivered.length).toBe(0);
 
     // Single online primary (Host B becomes replica) -> recovery succeeds once

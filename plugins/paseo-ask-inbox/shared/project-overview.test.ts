@@ -527,6 +527,39 @@ test("Markdown structural preservation: Setext boundary, in-place reorder, Commo
   });
   assert.equal(badReorder.ok, false);
 
+  // Single-visible-goal reorder with unclosed fence in goal 1 swallowing goal 2 MUST fail (not early-return ok)
+  const swallowedSecondGoal = [
+    "## Alpha <!-- project:alpha -->",
+    "### [g-1] Goal One",
+    "```md",
+    "unclosed in goal 1",
+    "### [g-2] Goal Two",
+    "- **状态**: on-track <!-- goal-status -->",
+    "",
+  ].join("\n");
+  const badSingleReorder = reorderGoalsInOverviewMarkdown(swallowedSecondGoal, {
+    projectKey: "alpha",
+    orderedGoalIds: ["g-2", "g-1"],
+  });
+  assert.equal(badSingleReorder.ok, false);
+
+  // Delete rejects duplicate goal ID across Setext split (never expands delete scope beyond baseline)
+  const setextDupGoal = [
+    "## Alpha <!-- project:a -->",
+    "### [g] G",
+    "text",
+    "",
+    "Notes",
+    "-----",
+    "### [g] Another goal",
+    "",
+  ].join("\n");
+  const delSetextDup = deleteGoalInOverviewMarkdown(setextDupGoal, {
+    projectKey: "a",
+    goalId: "g",
+  });
+  assert.equal(delSetextDup.ok, false);
+
   // 5. Mixed CRLF/LF file: upserting an LF-terminated item line must preserve its newline (never join next line)
   const mixedEol =
     "## Alpha <!-- project:alpha -->\r\n" +

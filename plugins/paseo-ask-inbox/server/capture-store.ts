@@ -110,7 +110,10 @@ function stripCaptureLineZeroBom(text: string, lineIndex: number): string {
   return lineIndex === 0 ? text.replace(/^\uFEFF/, "") : text;
 }
 
-function parseCaptureMarkdownWithState(source: string): {
+function parseCaptureMarkdownWithState(
+  source: string,
+  options: { readonly stripBomForFence?: boolean } = { stripBomForFence: true },
+): {
   readonly entries: ParsedCaptureEntry[];
   readonly hasUnclosedFence: boolean;
 } {
@@ -121,24 +124,27 @@ function parseCaptureMarkdownWithState(source: string): {
 
   while (i < lines.length) {
     const line = lines[i]!;
-    const cleanText = stripCaptureLineZeroBom(line.text, i);
+    const fenceText = options.stripBomForFence
+      ? stripCaptureLineZeroBom(line.text, i)
+      : line.text;
     if (fence) {
       const closeRe =
         fence.char === "`"
           ? new RegExp(`^[ ]{0,3}\`{${fence.len},}[ \\t]*$`)
           : new RegExp(`^[ ]{0,3}~{${fence.len},}[ \\t]*$`);
-      if (closeRe.test(cleanText)) fence = null;
+      if (closeRe.test(fenceText)) fence = null;
       i += 1;
       continue;
     }
-    const openM = cleanText.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+    const openM = fenceText.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
     if (openM && !(openM[1]![0] === "`" && (openM[2] ?? "").includes("`"))) {
       fence = { char: openM[1]![0] as "`" | "~", len: openM[1]!.length };
       i += 1;
       continue;
     }
 
-    const m = cleanText.match(CAPTURE_HEADER_RE);
+    // Strip line-0 BOM only for fence detection; keep capture header matching raw line.text so BOM headers never expand undo scope.
+    const m = line.text.match(CAPTURE_HEADER_RE);
     if (!m) {
       i += 1;
       continue;
@@ -333,8 +339,14 @@ async function dispatchCaptureToBot(params: {
         allowCreate: false,
         guardBeforeCommit: guardPrimary,
         transform: (current) => {
-          const parsed = parseCaptureMarkdown(current);
-          const found = parsed.find((e) => e.id === params.entry.id);
+          const parsedState = parseCaptureMarkdownWithState(current);
+          if (parsedState.hasUnclosedFence) {
+            return {
+              ok: false,
+              error: "速记文件包含未闭合的代码块，已停止更新状态，请先闭合代码块",
+            };
+          }
+          const found = parsedState.entries.find((e) => e.id === params.entry.id);
           // Never resurrect or regress an already-triaged entry.
           if (!found || found.status === "triaged") return { ok: true, nextContent: current };
           const rebuilt = formatCaptureBlock(
@@ -355,13 +367,23 @@ async function dispatchCaptureToBot(params: {
       });
     };
 
-    const readCurrentEntry = async (): Promise<ParsedCaptureEntry | null> => {
+    const readCurrentEntry = async (): Promise<
+      { readonly entry: ParsedCaptureEntry | null; readonly hasUnclosedFence: boolean }
+    > => {
       const checked = await params.writer.readFileChecked(capturePath, { allowMissing: true });
-      if (!checked.ok || !checked.exists) return null;
-      return parseCaptureMarkdown(checked.content).find((e) => e.id === params.entry.id) ?? null;
+      if (!checked.ok || !checked.exists) return { entry: null, hasUnclosedFence: false };
+      const parsedState = parseCaptureMarkdownWithState(checked.content);
+      return {
+        entry: parsedState.entries.find((e) => e.id === params.entry.id) ?? null,
+        hasUnclosedFence: parsedState.hasUnclosedFence,
+      };
     };
 
-    const liveBefore = await readCurrentEntry();
+    const liveState = await readCurrentEntry();
+    if (liveState.hasUnclosedFence) {
+      return { ok: false, status: "failed", error: "速记文件包含未闭合的代码块，已停止派发" };
+    }
+    const liveBefore = liveState.entry;
     if (!liveBefore) {
       return { ok: false, status: "failed", error: "速记已被撤销，已中止派发" };
     }
@@ -440,7 +462,7 @@ async function dispatchCaptureToBot(params: {
         canSend: async () => {
           if (guardPrimary() !== null) return false;
           const liveNow = await readCurrentEntry();
-          return Boolean(liveNow && liveNow.status !== "triaged");
+          return Boolean(!liveNow.hasUnclosedFence && liveNow.entry && liveNow.entry.status !== "triaged");
         },
         abortedMessage: "项目总览已关闭、写入权限变更或速记状态已变化，已中止速记派发",
       });
@@ -648,10 +670,26 @@ export async function undoQuickCapture(params: {
       allowCreate: false,
       guardBeforeCommit: guardPrimary,
       transform: (current) => {
-        const entries = parseCaptureMarkdown(current);
+        const parsedState = parseCaptureMarkdownWithState(current);
+        if (parsedState.hasUnclosedFence) {
+          return {
+            ok: false,
+            error: "速记文件包含未闭合的代码块，已停止撤销以防误改文件，请先闭合代码块",
+          };
+        }
+        const entries = parsedState.entries;
         const target = entries.find((e) => e.id === params.captureId);
         if (!target) {
           return { ok: true, nextContent: current, extra: { removed: false } };
+        }
+        // Keep undo scope strictly within baseline non-BOM fence parsing so BOM never expands deletable records.
+        if (current.startsWith("\uFEFF")) {
+          const strictNonBom = parseCaptureMarkdownWithState(current, {
+            stripBomForFence: false,
+          }).entries;
+          if (!strictNonBom.some((e) => e.id === params.captureId)) {
+            return { ok: true, nextContent: current, extra: { removed: false } };
+          }
         }
         // H8: Do not claim undo succeeded when Bot delivery already occurred (queued/triaged).
         if (target.status === "triaged") {
@@ -694,8 +732,12 @@ export async function recoverPendingCaptures(params: {
   const checked = await params.writer.readFileChecked(capturePath, { allowMissing: true });
   if (!checked.ok || !checked.exists) return { attempted: 0, queued: 0, failed: 0 };
 
+  const parsedState = parseCaptureMarkdownWithState(checked.content);
+  if (parsedState.hasUnclosedFence) {
+    return { attempted: 0, queued: 0, failed: 0 };
+  }
   const nowMs = params.nowMs ?? Date.now();
-  const pending = parseCaptureMarkdown(checked.content).filter((e) => {
+  const pending = parsedState.entries.filter((e) => {
     if (e.status !== "pending") return false;
     if (inFlightCaptureIds.has(e.id)) return false;
     const lastMs = e.lastAttemptAt ? Date.parse(e.lastAttemptAt) || 0 : 0;

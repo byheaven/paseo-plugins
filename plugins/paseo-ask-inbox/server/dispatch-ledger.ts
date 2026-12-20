@@ -60,6 +60,12 @@ const VALID_DISPATCH_STATES = new Set<DispatchState>([
   "dropped",
   "failed",
 ]);
+const VALID_DISPATCH_OUTCOMES = new Set<NonNullable<DispatchRecord["outcome"]>>([
+  "adopted",
+  "adjusted",
+  "dropped",
+  "reverted",
+]);
 const ACTIVE_STATES = new Set<DispatchState>([
   "pending-send",
   "queued-to-bot",
@@ -107,13 +113,21 @@ function isValidDispatchRecord(value: unknown): value is DispatchRecord {
     typeof rec.updatedAt === "string" &&
     rec.updatedAt.length > 0 &&
     isOptionalString(rec.messageId) &&
+    (rec.botServerId === undefined ||
+      rec.botServerId === null ||
+      typeof rec.botServerId === "string") &&
     isOptionalString(rec.botAgentId) &&
     isOptionalString(rec.botName) &&
     isOptionalString(rec.proposalPath) &&
     isOptionalString(rec.proposalSha256) &&
     isOptionalString(rec.baseCommitSha) &&
     isOptionalString(rec.baseBlobSha) &&
+    (rec.prNumber === undefined ||
+      (typeof rec.prNumber === "number" && Number.isInteger(rec.prNumber) && rec.prNumber >= 1)) &&
     isOptionalString(rec.prUrl) &&
+    (rec.outcome === undefined ||
+      (typeof rec.outcome === "string" &&
+        VALID_DISPATCH_OUTCOMES.has(rec.outcome as NonNullable<DispatchRecord["outcome"]>))) &&
     isOptionalString(rec.settledAt) &&
     isOptionalString(rec.error)
   );

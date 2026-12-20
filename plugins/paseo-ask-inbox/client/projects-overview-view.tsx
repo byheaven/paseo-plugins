@@ -82,6 +82,7 @@ export function ProjectsOverviewView({
   const [captureSubmitting, setCaptureSubmitting] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [localReceipt, setLocalReceipt] = useState<QuickCaptureItem | null>(null);
+  const [recoveryTick, setRecoveryTick] = useState(0);
   const pendingCaptureReqIdRef = useRef<string | null>(null);
   const lastRecoveredAttemptRef = useRef<{ key: string; atMs: number } | null>(null);
 
@@ -109,14 +110,19 @@ export function ProjectsOverviewView({
     const attemptKey = `${hostId}:${overview.pendingCaptureCount}:${retryAtMs}`;
 
     let cancelled = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
     const runRecovery = () => {
       if (cancelled) return;
       const prev = lastRecoveredAttemptRef.current;
       if (prev && prev.key === attemptKey && Date.now() - prev.atMs < 5_000) return;
       lastRecoveredAttemptRef.current = { key: attemptKey, atMs: Date.now() };
       void recoverOverviewCapturesOnPrimary(hostId).then((ok) => {
+        if (cancelled) return;
         if (!ok && lastRecoveredAttemptRef.current?.key === attemptKey) {
           lastRecoveredAttemptRef.current = null;
+          fallbackTimer = setTimeout(() => {
+            if (!cancelled) setRecoveryTick((t) => t + 1);
+          }, 10_000);
         }
       });
     };
@@ -125,13 +131,20 @@ export function ProjectsOverviewView({
       runRecovery();
       return () => {
         cancelled = true;
+        if (fallbackTimer) clearTimeout(fallbackTimer);
       };
     }
 
-    const timer = setTimeout(runRecovery, Math.min(delayMs, 300_000));
+    const timer = setTimeout(() => {
+      if (!cancelled) {
+        lastRecoveredAttemptRef.current = null;
+        setRecoveryTick((t) => t + 1);
+      }
+    }, Math.min(delayMs, 300_000));
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
     };
   }, [
     overview.recoveryReady,
@@ -139,6 +152,7 @@ export function ProjectsOverviewView({
     overview.primaryHostId,
     overview.pendingCaptureCount,
     overview.nextPendingCaptureRetryAtMs,
+    recoveryTick,
   ]);
 
   const exceptionCount = useMemo(() => {
