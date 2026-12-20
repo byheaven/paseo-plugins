@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -7,7 +7,9 @@ import { resolveSmartRoute } from "../shared/routing-engine";
 import { routingPolicySchema, smartRouteConfigSchema } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import {
+  classifyCodexAuthDotJson,
   inspectCodexIsolatedHome,
+  inspectDefaultHomeApiKey,
   readCodexHomeIdentity,
 } from "./engine-profile-probes";
 import { readHostProviderMetaResult } from "./provider-profile-store";
@@ -408,6 +410,7 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         accountId: null,
         email: null,
         isApiKey: true,
+        hasApiKeyCredentials: true,
       });
       expect(await inspectCodexIsolatedHome(noModeKeyDir)).toMatchObject({
         authStatus: "authenticated",
@@ -419,6 +422,7 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         accountId: null,
         email: null,
         isApiKey: true,
+        hasApiKeyCredentials: true,
       });
       expect(await inspectCodexIsolatedHome(explicitApiKeyDir)).toMatchObject({
         authStatus: "authenticated",
@@ -430,11 +434,20 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         accountId: null,
         email: null,
         isApiKey: true,
+        hasApiKeyCredentials: false,
       });
       expect(await inspectCodexIsolatedHome(missingApiKeyDir)).toMatchObject({
         authStatus: "unauthenticated",
         hasApiKey: false,
       });
+
+      // 6) omitted auth_mode + empty-string OPENAI_API_KEY + tokens -> matches Rust Option::is_some()
+      expect(
+        classifyCodexAuthDotJson({
+          OPENAI_API_KEY: "",
+          tokens: makeChatgptTokens("acct-empty-key"),
+        }),
+      ).toEqual({ isApiKey: true, hasCredentials: false });
 
       // Also verify default-home classification does NOT false-positive on chatgpt + residual key
       const subHome = join(dir, "sub-home");
@@ -563,6 +576,172 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
       expect(meta.find((m) => m.id === "codex-sub")?.billingMode).toBe("subscription");
       expect(meta.find((m) => m.id === "codex-sub")?.hasApiKeyEnv).toBe(false);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("default-home dotfiles symlinks are followed for both API keys and subscriptions while isolated custom symlinks stay rejected", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-default-symlink-"));
+    try {
+      const dotfiles = join(dir, "dotfiles");
+      const codexKeyTarget = join(dotfiles, "codex-apikey.json");
+      const codexSubTarget = join(dotfiles, "codex-sub.json");
+      const claudeKeyTarget = join(dotfiles, "claude-settings.json");
+      await writeJsonFile(codexKeyTarget, { OPENAI_API_KEY: SYNTHETIC_CODEX_KEY });
+      await writeJsonFile(codexSubTarget, {
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: null,
+        tokens: makeChatgptTokens("acct-symlink-sub"),
+      });
+      await writeJsonFile(claudeKeyTarget, {
+        env: { ANTHROPIC_API_KEY: SYNTHETIC_CLAUDE_KEY },
+      });
+
+      // 1) Default home symlinked to API keys -> metered
+      const apiHome = join(dir, "home-api");
+      await mkdir(join(apiHome, ".codex"), { recursive: true, mode: 0o700 });
+      await mkdir(join(apiHome, ".claude"), { recursive: true, mode: 0o700 });
+      await symlink(codexKeyTarget, join(apiHome, ".codex", "auth.json"));
+      await symlink(claudeKeyTarget, join(apiHome, ".claude", "settings.json"));
+      await writeJsonFile(join(apiHome, ".paseo", "config.json"), {
+        agents: { providers: { codex: { enabled: true }, claude: { enabled: true } } },
+      });
+
+      const apiMeta = await readHostProviderMetaResult({
+        paseoHome: join(apiHome, ".paseo"),
+        homeOverride: apiHome,
+      });
+      expect(apiMeta.meta.find((m) => m.id === "codex")?.billingMode).toBe("metered");
+      expect(apiMeta.meta.find((m) => m.id === "claude")?.billingMode).toBe("metered");
+
+      // 2) Default home symlinked to ChatGPT subscription -> stays subscription (no false positive)
+      const subHome = join(dir, "home-sub");
+      await mkdir(join(subHome, ".codex"), { recursive: true, mode: 0o700 });
+      await symlink(codexSubTarget, join(subHome, ".codex", "auth.json"));
+      expect(await inspectDefaultHomeApiKey("codex", { homeOverride: subHome })).toEqual({
+        isApiKey: false,
+        hasCredentials: true,
+      });
+
+      // 3) Isolated custom home symlink stays fail-closed unsafe_symlink
+      const isolatedDir = join(dir, "isolated-slot");
+      await mkdir(isolatedDir, { recursive: true, mode: 0o700 });
+      await symlink(codexKeyTarget, join(isolatedDir, "auth.json"));
+      expect(await inspectCodexIsolatedHome(isolatedDir)).toMatchObject({
+        unsafePath: true,
+        authStatus: "unauthenticated",
+        hasApiKey: false,
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("mid-TTL switch to auth_mode=apikey with null key sets unauthenticated, Claude mid-TTL switch gates routing, and concurrent meta refresh cleanly recovers back to subscription", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-midttl-recovery-"));
+    try {
+      const paseoHome = join(dir, ".paseo");
+      let clock = NOW;
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: null,
+        tokens: makeChatgptTokens("acct-recover"),
+      });
+      await writeJsonFile(join(dir, ".claude", "settings.json"), {});
+
+      let releaseProbe!: () => void;
+      let holdProbe = false;
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => clock,
+        readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
+        probeUsage: async () => {
+          if (holdProbe) {
+            await new Promise<void>((resolve) => {
+              releaseProbe = resolve;
+            });
+          }
+          return [makeStaleCodexSubscriptionReport(false), makeStaleClaudeSubscriptionReport()];
+        },
+        probeExtendedProfiles: async () => [],
+      });
+
+      const paseo = makeMockPaseo(["codex", "claude"]);
+      await cache.getHostProviders(paseo);
+      await cache.getProviderMeta(true);
+      await cache.refreshUsage(paseo, { forceRefresh: true });
+
+      // 1) Mid-TTL switch: Codex -> apikey with null key (unauthenticated metered); Claude -> API key
+      clock += 65_000;
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        auth_mode: "apikey",
+        OPENAI_API_KEY: null,
+      });
+      await writeJsonFile(join(dir, ".claude", "settings.json"), {
+        env: { ANTHROPIC_API_KEY: SYNTHETIC_CLAUDE_KEY },
+      });
+
+      const midReports = await cache.refreshUsage(paseo, { forceRefresh: false });
+      expect(midReports.filter((r) => r.sourceId === "codex")).toHaveLength(0);
+      expect(midReports.filter((r) => r.sourceId === "claude")).toHaveLength(0);
+      const midMeta = cache.peekProviderMeta();
+      expect(midMeta.find((m) => m.id === "codex")).toMatchObject({
+        billingMode: "metered",
+        hasApiKeyEnv: true,
+        authStatus: "unauthenticated",
+      });
+      expect(midMeta.find((m) => m.id === "claude")).toMatchObject({
+        billingMode: "metered",
+        hasApiKeyEnv: true,
+        authStatus: "authenticated",
+      });
+
+      // 2) Concurrent recovery: switch Codex back to ChatGPT while an older refreshUsage is in-flight
+      clock += 65_000;
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        OPENAI_API_KEY: SYNTHETIC_CODEX_KEY,
+      });
+      holdProbe = true;
+      const inflightRefresh = cache.refreshUsage(paseo, { forceRefresh: false });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Now switch back to ChatGPT subscription and force-refresh meta before old usage refresh commits
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: null,
+        tokens: makeChatgptTokens("acct-recover"),
+      });
+      const recoveredMeta = await cache.getProviderMeta(true);
+      expect(recoveredMeta.find((m) => m.id === "codex")?.billingMode).toBe("subscription");
+
+      releaseProbe();
+      holdProbe = false;
+      await inflightRefresh;
+
+      // Stale in-flight usage refresh must NOT re-poison codex back to metered
+      expect(cache.peekProviderMeta().find((m) => m.id === "codex")?.billingMode).toBe("subscription");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("process.env.CODEX_HOME is honored when resolving default-home Codex API keys", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-env-codex-home-"));
+    const prevCodexHome = process.env.CODEX_HOME;
+    try {
+      await writeJsonFile(join(dir, "auth.json"), { OPENAI_API_KEY: SYNTHETIC_CODEX_KEY });
+      process.env.CODEX_HOME = dir;
+      expect(await inspectDefaultHomeApiKey("codex")).toEqual({
+        isApiKey: true,
+        hasCredentials: true,
+      });
+    } finally {
+      if (prevCodexHome === undefined) {
+        delete process.env.CODEX_HOME;
+      } else {
+        process.env.CODEX_HOME = prevCodexHome;
+      }
       await rm(dir, { recursive: true, force: true });
     }
   });

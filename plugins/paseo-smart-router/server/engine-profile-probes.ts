@@ -42,6 +42,7 @@ export interface LocalAccountIdentity {
   accountId: string | null;
   email: string | null;
   isApiKey: boolean;
+  hasApiKeyCredentials?: boolean;
 }
 
 function decodeJwtPayloadNonSecret(jwt: string): Record<string, unknown> | null {
@@ -72,8 +73,8 @@ export function classifyCodexAuthDotJson(
 ): CodexAuthClassification {
   const rawMode =
     typeof parsed.auth_mode === "string" ? parsed.auth_mode.trim().toLowerCase() : "";
-  const hasOpenAiApiKey =
-    typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim().length > 0;
+  const hasOpenAiApiKeyField = typeof parsed.OPENAI_API_KEY === "string";
+  const hasOpenAiApiKey = hasOpenAiApiKeyField && (parsed.OPENAI_API_KEY as string).trim().length > 0;
   const hasPersonalAccessToken =
     typeof parsed.personal_access_token === "string" &&
     parsed.personal_access_token.trim().length > 0;
@@ -116,10 +117,29 @@ export function classifyCodexAuthDotJson(
   if (hasBedrockApiKey || hasBedrockAccessKeys) {
     return { isApiKey: true, hasCredentials: true };
   }
-  if (hasOpenAiApiKey) {
-    return { isApiKey: true, hasCredentials: true };
+  if (hasOpenAiApiKeyField) {
+    return { isApiKey: true, hasCredentials: hasOpenAiApiKey };
   }
   return { isApiKey: false, hasCredentials: hasChatgptTokens };
+}
+
+async function readDefaultHomeJsonFile(filePath: string): Promise<Record<string, unknown> | null> {
+  const flags =
+    constants.O_RDONLY | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(filePath, flags);
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > MAX_PROBE_STDOUT_BYTES) return null;
+    const raw = await fh.readFile({ encoding: "utf8" });
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
 }
 
 /**
@@ -128,13 +148,34 @@ export function classifyCodexAuthDotJson(
  */
 export async function readCodexHomeIdentity(
   codexHome: string,
+  options?: { allowSymlink?: boolean },
 ): Promise<LocalAccountIdentity | null> {
-  const authRead = await readRegularNonSymlinkFileDetailed(join(codexHome, "auth.json"));
-  if (authRead.kind !== "ok") return null;
+  let parsed: Record<string, unknown> | null = null;
+  const authPath = join(codexHome, "auth.json");
+  if (options?.allowSymlink) {
+    parsed = await readDefaultHomeJsonFile(authPath);
+  } else {
+    const authRead = await readRegularNonSymlinkFileDetailed(authPath);
+    if (authRead.kind !== "ok") return null;
+    try {
+      const raw = JSON.parse(authRead.content);
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed) return null;
   try {
-    const parsed = JSON.parse(authRead.content) as Record<string, unknown>;
-    if (classifyCodexAuthDotJson(parsed).isApiKey) {
-      return { accountId: null, email: null, isApiKey: true };
+    const classified = classifyCodexAuthDotJson(parsed);
+    if (classified.isApiKey) {
+      return {
+        accountId: null,
+        email: null,
+        isApiKey: true,
+        hasApiKeyCredentials: classified.hasCredentials,
+      };
     }
     const tokens =
       parsed.tokens && typeof parsed.tokens === "object" && !Array.isArray(parsed.tokens)
@@ -178,21 +219,29 @@ export async function readCodexHomeIdentity(
  */
 export async function readClaudeHomeIdentity(
   claudeConfigDir: string,
-  options?: { isDefaultHome?: boolean; homeOverride?: string },
+  options?: { isDefaultHome?: boolean; homeOverride?: string; allowSymlink?: boolean },
 ): Promise<LocalAccountIdentity | null> {
   const settingsDir = options?.isDefaultHome
     ? join(options?.homeOverride ?? homedir(), ".claude")
     : claudeConfigDir;
-  const settingsRead = await readRegularNonSymlinkFileDetailed(join(settingsDir, "settings.json"));
-  if (settingsRead.kind === "ok") {
-    try {
-      const parsed = JSON.parse(settingsRead.content) as { env?: Record<string, unknown> };
-      const key = parsed?.env?.ANTHROPIC_API_KEY;
-      if (typeof key === "string" && key.trim().length > 0) {
-        return { accountId: null, email: null, isApiKey: true };
+  const settingsPath = join(settingsDir, "settings.json");
+  let settingsParsed: { env?: Record<string, unknown> } | null = null;
+  if (options?.allowSymlink) {
+    settingsParsed = (await readDefaultHomeJsonFile(settingsPath)) as {
+      env?: Record<string, unknown>;
+    } | null;
+  } else {
+    const settingsRead = await readRegularNonSymlinkFileDetailed(settingsPath);
+    if (settingsRead.kind === "ok") {
+      try {
+        settingsParsed = JSON.parse(settingsRead.content) as { env?: Record<string, unknown> };
+      } catch {
       }
-    } catch {
     }
+  }
+  const key = settingsParsed?.env?.ANTHROPIC_API_KEY;
+  if (typeof key === "string" && key.trim().length > 0) {
+    return { accountId: null, email: null, isApiKey: true, hasApiKeyCredentials: true };
   }
 
   const jsonPath = options?.isDefaultHome
@@ -273,6 +322,7 @@ export interface DefaultHomeApiKeyInspection {
 /**
  * Check whether the default Codex (`~/.codex/auth.json`) or Claude (`~/.claude/settings.json`)
  * credential file configures a metered API key, returning booleans only (never secrets).
+ * Follows symlinks to regular files in the user's default home (e.g. dotfiles managers).
  */
 export async function inspectDefaultHomeApiKey(
   family: "codex" | "claude",
@@ -280,33 +330,22 @@ export async function inspectDefaultHomeApiKey(
 ): Promise<DefaultHomeApiKeyInspection> {
   if (family === "codex") {
     const codexHome = resolveDefaultCodexHomePath(options);
-    const authRead = await readRegularNonSymlinkFileDetailed(join(codexHome, "auth.json"));
-    if (authRead.kind !== "ok") return { isApiKey: false, hasCredentials: false };
-    try {
-      const parsed = JSON.parse(authRead.content) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return { isApiKey: false, hasCredentials: false };
-      }
-      const classified = classifyCodexAuthDotJson(parsed);
-      return { isApiKey: classified.isApiKey, hasCredentials: classified.hasCredentials };
-    } catch {
-      return { isApiKey: false, hasCredentials: false };
-    }
+    const parsed = await readDefaultHomeJsonFile(join(codexHome, "auth.json"));
+    if (!parsed) return { isApiKey: false, hasCredentials: false };
+    const classified = classifyCodexAuthDotJson(parsed);
+    return { isApiKey: classified.isApiKey, hasCredentials: classified.hasCredentials };
   }
 
   const target = resolveDefaultClaudeConfigTarget(options);
   const settingsDir = target.isDefaultHome
     ? join(options?.homeOverride ?? homedir(), ".claude")
     : target.dir;
-  const settingsRead = await readRegularNonSymlinkFileDetailed(join(settingsDir, "settings.json"));
-  if (settingsRead.kind !== "ok") return { isApiKey: false, hasCredentials: false };
-  try {
-    const parsed = JSON.parse(settingsRead.content) as { env?: Record<string, unknown> };
-    const key = parsed?.env?.ANTHROPIC_API_KEY;
-    if (typeof key === "string" && key.trim().length > 0) {
-      return { isApiKey: true, hasCredentials: true };
-    }
-  } catch {
+  const parsed = (await readDefaultHomeJsonFile(join(settingsDir, "settings.json"))) as {
+    env?: Record<string, unknown>;
+  } | null;
+  const key = parsed?.env?.ANTHROPIC_API_KEY;
+  if (typeof key === "string" && key.trim().length > 0) {
+    return { isApiKey: true, hasCredentials: true };
   }
   return { isApiKey: false, hasCredentials: false };
 }
