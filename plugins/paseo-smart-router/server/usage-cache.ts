@@ -39,6 +39,7 @@ import { ANTIGRAVITY_SIDEBAR_USAGE_SOURCE_ID } from "./antigravity-usage-source"
 import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
 import { RESERVED_PROVIDER_IDS } from "./isolated-home-guard";
 import {
+  inspectDefaultHomeApiKey,
   probeExtendedProfileUsages,
   readClaudeHomeIdentity,
   readCodexHomeIdentity,
@@ -46,6 +47,7 @@ import {
   resolveDefaultClaudeConfigTarget,
   resolveDefaultCodexHomePath,
   type AntigravityReader,
+  type DefaultHomeApiKeyInspection,
   type LocalAccountIdentity,
 } from "./engine-profile-probes";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
@@ -558,13 +560,16 @@ async function attributeCliUsageReports(
   reports: readonly AttributedUsageReport[],
   metaList: readonly ProviderRuntimeMeta[],
   homeOverride?: string,
+  inspectDefaultHomes = true,
 ): Promise<{
   reports: AttributedUsageReport[];
   slotAccountIds: Map<string, string>;
   mismatchedSlotIds: Set<string>;
+  detectedApiKeySlots: Map<string, boolean>;
 }> {
   const slotAccountIds = new Map<string, string>();
   const mismatchedSlotIds = new Set<string>();
+  const detectedApiKeySlots = new Map<string, boolean>();
   const metaMap = buildProviderMetaMap(metaList);
   const familiesToAttribute = ["codex", "claude"] as const;
 
@@ -583,26 +588,39 @@ async function attributeCliUsageReports(
     );
 
     const defaultMeta = metaMap.get(family);
+    const defaultMetaAlreadyMetered = Boolean(
+      defaultMeta?.hasApiKeyEnv || defaultMeta?.billingMode === "metered",
+    );
+    const allowDefaultSymlink = !defaultMeta?.isolatedHomePath;
     const defaultIdentityPromise: Promise<LocalAccountIdentity | null> =
-      defaultMeta?.hasApiKeyEnv || defaultMeta?.billingMode === "metered"
-        ? Promise.resolve({ accountId: null, email: null, isApiKey: true })
-        : family === "codex"
-          ? readCodexHomeIdentity(
-              resolveDefaultCodexHomePath({
-                configuredPath: defaultMeta?.isolatedHomePath,
-                homeOverride,
-              }),
-            )
-          : (() => {
-              const target = resolveDefaultClaudeConfigTarget({
-                configuredPath: defaultMeta?.isolatedHomePath,
-                homeOverride,
-              });
-              return readClaudeHomeIdentity(target.dir, {
-                isDefaultHome: target.isDefaultHome,
-                homeOverride,
-              });
-            })();
+      defaultMetaAlreadyMetered
+        ? Promise.resolve({
+            accountId: null,
+            email: null,
+            isApiKey: true,
+            hasApiKeyCredentials: defaultMeta?.authStatus !== "unauthenticated",
+          })
+        : !inspectDefaultHomes && !defaultMeta?.isolatedHomePath
+          ? Promise.resolve(null)
+          : family === "codex"
+            ? readCodexHomeIdentity(
+                resolveDefaultCodexHomePath({
+                  configuredPath: defaultMeta?.isolatedHomePath,
+                  homeOverride,
+                }),
+                { allowSymlink: allowDefaultSymlink },
+              )
+            : (() => {
+                const target = resolveDefaultClaudeConfigTarget({
+                  configuredPath: defaultMeta?.isolatedHomePath,
+                  homeOverride,
+                });
+                return readClaudeHomeIdentity(target.dir, {
+                  isDefaultHome: target.isDefaultHome,
+                  homeOverride,
+                  allowSymlink: allowDefaultSymlink,
+                });
+              })();
 
     const [defaultIdentity, customIdentities] = await Promise.all([
       defaultIdentityPromise.catch(() => null),
@@ -620,11 +638,19 @@ async function attributeCliUsageReports(
       ),
     ]);
 
-    if (defaultIdentity && !defaultIdentity.isApiKey && defaultIdentity.accountId) {
+    if (defaultIdentity?.isApiKey) {
+      mismatchedSlotIds.add(family);
+      if (!defaultMetaAlreadyMetered) {
+        detectedApiKeySlots.set(family, defaultIdentity.hasApiKeyCredentials !== false);
+      }
+    } else if (defaultIdentity && defaultIdentity.accountId) {
       slotAccountIds.set(family, defaultIdentity.accountId);
     }
     for (const { slot, identity } of customIdentities) {
-      if (identity && !identity.isApiKey && identity.accountId) {
+      if (identity?.isApiKey) {
+        mismatchedSlotIds.add(slot.id);
+        detectedApiKeySlots.set(slot.id, identity.hasApiKeyCredentials !== false);
+      } else if (identity && identity.accountId) {
         slotAccountIds.set(slot.id, identity.accountId);
       }
     }
@@ -632,10 +658,14 @@ async function attributeCliUsageReports(
     if (familyReports.length === 0) continue;
 
     // Single-slot default setup with a single CLI report: preserve report directly for simplicity
-    // and backwards compatibility (unless explicit accountId contradicts the readable default slot
-    // or default slot is explicitly unauthenticated).
+    // and backwards compatibility (unless the default slot uses an API key, explicit accountId
+    // contradicts the readable default slot, or default slot is explicitly unauthenticated).
     if (customSlots.length === 0 && familyReports.length === 1) {
       const only = familyReports[0]!;
+      if (defaultIdentity?.isApiKey) {
+        mismatchedSlotIds.add(family);
+        continue;
+      }
       const explicitReportId = only._accountId?.trim().toLowerCase() || null;
       const explicitDefaultId =
         defaultIdentity && !defaultIdentity.isApiKey
@@ -737,7 +767,7 @@ async function attributeCliUsageReports(
     }
   }
 
-  return { reports: output, slotAccountIds, mismatchedSlotIds };
+  return { reports: output, slotAccountIds, mismatchedSlotIds, detectedApiKeySlots };
 }
 
 function dedupeUsageReports(
@@ -952,6 +982,10 @@ export class SmartRouterUsageCache {
   private knownCreditsProviders = new Set<string>();
   private directProbeBalances = new Map<string, DirectProbeBalanceRecord>();
   private slotAccountIds = new Map<string, string>();
+  private defaultHomeApiKeys = new Map<"codex" | "claude", DefaultHomeApiKeyInspection>();
+  private refreshDetectedApiKeySlots = new Map<string, { hasCredentials: boolean; seq: number }>();
+  private apiKeyDetectionSeq = 0;
+  private defaultHomeInspectSeq = 0;
   private reportsRevision = 0;
   private stateLoaded = false;
   private stateLoadPromise: Promise<void> | null = null;
@@ -1294,16 +1328,37 @@ export class SmartRouterUsageCache {
     const disabledFamilies = this.deps?.getDisabledFamilies?.();
     for (const item of configMeta) {
       const report = reportById.get(item.id);
+      const defaultInspection =
+        !item.isolatedHomePath && (item.baseFamily === "codex" || item.baseFamily === "claude")
+          ? this.defaultHomeApiKeys.get(item.baseFamily)
+          : undefined;
+      const detectedSlot =
+        this.refreshDetectedApiKeySlots.get(item.id) ??
+        (!item.isolatedHomePath && (item.baseFamily === "codex" || item.baseFamily === "claude")
+          ? this.refreshDetectedApiKeySlots.get(item.baseFamily)
+          : undefined);
+      const detectedMidTtl = detectedSlot !== undefined;
+      const hasApiKeyEnv =
+        item.hasApiKeyEnv || defaultInspection?.isApiKey === true || detectedMidTtl;
+      const billingMode = hasApiKeyEnv ? "metered" : item.billingMode;
+      const missingApiKeyCredentials =
+        !item.hasApiKeyEnv &&
+        ((defaultInspection?.isApiKey === true && !defaultInspection.hasCredentials) ||
+          detectedSlot?.hasCredentials === false);
       // Never let a stale cached `authenticated` usage report overwrite explicit disk `unauthenticated` (P1 #8).
       const resolvedAuthStatus =
-        item.authStatus === "unauthenticated"
+        item.authStatus === "unauthenticated" || missingApiKeyCredentials
           ? "unauthenticated"
-          : report?.authStatus && report.authStatus !== "unknown"
-            ? report.authStatus
-            : item.authStatus;
+          : hasApiKeyEnv
+            ? "authenticated"
+            : report?.authStatus && report.authStatus !== "unknown"
+              ? report.authStatus
+              : item.authStatus;
       byId.set(item.id, {
         ...item,
-        accountLabel: report?.accountLabel ?? item.accountLabel ?? null,
+        billingMode,
+        hasApiKeyEnv,
+        accountLabel: hasApiKeyEnv ? null : (report?.accountLabel ?? item.accountLabel ?? null),
         authStatus: resolvedAuthStatus,
         familyDisabledOnHost:
           item.familyDisabledOnHost ?? isFamilyDisabled(item.baseFamily, disabledFamilies),
@@ -1318,6 +1373,14 @@ export class SmartRouterUsageCache {
       if (cat.id === "antigravity" && this.providerMetaReadError) continue;
       const report = reportById.get(cat.id);
       const baseFamily = inferBaseFamilyFromId(cat.id);
+      const defaultInspection =
+        cat.id === "codex" || cat.id === "claude" ? this.defaultHomeApiKeys.get(cat.id) : undefined;
+      const detectedSlot = this.refreshDetectedApiKeySlots.get(cat.id);
+      const detectedMidTtl = detectedSlot !== undefined;
+      const hasApiKeyEnv = defaultInspection?.isApiKey === true || detectedMidTtl;
+      const missingApiKeyCredentials =
+        (defaultInspection?.isApiKey === true && !defaultInspection.hasCredentials) ||
+        detectedSlot?.hasCredentials === false;
       byId.set(cat.id, {
         id: cat.id,
         label: cat.label || cat.id,
@@ -1325,13 +1388,45 @@ export class SmartRouterUsageCache {
         baseFamily,
         enabled: !cat.disabled,
         isCustomProfile: false,
-        billingMode: "subscription",
-        hasApiKeyEnv: false,
+        billingMode: hasApiKeyEnv ? "metered" : "subscription",
+        hasApiKeyEnv,
         baseUrlHost: null,
         isolatedHomePath: null,
-        authStatus: report?.authStatus ?? (cat.available ? "authenticated" : "unknown"),
-        accountLabel: report?.accountLabel ?? null,
+        authStatus: missingApiKeyCredentials
+          ? "unauthenticated"
+          : hasApiKeyEnv
+            ? "authenticated"
+            : (report?.authStatus ?? (cat.available ? "authenticated" : "unknown")),
+        accountLabel: hasApiKeyEnv ? null : (report?.accountLabel ?? null),
         familyDisabledOnHost: isFamilyDisabled(baseFamily, disabledFamilies),
+      });
+    }
+
+    // Even when host provider catalog has not loaded or failed, never drop detected default-home
+    // API key billing classification for built-in codex/claude under fail-open subscription policies.
+    for (const family of ["codex", "claude"] as const) {
+      if (byId.has(family)) continue;
+      const defaultInspection = this.defaultHomeApiKeys.get(family);
+      const detectedSlot = this.refreshDetectedApiKeySlots.get(family);
+      const hasApiKeyEnv = defaultInspection?.isApiKey === true || detectedSlot !== undefined;
+      if (!hasApiKeyEnv) continue;
+      const missingApiKeyCredentials =
+        (defaultInspection?.isApiKey === true && !defaultInspection.hasCredentials) ||
+        detectedSlot?.hasCredentials === false;
+      byId.set(family, {
+        id: family,
+        label: family,
+        extendsProvider: null,
+        baseFamily: family,
+        enabled: !(this.hostProvidersCache?.disabledProviders.has(family) ?? false),
+        isCustomProfile: false,
+        billingMode: "metered",
+        hasApiKeyEnv: true,
+        baseUrlHost: null,
+        isolatedHomePath: null,
+        authStatus: missingApiKeyCredentials ? "unauthenticated" : "authenticated",
+        accountLabel: null,
+        familyDisabledOnHost: isFamilyDisabled(family, disabledFamilies),
       });
     }
 
@@ -1394,9 +1489,84 @@ export class SmartRouterUsageCache {
       this.lastCodexFastOn = undefined;
     }
     this.slotAccountIds.delete(providerId);
+    this.refreshDetectedApiKeySlots.delete(providerId);
+    if (providerId === "codex" || providerId === "claude") {
+      this.defaultHomeApiKeys.delete(providerId);
+    }
     this.reports = this.reports.filter((r) => r.sourceId !== providerId);
     if (removedProtected || removedCredits || removedDirectBalance || removedFast || clearedLegacyFast) {
       await this.persistState();
+    }
+  }
+
+  private shouldInspectDefaultHomes(): boolean {
+    return (
+      Boolean(this.deps?.homeOverride) ||
+      (!this.deps?.readProviderMeta && !this.deps?.readProviderMetaResult)
+    );
+  }
+
+  /**
+   * Fast local-file-only re-check of default Codex/Claude credential files (no subprocesses).
+   * Ensures mid-TTL switches to API keys immediately gate routing/retries and purge stale reports.
+   */
+  async refreshDefaultHomeApiKeys(): Promise<void> {
+    if (this.disposed || !this.shouldInspectDefaultHomes()) return;
+    const startInvalidationSeq = this.invalidationSeq;
+    const inspectSeq = ++this.defaultHomeInspectSeq;
+    const [codexInspection, claudeInspection] = await Promise.all([
+      inspectDefaultHomeApiKey("codex", { homeOverride: this.deps?.homeOverride }).catch(() => ({
+        isApiKey: false,
+        hasCredentials: false,
+      })),
+      inspectDefaultHomeApiKey("claude", { homeOverride: this.deps?.homeOverride }).catch(() => ({
+        isApiKey: false,
+        hasCredentials: false,
+      })),
+    ]);
+    if (
+      this.disposed ||
+      startInvalidationSeq !== this.invalidationSeq ||
+      inspectSeq < this.defaultHomeInspectSeq
+    ) {
+      return;
+    }
+
+    const updates: Array<["codex" | "claude", DefaultHomeApiKeyInspection]> = [
+      ["codex", codexInspection],
+      ["claude", claudeInspection],
+    ];
+    let stateChanged = false;
+    let reportsPurged = false;
+    for (const [family, inspection] of updates) {
+      this.defaultHomeApiKeys.set(family, inspection);
+      const configItem = this.providerMetaCache?.find((m) => m.id === family);
+      if (configItem?.isolatedHomePath) continue;
+      if (inspection.isApiKey) {
+        const prevLen = this.reports.length;
+        this.reports = this.reports.filter((r) => r.sourceId !== family);
+        if (this.reports.length !== prevLen) reportsPurged = true;
+        this.slotAccountIds.delete(family);
+        if (this.directProbeBalances.delete(family)) stateChanged = true;
+        if (Object.hasOwn(this.lastCodexFastOnByProvider, family)) {
+          delete this.lastCodexFastOnByProvider[family];
+          stateChanged = true;
+        }
+        if (family === "codex" && this.lastCodexFastOn !== undefined) {
+          this.lastCodexFastOn = undefined;
+          stateChanged = true;
+        }
+      } else {
+        this.refreshDetectedApiKeySlots.delete(family);
+      }
+    }
+    if (reportsPurged) {
+      this.reportsRevision += 1;
+      if (this.reports.length === 0) this.fetchedAtMs = 0;
+      this.lastReportsFingerprint = fingerprintUsageReports(this.reports);
+    }
+    if (stateChanged) {
+      void this.persistState();
     }
   }
 
@@ -1418,10 +1588,13 @@ export class SmartRouterUsageCache {
     }
 
     const startInvalidationSeq = this.invalidationSeq;
+    const startDetectSeq = this.apiKeyDetectionSeq;
+    const inspectSeq = ++this.defaultHomeInspectSeq;
     const epoch = ++this.providerMetaEpoch;
     const disabledFamilies = this.deps?.getDisabledFamilies?.();
     let run: Promise<ProviderRuntimeMeta[]> | null = null;
     run = (async () => {
+      const shouldInspectDefaultHomes = this.shouldInspectDefaultHomes();
       let nextMeta: ProviderRuntimeMeta[];
       let nextReadError: boolean;
       if (this.deps?.readProviderMetaResult) {
@@ -1439,13 +1612,26 @@ export class SmartRouterUsageCache {
           nextReadError = true;
         }
       } else {
-        const res = await readHostProviderMetaResult({ disabledFamilies }).catch(() => ({
+        const res = await readHostProviderMetaResult({
+          disabledFamilies,
+          homeOverride: this.deps?.homeOverride,
+        }).catch(() => ({
           meta: [],
           readError: true,
         }));
         nextMeta = res.meta;
         nextReadError = res.readError;
       }
+      const defaultHomeInspections = shouldInspectDefaultHomes
+        ? await Promise.all([
+            inspectDefaultHomeApiKey("codex", { homeOverride: this.deps?.homeOverride }).catch(
+              () => ({ isApiKey: false, hasCredentials: false }),
+            ),
+            inspectDefaultHomeApiKey("claude", { homeOverride: this.deps?.homeOverride }).catch(
+              () => ({ isApiKey: false, hasCredentials: false }),
+            ),
+          ])
+        : null;
 
       // Guard against stale/error reads resolving after invalidation or a newer force refresh.
       if (epoch < this.providerMetaEpoch || startInvalidationSeq !== this.invalidationSeq) {
@@ -1453,6 +1639,20 @@ export class SmartRouterUsageCache {
           return this.inFlightProviderMeta;
         }
         return this.mergeProviderMetaWithRuntime(this.providerMetaCache ?? []);
+      }
+
+      if (defaultHomeInspections) {
+        if (inspectSeq >= this.defaultHomeInspectSeq) {
+          this.defaultHomeApiKeys.set("codex", defaultHomeInspections[0]);
+          this.defaultHomeApiKeys.set("claude", defaultHomeInspections[1]);
+        }
+      } else {
+        this.defaultHomeApiKeys.clear();
+      }
+      for (const [slotId, entry] of this.refreshDetectedApiKeySlots.entries()) {
+        if (entry.seq <= startDetectSeq) {
+          this.refreshDetectedApiKeySlots.delete(slotId);
+        }
       }
 
       if (nextReadError) this.antigravity?.invalidate();
@@ -1499,10 +1699,16 @@ export class SmartRouterUsageCache {
     if (changedProviderId) {
       this.reports = this.reports.filter((r) => r.sourceId !== changedProviderId);
       this.slotAccountIds.delete(changedProviderId);
+      this.refreshDetectedApiKeySlots.delete(changedProviderId);
+      if (changedProviderId === "codex" || changedProviderId === "claude") {
+        this.defaultHomeApiKeys.delete(changedProviderId);
+      }
     } else {
       // Global invalidation purges cached reports so a subsequent empty refresh cannot resurrect stale data (P1 #10).
       this.reports = [];
       this.slotAccountIds.clear();
+      this.defaultHomeApiKeys.clear();
+      this.refreshDetectedApiKeySlots.clear();
     }
   }
 
@@ -1849,6 +2055,7 @@ export class SmartRouterUsageCache {
         probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => []),
         this.getProviderMeta(force).catch(() => []),
       ]);
+      const metaEpochAtFetch = this.providerMetaEpoch;
       // Re-check epoch, invalidation, disposed, and live host disabledFamilies BEFORE spawning extended CLI probes (H2, #11).
       if (isStaleOrDisposed()) {
         return this.inFlightUsage && this.inFlightUsage !== run
@@ -1864,6 +2071,7 @@ export class SmartRouterUsageCache {
         cleanedBase,
         metaList,
         this.deps?.homeOverride,
+        this.shouldInspectDefaultHomes(),
       );
       if (isStaleOrDisposed()) {
         return this.inFlightUsage && this.inFlightUsage !== run
@@ -2040,6 +2248,14 @@ export class SmartRouterUsageCache {
         }
       }
 
+      if (this.providerMetaEpoch === metaEpochAtFetch) {
+        for (const [slotId, hasCredentials] of attributed.detectedApiKeySlots) {
+          this.refreshDetectedApiKeySlots.set(slotId, {
+            hasCredentials,
+            seq: ++this.apiKeyDetectionSeq,
+          });
+        }
+      }
       this.slotAccountIds = attributed.slotAccountIds;
       const prevFingerprint = this.lastReportsFingerprint;
       if (combined.length > 0) {

@@ -21,6 +21,7 @@ import {
   inspectAntigravityIsolatedHome,
   inspectClaudeIsolatedHome,
   inspectCodexIsolatedHome,
+  inspectDefaultHomeApiKey,
 } from "./engine-profile-probes";
 import {
   AGY_APP_DATA_DIR_NAME,
@@ -157,6 +158,18 @@ export async function readHostProviderMetaResult(
         : hasApiKeyEnv
           ? "authenticated"
           : inspected.authStatus;
+    } else if (!isolatedHomePath && (baseFamily === "codex" || baseFamily === "claude")) {
+      if (hasApiKeyEnv) {
+        authStatus = "authenticated";
+      } else {
+        const inspected = await inspectDefaultHomeApiKey(baseFamily, {
+          homeOverride: options?.homeOverride,
+        });
+        if (inspected.isApiKey) {
+          hasApiKeyEnv = true;
+          authStatus = inspected.hasCredentials ? "authenticated" : "unauthenticated";
+        }
+      }
     } else if (hasApiKeyEnv) {
       authStatus = "authenticated";
     } else if (baseFamily === "better-paseo-antigravity" && isCustomProfile) {
