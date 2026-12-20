@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { HostProjectOverviewSnapshot } from "../shared/project-overview";
 import {
+  beginOverviewConnection,
   computeCrossHostOverviewState,
+  endOverviewConnection,
   markHostOverviewOffline,
   receiveHostOverviewSnapshot,
+  registerOverviewHost,
   resetOverviewStoreForTests,
 } from "./overview-store";
 
@@ -79,4 +82,75 @@ test("B2: overview store prefers online primary and degrades replica strictly to
   assert.equal(sConflict.multiPrimaryConflict, true);
   assert.equal(sConflict.canWrite, false);
   assert.equal(sConflict.primaryHostId, null);
+});
+
+test("a mounted v2 host stays readable and participates in primary selection during a rolling upgrade", () => {
+  const key = Symbol.for("paseo-ask-inbox.overview-store.v2");
+  const previous = Reflect.get(globalThis, key);
+  const snapshot = makeSnap("srv-a", "primary", 1000, "Original");
+  const slot = { serverId: "srv-a", snapshot, receivedAtMs: 1000, online: true, registration: 1 };
+  const slots = new Map([["srv-a", slot]]);
+  const visible: string[][] = [];
+  // Mounted v2 listeners read snapshot.enabled directly, even during registration.
+  const listeners = new Set([() => {
+    visible.push(Array.from(slots.values()).filter((s) => s.snapshot.enabled).map((s) => s.serverId));
+  }]);
+  Reflect.set(globalThis, key, { slots, listeners, cachedState: null });
+  try {
+    beginOverviewConnection(2);
+    assert.equal(computeCrossHostOverviewState().projects[0]?.label, "Original");
+    visible.length = 0;
+    registerOverviewHost("srv-b", 2);
+    endOverviewConnection(2);
+    assert.deepEqual(visible.at(-1), ["srv-a"]);
+    assert.equal(computeCrossHostOverviewState().recoveryReady, false);
+
+    receiveHostOverviewSnapshot(makeSnap("srv-b", "primary", 2000, "New"), 2);
+    assert.deepEqual(visible.at(-1), ["srv-a", "srv-b"]);
+    assert.equal(computeCrossHostOverviewState().multiPrimaryConflict, true);
+    assert.equal(computeCrossHostOverviewState().canWrite, false);
+
+    markHostOverviewOffline("srv-b", 2);
+    assert.equal(computeCrossHostOverviewState().recoveryReady, true);
+    beginOverviewConnection(3);
+    registerOverviewHost("srv-a", 3);
+    endOverviewConnection(3);
+    markHostOverviewOffline("srv-a", 1);
+    assert.equal(receiveHostOverviewSnapshot(snapshot, 1), false);
+    assert.equal(computeCrossHostOverviewState().recoveryReady, false);
+    receiveHostOverviewSnapshot(makeSnap("srv-a", "primary", 3000, "Upgraded"), 3);
+    assert.equal(computeCrossHostOverviewState().recoveryReady, true);
+    assert.equal(computeCrossHostOverviewState().projects[0]?.label, "Upgraded");
+  } finally {
+    Reflect.set(globalThis, key, previous);
+  }
+});
+
+test("an older bundle can publish a snapshot and refill the v2 cache after the first upgrade", () => {
+  resetOverviewStoreForTests();
+  const snapshot = makeSnap("srv-a", "primary", 1000, "Original");
+  receiveHostOverviewSnapshot(snapshot, 1);
+  const { recoveryReady, pendingCaptureCount, ...legacyCache } = computeCrossHostOverviewState();
+  beginOverviewConnection(2);
+  const key = Symbol.for("paseo-ask-inbox.overview-store.v2");
+  const shared = Reflect.get(globalThis, key);
+  shared.slots.set("srv-a", { serverId: "srv-a", snapshot, receivedAtMs: 1000, online: true, registration: 1 });
+  shared.cachedState = legacyCache;
+  const pending = computeCrossHostOverviewState();
+  assert.equal(pending.recoveryReady, false);
+  assert.equal(pending.pendingCaptureCount, 0);
+  assert.equal(computeCrossHostOverviewState(), pending);
+  endOverviewConnection(2);
+  assert.equal(computeCrossHostOverviewState().recoveryReady, true);
+});
+
+test("a first registration stays loading until a real snapshot arrives", () => {
+  resetOverviewStoreForTests();
+  beginOverviewConnection(1);
+  registerOverviewHost("srv-a", 1);
+  endOverviewConnection(1);
+  assert.equal(computeCrossHostOverviewState().isLoading, true);
+  receiveHostOverviewSnapshot({ ...makeSnap("srv-a", "readonly", 0, "Disabled"), enabled: false }, 1);
+  assert.equal(computeCrossHostOverviewState().isLoading, false);
+  assert.equal(computeCrossHostOverviewState().canWrite, false);
 });

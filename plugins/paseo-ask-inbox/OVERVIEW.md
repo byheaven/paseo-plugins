@@ -42,6 +42,8 @@ Additional workflows built into the plugin:
 
 Requires Paseo `>=0.20.0` (desktop, web, iOS, or Android; inline chat footer cards require Paseo app `>=0.20.3` and fall back gracefully on older apps). Current in-app UI labels are Simplified Chinese.
 
+Updating one host at a time keeps the Inbox-first sidebar available in an already-open window. Hosts share overview snapshots while they reconnect. Conflicting primary hosts keep project editing read-only.
+
 All behavior works out of the box with zero configuration. Under **Settings → Plugins → Unified Inbox**, you can optionally configure per host:
 
 - **Inline chat paragraph annotations**: Toggle per-paragraph annotation on completed assistant messages on or off (enabled by default; turning off immediately restores native Paseo message rendering and hides existing annotations until it is turned back on).

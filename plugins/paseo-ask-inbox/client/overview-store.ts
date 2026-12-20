@@ -26,36 +26,39 @@ export interface CrossHostOverviewState {
   readonly fetchedAtMs: number;
 }
 
+// Mounted v2 readers dereference both fields before a new host's first snapshot.
+const AWAITING_SNAPSHOT = { enabled: false, fetchedAtMs: 0 } as const;
+
 interface HostOverviewSlot {
   readonly serverId: string;
-  readonly snapshot: HostProjectOverviewSnapshot | null;
+  readonly snapshot: HostProjectOverviewSnapshot | typeof AWAITING_SNAPSHOT | null;
   readonly receivedAtMs: number;
   readonly online: boolean;
-  readonly reported: boolean;
-  readonly unsupported: boolean;
+  readonly reported?: boolean;
+  readonly unsupported?: boolean;
   readonly registration: number;
 }
+
+type LegacyOverviewState = Omit<CrossHostOverviewState, "recoveryReady" | "pendingCaptureCount">;
 
 interface OverviewStoreInternals {
   readonly slots: Map<string, HostOverviewSlot>;
   readonly pendingConnections: Set<number>;
   readonly listeners: Set<() => void>;
-  cachedState: CrossHostOverviewState | null;
+  cachedState: CrossHostOverviewState | LegacyOverviewState | null;
 }
 
+type SharedOverviewStore = OverviewStoreInternals | Omit<OverviewStoreInternals, "pendingConnections">;
 const STORE_KEY = Symbol.for("paseo-ask-inbox.overview-store.v2");
-const g = globalThis as typeof globalThis & { [STORE_KEY]?: OverviewStoreInternals };
+const g = globalThis as typeof globalThis & { [STORE_KEY]?: SharedOverviewStore };
 
 function getInternals(): OverviewStoreInternals {
-  if (!g[STORE_KEY]) {
-    g[STORE_KEY] = {
-      slots: new Map(),
-      pendingConnections: new Set(),
-      listeners: new Set(),
-      cachedState: null,
-    };
-  }
-  return g[STORE_KEY]!;
+  const store = g[STORE_KEY];
+  if (store && "pendingConnections" in store) return store;
+  return (g[STORE_KEY] = Object.assign(
+    store ?? { slots: new Map(), listeners: new Set<() => void>(), cachedState: null },
+    { pendingConnections: new Set<number>() },
+  ));
 }
 
 function notify(): void {
@@ -92,7 +95,7 @@ export function registerOverviewHost(serverId: string, registration = 0): void {
   if (prev && prev.registration === registration) return;
   s.slots.set(cleanId, {
     serverId: cleanId,
-    snapshot: prev?.snapshot ?? null,
+    snapshot: prev?.snapshot ?? AWAITING_SNAPSHOT,
     receivedAtMs: prev?.receivedAtMs ?? 0,
     online: true,
     reported: false,
@@ -110,7 +113,7 @@ export function markHostOverviewUnsupported(serverId: string, registration = 0):
   if (prev && registration > 0 && prev.registration > registration) return;
   s.slots.set(cleanId, {
     serverId: cleanId,
-    snapshot: prev?.snapshot ?? null,
+    snapshot: prev?.snapshot ?? AWAITING_SNAPSHOT,
     receivedAtMs: prev?.receivedAtMs ?? 0,
     online: prev?.online ?? true,
     reported: prev?.reported ?? false,
@@ -171,7 +174,7 @@ export function markHostOverviewUnsettled(serverId: string, registration = 0): v
   const prev = s.slots.get(cleanId);
   if (!prev) return;
   if (registration > 0 && prev.registration > registration) return;
-  if (prev.online && !prev.reported && !prev.unsupported && prev.registration >= registration) return;
+  if (prev.online && prev.reported === false && !prev.unsupported && prev.registration >= registration) return;
   s.slots.set(cleanId, {
     ...prev,
     online: true,
@@ -211,12 +214,13 @@ export function resetOverviewStoreForTests(): void {
 
 export function computeCrossHostOverviewState(): CrossHostOverviewState {
   const s = getInternals();
-  if (s.cachedState) return s.cachedState;
+  // Another mounted bundle may refill the cache in the original v2 shape.
+  if (s.cachedState && "recoveryReady" in s.cachedState) return s.cachedState;
 
   const allSlots = Array.from(s.slots.values());
   const reportedSlots = allSlots.filter(
     (slot): slot is HostOverviewSlot & { readonly snapshot: HostProjectOverviewSnapshot } =>
-      slot.snapshot !== null,
+      slot.snapshot !== null && "serverId" in slot.snapshot,
   );
   if (reportedSlots.length === 0) {
     const loading: CrossHostOverviewState = {
@@ -267,7 +271,7 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
 
   const hasUnsettledOnlineHost =
     s.pendingConnections.size > 0 ||
-    allSlots.some((sl) => sl.online && !sl.reported && !sl.unsupported);
+    allSlots.some((sl) => sl.online && sl.reported === false && !sl.unsupported);
 
   const onlinePrimaries = enabledSlots
     .filter((sl) => sl.online && sl.snapshot.writeMode === "primary")
