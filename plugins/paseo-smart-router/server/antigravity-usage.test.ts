@@ -279,6 +279,131 @@ describe("Antigravity subscription demand", () => {
     } finally { await close(); }
   });
 
+  test("a forced reader joining a cached failure actually checks usage", async () => {
+    const { home, host, cache, close } = await setup(true);
+    let fail = true;
+    const reader = new AntigravityUsage(() => now, () => {}, {
+      identity: async () => fail ? null : "test",
+      usage: async () => parseAntigravityUsagePayload(envelope()).windows,
+    }, home);
+    try {
+      await cache.getHostProviders(host);
+      const slot = (await cache.getProviderMeta()).find(m => m.id === official)!;
+      await reader.refresh(slot, false, false, 500);
+      expect(reader.reports()[0]?.status).toBe("unavailable");
+      fail = false;
+      const cached = reader.refresh(slot, false, false, 500);
+      const forced = reader.refresh(slot, true, false, 500);
+      await Promise.all([cached, forced]);
+      expect(reader.reports()[0]?.windows).toHaveLength(4);
+    } finally { reader.invalidate(); await close(); }
+  });
+
+  test("a failed catalog notifies subscribers when it withdraws a visible reading", async () => {
+    const { host, cache, state, close } = await setup(true);
+    try {
+      state.configured = [official];
+      await cache.scheduleAntigravityRefresh(host);
+      expect(cache.peekOfficialAntigravityUsage()?.windows).toHaveLength(4);
+      let withdrawn = false;
+      const stop = cache.subscribe(event => {
+        if (event.kind === "usage" && !cache.peekOfficialAntigravityUsage()) withdrawn = true;
+      });
+      cache.getHostProviders = async () => { throw new Error("catalog unavailable"); };
+      await cache.scheduleAntigravityRefresh(host);
+      stop();
+      expect(cache.peekOfficialAntigravityUsage()).toBeUndefined();
+      expect(withdrawn).toBe(true);
+    } finally { await close(); }
+  });
+
+  test("an Antigravity revision cannot revive an expired subscription at final selection", async () => {
+    const { home, close } = await setup(true);
+    let clock = now;
+    const host = { providers: { snapshot: async () => ({ providers: [
+      { provider: "codex", available: true, models: [{ id: "gpt-6.3-astra" }] },
+      { provider: official, available: true, models: [{ id: "gemini-4-neon" }] },
+    ] }) } } as never;
+    const cache = new SmartRouterUsageCache({
+      statePath: join(home, "mixed.json"), homeOverride: home, now: () => clock,
+      antigravity: { identity: async () => "test", usage: async () => parseAntigravityUsagePayload(envelope()).windows },
+      readProviderMetaResult: async () => ({ meta: [], readError: false }),
+      readDisabledProviders: async () => new Set(),
+      probeUsage: async () => [{
+        sourceId: "codex", status: "available", planLabel: "prolite", balances: [],
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 25, remainingPct: 75, resetsAt: reset, durationSeconds: 604800 }],
+      }],
+    });
+    const config = parseSmartRouterConfig({ policy: { exhaustionBehavior: "fail_closed" }, routes: [{
+      id: "work", name: "Work", strategy: "priority", candidates: [
+        { provider: official, model: "gemini-4-neon", tier: "primary" },
+        { provider: "codex", model: "gpt-6.3-astra", tier: "secondary" },
+      ],
+    }] });
+    const create = () => handleAgentCreateBefore({
+      request: { config: { provider: "smart-router" as never, cwd: home, model: "work" }, workspaceId: "work" },
+    }, {
+      paseo: host, getConfig: () => config, usageCache: cache,
+      decisionLog: new DecisionLogStore(join(home, "mixed-log.json")), now: () => clock,
+    });
+    try {
+      const known = cache.getKnownProtectedProviders.bind(cache);
+      cache.getKnownProtectedProviders = async () => {
+        clock += 300_001;
+        cache.invalidateHostProviders(official);
+        return known();
+      };
+      await expect(create()).rejects.toThrow(/Work/);
+      cache.getKnownProtectedProviders = known;
+      expect((await create())?.config.provider).toBe(official);
+    } finally { cache.dispose(); await close(); }
+  });
+
+  test("a cold catalog can finish warming after the interactive deadline", async () => {
+    const { cache, state, host, close } = await setup(true);
+    try {
+      state.configured = [official];
+      const catalog = cache.getHostProviders.bind(cache);
+      cache.getHostProviders = async (api, options) => {
+        await Bun.sleep(7_700);
+        return catalog(api, options);
+      };
+      const warm = cache.scheduleAntigravityRefresh(host);
+      const snap = await cache.getUsageSnapshotForCreateHook(host, { ...demand, waitBudgetMs: 100 });
+      expect(snap.reports).toHaveLength(0);
+      await warm;
+      expect(cache.peekOfficialAntigravityUsage()?.windows).toHaveLength(4);
+      expect(state.queried).toHaveLength(1);
+    } finally { await close(); }
+  }, 12_000);
+
+  test("an unchanged renewal after expiry wakes a preview that saw no reading", async () => {
+    const { cache, host, state, close } = await setup(true);
+    try {
+      state.configured = [official];
+      await cache.scheduleAntigravityRefresh(host);
+      expect(cache.peekOfficialAntigravityUsage()?.windows).toHaveLength(4);
+      state.now += 5 * 60_000;
+      expect(cache.peekUsageForDisplay().usageSnapshot.reports).toHaveLength(0);
+      const visible: string[] = [];
+      const stop = cache.subscribe(event => {
+        if (event.kind !== "usage") return;
+        const reading = cache.peekOfficialAntigravityUsage();
+        if (reading?.observedAt) visible.push(reading.observedAt);
+      });
+      await cache.scheduleAntigravityRefresh(host);
+      await cache.scheduleAntigravityRefresh(host);
+      stop();
+      expect(state.queried).toHaveLength(2);
+      expect(visible).toEqual([new Date(state.now).toISOString()]);
+    } finally { await close(); }
+  });
+
+  test("a cold slot without a catalog retries as promptly as a failed read", async () => {
+    const sampler = new AntigravityUsage(() => now, () => {});
+    expect(sampler.nextRefreshDelay([official])).toBe(60_000);
+  });
+
   test("a slow automatic reading survives create and preview timeouts and serves the next dispatch", async () => {
     const { cache, host, state, home, close } = await setup();
     let finish!: () => void;

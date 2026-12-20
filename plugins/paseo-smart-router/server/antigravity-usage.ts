@@ -117,7 +117,7 @@ export class AntigravityUsage {
 
   constructor(
     private readonly now: () => number,
-    private readonly changed: (prev: NormalizedUsageReport | undefined, next: NormalizedUsageReport) => void,
+    private readonly changed: (prev: NormalizedUsageReport | undefined, next: NormalizedUsageReport | undefined) => void,
     private readonly reader: AntigravityReader = antigravityReader,
     homeOverride?: string,
   ) {
@@ -144,6 +144,7 @@ export class AntigravityUsage {
       for (const [id, prior] of before) {
         if ((ids === "all" || ids.includes(id)) && !this.pending.has(id) && this.samples.get(id) === prior) {
           this.samples.delete(id);
+          this.changed(prior.report, undefined);
         }
       }
     };
@@ -167,9 +168,7 @@ export class AntigravityUsage {
     let delay = TTL_MS;
     for (const id of ids) {
       const sample = this.samples.get(id);
-      if (sample && sample.sampledAt <= now) {
-        delay = Math.min(delay, sample.expires - now);
-      }
+      delay = Math.min(delay, sample && sample.sampledAt <= now ? sample.expires - now : RETRY_MS);
     }
     return Math.max(1_000, delay);
   }
@@ -208,22 +207,30 @@ export class AntigravityUsage {
     const { signal } = controller;
     const unavailable = () => sample(id, home, null, [], this.now());
     const expiresAt = performance.now() + budgetMs;
-    let deadline: ReturnType<typeof setTimeout>;
+    const deadline = setTimeout(() => controller.abort(), Math.max(0, budgetMs));
     const stopped = new Promise<Sample>(resolve => {
       signal.addEventListener("abort", () => resolve(unavailable()), { once: true });
-      deadline = setTimeout(() => controller.abort(), Math.max(0, budgetMs));
     });
-    const result = Promise.race([this.read(meta, home, prev, force, signal), stopped])
-      .catch(unavailable)
-      .then(next => {
-        clearTimeout(deadline);
-        if (this.pending.get(id)?.controller !== controller) return;
-        if (signal.aborted || performance.now() >= expiresAt) next = unavailable();
-        this.pending.delete(id);
-        this.samples.set(id, next);
-        if (prev !== next) this.changed(prev?.report, next.report);
-        return next.report;
-      });
+    const attempt = (forceRead: boolean) =>
+      Promise.race([this.read(meta, home, prev, forceRead, signal), stopped]).catch(unavailable);
+    const result = (async () => {
+      let next = await attempt(force);
+      // A force request can join after the warm read chose to reuse its cached sample.
+      if (next === prev && !signal.aborted && this.pending.get(id)?.force) {
+        next = await attempt(true);
+      }
+      clearTimeout(deadline);
+      if (this.pending.get(id)?.controller !== controller) return;
+      if (signal.aborted || performance.now() >= expiresAt) next = unavailable();
+      this.pending.delete(id);
+      this.samples.set(id, next);
+      if (prev !== next) {
+        // A preview may have observed a gap even when renewal leaves the percentages unchanged.
+        const restored = prev && prev.expires <= next.sampledAt && next.report.status === "available";
+        this.changed(restored ? undefined : prev?.report, next.report);
+      }
+      return next.report;
+    })();
     this.pending.set(id, { controller, result, force });
     return result;
   }
