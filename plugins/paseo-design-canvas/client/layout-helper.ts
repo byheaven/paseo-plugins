@@ -188,6 +188,30 @@ export function openAgentTabInLeftPane(
 
   const initial = anchorTab();
 
+  // Re-read layout state to verify the new agent tab actually landed in a distinct left/main pane (M2).
+  const isPlacedInDistinctLeftPane = (curState: PluginWorkspaceLayoutState): { ok: boolean; tabId: string | null; paneId: string | null } => {
+    const actual = findAgentTab(curState);
+    if (!actual || !actual.paneId) return { ok: false, tabId: actual?.id ?? null, paneId: actual?.paneId ?? null };
+    const pane = curState.panes.find((p) => p.id === actual.paneId);
+    const inMainPane = pane?.kind === "main";
+    const collidesWithCanvasPane = Boolean(!canvasInExplorer && canvasTab?.paneId && actual.paneId === canvasTab.paneId);
+    return {
+      ok: Boolean(inMainPane && !collidesWithCanvasPane),
+      tabId: actual.id,
+      paneId: actual.paneId,
+    };
+  };
+
+  let verified = isPlacedInDistinctLeftPane(layout.get());
+  if (!verified.ok && !canvasInExplorer && canvasTab?.id) {
+    // Host refused split/move and placed the new tab over the canvas pane: keep canvas visible instead of obscuring it!
+    try {
+      layout.focus(canvasTab.id);
+    } catch {
+      // Ignore focus error if canvas tab closed.
+    }
+  }
+
   // Bounded watcher for Paseo's asynchronous auto-tab-insertion on parentless agent creation (H4).
   let settled = false;
   let unsub: (() => void) | null = null;
@@ -222,10 +246,21 @@ export function openAgentTabInLeftPane(
         correctedMisplacement = true;
         try {
           const moved = layout.move(found.id, targetPaneId ? { type: "pane", paneId: targetPaneId } : placement);
-          if (!targetPaneId && moved.paneId) targetPaneId = moved.paneId;
-          layout.focus(moved.tabId);
+          if (!targetPaneId && moved.paneId && moved.paneId !== canvasTab?.paneId) targetPaneId = moved.paneId;
+          const postMove = isPlacedInDistinctLeftPane(layout.get());
+          if (postMove.ok) {
+            layout.focus(moved.tabId);
+          } else if (!canvasInExplorer && canvasTab?.id) {
+            layout.focus(canvasTab.id);
+          }
         } catch {
-          // Ignore transient move failure.
+          if (!canvasInExplorer && canvasTab?.id) {
+            try {
+              layout.focus(canvasTab.id);
+            } catch {
+              // Ignore.
+            }
+          }
         }
       }
       if (canvasInExplorer && !cur.explorer.visible) {
@@ -243,9 +278,9 @@ export function openAgentTabInLeftPane(
   }
 
   return {
-    openedInLeftPane: Boolean(initial?.tabId),
-    tabId: initial?.tabId ?? null,
-    paneId: initial?.paneId ?? null,
+    openedInLeftPane: verified.ok,
+    tabId: verified.tabId ?? initial?.tabId ?? null,
+    paneId: verified.paneId ?? initial?.paneId ?? null,
     cleanup,
   };
 }
@@ -364,8 +399,5 @@ export function resolveEffectiveTargetAgent(input: {
   }
   const fallback = input.fallbackAgentId ? byId.get(input.fallbackAgentId) : undefined;
   if (fallback) return { agent: fallback, mode: "auto", stalePinned: false, staleLeft: false };
-  if (input.liveAgents.length === 1) {
-    return { agent: input.liveAgents[0]!, mode: "auto", stalePinned: false, staleLeft: false };
-  }
   return { agent: null, mode: "missing", stalePinned: false, staleLeft: false };
 }

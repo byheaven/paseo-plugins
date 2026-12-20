@@ -168,9 +168,10 @@ export async function resolveStorageLocation(input: {
   workspaceId?: string | null;
   storageKey?: string | null;
   config?: DesignCanvasConfig;
+  paseoHome?: string;
 }): Promise<ResolvedStorage> {
   const config = input.config ?? DEFAULT_DESIGN_CANVAS_CONFIG;
-  const externalBase = resolveExternalBase(config);
+  const externalBase = resolveExternalBase(config, input.paseoHome);
 
   if (input.storageKey) {
     if (!storageKeySchema.safeParse(input.storageKey).success) {

@@ -82,10 +82,14 @@ export interface MobileCanvasProps {
   commentDraftBySlug?: Readonly<Record<string, PersistedCommentDraft | null>>;
   onCommentDraftChange?: (slug: string, draft: PersistedCommentDraft | null) => void;
   agentStatus: AgentStatus;
+  remoteOpened?: boolean;
   readOnly?: boolean;
   onBackToChat?: () => void;
   onOpenAgent?: (agentId: string) => void;
-  onCreateSession?: (slug: string, options?: CreateSessionOptions) => Promise<{ agentId: string; title?: string }>;
+  onCreateSession?: (
+    slug: string,
+    options?: CreateSessionOptions,
+  ) => Promise<{ agentId: string; title?: string; openedInLeftPane?: boolean }>;
   pollMs?: number;
 }
 
@@ -119,6 +123,7 @@ export function MobileCanvas({
   commentDraftBySlug,
   onCommentDraftChange,
   agentStatus,
+  remoteOpened = false,
   readOnly: forcedReadOnly = false,
   onBackToChat,
   onOpenAgent,
@@ -234,11 +239,11 @@ export function MobileCanvas({
     void refreshSyncStatus(false);
     if (apiRef.current.checkLivingDesigns && !effectiveReadOnlyRef.current) {
       void apiRef.current
-        .checkLivingDesigns({ fetchOrigin: false, triggerCatchup: true })
+        .checkLivingDesigns({ fetchOrigin: false, triggerCatchup: !remoteOpened })
         .then(() => refreshSyncStatus(false))
         .catch(() => {});
     }
-  }, [refreshSyncStatus]);
+  }, [refreshSyncStatus, remoteOpened]);
 
   const flushMobileWrites = useCallback(async (targetSlug?: string) => {
     await flushPendingTweakSave(targetSlug);
@@ -2795,6 +2800,51 @@ export function MobileCanvas({
       <Modal open={commentsSheetOpen} onOpenChange={setCommentsSheetOpen} title={t("comments")}>
         <Modal.Content>
           <View style={{ gap: 14 }}>
+            {/* Surface the one-tap jump bar right inside the Comments sheet too so creating/sending from inside the sheet shows it immediately (M3) */}
+            {recentChatBanner ? (
+              <View
+                style={{
+                  paddingVertical: 8,
+                  paddingHorizontal: 10,
+                  borderRadius: 10,
+                  backgroundColor: theme.surface1,
+                  borderWidth: 1,
+                  borderColor: theme.accent,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <Icon name="MessageSquare" size={14} color={theme.accent} />
+                <Text numberOfLines={1} style={{ color: theme.foreground, fontSize: 12, fontWeight: "500", flex: 1 }}>
+                  {recentChatBanner.text}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    const targetId = recentChatBanner.agentId;
+                    setRecentChatBanner(null);
+                    setCommentsSheetOpen(false);
+                    if (onOpenAgent) onOpenAgent(targetId);
+                    else onBackToChat?.();
+                  }}
+                  style={({ pressed }) => ({
+                    minHeight: 30,
+                    paddingHorizontal: 10,
+                    borderRadius: 8,
+                    backgroundColor: theme.accent,
+                    opacity: pressed ? 0.85 : 1,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  })}
+                >
+                  <Text style={{ color: theme.accentForeground, fontSize: 12, fontWeight: "600" }}>
+                    {t("viewConversation")}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+
             {/* Comment Sections FIRST so human feedback is the hero */}
             {(["pending", "sent", "resolved"] as const).map((statusKey) => {
               if (statusKey === "resolved" && !showResolved) return null;

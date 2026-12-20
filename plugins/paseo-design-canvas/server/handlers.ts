@@ -41,9 +41,10 @@ import {
   updateHomeDesignState as updateHomeDesignStateRpc,
   uploadAsset,
   usesCanvas,
+  verifyWorkspaceAgent as verifyWorkspaceAgentRpc,
 } from "../shared/rpc";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
-import { checkRepoPublishPolicy, detectActivePullRequest, detectGitHubRepo } from "./github-guard";
+import { checkRepoPublishPolicy, detectActivePullRequest, detectGitHubRepo, getBoundRepoNodeId } from "./github-guard";
 import {
   deleteRemoteDesignBundle,
   hasUnresolvedConflict,
@@ -54,7 +55,7 @@ import {
 } from "./github-sync";
 import { mutateLocalHomeCatalog } from "./home-catalog";
 import {
-  buildHomeProjects,
+  buildHomeIndex,
   buildProjectRegistry,
   getAuthorizedRemoteCover,
   pullAndPrepareRemoteDesign,
@@ -78,6 +79,7 @@ import {
   listWorkspaceAgents,
   resolveRpcStorage,
   restoreDesignAgent,
+  verifyWorkspaceAgent,
   workspaceInfo,
 } from "./workspace";
 
@@ -315,15 +317,17 @@ export function registerHandlers(
 
   server.handle(listHome, async (_input, { paseo }) => {
     const config = await getReadyConfig();
-    const projects = await buildHomeProjects(paseo, config, { now });
-    return { projects };
+    return buildHomeIndex(paseo, config, { now });
   });
 
   server.handle(updateHomeDesignStateRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
+    const repoNodeId =
+      input.scopeType === "repo" ? await getBoundRepoNodeId(input.scopeId.trim().toLowerCase()) : null;
     const mutated = await mutateLocalHomeCatalog({
       scopeType: input.scopeType,
       scopeId: input.scopeId,
+      repoNodeId,
       designId: input.designId,
       slug: input.slug,
       patch: input.patch,
@@ -338,6 +342,15 @@ export function registerHandlers(
           input.scopeType !== "repo"
             ? "Saved locally (project has no GitHub sync repository)."
             : "Saved locally (GitHub sync is turned off in settings).",
+      };
+    }
+
+    // Manual sync mode keeps catalog edits strictly local until the user explicitly syncs (H4).
+    if (config.githubSyncMode === "manual") {
+      return {
+        entry: mutated.entry,
+        synced: "local_only" as const,
+        policyReason: "Saved locally (manual sync mode — click Sync cloud to publish).",
       };
     }
 
@@ -438,6 +451,10 @@ export function registerHandlers(
     agents: await listWorkspaceAgents(paseo, workspaceId),
   }));
 
+  server.handle(verifyWorkspaceAgentRpc, async ({ workspaceId, agentId }, { paseo }) =>
+    verifyWorkspaceAgent(paseo, workspaceId, agentId),
+  );
+
   server.handle(listLaunchModelsRpc, async ({ workspaceId, activeLeftAgentId }, { paseo }) =>
     listLaunchModels(paseo, workspaceId, activeLeftAgentId),
   );
@@ -511,18 +528,7 @@ export function registerHandlers(
         ? await detectActivePullRequest(workspaceDir, repo).catch(() => null)
         : null;
 
-    // Schedule at most one throttled (60s cooldown) background auto-sync on canvas open when auto-private is enabled.
-    if (workspaceDir && !storage.readOnly && config.githubSyncMode === "auto-private" && !input.refreshVisibility) {
-      scheduleAutoSync({
-        storageRoot: storage.storageRoot,
-        workspaceRoot: workspaceDir,
-        workspaceId: storage.workspaceId,
-        getConfig,
-        getReadyConfig,
-        reason: "open",
-      });
-    }
-
+    // Pure status read (C1): never trigger background workspace-wide pushes from getSyncStatus!
     const canvas = await store.readCanvasFileStrict(storage.storageRoot).catch(() => null);
     const slugs = input.slug ? [input.slug] : await store.listSlugs(storage.storageRoot).catch(() => []);
     const designs: DesignSyncItem[] = await Promise.all(

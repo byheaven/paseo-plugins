@@ -6,6 +6,7 @@ import { z } from "zod";
 import { REPO_AUTH_CACHE_FILE } from "../shared/design";
 import type { RepoPolicyStatus } from "../shared/rpc";
 import type { DesignCanvasConfig } from "../shared/settings";
+import { withCrossProcessLock } from "./fs-lock";
 import { resolveCatalogRootDir } from "./home-catalog";
 import { resolvePaseoHome } from "./paths";
 import { writeFileAtomic } from "./store";
@@ -265,16 +266,30 @@ export async function detectGitHubRepo(
     };
   }
 
-  const remote = await runner.run("git", ["-C", workspaceRoot, "remote", "get-url", "origin"]);
-  if (remote.exitCode !== 0 || !remote.stdout.trim()) return null;
-  const rawUrl = remote.stdout.trim();
+  // Verify ALL fetch URLs AND ALL push URLs resolve to the exact same GitHub repository (H2).
+  const fetchRemote = await runner.run("git", ["-C", workspaceRoot, "remote", "get-url", "--all", "origin"]);
+  if (fetchRemote.exitCode !== 0) return null;
+  const fetchUrls = fetchRemote.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (fetchUrls.length === 0) return null;
+  const rawUrl = fetchUrls[0]!;
   const parsed = parseGitHubRemoteUrl(rawUrl);
   if (!parsed) return null;
+  for (const url of fetchUrls.slice(1)) {
+    const parsedExtra = parseGitHubRemoteUrl(url);
+    if (!parsedExtra || parsedExtra.repositoryId !== parsed.repositoryId) return null;
+  }
 
-  // Verify pushurl (if configured separately from fetch URL) resolves to the exact same GitHub repository.
-  const pushRemote = await runner.run("git", ["-C", workspaceRoot, "remote", "get-url", "--push", "origin"]);
-  if (pushRemote.exitCode === 0 && pushRemote.stdout.trim()) {
-    const rawPush = pushRemote.stdout.trim();
+  const pushRemote = await runner.run("git", ["-C", workspaceRoot, "remote", "get-url", "--push", "--all", "origin"]);
+  if (pushRemote.exitCode !== 0) return null;
+  const pushUrls = pushRemote.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (pushUrls.length === 0) return null;
+  for (const rawPush of pushUrls) {
     const parsedPush = parseGitHubRemoteUrl(rawPush);
     if (!parsedPush || parsedPush.repositoryId !== parsed.repositoryId) {
       return null;
@@ -300,70 +315,234 @@ export interface RepoVisibilityInfo {
 
 const persistedRepoAuthEntrySchema = z.object({
   repositoryId: z.string().min(1),
+  status: z.enum(["verified", "revoked"]).default("verified"),
   repoNodeId: z.string().min(1).nullable().optional(),
-  visibility: z.enum(["private", "public"]),
+  visibility: z.enum(["private", "public"]).optional(),
   defaultBranch: z.string().nullable().optional(),
-  verifiedAt: z.number().int().min(0),
+  verifiedAt: z.number().int().min(0).optional(),
+  revokedAt: z.number().int().min(0).optional(),
+  revision: z.number().int().min(0).default(1),
 });
-export type PersistedRepoAuthEntry = z.infer<typeof persistedRepoAuthEntrySchema>;
+
+const repoIdentityBindingSchema = z.object({
+  repoNodeId: z.string().min(1),
+  boundAt: z.number().int().min(0),
+});
+
+export interface PersistedRepoAuthEntry {
+  repositoryId: string;
+  repoNodeId: string;
+  visibility: "private" | "public";
+  defaultBranch?: string | null;
+  verifiedAt: number;
+}
 
 const persistedRepoAuthFileSchema = z.object({
   version: z.literal(1),
   repos: z.record(z.string(), persistedRepoAuthEntrySchema).default({}),
+  bindings: z.record(z.string(), repoIdentityBindingSchema).default({}),
 });
+type PersistedRepoAuthFile = z.infer<typeof persistedRepoAuthFileSchema>;
 
-async function readPersistedRepoAuthFile(paseoHome: string): Promise<Record<string, PersistedRepoAuthEntry>> {
+const visibilityCache = new Map<string, RepoVisibilityInfo>();
+const revokedInMemory = new Map<string, number>();
+
+function cacheKey(paseoHome: string, repositoryId: string): string {
+  return `${path.resolve(paseoHome)}::${repositoryId.trim().toLowerCase()}`;
+}
+
+export function clearVisibilityCache(): void {
+  visibilityCache.clear();
+  revokedInMemory.clear();
+}
+
+type PersistedAuthReadResult =
+  | { status: "missing"; data: PersistedRepoAuthFile }
+  | { status: "ok"; data: PersistedRepoAuthFile }
+  | { status: "corrupt" };
+
+async function readPersistedRepoAuthFileStrict(rootDir: string): Promise<PersistedAuthReadResult> {
+  const file = path.join(rootDir, REPO_AUTH_CACHE_FILE);
+  try {
+    const info = await lstat(file);
+    if (info.isSymbolicLink() || !info.isFile()) return { status: "corrupt" };
+    const parsed = persistedRepoAuthFileSchema.safeParse(JSON.parse(await readFile(file, "utf8")));
+    if (!parsed.success) return { status: "corrupt" };
+    return { status: "ok", data: parsed.data };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { status: "missing", data: { version: 1, repos: {}, bindings: {} } };
+    }
+    return { status: "corrupt" };
+  }
+}
+
+export async function getBoundRepoNodeId(
+  repositoryId: string,
+  paseoHome = resolvePaseoHome(),
+): Promise<string | null> {
   try {
     const rootDir = await resolveCatalogRootDir(paseoHome);
-    const file = path.join(rootDir, REPO_AUTH_CACHE_FILE);
-    const info = await lstat(file);
-    if (info.isSymbolicLink() || !info.isFile()) return {};
-    const parsed = persistedRepoAuthFileSchema.safeParse(JSON.parse(await readFile(file, "utf8")));
-    return parsed.success ? parsed.data.repos : {};
+    const read = await readPersistedRepoAuthFileStrict(rootDir);
+    if (read.status !== "ok") return null;
+    const key = repositoryId.trim().toLowerCase();
+    return read.data.bindings[key]?.repoNodeId ?? null;
   } catch {
-    return {};
+    return null;
   }
+}
+
+/** Explicitly rebinds a repository name to a new immutable GitHub repository ID after an intentional recreation/transfer. */
+export async function rebindRepoIdentity(
+  repositoryId: string,
+  newRepoNodeId: string,
+  paseoHome = resolvePaseoHome(),
+  now: () => number = Date.now,
+): Promise<void> {
+  const key = repositoryId.trim().toLowerCase();
+  const cleanId = newRepoNodeId.trim();
+  if (!cleanId) throw new Error("New immutable repository ID must be non-empty.");
+  const memKey = cacheKey(paseoHome, key);
+  visibilityCache.delete(memKey);
+  const rootDir = await resolveCatalogRootDir(paseoHome);
+  await withCrossProcessLock(path.join(rootDir, ".repo-auth-cache.lock"), async (assertHeld) => {
+    const read = await readPersistedRepoAuthFileStrict(rootDir);
+    const current: PersistedRepoAuthFile =
+      read.status === "ok" || read.status === "missing" ? read.data : { version: 1, repos: {}, bindings: {} };
+    const prev = current.repos[key];
+    current.bindings[key] = { repoNodeId: cleanId, boundAt: now() };
+    current.repos[key] = {
+      repositoryId: key,
+      status: "revoked",
+      repoNodeId: cleanId,
+      revokedAt: now(),
+      revision: (prev?.revision ?? 0) + 1,
+    };
+    await assertHeld();
+    await writeFileAtomic(
+      path.join(rootDir, REPO_AUTH_CACHE_FILE),
+      `${JSON.stringify({ version: 1, repos: current.repos, bindings: current.bindings }, null, 2)}\n`,
+    );
+  });
 }
 
 export async function recordVerifiedRepoAuth(
   entry: PersistedRepoAuthEntry,
   paseoHome = resolvePaseoHome(),
-): Promise<void> {
-  try {
-    const rootDir = await resolveCatalogRootDir(paseoHome);
-    const file = path.join(rootDir, REPO_AUTH_CACHE_FILE);
-    const current = await readPersistedRepoAuthFile(paseoHome);
-    current[entry.repositoryId.toLowerCase()] = {
-      ...entry,
-      repositoryId: entry.repositoryId.toLowerCase(),
-    };
-    await writeFileAtomic(file, `${JSON.stringify({ version: 1, repos: current }, null, 2)}\n`);
-  } catch {
-    // Non-fatal cache write; fail-closed checks fall back to live verification.
+  now: () => number = Date.now,
+): Promise<{ ok: true } | { ok: false; identityMismatch: boolean; boundRepoNodeId: string | null; reason: string }> {
+  const key = entry.repositoryId.trim().toLowerCase();
+  const cleanNodeId = entry.repoNodeId.trim();
+  if (!cleanNodeId) {
+    return { ok: false, identityMismatch: false, boundRepoNodeId: null, reason: "Missing immutable GitHub repository ID." };
   }
+  const memKey = cacheKey(paseoHome, key);
+  const rootDir = await resolveCatalogRootDir(paseoHome);
+  return withCrossProcessLock(path.join(rootDir, ".repo-auth-cache.lock"), async (assertHeld) => {
+    const read = await readPersistedRepoAuthFileStrict(rootDir);
+    if (read.status === "corrupt") {
+      revokedInMemory.set(memKey, now());
+      visibilityCache.delete(memKey);
+      return {
+        ok: false,
+        identityMismatch: false,
+        boundRepoNodeId: null,
+        reason: "Persisted repository authorization cache is unreadable (fail-closed).",
+      };
+    }
+    const current = read.data;
+    const existingBinding = current.bindings[key];
+    if (existingBinding && existingBinding.repoNodeId !== cleanNodeId) {
+      // Immutable repository ID changed for the same owner/repo name: fail closed and revoke cached access (H1).
+      const prev = current.repos[key];
+      current.repos[key] = {
+        repositoryId: key,
+        status: "revoked",
+        repoNodeId: existingBinding.repoNodeId,
+        revokedAt: now(),
+        revision: (prev?.revision ?? 0) + 1,
+      };
+      revokedInMemory.set(memKey, now());
+      visibilityCache.delete(memKey);
+      await assertHeld();
+      await writeFileAtomic(
+        path.join(rootDir, REPO_AUTH_CACHE_FILE),
+        `${JSON.stringify({ version: 1, repos: current.repos, bindings: current.bindings }, null, 2)}\n`,
+      );
+      return {
+        ok: false,
+        identityMismatch: true,
+        boundRepoNodeId: existingBinding.repoNodeId,
+        reason: `GitHub repository ID for ${key} changed (${existingBinding.repoNodeId} -> ${cleanNodeId}). Explicit rebind is required before reading or syncing.`,
+      };
+    }
+
+    if (!existingBinding) {
+      current.bindings[key] = { repoNodeId: cleanNodeId, boundAt: entry.verifiedAt };
+    }
+    const prev = current.repos[key];
+    current.repos[key] = {
+      repositoryId: key,
+      status: "verified",
+      repoNodeId: cleanNodeId,
+      visibility: entry.visibility,
+      defaultBranch: entry.defaultBranch ?? null,
+      verifiedAt: entry.verifiedAt,
+      revision: (prev?.revision ?? 0) + 1,
+    };
+    await assertHeld();
+    await writeFileAtomic(
+      path.join(rootDir, REPO_AUTH_CACHE_FILE),
+      `${JSON.stringify({ version: 1, repos: current.repos, bindings: current.bindings }, null, 2)}\n`,
+    );
+    revokedInMemory.delete(memKey);
+    return { ok: true as const };
+  });
 }
 
 export async function invalidateVerifiedRepoAuth(
   repositoryId: string,
   paseoHome = resolvePaseoHome(),
-): Promise<void> {
-  const key = repositoryId.toLowerCase();
-  visibilityCache.delete(key);
+  now: () => number = Date.now,
+): Promise<boolean> {
+  const key = repositoryId.trim().toLowerCase();
+  const memKey = cacheKey(paseoHome, key);
+  visibilityCache.delete(memKey);
+  revokedInMemory.set(memKey, now());
   try {
     const rootDir = await resolveCatalogRootDir(paseoHome);
-    const file = path.join(rootDir, REPO_AUTH_CACHE_FILE);
-    const current = await readPersistedRepoAuthFile(paseoHome);
-    if (!(key in current)) return;
-    delete current[key];
-    await writeFileAtomic(file, `${JSON.stringify({ version: 1, repos: current }, null, 2)}\n`);
+    await withCrossProcessLock(path.join(rootDir, ".repo-auth-cache.lock"), async (assertHeld) => {
+      const read = await readPersistedRepoAuthFileStrict(rootDir);
+      if (read.status === "corrupt") {
+        throw new Error("Persisted repo auth cache is corrupt; keeping in-memory fail-closed revocation.");
+      }
+      const current = read.data;
+      const prev = current.repos[key];
+      current.repos[key] = {
+        repositoryId: key,
+        status: "revoked",
+        ...(prev?.repoNodeId ? { repoNodeId: prev.repoNodeId } : {}),
+        revokedAt: now(),
+        revision: (prev?.revision ?? 0) + 1,
+      };
+      await assertHeld();
+      await writeFileAtomic(
+        path.join(rootDir, REPO_AUTH_CACHE_FILE),
+        `${JSON.stringify({ version: 1, repos: current.repos, bindings: current.bindings }, null, 2)}\n`,
+      );
+    });
+    return true;
   } catch {
-    // Best-effort cache invalidation.
+    // In-memory revocation stays active so fail-closed reads remain blocked even on disk error.
+    return false;
   }
 }
 
 /**
  * Checks whether a cached repository visibility verification is still valid AND authorized under
- * current settings (`githubSyncMode !== "off"`, private or allowlisted public, within TTL).
+ * current settings (`githubSyncMode !== "off"`, private or allowlisted public, within TTL,
+ * non-revoked, and matching durable immutable repository ID binding).
  * Used strictly for local bare-mirror reads (list_home / remote covers) without blocking network I/O.
  */
 export async function checkCachedRepoReadAuth(
@@ -373,6 +552,9 @@ export async function checkCachedRepoReadAuth(
 ): Promise<RepoPolicyDecision & { repoNodeId: string | null; verifiedAt: number | null }> {
   const key = repositoryId.trim().toLowerCase();
   const now = options?.now ?? Date.now;
+  const paseoHome = options?.paseoHome ?? resolvePaseoHome();
+  const memKey = cacheKey(paseoHome, key);
+
   if (config.githubSyncMode === "off") {
     return {
       allowed: false,
@@ -386,29 +568,99 @@ export async function checkCachedRepoReadAuth(
     };
   }
 
-  const mem = visibilityCache.get(key);
+  if (revokedInMemory.has(memKey)) {
+    return {
+      allowed: false,
+      autoAllowed: false,
+      policy: "blocked_unknown",
+      visibility: "unknown",
+      defaultBranch: null,
+      repoNodeId: null,
+      verifiedAt: null,
+      reason: "Repository authorization was revoked and requires fresh verification.",
+    };
+  }
+
+  // Always check persisted revocation & durable binding first so disk revocations beat stale memory cache (H3).
+  let persistedFile: PersistedRepoAuthFile | null = null;
+  try {
+    const rootDir = await resolveCatalogRootDir(paseoHome);
+    const read = await readPersistedRepoAuthFileStrict(rootDir);
+    if (read.status === "corrupt") {
+      return {
+        allowed: false,
+        autoAllowed: false,
+        policy: "blocked_unknown",
+        visibility: "unknown",
+        defaultBranch: null,
+        repoNodeId: null,
+        verifiedAt: null,
+        reason: "Persisted repository authorization cache is unreadable (fail-closed).",
+      };
+    }
+    persistedFile = read.data;
+  } catch {
+    return {
+      allowed: false,
+      autoAllowed: false,
+      policy: "blocked_unknown",
+      visibility: "unknown",
+      defaultBranch: null,
+      repoNodeId: null,
+      verifiedAt: null,
+      reason: "Unable to read repository authorization cache (fail-closed).",
+    };
+  }
+
+  const persistedEntry = persistedFile.repos[key];
+  const boundNodeId = persistedFile.bindings[key]?.repoNodeId ?? null;
+  if (persistedEntry?.status === "revoked") {
+    visibilityCache.delete(memKey);
+    return {
+      allowed: false,
+      autoAllowed: false,
+      policy: "blocked_unknown",
+      visibility: "unknown",
+      defaultBranch: null,
+      repoNodeId: null,
+      verifiedAt: null,
+      reason: "Repository authorization was revoked and requires fresh verification.",
+    };
+  }
+
   let visibility: "private" | "public" | "unknown" = "unknown";
   let repoNodeId: string | null = null;
   let defaultBranch: string | null = null;
   let verifiedAt: number | null = null;
 
-  if (mem && mem.visibility !== "unknown" && now() - mem.checkedAt < PERSISTED_AUTH_TTL_MS) {
+  const mem = visibilityCache.get(memKey);
+  if (
+    mem &&
+    mem.visibility !== "unknown" &&
+    mem.repoNodeId &&
+    (!boundNodeId || boundNodeId === mem.repoNodeId) &&
+    now() - mem.checkedAt < PERSISTED_AUTH_TTL_MS
+  ) {
     visibility = mem.visibility;
     repoNodeId = mem.repoNodeId;
     defaultBranch = mem.defaultBranch;
     verifiedAt = mem.checkedAt;
-  } else {
-    const persisted = await readPersistedRepoAuthFile(options?.paseoHome ?? resolvePaseoHome());
-    const entry = persisted[key];
-    if (entry && now() - entry.verifiedAt < PERSISTED_AUTH_TTL_MS) {
-      visibility = entry.visibility;
-      repoNodeId = entry.repoNodeId ?? null;
-      defaultBranch = entry.defaultBranch ?? null;
-      verifiedAt = entry.verifiedAt;
-    }
+  } else if (
+    persistedEntry &&
+    persistedEntry.status === "verified" &&
+    persistedEntry.visibility &&
+    persistedEntry.repoNodeId &&
+    typeof persistedEntry.verifiedAt === "number" &&
+    (!boundNodeId || boundNodeId === persistedEntry.repoNodeId) &&
+    now() - persistedEntry.verifiedAt < PERSISTED_AUTH_TTL_MS
+  ) {
+    visibility = persistedEntry.visibility;
+    repoNodeId = persistedEntry.repoNodeId;
+    defaultBranch = persistedEntry.defaultBranch ?? null;
+    verifiedAt = persistedEntry.verifiedAt;
   }
 
-  if (visibility === "unknown") {
+  if (visibility === "unknown" || !repoNodeId) {
     return {
       allowed: false,
       autoAllowed: false,
@@ -460,12 +712,6 @@ export async function checkCachedRepoReadAuth(
   };
 }
 
-const visibilityCache = new Map<string, RepoVisibilityInfo>();
-
-export function clearVisibilityCache(): void {
-  visibilityCache.clear();
-}
-
 export interface RepoPolicyDecision {
   allowed: boolean;
   autoAllowed: boolean;
@@ -478,9 +724,9 @@ export interface RepoPolicyDecision {
 
 /**
  * Evaluates whether Design Canvas is authorized to push/sync or publish PR cards to `repo`.
- * Strictly fail-closed: verifies GitHub returned `nameWithOwner` matches `repo.repositoryId` (B1),
- * refuses public repositories and unknown visibility unless explicitly allowlisted, and invalidates
- * cached authorization immediately on failed refreshes.
+ * Strictly fail-closed: requires GitHub `nameWithOwner` parity AND immutable repository `id` (H1),
+ * rejects identity changes until explicitly rebound, refuses public/unknown repos unless allowlisted,
+ * and persists both verifications and revocations across processes (H3).
  */
 export async function checkRepoPublishPolicy(
   repo: DetectedGitHubRepo | null,
@@ -520,26 +766,32 @@ export async function checkRepoPublishPolicy(
 
   const now = options?.now ?? Date.now;
   const runner = options?.runner ?? defaultCommandRunner;
-  const paseoHome = options?.paseoHome;
-  const cached = visibilityCache.get(repo.repositoryId);
-  let info: RepoVisibilityInfo | null =
-    cached && !options?.refreshVisibility && now() - cached.checkedAt < VISIBILITY_CACHE_TTL_MS ? cached : null;
+  const paseoHome = options?.paseoHome ?? resolvePaseoHome();
+  const memKey = cacheKey(paseoHome, repo.repositoryId);
 
-  if (!info && options?.localOnly && paseoHome) {
-    const persisted = await readPersistedRepoAuthFile(paseoHome);
-    const entry = persisted[repo.repositoryId];
-    if (entry && now() - entry.verifiedAt < PERSISTED_AUTH_TTL_MS) {
-      info = {
-        visibility: entry.visibility,
-        repoNodeId: entry.repoNodeId ?? null,
-        defaultBranch: entry.defaultBranch ?? repo.defaultBranch,
-        checkedAt: entry.verifiedAt,
-        error: null,
-      };
-    }
+  if (options?.localOnly) {
+    const cachedAuth = await checkCachedRepoReadAuth(repo.repositoryId, config, { paseoHome, now });
+    return {
+      allowed: cachedAuth.allowed,
+      autoAllowed: cachedAuth.autoAllowed,
+      policy: cachedAuth.policy,
+      visibility: cachedAuth.visibility,
+      repoNodeId: cachedAuth.repoNodeId,
+      defaultBranch: cachedAuth.defaultBranch ?? repo.defaultBranch,
+      reason: cachedAuth.reason,
+    };
   }
 
-  if (!info && !options?.localOnly) {
+  const cached = !revokedInMemory.has(memKey) ? visibilityCache.get(memKey) : undefined;
+  let info: RepoVisibilityInfo | null =
+    cached &&
+    cached.repoNodeId &&
+    !options?.refreshVisibility &&
+    now() - cached.checkedAt < VISIBILITY_CACHE_TTL_MS
+      ? cached
+      : null;
+
+  if (!info) {
     const view = await runner.run("gh", [
       "repo",
       "view",
@@ -557,15 +809,27 @@ export async function checkRepoPublishPolicy(
           defaultBranchRef?: { name?: string } | null;
         };
         const returnedName = typeof parsed.nameWithOwner === "string" ? parsed.nameWithOwner.trim().toLowerCase() : "";
-        if (returnedName && returnedName !== repo.repositoryId) {
-          if (paseoHome) await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome);
-          else visibilityCache.delete(repo.repositoryId);
+        const repoNodeId = typeof parsed.id === "string" ? parsed.id.trim() : "";
+
+        if (!returnedName || returnedName !== repo.repositoryId) {
+          await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome, now);
           info = {
             visibility: "unknown",
             repoNodeId: null,
             defaultBranch: repo.defaultBranch,
             checkedAt: now(),
-            error: `GitHub returned repository "${parsed.nameWithOwner}" which does not match origin "${repo.nameWithOwner}".`,
+            error: returnedName
+              ? `GitHub returned repository "${parsed.nameWithOwner}" which does not match origin "${repo.nameWithOwner}".`
+              : `GitHub response for "${repo.nameWithOwner}" omitted nameWithOwner (fail-closed).`,
+          };
+        } else if (!repoNodeId) {
+          await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome, now);
+          info = {
+            visibility: "unknown",
+            repoNodeId: null,
+            defaultBranch: repo.defaultBranch,
+            checkedAt: now(),
+            error: `GitHub response for "${repo.nameWithOwner}" omitted immutable repository id (fail-closed).`,
           };
         } else {
           const visRaw = typeof parsed.visibility === "string" ? parsed.visibility.toUpperCase() : "";
@@ -580,36 +844,52 @@ export async function checkRepoPublishPolicy(
             : isPublic
               ? "public"
               : "unknown";
-          const repoNodeId = typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : null;
-          info = {
-            visibility,
-            repoNodeId,
-            defaultBranch: parsed.defaultBranchRef?.name?.trim() || repo.defaultBranch,
-            checkedAt: now(),
-            error: visibility === "unknown" ? "Could not determine repository visibility from GitHub." : null,
-          };
+          const checkedAt = now();
+          const defaultBranch = parsed.defaultBranchRef?.name?.trim() || repo.defaultBranch;
+
           if (visibility === "unknown") {
-            if (paseoHome) await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome);
-            else visibilityCache.delete(repo.repositoryId);
+            await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome, now);
+            info = {
+              visibility: "unknown",
+              repoNodeId: null,
+              defaultBranch,
+              checkedAt,
+              error: "Could not determine repository visibility from GitHub.",
+            };
           } else {
-            visibilityCache.set(repo.repositoryId, info);
-            if (paseoHome) {
-              await recordVerifiedRepoAuth(
-                {
-                  repositoryId: repo.repositoryId,
-                  repoNodeId,
-                  visibility,
-                  defaultBranch: info.defaultBranch,
-                  verifiedAt: info.checkedAt,
-                },
-                paseoHome,
-              );
+            const recorded = await recordVerifiedRepoAuth(
+              {
+                repositoryId: repo.repositoryId,
+                repoNodeId,
+                visibility,
+                defaultBranch,
+                verifiedAt: checkedAt,
+              },
+              paseoHome,
+              now,
+            );
+            if (!recorded.ok) {
+              info = {
+                visibility: "unknown",
+                repoNodeId: null,
+                defaultBranch,
+                checkedAt,
+                error: recorded.reason,
+              };
+            } else {
+              info = {
+                visibility,
+                repoNodeId,
+                defaultBranch,
+                checkedAt,
+                error: null,
+              };
+              visibilityCache.set(memKey, info);
             }
           }
         }
       } catch (error) {
-        if (paseoHome) await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome);
-        else visibilityCache.delete(repo.repositoryId);
+        await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome, now);
         info = {
           visibility: "unknown",
           repoNodeId: null,
@@ -620,8 +900,7 @@ export async function checkRepoPublishPolicy(
       }
     } else {
       // Never retain a stale "private" entry after a failed live visibility check.
-      if (paseoHome) await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome);
-      else visibilityCache.delete(repo.repositoryId);
+      await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome, now);
       info = {
         visibility: "unknown",
         repoNodeId: null,
@@ -632,7 +911,7 @@ export async function checkRepoPublishPolicy(
     }
   }
 
-  if (!info || info.visibility === "unknown") {
+  if (!info || info.visibility === "unknown" || !info.repoNodeId) {
     return {
       allowed: false,
       autoAllowed: false,

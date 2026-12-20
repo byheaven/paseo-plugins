@@ -221,9 +221,9 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
       filterableProjects: filterProjects,
       sections: shownSections,
       visibleCount: shownCount,
-      hasAnySyncRepo: syncRepoFound,
+      hasAnySyncRepo: Boolean(home.data?.hasSyncRepos) || syncRepoFound,
     };
-  }, [projects, labelForProject, showArchived, selectedProjectKey]);
+  }, [projects, home.data?.hasSyncRepos, labelForProject, showArchived, selectedProjectKey]);
 
   const activeProjectFilter =
     selectedProjectKey && filterableProjects.some((p) => p.projectKey === selectedProjectKey)
@@ -295,6 +295,7 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
         repositoryId: card.repositoryId,
         designId: card.designId,
         remoteCommit: card.remoteCommit,
+        remoteContentDigest: card.remoteContentDigest ?? null,
         preferredWorkspaceId: card.projectActiveWorkspaceId,
         workspaceId: card.workspaceId,
         storageKey: card.storageKey,
@@ -404,7 +405,6 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
     const parts: string[] = [];
     if (card.source === "remote") parts.push(t("homeRemoteBadge"));
     else if (card.contentConflict && card.workspaceName) parts.push(`${card.workspaceName} · ${t("homeConflictCopy")}`);
-    if (card.source === "remote") parts.push(t("homeRemoteBadge"));
     if (card.livingCandidateReady) parts.push(t("homeLivingReadyShort"));
     else if (card.livingStatus === "stale") parts.push(t("homeLivingStaleShort"));
     const rel = relativeTime(card.updatedAt, now, locale);
@@ -721,6 +721,28 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
               <Text style={styles.emptyBody}>
                 {showArchived ? t("homeArchivedEmptyBody") : t("emptyGuide")}
               </Text>
+              {!showArchived && hasAnySyncRepo ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={refreshingRemote}
+                  onPress={() => void handleManualRefreshRemote()}
+                  style={(state) => [
+                    styles.utilityBtn,
+                    { marginTop: 12 },
+                    refreshingRemote && styles.disabled,
+                    (state as PressState).hovered && styles.hover,
+                  ]}
+                >
+                  {refreshingRemote ? (
+                    <ActivityIndicator size="small" color={colors.foregroundMuted} />
+                  ) : (
+                    <Icon name="RefreshCw" size={14} color={colors.foregroundMuted} />
+                  )}
+                  <Text style={styles.utilityBtnText}>
+                    {refreshingRemote ? t("homeRefreshingRemote") : t("homeRefreshRemote")}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
 

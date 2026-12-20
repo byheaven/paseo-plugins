@@ -13,7 +13,7 @@ export { PANEL_ID };
 type Navigation = PluginHostNavigationActions | undefined;
 
 /** What a Design panel should show when it opens, or right away if it is already open. */
-export type Handoff = { kind: "design"; slug: string } | { kind: "new"; known: string[] };
+export type Handoff = { kind: "design"; slug: string; remoteOpened?: boolean } | { kind: "new"; known: string[] };
 
 const pending = new Map<string, Handoff>();
 const listeners = new Map<string, Set<(handoff: Handoff) => void>>();
@@ -122,6 +122,7 @@ export async function openDesignFromHome(input: {
   repositoryId?: string | null;
   designId?: string | null;
   remoteCommit?: string | null;
+  remoteContentDigest?: string | null;
   preferredWorkspaceId?: string | null;
   workspaceId: string | null;
   storageKey: string | null;
@@ -141,9 +142,10 @@ export async function openDesignFromHome(input: {
       slug,
       designId: input.designId ?? null,
       expectedCommit: input.remoteCommit ?? null,
+      expectedContentDigest: input.remoteContentDigest ?? null,
       workspaceId: input.preferredWorkspaceId ?? null,
     });
-    handOff(pulled.workspaceId, { kind: "design", slug: pulled.slug });
+    handOff(pulled.workspaceId, { kind: "design", slug: pulled.slug, remoteOpened: true });
     await showWorkspaceCanvas(client, navigation, {
       workspaceId: pulled.workspaceId,
       agentId: null,

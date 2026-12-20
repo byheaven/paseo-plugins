@@ -18,8 +18,11 @@ import {
   defaultCommandRunner,
   type DetectedGitHubRepo,
   detectGitHubRepo,
+  getBoundRepoNodeId,
+  type RepoPolicyDecision,
   resolveGitIdentity,
 } from "./github-guard";
+import { withCrossProcessLock } from "./fs-lock";
 import {
   mergeRemoteScopeIntoLocalCatalog,
   parseRemoteCatalogStrict,
@@ -190,101 +193,84 @@ export async function resolveSyncRootDir(paseoHome = resolvePaseoHome()): Promis
   }
 }
 
-export function repoSyncHash(repositoryId: string): string {
-  return createHash("sha1").update(repositoryId.toLowerCase()).digest("hex").slice(0, 16);
+export function repoSyncHash(repositoryId: string, repoNodeId?: string | null): string {
+  const seed = repoNodeId?.trim()
+    ? `${repositoryId.toLowerCase()}::${repoNodeId.trim()}`
+    : repositoryId.toLowerCase();
+  return createHash("sha1").update(seed).digest("hex").slice(0, 16);
 }
-
-const inProcessRepoLocks = new Map<string, Promise<unknown>>();
 
 /**
  * Serializes all Git orphan-branch and PR Decision Card operations for a repository both in-process
- * and across processes via an owner-verified lockfile with heartbeat renewal.
+ * and across processes via an atomic two-phase reclaimable lock with pre-write ownership checks (H10).
  */
 export async function withRepoLock<T>(
   repositoryId: string,
   paseoHome: string,
-  task: () => Promise<T>,
+  task: (assertHeld: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
   const key = repositoryId.toLowerCase();
-  const prev = inProcessRepoLocks.get(key) ?? Promise.resolve();
-  const next = prev.then(
-    () => runWithFsLock(key, paseoHome, task),
-    () => runWithFsLock(key, paseoHome, task),
-  );
-  inProcessRepoLocks.set(key, next);
-  const cleanup = () => {
-    if (inProcessRepoLocks.get(key) === next) inProcessRepoLocks.delete(key);
-  };
-  next.then(cleanup, cleanup);
-  return next;
-}
-
-async function runWithFsLock<T>(key: string, paseoHome: string, task: () => Promise<T>): Promise<T> {
   const syncRoot = await resolveSyncRootDir(paseoHome);
   const lockDir = path.join(syncRoot, `${repoSyncHash(key)}.lock`);
-  const ownerFile = path.join(lockDir, "owner.json");
-  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
-  const deadline = Date.now() + 25_000;
+  return withCrossProcessLock(lockDir, task, {
+    staleMs: STALE_LOCK_MS,
+    renewMs: LOCK_RENEW_MS,
+    waitMs: 25_000,
+    pollMs: 60,
+  });
+}
 
-  while (true) {
-    try {
-      await mkdir(lockDir);
-      await writeFile(ownerFile, JSON.stringify({ token, pid: process.pid, updatedAt: Date.now() }), "utf8");
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw error;
-      let stale = false;
-      try {
-        const raw = await readFile(ownerFile, "utf8");
-        const parsed = JSON.parse(raw) as { updatedAt?: number };
-        if (typeof parsed.updatedAt === "number" && Date.now() - parsed.updatedAt > STALE_LOCK_MS) {
-          stale = true;
-        }
-      } catch {
-        const info = await stat(lockDir).catch(() => null);
-        if (info && Date.now() - info.mtimeMs > STALE_LOCK_MS) stale = true;
-      }
-      if (stale) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for sync lock on ${key}`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    }
-  }
+const BARE_IDENTITY_FILE = ".repo-identity.json";
 
-  const renewTimer = setInterval(() => {
-    void writeFile(ownerFile, JSON.stringify({ token, pid: process.pid, updatedAt: Date.now() }), "utf8").catch(
-      () => {},
-    );
-  }, LOCK_RENEW_MS);
-
+async function readBareRepoIdentity(
+  bareDir: string,
+): Promise<{ repositoryId: string; repoNodeId: string | null } | null> {
   try {
-    return await task();
-  } finally {
-    clearInterval(renewTimer);
-    try {
-      const raw = await readFile(ownerFile, "utf8");
-      const parsed = JSON.parse(raw) as { token?: string };
-      if (parsed.token === token) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-      }
-    } catch {
-      // Lock already removed or superseded by another owner after timeout.
-    }
+    const raw = await readFile(path.join(bareDir, BARE_IDENTITY_FILE), "utf8");
+    const parsed = JSON.parse(raw) as { repositoryId?: unknown; repoNodeId?: unknown };
+    if (typeof parsed.repositoryId !== "string" || !parsed.repositoryId) return null;
+    return {
+      repositoryId: parsed.repositoryId.toLowerCase(),
+      repoNodeId: typeof parsed.repoNodeId === "string" && parsed.repoNodeId.trim() ? parsed.repoNodeId.trim() : null,
+    };
+  } catch {
+    return null;
   }
 }
 
-/** Ensures an isolated bare Git transport repo exists for `repo` (never touching workspace repos or storing credentials). */
+async function verifyBareOriginUrls(
+  bareDir: string,
+  expectedRemoteUrl: string,
+  runner: CommandRunner,
+): Promise<boolean> {
+  const fetchRes = await runner.run("git", ["--git-dir", bareDir, "remote", "get-url", "--all", "origin"]);
+  if (fetchRes.exitCode !== 0) return false;
+  const fetchUrls = fetchRes.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (fetchUrls.length !== 1 || fetchUrls[0] !== expectedRemoteUrl) return false;
+
+  const pushRes = await runner.run("git", ["--git-dir", bareDir, "remote", "get-url", "--push", "--all", "origin"]);
+  if (pushRes.exitCode !== 0) return false;
+  const pushUrls = pushRes.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (pushUrls.length !== 1 || pushUrls[0] !== expectedRemoteUrl) return false;
+  return true;
+}
+
+/** Ensures an isolated bare Git transport repo exists for `repo` (isolated by immutable `repoNodeId` when present, H1/H2). */
 export async function ensureBareSyncRepo(
   repo: DetectedGitHubRepo,
-  options?: { paseoHome?: string; runner?: CommandRunner },
+  options?: { paseoHome?: string; runner?: CommandRunner; repoNodeId?: string | null },
 ): Promise<string> {
   const runner = options?.runner ?? defaultCommandRunner;
-  const syncRoot = await resolveSyncRootDir(options?.paseoHome ?? resolvePaseoHome());
-  const bareDir = path.join(syncRoot, `${repoSyncHash(repo.repositoryId)}.git`);
+  const paseoHome = options?.paseoHome ?? resolvePaseoHome();
+  const syncRoot = await resolveSyncRootDir(paseoHome);
+  const boundNodeId = options?.repoNodeId ?? (await getBoundRepoNodeId(repo.repositoryId, paseoHome));
+  const bareDir = path.join(syncRoot, `${repoSyncHash(repo.repositoryId, boundNodeId)}.git`);
   const headFile = path.join(bareDir, "HEAD");
 
   let initialized = false;
@@ -296,6 +282,15 @@ export async function ensureBareSyncRepo(
     if (!isMissing(error)) throw error;
   }
 
+  if (initialized && boundNodeId) {
+    const existingIdentity = await readBareRepoIdentity(bareDir);
+    if (existingIdentity?.repoNodeId && existingIdentity.repoNodeId !== boundNodeId) {
+      throw new SyncTransportError(
+        `Bare mirror ${bareDir} belongs to repository ID ${existingIdentity.repoNodeId}, not ${boundNodeId}.`,
+      );
+    }
+  }
+
   if (!initialized) {
     await mkdir(bareDir, { recursive: true });
     const init = await runner.run("git", ["init", "--bare", bareDir]);
@@ -304,37 +299,144 @@ export async function ensureBareSyncRepo(
     }
   }
 
-  const currentOrigin = await runner.run("git", ["--git-dir", bareDir, "remote", "get-url", "origin"]);
-  if (currentOrigin.exitCode !== 0) {
+  // Strictly enforce a SINGLE fetch URL and SINGLE push URL equal to repo.remoteUrl (H2).
+  const urlsAligned = await verifyBareOriginUrls(bareDir, repo.remoteUrl, runner);
+  if (!urlsAligned) {
+    await runner.run("git", ["--git-dir", bareDir, "remote", "remove", "origin"]).catch(() => {});
     const add = await runner.run("git", ["--git-dir", bareDir, "remote", "add", "origin", repo.remoteUrl]);
     if (add.exitCode !== 0) {
       throw new SyncTransportError(`Failed to configure sync remote: ${add.stderr.trim()}`);
     }
-  } else if (currentOrigin.stdout.trim() !== repo.remoteUrl) {
-    const set = await runner.run("git", ["--git-dir", bareDir, "remote", "set-url", "origin", repo.remoteUrl]);
-    if (set.exitCode !== 0) {
-      throw new SyncTransportError(`Failed to update sync remote URL: ${set.stderr.trim()}`);
+    const verifiedAfterReset = await verifyBareOriginUrls(bareDir, repo.remoteUrl, runner);
+    if (!verifiedAfterReset) {
+      throw new SyncTransportError("Failed to verify aligned fetch and push URLs on sync bare mirror.");
     }
   }
 
-  // Ensure push URL always matches the validated fetch remote URL (prevents divergent pushurl hijacking).
-  const currentPush = await runner.run("git", ["--git-dir", bareDir, "remote", "get-url", "--push", "origin"]);
-  if (currentPush.exitCode === 0 && currentPush.stdout.trim() !== repo.remoteUrl) {
-    const setPush = await runner.run("git", [
-      "--git-dir",
-      bareDir,
-      "remote",
-      "set-url",
-      "--push",
-      "origin",
-      repo.remoteUrl,
-    ]);
-    if (setPush.exitCode !== 0) {
-      throw new SyncTransportError(`Failed to align sync push URL: ${setPush.stderr.trim()}`);
-    }
+  if (boundNodeId) {
+    await store
+      .writeFileAtomic(
+        path.join(bareDir, BARE_IDENTITY_FILE),
+        `${JSON.stringify({ repositoryId: repo.repositoryId, repoNodeId: boundNodeId }, null, 2)}\n`,
+      )
+      .catch(() => {});
   }
 
   return bareDir;
+}
+
+/**
+ * Unified final push authorization gate executed inside `withRepoLock` immediately before EVERY
+ * `git push` (H2): re-verifies lock ownership, actual workspace/repo URLs (all fetch + push URLs),
+ * bare mirror URLs, latest settings, live GitHub visibility, and immutable repository ID parity.
+ */
+async function verifyFinalPushAuthorization(input: {
+  assertHeld: () => Promise<void>;
+  repo: DetectedGitHubRepo;
+  verifyWorkspaceRoot: string;
+  bareDir: string;
+  expectedRepoNodeId: string | null;
+  getConfig: () => DesignCanvasConfig;
+  automatic?: boolean;
+  paseoHome: string;
+  runner: CommandRunner;
+  now: () => number;
+  remoteOverride?: { remoteUrl: string; nameWithOwner: string; defaultBranch?: string | null };
+}): Promise<{ ok: true; policy: RepoPolicyDecision } | { ok: false; policy: RepoPolicyDecision; reason: string }> {
+  await input.assertHeld();
+  const latestConfig = input.getConfig();
+  const freshRepo = await detectGitHubRepo(input.verifyWorkspaceRoot, {
+    runner: input.runner,
+    remoteOverride: input.remoteOverride,
+  });
+  if (!freshRepo || freshRepo.repositoryId !== input.repo.repositoryId) {
+    return {
+      ok: false,
+      policy: {
+        allowed: false,
+        autoAllowed: false,
+        policy: "non_github",
+        visibility: "unknown",
+        repoNodeId: null,
+        defaultBranch: null,
+        reason: `Workspace GitHub origin changed or push URLs became ambiguous before push for ${input.repo.nameWithOwner}.`,
+      },
+      reason: `Workspace GitHub origin changed or push URLs became ambiguous before push for ${input.repo.nameWithOwner}.`,
+    };
+  }
+  const bareUrlsOk = await verifyBareOriginUrls(input.bareDir, freshRepo.remoteUrl, input.runner);
+  if (!bareUrlsOk) {
+    return {
+      ok: false,
+      policy: {
+        allowed: false,
+        autoAllowed: false,
+        policy: "blocked_unknown",
+        visibility: "unknown",
+        repoNodeId: null,
+        defaultBranch: freshRepo.defaultBranch,
+        reason: `Bare mirror push URLs for ${freshRepo.nameWithOwner} do not match verified origin.`,
+      },
+      reason: `Bare mirror push URLs for ${freshRepo.nameWithOwner} do not match verified origin.`,
+    };
+  }
+  const livePolicy = await checkRepoPublishPolicy(freshRepo, latestConfig, {
+    runner: input.runner,
+    now: input.now,
+    refreshVisibility: true,
+    paseoHome: input.paseoHome,
+  });
+  if (!livePolicy.allowed || (input.automatic && !livePolicy.autoAllowed)) {
+    return {
+      ok: false,
+      policy: livePolicy,
+      reason: livePolicy.reason ?? `GitHub push blocked by policy (${livePolicy.policy}).`,
+    };
+  }
+  if (input.expectedRepoNodeId && livePolicy.repoNodeId && livePolicy.repoNodeId !== input.expectedRepoNodeId) {
+    return {
+      ok: false,
+      policy: {
+        ...livePolicy,
+        allowed: false,
+        autoAllowed: false,
+        policy: "blocked_unknown",
+      },
+      reason: `Repository immutable GitHub ID changed during operation (${input.expectedRepoNodeId} -> ${livePolicy.repoNodeId}).`,
+    };
+  }
+  await input.assertHeld();
+  return { ok: true, policy: livePolicy };
+}
+
+const ZERO_LIVING_HASH = "0".repeat(64);
+
+async function recordRemoteLivingUnauth(
+  storageRoot: string,
+  slug: string,
+  bundle: ParsedRemoteBundle,
+  repo: DetectedGitHubRepo,
+  repoNodeId: string | null,
+  source: "remote_pull" | "remote_sync",
+  meta: store.CanvasMetaUpdate | undefined,
+  now: () => number,
+): Promise<void> {
+  await store.recordLivingAuth(
+    storageRoot,
+    slug,
+    {
+      authorized: false,
+      repositoryId: repo.repositoryId,
+      repoNodeId,
+      designId: bundle.designId ?? null,
+      livingConfigHash: bundle.manifest.living
+        ? store.computeLivingConfigHash(bundle.manifest.living)
+        : ZERO_LIVING_HASH,
+      authorizedAt: now(),
+      source,
+    },
+    meta,
+  );
 }
 
 const REMOTE_BRANCH_REF = `refs/remotes/origin/${DESIGN_CANVAS_BRANCH}`;
@@ -769,8 +871,9 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
     };
   }
 
-  return withRepoLock(repo.repositoryId, paseoHome, async () => {
-    const bareDir = await ensureBareSyncRepo(repo, { paseoHome, runner });
+  return withRepoLock(repo.repositoryId, paseoHome, async (assertHeld) => {
+    const repoNodeId = initialPolicy.repoNodeId ?? null;
+    const bareDir = await ensureBareSyncRepo(repo, { paseoHome, runner, repoNodeId });
     const identity = await resolveGitIdentity(input.workspaceRoot, runner);
     const meta: store.CanvasMetaUpdate = {
       workspaceId: input.workspaceId,
@@ -794,6 +897,7 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
           results: [],
         };
       }
+      const activeNodeId = currentPolicy.repoNodeId ?? repoNodeId;
 
       let fetched: { commit: string | null; exists: boolean };
       let remoteSlugs: Set<string>;
@@ -844,8 +948,12 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
       const stateUpdates = new Map<string, DesignSyncState>();
 
       for (const slug of [...candidateSlugs].sort()) {
+        const rawPrev = canvas?.syncState?.[slug];
         const prevState =
-          canvas?.syncState?.[slug]?.repositoryId === repo.repositoryId ? canvas.syncState[slug] : undefined;
+          rawPrev?.repositoryId === repo.repositoryId &&
+          (!rawPrev.repoNodeId || !activeNodeId || rawPrev.repoNodeId === activeNodeId)
+            ? rawPrev
+            : undefined;
         const baselineDigest = prevState?.baseContentDigest ?? null;
 
         let localSnap: DesignSnapshot | null = null;
@@ -894,6 +1002,7 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
           if (digest && (decision === "baseline_aligned" || prevState?.lastStatus !== "synced" || hasUnresolvedConflict(prevState))) {
             stateUpdates.set(slug, {
               repositoryId: repo.repositoryId,
+              repoNodeId: activeNodeId,
               designId: localSnap?.designId ?? remoteBundle?.designId ?? prevState?.designId,
               baseCommit: remoteCommit ?? prevState?.baseCommit ?? null,
               baseContentDigest: digest,
@@ -956,6 +1065,17 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
               allowOverwriteShared: false,
               meta,
             });
+            // Never let a remotely pulled/synced bundle inherit local Living auto-execution authority (C2).
+            await recordRemoteLivingUnauth(
+              input.storageRoot,
+              slug,
+              remoteBundle,
+              repo,
+              activeNodeId,
+              "remote_sync",
+              meta,
+              now,
+            );
             // Re-capture installed snapshot to verify local disk matches the exact remote digest before advancing baseline.
             const verified = await captureDesignSnapshot(input.storageRoot, slug, { now });
             if (verified.contentDigest !== remoteBundle.contentDigest) {
@@ -979,6 +1099,7 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
             }
             stateUpdates.set(slug, {
               repositoryId: repo.repositoryId,
+              repoNodeId: activeNodeId,
               designId: remoteBundle.designId ?? prevState?.designId,
               baseCommit: remoteCommit,
               baseContentDigest: remoteBundle.contentDigest,
@@ -1034,6 +1155,34 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         };
       }
 
+      const finalAuth = await verifyFinalPushAuthorization({
+        assertHeld,
+        repo,
+        verifyWorkspaceRoot: input.workspaceRoot,
+        bareDir,
+        expectedRepoNodeId: activeNodeId,
+        getConfig: readLatestConfig,
+        automatic: input.automatic,
+        paseoHome,
+        runner,
+        now,
+        remoteOverride: input.remoteOverride,
+      });
+      if (!finalAuth.ok) {
+        return {
+          repositoryId: repo.repositoryId,
+          policy: finalAuth.policy.policy,
+          policyReason: finalAuth.reason,
+          remoteCommit,
+          results: toPush.map(({ slug }) => ({
+            slug,
+            action: "blocked" as const,
+            commit: null,
+            error: finalAuth.reason,
+          })),
+        };
+      }
+
       const mutations: TreePrefixMutation[] = toPush.map(({ slug, snapshot }) => ({
         prefix: `${DESIGNS_TREE_PREFIX}/${slug}/`,
         files: snapshot.files,
@@ -1082,6 +1231,7 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
       for (const { slug, snapshot } of toPush) {
         stateUpdates.set(slug, {
           repositoryId: repo.repositoryId,
+          repoNodeId: finalAuth.policy.repoNodeId ?? activeNodeId,
           designId: snapshot.designId ?? undefined,
           baseCommit: newCommit,
           baseContentDigest: snapshot.contentDigest,
@@ -1147,14 +1297,19 @@ export async function resolveDesignConflict(input: {
     throw new Error(policy.reason ?? "GitHub sync is not allowed for this repository.");
   }
 
-  return withRepoLock(repo.repositoryId, paseoHome, async () => {
-    const bareDir = await ensureBareSyncRepo(repo, { paseoHome, runner });
+  return withRepoLock(repo.repositoryId, paseoHome, async (assertHeld) => {
+    const repoNodeId = policy.repoNodeId ?? null;
+    const bareDir = await ensureBareSyncRepo(repo, { paseoHome, runner, repoNodeId });
     const identity = await resolveGitIdentity(input.workspaceRoot, runner);
     const meta: store.CanvasMetaUpdate = { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot };
 
     const canvas = await store.readCanvasFileStrict(input.storageRoot).catch(() => null);
+    const rawRecorded = canvas?.syncState?.[input.slug];
     const recorded =
-      canvas?.syncState?.[input.slug]?.repositoryId === repo.repositoryId ? canvas.syncState[input.slug] : undefined;
+      rawRecorded?.repositoryId === repo.repositoryId &&
+      (!rawRecorded.repoNodeId || !repoNodeId || rawRecorded.repoNodeId === repoNodeId)
+        ? rawRecorded
+        : undefined;
     if (!hasUnresolvedConflict(recorded)) {
       throw new Error(`Design "${input.slug}" has no active sync conflict to resolve. Run Sync first.`);
     }
@@ -1172,6 +1327,7 @@ export async function resolveDesignConflict(input: {
         paseoHome,
       });
       if (!freshPolicy.allowed) throw new Error(freshPolicy.reason ?? "GitHub sync is not allowed.");
+      const activeNodeId = freshPolicy.repoNodeId ?? repoNodeId;
 
       const fetched = await fetchDesignBranch(bareDir, runner);
       const remoteBundle = fetched.commit
@@ -1218,6 +1374,16 @@ export async function resolveDesignConflict(input: {
           allowOverwriteShared: true,
           meta,
         });
+        await recordRemoteLivingUnauth(
+          input.storageRoot,
+          input.slug,
+          remoteBundle,
+          repo,
+          activeNodeId,
+          "remote_sync",
+          meta,
+          now,
+        );
         await persistSyncStates(
           input.storageRoot,
           new Map([
@@ -1225,6 +1391,7 @@ export async function resolveDesignConflict(input: {
               input.slug,
               {
                 repositoryId: repo.repositoryId,
+                repoNodeId: activeNodeId,
                 designId: remoteBundle.designId ?? recorded?.designId,
                 baseCommit: fetched.commit,
                 baseContentDigest: remoteBundle.contentDigest,
@@ -1250,6 +1417,21 @@ export async function resolveDesignConflict(input: {
         throw new Error("Local copy changed after the conflict was detected; sync again before keeping local.");
       }
 
+      const finalAuth = await verifyFinalPushAuthorization({
+        assertHeld,
+        repo,
+        verifyWorkspaceRoot: input.workspaceRoot,
+        bareDir,
+        expectedRepoNodeId: activeNodeId,
+        getConfig: readLatestConfig,
+        automatic: false,
+        paseoHome,
+        runner,
+        now,
+        remoteOverride: input.remoteOverride,
+      });
+      if (!finalAuth.ok) throw new Error(finalAuth.reason);
+
       const newCommit = await buildBareCommit(
         bareDir,
         fetched.commit,
@@ -1270,6 +1452,7 @@ export async function resolveDesignConflict(input: {
             input.slug,
             {
               repositoryId: repo.repositoryId,
+              repoNodeId: finalAuth.policy.repoNodeId ?? activeNodeId,
               designId: snapshot.designId ?? undefined,
               baseCommit: newCommit,
               baseContentDigest: snapshot.contentDigest,
@@ -1321,8 +1504,9 @@ export async function deleteRemoteDesignBundle(input: {
     throw new Error(policy.reason ?? "GitHub sync is not allowed for this repository.");
   }
 
-  return withRepoLock(repo.repositoryId, paseoHome, async () => {
-    const bareDir = await ensureBareSyncRepo(repo, { paseoHome, runner });
+  return withRepoLock(repo.repositoryId, paseoHome, async (assertHeld) => {
+    const repoNodeId = policy.repoNodeId ?? null;
+    const bareDir = await ensureBareSyncRepo(repo, { paseoHome, runner, repoNodeId });
     const identity = await resolveGitIdentity(input.workspaceRoot, runner);
     const canvas = await store.readCanvasFileStrict(input.storageRoot).catch(() => null);
     const recorded =
@@ -1343,6 +1527,21 @@ export async function deleteRemoteDesignBundle(input: {
           );
         }
       }
+
+      const finalAuth = await verifyFinalPushAuthorization({
+        assertHeld,
+        repo,
+        verifyWorkspaceRoot: input.workspaceRoot,
+        bareDir,
+        expectedRepoNodeId: repoNodeId,
+        getConfig: readLatestConfig,
+        automatic: false,
+        paseoHome,
+        runner,
+        now,
+        remoteOverride: input.remoteOverride,
+      });
+      if (!finalAuth.ok) throw new Error(finalAuth.reason);
 
       const newCommit = await buildBareCommit(
         bareDir,
@@ -1398,10 +1597,13 @@ export async function commitDesignAndSnapshotsLocked(input: {
   paseoHome?: string;
   runner?: CommandRunner;
   now?: () => number;
+  assertHeld?: () => Promise<void>;
+  remoteOverride?: { remoteUrl: string; nameWithOwner: string; defaultBranch?: string | null };
 }): Promise<{ commit: string; snapshot: DesignSnapshot }> {
   const runner = input.runner ?? defaultCommandRunner;
   const now = input.now ?? Date.now;
-  const bareDir = await ensureBareSyncRepo(input.repo, { paseoHome: input.paseoHome ?? resolvePaseoHome(), runner });
+  const paseoHome = input.paseoHome ?? resolvePaseoHome();
+  const assertHeld = input.assertHeld ?? (async () => {});
   const identity = await resolveGitIdentity(input.workspaceRoot, runner);
   const meta: store.CanvasMetaUpdate = { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot };
 
@@ -1410,16 +1612,21 @@ export async function commitDesignAndSnapshotsLocked(input: {
       runner,
       now,
       refreshVisibility: true,
+      paseoHome,
     });
     if (!policy.allowed) {
       throw new Error(policy.reason ?? "Publishing designs to GitHub is blocked for this repository.");
     }
+    const activeNodeId = policy.repoNodeId ?? null;
+    const bareDir = await ensureBareSyncRepo(input.repo, { paseoHome, runner, repoNodeId: activeNodeId });
 
     const fetched = await fetchDesignBranch(bareDir, runner);
     const canvas = await store.readCanvasFileStrict(input.storageRoot).catch(() => null);
+    const rawPrev = canvas?.syncState?.[input.slug];
     const prevState =
-      canvas?.syncState?.[input.slug]?.repositoryId === input.repo.repositoryId
-        ? canvas.syncState[input.slug]
+      rawPrev?.repositoryId === input.repo.repositoryId &&
+      (!rawPrev.repoNodeId || !activeNodeId || rawPrev.repoNodeId === activeNodeId)
+        ? rawPrev
         : undefined;
 
     if (hasUnresolvedConflict(prevState)) {
@@ -1479,6 +1686,23 @@ export async function commitDesignAndSnapshotsLocked(input: {
 
     const snapshotFiles = await input.prepareSnapshots(bareDir, fetched.commit, snapshot);
 
+    const finalAuth = await verifyFinalPushAuthorization({
+      assertHeld,
+      repo: input.repo,
+      verifyWorkspaceRoot: input.workspaceRoot,
+      bareDir,
+      expectedRepoNodeId: activeNodeId,
+      getConfig: input.getConfig,
+      automatic: false,
+      paseoHome,
+      runner,
+      now,
+      remoteOverride: input.remoteOverride,
+    });
+    if (!finalAuth.ok) {
+      throw new Error(finalAuth.reason);
+    }
+
     const newCommit = await buildBareCommit(
       bareDir,
       fetched.commit,
@@ -1503,6 +1727,7 @@ export async function commitDesignAndSnapshotsLocked(input: {
           snapshot.slug,
           {
             repositoryId: input.repo.repositoryId,
+            repoNodeId: finalAuth.policy.repoNodeId ?? activeNodeId,
             designId: snapshot.designId ?? undefined,
             baseCommit: newCommit,
             baseContentDigest: snapshot.contentDigest,
@@ -1606,23 +1831,35 @@ export async function readRemoteCatalogStrict(
 
 /**
  * Resolves the local bare mirror directory for `repositoryId` ONLY if it already exists on disk
- * (never creates or mutates a bare repo during read-only Home listing).
+ * AND matches the immutable `repoNodeId` binding (H1; never mutates disk during read-only Home listing).
  */
 export async function findExistingBareSyncRepo(
   repositoryId: string,
   paseoHome = resolvePaseoHome(),
+  repoNodeId?: string | null,
 ): Promise<string | null> {
   const syncRoot = await resolveSyncRootDir(paseoHome);
-  const bareDir = path.join(syncRoot, `${repoSyncHash(repositoryId)}.git`);
-  try {
-    const dirInfo = await lstat(bareDir);
-    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return null;
-    const headInfo = await lstat(path.join(bareDir, "HEAD"));
-    if (headInfo.isSymbolicLink() || !headInfo.isFile()) return null;
-    return bareDir;
-  } catch {
-    return null;
+  const key = repositoryId.trim().toLowerCase();
+  const effectiveNodeId = repoNodeId ?? (await getBoundRepoNodeId(key, paseoHome));
+  const candidates = effectiveNodeId
+    ? [path.join(syncRoot, `${repoSyncHash(key, effectiveNodeId)}.git`)]
+    : [path.join(syncRoot, `${repoSyncHash(key)}.git`)];
+
+  for (const bareDir of candidates) {
+    try {
+      const dirInfo = await lstat(bareDir);
+      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) continue;
+      const headInfo = await lstat(path.join(bareDir, "HEAD"));
+      if (headInfo.isSymbolicLink() || !headInfo.isFile()) continue;
+      const identity = await readBareRepoIdentity(bareDir);
+      if (effectiveNodeId && identity?.repoNodeId && identity.repoNodeId !== effectiveNodeId) continue;
+      if (identity && identity.repositoryId !== key) continue;
+      return bareDir;
+    } catch {
+      continue;
+    }
   }
+  return null;
 }
 
 export interface RemoteDiscoveredDesign {
@@ -1664,17 +1901,16 @@ export function getLastRepoFetchAt(repositoryId: string): number | null {
 /**
  * Reads cached remote designs and `catalog/home.json` from an already-fetched local bare repo's
  * `refs/remotes/origin/design-canvas` WITHOUT running network I/O or touching any working tree.
- * Results are memoized in memory by `(repositoryId, commitSha)` so 8s Home polling spawns zero git
- * subprocesses when the commit has not changed.
+ * Memoizes clean reads by `(bareDir, commitSha)` and NEVER caches transient Git/I/O failures (M5).
  */
 export async function readCachedRemoteRepoIndex(
   repositoryId: string,
-  options?: { paseoHome?: string; runner?: CommandRunner },
+  options?: { paseoHome?: string; runner?: CommandRunner; repoNodeId?: string | null },
 ): Promise<CachedRemoteRepoIndex | null> {
   const runner = options?.runner ?? defaultCommandRunner;
   const paseoHome = options?.paseoHome ?? resolvePaseoHome();
   const key = repositoryId.trim().toLowerCase();
-  const bareDir = await findExistingBareSyncRepo(key, paseoHome);
+  const bareDir = await findExistingBareSyncRepo(key, paseoHome, options?.repoNodeId);
   if (!bareDir) return null;
 
   const rev = await runner.run("git", ["--git-dir", bareDir, "rev-parse", "--verify", REMOTE_BRANCH_REF]);
@@ -1691,15 +1927,24 @@ export async function readCachedRemoteRepoIndex(
 
   let catalog: RemoteCatalogFile | null = null;
   let catalogError: string | null = null;
+  let transientReadFailure = false;
   try {
     const readCat = await readRemoteCatalogStrict(bareDir, commit, runner);
     if (readCat.status === "ok") catalog = readCat.catalog;
     else if (readCat.status === "corrupt") catalogError = readCat.error;
   } catch (error) {
     catalogError = describe(error);
+    transientReadFailure = true;
   }
 
-  const slugs = await listRemoteDesignSlugs(bareDir, commit, runner).catch(() => [] as string[]);
+  let slugs: string[];
+  try {
+    slugs = await listRemoteDesignSlugs(bareDir, commit, runner);
+  } catch {
+    // Transient git/I/O read error: never cache an empty design list for this commit (M5).
+    return null;
+  }
+
   const designs: RemoteDiscoveredDesign[] = [];
 
   for (const slug of slugs) {
@@ -1721,6 +1966,9 @@ export async function readCachedRemoteRepoIndex(
         error: null,
       });
     } catch (error) {
+      if (error instanceof SyncTransportError) {
+        transientReadFailure = true;
+      }
       designs.push({
         slug,
         designId: null,
@@ -1746,33 +1994,36 @@ export async function readCachedRemoteRepoIndex(
     catalogError,
     designs,
   };
-  // Prune older commits for this bareDir to keep memory bounded.
-  const prefix = `${path.resolve(bareDir)}::`;
-  for (const existingKey of remoteRepoIndexCache.keys()) {
-    if (existingKey.startsWith(prefix)) remoteRepoIndexCache.delete(existingKey);
+  if (!transientReadFailure) {
+    const prefix = `${path.resolve(bareDir)}::`;
+    for (const existingKey of remoteRepoIndexCache.keys()) {
+      if (existingKey.startsWith(prefix)) remoteRepoIndexCache.delete(existingKey);
+    }
+    remoteRepoIndexCache.set(cacheKey, index);
   }
-  remoteRepoIndexCache.set(cacheKey, index);
   return index;
 }
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_REMOTE_COVER_PNG_BYTES = 4 * 1024 * 1024;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 
 /**
  * Reads a strictly sandboxed cover preview for a remote-only design from the local bare mirror:
  * - For native image covers (`asImage: true`): uses a verified PNG snapshot from `snapshots/<slug>/`
- *   when its snapshot manifest matches the current first artboard (magic bytes + size checked).
+ *   ONLY when `manifest.json` matches the current first artboard's `file`, `contentHash`, and
+ *   SHA-256 `pngSha256` (M4) plus PNG magic bytes and size bounds.
  * - For web covers (`asImage: false`): inlines CSS/images strictly from the in-memory bundle (zero
  *   host filesystem reads) and runs `prepareHtmlForPngExport()` so ZERO scripts execute (`staticOnly: true`).
  */
 export async function readRemoteDesignCover(
   repositoryId: string,
   slug: string,
-  options?: { paseoHome?: string; runner?: CommandRunner; asImage?: boolean },
+  options?: { paseoHome?: string; runner?: CommandRunner; asImage?: boolean; repoNodeId?: string | null },
 ): Promise<{ cover: ArtboardView | null; dataUrl: string | null; version: string | null }> {
   const runner = options?.runner ?? defaultCommandRunner;
   const paseoHome = options?.paseoHome ?? resolvePaseoHome();
-  const bareDir = await findExistingBareSyncRepo(repositoryId.trim().toLowerCase(), paseoHome);
+  const bareDir = await findExistingBareSyncRepo(repositoryId.trim().toLowerCase(), paseoHome, options?.repoNodeId);
   if (!bareDir) return { cover: null, dataUrl: null, version: null };
 
   const rev = await runner.run("git", ["--git-dir", bareDir, "rev-parse", "--verify", REMOTE_BRANCH_REF]);
@@ -1784,18 +2035,38 @@ export async function readRemoteDesignCover(
   if (!bundle || !first) return { cover: null, dataUrl: null, version: null };
 
   const coverVersion = `${commit.slice(0, 12)}-${bundle.contentDigest.slice(0, 12)}`;
+  const rawHtml = bundle.files.get(first.file);
+  if (!rawHtml) return { cover: null, dataUrl: null, version: coverVersion };
+  const inlined = await inlineBundleHtmlFromMemory(rawHtml.toString("utf8"), first.file, bundle.files);
 
-  // Check verified PNG snapshot from snapshots/<slug>/ (only if manifest hash matches current bundle!).
   if (options?.asImage) {
+    const expectedContentHash = createHash("sha256").update(inlined).digest("hex");
     const snapManifest = (await readRemoteJsonBlob(
       bareDir,
       commit,
       `${SNAPSHOTS_TREE_PREFIX}/${slug}/manifest.json`,
       runner,
-    )) as { artboards?: Array<{ id?: string; file?: string; pngPath?: string }> } | null;
+    )) as {
+      artboards?: Array<{
+        id?: unknown;
+        file?: unknown;
+        contentHash?: unknown;
+        pngFile?: unknown;
+        pngSha256?: unknown;
+      }>;
+    } | null;
     const snapEntry = snapManifest?.artboards?.find((b) => b.id === first.id);
-    const pngRel = snapEntry?.pngPath || `${SNAPSHOTS_TREE_PREFIX}/${slug}/${first.id}.png`;
-    if (pngRel.startsWith(`${SNAPSHOTS_TREE_PREFIX}/${slug}/`) && !pngRel.includes("..")) {
+    if (
+      snapEntry &&
+      snapEntry.file === first.file &&
+      snapEntry.contentHash === expectedContentHash &&
+      typeof snapEntry.pngFile === "string" &&
+      snapEntry.pngFile.length > 0 &&
+      !/[/\\]|\.\./.test(snapEntry.pngFile) &&
+      typeof snapEntry.pngSha256 === "string" &&
+      SHA256_HEX_RE.test(snapEntry.pngSha256)
+    ) {
+      const pngRel = `${SNAPSHOTS_TREE_PREFIX}/${slug}/${snapEntry.pngFile}`;
       const pngBytes = await readRemoteRawBlob(bareDir, commit, pngRel, runner);
       if (
         pngBytes &&
@@ -1803,19 +2074,19 @@ export async function readRemoteDesignCover(
         pngBytes.length <= MAX_REMOTE_COVER_PNG_BYTES &&
         pngBytes.subarray(0, 8).equals(PNG_MAGIC)
       ) {
-        return {
-          cover: null,
-          dataUrl: `data:image/png;base64,${pngBytes.toString("base64")}`,
-          version: coverVersion,
-        };
+        const actualSha = createHash("sha256").update(pngBytes).digest("hex");
+        if (actualSha === snapEntry.pngSha256) {
+          return {
+            cover: null,
+            dataUrl: `data:image/png;base64,${pngBytes.toString("base64")}`,
+            version: coverVersion,
+          };
+        }
       }
     }
     return { cover: null, dataUrl: null, version: coverVersion };
   }
 
-  const rawHtml = bundle.files.get(first.file);
-  if (!rawHtml) return { cover: null, dataUrl: null, version: coverVersion };
-  const inlined = await inlineBundleHtmlFromMemory(rawHtml.toString("utf8"), first.file, bundle.files);
   const safeHtml = prepareHtmlForPngExport(inlined);
   return {
     cover: {
@@ -1840,12 +2111,14 @@ export interface SyncCatalogInput {
   paseoHome?: string;
   runner?: CommandRunner;
   now?: () => number;
+  remoteOverride?: { remoteUrl: string; nameWithOwner: string; defaultBranch?: string | null };
 }
 
 export interface SyncCatalogResult {
   repositoryId: string;
   policy: RepoPolicyStatus;
   policyReason: string | null;
+  fetched: boolean;
   pushed: boolean;
   localChanged: boolean;
   commit: string | null;
@@ -1855,8 +2128,8 @@ export interface SyncCatalogResult {
 /**
  * Synchronizes `catalog/home.json` for a single verified GitHub repository using field-level LWW
  * merge and exact-path bare commit replacement (preserving all `designs/`, `snapshots/`, and any
- * sibling files under `catalog/`). Enforces fail-closed live visibility verification inside
- * `withRepoLock`, plus `autoAllowed` for background automatic syncs.
+ * sibling files under `catalog/`). Enforces fail-closed live visibility verification + immutable
+ * repository identity inside `withRepoLock`, plus `verifyFinalPushAuthorization` right before push (H1/H2/H4).
  */
 export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<SyncCatalogResult> {
   const runner = input.runner ?? defaultCommandRunner;
@@ -1874,7 +2147,10 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
     return {
       repositoryId: input.repo.repositoryId,
       policy: prePolicy.policy,
-      policyReason: prePolicy.reason,
+      policyReason:
+        prePolicy.reason ??
+        (input.automatic && !prePolicy.autoAllowed ? "Automatic sync is disabled in manual sync mode." : null),
+      fetched: false,
       pushed: false,
       localChanged: false,
       commit: null,
@@ -1882,8 +2158,9 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
     };
   }
 
-  return withRepoLock(input.repo.repositoryId, paseoHome, async () => {
-    const bareDir = await ensureBareSyncRepo(input.repo, { paseoHome, runner });
+  return withRepoLock(input.repo.repositoryId, paseoHome, async (assertHeld) => {
+    const repoNodeId = prePolicy.repoNodeId ?? null;
+    const bareDir = await ensureBareSyncRepo(input.repo, { paseoHome, runner, repoNodeId });
     const identity = await resolveGitIdentity(input.repo.repoRoot, runner);
 
     for (let attempt = 1; attempt <= MAX_PUSH_RETRIES; attempt++) {
@@ -1897,13 +2174,17 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
         return {
           repositoryId: input.repo.repositoryId,
           policy: livePolicy.policy,
-          policyReason: livePolicy.reason,
+          policyReason:
+            livePolicy.reason ??
+            (input.automatic && !livePolicy.autoAllowed ? "Automatic sync is disabled in manual sync mode." : null),
+          fetched: false,
           pushed: false,
           localChanged: false,
           commit: null,
           error: null,
         };
       }
+      const activeNodeId = livePolicy.repoNodeId ?? repoNodeId;
 
       const fetched = await fetchDesignBranch(bareDir, runner);
       lastRepoFetchAt.set(input.repo.repositoryId, now());
@@ -1916,6 +2197,7 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
             repositoryId: input.repo.repositoryId,
             policy: livePolicy.policy,
             policyReason: null,
+            fetched: true,
             pushed: false,
             localChanged: false,
             commit: fetched.commit,
@@ -1927,6 +2209,7 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
 
       const mergedRes = await mergeRemoteScopeIntoLocalCatalog({
         repositoryId: input.repo.repositoryId,
+        repoNodeId: activeNodeId,
         remoteCatalog,
         paseoHome,
       });
@@ -1936,6 +2219,33 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
           repositoryId: input.repo.repositoryId,
           policy: livePolicy.policy,
           policyReason: null,
+          fetched: true,
+          pushed: false,
+          localChanged: mergedRes.localChanged,
+          commit: fetched.commit,
+          error: null,
+        };
+      }
+
+      const finalAuth = await verifyFinalPushAuthorization({
+        assertHeld,
+        repo: input.repo,
+        verifyWorkspaceRoot: input.repo.repoRoot,
+        bareDir,
+        expectedRepoNodeId: activeNodeId,
+        getConfig: readLatestConfig,
+        automatic: input.automatic,
+        paseoHome,
+        runner,
+        now,
+        remoteOverride: input.remoteOverride,
+      });
+      if (!finalAuth.ok) {
+        return {
+          repositoryId: input.repo.repositoryId,
+          policy: finalAuth.policy.policy,
+          policyReason: finalAuth.reason,
+          fetched: true,
           pushed: false,
           localChanged: mergedRes.localChanged,
           commit: fetched.commit,
@@ -1958,8 +2268,9 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
         lastRepoFetchAt.set(input.repo.repositoryId, now());
         return {
           repositoryId: input.repo.repositoryId,
-          policy: livePolicy.policy,
+          policy: finalAuth.policy.policy,
           policyReason: null,
+          fetched: true,
           pushed: true,
           localChanged: mergedRes.localChanged,
           commit: newCommit,
@@ -1969,8 +2280,9 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
       if (attempt === MAX_PUSH_RETRIES) {
         return {
           repositoryId: input.repo.repositoryId,
-          policy: livePolicy.policy,
+          policy: finalAuth.policy.policy,
           policyReason: null,
+          fetched: true,
           pushed: false,
           localChanged: mergedRes.localChanged,
           commit: fetched.commit,
@@ -1982,6 +2294,7 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
       repositoryId: input.repo.repositoryId,
       policy: prePolicy.policy,
       policyReason: null,
+      fetched: false,
       pushed: false,
       localChanged: false,
       commit: null,
@@ -2005,12 +2318,13 @@ export function scheduleCatalogSync(input: {
     catalogSyncTimers.delete(key);
     void (async () => {
       const cfg = input.getReadyConfig ? await input.getReadyConfig() : input.getConfig();
-      if (cfg.githubSyncMode === "off") return;
+      // Background catalog pushes run strictly in auto-private mode; manual mode stays local-only until Sync (H4).
+      if (cfg.githubSyncMode !== "auto-private") return;
       await syncCatalogWithRemote({
         repo: input.repo,
         config: cfg,
         getConfig: input.getConfig,
-        automatic: false, // User-initiated Pin/Archive/Category click is an explicit user mutation
+        automatic: true,
         paseoHome: input.paseoHome,
       });
     })().catch(() => {});
@@ -2020,8 +2334,11 @@ export function scheduleCatalogSync(input: {
 
 /**
  * Dedicated single-design pull-only installation from a verified GitHub repo's `design-canvas`
- * branch into a target workspace's storage root (B4). NEVER uploads unrelated local designs, NEVER
- * overwrites an existing local folder (`mode: "create-new"`), and NEVER executes Living catch-up.
+ * branch into a target workspace's storage root (C2/H1/H2/H7).
+ * - Re-verifies target workspace GitHub origin & push URLs inside the lock.
+ * - Rejects stale remote cards when `expectedCommit` / `expectedDesignId` / `expectedContentDigest` diverge.
+ * - NEVER uploads unrelated local designs, NEVER overwrites colliding local folders, and explicitly
+ *   revokes host-local Living auto-execution authority on every pulled bundle.
  */
 export async function pullRemoteDesignOnly(input: {
   repo: DetectedGitHubRepo;
@@ -2031,73 +2348,118 @@ export async function pullRemoteDesignOnly(input: {
   slug: string;
   expectedDesignId?: string | null;
   expectedCommit?: string | null;
+  expectedContentDigest?: string | null;
   config: DesignCanvasConfig;
   getConfig?: () => DesignCanvasConfig;
   meta?: store.CanvasMetaUpdate;
   paseoHome?: string;
   runner?: CommandRunner;
   now?: () => number;
+  remoteOverride?: { remoteUrl: string; nameWithOwner: string; defaultBranch?: string | null };
 }): Promise<{ slug: string; commit: string; alreadyLocal: boolean }> {
   const runner = input.runner ?? defaultCommandRunner;
   const now = input.now ?? Date.now;
   const paseoHome = input.paseoHome ?? resolvePaseoHome();
   const readLatestConfig = () => (input.getConfig ? input.getConfig() : input.config);
 
-  return withRepoLock(input.repo.repositoryId, paseoHome, async () => {
-    const livePolicy = await checkRepoPublishPolicy(input.repo, readLatestConfig(), {
+  return withRepoLock(input.repo.repositoryId, paseoHome, async (assertHeld) => {
+    // Re-verify the ACTUAL target workspace directory resolves to the exact authorized repository (H2).
+    const wsRepo = await detectGitHubRepo(input.workspaceRoot, {
+      runner,
+      remoteOverride: input.remoteOverride,
+    });
+    if (!wsRepo || wsRepo.repositoryId !== input.repo.repositoryId) {
+      throw new Error(
+        `Target workspace does not match authorized GitHub repository "${input.repo.nameWithOwner}".`,
+      );
+    }
+
+    const livePolicy = await checkRepoPublishPolicy(wsRepo, readLatestConfig(), {
       runner,
       now,
       refreshVisibility: true,
       paseoHome,
     });
     if (!livePolicy.allowed) {
-      throw new Error(livePolicy.reason ?? `Sync policy (${livePolicy.policy}) blocks pulling from ${input.repo.nameWithOwner}.`);
+      throw new Error(livePolicy.reason ?? `Sync policy (${livePolicy.policy}) blocks pulling from ${wsRepo.nameWithOwner}.`);
     }
+    const activeNodeId = livePolicy.repoNodeId ?? null;
 
-    const bareDir = await ensureBareSyncRepo(input.repo, { paseoHome, runner });
+    const bareDir = await ensureBareSyncRepo(wsRepo, { paseoHome, runner, repoNodeId: activeNodeId });
     const fetched = await fetchDesignBranch(bareDir, runner);
-    lastRepoFetchAt.set(input.repo.repositoryId, now());
+    lastRepoFetchAt.set(wsRepo.repositoryId, now());
     if (!fetched.commit) {
-      throw new Error(`No remote design-canvas branch found on ${input.repo.nameWithOwner}.`);
-    }
-    if (input.expectedCommit && fetched.commit !== input.expectedCommit) {
-      // Allow forward progress ONLY if the requested slug still matches expectedDesignId (if provided).
+      throw new Error(`No remote design-canvas branch found on ${wsRepo.nameWithOwner}.`);
     }
 
     const bundle = await readRemoteDesignBundle(bareDir, fetched.commit, input.slug, runner);
     if (!bundle) {
-      throw new Error(`Design "${input.slug}" was not found on ${input.repo.nameWithOwner} (${DESIGN_CANVAS_BRANCH}).`);
+      throw new Error(`Design "${input.slug}" was not found on ${wsRepo.nameWithOwner} (${DESIGN_CANVAS_BRANCH}).`);
     }
-    if (input.expectedDesignId && bundle.designId && bundle.designId !== input.expectedDesignId) {
+    if (input.expectedDesignId && bundle.designId !== input.expectedDesignId) {
       throw new Error(
-        `Remote design "${input.slug}" identity (${bundle.designId}) does not match expected design (${input.expectedDesignId}).`,
+        `Remote design "${input.slug}" identity (${bundle.designId ?? "missing"}) does not match expected design (${input.expectedDesignId}). Refresh Design Home and retry.`,
       );
     }
+    if (input.expectedContentDigest && bundle.contentDigest !== input.expectedContentDigest) {
+      throw new Error(
+        `Remote design "${input.slug}" changed on GitHub since Design Home was loaded. Refresh Design Home and retry.`,
+      );
+    }
+    if (input.expectedCommit && fetched.commit !== input.expectedCommit && !input.expectedContentDigest) {
+      const priorBundle = await readRemoteDesignBundle(bareDir, input.expectedCommit, input.slug, runner).catch(
+        () => null,
+      );
+      if (
+        !priorBundle ||
+        priorBundle.contentDigest !== bundle.contentDigest ||
+        (priorBundle.designId ?? null) !== (bundle.designId ?? null)
+      ) {
+        throw new Error(
+          `Remote design "${input.slug}" changed after commit ${input.expectedCommit.slice(0, 7)}. Refresh Design Home and retry.`,
+        );
+      }
+    }
 
-    // If this exact design is already installed locally in this workspace, open directly without clobbering.
+    // Open locally ONLY if BOTH strict identity AND portable content digest prove identical copies (H7).
     const existingLocal = await store.readManifest(input.storageRoot, input.slug);
     if (existingLocal.manifest) {
-      if (
-        !bundle.designId ||
-        !existingLocal.manifest.designId ||
-        existingLocal.manifest.designId === bundle.designId
-      ) {
-        return { slug: input.slug, commit: fetched.commit, alreadyLocal: true };
+      const idsStrictlyMatch =
+        Boolean(bundle.designId && existingLocal.manifest.designId && existingLocal.manifest.designId === bundle.designId) ||
+        (!bundle.designId && !existingLocal.manifest.designId && !input.expectedDesignId);
+      if (idsStrictlyMatch) {
+        const localSnap = await captureDesignSnapshot(input.storageRoot, input.slug, { now }).catch(() => null);
+        if (localSnap && localSnap.contentDigest === bundle.contentDigest) {
+          return { slug: input.slug, commit: fetched.commit, alreadyLocal: true };
+        }
       }
       throw new TargetDirectoryCollisionError(
-        `A different local design already occupies "${input.slug}/" in this workspace.`,
+        `A different local design or modified local copy already occupies "${input.slug}/" in this workspace.`,
       );
     }
 
+    await assertHeld();
     const installed = await installBundleAtomically(input.storageRoot, input.slug, bundle.files, {
       mode: "create-new",
       meta: {
         ...input.meta,
         workspaceId: input.workspaceId ?? input.meta?.workspaceId,
         workspaceRoot: input.workspaceRoot,
-        repositoryId: input.repo.repositoryId,
+        repositoryId: wsRepo.repositoryId,
       },
     });
+
+    // Explicitly revoke local Living auto-execution authority for every remotely pulled bundle (C2).
+    await recordRemoteLivingUnauth(
+      input.storageRoot,
+      input.slug,
+      bundle,
+      wsRepo,
+      activeNodeId,
+      "remote_pull",
+      input.meta,
+      now,
+    );
 
     await persistSyncStates(
       input.storageRoot,
@@ -2105,7 +2467,8 @@ export async function pullRemoteDesignOnly(input: {
         [
           input.slug,
           {
-            repositoryId: input.repo.repositoryId,
+            repositoryId: wsRepo.repositoryId,
+            repoNodeId: activeNodeId,
             designId: installed.manifest.designId ?? bundle.designId ?? undefined,
             baseCommit: fetched.commit,
             baseContentDigest: installed.contentDigest,

@@ -43,6 +43,7 @@ import {
   syncDesigns,
   updateComment,
   uploadAsset,
+  verifyWorkspaceAgent,
   type WorkspaceAgentSummary,
 } from "../shared/rpc";
 import { messages } from "./i18n";
@@ -95,8 +96,8 @@ export function DesignPanel({
     selectActiveMainAgentId(state, useMobileStage ? (params.agentId ?? null) : null, tab.id),
   );
 
-  // Optimistic newly-created agent state so UI reflects the new left tab immediately before the next 4s poll.
-  const [optimisticAgents, setOptimisticAgents] = useState<WorkspaceAgentSummary[]>([]);
+  // Optimistic newly-created agent state (pruned once observed in server poll or after grace window, H11).
+  const [optimisticAgents, setOptimisticAgents] = useState<Array<{ agent: WorkspaceAgentSummary; createdAt: number }>>([]);
   const [pendingNewLeftAgentId, setPendingNewLeftAgentId] = useState<string | null>(null);
   const [mobileBoundAgentId, setMobileBoundAgentId] = useState<string | null>(null);
   const [lastCreatedAgent, setLastCreatedAgent] = useState<{ id: string; title: string } | null>(null);
@@ -110,11 +111,24 @@ export function DesignPanel({
     refetchInterval: 4000,
   });
 
+  // Prune optimistic entries once the server poll returns them or after the short post-create grace period (H11).
+  useEffect(() => {
+    if (!agentsQuery.dataUpdatedAt) return;
+    const serverIds = new Set((agentsQuery.data?.agents ?? []).map((a) => a.id));
+    setOptimisticAgents((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter(
+        (entry) => !serverIds.has(entry.agent.id) && agentsQuery.dataUpdatedAt - entry.createdAt < 12_000,
+      );
+      return next.length === prev.length ? prev : next;
+    });
+  }, [agentsQuery.data?.agents, agentsQuery.dataUpdatedAt]);
+
   const liveAgents = useMemo<WorkspaceAgentSummary[]>(() => {
     const serverAgents = agentsQuery.data?.agents ?? [];
     if (optimisticAgents.length === 0) return serverAgents;
     const seen = new Set(serverAgents.map((a) => a.id));
-    const extras = optimisticAgents.filter((a) => !seen.has(a.id));
+    const extras = optimisticAgents.filter((entry) => !seen.has(entry.agent.id)).map((entry) => entry.agent);
     return extras.length > 0 ? [...extras, ...serverAgents] : serverAgents;
   }, [agentsQuery.data?.agents, optimisticAgents]);
 
@@ -196,6 +210,7 @@ export function DesignPanel({
     rememberDesignAgent: useRpc(rememberDesignAgentRpc),
     createDesignAgent: useRpc(createDesignAgent),
     listWorkspaceAgents: callListWorkspaceAgents,
+    verifyWorkspaceAgent: useRpc(verifyWorkspaceAgent),
     getSyncStatus: useRpc(getSyncStatus),
     syncDesigns: useRpc(syncDesigns),
     resolveSyncConflict: useRpc(resolveSyncConflict),
@@ -231,18 +246,33 @@ export function DesignPanel({
     refetchLaunchModels: launchModelsQuery.refetch,
   };
 
+  const initialHandoffRef = useRef<Handoff | undefined>(undefined);
+  if (initialHandoffRef.current === undefined) {
+    initialHandoffRef.current = takeHandoff(workspaceId);
+  }
   const [selectedSlug, setSelectedSlug] = useState<string | null>(() => {
-    const handoff = takeHandoff(workspaceId);
+    const handoff = initialHandoffRef.current;
     if (handoff?.kind === "design") return handoff.slug;
     return params.slug ?? tabState.slug;
+  });
+  const [remoteOpened, setRemoteOpened] = useState<boolean>(() => {
+    const handoff = initialHandoffRef.current;
+    return Boolean(handoff?.kind === "design" && handoff.remoteOpened);
   });
   const [commentDraftBySlug, setCommentDraftBySlug] = useState<Record<string, PersistedCommentDraft | null>>({});
   const [expectNewKnown, setExpectNewKnown] = useState<readonly string[] | null>(null);
   const selectedSlugRef = useRef<string | null>(selectedSlug);
   selectedSlugRef.current = selectedSlug;
+  const remoteOpenedRef = useRef<boolean>(remoteOpened);
+  remoteOpenedRef.current = remoteOpened;
   const commentDraftBySlugRef = useRef(commentDraftBySlug);
   commentDraftBySlugRef.current = commentDraftBySlug;
   const createInFlightRef = useRef(false);
+  const pendingCreateOpRef = useRef<{
+    signature: string;
+    operationId: string;
+    created?: { agentId: string; title: string; provider: string; model: string | null };
+  } | null>(null);
   const layoutWatchCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -270,10 +300,12 @@ export function DesignPanel({
     const apply = (next: Handoff) => {
       if (next.kind === "design") {
         setExpectNewKnown(null);
+        setRemoteOpened(Boolean(next.remoteOpened));
         selectedSlugRef.current = next.slug;
         setSelectedSlug(next.slug);
         handleRef.current?.select(next.slug);
       } else {
+        setRemoteOpened(false);
         setExpectNewKnown(next.known);
         handleRef.current?.expectNew(next.known);
       }
@@ -290,38 +322,70 @@ export function DesignPanel({
     handleRef.current?.select(params.slug);
   }, [params.slug, revision]);
 
-  // Unified create-and-open-left-tab controller shared by Desktop & Mobile (2B + 1C + B6 + H4/H5).
+  // Unified create-and-open-left-tab controller shared by Desktop & Mobile (2B + 1C + H12 + M2).
   const createSessionInLeftPane = useCallback(
-    async (slug: string, options?: CreateSessionOptions): Promise<{ agentId: string; title: string }> => {
+    async (
+      slug: string,
+      options?: CreateSessionOptions,
+    ): Promise<{ agentId: string; title: string; openedInLeftPane: boolean }> => {
       if (createInFlightRef.current) {
         throw new Error("A new conversation is already being created.");
       }
       createInFlightRef.current = true;
       try {
-        const operationId = options?.operationId ?? makeOperationId();
-        const created = await latest.current.calls.createDesignAgent({
-          workspaceId,
+        const signature = JSON.stringify({
           slug,
-          operationId,
-          ...(options?.provider ? { provider: options.provider } : {}),
-          ...(options?.modeId ? { modeId: options.modeId } : {}),
-          ...(options?.thinkingOptionId ? { thinkingOptionId: options.thinkingOptionId } : {}),
-          inheritFromAgentId: latest.current.effectiveLeftAgentId ?? null,
+          provider: options?.provider ?? null,
+          modeId: options?.modeId ?? null,
+          thinkingOptionId: options?.thinkingOptionId ?? null,
         });
+        let pending = pendingCreateOpRef.current;
+        if (!pending || pending.signature !== signature) {
+          pending = {
+            signature,
+            operationId: options?.operationId ?? makeOperationId(),
+          };
+          pendingCreateOpRef.current = pending;
+        }
 
-        const title = created.title ?? `Design: ${slug}`;
+        let created = pending.created;
+        if (!created) {
+          const res = await latest.current.calls.createDesignAgent({
+            workspaceId,
+            slug,
+            operationId: pending.operationId,
+            ...(options?.provider ? { provider: options.provider } : {}),
+            ...(options?.modeId ? { modeId: options.modeId } : {}),
+            ...(options?.thinkingOptionId ? { thinkingOptionId: options.thinkingOptionId } : {}),
+            inheritFromAgentId: latest.current.effectiveLeftAgentId ?? null,
+          });
+          created = {
+            agentId: res.agentId,
+            title: res.title ?? `Design: ${slug}`,
+            provider: res.provider ?? "agent",
+            model: res.model ?? null,
+          };
+          pending.created = created;
+        }
+
+        const title = created.title;
         const summary: WorkspaceAgentSummary = {
           id: created.agentId,
           title,
-          provider: created.provider ?? "agent",
-          model: created.model ?? null,
+          provider: created.provider,
+          model: created.model,
           status: "idle",
           updatedAt: new Date().toISOString(),
         };
 
-        setOptimisticAgents((prev) => [summary, ...prev.filter((a) => a.id !== created.agentId)]);
+        const nowMs = Date.now();
+        setOptimisticAgents((prev) => [
+          { agent: summary, createdAt: nowMs },
+          ...prev.filter((entry) => entry.agent.id !== created!.agentId),
+        ]);
         setLastCreatedAgent({ id: created.agentId, title });
 
+        let openedInLeftPane = false;
         if (latest.current.useMobileStage) {
           setMobileBoundAgentId(created.agentId);
         } else {
@@ -332,12 +396,16 @@ export function DesignPanel({
             canvasTabId: latest.current.tabId,
             compact: false,
           });
+          openedInLeftPane = placed.openedInLeftPane;
           layoutWatchCleanupRef.current = placed.cleanup;
         }
 
+        // Clear pending logical op only after creation + placement completed cleanly.
+        pendingCreateOpRef.current = null;
+
         void latest.current.refetchAgents();
         void latest.current.refetchLaunchModels();
-        return { agentId: created.agentId, title };
+        return { agentId: created.agentId, title, openedInLeftPane };
       } finally {
         createInFlightRef.current = false;
       }
@@ -402,13 +470,18 @@ export function DesignPanel({
         await latest.current.calls.moveArtboard({ workspaceId, slug, artboardId, position });
       },
       sendToAgent: async (targetAgentId, text, messageId, targetSlug) => {
-        // Verify target agent is live & interactive in this workspace before sending (B6: never silently swap).
-        const known = latest.current.liveAgents.some((a) => a.id === targetAgentId);
-        if (!known) {
-          const refreshed = await latest.current.calls.listWorkspaceAgents({ workspaceId }).catch(() => ({ agents: [] }));
-          if (!refreshed.agents.some((a) => a.id === targetAgentId)) {
-            throw new Error("Target conversation is no longer active in this workspace. Focus an active left chat or click New chat.");
-          }
+        // Always perform live exact-ID verification before sending so archived/moved/closed sessions
+        // are NEVER resurrected or silently swapped (H11).
+        const check = await latest.current.calls.verifyWorkspaceAgent({ workspaceId, agentId: targetAgentId });
+        if (!check.valid) {
+          setOptimisticAgents((prev) => prev.filter((entry) => entry.agent.id !== targetAgentId));
+          setPendingNewLeftAgentId((prev) => (prev === targetAgentId ? null : prev));
+          setMobileBoundAgentId((prev) => (prev === targetAgentId ? null : prev));
+          void latest.current.refetchAgents();
+          throw new Error(
+            check.reason ??
+              "Target conversation is no longer active in this workspace. Focus an active left chat or click New chat.",
+          );
         }
         await sendQueuedToAgent(latest.current.paseo, targetAgentId, text, messageId);
         if (targetSlug) {
@@ -469,6 +542,8 @@ export function DesignPanel({
       initialActiveLeftAgentId: latest.current.effectiveLeftAgentId,
       initialLaunchModels: latest.current.launchModels,
       initialCommentDraftBySlug: commentDraftBySlugRef.current,
+      remoteOpened: remoteOpenedRef.current,
+      onOpenAgent: openAgentChat,
       onCommentDraftChange: handleCommentDraftChange,
       onSlugChange: handleSlugChange,
     });
@@ -501,9 +576,7 @@ export function DesignPanel({
 
   const chatTargetId =
     (effectiveLeftAgentId && liveAgents.some((a) => a.id === effectiveLeftAgentId) ? effectiveLeftAgentId : null) ??
-    lastCreatedAgent?.id ??
-    liveAgents[0]?.id ??
-    null;
+    (lastCreatedAgent && liveAgents.some((a) => a.id === lastCreatedAgent.id) ? lastCreatedAgent.id : null);
 
   const handleBackToChat = useCallback(() => {
     if (chatTargetId) openAgentChat(chatTargetId);
@@ -525,6 +598,7 @@ export function DesignPanel({
         commentDraftBySlug={commentDraftBySlug}
         onCommentDraftChange={handleCommentDraftChange}
         agentStatus={activeStatus}
+        remoteOpened={remoteOpened}
         onBackToChat={chatTargetId ? handleBackToChat : undefined}
         onOpenAgent={openAgentChat}
         onCreateSession={createSessionInLeftPane}

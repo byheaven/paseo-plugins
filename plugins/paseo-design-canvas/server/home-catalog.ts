@@ -1,8 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
-  canonicalCatalogKey,
   type DesignCategory,
   designIdSchema,
   EXTERNAL_DESIGN_DIR,
@@ -15,15 +14,14 @@ import {
   remoteCatalogFileSchema,
   slugCatalogKey,
 } from "../shared/design";
+import { withCrossProcessLock } from "./fs-lock";
 import { PathError, resolvePaseoHome } from "./paths";
 import { writeFileAtomic } from "./store";
 
-const STALE_LOCK_MS = 2 * 60_000;
-const LOCK_RENEW_MS = 20_000;
-const LOCK_WAIT_MS = 15_000;
 const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
 
 export class CorruptHomeCatalogError extends Error {}
+export class CatalogRepoIdentityMismatchError extends Error {}
 
 function isMissing(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | null)?.code;
@@ -142,39 +140,135 @@ export function mergeCatalogEntries(
   const archived = mergeBoolField(a.archived, a.archivedStamp, b.archived, b.archivedStamp);
   const category = mergeCategoryField(a.category, a.categoryStamp, b.category, b.categoryStamp);
   return {
-    ...(pinned.value !== undefined ? { pinned: pinned.value } : {}),
-    ...(pinned.stamp ? { pinnedStamp: pinned.stamp } : {}),
-    ...(archived.value !== undefined ? { archived: archived.value } : {}),
-    ...(archived.stamp ? { archivedStamp: archived.stamp } : {}),
-    ...(category.value !== undefined ? { category: category.value } : {}),
-    ...(category.stamp ? { categoryStamp: category.stamp } : {}),
+    ...(pinned.value !== undefined && pinned.stamp ? { pinned: pinned.value, pinnedStamp: pinned.stamp } : {}),
+    ...(archived.value !== undefined && archived.stamp ? { archived: archived.value, archivedStamp: archived.stamp } : {}),
+    ...(category.value !== undefined && category.stamp ? { category: category.value, categoryStamp: category.stamp } : {}),
     ...(b.slug ?? a.slug ? { slug: b.slug ?? a.slug } : {}),
     ...(b.designId ?? a.designId ? { designId: b.designId ?? a.designId } : {}),
   };
 }
 
+function maxStampSeqInEntry(entry: HomeCatalogEntry | undefined): number {
+  if (!entry) return 0;
+  return Math.max(entry.pinnedStamp?.seq ?? 0, entry.archivedStamp?.seq ?? 0, entry.categoryStamp?.seq ?? 0);
+}
+
+function maxStampTsInEntry(entry: HomeCatalogEntry | undefined): number {
+  if (!entry) return 0;
+  return Math.max(entry.pinnedStamp?.ts ?? 0, entry.archivedStamp?.ts ?? 0, entry.categoryStamp?.ts ?? 0);
+}
+
+function maxStampSeqInScope(scope: RemoteCatalogFile): number {
+  let maxSeq = 0;
+  for (const entry of Object.values(scope.entries)) {
+    const entryMax = maxStampSeqInEntry(entry);
+    if (entryMax > maxSeq) maxSeq = entryMax;
+  }
+  return maxSeq;
+}
+
+/** Lists all `id:*` keys in `scope.entries` that claim `slug`. */
+function idKeysClaimingSlug(scope: RemoteCatalogFile | undefined, slug: string): string[] {
+  if (!scope) return [];
+  const out: string[] = [];
+  for (const [key, entry] of Object.entries(scope.entries)) {
+    if (key.startsWith("id:") && entry.slug === slug) out.push(key);
+  }
+  return out;
+}
+
+/**
+ * Unified identity resolver shared by reads AND writes (H6):
+ * - Always prefers `id:<designId>` when a valid designId is known.
+ * - Allows folding a legacy `slug:<slug>` entry into `id:<designId>` ONLY when no conflicting
+ *   `id:*` entry or `migratedSlugs` mapping claims that slug (preventing Design B with the same
+ *   slug from inheriting Design A's archived/pinned state!).
+ * - Resolves legacy no-ID reads/writes to the unique migrated `id:*` key when unambiguous so
+ *   normalized storage and return values always address the exact same canonical key.
+ */
+export function resolveCatalogIdentity(
+  scope: RemoteCatalogFile | undefined,
+  input: { designId?: string | null; slug: string },
+): {
+  targetKey: string;
+  legacyKey: string;
+  canAdoptLegacySlug: boolean;
+} {
+  const legacyKey = slugCatalogKey(input.slug);
+  const validId = input.designId && designIdSchema.safeParse(input.designId).success ? input.designId : null;
+  const claimers = idKeysClaimingSlug(scope, input.slug);
+  const mapped = scope?.migratedSlugs?.[legacyKey];
+
+  if (validId) {
+    const idKey = `id:${validId}`;
+    const mappedToOther = Boolean(mapped && mapped !== idKey);
+    const otherClaimerExists = claimers.some((k) => k !== idKey);
+    const canAdoptLegacySlug = !mappedToOther && !otherClaimerExists;
+    return { targetKey: idKey, legacyKey, canAdoptLegacySlug };
+  }
+
+  // No designId supplied (legacy client or design without ID): follow migratedSlugs ONLY if unique & uncontested.
+  if (mapped && mapped.startsWith("id:") && !claimers.some((k) => k !== mapped)) {
+    return { targetKey: mapped, legacyKey, canAdoptLegacySlug: true };
+  }
+  return { targetKey: legacyKey, legacyKey, canAdoptLegacySlug: false };
+}
+
 /**
  * Field-level LWW merge of two portable `RemoteCatalogFile` scopes, honoring `migratedSlugs`
- * tombstones so legacy `slug:<slug>` entries from older devices fold cleanly into `id:<designId>`
- * without resurrecting stale values.
+ * tombstones ONLY when slug-to-ID mapping is unambiguous so distinct-ID designs sharing a slug
+ * NEVER contaminate each other (H6).
  */
 export function mergeRemoteCatalogFiles(local: RemoteCatalogFile, remote: RemoteCatalogFile): RemoteCatalogFile {
-  const migratedSlugs: Record<string, string> = {
-    ...(local.migratedSlugs ?? {}),
-    ...(remote.migratedSlugs ?? {}),
-  };
+  const migratedSlugs: Record<string, string> = {};
+  const ambiguousSlugs = new Set<string>();
 
-  // Discover implicit slug -> id migrations from entries that carry both designId and slug.
+  // Combine explicit migration mappings; detect if local & remote disagree on which ID owns a slug.
+  const allExplicitKeys = new Set([
+    ...Object.keys(local.migratedSlugs ?? {}),
+    ...Object.keys(remote.migratedSlugs ?? {}),
+  ]);
+  for (const slugKey of allExplicitKeys) {
+    const localTarget = local.migratedSlugs?.[slugKey];
+    const remoteTarget = remote.migratedSlugs?.[slugKey];
+    if (localTarget && remoteTarget && localTarget !== remoteTarget) {
+      ambiguousSlugs.add(slugKey);
+      // Deterministically keep the lexicographically smaller target in migratedSlugs without auto-folding legacy slug entries.
+      migratedSlugs[slugKey] = localTarget < remoteTarget ? localTarget : remoteTarget;
+    } else if (localTarget ?? remoteTarget) {
+      migratedSlugs[slugKey] = (localTarget ?? remoteTarget)!;
+    }
+  }
+
+  // Count distinct `id:*` entries claiming each slug across both sides so implicit migration ONLY
+  // happens when a single unambiguous ID owns that slug.
+  const claimersBySlugKey = new Map<string, Set<string>>();
   for (const source of [local.entries, remote.entries]) {
     for (const [key, entry] of Object.entries(source)) {
       if (key.startsWith("id:") && entry.slug) {
         const legacyKey = slugCatalogKey(entry.slug);
-        if (!migratedSlugs[legacyKey]) migratedSlugs[legacyKey] = key;
+        const set = claimersBySlugKey.get(legacyKey) ?? new Set<string>();
+        set.add(key);
+        claimersBySlugKey.set(legacyKey, set);
       }
     }
   }
 
+  for (const [legacyKey, claimers] of claimersBySlugKey.entries()) {
+    if (claimers.size > 1) {
+      // Multiple distinct IDs share this slug -> never implicitly fold legacy slug entries into a different ID.
+      if (!migratedSlugs[legacyKey]) ambiguousSlugs.add(legacyKey);
+      continue;
+    }
+    const soleIdKey = [...claimers][0]!;
+    if (!migratedSlugs[legacyKey] && !ambiguousSlugs.has(legacyKey)) {
+      migratedSlugs[legacyKey] = soleIdKey;
+    }
+  }
+
   const resolveKey = (rawKey: string): string => {
+    if (rawKey.startsWith("id:")) return rawKey;
+    if (ambiguousSlugs.has(rawKey)) return rawKey;
     const mapped = migratedSlugs[rawKey];
     return mapped && mapped.startsWith("id:") ? mapped : rawKey;
   };
@@ -194,7 +288,6 @@ export function mergeRemoteCatalogFiles(local: RemoteCatalogFile, remote: Remote
   ingest(local.entries);
   ingest(remote.entries);
 
-  // Canonicalize key order so serialized JSON equality checks are deterministic.
   const sortedEntries: Record<string, HomeCatalogEntry> = {};
   for (const key of Object.keys(mergedEntries).sort()) {
     sortedEntries[key] = mergedEntries[key]!;
@@ -243,18 +336,14 @@ export interface EffectiveCatalogState {
   category: DesignCategory;
 }
 
-/** Resolves effective Home presentation state for one design from a scope catalog. */
+/** Resolves effective Home presentation state for one design from a scope catalog (H6). */
 export function resolveEffectiveCatalogState(
   scope: RemoteCatalogFile | undefined,
   input: { designId?: string | null; slug: string; hasLiving: boolean },
 ): EffectiveCatalogState {
-  const idKey = input.designId && designIdSchema.safeParse(input.designId).success ? `id:${input.designId}` : null;
-  const legacyKey = slugCatalogKey(input.slug);
-  const migratedKey = scope?.migratedSlugs?.[legacyKey];
-  const primary =
-    (idKey ? scope?.entries[idKey] : undefined) ??
-    (migratedKey ? scope?.entries[migratedKey] : undefined);
-  const legacy = scope?.entries[legacyKey];
+  const { targetKey, legacyKey, canAdoptLegacySlug } = resolveCatalogIdentity(scope, input);
+  const primary = scope?.entries[targetKey];
+  const legacy = canAdoptLegacySlug && targetKey !== legacyKey ? scope?.entries[legacyKey] : undefined;
   const merged = primary && legacy ? mergeCatalogEntries(legacy, primary) : (primary ?? legacy);
 
   const pinned = Boolean(merged?.pinned);
@@ -273,81 +362,14 @@ export function resolveEffectiveCatalogState(
   };
 }
 
-// ---- Cross-process file lock for <PASEO_HOME>/design-canvas/home-catalog.json -------------
+// ---- Cross-process locked local catalog I/O (H10) ----------------------------------------
 
-const inProcessCatalogLocks = new Map<string, Promise<unknown>>();
-
-async function withLocalCatalogLock<T>(paseoHome: string, task: (rootDir: string) => Promise<T>): Promise<T> {
+async function withLocalCatalogLock<T>(
+  paseoHome: string,
+  task: (rootDir: string, assertHeld: () => Promise<void>) => Promise<T>,
+): Promise<T> {
   const rootDir = await resolveCatalogRootDir(paseoHome);
-  const key = rootDir;
-  const prev = inProcessCatalogLocks.get(key) ?? Promise.resolve();
-  const next = prev.then(
-    () => runWithFsCatalogLock(rootDir, task),
-    () => runWithFsCatalogLock(rootDir, task),
-  );
-  inProcessCatalogLocks.set(key, next);
-  const cleanup = () => {
-    if (inProcessCatalogLocks.get(key) === next) inProcessCatalogLocks.delete(key);
-  };
-  next.then(cleanup, cleanup);
-  return next;
-}
-
-async function runWithFsCatalogLock<T>(rootDir: string, task: (rootDir: string) => Promise<T>): Promise<T> {
-  const lockDir = path.join(rootDir, ".home-catalog.lock");
-  const ownerFile = path.join(lockDir, "owner.json");
-  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
-  const deadline = Date.now() + LOCK_WAIT_MS;
-
-  while (true) {
-    try {
-      await mkdir(lockDir);
-      await writeFile(ownerFile, JSON.stringify({ token, pid: process.pid, updatedAt: Date.now() }), "utf8");
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw error;
-      let stale = false;
-      try {
-        const raw = await readFile(ownerFile, "utf8");
-        const parsed = JSON.parse(raw) as { updatedAt?: number };
-        if (typeof parsed.updatedAt === "number" && Date.now() - parsed.updatedAt > STALE_LOCK_MS) {
-          stale = true;
-        }
-      } catch {
-        const info = await stat(lockDir).catch(() => null);
-        if (info && Date.now() - info.mtimeMs > STALE_LOCK_MS) stale = true;
-      }
-      if (stale) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for home-catalog lock in ${rootDir}`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 40));
-    }
-  }
-
-  const renewTimer = setInterval(() => {
-    void writeFile(ownerFile, JSON.stringify({ token, pid: process.pid, updatedAt: Date.now() }), "utf8").catch(
-      () => {},
-    );
-  }, LOCK_RENEW_MS);
-
-  try {
-    return await task(rootDir);
-  } finally {
-    clearInterval(renewTimer);
-    try {
-      const raw = await readFile(ownerFile, "utf8");
-      const parsed = JSON.parse(raw) as { token?: string };
-      if (parsed.token === token) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-      }
-    } catch {
-      // Already cleaned or reclaimed.
-    }
-  }
+  return withCrossProcessLock(path.join(rootDir, ".home-catalog.lock"), (assertHeld) => task(rootDir, assertHeld));
 }
 
 async function readLocalCatalogStrict(rootDir: string): Promise<LocalHomeCatalogFile | null> {
@@ -400,6 +422,7 @@ export async function readLocalHomeCatalog(paseoHome = resolvePaseoHome()): Prom
 export interface CatalogMutationInput {
   scopeType: "repo" | "local";
   scopeId: string;
+  repoNodeId?: string | null;
   designId?: string | null;
   slug: string;
   patch: {
@@ -413,8 +436,8 @@ export interface CatalogMutationInput {
 
 /**
  * Atomically mutates one design's Pin / Archive / Category state under the cross-process lock,
- * issuing monotonic `(ts, seq, deviceId)` LWW stamps and migrating legacy `slug:` entries into
- * `id:<designId>` when `designId` is known.
+ * issuing strictly monotonic `(ts, seq, deviceId)` Lamport LWW stamps (H5) and unifying read/write
+ * identity resolution (H6).
  */
 export async function mutateLocalHomeCatalog(input: CatalogMutationInput): Promise<{
   scopeKey: string;
@@ -426,41 +449,53 @@ export async function mutateLocalHomeCatalog(input: CatalogMutationInput): Promi
   const now = input.now ?? Date.now;
   const scopeKey = catalogScopeKey(input.scopeType, input.scopeId);
 
-  return withLocalCatalogLock(paseoHome, async (rootDir) => {
+  return withLocalCatalogLock(paseoHome, async (rootDir, assertHeld) => {
     const file = path.join(rootDir, HOME_CATALOG_FILE);
     const current = (await readLocalCatalogStrict(rootDir)) ?? createInitialLocalCatalog();
+    const existingNodeId = current.scopeRepoNodeIds?.[scopeKey];
+    if (input.scopeType === "repo" && input.repoNodeId && existingNodeId && existingNodeId !== input.repoNodeId) {
+      throw new CatalogRepoIdentityMismatchError(
+        `Local catalog scope ${scopeKey} is bound to repo ID ${existingNodeId}, not ${input.repoNodeId}.`,
+      );
+    }
+
     const scope = current.scopes[scopeKey]
       ? mergeRemoteCatalogFiles(emptyRemoteCatalog(), current.scopes[scopeKey]!)
       : emptyRemoteCatalog();
 
-    const canonicalKey = canonicalCatalogKey({ designId: input.designId, slug: input.slug });
-    const legacyKey = slugCatalogKey(input.slug);
+    const { targetKey, legacyKey, canAdoptLegacySlug } = resolveCatalogIdentity(scope, {
+      designId: input.designId,
+      slug: input.slug,
+    });
 
-    // Fold any legacy slug entry into the canonical id entry and record a migration tombstone.
-    let existing = scope.entries[canonicalKey];
-    if (canonicalKey.startsWith("id:") && scope.entries[legacyKey]) {
+    let existing = scope.entries[targetKey];
+    if (targetKey.startsWith("id:") && canAdoptLegacySlug && scope.entries[legacyKey]) {
       existing = mergeCatalogEntries(scope.entries[legacyKey], existing);
       delete scope.entries[legacyKey];
-      scope.migratedSlugs[legacyKey] = canonicalKey;
+      scope.migratedSlugs[legacyKey] = targetKey;
     }
 
-    const nextSeq = current.seq + 1;
-    const baseTs = now();
-    const maxExistingTs = Math.max(
-      existing?.pinnedStamp?.ts ?? 0,
-      existing?.archivedStamp?.ts ?? 0,
-      existing?.categoryStamp?.ts ?? 0,
-    );
+    // Strict Lamport monotonicity (H5): nextSeq exceeds every observed seq in catalog/entry AND
+    // nextTs >= every observed ts in entry, guaranteeing the new stamp strictly beats every known stamp.
+    const maxKnownTs = maxStampTsInEntry(existing);
+    const maxKnownSeq = Math.max(current.seq, maxStampSeqInScope(scope), maxStampSeqInEntry(existing));
+    const nextSeq = maxKnownSeq + 1;
     const stamp: LwwStamp = {
-      ts: Math.max(baseTs, maxExistingTs),
+      ts: Math.max(now(), maxKnownTs),
       seq: nextSeq,
       deviceId: current.deviceId,
     };
 
+    const resolvedDesignId = targetKey.startsWith("id:")
+      ? targetKey.slice(3)
+      : input.designId && designIdSchema.safeParse(input.designId).success
+        ? input.designId
+        : undefined;
+
     const updated: HomeCatalogEntry = {
       ...(existing ?? {}),
       slug: input.slug,
-      ...(input.designId && designIdSchema.safeParse(input.designId).success ? { designId: input.designId } : {}),
+      ...(resolvedDesignId ? { designId: resolvedDesignId } : {}),
     };
     if (input.patch.pinned !== undefined) {
       updated.pinned = input.patch.pinned;
@@ -475,10 +510,16 @@ export async function mutateLocalHomeCatalog(input: CatalogMutationInput): Promi
       updated.categoryStamp = stamp;
     }
 
-    scope.entries[canonicalKey] = updated;
-    if (canonicalKey.startsWith("id:")) {
-      scope.migratedSlugs[legacyKey] = canonicalKey;
+    scope.entries[targetKey] = updated;
+    if (targetKey.startsWith("id:") && canAdoptLegacySlug) {
+      scope.migratedSlugs[legacyKey] = targetKey;
     }
+
+    const nextScope = mergeRemoteCatalogFiles(emptyRemoteCatalog(), scope);
+    const nextScopeNodeIds =
+      input.scopeType === "repo" && input.repoNodeId
+        ? { ...(current.scopeRepoNodeIds ?? {}), [scopeKey]: input.repoNodeId }
+        : current.scopeRepoNodeIds;
 
     const nextFile: LocalHomeCatalogFile = {
       version: 1,
@@ -486,28 +527,34 @@ export async function mutateLocalHomeCatalog(input: CatalogMutationInput): Promi
       seq: nextSeq,
       scopes: {
         ...current.scopes,
-        [scopeKey]: mergeRemoteCatalogFiles(emptyRemoteCatalog(), scope),
+        [scopeKey]: nextScope,
       },
+      ...(nextScopeNodeIds ? { scopeRepoNodeIds: nextScopeNodeIds } : {}),
     };
+    await assertHeld();
     await writeFileAtomic(file, `${JSON.stringify(nextFile, null, 2)}\n`);
 
-    const finalScope = nextFile.scopes[scopeKey]!;
+    const finalEntry = nextScope.entries[targetKey];
+    if (!finalEntry) {
+      throw new Error(`Catalog entry ${targetKey} missing after normalized write.`);
+    }
     return {
       scopeKey,
-      entryKey: canonicalKey,
-      entry: finalScope.entries[canonicalKey]!,
-      scope: finalScope,
+      entryKey: targetKey,
+      entry: finalEntry,
+      scope: nextScope,
     };
   });
 }
 
 /**
  * Atomically merges a remote repository's `catalog/home.json` into the local mirror under the
- * cross-process lock, returning the merged portable catalog and whether the local or remote copy
- * changed.
+ * cross-process lock, absorbing observed logical sequence numbers (H5) and verifying immutable
+ * repository identity parity (H1).
  */
 export async function mergeRemoteScopeIntoLocalCatalog(input: {
   repositoryId: string;
+  repoNodeId?: string | null;
   remoteCatalog: RemoteCatalogFile | null;
   paseoHome?: string;
 }): Promise<{
@@ -518,10 +565,18 @@ export async function mergeRemoteScopeIntoLocalCatalog(input: {
   const paseoHome = input.paseoHome ?? resolvePaseoHome();
   const scopeKey = catalogScopeKey("repo", input.repositoryId);
 
-  return withLocalCatalogLock(paseoHome, async (rootDir) => {
+  return withLocalCatalogLock(paseoHome, async (rootDir, assertHeld) => {
     const file = path.join(rootDir, HOME_CATALOG_FILE);
     const existingFile = await readLocalCatalogStrict(rootDir);
     const current = existingFile ?? createInitialLocalCatalog();
+
+    const boundNodeId = current.scopeRepoNodeIds?.[scopeKey];
+    if (input.repoNodeId && boundNodeId && boundNodeId !== input.repoNodeId) {
+      throw new CatalogRepoIdentityMismatchError(
+        `Refusing to merge remote catalog for ${input.repositoryId}: bound repo ID ${boundNodeId} does not match ${input.repoNodeId}.`,
+      );
+    }
+
     const localScope = current.scopes[scopeKey]
       ? mergeRemoteCatalogFiles(emptyRemoteCatalog(), current.scopes[scopeKey]!)
       : emptyRemoteCatalog();
@@ -534,19 +589,30 @@ export async function mergeRemoteScopeIntoLocalCatalog(input: {
     const remoteSerialized = serializeRemoteCatalog(remoteScope);
     const mergedSerialized = serializeRemoteCatalog(merged);
 
+    const observedMaxSeq = maxStampSeqInScope(merged);
+    const nextSeq = Math.max(current.seq, observedMaxSeq);
+    const nodeBindingChanged = Boolean(input.repoNodeId && boundNodeId !== input.repoNodeId);
     const localChanged = mergedSerialized !== localSerialized;
+    const shouldWriteLocal = localChanged || nextSeq > current.seq || nodeBindingChanged;
     const remoteNeedsUpdate =
       Object.keys(merged.entries).length > 0 &&
       (input.remoteCatalog === null || mergedSerialized !== remoteSerialized);
 
-    if (localChanged) {
+    if (shouldWriteLocal) {
+      const nextScopeNodeIds = input.repoNodeId
+        ? { ...(current.scopeRepoNodeIds ?? {}), [scopeKey]: input.repoNodeId }
+        : current.scopeRepoNodeIds;
       const nextFile: LocalHomeCatalogFile = {
-        ...current,
+        version: 1,
+        deviceId: current.deviceId,
+        seq: nextSeq,
         scopes: {
           ...current.scopes,
           [scopeKey]: merged,
         },
+        ...(nextScopeNodeIds ? { scopeRepoNodeIds: nextScopeNodeIds } : {}),
       };
+      await assertHeld();
       await writeFileAtomic(file, `${JSON.stringify(nextFile, null, 2)}\n`);
     }
 

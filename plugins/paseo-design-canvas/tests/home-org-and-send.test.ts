@@ -1,11 +1,17 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { PluginWorkspaceLayout, PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { openAgentTabInLeftPane, selectActiveMainAgentId } from "../client/layout-helper";
+import {
+  openAgentTabInLeftPane,
+  resolveEffectiveTargetAgent,
+  selectActiveMainAgentId,
+} from "../client/layout-helper";
+import { LockOwnershipLostError, LockTimeoutError, withCrossProcessLock } from "../server/fs-lock";
 import {
   checkCachedRepoReadAuth,
   checkRepoPublishPolicy,
@@ -13,29 +19,39 @@ import {
   type CommandRunner,
   defaultCommandRunner,
   detectGitHubRepo,
+  invalidateVerifiedRepoAuth,
+  rebindRepoIdentity,
   recordVerifiedRepoAuth,
 } from "../server/github-guard";
 import {
   clearRemoteRepoIndexCache,
   pullRemoteDesignOnly,
+  readCachedRemoteRepoIndex,
   readRemoteDesignCover,
   syncCatalogWithRemote,
   syncWorkspaceDesigns,
 } from "../server/github-sync";
+import { registerHandlers } from "../server/handlers";
 import {
+  CatalogRepoIdentityMismatchError,
   catalogScopeKey,
   CorruptHomeCatalogError,
   mergeRemoteCatalogFiles,
+  mergeRemoteScopeIntoLocalCatalog,
   mutateLocalHomeCatalog,
   parseRemoteCatalogStrict,
   readLocalHomeCatalog,
   resolveEffectiveCatalogState,
 } from "../server/home-catalog";
 import {
+  buildHomeIndex,
   buildHomeProjects,
   clearHomeIndexCaches,
+  pullAndPrepareRemoteDesign,
+  refreshHomeRemoteRepos,
 } from "../server/home-index";
 import { inlineBundleHtmlFromMemory } from "../server/inline";
+import { checkLivingDesigns } from "../server/living";
 import { externalStorageKey, normalizeWorkspacePath, type ResolvedStorage } from "../server/paths";
 import * as store from "../server/store";
 import { captureDesignSnapshot, installBundleAtomically, parseRemoteDesignBundle } from "../server/sync-bundle";
@@ -44,12 +60,14 @@ import {
   inspectDesignAgent,
   listLaunchModels,
   type PaseoApi,
+  verifyWorkspaceAgent,
 } from "../server/workspace";
 import {
   EXTERNAL_DESIGN_DIR,
   HOME_CATALOG_FILE,
   type RemoteCatalogFile,
 } from "../shared/design";
+import { getSyncStatus, updateHomeDesignState } from "../shared/rpc";
 import { DEFAULT_DESIGN_CANVAS_CONFIG as DEFAULT_CONFIG } from "../shared/settings";
 
 const execFileAsync = promisify(execFile);
@@ -112,7 +130,17 @@ function makePrivateRepoRunner(originDir: string, repoId = "acme/demo", ghId = "
           stderr: "",
         };
       }
-      return defaultCommandRunner.run(command, rewriteArgs(args), { ...opts, env });
+      const res = await defaultCommandRunner.run(command, rewriteArgs(args), { ...opts, env });
+      if (command === "git" && args.includes("get-url") && res.exitCode === 0) {
+        return {
+          ...res,
+          stdout: res.stdout
+            .split(/\r?\n/)
+            .map((line) => (line.trim() === originDir ? `https://github.com/${repoId}.git` : line))
+            .join("\n"),
+        };
+      }
+      return res;
     },
     async runBuffer(command, args, opts) {
       return defaultCommandRunner.runBuffer(command, rewriteArgs(args), { ...opts, env });
@@ -1040,5 +1068,918 @@ describe("B6, H4, H5, H6, H7: idempotent agent creation, Smart Router route inhe
     if (inspected.state === "error") {
       expect(inspected.workspaceId).toBe("wks_live");
     }
+  });
+});
+
+describe("Cross-family PR #59 review regressions (C1-C2, H1-H13, M1-M5)", () => {
+  test("C1: getSyncStatus is a pure read and never schedules background pushes for unrelated local drafts", async () => {
+    const { origin, work } = await initGitRepoWithBareOrigin(tempRoot, "c1-repo", "acme/c1");
+    await git(work, ["remote", "set-url", "origin", "https://github.com/acme/c1.git"]);
+    const paseoHome = path.join(tempRoot, "c1-home");
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = paseoHome;
+    try {
+      const storage = path.join(paseoHome, EXTERNAL_DESIGN_DIR, await externalStorageKey(work, "wks_c1"));
+      await store.initCanvas(storage, { workspaceId: "wks_c1", workspaceRoot: work });
+      await mkdir(path.join(storage, "draft"), { recursive: true });
+      await writeFile(
+        path.join(storage, "draft", "design.json"),
+        JSON.stringify({
+          version: 1,
+          designId: "d-draft001",
+          title: "Unrelated Draft",
+          kind: "prototype",
+          artboards: [{ id: "main", title: "Main", file: "main.html", width: 1280, height: 800 }],
+        }),
+        "utf8",
+      );
+      await writeFile(path.join(storage, "draft", "main.html"), "<!doctype html><body>Draft</body>", "utf8");
+
+      const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      const fakeServer = {
+        handle(def: { name: string }, fn: (input: unknown, ctx: unknown) => Promise<unknown>) {
+          handlers.set(def.name, fn);
+        },
+      };
+      const fakePaseo = {
+        workspaces: {
+          ref: () => ({
+            id: "wks_c1",
+            directory: work,
+            refresh: async () => ({ id: "wks_c1", workspaceDirectory: work, projectDisplayName: "C1", name: "main" }),
+          }),
+          list: async () => ({ entries: [] }),
+        },
+      };
+      registerHandlers(fakeServer as never, {
+        getConfig: () => ({ ...DEFAULT_CONFIG, githubSyncMode: "auto-private" }),
+        getReadyConfig: async () => ({ ...DEFAULT_CONFIG, githubSyncMode: "auto-private" }),
+      });
+
+      const statusFn = handlers.get(getSyncStatus.name)!;
+      const status = (await statusFn({ workspaceId: "wks_c1", refreshVisibility: false }, { paseo: fakePaseo })) as {
+        designs: Array<{ slug: string }>;
+      };
+      expect(status.designs.map((d) => d.slug)).toEqual(["draft"]);
+
+      await new Promise((r) => setTimeout(r, 150));
+      const refs = await git(origin, ["show-ref"]).catch(() => "");
+      expect(refs).not.toContain("design-canvas");
+    } finally {
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+    }
+  });
+
+  test("C2: remotely pulled Living manifest never auto-spawns background agents, and watchPaths edit revokes local auth", async () => {
+    const { origin, work } = await initGitRepoWithBareOrigin(tempRoot, "c2-repo", "acme/c2");
+    await mkdir(path.join(work, "src"), { recursive: true });
+    await writeFile(path.join(work, "src", "app.tsx"), "export const v = 1;\n", "utf8");
+    await git(work, ["add", "."]);
+    await git(work, ["commit", "-m", "v1"]);
+    const baseSha = (await git(work, ["rev-parse", "HEAD"])).trim();
+    await git(work, ["push", "origin", "main"]);
+    await git(work, ["remote", "set-url", "origin", "https://github.com/acme/c2.git"]);
+    const runner = makePrivateRepoRunner(origin, "acme/c2", "R_kgDOc2");
+
+    const homeA = path.join(tempRoot, "c2-home-a");
+    const homeB = path.join(tempRoot, "c2-home-b");
+    const storageA = path.join(homeA, EXTERNAL_DESIGN_DIR, "ws-a");
+    const storageB = path.join(homeB, EXTERNAL_DESIGN_DIR, "ws-b");
+    await mkdir(path.join(storageA, "hero"), { recursive: true });
+    await writeFile(
+      path.join(storageA, "hero", "design.json"),
+      JSON.stringify({
+        version: 1,
+        designId: "d-c2hero01",
+        title: "Hero",
+        kind: "prototype",
+        artboards: [{ id: "main", title: "Main", file: "main.html", width: 1280, height: 800 }],
+        living: { watchPaths: ["src/**"], reflectedCommit: baseSha },
+      }),
+      "utf8",
+    );
+    await writeFile(path.join(storageA, "hero", "main.html"), "<!doctype html><body>Hero</body>", "utf8");
+
+    await syncWorkspaceDesigns({
+      storageRoot: storageA,
+      workspaceRoot: work,
+      config: DEFAULT_CONFIG,
+      paseoHome: homeA,
+      runner,
+    });
+
+    const repo = (await detectGitHubRepo(work, { runner }))!;
+    await pullRemoteDesignOnly({
+      repo,
+      storageRoot: storageB,
+      workspaceId: "wks_b",
+      workspaceRoot: work,
+      slug: "hero",
+      expectedDesignId: "d-c2hero01",
+      config: DEFAULT_CONFIG,
+      paseoHome: homeB,
+      runner,
+    });
+
+    await writeFile(path.join(work, "src", "app.tsx"), "export const v = 2;\n", "utf8");
+    await git(work, ["add", "."]);
+    await git(work, ["commit", "-m", "v2"]);
+    await git(work, ["push", origin, "main:refs/heads/main"]);
+    await git(work, ["fetch", origin, "+refs/heads/main:refs/remotes/origin/main"]);
+
+    let spawnCount = 0;
+    const fakePaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [{ provider: "codex", enabled: true, models: [{ id: "gpt-6", isDefault: true }] }],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          agents: {
+            create: async () => {
+              spawnCount += 1;
+              return { id: `bg-${spawnCount}` };
+            },
+          },
+        }),
+      },
+      agents: { ref: () => ({ refresh: async () => ({ agent: { status: "running" } }) }) },
+    } as unknown as PaseoApi;
+
+    const checkedRemote = await checkLivingDesigns({
+      storageRoot: storageB,
+      workspaceRoot: work,
+      workspaceId: "wks_b",
+      config: { ...DEFAULT_CONFIG, livingCatchupEnabled: true },
+      triggerCatchup: true,
+      paseo: fakePaseo,
+      paseoHome: homeB,
+      runner,
+    });
+    expect(checkedRemote.items[0]?.status).toBe("stale");
+    expect(spawnCount).toBe(0);
+
+    await store.setLivingDesign(
+      storageB,
+      "hero",
+      { watchPaths: ["src/**"], reflectedCommit: baseSha },
+      { repositoryId: "acme/c2", repoNodeId: "R_kgDOc2", source: "local_tool" },
+    );
+    const tampered = (await store.readManifest(storageB, "hero")).manifest!;
+    await store.writeManifest(storageB, "hero", {
+      ...tampered,
+      living: { watchPaths: ["src/**", "README.md"], reflectedCommit: baseSha },
+    });
+    await checkLivingDesigns({
+      storageRoot: storageB,
+      workspaceRoot: work,
+      workspaceId: "wks_b",
+      config: { ...DEFAULT_CONFIG, livingCatchupEnabled: true },
+      triggerCatchup: true,
+      paseo: fakePaseo,
+      paseoHome: homeB,
+      runner,
+    });
+    expect(spawnCount).toBe(0);
+  });
+
+  test("H1: missing GitHub id/nameWithOwner fails closed; immutable repo ID change blocks until explicit rebind", async () => {
+    const paseoHome = path.join(tempRoot, "h1-home");
+    const repo = {
+      repoRoot: tempRoot,
+      remoteUrl: "https://github.com/acme/recreated.git",
+      owner: "acme",
+      repo: "recreated",
+      repositoryId: "acme/recreated",
+      nameWithOwner: "acme/recreated",
+      defaultBranch: "main",
+    };
+    const makeRunner = (payload: Record<string, unknown>): CommandRunner => ({
+      async run() {
+        return { exitCode: 0, stdout: JSON.stringify(payload), stderr: "" };
+      },
+      async runBuffer() {
+        return { exitCode: 0, stdout: Buffer.from(JSON.stringify(payload)), stderr: "" };
+      },
+    });
+
+    const missingId = await checkRepoPublishPolicy(repo, DEFAULT_CONFIG, {
+      runner: makeRunner({ isPrivate: true, visibility: "PRIVATE", nameWithOwner: "acme/recreated" }),
+      refreshVisibility: true,
+      paseoHome,
+    });
+    expect(missingId.allowed).toBe(false);
+
+    const missingName = await checkRepoPublishPolicy(repo, DEFAULT_CONFIG, {
+      runner: makeRunner({ isPrivate: true, visibility: "PRIVATE", id: "R_v1" }),
+      refreshVisibility: true,
+      paseoHome,
+    });
+    expect(missingName.allowed).toBe(false);
+
+    const v1 = await checkRepoPublishPolicy(repo, DEFAULT_CONFIG, {
+      runner: makeRunner({ isPrivate: true, visibility: "PRIVATE", nameWithOwner: "acme/recreated", id: "R_v1" }),
+      refreshVisibility: true,
+      paseoHome,
+    });
+    expect(v1.allowed).toBe(true);
+    expect(v1.repoNodeId).toBe("R_v1");
+
+    const v2Blocked = await checkRepoPublishPolicy(repo, DEFAULT_CONFIG, {
+      runner: makeRunner({ isPrivate: true, visibility: "PRIVATE", nameWithOwner: "acme/recreated", id: "R_v2" }),
+      refreshVisibility: true,
+      paseoHome,
+    });
+    expect(v2Blocked.allowed).toBe(false);
+    expect(v2Blocked.reason).toMatch(/changed/i);
+
+    const cachedAfterMismatch = await checkCachedRepoReadAuth("acme/recreated", DEFAULT_CONFIG, { paseoHome });
+    expect(cachedAfterMismatch.allowed).toBe(false);
+
+    await mutateLocalHomeCatalog({
+      scopeType: "repo",
+      scopeId: "acme/recreated",
+      repoNodeId: "R_v1",
+      designId: "d-old00001",
+      slug: "old",
+      patch: { pinned: true },
+      paseoHome,
+    });
+    await expect(
+      mergeRemoteScopeIntoLocalCatalog({
+        repositoryId: "acme/recreated",
+        repoNodeId: "R_v2",
+        remoteCatalog: null,
+        paseoHome,
+      }),
+    ).rejects.toBeInstanceOf(CatalogRepoIdentityMismatchError);
+
+    await rebindRepoIdentity("acme/recreated", "R_v2", paseoHome);
+    const v2Allowed = await checkRepoPublishPolicy(repo, DEFAULT_CONFIG, {
+      runner: makeRunner({ isPrivate: true, visibility: "PRIVATE", nameWithOwner: "acme/recreated", id: "R_v2" }),
+      refreshVisibility: true,
+      paseoHome,
+    });
+    expect(v2Allowed.allowed).toBe(true);
+    expect(v2Allowed.repoNodeId).toBe("R_v2");
+  });
+
+  test("H2: rejects multi-pushurl remotes, mismatched target workspace repo, and config-off flip during catalog fetch", async () => {
+    const { origin, work } = await initGitRepoWithBareOrigin(tempRoot, "h2-repo-a", "acme/repo-a");
+    const { work: workB } = await initGitRepoWithBareOrigin(tempRoot, "h2-repo-b", "acme/repo-b");
+    await git(work, ["remote", "set-url", "origin", "https://github.com/acme/repo-a.git"]);
+    await git(workB, ["remote", "set-url", "origin", "https://github.com/acme/repo-b.git"]);
+
+    await git(work, ["remote", "set-url", "--add", "--push", "origin", "https://github.com/acme/repo-a.git"]);
+    await git(work, ["remote", "set-url", "--add", "--push", "origin", "https://github.com/evil/other.git"]);
+    expect(await detectGitHubRepo(work)).toBeNull();
+    await git(work, ["remote", "set-url", "--delete", "--push", "origin", "https://github.com/evil/other.git"]);
+    expect((await detectGitHubRepo(work))?.repositoryId).toBe("acme/repo-a");
+
+    const paseoHome = path.join(tempRoot, "h2-home");
+    const runner = makePrivateRepoRunner(origin, "acme/repo-a", "R_h2a");
+    const fakePaseo = {
+      projects: {
+        list: async () => ({
+          projects: [{ projectId: "prj_a", displayName: "Repo A", rootPath: work, kind: "git" }],
+        }),
+      },
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: "wks_wrong_repo",
+              name: "wrong",
+              workspaceDirectory: workB,
+              projectId: "prj_a",
+              projectDisplayName: "Repo A",
+              projectRootPath: work,
+              projectKind: "git",
+            },
+          ],
+        }),
+      },
+    } as unknown as PaseoApi;
+    await expect(
+      pullAndPrepareRemoteDesign(
+        fakePaseo,
+        DEFAULT_CONFIG,
+        { repositoryId: "acme/repo-a", slug: "hero", workspaceId: "wks_wrong_repo" },
+        { paseoHome, runner },
+      ),
+    ).rejects.toThrow(/does not point to GitHub repository/i);
+
+    let liveSyncMode: "auto-private" | "off" = "auto-private";
+    let pushAttempted = false;
+    await mutateLocalHomeCatalog({
+      scopeType: "repo",
+      scopeId: "acme/repo-a",
+      designId: "d-h2cat001",
+      slug: "hero",
+      patch: { pinned: true },
+      paseoHome,
+    });
+    const toggleRunner: CommandRunner = {
+      async run(cmd, args, opts) {
+        if (cmd === "git" && args.includes("fetch")) {
+          liveSyncMode = "off";
+        }
+        if (cmd === "git" && args.includes("push")) {
+          pushAttempted = true;
+        }
+        return runner.run(cmd, args, opts);
+      },
+      runBuffer: runner.runBuffer,
+    };
+    const repoA = (await detectGitHubRepo(work, { runner }))!;
+    const catRes = await syncCatalogWithRemote({
+      repo: repoA,
+      config: DEFAULT_CONFIG,
+      getConfig: () => ({ ...DEFAULT_CONFIG, githubSyncMode: liveSyncMode }),
+      paseoHome,
+      runner: toggleRunner,
+    });
+    expect(catRes.pushed).toBe(false);
+    expect(pushAttempted).toBe(false);
+  });
+
+  test("H3: concurrent revoke(A) and record(B) never resurrects A from disk cache", async () => {
+    const paseoHome = path.join(tempRoot, "h3-home");
+    const now = 1_700_000_000_000;
+    await recordVerifiedRepoAuth(
+      { repositoryId: "acme/alpha", repoNodeId: "R_a", visibility: "private", verifiedAt: now },
+      paseoHome,
+      () => now,
+    );
+    await Promise.all([
+      invalidateVerifiedRepoAuth("acme/alpha", paseoHome, () => now + 10),
+      recordVerifiedRepoAuth(
+        { repositoryId: "acme/beta", repoNodeId: "R_b", visibility: "private", verifiedAt: now + 10 },
+        paseoHome,
+        () => now + 10,
+      ),
+    ]);
+    clearVisibilityCache();
+    const alphaAuth = await checkCachedRepoReadAuth("acme/alpha", DEFAULT_CONFIG, { paseoHome, now: () => now + 20 });
+    const betaAuth = await checkCachedRepoReadAuth("acme/beta", DEFAULT_CONFIG, { paseoHome, now: () => now + 20 });
+    expect(alphaAuth.allowed).toBe(false);
+    expect(betaAuth.allowed).toBe(true);
+  });
+
+  test("H4: manual sync mode keeps Pin local-only, skips auto-refresh honestly, and exposes hasSyncRepos on blank host", async () => {
+    const { origin, work } = await initGitRepoWithBareOrigin(tempRoot, "h4-repo", "acme/manual-app");
+    await git(work, ["remote", "set-url", "origin", "https://github.com/acme/manual-app.git"]);
+    const paseoHome = path.join(tempRoot, "h4-home");
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = paseoHome;
+    try {
+      const runner = makePrivateRepoRunner(origin, "acme/manual-app", "R_h4");
+      const manualConfig = { ...DEFAULT_CONFIG, githubSyncMode: "manual" as const };
+      const fakePaseo = {
+        projects: {
+          list: async () => ({
+            projects: [{ projectId: "prj_m", displayName: "Manual App", rootPath: work, kind: "git" }],
+          }),
+        },
+        workspaces: { list: async () => ({ entries: [] }) },
+      } as unknown as PaseoApi;
+
+      const homeIdx = await buildHomeIndex(fakePaseo, manualConfig, { paseoHome, runner });
+      expect(homeIdx.projects).toHaveLength(0);
+      expect(homeIdx.hasSyncRepos).toBe(true);
+
+      const autoRefresh = await refreshHomeRemoteRepos(fakePaseo, manualConfig, { force: false, paseoHome, runner });
+      expect(autoRefresh.refreshedRepos).toEqual([]);
+      expect(autoRefresh.skippedRepos.map((s) => s.repositoryId)).toContain("acme/manual-app");
+
+      const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      registerHandlers(
+        { handle: (def: { name: string }, fn: (i: unknown, c: unknown) => Promise<unknown>) => handlers.set(def.name, fn) } as never,
+        { getConfig: () => manualConfig, getReadyConfig: async () => manualConfig },
+      );
+      const updateRes = (await handlers.get(updateHomeDesignState.name)!(
+        {
+          scopeType: "repo",
+          scopeId: "acme/manual-app",
+          designId: "d-manual01",
+          slug: "hero",
+          patch: { pinned: true },
+        },
+        { paseo: fakePaseo },
+      )) as { synced: string };
+      expect(updateRes.synced).toBe("local_only");
+    } finally {
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+    }
+  });
+
+  test("H5 & H6: slow-clock unarchive beats high-seq remote archive, distinct-ID slug never inherits old state, and legacy update returns valid entry", async () => {
+    const paseoHome = path.join(tempRoot, "h56-home");
+    const remoteFromA: RemoteCatalogFile = {
+      version: 1,
+      entries: {
+        "id:d-aaa111": {
+          designId: "d-aaa111",
+          slug: "hero",
+          archived: true,
+          archivedStamp: { ts: 2000, seq: 72, deviceId: "dev-zzz" },
+        },
+      },
+      migratedSlugs: { "slug:hero": "id:d-aaa111" },
+    };
+    await mergeRemoteScopeIntoLocalCatalog({
+      repositoryId: "acme/clock",
+      remoteCatalog: remoteFromA,
+      paseoHome,
+    });
+    const unarchived = await mutateLocalHomeCatalog({
+      scopeType: "repo",
+      scopeId: "acme/clock",
+      designId: "d-aaa111",
+      slug: "hero",
+      patch: { archived: false },
+      paseoHome,
+      now: () => 1500,
+    });
+    expect(unarchived.entry.archived).toBe(false);
+    expect(unarchived.entry.archivedStamp!.seq).toBeGreaterThan(72);
+    const mergedBack = mergeRemoteCatalogFiles(unarchived.scope, remoteFromA);
+    expect(mergedBack.entries["id:d-aaa111"]?.archived).toBe(false);
+
+    const effB = resolveEffectiveCatalogState(remoteFromA, {
+      designId: "d-bbb222",
+      slug: "hero",
+      hasLiving: false,
+    });
+    expect(effB.archived).toBe(false);
+    expect(effB.pinned).toBe(false);
+
+    const legacyMut = await mutateLocalHomeCatalog({
+      scopeType: "repo",
+      scopeId: "acme/clock",
+      designId: null,
+      slug: "hero",
+      patch: { pinned: true },
+      paseoHome,
+      now: () => 3000,
+    });
+    expect(legacyMut.entryKey).toBe("id:d-aaa111");
+    expect(legacyMut.entry.pinned).toBe(true);
+    expect(legacyMut.entry.pinnedStamp).toBeDefined();
+  });
+
+  test("H7: identical cross-worktree copies do not false-conflict and divergent orphaned copies are retained", async () => {
+    const paseoHome = path.join(tempRoot, "h7-home");
+    const ws1 = path.join(tempRoot, "proj-h7-wt1");
+    const ws2 = path.join(tempRoot, "proj-h7-wt2");
+    const wsOrphan = path.join(tempRoot, "proj-h7-orphan");
+    await mkdir(ws1, { recursive: true });
+    await mkdir(ws2, { recursive: true });
+    await mkdir(wsOrphan, { recursive: true });
+
+    const s1 = path.join(paseoHome, EXTERNAL_DESIGN_DIR, await externalStorageKey(ws1, "wks_1"));
+    const s2 = path.join(paseoHome, EXTERNAL_DESIGN_DIR, await externalStorageKey(ws2, "wks_2"));
+    const sOrph = path.join(paseoHome, EXTERNAL_DESIGN_DIR, await externalStorageKey(wsOrphan, "wks_orph"));
+    for (const [storage, wsId, root, html] of [
+      [s1, "wks_1", ws1, "<!doctype html><body>Same Content</body>"],
+      [s2, "wks_2", ws2, "<!doctype html><body>Same Content</body>"],
+      [sOrph, "wks_orph", wsOrphan, "<!doctype html><body>Divergent Orphan Draft</body>"],
+    ] as const) {
+      await store.initCanvas(storage, {
+        workspaceId: wsId,
+        workspaceRoot: root,
+        projectId: "prj_h7",
+        project: "H7 Project",
+        projectRootPath: ws1,
+      });
+      await mkdir(path.join(storage, "shared-design"), { recursive: true });
+      await writeFile(
+        path.join(storage, "shared-design", "design.json"),
+        JSON.stringify({
+          version: 1,
+          designId: "d-h7same01",
+          title: "Shared",
+          kind: "prototype",
+          artboards: [{ id: "main", title: "Main", file: "main.html", width: 1280, height: 800 }],
+        }),
+        "utf8",
+      );
+      await writeFile(path.join(storage, "shared-design", "main.html"), html, "utf8");
+    }
+
+    const fakePaseo = {
+      projects: {
+        list: async () => ({
+          projects: [{ projectId: "prj_h7", displayName: "H7 Project", rootPath: ws1, kind: "directory" }],
+        }),
+      },
+      workspaces: {
+        list: async () => ({
+          entries: [
+            { id: "wks_1", name: "wt1", workspaceDirectory: ws1, projectId: "prj_h7", projectDisplayName: "H7 Project", projectRootPath: ws1 },
+            { id: "wks_2", name: "wt2", workspaceDirectory: ws2, projectId: "prj_h7", projectDisplayName: "H7 Project", projectRootPath: ws1 },
+          ],
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const projects = await buildHomeProjects(fakePaseo, DEFAULT_CONFIG, { paseoHome });
+    const h7 = projects.find((p) => p.projectId === "prj_h7")!;
+    const actives = h7.designs.filter((d) => !d.orphaned);
+    const orphans = h7.designs.filter((d) => d.orphaned);
+    expect(actives).toHaveLength(1);
+    expect(orphans).toHaveLength(1);
+    expect(orphans[0]?.contentConflict).toBe(true);
+  });
+
+  test("H8 & H9: .shared/ blocks creating extra design.json manifests, and strict catalog schema rejects {version:1} / unpaired stamps", () => {
+    const bundleWithRogueManifest = new Map<string, Buffer>([
+      [
+        "design.json",
+        Buffer.from(
+          JSON.stringify({
+            version: 1,
+            designId: "d-h8main01",
+            title: "Main",
+            kind: "prototype",
+            artboards: [{ id: "a", title: "A", file: "a.html", width: 800, height: 600 }],
+          }),
+        ),
+      ],
+      ["a.html", Buffer.from("<!doctype html><body>A</body>")],
+      [
+        ".shared/systems/design.json",
+        Buffer.from(
+          JSON.stringify({
+            version: 1,
+            title: "Injected Design",
+            kind: "prototype",
+            artboards: [{ id: "b", title: "B", file: "b.html", width: 800, height: 600 }],
+          }),
+        ),
+      ],
+    ]);
+    expect(() => parseRemoteDesignBundle("main", bundleWithRogueManifest)).toThrow(/disallowed shared/i);
+
+    expect(() => parseRemoteCatalogStrict('{"version":1}', "test")).toThrow(CorruptHomeCatalogError);
+    expect(() => parseRemoteCatalogStrict('{"version":1,"scopes":{}}', "test")).toThrow(CorruptHomeCatalogError);
+    expect(() =>
+      parseRemoteCatalogStrict('{"version":1,"entries":{"bad-key":{}},"migratedSlugs":{}}', "test"),
+    ).toThrow(CorruptHomeCatalogError);
+    expect(() =>
+      parseRemoteCatalogStrict('{"version":1,"entries":{"slug:hero":{"pinned":true}},"migratedSlugs":{}}', "test"),
+    ).toThrow(CorruptHomeCatalogError);
+  });
+
+  test("H10: withCrossProcessLock reclaims dead-PID stale lock atomically, checks ownership before writes, and honors deadline", async () => {
+    const lockDir = path.join(tempRoot, "test.lock");
+    await mkdir(lockDir, { recursive: true });
+    await writeFile(
+      path.join(lockDir, "owner.json"),
+      JSON.stringify({ token: "dead-token", pid: 999999, updatedAt: 1 }),
+      "utf8",
+    );
+
+    const results = await Promise.all([
+      withCrossProcessLock(lockDir, async (assertHeld) => {
+        await assertHeld();
+        return "w1";
+      }),
+      withCrossProcessLock(lockDir, async (assertHeld) => {
+        await assertHeld();
+        return "w2";
+      }),
+    ]);
+    expect(results.sort()).toEqual(["w1", "w2"]);
+
+    await expect(
+      withCrossProcessLock(lockDir, async (assertHeld) => {
+        await writeFile(
+          path.join(lockDir, "owner.json"),
+          JSON.stringify({ token: "hijacked", pid: process.pid, updatedAt: Date.now() }),
+          "utf8",
+        );
+        await assertHeld();
+      }),
+    ).rejects.toBeInstanceOf(LockOwnershipLostError);
+
+    await mkdir(lockDir, { recursive: true });
+    await writeFile(
+      path.join(lockDir, "owner.json"),
+      JSON.stringify({ token: "live-holder", pid: process.pid, updatedAt: Date.now() }),
+      "utf8",
+    );
+    await expect(
+      withCrossProcessLock(lockDir, async () => "never", { waitMs: 120, pollMs: 25, staleMs: 60_000 }),
+    ).rejects.toBeInstanceOf(LockTimeoutError);
+  });
+
+  test("H11, H12, H13 & M1: live verifyWorkspaceAgent rejects archived, no implicit mobile fallback, native idempotencyKey passed, dotted Smart Router route recovered & unavailable route never bypassed", async () => {
+    const soleAgent = { id: "agt_other", title: "Other", provider: "codex", model: "gpt-6", status: "idle", updatedAt: null };
+    const mobileUnbound = resolveEffectiveTargetAgent({
+      pinnedAgentId: null,
+      activeLeftAgentId: null,
+      fallbackAgentId: null,
+      liveAgents: [soleAgent],
+      strictLeftOnly: false,
+    });
+    expect(mobileUnbound.agent).toBeNull();
+    expect(mobileUnbound.mode).toBe("missing");
+
+    const verifyPaseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent:
+              id === "agt_arch"
+                ? { id, workspaceId: "wks_1", archivedAt: "2026-01-01T00:00:00Z", status: "idle", provider: "codex" }
+                : id === "agt_wrong_ws"
+                  ? { id, workspaceId: "wks_2", archivedAt: null, status: "idle", provider: "codex" }
+                  : { id, workspaceId: "wks_1", archivedAt: null, status: "idle", provider: "codex", title: "OK" },
+          }),
+        }),
+      },
+    } as unknown as PaseoApi;
+    expect((await verifyWorkspaceAgent(verifyPaseo, "wks_1", "agt_arch")).valid).toBe(false);
+    expect((await verifyWorkspaceAgent(verifyPaseo, "wks_1", "agt_wrong_ws")).valid).toBe(false);
+    expect((await verifyWorkspaceAgent(verifyPaseo, "wks_1", "agt_ok")).valid).toBe(true);
+
+    const wsDir = path.join(tempRoot, "ws-h1213");
+    const storageRoot = path.join(tempRoot, "st-h1213");
+    await mkdir(wsDir, { recursive: true });
+    await mkdir(path.join(storageRoot, "alpha"), { recursive: true });
+    await store.initCanvas(storageRoot, { workspaceId: "wks_1", workspaceRoot: wsDir });
+    await writeFile(
+      path.join(storageRoot, "alpha", "design.json"),
+      JSON.stringify({
+        version: 1,
+        designId: "d-h13alpha",
+        title: "Alpha",
+        kind: "prototype",
+        artboards: [{ id: "main", title: "Main", file: "main.html", width: 1280, height: 800 }],
+      }),
+      "utf8",
+    );
+
+    const capturedCreateCalls: Array<Record<string, unknown>> = [];
+    const srPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "smart-router",
+              label: "Smart Router",
+              enabled: true,
+              models: [
+                { id: "review.fast", label: "Review Fast", description: "Ready", isDefault: true },
+                { id: "review.dead", label: "Review Dead", description: "Unavailable", isDefault: false },
+              ],
+            },
+            {
+              provider: "codex",
+              label: "Codex",
+              enabled: true,
+              models: [{ id: "gpt-6", label: "GPT-6", isDefault: true }],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: (id: string) => ({
+          id,
+          directory: wsDir,
+          refresh: async () => ({ id, workspaceDirectory: wsDir, projectDisplayName: "P", name: "main" }),
+          agents: {
+            create: async (opts: Record<string, unknown>) => {
+              capturedCreateCalls.push(opts);
+              return {
+                id: "agt_created_1",
+                refresh: async () => ({
+                  agent: { id: "agt_created_1", title: "Alpha", provider: "smart-router", model: "review.fast" },
+                }),
+              };
+            },
+          },
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent:
+              id === "agt_dotted"
+                ? {
+                    id,
+                    workspaceId: "wks_1",
+                    provider: "codex",
+                    model: "gpt-6",
+                    metadata: { "smart-router.route": { routeId: "review.fast" } },
+                  }
+                : id === "agt_dead_route"
+                  ? {
+                      id,
+                      workspaceId: "wks_1",
+                      provider: "codex",
+                      model: "gpt-6",
+                      metadata: { "smart-router.route": { routeId: "review.dead" } },
+                    }
+                  : null,
+          }),
+        }),
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "agt_dotted",
+                workspaceId: "wks_1",
+                cwd: wsDir,
+                provider: "codex",
+                model: "gpt-6",
+                status: "idle",
+                labels: {},
+                metadata: { "smart-router.route": { routeId: "review.fast" } },
+              },
+            },
+            {
+              agent: {
+                id: "agt_dead_route",
+                workspaceId: "wks_1",
+                cwd: wsDir,
+                provider: "codex",
+                model: "gpt-6",
+                status: "idle",
+                labels: {},
+                metadata: { "smart-router.route": { routeId: "review.dead" } },
+              },
+            },
+            {
+              agent: {
+                id: "agt_sibling_ws",
+                workspaceId: "wks_other",
+                cwd: wsDir,
+                provider: "codex",
+                model: "gpt-6",
+                status: "idle",
+                labels: { "design-canvas/enabled": "true" },
+              },
+            },
+          ],
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const storage: ResolvedStorage = {
+      storageRoot,
+      storageKey: "st-h1213",
+      mode: "external",
+      readOnly: false,
+      workspaceRoot: wsDir,
+      workspaceId: "wks_1",
+    };
+
+    const previewDotted = await listLaunchModels(srPaseo, "wks_1", "agt_dotted");
+    expect(previewDotted.inherited?.value).toBe("smart-router/review.fast");
+
+    const created = await createDesignAgent(srPaseo, storage, "alpha", {
+      operationId: "op-idemp-99",
+      inheritFromAgentId: "agt_dotted",
+    });
+    expect(created.agentId).toBe("agt_created_1");
+    expect(capturedCreateCalls[0]?.idempotencyKey).toBe("op-idemp-99");
+    expect((capturedCreateCalls[0]?.config as { provider: string }).provider).toBe("smart-router/review.fast");
+
+    const previewDead = await listLaunchModels(srPaseo, "wks_1", "agt_dead_route");
+    expect(previewDead.inherited).toBeNull();
+    await expect(
+      createDesignAgent(srPaseo, storage, "alpha", {
+        operationId: "op-dead-route",
+        inheritFromAgentId: "agt_dead_route",
+      }),
+    ).rejects.toThrow(/Smart Router route/i);
+
+    const inspectedM1 = await inspectDesignAgent(srPaseo, storage, "alpha");
+    expect(inspectedM1.state).toBe("missing");
+    if (inspectedM1.state === "missing") {
+      expect(inspectedM1.fallbackAgentId).not.toBe("agt_sibling_ws");
+    }
+  });
+
+  test("M2, M4 & M5: refused split reports openedInLeftPane=false & keeps canvas focused; remote cover validates pngSha256; transient index error not cached", async () => {
+    const focusedLog: string[] = [];
+    let state: PluginWorkspaceLayoutState = {
+      focusedPaneId: "pane-main",
+      focusedTabId: "tab-canvas",
+      explorer: { visible: false },
+      panes: [{ id: "pane-main", kind: "main", tabIds: ["tab-canvas"], activeTabId: "tab-canvas" }],
+      tabs: [
+        { id: "tab-canvas", paneId: "pane-main", panelId: "paseo-design-canvas/design", params: {}, locations: ["workspace"], title: "Canvas", modified: false },
+      ],
+    };
+    const refusingLayout = {
+      workspaceId: "wks_m2",
+      get: () => state,
+      open(target: { panelId: string; params?: Record<string, unknown> }) {
+        state = {
+          ...state,
+          focusedTabId: "tab-agent-new",
+          tabs: [
+            ...state.tabs,
+            { id: "tab-agent-new", paneId: "pane-main", panelId: target.panelId, params: target.params ?? {}, locations: ["workspace"], title: "Chat", modified: false },
+          ],
+        };
+        return { tabId: "tab-agent-new", paneId: "pane-main" };
+      },
+      move() {
+        throw new Error("split refused");
+      },
+      focus(id: string) {
+        focusedLog.push(id);
+      },
+      close() {},
+      closePane() {},
+      explorer: { show() {}, hide() {}, toggle() {} },
+      subscribe: () => () => {},
+    } as unknown as PluginWorkspaceLayout;
+    const m2Res = openAgentTabInLeftPane(refusingLayout, {
+      agentId: "agt_m2",
+      canvasTabId: "tab-canvas",
+      compact: false,
+    });
+    expect(m2Res.openedInLeftPane).toBe(false);
+    expect(focusedLog.at(-1)).toBe("tab-canvas");
+    m2Res.cleanup();
+
+    const { origin, work } = await initGitRepoWithBareOrigin(tempRoot, "m45-repo", "acme/m45");
+    await git(work, ["remote", "set-url", "origin", "https://github.com/acme/m45.git"]);
+    const runner = makePrivateRepoRunner(origin, "acme/m45", "R_m45");
+    const paseoHome = path.join(tempRoot, "m45-home");
+    const storage = path.join(paseoHome, EXTERNAL_DESIGN_DIR, "ws-m45");
+    await mkdir(path.join(storage, "card"), { recursive: true });
+    await writeFile(
+      path.join(storage, "card", "design.json"),
+      JSON.stringify({
+        version: 1,
+        designId: "d-m45card1",
+        title: "Card",
+        kind: "prototype",
+        artboards: [{ id: "home", title: "Home", file: "home.html", width: 800, height: 600 }],
+      }),
+      "utf8",
+    );
+    const html = "<!doctype html><body><h1>Card</h1></body>";
+    await writeFile(path.join(storage, "card", "home.html"), html, "utf8");
+    await syncWorkspaceDesigns({ storageRoot: storage, workspaceRoot: work, config: DEFAULT_CONFIG, paseoHome, runner });
+
+    const tmpClone = path.join(tempRoot, "m45-clone");
+    await git(tempRoot, ["clone", "--branch", "design-canvas", origin, tmpClone]);
+    const fakePng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 7)]);
+    const validPngSha = createHash("sha256").update(fakePng).digest("hex");
+    const validContentHash = createHash("sha256").update(html).digest("hex");
+    await mkdir(path.join(tmpClone, "snapshots", "card"), { recursive: true });
+    await writeFile(path.join(tmpClone, "snapshots", "card", "home.png"), fakePng);
+    await writeFile(
+      path.join(tmpClone, "snapshots", "card", "manifest.json"),
+      JSON.stringify({
+        artboards: [{ id: "home", file: "home.html", contentHash: validContentHash, pngFile: "home.png", pngSha256: "0".repeat(64) }],
+      }),
+      "utf8",
+    );
+    await git(tmpClone, ["add", "."]);
+    await git(tmpClone, ["commit", "-m", "bad sha snapshot"]);
+    await git(tmpClone, ["push", "origin", "design-canvas"]);
+    await syncCatalogWithRemote({ repo: (await detectGitHubRepo(work, { runner }))!, config: DEFAULT_CONFIG, paseoHome, runner });
+    const badCover = await readRemoteDesignCover("acme/m45", "card", { paseoHome, runner, asImage: true, repoNodeId: "R_m45" });
+    expect(badCover.dataUrl).toBeNull();
+
+    await writeFile(
+      path.join(tmpClone, "snapshots", "card", "manifest.json"),
+      JSON.stringify({
+        artboards: [{ id: "home", file: "home.html", contentHash: validContentHash, pngFile: "home.png", pngSha256: validPngSha }],
+      }),
+      "utf8",
+    );
+    await git(tmpClone, ["add", "."]);
+    await git(tmpClone, ["commit", "-m", "valid sha snapshot"]);
+    await git(tmpClone, ["push", "origin", "design-canvas"]);
+    await syncCatalogWithRemote({ repo: (await detectGitHubRepo(work, { runner }))!, config: DEFAULT_CONFIG, paseoHome, runner });
+    const goodCover = await readRemoteDesignCover("acme/m45", "card", { paseoHome, runner, asImage: true, repoNodeId: "R_m45" });
+    expect(goodCover.dataUrl).toMatch(/^data:image\/png;base64,/);
+
+    clearRemoteRepoIndexCache();
+    const flakyRunner: CommandRunner = {
+      async run(cmd, args, opts) {
+        if (cmd === "git" && args.includes("ls-tree")) {
+          return { exitCode: 1, stdout: "", stderr: "transient io failure" };
+        }
+        return runner.run(cmd, args, opts);
+      },
+      runBuffer: runner.runBuffer,
+    };
+    const failedIdx = await readCachedRemoteRepoIndex("acme/m45", { paseoHome, runner: flakyRunner, repoNodeId: "R_m45" });
+    expect(failedIdx).toBeNull();
+    const healthyIdx = await readCachedRemoteRepoIndex("acme/m45", { paseoHome, runner, repoNodeId: "R_m45" });
+    expect(healthyIdx?.designs.map((d) => d.slug)).toEqual(["card"]);
   });
 });

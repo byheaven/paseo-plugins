@@ -355,6 +355,7 @@ export async function publishPrDecisionCard(
     runner,
     now,
     refreshVisibility: true,
+    paseoHome,
   });
   if (!repo || !initialPolicy.allowed) {
     throw new Error(initialPolicy.reason ?? "Publishing designs to GitHub is blocked for this repository.");
@@ -370,7 +371,7 @@ export async function publishPrDecisionCard(
     );
   }
 
-  return withRepoLock(repo.repositoryId, paseoHome, async () => {
+  return withRepoLock(repo.repositoryId, paseoHome, async (assertHeld) => {
     const warnings: string[] = [];
     let renderedArtboards = 0;
     let reusedArtboards = 0;
@@ -386,6 +387,8 @@ export async function publishPrDecisionCard(
       paseoHome,
       runner,
       now,
+      assertHeld,
+      remoteOverride: input.remoteOverride,
       message: `design-canvas: publish ${input.slug} for PR #${pr.number}`,
       prepareSnapshots: async (bareDir, parentCommit, snap) => {
         warnings.length = 0;

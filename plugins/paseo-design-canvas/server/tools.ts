@@ -17,7 +17,7 @@ import {
 import { formatComment, formatTweaks } from "../shared/prompts";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
 import { TWEAKS_CSS, tweaksListSchema } from "../shared/tweaks";
-import { defaultCommandRunner, detectGitHubRepo } from "./github-guard";
+import { defaultCommandRunner, detectGitHubRepo, getBoundRepoNodeId } from "./github-guard";
 import { scheduleAutoSync, syncWorkspaceDesigns } from "./github-sync";
 import { inspectLivingForWorktree } from "./living";
 import { designDir, resolveStorageLocation } from "./paths";
@@ -434,7 +434,19 @@ export function createDesignTools(options?: {
         ...(sourceRef ? { sourceRef } : read.manifest.living?.sourceRef ? { sourceRef: read.manifest.living.sourceRef } : {}),
         reflectedCommit,
       };
-      const updated = await store.setLivingDesign(storage.storageRoot, slug, living);
+      const detectedRepo = await detectGitHubRepo(agent.cwd).catch(() => null);
+      const boundNodeId = detectedRepo ? await getBoundRepoNodeId(detectedRepo.repositoryId) : null;
+      const updated = await store.setLivingDesign(storage.storageRoot, slug, living, {
+        repositoryId: detectedRepo?.repositoryId ?? null,
+        repoNodeId: boundNodeId,
+        source: "local_tool",
+        meta: {
+          workspaceId: agent.workspaceId,
+          workspaceRoot: agent.cwd,
+          repositoryId: detectedRepo?.repositoryId ?? null,
+        },
+        now: now(),
+      });
       scheduleAutoSync({
         storageRoot: storage.storageRoot,
         workspaceRoot: agent.cwd,

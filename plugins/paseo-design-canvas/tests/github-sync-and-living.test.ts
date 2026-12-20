@@ -153,6 +153,17 @@ async function createSampleDesign(
     `<!doctype html><html><head>${linkShared}</head><body><main data-dc-id="hero">${opts?.htmlBody ?? "Hello v1"}</main></body></html>\n`,
     "utf8",
   );
+  if (opts?.living) {
+    await store.recordLivingAuth(storageRoot, slug, {
+      authorized: true,
+      repositoryId: null,
+      repoNodeId: null,
+      designId: manifest.designId as string,
+      livingConfigHash: store.computeLivingConfigHash(opts.living),
+      authorizedAt: Date.now(),
+      source: "local_tool",
+    });
+  }
   return dir;
 }
 
@@ -179,6 +190,7 @@ const PRIVATE_GH_RUNNER = makeHybridRunner((args) => {
   if (args[0] === "repo" && args[1] === "view") {
     return {
       stdout: JSON.stringify({
+        id: "R_kgDOprivate1",
         visibility: "PRIVATE",
         isPrivate: true,
         nameWithOwner: "acme/private-app",
@@ -266,7 +278,13 @@ describe("Fail-closed public repo safety guard and fork PR protection", () => {
     };
 
     const publicRunner = makeHybridRunner(() => ({
-      stdout: JSON.stringify({ visibility: "PUBLIC", isPrivate: false, defaultBranchRef: { name: "main" } }),
+      stdout: JSON.stringify({
+        id: "R_kgDOpublic1",
+        nameWithOwner: "acme/public-lib",
+        visibility: "PUBLIC",
+        isPrivate: false,
+        defaultBranchRef: { name: "main" },
+      }),
       stderr: "",
       exitCode: 0,
     }));
@@ -499,15 +517,12 @@ describe("3-way digest sync on real bare Git orphan branch (zero working-tree mu
     expect(afterTrashSync.results[0]?.action).toBe("local_missing_remote_exists");
 
     // Confirm remote STILL has both `checkout` and `pricing`
-    const bareFetch = await fetchDesignBranch(path.join(paseoHomeA, "design-canvas-sync", `${await (async () => {
-      const { repoSyncHash } = await import("../server/github-sync");
-      return repoSyncHash("acme/private-app");
-    })()}.git`));
+    const { findExistingBareSyncRepo } = await import("../server/github-sync");
+    const bareDirA = await findExistingBareSyncRepo("acme/private-app", paseoHomeA);
+    expect(bareDirA).toBeTruthy();
+    const bareFetch = await fetchDesignBranch(bareDirA!);
     expect(bareFetch.commit).toBeTruthy();
-    const slugsBeforeDelete = await listRemoteDesignSlugs(
-      path.join(paseoHomeA, "design-canvas-sync", `${(await import("../server/github-sync")).repoSyncHash("acme/private-app")}.git`),
-      bareFetch.commit!,
-    );
+    const slugsBeforeDelete = await listRemoteDesignSlugs(bareDirA!, bareFetch.commit!);
     expect(slugsBeforeDelete).toEqual(["checkout", "pricing"]);
 
     // Explicit remote delete removes ONLY `checkout` and keeps `pricing`
@@ -521,13 +536,8 @@ describe("3-way digest sync on real bare Git orphan branch (zero working-tree mu
       remoteOverride,
     });
     expect(delRes.deleted).toBe(true);
-    const bareDir = path.join(
-      paseoHomeA,
-      "design-canvas-sync",
-      `${(await import("../server/github-sync")).repoSyncHash("acme/private-app")}.git`,
-    );
-    expect(await listRemoteDesignSlugs(bareDir, delRes.commit!)).toEqual(["pricing"]);
-    expect(await readRemoteDesignBundle(bareDir, delRes.commit!, "checkout")).toBeNull();
+    expect(await listRemoteDesignSlugs(bareDirA!, delRes.commit!)).toEqual(["pricing"]);
+    expect(await readRemoteDesignBundle(bareDirA!, delRes.commit!, "checkout")).toBeNull();
   });
 });
 
@@ -585,7 +595,13 @@ describe("Single PR Decision Card, immutable atomic snapshots, PNG reuse, and pa
     const prRunner = makeHybridRunner((args, options) => {
       if (args[0] === "repo" && args[1] === "view") {
         return {
-          stdout: JSON.stringify({ visibility: "PRIVATE", isPrivate: true, defaultBranchRef: { name: "main" } }),
+          stdout: JSON.stringify({
+            id: "R_kgDOprivate1",
+            nameWithOwner: "acme/private-app",
+            visibility: "PRIVATE",
+            isPrivate: true,
+            defaultBranchRef: { name: "main" },
+          }),
           stderr: "",
           exitCode: 0,
         };
@@ -1086,7 +1102,16 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
     );
     const prListRunner = makeHybridRunner((args) => {
       if (args[0] === "repo" && args[1] === "view") {
-        return { stdout: JSON.stringify({ visibility: "PRIVATE", isPrivate: true }), stderr: "", exitCode: 0 };
+        return {
+          stdout: JSON.stringify({
+            id: "R_kgDOprivate1",
+            nameWithOwner: "acme/private-app",
+            visibility: "PRIVATE",
+            isPrivate: true,
+          }),
+          stderr: "",
+          exitCode: 0,
+        };
       }
       if (args[0] === "pr" && args[1] === "list") {
         return {

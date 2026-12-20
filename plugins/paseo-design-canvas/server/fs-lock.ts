@@ -1,0 +1,241 @@
+import { randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+export class LockOwnershipLostError extends Error {
+  constructor(message = "Cross-process lock ownership was lost before operation completed") {
+    super(message);
+    this.name = "LockOwnershipLostError";
+  }
+}
+
+export class LockTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LockTimeoutError";
+  }
+}
+
+interface LockOwnerRecord {
+  token: string;
+  pid: number;
+  updatedAt: number;
+}
+
+export interface CrossProcessLockOptions {
+  staleMs?: number;
+  renewMs?: number;
+  waitMs?: number;
+  pollMs?: number;
+}
+
+const DEFAULT_STALE_MS = 2 * 60_000;
+const DEFAULT_RENEW_MS = 20_000;
+const DEFAULT_WAIT_MS = 15_000;
+const DEFAULT_POLL_MS = 40;
+const RECLAIM_LOCK_STALE_MS = 10_000;
+
+const inProcessQueues = new Map<string, Promise<unknown>>();
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return code === "EPERM";
+  }
+}
+
+async function readOwnerRecord(ownerFile: string): Promise<LockOwnerRecord | null> {
+  try {
+    const raw = await readFile(ownerFile, "utf8");
+    const parsed = JSON.parse(raw) as Partial<LockOwnerRecord>;
+    if (
+      typeof parsed.token === "string" &&
+      parsed.token.length > 0 &&
+      typeof parsed.pid === "number" &&
+      typeof parsed.updatedAt === "number"
+    ) {
+      return { token: parsed.token, pid: parsed.pid, updatedAt: parsed.updatedAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeOwnerAtomically(lockDir: string, ownerFile: string, record: LockOwnerRecord): Promise<void> {
+  const tmp = path.join(lockDir, `.owner-${process.pid}-${randomBytes(4).toString("hex")}.tmp`);
+  await writeFile(tmp, JSON.stringify(record), "utf8");
+  try {
+    await rename(tmp, ownerFile);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function isLockStale(
+  lockDir: string,
+  ownerFile: string,
+  staleMs: number,
+): Promise<{ stale: boolean; observedToken: string | null }> {
+  const owner = await readOwnerRecord(ownerFile);
+  if (owner) {
+    if (!isProcessAlive(owner.pid) || Date.now() - owner.updatedAt > staleMs) {
+      return { stale: true, observedToken: owner.token };
+    }
+    return { stale: false, observedToken: owner.token };
+  }
+  const info = await stat(lockDir).catch(() => null);
+  if (!info) return { stale: false, observedToken: null };
+  // Give a fresh mkdir a short grace window before owner.json lands, then treat missing owner as stale.
+  const graceMs = Math.min(staleMs, 5_000);
+  return { stale: Date.now() - info.mtimeMs > graceMs, observedToken: null };
+}
+
+/**
+ * Reclaims a stale lock directory strictly inside a secondary `.reclaim.lock` mutex, re-checking
+ * that the lock still belongs to the exact stale owner before removal so concurrent waiters can
+ * NEVER delete a brand-new lock acquired by another process.
+ */
+async function tryReclaimStaleLock(
+  lockDir: string,
+  ownerFile: string,
+  expectedToken: string | null,
+  staleMs: number,
+): Promise<boolean> {
+  const reclaimLock = `${lockDir}.reclaim.lock`;
+  try {
+    await mkdir(reclaimLock);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") return false;
+    const info = await stat(reclaimLock).catch(() => null);
+    if (info && Date.now() - info.mtimeMs > RECLAIM_LOCK_STALE_MS) {
+      await rm(reclaimLock, { recursive: true, force: true }).catch(() => {});
+    }
+    return false;
+  }
+
+  try {
+    const check = await isLockStale(lockDir, ownerFile, staleMs);
+    if (!check.stale) return false;
+    if (expectedToken !== null && check.observedToken !== expectedToken) return false;
+    if (expectedToken === null && check.observedToken !== null) return false;
+    await rm(lockDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await rm(reclaimLock, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function acquireAndRun<T>(
+  lockDir: string,
+  task: (assertHeld: () => Promise<void>) => Promise<T>,
+  options?: CrossProcessLockOptions,
+): Promise<T> {
+  const staleMs = options?.staleMs ?? DEFAULT_STALE_MS;
+  const renewMs = options?.renewMs ?? DEFAULT_RENEW_MS;
+  const waitMs = options?.waitMs ?? DEFAULT_WAIT_MS;
+  const pollMs = options?.pollMs ?? DEFAULT_POLL_MS;
+  const ownerFile = path.join(lockDir, "owner.json");
+  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
+  const deadline = Date.now() + waitMs;
+
+  while (true) {
+    try {
+      await mkdir(lockDir);
+      await writeOwnerAtomically(lockDir, ownerFile, { token, pid: process.pid, updatedAt: Date.now() });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw error;
+      if (Date.now() >= deadline) {
+        throw new LockTimeoutError(`Timed out waiting for lock ${lockDir}`);
+      }
+      const { stale, observedToken } = await isLockStale(lockDir, ownerFile, staleMs);
+      if (stale) {
+        const reclaimed = await tryReclaimStaleLock(lockDir, ownerFile, observedToken, staleMs);
+        if (reclaimed && Date.now() < deadline) continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new LockTimeoutError(`Timed out waiting for lock ${lockDir}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+  }
+
+  let ownershipLost = false;
+  let renewing = false;
+  const renewTimer = setInterval(() => {
+    if (ownershipLost || renewing) return;
+    renewing = true;
+    void (async () => {
+      try {
+        const current = await readOwnerRecord(ownerFile);
+        if (!current || current.token !== token) {
+          ownershipLost = true;
+          clearInterval(renewTimer);
+          return;
+        }
+        await writeOwnerAtomically(lockDir, ownerFile, { token, pid: process.pid, updatedAt: Date.now() });
+      } catch {
+        // Ignore transient renewal errors; assertHeld verifies before writes.
+      } finally {
+        renewing = false;
+      }
+    })();
+  }, renewMs);
+  const timerObj = renewTimer as unknown as { unref?: () => void };
+  if (typeof timerObj.unref === "function") timerObj.unref();
+
+  const assertHeld = async (): Promise<void> => {
+    if (ownershipLost) throw new LockOwnershipLostError(`Lost lock ownership for ${lockDir}`);
+    const current = await readOwnerRecord(ownerFile);
+    if (!current || current.token !== token) {
+      ownershipLost = true;
+      clearInterval(renewTimer);
+      throw new LockOwnershipLostError(`Lost lock ownership for ${lockDir}`);
+    }
+  };
+
+  try {
+    return await task(assertHeld);
+  } finally {
+    clearInterval(renewTimer);
+    try {
+      const current = await readOwnerRecord(ownerFile);
+      if (current && current.token === token) {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+      }
+    } catch {
+      // Already cleaned or reclaimed.
+    }
+  }
+}
+
+/**
+ * Serializes work both within the current process and across processes using an atomic directory
+ * mutex with two-phase stale reclamation and pre-write ownership verification.
+ */
+export function withCrossProcessLock<T>(
+  lockDir: string,
+  task: (assertHeld: () => Promise<void>) => Promise<T>,
+  options?: CrossProcessLockOptions,
+): Promise<T> {
+  const key = path.resolve(lockDir);
+  const prev = inProcessQueues.get(key) ?? Promise.resolve();
+  const next = prev.then(
+    () => acquireAndRun(key, task, options),
+    () => acquireAndRun(key, task, options),
+  );
+  inProcessQueues.set(key, next);
+  const cleanup = () => {
+    if (inProcessQueues.get(key) === next) inProcessQueues.delete(key);
+  };
+  next.then(cleanup, cleanup);
+  return next;
+}

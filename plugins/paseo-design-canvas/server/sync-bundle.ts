@@ -7,13 +7,15 @@ import {
   type CommentsFile,
   commentsFileSchema,
   EMPTY_COMMENTS,
+  HOME_CATALOG_FILE,
   type Manifest,
   MANIFEST_FILE,
   manifestSchema,
   README_FILE,
+  REPO_AUTH_CACHE_FILE,
   TRASH_DIR,
 } from "../shared/design";
-import { TWEAKS_FILE, tweaksFileSchema } from "../shared/tweaks";
+import { TWEAKS_CSS, TWEAKS_FILE, tweaksFileSchema } from "../shared/tweaks";
 import { inlineHtml } from "./inline";
 import { assertSafeDesignDir, resolveInsideExisting, resolveInsideForCreate } from "./paths";
 import * as store from "./store";
@@ -31,6 +33,18 @@ export const ALLOWED_SHARED_TOP_DIRS: ReadonlySet<string> = new Set([
   "styles",
   "fonts",
   "images",
+]);
+
+/** Design manifests and control files that `.shared/` dependencies are strictly forbidden from creating or overwriting (H8). */
+const DISALLOWED_SHARED_FILENAMES: ReadonlySet<string> = new Set([
+  MANIFEST_FILE.toLowerCase(),
+  COMMENTS_FILE.toLowerCase(),
+  CANVAS_FILE.toLowerCase(),
+  TWEAKS_FILE.toLowerCase(),
+  TWEAKS_CSS.toLowerCase(),
+  HOME_CATALOG_FILE.toLowerCase(),
+  REPO_AUTH_CACHE_FILE.toLowerCase(),
+  ".design-canvas-ready.json",
 ]);
 
 export class SnapshotUnstableError extends Error {}
@@ -208,6 +222,7 @@ export function parseRemoteDesignBundle(
   options?: { allowMissingArtboards?: boolean },
 ): ParsedRemoteBundle {
   const files = new Map<string, Buffer>();
+  const seenSharedLower = new Set<string>();
   let totalBytes = 0;
   for (const [key, data] of rawFiles.entries()) {
     const segments = splitSafeBundlePath(key);
@@ -216,9 +231,20 @@ export function parseRemoteDesignBundle(
       if (segments.length < 3) {
         throw new BundleValidationError(`Invalid shared dependency path in ${slug}: ${key}`);
       }
-      if (!ALLOWED_SHARED_TOP_DIRS.has(segments[1]!) || segments.slice(1).some((seg) => seg.startsWith("."))) {
+      const inner = segments.slice(1);
+      if (!ALLOWED_SHARED_TOP_DIRS.has(inner[0]!) || inner.some((seg) => seg.startsWith("."))) {
         throw new BundleValidationError(`Disallowed shared dependency path in ${slug}: ${key}`);
       }
+      if (inner.some((seg) => DISALLOWED_SHARED_FILENAMES.has(seg.toLowerCase()))) {
+        throw new BundleValidationError(
+          `Disallowed shared dependency "${key}": shared assets may not create design manifests or control files.`,
+        );
+      }
+      const lowerRel = inner.join("/").toLowerCase();
+      if (seenSharedLower.has(lowerRel)) {
+        throw new BundleValidationError(`Duplicate shared dependency path in ${slug}: ${key}`);
+      }
+      seenSharedLower.add(lowerRel);
     } else if (segments.some((seg) => seg.startsWith("."))) {
       throw new BundleValidationError(`Disallowed hidden path in ${slug}: ${key}`);
     }
@@ -544,21 +570,38 @@ export async function installBundleAtomically(
       }
     }
 
-    // Check ALL shared dependencies BEFORE mutating any file on disk.
+    // Check ALL shared dependencies BEFORE mutating any file on disk (H8).
     const conflictingShared: string[] = [];
     const sharedToCreate: Array<{ segments: string[]; relName: string; data: Buffer }> = [];
     const sharedToOverwrite: Array<{ dest: string; backupPath: string; data: Buffer }> = [];
+    const seenNormalizedSharedDest = new Set<string>();
 
     for (const shared of sharedEntries) {
+      if (
+        shared.segments.length < 2 ||
+        !ALLOWED_SHARED_TOP_DIRS.has(shared.segments[0]!) ||
+        shared.segments.some((seg) => seg.startsWith(".") || DISALLOWED_SHARED_FILENAMES.has(seg.toLowerCase()))
+      ) {
+        throw new BundleValidationError(`Refusing disallowed shared dependency "${shared.relName}".`);
+      }
       // Never write into a sibling folder that is itself a design folder.
-      const topDir = path.join(realBase, shared.segments[0]!);
+      const topDir = path.resolve(realBase, shared.segments[0]!);
       const siblingManifest = await lstat(path.join(topDir, MANIFEST_FILE)).catch(() => null);
       if (siblingManifest) {
         throw new BundleValidationError(
           `Refusing shared dependency "${shared.relName}": top directory "${shared.segments[0]}" contains ${MANIFEST_FILE}.`,
         );
       }
-      const dest = path.join(realBase, ...shared.segments);
+      const dest = path.resolve(realBase, ...shared.segments);
+      const relFromTop = path.relative(topDir, dest);
+      if (!relFromTop || relFromTop.startsWith("..") || path.isAbsolute(relFromTop)) {
+        throw new BundleValidationError(`Shared dependency escapes allowed top directory: "${shared.relName}".`);
+      }
+      const lowerDest = dest.toLowerCase();
+      if (seenNormalizedSharedDest.has(lowerDest)) {
+        throw new BundleValidationError(`Duplicate normalized shared dependency path: "${shared.relName}".`);
+      }
+      seenNormalizedSharedDest.add(lowerDest);
       let info = null;
       try {
         info = await lstat(dest);

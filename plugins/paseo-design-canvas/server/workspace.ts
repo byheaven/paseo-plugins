@@ -158,8 +158,8 @@ export async function listWorkspaces(paseo: PaseoApi): Promise<WorkspaceEntry[]>
       cache.set(workspace.id, { entry, at: Date.now() });
       out.push(entry);
     }
-    cursor = result.pageInfo.nextCursor ?? undefined;
-    if (!result.pageInfo.hasMore || !cursor) break;
+    cursor = result.pageInfo?.nextCursor ?? undefined;
+    if (!result.pageInfo?.hasMore || !cursor) break;
   }
   return out;
 }
@@ -237,8 +237,8 @@ export async function listWorkspaceAgents(paseo: PaseoApi, workspaceId: string):
         updatedAt: agent.updatedAt ?? null,
       });
     }
-    cursor = result.pageInfo.nextCursor ?? undefined;
-    if (!result.pageInfo.hasMore || !cursor) break;
+    cursor = result.pageInfo?.nextCursor ?? undefined;
+    if (!result.pageInfo?.hasMore || !cursor) break;
   }
   return out;
 }
@@ -338,18 +338,19 @@ async function findFallbackAgent(paseo: PaseoApi, workspaceId: string | null, di
     sort: [{ key: "updated_at", direction: "desc" }],
     page: { limit: 200 },
   });
-  const normDir = directory ? await normalizeWorkspacePath(directory) : null;
+  const normDir = !workspaceId && directory ? await normalizeWorkspacePath(directory) : null;
   const candidates = [];
   for (const { agent } of entries) {
     if (!agent.workspaceId || agent.archivedAt || agent.internal || agent.background) continue;
-    const sameWs = workspaceId && agent.workspaceId === workspaceId;
-    const sameDir = !sameWs && normDir && (await normalizeWorkspacePath(agent.cwd)) === normDir;
-    if (sameWs || sameDir) candidates.push(agent);
+    // When a verified workspaceId is known, strictly stay inside that workspace (M1).
+    if (workspaceId) {
+      if (agent.workspaceId === workspaceId) candidates.push(agent);
+    } else if (normDir && (await normalizeWorkspacePath(agent.cwd)) === normDir) {
+      candidates.push(agent);
+    }
   }
   const preferred =
-    candidates.find((a) => a.workspaceId === workspaceId && a.labels[ENABLED_LABEL] === "true") ??
     candidates.find((a) => a.labels[ENABLED_LABEL] === "true") ??
-    candidates.find((a) => a.workspaceId === workspaceId) ??
     candidates[0];
   return preferred?.id ?? null;
 }
@@ -596,15 +597,65 @@ export async function restoreDesignAgent(
   };
 }
 
+/**
+ * Verifies live via exact agent ID right before sending comments/tweaks (H11): ensures the target
+ * still belongs to `workspaceId`, is not archived, is not internal/background, and is not closed.
+ */
+export async function verifyWorkspaceAgent(
+  paseo: PaseoApi,
+  workspaceId: string,
+  agentId: string,
+): Promise<{ valid: boolean; reason: string | null; agent: WorkspaceAgentSummary | null }> {
+  try {
+    const refreshed = await paseo.agents.ref(agentId).refresh();
+    const agent = refreshed?.agent;
+    if (!agent) {
+      return { valid: false, reason: "Target conversation no longer exists.", agent: null };
+    }
+    if (agent.workspaceId !== workspaceId) {
+      return { valid: false, reason: "Target conversation belongs to a different workspace.", agent: null };
+    }
+    if (agent.archivedAt) {
+      return { valid: false, reason: "Target conversation has been archived.", agent: null };
+    }
+    if (agent.internal || agent.background) {
+      return { valid: false, reason: "Target conversation is not an interactive session.", agent: null };
+    }
+    if (agent.status === "closed") {
+      return { valid: false, reason: "Target conversation is closed.", agent: null };
+    }
+    return {
+      valid: true,
+      reason: null,
+      agent: {
+        id: agent.id,
+        title: agent.title?.trim() || agent.provider,
+        provider: agent.provider,
+        model: agent.model ?? null,
+        status: agent.status,
+        updatedAt: agent.updatedAt ?? null,
+      },
+    };
+  } catch (error) {
+    return { valid: false, reason: describe(error), agent: null };
+  }
+}
+
 const SMART_ROUTER_PROVIDER = "smart-router";
 const SMART_ROUTER_METADATA_KEY = "smart-router.route";
-const SAFE_ROUTE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+/** Matches `plugins/paseo-smart-router/shared/settings.ts` route ID contract (including dots, H13). */
+const SAFE_ROUTE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 function splitProviderModel(value: string): { provider: string; model: string } | null {
   const trimmed = value.trim();
   const slash = trimmed.indexOf("/");
   if (slash <= 0 || slash >= trimmed.length - 1) return null;
   return { provider: trimmed.slice(0, slash), model: trimmed.slice(slash + 1) };
+}
+
+function hasSmartRouterProvenance(metadata: Record<string, unknown> | null | undefined): boolean {
+  const raw = metadata?.[SMART_ROUTER_METADATA_KEY];
+  return Boolean(raw && typeof raw === "object" && !Array.isArray(raw));
 }
 
 function readTrustedSmartRouterRouteId(metadata: Record<string, unknown> | null | undefined): string | null {
@@ -620,28 +671,79 @@ function isSmartRouterModelUnavailable(model: { description?: string | null; lab
   return /unavailable|不可用|无可用|no healthy|exhausted|disabled/.test(text);
 }
 
+type InheritedLaunchResolution =
+  | { kind: "ok"; option: LaunchModelOption }
+  | { kind: "unavailable_route"; routeId: string | null; reason: string }
+  | { kind: "none" };
+
 /**
- * Lists enabled host launch options for creating a new design conversation:
- * - `inherited`: active left conversation's Smart Router route (if proven) or provider/model
- * - `routes`: available Smart Router routes
- * - `providers`: enabled native providers and their models
+ * Shared provenance-aware launch resolver used by BOTH `listLaunchModels` (preview) AND
+ * `resolveAgentCreateConfig` (actual create) so Smart Router sessions NEVER silently bypass routing
+ * onto the previously selected concrete account/model (H13).
  */
-export async function listLaunchModels(
-  paseo: PaseoApi,
-  workspaceId: string,
-  activeLeftAgentId?: string | null,
-): Promise<{
-  inherited: LaunchModelOption | null;
+function resolveInheritedFromAgent(
+  agent: {
+    provider: string;
+    model?: string | null;
+    currentModeId?: string | null;
+    thinkingOptionId?: string | null;
+    metadata?: Record<string, unknown> | null;
+  },
+  routeById: ReadonlyMap<string, LaunchModelOption>,
+): InheritedLaunchResolution {
+  const isSmartRouterSession =
+    agent.provider === SMART_ROUTER_PROVIDER || hasSmartRouterProvenance(agent.metadata);
+  if (isSmartRouterSession) {
+    const routeId =
+      readTrustedSmartRouterRouteId(agent.metadata) ??
+      (agent.provider === SMART_ROUTER_PROVIDER && agent.model && SAFE_ROUTE_ID_RE.test(agent.model.trim())
+        ? agent.model.trim()
+        : null);
+    if (routeId && routeById.has(routeId)) {
+      const routeOpt = routeById.get(routeId)!;
+      return {
+        kind: "ok",
+        option: {
+          ...routeOpt,
+          modeId: agent.currentModeId ?? null,
+          thinkingOptionId: agent.thinkingOptionId ?? null,
+        },
+      };
+    }
+    return {
+      kind: "unavailable_route",
+      routeId,
+      reason: routeId
+        ? `Smart Router route "${routeId}" is unavailable. Choose another route or model from the selector before creating a new conversation.`
+        : "Original Smart Router route could not be recovered. Choose a route or model explicitly from the selector.",
+    };
+  }
+
+  if (agent.model) {
+    return {
+      kind: "ok",
+      option: {
+        value: `${agent.provider}/${agent.model}`,
+        provider: agent.provider,
+        model: agent.model,
+        label: `${agent.provider}/${agent.model}`,
+        description: null,
+        isRoute: false,
+        modeId: agent.currentModeId ?? null,
+        thinkingOptionId: agent.thinkingOptionId ?? null,
+      },
+    };
+  }
+  return { kind: "none" };
+}
+
+function collectAvailableRoutes(
+  snap: Awaited<ReturnType<PaseoApi["providers"]["snapshot"]>> | null,
+): {
   routes: LaunchModelOption[];
   providers: LaunchModelProviderGroup[];
-}> {
-  const [snap, agentsRes] = await Promise.all([
-    paseo.providers.snapshot().catch(() => null),
-    paseo.agents
-      .list({ sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 100 } })
-      .catch(() => ({ entries: [] })),
-  ]);
-
+  routeById: Map<string, LaunchModelOption>;
+} {
   const routes: LaunchModelOption[] = [];
   const providers: LaunchModelProviderGroup[] = [];
   const routeById = new Map<string, LaunchModelOption>();
@@ -682,6 +784,32 @@ export async function listLaunchModels(
       providers.push({ provider: entry.provider, label: providerLabel, models });
     }
   }
+  return { routes, providers, routeById };
+}
+
+/**
+ * Lists enabled host launch options for creating a new design conversation:
+ * - `inherited`: active left conversation's Smart Router route (if proven & available) or provider/model
+ * - `routes`: available Smart Router routes
+ * - `providers`: enabled native providers and their models
+ */
+export async function listLaunchModels(
+  paseo: PaseoApi,
+  workspaceId: string,
+  activeLeftAgentId?: string | null,
+): Promise<{
+  inherited: LaunchModelOption | null;
+  routes: LaunchModelOption[];
+  providers: LaunchModelProviderGroup[];
+}> {
+  const [snap, agentsRes] = await Promise.all([
+    paseo.providers.snapshot().catch(() => null),
+    paseo.agents
+      .list({ sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 100 } })
+      .catch(() => ({ entries: [] })),
+  ]);
+
+  const { routes, providers, routeById } = collectAvailableRoutes(snap);
 
   // Pick workspace-scoped source agent for inheritance (prefer explicit activeLeftAgentId in this workspace).
   const wsAgents = agentsRes.entries
@@ -691,30 +819,17 @@ export async function listLaunchModels(
     (activeLeftAgentId ? wsAgents.find((a) => a.id === activeLeftAgentId) : undefined) ?? wsAgents[0] ?? null;
 
   let inherited: LaunchModelOption | null = null;
+  let routeUnavailable = false;
   if (sourceAgent) {
-    const routeId = readTrustedSmartRouterRouteId(sourceAgent.metadata as Record<string, unknown> | undefined);
-    if (routeId && routeById.has(routeId)) {
-      const routeOpt = routeById.get(routeId)!;
-      inherited = {
-        ...routeOpt,
-        modeId: sourceAgent.currentModeId ?? null,
-        thinkingOptionId: sourceAgent.thinkingOptionId ?? null,
-      };
-    } else if (sourceAgent.model) {
-      inherited = {
-        value: `${sourceAgent.provider}/${sourceAgent.model}`,
-        provider: sourceAgent.provider,
-        model: sourceAgent.model,
-        label: `${sourceAgent.provider}/${sourceAgent.model}`,
-        description: null,
-        isRoute: sourceAgent.provider === SMART_ROUTER_PROVIDER,
-        modeId: sourceAgent.currentModeId ?? null,
-        thinkingOptionId: sourceAgent.thinkingOptionId ?? null,
-      };
+    const resolved = resolveInheritedFromAgent(sourceAgent, routeById);
+    if (resolved.kind === "ok") {
+      inherited = resolved.option;
+    } else if (resolved.kind === "unavailable_route") {
+      routeUnavailable = true;
     }
   }
 
-  if (!inherited) {
+  if (!inherited && !routeUnavailable) {
     inherited = routes[0] ?? providers[0]?.models[0] ?? null;
   }
 
@@ -750,16 +865,9 @@ async function resolveAgentCreateConfig(
     };
   }
 
-  // 2. Inherit strictly from this workspace (active left agent first, then latest workspace interactive agent).
+  // 2. Inherit strictly from this workspace using the shared Smart Router provenance resolver (H13).
   const snap = await paseo.providers.snapshot().catch(() => null);
-  const enabledRoutes = new Set<string>();
-  for (const entry of snap?.entries ?? []) {
-    if (entry.provider === SMART_ROUTER_PROVIDER && entry.enabled) {
-      for (const m of entry.models ?? []) {
-        if (m.id && !isSmartRouterModelUnavailable(m)) enabledRoutes.add(m.id);
-      }
-    }
-  }
+  const { routes, providers, routeById } = collectAvailableRoutes(snap);
 
   const fromAgent = async (agentId: string): Promise<ResolvedLaunchConfig | null> => {
     const refreshed = await paseo.agents.ref(agentId).refresh().catch(() => null);
@@ -767,19 +875,15 @@ async function resolveAgentCreateConfig(
     if (!agent || agent.workspaceId !== workspaceId || agent.archivedAt || agent.internal || agent.background) {
       return null;
     }
-    const routeId = readTrustedSmartRouterRouteId(agent.metadata as Record<string, unknown> | undefined);
-    if (routeId && enabledRoutes.has(routeId)) {
-      return {
-        provider: `${SMART_ROUTER_PROVIDER}/${routeId}`,
-        ...(agent.currentModeId ? { modeId: agent.currentModeId } : {}),
-        ...(agent.thinkingOptionId ? { thinkingOptionId: agent.thinkingOptionId } : {}),
-      };
+    const resolved = resolveInheritedFromAgent(agent, routeById);
+    if (resolved.kind === "unavailable_route") {
+      throw new Error(resolved.reason);
     }
-    if (agent.model) {
+    if (resolved.kind === "ok") {
       return {
-        provider: `${agent.provider}/${agent.model}`,
-        ...(agent.currentModeId ? { modeId: agent.currentModeId } : {}),
-        ...(agent.thinkingOptionId ? { thinkingOptionId: agent.thinkingOptionId } : {}),
+        provider: resolved.option.value,
+        ...(resolved.option.modeId ? { modeId: resolved.option.modeId } : {}),
+        ...(resolved.option.thinkingOptionId ? { thinkingOptionId: resolved.option.thinkingOptionId } : {}),
       };
     }
     return null;
@@ -804,36 +908,24 @@ async function resolveAgentCreateConfig(
         !candidate.background &&
         Boolean(candidate.model),
     );
-  if (wsLatest?.model) {
-    const routeId = readTrustedSmartRouterRouteId(wsLatest.metadata as Record<string, unknown> | undefined);
-    if (routeId && enabledRoutes.has(routeId)) {
+  if (wsLatest) {
+    const resolved = resolveInheritedFromAgent(wsLatest, routeById);
+    if (resolved.kind === "unavailable_route") {
+      throw new Error(resolved.reason);
+    }
+    if (resolved.kind === "ok") {
       return {
-        provider: `${SMART_ROUTER_PROVIDER}/${routeId}`,
-        ...(wsLatest.currentModeId ? { modeId: wsLatest.currentModeId } : {}),
-        ...(wsLatest.thinkingOptionId ? { thinkingOptionId: wsLatest.thinkingOptionId } : {}),
+        provider: resolved.option.value,
+        ...(resolved.option.modeId ? { modeId: resolved.option.modeId } : {}),
+        ...(resolved.option.thinkingOptionId ? { thinkingOptionId: resolved.option.thinkingOptionId } : {}),
       };
     }
-    return {
-      provider: `${wsLatest.provider}/${wsLatest.model}`,
-      ...(wsLatest.currentModeId ? { modeId: wsLatest.currentModeId } : {}),
-      ...(wsLatest.thinkingOptionId ? { thinkingOptionId: wsLatest.thinkingOptionId } : {}),
-    };
   }
 
-  // 3. Fall back to the host's first enabled default provider/model (never borrowing an unrelated project's agent).
-  const providers = snap?.entries ?? [];
-  for (const entry of providers) {
-    if (!entry.enabled || !entry.models?.length) continue;
-    if (entry.provider === SMART_ROUTER_PROVIDER) {
-      const picked = entry.models.find((m) => m.isDefault && !isSmartRouterModelUnavailable(m)) ??
-        entry.models.find((m) => !isSmartRouterModelUnavailable(m));
-      if (picked?.id) return { provider: `${entry.provider}/${picked.id}` };
-      continue;
-    }
-    const picked = entry.models.find((m) => m.isDefault) ?? entry.models[0];
-    if (picked?.id) {
-      return { provider: `${entry.provider}/${picked.id}` };
-    }
+  // 3. Fall back to the host's first enabled default route/model (never borrowing an unrelated project's agent).
+  const fallback = routes[0] ?? providers[0]?.models[0] ?? null;
+  if (fallback) {
+    return { provider: fallback.value };
   }
   throw new Error("No available AI model is configured on this host to start a new design session.");
 }
@@ -850,17 +942,25 @@ export interface CreatedDesignAgentResult {
 const CREATE_OP_TTL_MS = 10 * 60_000;
 const inFlightCreateOps = new Map<string, Promise<CreatedDesignAgentResult>>();
 const completedCreateOps = new Map<string, { result: CreatedDesignAgentResult; at: number }>();
+const pinnedCreateSpecs = new Map<
+  string,
+  { workspaceId: string; title: string; config: ResolvedLaunchConfig; createdAgentId?: string; at: number }
+>();
 
 function pruneCompletedCreateOps(nowMs: number): void {
   for (const [key, item] of completedCreateOps.entries()) {
     if (nowMs - item.at > CREATE_OP_TTL_MS) completedCreateOps.delete(key);
   }
+  for (const [key, item] of pinnedCreateSpecs.entries()) {
+    if (nowMs - item.at > CREATE_OP_TTL_MS) pinnedCreateSpecs.delete(key);
+  }
 }
 
 /**
  * Creates a brand-new canvas-enabled agent for a design and updates `canvas.json` provenance.
- * - Supports idempotent `operationId` (B6) so RPC timeouts or double-clicks never spawn duplicate agents.
- * - Separates creation from provenance writes so a metadata write failure never causes duplicate retries.
+ * - Passes `idempotencyKey: options.operationId` to Paseo's native SDK creation endpoint AND pins
+ *   `(workspaceId, title, config)` across retries so dropped responses never spawn duplicates (H12).
+ * - Separates creation from refresh/provenance writes so post-creation errors reuse the exact agent.
  * - Never accepts arbitrary caller-supplied directories: for orphaned external canvases, ONLY rebinds
  *   when the recorded `workspaceRoot` exists on disk as a real directory matching `storageKey`.
  */
@@ -892,9 +992,10 @@ export async function createDesignAgent(
   }
 
   const execute = async (): Promise<CreatedDesignAgentResult> => {
-    let workspaceId = storage.workspaceId;
+    const existingSpec = opKey ? pinnedCreateSpecs.get(opKey) : undefined;
+    let workspaceId = existingSpec?.workspaceId ?? storage.workspaceId;
 
-    if (storage.readOnly || !workspaceId) {
+    if (!existingSpec && (storage.readOnly || !workspaceId)) {
       const directory = storage.workspaceRoot;
       if (!directory) {
         throw new Error("Cannot create a new session: the design has no verified workspace directory");
@@ -910,26 +1011,57 @@ export async function createDesignAgent(
       workspaceId = opened.id;
     }
 
-    const wsMeta = await workspaceInfo(paseo, workspaceId);
-    const read = await store.readManifest(storage.storageRoot, slug);
-    const baseTitle = read.manifest?.title?.trim() || slug;
-    // Prefix sequential index (#2, #3...) when another live agent in this workspace already carries the same title
-    // so narrow tab bars keep the distinguishing number visible even when the tail truncates.
-    const existingAgents = await listWorkspaceAgents(paseo, workspaceId).catch(() => []);
-    const existingTitles = new Set(existingAgents.map((a) => a.title.trim()));
-    let title = baseTitle;
-    if (existingTitles.has(title) || existingTitles.has(`Design: ${baseTitle}`)) {
-      let n = 2;
-      while (existingTitles.has(`#${n} ${baseTitle}`)) n += 1;
-      title = `#${n} ${baseTitle}`;
+    if (!workspaceId) {
+      throw new Error("Cannot create a new session: workspace could not be resolved");
     }
-    const config = await resolveAgentCreateConfig(paseo, workspaceId, options);
-    const created = await paseo.workspaces.ref(workspaceId).agents.create({
-      config,
-      title,
-      labels: { [ENABLED_LABEL]: "true" },
-    });
-    const refreshed = await created.refresh().catch(() => null);
+
+    const wsMeta = await workspaceInfo(paseo, workspaceId);
+    let title: string;
+    let config: ResolvedLaunchConfig;
+
+    if (existingSpec) {
+      title = existingSpec.title;
+      config = existingSpec.config;
+    } else {
+      const read = await store.readManifest(storage.storageRoot, slug);
+      const baseTitle = read.manifest?.title?.trim() || slug;
+      // Prefix sequential index (#2, #3...) when another live agent in this workspace already carries the same title
+      // so narrow tab bars keep the distinguishing number visible even when the tail truncates.
+      const existingAgents = await listWorkspaceAgents(paseo, workspaceId).catch(() => []);
+      const existingTitles = new Set(existingAgents.map((a) => a.title.trim()));
+      title = baseTitle;
+      if (existingTitles.has(title) || existingTitles.has(`Design: ${baseTitle}`)) {
+        let n = 2;
+        while (existingTitles.has(`#${n} ${baseTitle}`)) n += 1;
+        title = `#${n} ${baseTitle}`;
+      }
+      config = await resolveAgentCreateConfig(paseo, workspaceId, options);
+      if (opKey) {
+        pinnedCreateSpecs.set(opKey, { workspaceId, title, config, at: Date.now() });
+      }
+    }
+
+    let createdAgentId = existingSpec?.createdAgentId;
+    const reused = Boolean(createdAgentId);
+    let createdHandle: Awaited<ReturnType<ReturnType<PaseoApi["workspaces"]["ref"]>["agents"]["create"]>> | null = null;
+    if (!createdAgentId) {
+      createdHandle = await paseo.workspaces.ref(workspaceId).agents.create({
+        ...(options?.operationId ? { idempotencyKey: options.operationId } : {}),
+        config,
+        title,
+        labels: { [ENABLED_LABEL]: "true" },
+      });
+      createdAgentId = createdHandle.id;
+      if (opKey) {
+        const spec = pinnedCreateSpecs.get(opKey);
+        if (spec) spec.createdAgentId = createdAgentId;
+      }
+    }
+
+    const refreshTarget = createdHandle ?? (typeof paseo.agents?.ref === "function" ? paseo.agents.ref(createdAgentId) : null);
+    const refreshed = refreshTarget && typeof refreshTarget.refresh === "function"
+      ? await refreshTarget.refresh().catch(() => null)
+      : null;
     const liveAgent = refreshed?.agent;
     const parsedRequested = splitProviderModel(config.provider);
     const finalProvider = liveAgent?.provider ?? parsedRequested?.provider ?? config.provider;
@@ -942,7 +1074,7 @@ export async function createDesignAgent(
         storage.storageRoot,
         slug,
         {
-          agentId: created.id,
+          agentId: createdAgentId,
           workspaceId: wsMeta.id,
           title: finalTitle,
           provider: finalProvider,
@@ -963,12 +1095,12 @@ export async function createDesignAgent(
       });
 
     return {
-      agentId: created.id,
+      agentId: createdAgentId,
       workspaceId: wsMeta.id,
       title: finalTitle,
       provider: finalProvider,
       model: finalModel,
-      reused: false,
+      reused,
     };
   };
 

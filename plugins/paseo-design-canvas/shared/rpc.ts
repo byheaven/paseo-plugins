@@ -238,6 +238,7 @@ export const homeDesignSchema = designSummarySchema.extend({
   syncScope: z.enum(["github", "local_only"]),
   repositoryId: z.string().nullable(),
   remoteCommit: z.string().nullable(),
+  remoteContentDigest: z.string().nullable().optional(),
   workspaceId: z.string().nullable(),
   storageKey: storageKeySchema.nullable(),
   directory: z.string().nullable(),
@@ -270,7 +271,10 @@ export type HomeProject = z.infer<typeof homeProjectSchema>;
 export const listHome = defineRpc({
   name: "list_home",
   input: z.object({}),
-  output: z.object({ projects: z.array(homeProjectSchema) }),
+  output: z.object({
+    projects: z.array(homeProjectSchema),
+    hasSyncRepos: z.boolean().default(false),
+  }),
 });
 
 export const updateHomeDesignState = defineRpc({
@@ -319,6 +323,7 @@ export const pullRemoteDesign = defineRpc({
     slug: slugSchema,
     designId: designIdSchema.nullable().optional(),
     expectedCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable().optional(),
+    expectedContentDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
     workspaceId: z.string().min(1).nullable().optional(),
   }),
   output: z.object({
@@ -442,6 +447,19 @@ export const listWorkspaceAgents = defineRpc({
   name: "list_workspace_agents",
   input: z.object({ workspaceId: z.string().min(1) }),
   output: z.object({ agents: z.array(workspaceAgentSummarySchema) }),
+});
+
+export const verifyWorkspaceAgent = defineRpc({
+  name: "verify_workspace_agent",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    valid: z.boolean(),
+    reason: z.string().nullable(),
+    agent: workspaceAgentSummarySchema.nullable(),
+  }),
 });
 
 export const launchModelOptionSchema = z.object({

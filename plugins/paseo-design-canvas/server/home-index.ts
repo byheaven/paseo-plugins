@@ -35,6 +35,7 @@ import {
   resolveStorageLocation,
 } from "./paths";
 import * as store from "./store";
+import { captureDesignSnapshot } from "./sync-bundle";
 import {
   listProjects,
   listWorkspaces,
@@ -319,6 +320,7 @@ interface LocalCandidateDesign {
   livingCandidateReady: boolean;
   updatedAt: number;
   coverVersion: string | undefined;
+  contentDigest: string | null;
   error: string | null;
   agentId: string | null;
   agentTitle: string | null;
@@ -326,25 +328,31 @@ interface LocalCandidateDesign {
 }
 
 /**
- * Builds the project-grouped Design Home view combining:
- * 1. Active workspaces + orphaned external storages (with unambiguous project self-healing)
- * 2. Authorized cached remote bare mirrors (`design-canvas` orphan branch, zero network I/O)
- * 3. Multi-machine LWW organization catalog (`home-catalog.json` merged read-side with remote `catalog/home.json`)
+ * Builds the project-grouped Design Home index plus sync capability flag (`hasSyncRepos`) so empty
+ * devices with registered GitHub projects still display the cloud refresh entry (H4).
  */
-export async function buildHomeProjects(
+export async function buildHomeIndex(
   paseo: PaseoApi,
   config: DesignCanvasConfig,
   options?: { paseoHome?: string; runner?: CommandRunner; now?: () => number },
-): Promise<HomeProject[]> {
+): Promise<{ projects: HomeProject[]; hasSyncRepos: boolean }> {
   const runner = options?.runner ?? defaultCommandRunner;
   const paseoHome = options?.paseoHome ?? resolvePaseoHome();
   const now = options?.now ?? Date.now;
 
+  let localCatalogError: string | null = null;
   const [registry, externalEntries, localCatalog] = await Promise.all([
     buildProjectRegistry(paseo, { runner }),
     listExternalStorageEntries(config, paseoHome).catch(() => []),
-    readLocalHomeCatalog(paseoHome).catch(() => null),
+    readLocalHomeCatalog(paseoHome).catch((err) => {
+      localCatalogError = err instanceof Error ? err.message : String(err);
+      return null;
+    }),
   ]);
+  if (localCatalogError) {
+    console.warn("[design-canvas] Local home catalog unreadable during Home listing:", localCatalogError);
+  }
+  const hasSyncRepos = config.githubSyncMode !== "off" && registry.reposById.size > 0;
 
   const unassignedRecord: CanonicalProjectRecord = {
     projectKey: UNASSIGNED_PROJECT_KEY,
@@ -374,9 +382,19 @@ export async function buildHomeProjects(
     const policy = auth?.policy.policy ?? "blocked_unknown";
     policyByProject.set(project.projectKey, policy);
 
-    const localScope = localCatalog?.scopes[catalogScopeKey("repo", repoId)] ?? emptyRemoteCatalog();
-    if (auth?.policy.allowed) {
-      const cachedIndex = await readCachedRemoteRepoIndex(repoId, { paseoHome, runner }).catch(() => null);
+    const scopeKey = catalogScopeKey("repo", repoId);
+    const localBoundNodeId = localCatalog?.scopeRepoNodeIds?.[scopeKey] ?? null;
+    const authNodeId = auth?.policy.repoNodeId ?? null;
+    const nodeMismatch = Boolean(localBoundNodeId && authNodeId && localBoundNodeId !== authNodeId);
+    const localScope =
+      !nodeMismatch && localCatalog?.scopes[scopeKey] ? localCatalog.scopes[scopeKey]! : emptyRemoteCatalog();
+
+    if (auth?.policy.allowed && !nodeMismatch) {
+      const cachedIndex = await readCachedRemoteRepoIndex(repoId, {
+        paseoHome,
+        runner,
+        repoNodeId: authNodeId,
+      }).catch(() => null);
       remoteIndexByRepo.set(repoId, cachedIndex);
       const merged = cachedIndex?.catalog
         ? mergeRemoteCatalogFiles(localScope, cachedIndex.catalog)
@@ -417,10 +435,11 @@ export async function buildHomeProjects(
 
     await Promise.all(
       slugs.map(async (slug) => {
-        const [summary, updatedAt, coverVersion] = await Promise.all([
+        const [summary, updatedAt, coverVersion, snapshot] = await Promise.all([
           store.summarize(input.storageRoot, slug),
           store.designUpdatedAt(input.storageRoot, slug),
           store.designVersion(input.storageRoot, slug).catch(() => undefined),
+          captureDesignSnapshot(input.storageRoot, slug, { now }).catch(() => null),
         ]);
         const living = canvas?.livingState?.[slug];
         const candidateReady = await isLivingCandidateReady(living, slug, input.storageRoot).catch(() => false);
@@ -455,6 +474,7 @@ export async function buildHomeProjects(
           livingCandidateReady: candidateReady,
           updatedAt,
           coverVersion,
+          contentDigest: snapshot?.contentDigest ?? null,
           error: summary.error,
           agentId: rec?.agentId ?? null,
           agentTitle: rec?.title ?? null,
@@ -471,6 +491,7 @@ export async function buildHomeProjects(
         workspaceRoot: ws.directory,
         workspaceId: ws.id,
         config,
+        paseoHome,
       });
       coveredStorageRoots.add(path.resolve(storage.storageRoot));
       await inspectStorageDesigns({
@@ -519,12 +540,12 @@ export async function buildHomeProjects(
 
     const rawLocals = localCandidatesByProject.get(project.projectKey) ?? [];
 
-    // Safe deduplication across worktrees of ONE project (H1):
+    // Portable content-digest deduplication across worktrees of ONE project (H7):
     // - Never collapse unassigned designs across distinct storages.
     // - Never collapse two designs with the same slug if they have DIFFERENT designIds.
-    // - For same designId across multiple worktrees: prefer active workspace newest updatedAt; if two
-    //   distinct active workspaces have different content versions for the same designId, keep BOTH
-    //   flagged with `contentConflict: true` so no worktree draft is silently hidden.
+    // - Deduplicate two copies ONLY when they share the same designId AND identical non-null
+    //   portable contentDigest (eliminating path/mtime false conflicts while keeping BOTH active
+    //   AND orphaned copies whenever content genuinely diverges or digest cannot be proven equal!).
     const keptLocals: Array<{ item: LocalCandidateDesign; contentConflict?: boolean }> = [];
     if (project.unassigned) {
       for (const item of rawLocals) keptLocals.push({ item });
@@ -546,33 +567,45 @@ export async function buildHomeProjects(
           keptLocals.push({ item: primary });
           continue;
         }
-        // Keep primary plus any active sibling whose content version genuinely diverges.
-        const activeDivergent = bucket
-          .slice(1)
-          .filter(
-            (other) =>
-              !other.orphaned &&
-              primary.coverVersion &&
-              other.coverVersion &&
-              other.coverVersion !== primary.coverVersion,
-          );
-        if (activeDivergent.length === 0) {
+        // Keep primary plus EVERY sibling (active OR orphaned) whose portable digest is not proven identical.
+        const seenDigests = new Set<string>();
+        if (primary.contentDigest) seenDigests.add(primary.contentDigest);
+        const divergent: LocalCandidateDesign[] = [];
+        for (const other of bucket.slice(1)) {
+          if (primary.contentDigest && other.contentDigest && seenDigests.has(other.contentDigest)) {
+            continue;
+          }
+          if (other.contentDigest) seenDigests.add(other.contentDigest);
+          divergent.push(other);
+        }
+        if (divergent.length === 0) {
           keptLocals.push({ item: primary });
         } else {
           keptLocals.push({ item: primary, contentConflict: true });
-          for (const extra of activeDivergent) keptLocals.push({ item: extra, contentConflict: true });
+          for (const extra of divergent) keptLocals.push({ item: extra, contentConflict: true });
         }
       }
     }
 
     const localDesignIds = new Set<string>();
-    const localSlugsWithoutId = new Set<string>();
     const localSlugsAny = new Set<string>();
+    const localDigestsById = new Map<string, Set<string>>();
+    const localDigestsByNoIdSlug = new Map<string, Set<string>>();
     const designs: HomeDesign[] = [];
 
     for (const { item, contentConflict } of keptLocals) {
-      if (item.designId) localDesignIds.add(item.designId);
-      else localSlugsWithoutId.add(item.slug);
+      if (item.designId) {
+        localDesignIds.add(item.designId);
+        if (item.contentDigest) {
+          const set = localDigestsById.get(item.designId) ?? new Set<string>();
+          set.add(item.contentDigest);
+          localDigestsById.set(item.designId, set);
+        }
+      } else if (item.contentDigest) {
+        const set = localDigestsByNoIdSlug.get(item.slug) ?? new Set<string>();
+        set.add(item.contentDigest);
+        localDigestsByNoIdSlug.set(item.slug, set);
+      }
       localSlugsAny.add(item.slug);
 
       const useRepoScope = Boolean(repoId && !project.unassigned);
@@ -629,13 +662,21 @@ export async function buildHomeProjects(
       });
     }
 
-    // Add remote-only designs discovered from the authorized bare mirror (H1: never hide a distinct-ID remote design!).
+    // Add remote designs from the authorized bare mirror; hide a remote copy ONLY when a local copy
+    // is proven identical by BOTH identity AND portable contentDigest (H7).
     if (repoId && syncAllowed && remoteIndex) {
       for (const remote of remoteIndex.designs) {
-        const coveredLocally = remote.designId
-          ? localDesignIds.has(remote.designId) || localSlugsWithoutId.has(remote.slug)
-          : localSlugsAny.has(remote.slug);
-        if (coveredLocally) continue;
+        const provenIdenticalLocally = Boolean(
+          remote.contentDigest &&
+            (remote.designId
+              ? localDigestsById.get(remote.designId)?.has(remote.contentDigest)
+              : localDigestsByNoIdSlug.get(remote.slug)?.has(remote.contentDigest)),
+        );
+        if (provenIdenticalLocally) continue;
+
+        const collidesLocally = Boolean(
+          (remote.designId && localDesignIds.has(remote.designId)) || localSlugsAny.has(remote.slug),
+        );
 
         const eff = resolveEffectiveCatalogState(repoCatalog, {
           designId: remote.designId,
@@ -666,11 +707,13 @@ export async function buildHomeProjects(
           syncScope: "github",
           repositoryId: repoId,
           remoteCommit: remote.remoteCommit,
+          remoteContentDigest: remote.contentDigest || null,
           workspaceId: null,
           storageKey: null,
           directory: project.rootPath,
           workspaceName: null,
           orphaned: false,
+          ...(collidesLocally ? { contentConflict: true } : {}),
           updatedAt: remote.updatedAt,
           coverVersion: remote.coverVersion,
           error: remote.error,
@@ -717,7 +760,16 @@ export async function buildHomeProjects(
     return latestOf(b) - latestOf(a);
   });
 
-  return out;
+  return { projects: out, hasSyncRepos };
+}
+
+/** Convenience wrapper returning only the project list (preserves existing callers/tests). */
+export async function buildHomeProjects(
+  paseo: PaseoApi,
+  config: DesignCanvasConfig,
+  options?: { paseoHome?: string; runner?: CommandRunner; now?: () => number },
+): Promise<HomeProject[]> {
+  return (await buildHomeIndex(paseo, config, options)).projects;
 }
 
 /**
@@ -787,10 +839,10 @@ export async function refreshHomeRemoteRepos(
         });
         if (res.error) {
           errors.push({ repositoryId: repoId, error: res.error });
-        } else if (res.policy !== "allowed_private" && res.policy !== "allowed_public") {
+        } else if (!res.fetched) {
           skippedRepos.push({
             repositoryId: repoId,
-            reason: res.policyReason ?? `Policy blocked (${res.policy}).`,
+            reason: res.policyReason ?? `Skipped (${res.policy}).`,
           });
         } else {
           refreshedRepos.push(repoId);
@@ -834,6 +886,7 @@ export async function getAuthorizedRemoteCover(
     paseoHome,
     runner,
     asImage: input.asImage,
+    repoNodeId: auth.policy.repoNodeId ?? null,
   });
 }
 
@@ -850,6 +903,7 @@ export async function pullAndPrepareRemoteDesign(
     slug: string;
     designId?: string | null;
     expectedCommit?: string | null;
+    expectedContentDigest?: string | null;
     workspaceId?: string | null;
   },
   options?: {
@@ -897,20 +951,30 @@ export async function pullAndPrepareRemoteDesign(
     throw new Error(`No workspace or local checkout is available for project "${auth.project.displayName}".`);
   }
 
+  // Verify the ACTUAL target workspace resolves to the exact same GitHub repository (H2).
+  const targetRepo = await detectGitHubRepo(targetWorkspace.directory, { runner });
+  if (!targetRepo || targetRepo.repositoryId !== auth.repo.repositoryId) {
+    throw new Error(
+      `Selected workspace "${targetWorkspace.name}" does not point to GitHub repository "${auth.repo.nameWithOwner}".`,
+    );
+  }
+
   const storage = await resolveStorageLocation({
     workspaceRoot: targetWorkspace.directory,
     workspaceId: targetWorkspace.id,
     config,
+    paseoHome,
   });
 
   const pulled = await pullRemoteDesignOnly({
-    repo: auth.repo,
+    repo: targetRepo,
     storageRoot: storage.storageRoot,
     workspaceId: targetWorkspace.id,
     workspaceRoot: targetWorkspace.directory,
     slug: input.slug,
     expectedDesignId: input.designId,
     expectedCommit: input.expectedCommit,
+    expectedContentDigest: input.expectedContentDigest,
     config,
     getConfig: options?.getConfig,
     meta: {
@@ -919,7 +983,7 @@ export async function pullAndPrepareRemoteDesign(
       projectId: targetWorkspace.projectId ?? auth.project.projectId,
       project: targetWorkspace.project || auth.project.displayName,
       projectRootPath: targetWorkspace.projectRootPath ?? auth.project.rootPath,
-      repositoryId: auth.repo.repositoryId,
+      repositoryId: targetRepo.repositoryId,
       workspaceName: targetWorkspace.name,
     },
     paseoHome,

@@ -136,7 +136,10 @@ export interface CanvasApi {
     expected: string,
   ): Promise<{ source: string; version: string }>;
   pickImage?(): Promise<File | null>;
-  createSession?(slug: string, options?: CreateSessionOptions): Promise<{ agentId: string; title?: string }>;
+  createSession?(
+    slug: string,
+    options?: CreateSessionOptions,
+  ): Promise<{ agentId: string; title?: string; openedInLeftPane?: boolean }>;
   listLaunchModels?(): Promise<LaunchModelsSnapshot>;
   getSyncStatus?(options?: { slug?: string; refreshVisibility?: boolean }): Promise<{
     repositoryId: string | null;
@@ -208,6 +211,8 @@ export interface CanvasOptions {
   initialLaunchModels?: LaunchModelsSnapshot;
   initialCommentDraftBySlug?: Readonly<Record<string, PersistedCommentDraft | null>>;
   onCommentDraftChange?(slug: string, draft: PersistedCommentDraft | null): void;
+  onOpenAgent?(agentId: string): void;
+  remoteOpened?: boolean;
   readOnly?: boolean;
   pollMs?: number;
 }
@@ -956,7 +961,15 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         ];
       }
       activeLeftAgentId = created.agentId;
-      toast(t("sendNewCreatedToast", { agent: createdTitle }));
+      if (created.openedInLeftPane === false && options.onOpenAgent) {
+        const targetId = created.agentId;
+        toast(t("sendNewCreatedToast", { agent: createdTitle }), {
+          label: t("viewConversation"),
+          onClick: () => options.onOpenAgent?.(targetId),
+        });
+      } else {
+        toast(t("sendNewCreatedToast", { agent: createdTitle }));
+      }
     } catch (error) {
       fail(error);
     } finally {
@@ -1001,13 +1014,30 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     }
   }
 
-  function toast(message: string): void {
+  function toast(message: string, action?: { label: string; onClick: () => void }): void {
     if (destroyed) return;
     root.querySelector(".dc-toast")?.remove();
     const node = el("div", "dc-toast", message);
+    if (action) {
+      const btn = el("button", "dc-toast-action", action.label);
+      btn.type = "button";
+      btn.style.marginLeft = "10px";
+      btn.style.padding = "2px 8px";
+      btn.style.borderRadius = "6px";
+      btn.style.border = "1px solid currentColor";
+      btn.style.background = "transparent";
+      btn.style.color = "inherit";
+      btn.style.cursor = "pointer";
+      btn.style.fontWeight = "600";
+      btn.addEventListener("click", () => {
+        node.remove();
+        action.onClick();
+      });
+      node.append(btn);
+    }
     root.append(node);
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => node.remove(), 3500);
+    toastTimer = setTimeout(() => node.remove(), action ? 6000 : 3500);
   }
 
   function fail(error: unknown): void {
@@ -3548,7 +3578,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   void refreshSyncStatus(false);
   if (api.checkLivingDesigns && !isReadOnly()) {
     void api
-      .checkLivingDesigns({ fetchOrigin: false, triggerCatchup: true })
+      .checkLivingDesigns({ fetchOrigin: false, triggerCatchup: !options.remoteOpened })
       .then(() => refreshSyncStatus(false))
       .catch(() => {});
   }

@@ -17,6 +17,7 @@ import {
   type CommentStatus,
   EMPTY_COMMENTS,
   isOpen,
+  type LivingAuthRecord,
   type LivingDesign,
   type Manifest,
   MANIFEST_FILE,
@@ -1226,10 +1227,48 @@ export function renameDesign(storageRoot: string, slug: string, title: string): 
   });
 }
 
+export function computeLivingConfigHash(living: LivingDesign): string {
+  const normalized = {
+    watchPaths: living.watchPaths
+      .map((p) => {
+        const trimmed = p.trim().replace(/^\.\//, "");
+        return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+      })
+      .sort(),
+    sourceRef: living.sourceRef?.trim() || null,
+  };
+  return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+}
+
+export async function recordLivingAuth(
+  storageRoot: string,
+  slug: string,
+  record: LivingAuthRecord | null,
+  meta?: CanvasMetaUpdate,
+): Promise<void> {
+  await updateCanvasMetadata(
+    storageRoot,
+    (current) => {
+      const nextAuth = { ...(current.livingAuth ?? {}) };
+      if (record) nextAuth[slug] = record;
+      else delete nextAuth[slug];
+      return { ...current, livingAuth: nextAuth };
+    },
+    meta,
+  );
+}
+
 export function setLivingDesign(
   storageRoot: string,
   slug: string,
   living: LivingDesign | null,
+  auth?: {
+    repositoryId?: string | null;
+    repoNodeId?: string | null;
+    source?: "local_tool" | "local_install";
+    meta?: CanvasMetaUpdate;
+    now?: number;
+  },
 ): Promise<Manifest> {
   return withDesignLock(storageRoot, slug, async () => {
     const read = await readManifest(storageRoot, slug);
@@ -1237,6 +1276,24 @@ export function setLivingDesign(
     const { living: _old, ...rest } = read.manifest;
     const next: Manifest = living ? { ...rest, living } : rest;
     await writeManifest(storageRoot, slug, next);
+    if (living) {
+      await recordLivingAuth(
+        storageRoot,
+        slug,
+        {
+          authorized: true,
+          repositoryId: auth?.repositoryId ?? null,
+          repoNodeId: auth?.repoNodeId ?? null,
+          designId: next.designId ?? null,
+          livingConfigHash: computeLivingConfigHash(living),
+          authorizedAt: auth?.now ?? Date.now(),
+          source: auth?.source ?? "local_tool",
+        },
+        auth?.meta,
+      );
+    } else {
+      await recordLivingAuth(storageRoot, slug, null, auth?.meta).catch(() => {});
+    }
     return next;
   });
 }
