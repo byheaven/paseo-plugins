@@ -62,7 +62,7 @@ import {
   lookupModelThinkingOptionIds,
   resolveEffectiveThinkingOption,
 } from "../shared/thinking-mapping";
-import { isAntigravityProvider, isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
+import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
 import { resolveHostRoute } from "./omp-auth";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
@@ -257,13 +257,9 @@ const SAME_FAMILY_REROUTE_FAMILIES = new Set<ProviderBaseFamily>([
 ]);
 
 // A newer revision can withdraw a verified reading, but cannot add one after the dispatch wait.
-function finalUsageSnapshot(
-  cache: SmartRouterUsageCache, current: UsageSnapshot, initial: UsageSnapshot,
-): UsageSnapshot {
-  if (cache.getReportsRevision() === current.revision && !current.reports.some(r => isAntigravityProvider(r.sourceId))) {
-    return current;
-  }
-  return cache.peekUsageSnapshot(initial.reports);
+function finalUsageSnapshot(cache: SmartRouterUsageCache, initial: UsageSnapshot): UsageSnapshot {
+  const latest = cache.peekUsageSnapshot(initial.reports);
+  return latest.isExpired ? { ...latest, reports: [], fetchedAtMs: 0 } : latest;
 }
 
 export async function handleAgentCreateBefore(
@@ -399,7 +395,6 @@ export async function handleAgentCreateBefore(
 
     const guardNativeFast = eligibleSubscription && verifiedInitialFamily === "codex" && checkNativeFast;
     let usageSnapshot: UsageSnapshot | null = null;
-    let initialSnapshot: UsageSnapshot | null = null;
     let hostProvidersForDirect: Awaited<
       ReturnType<SmartRouterUsageCache["getHostProviders"]>
     > | null = null;
@@ -424,7 +419,6 @@ export async function handleAgentCreateBefore(
         context.cooldownStore ? context.cooldownStore.listActive(probeNowMs) : Promise.resolve([]),
       ]);
       usageSnapshot = snap;
-      initialSnapshot = snap;
       hostProvidersForDirect = hp;
       prevFastOn = fastPrev;
       prevFastOnByProvider = fastPrevMap;
@@ -558,7 +552,7 @@ export async function handleAgentCreateBefore(
           const relevantReport = preReportBySource.get(relevantProvider);
           const relevantObservedStale = isReportObservedAtStale(relevantReport, probeNowMs, 60_000);
           if (!usageSnapshot.isFresh || relevantObservedStale) {
-            usageSnapshot = await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
+            await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
               requireFresh: true,
               forceRefresh: true,
               waitBudgetMs: CREDITS_BURN_FRESH_WAIT_BUDGET_MS,
@@ -641,10 +635,10 @@ export async function handleAgentCreateBefore(
       finalSettingsUsable &&
       finalVerifiedFamily !== null &&
       !isFamilyDisabled(finalVerifiedFamily, finalDisabledFamilies) &&
-      usageSnapshot !== null && initialSnapshot !== null
+      usageSnapshot !== null
     ) {
       // If background refresh updated the cache while we waited, switch atomically to the latest snapshot (P0 #3).
-      const finalSnapshot = finalUsageSnapshot(context.usageCache, usageSnapshot, initialSnapshot);
+      const finalSnapshot = finalUsageSnapshot(context.usageCache, usageSnapshot);
       const finalCooldowns = context.cooldownStore
         ? context.cooldownStore.peekActive(finalNowMs)
         : [];
@@ -921,7 +915,7 @@ export async function handleAgentCreateBefore(
     );
   }
 
-  const [initialRouteSnap, initialHostProviders, prevFastOn, prevFastOnByProvider] =
+  const [routeSnap, initialHostProviders, prevFastOn, prevFastOnByProvider] =
     await Promise.all([
       context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
         skipBackgroundRefresh: true,
@@ -934,7 +928,6 @@ export async function handleAgentCreateBefore(
       context.usageCache.getCodexFastPrevStateByProvider(),
       context.cooldownStore ? context.cooldownStore.listActive(nowMs) : Promise.resolve([]),
     ]);
-  let routeSnap = initialRouteSnap;
   // Read persisted protection/credits state and runtime meta AFTER usage resolves so cold starts
   // and post-refresh updates stay consistent (H10).
   const [knownProtectedProviders, knownCreditsProviders, providerMeta] = await Promise.all([
@@ -994,7 +987,7 @@ export async function handleAgentCreateBefore(
       const rep = routeSnap.reports.find((r) => r.sourceId === preBurnProvider);
       const obsStale = isReportObservedAtStale(rep, nowMs, 60_000);
       if (!routeSnap.isFresh || obsStale) {
-        routeSnap = await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
+        await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
           requireFresh: true,
           forceRefresh: true,
           waitBudgetMs: CREDITS_BURN_FRESH_WAIT_BUDGET_MS,
@@ -1019,7 +1012,7 @@ export async function handleAgentCreateBefore(
     ? context.isAgySubagentWaitGuardEnabled()
     : latestConfig.policy.antigravitySubagentWaitGuard === true;
 
-  const finalRouteSnap = finalUsageSnapshot(context.usageCache, routeSnap, initialRouteSnap);
+  const finalRouteSnap = finalUsageSnapshot(context.usageCache, routeSnap);
   const reports = finalRouteSnap.reports;
   const liveRouteHostProviders = context.usageCache.peekHostProviders();
   const hostProviders = liveRouteHostProviders.snapshotLoaded

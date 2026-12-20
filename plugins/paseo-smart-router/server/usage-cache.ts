@@ -999,7 +999,7 @@ export class SmartRouterUsageCache {
         () => this.nowMs(),
         (prev, next) => {
           this.reportsRevision += 1;
-          if (!prev || fingerprintUsageReports([prev]) !== fingerprintUsageReports([next])) {
+          if (!prev || !next || fingerprintUsageReports([prev]) !== fingerprintUsageReports([next])) {
             this.notifyListeners("usage", false);
           }
         },
@@ -1083,12 +1083,13 @@ export class SmartRouterUsageCache {
     this.antigravityTimer = null;
     if (!this.antigravity || !this.periodicTimer || this.disposed) return;
     const ids = this.deps?.getAntigravityProviders?.() ?? [];
-    if (!ids.some(isRouterAntigravity) ||
+    const targets = ids.filter(isRouterAntigravity);
+    if (!targets.length ||
         isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) return;
     this.antigravityTimer = setTimeout(() => {
       this.antigravityTimer = null;
       void this.scheduleAntigravityRefresh();
-    }, this.antigravity.nextRefreshDelay(ids));
+    }, this.antigravity.nextRefreshDelay(targets));
     this.antigravityTimer.unref?.();
   }
 
@@ -1111,15 +1112,16 @@ export class SmartRouterUsageCache {
     const started = performance.now();
     let timer: ReturnType<typeof setTimeout>;
     const discardOld = agy.onCatalogFailure(ids);
+    // Catalog discovery and CLI work share one deadline, independent of caller patience.
     const ready = Promise.all([this.getHostProviders(paseo), this.getProviderMeta()]);
     return Promise.race([
       ready,
-      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ANTIGRAVITY_BUDGET_MS); }),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ANTIGRAVITY_RUN_MS); }),
     ])
       .then(async result => {
         clearTimeout(timer);
         if (seq !== this.invalidationSeq || this.disposed) return;
-        if (!result || performance.now() - started >= ANTIGRAVITY_BUDGET_MS) {
+        if (!result || performance.now() - started >= ANTIGRAVITY_RUN_MS) {
           return discardOld();
         }
         if (this.providerMetaReadError ||
