@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
-import { lstat, readdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
+import { resolvePluginDataDir } from "./paths";
 import {
   isFamilyDisabled,
   type ProviderBaseFamily,
@@ -1175,8 +1177,122 @@ export interface AntigravityReader {
   usage(home: string, isolated: boolean, signal?: AbortSignal): Promise<NormalizedUsageWindow[]>;
 }
 
-function agyProbeOptions(home: string, isolated: boolean, timeout: number, signal?: AbortSignal) {
-  const env: Record<string, string> = { HOME: home, USERPROFILE: home };
+const NO_BROWSER_SHIM_CONTENT = "#!/bin/sh\nexit 126\n";
+const NO_BROWSER_SHIM_NAMES = ["open", "xdg-open"] as const;
+const UNSAFE_PATH_CHARS_RE = /[\0\r\n]/;
+
+function assertSafeShimPath(dirPath: string): void {
+  if (!isAbsolute(dirPath) || dirPath.includes(delimiter) || UNSAFE_PATH_CHARS_RE.test(dirPath)) {
+    throw new Error("No-browser guardrail path is invalid or contains PATH delimiter");
+  }
+}
+
+async function ensurePrivateNonSymlinkDir(dirPath: string): Promise<void> {
+  assertSafeShimPath(dirPath);
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  let st;
+  try {
+    st = await lstat(dirPath);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      await mkdir(dirPath, { recursive: true, mode: 0o700 });
+      st = await lstat(dirPath);
+    } else {
+      throw error;
+    }
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error("No-browser guardrail directory must be a real non-symlink directory");
+  }
+  if (uid !== null && st.uid !== uid) {
+    throw new Error("No-browser guardrail directory must be owned by the current user");
+  }
+  if ((st.mode & 0o777) !== 0o700) {
+    await chmod(dirPath, 0o700);
+    st = await lstat(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o777) !== 0o700) {
+      throw new Error("No-browser guardrail directory must enforce exact 0700 permissions");
+    }
+  }
+}
+
+async function verifyShimFileNoFollow(target: string, uid: number | null): Promise<boolean> {
+  const flags =
+    constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(target, flags);
+    const st = await fh.stat();
+    if (!st.isFile()) return false;
+    if (uid !== null && st.uid !== uid) return false;
+    if ((st.mode & 0o777) !== 0o700) return false;
+    if (st.size !== Buffer.byteLength(NO_BROWSER_SHIM_CONTENT, "utf8")) return false;
+    const content = await fh.readFile("utf8");
+    return content === NO_BROWSER_SHIM_CONTENT;
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+/**
+ * Prepares and verifies a private 0700 directory containing `open` and `xdg-open` no-op shims
+ * (exit 126) so background quota probes can never launch a desktop browser during locked-keychain
+ * or unauthenticated wakeups while keeping system Keychain tools (e.g. `/usr/bin/security`) intact.
+ * Fails closed (throws) on POSIX whenever the guardrail cannot be established.
+ */
+export async function ensureNoBrowserBinDir(): Promise<string | null> {
+  if (process.platform === "win32") return null;
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const pluginDataDir = resolvePluginDataDir();
+  await ensurePrivateNonSymlinkDir(pluginDataDir);
+  const shimDir = join(pluginDataDir, "no-browser-bin");
+  await ensurePrivateNonSymlinkDir(shimDir);
+
+  for (const name of NO_BROWSER_SHIM_NAMES) {
+    const target = join(shimDir, name);
+    if (await verifyShimFileNoFollow(target, uid)) {
+      continue;
+    }
+    const existing = await lstat(target).catch(() => null);
+    if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+      throw new Error(`No-browser guardrail shim path is unsafe: ${name}`);
+    }
+    const tmp = join(shimDir, `.${name}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+    let fh: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      fh = await open(tmp, "wx", 0o700);
+      await fh.writeFile(NO_BROWSER_SHIM_CONTENT, "utf8");
+      await fh.chmod(0o700);
+      await fh.close();
+      fh = null;
+      await rename(tmp, target);
+    } catch (error) {
+      if (fh) await fh.close().catch(() => {});
+      await rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+    if (!(await verifyShimFileNoFollow(target, uid))) {
+      throw new Error(`No-browser guardrail shim verification failed: ${name}`);
+    }
+  }
+  return shimDir;
+}
+
+export async function buildAgyProbeEnv(
+  home: string,
+  isolated: boolean,
+): Promise<Record<string, string>> {
+  const env: Record<string, string> = {
+    HOME: home,
+    USERPROFILE: home,
+    BROWSER: "",
+    NO_BROWSER: "1",
+  };
   const inherited = buildToolEnv();
   const keys = ["PATH", "USER", "USERNAME", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "PATHEXT"];
   if (isolated) {
@@ -1188,24 +1304,46 @@ function agyProbeOptions(home: string, isolated: boolean, timeout: number, signa
   for (const key of keys) {
     if (inherited[key]) env[key] = inherited[key];
   }
+  const noBrowserBinDir = await ensureNoBrowserBinDir();
+  if (process.platform !== "win32") {
+    if (!noBrowserBinDir) {
+      throw new Error("No-browser guardrail directory unavailable");
+    }
+    env.PATH = env.PATH ? `${noBrowserBinDir}${delimiter}${env.PATH}` : noBrowserBinDir;
+  }
+  return env;
+}
+
+async function agyProbeOptions(home: string, isolated: boolean, timeout: number, signal?: AbortSignal) {
+  const env = await buildAgyProbeEnv(home, isolated);
   return { cwd: home, env, signal, timeout, maxBuffer: MAX_PROBE_STDOUT_BYTES };
 }
 
 const loginKey = randomBytes(32);
 
-export const antigravityReader: AntigravityReader = {
-  async identity(home, isolated, signal) {
-    const result = await execCommand("agy", ["login", "--status"], agyProbeOptions(home, isolated, 5_000, signal));
-    const login = /Signed in as\s+([^\s(]+@[^\s(]+)/i.exec(result.stdout)?.[1];
-    return login ? createHmac("sha256", loginKey).update(login.toLowerCase()).digest("hex") : null;
-  },
-  async usage(home, isolated, signal) {
-    const result = await execCommand(
-      "agy", ["--settings", AGY_SESSION_SETTINGS, "usage", "--json"], agyProbeOptions(home, isolated, 10_000, signal),
-    );
-    return parseAntigravityUsagePayload(JSON.parse(result.stdout)).windows;
-  },
-};
+export function createAntigravityReader(agyCommand = "agy"): AntigravityReader {
+  return {
+    async identity(home, isolated, signal) {
+      const result = await execCommand(
+        agyCommand,
+        ["login", "--status"],
+        await agyProbeOptions(home, isolated, 5_000, signal),
+      );
+      const login = /Signed in as\s+([^\s(]+@[^\s(]+)/i.exec(result.stdout)?.[1];
+      return login ? createHmac("sha256", loginKey).update(login.toLowerCase()).digest("hex") : null;
+    },
+    async usage(home, isolated, signal) {
+      const result = await execCommand(
+        agyCommand,
+        ["--settings", AGY_SESSION_SETTINGS, "usage", "--json"],
+        await agyProbeOptions(home, isolated, 10_000, signal),
+      );
+      return parseAntigravityUsagePayload(JSON.parse(result.stdout)).windows;
+    },
+  };
+}
+
+export const antigravityReader: AntigravityReader = createAntigravityReader();
 
 // Login verification is separate from the quota read triggered by a successful login.
 export async function probeIsolatedAntigravityProfile(

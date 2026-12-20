@@ -38,6 +38,7 @@ import {
 import { isAntigravityFamily, type ProviderBaseFamily } from "./shared/provider-family";
 import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/account-login";
 import { AgyScheduleHookManager } from "./server/agy-schedule-hook";
+import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-source";
 import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
@@ -554,6 +555,16 @@ export function createSmartRouterServer(
     }),
   );
   server.registerUsageSource(createDeepSeekUsageSource());
+  server.registerUsageSource(
+    createAntigravitySidebarUsageSource({
+      usageCache,
+      getDisabledFamilies: getAuthoritativeDisabledFamilies,
+      getPaseo: () => lastPaseo,
+      ensureSettingsReady,
+      isSettingsUsable,
+      hasActiveAntigravityDemand: () => activeCandidates().includes("antigravity"),
+    }),
+  );
 
   server.handle(routerPreviewRpc, async (input, { paseo }) => {
     bindPaseo(paseo);

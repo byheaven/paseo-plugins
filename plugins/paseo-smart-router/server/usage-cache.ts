@@ -35,6 +35,7 @@ import {
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "../shared/usage-types";
+import { ANTIGRAVITY_SIDEBAR_USAGE_SOURCE_ID } from "./antigravity-usage-source";
 import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
 import { RESERVED_PROVIDER_IDS } from "./isolated-home-guard";
 import {
@@ -194,6 +195,7 @@ function normalizeStatus(status: string | undefined): NormalizedUsageReport["sta
 const SMART_ROUTER_OWNED_USAGE_SOURCE_IDS = new Set<string>([
   SMART_ROUTER_PROVIDER_ID,
   DEEPSEEK_USAGE_SOURCE_ID,
+  ANTIGRAVITY_SIDEBAR_USAGE_SOURCE_ID,
 ]);
 
 function filterOutSelf<T extends NormalizedUsageReport>(reports: T[]): T[] {
@@ -1246,16 +1248,20 @@ export class SmartRouterUsageCache {
   }
 
   isHostProvidersStale(maxAgeMs = HOST_PROVIDERS_TTL_MS): boolean {
-    return (
-      !this.hostProvidersCache ||
-      this.hostProvidersFetchedAtMs <= 0 ||
-      this.nowMs() - this.hostProvidersFetchedAtMs > maxAgeMs
-    );
+    if (!this.hostProvidersCache || this.hostProvidersFetchedAtMs <= 0) return true;
+    const degraded =
+      this.hostProvidersCache.catalogSource !== "snapshot" ||
+      this.hostProvidersCache.availableProviders.size === 0 ||
+      this.hostProvidersCache.catalog.some(
+        (c) => c.available && !c.disabled && c.models.length === 0,
+      );
+    const effectiveTtl = degraded ? Math.min(5_000, maxAgeMs) : maxAgeMs;
+    return this.nowMs() - this.hostProvidersFetchedAtMs > effectiveTtl;
   }
 
-  scheduleBackgroundHostProvidersRefresh(): void {
-    if (this.disposed || this.inFlightHostProviders || !this.paseoRef) return;
-    void this.getHostProviders(this.paseoRef).catch(() => {});
+  scheduleBackgroundHostProvidersRefresh(paseo: Paseo | null = this.paseoRef): void {
+    if (this.disposed || this.inFlightHostProviders || !paseo) return;
+    void this.getHostProviders(paseo).catch(() => {});
   }
 
   peekCodexFastPrevState(): boolean | undefined {
