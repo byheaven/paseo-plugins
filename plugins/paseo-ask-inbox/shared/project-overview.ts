@@ -229,12 +229,17 @@ function isFenceClose(line: string, open: FenceState): boolean {
 }
 
 function matchAtxHeading(line: string): { level: number; text: string } | null {
-  const m = line.match(/^[ ]{0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*$/);
+  const m = line.match(/^[ ]{0,3}(#{1,6})(?:([ \t]+)(.*))?$/);
   if (!m) return null;
   const level = m[1]!.length;
-  const rawAfter = line.slice(line.indexOf(m[1]!) + level);
-  if (rawAfter.length > 0 && rawAfter[0] !== " " && rawAfter[0] !== "\t") return null;
-  return { level, text: (m[2] ?? "").trim() };
+  let content = (m[3] ?? "").replace(/[ \t]+$/, "");
+  // CommonMark §4.2: optional closing # sequence must be preceded by space/tab (or be the entire content).
+  if (/^#+$/.test(content)) {
+    content = "";
+  } else {
+    content = content.replace(/[ \t]+#+$/, "").replace(/[ \t]+$/, "");
+  }
+  return { level, text: content.trim() };
 }
 
 function matchSetextUnderline(line: string): 1 | 2 | null {
@@ -308,30 +313,32 @@ export type MarkdownSectionLookup =
       readonly reason: string;
     };
 
-export function findMarkdownSection(source: string, sectionHeading: string): MarkdownSectionLookup {
-  const target = normalizeHeadingSpec(sectionHeading);
-  if (!target) {
-    return { status: "invalid-heading", reason: `无效的标题配置：${sectionHeading}` };
-  }
+interface ScannedHeading {
+  readonly lineIndex: number;
+  readonly endLineIndex: number;
+  readonly level: number;
+  readonly start: number;
+  readonly rawEnd: number;
+  readonly text: string;
+  readonly cleanLine: string;
+  readonly rawLine: string;
+  readonly kind: "atx" | "setext";
+}
 
-  const lines = scanLines(source);
-  const fmEnd = findFrontmatterEndLine(lines);
+/** Shared CommonMark heading scanner (ATX, Setext, fences, and leading BOM) for both Vision and Overview. */
+function scanMarkdownHeadings(lines: readonly LineSpan[], minLineIndex: number): ScannedHeading[] {
+  const headings: ScannedHeading[] = [];
   let fence: FenceState | null = null;
-  const matches: Array<{
-    lineIndex: number;
-    level: number;
-    sectionStart: number;
-    bodyStart: number;
-    headingLine: string;
-  }> = [];
-  const allHeadings: Array<{ lineIndex: number; level: number; start: number }> = [];
+  let blockMinLine = minLineIndex;
 
-  const minLine = Math.max(0, fmEnd + 1);
-  for (let i = minLine; i < lines.length; i += 1) {
+  for (let i = minLineIndex; i < lines.length; i += 1) {
     const line = lines[i]!;
     const cleanText = stripLineZeroBom(line.text, i);
     if (fence) {
-      if (isFenceClose(cleanText, fence)) fence = null;
+      if (isFenceClose(cleanText, fence)) {
+        fence = null;
+        blockMinLine = i + 1;
+      }
       continue;
     }
     const opened = matchFenceOpen(cleanText);
@@ -341,29 +348,62 @@ export function findMarkdownSection(source: string, sectionHeading: string): Mar
     }
     const atx = matchAtxHeading(cleanText);
     if (atx) {
-      allHeadings.push({ lineIndex: i, level: atx.level, start: line.start });
-      if (
-        atx.level === target.level &&
-        atx.text.replace(/\s+/g, " ").trim() === target.text
-      ) {
-        matches.push({
-          lineIndex: i,
-          level: atx.level,
-          sectionStart: line.start,
-          bodyStart: line.rawEnd,
-          headingLine: line.text,
-        });
-      }
+      headings.push({
+        lineIndex: i,
+        endLineIndex: i,
+        level: atx.level,
+        start: line.start,
+        rawEnd: line.rawEnd,
+        text: atx.text,
+        cleanLine: cleanText,
+        rawLine: line.text,
+        kind: "atx",
+      });
+      blockMinLine = i + 1;
       continue;
     }
     const setext = matchSetextUnderline(cleanText);
-    if (setext && i > minLine) {
-      const paraStart = findSetextParagraphStart(lines, i, minLine);
-      if (paraStart >= minLine) {
-        allHeadings.push({ lineIndex: paraStart, level: setext, start: lines[paraStart]!.start });
+    if (setext && i > blockMinLine) {
+      const paraStart = findSetextParagraphStart(lines, i, blockMinLine);
+      if (paraStart >= blockMinLine) {
+        const paraText = lines
+          .slice(paraStart, i)
+          .map((l, offset) => stripLineZeroBom(l.text, paraStart + offset).trim())
+          .join(" ")
+          .trim();
+        headings.push({
+          lineIndex: paraStart,
+          endLineIndex: i,
+          level: setext,
+          start: lines[paraStart]!.start,
+          rawEnd: line.rawEnd,
+          text: paraText,
+          cleanLine: stripLineZeroBom(lines[paraStart]!.text, paraStart),
+          rawLine: lines[paraStart]!.text,
+          kind: "setext",
+        });
+        blockMinLine = i + 1;
       }
     }
   }
+  return headings;
+}
+
+export function findMarkdownSection(source: string, sectionHeading: string): MarkdownSectionLookup {
+  const target = normalizeHeadingSpec(sectionHeading);
+  if (!target) {
+    return { status: "invalid-heading", reason: `无效的标题配置：${sectionHeading}` };
+  }
+
+  const lines = scanLines(source);
+  const fmEnd = findFrontmatterEndLine(lines);
+  const allHeadings = scanMarkdownHeadings(lines, Math.max(0, fmEnd + 1));
+  const matches = allHeadings.filter(
+    (h) =>
+      h.kind === "atx" &&
+      h.level === target.level &&
+      h.text.replace(/\s+/g, " ").trim() === target.text,
+  );
 
   if (matches.length === 0) {
     return { status: "missing", reason: `文档中未找到目标章节「${sectionHeading}」` };
@@ -374,18 +414,18 @@ export function findMarkdownSection(source: string, sectionHeading: string): Mar
 
   const hit = matches[0]!;
   const nextBoundary = allHeadings.find(
-    (h) => h.lineIndex > hit.lineIndex && h.level <= hit.level,
+    (h) => h.lineIndex > hit.endLineIndex && h.level <= hit.level,
   );
   const sectionEnd = nextBoundary ? nextBoundary.start : source.length;
   return {
     status: "found",
-    headingLine: hit.headingLine,
+    headingLine: hit.rawLine,
     headingLevel: hit.level,
-    sectionStart: hit.sectionStart,
-    bodyStart: hit.bodyStart,
+    sectionStart: hit.start,
+    bodyStart: hit.rawEnd,
     sectionEnd,
-    body: source.slice(hit.bodyStart, sectionEnd),
-    sectionText: source.slice(hit.sectionStart, sectionEnd),
+    body: source.slice(hit.rawEnd, sectionEnd),
+    sectionText: source.slice(hit.start, sectionEnd),
   };
 }
 
@@ -742,25 +782,8 @@ function parseItemMeta(rawJson: string | undefined): {
 export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
   const lines = scanLines(source);
   const fmEnd = findFrontmatterEndLine(lines);
-  let fence: FenceState | null = null;
-
-  const h2Bounds: Array<{ lineIndex: number; text: string; start: number }> = [];
-  for (let i = Math.max(0, fmEnd + 1); i < lines.length; i += 1) {
-    const line = lines[i]!;
-    if (fence) {
-      if (isFenceClose(line.text, fence)) fence = null;
-      continue;
-    }
-    const opened = matchFenceOpen(line.text);
-    if (opened) {
-      fence = opened;
-      continue;
-    }
-    const atx = matchAtxHeading(line.text);
-    if (atx && atx.level <= 2) {
-      h2Bounds.push({ lineIndex: i, text: line.text, start: line.start });
-    }
-  }
+  const allHeadings = scanMarkdownHeadings(lines, Math.max(0, fmEnd + 1));
+  const h2Bounds = allHeadings.filter((h) => h.level <= 2);
 
   const projects: ParsedOverviewProject[] = [];
   const seenKeys = new Set<string>();
@@ -768,7 +791,8 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
 
   for (let b = 0; b < h2Bounds.length; b += 1) {
     const bound = h2Bounds[b]!;
-    const pm = bound.text.match(PROJECT_HEADING_RE);
+    if (bound.kind !== "atx" || bound.level !== 2) continue;
+    const pm = bound.cleanLine.match(PROJECT_HEADING_RE);
     if (!pm) continue;
     const label = pm[1]!.trim();
     const key = pm[2]!.trim();
@@ -787,38 +811,36 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
     let autonomyNote: string | undefined;
     let brakeResetAt: string | undefined;
 
+    const h3Bounds = allHeadings.filter(
+      (h) => h.lineIndex > bound.endLineIndex && h.lineIndex < endLineIndex && h.level <= 3,
+    );
     const goalStarts: Array<{ lineIndex: number; id: string; title: string; start: number }> = [];
-    const h3Bounds: Array<{ lineIndex: number; start: number }> = [];
-    let innerFence: FenceState | null = null;
-    for (let i = bound.lineIndex + 1; i < endLineIndex; i += 1) {
-      const line = lines[i]!;
-      if (innerFence) {
-        if (isFenceClose(line.text, innerFence)) innerFence = null;
-        continue;
-      }
-      const opened = matchFenceOpen(line.text);
-      if (opened) {
-        innerFence = opened;
-        continue;
-      }
-      const atx = matchAtxHeading(line.text);
-      if (atx && atx.level <= 3) {
-        h3Bounds.push({ lineIndex: i, start: line.start });
-      }
-      const gm = line.text.match(GOAL_HEADING_RE);
+    for (const h of h3Bounds) {
+      if (h.kind !== "atx" || h.level !== 3) continue;
+      const gm = h.cleanLine.match(GOAL_HEADING_RE);
       if (gm) {
         goalStarts.push({
-          lineIndex: i,
+          lineIndex: h.lineIndex,
           id: gm[1]!.trim(),
           title: gm[2]!.trim(),
-          start: line.start,
+          start: h.start,
         });
       }
     }
 
     const headerEndLine = h3Bounds.length > 0 ? h3Bounds[0]!.lineIndex : endLineIndex;
-    for (let i = bound.lineIndex + 1; i < headerEndLine; i += 1) {
-      const text = lines[i]!.text;
+    let headerFence: FenceState | null = null;
+    for (let i = bound.endLineIndex + 1; i < headerEndLine; i += 1) {
+      const text = stripLineZeroBom(lines[i]!.text, i);
+      if (headerFence) {
+        if (isFenceClose(text, headerFence)) headerFence = null;
+        continue;
+      }
+      const opened = matchFenceOpen(text);
+      if (opened) {
+        headerFence = opened;
+        continue;
+      }
       const vm = text.match(VISION_SUMMARY_LINE_RE);
       if (vm) {
         visionSummary = vm[1]!.trim();
@@ -1040,7 +1062,7 @@ export function addGoalInOverviewMarkdown(
     return { ok: false, error: `目标 ID 已存在（${params.goalId}）` };
   }
 
-  const before = source.slice(0, project.endOffset).replace(/(?:\r?\n)+$/, "");
+  const before = source.slice(0, project.endOffset).replace(/(?:\r\n|\n|\r)+$/, "");
   const after = source.slice(project.endOffset);
   const separator = after.length > 0 ? `${eol}${eol}` : eol;
   return {
@@ -1135,17 +1157,23 @@ export function deleteGoalInOverviewMarkdown(
   const goalRes = findUniqueGoal(projRes.project, params.goalId);
   if (!goalRes.ok) return goalRes;
 
-  const before = source.slice(0, goalRes.goal.startOffset).replace(/(?:\r?\n)+$/, "");
-  const after = source.slice(goalRes.goal.endOffset).replace(/^(?:\r?\n)+/, "");
-  const joined = after.length > 0 ? `${before}${eol}${eol}${after}` : `${before}${eol}`;
-  return { ok: true, content: joined };
+  const rawBefore = source.slice(0, goalRes.goal.startOffset);
+  const rawAfter = source.slice(goalRes.goal.endOffset);
+  const before = rawBefore.replace(/(?:\r\n|\n|\r)+$/, "");
+  // Keep rawAfter byte-for-byte intact; only normalize the boundary separator before it.
+  if (rawAfter.length === 0) {
+    return { ok: true, content: `${before}${eol}` };
+  }
+  const leadBreaks = rawAfter.match(/^(?:\r\n|\n|\r)+/);
+  const separator = leadBreaks ? "" : `${eol}${eol}`;
+  const keepBeforeBreak = leadBreaks ? eol : "";
+  return { ok: true, content: `${before}${keepBeforeBreak}${separator}${rawAfter}` };
 }
 
 export function reorderGoalsInOverviewMarkdown(
   source: string,
   params: { readonly projectKey: string; readonly orderedGoalIds: readonly string[] },
 ): { ok: true; content: string } | { ok: false; error: string } {
-  const eol = detectEol(source);
   const doc = parseOverviewMarkdown(source);
   const projRes = findUniqueProject(doc, params.projectKey);
   if (!projRes.ok) return projRes;
@@ -1161,17 +1189,32 @@ export function reorderGoalsInOverviewMarkdown(
     return { ok: false, error: "排序列表与当前目标集合不匹配" };
   }
 
-  const firstStart = goals[0]!.startOffset;
-  const lastEnd = goals[goals.length - 1]!.endOffset;
-  const rebuiltBlocks = params.orderedGoalIds.map((id) => {
-    const g = byId.get(id)!;
-    return source.slice(g.startOffset, g.endOffset).replace(/(?:\r?\n)+$/, "");
+  // Permute goal bodies strictly inside their existing slots so non-goal blocks between goals stay byte-identical.
+  const slots = goals.map((g) => {
+    const raw = source.slice(g.startOffset, g.endOffset);
+    const body = raw.replace(/(?:\r\n|\n|\r)+$/, "");
+    return {
+      startOffset: g.startOffset,
+      endOffset: g.endOffset,
+      body,
+      sep: raw.slice(body.length),
+    };
   });
-  const after = source.slice(lastEnd);
-  const tailSep = after.length > 0 ? `${eol}${eol}` : eol;
+  const bodyById = new Map(goals.map((g, idx) => [g.id, slots[idx]!.body]));
+
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (let i = 0; i < slots.length; i += 1) {
+    const slot = slots[i]!;
+    chunks.push(source.slice(cursor, slot.startOffset));
+    chunks.push(bodyById.get(params.orderedGoalIds[i]!)!);
+    chunks.push(slot.sep);
+    cursor = slot.endOffset;
+  }
+  chunks.push(source.slice(cursor));
   return {
     ok: true,
-    content: `${source.slice(0, firstStart)}${rebuiltBlocks.join(`${eol}${eol}`)}${tailSep}${after}`,
+    content: chunks.join(""),
   };
 }
 
@@ -1300,16 +1343,17 @@ export function upsertExecutionItemInOverviewMarkdown(
 
   if (existing) {
     const rawLine = source.slice(existing.lineStart, existing.lineRawEnd);
-    const hasEol = rawLine.endsWith(eol);
+    const lineEolMatch = rawLine.match(/(\r\n|\n|\r)$/);
+    const lineEol = lineEolMatch ? lineEolMatch[1]! : "";
     return {
       ok: true,
       effectiveItemId: effectiveId,
-      content: `${source.slice(0, existing.lineStart)}${formatted}${hasEol ? eol : ""}${source.slice(existing.lineRawEnd)}`,
+      content: `${source.slice(0, existing.lineStart)}${formatted}${lineEol}${source.slice(existing.lineRawEnd)}`,
     };
   }
 
   const rawBlock = source.slice(goal.startOffset, goal.endOffset);
-  const trimmedBlock = rawBlock.replace(/(?:\r?\n)+$/, "");
+  const trimmedBlock = rawBlock.replace(/(?:\r\n|\n|\r)+$/, "");
   const trailing = rawBlock.slice(trimmedBlock.length);
   const afterSep = trailing.length > 0 ? trailing : eol;
   return {
@@ -1336,24 +1380,24 @@ export function resetProjectBrakeInOverviewMarkdown(
   const out: string[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
-    const text = lines[i]!.text;
-    const m = text.match(AUTONOMY_LINE_RE);
+    const line = lines[i]!;
+    const m = line.text.match(AUTONOMY_LINE_RE);
     if (m) {
       const notePart = m[2]?.trim() ? ` · ${m[2].trim()}` : "";
-      out.push(`- **自主状态**: active${notePart} <!-- autonomy:status brakeResetAt:${params.resetAt} -->`);
+      out.push(`- **自主状态**: active${notePart} <!-- autonomy:status brakeResetAt:${params.resetAt} -->${line.eol}`);
       replaced = true;
       continue;
     }
-    out.push(text);
+    out.push(`${line.text}${line.eol}`);
   }
   if (!replaced) {
-    out.splice(1, 0, `- **自主状态**: active <!-- autonomy:status brakeResetAt:${params.resetAt} -->`);
+    const insertEol = lines[0]?.eol || eol;
+    out.splice(1, 0, `- **自主状态**: active <!-- autonomy:status brakeResetAt:${params.resetAt} -->${insertEol}`);
   }
 
-  const trailingEol = rawHeader.endsWith(eol) ? eol : "";
   return {
     ok: true,
-    content: `${source.slice(0, proj.startOffset)}${out.join(eol)}${trailingEol}${source.slice(headerEnd)}`,
+    content: `${source.slice(0, proj.startOffset)}${out.join("")}${source.slice(headerEnd)}`,
   };
 }
 

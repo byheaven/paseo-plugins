@@ -9,7 +9,7 @@ import {
   type VisionPrStatus,
 } from "../shared/project-overview";
 import type { AskInboxConfig, ProjectOverviewProjectConfig } from "../shared/settings";
-import { deliverPromptToOwningBot } from "./bot-handoff";
+import { deliverPromptToOwningBot, isBotHandoffPreSendError } from "./bot-handoff";
 import type { DispatchLedger, DispatchRecord } from "./dispatch-ledger";
 import {
   MAX_MARKDOWN_BYTES,
@@ -632,8 +632,7 @@ export async function saveProjectVision(params: {
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const isDefinitePreSend =
-      /未找到归属 Bot|匹配不唯一|离线|不可达|未完整扫描|未找到主 Bot|已取消交办/.test(message);
+    const isDefinitePreSend = isBotHandoffPreSendError(err);
     const updated = await params.ledger.updateDispatch(begin.record.dispatchId, {
       state: isDefinitePreSend ? "failed" : "delivery-unknown",
       error: message,

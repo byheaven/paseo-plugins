@@ -18,14 +18,14 @@ import {
   type VisionPrStatus,
 } from "../shared/project-overview";
 import type { AskInboxConfig, ProjectOverviewProjectConfig } from "../shared/settings";
-import { deliverPromptToOwningBot } from "./bot-handoff";
+import { deliverPromptToOwningBot, isBotHandoffPreSendError } from "./bot-handoff";
 import {
   addQuickCapture,
   readRecentCaptures,
   recoverPendingCaptures,
   undoQuickCapture,
 } from "./capture-store";
-import { DispatchLedger, type DispatchRecord } from "./dispatch-ledger";
+import { DispatchLedger, isNewerDispatchRecord, type DispatchRecord } from "./dispatch-ledger";
 import { GithubProjectionStore, type GhRunner } from "./github-projection";
 import { SerializedMarkdownWriter, sha256Text } from "./markdown-writer";
 import { collectSessionProjection } from "./overview-session-projection";
@@ -187,7 +187,7 @@ export class ProjectOverviewService {
 
   async getSnapshot(
     paseo: Paseo,
-    options: { readonly force?: boolean } = {},
+    options: { readonly force?: boolean; readonly recover?: boolean } = {},
   ): Promise<HostProjectOverviewSnapshot> {
     this.lastPaseo = paseo;
     const config = this.getConfig();
@@ -214,7 +214,8 @@ export class ProjectOverviewService {
       return empty;
     }
 
-    if (ov.writeMode === "primary") {
+    // Only recover pending captures when an authorized client explicitly requests it after verifying single-primary ownership.
+    if (ov.writeMode === "primary" && options.recover === true) {
       void recoverPendingCaptures({
         config,
         getLatestConfig: this.getConfig,
@@ -241,7 +242,12 @@ export class ProjectOverviewService {
 
     const [recentCaptures, dispatchRecords, sessions] = await Promise.all([
       readRecentCaptures({ config, writer: this.writer, limit: 15 }),
-      this.ledger.list(),
+      this.ledger.list().catch((err) => {
+        if (!overviewError) {
+          overviewError = err instanceof Error ? err.message : String(err);
+        }
+        return [] as readonly DispatchRecord[];
+      }),
       collectSessionProjection(paseo).catch(() => ({
         byBacklogId: new Map(),
         byDispatchId: new Map(),
@@ -252,7 +258,7 @@ export class ProjectOverviewService {
     const latestDispatchByKey = new Map<string, DispatchRecord>();
     for (const rec of dispatchRecords) {
       const prev = latestDispatchByKey.get(rec.itemKey);
-      if (!prev || rec.generation > prev.generation || rec.updatedAt > prev.updatedAt) {
+      if (!prev || isNewerDispatchRecord(rec, prev)) {
         latestDispatchByKey.set(rec.itemKey, rec);
       }
     }
@@ -442,11 +448,18 @@ export class ProjectOverviewService {
       allowCreate: input.action === "add",
       guardBeforeCommit: () => this.guardPrimaryCommit(),
       transform: (current) => {
-        // M2: Verify human-owned goal revision when provided, while tolerating independent Agent metric/item refreshes!
-        if (input.expectedRevision) {
+        const expectedRev = input.expectedRevision?.trim();
+        if (input.action !== "add" && !expectedRev) {
+          return {
+            ok: false,
+            error: "缺少目标版本号（expectedRevision），请刷新核对后再保存",
+          };
+        }
+        // M2: Verify human-owned goal revision while tolerating independent Agent metric/item refreshes.
+        if (expectedRev) {
           const fullRev = sha256Text(current);
           const humanRev = computeHumanGoalsRevision(parseOverviewMarkdown(current));
-          if (input.expectedRevision !== fullRev && input.expectedRevision !== humanRev) {
+          if (expectedRev !== fullRev && expectedRev !== humanRev) {
             return {
               ok: false,
               error: "目标已被其他设备修改，请先刷新核对后再保存",
@@ -504,6 +517,7 @@ export class ProjectOverviewService {
    */
   private async resolveAuthoritativeItemForDispatch(params: {
     readonly projectKey: string;
+    readonly goalId?: string;
     readonly itemKey: string;
     readonly overviewPath: string;
     readonly projectConfig: ProjectOverviewProjectConfig;
@@ -529,32 +543,53 @@ export class ProjectOverviewService {
       const doc = parseOverviewMarkdown(checked.content);
       const proj = doc.projects.find((p) => p.key === params.projectKey);
       if (!proj) return { ok: false, error: `未找到目标项目（${params.projectKey}）` };
+      const matches: Array<{
+        goalId: string;
+        item: (typeof proj.goals)[number]["items"][number];
+      }> = [];
       for (const goal of proj.goals) {
         for (const it of goal.items) {
           if (canonicalMarkdownItemKey(proj.key, it.id) === params.itemKey) {
-            if (it.status === "done" || it.status === "dropped") {
-              return { ok: false, error: "已结案或已放弃的条目不允许再次交办" };
-            }
-            if (it.autonomy === "blocked") {
-              return { ok: false, error: "该条目已标记为 blocked，禁止自动或快捷交办" };
-            }
-            return {
-              ok: true,
-              item: {
-                itemKey: params.itemKey,
-                projectKey: proj.key,
-                goalId: goal.id,
-                title: it.title,
-                rationale: it.rationale,
-                url: it.url,
-                status: it.status,
-                autonomy: it.autonomy,
-              },
-            };
+            matches.push({ goalId: goal.id, item: it });
           }
         }
       }
-      return { ok: false, error: `总览文件中未找到可派发条目（${params.itemKey}）` };
+      if (matches.length === 0) {
+        return { ok: false, error: `总览文件中未找到可派发条目（${params.itemKey}）` };
+      }
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          error: `项目「${proj.key}」内存在重复的执行项 ID（${params.itemKey}），已停止交办以避免误派`,
+        };
+      }
+      const matched = matches[0]!;
+      if (params.goalId && matched.goalId !== params.goalId) {
+        return {
+          ok: false,
+          error: `条目所属目标不匹配（期望 ${params.goalId}，实际 ${matched.goalId}），请刷新后重试`,
+        };
+      }
+      const it = matched.item;
+      if (it.status === "done" || it.status === "dropped") {
+        return { ok: false, error: "已结案或已放弃的条目不允许再次交办" };
+      }
+      if (it.autonomy === "blocked") {
+        return { ok: false, error: "该条目已标记为 blocked，禁止自动或快捷交办" };
+      }
+      return {
+        ok: true,
+        item: {
+          itemKey: params.itemKey,
+          projectKey: proj.key,
+          goalId: matched.goalId,
+          title: it.title,
+          rationale: it.rationale,
+          url: it.url,
+          status: it.status,
+          autonomy: it.autonomy,
+        },
+      };
     }
 
     if (params.itemKey.startsWith("gh:")) {
@@ -619,6 +654,7 @@ export class ProjectOverviewService {
 
     const authItem = await this.resolveAuthoritativeItemForDispatch({
       projectKey: proj.key,
+      goalId: input.goalId,
       itemKey: input.itemKey,
       overviewPath: check.overviewPath,
       projectConfig: proj,
@@ -699,8 +735,7 @@ export class ProjectOverviewService {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const definite =
-        /未找到归属 Bot|匹配不唯一|离线|不可达|未完整扫描|未找到主 Bot|已中止交办/.test(message);
+      const definite = isBotHandoffPreSendError(err);
       await this.ledger.updateDispatch(begin.record.dispatchId, {
         state: definite ? "failed" : "delivery-unknown",
         error: message,
@@ -870,6 +905,7 @@ export class ProjectOverviewService {
       config: this.getConfig(),
       getLatestConfig: this.getConfig,
       captureId,
+      ledger: this.ledger,
       writer: this.writer,
     });
     if (res.ok) {

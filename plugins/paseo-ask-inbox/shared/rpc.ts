@@ -241,6 +241,7 @@ export const overviewSnapshotRpc = defineRpc({
   name: "ask-inbox.overview.snapshot",
   input: z.object({
     refresh: z.boolean().optional(),
+    recover: z.boolean().optional(),
   }),
   output: hostProjectOverviewSnapshotSchema,
 });
@@ -267,19 +268,19 @@ export const overviewMutateGoalRpc = defineRpc({
       goalId: z.string().min(1).max(64),
       title: z.string().trim().min(1).max(200),
       note: z.string().max(400).nullable().optional(),
-      expectedRevision: z.string().max(128).optional(),
+      expectedRevision: z.string().min(1).max(128),
     }),
     z.object({
       action: z.literal("delete"),
       projectKey: z.string().min(1).max(64),
       goalId: z.string().min(1).max(64),
-      expectedRevision: z.string().max(128).optional(),
+      expectedRevision: z.string().min(1).max(128),
     }),
     z.object({
       action: z.literal("reorder"),
       projectKey: z.string().min(1).max(64),
       orderedGoalIds: z.array(z.string().min(1).max(64)).min(1).max(50),
-      expectedRevision: z.string().max(128).optional(),
+      expectedRevision: z.string().min(1).max(128),
     }),
   ]),
   output: z.object({

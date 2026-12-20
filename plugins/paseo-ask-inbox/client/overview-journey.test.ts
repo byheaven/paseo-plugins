@@ -1,0 +1,288 @@
+import { beforeEach, expect, mock, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { HostProjectOverviewSnapshot } from "../shared/project-overview";
+import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
+import { ProjectOverviewService } from "../server/project-overview-service";
+import {
+  receiveHostOverviewSnapshot,
+  resetOverviewStoreForTests,
+} from "./overview-store";
+
+const Container = ({ children }: { children?: ReactNode }) => children ?? null;
+mock.module("react-native", () => ({
+  Platform: { OS: "web" },
+  View: Container,
+  Text: ({ children }: { children?: ReactNode }) => createElement("span", {}, children),
+  Pressable: ({
+    children,
+    testID,
+  }: {
+    children?: ReactNode;
+    testID?: string;
+    onPress?: () => void;
+  }) => createElement("button", { "data-testid": testID }, children),
+}));
+mock.module("@getpaseo/plugin/client/ui", () => ({
+  Icon: () => null,
+  Loading: () => createElement("span", {}, "loading"),
+  Markdown: ({ content, children }: { content?: string; children?: ReactNode }) =>
+    createElement("div", {}, content ?? children ?? null),
+  ScrollView: Container,
+  TextInput: () => null,
+  useToast: () => ({ show: () => {} }),
+}));
+mock.module("@getpaseo/plugin/client", () => ({
+  useRpc: () => async () => null,
+}));
+
+const {
+  buildVisionSaveRequest,
+  reconcileVisionDraftAfterSave,
+  reconcileVisionLoadWithDraft,
+  VisionEditorView,
+} = await import("./vision-editor-view");
+const { ProjectsOverviewView } = await import("./projects-overview-view");
+const {
+  connectInboxHostRpc,
+  recoverOverviewCapturesOnPrimary,
+  resetRpcBridgeForTests,
+} = await import("./rpc-bridge");
+
+const TEST_THEME = {
+  colors: {
+    surface0: "#111",
+    surface1: "#181818",
+    surface2: "#222",
+    border: "#333",
+    foreground: "#eee",
+    foregroundMuted: "#999",
+    accent: "#4f86f7",
+    accentForeground: "#fff",
+    statusSuccess: "#22c55e",
+    statusWarning: "#f59e0b",
+    statusDanger: "#ef4444",
+  },
+} as never;
+
+beforeEach(() => {
+  resetOverviewStoreForTests();
+  resetRpcBridgeForTests();
+});
+
+test("Vision draft reconciliation binds base revisions and prevents silent overwrite after remote edit", () => {
+  const draftA = {
+    content: "# Vision A\n\nMy local edit",
+    baseContent: "# Vision A\n\nOriginal",
+    baseFullRevision: "rev-1",
+    baseSectionRevision: "sec-1",
+    version: 1,
+  };
+
+  // Same revision on return: restores draft cleanly with no conflict
+  const unchanged = reconcileVisionLoadWithDraft(
+    {
+      projectKey: "alpha",
+      editMode: "direct",
+      content: "# Vision A\n\nOriginal",
+      fullRevision: "rev-1",
+      sectionRevision: "sec-1",
+    },
+    draftA,
+  );
+  expect(unchanged.draft).toBe(draftA.content);
+  expect(unchanged.conflict).toBeNull();
+
+  // Remote edit happened while user was on project B: surfaces conflict AND keeps original base revisions for save payload
+  const driftedLoaded = {
+    projectKey: "alpha",
+    editMode: "direct" as const,
+    content: "# Vision A\n\nRemote edit",
+    fullRevision: "rev-2",
+    sectionRevision: "sec-2",
+  };
+  const drifted = reconcileVisionLoadWithDraft(driftedLoaded, draftA);
+  expect(drifted.draft).toBe(draftA.content);
+  expect(drifted.conflict).not.toBeNull();
+  expect(drifted.conflict?.projectKey).toBe("alpha");
+  expect(drifted.conflict?.currentContent).toBe("# Vision A\n\nRemote edit");
+
+  const savePayload = buildVisionSaveRequest({
+    activeLoaded: driftedLoaded,
+    preservedDraft: draftA,
+    draft: draftA.content,
+    prSummary: "",
+    force: false,
+  });
+  expect(savePayload.expectedFullRevision).toBe("rev-1");
+  expect(savePayload.expectedSectionRevision).toBe("sec-1");
+  expect(savePayload.force).toBeUndefined();
+});
+
+test("Vision save completion preserves edits typed while saving and advances their base revision", () => {
+  const drafts: Record<
+    string,
+    {
+      readonly content: string;
+      readonly baseContent: string;
+      readonly baseFullRevision: string;
+      readonly baseSectionRevision?: string;
+      readonly version: number;
+    }
+  > = {
+    alpha: {
+      content: "v2 typed while v1 saving",
+      baseContent: "v0",
+      baseFullRevision: "rev-0",
+      version: 2,
+    },
+  };
+
+  const clearedWithNewer = reconcileVisionDraftAfterSave({
+    draftsByProject: drafts,
+    targetProjectKey: "alpha",
+    submittedDraft: "v1",
+    submittedVersion: 1,
+    status: "saved",
+    fullRevision: "rev-1",
+  });
+  expect(clearedWithNewer).toBe(false);
+  expect(drafts.alpha?.content).toBe("v2 typed while v1 saving");
+  expect(drafts.alpha?.baseContent).toBe("v1");
+  expect(drafts.alpha?.baseFullRevision).toBe("rev-1");
+  expect(drafts.alpha?.version).toBe(2);
+
+  // When no newer edit arrived, save clears the draft cleanly
+  const clearedExact = reconcileVisionDraftAfterSave({
+    draftsByProject: drafts,
+    targetProjectKey: "alpha",
+    submittedDraft: "v2 typed while v1 saving",
+    submittedVersion: 2,
+    status: "saved",
+    fullRevision: "rev-2",
+  });
+  expect(clearedExact).toBe(true);
+  expect(drafts.alpha).toBeUndefined();
+});
+
+test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while unique primary allows explicit recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-client-recover-"));
+  const paseoHome = join(dir, "paseo-home");
+  const overviewPath = join(dir, "overview.md");
+  const capturePath = join(dir, "captures.md");
+  try {
+    await writeFile(
+      overviewPath,
+      "## Alpha <!-- project:alpha -->\n- **自主状态**: active <!-- autonomy:status -->\n\n### [g-1] Goal One\n- **状态**: on-track <!-- goal-status -->\n",
+      "utf8",
+    );
+    await writeFile(
+      capturePath,
+      '# Quick Captures\n\n- [cap-1] [pending] 2026-12-20T00:00:00Z <!-- capture:{"req":"r-1"} -->\n  > Need triage\n',
+      "utf8",
+    );
+
+    const cfg: AskInboxConfig = {
+      ...DEFAULT_ASK_INBOX_CONFIG,
+      projectOverview: {
+        ...DEFAULT_ASK_INBOX_CONFIG.projectOverview,
+        enabled: true,
+        writeMode: "primary",
+        overviewPath,
+        capturePath,
+        captureMatchPrimaryBot: true,
+        projects: [
+          {
+            key: "alpha",
+            label: "Alpha",
+            order: 1,
+            teamRepo: false,
+            botMatch: "AlphaBot",
+            matchPrimaryBot: false,
+            githubSources: [],
+          },
+        ],
+      },
+    };
+
+    const delivered: string[] = [];
+    const service = new ProjectOverviewService({
+      getConfig: () => cfg,
+      paseoHome,
+      deliverToBot: async (p) => {
+        delivered.push(p.messageId);
+        return { botServerId: "srv-a", botAgentId: "bot-a", botName: "AlphaBot" };
+      },
+    });
+    const fakePaseo = {
+      hosts: { list: async () => ({ self: { serverId: "srv-a", label: "Host A" }, hosts: [] }), client: async () => null },
+      agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }) },
+    } as never;
+
+    const snapA = await service.getSnapshot(fakePaseo);
+    const snapB: HostProjectOverviewSnapshot = {
+      ...snapA,
+      serverId: "srv-b",
+      hostLabel: "Host B",
+      writeMode: "primary",
+    };
+
+    const releaseHostA = connectInboxHostRpc({
+      paseo: fakePaseo,
+      rpc: async (def: { name: string }, input: { refresh?: boolean; recover?: boolean }) => {
+        if (def.name === "ask-inbox.overview.snapshot") {
+          return service.getSnapshot(fakePaseo, {
+            force: input.refresh === true,
+            recover: input.recover === true,
+          });
+        }
+        return { failed: 0 };
+      },
+      subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
+      composers: () => [],
+    } as never);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Two online primaries -> multiPrimaryConflict=true -> recovery MUST be blocked
+    receiveHostOverviewSnapshot(snapA, 1);
+    receiveHostOverviewSnapshot(snapB, 1);
+    const blocked = await recoverOverviewCapturesOnPrimary("srv-a");
+    expect(blocked).toBe(false);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(delivered.length).toBe(0);
+
+    // Single online primary (Host B becomes replica) -> recovery succeeds once
+    receiveHostOverviewSnapshot({ ...snapB, writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 10 }, 1);
+    const allowed = await recoverOverviewCapturesOnPrimary("srv-a");
+    expect(allowed).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(delivered).toEqual(["cap-dispatch:cap-1"]);
+
+    // Smoke-render both views with real store state to verify zero runtime render issues
+    const overviewHtml = renderToStaticMarkup(
+      createElement(ProjectsOverviewView, { theme: TEST_THEME, compact: false }),
+    );
+    expect(overviewHtml).toContain("Alpha");
+    const visionHtml = renderToStaticMarkup(
+      createElement(VisionEditorView, {
+        theme: TEST_THEME,
+        compact: false,
+        projects: snapA.projects,
+        initialProjectKey: "alpha",
+        readHostId: "srv-a",
+        writeHostId: "srv-a",
+        onBack: () => {},
+        onSaved: () => {},
+      }),
+    );
+    expect(visionHtml).toContain("Alpha");
+
+    releaseHostA();
+    service.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

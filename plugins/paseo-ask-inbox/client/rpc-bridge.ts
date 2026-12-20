@@ -53,6 +53,7 @@ import {
   registerHostDraftTransport,
 } from "./draft-store";
 import {
+  computeCrossHostOverviewState,
   markHostOverviewOffline,
   receiveHostOverviewSnapshot,
 } from "./overview-store";
@@ -106,7 +107,7 @@ interface HostRpcBundle {
   handoffErroredAgent: HandoffErrorInvoker;
   settleReport: SettleReportInvoker;
   fetchInboxSnapshot: (refresh?: boolean) => Promise<HostInboxSnapshot>;
-  fetchOverviewSnapshot: (refresh?: boolean) => Promise<HostProjectOverviewSnapshot>;
+  fetchOverviewSnapshot: (refresh?: boolean, recover?: boolean) => Promise<HostProjectOverviewSnapshot>;
   mutateOverviewGoal: (input: OverviewGoalInput) => Promise<OverviewGoalOutput>;
   dispatchOverviewItem: (input: OverviewDispatchInput) => Promise<OverviewDispatchOutput>;
   settleOverviewItem: (input: OverviewSettleInput) => Promise<OverviewSettleOutput>;
@@ -432,7 +433,8 @@ export function connectInboxHostRpc(
     handoffErroredAgent: (input) => client.rpc(handoffErroredAgentRpc, input),
     settleReport: (input) => client.rpc(settleReportRpc, input),
     fetchInboxSnapshot: (refresh = false) => client.rpc(inboxSnapshotRpc, { refresh }),
-    fetchOverviewSnapshot: (refresh = false) => client.rpc(overviewSnapshotRpc, { refresh }),
+    fetchOverviewSnapshot: (refresh = false, recover = false) =>
+      client.rpc(overviewSnapshotRpc, { refresh, ...(recover ? { recover: true } : {}) }),
     mutateOverviewGoal: (input) => client.rpc(overviewMutateGoalRpc, input),
     dispatchOverviewItem: (input) => client.rpc(overviewDispatchItemRpc, input),
     settleOverviewItem: (input) => client.rpc(overviewSettleItemRpc, input),
@@ -961,7 +963,7 @@ export async function refreshOverviewOnConnectedHosts(force = true): Promise<voi
       const reg = bundle.registration;
       try {
         const snap = await withBoundedTimeout(
-          bundle.fetchOverviewSnapshot(force),
+          bundle.fetchOverviewSnapshot(force, false),
           8_000,
           "HOST_OVERVIEW_TIMEOUT",
         );
@@ -975,6 +977,31 @@ export async function refreshOverviewOnConnectedHosts(force = true): Promise<voi
       }
     }),
   );
+}
+
+/** Triggers pending capture recovery ONLY after client confirms a unique online primary host. */
+export async function recoverOverviewCapturesOnPrimary(serverId: string): Promise<boolean> {
+  const state = computeCrossHostOverviewState();
+  if (!state.canWrite || state.multiPrimaryConflict || state.primaryHostId !== serverId) {
+    return false;
+  }
+  const bundle = getSharedState().hosts.get(serverId);
+  if (!bundle) return false;
+  const reg = bundle.registration;
+  try {
+    const snap = await withBoundedTimeout(
+      bundle.fetchOverviewSnapshot(false, true),
+      8_000,
+      "HOST_OVERVIEW_TIMEOUT",
+    );
+    if (getSharedState().hosts.get(serverId) !== bundle) return false;
+    if (snap && snap.serverId === serverId && serverId !== "local") {
+      receiveHostOverviewSnapshot(snap, reg);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function mutateOverviewGoalOnHost(

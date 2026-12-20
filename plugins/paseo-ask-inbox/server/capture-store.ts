@@ -2,13 +2,20 @@ import { randomBytes } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { QuickCaptureItem } from "../shared/project-overview";
 import type { AskInboxConfig } from "../shared/settings";
-import { deliverPromptToOwningBot } from "./bot-handoff";
-import type { DispatchLedger } from "./dispatch-ledger";
+import { deliverPromptToOwningBot, isBotHandoffPreSendError } from "./bot-handoff";
+import type { DispatchLedger, DispatchState } from "./dispatch-ledger";
 import { sha256Text, type SerializedMarkdownWriter } from "./markdown-writer";
 
 const MAX_CAPTURE_CHARS = 8_000;
 const MAX_TRIAGE_RETRIES = 3;
 const RETRY_COOLDOWN_MS = 60_000;
+const UNDO_BLOCKING_DISPATCH_STATES = new Set<DispatchState>([
+  "pending-send",
+  "queued-to-bot",
+  "delivery-unknown",
+  "in-progress",
+  "done",
+]);
 
 interface ParsedCaptureEntry {
   readonly id: string;
@@ -277,7 +284,8 @@ async function dispatchCaptureToBot(params: {
         transform: (current) => {
           const parsed = parseCaptureMarkdown(current);
           const found = parsed.find((e) => e.id === params.entry.id);
-          if (!found) return { ok: true, nextContent: current };
+          // Never resurrect or regress an already-triaged entry.
+          if (!found || found.status === "triaged") return { ok: true, nextContent: current };
           const rebuilt = formatCaptureBlock(
             {
               ...found,
@@ -296,8 +304,22 @@ async function dispatchCaptureToBot(params: {
       });
     };
 
+    const readCurrentEntry = async (): Promise<ParsedCaptureEntry | null> => {
+      const checked = await params.writer.readFileChecked(capturePath, { allowMissing: true });
+      if (!checked.ok || !checked.exists) return null;
+      return parseCaptureMarkdown(checked.content).find((e) => e.id === params.entry.id) ?? null;
+    };
+
+    const liveBefore = await readCurrentEntry();
+    if (!liveBefore) {
+      return { ok: false, status: "failed", error: "速记已被撤销，已中止派发" };
+    }
+    if (liveBefore.status === "triaged") {
+      return { ok: true, status: "queued" };
+    }
+
     if (!intendedTarget) {
-      await updateEntryState("failed", params.entry.retries + 1, "未配置速记自动归类 Bot");
+      await updateEntryState("failed", liveBefore.retries + 1, "未配置速记自动归类 Bot");
       return { ok: false, status: "failed", error: "未配置速记自动归类 Bot" };
     }
 
@@ -307,7 +329,7 @@ async function dispatchCaptureToBot(params: {
     const existingDispatch = await params.ledger.latestForItem(itemKey);
     if (existingDispatch) {
       if (existingDispatch.state === "queued-to-bot" || existingDispatch.state === "in-progress") {
-        await updateEntryState("queued", params.entry.retries, undefined);
+        await updateEntryState("queued", liveBefore.retries, undefined);
         return { ok: true, status: "queued" };
       }
       if (existingDispatch.state === "delivery-unknown" || existingDispatch.state === "pending-send") {
@@ -317,14 +339,15 @@ async function dispatchCaptureToBot(params: {
       }
     }
 
-    // Deterministic messageId per captureId so retries of definite pre-send failures keep identity stable.
+    // Keep per-attempt dispatchId unique across retries while keeping Bot messageId stable.
+    const stableMessageId = `cap-dispatch:${params.entry.id}`;
     const begin = await params.ledger.beginDispatch({
       kind: "capture",
       itemKey,
       projectKey: "_capture",
       revision: params.entry.id,
       intendedTarget,
-      fixedDispatchId: `cap-dispatch:${params.entry.id}`,
+      messageId: stableMessageId,
       force: false,
     });
     if (!begin.ok) {
@@ -362,9 +385,13 @@ async function dispatchCaptureToBot(params: {
         requirePrimaryBot: !cfg.captureBotMatch && cfg.captureMatchPrimaryBot,
         strictOwner: true,
         prompt,
-        messageId: begin.record.dispatchId,
-        canSend: async () => guardPrimary() === null,
-        abortedMessage: "项目总览已关闭或写入权限变更，已中止速记派发",
+        messageId: begin.record.messageId ?? stableMessageId,
+        canSend: async () => {
+          if (guardPrimary() !== null) return false;
+          const liveNow = await readCurrentEntry();
+          return Boolean(liveNow && liveNow.status !== "triaged");
+        },
+        abortedMessage: "项目总览已关闭、写入权限变更或速记状态已变化，已中止速记派发",
       });
       await params.ledger.updateDispatch(begin.record.dispatchId, {
         state: "queued-to-bot",
@@ -372,13 +399,11 @@ async function dispatchCaptureToBot(params: {
         botAgentId: sent.botAgentId,
         botName: sent.botName,
       });
-      await updateEntryState("queued", params.entry.retries, undefined);
+      await updateEntryState("queued", liveBefore.retries, undefined);
       return { ok: true, status: "queued" };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const isDefinitePreSend =
-        /未找到归属 Bot|匹配不唯一|离线|不可达|未完整扫描|未找到主 Bot|已中止速记派发/.test(message);
-      if (!isDefinitePreSend) {
+      if (!isBotHandoffPreSendError(err)) {
         // H7: Ambiguous transport failure after possible delivery -> delivery-unknown, NEVER auto-retry!
         await params.ledger.updateDispatch(begin.record.dispatchId, {
           state: "delivery-unknown",
@@ -388,7 +413,7 @@ async function dispatchCaptureToBot(params: {
         return { ok: false, status: "failed", error: message };
       }
 
-      const nextRetries = params.entry.retries + 1;
+      const nextRetries = liveBefore.retries + 1;
       const exhausted = nextRetries >= MAX_TRIAGE_RETRIES;
       await params.ledger.updateDispatch(begin.record.dispatchId, {
         state: "failed",
@@ -475,7 +500,13 @@ export async function addQuickCapture(params: {
       );
       const nextContent = `${header}${eol}${eol}${block}`;
       const parsed = parseCaptureMarkdown(nextContent);
-      const created = parsed.find((e) => e.id === newId)!;
+      const created = parsed.find((e) => e.id === newId);
+      if (!created) {
+        return {
+          ok: false,
+          error: "速记文件包含未闭合的代码块，已停止写入以免新速记被吞掉，请先闭合代码块",
+        };
+      }
       return { ok: true, nextContent, extra: { entry: created, deduplicated: false } };
     },
   });
@@ -517,6 +548,7 @@ export async function undoQuickCapture(params: {
   readonly config: AskInboxConfig;
   readonly getLatestConfig?: () => AskInboxConfig;
   readonly captureId: string;
+  readonly ledger: DispatchLedger;
   readonly writer: SerializedMarkdownWriter;
 }): Promise<{ ok: true; removed: boolean } | { ok: false; error: string }> {
   const latestCfg = () => params.getLatestConfig?.() ?? params.config;
@@ -532,34 +564,58 @@ export async function undoQuickCapture(params: {
   const capturePath = latestCfg().projectOverview.capturePath.trim();
   if (!capturePath) return { ok: false, error: "未配置速记文件路径" };
 
-  const res = await params.writer.updateWithTransform<{ removed: boolean }>({
-    rawPath: capturePath,
-    allowCreate: false,
-    guardBeforeCommit: guardPrimary,
-    transform: (current) => {
-      const entries = parseCaptureMarkdown(current);
-      const target = entries.find((e) => e.id === params.captureId);
-      if (!target) {
-        return { ok: true, nextContent: current, extra: { removed: false } };
-      }
-      // H8: Do not claim undo succeeded when Bot delivery already occurred (queued/triaged).
-      if (target.status === "triaged") {
-        return { ok: false, error: "该条速记已被归类入目标，无法直接撤销" };
-      }
-      if (target.status === "queued") {
-        return { ok: false, error: "该条速记已投递给归属 Bot 处理，无法静默撤销" };
-      }
-      const before = current.slice(0, target.startOffset).replace(/(?:\r\n|\n|\r)+$/, "");
-      const after = current.slice(target.endOffset).replace(/^(?:\r\n|\n|\r)+/, "");
-      const eol = target.eol;
-      const nextContent =
-        after.length > 0 ? `${before}${eol}${eol}${after}` : `${before}${eol}`;
-      return { ok: true, nextContent, extra: { removed: true } };
-    },
-  });
+  if (inFlightCaptureIds.has(params.captureId)) {
+    return { ok: false, error: "该条速记正在投递中，无法撤销" };
+  }
+  inFlightCaptureIds.add(params.captureId);
+  try {
+    let latestDispatch;
+    try {
+      latestDispatch = await params.ledger.latestForItem(`capture:${params.captureId}`);
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "无法确认速记投递状态，已拒绝撤销",
+      };
+    }
+    if (latestDispatch && UNDO_BLOCKING_DISPATCH_STATES.has(latestDispatch.state)) {
+      return {
+        ok: false,
+        error: "该条速记已进入投递流程或投递状态不明，无法静默撤销",
+      };
+    }
 
-  if (res.status !== "saved") return { ok: false, error: res.error };
-  return { ok: true, removed: res.extra?.removed === true };
+    const res = await params.writer.updateWithTransform<{ removed: boolean }>({
+      rawPath: capturePath,
+      allowCreate: false,
+      guardBeforeCommit: guardPrimary,
+      transform: (current) => {
+        const entries = parseCaptureMarkdown(current);
+        const target = entries.find((e) => e.id === params.captureId);
+        if (!target) {
+          return { ok: true, nextContent: current, extra: { removed: false } };
+        }
+        // H8: Do not claim undo succeeded when Bot delivery already occurred (queued/triaged).
+        if (target.status === "triaged") {
+          return { ok: false, error: "该条速记已被归类入目标，无法直接撤销" };
+        }
+        if (target.status === "queued") {
+          return { ok: false, error: "该条速记已投递给归属 Bot 处理，无法静默撤销" };
+        }
+        const before = current.slice(0, target.startOffset).replace(/(?:\r\n|\n|\r)+$/, "");
+        const after = current.slice(target.endOffset).replace(/^(?:\r\n|\n|\r)+/, "");
+        const eol = target.eol;
+        const nextContent =
+          after.length > 0 ? `${before}${eol}${eol}${after}` : `${before}${eol}`;
+        return { ok: true, nextContent, extra: { removed: true } };
+      },
+    });
+
+    if (res.status !== "saved") return { ok: false, error: res.error };
+    return { ok: true, removed: res.extra?.removed === true };
+  } finally {
+    inFlightCaptureIds.delete(params.captureId);
+  }
 }
 
 export async function recoverPendingCaptures(params: {

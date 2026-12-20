@@ -402,3 +402,169 @@ test("H9 & H10: lone CR heading blocked, BOM heading without YAML found, multili
     }
   }
 });
+
+test("Markdown structural preservation: Setext boundary, in-place reorder, CommonMark closing hashes, BOM, fenced metrics, mixed EOL", () => {
+  // 1. Reorder must preserve non-goal plain H3 between goals byte-for-byte
+  const betweenGoals = [
+    "## Alpha <!-- project:alpha -->",
+    "- **主指标**: Activation · 50% · +1% <!-- metric:primary updated:2026-12-20 -->",
+    "- **自主状态**: active <!-- autonomy:status -->",
+    "",
+    "### [g-1] Goal One",
+    "- **状态**: on-track <!-- goal-status -->",
+    "",
+    "### Meeting notes",
+    "Keep these meeting notes intact between goals.",
+    "",
+    "### [g-2] Goal Two",
+    "- **状态**: at-risk <!-- goal-status -->",
+    "",
+    "Appendix",
+    "---",
+    "Keep this Setext appendix verbatim.",
+    "",
+  ].join("\n");
+
+  const reordered = reorderGoalsInOverviewMarkdown(betweenGoals, {
+    projectKey: "alpha",
+    orderedGoalIds: ["g-2", "g-1"],
+  });
+  assert.equal(reordered.ok, true);
+  if (reordered.ok) {
+    assert.ok(reordered.content.includes("### Meeting notes\nKeep these meeting notes intact between goals."));
+    assert.ok(reordered.content.includes("Appendix\n---\nKeep this Setext appendix verbatim."));
+    const parsedReordered = parseOverviewMarkdown(reordered.content);
+    assert.deepEqual(
+      parsedReordered.projects[0]?.goals.map((g) => g.id),
+      ["g-2", "g-1"],
+    );
+  }
+
+  // 2. Delete goal must NOT swallow adjacent Setext heading or its body
+  const deleted = deleteGoalInOverviewMarkdown(betweenGoals, {
+    projectKey: "alpha",
+    goalId: "g-2",
+  });
+  assert.equal(deleted.ok, true);
+  if (deleted.ok) {
+    assert.ok(deleted.content.includes("Appendix\n---\nKeep this Setext appendix verbatim."));
+    assert.ok(deleted.content.includes("### Meeting notes\nKeep these meeting notes intact between goals."));
+  }
+
+  // 3. CommonMark ATX closing hash rule: ## C# must NOT match ## C
+  const csharpDoc = "## C#\n\nCSharp body.\n\n## C\n\nC body.\n";
+  const secC = findMarkdownSection(csharpDoc, "## C");
+  assert.equal(secC.status, "found");
+  if (secC.status === "found") {
+    assert.equal(secC.headingLine, "## C");
+    assert.ok(secC.body.includes("C body."));
+    assert.ok(!secC.body.includes("CSharp body."));
+  }
+
+  // 4. UTF-8 BOM on first line of overview must still parse first project, and fenced metrics in header are ignored
+  const bomAndFenced = [
+    "\uFEFF## Alpha <!-- project:alpha -->",
+    "```md",
+    "- **主指标**: Fake Fenced Metric · 99% · +99% <!-- metric:primary updated:2026-12-01 -->",
+    "- **自主状态**: paused <!-- autonomy:status -->",
+    "```",
+    "- **主指标**: Real Metric · 42% · +2% <!-- metric:primary updated:2026-12-20 -->",
+    "- **自主状态**: active <!-- autonomy:status -->",
+    "",
+    "### [g-1] Goal One",
+    "- **状态**: on-track <!-- goal-status -->",
+    "",
+  ].join("\n");
+  const parsedBom = parseOverviewMarkdown(bomAndFenced);
+  assert.equal(parsedBom.projects.length, 1);
+  assert.equal(parsedBom.projects[0]?.key, "alpha");
+  assert.equal(parsedBom.projects[0]?.primaryMetric?.name, "Real Metric");
+  assert.equal(parsedBom.projects[0]?.autonomyState, "active");
+
+  // 5. Mixed CRLF/LF file: upserting an LF-terminated item line must preserve its newline (never join next line)
+  const mixedEol =
+    "## Alpha <!-- project:alpha -->\r\n" +
+    "### [g-1] Goal One\r\n" +
+    "- **状态**: on-track <!-- goal-status -->\n" +
+    '- [i-1] [open] First proposal <!-- meta:{"origin":"agent","autonomy":"manual","kind":"proposal"} -->\n' +
+    '- [i-2] [open] Second proposal <!-- meta:{"origin":"agent","autonomy":"manual","kind":"proposal"} -->\n';
+  const settled = upsertExecutionItemInOverviewMarkdown(mixedEol, {
+    projectKey: "alpha",
+    goalId: "g-1",
+    item: {
+      id: "i-1",
+      status: "dropped",
+      title: "First proposal",
+      origin: "agent",
+      autonomy: "manual",
+      kind: "proposal",
+      outcome: "dropped",
+      settledAt: "2026-12-20T12:00:00Z",
+    },
+  });
+  assert.equal(settled.ok, true);
+  if (settled.ok) {
+    const parsedAfter = parseOverviewMarkdown(settled.content);
+    assert.deepEqual(
+      parsedAfter.projects[0]?.goals[0]?.items.map((it) => it.id),
+      ["i-1", "i-2"],
+    );
+  }
+
+  // 6. Non-target byte-preservation invariant across add, update, reorder, delete
+  const prefix = "\uFEFFIntro note before projects.\n\n";
+  const midNonGoal = "### Unmanaged Notes\nVerbatim paragraph with `inline` and symbols #1.\n\n";
+  const suffix = "\nOther Section\n=============\nTrailing unmanaged prose.\n";
+  const doc =
+    prefix +
+    "## Alpha <!-- project:alpha -->\n" +
+    "- **自主状态**: active <!-- autonomy:status -->\n\n" +
+    "### [g-1] One\n- **状态**: on-track <!-- goal-status -->\n\n" +
+    midNonGoal +
+    "### [g-2] Two\n- **状态**: on-track <!-- goal-status -->\n" +
+    suffix;
+
+  const added = addGoalInOverviewMarkdown(doc, {
+    projectKey: "alpha",
+    projectLabel: "Alpha",
+    goalId: "g-3",
+    title: "Three",
+  });
+  assert.equal(added.ok, true);
+  if (!added.ok) return;
+  assert.ok(added.content.startsWith(prefix));
+  assert.ok(added.content.includes(midNonGoal));
+  assert.ok(added.content.endsWith(suffix));
+
+  const updated = updateGoalInOverviewMarkdown(added.content, {
+    projectKey: "alpha",
+    goalId: "g-1",
+    title: "One Revised",
+    note: "Updated note",
+  });
+  assert.equal(updated.ok, true);
+  if (!updated.ok) return;
+  assert.ok(updated.content.startsWith(prefix));
+  assert.ok(updated.content.includes(midNonGoal));
+  assert.ok(updated.content.endsWith(suffix));
+
+  const reord = reorderGoalsInOverviewMarkdown(updated.content, {
+    projectKey: "alpha",
+    orderedGoalIds: ["g-3", "g-1", "g-2"],
+  });
+  assert.equal(reord.ok, true);
+  if (!reord.ok) return;
+  assert.ok(reord.content.startsWith(prefix));
+  assert.ok(reord.content.includes(midNonGoal));
+  assert.ok(reord.content.endsWith(suffix));
+
+  const delFinal = deleteGoalInOverviewMarkdown(reord.content, {
+    projectKey: "alpha",
+    goalId: "g-3",
+  });
+  assert.equal(delFinal.ok, true);
+  if (!delFinal.ok) return;
+  assert.ok(delFinal.content.startsWith(prefix));
+  assert.ok(delFinal.content.includes(midNonGoal));
+  assert.ok(delFinal.content.endsWith(suffix));
+});

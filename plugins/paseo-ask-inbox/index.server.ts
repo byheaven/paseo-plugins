@@ -337,9 +337,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(settleReportRpc, async (input, { paseo }) =>
     settleReportOnServer(input, paseo, makeCardCallbacks(paseo)),
   );
-  server.handle(overviewSnapshotRpc, async ({ refresh }, { paseo }) => {
+  server.handle(overviewSnapshotRpc, async ({ refresh, recover }, { paseo }) => {
     await settingsReady;
-    return overviewService.getSnapshot(paseo, { force: refresh === true });
+    return overviewService.getSnapshot(paseo, {
+      force: refresh === true,
+      recover: recover === true,
+    });
   });
   server.handle(overviewEventsSub, async (_input, { paseo, push, signal }) => {
     await settingsReady;

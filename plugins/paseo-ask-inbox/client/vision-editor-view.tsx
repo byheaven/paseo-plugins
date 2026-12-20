@@ -31,6 +31,126 @@ interface LoadedVision {
   readonly prStatus?: VisionPrStatus;
 }
 
+export interface ProjectVisionDraft {
+  readonly content: string;
+  readonly baseContent: string;
+  readonly baseFullRevision: string;
+  readonly baseSectionRevision?: string;
+  readonly baseCommitSha?: string;
+  readonly baseBlobSha?: string;
+  readonly version: number;
+}
+
+export interface VisionConflictState {
+  readonly projectKey: string;
+  readonly message: string;
+  readonly currentContent: string;
+  readonly fullRevision?: string;
+  readonly sectionRevision?: string;
+  readonly baseCommitSha?: string;
+  readonly baseBlobSha?: string;
+}
+
+function hasVisionBaseDrift(
+  draft: ProjectVisionDraft,
+  loaded: Pick<LoadedVision, "editMode" | "fullRevision" | "sectionRevision" | "baseCommitSha" | "baseBlobSha">,
+): boolean {
+  if (loaded.editMode === "bot-pr") {
+    return (
+      draft.baseFullRevision !== loaded.fullRevision ||
+      draft.baseCommitSha !== loaded.baseCommitSha ||
+      draft.baseBlobSha !== loaded.baseBlobSha
+    );
+  }
+  if (draft.baseSectionRevision || loaded.sectionRevision) {
+    return draft.baseSectionRevision !== loaded.sectionRevision;
+  }
+  return draft.baseFullRevision !== loaded.fullRevision;
+}
+
+/** Reconciles a freshly loaded Vision snapshot with a preserved per-project draft without silent rebasing. */
+export function reconcileVisionLoadWithDraft(
+  loaded: Pick<
+    LoadedVision,
+    "projectKey" | "editMode" | "content" | "fullRevision" | "sectionRevision" | "baseCommitSha" | "baseBlobSha"
+  >,
+  preservedDraft: ProjectVisionDraft | undefined,
+): { readonly draft: string; readonly conflict: VisionConflictState | null } {
+  if (!preservedDraft) {
+    return { draft: loaded.content, conflict: null };
+  }
+  if (hasVisionBaseDrift(preservedDraft, loaded)) {
+    return {
+      draft: preservedDraft.content,
+      conflict: {
+        projectKey: loaded.projectKey,
+        message: "离开期间文档已被外部更新，请先核对最新版本后再保存",
+        currentContent: loaded.content,
+        fullRevision: loaded.fullRevision,
+        sectionRevision: loaded.sectionRevision,
+        baseCommitSha: loaded.baseCommitSha,
+        baseBlobSha: loaded.baseBlobSha,
+      },
+    };
+  }
+  return { draft: preservedDraft.content, conflict: null };
+}
+
+/** Builds a save payload strictly anchored to the draft's originating base revisions. */
+export function buildVisionSaveRequest(params: {
+  readonly activeLoaded: Pick<
+    LoadedVision,
+    "projectKey" | "fullRevision" | "sectionRevision" | "baseCommitSha" | "baseBlobSha"
+  >;
+  readonly preservedDraft: ProjectVisionDraft | undefined;
+  readonly draft: string;
+  readonly prSummary: string;
+  readonly force: boolean;
+}) {
+  const expectedFullRevision =
+    params.preservedDraft?.baseFullRevision ?? params.activeLoaded.fullRevision;
+  const expectedSectionRevision =
+    params.preservedDraft?.baseSectionRevision ?? params.activeLoaded.sectionRevision;
+  const baseCommitSha = params.preservedDraft?.baseCommitSha ?? params.activeLoaded.baseCommitSha;
+  const baseBlobSha = params.preservedDraft?.baseBlobSha ?? params.activeLoaded.baseBlobSha;
+  return {
+    projectKey: params.activeLoaded.projectKey,
+    content: params.draft,
+    expectedFullRevision,
+    ...(expectedSectionRevision ? { expectedSectionRevision } : {}),
+    ...(baseCommitSha ? { baseCommitSha } : {}),
+    ...(baseBlobSha ? { baseBlobSha } : {}),
+    ...(params.prSummary.trim() ? { summary: params.prSummary.trim() } : {}),
+    ...(params.force ? { force: true } : {}),
+  };
+}
+
+/** Updates or clears the saved project's draft cache only when no newer edits arrived during save. */
+export function reconcileVisionDraftAfterSave(params: {
+  readonly draftsByProject: Record<string, ProjectVisionDraft>;
+  readonly targetProjectKey: string;
+  readonly submittedDraft: string;
+  readonly submittedVersion: number;
+  readonly status: "saved" | "pr-dispatched";
+  readonly fullRevision?: string;
+  readonly sectionRevision?: string;
+}): boolean {
+  const current = params.draftsByProject[params.targetProjectKey];
+  if (!current || current.version === params.submittedVersion) {
+    delete params.draftsByProject[params.targetProjectKey];
+    return true;
+  }
+  if (params.status === "saved") {
+    params.draftsByProject[params.targetProjectKey] = {
+      ...current,
+      baseContent: params.submittedDraft,
+      baseFullRevision: params.fullRevision ?? current.baseFullRevision,
+      baseSectionRevision: params.sectionRevision ?? current.baseSectionRevision,
+    };
+  }
+  return false;
+}
+
 function formatPrStatusLabel(status: VisionPrStatus): string {
   switch (status.state) {
     case "pending-send":
@@ -96,24 +216,38 @@ export function VisionEditorView({
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const loadSeqRef = useRef(0);
-  const draftsByProjectRef = useRef<Record<string, string>>({});
-  const [conflictState, setConflictState] = useState<{
-    readonly message: string;
-    readonly currentContent: string;
-    readonly fullRevision?: string;
-    readonly sectionRevision?: string;
-    readonly baseCommitSha?: string;
-    readonly baseBlobSha?: string;
-  } | null>(null);
+  const draftVersionRef = useRef(0);
+  const selectedKeyRef = useRef(selectedKey);
+  selectedKeyRef.current = selectedKey;
+  const draftsByProjectRef = useRef<Record<string, ProjectVisionDraft>>({});
+  const [conflictState, setConflictState] = useState<VisionConflictState | null>(null);
 
   const updateDraftForSelected = useCallback(
-    (nextText: string, baseContent?: string) => {
+    (nextText: string, baseLoaded?: LoadedVision | null) => {
       setDraft(nextText);
-      if (baseContent !== undefined && nextText === baseContent) {
+      const existing = draftsByProjectRef.current[selectedKey];
+      const baseContent = existing?.baseContent ?? baseLoaded?.content;
+      const baseFullRevision = existing?.baseFullRevision ?? baseLoaded?.fullRevision ?? "";
+      const baseSectionRevision = existing?.baseSectionRevision ?? baseLoaded?.sectionRevision;
+      const baseCommitSha = existing?.baseCommitSha ?? baseLoaded?.baseCommitSha;
+      const baseBlobSha = existing?.baseBlobSha ?? baseLoaded?.baseBlobSha;
+      const drifted =
+        Boolean(existing && baseLoaded && hasVisionBaseDrift(existing, baseLoaded));
+
+      if (baseContent !== undefined && nextText === baseContent && !drifted) {
         delete draftsByProjectRef.current[selectedKey];
-      } else {
-        draftsByProjectRef.current[selectedKey] = nextText;
+        return;
       }
+      draftVersionRef.current += 1;
+      draftsByProjectRef.current[selectedKey] = {
+        content: nextText,
+        baseContent: baseContent ?? "",
+        baseFullRevision,
+        baseSectionRevision,
+        baseCommitSha,
+        baseBlobSha,
+        version: draftVersionRef.current,
+      };
     },
     [selectedKey],
   );
@@ -131,7 +265,7 @@ export function VisionEditorView({
         if (seq !== loadSeqRef.current) return;
         if (!res.ok) {
           setLoaded(null);
-          setDraft(draftsByProjectRef.current[projectKey] ?? "");
+          setDraft(draftsByProjectRef.current[projectKey]?.content ?? "");
           setLoadError(res.error ?? "暂时无法读取该项目的 Vision 文档");
           return;
         }
@@ -153,9 +287,13 @@ export function VisionEditorView({
           prStatus: res.prStatus,
         };
         setLoaded(nextLoaded);
-        // H13: Preserve unsaved local draft for this project across host reconnects/reloads.
-        const preservedDraft = draftsByProjectRef.current[projectKey];
-        setDraft(preservedDraft !== undefined ? preservedDraft : res.content);
+        // Preserve unsaved local draft with its original base revision; surface conflict if remote drifted.
+        const reconciled = reconcileVisionLoadWithDraft(
+          nextLoaded,
+          draftsByProjectRef.current[projectKey],
+        );
+        setDraft(reconciled.draft);
+        setConflictState(reconciled.conflict);
         setPrSummary("");
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
@@ -184,29 +322,39 @@ export function VisionEditorView({
     const target = sections.find((s) => s.id === sectionId);
     if (!target) return;
     const rebuilt = `${draft.slice(0, target.startOffset)}${nextRaw}${draft.slice(target.endOffset)}`;
-    updateDraftForSelected(rebuilt, activeLoaded?.content);
+    updateDraftForSelected(rebuilt, activeLoaded);
   };
 
   const handleSave = async (force = false) => {
     if (!activeLoaded || !writeHostId || saving) return;
     const targetProjectKey = activeLoaded.projectKey;
     const submittedDraft = draft;
+    const preservedDraft = draftsByProjectRef.current[targetProjectKey];
+    const submittedVersion = preservedDraft?.version ?? draftVersionRef.current;
     setSaving(true);
     setConflictState(null);
     try {
-      const res = await saveOverviewVisionOnHost(writeHostId, {
-        projectKey: targetProjectKey,
-        content: submittedDraft,
-        expectedFullRevision: activeLoaded.fullRevision,
-        ...(activeLoaded.sectionRevision ? { expectedSectionRevision: activeLoaded.sectionRevision } : {}),
-        ...(activeLoaded.baseCommitSha ? { baseCommitSha: activeLoaded.baseCommitSha } : {}),
-        ...(activeLoaded.baseBlobSha ? { baseBlobSha: activeLoaded.baseBlobSha } : {}),
-        ...(prSummary.trim() ? { summary: prSummary.trim() } : {}),
-        ...(force ? { force: true } : {}),
-      });
+      const res = await saveOverviewVisionOnHost(
+        writeHostId,
+        buildVisionSaveRequest({
+          activeLoaded,
+          preservedDraft,
+          draft: submittedDraft,
+          prSummary,
+          force,
+        }),
+      );
 
       if (res.status === "saved") {
-        delete draftsByProjectRef.current[targetProjectKey];
+        const cleared = reconcileVisionDraftAfterSave({
+          draftsByProject: draftsByProjectRef.current,
+          targetProjectKey,
+          submittedDraft,
+          submittedVersion,
+          status: "saved",
+          fullRevision: res.fullRevision,
+          sectionRevision: res.sectionRevision,
+        });
         setLoaded((prev) =>
           prev && prev.projectKey === targetProjectKey
             ? {
@@ -217,14 +365,22 @@ export function VisionEditorView({
               }
             : prev,
         );
-        setEditingSectionId(null);
+        if (selectedKeyRef.current === targetProjectKey && cleared) {
+          setEditingSectionId(null);
+        }
         toast.show("Vision 已保存并同步至 Obsidian", { variant: "success" });
         onSaved();
         return;
       }
 
       if (res.status === "pr-dispatched") {
-        delete draftsByProjectRef.current[targetProjectKey];
+        const cleared = reconcileVisionDraftAfterSave({
+          draftsByProject: draftsByProjectRef.current,
+          targetProjectKey,
+          submittedDraft,
+          submittedVersion,
+          status: "pr-dispatched",
+        });
         setLoaded((prev) =>
           prev && prev.projectKey === targetProjectKey
             ? {
@@ -233,8 +389,10 @@ export function VisionEditorView({
               }
             : prev,
         );
-        setEditingSectionId(null);
-        setPrSummary("");
+        if (selectedKeyRef.current === targetProjectKey && cleared) {
+          setEditingSectionId(null);
+          setPrSummary("");
+        }
         toast.show("已交给归属 Manager 按团队仓规则创建合规 PR", { variant: "success" });
         onSaved();
         return;
@@ -242,21 +400,26 @@ export function VisionEditorView({
 
       if (res.status === "delivery-unknown") {
         setLoaded((prev) =>
-          prev ? { ...prev, prStatus: res.prStatus ?? prev.prStatus } : prev,
+          prev && prev.projectKey === targetProjectKey
+            ? { ...prev, prStatus: res.prStatus ?? prev.prStatus }
+            : prev,
         );
         toast.show(res.error ?? "PR 交办状态不明，请先对账确认", { variant: "error" });
         return;
       }
 
       if (res.status === "conflict") {
-        setConflictState({
-          message: res.error ?? "文档已被外部修改，请先核对最新版本",
-          currentContent: res.currentContent ?? "",
-          fullRevision: res.fullRevision,
-          sectionRevision: res.sectionRevision,
-          baseCommitSha: res.baseCommitSha,
-          baseBlobSha: res.baseBlobSha,
-        });
+        if (selectedKeyRef.current === targetProjectKey) {
+          setConflictState({
+            projectKey: targetProjectKey,
+            message: res.error ?? "文档已被外部修改，请先核对最新版本",
+            currentContent: res.currentContent ?? "",
+            fullRevision: res.fullRevision,
+            sectionRevision: res.sectionRevision,
+            baseCommitSha: res.baseCommitSha,
+            baseBlobSha: res.baseBlobSha,
+          });
+        }
         return;
       }
 
@@ -269,7 +432,7 @@ export function VisionEditorView({
   };
 
   const handleLoadConflictLatest = () => {
-    if (!conflictState) return;
+    if (!conflictState || conflictState.projectKey !== selectedKey) return;
     delete draftsByProjectRef.current[selectedKey];
     setLoaded((prev) =>
       prev && prev.projectKey === selectedKey
@@ -570,6 +733,7 @@ export function VisionEditorView({
                       delete draftsByProjectRef.current[selectedKey];
                       setDraft(activeLoaded.content);
                     }
+                    setConflictState(null);
                     setEditingSectionId(null);
                   }}
                   style={{ paddingHorizontal: 8, paddingVertical: 5 }}
@@ -583,15 +747,7 @@ export function VisionEditorView({
                   accessibilityRole="button"
                   testID="vision-save-button"
                   disabled={!isDirty || saving}
-                  onPress={() =>
-                    void handleSave(
-                      activeLoaded?.editMode === "bot-pr" &&
-                        Boolean(
-                          prStatus &&
-                            (prStatus.state === "waiting-pr" || prStatus.state === "pr-open"),
-                        ),
-                    )
-                  }
+                  onPress={() => void handleSave(false)}
                   style={{
                     paddingHorizontal: 13,
                     paddingVertical: 6,
@@ -789,7 +945,7 @@ export function VisionEditorView({
                   multiline
                   editable={canEdit}
                   value={draft}
-                  onChangeText={(nextText) => updateDraftForSelected(nextText, activeLoaded?.content)}
+                  onChangeText={(nextText) => updateDraftForSelected(nextText, activeLoaded)}
                   placeholder="Vision Markdown 正文"
                   placeholderTextColor={colors.foregroundMuted}
                   style={{
