@@ -1241,12 +1241,15 @@ export function trashDesign(storageRoot: string, slug: string, now: number): Pro
     for (let n = 2; await exists(target); n++) target = path.join(trash, `${slug}-${stamp}-${n}`);
     await rename(dir, target);
     // Clear host-local Living execution auth under the same design lock before freeing the slug.
+    // A corrupt canvas.json already fails closed on Living authorization and must not block deleting a design.
     if (await isInitialized(storageRoot)) {
       try {
         await recordLivingAuth(storageRoot, slug, null);
       } catch (error) {
-        await rename(target, dir).catch(() => {});
-        throw error;
+        if (!(error instanceof CorruptCanvasFileError)) {
+          await rename(target, dir).catch(() => {});
+          throw error;
+        }
       }
     }
     return { trashedTo: path.relative(storageRoot, target) };

@@ -252,6 +252,64 @@ describe("D1: multi-ID + legacy same-slug catalog isolation and pre-write invari
     expect(resolveEffectiveCatalogState(scope, { designId: null, slug: "hero", hasLiving: false }).archived).toBe(true);
   });
 
+  test("archiving a legacy no-ID design BEFORE ID-bearing same-slug designs have catalog entries never archives them or lets pinning hijack the legacy entry", async () => {
+    const paseoHome = path.join(tempRoot, "d1-unrecorded-ids");
+
+    // Scope starts completely empty: A (d-aaa111) and B (d-bbb222) have no catalog entries yet.
+    const legacyArchive = await mutateLocalHomeCatalog({
+      paseoHome,
+      scopeType: "repo",
+      scopeId: "acme/demo",
+      designId: null,
+      slug: "hero",
+      patch: { archived: true },
+      now: () => 1000,
+    });
+    expect(legacyArchive.entryKey).toBe("slug:hero");
+    expect(legacyArchive.entry.archived).toBe(true);
+
+    // Neither A nor B may inherit archived=true from `slug:hero`.
+    const afterLegacyArchive = (await readLocalHomeCatalog(paseoHome)).scopes[catalogScopeKey("repo", "acme/demo")];
+    expect(
+      resolveEffectiveCatalogState(afterLegacyArchive, { designId: "d-aaa111", slug: "hero", hasLiving: false }).archived,
+    ).toBe(false);
+    expect(
+      resolveEffectiveCatalogState(afterLegacyArchive, { designId: "d-bbb222", slug: "hero", hasLiving: false }).archived,
+    ).toBe(false);
+    expect(
+      resolveEffectiveCatalogState(afterLegacyArchive, { designId: null, slug: "hero", hasLiving: false }).archived,
+    ).toBe(true);
+
+    // Pinning A must write strictly to `id:d-aaa111` without adopting `slug:hero` or hijacking migratedSlugs.
+    const pinA = await mutateLocalHomeCatalog({
+      paseoHome,
+      scopeType: "repo",
+      scopeId: "acme/demo",
+      designId: "d-aaa111",
+      slug: "hero",
+      patch: { pinned: true },
+      now: () => 2000,
+    });
+    expect(pinA.entryKey).toBe("id:d-aaa111");
+    expect(pinA.entry.pinned).toBe(true);
+    expect(pinA.entry.archived).toBeUndefined();
+
+    const afterPinA = (await readLocalHomeCatalog(paseoHome)).scopes[catalogScopeKey("repo", "acme/demo")];
+    expect(afterPinA?.migratedSlugs["slug:hero"]).toBeUndefined();
+    expect(resolveEffectiveCatalogState(afterPinA, { designId: "d-aaa111", slug: "hero", hasLiving: false })).toMatchObject({
+      pinned: true,
+      archived: false,
+    });
+    expect(resolveEffectiveCatalogState(afterPinA, { designId: "d-bbb222", slug: "hero", hasLiving: false })).toMatchObject({
+      pinned: false,
+      archived: false,
+    });
+    expect(resolveEffectiveCatalogState(afterPinA, { designId: null, slug: "hero", hasLiving: false })).toMatchObject({
+      pinned: false,
+      archived: true,
+    });
+  });
+
   test("two-device merge and reload with pre-existing migratedSlugs never folds legacy slug into either ID when multiple IDs claim the slug", async () => {
     const deviceA: RemoteCatalogFile = {
       version: 1,
@@ -836,6 +894,12 @@ describe("D3: fail-closed Living Design auth across all pull paths, trashDesign,
     });
     expect(checked.items[0]?.status).toBe("stale");
     expect(spawnCount).toBe(0);
+
+    // Corrupt canvas.json still permits trashing a design (and fails closed on Living auth).
+    await writeFile(path.join(storageRoot, "canvas.json"), "{corrupt", "utf8");
+    const trashedCorrupt = await store.trashDesign(storageRoot, "hero", Date.now());
+    expect(trashedCorrupt.trashedTo).toContain(".trash");
+    await expect(stat(path.join(storageRoot, "hero"))).rejects.toThrow();
   });
 });
 
@@ -1191,6 +1255,46 @@ describe("D4: mid-flight sync-off recheck inside lock before push, PR comment, a
       const html = await readFile(path.join(storageD, "beta", "main.html"), "utf8");
       expect(html).toContain("BETA LOCAL");
       expect(html).not.toContain("BETA REMOTE");
+    }
+
+    // 4. syncCatalogWithRemote: flip sync off after `cat-file` reading remote catalog -> local catalog must NOT be merged.
+    {
+      await mutateLocalHomeCatalog({
+        paseoHome: homeA,
+        scopeType: "repo",
+        scopeId: "acme/d4pull",
+        designId: "d-d4beta01",
+        slug: "beta",
+        patch: { pinned: true },
+      });
+      const repoA = (await detectGitHubRepo(work, { runner: cleanRunner }))!;
+      const pushedCat = await syncCatalogWithRemote({
+        repo: repoA,
+        config: DEFAULT_CONFIG,
+        paseoHome: homeA,
+        runner: cleanRunner,
+      });
+      expect(pushedCat.pushed).toBe(true);
+
+      const homeE = path.join(tempRoot, "d4-cat-pull");
+      let mode: "auto-private" | "off" = "auto-private";
+      const runner = makePrivateRepoRunner(origin, "acme/d4pull", "R_kgDOd4pl", {
+        onAfterRun: (cmd, args) => {
+          if (cmd === "git" && args.includes("cat-file")) mode = "off";
+        },
+      });
+      const res = await syncCatalogWithRemote({
+        repo: repoA,
+        config: DEFAULT_CONFIG,
+        getConfig: () => ({ ...DEFAULT_CONFIG, githubSyncMode: mode }),
+        paseoHome: homeE,
+        runner,
+      });
+      expect(res.policy).toBe("sync_off");
+      expect(res.localChanged).toBe(false);
+      expect(res.pushed).toBe(false);
+      const localAfter = await readLocalHomeCatalog(homeE);
+      expect(localAfter.scopes[catalogScopeKey("repo", "acme/d4pull")]).toBeUndefined();
     }
   });
 });

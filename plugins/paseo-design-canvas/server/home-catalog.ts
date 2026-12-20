@@ -238,9 +238,9 @@ function resolveUnambiguousLegacyTarget(analysis: SlugOwnershipAnalysis, legacyK
 /**
  * Unified identity resolver shared by reads, writes, AND merges:
  * - Always prefers `id:<designId>` when a valid designId is known.
- * - Allows adopting a legacy `slug:<slug>` entry into `id:<designId>` ONLY when no other `id:*`
- *   entry or explicit `migratedSlugs` target claims that slug.
- * - Resolves legacy no-ID reads/writes to an `id:*` key ONLY through `resolveUnambiguousLegacyTarget`.
+ * - Adopts or redirects a legacy `slug:<slug>` entry ONLY via `resolveUnambiguousLegacyTarget`
+ *   (requiring an existing explicit, uncontested `migratedSlugs` mapping to that exact ID), so
+ *   unrecorded ID-bearing designs sharing a slug NEVER absorb legacy `slug:<slug>` entries.
  */
 export function resolveCatalogIdentity(
   scope: RemoteCatalogFile | undefined,
@@ -253,15 +253,13 @@ export function resolveCatalogIdentity(
   const legacyKey = slugCatalogKey(input.slug);
   const validId = input.designId && designIdSchema.safeParse(input.designId).success ? input.designId : null;
   const analysis = analyzeSlugOwnership(scope ? [scope] : []);
+  const mapped = resolveUnambiguousLegacyTarget(analysis, legacyKey);
 
   if (validId) {
     const idKey = `id:${validId}`;
-    const claimers = allSlugClaimers(analysis, legacyKey);
-    const otherClaimerExists = [...claimers].some((k) => k !== idKey);
-    return { targetKey: idKey, legacyKey, canAdoptLegacySlug: !otherClaimerExists };
+    return { targetKey: idKey, legacyKey, canAdoptLegacySlug: mapped === idKey };
   }
 
-  const mapped = resolveUnambiguousLegacyTarget(analysis, legacyKey);
   if (mapped) {
     return { targetKey: mapped, legacyKey, canAdoptLegacySlug: true };
   }
@@ -603,7 +601,6 @@ export async function mutateLocalHomeCatalog(input: CatalogMutationInput): Promi
     if (targetKey.startsWith("id:") && canAdoptLegacySlug && scope.entries[legacyKey]) {
       existing = mergeCatalogEntries(scope.entries[legacyKey], existing);
       delete scope.entries[legacyKey];
-      scope.migratedSlugs[legacyKey] = targetKey;
     }
 
     // Strict Lamport monotonicity capped at MAX_CATALOG_SEQ: once seq reaches the safe ceiling,
@@ -653,9 +650,6 @@ export async function mutateLocalHomeCatalog(input: CatalogMutationInput): Promi
     }
 
     scope.entries[targetKey] = updated;
-    if (targetKey.startsWith("id:") && canAdoptLegacySlug) {
-      scope.migratedSlugs[legacyKey] = targetKey;
-    }
 
     const nextScope = mergeRemoteCatalogFiles(emptyRemoteCatalog(), scope);
     const finalEntry = nextScope.entries[targetKey];

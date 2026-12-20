@@ -1108,8 +1108,10 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
       const toPush: Array<{ slug: string; snapshot: DesignSnapshot }> = [];
       const outcomes: SyncDesignOutcome[] = [];
       const stateUpdates = new Map<string, DesignSyncState>();
+      const sortedCandidateSlugs = [...candidateSlugs].sort();
 
-      for (const slug of [...candidateSlugs].sort()) {
+      for (let idx = 0; idx < sortedCandidateSlugs.length; idx++) {
+        const slug = sortedCandidateSlugs[idx]!;
         const rawPrev = canvas?.syncState?.[slug];
         const prevState =
           rawPrev?.repositoryId === repo.repositoryId &&
@@ -1278,6 +1280,12 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
           } catch (error) {
             if (error instanceof SyncAbortedByConfigError) {
               outcomes.push({ slug, action: "blocked", commit: null, error: error.message });
+              for (const pending of toPush) {
+                outcomes.push({ slug: pending.slug, action: "blocked", commit: null, error: error.message });
+              }
+              for (const remainingSlug of sortedCandidateSlugs.slice(idx + 1)) {
+                outcomes.push({ slug: remainingSlug, action: "blocked", commit: null, error: error.message });
+              }
               await persistSyncStates(input.storageRoot, stateUpdates, meta).catch(() => {});
               return {
                 repositoryId: repo.repositoryId,
@@ -1342,17 +1350,21 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         remoteOverride: input.remoteOverride,
       });
       if (!finalAuth.ok) {
+        await persistSyncStates(input.storageRoot, stateUpdates, meta).catch(() => {});
         return {
           repositoryId: repo.repositoryId,
           policy: finalAuth.policy.policy,
           policyReason: finalAuth.reason,
           remoteCommit,
-          results: toPush.map(({ slug }) => ({
-            slug,
-            action: "blocked" as const,
-            commit: null,
-            error: finalAuth.reason,
-          })),
+          results: [
+            ...outcomes,
+            ...toPush.map(({ slug }) => ({
+              slug,
+              action: "blocked" as const,
+              commit: null,
+              error: finalAuth.reason,
+            })),
+          ],
         };
       }
 
@@ -2461,6 +2473,26 @@ export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<Sy
           };
         }
         if (readRes.status === "ok") remoteCatalog = readRes.catalog;
+      }
+
+      await assertHeld();
+      const preMergeGate = checkSyncConfigGate({
+        config: readLatestConfig(),
+        repositoryId: input.repo.repositoryId,
+        visibility: livePolicy.visibility,
+        automatic: input.automatic,
+      });
+      if (!preMergeGate.allowed) {
+        return {
+          repositoryId: input.repo.repositoryId,
+          policy: preMergeGate.policy,
+          policyReason: preMergeGate.reason,
+          fetched: true,
+          pushed: false,
+          localChanged: false,
+          commit: fetched.commit,
+          error: null,
+        };
       }
 
       const mergedRes = await mergeRemoteScopeIntoLocalCatalog({
