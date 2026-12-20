@@ -687,8 +687,17 @@ export async function undoQuickCapture(params: {
           const strictNonBom = parseCaptureMarkdownWithState(current, {
             stripBomForFence: false,
           }).entries;
-          if (!strictNonBom.some((e) => e.id === params.captureId)) {
-            return { ok: true, nextContent: current, extra: { removed: false } };
+          const strictMatches = strictNonBom.filter((e) => e.id === params.captureId);
+          const sameEntry =
+            strictMatches.length === 1 &&
+            strictMatches[0]!.startOffset === target.startOffset &&
+            strictMatches[0]!.endOffset === target.endOffset &&
+            strictMatches[0]!.status === target.status;
+          if (!sameEntry) {
+            return {
+              ok: false,
+              error: "速记文件开头 BOM 导致围栏边界存在歧义，已停止撤销以防误删",
+            };
           }
         }
         // H8: Do not claim undo succeeded when Bot delivery already occurred (queued/triaged).

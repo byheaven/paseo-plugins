@@ -394,6 +394,32 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
     assert.equal(snapMany.recentCaptures.some((c) => c.status === "pending"), false);
     assert.equal(snapMany.pendingCaptureCount, 1);
 
+    // 9. Out-of-order slower snapshot cannot overwrite a newer post-recovery snapshot carrying cooldown retryAtMs
+    let agentsCall = 0;
+    const emittedSnaps: Array<number | undefined> = [];
+    const unsub = service.subscribe((s) => emittedSnaps.push(s.nextPendingCaptureRetryAtMs));
+    const racingPaseo = {
+      hosts: {
+        list: async () => ({ self: { serverId: "srv-primary", label: "Primary" }, hosts: [] }),
+        client: async () => null,
+      },
+      agents: {
+        list: async () => {
+          agentsCall += 1;
+          if (agentsCall === 1) {
+            await new Promise((r) => setTimeout(r, 120));
+          }
+          return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+        },
+      },
+    } as never;
+    nextError = new BotHandoffPreSendError("host_unreachable", "offline during recovery");
+    await service.getSnapshot(racingPaseo, { recover: true });
+    await new Promise((r) => setTimeout(r, 60));
+    unsub();
+    // Last emitted retry timestamp MUST be > 0 (post-recovery cooldown), never reverted to 0 by slow first read!
+    assert.ok((emittedSnaps[emittedSnaps.length - 1] ?? 0) > 0);
+
     service.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });

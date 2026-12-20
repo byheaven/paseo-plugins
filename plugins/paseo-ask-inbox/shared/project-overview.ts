@@ -1276,12 +1276,13 @@ export function deleteGoalInOverviewMarkdown(
 
   const rawBefore = source.slice(0, goalRes.goal.startOffset);
   const rawAfter = source.slice(goalRes.goal.endOffset);
-  const before = rawBefore.replace(/(?:\r\n|\n|\r)+$/, "");
+  // Match baseline (?:\r?\n)+$ so bare CR characters before the goal are never stripped.
+  const before = rawBefore.replace(/(?:\r?\n)+$/, "");
   // Keep rawAfter byte-for-byte intact; only normalize the boundary separator before it.
   if (rawAfter.length === 0) {
     return { ok: true, content: `${before}${eol}` };
   }
-  const leadBreaks = rawAfter.match(/^(?:\r\n|\n|\r)+/);
+  const leadBreaks = rawAfter.match(/^(?:\r?\n)+/);
   const separator = leadBreaks ? "" : `${eol}${eol}`;
   const keepBeforeBreak = leadBreaks ? eol : "";
   return { ok: true, content: `${before}${keepBeforeBreak}${separator}${rawAfter}` };

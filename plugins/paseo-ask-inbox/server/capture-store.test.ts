@@ -456,6 +456,27 @@ test("Capture state machine: blocks in-flight & delivery-unknown undo, prevents 
     assert.equal(bomUndo.ok, true);
     if (bomUndo.ok) assert.equal(bomUndo.removed, false);
     assert.equal(await readFile(bomUndoPath, "utf8"), bomUndoSeed);
+
+    // 7. BOM fence with same ID inside (queued) and outside (pending) rejects undo fail-closed (never expands undo scope)
+    const bomSameIdPath = join(dir, "bom-same-id.md");
+    const bomSameIdSeed = [
+      "\uFEFF```md",
+      '- [cap-dup-id] [queued] 2026-12-20T00:00:00Z <!-- capture:{"req":"in-fence"} -->',
+      "  > Fenced example",
+      "```",
+      '- [cap-dup-id] [pending] 2026-12-20T00:01:00Z <!-- capture:{"req":"outside"} -->',
+      "  > Outside entry",
+      "",
+    ].join("\n");
+    await writeFile(bomSameIdPath, bomSameIdSeed, "utf8");
+    const bomSameIdUndo = await undoQuickCapture({
+      config: makeCaptureConfig(bomSameIdPath),
+      captureId: "cap-dup-id",
+      ledger,
+      writer,
+    });
+    assert.equal(bomSameIdUndo.ok, false);
+    assert.equal(await readFile(bomSameIdPath, "utf8"), bomSameIdSeed);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

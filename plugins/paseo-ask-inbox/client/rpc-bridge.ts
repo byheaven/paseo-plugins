@@ -413,7 +413,8 @@ export function connectInboxHostRpc(
   let disposed = false;
   let receivedInitialPush = false;
   let inboxStreamUnsupported = false;
-  let overviewStreamUnsupported = false;
+  let overviewStreamState: "idle" | "live" | "disconnected" | "unsupported" = "idle";
+  let lastUnregisteredOverviewServerId: string | null = null;
   let restoredOnce = false;
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
@@ -516,7 +517,11 @@ export function connectInboxHostRpc(
     if (inboxStreamUnsupported) markHostSubscriptionUnsupported(resolvedId);
     else markHostSubscriptionActive(resolvedId, false);
     registerOverviewHost(resolvedId, bundle.registration);
-    if (overviewStreamUnsupported) markHostOverviewUnsupported(resolvedId, bundle.registration);
+    if (overviewStreamState === "unsupported") {
+      markHostOverviewUnsupported(resolvedId, bundle.registration);
+    } else if (overviewStreamState === "disconnected") {
+      markHostOverviewUnsettled(resolvedId, bundle.registration);
+    }
     notifyHostWaiters(resolvedId, bundle);
     return true;
   };
@@ -570,16 +575,25 @@ export function connectInboxHostRpc(
       const resolvedId = snapshot.serverId?.trim();
       if (!resolvedId || resolvedId === "local") return;
       if (hostId && hostId !== resolvedId) return;
+      if (!hostId) lastUnregisteredOverviewServerId = resolvedId;
+      overviewStreamState = "live";
       receiveHostOverviewSnapshot(snapshot, bundle.registration);
     },
     onDisconnected: () => {
-      if (hostId && state.hosts.get(hostId) === bundle) {
+      overviewStreamState = "disconnected";
+      const targetId =
+        hostId && state.hosts.get(hostId) === bundle
+          ? hostId
+          : !hostId
+            ? lastUnregisteredOverviewServerId
+            : null;
+      if (targetId) {
         // Overview stream drop while host stays connected pauses recovery until role is re-confirmed.
-        markHostOverviewUnsettled(hostId, bundle.registration);
+        markHostOverviewUnsettled(targetId, bundle.registration);
       }
     },
     onUnsupported: () => {
-      overviewStreamUnsupported = true;
+      overviewStreamState = "unsupported";
       if (hostId && state.hosts.get(hostId) === bundle) {
         markHostOverviewUnsupported(hostId, bundle.registration);
       }
@@ -646,6 +660,8 @@ export function connectInboxHostRpc(
       state.hosts.delete(hostId);
       markHostSubscriptionActive(hostId, false);
       markHostOverviewOffline(hostId, bundle.registration);
+    } else if (!hostId && lastUnregisteredOverviewServerId && !state.hosts.has(lastUnregisteredOverviewServerId)) {
+      markHostOverviewOffline(lastUnregisteredOverviewServerId, bundle.registration);
     }
   };
 }

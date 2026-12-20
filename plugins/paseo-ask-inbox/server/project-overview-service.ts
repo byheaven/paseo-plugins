@@ -117,6 +117,8 @@ export class ProjectOverviewService {
   private readonly deliverToBot?: typeof deliverPromptToOwningBot;
   private readonly listeners = new Set<SnapshotListener>();
   private lastSnapshot: HostProjectOverviewSnapshot | null = null;
+  private snapshotSeq = 0;
+  private lastEmittedSeq = 0;
   private lastPaseo: Paseo | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -173,23 +175,33 @@ export class ProjectOverviewService {
     this.listeners.clear();
   }
 
-  private emit(snapshot: HostProjectOverviewSnapshot): void {
+  private emit(snapshot: HostProjectOverviewSnapshot, seq: number): HostProjectOverviewSnapshot {
     // H12: Never emit snapshots without a resolved authoritative host serverId.
-    if (!snapshot.serverId) return;
-    this.lastSnapshot = snapshot;
+    if (!snapshot.serverId) return snapshot;
+    // Drop out-of-order snapshots from slower earlier reads so newer recovery state is never overwritten.
+    if (seq < this.lastEmittedSeq) {
+      return this.lastSnapshot ?? snapshot;
+    }
+    this.lastEmittedSeq = seq;
+    const monotonicMs = Math.max(snapshot.fetchedAtMs, (this.lastSnapshot?.fetchedAtMs ?? 0) + 1);
+    const ordered =
+      monotonicMs === snapshot.fetchedAtMs ? snapshot : { ...snapshot, fetchedAtMs: monotonicMs };
+    this.lastSnapshot = ordered;
     for (const listener of this.listeners) {
       try {
-        listener(snapshot);
+        listener(ordered);
       } catch {
         // Isolate subscriber errors.
       }
     }
+    return ordered;
   }
 
   async getSnapshot(
     paseo: Paseo,
     options: { readonly force?: boolean; readonly recover?: boolean } = {},
   ): Promise<HostProjectOverviewSnapshot> {
+    const seq = ++this.snapshotSeq;
     this.lastPaseo = paseo;
     const config = this.getConfig();
     const ov = config.projectOverview;
@@ -211,8 +223,7 @@ export class ProjectOverviewService {
         projects: [],
         recentCaptures: [],
       };
-      this.emit(empty);
-      return empty;
+      return this.emit(empty, seq);
     }
 
     // Only recover pending captures when an authorized client explicitly requests it after verifying single-primary ownership.
@@ -423,8 +434,7 @@ export class ProjectOverviewService {
         : {}),
       ...(overviewError ? { overviewError } : {}),
     };
-    this.emit(snapshot);
-    return snapshot;
+    return this.emit(snapshot, seq);
   }
 
   async ensureSnapshot(paseo: Paseo): Promise<HostProjectOverviewSnapshot> {

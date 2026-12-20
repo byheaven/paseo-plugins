@@ -560,6 +560,17 @@ test("Markdown structural preservation: Setext boundary, in-place reorder, Commo
   });
   assert.equal(delSetextDup.ok, false);
 
+  // Bare CR characters before a deleted goal must NOT be stripped beyond baseline (?:\r?\n)+$
+  const bareCrDoc = "## Alpha <!-- project:a -->\rkeep\r\r\r### [g] Goal\rdrop";
+  const delBareCr = deleteGoalInOverviewMarkdown(bareCrDoc, {
+    projectKey: "a",
+    goalId: "g",
+  });
+  assert.equal(delBareCr.ok, true);
+  if (delBareCr.ok) {
+    assert.ok(delBareCr.content.includes("keep\r\r\r"));
+  }
+
   // 5. Mixed CRLF/LF file: upserting an LF-terminated item line must preserve its newline (never join next line)
   const mixedEol =
     "## Alpha <!-- project:alpha -->\r\n" +

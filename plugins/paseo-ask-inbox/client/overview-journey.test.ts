@@ -272,6 +272,39 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
     expect(blockedOnStreamDrop).toBe(false);
     expect(delivered.length).toBe(0);
 
+    // Early overview event + disconnect BEFORE hosts.list() completes must stay unsettled after registration!
+    let resolveHostBList!: (val: unknown) => void;
+    let pushHostBOverview!: (snap: HostProjectOverviewSnapshot) => void;
+    let closeHostBOverview!: (err?: unknown) => void;
+    const releaseHostB = connectInboxHostRpc({
+      paseo: {
+        hosts: {
+          list: () => new Promise((resolve) => { resolveHostBList = resolve; }),
+        },
+      },
+      rpc: async () => ({ failed: 0 }),
+      subscribe: (
+        def: { name: string },
+        _input: unknown,
+        onEvent: (snap: HostProjectOverviewSnapshot) => void,
+        opts?: { onClosed?: (err?: unknown) => void },
+      ) => {
+        if (def.name === "ask-inbox.overview.events") {
+          pushHostBOverview = onEvent;
+          closeHostBOverview = opts?.onClosed ?? (() => {});
+        }
+        return { ready: Promise.resolve(), release: async () => {} };
+      },
+      composers: () => [],
+    } as never);
+    // Host B sends replica snapshot before registration, then its overview stream drops before hosts.list() finishes
+    pushHostBOverview({ ...snapB, serverId: "srv-b-early", writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 20 });
+    closeHostBOverview(new Error("stream dropped"));
+    resolveHostBList({ self: { serverId: "srv-b-early", label: "Host B Early" }, hosts: [] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
+    releaseHostB();
+
     // Single online primary (Host B becomes replica) -> recovery succeeds once
     receiveHostOverviewSnapshot({ ...snapB, writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 10 }, 1);
     const allowed = await recoverOverviewCapturesOnPrimary("srv-a");

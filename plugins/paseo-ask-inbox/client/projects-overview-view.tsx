@@ -114,7 +114,15 @@ export function ProjectsOverviewView({
     const runRecovery = () => {
       if (cancelled) return;
       const prev = lastRecoveredAttemptRef.current;
-      if (prev && prev.key === attemptKey && Date.now() - prev.atMs < 5_000) return;
+      if (prev && prev.key === attemptKey) {
+        const elapsed = Date.now() - prev.atMs;
+        if (elapsed < 5_000) {
+          fallbackTimer = setTimeout(() => {
+            if (!cancelled) setRecoveryTick((t) => t + 1);
+          }, 5_000 - elapsed + 50);
+          return;
+        }
+      }
       lastRecoveredAttemptRef.current = { key: attemptKey, atMs: Date.now() };
       void recoverOverviewCapturesOnPrimary(hostId).then((ok) => {
         if (cancelled) return;
@@ -217,9 +225,11 @@ export function ProjectsOverviewView({
     setBusyKey(`undo:${captureId}`);
     try {
       const res = await undoOverviewCaptureOnHost(writeHostId, captureId);
-      if (res.ok) {
+      if (res.ok && res.removed) {
         setLocalReceipt((prev) => (prev?.id === captureId ? null : prev));
         toast.show("已撤销该条速记", { variant: "success" });
+      } else if (res.ok) {
+        toast.show("未找到可撤销的速记记录", { variant: "error" });
       } else {
         toast.show(res.error ?? "无法撤销", { variant: "error" });
       }
