@@ -1859,7 +1859,11 @@ describe("Cross-family PR #59 review regressions (C1-C2, H1-H13, M1-M5)", () => 
       }),
     ).rejects.toThrow(/Smart Router route/i);
 
-    const inspectedM1 = await inspectDesignAgent(srPaseo, storage, "alpha");
+    const inspectedM1 = await inspectDesignAgent(srPaseo, storage, "alpha", {
+      fetchLocalAgentRecord: async () => ({ agent: null, features: { unarchiveAgent: false } }),
+      restoreLocalWorkspace: async () => {},
+      unarchiveOrResumeLocalAgent: async () => ({ agentId: "x", restoredInPlace: true }),
+    });
     expect(inspectedM1.state).toBe("missing");
     if (inspectedM1.state === "missing") {
       expect(inspectedM1.fallbackAgentId).not.toBe("agt_sibling_ws");
