@@ -125,13 +125,15 @@ export function isVisibleSidebarWorkspace(workspace: WorkspaceVisibilityInput): 
   return workspace.background !== true && !workspace.archivingAt;
 }
 
+function isRunningOrWaiting(status: string | null | undefined): boolean {
+  return status === "running" || status === "waiting";
+}
+
 export function resolveWorkspaceStatusBucket(
   indicator: string | null | undefined,
   status?: string | null,
 ): WorkspaceStatusBucketKey {
-  if (indicator === "running") return "running";
-  if (!indicator && status === "running") return "running";
-  return "done";
+  return isRunningOrWaiting(indicator || status) ? "running" : "done";
 }
 
 function parseIsoTimestamp(value: string | null | undefined): number {
@@ -149,7 +151,7 @@ export function workspaceActivityTimestamp(
   const prompt = parseIsoTimestamp(workspace.lastPromptAt);
   const status = workspace.indicator || workspace.status;
   // Only active work and pending input have a status clock unaffected by a read.
-  const live = status === "running" || status === "needs_input";
+  const live = isRunningOrWaiting(status) || status === "needs_input";
   // The native prompt can include maintenance turns or a tab that has since been archived.
   if (!live && timeline > 0 && host && prompt <= host.generatedAtMs) return timeline;
   return Math.max(
@@ -248,7 +250,7 @@ export function buildWorkspaceStatusSummary<T>(
 
   for (const group of groups) {
     if (group.items.length === 0) continue;
-    if (group.key === "running") {
+    if (isRunningOrWaiting(group.key)) {
       runningItems.push(...group.items);
       continue;
     }
@@ -260,7 +262,7 @@ export function buildWorkspaceStatusSummary<T>(
       pushDone(timeKey, group.items);
       continue;
     }
-    // Fold any legacy/plain non-running status group into done.
+    // Fold any other legacy status group into done.
     pushDone("earlier", group.items);
   }
 
