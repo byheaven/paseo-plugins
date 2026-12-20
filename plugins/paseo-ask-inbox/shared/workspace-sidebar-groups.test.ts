@@ -83,15 +83,19 @@ describe("workspace-sidebar-groups", () => {
       .toBe(Date.parse(row.statusEnteredAt));
   });
 
-  test("an awaited agent can be masked by a failure, but cannot revive a newer completion", () => {
+  test("reading or clearing attention does not end a live wait on another agent", () => {
     const activity = new Map([["host", {
       generatedAtMs: 1_000, byWorkspace: {}, awaiting: new Set(["same"]),
     }]]);
     const row = { id: "same", hostId: "host", name: "Example", status: "failed" };
     expect(resolveWorkspaceSidebarGroupKey(row, 2_000, activity)).toBe("running");
     expect(resolveWorkspaceSidebarGroupKey({ ...row, hostId: "other" }, 2_000, activity)).toStartWith("done:");
-    const done = { ...row, status: "done", statusEnteredAt: new Date(1_500).toISOString() };
-    expect(resolveWorkspaceSidebarGroupKey(done, 2_000, activity)).toStartWith("done:");
+    for (const status of ["attention", "done"]) {
+      const read = { ...row, status, statusEnteredAt: new Date(1_500).toISOString() };
+      expect(resolveWorkspaceSidebarGroupKey(read, 2_000, activity)).toBe("running");
+      const settled = new Map([["host", { generatedAtMs: 1_600, byWorkspace: {} }]]);
+      expect(resolveWorkspaceSidebarGroupKey(read, 2_000, settled)).toStartWith("done:");
+    }
   });
 
   test("collapses attention, needs_input, failed and done into done", () => {

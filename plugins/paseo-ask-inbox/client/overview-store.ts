@@ -214,8 +214,9 @@ export function resetOverviewStoreForTests(): void {
 
 export function computeCrossHostOverviewState(): CrossHostOverviewState {
   const s = getInternals();
-  // Another mounted bundle may refill the cache in the original v2 shape.
-  if (s.cachedState && "recoveryReady" in s.cachedState) return s.cachedState;
+  const cached = s.cachedState && "recoveryReady" in s.cachedState ? s.cachedState : null;
+  // Earlier v2 readers can cache a placeholder as disabled before any host reports.
+  if (cached?.enabled || cached?.isLoading) return cached;
 
   const allSlots = Array.from(s.slots.values());
   const reportedSlots = allSlots.filter(
@@ -244,6 +245,7 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     s.cachedState = loading;
     return loading;
   }
+  if (cached) return cached;
 
   const enabledSlots = reportedSlots.filter((slot) => slot.snapshot.enabled);
   if (enabledSlots.length === 0) {

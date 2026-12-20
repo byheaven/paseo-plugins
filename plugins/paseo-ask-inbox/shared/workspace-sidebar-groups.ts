@@ -139,12 +139,9 @@ export function resolveWorkspaceWork(
   const { indicator, status, memberWork } = workspace;
   if (memberWork === "running" || indicator === "running" || status === "running") return "running";
   if (memberWork === "waiting" || indicator === "waiting" || status === "waiting") return "waiting";
+  // A read changes statusEnteredAt without ending the host's wait.
   const host = activity?.get(workspace.hostId ?? "");
-  if (!host?.awaiting?.has(workspace.id)) return null;
-  // A new completion can arrive before the host's next inbox refresh.
-  if ((status === "done" || status === "attention") &&
-    parseIsoTimestamp(workspace.statusEnteredAt) > host.generatedAtMs) return null;
-  return "waiting";
+  return host?.awaiting?.has(workspace.id) ? "waiting" : null;
 }
 
 function parseIsoTimestamp(value: string | null | undefined): number {

@@ -144,13 +144,19 @@ test("an older bundle can publish a snapshot and refill the v2 cache after the f
   assert.equal(computeCrossHostOverviewState().recoveryReady, true);
 });
 
-test("a first registration stays loading until a real snapshot arrives", () => {
+test("a first registration stays loading even when another v2 reader caches the placeholder as disabled", () => {
   resetOverviewStoreForTests();
   beginOverviewConnection(1);
   registerOverviewHost("srv-a", 1);
   endOverviewConnection(1);
-  assert.equal(computeCrossHostOverviewState().isLoading, true);
+  const shared = Reflect.get(globalThis, Symbol.for("paseo-ask-inbox.overview-store.v2"));
+  shared.cachedState = { ...computeCrossHostOverviewState(), isLoading: false };
+  const loading = computeCrossHostOverviewState();
+  assert.equal(loading.isLoading, true);
+  assert.equal(computeCrossHostOverviewState(), loading);
   receiveHostOverviewSnapshot({ ...makeSnap("srv-a", "readonly", 0, "Disabled"), enabled: false }, 1);
-  assert.equal(computeCrossHostOverviewState().isLoading, false);
-  assert.equal(computeCrossHostOverviewState().canWrite, false);
+  const disabled = computeCrossHostOverviewState();
+  assert.equal(disabled.isLoading, false);
+  assert.equal(disabled.canWrite, false);
+  assert.equal(computeCrossHostOverviewState(), disabled);
 });
