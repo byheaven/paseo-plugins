@@ -4,7 +4,7 @@ import type {
   PluginServerContext,
 } from "@getpaseo/plugin/server";
 import { ServerAnnotationStore } from "./server/annotation-store";
-import { createAskUserAsyncTool } from "./server/ask-tool";
+import { attachAskTool, CARD_GUIDANCE_KEY, createAskUserAsyncTool } from "./server/ask-tool";
 import {
   actOnAskCard,
   clearPendingCardsForWorkspaceOnArchive,
@@ -320,6 +320,12 @@ export default function contribute(server: PluginServerContext) {
     settleReportOnServer(input, paseo, makeCardCallbacks(paseo)),
   );
 
+  // A changed prompt on refresh reopens the session. Keep each generation's launch stable.
+  const stopCreateBefore = server.addHook("agent.create.before", async ({ request }) => {
+    if (request.config.internal || request.config.mcpServers?.paseo) return;
+    return { ...request, metadata: { ...request.metadata, [CARD_GUIDANCE_KEY]: 1 } };
+  });
+
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
     const workspaceId = request.workspaceId;
@@ -343,10 +349,7 @@ export default function contribute(server: PluginServerContext) {
         .catch((error) => console.warn("Could not name scheduled workspace", workspaceId, error))
         .finally(() => clearTimeout(timer));
     }
-    return {
-      ...request,
-      tools: [...request.tools, askUserAsyncTool],
-    };
+    return attachAskTool(request, askUserAsyncTool);
   });
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
@@ -562,6 +565,7 @@ export default function contribute(server: PluginServerContext) {
     historyStore.dispose();
     inboxIndexer.dispose();
     scheduleCleanup.dispose();
+    stopCreateBefore();
     stopCreateAfter();
     stopClose();
     stopArchive();

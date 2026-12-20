@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test, { mock } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import contribute from "../index.server.ts";
+import type { AskToolLaunch } from "./ask-tool.ts";
 import { inboxSnapshotRpc } from "../shared/rpc.ts";
 
 function session(id: string, parentAgentId: string | null = null) {
@@ -26,7 +27,7 @@ async function withInbox(
   run: (inbox: ReturnType<typeof startInbox>) => Promise<void>,
 ) {
   const previous = process.env.PASEO_HOME;
-  const home = await mkdtemp(join(tmpdir(), "inbox-permissions-"));
+  const home = await mkdtemp(join(tmpdir(), "inbox-hooks-"));
   process.env.PASEO_HOME = home;
   mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const inbox = startInbox(sessions);
@@ -77,6 +78,16 @@ function startInbox(sessions: Session[]) {
     hooks.get(name)!({ agent, ...data }, context);
   return {
     notifications, stop, emit,
+    async created(request: AskToolLaunch, servers: AskToolLaunch["mcpServers"] = {}): Promise<AskToolLaunch> {
+      const { provider, cwd, metadata, workspaceId } = request;
+      const create = hooks.get("agent.create.before");
+      const created = await create?.({ request: { config: { provider, cwd, mcpServers: servers }, metadata, workspaceId } }, context);
+      return { ...request, metadata: (created as { metadata?: AskToolLaunch["metadata"] })?.metadata ?? metadata };
+    },
+    async open(request: AskToolLaunch) {
+      const result = await hooks.get("agent.open.before")!({ request }, context);
+      return (result ?? request) as AskToolLaunch;
+    },
     async approvals() {
       const page = inboxSnapshotRpc.output.parse(await snapshot({ refresh: true }, context));
       return page.items.flatMap(item => item.kind === "permission" ? [item.requestId] : []);
@@ -94,6 +105,75 @@ function startInbox(sessions: Session[]) {
     },
   };
 }
+
+const capabilities = { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: true };
+const launch = {
+  agentId: "digest", workspaceId: "reading", cwd: "/project", title: null,
+  provider: "better-paseo-antigravity", purpose: "interactive", reason: "create",
+  background: false, metadata: {}, labels: {}, tools: [], env: {}, mcpServers: {},
+  capabilities, appendSystemPrompt: ["Existing instructions"],
+} satisfies AskToolLaunch;
+
+test("a fresh chat can discover its decision tool before loading the tool schema", async () => {
+  await withInbox([], async inbox => {
+    for (const request of [
+      { ...launch, labels: { "paseo.schedule-id": "weekly", "paseo.schedule-run": "run" } },
+      { ...launch, provider: "claude", appendSystemPrompt: undefined },
+      { ...launch, provider: "better-paseo-antigravity-alt", capabilities: { ...capabilities, disabledTools: ["other"] } },
+    ]) {
+      const session = await inbox.created(request);
+      const opened = await inbox.open(session);
+      const tool = opened.tools.find(tool => tool.name === "ask_user_async");
+      assert.ok(tool);
+      const prompts = opened.appendSystemPrompt ?? [];
+      assert.ok(prompts.at(-1)?.includes(tool.name));
+      assert.deepEqual(prompts.slice(0, -1), request.appendSystemPrompt ?? []);
+      const again = await inbox.open({ ...session, appendSystemPrompt: prompts });
+      assert.deepEqual(again.appendSystemPrompt, prompts);
+    }
+  });
+});
+
+test("reload and resume keep both new and pre-upgrade prompt snapshots stable", async () => {
+  await withInbox([], async inbox => {
+    for (const provider of ["better-paseo-antigravity", "claude"]) {
+      const legacy = { ...launch, provider, metadata: { existing: true } };
+      const fresh = await inbox.created(legacy);
+      assert.equal(fresh.metadata.existing, true);
+      const initial = await inbox.open(fresh);
+      assert.notDeepEqual(initial.appendSystemPrompt, legacy.appendSystemPrompt);
+      for (const reason of ["refresh", "resume"] as const) {
+        assert.deepEqual((await inbox.open({ ...fresh, reason })).appendSystemPrompt, initial.appendSystemPrompt);
+        assert.deepEqual((await inbox.open({ ...legacy, reason })).appendSystemPrompt, legacy.appendSystemPrompt);
+      }
+    }
+  });
+});
+
+test("decision guidance respects visibility, delivery policy and existing sessions", async () => {
+  await withInbox([], async inbox => {
+    const variants: Partial<AskToolLaunch>[] = [
+      { purpose: "history" }, { background: true },
+      { background: true, metadata: { "bot-identity.id": "resident" } },
+      { metadata: { "bot-identity.id": "worker", "bot-identity.role": "helper" } },
+      { labels: { "paseo.parent-agent-id": "review-owner" } },
+      { provider: "omp" }, { provider: "omp-local" }, { provider: "codex" }, { provider: "codex-alt" },
+      { reason: "import" },
+      { capabilities: undefined },
+      { capabilities: { ...capabilities, tools: false } },
+      { capabilities: { ...capabilities, appendSystemPrompt: false } },
+      { capabilities: { ...capabilities, disabledTools: ["ask_user_async"] } },
+    ];
+    for (const change of variants) {
+      const opened = await inbox.open(await inbox.created({ ...launch, ...change }));
+      assert.deepEqual(opened.appendSystemPrompt, launch.appendSystemPrompt, JSON.stringify(change));
+    }
+    const custom = await inbox.created(launch, { paseo: { type: "http", url: "https://example.org/mcp" } });
+    assert.deepEqual((await inbox.open(custom)).appendSystemPrompt, launch.appendSystemPrompt);
+    const child = await inbox.open(await inbox.created({ ...launch, labels: { "paseo.parent-agent-id": "owner" } }));
+    assert.ok(child.tools.some(tool => tool.name === "ask_user_async"));
+  });
+});
 
 test("dispatched approvals stay actionable while the router settles, then only a pending request alerts", async () => {
   const child = session("child", "owner");

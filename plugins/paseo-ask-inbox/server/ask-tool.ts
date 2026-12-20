@@ -2,14 +2,51 @@ import { randomBytes } from "node:crypto";
 import {
   defineAgentTool,
   type AgentToolDefinition,
+  type PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 import {
   askUserAsyncInputSchema,
   normalizeAskUserQuestions,
   type AskCardData,
 } from "../shared/ask-card";
+import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
 import { registerAskCard, type CardStateCallbacks } from "./card-state";
 import type { AskNotifier } from "./notifier";
+
+const askToolName = "ask_user_async";
+export const CARD_GUIDANCE_KEY = "ask-inbox.cardGuidance";
+const cardGuidance =
+  `For user decisions, look up ${askToolName} in your Paseo tools or on the paseo MCP server. If listed, load its schema as needed and call it. ` +
+  "Paseo renders interactive cards even when the CLI or IDE reports no desktop UI. Fall back to text choices only if unavailable.";
+
+// Hosts on the minimum supported SDK do not report launch capabilities.
+export type AskToolLaunch = PluginSessionOpenRequest & {
+  readonly capabilities?: {
+    readonly tools: boolean;
+    readonly appendSystemPrompt: boolean;
+    readonly disabledTools: readonly string[];
+  };
+};
+
+export function attachAskTool(request: AskToolLaunch, tool: AgentToolDefinition) {
+  const { capabilities, appendSystemPrompt = [] } = request;
+  const guide =
+    request.metadata?.[CARD_GUIDANCE_KEY] === 1 &&
+    request.reason !== "import" &&
+    request.purpose === "interactive" &&
+    !request.background &&
+    !request.labels[PARENT_AGENT_ID_LABEL_KEY] &&
+    !/^(codex|omp)(-|$)/i.test(request.provider) &&
+    capabilities?.tools &&
+    capabilities.appendSystemPrompt &&
+    !capabilities.disabledTools?.includes(tool.name) &&
+    !appendSystemPrompt.includes(cardGuidance);
+  return {
+    ...request,
+    tools: [...request.tools, tool],
+    ...(guide ? { appendSystemPrompt: [...appendSystemPrompt, cardGuidance] } : {}),
+  };
+}
 
 function makeCardId(): string {
   return `ask-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -21,7 +58,7 @@ export function createAskUserAsyncTool(
   makeCallbacks?: (paseo: Parameters<typeof registerAskCard>[0]) => CardStateCallbacks,
 ): AgentToolDefinition {
   return defineAgentTool({
-    name: "ask_user_async",
+    name: askToolName,
     title: "Ask user asynchronously with interactive cards",
     description:
       "Post a non-blocking interactive question card directly below your final reply in the current chat timeline and in the unified inbox so the user can click options (or add notes) without typing. Returns immediately; write all user-facing conclusions, analysis, comparison, and links in your final reply AFTER calling this tool (Paseo folds pre-tool text into collapsed Steps), omit the card's options and option descriptions from that text, and end the final reply with '❓ 待你回复' plus one short sentence naming what the user decides.",
