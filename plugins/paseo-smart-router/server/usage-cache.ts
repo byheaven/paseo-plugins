@@ -1,4 +1,4 @@
-import { AntigravityUsage, type AntigravityDemand } from "./antigravity-usage";
+import { ANTIGRAVITY_BUDGET_MS, AntigravityUsage, type AntigravityDemand } from "./antigravity-usage";
 import { isUltraReport } from "../shared/omp-quota";
 import { supplementOmpUsage } from "./omp-quota";
 import type { CooldownStore } from "./cooldown-store";
@@ -912,6 +912,15 @@ export interface UsageCacheChangeEvent {
   initialHydration: boolean;
 }
 
+function isRouterAntigravity(id: string): boolean {
+  return id !== "better-paseo-antigravity" && isAntigravityProvider(id);
+}
+
+function eligibleAntigravity(slot: ProviderRuntimeMeta): boolean {
+  return slot.enabled && !slot.familyDisabledOnHost && slot.baseFamily === "better-paseo-antigravity" &&
+    !slot.hasApiKeyEnv && slot.billingMode !== "metered" && slot.authStatus !== "unauthenticated";
+}
+
 export class SmartRouterUsageCache {
   private reports: NormalizedUsageReport[] = [];
   private readonly antigravity?: AntigravityUsage;
@@ -948,6 +957,7 @@ export class SmartRouterUsageCache {
   private paseoRef: Paseo | null = null;
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private antigravityTimer: ReturnType<typeof setTimeout> | null = null;
   private periodicTimer: ReturnType<typeof setInterval> | null = null;
   private lastReportsFingerprint: string | null = null;
   private lastHostProvidersFingerprint: string | null = null;
@@ -964,6 +974,7 @@ export class SmartRouterUsageCache {
         | ReadonlySet<ProviderBaseFamily>
         | readonly ProviderBaseFamily[];
       antigravity?: AntigravityReader;
+      getAntigravityProviders?: () => readonly string[];
       probeUsage?: (
         paseo: UsageProbeLike | null,
         options?: { forceRefresh?: boolean },
@@ -1004,6 +1015,9 @@ export class SmartRouterUsageCache {
   }
 
   rememberPaseo(paseo: Paseo): void {
+    if (!this.paseoRef && this.periodicTimer && !this.warmupTimer) {
+      void this.scheduleAntigravityRefresh(paseo);
+    }
     const isNew = this.paseoRef !== paseo;
     this.paseoRef = paseo;
     if (
@@ -1036,12 +1050,44 @@ export class SmartRouterUsageCache {
   }
 
   private currentAntigravityReports(): NormalizedUsageReport[] {
-    if (!this.antigravity || isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) {
+    const host = this.hostProvidersCache;
+    const slots = this.providerMetaCache;
+    if (!this.antigravity || !host || !slots || this.providerMetaReadError ||
+        isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) {
       return [];
     }
-    const host = this.hostProvidersCache;
-    return this.antigravity.reports().filter(r =>
-      host?.availableProviders.has(r.sourceId) && !host.disabledProviders.has(r.sourceId));
+    return this.antigravity.reports().filter(({ sourceId }) => {
+      if (!host.availableProviders.has(sourceId) || host.disabledProviders.has(sourceId)) return false;
+      const slot = slots.find(s => s.id === sourceId);
+      return slot ? eligibleAntigravity(slot) : sourceId === "antigravity";
+    });
+  }
+
+  peekOfficialAntigravityUsage(): NormalizedUsageReport | undefined {
+    return this.currentAntigravityReports().find(report => report.sourceId === "antigravity");
+  }
+
+  async scheduleAntigravityRefresh(paseo: Paseo | null = this.paseoRef): Promise<void> {
+    const ids = this.deps?.getAntigravityProviders?.() ?? [];
+    if (!this.antigravity || this.disposed || !paseo || !ids.length) return;
+    await this.requestAntigravity(paseo, {
+      antigravityProviders: ids,
+      backgroundAntigravity: true,
+    });
+  }
+
+  private armAntigravityTimer(): void {
+    if (this.antigravityTimer) clearTimeout(this.antigravityTimer);
+    this.antigravityTimer = null;
+    if (!this.antigravity || !this.periodicTimer || this.disposed) return;
+    const ids = this.deps?.getAntigravityProviders?.() ?? [];
+    if (!ids.some(isRouterAntigravity) ||
+        isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) return;
+    this.antigravityTimer = setTimeout(() => {
+      this.antigravityTimer = null;
+      void this.scheduleAntigravityRefresh();
+    }, this.antigravity.nextRefreshDelay(ids));
+    this.antigravityTimer.unref?.();
   }
 
   private requestAntigravity(
@@ -1049,36 +1095,57 @@ export class SmartRouterUsageCache {
   ): Promise<void> | undefined {
     const ids = options?.antigravityProviders;
     const agy = this.antigravity;
-    if (!agy || !ids || this.disposed) return;
-    const wanted = (id: string) => id !== "better-paseo-antigravity" && isAntigravityProvider(id);
-    if (ids !== "all" && !ids.some(wanted)) return;
+    if (!agy || !ids || this.disposed || (ids !== "all" && !ids.some(isRouterAntigravity))) return;
     if (isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) {
       agy.invalidate();
       return;
     }
     const seq = this.invalidationSeq;
-    return Promise.all([this.getHostProviders(paseo), this.getProviderMeta()])
-      .then(async ([host]) => {
+    const force = options?.forceAntigravity === true;
+    const background = options?.backgroundAntigravity === true && !force;
+    const release = background ? undefined : agy.beginVerification(ids);
+    if (release) this.reportsRevision++;
+    const deadline = performance.now() + ANTIGRAVITY_BUDGET_MS;
+    let timer: ReturnType<typeof setTimeout>;
+    const fail = () => {
+      if (seq !== this.invalidationSeq) return;
+      if (ids === "all") agy.invalidate();
+      else for (const id of ids) agy.invalidate(id);
+    };
+    const ready = Promise.all([this.getHostProviders(paseo), this.getProviderMeta()]);
+    return Promise.race([
+      ready,
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ANTIGRAVITY_BUDGET_MS); }),
+    ])
+      .then(async result => {
         if (seq !== this.invalidationSeq || this.disposed) return;
+        if (!result || this.providerMetaReadError ||
+            isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) return fail();
+        const [host] = result;
+        // Include healthy stock providers synthesized from the live catalog after both reads settle.
         const meta = buildProviderMetaMap(this.peekProviderMeta());
-        const targets = ids === "all" ? meta.keys() : new Set(ids);
+        const targets = ids === "all" ? host.availableProviders : new Set(ids);
         const pending: Promise<void>[] = [];
         for (const id of targets) {
-          if (!wanted(id)) continue;
+          if (!isRouterAntigravity(id)) continue;
           const slot = meta.get(id);
+          const remaining = deadline - performance.now();
           if (!host.availableProviders.has(id) || host.disabledProviders.has(id) ||
-              this.providerMetaReadError || !slot?.enabled || slot.familyDisabledOnHost ||
-              slot.baseFamily !== "better-paseo-antigravity" || slot.hasApiKeyEnv ||
-              slot.billingMode === "metered" || slot.authStatus === "unauthenticated") {
+              !slot || !eligibleAntigravity(slot) || remaining <= 0) {
             agy.invalidate(id);
             continue;
           }
-          pending.push(agy.refresh(slot, options?.forceAntigravity === true));
+          pending.push(agy.refresh(slot, force, background, remaining));
         }
+        release?.();
         await Promise.all(pending);
       })
-      .catch(() => {
-        if (seq === this.invalidationSeq) agy.invalidate();
+      .catch(fail)
+      .finally(() => {
+        clearTimeout(timer);
+        release?.();
+        if (release) this.reportsRevision++;
+        this.armAntigravityTimer();
       });
   }
 
@@ -1214,6 +1281,7 @@ export class SmartRouterUsageCache {
       // Only synthesize built-in providers from catalog; never guess a custom slot's baseFamily
       // from its name prefix when config metadata is missing or unreadable (P0 #1).
       if (!RESERVED_PROVIDER_IDS.has(cat.id)) continue;
+      if (cat.id === "antigravity" && this.providerMetaReadError) continue;
       const report = reportById.get(cat.id);
       const baseFamily = inferBaseFamilyFromId(cat.id);
       byId.set(cat.id, {
@@ -1268,7 +1336,8 @@ export class SmartRouterUsageCache {
 
   getSlotResolvedAccountId(providerId: string): string | null {
     if (this.antigravity && isAntigravityProvider(providerId)) {
-      return this.antigravity.identity(providerId);
+      return this.currentAntigravityReports().some(r => r.sourceId === providerId)
+        ? this.antigravity.identity(providerId) : null;
     }
     return this.slotAccountIds.get(providerId) ?? null;
   }
@@ -1352,6 +1421,14 @@ export class SmartRouterUsageCache {
         return this.mergeProviderMetaWithRuntime(this.providerMetaCache ?? []);
       }
 
+      if (nextReadError) this.antigravity?.invalidate();
+      for (const previous of this.providerMetaCache ?? []) {
+        if (!isRouterAntigravity(previous.id)) continue;
+        const next = nextMeta.find(slot => slot.id === previous.id);
+        if (!next || !eligibleAntigravity(next) || previous.isolatedHomePath !== next.isolatedHomePath) {
+          this.antigravity?.invalidate(previous.id);
+        }
+      }
       this.providerMetaCache = nextMeta;
       this.providerMetaReadError = nextReadError;
       this.providerMetaFetchedAtMs = this.nowMs();
@@ -1421,6 +1498,7 @@ export class SmartRouterUsageCache {
     this.warmupTimer = setTimeout(() => {
       this.warmupTimer = null;
       if (this.disposed) return;
+      void this.scheduleAntigravityRefresh();
       void this.refreshUsage(this.paseoRef, { forceRefresh: false }).catch(() => {});
     }, 1_500);
     this.warmupTimer.unref?.();
@@ -1434,6 +1512,8 @@ export class SmartRouterUsageCache {
   dispose(): void {
     this.disposed = true;
     this.antigravity?.invalidate();
+    if (this.antigravityTimer) clearTimeout(this.antigravityTimer);
+    this.antigravityTimer = null;
     if (this.warmupTimer) {
       clearTimeout(this.warmupTimer);
       this.warmupTimer = null;
@@ -1628,7 +1708,7 @@ export class SmartRouterUsageCache {
         Promise.race([
           pending.then(() => true),
           new Promise<false>(resolve => {
-            timer = setTimeout(() => resolve(false), options?.waitBudgetMs ?? 6_000);
+            timer = setTimeout(() => resolve(false), options?.waitBudgetMs ?? ANTIGRAVITY_BUDGET_MS + 100);
           }),
         ]),
         base,
@@ -1763,7 +1843,7 @@ export class SmartRouterUsageCache {
       const liveDisabledFamilies = this.deps?.getDisabledFamilies?.();
       // The stock source is a manual, potentially stale, account-unbound snapshot.
       const cleanedBase = filterOutSelf(baseReports as AttributedUsageReport[])
-        .filter(r => !this.antigravity || !isAntigravityProvider(r.sourceId) || r.sourceId === "better-paseo-antigravity");
+        .filter(r => !this.antigravity || !isRouterAntigravity(r.sourceId));
       await this.deps?.cooldownStore?.observeOmpQuota(cleanedBase, this.nowMs());
       const attributed = await attributeCliUsageReports(
         cleanedBase,

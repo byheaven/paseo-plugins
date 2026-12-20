@@ -16,6 +16,7 @@ import {
 import { resolvePaseoHome } from "./paths";
 
 const TTL_MS = 5 * 60_000;
+export const ANTIGRAVITY_BUDGET_MS = 7_500;
 const RETRY_MS = 60_000;
 const config = z.object({
   agents: z.object({ providers: z.record(z.string(), z.unknown()).optional() }).optional(),
@@ -31,6 +32,7 @@ const profile = z.object({
 export interface AntigravityDemand {
   antigravityProviders?: readonly string[] | "all";
   forceAntigravity?: boolean;
+  backgroundAntigravity?: boolean;
 }
 
 interface Sample {
@@ -103,6 +105,7 @@ function sample(
 
 export class AntigravityUsage {
   private readonly samples = new Map<string, Sample>();
+  private readonly verifying = new Set<ReadonlySet<string>>();
   private readonly pending = new Map<string, { controller: AbortController; result: Promise<void>; force: boolean }>();
   private readonly home: string;
   private readonly configPath: string;
@@ -129,36 +132,74 @@ export class AntigravityUsage {
     }
   }
 
+  // Hide the old login before the first async catalog lookup, including from concurrent snapshots.
+  beginVerification(ids: readonly string[] | "all"): () => void {
+    const checked = new Set(ids === "all" ? this.samples.keys() : ids);
+    this.verifying.add(checked);
+    return () => this.verifying.delete(checked);
+  }
+
+  private visible(id: string): boolean {
+    if (this.pending.has(id)) return false;
+    for (const checked of this.verifying) if (checked.has(id)) return false;
+    return true;
+  }
+
+  nextRefreshDelay(ids: readonly string[]): number {
+    const now = this.now();
+    let delay = TTL_MS;
+    for (const id of ids) {
+      const sample = this.samples.get(id);
+      if (sample && sample.sampledAt <= now) {
+        delay = Math.min(delay, sample.expires - now);
+      }
+    }
+    return Math.max(1_000, delay);
+  }
+
   reports(): NormalizedUsageReport[] {
     const now = this.now();
     return Array.from(this.samples.values())
-      .filter(s => !this.pending.has(s.report.sourceId) && s.sampledAt <= now && now < s.expires)
+      .filter(s => this.visible(s.report.sourceId) && s.sampledAt <= now && now < s.expires)
       .map(s => s.report);
   }
 
   identity(id: string): string | null {
     const sample = this.samples.get(id);
     const now = this.now();
-    return sample && !this.pending.has(id) && sample.sampledAt <= now && now < sample.expires
+    return sample && this.visible(id) && sample.sampledAt <= now && now < sample.expires
       ? sample.identity
       : null;
   }
 
-  refresh(meta: ProviderRuntimeMeta, force: boolean): Promise<void> {
+  refresh(
+    meta: ProviderRuntimeMeta, force: boolean, background: boolean, budgetMs: number,
+  ): Promise<void> {
     const id = meta.id;
     const inflight = this.pending.get(id);
     if (inflight) {
       inflight.force ||= force;
       return inflight.result;
     }
-    const controller = new AbortController();
-    const { signal } = controller;
     const prev = this.samples.get(id);
     const home = meta.isolatedHomePath || this.home;
-    const result = this.read(meta, home, prev, force, signal)
-      .catch(() => sample(id, home, null, [], this.now()))
+    const now = this.now();
+    if (!force && background && prev?.home === home && prev.sampledAt <= now && now < prev.expires) {
+      return Promise.resolve();
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const unavailable = () => sample(id, home, null, [], this.now());
+    let deadline: ReturnType<typeof setTimeout>;
+    const stopped = new Promise<Sample>(resolve => {
+      signal.addEventListener("abort", () => resolve(unavailable()), { once: true });
+      deadline = setTimeout(() => controller.abort(), Math.max(0, budgetMs));
+    });
+    const result = Promise.race([this.read(meta, home, prev, force, signal), stopped])
+      .catch(unavailable)
       .then(next => {
-        if (signal.aborted) return;
+        clearTimeout(deadline);
+        if (this.pending.get(id)?.controller !== controller) return;
         this.pending.delete(id);
         this.samples.set(id, next);
         if (prev !== next) this.changed(prev?.report, next.report);
@@ -177,7 +218,9 @@ export class AntigravityUsage {
     if (!await sameLaunch(meta, this.home, this.configPath) || signal.aborted) return unknown();
     const identity = await this.reader.identity(home, meta.isCustomProfile, signal);
     if (!identity || signal.aborted) return unknown();
-    if (warm && prev.identity === identity && this.now() < prev.expires && !this.pending.get(meta.id)?.force) return prev;
+    if (warm && prev.identity === identity && this.now() < prev.expires && !this.pending.get(meta.id)?.force) {
+      return await sameLaunch(meta, this.home, this.configPath) ? prev : unknown();
+    }
     const windows = await this.reader.usage(home, meta.isCustomProfile, signal);
     if (signal.aborted || !await sameLaunch(meta, this.home, this.configPath)) return unknown();
     // The zero-turn usage response contains no account ID. Discard a read spanning a login change.

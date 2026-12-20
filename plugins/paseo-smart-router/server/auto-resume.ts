@@ -192,7 +192,7 @@ export interface AutoResumeCoordinatorDeps {
   usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   decisionLog?: DecisionLogStore;
-  probeUsage?: (paseo: Paseo, options?: { forceRefresh?: boolean }) => Promise<NormalizedUsageReport[]>;
+  probeUsage?: (paseo: Paseo, options?: { forceRefresh?: boolean; antigravityProviders?: readonly string[] }) => Promise<NormalizedUsageReport[]>;
   handoffToBot?: (
     paseo: Paseo,
     params: BotHandoffParams,
@@ -569,16 +569,22 @@ export class AutoResumeCoordinator {
     }
   }
 
-  private async runProbe(paseo: Paseo, forceRefresh: boolean, provider?: string): Promise<NormalizedUsageReport[]> {
-    if (this.deps?.probeUsage) {
-      return this.deps.probeUsage(paseo, { forceRefresh }).catch(() => []);
-    }
-    if (this.deps?.usageCache) {
-      return this.deps.usageCache.refreshUsage(paseo, {
-        forceRefresh, antigravityProviders: provider ? [provider] : [],
-      }).catch(() => []);
-    }
-    return [];
+  private async runProbe(paseo: Paseo, snapshot: ResumeAgent): Promise<NormalizedUsageReport[]> {
+    const config = this.getConfig();
+    const origin = parseRouteProvenance(snapshot.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
+    const route = origin && config.recovery.routeFailoverEnabled &&
+      !snapshot.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]
+      ? config.routes.find(r => r.id === origin.routeId)
+      : null;
+    const candidates = route?.candidates
+      .filter(c => c.enabled && !config.providerControls[c.provider]?.paused)
+      .map(c => c.provider) ?? [];
+    const options = {
+      forceRefresh: true,
+      antigravityProviders: [...new Set([snapshot.provider, ...candidates])],
+    };
+    if (this.deps?.probeUsage) return this.deps.probeUsage(paseo, options).catch(() => []);
+    return this.deps?.usageCache?.refreshUsage(paseo, options).catch(() => []) ?? [];
   }
 
   private async runHandoff(
@@ -1061,7 +1067,7 @@ export class AutoResumeCoordinator {
       }
 
       // Eligibility gates automatic actions, not observation of an account-wide limit.
-      const ultraReports = ultra ? await this.runProbe(paseo, true) : null;
+      const ultraReports = ultra ? await this.runProbe(paseo, snapshot) : null;
       if (ultraReports && (ultraMonthlyWindow(ultraReports, nowMs)?.exhausted ||
           this.deps?.cooldownStore?.peekActive(nowMs).some(c => c.provider === "omp" && c.scope))) {
         await this.deps?.cooldownStore?.observeOmpQuota(ultraReports, nowMs);
@@ -1113,7 +1119,7 @@ export class AutoResumeCoordinator {
         return { handled: true };
       }
 
-      const reports = ultraReports ?? await this.runProbe(paseo, true, snapshot.provider);
+      const reports = ultraReports ?? await this.runProbe(paseo, snapshot);
       const stillStopped = async () => {
         const fresh = await refreshForRecovery(handle);
         const liveJob = readAgentAutoResumeState(
@@ -1492,7 +1498,7 @@ export class AutoResumeCoordinator {
           }
 
           if (cachedReports === null || (isAntigravityProvider(snapshot.provider) && !probed.has(snapshot.provider))) {
-            cachedReports = await this.runProbe(paseo, true, snapshot.provider);
+            cachedReports = await this.runProbe(paseo, snapshot);
             probed.add(snapshot.provider);
           }
 

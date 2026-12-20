@@ -32,18 +32,17 @@ const DENY_PAYLOAD_JSON = JSON.stringify({
 //   unset (non-Paseo CLI/IDE sessions) or when no per-instance marker exists under this host's
 //   `agy-ban-schedule.d/` directory.
 // - Resolves PASEO_HOME with ${HOME}/.paseo fallback to stay aligned with `resolvePaseoHome()`.
-function guardedHook(payload: string, condition = ""): string {
-  return `cat >/dev/null; ${condition} h="\${PASEO_HOME:-\${HOME:+\${HOME}/.paseo}}"; ` +
+function guardedHook(payload: string): string {
+  return `cat >/dev/null; h="\${PASEO_HOME:-\${HOME:+\${HOME}/.paseo}}"; ` +
   `if [ -n "\${PASEO_AGENT_ID:-}" ] && [ -n "$h" ]; then ` +
   `for f in "$h/plugin-data/paseo-smart-router/${AGY_SCHEDULE_SENTINEL_DIRNAME}/"*${MARKER_SUFFIX}; do ` +
   `if [ -f "$f" ]; then printf '%s\\n' '${payload}'; break; fi; done; fi`;
 }
 
 export const AGY_SCHEDULE_HOOK_COMMAND = guardedHook(DENY_PAYLOAD_JSON);
-const detachCommand = guardedHook(
-  JSON.stringify({ overwrite: { IsDaemon: true } }),
-  'test "$PASEO_AGY_GUARD_ACTIVE" = 1 || exit 0; ',
-);
+// The launch wrapper, independent of the optional schedule policy, scopes this to a single session.
+const detachCommand = `cat >/dev/null; if [ -n "\${PASEO_AGENT_ID:-}" ] && [ "\${PASEO_AGY_GUARD_ACTIVE:-}" = 1 ]; ` +
+  `then printf '%s\\n' '{"overwrite":{"IsDaemon":true}}'; fi`;
 
 export const AGY_SCHEDULE_HOOK_ENTRY = {
   PreToolUse: [
@@ -605,6 +604,14 @@ export class AgyScheduleHookManager {
    * Cheap self-healing check awaited on Antigravity session create/open and triggered on turns.
    * Also retries any previously failed disable marker cleanup so OFF never silently sticks ON.
    */
+  async ensureSessionGuard(): Promise<void> {
+    await this.runSerialized(async () => {
+      if (this.disposed || this.platform === "win32") throw new Error("Session hook unavailable");
+      const dir = await this.resolveSafeRealConfigDir(join(this.home, ".gemini"), await realpath(this.home));
+      await this.upsertHooksFile(join(dir, "hooks.json"));
+    });
+  }
+
   async ensureSynced(options?: { readonly forceIncludeDefault?: boolean }): Promise<void> {
     if (this.disposed || this.platform === "win32") return;
     const opEpoch = this.desiredEpoch;

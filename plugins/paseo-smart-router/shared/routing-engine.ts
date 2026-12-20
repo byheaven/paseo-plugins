@@ -717,7 +717,7 @@ function evaluateCandidate(
   if (!report || report.status !== "available") {
     return {
       ...base,
-      status: "usage_unknown",
+      status: candidate.provider === "antigravity" ? "unavailable_on_host" : "usage_unknown",
       skipReason: "无实时配额读数",
       quotaSummary: "配额未知",
     };
@@ -750,6 +750,9 @@ function evaluateCandidate(
   }
   const quotaSummary = summaryParts.length > 0 ? summaryParts.join(" · ") : "配额未知";
 
+  if (candidate.provider === "antigravity" && (weeklyUsedPct === null || sessionUsedPct === null)) {
+    return { ...base, status: "unavailable_on_host", skipReason: "当前模型缺少周或 5h 配额读数", quotaSummary };
+  }
   if (weeklyUsedPct === null && sessionUsedPct === null) {
     return {
       ...base,

@@ -66,6 +66,21 @@ import {
 
 type Paseo = PluginHandlerContext["paseo"];
 
+const antigravityUsageRpc = defineRpc({
+  name: "smart-router.antigravity-usage",
+  input: z.object({}).strict(),
+  output: z.object({
+    report: z.object({
+      sourceId: z.literal("antigravity"),
+      status: z.literal("available"),
+      observedAt: z.string(),
+      windows: z.array(z.object({
+        id: z.string(), remainingPct: z.number().nullable(), resetsAt: z.string().nullable(),
+      })),
+    }).nullable(),
+  }),
+});
+
 const startRecoveryRpc = defineRpc({
   name: "smart-router.start-recovery",
   input: z.object({}),
@@ -118,7 +133,13 @@ export function createSmartRouterServer(
     currentConfig.cluster.disabledFamilies;
   const stateEpoch = new HostStateEpochTracker();
   const cooldownStore = new CooldownStore();
+  const activeCandidates = () => settingsReady && settingsValid && !disposed
+    ? currentConfig.routes.flatMap(route => route.candidates
+        .filter(c => c.enabled && !currentConfig.providerControls[c.provider]?.paused)
+        .map(c => c.provider))
+    : [];
   const usageCache = new SmartRouterUsageCache({
+    getAntigravityProviders: activeCandidates,
     cooldownStore,
     ...overrides?.usageCacheDeps,
     getDisabledFamilies:
@@ -299,7 +320,8 @@ export function createSmartRouterServer(
   let guardRecoveryStarted = false;
   const needsRecovery = () =>
     (currentConfig.policy.nativeUnattendedModeGuard && !guardRecoveryStarted) ||
-    (currentConfig.recovery.enabled && !recoveryStarted);
+    (currentConfig.recovery.enabled && !recoveryStarted) ||
+    (!lastPaseo && activeCandidates().some(id => isAntigravityFamily(id)));
   let bootstrapping = false;
   let disposed = false;
   let stopPermissionBefore: (() => void) | null = null;
@@ -436,6 +458,7 @@ export function createSmartRouterServer(
       recoveryStarted = false;
     }
     if (lastPaseo) {
+      void usageCache.scheduleAntigravityRefresh(lastPaseo);
       startRecovery(lastPaseo);
     } else if (settingsReady && needsRecovery() && !bootstrapping) {
       bootstrapping = true;
@@ -447,6 +470,7 @@ export function createSmartRouterServer(
 
   server.handle(startRecoveryRpc, async (_, { paseo }) => {
     bindPaseo(paseo);
+    void usageCache.scheduleAntigravityRefresh(paseo);
     return {};
   });
 
@@ -546,6 +570,17 @@ export function createSmartRouterServer(
             disabledFamilies: getAuthoritativeDisabledFamilies(),
           })),
     });
+  });
+
+  server.handle(antigravityUsageRpc, async () => {
+    const row = usageCache.peekOfficialAntigravityUsage();
+    if (!row?.observedAt || row.status !== "available") return { report: null };
+    return { report: {
+      sourceId: "antigravity" as const,
+      status: row.status,
+      observedAt: row.observedAt,
+      windows: row.windows.map(({ id, remainingPct, resetsAt }) => ({ id, remainingPct, resetsAt })),
+    } };
   });
 
   server.handle(hostHealthRpc, async (input, { paseo }) => {
@@ -858,6 +893,7 @@ export function createSmartRouterServer(
     nativeModeGuard.onOpenBefore(request);
     const wrap = await antigravitySessionWrap(request.provider);
     if (wrap && request.wrap) throw new Error("Conflicting session launch wrappers");
+    if (wrap) await agyScheduleHook.ensureSessionGuard();
     if (request.purpose === "history" || isHiddenHelperAgent(request)) {
       return wrap ? { ...request, wrap } : undefined;
     }
