@@ -57,6 +57,71 @@ function decodeJwtPayloadNonSecret(jwt: string): Record<string, unknown> | null 
   }
 }
 
+export interface CodexAuthClassification {
+  isApiKey: boolean;
+  hasCredentials: boolean;
+}
+
+/**
+ * Mirror `openai/codex` `AuthDotJson::resolved_mode()` precedence:
+ * explicit `auth_mode` wins over residual `OPENAI_API_KEY`; when `auth_mode` is omitted,
+ * personal access token wins over Bedrock/API-key fields, which win over ChatGPT tokens.
+ */
+export function classifyCodexAuthDotJson(
+  parsed: Record<string, unknown>,
+): CodexAuthClassification {
+  const rawMode =
+    typeof parsed.auth_mode === "string" ? parsed.auth_mode.trim().toLowerCase() : "";
+  const hasOpenAiApiKey =
+    typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim().length > 0;
+  const hasPersonalAccessToken =
+    typeof parsed.personal_access_token === "string" &&
+    parsed.personal_access_token.trim().length > 0;
+  const hasBedrockApiKey =
+    Boolean(parsed.bedrock_api_key) &&
+    typeof parsed.bedrock_api_key === "object" &&
+    !Array.isArray(parsed.bedrock_api_key);
+  const hasBedrockAccessKeys =
+    Boolean(parsed.bedrock_access_keys) &&
+    typeof parsed.bedrock_access_keys === "object" &&
+    !Array.isArray(parsed.bedrock_access_keys);
+  const hasChatgptTokens =
+    (Boolean(parsed.tokens) &&
+      typeof parsed.tokens === "object" &&
+      !Array.isArray(parsed.tokens)) ||
+    (typeof parsed.access_token === "string" && parsed.access_token.trim().length > 0);
+
+  if (rawMode) {
+    if (rawMode === "apikey") {
+      return { isApiKey: true, hasCredentials: hasOpenAiApiKey };
+    }
+    if (rawMode === "bedrockapikey") {
+      return { isApiKey: true, hasCredentials: hasBedrockApiKey };
+    }
+    if (rawMode === "bedrockaccesskeys") {
+      return { isApiKey: true, hasCredentials: hasBedrockAccessKeys };
+    }
+    if (rawMode === "chatgpt" || rawMode === "chatgptauthtokens") {
+      return { isApiKey: false, hasCredentials: hasChatgptTokens };
+    }
+    if (rawMode === "personalaccesstoken") {
+      return { isApiKey: false, hasCredentials: hasPersonalAccessToken };
+    }
+    return { isApiKey: false, hasCredentials: false };
+  }
+
+  if (hasPersonalAccessToken) {
+    return { isApiKey: false, hasCredentials: true };
+  }
+  if (hasBedrockApiKey || hasBedrockAccessKeys) {
+    return { isApiKey: true, hasCredentials: true };
+  }
+  if (hasOpenAiApiKey) {
+    return { isApiKey: true, hasCredentials: true };
+  }
+  return { isApiKey: false, hasCredentials: hasChatgptTokens };
+}
+
 /**
  * Read non-secret Codex identity metadata (`accountId`, `email`) from `<codexHome>/auth.json`
  * without ever exposing or logging credentials or tokens.
@@ -68,7 +133,7 @@ export async function readCodexHomeIdentity(
   if (authRead.kind !== "ok") return null;
   try {
     const parsed = JSON.parse(authRead.content) as Record<string, unknown>;
-    if (typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim().length > 0) {
+    if (classifyCodexAuthDotJson(parsed).isApiKey) {
       return { accountId: null, email: null, isApiKey: true };
     }
     const tokens =
@@ -200,6 +265,52 @@ export function resolveDefaultClaudeConfigTarget(options?: {
   };
 }
 
+export interface DefaultHomeApiKeyInspection {
+  isApiKey: boolean;
+  hasCredentials: boolean;
+}
+
+/**
+ * Check whether the default Codex (`~/.codex/auth.json`) or Claude (`~/.claude/settings.json`)
+ * credential file configures a metered API key, returning booleans only (never secrets).
+ */
+export async function inspectDefaultHomeApiKey(
+  family: "codex" | "claude",
+  options?: { configuredPath?: string | null; homeOverride?: string },
+): Promise<DefaultHomeApiKeyInspection> {
+  if (family === "codex") {
+    const codexHome = resolveDefaultCodexHomePath(options);
+    const authRead = await readRegularNonSymlinkFileDetailed(join(codexHome, "auth.json"));
+    if (authRead.kind !== "ok") return { isApiKey: false, hasCredentials: false };
+    try {
+      const parsed = JSON.parse(authRead.content) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { isApiKey: false, hasCredentials: false };
+      }
+      const classified = classifyCodexAuthDotJson(parsed);
+      return { isApiKey: classified.isApiKey, hasCredentials: classified.hasCredentials };
+    } catch {
+      return { isApiKey: false, hasCredentials: false };
+    }
+  }
+
+  const target = resolveDefaultClaudeConfigTarget(options);
+  const settingsDir = target.isDefaultHome
+    ? join(options?.homeOverride ?? homedir(), ".claude")
+    : target.dir;
+  const settingsRead = await readRegularNonSymlinkFileDetailed(join(settingsDir, "settings.json"));
+  if (settingsRead.kind !== "ok") return { isApiKey: false, hasCredentials: false };
+  try {
+    const parsed = JSON.parse(settingsRead.content) as { env?: Record<string, unknown> };
+    const key = parsed?.env?.ANTHROPIC_API_KEY;
+    if (typeof key === "string" && key.trim().length > 0) {
+      return { isApiKey: true, hasCredentials: true };
+    }
+  } catch {
+  }
+  return { isApiKey: false, hasCredentials: false };
+}
+
 export interface IsolatedHomeInspection {
   authStatus: ProviderRuntimeMeta["authStatus"];
   hasApiKey: boolean;
@@ -223,13 +334,11 @@ export async function inspectCodexIsolatedHome(
   } else if (authRead.kind === "ok") {
     try {
       const parsed = JSON.parse(authRead.content) as Record<string, unknown>;
-      if (typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim().length > 0) {
+      const classified = classifyCodexAuthDotJson(parsed);
+      if (classified.isApiKey && classified.hasCredentials) {
         authStatus = "authenticated";
         hasApiKey = true;
-      } else if (
-        (parsed.tokens && typeof parsed.tokens === "object") ||
-        (typeof parsed.access_token === "string" && parsed.access_token.trim().length > 0)
-      ) {
+      } else if (!classified.isApiKey && classified.hasCredentials) {
         authStatus = "authenticated";
       }
     } catch {
