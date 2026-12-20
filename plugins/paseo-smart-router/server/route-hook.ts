@@ -915,7 +915,9 @@ export async function handleAgentCreateBefore(
     await Promise.all([
       context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
         skipBackgroundRefresh: true,
-        antigravityProviders: route.candidates.filter(c => c.enabled).map(c => c.provider),
+        antigravityProviders: route.candidates
+          .filter(c => c.enabled && !config.providerControls[c.provider]?.paused)
+          .map(c => c.provider),
       }),
       context.usageCache.getHostProviders(context.paseo),
       context.usageCache.getCodexFastPrevState(),
@@ -1297,7 +1299,9 @@ export async function buildRouterPreview(params: {
         : Promise.resolve([] as RetainedAccountDir[]),
       params.usageCache.refreshUsage(params.paseo, {
         forceRefresh: forceUsage,
-        ...(forceUsage ? { antigravityProviders: "all" as const, forceAntigravity: true } : {}),
+        antigravityProviders: "all",
+        forceAntigravity: forceUsage,
+        backgroundAntigravity: !forceUsage,
       }),
     ]);
     // Resolve persisted protection/credits state and providerMeta AFTER usage & host provider

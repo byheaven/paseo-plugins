@@ -636,6 +636,7 @@ export function createSmartRouterUsageSource(params: {
       if (scope.kind !== "session" || scope.provider !== SMART_ROUTER_PROVIDER_ID) {
         return [];
       }
+      void usageCache.scheduleAntigravityRefresh(getPaseo?.());
       const hasCached = usageCache.peekReports().length > 0;
       const report = hasCached ? await buildReport() : undefined;
       if (!hasCached) {
@@ -653,6 +654,7 @@ export function createSmartRouterUsageSource(params: {
       ];
     },
     async fetch() {
+      void usageCache.scheduleAntigravityRefresh(getPaseo?.());
       return buildReport();
     },
   };

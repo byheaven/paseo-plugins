@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseSmartRouterConfig } from "../shared/settings";
 import { resolveSmartRoute, selectPoolWindows } from "../shared/routing-engine";
+import { AntigravityUsage } from "./antigravity-usage";
 import { parseAntigravityUsagePayload } from "./engine-profile-probes";
 import { readHostProviderMetaResult } from "./provider-profile-store";
 import { SmartRouterUsageCache } from "./usage-cache";
@@ -82,6 +83,10 @@ async function setup(onlyOfficial = false) {
     account: "private-user",
     isolatedAccount: "isolated-user",
     disabled: false,
+    configured: [] as string[],
+    identityChecks: 0,
+    metadataError: false,
+    onIdentity: async () => {},
     remaining: 0.86,
     fail: false,
     queried: [] as string[],
@@ -91,9 +96,12 @@ async function setup(onlyOfficial = false) {
     statePath: join(home, "state.json"),
     homeOverride: home,
     now: () => state.now,
+    getAntigravityProviders: () => state.configured,
     getDisabledFamilies: () => state.disabled ? ["better-paseo-antigravity"] : [],
     readDisabledProviders: async () => new Set(),
-    readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: home }),
+    readProviderMetaResult: async () => state.metadataError
+      ? { readError: true, meta: [] }
+      : readHostProviderMetaResult({ paseoHome, homeOverride: home }),
     probeUsage: async () => onlyOfficial ? [] : [{
       sourceId: "codex", status: "available", windows: [], balances: [], planLabel: null,
     }, {
@@ -102,7 +110,11 @@ async function setup(onlyOfficial = false) {
       observedAt: "2024-01-01T00:00:00Z",
     }],
     antigravity: {
-      identity: async (dir: string) => dir === slot ? state.isolatedAccount : state.account,
+      identity: async (dir: string) => {
+        state.identityChecks++;
+        await state.onIdentity();
+        return dir === slot ? state.isolatedAccount : state.account;
+      },
       usage: async (dir: string) => {
         state.queried.push(dir);
         await state.onQuery();
@@ -114,7 +126,7 @@ async function setup(onlyOfficial = false) {
   const source = createSmartRouterUsageSource({ usageCache: cache, getConfig: () => settings, now: () => state.now });
   const read = () => cache.peekReports().filter(r => r.sourceId !== "codex");
   const close = async () => { cache.dispose(); await rm(home, { recursive: true, force: true }); };
-  return { home, slot, host: host as never, state, providers, save, cache, source, read, close };
+  return { home, slot, paseoHome, host: host as never, state, providers, save, cache, source, read, close };
 }
 
 describe("Antigravity subscription demand", () => {
@@ -172,6 +184,136 @@ describe("Antigravity subscription demand", () => {
       expect(read()).toEqual([]);
       expect(state.queried).toHaveLength(3);
     } finally { await close(); }
+  });
+
+  test("startup and repeated panel reads refresh just the enabled route, even without a stock override", async () => {
+    const { host, home, paseoHome, cache, read, state, close } = await setup();
+    try {
+      await writeFile(join(paseoHome, "config.json"), "{}");
+      state.configured = [official, "codex"];
+      cache.rememberPaseo(host);
+      const warmed = new Promise<void>(resolve => cache.subscribe(() => {
+        if (read().some(r => r.windows.length === 4)) resolve();
+      }));
+      cache.startBackgroundWarmup();
+      await Promise.race([warmed, Bun.sleep(2300)]);
+      expect(read().map(r => r.sourceId)).toEqual([official]);
+      expect(read()[0]?.windows[0]?.remainingPct).toBe(86);
+      const checks = state.identityChecks;
+      const panel = { backgroundAntigravity: true, antigravityProviders: [official] };
+      for (let i = 0; i < 4; i++) await cache.refreshUsage(host, panel);
+      expect(state.identityChecks).toBe(checks);
+      state.now += 301_000;
+      state.remaining = 0.35;
+      await Promise.all([cache.scheduleAntigravityRefresh(host), cache.refreshUsage(host, panel)]);
+      expect(read()[0]?.windows[0]?.remainingPct).toBe(35);
+      expect(state.queried).toEqual([home, home]);
+      state.configured = ["codex"];
+      state.now += 301_000;
+      await cache.scheduleAntigravityRefresh(host);
+      expect(read()).toEqual([]);
+      expect(state.queried).toEqual([home, home]);
+    } finally { await close(); }
+  });
+
+  test("an unavailable catalog, disabled slot, or unreadable config never implies stock credentials", async () => {
+    const { cache, host, state, providers, save, read, close } = await setup();
+    try {
+      state.configured = [official];
+      state.metadataError = true;
+      await cache.scheduleAntigravityRefresh(host);
+      expect(read()).toEqual([]);
+      state.metadataError = false;
+      providers[official].enabled = false;
+      await save();
+      cache.invalidateHostProviders();
+      await cache.scheduleAntigravityRefresh(host);
+      providers[official].enabled = true;
+      await save();
+      cache.invalidateHostProviders();
+      const offline = {providers:{snapshot:async () => ({providers:[]})}};
+      await cache.scheduleAntigravityRefresh(offline as never);
+      expect(state.queried).toEqual([]);
+      expect(state.identityChecks).toBe(0);
+      expect(read()).toEqual([]);
+    } finally { await close(); }
+  });
+
+  test("a previously usable stock reading vanishes on failed metadata reads and explicit disablement", async () => {
+    const { cache, host, state, providers, save, close } = await setup();
+    try {
+      await cache.refreshUsage(host, demand);
+      expect(cache.peekOfficialAntigravityUsage()?.windows).toHaveLength(4);
+      state.metadataError = true;
+      await cache.getProviderMeta(true);
+      expect(cache.peekOfficialAntigravityUsage()).toBeUndefined();
+      expect(cache.getSlotResolvedAccountId(official)).toBeNull();
+      state.metadataError = false;
+      providers[official].enabled = false;
+      await save();
+      await cache.getProviderMeta(true);
+      expect(cache.peekOfficialAntigravityUsage()).toBeUndefined();
+    } finally { await close(); }
+  });
+
+  test("an elapsed quota window triggers automatic renewal without another read", async () => {
+    const { host, cache, state, read, close } = await setup();
+    try {
+      state.configured = [official];
+      state.now = Date.parse(reset) - 500;
+      cache.rememberPaseo(host);
+      cache.startBackgroundWarmup();
+      const settled = new Promise<void>(resolve => cache.subscribe(event => {
+        if (event.kind !== "usage") return;
+        if (state.queried.length === 1 && read()[0]?.windows.length === 4) {
+          state.now = Date.parse(reset) + 100;
+          state.fail = true;
+        }
+        if (state.queried.length === 2 && read()[0]?.status === "unavailable") resolve();
+      }));
+      await Promise.race([settled, Bun.sleep(3600)]);
+      expect(state.queried).toHaveLength(2);
+      expect(cache.peekOfficialAntigravityUsage()?.status).toBe("unavailable");
+    } finally { await close(); }
+  });
+
+  test("the entire probe shares a deadline, even if the CLI never resolves after cancellation", async () => {
+    const { cache, host, home, close } = await setup();
+    try {
+      await cache.getHostProviders(host);
+      const slot = (await cache.getProviderMeta()).find(m => m.id === official)!;
+      let aborted = false;
+      const reader = new AntigravityUsage(() => now, () => {}, {
+        identity: async () => "account",
+        usage: async (_home, _isolated, signal) => new Promise(() => {
+          signal?.addEventListener("abort", () => { aborted = true; });
+        }),
+      }, home);
+      await reader.refresh(slot, false, false, 100);
+      expect(aborted).toBe(true);
+      expect(reader.reports()[0]).toMatchObject({ status: "unavailable", windows: [] });
+      reader.invalidate();
+    } finally { await close(); }
+  });
+
+  test("concurrent consumers cannot borrow a cached login during catalog and identity checks", async () => {
+    const { host, cache, state, read, close } = await setup();
+    let unlock!: () => void;
+    try {
+      await cache.refreshUsage(host, demand);
+      const barrier = new Promise<void>(resolve => { unlock = resolve; });
+      state.account = "second-user";
+      state.remaining = 0.02;
+      state.onIdentity = () => barrier;
+      const pending = cache.refreshUsage(host, demand);
+      const during = [read(), cache.getSlotResolvedAccountId(official), cache.peekUsageSnapshot().slotAccountIds.has(official)];
+      const second = cache.getUsageSnapshotForCreateHook(host, demand);
+      unlock();
+      const [, snap] = await Promise.all([pending, second]);
+      expect(during).toEqual([[], null, false]);
+      expect(snap.reports.find(r => r.sourceId === official)?.windows[0]?.remainingPct).toBe(2);
+      expect(state.queried).toHaveLength(2);
+    } finally { unlock?.(); await close(); }
   });
 
   test("same-login aliases are identifiable for cooldowns without publishing the account in quota reports", async () => {

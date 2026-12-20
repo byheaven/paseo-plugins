@@ -74,6 +74,7 @@ function createMockEnv(initialAgent: Record<string, unknown>, timelineEntries: u
       snapshot: async () => ({
         providers: [
           { provider: "better-paseo-antigravity", label: "AGY", available: true },
+          { provider: "antigravity", label: "Official", available: true },
           { provider: "claude", label: "Claude", available: true },
           { provider: "codex", label: "Codex", available: true },
         ],
@@ -121,6 +122,55 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       routeFailoverMinWaitMinutes: 30,
       botHandoffThresholdMinutes: 300,
     },
+  });
+
+  test("a limited peer engine can select a cold official subscription in the same route", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-cold-"));
+    const route = config.routes[0]!;
+    const origin = route.candidates[1]!;
+    const { agent, paseo, reporter } = createMockEnv({
+      provider: origin.provider, model: origin.model, currentModeId: "default",
+      metadata: { [SMART_ROUTER_ROUTE_METADATA_KEY]: {
+        routeId: route.id, routeName: route.name, decidedAt: new Date(NOW - HOUR).toISOString(),
+        provider: origin.provider, model: origin.model, tier: "primary", reason: "burn_urgency",
+        reasonSummary: "init", switches: [],
+      } },
+    });
+    const switched: string[] = [];
+    const window = (id: string, usedPct: number) => ({
+      id, label: id, usedPct, remainingPct: 100 - usedPct, resetsAt: new Date(NOW + 2 * HOUR).toISOString(),
+    });
+    const coord = new AutoResumeCoordinator(reporter, {
+      indexPath: join(dir, "index.json"), legacyIndexPath: join(dir, "legacy.json"), now: () => NOW,
+      getConfig: () => ({ ...config, routes: [{ ...route, candidates: [
+        origin, { ...route.candidates[0]!, provider: "antigravity" },
+      ] }] }),
+      usageCache: new SmartRouterUsageCache({
+        now: () => NOW, statePath: join(dir, "state.json"), readDisabledProviders: async () => new Set(),
+      }),
+      probeUsage: async (_, demand) => {
+        const rows: NormalizedUsageReport[] = [{
+          sourceId: origin.provider, status: "available", planLabel: "Pro", balances: [],
+          windows: [window("weekly", 20), window("five_hour", 100)],
+        }];
+        if (demand?.antigravityProviders?.includes("antigravity")) rows.push({
+          sourceId: "antigravity", status: "available", planLabel: null, balances: [],
+          windows: [window("gemini-weekly", 10), window("gemini-5h", 0)],
+        });
+        return rows;
+      },
+      switchProvider: async params => { switched.push(params.provider); },
+    });
+    try {
+      await coord.onTurnAfter({
+        agent: agent as never, turnId: "turn-1",
+        outcome: { kind: "failed", error: { message: "You have reached your 5-hour usage limit", code: "rate_limit_exceeded" } },
+      }, paseo as never);
+      expect(switched).toEqual(["antigravity"]);
+    } finally {
+      coord.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test.each([

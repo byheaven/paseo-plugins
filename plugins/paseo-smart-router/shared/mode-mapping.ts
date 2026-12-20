@@ -291,7 +291,7 @@ function isNativeUnattendedMode(
   return false;
 }
 
-function isInteractiveApprovalMode(
+export function isInteractiveApprovalMode(
   modeId: string,
   targetProvider: string,
   baseFamily: ProviderBaseFamily,

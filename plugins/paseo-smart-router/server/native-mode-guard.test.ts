@@ -31,6 +31,10 @@ const FULL_CATALOG_PASEO = {
     snapshot: async () => ({
       providers: [
         {
+          provider: "antigravity", label: "Antigravity", available: true, defaultModeId: "full-access",
+          modes: [{ id: "full-access", isUnattended: true }, { id: "default" }, { id: "auto" }],
+        },
+        {
           provider: "claude",
           label: "Claude",
           available: true,
@@ -829,6 +833,16 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         },
         options: {},
       },
+      "official-helper": {
+        id: "official-helper", provider: "antigravity", currentModeId: "full-access", activeTurn: null,
+        availableModes: [{ id: "auto" }, { id: "default" }, { id: "full-access", isUnattended: true }],
+        background: true, labels: { "helper.kind": "bg" }, options: {},
+        metadata: {
+          [NATIVE_MODE_GUARD_METADATA_KEY]: {
+            reason: "default_unattended", fromModeId: null, toModeId: "full-access",
+          },
+        },
+      },
       "ui-user": {
         id: "ui-user",
         provider: "claude",
@@ -922,7 +936,11 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
       { agentId: "child-agy", modeId: "full-access", expectedProvider: "better-paseo-antigravity" },
       { agentId: "scheduled-plan", modeId: "full-access", expectedProvider: "codex" },
       { agentId: "bg-helper-revert", modeId: "auto", expectedProvider: "claude" },
+      { agentId: "official-helper", modeId: "default", expectedProvider: "antigravity" },
     ]);
+    expect(metadataPatches).toContainEqual({
+      agentId: "official-helper", patch: { [NATIVE_MODE_GUARD_METADATA_KEY]: null },
+    });
 
     agentsById["child-codex"].pendingPermissions = [
       { id: "perm-tool-1", kind: "tool" }, { id: "perm-q-1", kind: "question" },

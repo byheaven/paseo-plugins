@@ -1349,6 +1349,7 @@ test("the official Antigravity provider is preferred without a custom profile or
     sourceId, status: "available", planLabel: null, balances: [],
     windows: [
       { id: "gemini-weekly", label: "Weekly", usedPct: 15, remainingPct: 85, resetsAt: null },
+      { id: "gemini-5h", label: "Session", usedPct: 10, remainingPct: 90, resetsAt: null },
       { id: "3p-weekly", label: "Partner", usedPct: 100, remainingPct: 0, resetsAt: null },
     ],
   }));
@@ -1362,4 +1363,17 @@ test("the official Antigravity provider is preferred without a custom profile or
   });
   expect(eligible.map(entry => entry.provider)).toEqual(["antigravity"]);
   expect(excludedReasons.get("antigravity-work")).toBe("unverified_family");
+});
+
+test("a built-in subscription cannot win an automatic route with an unverified pool", () => {
+  const route = smartRouteConfigSchema.parse({
+    ...featureRoute, candidates: [{ ...featureRoute.candidates[0], provider: "antigravity" }],
+  });
+  const partial: NormalizedUsageReport = {
+    sourceId: "antigravity", status: "available", planLabel: null, balances: [],
+    windows: [{ id: "gemini-weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(26) }],
+  };
+  for (const reports of [[], [partial]]) {
+    expect(resolveSmartRoute({ route, policy: defaultPolicy, reports, nowMs: NOW }).ok).toBe(false);
+  }
 });

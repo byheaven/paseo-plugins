@@ -10,9 +10,10 @@ import {
   isNativeModeGuardExcludedHelper,
   shouldGuardDispatch,
 } from "../shared/agent-helpers";
-import { isAntigravityFamily, isClaudeFamily, isCodexFamily } from "../shared/provider-family";
+import { isAntigravityFamily, isClaudeFamily, isCodexFamily, resolveProviderBaseFamily } from "../shared/provider-family";
 import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
 import {
+  isInteractiveApprovalMode,
   resolveDirectNativeMode,
   resolveUnattendedMode,
   type ProviderModeEntryLike,
@@ -124,7 +125,7 @@ function pickFallbackInteractiveMode(
   modes: readonly ProviderModeEntryLike[] | undefined,
 ): string | null {
   if (!modes || modes.length === 0) return null;
-  const preferredOrder = ["auto-review", "auto", "default", "acceptEdits", "accept-edits", "ask"];
+  const preferredOrder = ["default", "auto-review", "auto", "acceptEdits", "accept-edits", "ask"];
   for (const id of preferredOrder) {
     if (modes.some((m) => m.id === id)) return id;
   }
@@ -293,11 +294,17 @@ export class NativeModeGuardCoordinator {
         const previous = readNativeModeGuardRecord(snapshot.metadata ?? agent.metadata);
         const modes = snapshot.availableModes ?? undefined;
         const fallback = await lookupProviderDefaultModeId(agent.provider, paseo, this.deps.usageCache);
-        const target = [previous?.fromModeId, fallback, pickFallbackInteractiveMode(modes)]
-          .find(mode => mode && (!modes || modes.some(m => m.id === mode)));
-        if (!current() || !target || target === snapshot.currentModeId) return;
+        const family = resolveProviderBaseFamily(agent.provider, this.deps.usageCache?.peekProviderMeta());
+        const safe = (id: string) => isInteractiveApprovalMode(id, agent.provider, family, modes);
+        const interactive = modes?.filter(m => safe(m.id));
+        const target = [snapshot.currentModeId, previous?.fromModeId, fallback, pickFallbackInteractiveMode(interactive),
+          agent.provider === "antigravity" ? "default" : null]
+          .find(mode => mode && safe(mode) && (!interactive?.length || interactive.some(m => m.id === mode)));
+        if (!current() || !target) return;
         try {
-          await setMode({ agentId: id, modeId: target, expectedProvider: agent.provider });
+          if (target !== snapshot.currentModeId) {
+            await setMode({ agentId: id, modeId: target, expectedProvider: agent.provider });
+          }
           await handle.setMetadata({ [NATIVE_MODE_GUARD_METADATA_KEY]: null });
         } catch (error) {
           console.warn("[smart-router:native-mode-guard] failed to revert mode", id, error);

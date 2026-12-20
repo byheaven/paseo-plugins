@@ -500,6 +500,7 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
       initialResolve = resolve;
     });
 
+    const readers = new Map<string, (input: unknown) => Promise<unknown>>();
     const mockServer = {
       registerSettings: () => ({
         read: () => initialPromise,
@@ -510,7 +511,10 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
       }),
       registerProvider: () => () => {},
       registerUsageSource: () => () => {},
-      handle: () => () => {},
+      handle: ({ name }: { name: string }, read: (input: unknown) => Promise<unknown>) => {
+        readers.set(name, read);
+        return () => readers.delete(name);
+      },
       addHook(name: string, fn: (...args: any[]) => unknown) {
         const list = hooks.get(name) ?? [];
         list.push(fn);
@@ -528,6 +532,8 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
       },
     });
 
+    // A cold health read cannot trigger provider discovery or require a client.
+    expect(await readers.get("smart-router.antigravity-usage")?.({})).toEqual({ report: null });
     const mockPaseo = {
       providers: {
         refresh: async () => {},
@@ -760,7 +766,7 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
   });
 });
 
-test("only wrapped Paseo commands on an enabled host detach after the foreground wait", async () => {
+test("only wrapped Paseo commands detach, even when the schedule guard is off", async () => {
   const home = await makeTempDir("guard-home-");
   await mkdir(join(home, ".gemini", "config"), { recursive: true });
   const paseoHome = join(home, ".paseo");
@@ -782,6 +788,11 @@ test("only wrapped Paseo commands on an enabled host detach after the foreground
     expect(run(undefined, "1")).toBe("");
     expect(JSON.parse(run("agent", "1"))).toEqual({ overwrite: { IsDaemon: true } });
     await hooks.sync({ enabled: false });
-    expect(run("agent", "1")).toBe("");
+    expect(JSON.parse(run("agent", "1"))).toEqual({ overwrite: { IsDaemon: true } });
+    await rm(join(home, ".gemini/config/hooks.json"));
+    await hooks.ensureSessionGuard();
+    const restored = JSON.parse(await readFile(join(home, ".gemini/config/hooks.json"), "utf8"));
+    expect(restored[AGY_SCHEDULE_HOOK_KEY].PreToolUse).toContainEqual(group);
+    expect(await stat(hooks.getMarkerPath()).catch(() => null)).toBeNull();
   } finally { hooks.dispose(); }
 });
