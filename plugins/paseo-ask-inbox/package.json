@@ -21,7 +21,7 @@
     "shared/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.stateful-tests.json --noEmit",
     "test": "bun test --isolate"
   },
   "devDependencies": {

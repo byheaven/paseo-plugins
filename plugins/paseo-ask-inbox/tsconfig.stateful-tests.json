@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "server/stateful-invariants.test.ts",
+    "client/mixed-version-upgrade.test.ts"
+  ],
+  "exclude": []
+}
