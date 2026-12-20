@@ -600,7 +600,7 @@ function evaluateCandidate(
     };
   }
 
-  if (input.disabledProviders?.has(candidate.provider)) {
+  if (meta?.enabled === false || input.disabledProviders?.has(candidate.provider)) {
     return { ...base, status: "disabled_on_host", skipReason: `本机已禁用 ${candidate.provider}` };
   }
 
@@ -1326,6 +1326,7 @@ export function isSameSlotAccountIdentity(
 const EXACT_BUILTIN_SAME_FAMILY_IDS: Readonly<Record<string, ProviderBaseFamily>> = {
   codex: "codex",
   claude: "claude",
+  antigravity: "better-paseo-antigravity",
   "better-paseo-antigravity": "better-paseo-antigravity",
 };
 

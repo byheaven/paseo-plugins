@@ -759,3 +759,29 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     cleanup();
   });
 });
+
+test("only wrapped Paseo commands on an enabled host detach after the foreground wait", async () => {
+  const home = await makeTempDir("guard-home-");
+  await mkdir(join(home, ".gemini", "config"), { recursive: true });
+  const paseoHome = join(home, ".paseo");
+  await mkdir(paseoHome);
+  await writeFile(join(paseoHome, "config.json"), "{}");
+  const hooks = new AgyScheduleHookManager({ homeOverride: home, paseoHome, platform: "darwin" });
+  try {
+    await hooks.sync({ enabled: true });
+    const file = JSON.parse(await readFile(join(home, ".gemini/config/hooks.json"), "utf8"));
+    const group = file[AGY_SCHEDULE_HOOK_KEY].PreToolUse.find((g: { matcher: string }) => g.matcher === "^run_command$");
+    expect(group).toBeDefined();
+    const args = { CommandLine: "echo example", IsDaemon: false, WaitMsBeforeAsync: 2500 };
+    const run = (agent?: string, active?: string) => runPreToolHookCommand(
+      group.hooks[0].command,
+      { hookEventName: "PreToolUse", toolCall: { name: "run_command", args } },
+      { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: agent, PASEO_AGY_GUARD_ACTIVE: active },
+    ).stdout;
+    expect(run("agent")).toBe("");
+    expect(run(undefined, "1")).toBe("");
+    expect(JSON.parse(run("agent", "1"))).toEqual({ overwrite: { IsDaemon: true } });
+    await hooks.sync({ enabled: false });
+    expect(run("agent", "1")).toBe("");
+  } finally { hooks.dispose(); }
+});

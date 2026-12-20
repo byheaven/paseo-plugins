@@ -32,11 +32,18 @@ const DENY_PAYLOAD_JSON = JSON.stringify({
 //   unset (non-Paseo CLI/IDE sessions) or when no per-instance marker exists under this host's
 //   `agy-ban-schedule.d/` directory.
 // - Resolves PASEO_HOME with ${HOME}/.paseo fallback to stay aligned with `resolvePaseoHome()`.
-export const AGY_SCHEDULE_HOOK_COMMAND =
-  `cat >/dev/null; h="\${PASEO_HOME:-\${HOME:+\${HOME}/.paseo}}"; ` +
+function guardedHook(payload: string, condition = ""): string {
+  return `cat >/dev/null; ${condition} h="\${PASEO_HOME:-\${HOME:+\${HOME}/.paseo}}"; ` +
   `if [ -n "\${PASEO_AGENT_ID:-}" ] && [ -n "$h" ]; then ` +
   `for f in "$h/plugin-data/paseo-smart-router/${AGY_SCHEDULE_SENTINEL_DIRNAME}/"*${MARKER_SUFFIX}; do ` +
-  `if [ -f "$f" ]; then printf '%s\\n' '${DENY_PAYLOAD_JSON}'; break; fi; done; fi`;
+  `if [ -f "$f" ]; then printf '%s\\n' '${payload}'; break; fi; done; fi`;
+}
+
+export const AGY_SCHEDULE_HOOK_COMMAND = guardedHook(DENY_PAYLOAD_JSON);
+const detachCommand = guardedHook(
+  JSON.stringify({ overwrite: { IsDaemon: true } }),
+  'test "$PASEO_AGY_GUARD_ACTIVE" = 1 || exit 0; ',
+);
 
 export const AGY_SCHEDULE_HOOK_ENTRY = {
   PreToolUse: [
@@ -49,6 +56,10 @@ export const AGY_SCHEDULE_HOOK_ENTRY = {
           timeout: 5,
         },
       ],
+    },
+    {
+      matcher: "^run_command$",
+      hooks: [{ type: "command", command: detachCommand, timeout: 5 }],
     },
   ],
 } as const;

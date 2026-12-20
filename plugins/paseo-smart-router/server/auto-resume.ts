@@ -569,12 +569,14 @@ export class AutoResumeCoordinator {
     }
   }
 
-  private async runProbe(paseo: Paseo, forceRefresh: boolean): Promise<NormalizedUsageReport[]> {
+  private async runProbe(paseo: Paseo, forceRefresh: boolean, provider?: string): Promise<NormalizedUsageReport[]> {
     if (this.deps?.probeUsage) {
       return this.deps.probeUsage(paseo, { forceRefresh }).catch(() => []);
     }
     if (this.deps?.usageCache) {
-      return this.deps.usageCache.refreshUsage(paseo, { forceRefresh }).catch(() => []);
+      return this.deps.usageCache.refreshUsage(paseo, {
+        forceRefresh, antigravityProviders: provider ? [provider] : [],
+      }).catch(() => []);
     }
     return [];
   }
@@ -1111,7 +1113,7 @@ export class AutoResumeCoordinator {
         return { handled: true };
       }
 
-      const reports = ultraReports ?? await this.runProbe(paseo, true);
+      const reports = ultraReports ?? await this.runProbe(paseo, true, snapshot.provider);
       const stillStopped = async () => {
         const fresh = await refreshForRecovery(handle);
         const liveJob = readAgentAutoResumeState(
@@ -1403,6 +1405,7 @@ export class AutoResumeCoordinator {
 
       const sentPerProvider = new Map<string, number>();
       let cachedReports: NormalizedUsageReport[] | null = null;
+      const probed = new Set<string>();
       const agentIds = Array.from(this.indexed);
 
       for (const agentId of agentIds) {
@@ -1488,8 +1491,9 @@ export class AutoResumeCoordinator {
             }
           }
 
-          if (cachedReports === null) {
-            cachedReports = await this.runProbe(paseo, true);
+          if (cachedReports === null || (isAntigravityProvider(snapshot.provider) && !probed.has(snapshot.provider))) {
+            cachedReports = await this.runProbe(paseo, true, snapshot.provider);
+            probed.add(snapshot.provider);
           }
 
           const dispatchable = async () => {

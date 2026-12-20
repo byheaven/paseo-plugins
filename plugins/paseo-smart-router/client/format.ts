@@ -261,6 +261,9 @@ export type AccountQuotaVisualState =
   | "weekly_exhausted"
   | "weekly_cutoff"
   | "session_exhausted"
+  | "both_pools_cutoff"
+  | "gemini_cutoff"
+  | "partner_cutoff"
   | "burning_credits";
 
 export function accountLifecycleBadge(params: {
@@ -312,6 +315,9 @@ export function accountLifecycleBadge(params: {
   if (quotaState === "burning_credits") {
     return { label: "正在消耗 credits", tone: "warning" };
   }
+  if (quotaState === "both_pools_cutoff") return { label: "两组均达限", tone: "danger" };
+  if (quotaState === "gemini_cutoff") return { label: "Gemini 已达限", tone: "warning" };
+  if (quotaState === "partner_cutoff") return { label: "Claude / GPT 已达限", tone: "warning" };
   if (quotaState === "weekly_exhausted") {
     return { label: "周已满", tone: "danger" };
   }
@@ -324,12 +330,26 @@ export function accountLifecycleBadge(params: {
   return { label: "正常", tone: "success" };
 }
 
+export function antigravityDefaultVariant(
+  providers: readonly HostProviderCatalogEntry[] | undefined,
+  providerId: string,
+): string | null {
+  if (providerId !== "antigravity" && providerId !== "better-paseo-antigravity") return null;
+  const bothAvailable = ["antigravity", "better-paseo-antigravity"].every(id =>
+    providers?.some(row => row.id === id && row.available && !row.disabled),
+  );
+  if (!bothAvailable) return null;
+  return providerId === "antigravity" ? "官方" : "Better";
+}
+
 export function providerLabel(
   providers: readonly HostProviderCatalogEntry[] | undefined,
   providerId: string,
 ): string {
   const raw = providers?.find((entry) => entry.id === providerId)?.label ?? providerId;
-  return cleanProviderDisplayName(raw, providerId);
+  const name = cleanProviderDisplayName(raw, providerId);
+  const variant = antigravityDefaultVariant(providers, providerId);
+  return variant && name === "Antigravity" ? `${name} · ${variant}` : name;
 }
 
 export function shortProviderLabel(

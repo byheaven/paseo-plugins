@@ -32,12 +32,14 @@ import type { SmartRouterConfig } from "../shared/settings";
 import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
+  isAntigravityProvider,
   isProtectedPaidCreditsReport,
   type NormalizedUsageReport,
 } from "../shared/usage-types";
 import { AccountLoginModal } from "./account-login-modal";
 import {
   accountLifecycleBadge,
+  antigravityDefaultVariant,
   cleanProviderDisplayName,
   familyDisplayLabel,
   formatAccountSlotName,
@@ -84,6 +86,7 @@ function AddAccountModal({
   theme,
   compact,
   disabledFamilies,
+  allowedFamilies,
   onClose,
   onChanged,
   onStartLogin,
@@ -91,6 +94,7 @@ function AddAccountModal({
   theme: Theme;
   compact: boolean;
   disabledFamilies: ReadonlySet<ProviderBaseFamily>;
+  allowedFamilies: typeof ALL_CREATABLE_FAMILIES;
   onClose(): void;
   onChanged(stamp?: { instanceId?: string; stateEpoch?: number }): void;
   onStartLogin(providerId: string, label: string): void;
@@ -100,10 +104,6 @@ function AddAccountModal({
   const toast = useToast();
   const manageProfile = useRpc(manageProviderProfileRpc);
 
-  const allowedFamilies = useMemo(
-    () => ALL_CREATABLE_FAMILIES.filter((opt) => !disabledFamilies.has(opt.value)),
-    [disabledFamilies],
-  );
   const initialFamily: BaseFamilyChoice = allowedFamilies[0]?.value ?? "codex";
 
   const [family, setFamily] = useState<BaseFamilyChoice>(initialFamily);
@@ -136,11 +136,10 @@ function AddAccountModal({
     setIsolatedHomePath("");
   };
 
-  // If host policy disables the currently selected family while this modal is open,
-  // wipe sensitive inputs immediately and fall back to an allowed family so a stale
-  // selection can never be submitted.
+  const canCreate = allowedFamilies.some(option => option.value === family);
+  // A host can lose the provider or change its policy while the dialog is open.
   useEffect(() => {
-    if (createdResult || !disabledFamilies.has(family)) return;
+    if (createdResult || canCreate) return;
     clearSensitiveFields();
     const fallback = allowedFamilies[0]?.value;
     if (fallback && fallback !== family) {
@@ -150,11 +149,11 @@ function AddAccountModal({
       setKind(nextKind);
       setId(defaultIdFor(fallback, nextKind));
       setLabel(defaultLabelFor(fallback, nextKind));
-      setError(`本机策略已禁用 ${familyDisplayLabel(family)}，已清空输入并切换至 ${familyDisplayLabel(fallback)}。`);
+      setError(`本机已无法新增 ${familyDisplayLabel(family)} 账号，已清空输入并切换至 ${familyDisplayLabel(fallback)}。`);
     } else {
-      setError(`本机策略已禁用 ${familyDisplayLabel(family)}，无法新增该引擎槽位。`);
+      setError(`本机当前无法新增 ${familyDisplayLabel(family)} 账号。`);
     }
-  }, [allowedFamilies, createdResult, disabledFamilies, family, kind]);
+  }, [allowedFamilies, canCreate, createdResult, family, kind]);
 
   const handleFamilyChange = (next: BaseFamilyChoice) => {
     if (submitting) return;
@@ -179,9 +178,9 @@ function AddAccountModal({
 
   const handleSubmit = async () => {
     if (submitting || allowedFamilies.length === 0) return;
-    if (disabledFamilies.has(family)) {
+    if (!canCreate) {
       clearSensitiveFields();
-      setError(`本机策略已禁用 ${familyDisplayLabel(family)}，无法新增该引擎槽位。`);
+      setError(`本机当前无法新增 ${familyDisplayLabel(family)} 账号。`);
       return;
     }
     const trimmedId = id.trim().toLowerCase();
@@ -318,10 +317,10 @@ function AddAccountModal({
                 theme={theme}
                 compact={compact}
                 variant="ghost"
-                label={disabledFamilies.has(family) ? "关闭" : "稍后登录"}
+                label={canCreate ? "稍后登录" : "关闭"}
                 onPress={onClose}
               />
-              {!disabledFamilies.has(family) ? (
+              {canCreate ? (
                 <Button
                   theme={theme}
                   compact={compact}
@@ -341,7 +340,7 @@ function AddAccountModal({
         ) : allowedFamilies.length === 0 ? (
           <View style={{ gap: 14 }}>
             <Notice theme={theme} tone="warning" icon="ShieldAlert">
-              本机策略已禁用所有可新增引擎族，如需新增请先在「多机协同、策略与备份」中开放对应引擎。
+              本机当前没有可新增账号的引擎。
             </Notice>
             <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
               <Button theme={theme} compact={compact} label="关闭" onPress={onClose} />
@@ -869,6 +868,13 @@ function ReattachAccountModal({
   );
 }
 
+function antigravityPool(sourceId: string, windowId: string) {
+  if (!isAntigravityProvider(sourceId)) return null;
+  if (windowId === "gemini-weekly" || windowId === "gemini-5h") return "Gemini";
+  if (windowId === "3p-weekly" || windowId === "3p-5h") return "Claude / GPT";
+  return null;
+}
+
 function QuotaBarsInline({
   theme,
   compact,
@@ -900,6 +906,8 @@ function QuotaBarsInline({
         const used = windowUsedPct(quotaWindow);
         const remaining = used === null ? null : Math.max(0, Math.min(100, 100 - used));
         const isWeekly = /week|seven_day|周/i.test(`${quotaWindow.id} ${quotaWindow.label}`);
+        const pool = antigravityPool(report.sourceId, quotaWindow.id);
+        const label = pool ? `${pool} · ${isWeekly ? "周" : "5h"}` : quotaWindow.label;
         const cutoff = isWeekly ? config.policy.weeklyCutoffPct : config.policy.sessionCutoffPct;
         const tone = usageTone(used, cutoff);
         const reset = formatResetIn(quotaWindow.resetsAt, nowMs);
@@ -907,10 +915,10 @@ function QuotaBarsInline({
           <View
             key={quotaWindow.id}
             accessible
-            accessibilityLabel={`${quotaWindow.label} 剩余 ${remaining === null ? "未知" : `${Math.round(remaining)}%`}${reset ? `，${reset}` : ""}`}
+            accessibilityLabel={`${label} 剩余 ${remaining === null ? "未知" : `${Math.round(remaining)}%`}${reset ? `，${reset}` : ""}`}
             style={{
               flex: compact ? undefined : 1,
-              minWidth: compact ? undefined : 180,
+              minWidth: compact ? undefined : pool ? 245 : 180,
               gap: 4,
             }}
           >
@@ -919,7 +927,7 @@ function QuotaBarsInline({
                 numberOfLines={1}
                 style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.caption }}
               >
-                {quotaWindow.label}
+                {label}
               </Text>
               {reset ? (
                 <Text style={{ color: colors.foregroundMuted, fontSize: type.caption - 0.5 }}>
@@ -1026,9 +1034,13 @@ export function AccountsSection({
     [disabledFamiliesSet],
   );
 
-  const canAddAnyFamily = useMemo(
-    () => ALL_CREATABLE_FAMILIES.some((opt) => !disabledFamiliesSet.has(opt.value)),
-    [disabledFamiliesSet],
+  const allowedFamilies = useMemo(
+    () => ALL_CREATABLE_FAMILIES.filter(({ value }) =>
+      !disabledFamiliesSet.has(value) &&
+      (value !== "better-paseo-antigravity" ||
+        data?.providers.some(provider => provider.id === value && provider.available && !provider.disabled)),
+    ),
+    [data?.providers, disabledFamiliesSet],
   );
 
   const profiles = useMemo<ProviderRuntimeMeta[]>(() => {
@@ -1072,8 +1084,10 @@ export function AccountsSection({
   );
 
   const retainedDirs = useMemo(
-    () => (data?.retainedAccountDirs ?? []).filter((dir) => !disabledFamiliesSet.has(dir.family)),
-    [data?.retainedAccountDirs, disabledFamiliesSet],
+    () => (data?.retainedAccountDirs ?? []).filter(dir =>
+      allowedFamilies.some(option => option.value === dir.family),
+    ),
+    [data?.retainedAccountDirs, allowedFamilies],
   );
 
   const cooldownMap = useMemo(() => {
@@ -1204,7 +1218,7 @@ export function AccountsSection({
       <SettingsSection
         title="账号与额度"
         trailing={
-          canAddAnyFamily ? (
+          allowedFamilies.length > 0 ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="添加账号或 API 槽位"
@@ -1318,7 +1332,10 @@ export function AccountsSection({
                   (creditsRemaining !== null || allowCreditsBurn);
 
                 const catalogLabel = data?.providers.find((p) => p.id === profile.id)?.label ?? null;
-                const slotName = formatAccountSlotName(effectiveProfile, catalogLabel);
+                const accountName = formatAccountSlotName(effectiveProfile, catalogLabel);
+                const slotName = accountName === "默认账号"
+                  ? antigravityDefaultVariant(data?.providers, profile.id) ?? accountName
+                  : accountName;
                 const fullName = providerLabel(data?.providers, profile.id);
                 const familyLabel = familyDisplayLabel(profile.baseFamily);
 
@@ -1333,6 +1350,7 @@ export function AccountsSection({
                 ) {
                   let weeklyUsed: number | null = null;
                   let sessionUsed: number | null = null;
+                  const limitedPools = new Set<string>();
                   for (const w of report.windows) {
                     const used = windowUsedPct(w);
                     if (used === null) continue;
@@ -1343,6 +1361,10 @@ export function AccountsSection({
                       !isWeekly &&
                       (/5h|five_hour|session/i.test(`${w.id} ${w.label}`) ||
                         ((w.durationSeconds ?? 0) > 0 && (w.durationSeconds ?? 0) < 86_400));
+                    const pool = antigravityPool(report.sourceId, w.id);
+                    if (pool && used >= (isWeekly ? values.policy.weeklyCutoffPct : values.policy.sessionCutoffPct)) {
+                      limitedPools.add(pool);
+                    }
                     if (isWeekly) {
                       weeklyUsed = weeklyUsed === null ? used : Math.max(weeklyUsed, used);
                     } else if (isSession) {
@@ -1352,7 +1374,11 @@ export function AccountsSection({
                   const weeklyHit = weeklyUsed !== null && weeklyUsed >= values.policy.weeklyCutoffPct;
                   const sessionHit =
                     sessionUsed !== null && sessionUsed >= values.policy.sessionCutoffPct;
-                  if (weeklyHit || sessionHit) {
+                  if (limitedPools.size === 2) {
+                    quotaState = "both_pools_cutoff";
+                  } else if (limitedPools.size === 1) {
+                    quotaState = limitedPools.has("Gemini") ? "gemini_cutoff" : "partner_cutoff";
+                  } else if (weeklyHit || sessionHit) {
                     if (isCodexSlot && allowCreditsBurn && creditsRemaining !== null && creditsRemaining > 0) {
                       quotaState = "burning_credits";
                     } else if (weeklyHit) {
@@ -1980,6 +2006,7 @@ export function AccountsSection({
           theme={theme}
           compact={compact}
           disabledFamilies={disabledFamiliesSet}
+          allowedFamilies={allowedFamilies}
           onClose={() => setAddOpen(false)}
           onChanged={syncAfterMutation}
           onStartLogin={(targetId, targetLabel) =>
@@ -1999,7 +2026,7 @@ export function AccountsSection({
         />
       ) : null}
 
-      {reattachTarget ? (
+      {reattachTarget && retainedDirs.some(dir => dir.suggestedId === reattachTarget.suggestedId) ? (
         <ReattachAccountModal
           theme={theme}
           compact={compact}

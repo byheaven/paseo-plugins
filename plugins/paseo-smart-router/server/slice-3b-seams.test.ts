@@ -396,6 +396,22 @@ describe("Slice 3B server contract & seam regression tests", () => {
       );
       expect(r2.reattached).toBe(true);
 
+      const baseline = await readFile(configPath, "utf8");
+      const isolated = {
+        action: "create", id: "better-paseo-antigravity-fresh", extendsProvider: "better-paseo-antigravity",
+        label: "Antigravity", kind: "subscription_isolated",
+      } as const;
+      const unavailable = {
+        paseoHome: paseoDir, homeOverride: home, reloadConfig: async () => ({ restartRequired: false }),
+        canRegisterAntigravityProfiles: async () => false,
+      };
+      await expect(manageNativeProviderProfile(isolated, unavailable)).rejects.toThrow("Antigravity");
+      await expect(manageNativeProviderProfile({
+        ...isolated, isolatedHomePath: "~/.ai-accounts/antigravity/old-agy", reattachExistingDir: true,
+      }, unavailable)).rejects.toThrow("Antigravity");
+      expect(await readFile(configPath, "utf8")).toBe(baseline);
+      expect(await readdir(join(home, ".ai-accounts", "antigravity"))).toEqual(["old-agy"]);
+
       const r3 = await manageNativeProviderProfile(
         {
           action: "create",
@@ -407,7 +423,7 @@ describe("Slice 3B server contract & seam regression tests", () => {
           reattachExistingDir: true,
           enabled: true,
         },
-        { paseoHome: paseoDir, homeOverride: home, reloadConfig: async () => ({ restartRequired: false }) },
+        { ...unavailable, canRegisterAntigravityProfiles: async () => true },
       );
       expect(r3.reattached).toBe(true);
 

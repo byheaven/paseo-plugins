@@ -255,6 +255,7 @@ export function RouteRow({
       ? !winnerProfile.isCustomProfile
       : winner.provider === "codex" ||
         winner.provider === "claude" ||
+        winner.provider === "antigravity" ||
         winner.provider === "better-paseo-antigravity");
   const winnerBaseFamily = winner
     ? resolveProviderBaseFamily(winner.provider, profiles)

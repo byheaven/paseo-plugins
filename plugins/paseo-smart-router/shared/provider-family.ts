@@ -208,7 +208,7 @@ export const ISOLATED_ACCOUNTS_ROOT_DIR = ".ai-accounts";
 
 export function canonicalAccountFamilyDir(family: ProviderBaseFamily | string): string {
   const low = family.trim().toLowerCase();
-  if (low === "better-paseo-antigravity" || low.startsWith("better-paseo-antigravity-") || low === "antigravity") {
+  if (isAntigravityFamily(low)) {
     return "antigravity";
   }
   if (low === "codex" || low.startsWith("codex-")) return "codex";

@@ -23,10 +23,6 @@ import {
 
 export const AGY_APP_DATA_DIR_NAME = "antigravity-cli";
 export const AGY_SESSION_SETTINGS = JSON.stringify({ useG1Credits: false });
-export const AGY_USAGE_PROBE_SETTINGS = JSON.stringify({
-  useG1Credits: false,
-  disableSlashCommands: false,
-});
 
 export const CODEX_STRIP_AUTH_ENV_KEYS = [
   "OPENAI_API_KEY",

@@ -1,3 +1,4 @@
+import { AntigravityUsage, type AntigravityDemand } from "./antigravity-usage";
 import { isUltraReport } from "../shared/omp-quota";
 import { supplementOmpUsage } from "./omp-quota";
 import type { CooldownStore } from "./cooldown-store";
@@ -24,6 +25,7 @@ import {
   hasConfirmedZeroCredits,
   hasPaidSubscriptionCredits,
   hasSubscriptionQuotaWindows,
+  isAntigravityProvider,
   isFreePlanReport,
   isProtectedPaidCreditsReport,
   type CodexCreditsState,
@@ -40,6 +42,7 @@ import {
   readProbedAccountId,
   resolveDefaultClaudeConfigTarget,
   resolveDefaultCodexHomePath,
+  type AntigravityReader,
   type LocalAccountIdentity,
 } from "./engine-profile-probes";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
@@ -77,6 +80,7 @@ const usageBalanceSchema = z.object({
 const cliUsageEntrySchema = z.object({
   id: z.string().optional(),
   sourceId: z.string(),
+  refresh: z.string().optional(),
   fetchedAt: z.string().nullable().optional(),
   successfulAt: z.string().nullable().optional(),
   account: z
@@ -125,6 +129,7 @@ const STATE_PATH_LATEST_OWNER = new Map<string, symbol>();
 interface AttributedUsageReport extends NormalizedUsageReport {
   /** Internal Paseo usage entry ID (e.g. "codex:<accountId>"). Stripped before public output. */
   _entryId?: string | null;
+  _manual?: boolean;
   /** Internal explicit account ID. Stripped before public output. */
   _accountId?: string | null;
   /** True when returned by a direct isolated slot probe in the current refresh cycle. */
@@ -241,6 +246,7 @@ function parseCliUsageJson(stdout: string): AttributedUsageReport[] | null {
           windows: normalizeWindows(entry.report?.windows),
           balances: normalizeBalances(entry.report?.balances),
           ...(entryId ? { _entryId: entryId } : {}),
+          ...(entry.refresh === "manual" ? { _manual: true } : {}),
           ...(accountId ? { _accountId: accountId } : {}),
         };
       }),
@@ -270,7 +276,11 @@ export async function readLocalDisabledProviders(): Promise<Set<string>> {
     const raw = await readFile(join(resolvePaseoHome(), "config.json"), "utf8");
     const parsed = JSON.parse(raw) as {
       agents?: { providers?: Record<string, { enabled?: unknown }> };
+      plugins?: Record<string, { enabled?: unknown }>;
     };
+    if (parsed.plugins?.["better-paseo-antigravity"]?.enabled === false) {
+      disabled.add("better-paseo-antigravity");
+    }
     const providers = parsed.agents?.providers;
     if (providers && typeof providers === "object") {
       for (const [name, entry] of Object.entries(providers)) {
@@ -353,21 +363,44 @@ export async function probeLiveUsageDirect(
   };
 
   const tryCli = async (): Promise<NormalizedUsageReport[]> => {
-    const args = options?.forceRefresh
-      ? ["usage", "ls", "--refresh", "--json"]
-      : ["usage", "ls", "--json"];
+    const deadline = Date.now() + CLI_TIMEOUT_MS;
+    const env = buildProbeEnv();
     try {
-      const result = await execCommand("paseo", args, {
+      const result = await execCommand("paseo", ["usage", "ls", "--json"], {
         timeout: CLI_TIMEOUT_MS,
-        env: buildProbeEnv(),
+        env,
       });
-      if (result.stdout.trim()) {
-        const parsed = parseCliUsageJson(result.stdout);
-        if (parsed && parsed.length > 0) return parsed;
-      }
+      const parsed = parseCliUsageJson(result.stdout) ?? [];
+      if (!options?.forceRefresh) return parsed;
+
+      // Global --refresh also invokes manual quota sources. Target automatic reports by opaque ID.
+      const targets = parsed.filter(r => !r._manual && !isAntigravityProvider(r.sourceId) &&
+        r._entryId?.startsWith(r.sourceId + ":") && /^[a-z][a-z0-9.-]*:[\w.:-]{1,256}$/.test(r._entryId));
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < targets.length) {
+          const target = targets[cursor++]!;
+          const timeout = deadline - Date.now();
+          if (timeout <= 0) return;
+          try {
+            const fresh = await execCommand("paseo", ["usage", "inspect", target._entryId!, "--refresh", "--json"], {
+              timeout, env,
+            });
+            const entries = parseCliUsageJson("[" + fresh.stdout + "]");
+            const row = entries?.[0];
+            if (entries?.length === 1 && row?.sourceId === target.sourceId && row._entryId === target._entryId) {
+              parsed[parsed.indexOf(target)] = row;
+            }
+          } catch {
+            // Keep the original observation time so an old balance cannot authorize a fresh spend.
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, targets.length) }, worker));
+      return parsed;
     } catch {
+      return [];
     }
-    return [];
   };
 
   // Prefer `paseo usage ls --json` because it returns both built-in providers and plugin
@@ -881,6 +914,7 @@ export interface UsageCacheChangeEvent {
 
 export class SmartRouterUsageCache {
   private reports: NormalizedUsageReport[] = [];
+  private readonly antigravity?: AntigravityUsage;
   private fetchedAtMs = 0;
   private usageEpoch = 0;
   private providerMetaEpoch = 0;
@@ -929,6 +963,7 @@ export class SmartRouterUsageCache {
       getDisabledFamilies?: () =>
         | ReadonlySet<ProviderBaseFamily>
         | readonly ProviderBaseFamily[];
+      antigravity?: AntigravityReader;
       probeUsage?: (
         paseo: UsageProbeLike | null,
         options?: { forceRefresh?: boolean },
@@ -946,6 +981,19 @@ export class SmartRouterUsageCache {
       ) => Promise<NormalizedUsageReport[]>;
     },
   ) {
+    if (!deps?.probeUsage || deps.antigravity) {
+      this.antigravity = new AntigravityUsage(
+        () => this.nowMs(),
+        (prev, next) => {
+          this.reportsRevision += 1;
+          if (!prev || fingerprintUsageReports([prev]) !== fingerprintUsageReports([next])) {
+            this.notifyListeners("usage", false);
+          }
+        },
+        deps?.antigravity,
+        deps?.homeOverride,
+      );
+    }
     this.statePath = deps?.statePath ?? join(resolvePluginDataDir(), "router-state.json");
     this.resolvedStatePath = resolve(this.statePath);
     STATE_PATH_LATEST_OWNER.set(this.resolvedStatePath, this.instanceOwner);
@@ -987,8 +1035,71 @@ export class SmartRouterUsageCache {
     }
   }
 
+  private currentAntigravityReports(): NormalizedUsageReport[] {
+    if (!this.antigravity || isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) {
+      return [];
+    }
+    const host = this.hostProvidersCache;
+    return this.antigravity.reports().filter(r =>
+      host?.availableProviders.has(r.sourceId) && !host.disabledProviders.has(r.sourceId));
+  }
+
+  private requestAntigravity(
+    paseo: Paseo | null, options?: AntigravityDemand,
+  ): Promise<void> | undefined {
+    const ids = options?.antigravityProviders;
+    const agy = this.antigravity;
+    if (!agy || !ids || this.disposed) return;
+    const wanted = (id: string) => id !== "better-paseo-antigravity" && isAntigravityProvider(id);
+    if (ids !== "all" && !ids.some(wanted)) return;
+    if (isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) {
+      agy.invalidate();
+      return;
+    }
+    const seq = this.invalidationSeq;
+    return Promise.all([this.getHostProviders(paseo), this.getProviderMeta()])
+      .then(async ([host]) => {
+        if (seq !== this.invalidationSeq || this.disposed) return;
+        const meta = buildProviderMetaMap(this.peekProviderMeta());
+        const targets = ids === "all" ? meta.keys() : new Set(ids);
+        const pending: Promise<void>[] = [];
+        for (const id of targets) {
+          if (!wanted(id)) continue;
+          const slot = meta.get(id);
+          if (!host.availableProviders.has(id) || host.disabledProviders.has(id) ||
+              this.providerMetaReadError || !slot?.enabled || slot.familyDisabledOnHost ||
+              slot.baseFamily !== "better-paseo-antigravity" || slot.hasApiKeyEnv ||
+              slot.billingMode === "metered" || slot.authStatus === "unauthenticated") {
+            agy.invalidate(id);
+            continue;
+          }
+          pending.push(agy.refresh(slot, options?.forceAntigravity === true));
+        }
+        await Promise.all(pending);
+      })
+      .catch(() => {
+        if (seq === this.invalidationSeq) agy.invalidate();
+      });
+  }
+
+  private combinedUsage() {
+    const extra = this.currentAntigravityReports();
+    if (!extra.length) return { reports: this.reports, fetchedAtMs: this.fetchedAtMs };
+    if (this.isExpired()) {
+      return {
+        reports: extra,
+        fetchedAtMs: Math.min(...extra.map(r => Date.parse(r.observedAt!))),
+      };
+    }
+    const ids = new Set(extra.map(r => r.sourceId));
+    return {
+      reports: [...this.reports.filter(r => !ids.has(r.sourceId)), ...extra],
+      fetchedAtMs: this.fetchedAtMs,
+    };
+  }
+
   peekReports(): NormalizedUsageReport[] {
-    return this.reports;
+    return this.combinedUsage().reports;
   }
 
   getReportsRevision(): number {
@@ -997,14 +1108,20 @@ export class SmartRouterUsageCache {
 
   peekUsageSnapshot(): UsageSnapshot {
     const now = this.nowMs();
-    const age = this.fetchedAtMs > 0 ? now - this.fetchedAtMs : Number.POSITIVE_INFINITY;
+    const { reports, fetchedAtMs } = this.combinedUsage();
+    const age = fetchedAtMs > 0 ? now - fetchedAtMs : Number.POSITIVE_INFINITY;
+    const slotAccountIds = new Map(this.slotAccountIds);
+    for (const r of reports) {
+      const id = this.antigravity?.identity(r.sourceId);
+      if (id) slotAccountIds.set(r.sourceId, id);
+    }
     return {
-      reports: this.reports.slice(),
-      fetchedAtMs: this.fetchedAtMs,
+      reports: reports.slice(),
+      fetchedAtMs,
       revision: this.reportsRevision,
-      slotAccountIds: new Map(this.slotAccountIds),
-      isFresh: this.reports.length > 0 && this.fetchedAtMs > 0 && age <= FRESH_TTL_MS,
-      isExpired: this.reports.length === 0 || this.fetchedAtMs <= 0 || age > STALE_TTL_MS,
+      slotAccountIds,
+      isFresh: reports.length > 0 && fetchedAtMs > 0 && age <= FRESH_TTL_MS,
+      isExpired: reports.length === 0 || fetchedAtMs <= 0 || age > STALE_TTL_MS,
     };
   }
 
@@ -1015,7 +1132,8 @@ export class SmartRouterUsageCache {
     return {
       usageSnapshot,
       displayCredits: {
-        creditsBurnStale: usageSnapshot.isExpired || this.isStale(STALE_TTL_MS - 15_000),
+        creditsBurnStale: usageSnapshot.isExpired ||
+          this.nowMs() - usageSnapshot.fetchedAtMs > STALE_TTL_MS - 15_000,
         creditsBurnFreshTtlMs: Number.POSITIVE_INFINITY,
       },
     };
@@ -1060,12 +1178,12 @@ export class SmartRouterUsageCache {
     const reportById = new Map<string, NormalizedUsageReport>();
     const reportCounts = new Map<string, number>();
     // Do not let invalidated/unfetched runtime reports or conflicting duplicates overwrite disk metadata.
-    const reportsValid = this.fetchedAtMs > 0;
-    if (reportsValid) {
-      for (const r of this.reports) {
+    const { reports, fetchedAtMs } = this.combinedUsage();
+    if (fetchedAtMs > 0) {
+      for (const r of reports) {
         reportCounts.set(r.sourceId, (reportCounts.get(r.sourceId) ?? 0) + 1);
       }
-      for (const r of this.reports) {
+      for (const r of reports) {
         if ((reportCounts.get(r.sourceId) ?? 0) === 1) {
           reportById.set(r.sourceId, r);
         }
@@ -1149,6 +1267,9 @@ export class SmartRouterUsageCache {
   }
 
   getSlotResolvedAccountId(providerId: string): string | null {
+    if (this.antigravity && isAntigravityProvider(providerId)) {
+      return this.antigravity.identity(providerId);
+    }
     return this.slotAccountIds.get(providerId) ?? null;
   }
 
@@ -1157,6 +1278,7 @@ export class SmartRouterUsageCache {
       await this.loadState();
     }
     if (this.disposed) return;
+    this.antigravity?.invalidate(providerId);
     const removedProtected = this.knownProtectedProviders.delete(providerId);
     const removedCredits = this.knownCreditsProviders.delete(providerId);
     const removedDirectBalance = this.directProbeBalances.delete(providerId);
@@ -1249,6 +1371,7 @@ export class SmartRouterUsageCache {
   }
 
   invalidateHostProviders(changedProviderId?: string): void {
+    this.antigravity?.invalidate(changedProviderId);
     this.invalidationSeq += 1;
     this.usageEpoch += 1;
     this.providerMetaEpoch += 1;
@@ -1310,6 +1433,7 @@ export class SmartRouterUsageCache {
 
   dispose(): void {
     this.disposed = true;
+    this.antigravity?.invalidate();
     if (this.warmupTimer) {
       clearTimeout(this.warmupTimer);
       this.warmupTimer = null;
@@ -1326,7 +1450,8 @@ export class SmartRouterUsageCache {
   }
 
   getLastFetchedAtIso(): string | null {
-    return this.fetchedAtMs > 0 ? new Date(this.fetchedAtMs).toISOString() : null;
+    const { fetchedAtMs } = this.combinedUsage();
+    return fetchedAtMs > 0 ? new Date(fetchedAtMs).toISOString() : null;
   }
 
   async getCodexFastPrevState(): Promise<boolean | undefined> {
@@ -1487,6 +1612,42 @@ export class SmartRouterUsageCache {
 
   async getUsageSnapshotForCreateHook(
     paseo: Paseo | null,
+    options?: AntigravityDemand & {
+      requireFresh?: boolean;
+      forceRefresh?: boolean;
+      waitBudgetMs?: number;
+      skipBackgroundRefresh?: boolean;
+    },
+  ): Promise<UsageSnapshot> {
+    const pending = this.requestAntigravity(paseo, options);
+    const base = this.baseUsageSnapshotForCreateHook(paseo, options);
+    if (!pending) return base;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const [ready] = await Promise.all([
+        Promise.race([
+          pending.then(() => true),
+          new Promise<false>(resolve => {
+            timer = setTimeout(() => resolve(false), options?.waitBudgetMs ?? 6_000);
+          }),
+        ]),
+        base,
+      ]);
+      const snapshot = this.peekUsageSnapshot();
+      if (snapshot.isExpired) return { ...snapshot, reports: [], fetchedAtMs: 0 };
+      if (ready) return snapshot;
+      // A pending login check must not authorize dispatch from the previous login.
+      const ids = options?.antigravityProviders;
+      const reports = snapshot.reports.filter(r => !isAntigravityProvider(r.sourceId) ||
+        r.sourceId === "better-paseo-antigravity" || (ids !== "all" && !ids?.includes(r.sourceId)));
+      return { ...snapshot, reports };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async baseUsageSnapshotForCreateHook(
+    paseo: Paseo | null,
     options?: {
       requireFresh?: boolean;
       forceRefresh?: boolean;
@@ -1545,6 +1706,14 @@ export class SmartRouterUsageCache {
 
   async refreshUsage(
     paseo: Paseo | null,
+    options?: AntigravityDemand & { forceRefresh?: boolean },
+  ): Promise<NormalizedUsageReport[]> {
+    await Promise.all([this.refreshBaseUsage(paseo, options), this.requestAntigravity(paseo, options)]);
+    return this.peekReports();
+  }
+
+  private async refreshBaseUsage(
+    paseo: Paseo | null,
     options?: { forceRefresh?: boolean },
   ): Promise<NormalizedUsageReport[]> {
     if (paseo) this.rememberPaseo(paseo);
@@ -1592,7 +1761,9 @@ export class SmartRouterUsageCache {
           : this.reports;
       }
       const liveDisabledFamilies = this.deps?.getDisabledFamilies?.();
-      const cleanedBase = filterOutSelf(baseReports as AttributedUsageReport[]);
+      // The stock source is a manual, potentially stale, account-unbound snapshot.
+      const cleanedBase = filterOutSelf(baseReports as AttributedUsageReport[])
+        .filter(r => !this.antigravity || !isAntigravityProvider(r.sourceId) || r.sourceId === "better-paseo-antigravity");
       await this.deps?.cooldownStore?.observeOmpQuota(cleanedBase, this.nowMs());
       const attributed = await attributeCliUsageReports(
         cleanedBase,
