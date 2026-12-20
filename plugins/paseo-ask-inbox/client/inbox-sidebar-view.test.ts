@@ -39,7 +39,9 @@ function renderSidebar(indicator: string | null, status: string) {
   };
   return renderToStaticMarkup(createElement(PluginClientStateProvider, { source },
     createElement(Sidebar, {
-      active: {}, layout: { compact: false, platform: "web" }, theme: { colors: {} },
+      active: {},
+      layout: { compact: false, platform: "web" },
+      theme: { colors: { surface1: "#181b21", accent: "#4f86f7" } },
     }),
   ));
 }

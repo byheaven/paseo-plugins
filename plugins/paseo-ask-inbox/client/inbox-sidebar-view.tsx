@@ -26,6 +26,7 @@ import {
   resolveWorkspaceSidebarGroupKey,
   workspaceActivityTimestamp,
   type WorkspaceActivityByHost,
+  type WorkspaceSortInput,
   type DoneWorkspaceTimeGroupKey,
   type WorkspaceStatusBucketKey,
 } from "../shared/workspace-sidebar-groups";
@@ -44,7 +45,7 @@ import {
   useSidebarWorkspacesPrefs,
 } from "./sidebar-prefs-store";
 import { useRegisterInboxSidebarView } from "./sidebar-view-state";
-import { typeScale } from "./theme";
+import { accentTextColor, typeScale } from "./theme";
 import { webSidebarPrefsStorageAdapter } from "./web";
 
 function inboxRowSubtitle(item: InboxItem): string {
@@ -75,6 +76,22 @@ function inboxDotColor(kind: InboxItem["kind"], colors: PluginTheme["colors"]): 
 function bucketDotColor(key: WorkspaceStatusBucketKey, colors: PluginTheme["colors"]): string {
   if (key === "running") return colors.statusSuccess;
   return colors.foregroundMuted;
+}
+
+function workspaceStatusBadge(
+  { indicator, status }: Pick<WorkspaceSortInput, "indicator" | "status">,
+  theme: PluginTheme,
+) {
+  if (indicator === "failed" || status === "failed") {
+    return { color: theme.colors.statusDanger, label: "出错" };
+  }
+  if (indicator === "needs_input" || status === "needs_input") {
+    return { color: theme.colors.statusWarning, label: "待回复" };
+  }
+  if ((indicator || status) === "waiting") {
+    return { color: accentTextColor(theme), label: "等待中" };
+  }
+  return null;
 }
 
 function formatInboxWaitAge(askedAt: number, nowMs: number): string {
@@ -132,18 +149,13 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
     activityMs: workspaceActivityTimestamp(workspace, workspaceActivityByHost),
     nowMs,
   });
-  const abnormalStatus =
-    workspace.indicator === "failed" || workspace.status === "failed"
-      ? { color: colors.statusDanger, label: "出错" }
-      : workspace.indicator === "needs_input" || workspace.status === "needs_input"
-        ? { color: colors.statusWarning, label: "待回复" }
-        : null;
+  const statusBadge = workspaceStatusBadge(workspace, theme);
   const showPinnedBadge = Boolean(workspace.pinnedAt) && !inPinnedGroup;
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`打开工作区 ${title}${abnormalStatus ? `（${abnormalStatus.label}）` : ""}`}
+      accessibilityLabel={`打开工作区 ${title}${statusBadge ? `（${statusBadge.label}）` : ""}`}
       testID={`inbox-sidebar-workspace-${workspace.id}`}
       onPress={handlePress}
       style={({ pressed }) => ({
@@ -158,13 +170,13 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        {abnormalStatus ? (
+        {statusBadge ? (
           <View
             style={{
               width: 6,
               height: 6,
               borderRadius: 3,
-              backgroundColor: abnormalStatus.color,
+              backgroundColor: statusBadge.color,
             }}
           />
         ) : null}
@@ -180,15 +192,15 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
         >
           {title}
         </Text>
-        {abnormalStatus ? (
+        {statusBadge ? (
           <Text
             style={{
-              color: abnormalStatus.color,
+              color: statusBadge.color,
               fontSize: type.badge,
               fontWeight: "600",
             }}
           >
-            {abnormalStatus.label}
+            {statusBadge.label}
           </Text>
         ) : null}
         {showPinnedBadge ? (

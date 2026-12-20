@@ -193,14 +193,15 @@ describe("workspace-sidebar-groups", () => {
       { key: "done:today", items: ["t1", "t2"] },
       { key: "done:pinned", items: ["p1"] },
       { key: "running", items: ["r1"] },
+      { key: "waiting", items: ["legacy-w"] },
       { key: "done:yesterday", items: ["y1"] },
       { key: "attention", items: ["legacy-a"] },
     ]);
 
-    expect(summary.runningCount).toBe(1);
-    expect(summary.totalCount).toBe(7);
+    expect(summary.runningCount).toBe(2);
+    expect(summary.totalCount).toBe(8);
     expect(summary.sections.map((section) => [section.key, section.items.length])).toEqual([
-      ["running", 1],
+      ["running", 2],
       ["done", 6],
     ]);
     expect(

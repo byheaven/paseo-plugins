@@ -29,7 +29,7 @@ type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
 type AgentSnapshot = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
 
 const ACTIVE_AGENT_STATUSES = new Set(["running", "initializing"]);
-const ACTIVE_WORKSPACE_STATUSES = new Set(["running", "needs_input"]);
+const ACTIVE_WORKSPACE_STATUSES = new Set(["running", "waiting", "needs_input"]);
 const OPEN_AGENT_TAB_PREFIX = "paseo.open-agent-tab.";
 const AGENT_LIST_PAGE_SIZE = 100;
 const MAX_AGENT_LIST_PAGES = 20;
@@ -49,6 +49,8 @@ export interface ScheduleCleanupAgent {
   readonly internal?: boolean;
   readonly activeTurn?: unknown;
   readonly backgroundWork?: { readonly count: number } | null;
+  readonly waitingOn?: number;
+  readonly localWaitingOn?: number;
   readonly pendingPermissions?: ReadonlyArray<{ readonly kind?: string | null }> | null;
   readonly persistence?: unknown;
   readonly lastError?: unknown;
@@ -134,10 +136,16 @@ export function hasPersistedAsyncQuestions(persistence: unknown): boolean {
   return false;
 }
 
-export function isAgentIdle(agent: Pick<ScheduleCleanupAgent, "status" | "activeTurn" | "backgroundWork">): boolean {
+export function isAgentIdle(
+  agent: Pick<
+    ScheduleCleanupAgent,
+    "status" | "activeTurn" | "backgroundWork" | "waitingOn" | "localWaitingOn"
+  >,
+): boolean {
   if (ACTIVE_AGENT_STATUSES.has(agent.status)) return false;
   if (agent.activeTurn) return false;
   if ((agent.backgroundWork?.count ?? 0) > 0) return false;
+  if ((agent.waitingOn ?? 0) > 0 || (agent.localWaitingOn ?? 0) > 0) return false;
   return true;
 }
 
@@ -427,6 +435,13 @@ export function selectSupersededScheduleCandidates(params: {
   return { workspaceCandidates, standaloneAgents };
 }
 
+async function refreshCleanupWorkspace(
+  paseo: Paseo,
+  workspaceId: string,
+): Promise<ScheduleCleanupWorkspace | null> {
+  return paseo.workspaces.ref(workspaceId).refresh().catch(() => null);
+}
+
 async function listActiveHostAgents(paseo: Paseo): Promise<ScheduleCleanupAgent[]> {
   const agents: ScheduleCleanupAgent[] = [];
   let cursor: string | undefined;
@@ -679,9 +694,14 @@ export class ScheduleCleanupCoordinator {
     if (workspaceId) {
       const [allAgents, workspace] = await Promise.all([
         listActiveHostAgents(paseo),
-        paseo.workspaces.ref(workspaceId).refresh().catch(() => null),
+        refreshCleanupWorkspace(paseo, workspaceId),
       ]);
       const workspaceAgents = allAgents.filter((entry) => entry.workspaceId === workspaceId && !entry.archivedAt);
+      // Either read can reveal a wait after refresh. Protect the agent-only fallback too.
+      const owner = workspaceAgents.find((member) => member.id === liveAgent.id);
+      if (workspace?.status === "waiting" || (owner && !isAgentIdle(owner))) {
+        return { action: "ignored", reason: "no_reply_state_changed", archivedWorkspaces: [], archivedAgents: [] };
+      }
       if (
         isWorkspaceSafeToArchive(workspace) &&
         canArchiveWorkspaceForAgent(workspaceAgents, liveAgent.id)
@@ -757,7 +777,7 @@ export class ScheduleCleanupCoordinator {
     const archivedAgents: string[] = [];
 
     for (const candidate of workspaceCandidates) {
-      const workspace = await paseo.workspaces.ref(candidate.workspaceId).refresh().catch(() => null);
+      const workspace = await refreshCleanupWorkspace(paseo, candidate.workspaceId);
       if (!isWorkspaceSafeToArchive(workspace)) continue;
 
       let blocked = false;
