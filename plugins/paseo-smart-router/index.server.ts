@@ -42,6 +42,7 @@ import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
 import { CooldownStore } from "./server/cooldown-store";
+import { CyberPolicyFailoverCoordinator } from "./server/cyber-policy-failover";
 import { DecisionLogStore } from "./server/decision-log";
 import { createDeepSeekUsageSource } from "./server/deepseek-usage-source";
 import { ErrorRetryCoordinator } from "./server/error-retry";
@@ -239,7 +240,16 @@ export function createSmartRouterServer(
     stateEpoch,
   });
 
+  const handlingFailures = new Set<string>();
   const piFallback = new PiFallbackCoordinator({
+    getConfig,
+    usageCache,
+    cooldownStore,
+    decisionLog,
+  });
+  const cyberPolicyFailover = new CyberPolicyFailoverCoordinator(reporter, {
+    handlingFailure: (id) => handlingFailures.has(id),
+    isEnabled: () => settingsReady && currentConfig.recovery.enabled,
     getConfig,
     usageCache,
     cooldownStore,
@@ -264,7 +274,6 @@ export function createSmartRouterServer(
     cooldownStore,
     decisionLog,
   });
-  const handlingFailures = new Set<string>();
   const errorRetry = new ErrorRetryCoordinator(reporter, {
     handlingFailure: (id) => handlingFailures.has(id),
     isEnabled: () =>
@@ -353,6 +362,7 @@ export function createSmartRouterServer(
     if (recoveryStarted || !currentConfig.recovery.enabled) return;
     recoveryStarted = true;
     void Promise.all([
+      cyberPolicyFailover.recover(paseo),
       autoResume.recover(paseo),
       currentConfig.recovery.errorRetryEnabled && errorRetry.recover(paseo),
     ]).catch((error) => {
@@ -978,8 +988,18 @@ export function createSmartRouterServer(
           }
         }
 
-        let autoResumeHandled = false;
+        let cyberPolicyHandled = false;
         if (!piFallbackHandled) {
+          try {
+            const res = await cyberPolicyFailover.onTurnAfter({ agent, outcome, turnId }, paseo);
+            cyberPolicyHandled = res.handled;
+          } catch (error) {
+            console.warn("[smart-router] cyber-policy-failover hook failed", agent.id, turnId, error);
+          }
+        }
+
+        let autoResumeHandled = false;
+        if (!piFallbackHandled && !cyberPolicyHandled) {
           try {
             const res = await autoResume.onTurnAfter({ agent, outcome, turnId }, paseo);
             autoResumeHandled = res.handled;
@@ -988,7 +1008,7 @@ export function createSmartRouterServer(
           }
         }
 
-        if (piFallbackHandled || autoResumeHandled) {
+        if (piFallbackHandled || cyberPolicyHandled || autoResumeHandled) {
           try {
             await errorRetry.onQuotaTakeover(agent, paseo);
           } catch (error) {
@@ -1051,6 +1071,7 @@ export function createSmartRouterServer(
     cooldownStore.dispose();
     stateEpoch.dispose();
     usageCache.dispose();
+    cyberPolicyFailover.dispose();
     autoResume.dispose();
     errorRetry.dispose();
     nativeModeGuard.dispose();

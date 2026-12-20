@@ -2,6 +2,7 @@ import { z } from "zod";
 import { formatMcpIdentity, type PermissionMcpIdentity } from "./agent-helpers";
 import { isHiddenHelperAgent, residentBot } from "./bot-identity";
 import { detectRateLimitStop } from "./auto-resume";
+import { isCyberPolicyErrorCode, isCyberPolicyErrorText } from "./cyber-policy-failover";
 import {
   ERROR_RETRY_MESSAGE_PREFIX,
   ERROR_RETRY_METADATA_KEY,
@@ -418,6 +419,13 @@ export function classifyErrorForRetry(input: {
     !/model_not_found|unknown model|permission denied|unauthorized|authentication failed/i.test(combined)
   ) {
     return { retryable: true, category: "upstream_transient", message: display };
+  }
+
+  if (
+    (code && isCyberPolicyErrorCode(code)) ||
+    isCyberPolicyErrorText(combined)
+  ) {
+    return { retryable: false, category: "non_retryable", message: display };
   }
 
   if (

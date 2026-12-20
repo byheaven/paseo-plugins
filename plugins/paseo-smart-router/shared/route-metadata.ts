@@ -20,6 +20,8 @@ export const LEGACY_ERROR_RETRY_METADATA_KEY = "ask-inbox.errorRetry";
 export const PI_FALLBACK_METADATA_KEY = "smart-router.piFallback";
 export const LEGACY_PI_FALLBACK_METADATA_KEY = "ask-inbox.piFallback";
 
+export const CYBER_POLICY_FAILOVER_METADATA_KEY = "smart-router.cyberPolicyFailover";
+
 export const DISMISSED_STOP_METADATA_KEY = "smart-router.dismissedQuotaStop";
 export const LEGACY_DISMISSED_STOP_METADATA_KEY = "ask-inbox.dismissedQuotaStop";
 
@@ -82,7 +84,7 @@ export const routeSwitchEventSchema = z.object({
   toProvider: z.string().min(1).max(96),
   toModel: z.string().min(1).max(128),
   reason: z.string().min(1).max(240),
-  trigger: z.enum(["quota_failover", "pi_fallback"]).default("quota_failover"),
+  trigger: z.enum(["quota_failover", "pi_fallback", "cyber_policy_failover"]).default("quota_failover"),
 });
 
 export type RouteSwitchEvent = z.output<typeof routeSwitchEventSchema>;

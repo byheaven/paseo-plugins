@@ -1,6 +1,7 @@
 import { isOmpUltra, matchesUsage, ultraMonthlyWindow } from "./omp-quota";
 import { z } from "zod";
 import { isHiddenHelperAgent, residentBot } from "./bot-identity";
+import { isCyberPolicyErrorCode, isCyberPolicyErrorText } from "./cyber-policy-failover";
 import {
   AUTO_RESUME_MESSAGE_PREFIX,
   AUTO_RESUME_METADATA_KEY,
@@ -333,10 +334,12 @@ export function detectRateLimitStop(input: {
   nowMs: number;
 }): DetectedLimitStop | null {
   if (input.outcome.kind === "canceled") return null;
+  if (input.errorMessages.some((errText) => isCyberPolicyErrorText(errText))) return null;
 
   if (input.outcome.kind === "failed") {
     const code = (input.outcome.error?.code ?? "").trim();
     const message = (input.outcome.error?.message ?? "").trim();
+    if (isCyberPolicyErrorCode(code) || isCyberPolicyErrorText(message)) return null;
     if (code && NON_LIMIT_CODES.test(code)) return null;
     if (message && NON_LIMIT_PATTERNS.some((pattern) => pattern.test(message))) return null;
 

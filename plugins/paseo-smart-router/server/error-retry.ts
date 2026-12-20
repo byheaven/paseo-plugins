@@ -15,6 +15,7 @@ import {
   type NormalizedUsageReport,
 } from "../shared/usage-types";
 import { isCompactionTurn } from "../shared/compaction";
+import { minUntaggedRowIndex } from "../shared/cyber-policy-failover";
 import {
   ERROR_RETRY_GRACE_MS,
   ERROR_RETRY_LOW_DISK_BYTES,
@@ -156,7 +157,11 @@ function dismissedRetry(agent: ResumeAgent) {
   };
 }
 
-function extractTurnDetails(entries: readonly unknown[], turnId: string | null): {
+function extractTurnDetails(
+  entries: readonly unknown[],
+  turnId: string | null,
+  includeSystemErrors: boolean,
+): {
   errorMessages: string[];
   noticeMessages: string[];
   closingAssistantText: string;
@@ -168,8 +173,10 @@ function extractTurnDetails(entries: readonly unknown[], turnId: string | null):
   let closingAssistantText = "";
   let hasAssistantText = false;
   let hasToolResults = false;
+  const minUntaggedIdx = minUntaggedRowIndex(entries, turnId);
 
-  for (const raw of entries) {
+  for (let i = 0; i < entries.length; i += 1) {
+    const raw = entries[i];
     if (!raw || typeof raw !== "object") continue;
     const row = raw as { turnId?: string | null; item?: Record<string, unknown> };
     if (turnId && row.turnId && row.turnId !== turnId) continue;
@@ -187,11 +194,16 @@ function extractTurnDetails(entries: readonly unknown[], turnId: string | null):
     } else if (
       item.type === "assistant_message" &&
       typeof item.text === "string" &&
-      item.text.trim() &&
-      !item.text.trim().startsWith("[System Error]")
+      item.text.trim()
     ) {
-      closingAssistantText = item.text;
-      hasAssistantText = true;
+      if (item.text.trimStart().startsWith("[System Error]")) {
+        if (includeSystemErrors && (row.turnId ? row.turnId === turnId : i > minUntaggedIdx)) {
+          errorMessages.push(item.text.trim());
+        }
+      } else {
+        closingAssistantText = item.text;
+        hasAssistantText = true;
+      }
     } else if (item.type === "tool_call") {
       closingAssistantText = "";
       hasToolResults = true;
@@ -823,7 +835,7 @@ export class ErrorRetryCoordinator {
         return { handled: false };
 
       const { errorMessages, noticeMessages, closingAssistantText, hasAssistantText, hasToolResults } =
-        extractTurnDetails(entries, effectiveTurnId);
+        extractTurnDetails(entries, effectiveTurnId, event.outcome.kind === "failed");
       const nowMs = this.nowMs();
       const nowIso = new Date(nowMs).toISOString();
       const compactionTurn = isCompactionTurn(entries, effectiveTurnId);

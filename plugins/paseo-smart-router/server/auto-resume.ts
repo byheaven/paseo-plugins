@@ -38,7 +38,12 @@ import {
   type TimelineToolRowLike,
 } from "../shared/error-retry";
 import {
+  isOpenAiTarget,
+  parseCyberPolicyFailoverRecord,
+} from "../shared/cyber-policy-failover";
+import {
   CODEX_CREDITS_TIER_PROVIDER_KEY,
+  CYBER_POLICY_FAILOVER_METADATA_KEY,
   DISMISSED_STOP_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
@@ -668,7 +673,7 @@ export class AutoResumeCoordinator {
 
     const recentFailovers = routeMeta.switches.filter(
       (sw) =>
-        sw.trigger === "quota_failover" &&
+        (sw.trigger === "quota_failover" || sw.trigger === "cyber_policy_failover") &&
         params.nowMs - timeMs(sw.at) < FAILOVER_LOOP_WINDOW_MS,
     );
     if (recentFailovers.length >= MAX_FAILOVERS_PER_WINDOW) {
@@ -723,6 +728,20 @@ export class AutoResumeCoordinator {
     ]);
 
     const sourceFamily = resolveProviderBaseFamily(params.snapshot.provider, providerMeta);
+    const providerMetaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
+    const hadCyberPolicyFailover =
+      Boolean(
+        parseCyberPolicyFailoverRecord(
+          params.snapshot.metadata?.[CYBER_POLICY_FAILOVER_METADATA_KEY],
+        ),
+      ) || routeMeta.switches.some((sw) => sw.trigger === "cyber_policy_failover");
+    if (hadCyberPolicyFailover) {
+      for (const cand of route.candidates) {
+        if (isOpenAiTarget(cand.provider, cand.model, providerMeta, providerMetaUnavailable)) {
+          excludeCandidates.push({ provider: cand.provider, model: cand.model });
+        }
+      }
+    }
     // Exclude sibling slots sharing the exact same underlying account identity so mid-session
     // failover never switches from one exhausted slot into another slot backed by the same quota pool (M12).
     const sourceMeta = providerMeta.find((m) => m.id === params.snapshot.provider);
