@@ -697,9 +697,9 @@ export class ScheduleCleanupCoordinator {
         refreshCleanupWorkspace(paseo, workspaceId),
       ]);
       const workspaceAgents = allAgents.filter((entry) => entry.workspaceId === workspaceId && !entry.archivedAt);
-      // Either read can reveal a wait after refresh. Protect the agent-only fallback too.
+      // The agent-only fallback also needs both fresh reads to rule out a new wait.
       const owner = workspaceAgents.find((member) => member.id === liveAgent.id);
-      if (workspace?.status === "waiting" || (owner && !isAgentIdle(owner))) {
+      if (!workspace || workspace.status === "waiting" || !owner || !isAgentIdle(owner)) {
         return { action: "ignored", reason: "no_reply_state_changed", archivedWorkspaces: [], archivedAgents: [] };
       }
       if (

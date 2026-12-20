@@ -45,7 +45,7 @@ import {
   useSidebarWorkspacesPrefs,
 } from "./sidebar-prefs-store";
 import { useRegisterInboxSidebarView } from "./sidebar-view-state";
-import { accentTextColor, typeScale } from "./theme";
+import { accentTextColor, typeScale, wcagContrastRatio } from "./theme";
 import { webSidebarPrefsStorageAdapter } from "./web";
 
 function inboxRowSubtitle(item: InboxItem): string {
@@ -89,7 +89,10 @@ function workspaceStatusBadge(
     return { color: theme.colors.statusWarning, label: "待回复" };
   }
   if ((indicator || status) === "waiting") {
-    return { color: accentTextColor(theme), label: "等待中" };
+    const accent = accentTextColor(theme);
+    const selectedContrast = wcagContrastRatio(accent, theme.colors.surface2);
+    const color = (selectedContrast ?? 0) >= 4.5 ? accent : theme.colors.foreground;
+    return { color, label: "等待中" };
   }
   return null;
 }

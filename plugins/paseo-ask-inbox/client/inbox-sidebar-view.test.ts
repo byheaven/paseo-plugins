@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { beforeEach, expect, mock, test } from "bun:test";
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createEntityRefs, PluginClientStateProvider } from "@getpaseo/plugin/client/host";
-import { resetSidebarPrefsStoreForTests, toggleWorkspaceBucket } from "./sidebar-prefs-store";
+import { resetSidebarPrefsStoreForTests } from "./sidebar-prefs-store";
 
 // The host injects missing client exports. Keep the SDK's actual collection and entity hooks.
 const { useAgents, useWorkspace, useWorkspaces } =
@@ -41,25 +41,29 @@ function renderSidebar(indicator: string | null, status: string) {
     createElement(Sidebar, {
       active: {},
       layout: { compact: false, platform: "web" },
-      theme: { colors: { surface1: "#181b21", accent: "#4f86f7" } },
+      theme: { colors: {
+        surface1: "#181b21", surface2: "#222630", accent: "#4f86f7", foreground: "#f4f6fa",
+      } },
     }),
   ));
 }
 
-beforeEach(() => {
-  resetSidebarPrefsStoreForTests();
-  toggleWorkspaceBucket("done");
-});
-afterEach(() => resetSidebarPrefsStoreForTests());
+beforeEach(() => resetSidebarPrefsStoreForTests());
 
-test("the expanded drawer shows waiting as a visible and spoken badge, distinct from running", () => {
-  for (const html of [renderSidebar("waiting", "done"), renderSidebar(null, "waiting")]) {
+test("the default drawer counts waiting work and shows a visible and spoken badge", () => {
+  for (const html of [
+    renderSidebar("waiting", "waiting"),
+    renderSidebar("waiting", "done"),
+    renderSidebar(null, "waiting"),
+  ]) {
+    expect(html).toContain(">1 运行中</span>");
     expect(html).toContain('aria-label="打开工作区 Review（等待中）"');
     expect(html).toContain(">等待中</span>");
   }
   const running = renderSidebar("running", "waiting");
   expect(running).toContain('aria-label="打开工作区 Review"');
   expect(running).not.toContain("等待中");
+  expect(renderSidebar("done", "waiting")).not.toContain("打开工作区 Review");
 });
 
 test("waiting never hides a failure or a request for input", () => {

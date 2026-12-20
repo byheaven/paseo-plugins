@@ -293,18 +293,22 @@ test("a waiting workspace cannot be archived even when its agents look idle", as
   assert.ok(workspace.archivedAt);
 });
 
-test("NO_REPLY cannot fall back to archiving the owner of a waiting workspace", async () => {
-  const agent = makeAgent({ id: "owner" });
-  const h = createHarness({
-    agents: [agent],
-    timelines: { owner: { entries: makeTurnTimeline({ turnId: "t", reply: "NO_REPLY" }) } },
+for (const state of ["waiting", "missing workspace", "missing owner"] as const) {
+  test(`NO_REPLY keeps the agent and workspace when rechecking waits finds: ${state}`, async () => {
+    const agent = makeAgent({ id: "owner" });
+    const h = createHarness({
+      agents: [agent],
+      listedAgents: state === "missing owner" ? [] : undefined,
+      timelines: { owner: { entries: makeTurnTimeline({ turnId: "t", reply: "NO_REPLY" }) } },
+    });
+    const workspace = h.workspaceMap.get(agent.workspaceId!)!;
+    if (state === "waiting") workspace.status = "waiting";
+    if (state === "missing workspace") h.workspaceMap.delete(workspace.id);
+    await h.coordinator.onTurnCompleted(agent as never, "t", h.paseo);
+    assert.equal(workspace.archivedAt, null);
+    assert.equal(agent.archivedAt, null);
   });
-  const workspace = h.workspaceMap.get(agent.workspaceId!)!;
-  workspace.status = "waiting";
-  await h.coordinator.onTurnCompleted(agent as never, "t", h.paseo);
-  assert.equal(workspace.archivedAt, null);
-  assert.equal(agent.archivedAt, null);
-});
+}
 
 test("a wait first visible in the member list also prevents the NO_REPLY agent fallback", async () => {
   const agent = makeAgent({ id: "owner" });
