@@ -1,13 +1,21 @@
 import { execFile, spawn } from "node:child_process";
+import { lstat, readFile } from "node:fs/promises";
+import path from "node:path";
 import { promisify } from "node:util";
+import { z } from "zod";
+import { REPO_AUTH_CACHE_FILE } from "../shared/design";
 import type { RepoPolicyStatus } from "../shared/rpc";
 import type { DesignCanvasConfig } from "../shared/settings";
+import { resolveCatalogRootDir } from "./home-catalog";
+import { resolvePaseoHome } from "./paths";
+import { writeFileAtomic } from "./store";
 
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_CMD_TIMEOUT_MS = 25_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 24 * 1024 * 1024;
 const VISIBILITY_CACHE_TTL_MS = 5 * 60_000;
+const PERSISTED_AUTH_TTL_MS = 15 * 60_000;
 
 export interface CommandResult {
   stdout: string;
@@ -263,6 +271,16 @@ export async function detectGitHubRepo(
   const parsed = parseGitHubRemoteUrl(rawUrl);
   if (!parsed) return null;
 
+  // Verify pushurl (if configured separately from fetch URL) resolves to the exact same GitHub repository.
+  const pushRemote = await runner.run("git", ["-C", workspaceRoot, "remote", "get-url", "--push", "origin"]);
+  if (pushRemote.exitCode === 0 && pushRemote.stdout.trim()) {
+    const rawPush = pushRemote.stdout.trim();
+    const parsedPush = parseGitHubRemoteUrl(rawPush);
+    if (!parsedPush || parsedPush.repositoryId !== parsed.repositoryId) {
+      return null;
+    }
+  }
+
   const defaultBranch = await detectDefaultBranchFromGit(workspaceRoot, runner);
   return {
     repoRoot,
@@ -274,9 +292,172 @@ export async function detectGitHubRepo(
 
 export interface RepoVisibilityInfo {
   visibility: "private" | "public" | "unknown";
+  repoNodeId: string | null;
   defaultBranch: string | null;
   checkedAt: number;
   error: string | null;
+}
+
+const persistedRepoAuthEntrySchema = z.object({
+  repositoryId: z.string().min(1),
+  repoNodeId: z.string().min(1).nullable().optional(),
+  visibility: z.enum(["private", "public"]),
+  defaultBranch: z.string().nullable().optional(),
+  verifiedAt: z.number().int().min(0),
+});
+export type PersistedRepoAuthEntry = z.infer<typeof persistedRepoAuthEntrySchema>;
+
+const persistedRepoAuthFileSchema = z.object({
+  version: z.literal(1),
+  repos: z.record(z.string(), persistedRepoAuthEntrySchema).default({}),
+});
+
+async function readPersistedRepoAuthFile(paseoHome: string): Promise<Record<string, PersistedRepoAuthEntry>> {
+  try {
+    const rootDir = await resolveCatalogRootDir(paseoHome);
+    const file = path.join(rootDir, REPO_AUTH_CACHE_FILE);
+    const info = await lstat(file);
+    if (info.isSymbolicLink() || !info.isFile()) return {};
+    const parsed = persistedRepoAuthFileSchema.safeParse(JSON.parse(await readFile(file, "utf8")));
+    return parsed.success ? parsed.data.repos : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function recordVerifiedRepoAuth(
+  entry: PersistedRepoAuthEntry,
+  paseoHome = resolvePaseoHome(),
+): Promise<void> {
+  try {
+    const rootDir = await resolveCatalogRootDir(paseoHome);
+    const file = path.join(rootDir, REPO_AUTH_CACHE_FILE);
+    const current = await readPersistedRepoAuthFile(paseoHome);
+    current[entry.repositoryId.toLowerCase()] = {
+      ...entry,
+      repositoryId: entry.repositoryId.toLowerCase(),
+    };
+    await writeFileAtomic(file, `${JSON.stringify({ version: 1, repos: current }, null, 2)}\n`);
+  } catch {
+    // Non-fatal cache write; fail-closed checks fall back to live verification.
+  }
+}
+
+export async function invalidateVerifiedRepoAuth(
+  repositoryId: string,
+  paseoHome = resolvePaseoHome(),
+): Promise<void> {
+  const key = repositoryId.toLowerCase();
+  visibilityCache.delete(key);
+  try {
+    const rootDir = await resolveCatalogRootDir(paseoHome);
+    const file = path.join(rootDir, REPO_AUTH_CACHE_FILE);
+    const current = await readPersistedRepoAuthFile(paseoHome);
+    if (!(key in current)) return;
+    delete current[key];
+    await writeFileAtomic(file, `${JSON.stringify({ version: 1, repos: current }, null, 2)}\n`);
+  } catch {
+    // Best-effort cache invalidation.
+  }
+}
+
+/**
+ * Checks whether a cached repository visibility verification is still valid AND authorized under
+ * current settings (`githubSyncMode !== "off"`, private or allowlisted public, within TTL).
+ * Used strictly for local bare-mirror reads (list_home / remote covers) without blocking network I/O.
+ */
+export async function checkCachedRepoReadAuth(
+  repositoryId: string,
+  config: DesignCanvasConfig,
+  options?: { paseoHome?: string; now?: () => number },
+): Promise<RepoPolicyDecision & { repoNodeId: string | null; verifiedAt: number | null }> {
+  const key = repositoryId.trim().toLowerCase();
+  const now = options?.now ?? Date.now;
+  if (config.githubSyncMode === "off") {
+    return {
+      allowed: false,
+      autoAllowed: false,
+      policy: "sync_off",
+      visibility: "unknown",
+      defaultBranch: null,
+      repoNodeId: null,
+      verifiedAt: null,
+      reason: "GitHub sync is turned off in Design Canvas settings.",
+    };
+  }
+
+  const mem = visibilityCache.get(key);
+  let visibility: "private" | "public" | "unknown" = "unknown";
+  let repoNodeId: string | null = null;
+  let defaultBranch: string | null = null;
+  let verifiedAt: number | null = null;
+
+  if (mem && mem.visibility !== "unknown" && now() - mem.checkedAt < PERSISTED_AUTH_TTL_MS) {
+    visibility = mem.visibility;
+    repoNodeId = mem.repoNodeId;
+    defaultBranch = mem.defaultBranch;
+    verifiedAt = mem.checkedAt;
+  } else {
+    const persisted = await readPersistedRepoAuthFile(options?.paseoHome ?? resolvePaseoHome());
+    const entry = persisted[key];
+    if (entry && now() - entry.verifiedAt < PERSISTED_AUTH_TTL_MS) {
+      visibility = entry.visibility;
+      repoNodeId = entry.repoNodeId ?? null;
+      defaultBranch = entry.defaultBranch ?? null;
+      verifiedAt = entry.verifiedAt;
+    }
+  }
+
+  if (visibility === "unknown") {
+    return {
+      allowed: false,
+      autoAllowed: false,
+      policy: "blocked_unknown",
+      visibility: "unknown",
+      defaultBranch,
+      repoNodeId: null,
+      verifiedAt: null,
+      reason: "Repository visibility has not been verified recently (fail-closed).",
+    };
+  }
+
+  if (visibility === "private") {
+    return {
+      allowed: true,
+      autoAllowed: config.githubSyncMode === "auto-private",
+      policy: "allowed_private",
+      visibility: "private",
+      defaultBranch,
+      repoNodeId,
+      verifiedAt,
+      reason: null,
+    };
+  }
+
+  const allowSet = new Set(config.allowedPublicRepos.map((item) => item.trim().toLowerCase()));
+  if (allowSet.has(key)) {
+    return {
+      allowed: true,
+      autoAllowed: config.githubSyncMode === "auto-private",
+      policy: "allowed_public",
+      visibility: "public",
+      defaultBranch,
+      repoNodeId,
+      verifiedAt,
+      reason: null,
+    };
+  }
+
+  return {
+    allowed: false,
+    autoAllowed: false,
+    policy: "blocked_public",
+    visibility: "public",
+    defaultBranch,
+    repoNodeId,
+    verifiedAt,
+    reason: `Public repository ${repositoryId} is protected unless allowlisted in Design Canvas settings.`,
+  };
 }
 
 const visibilityCache = new Map<string, RepoVisibilityInfo>();
@@ -290,14 +471,16 @@ export interface RepoPolicyDecision {
   autoAllowed: boolean;
   policy: RepoPolicyStatus;
   visibility: "private" | "public" | "unknown";
+  repoNodeId?: string | null;
   defaultBranch: string | null;
   reason: string | null;
 }
 
 /**
  * Evaluates whether Design Canvas is authorized to push/sync or publish PR cards to `repo`.
- * Strictly fail-closed: public repositories and unknown visibility are refused unless explicitly
- * allowlisted in `config.allowedPublicRepos`. Any failed refresh invalidates stale cache entries.
+ * Strictly fail-closed: verifies GitHub returned `nameWithOwner` matches `repo.repositoryId` (B1),
+ * refuses public repositories and unknown visibility unless explicitly allowlisted, and invalidates
+ * cached authorization immediately on failed refreshes.
  */
 export async function checkRepoPublishPolicy(
   repo: DetectedGitHubRepo | null,
@@ -309,6 +492,7 @@ export async function checkRepoPublishPolicy(
     now?: () => number;
     /** Skip network lookup if uncached (used only by lightweight local UI status reads). */
     localOnly?: boolean;
+    paseoHome?: string;
   },
 ): Promise<RepoPolicyDecision> {
   if (!repo) {
@@ -317,6 +501,7 @@ export async function checkRepoPublishPolicy(
       autoAllowed: false,
       policy: "non_github",
       visibility: "unknown",
+      repoNodeId: null,
       defaultBranch: null,
       reason: "Workspace does not have a GitHub origin remote.",
     };
@@ -327,6 +512,7 @@ export async function checkRepoPublishPolicy(
       autoAllowed: false,
       policy: "sync_off",
       visibility: "unknown",
+      repoNodeId: null,
       defaultBranch: repo.defaultBranch,
       reason: "GitHub sync is turned off in Design Canvas settings.",
     };
@@ -334,9 +520,24 @@ export async function checkRepoPublishPolicy(
 
   const now = options?.now ?? Date.now;
   const runner = options?.runner ?? defaultCommandRunner;
+  const paseoHome = options?.paseoHome;
   const cached = visibilityCache.get(repo.repositoryId);
   let info: RepoVisibilityInfo | null =
     cached && !options?.refreshVisibility && now() - cached.checkedAt < VISIBILITY_CACHE_TTL_MS ? cached : null;
+
+  if (!info && options?.localOnly && paseoHome) {
+    const persisted = await readPersistedRepoAuthFile(paseoHome);
+    const entry = persisted[repo.repositoryId];
+    if (entry && now() - entry.verifiedAt < PERSISTED_AUTH_TTL_MS) {
+      info = {
+        visibility: entry.visibility,
+        repoNodeId: entry.repoNodeId ?? null,
+        defaultBranch: entry.defaultBranch ?? repo.defaultBranch,
+        checkedAt: entry.verifiedAt,
+        error: null,
+      };
+    }
+  }
 
   if (!info && !options?.localOnly) {
     const view = await runner.run("gh", [
@@ -344,39 +545,74 @@ export async function checkRepoPublishPolicy(
       "view",
       repo.nameWithOwner,
       "--json",
-      "visibility,isPrivate,nameWithOwner,defaultBranchRef",
+      "visibility,isPrivate,nameWithOwner,defaultBranchRef,id",
     ]);
     if (view.exitCode === 0) {
       try {
         const parsed = JSON.parse(view.stdout) as {
+          id?: string;
           visibility?: string;
           isPrivate?: boolean;
+          nameWithOwner?: string;
           defaultBranchRef?: { name?: string } | null;
         };
-        const visRaw = typeof parsed.visibility === "string" ? parsed.visibility.toUpperCase() : "";
-        const isPrivate =
-          typeof parsed.isPrivate === "boolean"
-            ? parsed.isPrivate
-            : visRaw === "PRIVATE" || visRaw === "INTERNAL";
-        const isPublic =
-          typeof parsed.isPrivate === "boolean" ? !parsed.isPrivate : visRaw === "PUBLIC";
-        const visibility: "private" | "public" | "unknown" = isPrivate
-          ? "private"
-          : isPublic
-            ? "public"
-            : "unknown";
-        info = {
-          visibility,
-          defaultBranch: parsed.defaultBranchRef?.name?.trim() || repo.defaultBranch,
-          checkedAt: now(),
-          error: visibility === "unknown" ? "Could not determine repository visibility from GitHub." : null,
-        };
-        if (visibility === "unknown") visibilityCache.delete(repo.repositoryId);
-        else visibilityCache.set(repo.repositoryId, info);
+        const returnedName = typeof parsed.nameWithOwner === "string" ? parsed.nameWithOwner.trim().toLowerCase() : "";
+        if (returnedName && returnedName !== repo.repositoryId) {
+          if (paseoHome) await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome);
+          else visibilityCache.delete(repo.repositoryId);
+          info = {
+            visibility: "unknown",
+            repoNodeId: null,
+            defaultBranch: repo.defaultBranch,
+            checkedAt: now(),
+            error: `GitHub returned repository "${parsed.nameWithOwner}" which does not match origin "${repo.nameWithOwner}".`,
+          };
+        } else {
+          const visRaw = typeof parsed.visibility === "string" ? parsed.visibility.toUpperCase() : "";
+          const isPrivate =
+            typeof parsed.isPrivate === "boolean"
+              ? parsed.isPrivate
+              : visRaw === "PRIVATE" || visRaw === "INTERNAL";
+          const isPublic =
+            typeof parsed.isPrivate === "boolean" ? !parsed.isPrivate : visRaw === "PUBLIC";
+          const visibility: "private" | "public" | "unknown" = isPrivate
+            ? "private"
+            : isPublic
+              ? "public"
+              : "unknown";
+          const repoNodeId = typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : null;
+          info = {
+            visibility,
+            repoNodeId,
+            defaultBranch: parsed.defaultBranchRef?.name?.trim() || repo.defaultBranch,
+            checkedAt: now(),
+            error: visibility === "unknown" ? "Could not determine repository visibility from GitHub." : null,
+          };
+          if (visibility === "unknown") {
+            if (paseoHome) await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome);
+            else visibilityCache.delete(repo.repositoryId);
+          } else {
+            visibilityCache.set(repo.repositoryId, info);
+            if (paseoHome) {
+              await recordVerifiedRepoAuth(
+                {
+                  repositoryId: repo.repositoryId,
+                  repoNodeId,
+                  visibility,
+                  defaultBranch: info.defaultBranch,
+                  verifiedAt: info.checkedAt,
+                },
+                paseoHome,
+              );
+            }
+          }
+        }
       } catch (error) {
-        visibilityCache.delete(repo.repositoryId);
+        if (paseoHome) await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome);
+        else visibilityCache.delete(repo.repositoryId);
         info = {
           visibility: "unknown",
+          repoNodeId: null,
           defaultBranch: repo.defaultBranch,
           checkedAt: now(),
           error: `Unexpected gh repo view output: ${error instanceof Error ? error.message : String(error)}`,
@@ -384,9 +620,11 @@ export async function checkRepoPublishPolicy(
       }
     } else {
       // Never retain a stale "private" entry after a failed live visibility check.
-      visibilityCache.delete(repo.repositoryId);
+      if (paseoHome) await invalidateVerifiedRepoAuth(repo.repositoryId, paseoHome);
+      else visibilityCache.delete(repo.repositoryId);
       info = {
         visibility: "unknown",
+        repoNodeId: null,
         defaultBranch: repo.defaultBranch,
         checkedAt: now(),
         error: view.stderr.trim() || "Unable to verify repository visibility via gh CLI.",
@@ -400,6 +638,7 @@ export async function checkRepoPublishPolicy(
       autoAllowed: false,
       policy: "blocked_unknown",
       visibility: "unknown",
+      repoNodeId: null,
       defaultBranch: info?.defaultBranch ?? repo.defaultBranch,
       reason:
         info?.error ??
@@ -413,6 +652,7 @@ export async function checkRepoPublishPolicy(
       autoAllowed: config.githubSyncMode === "auto-private",
       policy: "allowed_private",
       visibility: "private",
+      repoNodeId: info.repoNodeId,
       defaultBranch: info.defaultBranch ?? repo.defaultBranch,
       reason: null,
     };
@@ -425,6 +665,7 @@ export async function checkRepoPublishPolicy(
       autoAllowed: config.githubSyncMode === "auto-private",
       policy: "allowed_public",
       visibility: "public",
+      repoNodeId: info.repoNodeId,
       defaultBranch: info.defaultBranch ?? repo.defaultBranch,
       reason: null,
     };
@@ -435,6 +676,7 @@ export async function checkRepoPublishPolicy(
     autoAllowed: false,
     policy: "blocked_public",
     visibility: "public",
+    repoNodeId: info.repoNodeId,
     defaultBranch: info.defaultBranch ?? repo.defaultBranch,
     reason: `Public repository ${repo.nameWithOwner} is protected from automatic design pushes. Add "${repo.nameWithOwner}" to Allowed public repos in Design Canvas settings to opt in.`,
   };

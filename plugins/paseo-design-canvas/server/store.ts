@@ -209,7 +209,10 @@ export async function readCanvasFileStrict(storageRoot: string): Promise<CanvasF
 export interface CanvasMetaUpdate {
   workspaceId?: string | null;
   workspaceRoot?: string | null;
+  projectId?: string | null;
   project?: string | null;
+  projectRootPath?: string | null;
+  repositoryId?: string | null;
   workspaceName?: string | null;
 }
 
@@ -240,7 +243,10 @@ export async function initCanvas(storageRoot: string, meta?: CanvasMetaUpdate): 
         canvasId: `dc-${randomUUID()}`,
         ...(meta?.workspaceId ? { workspaceId: meta.workspaceId } : {}),
         ...(meta?.workspaceRoot ? { workspaceRoot: meta.workspaceRoot } : {}),
+        ...(meta?.projectId ? { projectId: meta.projectId } : {}),
         ...(meta?.project ? { project: meta.project } : {}),
+        ...(meta?.projectRootPath ? { projectRootPath: meta.projectRootPath } : {}),
+        ...(meta?.repositoryId ? { repositoryId: meta.repositoryId } : {}),
         ...(meta?.workspaceName ? { workspaceName: meta.workspaceName } : {}),
       };
       await writeFileAtomic(marker, `${JSON.stringify(next, null, 2)}\n`);
@@ -261,8 +267,20 @@ export async function initCanvas(storageRoot: string, meta?: CanvasMetaUpdate): 
       updated.workspaceRoot = meta.workspaceRoot;
       changed = true;
     }
+    if (meta?.projectId && updated.projectId !== meta.projectId) {
+      updated.projectId = meta.projectId;
+      changed = true;
+    }
     if (meta?.project && updated.project !== meta.project) {
       updated.project = meta.project;
+      changed = true;
+    }
+    if (meta?.projectRootPath && updated.projectRootPath !== meta.projectRootPath) {
+      updated.projectRootPath = meta.projectRootPath;
+      changed = true;
+    }
+    if (meta?.repositoryId && updated.repositoryId !== meta.repositoryId) {
+      updated.repositoryId = meta.repositoryId;
       changed = true;
     }
     if (meta?.workspaceName && updated.workspaceName !== meta.workspaceName) {
@@ -608,7 +626,10 @@ export function rememberDesignAgent(
       version: 1,
       ...(meta?.workspaceId ? { workspaceId: meta.workspaceId } : {}),
       ...(meta?.workspaceRoot ? { workspaceRoot: meta.workspaceRoot } : {}),
+      ...(meta?.projectId ? { projectId: meta.projectId } : {}),
       ...(meta?.project ? { project: meta.project } : {}),
+      ...(meta?.projectRootPath ? { projectRootPath: meta.projectRootPath } : {}),
+      ...(meta?.repositoryId ? { repositoryId: meta.repositoryId } : {}),
       ...(meta?.workspaceName ? { workspaceName: meta.workspaceName } : {}),
       agents,
     };
@@ -858,13 +879,26 @@ export async function summarize(storageRoot: string, slug: string): Promise<Desi
     readComments(storageRoot, slug).catch(() => EMPTY_COMMENTS),
   ]);
   const openComments = comments.comments.filter(isOpen).length;
-  if (!read.manifest) return { slug, title: slug, kind: null, artboards: 0, openComments, error: read.error };
+  if (!read.manifest) {
+    return {
+      slug,
+      designId: null,
+      title: slug,
+      kind: null,
+      artboards: 0,
+      openComments,
+      hasLiving: false,
+      error: read.error,
+    };
+  }
   return {
     slug,
+    designId: read.manifest.designId ?? null,
     title: read.manifest.title,
     kind: read.manifest.kind,
     artboards: read.manifest.artboards.length,
     openComments,
+    hasLiving: Boolean(read.manifest.living?.watchPaths?.length),
     error: null,
   };
 }

@@ -1,6 +1,4 @@
-import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import type { AgentRecordObject } from "../shared/design";
 import {
   addComment,
   applyLivingCandidate,
@@ -19,17 +17,19 @@ import {
   getDesign,
   getDesignVersion,
   getSyncStatus,
-  type HomeProject,
   importDesign,
   initCanvas,
   inspectDesignAgent as inspectDesignAgentRpc,
   listDesigns,
   listHome,
+  listLaunchModels as listLaunchModelsRpc,
   listWorkspaceAgents as listWorkspaceAgentsRpc,
   markCommentsSent,
   moveArtboard,
   moveElement,
   publishPrDecisionCard as publishPrDecisionCardRpc,
+  pullRemoteDesign as pullRemoteDesignRpc,
+  refreshHomeRemote as refreshHomeRemoteRpc,
   rememberDesignAgentRpc,
   removeInsertedImage,
   renameDesign,
@@ -38,6 +38,7 @@ import {
   saveTweaks,
   syncDesigns as syncDesignsRpc,
   updateComment,
+  updateHomeDesignState as updateHomeDesignStateRpc,
   uploadAsset,
   usesCanvas,
 } from "../shared/rpc";
@@ -48,8 +49,17 @@ import {
   hasUnresolvedConflict,
   resolveDesignConflict,
   scheduleAutoSync,
+  scheduleCatalogSync,
   syncWorkspaceDesigns,
 } from "./github-sync";
+import { mutateLocalHomeCatalog } from "./home-catalog";
+import {
+  buildHomeProjects,
+  buildProjectRegistry,
+  getAuthorizedRemoteCover,
+  pullAndPrepareRemoteDesign,
+  refreshHomeRemoteRepos,
+} from "./home-index";
 import {
   APPLYABLE_CANDIDATE_STATUSES,
   checkLivingDesigns,
@@ -58,14 +68,14 @@ import {
   installLivingCandidate,
   isLivingCandidateReady,
 } from "./living";
-import { listExternalStorageEntries, type ResolvedStorage, resolveStorageLocation } from "./paths";
+import { type ResolvedStorage, resolvePaseoHome, resolveStorageLocation } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
 import * as store from "./store";
 import {
   createDesignAgent,
   inspectDesignAgent,
+  listLaunchModels,
   listWorkspaceAgents,
-  listWorkspaces,
   resolveRpcStorage,
   restoreDesignAgent,
   workspaceInfo,
@@ -270,7 +280,9 @@ export function registerHandlers(
     const res = await store.importDesign(storage.storageRoot, Buffer.from(base64, "base64"), {
       workspaceId: meta.id,
       workspaceRoot: meta.directory,
+      projectId: meta.projectId,
       project: meta.project,
+      projectRootPath: meta.projectRootPath,
       workspaceName: meta.name,
     });
     queueMutationSync(storage, res.slug);
@@ -302,122 +314,95 @@ export function registerHandlers(
   });
 
   server.handle(listHome, async (_input, { paseo }) => {
-    const config = getConfig();
-    const [workspaces, agentsList, externalEntries] = await Promise.all([
-      listWorkspaces(paseo),
-      paseo.agents
-        .list({ sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 400 } })
-        .then((res) => res.entries.map((entry) => entry.agent))
-        .catch(() => []),
-      listExternalStorageEntries(config).catch(() => []),
-    ]);
-
-    const liveAgents = new Map(
-      agentsList
-        .filter((agent) => !agent.archivedAt && !agent.internal)
-        .map((agent) => [agent.id, agent]),
-    );
-
-    const coveredStorageRoots = new Set<string>();
-    const projects: HomeProject[] = [];
-
-    for (const workspace of workspaces) {
-      const storage = await resolveStorageLocation({
-        workspaceRoot: workspace.directory,
-        workspaceId: workspace.id,
-        config,
-      });
-      coveredStorageRoots.add(path.resolve(storage.storageRoot));
-
-      const initialized = await store.isInitialized(storage.storageRoot).catch(() => false);
-      const [slugs, agents]: [string[], Record<string, AgentRecordObject>] = initialized
-        ? await Promise.all([
-            store.listSlugs(storage.storageRoot),
-            store.readDesignAgents(storage.storageRoot).catch(() => ({} as Record<string, AgentRecordObject>)),
-          ])
-        : [[], {}];
-
-      const designs = await Promise.all(
-        slugs.map(async (slug) => {
-          const rec = agents[slug] ?? null;
-          const live = rec ? liveAgents.get(rec.agentId) : undefined;
-          const [summary, updatedAt, coverVersion] = await Promise.all([
-            store.summarize(storage.storageRoot, slug),
-            store.designUpdatedAt(storage.storageRoot, slug),
-            store.designVersion(storage.storageRoot, slug).catch(() => undefined),
-          ]);
-          return {
-            ...summary,
-            updatedAt,
-            coverVersion,
-            agentId: rec?.agentId ?? null,
-            agentTitle: live?.title ?? rec?.title ?? null,
-            agentProvider: live?.provider ?? rec?.provider ?? null,
-            agentArchived: Boolean(rec && !live),
-          };
-        }),
-      );
-
-      projects.push({
-        workspaceId: workspace.id,
-        storageKey: storage.storageKey,
-        directory: workspace.directory,
-        storagePath: storage.storageRoot,
-        project: workspace.project,
-        workspace: workspace.name,
-        orphaned: false,
-        designs,
-      });
-    }
-
-    // Surface archived/orphaned external canvases so historical designs remain browsable & restorable.
-    for (const entry of externalEntries) {
-      if (coveredStorageRoots.has(path.resolve(entry.storageRoot))) continue;
-      const slugs = await store.listSlugs(entry.storageRoot).catch(() => []);
-      if (slugs.length === 0) continue;
-      const agents = await store.readDesignAgents(entry.storageRoot).catch(() => ({} as Record<string, AgentRecordObject>));
-      const designs = await Promise.all(
-        slugs.map(async (slug) => {
-          const rec = agents[slug] ?? null;
-          const live = rec ? liveAgents.get(rec.agentId) : undefined;
-          const [summary, updatedAt, coverVersion] = await Promise.all([
-            store.summarize(entry.storageRoot, slug),
-            store.designUpdatedAt(entry.storageRoot, slug),
-            store.designVersion(entry.storageRoot, slug).catch(() => undefined),
-          ]);
-          return {
-            ...summary,
-            updatedAt,
-            coverVersion,
-            agentId: rec?.agentId ?? null,
-            agentTitle: live?.title ?? rec?.title ?? null,
-            agentProvider: live?.provider ?? rec?.provider ?? null,
-            agentArchived: Boolean(rec && !live),
-          };
-        }),
-      );
-      const dirLabel = entry.workspaceRoot ? path.basename(entry.workspaceRoot) : entry.key;
-      projects.push({
-        workspaceId: null,
-        storageKey: entry.key,
-        directory: entry.workspaceRoot ?? entry.storageRoot,
-        storagePath: entry.storageRoot,
-        project: entry.project ?? dirLabel,
-        workspace: entry.workspaceName ?? dirLabel,
-        orphaned: true,
-        designs,
-      });
-    }
-
+    const config = await getReadyConfig();
+    const projects = await buildHomeProjects(paseo, config, { now });
     return { projects };
   });
 
+  server.handle(updateHomeDesignStateRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const mutated = await mutateLocalHomeCatalog({
+      scopeType: input.scopeType,
+      scopeId: input.scopeId,
+      designId: input.designId,
+      slug: input.slug,
+      patch: input.patch,
+      now,
+    });
+
+    if (input.scopeType !== "repo" || config.githubSyncMode === "off") {
+      return {
+        entry: mutated.entry,
+        synced: "local_only" as const,
+        policyReason:
+          input.scopeType !== "repo"
+            ? "Saved locally (project has no GitHub sync repository)."
+            : "Saved locally (GitHub sync is turned off in settings).",
+      };
+    }
+
+    const registry = await buildProjectRegistry(paseo);
+    const matched = registry.reposById.get(input.scopeId.trim().toLowerCase());
+    if (!matched) {
+      return {
+        entry: mutated.entry,
+        synced: "local_only" as const,
+        policyReason: "Saved locally (repository is not registered on this host).",
+      };
+    }
+
+    scheduleCatalogSync({
+      repo: matched.repo,
+      getConfig,
+      getReadyConfig,
+    });
+
+    return {
+      entry: mutated.entry,
+      synced: "queued" as const,
+      policyReason: null,
+    };
+  });
+
+  server.handle(refreshHomeRemoteRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    return refreshHomeRemoteRepos(paseo, config, {
+      repositoryId: input.repositoryId,
+      force: Boolean(input.force),
+      getConfig,
+      now,
+    });
+  });
+
+  server.handle(pullRemoteDesignRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    return pullAndPrepareRemoteDesign(paseo, config, input, { getConfig, now });
+  });
+
   server.handle(getCover, async (input, { paseo }) => {
+    if (input.repositoryId && !input.workspaceId && !input.storageKey) {
+      const config = await getReadyConfig();
+      const remote = await getAuthorizedRemoteCover(paseo, config, {
+        repositoryId: input.repositoryId,
+        slug: input.slug,
+        asImage: false,
+      });
+      return { cover: remote.cover };
+    }
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     return { cover: await store.coverView(storage.storageRoot, input.slug) };
   });
 
   server.handle(getCoverImage, async (input, { paseo }) => {
+    if (input.repositoryId && !input.workspaceId && !input.storageKey) {
+      const config = await getReadyConfig();
+      const remote = await getAuthorizedRemoteCover(paseo, config, {
+        repositoryId: input.repositoryId,
+        slug: input.slug,
+        asImage: true,
+      });
+      return { dataUrl: remote.dataUrl, version: remote.version };
+    }
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     return store.coverImage(storage.storageRoot, input.slug);
   });
@@ -436,10 +421,14 @@ export function registerHandlers(
     const config = getConfig();
     const meta = await workspaceInfo(paseo, workspaceId);
     const storage = await resolveStorageLocation({ workspaceRoot: meta.directory, workspaceId: meta.id, config });
+    const detected = await detectGitHubRepo(meta.directory).catch(() => null);
     const created = await store.initCanvas(storage.storageRoot, {
       workspaceId: meta.id,
       workspaceRoot: meta.directory,
+      projectId: meta.projectId,
       project: meta.project,
+      projectRootPath: meta.projectRootPath,
+      repositoryId: detected?.repositoryId ?? null,
       workspaceName: meta.name,
     });
     return { created, storagePath: storage.storageRoot };
@@ -448,6 +437,10 @@ export function registerHandlers(
   server.handle(listWorkspaceAgentsRpc, async ({ workspaceId }, { paseo }) => ({
     agents: await listWorkspaceAgents(paseo, workspaceId),
   }));
+
+  server.handle(listLaunchModelsRpc, async ({ workspaceId, activeLeftAgentId }, { paseo }) =>
+    listLaunchModels(paseo, workspaceId, activeLeftAgentId),
+  );
 
   server.handle(inspectDesignAgentRpc, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
@@ -461,7 +454,13 @@ export function registerHandlers(
 
   server.handle(createDesignAgentRpc, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
-    return createDesignAgent(paseo, storage, input.slug);
+    return createDesignAgent(paseo, storage, input.slug, {
+      operationId: input.operationId,
+      provider: input.provider,
+      modeId: input.modeId,
+      thinkingOptionId: input.thinkingOptionId,
+      inheritFromAgentId: input.inheritFromAgentId,
+    });
   });
 
   server.handle(rememberDesignAgentRpc, async (input, { paseo }) => {
@@ -484,7 +483,9 @@ export function registerHandlers(
         ? {
             workspaceId: storage.meta.id,
             workspaceRoot: storage.meta.directory,
+            projectId: storage.meta.projectId,
             project: storage.meta.project,
+            projectRootPath: storage.meta.projectRootPath,
             workspaceName: storage.meta.name,
           }
         : undefined,
@@ -503,6 +504,7 @@ export function registerHandlers(
       now,
       refreshVisibility: Boolean(input.refreshVisibility),
       localOnly: !input.refreshVisibility,
+      paseoHome: resolvePaseoHome(),
     });
     const activePr =
       workspaceDir && repo && input.refreshVisibility

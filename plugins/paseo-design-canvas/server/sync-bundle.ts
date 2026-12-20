@@ -22,6 +22,16 @@ export const MAX_BUNDLE_FILES = 2000;
 export const MAX_BUNDLE_BYTES = 20 * 1024 * 1024;
 export const SHARED_PREFIX = ".shared/";
 const MAX_SNAPSHOT_ATTEMPTS = 3;
+/** Only explicit shared asset/design-system directories may be installed outside `<storageRoot>/<slug>/`. */
+export const ALLOWED_SHARED_TOP_DIRS: ReadonlySet<string> = new Set([
+  "systems",
+  "shared",
+  "assets",
+  "tokens",
+  "styles",
+  "fonts",
+  "images",
+]);
 
 export class SnapshotUnstableError extends Error {}
 export class BundleValidationError extends Error {}
@@ -202,10 +212,14 @@ export function parseRemoteDesignBundle(
   for (const [key, data] of rawFiles.entries()) {
     const segments = splitSafeBundlePath(key);
     if (!segments) throw new BundleValidationError(`Unsafe bundle path in ${slug}: ${key}`);
-    if (segments[0] === ".shared" && segments.length < 3) {
-      throw new BundleValidationError(`Invalid shared dependency path in ${slug}: ${key}`);
-    }
-    if (segments[0] !== ".shared" && segments.some((seg) => seg.startsWith("."))) {
+    if (segments[0] === ".shared") {
+      if (segments.length < 3) {
+        throw new BundleValidationError(`Invalid shared dependency path in ${slug}: ${key}`);
+      }
+      if (!ALLOWED_SHARED_TOP_DIRS.has(segments[1]!) || segments.slice(1).some((seg) => seg.startsWith("."))) {
+        throw new BundleValidationError(`Disallowed shared dependency path in ${slug}: ${key}`);
+      }
+    } else if (segments.some((seg) => seg.startsWith("."))) {
       throw new BundleValidationError(`Disallowed hidden path in ${slug}: ${key}`);
     }
     totalBytes += data.length;
@@ -536,6 +550,14 @@ export async function installBundleAtomically(
     const sharedToOverwrite: Array<{ dest: string; backupPath: string; data: Buffer }> = [];
 
     for (const shared of sharedEntries) {
+      // Never write into a sibling folder that is itself a design folder.
+      const topDir = path.join(realBase, shared.segments[0]!);
+      const siblingManifest = await lstat(path.join(topDir, MANIFEST_FILE)).catch(() => null);
+      if (siblingManifest) {
+        throw new BundleValidationError(
+          `Refusing shared dependency "${shared.relName}": top directory "${shared.segments[0]}" contains ${MANIFEST_FILE}.`,
+        );
+      }
       const dest = path.join(realBase, ...shared.segments);
       let info = null;
       try {

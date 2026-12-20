@@ -201,6 +201,113 @@ export async function inlineHtml(
   return { html: out, files: [...files] };
 }
 
+/**
+ * Inlines CSS, images, fonts, and media strictly from an in-memory remote bundle map (`files`,
+ * keyed relative to `designs/<slug>/`, with shared files under `.shared/<rel>`), never touching
+ * the host filesystem and never inlining `<script>` tags. Intended for untrusted remote covers
+ * paired with `prepareHtmlForPngExport()`.
+ */
+export async function inlineBundleHtmlFromMemory(
+  html: string,
+  htmlRelPath: string,
+  bundleFiles: ReadonlyMap<string, Buffer>,
+): Promise<string> {
+  function lookup(fromDir: string, reference: string): { key: string; bytes: Buffer } | null {
+    if (!isLocalReference(reference)) return null;
+    let relative: string;
+    try {
+      relative = decodeURI(stripQuery(reference));
+    } catch {
+      return null;
+    }
+    if (!relative || relative.includes("\0") || relative.includes("\\") || relative.startsWith("/")) return null;
+    const joined = path.posix.normalize(fromDir ? `${fromDir}/${relative}` : relative);
+    let candidateKey: string;
+    if (joined.startsWith("../")) {
+      const stripped = joined.slice(3);
+      if (!stripped || stripped.startsWith("..") || stripped.startsWith("/")) return null;
+      candidateKey = `.shared/${stripped}`;
+    } else if (joined === ".." || joined === ".") {
+      return null;
+    } else {
+      candidateKey = joined;
+    }
+    const bytes = bundleFiles.get(candidateKey);
+    if (!bytes || bytes.length > MAX_ASSET_BYTES) return null;
+    return { key: candidateKey, bytes };
+  }
+
+  function dataUrl(fromDir: string, reference: string): string | null {
+    const found = lookup(fromDir, reference);
+    if (!found) return null;
+    const mime = MIME[path.posix.extname(found.key).toLowerCase()] ?? "application/octet-stream";
+    return `data:${mime};base64,${found.bytes.toString("base64")}`;
+  }
+
+  async function inlineCss(css: string, fromDir: string, depth: number): Promise<string> {
+    let out = css;
+    if (depth < MAX_IMPORT_DEPTH) {
+      out = await replaceAsync(
+        out,
+        /@import\s+(?:url\(\s*)?(["']?)([^"')\s;]+)\1\s*\)?\s*([^;]*);/gi,
+        async (match) => {
+          const found = lookup(fromDir, match[2] ?? "");
+          if (!found) return match[0];
+          const media = (match[3] ?? "").trim();
+          const nextDir = path.posix.dirname(found.key);
+          const inner = await inlineCss(found.bytes.toString("utf8"), nextDir === "." ? "" : nextDir, depth + 1);
+          return media ? `@media ${media} {\n${inner}\n}` : inner;
+        },
+      );
+    }
+    return replaceAsync(out, /url\(\s*(["']?)([^"')]+)\1\s*\)/gi, async (match) => {
+      const url = dataUrl(fromDir, match[2] ?? "");
+      return url ? `url("${url}")` : match[0];
+    });
+  }
+
+  const pageDir = path.posix.dirname(htmlRelPath);
+  const baseDir = pageDir === "." ? "" : pageDir;
+  let out = html;
+
+  out = await replaceAsync(out, /<link\b[^>]*>/gi, async (match) => {
+    const tag = match[0];
+    const rel = (attribute(tag, "rel") ?? "").toLowerCase().split(/\s+/);
+    const href = attribute(tag, "href");
+    if (!href || !rel.includes("stylesheet")) return tag;
+    const found = lookup(baseDir, href);
+    if (!found) return isLocalReference(href) ? `<style data-dc-href="${escapeAttribute(href)}"></style>` : tag;
+    const cssDir = path.posix.dirname(found.key);
+    const css = await inlineCss(found.bytes.toString("utf8"), cssDir === "." ? "" : cssDir, 0);
+    const media = attribute(tag, "media");
+    const mediaAttr = media ? ` media="${escapeAttribute(media)}"` : "";
+    return `<style data-dc-href="${escapeAttribute(href)}"${mediaAttr}>\n${css}\n</style>`;
+  });
+
+  out = await replaceAsync(
+    out,
+    /(<(?:img|source|video|audio|track|input|image|use)\b[^>]*?\s)(src|poster|href|xlink:href)\s*=\s*("[^"]*"|'[^']*')/gi,
+    async (match) => {
+      const url = dataUrl(baseDir, unquote(match[3] ?? ""));
+      return url ? `${match[1]}${match[2]}="${escapeAttribute(url)}"` : match[0];
+    },
+  );
+
+  out = await replaceAsync(out, /<style\b([^>]*)>([\s\S]*?)<\/style>/gi, async (match) => {
+    if (/data-dc-href/.test(match[1] ?? "")) return match[0];
+    return `<style${match[1] ?? ""}>${await inlineCss(match[2] ?? "", baseDir, 0)}</style>`;
+  });
+
+  out = await replaceAsync(out, /\sstyle\s*=\s*("[^"]*"|'[^']*')/gi, async (match) => {
+    const quoted = match[1] ?? '""';
+    const quote = quoted[0] ?? '"';
+    const css = await inlineCss(quoted.slice(1, -1), baseDir, MAX_IMPORT_DEPTH);
+    return ` style=${quote}${css.replace(new RegExp(quote, "g"), quote === '"' ? "&quot;" : "&#39;")}${quote}`;
+  });
+
+  return out;
+}
+
 export const PNG_EXPORT_CSP =
   "default-src 'none'; img-src data:; style-src 'unsafe-inline' data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; script-src 'none';";
 

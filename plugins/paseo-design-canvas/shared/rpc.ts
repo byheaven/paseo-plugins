@@ -5,9 +5,12 @@ import {
   artboardSchema,
   commentSchema,
   commentStatusSchema,
+  designCategorySchema,
+  designIdSchema,
   designKindSchema,
   designSyncStatusSchema,
   editTextSchema,
+  homeCatalogEntrySchema,
   livingRuntimeStatusSchema,
   manifestSchema,
   moveStyleSchema,
@@ -16,6 +19,12 @@ import {
   textTargetSchema,
 } from "./design";
 import { tweakValueSchema } from "./tweaks";
+
+export const repoIdInputSchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, "Invalid repositoryId")
+  .transform((value) => value.toLowerCase());
 
 export const storageInput = z
   .object({
@@ -32,12 +41,26 @@ const designInput = z
   })
   .refine((v) => Boolean(v.workspaceId || v.storageKey), "Either workspaceId or storageKey is required");
 
+const coverInput = z
+  .object({
+    workspaceId: z.string().min(1).optional(),
+    storageKey: storageKeySchema.optional(),
+    repositoryId: repoIdInputSchema.optional(),
+    slug: slugSchema,
+  })
+  .refine(
+    (v) => Boolean(v.workspaceId || v.storageKey || v.repositoryId),
+    "Either workspaceId, storageKey, or repositoryId is required",
+  );
+
 export const designSummarySchema = z.object({
   slug: slugSchema,
+  designId: designIdSchema.nullable().optional(),
   title: z.string(),
   kind: designKindSchema.nullable(),
   artboards: z.number().int(),
   openComments: z.number().int(),
+  hasLiving: z.boolean().optional(),
   error: z.string().nullable(),
 });
 export type DesignSummary = z.infer<typeof designSummarySchema>;
@@ -60,6 +83,8 @@ export const artboardViewSchema = artboardSchema.extend({
   version: z.string(),
   /** Hash of HTML and non-tweaks local assets; unchanged by tweaks.css writes alone. */
   contentVersion: z.string().optional(),
+  /** When true, client renders in a strictly script-free sandbox (used for untrusted remote covers). */
+  staticOnly: z.boolean().optional(),
   source: z.string(),
 });
 export type ArtboardView = z.infer<typeof artboardViewSchema>;
@@ -184,7 +209,41 @@ export const saveTweaks = defineRpc({
   }),
 });
 
+export const repoPolicyStatusSchema = z.enum([
+  "allowed_private",
+  "allowed_public",
+  "blocked_public",
+  "blocked_unknown",
+  "non_github",
+  "sync_off",
+]);
+export type RepoPolicyStatus = z.infer<typeof repoPolicyStatusSchema>;
+
 export const homeDesignSchema = designSummarySchema.extend({
+  /** Stable unique card identifier distinguishing local/remote/conflict copies inside a project. */
+  cardId: z.string().min(1),
+  designId: designIdSchema.nullable(),
+  source: z.enum(["local", "remote"]),
+  hasLiving: z.boolean(),
+  livingStatus: livingRuntimeStatusSchema.nullable(),
+  livingCandidateReady: z.boolean(),
+  category: designCategorySchema,
+  categoryOverride: designCategorySchema.nullable(),
+  pinned: z.boolean(),
+  pinnedAt: z.number().nullable(),
+  archived: z.boolean(),
+  archivedAt: z.number().nullable(),
+  catalogScopeType: z.enum(["repo", "local"]),
+  catalogScopeId: z.string().min(1),
+  syncScope: z.enum(["github", "local_only"]),
+  repositoryId: z.string().nullable(),
+  remoteCommit: z.string().nullable(),
+  workspaceId: z.string().nullable(),
+  storageKey: storageKeySchema.nullable(),
+  directory: z.string().nullable(),
+  workspaceName: z.string().nullable(),
+  orphaned: z.boolean(),
+  contentConflict: z.boolean().optional(),
   updatedAt: z.number(),
   coverVersion: z.string().optional(),
   agentId: z.string().nullable(),
@@ -195,13 +254,15 @@ export const homeDesignSchema = designSummarySchema.extend({
 export type HomeDesign = z.infer<typeof homeDesignSchema>;
 
 export const homeProjectSchema = z.object({
-  workspaceId: z.string().nullable(),
-  storageKey: storageKeySchema.nullable(),
-  directory: z.string(),
-  storagePath: z.string(),
+  projectKey: z.string().min(1),
+  projectId: z.string().nullable(),
   project: z.string(),
-  workspace: z.string(),
-  orphaned: z.boolean(),
+  projectRootPath: z.string().nullable(),
+  repositoryId: z.string().nullable(),
+  syncPolicy: repoPolicyStatusSchema.nullable(),
+  activeWorkspaceId: z.string().nullable(),
+  remoteLastFetchedAt: z.number().nullable(),
+  unassigned: z.boolean(),
   designs: z.array(homeDesignSchema),
 });
 export type HomeProject = z.infer<typeof homeProjectSchema>;
@@ -212,15 +273,71 @@ export const listHome = defineRpc({
   output: z.object({ projects: z.array(homeProjectSchema) }),
 });
 
+export const updateHomeDesignState = defineRpc({
+  name: "update_home_design_state",
+  input: z.object({
+    scopeType: z.enum(["repo", "local"]),
+    scopeId: z.string().min(1).max(200),
+    designId: designIdSchema.nullable().optional(),
+    slug: slugSchema,
+    patch: z
+      .object({
+        pinned: z.boolean().optional(),
+        archived: z.boolean().optional(),
+        category: designCategorySchema.nullable().optional(),
+      })
+      .refine(
+        (v) => v.pinned !== undefined || v.archived !== undefined || v.category !== undefined,
+        "At least one state field must be updated",
+      ),
+  }),
+  output: z.object({
+    entry: homeCatalogEntrySchema,
+    synced: z.enum(["queued", "local_only"]),
+    policyReason: z.string().nullable(),
+  }),
+});
+
+export const refreshHomeRemote = defineRpc({
+  name: "refresh_home_remote",
+  input: z.object({
+    repositoryId: repoIdInputSchema.optional(),
+    force: z.boolean().optional(),
+  }),
+  output: z.object({
+    refreshedRepos: z.array(z.string()),
+    syncedCatalogs: z.array(z.string()),
+    skippedRepos: z.array(z.object({ repositoryId: z.string(), reason: z.string() })),
+    errors: z.array(z.object({ repositoryId: z.string(), error: z.string() })),
+  }),
+});
+
+export const pullRemoteDesign = defineRpc({
+  name: "pull_remote_design",
+  input: z.object({
+    repositoryId: repoIdInputSchema,
+    slug: slugSchema,
+    designId: designIdSchema.nullable().optional(),
+    expectedCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable().optional(),
+    workspaceId: z.string().min(1).nullable().optional(),
+  }),
+  output: z.object({
+    workspaceId: z.string(),
+    storageKey: storageKeySchema.nullable(),
+    slug: slugSchema,
+    alreadyLocal: z.boolean(),
+  }),
+});
+
 export const getCover = defineRpc({
   name: "get_cover",
-  input: designInput,
+  input: coverInput,
   output: z.object({ cover: artboardViewSchema.nullable() }),
 });
 
 export const getCoverImage = defineRpc({
   name: "get_cover_image",
-  input: designInput,
+  input: coverInput,
   output: z.object({
     dataUrl: z.string().nullable(),
     version: z.string().nullable(),
@@ -327,12 +444,49 @@ export const listWorkspaceAgents = defineRpc({
   output: z.object({ agents: z.array(workspaceAgentSummarySchema) }),
 });
 
+export const launchModelOptionSchema = z.object({
+  /** `provider/model` string passed to agents.create. */
+  value: z.string().min(1).max(256),
+  provider: z.string().min(1).max(120),
+  model: z.string().min(1).max(160),
+  label: z.string().min(1).max(200),
+  description: z.string().max(300).nullable().optional(),
+  isRoute: z.boolean().optional(),
+  modeId: z.string().max(64).nullable().optional(),
+  thinkingOptionId: z.string().max(64).nullable().optional(),
+});
+export type LaunchModelOption = z.infer<typeof launchModelOptionSchema>;
+
+export const launchModelProviderGroupSchema = z.object({
+  provider: z.string().min(1),
+  label: z.string().min(1),
+  models: z.array(launchModelOptionSchema),
+});
+export type LaunchModelProviderGroup = z.infer<typeof launchModelProviderGroupSchema>;
+
+export const listLaunchModels = defineRpc({
+  name: "list_launch_models",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    activeLeftAgentId: z.string().min(1).nullable().optional(),
+  }),
+  output: z.object({
+    inherited: launchModelOptionSchema.nullable(),
+    routes: z.array(launchModelOptionSchema),
+    providers: z.array(launchModelProviderGroupSchema),
+  }),
+});
+
+export const workspaceStateSchema = z.enum(["active", "archived", "unknown"]);
+export type WorkspaceState = z.infer<typeof workspaceStateSchema>;
+
 export const inspectDesignAgent = defineRpc({
   name: "inspect_design_agent",
   input: designInput,
   output: z.discriminatedUnion("state", [
     z.object({
       state: z.literal("active"),
+      workspaceState: workspaceStateSchema.optional(),
       agentId: z.string(),
       workspaceId: z.string(),
       title: z.string(),
@@ -341,6 +495,7 @@ export const inspectDesignAgent = defineRpc({
     }),
     z.object({
       state: z.literal("archived"),
+      workspaceState: workspaceStateSchema.optional(),
       agentId: z.string(),
       workspaceId: z.string().nullable(),
       workspaceArchived: z.boolean(),
@@ -353,12 +508,15 @@ export const inspectDesignAgent = defineRpc({
     }),
     z.object({
       state: z.literal("missing"),
+      workspaceState: workspaceStateSchema.optional(),
       workspaceId: z.string().nullable(),
       directory: z.string().nullable(),
       fallbackAgentId: z.string().nullable(),
     }),
     z.object({
       state: z.literal("error"),
+      workspaceState: workspaceStateSchema.optional(),
+      workspaceId: z.string().nullable().optional(),
       agentId: z.string(),
       message: z.string(),
     }),
@@ -379,10 +537,22 @@ export const restoreDesignAgent = defineRpc({
 
 export const createDesignAgent = defineRpc({
   name: "create_design_agent",
-  input: designInput,
+  input: designInput.extend({
+    operationId: z.string().min(1).max(128).optional(),
+    /** Optional explicit `provider/model` selection (e.g. `smart-router/feature` or `codex/gpt-6.3-astra`). */
+    provider: z.string().min(1).max(256).optional(),
+    modeId: z.string().min(1).max(64).optional(),
+    thinkingOptionId: z.string().min(1).max(64).optional(),
+    /** Active left-pane agent in this workspace to inherit model/route/mode/thinking from when provider is omitted. */
+    inheritFromAgentId: z.string().min(1).nullable().optional(),
+  }),
   output: z.object({
     agentId: z.string(),
     workspaceId: z.string(),
+    title: z.string().optional(),
+    provider: z.string().optional(),
+    model: z.string().nullable().optional(),
+    reused: z.boolean().optional(),
   }),
 });
 
@@ -395,16 +565,6 @@ export const rememberDesignAgentRpc = defineRpc({
 });
 
 // ---- GitHub Sync, PR Decision Card, and Living Design ------------------------------------
-
-export const repoPolicyStatusSchema = z.enum([
-  "allowed_private",
-  "allowed_public",
-  "blocked_public",
-  "blocked_unknown",
-  "non_github",
-  "sync_off",
-]);
-export type RepoPolicyStatus = z.infer<typeof repoPolicyStatusSchema>;
 
 export const designSyncItemSchema = z.object({
   slug: slugSchema,

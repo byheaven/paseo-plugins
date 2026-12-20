@@ -478,7 +478,6 @@ describe("New Design removal, desktop session recovery, and per-design state con
     let designsList: Array<{ slug: string; title: string; kind: "prototype"; artboards: number; openComments: number; error: null }> = [];
     const sent: Array<{ agentId: string; slug: string }> = [];
     const createdSessions: string[] = [];
-    const pinnedEvents: Array<{ slug: string; agentId: string | null }> = [];
     const savedDrafts: Record<string, PersistedCommentDraft | null> = {};
 
     const api: CanvasApi = {
@@ -551,7 +550,7 @@ describe("New Design removal, desktop session recovery, and per-design state con
       },
       createSession: async (slug) => {
         createdSessions.push(slug);
-        return { agentId: `agt_created_${slug}` };
+        return { agentId: `agt_created_${slug}`, title: `Design: ${slug}` };
       },
       renameDesign: async () => {},
       deleteDesign: async () => ".trash/x",
@@ -568,7 +567,6 @@ describe("New Design removal, desktop session recovery, and per-design state con
       initialSlug: null,
       initialAgents: [],
       onSlugChange: () => {},
-      onPinnedAgentChange: (slug, agentId) => pinnedEvents.push({ slug, agentId }),
       initialCommentDraftBySlug: {
         profile: {
           boardId: "m",
@@ -600,13 +598,20 @@ describe("New Design removal, desktop session recovery, and per-design state con
     const restoredTa = host.querySelector<HTMLTextAreaElement>('[data-testid="design-canvas-popover"] textarea');
     expect(restoredTa?.value).toBe("Restored unsaved draft");
 
+    // With no active left conversation, Send is disabled (no silent session creation); clicking "New chat" creates blank chat first
     const sendBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-send"]')!;
-    expect(sendBtn.disabled).toBe(false);
-    sendBtn.click();
+    const newBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-target-agent-new"]')!;
+    expect(sendBtn.disabled).toBe(true);
+    newBtn.click();
     await flush();
     expect(createdSessions).toEqual(["profile"]);
+    expect(sent).toEqual([]);
+    expect(sendBtn.disabled).toBe(false);
+
+    // Explicit Send then delivers comments to the newly created left conversation
+    sendBtn.click();
+    await flush();
     expect(sent).toEqual([{ agentId: "agt_created_profile", slug: "profile" }]);
-    expect(pinnedEvents).toEqual([{ slug: "profile", agentId: "agt_created_profile" }]);
 
     // Picker dropdown keeps Import and excludes New Design
     const picker = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-picker"]')!;
@@ -616,11 +621,11 @@ describe("New Design removal, desktop session recovery, and per-design state con
     expect(menu.querySelector('[data-testid="design-canvas-import"]')).toBeTruthy();
     expect(menu.textContent).not.toContain(en.newDesign);
 
-    // Switching to "billing" isolates target binding so profile's created agent never leaks onto billing
+    // Switching to "billing" keeps strictly two send options without legacy <select>
     handle.select("billing");
     await flush();
-    const targetSelect = host.querySelector<HTMLSelectElement>('[data-testid="design-canvas-target-agent"]')!;
-    expect(targetSelect.value).toBe("__auto__");
+    expect(host.querySelector('[data-testid="design-canvas-target-agent"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="design-canvas-target-agent-new"]')).toBeTruthy();
     expect(savedDrafts).toBeDefined();
     handle.destroy();
   });
@@ -695,7 +700,14 @@ describe("New Design removal, desktop session recovery, and per-design state con
       },
       "alpha",
     );
-    expect(created).toEqual({ agentId: "agt_new_1", workspaceId: "wks_demo" });
+    expect(created).toEqual({
+      agentId: "agt_new_1",
+      workspaceId: "wks_demo",
+      title: "Design: Alpha",
+      provider: "claude",
+      model: "sonnet-4",
+      reused: false,
+    });
     expect(capturedConfig).toEqual({ provider: "claude/sonnet-4" });
   });
 });

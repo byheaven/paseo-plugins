@@ -2,6 +2,7 @@ import type { PluginClientContext, PluginHostNavigationActions } from "@getpaseo
 import {
   createDesignAgent,
   inspectDesignAgent,
+  pullRemoteDesign,
   restoreDesignAgent,
 } from "../shared/rpc";
 import type { PanelPlacement } from "../shared/settings";
@@ -106,23 +107,53 @@ export type OpenDesignResult =
   | { kind: "orphaned"; storageKey: string; directory: string; slug: string };
 
 /**
- * Opens a historical design from Design Home.
- * - If the originating agent is active: opens that agent on the left and the canvas on the right.
- * - If the originating agent is archived: returns `{ kind: "archived", info }` so Home asks the user
- *   whether to restore the original session or start a new one.
- * - If the workspace is gone/orphaned with no archived agent: returns `{ kind: "orphaned" }`.
+ * Opens a design from Design Home:
+ * - Remote-only design: pulls that single design into a verified project workspace (pull-only,
+ *   never pushing other local designs) and opens it directly.
+ * - Active workspace (even if the originating birth session was archived or IPC failed): opens the
+ *   workspace + Design Canvas directly without popping up an "Original session is archived" modal (4A/H7).
+ * - Archived/orphaned workspace: returns `{ kind: "archived" | "orphaned" }` so Home offers clean
+ *   workspace restore / new session / read-only preview options.
  */
 export async function openDesignFromHome(input: {
   client: PluginClientContext;
   navigation: Navigation;
+  source?: "local" | "remote";
+  repositoryId?: string | null;
+  designId?: string | null;
+  remoteCommit?: string | null;
+  preferredWorkspaceId?: string | null;
   workspaceId: string | null;
   storageKey: string | null;
-  directory: string;
+  directory: string | null;
   slug: string;
   placement?: PanelPlacement;
   compact?: boolean;
 }): Promise<OpenDesignResult> {
   const { client, navigation, workspaceId, storageKey, directory, slug, placement, compact } = input;
+
+  if (input.source === "remote") {
+    if (!input.repositoryId) {
+      throw new Error("Remote design is missing repository identity.");
+    }
+    const pulled = await client.rpc(pullRemoteDesign, {
+      repositoryId: input.repositoryId,
+      slug,
+      designId: input.designId ?? null,
+      expectedCommit: input.remoteCommit ?? null,
+      workspaceId: input.preferredWorkspaceId ?? null,
+    });
+    handOff(pulled.workspaceId, { kind: "design", slug: pulled.slug });
+    await showWorkspaceCanvas(client, navigation, {
+      workspaceId: pulled.workspaceId,
+      agentId: null,
+      slug: pulled.slug,
+      placement,
+      compact,
+    });
+    return { kind: "opened" };
+  }
+
   const target = workspaceId ? { workspaceId, slug } : { storageKey: storageKey!, slug };
   const inspected = await client.rpc(inspectDesignAgent, target);
 
@@ -138,13 +169,50 @@ export async function openDesignFromHome(input: {
     return { kind: "opened" };
   }
 
+  // Active workspace with an archived birth session or transient agent-lookup error: open directly without modal!
+  if (
+    inspected.state === "archived" &&
+    !inspected.workspaceArchived &&
+    (inspected.workspaceState === "active" || Boolean(workspaceId))
+  ) {
+    const activeWsId = inspected.workspaceId ?? workspaceId;
+    if (activeWsId) {
+      handOff(activeWsId, { kind: "design", slug });
+      await showWorkspaceCanvas(client, navigation, {
+        workspaceId: activeWsId,
+        agentId: null,
+        slug,
+        placement,
+        compact,
+      });
+      return { kind: "opened" };
+    }
+  }
+
+  if (inspected.state === "error") {
+    const confirmedActiveWsId =
+      inspected.workspaceState === "active" ? (inspected.workspaceId ?? workspaceId) : null;
+    if (confirmedActiveWsId) {
+      handOff(confirmedActiveWsId, { kind: "design", slug });
+      await showWorkspaceCanvas(client, navigation, {
+        workspaceId: confirmedActiveWsId,
+        agentId: null,
+        slug,
+        placement,
+        compact,
+      });
+      return { kind: "opened" };
+    }
+    throw new Error(`Could not inspect original session (${inspected.message}). Please try again.`);
+  }
+
   if (inspected.state === "archived") {
     return {
       kind: "archived",
       info: {
         workspaceId: inspected.workspaceId ?? workspaceId,
         storageKey,
-        directory,
+        directory: directory ?? "",
         slug,
         agentId: inspected.agentId,
         workspaceArchived: inspected.workspaceArchived,
@@ -158,13 +226,8 @@ export async function openDesignFromHome(input: {
     };
   }
 
-  if (inspected.state === "error") {
-    throw new Error(`Could not inspect original session (${inspected.message}). Please try again.`);
-  }
-
-  // state === "missing": open the workspace directly (binding an existing live agent if present,
-  // without spawning a blank session just to view or review an existing design).
-  const activeWsId = inspected.workspaceId ?? workspaceId;
+  // state === "missing": open the active workspace directly (never spawning a blank session just to view).
+  const activeWsId = inspected.workspaceId ?? (inspected.workspaceState === "active" ? workspaceId : null);
   if (activeWsId) {
     handOff(activeWsId, { kind: "design", slug });
     await showWorkspaceCanvas(client, navigation, {
@@ -178,7 +241,7 @@ export async function openDesignFromHome(input: {
   }
 
   if (storageKey) {
-    return { kind: "orphaned", storageKey, directory, slug };
+    return { kind: "orphaned", storageKey, directory: directory ?? "", slug };
   }
   throw new Error("Design has neither an active workspace nor an external storage key");
 }

@@ -17,12 +17,13 @@ import {
 import { formatComment, formatTweaks } from "../shared/prompts";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
 import { TWEAKS_CSS, tweaksListSchema } from "../shared/tweaks";
-import { defaultCommandRunner } from "./github-guard";
+import { defaultCommandRunner, detectGitHubRepo } from "./github-guard";
 import { scheduleAutoSync, syncWorkspaceDesigns } from "./github-sync";
 import { inspectLivingForWorktree } from "./living";
 import { designDir, resolveStorageLocation } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
 import * as store from "./store";
+import { workspaceInfo } from "./workspace";
 
 function placeholderPage(title: string, artboardTitle: string): string {
   return `<!doctype html>
@@ -94,7 +95,7 @@ export function createDesignTools(options?: {
     description:
       "Create a design on the Paseo Design canvas: creates <storage>/<slug>/ with design.json and a placeholder HTML page per artboard, returning the exact absolute directory to write into.",
     input: createInput,
-    async execute(input, { agent }) {
+    async execute(input, { agent, paseo }) {
       const storage = await resolveForAgent(agent);
       const dir = designDir(storage.storageRoot, input.slug);
       try {
@@ -115,10 +116,21 @@ export function createDesignTools(options?: {
       const checked = manifestSchema.safeParse(manifest);
       if (!checked.success) return failure(`Invalid design: ${checked.error.issues.map((issue) => issue.message).join("; ")}`);
 
-      await store.initCanvas(storage.storageRoot, {
+      const [wsMeta, detectedRepo] = await Promise.all([
+        agent.workspaceId ? workspaceInfo(paseo, agent.workspaceId).catch(() => null) : Promise.resolve(null),
+        detectGitHubRepo(agent.cwd).catch(() => null),
+      ]);
+      const canvasMeta: store.CanvasMetaUpdate = {
         workspaceId: agent.workspaceId,
         workspaceRoot: storage.workspaceRoot,
-      });
+        projectId: wsMeta?.projectId ?? null,
+        project: wsMeta?.project ?? null,
+        projectRootPath: wsMeta?.projectRootPath ?? null,
+        workspaceName: wsMeta?.name ?? null,
+        repositoryId: detectedRepo?.repositoryId ?? null,
+      };
+
+      await store.initCanvas(storage.storageRoot, canvasMeta);
       await mkdir(dir, { recursive: true });
       await store.writeManifest(storage.storageRoot, input.slug, checked.data);
       for (const artboard of checked.data.artboards) {
@@ -135,7 +147,7 @@ export function createDesignTools(options?: {
             provider: agent.provider,
             updatedAt: now(),
           },
-          { workspaceId: agent.workspaceId, workspaceRoot: storage.workspaceRoot },
+          canvasMeta,
         )
         .catch(() => {});
 

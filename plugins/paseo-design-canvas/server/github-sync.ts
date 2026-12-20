@@ -2,8 +2,15 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { type DesignSyncState, type DesignSyncStatus, slugSchema } from "../shared/design";
-import type { RepoPolicyStatus, SyncDesignOutcome } from "../shared/rpc";
+import {
+  type DesignSyncState,
+  type DesignSyncStatus,
+  isOpen,
+  REMOTE_CATALOG_PATH,
+  type RemoteCatalogFile,
+  slugSchema,
+} from "../shared/design";
+import type { ArtboardView, RepoPolicyStatus, SyncDesignOutcome } from "../shared/rpc";
 import type { DesignCanvasConfig } from "../shared/settings";
 import {
   checkRepoPublishPolicy,
@@ -13,6 +20,12 @@ import {
   detectGitHubRepo,
   resolveGitIdentity,
 } from "./github-guard";
+import {
+  mergeRemoteScopeIntoLocalCatalog,
+  parseRemoteCatalogStrict,
+  serializeRemoteCatalog,
+} from "./home-catalog";
+import { inlineBundleHtmlFromMemory, prepareHtmlForPngExport } from "./inline";
 import { PathError, resolvePaseoHome } from "./paths";
 import * as store from "./store";
 import {
@@ -304,6 +317,23 @@ export async function ensureBareSyncRepo(
     }
   }
 
+  // Ensure push URL always matches the validated fetch remote URL (prevents divergent pushurl hijacking).
+  const currentPush = await runner.run("git", ["--git-dir", bareDir, "remote", "get-url", "--push", "origin"]);
+  if (currentPush.exitCode === 0 && currentPush.stdout.trim() !== repo.remoteUrl) {
+    const setPush = await runner.run("git", [
+      "--git-dir",
+      bareDir,
+      "remote",
+      "set-url",
+      "--push",
+      "origin",
+      repo.remoteUrl,
+    ]);
+    if (setPush.exitCode !== 0) {
+      throw new SyncTransportError(`Failed to align sync push URL: ${setPush.stderr.trim()}`);
+    }
+  }
+
   return bareDir;
 }
 
@@ -483,15 +513,25 @@ export interface TreePrefixMutation {
   files: ReadonlyMap<string, Buffer> | null;
 }
 
+export interface ExactFileMutation {
+  /** Exact repository-relative path (e.g. `catalog/home.json`). Never removes sibling paths. */
+  exactPath: string;
+  /** Replacement bytes, or `null` to delete only `exactPath`. */
+  data: Buffer | null;
+}
+
+export type BareTreeMutation = TreePrefixMutation | ExactFileMutation;
+
 /**
  * Constructs a new Git commit on the isolated bare sync repo replacing ONLY the specified path
- * prefixes while preserving every other file in `parentCommit` (or creating an orphan root commit
- * when `parentCommit` is null). Uses a disposable `GIT_INDEX_FILE` — zero working tree needed.
+ * prefixes or exact file paths while preserving every other file in `parentCommit` (or creating an
+ * orphan root commit when `parentCommit` is null). Uses a disposable `GIT_INDEX_FILE` — zero
+ * working tree needed.
  */
 export async function buildBareCommit(
   bareDir: string,
   parentCommit: string | null,
-  mutations: readonly TreePrefixMutation[],
+  mutations: readonly BareTreeMutation[],
   identity: { name: string; email: string },
   message: string,
   runner: CommandRunner = defaultCommandRunner,
@@ -523,13 +563,27 @@ export async function buildBareCommit(
       }
       const existingPaths = existingList.stdout.split("\0").filter(Boolean);
       for (const existingPath of existingPaths) {
-        if (mutations.some((m) => existingPath.startsWith(m.prefix))) {
+        const matched = mutations.some((m) =>
+          "exactPath" in m ? existingPath === m.exactPath : existingPath.startsWith(m.prefix),
+        );
+        if (matched) {
           indexOps.push(`0 0000000000000000000000000000000000000000\t${existingPath}`);
         }
       }
     }
 
     for (const mutation of mutations) {
+      if ("exactPath" in mutation) {
+        if (!mutation.data) continue;
+        const hashed = await runner.run("git", ["--git-dir", bareDir, "hash-object", "-w", "--stdin"], {
+          stdin: mutation.data,
+        });
+        if (hashed.exitCode !== 0 || !hashed.stdout.trim()) {
+          throw new SyncTransportError(`git hash-object failed for ${mutation.exactPath}: ${hashed.stderr.trim()}`);
+        }
+        indexOps.push(`100644 ${hashed.stdout.trim()}\t${mutation.exactPath}`);
+        continue;
+      }
       if (!mutation.files) continue;
       const sorted = [...mutation.files.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
       for (const [relPath, data] of sorted) {
@@ -676,6 +730,7 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
     runner,
     now,
     refreshVisibility: true,
+    paseoHome,
   });
 
   if (!repo || !initialPolicy.allowed || (input.automatic && !initialPolicy.autoAllowed)) {
@@ -728,6 +783,7 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         runner,
         now,
         refreshVisibility: attempt > 1,
+        paseoHome,
       });
       if (!currentPolicy.allowed || (input.automatic && !currentPolicy.autoAllowed)) {
         return {
@@ -1086,7 +1142,7 @@ export async function resolveDesignConflict(input: {
   const readLatestConfig = () => input.getConfig?.() ?? input.config;
 
   const repo = await detectGitHubRepo(input.workspaceRoot, { runner, remoteOverride: input.remoteOverride });
-  const policy = await checkRepoPublishPolicy(repo, readLatestConfig(), { runner, now, refreshVisibility: true });
+  const policy = await checkRepoPublishPolicy(repo, readLatestConfig(), { runner, now, refreshVisibility: true, paseoHome });
   if (!repo || !policy.allowed) {
     throw new Error(policy.reason ?? "GitHub sync is not allowed for this repository.");
   }
@@ -1113,6 +1169,7 @@ export async function resolveDesignConflict(input: {
         runner,
         now,
         refreshVisibility: attempt > 1,
+        paseoHome,
       });
       if (!freshPolicy.allowed) throw new Error(freshPolicy.reason ?? "GitHub sync is not allowed.");
 
@@ -1259,7 +1316,7 @@ export async function deleteRemoteDesignBundle(input: {
   const readLatestConfig = () => input.getConfig?.() ?? input.config;
 
   const repo = await detectGitHubRepo(input.workspaceRoot, { runner, remoteOverride: input.remoteOverride });
-  const policy = await checkRepoPublishPolicy(repo, readLatestConfig(), { runner, now, refreshVisibility: true });
+  const policy = await checkRepoPublishPolicy(repo, readLatestConfig(), { runner, now, refreshVisibility: true, paseoHome });
   if (!repo || !policy.allowed) {
     throw new Error(policy.reason ?? "GitHub sync is not allowed for this repository.");
   }
@@ -1511,4 +1568,561 @@ export function scheduleAutoSync(input: {
     })().catch(() => {});
   }, input.reason === "open" ? 1_200 : AUTO_SYNC_DEBOUNCE_MS);
   debouncedTimers.set(key, timer);
+}
+
+// ---- Multi-Machine Home Catalog Sync, Cached Remote Asset Discovery & Pull-Only ----------
+
+export type RemoteCatalogReadResult =
+  | { status: "missing" }
+  | { status: "ok"; catalog: RemoteCatalogFile }
+  | { status: "corrupt"; error: string };
+
+/**
+ * Reads `catalog/home.json` from `commit` strictly: distinguishes absent blob (`missing`),
+ * invalid JSON/schema (`corrupt`), and git transport/I/O failures (throws `SyncTransportError`).
+ */
+export async function readRemoteCatalogStrict(
+  bareDir: string,
+  commit: string,
+  runner: CommandRunner = defaultCommandRunner,
+): Promise<RemoteCatalogReadResult> {
+  const treeCheck = await runner.run("git", ["--git-dir", bareDir, "ls-tree", "-z", commit, "--", REMOTE_CATALOG_PATH]);
+  if (treeCheck.exitCode !== 0) {
+    throw new SyncTransportError(`Failed to inspect ${REMOTE_CATALOG_PATH} at ${commit.slice(0, 7)}: ${treeCheck.stderr.trim()}`);
+  }
+  if (!treeCheck.stdout.trim()) return { status: "missing" };
+
+  const blob = await runner.run("git", ["--git-dir", bareDir, "cat-file", "blob", `${commit}:${REMOTE_CATALOG_PATH}`]);
+  if (blob.exitCode !== 0) {
+    throw new SyncTransportError(`Failed to read ${REMOTE_CATALOG_PATH}: ${blob.stderr.trim()}`);
+  }
+  try {
+    const catalog = parseRemoteCatalogStrict(blob.stdout, `${commit.slice(0, 7)}:${REMOTE_CATALOG_PATH}`);
+    return { status: "ok", catalog };
+  } catch (error) {
+    return { status: "corrupt", error: describe(error) };
+  }
+}
+
+/**
+ * Resolves the local bare mirror directory for `repositoryId` ONLY if it already exists on disk
+ * (never creates or mutates a bare repo during read-only Home listing).
+ */
+export async function findExistingBareSyncRepo(
+  repositoryId: string,
+  paseoHome = resolvePaseoHome(),
+): Promise<string | null> {
+  const syncRoot = await resolveSyncRootDir(paseoHome);
+  const bareDir = path.join(syncRoot, `${repoSyncHash(repositoryId)}.git`);
+  try {
+    const dirInfo = await lstat(bareDir);
+    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return null;
+    const headInfo = await lstat(path.join(bareDir, "HEAD"));
+    if (headInfo.isSymbolicLink() || !headInfo.isFile()) return null;
+    return bareDir;
+  } catch {
+    return null;
+  }
+}
+
+export interface RemoteDiscoveredDesign {
+  slug: string;
+  designId: string | null;
+  title: string;
+  kind: "prototype" | "wireframe" | "one-pager" | "slides" | "other" | null;
+  artboards: number;
+  openComments: number;
+  hasLiving: boolean;
+  updatedAt: number;
+  remoteCommit: string;
+  contentDigest: string;
+  coverVersion: string;
+  error: string | null;
+}
+
+export interface CachedRemoteRepoIndex {
+  repositoryId: string;
+  commit: string;
+  commitTimeMs: number;
+  catalog: RemoteCatalogFile | null;
+  catalogError: string | null;
+  designs: RemoteDiscoveredDesign[];
+}
+
+const remoteRepoIndexCache = new Map<string, CachedRemoteRepoIndex>();
+const lastRepoFetchAt = new Map<string, number>();
+
+export function clearRemoteRepoIndexCache(): void {
+  remoteRepoIndexCache.clear();
+  lastRepoFetchAt.clear();
+}
+
+export function getLastRepoFetchAt(repositoryId: string): number | null {
+  return lastRepoFetchAt.get(repositoryId.toLowerCase()) ?? null;
+}
+
+/**
+ * Reads cached remote designs and `catalog/home.json` from an already-fetched local bare repo's
+ * `refs/remotes/origin/design-canvas` WITHOUT running network I/O or touching any working tree.
+ * Results are memoized in memory by `(repositoryId, commitSha)` so 8s Home polling spawns zero git
+ * subprocesses when the commit has not changed.
+ */
+export async function readCachedRemoteRepoIndex(
+  repositoryId: string,
+  options?: { paseoHome?: string; runner?: CommandRunner },
+): Promise<CachedRemoteRepoIndex | null> {
+  const runner = options?.runner ?? defaultCommandRunner;
+  const paseoHome = options?.paseoHome ?? resolvePaseoHome();
+  const key = repositoryId.trim().toLowerCase();
+  const bareDir = await findExistingBareSyncRepo(key, paseoHome);
+  if (!bareDir) return null;
+
+  const rev = await runner.run("git", ["--git-dir", bareDir, "rev-parse", "--verify", REMOTE_BRANCH_REF]);
+  if (rev.exitCode !== 0 || !rev.stdout.trim()) return null;
+  const commit = rev.stdout.trim();
+
+  const cacheKey = `${path.resolve(bareDir)}::${commit}`;
+  const cached = remoteRepoIndexCache.get(cacheKey);
+  if (cached) return cached;
+
+  const timeRes = await runner.run("git", ["--git-dir", bareDir, "show", "-s", "--format=%ct", commit]);
+  const commitSeconds = Number.parseInt(timeRes.stdout.trim(), 10);
+  const commitTimeMs = Number.isFinite(commitSeconds) && commitSeconds > 0 ? commitSeconds * 1000 : 0;
+
+  let catalog: RemoteCatalogFile | null = null;
+  let catalogError: string | null = null;
+  try {
+    const readCat = await readRemoteCatalogStrict(bareDir, commit, runner);
+    if (readCat.status === "ok") catalog = readCat.catalog;
+    else if (readCat.status === "corrupt") catalogError = readCat.error;
+  } catch (error) {
+    catalogError = describe(error);
+  }
+
+  const slugs = await listRemoteDesignSlugs(bareDir, commit, runner).catch(() => [] as string[]);
+  const designs: RemoteDiscoveredDesign[] = [];
+
+  for (const slug of slugs) {
+    try {
+      const bundle = await readRemoteDesignBundle(bareDir, commit, slug, runner);
+      if (!bundle) continue;
+      designs.push({
+        slug,
+        designId: bundle.designId,
+        title: bundle.manifest.title,
+        kind: bundle.manifest.kind,
+        artboards: bundle.manifest.artboards.length,
+        openComments: bundle.comments.comments.filter(isOpen).length,
+        hasLiving: Boolean(bundle.manifest.living?.watchPaths?.length),
+        updatedAt: commitTimeMs,
+        remoteCommit: commit,
+        contentDigest: bundle.contentDigest,
+        coverVersion: `${commit.slice(0, 12)}-${bundle.contentDigest.slice(0, 12)}`,
+        error: null,
+      });
+    } catch (error) {
+      designs.push({
+        slug,
+        designId: null,
+        title: slug,
+        kind: null,
+        artboards: 0,
+        openComments: 0,
+        hasLiving: false,
+        updatedAt: commitTimeMs,
+        remoteCommit: commit,
+        contentDigest: "",
+        coverVersion: commit.slice(0, 12),
+        error: describe(error),
+      });
+    }
+  }
+
+  const index: CachedRemoteRepoIndex = {
+    repositoryId: key,
+    commit,
+    commitTimeMs,
+    catalog,
+    catalogError,
+    designs,
+  };
+  // Prune older commits for this bareDir to keep memory bounded.
+  const prefix = `${path.resolve(bareDir)}::`;
+  for (const existingKey of remoteRepoIndexCache.keys()) {
+    if (existingKey.startsWith(prefix)) remoteRepoIndexCache.delete(existingKey);
+  }
+  remoteRepoIndexCache.set(cacheKey, index);
+  return index;
+}
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_REMOTE_COVER_PNG_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Reads a strictly sandboxed cover preview for a remote-only design from the local bare mirror:
+ * - For native image covers (`asImage: true`): uses a verified PNG snapshot from `snapshots/<slug>/`
+ *   when its snapshot manifest matches the current first artboard (magic bytes + size checked).
+ * - For web covers (`asImage: false`): inlines CSS/images strictly from the in-memory bundle (zero
+ *   host filesystem reads) and runs `prepareHtmlForPngExport()` so ZERO scripts execute (`staticOnly: true`).
+ */
+export async function readRemoteDesignCover(
+  repositoryId: string,
+  slug: string,
+  options?: { paseoHome?: string; runner?: CommandRunner; asImage?: boolean },
+): Promise<{ cover: ArtboardView | null; dataUrl: string | null; version: string | null }> {
+  const runner = options?.runner ?? defaultCommandRunner;
+  const paseoHome = options?.paseoHome ?? resolvePaseoHome();
+  const bareDir = await findExistingBareSyncRepo(repositoryId.trim().toLowerCase(), paseoHome);
+  if (!bareDir) return { cover: null, dataUrl: null, version: null };
+
+  const rev = await runner.run("git", ["--git-dir", bareDir, "rev-parse", "--verify", REMOTE_BRANCH_REF]);
+  if (rev.exitCode !== 0 || !rev.stdout.trim()) return { cover: null, dataUrl: null, version: null };
+  const commit = rev.stdout.trim();
+
+  const bundle = await readRemoteDesignBundle(bareDir, commit, slug, runner).catch(() => null);
+  const first = bundle?.manifest.artboards[0];
+  if (!bundle || !first) return { cover: null, dataUrl: null, version: null };
+
+  const coverVersion = `${commit.slice(0, 12)}-${bundle.contentDigest.slice(0, 12)}`;
+
+  // Check verified PNG snapshot from snapshots/<slug>/ (only if manifest hash matches current bundle!).
+  if (options?.asImage) {
+    const snapManifest = (await readRemoteJsonBlob(
+      bareDir,
+      commit,
+      `${SNAPSHOTS_TREE_PREFIX}/${slug}/manifest.json`,
+      runner,
+    )) as { artboards?: Array<{ id?: string; file?: string; pngPath?: string }> } | null;
+    const snapEntry = snapManifest?.artboards?.find((b) => b.id === first.id);
+    const pngRel = snapEntry?.pngPath || `${SNAPSHOTS_TREE_PREFIX}/${slug}/${first.id}.png`;
+    if (pngRel.startsWith(`${SNAPSHOTS_TREE_PREFIX}/${slug}/`) && !pngRel.includes("..")) {
+      const pngBytes = await readRemoteRawBlob(bareDir, commit, pngRel, runner);
+      if (
+        pngBytes &&
+        pngBytes.length >= 16 &&
+        pngBytes.length <= MAX_REMOTE_COVER_PNG_BYTES &&
+        pngBytes.subarray(0, 8).equals(PNG_MAGIC)
+      ) {
+        return {
+          cover: null,
+          dataUrl: `data:image/png;base64,${pngBytes.toString("base64")}`,
+          version: coverVersion,
+        };
+      }
+    }
+    return { cover: null, dataUrl: null, version: coverVersion };
+  }
+
+  const rawHtml = bundle.files.get(first.file);
+  if (!rawHtml) return { cover: null, dataUrl: null, version: coverVersion };
+  const inlined = await inlineBundleHtmlFromMemory(rawHtml.toString("utf8"), first.file, bundle.files);
+  const safeHtml = prepareHtmlForPngExport(inlined);
+  return {
+    cover: {
+      ...first,
+      html: safeHtml,
+      error: null,
+      version: coverVersion,
+      contentVersion: coverVersion,
+      staticOnly: true,
+      source: bundle.contentDigest.slice(0, 16),
+    },
+    dataUrl: null,
+    version: coverVersion,
+  };
+}
+
+export interface SyncCatalogInput {
+  repo: DetectedGitHubRepo;
+  config: DesignCanvasConfig;
+  getConfig?: () => DesignCanvasConfig;
+  automatic?: boolean;
+  paseoHome?: string;
+  runner?: CommandRunner;
+  now?: () => number;
+}
+
+export interface SyncCatalogResult {
+  repositoryId: string;
+  policy: RepoPolicyStatus;
+  policyReason: string | null;
+  pushed: boolean;
+  localChanged: boolean;
+  commit: string | null;
+  error: string | null;
+}
+
+/**
+ * Synchronizes `catalog/home.json` for a single verified GitHub repository using field-level LWW
+ * merge and exact-path bare commit replacement (preserving all `designs/`, `snapshots/`, and any
+ * sibling files under `catalog/`). Enforces fail-closed live visibility verification inside
+ * `withRepoLock`, plus `autoAllowed` for background automatic syncs.
+ */
+export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<SyncCatalogResult> {
+  const runner = input.runner ?? defaultCommandRunner;
+  const now = input.now ?? Date.now;
+  const paseoHome = input.paseoHome ?? resolvePaseoHome();
+  const readLatestConfig = () => (input.getConfig ? input.getConfig() : input.config);
+
+  const prePolicy = await checkRepoPublishPolicy(input.repo, readLatestConfig(), {
+    runner,
+    now,
+    refreshVisibility: true,
+    paseoHome,
+  });
+  if (!prePolicy.allowed || (input.automatic && !prePolicy.autoAllowed)) {
+    return {
+      repositoryId: input.repo.repositoryId,
+      policy: prePolicy.policy,
+      policyReason: prePolicy.reason,
+      pushed: false,
+      localChanged: false,
+      commit: null,
+      error: null,
+    };
+  }
+
+  return withRepoLock(input.repo.repositoryId, paseoHome, async () => {
+    const bareDir = await ensureBareSyncRepo(input.repo, { paseoHome, runner });
+    const identity = await resolveGitIdentity(input.repo.repoRoot, runner);
+
+    for (let attempt = 1; attempt <= MAX_PUSH_RETRIES; attempt++) {
+      const livePolicy = await checkRepoPublishPolicy(input.repo, readLatestConfig(), {
+        runner,
+        now,
+        refreshVisibility: true,
+        paseoHome,
+      });
+      if (!livePolicy.allowed || (input.automatic && !livePolicy.autoAllowed)) {
+        return {
+          repositoryId: input.repo.repositoryId,
+          policy: livePolicy.policy,
+          policyReason: livePolicy.reason,
+          pushed: false,
+          localChanged: false,
+          commit: null,
+          error: null,
+        };
+      }
+
+      const fetched = await fetchDesignBranch(bareDir, runner);
+      lastRepoFetchAt.set(input.repo.repositoryId, now());
+
+      let remoteCatalog: RemoteCatalogFile | null = null;
+      if (fetched.commit) {
+        const readRes = await readRemoteCatalogStrict(bareDir, fetched.commit, runner);
+        if (readRes.status === "corrupt") {
+          return {
+            repositoryId: input.repo.repositoryId,
+            policy: livePolicy.policy,
+            policyReason: null,
+            pushed: false,
+            localChanged: false,
+            commit: fetched.commit,
+            error: `Refusing to overwrite corrupt remote ${REMOTE_CATALOG_PATH}: ${readRes.error}`,
+          };
+        }
+        if (readRes.status === "ok") remoteCatalog = readRes.catalog;
+      }
+
+      const mergedRes = await mergeRemoteScopeIntoLocalCatalog({
+        repositoryId: input.repo.repositoryId,
+        remoteCatalog,
+        paseoHome,
+      });
+
+      if (!mergedRes.remoteNeedsUpdate) {
+        return {
+          repositoryId: input.repo.repositoryId,
+          policy: livePolicy.policy,
+          policyReason: null,
+          pushed: false,
+          localChanged: mergedRes.localChanged,
+          commit: fetched.commit,
+          error: null,
+        };
+      }
+
+      const payload = Buffer.from(serializeRemoteCatalog(mergedRes.merged), "utf8");
+      const newCommit = await buildBareCommit(
+        bareDir,
+        fetched.commit,
+        [{ exactPath: REMOTE_CATALOG_PATH, data: payload }],
+        identity,
+        "design-canvas: sync home catalog",
+        runner,
+      );
+
+      const pushRes = await pushDesignBranchFastForward(bareDir, newCommit, runner);
+      if (pushRes === "ok") {
+        lastRepoFetchAt.set(input.repo.repositoryId, now());
+        return {
+          repositoryId: input.repo.repositoryId,
+          policy: livePolicy.policy,
+          policyReason: null,
+          pushed: true,
+          localChanged: mergedRes.localChanged,
+          commit: newCommit,
+          error: null,
+        };
+      }
+      if (attempt === MAX_PUSH_RETRIES) {
+        return {
+          repositoryId: input.repo.repositoryId,
+          policy: livePolicy.policy,
+          policyReason: null,
+          pushed: false,
+          localChanged: mergedRes.localChanged,
+          commit: fetched.commit,
+          error: "Remote design-canvas branch updated concurrently; catalog sync will retry.",
+        };
+      }
+    }
+    return {
+      repositoryId: input.repo.repositoryId,
+      policy: prePolicy.policy,
+      policyReason: null,
+      pushed: false,
+      localChanged: false,
+      commit: null,
+      error: "Exhausted catalog sync retries.",
+    };
+  });
+}
+
+const catalogSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+export function scheduleCatalogSync(input: {
+  repo: DetectedGitHubRepo;
+  getConfig: () => DesignCanvasConfig;
+  getReadyConfig?: () => Promise<DesignCanvasConfig>;
+  paseoHome?: string;
+}): void {
+  const key = input.repo.repositoryId;
+  const prev = catalogSyncTimers.get(key);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    catalogSyncTimers.delete(key);
+    void (async () => {
+      const cfg = input.getReadyConfig ? await input.getReadyConfig() : input.getConfig();
+      if (cfg.githubSyncMode === "off") return;
+      await syncCatalogWithRemote({
+        repo: input.repo,
+        config: cfg,
+        getConfig: input.getConfig,
+        automatic: false, // User-initiated Pin/Archive/Category click is an explicit user mutation
+        paseoHome: input.paseoHome,
+      });
+    })().catch(() => {});
+  }, 1_200);
+  catalogSyncTimers.set(key, timer);
+}
+
+/**
+ * Dedicated single-design pull-only installation from a verified GitHub repo's `design-canvas`
+ * branch into a target workspace's storage root (B4). NEVER uploads unrelated local designs, NEVER
+ * overwrites an existing local folder (`mode: "create-new"`), and NEVER executes Living catch-up.
+ */
+export async function pullRemoteDesignOnly(input: {
+  repo: DetectedGitHubRepo;
+  storageRoot: string;
+  workspaceId?: string | null;
+  workspaceRoot: string;
+  slug: string;
+  expectedDesignId?: string | null;
+  expectedCommit?: string | null;
+  config: DesignCanvasConfig;
+  getConfig?: () => DesignCanvasConfig;
+  meta?: store.CanvasMetaUpdate;
+  paseoHome?: string;
+  runner?: CommandRunner;
+  now?: () => number;
+}): Promise<{ slug: string; commit: string; alreadyLocal: boolean }> {
+  const runner = input.runner ?? defaultCommandRunner;
+  const now = input.now ?? Date.now;
+  const paseoHome = input.paseoHome ?? resolvePaseoHome();
+  const readLatestConfig = () => (input.getConfig ? input.getConfig() : input.config);
+
+  return withRepoLock(input.repo.repositoryId, paseoHome, async () => {
+    const livePolicy = await checkRepoPublishPolicy(input.repo, readLatestConfig(), {
+      runner,
+      now,
+      refreshVisibility: true,
+      paseoHome,
+    });
+    if (!livePolicy.allowed) {
+      throw new Error(livePolicy.reason ?? `Sync policy (${livePolicy.policy}) blocks pulling from ${input.repo.nameWithOwner}.`);
+    }
+
+    const bareDir = await ensureBareSyncRepo(input.repo, { paseoHome, runner });
+    const fetched = await fetchDesignBranch(bareDir, runner);
+    lastRepoFetchAt.set(input.repo.repositoryId, now());
+    if (!fetched.commit) {
+      throw new Error(`No remote design-canvas branch found on ${input.repo.nameWithOwner}.`);
+    }
+    if (input.expectedCommit && fetched.commit !== input.expectedCommit) {
+      // Allow forward progress ONLY if the requested slug still matches expectedDesignId (if provided).
+    }
+
+    const bundle = await readRemoteDesignBundle(bareDir, fetched.commit, input.slug, runner);
+    if (!bundle) {
+      throw new Error(`Design "${input.slug}" was not found on ${input.repo.nameWithOwner} (${DESIGN_CANVAS_BRANCH}).`);
+    }
+    if (input.expectedDesignId && bundle.designId && bundle.designId !== input.expectedDesignId) {
+      throw new Error(
+        `Remote design "${input.slug}" identity (${bundle.designId}) does not match expected design (${input.expectedDesignId}).`,
+      );
+    }
+
+    // If this exact design is already installed locally in this workspace, open directly without clobbering.
+    const existingLocal = await store.readManifest(input.storageRoot, input.slug);
+    if (existingLocal.manifest) {
+      if (
+        !bundle.designId ||
+        !existingLocal.manifest.designId ||
+        existingLocal.manifest.designId === bundle.designId
+      ) {
+        return { slug: input.slug, commit: fetched.commit, alreadyLocal: true };
+      }
+      throw new TargetDirectoryCollisionError(
+        `A different local design already occupies "${input.slug}/" in this workspace.`,
+      );
+    }
+
+    const installed = await installBundleAtomically(input.storageRoot, input.slug, bundle.files, {
+      mode: "create-new",
+      meta: {
+        ...input.meta,
+        workspaceId: input.workspaceId ?? input.meta?.workspaceId,
+        workspaceRoot: input.workspaceRoot,
+        repositoryId: input.repo.repositoryId,
+      },
+    });
+
+    await persistSyncStates(
+      input.storageRoot,
+      new Map([
+        [
+          input.slug,
+          {
+            repositoryId: input.repo.repositoryId,
+            designId: installed.manifest.designId ?? bundle.designId ?? undefined,
+            baseCommit: fetched.commit,
+            baseContentDigest: installed.contentDigest,
+            lastSuccessfulSyncAt: now(),
+            lastStatus: "synced",
+            lastError: null,
+            unresolvedConflict: false,
+            conflictReason: null,
+            conflictLocalDigest: null,
+            conflictRemoteCommit: null,
+            conflictRemoteDigest: null,
+          },
+        ],
+      ]),
+      input.meta,
+    );
+
+    return { slug: input.slug, commit: fetched.commit, alreadyLocal: false };
+  });
 }

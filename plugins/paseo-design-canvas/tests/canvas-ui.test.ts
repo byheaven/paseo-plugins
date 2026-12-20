@@ -94,6 +94,7 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
       version: "dv1",
     };
 
+    const createdCalls: Array<{ slug: string; provider?: string }> = [];
     const api: CanvasApi = {
       listDesigns: async () => ({
         initialized: true,
@@ -114,6 +115,10 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
       moveArtboard: async () => {},
       sendToAgent: async (agentId, text, messageId, targetSlug) => {
         sentCalls.push({ agentId, text, messageId, targetSlug });
+      },
+      createSession: async (slug, opts) => {
+        createdCalls.push({ slug, provider: opts?.provider });
+        return { agentId: "agt_new_left", title: "Design: Profile" };
       },
       startDesign: async () => {},
       renameDesign: async () => {},
@@ -146,37 +151,67 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
       initialSlug: "profile",
       initialAgents: agents,
       initialActiveLeftAgentId: "agt_claude",
+      initialLaunchModels: {
+        inherited: { value: "claude/opus", provider: "claude", model: "opus", label: "Claude Main" },
+        routes: [{ value: "smart-router/feature", provider: "smart-router", model: "feature", label: "Feature", isRoute: true }],
+        providers: [
+          { provider: "codex", label: "Codex", models: [{ value: "codex/gpt-6.3", provider: "codex", model: "gpt-6.3", label: "GPT 6.3" }] },
+        ],
+      },
       readOnly: overrides?.readOnly,
       onSlugChange: () => {},
       pollMs: 60_000,
     });
 
-    return { win, host, handle, sentCalls, pngCalls, agents };
+    return { win, host, handle, sentCalls, createdCalls, pngCalls, agents };
   }
 
-  test("defaults send target to active left conversation, stays enabled while busy (queued), and allows cross-model override", async () => {
-    const { host, handle, sentCalls, agents } = setup();
+  test("offers strictly two send options (auto left chat + immediate new chat with model picker), stays queued while busy, and refuses silent drift", async () => {
+    const { host, handle, sentCalls, createdCalls, agents } = setup();
     await flush();
 
-    const select = host.querySelector<HTMLSelectElement>('[data-testid="design-canvas-target-agent"]')!;
+    // Strictly two options (no legacy full-agent <select>)
+    expect(host.querySelector("select.dc-target-select")).toBeNull();
+    const autoBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-target-agent-auto"]')!;
+    const newBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-target-agent-new"]')!;
+    const modelBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-target-agent-model"]')!;
     const sendBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-send"]')!;
-    expect(select.value).toBe("__auto__");
+    expect(autoBtn.textContent).toContain("Current left chat");
+    expect(sendBtn.textContent).toContain("Claude Main");
     // Even though Claude Main is running, Send stays enabled because delivery is queued!
     expect(sendBtn.disabled).toBe(false);
 
-    // Override target to Codex Helper
-    select.value = "agt_codex";
-    select.dispatchEvent(new host.ownerDocument.defaultView!.Event("change"));
+    // Send goes directly to active left conversation
     sendBtn.click();
     await flush();
-
     expect(sentCalls).toHaveLength(1);
-    expect(sentCalls[0]!.agentId).toBe("agt_codex");
+    expect(sentCalls[0]!.agentId).toBe("agt_claude");
     expect(sentCalls[0]!.text).toContain("/tmp/paseo-ext/repo-abc/profile/");
     expect(sentCalls[0]!.messageId).toMatch(/^dc-comments-profile-/);
 
-    // If pinned agent disappears from liveAgents, send is blocked with warning (no silent drift!)
-    handle.setAgents([agents[0]!], "agt_claude");
+    // Clicking New chat immediately creates a blank left conversation (zero auto-send)
+    newBtn.click();
+    await flush();
+    expect(createdCalls).toEqual([{ slug: "profile", provider: undefined }]);
+    expect(sentCalls).toHaveLength(1);
+    expect(autoBtn.title).toContain("Design: Profile");
+
+    // Picking a route from the model popover creates a blank chat with that route
+    modelBtn.click();
+    await flush();
+    const items = [...host.querySelectorAll<HTMLButtonElement>(".dc-model-item")];
+    const routeItem = items.find((btn) => btn.textContent?.includes("Feature"));
+    expect(routeItem).toBeTruthy();
+    routeItem!.click();
+    await flush();
+    expect(createdCalls).toEqual([
+      { slug: "profile", provider: undefined },
+      { slug: "profile", provider: "smart-router/feature" },
+    ]);
+    expect(sentCalls).toHaveLength(1);
+
+    // If active left agent disappears (no active left chat), send is blocked (zero silent drift to another agent!)
+    handle.setAgents([agents[1]!], null);
     await flush();
     expect(sendBtn.disabled).toBe(true);
     handle.destroy();

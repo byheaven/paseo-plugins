@@ -6,11 +6,20 @@ import {
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
-import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { type ComponentType, useMemo, useState } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
-import { getCover, getCoverImage, type HomeDesign, type HomeProject, listHome } from "../shared/rpc";
+import { type ComponentType, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
+import type { DesignCategory } from "../shared/design";
+import {
+  getCover,
+  getCoverImage,
+  type HomeDesign,
+  type HomeProject,
+  listHome,
+  refreshHomeRemote,
+  updateHomeDesignState,
+} from "../shared/rpc";
 import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
 import { messages } from "./i18n";
 import { PLUGIN_ICON_SVG } from "./icons";
@@ -25,12 +34,14 @@ import { Thumbnail } from "./thumbnail";
 
 export const HOME_SCREEN_ID = "home";
 
-const CARD_MIN = 260;
-const GAP = 20;
+const CARD_MIN = 256;
+const CARD_MAX = 376;
+const GAP = 18;
 const THUMB_RATIO = 10 / 16;
 const MAX_NATIVE_COVER_FETCH = 16;
 
 type Colors = PluginScreenProps["theme"]["colors"];
+type PressState = { pressed: boolean; hovered?: boolean };
 
 export function HomeSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   return (
@@ -42,23 +53,18 @@ export function HomeSidebarItem({ currentScreen, openScreen }: PluginSidebarItem
   );
 }
 
-interface Card extends HomeDesign {
-  workspaceId: string | null;
-  storageKey: string | null;
-  directory: string;
-  where: string;
-  orphaned: boolean;
+interface HomeCard extends HomeDesign {
   projectKey: string;
+  projectLabel: string;
+  projectActiveWorkspaceId: string | null;
 }
 
-function projectKey(project: HomeProject): string {
-  return project.workspaceId ?? `orphan:${project.storageKey ?? project.storagePath}`;
-}
-
-function projectLabel(project: HomeProject): string {
-  return project.workspace && project.workspace !== project.project
-    ? `${project.project} · ${project.workspace}`
-    : project.project;
+interface ProjectSectionView {
+  project: HomeProject;
+  label: string;
+  liveCards: HomeCard[];
+  newCards: HomeCard[];
+  totalCount: number;
 }
 
 function describe(error: unknown): string {
@@ -66,6 +72,7 @@ function describe(error: unknown): string {
 }
 
 function relativeTime(at: number, now: number, locale: string): string {
+  if (!at || at <= 0) return "";
   const seconds = Math.round((at - now) / 1000);
   const steps: [Intl.RelativeTimeFormatUnit, number][] = [
     ["year", 31_536_000],
@@ -86,7 +93,15 @@ function relativeTime(at: number, now: number, locale: string): string {
   }
 }
 
-type PressState = { pressed: boolean; hovered?: boolean };
+function sortCardsPinnedFirst(cards: readonly HomeCard[]): HomeCard[] {
+  return [...cards].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.pinned && b.pinned && a.pinnedAt !== b.pinnedAt) {
+      return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
+    }
+    return b.updatedAt - a.updatedAt;
+  });
+}
 
 export function homeScreen(client: PluginClientContext): ComponentType<PluginScreenProps> {
   return function HomeScreen(props) {
@@ -102,7 +117,10 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
   const colors = theme.colors;
   const compact = layout.compact;
   const { t, locale } = useTranslation(messages);
+  const toast = useToast();
   const callListHome = useRpc(listHome);
+  const callUpdateState = useRpc(updateHomeDesignState);
+  const callRefreshRemote = useRpc(refreshHomeRemote);
   const settings = useSettings(designCanvasSettings);
   const placement: PanelPlacement = settings.status === "ready" ? settings.values.defaultPlacement : "explorer";
 
@@ -113,54 +131,171 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
   });
   const projects = home.data?.projects ?? [];
 
-  const cards = useMemo<Card[]>(
-    () =>
-      projects
-        .flatMap((project) => {
-          const pKey = projectKey(project);
-          return project.designs.map((design) => ({
-            ...design,
-            workspaceId: project.workspaceId,
-            storageKey: project.storageKey,
-            directory: project.directory,
-            where: projectLabel(project),
-            orphaned: project.orphaned,
-            projectKey: pKey,
-          }));
-        })
-        .sort((a, b) => b.updatedAt - a.updatedAt),
-    [projects],
-  );
-
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busyCardId, setBusyCardId] = useState<string | null>(null);
+  const [mutatingCardId, setMutatingCardId] = useState<string | null>(null);
+  const [refreshingRemote, setRefreshingRemote] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [filter, setFilter] = useState<string | null>(null);
+  const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const [menuCard, setMenuCard] = useState<HomeCard | null>(null);
+  const [innerWidth, setInnerWidth] = useState(0);
   const [sessionPrompt, setSessionPrompt] = useState<SessionPrompt | null>(null);
   const [modalAction, setModalAction] = useState<"restore" | "new" | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
 
-  const designed = projects.filter((project) => project.designs.length > 0);
-  const activeFilter = filter && designed.some((p) => projectKey(p) === filter) ? filter : null;
-  const shown = activeFilter ? cards.filter((card) => card.projectKey === activeFilter) : cards;
+  // One throttled non-blocking remote refresh on mount so Home stays instant while pulling latest cloud state.
+  const initialRefreshStarted = useRef(false);
+  useEffect(() => {
+    if (initialRefreshStarted.current) return;
+    initialRefreshStarted.current = true;
+    void callRefreshRemote({ force: false })
+      .then((res) => {
+        if (res.refreshedRepos.length > 0 || res.syncedCatalogs.length > 0) {
+          void home.refetch();
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  async function run(key: string, task: () => Promise<void>) {
-    if (busy) return;
-    setBusy(key);
+  const labelForProject = useCallback(
+    (project: HomeProject) => (project.unassigned || !project.project.trim() ? t("homeUnassignedProject") : project.project),
+    [t],
+  );
+
+  const { archivedCount, activeCount, filterableProjects, sections, visibleCount, hasAnySyncRepo } = useMemo(() => {
+    let archivedTotal = 0;
+    let activeTotal = 0;
+    let syncRepoFound = false;
+
+    const filterProjects: Array<{ projectKey: string; label: string; count: number }> = [];
+    const builtSections: ProjectSectionView[] = [];
+
+    for (const project of projects) {
+      if (project.repositoryId && (project.syncPolicy === "allowed_private" || project.syncPolicy === "allowed_public" || project.syncPolicy === "blocked_unknown")) {
+        syncRepoFound = true;
+      }
+      const pLabel = labelForProject(project);
+      let projVisibleCount = 0;
+      const liveCards: HomeCard[] = [];
+      const newCards: HomeCard[] = [];
+
+      for (const design of project.designs) {
+        if (design.archived) archivedTotal += 1;
+        else activeTotal += 1;
+
+        if (design.archived !== showArchived) continue;
+        projVisibleCount += 1;
+        const card: HomeCard = {
+          ...design,
+          projectKey: project.projectKey,
+          projectLabel: pLabel,
+          projectActiveWorkspaceId: project.activeWorkspaceId,
+        };
+        if (card.category === "live") liveCards.push(card);
+        else newCards.push(card);
+      }
+
+      if (projVisibleCount > 0) {
+        filterProjects.push({ projectKey: project.projectKey, label: pLabel, count: projVisibleCount });
+        builtSections.push({
+          project,
+          label: pLabel,
+          liveCards: sortCardsPinnedFirst(liveCards),
+          newCards: sortCardsPinnedFirst(newCards),
+          totalCount: projVisibleCount,
+        });
+      }
+    }
+
+    const validSelected =
+      selectedProjectKey && filterProjects.some((p) => p.projectKey === selectedProjectKey) ? selectedProjectKey : null;
+    const shownSections = validSelected
+      ? builtSections.filter((s) => s.project.projectKey === validSelected)
+      : builtSections;
+    const shownCount = shownSections.reduce((sum, s) => sum + s.totalCount, 0);
+
+    return {
+      archivedCount: archivedTotal,
+      activeCount: activeTotal,
+      filterableProjects: filterProjects,
+      sections: shownSections,
+      visibleCount: shownCount,
+      hasAnySyncRepo: syncRepoFound,
+    };
+  }, [projects, labelForProject, showArchived, selectedProjectKey]);
+
+  const activeProjectFilter =
+    selectedProjectKey && filterableProjects.some((p) => p.projectKey === selectedProjectKey)
+      ? selectedProjectKey
+      : null;
+
+  const handleManualRefreshRemote = useCallback(async () => {
+    if (refreshingRemote) return;
+    setRefreshingRemote(true);
     setError(null);
     try {
-      await task();
+      const res = await callRefreshRemote({ force: true });
+      await home.refetch();
+      if (res.errors.length > 0) {
+        toast.error(t("error", { error: `${res.errors[0]!.repositoryId}: ${res.errors[0]!.error}` }));
+      } else if (res.refreshedRepos.length > 0) {
+        toast.show(t("homeRefreshedToast", { count: res.refreshedRepos.length }), { variant: "success" });
+      } else {
+        toast.show(t("homeRefreshedUpToDate"));
+      }
     } catch (failure) {
-      setError(t("error", { error: describe(failure) }));
+      toast.error(t("error", { error: describe(failure) }));
     } finally {
-      setBusy(null);
+      setRefreshingRemote(false);
     }
-  }
+  }, [callRefreshRemote, home, refreshingRemote, t, toast]);
 
-  function open(card: Card) {
-    void run(`${card.projectKey}/${card.slug}`, async () => {
+  const mutateCardState = useCallback(
+    async (
+      card: HomeCard,
+      patch: { pinned?: boolean; archived?: boolean; category?: DesignCategory | null },
+      successMessage: string,
+    ) => {
+      if (mutatingCardId) return;
+      setMutatingCardId(card.cardId);
+      setError(null);
+      try {
+        await callUpdateState({
+          scopeType: card.catalogScopeType,
+          scopeId: card.catalogScopeId,
+          designId: card.designId,
+          slug: card.slug,
+          patch,
+        });
+        setMenuCard(null);
+        toast.show(successMessage, { variant: "success" });
+        await home.refetch();
+      } catch (failure) {
+        toast.error(t("error", { error: describe(failure) }));
+      } finally {
+        setMutatingCardId(null);
+      }
+    },
+    [callUpdateState, home, mutatingCardId, t, toast],
+  );
+
+  async function openCard(card: HomeCard) {
+    if (busyCardId) return;
+    setBusyCardId(card.cardId);
+    setError(null);
+    if (card.source === "remote") {
+      toast.show(t("homePullingDesign"));
+    }
+    try {
       const result = await openDesignFromHome({
         client,
         navigation,
+        source: card.source,
+        repositoryId: card.repositoryId,
+        designId: card.designId,
+        remoteCommit: card.remoteCommit,
+        preferredWorkspaceId: card.projectActiveWorkspaceId,
         workspaceId: card.workspaceId,
         storageKey: card.storageKey,
         directory: card.directory,
@@ -179,8 +314,14 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
           directory: result.directory,
           slug: result.slug,
         });
+      } else if (card.source === "remote") {
+        void home.refetch();
       }
-    });
+    } catch (failure) {
+      setError(t("error", { error: describe(failure) }));
+    } finally {
+      setBusyCardId(null);
+    }
   }
 
   async function handleRestoreOriginal() {
@@ -257,101 +398,633 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
         ? sessionPrompt.storageKey
         : null;
 
+  let nativeCoverBudgetIndex = 0;
+
+  const metaForCard = (card: HomeCard): string => {
+    const parts: string[] = [];
+    if (card.source === "remote") parts.push(t("homeRemoteBadge"));
+    else if (card.contentConflict && card.workspaceName) parts.push(`${card.workspaceName} · ${t("homeConflictCopy")}`);
+    if (card.source === "remote") parts.push(t("homeRemoteBadge"));
+    if (card.livingCandidateReady) parts.push(t("homeLivingReadyShort"));
+    else if (card.livingStatus === "stale") parts.push(t("homeLivingStaleShort"));
+    const rel = relativeTime(card.updatedAt, now, locale);
+    if (rel) parts.push(rel);
+    return parts.join(" · ");
+  };
+
   return (
     <View style={styles.screen}>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.listPane}>
-        <View style={styles.inner}>
-          {!compact || designed.length > 1 ? (
-            <View style={styles.listHeader}>
-              {!compact ? (
-                <View style={styles.titleRow}>
-                  <Text style={styles.heading}>{t("homeTitle")}</Text>
-                  {cards.length > 0 ? (
-                    <View style={styles.countPill}>
-                      <Text style={styles.countPillText}>{shown.length}</Text>
+        <View
+          style={styles.inner}
+          onLayout={(event) => setInnerWidth(event.nativeEvent.layout.width)}
+        >
+          {/* Responsive toolbar: on desktop, filters + utilities share one row; on compact mobile, utilities sit cleanly above a 100%-width filter strip */}
+          <View style={styles.listHeader}>
+            {compact ? (
+              <>
+                {showArchived || hasAnySyncRepo || archivedCount > 0 ? (
+                  <View style={styles.compactUtilityRow}>
+                    {showArchived ? (
+                      <View style={styles.titleRow}>
+                        <Text style={styles.archivedHeading}>{t("homeArchivedToggle")}</Text>
+                        <View style={styles.countPill}>
+                          <Text style={styles.countPillText}>{visibleCount}</Text>
+                        </View>
+                      </View>
+                    ) : (
+                      <View style={{ flex: 1 }} />
+                    )}
+                    <View style={styles.headerActions}>
+                      {hasAnySyncRepo ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("homeRefreshRemote")}
+                          disabled={refreshingRemote}
+                          onPress={() => void handleManualRefreshRemote()}
+                          style={(state) => [
+                            styles.utilityBtn,
+                            refreshingRemote && styles.disabled,
+                            (state as PressState).hovered && styles.hover,
+                          ]}
+                        >
+                          {refreshingRemote ? (
+                            <ActivityIndicator size="small" color={colors.foregroundMuted} />
+                          ) : (
+                            <Icon name="RefreshCw" size={14} color={colors.foregroundMuted} />
+                          )}
+                          <Text style={styles.utilityBtnText}>
+                            {refreshingRemote ? t("homeRefreshingRemote") : t("homeRefreshRemote")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+
+                      {archivedCount > 0 || showArchived ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: showArchived }}
+                          onPress={() => {
+                            setShowArchived((prev) => !prev);
+                            setSelectedProjectKey(null);
+                          }}
+                          style={(state) => [
+                            styles.utilityBtn,
+                            showArchived && styles.utilityBtnActive,
+                            !showArchived && (state as PressState).hovered && styles.hover,
+                          ]}
+                        >
+                          <Icon
+                            name="Archive"
+                            size={14}
+                            color={showArchived ? colors.surface0 : colors.foregroundMuted}
+                          />
+                          <Text style={[styles.utilityBtnText, showArchived && styles.utilityBtnTextActive]}>
+                            {t("homeArchivedToggle")}
+                            {archivedCount > 0 ? ` (${archivedCount})` : ""}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                     </View>
-                  ) : null}
-                </View>
-              ) : null}
-              {designed.length > 1 ? (
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={styles.filters}
-                >
-                  {[null, ...designed.map((project) => projectKey(project))].map((id) => {
-                    const on = activeFilter === id;
-                    const project = designed.find((candidate) => projectKey(candidate) === id);
-                    return (
+                  </View>
+                ) : null}
+
+                {filterableProjects.length > 1 ? (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={[styles.filters, { paddingRight: 20 }]}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: activeProjectFilter === null }}
+                      onPress={() => setSelectedProjectKey(null)}
+                      style={(state) => [
+                        styles.filter,
+                        activeProjectFilter === null && styles.filterOn,
+                        activeProjectFilter !== null && (state as PressState).hovered && styles.hover,
+                      ]}
+                    >
+                      <Text
+                        style={[styles.filterText, activeProjectFilter === null && styles.filterTextOn]}
+                        numberOfLines={1}
+                      >
+                        {t("allProjects")} · {showArchived ? archivedCount : activeCount}
+                      </Text>
+                    </Pressable>
+
+                    {filterableProjects.map((item) => {
+                      const on = activeProjectFilter === item.projectKey;
+                      return (
+                        <Pressable
+                          key={item.projectKey}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: on }}
+                          onPress={() => setSelectedProjectKey(item.projectKey)}
+                          style={(state) => [
+                            styles.filter,
+                            on && styles.filterOn,
+                            !on && (state as PressState).hovered && styles.hover,
+                          ]}
+                        >
+                          <Text style={[styles.filterText, on && styles.filterTextOn]} numberOfLines={1}>
+                            {item.label} · {item.count}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <View style={styles.headerTopRow}>
+                  <View style={styles.filterBarSlot}>
+                    {showArchived ? (
+                      <View style={styles.titleRow}>
+                        <Text style={styles.archivedHeading}>{t("homeArchivedToggle")}</Text>
+                        <View style={styles.countPill}>
+                          <Text style={styles.countPillText}>{visibleCount}</Text>
+                        </View>
+                      </View>
+                    ) : filterableProjects.length > 1 ? (
+                      <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator={false}
+                        contentContainerStyle={styles.filters}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: activeProjectFilter === null }}
+                          onPress={() => setSelectedProjectKey(null)}
+                          style={(state) => [
+                            styles.filter,
+                            activeProjectFilter === null && styles.filterOn,
+                            activeProjectFilter !== null && (state as PressState).hovered && styles.hover,
+                          ]}
+                        >
+                          <Text
+                            style={[styles.filterText, activeProjectFilter === null && styles.filterTextOn]}
+                            numberOfLines={1}
+                          >
+                            {t("allProjects")} · {activeCount}
+                          </Text>
+                        </Pressable>
+
+                        {filterableProjects.map((item) => {
+                          const on = activeProjectFilter === item.projectKey;
+                          return (
+                            <Pressable
+                              key={item.projectKey}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected: on }}
+                              onPress={() => setSelectedProjectKey(item.projectKey)}
+                              style={(state) => [
+                                styles.filter,
+                                on && styles.filterOn,
+                                !on && (state as PressState).hovered && styles.hover,
+                              ]}
+                            >
+                              <Text style={[styles.filterText, on && styles.filterTextOn]} numberOfLines={1}>
+                                {item.label} · {item.count}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </ScrollView>
+                    ) : (
+                      <View style={styles.titleRow}>
+                        <Text style={styles.archivedHeading}>{t("allProjects")}</Text>
+                        <View style={styles.countPill}>
+                          <Text style={styles.countPillText}>{visibleCount}</Text>
+                        </View>
+                      </View>
+                    )}
+                  </View>
+
+                  <View style={styles.headerActions}>
+                    {hasAnySyncRepo ? (
                       <Pressable
-                        key={id ?? "all"}
                         accessibilityRole="button"
-                        accessibilityState={{ selected: on }}
-                        onPress={() => setFilter(id)}
+                        accessibilityLabel={t("homeRefreshRemote")}
+                        disabled={refreshingRemote}
+                        onPress={() => void handleManualRefreshRemote()}
                         style={(state) => [
-                          styles.filter,
-                          on && styles.filterOn,
-                          !on && (state as PressState).hovered && styles.hover,
+                          styles.utilityBtn,
+                          refreshingRemote && styles.disabled,
+                          (state as PressState).hovered && styles.hover,
                         ]}
                       >
-                        <Text style={[styles.filterText, on && styles.filterTextOn]} numberOfLines={1}>
-                          {project ? projectLabel(project) : t("allProjects")}
+                        {refreshingRemote ? (
+                          <ActivityIndicator size="small" color={colors.foregroundMuted} />
+                        ) : (
+                          <Icon name="RefreshCw" size={14} color={colors.foregroundMuted} />
+                        )}
+                        <Text style={styles.utilityBtnText}>
+                          {refreshingRemote ? t("homeRefreshingRemote") : t("homeRefreshRemote")}
                         </Text>
                       </Pressable>
-                    );
-                  })}
-                </ScrollView>
-              ) : null}
-            </View>
-          ) : null}
+                    ) : null}
+
+                    {archivedCount > 0 || showArchived ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: showArchived }}
+                        onPress={() => {
+                          setShowArchived((prev) => !prev);
+                          setSelectedProjectKey(null);
+                        }}
+                        style={(state) => [
+                          styles.utilityBtn,
+                          showArchived && styles.utilityBtnActive,
+                          !showArchived && (state as PressState).hovered && styles.hover,
+                        ]}
+                      >
+                        <Icon
+                          name="Archive"
+                          size={14}
+                          color={showArchived ? colors.surface0 : colors.foregroundMuted}
+                        />
+                        <Text style={[styles.utilityBtnText, showArchived && styles.utilityBtnTextActive]}>
+                          {t("homeArchivedToggle")}
+                          {archivedCount > 0 ? ` (${archivedCount})` : ""}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </View>
+
+                {showArchived && filterableProjects.length > 1 ? (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.filters}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: activeProjectFilter === null }}
+                      onPress={() => setSelectedProjectKey(null)}
+                      style={(state) => [
+                        styles.filter,
+                        activeProjectFilter === null && styles.filterOn,
+                        activeProjectFilter !== null && (state as PressState).hovered && styles.hover,
+                      ]}
+                    >
+                      <Text
+                        style={[styles.filterText, activeProjectFilter === null && styles.filterTextOn]}
+                        numberOfLines={1}
+                      >
+                        {t("allProjects")} · {archivedCount}
+                      </Text>
+                    </Pressable>
+
+                    {filterableProjects.map((item) => {
+                      const on = activeProjectFilter === item.projectKey;
+                      return (
+                        <Pressable
+                          key={item.projectKey}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: on }}
+                          onPress={() => setSelectedProjectKey(item.projectKey)}
+                          style={(state) => [
+                            styles.filter,
+                            on && styles.filterOn,
+                            !on && (state as PressState).hovered && styles.hover,
+                          ]}
+                        >
+                          <Text style={[styles.filterText, on && styles.filterTextOn]} numberOfLines={1}>
+                            {item.label} · {item.count}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                ) : null}
+              </>
+            )}
+          </View>
 
           {error ? <Text style={styles.error}>{error}</Text> : null}
           {home.error ? <Text style={styles.error}>{t("error", { error: describe(home.error) })}</Text> : null}
 
-          {home.data && shown.length === 0 ? (
+          {home.data && sections.length === 0 ? (
             <View style={styles.emptyBox}>
               <View style={styles.emptyIcon}>
-                <Icon icon={{ svg: PLUGIN_ICON_SVG }} size={24} color={colors.accent} />
+                {showArchived ? (
+                  <Icon name="Archive" size={24} color={colors.foregroundMuted} />
+                ) : (
+                  <Icon icon={{ svg: PLUGIN_ICON_SVG }} size={24} color={colors.accent} />
+                )}
               </View>
-              <Text style={styles.emptyHeading}>{t("emptyTitle")}</Text>
-              <Text style={styles.emptyBody}>{t("emptyGuide")}</Text>
+              <Text style={styles.emptyHeading}>
+                {showArchived ? t("homeArchivedEmptyTitle") : t("emptyTitle")}
+              </Text>
+              <Text style={styles.emptyBody}>
+                {showArchived ? t("homeArchivedEmptyBody") : t("emptyGuide")}
+              </Text>
             </View>
           ) : null}
 
-          <Grid
-            cards={shown}
-            colors={colors}
-            styles={styles}
-            compact={compact}
-            busy={busy}
-            kindLabelFor={(card) => {
-              if (!card.kind) return null;
-              if (card.kind === "prototype") return t("kind_prototype");
-              if (card.kind === "wireframe") return t("kind_wireframe");
-              if (card.kind === "slides") return t("kind_slides");
-              return t("kind_other");
-            }}
-            artboardsLabelFor={(card) =>
-              card.artboards > 0 ? t("artboards", { count: card.artboards }) : null
-            }
-            badgeFor={(card) =>
-              card.orphaned ? t("orphanedBadge") : card.agentArchived ? t("agentArchivedBadge") : null
-            }
-            meta={(card) => [card.where, relativeTime(card.updatedAt, now, locale)].join(" · ")}
-            commentsLabel={(card) =>
-              card.openComments > 0 ? t("openComments", { count: card.openComments }) : null
-            }
-            onOpen={open}
-          />
+          {/* Project-Grouped Sections with Live / New Subsections */}
+          {sections.map((section) => {
+            const showProjectHeader = activeProjectFilter === null || filterableProjects.length <= 1;
+            const liveStartIndex = nativeCoverBudgetIndex;
+            nativeCoverBudgetIndex += section.liveCards.length;
+            const newStartIndex = nativeCoverBudgetIndex;
+            nativeCoverBudgetIndex += section.newCards.length;
+
+            const sideBySideCategories =
+              !compact &&
+              innerWidth >= 840 &&
+              section.liveCards.length > 0 &&
+              section.newCards.length > 0;
+            const liveWeight = Math.min(2, Math.max(1, section.liveCards.length));
+            const newWeight = Math.min(2, Math.max(1, section.newCards.length));
+            const liveMaxWidth = section.liveCards.length * CARD_MAX + Math.max(0, section.liveCards.length - 1) * GAP;
+            const newMaxWidth = section.newCards.length * CARD_MAX + Math.max(0, section.newCards.length - 1) * GAP;
+
+            return (
+              <View key={section.project.projectKey} style={styles.projectSection}>
+                {showProjectHeader ? (
+                  <View style={styles.projectHeader}>
+                    <View style={styles.projectHeaderLeft}>
+                      <Icon
+                        name={section.project.unassigned ? "FolderOpen" : "Folder"}
+                        size={15}
+                        color={colors.foregroundMuted}
+                      />
+                      <Text style={styles.projectHeading} numberOfLines={1}>
+                        {section.label}
+                      </Text>
+                      <View style={styles.sectionCountBadge}>
+                        <Text style={styles.sectionCountText}>{section.totalCount}</Text>
+                      </View>
+                    </View>
+                    {section.project.repositoryId &&
+                    (section.project.syncPolicy === "allowed_private" ||
+                      section.project.syncPolicy === "allowed_public") ? (
+                      <View style={styles.repoCue}>
+                        <Icon name="Cloud" size={12} color={colors.foregroundMuted} />
+                        <Text style={styles.repoCueText} numberOfLines={1}>
+                          {section.project.repositoryId}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                <View style={sideBySideCategories ? styles.categorySplitRow : styles.categoryStack}>
+                {section.liveCards.length > 0 ? (
+                  <View
+                    style={[
+                      styles.categoryBlock,
+                      sideBySideCategories && { flex: liveWeight, maxWidth: liveMaxWidth, minWidth: 0 },
+                    ]}
+                  >
+                    <View style={styles.categoryHeader}>
+                      <View style={[styles.categoryDot, { backgroundColor: colors.accent }]} />
+                      <Text style={styles.categoryHeading}>{t("homeCategoryLive")}</Text>
+                      <Text style={styles.categoryCount}>{section.liveCards.length}</Text>
+                    </View>
+                    <Grid
+                      cards={section.liveCards}
+                      baseIndex={liveStartIndex}
+                      colors={colors}
+                      styles={styles}
+                      compact={compact}
+                      busyCardId={busyCardId}
+                      mutatingCardId={mutatingCardId}
+                      kindLabelFor={(card) => {
+                        if (!card.kind) return null;
+                        if (card.kind === "prototype") return t("kind_prototype");
+                        if (card.kind === "wireframe") return t("kind_wireframe");
+                        if (card.kind === "slides") return t("kind_slides");
+                        return t("kind_other");
+                      }}
+                      artboardsLabelFor={(card) =>
+                        card.artboards > 0 ? t("artboards", { count: card.artboards }) : null
+                      }
+                      meta={metaForCard}
+                      commentsLabel={(card) =>
+                        card.openComments > 0 ? t("openComments", { count: card.openComments }) : null
+                      }
+                      remoteBadgeLabel={t("homeRemoteBadge")}
+                      moreLabel={t("moreActions")}
+                      pinLabel={(pinned) => (pinned ? t("homeUnpin") : t("homePin"))}
+                      onOpen={(card) => void openCard(card)}
+                      onTogglePin={(card) =>
+                        void mutateCardState(
+                          card,
+                          { pinned: !card.pinned },
+                          card.pinned
+                            ? t("homeUnpinnedToast", { title: card.title })
+                            : t("homePinnedToast", { title: card.title }),
+                        )
+                      }
+                      onOpenMenu={setMenuCard}
+                    />
+                  </View>
+                ) : null}
+
+                {section.newCards.length > 0 ? (
+                  <View
+                    style={[
+                      styles.categoryBlock,
+                      sideBySideCategories && { flex: newWeight, maxWidth: newMaxWidth, minWidth: 0 },
+                    ]}
+                  >
+                    <View style={styles.categoryHeader}>
+                      <View style={[styles.categoryDot, { backgroundColor: colors.foregroundMuted }]} />
+                      <Text style={styles.categoryHeading}>{t("homeCategoryNew")}</Text>
+                      <Text style={styles.categoryCount}>{section.newCards.length}</Text>
+                    </View>
+                    <Grid
+                      cards={section.newCards}
+                      baseIndex={newStartIndex}
+                      colors={colors}
+                      styles={styles}
+                      compact={compact}
+                      busyCardId={busyCardId}
+                      mutatingCardId={mutatingCardId}
+                      kindLabelFor={(card) => {
+                        if (!card.kind) return null;
+                        if (card.kind === "prototype") return t("kind_prototype");
+                        if (card.kind === "wireframe") return t("kind_wireframe");
+                        if (card.kind === "slides") return t("kind_slides");
+                        return t("kind_other");
+                      }}
+                      artboardsLabelFor={(card) =>
+                        card.artboards > 0 ? t("artboards", { count: card.artboards }) : null
+                      }
+                      meta={metaForCard}
+                      commentsLabel={(card) =>
+                        card.openComments > 0 ? t("openComments", { count: card.openComments }) : null
+                      }
+                      remoteBadgeLabel={t("homeRemoteBadge")}
+                      moreLabel={t("moreActions")}
+                      pinLabel={(pinned) => (pinned ? t("homeUnpin") : t("homePin"))}
+                      onOpen={(card) => void openCard(card)}
+                      onTogglePin={(card) =>
+                        void mutateCardState(
+                          card,
+                          { pinned: !card.pinned },
+                          card.pinned
+                            ? t("homeUnpinnedToast", { title: card.title })
+                            : t("homePinnedToast", { title: card.title }),
+                        )
+                      }
+                      onOpenMenu={setMenuCard}
+                    />
+                  </View>
+                ) : null}
+                </View>
+              </View>
+            );
+          })}
         </View>
       </ScrollView>
 
+      {/* Card Organization Action Modal (Pin / Category Switch / Archive) */}
+      <Modal
+        open={menuCard !== null}
+        onOpenChange={(openNow) => {
+          if (!openNow && !mutatingCardId) setMenuCard(null);
+        }}
+        title={menuCard?.title ?? t("homeActionMenuTitle")}
+      >
+        <Modal.Content>
+          {menuCard ? (
+            <View style={{ gap: 10 }}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={mutatingCardId !== null}
+                onPress={() =>
+                  void mutateCardState(
+                    menuCard,
+                    { pinned: !menuCard.pinned },
+                    menuCard.pinned
+                      ? t("homeUnpinnedToast", { title: menuCard.title })
+                      : t("homePinnedToast", { title: menuCard.title }),
+                  )
+                }
+                style={(state) => [
+                  styles.sheetActionBtn,
+                  mutatingCardId !== null && styles.disabled,
+                  (state as PressState).hovered && styles.hover,
+                ]}
+              >
+                <Icon
+                  name={menuCard.pinned ? "PinOff" : "Pin"}
+                  size={16}
+                  color={menuCard.pinned ? colors.accent : colors.foreground}
+                />
+                <Text style={styles.sheetActionText}>
+                  {menuCard.pinned ? t("homeUnpin") : t("homePin")}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                disabled={mutatingCardId !== null}
+                onPress={() => {
+                  const targetCat: DesignCategory = menuCard.category === "live" ? "new" : "live";
+                  void mutateCardState(
+                    menuCard,
+                    { category: targetCat },
+                    targetCat === "live"
+                      ? t("homeCategoryLiveToast", { title: menuCard.title })
+                      : t("homeCategoryNewToast", { title: menuCard.title }),
+                  );
+                }}
+                style={(state) => [
+                  styles.sheetActionBtn,
+                  mutatingCardId !== null && styles.disabled,
+                  (state as PressState).hovered && styles.hover,
+                ]}
+              >
+                <Icon
+                  name={menuCard.category === "live" ? "Layers" : "Radio"}
+                  size={16}
+                  color={menuCard.category === "live" ? colors.foreground : colors.accent}
+                />
+                <Text style={styles.sheetActionText}>
+                  {menuCard.category === "live" ? t("homeMoveToNew") : t("homeMoveToLive")}
+                </Text>
+              </Pressable>
+
+              {menuCard.categoryOverride !== null ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={mutatingCardId !== null}
+                  onPress={() =>
+                    void mutateCardState(
+                      menuCard,
+                      { category: null },
+                      menuCard.hasLiving
+                        ? t("homeCategoryLiveToast", { title: menuCard.title })
+                        : t("homeCategoryNewToast", { title: menuCard.title }),
+                    )
+                  }
+                  style={(state) => [
+                    styles.sheetActionBtn,
+                    mutatingCardId !== null && styles.disabled,
+                    (state as PressState).hovered && styles.hover,
+                  ]}
+                >
+                  <Icon name="RotateCcw" size={15} color={colors.foregroundMuted} />
+                  <Text style={styles.sheetActionTextMuted}>{t("homeResetCategoryAuto")}</Text>
+                </Pressable>
+              ) : null}
+
+              <Pressable
+                accessibilityRole="button"
+                disabled={mutatingCardId !== null}
+                onPress={() =>
+                  void mutateCardState(
+                    menuCard,
+                    { archived: !menuCard.archived },
+                    menuCard.archived
+                      ? t("homeUnarchivedToast", { title: menuCard.title })
+                      : t("homeArchivedToast", { title: menuCard.title }),
+                  )
+                }
+                style={(state) => [
+                  styles.sheetActionBtn,
+                  mutatingCardId !== null && styles.disabled,
+                  (state as PressState).hovered && styles.hover,
+                ]}
+              >
+                <Icon
+                  name={menuCard.archived ? "ArchiveRestore" : "Archive"}
+                  size={16}
+                  color={menuCard.archived ? colors.accent : colors.foreground}
+                />
+                <Text style={styles.sheetActionText}>
+                  {menuCard.archived ? t("homeUnarchive") : t("homeArchive")}
+                </Text>
+              </Pressable>
+
+              <View style={styles.syncNoteRow}>
+                <Icon
+                  name={menuCard.syncScope === "github" ? "Cloud" : "HardDrive"}
+                  size={13}
+                  color={colors.foregroundMuted}
+                />
+                <Text style={styles.syncNoteText}>
+                  {menuCard.syncScope === "github" ? t("homeSyncScopeGithub") : t("homeSyncScopeLocal")}
+                </Text>
+              </View>
+            </View>
+          ) : null}
+        </Modal.Content>
+      </Modal>
+
+      {/* Archived/Orphaned Workspace Recovery Modal (only shown when the workspace itself is archived) */}
       <Modal
         open={sessionPrompt !== null}
         onOpenChange={(openNow) => {
           if (!openNow && !modalAction) setSessionPrompt(null);
         }}
-        title={t("archivedModalTitle")}
+        title={t("homeWorkspaceArchivedTitle")}
       >
         <Modal.Content>
           {sessionPrompt?.kind === "archived" ? (
@@ -454,50 +1127,70 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
 
 function Grid({
   cards,
+  baseIndex,
   colors,
   styles,
   compact,
-  busy,
+  busyCardId,
+  mutatingCardId,
   kindLabelFor,
   artboardsLabelFor,
-  badgeFor,
   meta,
   commentsLabel,
+  remoteBadgeLabel,
+  moreLabel,
+  pinLabel,
   onOpen,
+  onTogglePin,
+  onOpenMenu,
 }: {
-  cards: Card[];
+  cards: HomeCard[];
+  baseIndex: number;
   colors: Colors;
   styles: Styles;
   compact: boolean;
-  busy: string | null;
-  kindLabelFor: (card: Card) => string | null;
-  artboardsLabelFor: (card: Card) => string | null;
-  badgeFor: (card: Card) => string | null;
-  meta: (card: Card) => string;
-  commentsLabel: (card: Card) => string | null;
-  onOpen: (card: Card) => void;
+  busyCardId: string | null;
+  mutatingCardId: string | null;
+  kindLabelFor: (card: HomeCard) => string | null;
+  artboardsLabelFor: (card: HomeCard) => string | null;
+  meta: (card: HomeCard) => string;
+  commentsLabel: (card: HomeCard) => string | null;
+  remoteBadgeLabel: string;
+  moreLabel: string;
+  pinLabel: (pinned: boolean) => string;
+  onOpen: (card: HomeCard) => void;
+  onTogglePin: (card: HomeCard) => void;
+  onOpenMenu: (card: HomeCard) => void;
 }) {
   const [width, setWidth] = useState(0);
-  const columns = compact && width < 520 ? 1 : Math.max(1, Math.floor((width + GAP) / (CARD_MIN + GAP)));
-  const cardWidth = width > 0 ? Math.floor((width - GAP * (columns - 1)) / columns) : 0;
+  const fitColumns = compact && width < 520 ? 1 : Math.max(1, Math.floor((width + GAP) / (CARD_MIN + GAP)));
+  const columns = compact ? fitColumns : Math.max(1, Math.min(fitColumns, Math.max(1, cards.length)));
+  const rawCardWidth = width > 0 ? Math.floor((width - GAP * (columns - 1)) / columns) : 0;
+  const cardWidth = compact ? rawCardWidth : Math.min(CARD_MAX, rawCardWidth);
   return (
     <View style={styles.grid} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
       {cardWidth > 0
         ? cards.map((card, index) => (
             <DesignCard
-              key={`${card.projectKey}/${card.slug}`}
+              key={card.cardId}
               card={card}
-              index={index}
+              index={baseIndex + index}
               width={cardWidth}
+              compact={compact}
               colors={colors}
               styles={styles}
-              opening={busy === `${card.projectKey}/${card.slug}`}
+              opening={busyCardId === card.cardId}
+              mutating={mutatingCardId === card.cardId}
               kindLabel={kindLabelFor(card)}
               artboardsLabel={artboardsLabelFor(card)}
-              badge={badgeFor(card)}
               meta={meta(card)}
               commentsBadge={commentsLabel(card)}
+              remoteBadgeLabel={remoteBadgeLabel}
+              moreLabel={moreLabel}
+              pinLabel={pinLabel(card.pinned)}
               onOpen={() => onOpen(card)}
+              onTogglePin={() => onTogglePin(card)}
+              onOpenMenu={() => onOpenMenu(card)}
             />
           ))
         : null}
@@ -509,70 +1202,85 @@ function DesignCard({
   card,
   index,
   width,
+  compact,
   colors,
   styles,
   opening,
+  mutating,
   kindLabel,
   artboardsLabel,
-  badge,
   meta,
   commentsBadge,
+  remoteBadgeLabel,
+  moreLabel,
+  pinLabel,
   onOpen,
+  onTogglePin,
+  onOpenMenu,
 }: {
-  card: Card;
+  card: HomeCard;
   index: number;
   width: number;
+  compact: boolean;
   colors: Colors;
   styles: Styles;
   opening: boolean;
+  mutating: boolean;
   kindLabel: string | null;
   artboardsLabel: string | null;
-  badge: string | null;
   meta: string;
   commentsBadge: string | null;
+  remoteBadgeLabel: string;
+  moreLabel: string;
+  pinLabel: string;
   onOpen: () => void;
+  onTogglePin: () => void;
+  onOpenMenu: () => void;
 }) {
   const callGetCover = useRpc(getCover);
   const callGetCoverImage = useRpc(getCoverImage);
-  const coverKey = card.coverVersion ?? String(card.updatedAt);
-  const hasLocation = Boolean(card.workspaceId || card.storageKey);
+  const [hovered, setHovered] = useState(false);
 
+  const coverKey = card.coverVersion ?? String(card.updatedAt);
+  const coverRequest =
+    card.source === "remote" && card.repositoryId
+      ? { repositoryId: card.repositoryId, slug: card.slug }
+      : card.workspaceId
+        ? { workspaceId: card.workspaceId, slug: card.slug }
+        : card.storageKey
+          ? { storageKey: card.storageKey, slug: card.slug }
+          : null;
+
+  // Query key includes exact cardId (source + workspace/storage/repo + slug) + version so worktree switches never leak stale covers (H8).
   const webCover = useQuery({
-    queryKey: ["cover", card.projectKey, card.slug, coverKey],
-    queryFn: () =>
-      callGetCover(
-        card.workspaceId
-          ? { workspaceId: card.workspaceId, slug: card.slug }
-          : { storageKey: card.storageKey!, slug: card.slug },
-      ),
-    enabled: Platform.OS === "web" && card.error === null && hasLocation,
+    queryKey: ["cover", card.cardId, coverKey],
+    queryFn: () => callGetCover(coverRequest!),
+    enabled: Platform.OS === "web" && card.error === null && coverRequest !== null,
     staleTime: 5 * 60_000,
     placeholderData: (previous) => previous,
   });
 
   const nativeCover = useQuery({
-    queryKey: ["cover-image", card.projectKey, card.slug, coverKey],
-    queryFn: () =>
-      callGetCoverImage(
-        card.workspaceId
-          ? { workspaceId: card.workspaceId, slug: card.slug }
-          : { storageKey: card.storageKey!, slug: card.slug },
-      ),
-    enabled: Platform.OS !== "web" && card.error === null && hasLocation && index < MAX_NATIVE_COVER_FETCH,
+    queryKey: ["cover-image", card.cardId, coverKey],
+    queryFn: () => callGetCoverImage(coverRequest!),
+    enabled: Platform.OS !== "web" && card.error === null && coverRequest !== null && index < MAX_NATIVE_COVER_FETCH,
     staleTime: 5 * 60_000,
     placeholderData: (previous) => previous,
   });
 
   const thumbHeight = Math.round(width * THUMB_RATIO);
+  const showQuickPin = card.pinned || (!compact && hovered);
+
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={card.title}
-      onPress={onOpen}
-      style={() => [{ width, opacity: opening ? 0.6 : 1 }]}
-    >
-      {(state) => (
-        <>
+    <View style={{ width, opacity: opening || mutating ? 0.6 : 1 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={card.title}
+        onPress={onOpen}
+        onHoverIn={() => setHovered(true)}
+        onHoverOut={() => setHovered(false)}
+      >
+        {(state) => (
           <View style={[styles.thumb, (state as PressState).hovered && styles.thumbHover]}>
             <Thumbnail
               cover={webCover.data?.cover ?? null}
@@ -586,13 +1294,8 @@ function DesignCard({
               kindLabel={kindLabel}
               artboardsLabel={artboardsLabel}
             />
-            {badge ? (
-              <View style={styles.cardBadge}>
-                <Text style={styles.cardBadgeText} numberOfLines={1}>
-                  {badge}
-                </Text>
-              </View>
-            ) : null}
+
+            {/* Keep thumbnail top corners 100% unobstructed (zero archive badges or overlapping stickers). */}
             {commentsBadge ? (
               <View style={styles.commentPill}>
                 <Text style={styles.commentPillText} numberOfLines={1}>
@@ -601,15 +1304,62 @@ function DesignCard({
               </View>
             ) : null}
           </View>
+        )}
+      </Pressable>
+
+      <View
+        style={styles.cardFooter}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+      >
+        <Pressable accessibilityRole="button" onPress={onOpen} style={styles.cardTextCol}>
           <Text style={styles.cardTitle} numberOfLines={1}>
             {card.title}
           </Text>
           <Text style={styles.cardMeta} numberOfLines={1}>
             {card.error ?? meta}
           </Text>
-        </>
-      )}
-    </Pressable>
+        </Pressable>
+
+        <View style={styles.cardActions}>
+          {showQuickPin ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={pinLabel}
+              hitSlop={6}
+              disabled={mutating}
+              onPress={onTogglePin}
+              style={(state) => [
+                styles.cardIconBtn,
+                card.pinned && styles.cardPinBtnActive,
+                (state as PressState).hovered && styles.hover,
+              ]}
+            >
+              <Icon
+                name="Pin"
+                size={13}
+                color={card.pinned ? colors.foreground : colors.foregroundMuted}
+              />
+            </Pressable>
+          ) : null}
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={moreLabel}
+            hitSlop={6}
+            disabled={mutating}
+            onPress={onOpenMenu}
+            style={(state) => [
+              styles.cardIconBtn,
+              compact && styles.cardIconBtnCompact,
+              (state as PressState).hovered && styles.hover,
+            ]}
+          >
+            <Icon name="MoreHorizontal" size={16} color={colors.foregroundMuted} />
+          </Pressable>
+        </View>
+      </View>
+    </View>
   );
 }
 
@@ -618,11 +1368,36 @@ type Styles = ReturnType<typeof makeStyles>;
 function makeStyles(colors: Colors, compact: boolean) {
   return {
     screen: { flex: 1, backgroundColor: colors.surface0 },
-    listPane: { padding: compact ? 16 : 28, paddingBottom: compact ? 32 : 40 },
-    inner: { width: "100%" as const, maxWidth: 1360, alignSelf: "center" as const, gap: compact ? 16 : 20 },
-    listHeader: { gap: 12 },
+    listPane: { padding: compact ? 14 : 22, paddingBottom: compact ? 36 : 48 },
+    inner: { width: "100%" as const, maxWidth: 1220, alignSelf: "center" as const, gap: compact ? 18 : 22 },
+    listHeader: { gap: 10 },
+    headerTopRow: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      justifyContent: "space-between" as const,
+      gap: 10,
+      flexWrap: "wrap" as const,
+    },
+    compactUtilityRow: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      justifyContent: "space-between" as const,
+      gap: 8,
+    },
+    filterBarSlot: { flex: 1, minWidth: 0 },
+    categoryStack: { gap: 16 },
+    categorySplitRow: {
+      flexDirection: "row" as const,
+      alignItems: "flex-start" as const,
+      gap: 24,
+    },
+    cardPinBtnActive: {
+      backgroundColor: colors.surface1,
+      borderWidth: 1,
+      borderColor: colors.accent,
+    },
     titleRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8 },
-    heading: { color: colors.foreground, fontSize: compact ? 20 : 22, fontWeight: "700" as const },
+    archivedHeading: { color: colors.foreground, fontSize: 16, fontWeight: "600" as const },
     countPill: {
       minWidth: 24,
       height: 22,
@@ -635,10 +1410,28 @@ function makeStyles(colors: Colors, compact: boolean) {
       justifyContent: "center" as const,
     },
     countPillText: { color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" as const },
+    headerActions: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8 },
+    utilityBtn: {
+      minHeight: compact ? 34 : 32,
+      paddingHorizontal: 11,
+      borderRadius: 16,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 6,
+    },
+    utilityBtnActive: {
+      backgroundColor: colors.foreground,
+      borderColor: colors.foreground,
+    },
+    utilityBtnText: { color: colors.foreground, fontSize: 12, fontWeight: "500" as const },
+    utilityBtnTextActive: { color: colors.surface0, fontWeight: "600" as const },
     filters: { flexDirection: "row" as const, gap: 8, paddingVertical: 2 },
     filter: {
       paddingHorizontal: 12,
-      minHeight: 32,
+      minHeight: compact ? 34 : 32,
       justifyContent: "center" as const,
       borderRadius: 16,
       borderWidth: 1,
@@ -649,12 +1442,65 @@ function makeStyles(colors: Colors, compact: boolean) {
     filterOn: { backgroundColor: colors.foreground, borderColor: colors.foreground },
     filterText: { color: colors.foreground, fontSize: 13, fontWeight: "500" as const },
     filterTextOn: { color: colors.surface0, fontWeight: "600" as const },
+    projectSection: { gap: compact ? 14 : 16 },
+    projectHeader: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      justifyContent: "space-between" as const,
+      gap: 10,
+      paddingBottom: 8,
+      borderBottomWidth: 1,
+      borderColor: colors.border,
+    },
+    projectHeaderLeft: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 8,
+      flexShrink: 1,
+    },
+    projectHeading: {
+      color: colors.foreground,
+      fontSize: compact ? 15 : 16,
+      fontWeight: "700" as const,
+      flexShrink: 1,
+    },
+    sectionCountBadge: {
+      minWidth: 20,
+      height: 19,
+      paddingHorizontal: 6,
+      borderRadius: 10,
+      backgroundColor: colors.surface1,
+      alignItems: "center" as const,
+      justifyContent: "center" as const,
+    },
+    sectionCountText: { color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" as const },
+    repoCue: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 5,
+      maxWidth: compact ? 140 : 260,
+    },
+    repoCueText: { color: colors.foregroundMuted, fontSize: 12 },
+    categoryBlock: { gap: 12 },
+    categoryHeader: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 7,
+    },
+    categoryDot: { width: 7, height: 7, borderRadius: 4 },
+    categoryHeading: {
+      color: colors.foregroundMuted,
+      fontSize: 12,
+      fontWeight: "600" as const,
+      letterSpacing: 0.2,
+    },
+    categoryCount: { color: colors.foregroundMuted, fontSize: 12, opacity: 0.7 },
     hover: { backgroundColor: colors.surface2 },
     primaryHover: { opacity: 0.9 },
     disabled: { opacity: 0.45 },
     error: { color: colors.statusDanger, fontSize: 13 },
     emptyBox: {
-      marginTop: compact ? 48 : 72,
+      marginTop: compact ? 44 : 68,
       alignItems: "center" as const,
       justifyContent: "center" as const,
       paddingHorizontal: 24,
@@ -689,18 +1535,36 @@ function makeStyles(colors: Colors, compact: boolean) {
       backgroundColor: colors.surface2,
     },
     thumbHover: { borderColor: colors.foregroundMuted },
-    cardBadge: {
+    thumbTopLeft: {
       position: "absolute" as const,
-      right: 8,
+      left: 8,
       top: 8,
-      paddingHorizontal: 8,
-      paddingVertical: 3,
-      borderRadius: 6,
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 5,
+    },
+    pinPill: {
+      width: 22,
+      height: 22,
+      borderRadius: 11,
+      backgroundColor: colors.surface1,
+      borderWidth: 1,
+      borderColor: colors.border,
+      alignItems: "center" as const,
+      justifyContent: "center" as const,
+    },
+    remotePill: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 4,
+      paddingHorizontal: 7,
+      height: 22,
+      borderRadius: 11,
       backgroundColor: colors.surface1,
       borderWidth: 1,
       borderColor: colors.border,
     },
-    cardBadgeText: { color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" as const },
+    remotePillText: { color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" as const },
     commentPill: {
       position: "absolute" as const,
       left: 8,
@@ -711,8 +1575,46 @@ function makeStyles(colors: Colors, compact: boolean) {
       backgroundColor: colors.accent,
     },
     commentPillText: { color: colors.accentForeground, fontSize: 11, fontWeight: "600" as const },
-    cardTitle: { color: colors.foreground, fontSize: 15, fontWeight: "600" as const, marginTop: 9 },
-    cardMeta: { color: colors.foregroundMuted, fontSize: 12, marginTop: 3 },
+    cardFooter: {
+      flexDirection: "row" as const,
+      alignItems: "flex-start" as const,
+      justifyContent: "space-between" as const,
+      gap: 6,
+      marginTop: 8,
+    },
+    cardTextCol: { flex: 1, minWidth: 0 },
+    cardTitle: { color: colors.foreground, fontSize: 15, fontWeight: "600" as const },
+    cardMeta: { color: colors.foregroundMuted, fontSize: 12, marginTop: 2 },
+    cardActions: { flexDirection: "row" as const, alignItems: "center" as const, gap: 2, flexShrink: 0 },
+    cardIconBtn: {
+      width: 30,
+      height: 30,
+      borderRadius: 8,
+      alignItems: "center" as const,
+      justifyContent: "center" as const,
+    },
+    cardIconBtnCompact: { width: 38, height: 38, borderRadius: 10 },
+    sheetActionBtn: {
+      minHeight: 44,
+      paddingHorizontal: 14,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 10,
+    },
+    sheetActionText: { color: colors.foreground, fontSize: 14, fontWeight: "500" as const },
+    sheetActionTextMuted: { color: colors.foregroundMuted, fontSize: 14, fontWeight: "500" as const },
+    syncNoteRow: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 6,
+      paddingTop: 4,
+      paddingHorizontal: 4,
+    },
+    syncNoteText: { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17, flex: 1 },
     modalActions: { gap: 8, marginTop: 8 },
     modalPrimary: {
       height: 40,
