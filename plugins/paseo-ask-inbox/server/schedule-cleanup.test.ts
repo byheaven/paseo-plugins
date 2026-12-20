@@ -14,8 +14,10 @@ import {
   classifyCompletedScheduleTurn,
   hasOpenAgentTab,
   hasPersistedAsyncQuestions,
+  isAgentIdle,
   isNoReplyTimelineClean,
   isTopLevelScheduledAgent,
+  isWorkspaceSafeToArchive,
   type ScheduleCleanupAgent,
   type ScheduleCleanupWorkspace,
   type TimelineEntryLike,
@@ -37,6 +39,8 @@ interface MutableAgent extends Record<string, unknown> {
   internal?: boolean;
   activeTurn?: { turnId: string } | null;
   backgroundWork?: { count: number };
+  waitingOn?: number;
+  localWaitingOn?: number;
   pendingPermissions: Array<{ id: string; kind: string; name?: string }>;
   persistence?: unknown;
   lastError?: string;
@@ -111,6 +115,7 @@ function makeTurnTimeline(params: {
 
 function createHarness(options: {
   agents: MutableAgent[];
+  listedAgents?: MutableAgent[];
   workspaces?: MutableWorkspace[];
   timelines: Record<string, { entries: TimelineEntryLike[]; hasOlder?: boolean; olderEntries?: TimelineEntryLike[] }>;
   schedules?: Record<string, ScheduleMetaEntry>;
@@ -167,7 +172,7 @@ function createHarness(options: {
     agents: {
       async list(opts?: { filter?: { includeArchived?: boolean } }) {
         const includeArchived = opts?.filter?.includeArchived === true;
-        const entries = [...agentMap.values()]
+        const entries = (options.listedAgents ?? [...agentMap.values()])
           .filter((agent) => includeArchived || !agent.archivedAt)
           .map((agent) => ({ agent }));
         return { entries, pageInfo: { hasMore: false, nextCursor: null } };
@@ -267,6 +272,66 @@ function createHarness(options: {
     archivedAgentCalls,
     visibleUnreadScheduleReports,
   };
+}
+
+test("a waiting workspace cannot be archived even when its agents look idle", async () => {
+  const previous = makeAgent({ id: "previous" });
+  const current = makeAgent({ id: "current", createdAt: "2026-12-09T00:30:00Z" });
+  const h = createHarness({
+    agents: [previous, current],
+    timelines: {
+      current: { entries: makeTurnTimeline({ turnId: "new", reply: NEXT_SUBSTANTIVE_REPORT }) },
+    },
+  });
+  const workspace = h.workspaceMap.get(previous.workspaceId!)!;
+  workspace.status = "waiting";
+  await h.coordinator.onTurnCompleted(current as never, "new", h.paseo);
+  assert.equal(workspace.archivedAt, null);
+  assert.equal(isWorkspaceSafeToArchive(workspace), false);
+  workspace.status = "done";
+  await h.coordinator.onTurnCompleted(current as never, "new", h.paseo);
+  assert.ok(workspace.archivedAt);
+});
+
+test("NO_REPLY cannot fall back to archiving the owner of a waiting workspace", async () => {
+  const agent = makeAgent({ id: "owner" });
+  const h = createHarness({
+    agents: [agent],
+    timelines: { owner: { entries: makeTurnTimeline({ turnId: "t", reply: "NO_REPLY" }) } },
+  });
+  const workspace = h.workspaceMap.get(agent.workspaceId!)!;
+  workspace.status = "waiting";
+  await h.coordinator.onTurnCompleted(agent as never, "t", h.paseo);
+  assert.equal(workspace.archivedAt, null);
+  assert.equal(agent.archivedAt, null);
+});
+
+test("a wait first visible in the member list also prevents the NO_REPLY agent fallback", async () => {
+  const agent = makeAgent({ id: "owner" });
+  const h = createHarness({
+    agents: [agent],
+    listedAgents: [{ ...agent, localWaitingOn: 1 }],
+    timelines: { owner: { entries: makeTurnTimeline({ turnId: "t", reply: "NO_REPLY" }) } },
+  });
+  await h.coordinator.onTurnCompleted(agent as never, "t", h.paseo);
+  assert.equal(agent.archivedAt, null);
+});
+
+for (const field of ["waitingOn", "localWaitingOn"] as const) {
+  test(`an idle agent with ${field} stays active until the last wait clears`, async () => {
+    const agent = makeAgent({ id: "owner", waitingOn: 0, localWaitingOn: 0, [field]: 1 });
+    const h = createHarness({
+      agents: [agent],
+      timelines: { owner: { entries: makeTurnTimeline({ turnId: "t", reply: "NO_REPLY" }) } },
+    });
+    await h.coordinator.onTurnCompleted(agent as never, "t", h.paseo);
+    assert.equal(agent.archivedAt, null);
+    assert.equal(isAgentIdle(agent), false);
+    agent[field] = 0;
+    assert.equal(isAgentIdle(agent), true);
+    await h.coordinator.onTurnCompleted(agent as never, "t", h.paseo);
+    assert.ok(agent.archivedAt);
+  });
 }
 
 test("old unread substantive report + new NO_REPLY self-archives only the empty run and preserves unread report in Inbox", async () => {

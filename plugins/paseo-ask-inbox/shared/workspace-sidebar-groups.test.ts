@@ -47,7 +47,42 @@ describe("workspace-sidebar-groups", () => {
     ).toBe(false);
   });
 
-  test("collapses all non-running statuses (attention, needs_input, failed, done) into done", () => {
+  test("keeps waiting workspaces in the expanded running section and prefers the indicator", () => {
+    const rows = [
+      { id: "child", name: "Child", indicator: "waiting", status: "done" },
+      { id: "watch", name: "Watch", indicator: null, status: "waiting" },
+      { id: "finished", name: "Finished", indicator: "done", status: "waiting" },
+    ];
+    const summary = buildWorkspaceStatusSummary(rows.map(row => ({
+      key: resolveWorkspaceSidebarGroupKey(row, Date.now()),
+      items: [row.id],
+    })));
+    expect(summary.sections.map(section => [section.key, section.items])).toEqual([
+      ["running", ["child", "watch"]],
+      ["done", ["finished"]],
+    ]);
+    expect(summary.runningCount).toBe(2);
+  });
+
+  test("keeps the live waiting clock ahead of older conversation activity", () => {
+    const row = {
+      hostId: "local", id: "a", name: "A", lastPromptAt: "2026-12-19T10:00:00Z",
+      statusEnteredAt: "2026-12-19T12:00:00Z",
+    };
+    const lastReply = Date.parse("2026-12-19T10:30:00Z");
+    const activity = new Map([["local", {
+      generatedAtMs: Date.parse("2026-12-19T12:10:00Z"), byWorkspace: { a: lastReply },
+    }]]);
+    const running = { id: "b", name: "B", status: "running", statusEnteredAt: "2026-12-19T11:00:00Z" };
+    for (const waiting of [{ ...row, indicator: "waiting" }, { ...row, status: "waiting" }]) {
+      expect(workspaceActivityTimestamp(waiting, activity)).toBe(Date.parse(row.statusEnteredAt));
+      expect(compareSidebarWorkspaces(waiting, running, activity)).toBeLessThan(0);
+    }
+    expect(workspaceActivityTimestamp({ ...row, indicator: "done", status: "waiting" }, activity))
+      .toBe(lastReply);
+  });
+
+  test("collapses attention, needs_input, failed and done into done", () => {
     expect(resolveWorkspaceStatusBucket("running", "done")).toBe("running");
     expect(resolveWorkspaceStatusBucket(null, "running")).toBe("running");
     expect(resolveWorkspaceStatusBucket("attention", "attention")).toBe("done");
