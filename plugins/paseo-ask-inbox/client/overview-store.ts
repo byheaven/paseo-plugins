@@ -13,26 +13,32 @@ export interface CrossHostOverviewState {
   readonly activeHostLabel: string | null;
   readonly writeMode: "primary" | "replica" | "readonly";
   readonly canWrite: boolean;
+  readonly recoveryReady: boolean;
   readonly primaryOfflineReadOnly: boolean;
   readonly multiPrimaryConflict: boolean;
   readonly revision: string;
   readonly humanRevision: string;
   readonly projects: readonly OverviewProject[];
   readonly recentCaptures: readonly QuickCaptureItem[];
+  readonly pendingCaptureCount: number;
+  readonly nextPendingCaptureRetryAtMs?: number;
   readonly overviewError?: string;
   readonly fetchedAtMs: number;
 }
 
 interface HostOverviewSlot {
   readonly serverId: string;
-  readonly snapshot: HostProjectOverviewSnapshot;
+  readonly snapshot: HostProjectOverviewSnapshot | null;
   readonly receivedAtMs: number;
   readonly online: boolean;
+  readonly reported: boolean;
+  readonly unsupported: boolean;
   readonly registration: number;
 }
 
 interface OverviewStoreInternals {
   readonly slots: Map<string, HostOverviewSlot>;
+  readonly pendingConnections: Set<number>;
   readonly listeners: Set<() => void>;
   cachedState: CrossHostOverviewState | null;
 }
@@ -44,6 +50,7 @@ function getInternals(): OverviewStoreInternals {
   if (!g[STORE_KEY]) {
     g[STORE_KEY] = {
       slots: new Map(),
+      pendingConnections: new Set(),
       listeners: new Set(),
       cachedState: null,
     };
@@ -63,6 +70,56 @@ function notify(): void {
   }
 }
 
+export function beginOverviewConnection(registration: number): void {
+  const s = getInternals();
+  if (s.pendingConnections.has(registration)) return;
+  s.pendingConnections.add(registration);
+  notify();
+}
+
+export function endOverviewConnection(registration: number): void {
+  const s = getInternals();
+  if (!s.pendingConnections.delete(registration)) return;
+  notify();
+}
+
+export function registerOverviewHost(serverId: string, registration = 0): void {
+  const cleanId = serverId?.trim();
+  if (!cleanId || cleanId === "local") return;
+  const s = getInternals();
+  const prev = s.slots.get(cleanId);
+  if (prev && registration > 0 && prev.registration > registration) return;
+  if (prev && prev.registration === registration) return;
+  s.slots.set(cleanId, {
+    serverId: cleanId,
+    snapshot: prev?.snapshot ?? null,
+    receivedAtMs: prev?.receivedAtMs ?? 0,
+    online: true,
+    reported: false,
+    unsupported: false,
+    registration: Math.max(registration, prev?.registration ?? 0),
+  });
+  notify();
+}
+
+export function markHostOverviewUnsupported(serverId: string, registration = 0): void {
+  const cleanId = serverId?.trim();
+  if (!cleanId || cleanId === "local") return;
+  const s = getInternals();
+  const prev = s.slots.get(cleanId);
+  if (prev && registration > 0 && prev.registration > registration) return;
+  s.slots.set(cleanId, {
+    serverId: cleanId,
+    snapshot: prev?.snapshot ?? null,
+    receivedAtMs: prev?.receivedAtMs ?? 0,
+    online: prev?.online ?? true,
+    reported: prev?.reported ?? false,
+    unsupported: true,
+    registration: Math.max(registration, prev?.registration ?? 0),
+  });
+  notify();
+}
+
 export function receiveHostOverviewSnapshot(
   snapshot: HostProjectOverviewSnapshot,
   registration = 0,
@@ -77,6 +134,7 @@ export function receiveHostOverviewSnapshot(
   if (prev) {
     if (registration > 0 && prev.registration > registration) return false;
     if (
+      prev.snapshot &&
       registration > 0 &&
       prev.registration === registration &&
       !prev.online &&
@@ -85,6 +143,7 @@ export function receiveHostOverviewSnapshot(
       return false;
     }
     if (
+      prev.snapshot &&
       prev.registration === registration &&
       snapshot.fetchedAtMs < prev.snapshot.fetchedAtMs
     ) {
@@ -97,10 +156,30 @@ export function receiveHostOverviewSnapshot(
     snapshot,
     receivedAtMs: Date.now(),
     online: true,
+    reported: true,
+    unsupported: false,
     registration: Math.max(registration, prev?.registration ?? 0),
   });
   notify();
   return true;
+}
+
+export function markHostOverviewUnsettled(serverId: string, registration = 0): void {
+  const cleanId = serverId?.trim();
+  if (!cleanId || cleanId === "local") return;
+  const s = getInternals();
+  const prev = s.slots.get(cleanId);
+  if (!prev) return;
+  if (registration > 0 && prev.registration > registration) return;
+  if (prev.online && !prev.reported && !prev.unsupported && prev.registration >= registration) return;
+  s.slots.set(cleanId, {
+    ...prev,
+    online: true,
+    reported: false,
+    unsupported: false,
+    registration: Math.max(prev.registration, registration),
+  });
+  notify();
 }
 
 export function markHostOverviewOffline(serverId: string, registration = 0): void {
@@ -126,6 +205,7 @@ export function removeHostOverviewSlot(serverId: string): void {
 export function resetOverviewStoreForTests(): void {
   const s = getInternals();
   s.slots.clear();
+  s.pendingConnections.clear();
   notify();
 }
 
@@ -134,7 +214,11 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
   if (s.cachedState) return s.cachedState;
 
   const allSlots = Array.from(s.slots.values());
-  if (allSlots.length === 0) {
+  const reportedSlots = allSlots.filter(
+    (slot): slot is HostOverviewSlot & { readonly snapshot: HostProjectOverviewSnapshot } =>
+      slot.snapshot !== null,
+  );
+  if (reportedSlots.length === 0) {
     const loading: CrossHostOverviewState = {
       enabled: false,
       isLoading: true,
@@ -143,19 +227,21 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
       activeHostLabel: null,
       writeMode: "readonly",
       canWrite: false,
+      recoveryReady: false,
       primaryOfflineReadOnly: false,
       multiPrimaryConflict: false,
       revision: "",
       humanRevision: "",
       projects: [],
       recentCaptures: [],
+      pendingCaptureCount: 0,
       fetchedAtMs: 0,
     };
     s.cachedState = loading;
     return loading;
   }
 
-  const enabledSlots = allSlots.filter((slot) => slot.snapshot.enabled);
+  const enabledSlots = reportedSlots.filter((slot) => slot.snapshot.enabled);
   if (enabledSlots.length === 0) {
     const disabled: CrossHostOverviewState = {
       enabled: false,
@@ -165,17 +251,23 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
       activeHostLabel: null,
       writeMode: "readonly",
       canWrite: false,
+      recoveryReady: false,
       primaryOfflineReadOnly: false,
       multiPrimaryConflict: false,
       revision: "",
       humanRevision: "",
       projects: [],
       recentCaptures: [],
-      fetchedAtMs: Math.max(...allSlots.map((sl) => sl.snapshot.fetchedAtMs)),
+      pendingCaptureCount: 0,
+      fetchedAtMs: Math.max(...reportedSlots.map((sl) => sl.snapshot.fetchedAtMs)),
     };
     s.cachedState = disabled;
     return disabled;
   }
+
+  const hasUnsettledOnlineHost =
+    s.pendingConnections.size > 0 ||
+    allSlots.some((sl) => sl.online && !sl.reported && !sl.unsupported);
 
   const onlinePrimaries = enabledSlots
     .filter((sl) => sl.online && sl.snapshot.writeMode === "primary")
@@ -201,6 +293,10 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     (enabledSlots.some((sl) => sl.snapshot.writeMode === "primary" && !sl.online) ||
       chosen.snapshot.writeMode === "replica");
 
+  const pendingCaptureCount =
+    chosen.snapshot.pendingCaptureCount ??
+    chosen.snapshot.recentCaptures.filter((c) => c.status === "pending").length;
+
   const next: CrossHostOverviewState = {
     enabled: true,
     isLoading: false,
@@ -209,12 +305,17 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     activeHostLabel: chosen.snapshot.hostLabel,
     writeMode: uniqueOnlinePrimary ? "primary" : "readonly",
     canWrite: Boolean(uniqueOnlinePrimary) && !multiPrimaryConflict,
+    recoveryReady: Boolean(uniqueOnlinePrimary) && !multiPrimaryConflict && !hasUnsettledOnlineHost,
     primaryOfflineReadOnly,
     multiPrimaryConflict,
     revision: chosen.snapshot.revision,
     humanRevision: chosen.snapshot.humanRevision ?? chosen.snapshot.revision,
     projects: chosen.snapshot.projects,
     recentCaptures: chosen.snapshot.recentCaptures,
+    pendingCaptureCount,
+    ...(chosen.snapshot.nextPendingCaptureRetryAtMs !== undefined
+      ? { nextPendingCaptureRetryAtMs: chosen.snapshot.nextPendingCaptureRetryAtMs }
+      : {}),
     ...(chosen.snapshot.overviewError ? { overviewError: chosen.snapshot.overviewError } : {}),
     fetchedAtMs: chosen.snapshot.fetchedAtMs,
   };

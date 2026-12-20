@@ -18,6 +18,7 @@ export type DispatchState =
 
 export interface DispatchRecord {
   readonly dispatchId: string;
+  readonly messageId?: string;
   readonly generation: number;
   readonly kind: DispatchKind;
   readonly itemKey: string;
@@ -46,6 +47,25 @@ interface LedgerFile {
   readonly records: DispatchRecord[];
 }
 
+const VALID_DISPATCH_KINDS = new Set<DispatchKind>(["item", "vision-pr", "capture"]);
+const VALID_DISPATCH_STATES = new Set<DispatchState>([
+  "pending-send",
+  "queued-to-bot",
+  "delivery-unknown",
+  "in-progress",
+  "pr-open",
+  "merged",
+  "closed",
+  "done",
+  "dropped",
+  "failed",
+]);
+const VALID_DISPATCH_OUTCOMES = new Set<NonNullable<DispatchRecord["outcome"]>>([
+  "adopted",
+  "adjusted",
+  "dropped",
+  "reverted",
+]);
 const ACTIVE_STATES = new Set<DispatchState>([
   "pending-send",
   "queued-to-bot",
@@ -54,6 +74,102 @@ const ACTIVE_STATES = new Set<DispatchState>([
   "pr-open",
 ]);
 const MAX_LEDGER_RECORDS = 500;
+
+export function isNewerDispatchRecord(
+  candidate: DispatchRecord,
+  current: DispatchRecord,
+): boolean {
+  if (candidate.generation !== current.generation) {
+    return candidate.generation > current.generation;
+  }
+  return candidate.updatedAt > current.updatedAt;
+}
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function isValidDispatchRecord(value: unknown): value is DispatchRecord {
+  if (!value || typeof value !== "object") return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.dispatchId === "string" &&
+    rec.dispatchId.length > 0 &&
+    typeof rec.generation === "number" &&
+    Number.isInteger(rec.generation) &&
+    rec.generation >= 1 &&
+    typeof rec.kind === "string" &&
+    VALID_DISPATCH_KINDS.has(rec.kind as DispatchKind) &&
+    typeof rec.itemKey === "string" &&
+    rec.itemKey.length > 0 &&
+    typeof rec.projectKey === "string" &&
+    rec.projectKey.length > 0 &&
+    typeof rec.revision === "string" &&
+    typeof rec.intendedTarget === "string" &&
+    typeof rec.state === "string" &&
+    VALID_DISPATCH_STATES.has(rec.state as DispatchState) &&
+    typeof rec.createdAt === "string" &&
+    rec.createdAt.length > 0 &&
+    typeof rec.updatedAt === "string" &&
+    rec.updatedAt.length > 0 &&
+    isOptionalString(rec.messageId) &&
+    (rec.botServerId === undefined ||
+      rec.botServerId === null ||
+      typeof rec.botServerId === "string") &&
+    isOptionalString(rec.botAgentId) &&
+    isOptionalString(rec.botName) &&
+    isOptionalString(rec.proposalPath) &&
+    isOptionalString(rec.proposalSha256) &&
+    isOptionalString(rec.baseCommitSha) &&
+    isOptionalString(rec.baseBlobSha) &&
+    (rec.prNumber === undefined ||
+      (typeof rec.prNumber === "number" && Number.isInteger(rec.prNumber) && rec.prNumber >= 1)) &&
+    isOptionalString(rec.prUrl) &&
+    (rec.outcome === undefined ||
+      (typeof rec.outcome === "string" &&
+        VALID_DISPATCH_OUTCOMES.has(rec.outcome as NonNullable<DispatchRecord["outcome"]>))) &&
+    isOptionalString(rec.settledAt) &&
+    isOptionalString(rec.error)
+  );
+}
+
+/**
+ * Capacity pruning with two invariants:
+ * 1. Drop superseded historical generations first so pruning can NEVER re-expose an older generation's state.
+ * 2. Only drop terminal sole-records afterwards; never drop any active latest record.
+ */
+function trimLedgerRecords(records: readonly DispatchRecord[]): DispatchRecord[] {
+  if (records.length <= MAX_LEDGER_RECORDS) return [...records];
+  const latestByItem = new Map<string, DispatchRecord>();
+  for (const rec of records) {
+    const prev = latestByItem.get(rec.itemKey);
+    if (!prev || isNewerDispatchRecord(rec, prev)) {
+      latestByItem.set(rec.itemKey, rec);
+    }
+  }
+
+  const excess = records.length - MAX_LEDGER_RECORDS;
+  const dropIndices = new Set<number>();
+
+  // Pass 1: prune oldest superseded generations first.
+  for (let i = 0; i < records.length && dropIndices.size < excess; i += 1) {
+    const rec = records[i]!;
+    if (latestByItem.get(rec.itemKey) !== rec) {
+      dropIndices.add(i);
+    }
+  }
+
+  // Pass 2: prune oldest terminal latest records (now guaranteed sole record for their itemKey).
+  for (let i = 0; i < records.length && dropIndices.size < excess; i += 1) {
+    if (dropIndices.has(i)) continue;
+    const rec = records[i]!;
+    if (!ACTIVE_STATES.has(rec.state)) {
+      dropIndices.add(i);
+    }
+  }
+
+  return records.filter((_, idx) => !dropIndices.has(idx));
+}
 
 export class DispatchLedger {
   private readonly filePath: string;
@@ -80,19 +196,40 @@ export class DispatchLedger {
 
   private async loadUnlocked(): Promise<DispatchRecord[]> {
     if (this.cache) return this.cache;
+    let content: string;
     try {
-      const raw = JSON.parse(await readFile(this.filePath, "utf8")) as Partial<LedgerFile>;
-      this.cache = Array.isArray(raw?.records) ? raw.records : [];
-    } catch {
-      this.cache = [];
+      content = await readFile(this.filePath, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        this.cache = [];
+        return this.cache;
+      }
+      throw new Error(
+        `交办账本无法读取，已停止操作以防重复派发：${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      throw new Error("交办账本已损坏（JSON 解析失败），已停止操作以防重复派发");
+    }
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      (parsed as Partial<LedgerFile>).version !== 1 ||
+      !Array.isArray((parsed as Partial<LedgerFile>).records) ||
+      !(parsed as Partial<LedgerFile>).records!.every(isValidDispatchRecord)
+    ) {
+      throw new Error("交办账本格式已损坏，已停止操作以防重复派发");
+    }
+    this.cache = (parsed as LedgerFile).records;
     return this.cache;
   }
 
   private async saveUnlocked(records: DispatchRecord[]): Promise<void> {
-    const trimmed =
-      records.length > MAX_LEDGER_RECORDS ? records.slice(records.length - MAX_LEDGER_RECORDS) : records;
-    this.cache = trimmed;
+    const trimmed = trimLedgerRecords(records);
     await mkdir(dirname(this.filePath), { recursive: true });
     const tmpPath = `${this.filePath}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
     const payload: LedgerFile = { version: 1, records: trimmed };
@@ -103,6 +240,8 @@ export class DispatchLedger {
       await unlink(tmpPath).catch(() => {});
       throw err;
     }
+    // Only update in-memory cache AFTER disk persistence succeeds.
+    this.cache = trimmed;
   }
 
   async list(): Promise<readonly DispatchRecord[]> {
@@ -115,7 +254,7 @@ export class DispatchLedger {
       let best: DispatchRecord | null = null;
       for (const rec of records) {
         if (rec.itemKey !== itemKey) continue;
-        if (!best || rec.generation > best.generation || rec.updatedAt > best.updatedAt) {
+        if (!best || isNewerDispatchRecord(rec, best)) {
           best = rec;
         }
       }
@@ -139,6 +278,7 @@ export class DispatchLedger {
     readonly intendedTarget: string;
     readonly force?: boolean;
     readonly fixedDispatchId?: string;
+    readonly messageId?: string;
     readonly proposalPath?: string;
     readonly proposalSha256?: string;
     readonly baseCommitSha?: string;
@@ -163,11 +303,15 @@ export class DispatchLedger {
 
       const nowIso = params.nowIso ?? new Date().toISOString();
       const generation = (latest?.generation ?? 0) + 1;
+      const requestedFixedId = params.fixedDispatchId?.trim();
       const dispatchId =
-        params.fixedDispatchId?.trim() ||
-        `disp-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
+        requestedFixedId && !records.some((r) => r.dispatchId === requestedFixedId)
+          ? requestedFixedId
+          : `${requestedFixedId ? `${requestedFixedId}:g${generation}` : `disp-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`}`;
+      const messageId = params.messageId?.trim() || undefined;
       const next: DispatchRecord = {
         dispatchId,
+        ...(messageId ? { messageId } : {}),
         generation,
         kind: params.kind,
         itemKey: params.itemKey,

@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  BotHandoffPreSendError,
   deliverPromptToOwningBot,
   findBotOnApi,
+  isBotHandoffPreSendError,
   readActivePaseoBotIds,
   resolveReportToChatId,
 } from "./bot-handoff";
@@ -651,4 +653,102 @@ test("strictOwner mode returns botServerId and fails closed on miss, ambiguity, 
     messageId: "disp-10",
   });
   assert.equal(legacyRes.botAgentId, primary.id);
+});
+
+test("typed BotHandoffPreSendError distinguishes pre-send routing errors from post-lookup transport errors", async () => {
+  const primaryTwo = {
+    ...primary,
+    id: "resident-2",
+    title: "Assistant 2",
+    metadata: { "personal-assistants.bot-id": "primary-2", "personal-assistants.primary": true },
+  };
+  const customPrimary = declared("custom-primary", true, "CustomPrimary");
+  const makeHost = (agentsList: Array<typeof task>, sendErr?: Error) => ({
+    hosts: { list: async () => ({ self: { serverId: "srv-1" }, hosts: [] }), client: async () => null },
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: null }),
+        send: async () => {
+          if (sendErr) throw sendErr;
+        },
+      }),
+      list: async () => ({
+        entries: agentsList.map((agent) => ({ agent })),
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+    },
+    workspaces: { ref: () => ({ refresh: async () => ({ name: "" }) }) },
+  });
+
+  // 1. Ambiguous primary bots throws BotHandoffPreSendError(ambiguous_target)
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: makeHost([primary, customPrimary]) as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: null,
+      requirePrimaryBot: true,
+      strictOwner: true,
+      prompt: "test",
+      messageId: "m-ambig-primary",
+    }),
+    (err: unknown) =>
+      isBotHandoffPreSendError(err) &&
+      err instanceof BotHandoffPreSendError &&
+      err.code === "ambiguous_target",
+  );
+
+  // 2. Missing target spec in strictOwner throws BotHandoffPreSendError(missing_target_spec)
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: makeHost([primary]) as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: null,
+      requirePrimaryBot: false,
+      strictOwner: true,
+      prompt: "test",
+      messageId: "m-missing-spec",
+    }),
+    (err: unknown) => isBotHandoffPreSendError(err) && err.code === "missing_target_spec",
+  );
+
+  // 3. canSend abort throws BotHandoffPreSendError(aborted)
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: makeHost([primary]) as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: null,
+      requirePrimaryBot: true,
+      strictOwner: true,
+      prompt: "test",
+      messageId: "m-abort",
+      canSend: async () => false,
+    }),
+    (err: unknown) => isBotHandoffPreSendError(err) && err.code === "aborted",
+  );
+
+  // 4. Transport failure inside send() is NOT a BotHandoffPreSendError (so callers mark delivery-unknown)
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: makeHost([primaryTwo, primary].slice(1), new Error("socket reset by peer")) as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: null,
+      requirePrimaryBot: true,
+      strictOwner: true,
+      prompt: "test",
+      messageId: "m-transport",
+    }),
+    (err: unknown) => err instanceof Error && !isBotHandoffPreSendError(err),
+  );
 });

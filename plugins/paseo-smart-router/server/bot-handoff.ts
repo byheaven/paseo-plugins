@@ -26,6 +26,35 @@ export interface BotTarget {
   botName: string;
 }
 
+export type BotHandoffPreSendCode =
+  | "incomplete_scan"
+  | "not_found"
+  | "ambiguous_target"
+  | "missing_target_spec"
+  | "host_unreachable"
+  | "aborted";
+
+/** Structured error thrown strictly before any message leaves the host. */
+export class BotHandoffPreSendError extends Error {
+  readonly code: BotHandoffPreSendCode;
+  readonly isBotHandoffPreSend = true;
+
+  constructor(code: BotHandoffPreSendCode, message: string) {
+    super(message);
+    this.name = "BotHandoffPreSendError";
+    this.code = code;
+  }
+}
+
+export function isBotHandoffPreSendError(err: unknown): err is BotHandoffPreSendError {
+  return (
+    err instanceof BotHandoffPreSendError ||
+    (typeof err === "object" &&
+      err !== null &&
+      (err as { isBotHandoffPreSend?: unknown }).isBotHandoffPreSend === true)
+  );
+}
+
 interface BotChat {
   readonly agent: AgentEntry["agent"];
   readonly bot: BotIdentity;
@@ -315,7 +344,8 @@ async function selectStrictBotFromDirectories(
   const preferredMatch = options.preferredBotMatch?.trim() || "";
   const complete = options.allHostsScanned && directories.every((dir) => dir.sawWholeDirectory);
   if (!complete) {
-    throw new Error(
+    throw new BotHandoffPreSendError(
+      "incomplete_scan",
       preferredMatch
         ? `Bot 目录未完整扫描，已停止投递（${preferredMatch}）`
         : "Bot 目录未完整扫描，已停止投递",
@@ -349,7 +379,7 @@ async function selectStrictBotFromDirectories(
     // H1: Unify candidates across ALL bot sources so a PA bot never silently wins over a colliding active bot.
     const candidates = [...paMatches, ...otherMatches];
     if (candidates.length === 0) {
-      throw new Error(`未找到归属 Bot（${preferredMatch}）`);
+      throw new BotHandoffPreSendError("not_found", `未找到归属 Bot（${preferredMatch}）`);
     }
     const distinctKeys = new Set(
       candidates.map(({ hostId, chat }) =>
@@ -359,7 +389,10 @@ async function selectStrictBotFromDirectories(
       ),
     );
     if (distinctKeys.size > 1) {
-      throw new Error(`归属 Bot 匹配不唯一，存在多个匹配项（${preferredMatch}）`);
+      throw new BotHandoffPreSendError(
+        "ambiguous_target",
+        `归属 Bot 匹配不唯一，存在多个匹配项（${preferredMatch}）`,
+      );
     }
     const [picked] = candidates;
     return { hostId: picked!.hostId, target: picked!.chat.target };
@@ -377,7 +410,7 @@ async function selectStrictBotFromDirectories(
     const otherPrimaries = await filterActiveOtherBots(rawOtherPrimaries);
     const allPrimaries = [...paPrimaries, ...otherPrimaries];
     if (allPrimaries.length === 0) {
-      throw new Error("未找到主 Bot");
+      throw new BotHandoffPreSendError("not_found", "未找到主 Bot");
     }
     const distinctKeys = new Set(
       allPrimaries.map(({ hostId, chat }) =>
@@ -387,13 +420,16 @@ async function selectStrictBotFromDirectories(
       ),
     );
     if (distinctKeys.size > 1) {
-      throw new Error("主 Bot 存在多个匹配项，已停止投递");
+      throw new BotHandoffPreSendError("ambiguous_target", "主 Bot 存在多个匹配项，已停止投递");
     }
     const [picked] = allPrimaries;
     return { hostId: picked!.hostId, target: picked!.chat.target };
   }
 
-  throw new Error("严格归属模式需要明确指定归属 Bot 或主 Bot");
+  throw new BotHandoffPreSendError(
+    "missing_target_spec",
+    "严格归属模式需要明确指定归属 Bot 或主 Bot",
+  );
 }
 
 export async function deliverPromptToOwningBot(params: {
@@ -424,7 +460,7 @@ export async function deliverPromptToOwningBot(params: {
 
   const send = async (api: Pick<Paseo, "agents">, bot: BotTarget, resolvedServerId: string | null) => {
     if (params.canSend && !(await params.canSend())) {
-      throw new Error(params.abortedMessage ?? "本次交办已取消");
+      throw new BotHandoffPreSendError("aborted", params.abortedMessage ?? "本次交办已取消");
     }
     await api.agents.ref(bot.agentId).send(params.prompt, {
       activeTurnBehavior: "queue",
@@ -453,11 +489,17 @@ export async function deliverPromptToOwningBot(params: {
         (h) => h.serverId === preferredServerId && h.enabled && h.status === "online",
       );
       if (!targetHost) {
-        throw new Error(`归属 Bot 所在主机当前离线或不可达（${preferredServerId}）`);
+        throw new BotHandoffPreSendError(
+          "host_unreachable",
+          `归属 Bot 所在主机当前离线或不可达（${preferredServerId}）`,
+        );
       }
       const remote = await params.paseo.hosts.client(preferredServerId).catch(() => null);
       if (!remote) {
-        throw new Error(`归属 Bot 所在主机当前离线或不可达（${preferredServerId}）`);
+        throw new BotHandoffPreSendError(
+          "host_unreachable",
+          `归属 Bot 所在主机当前离线或不可达（${preferredServerId}）`,
+        );
       }
       try {
         const remoteDir = await collectHostDirectory(remote, preferredServerId, {
@@ -520,7 +562,10 @@ export async function deliverPromptToOwningBot(params: {
     }
     const remote = await params.paseo.hosts.client(chosen.hostId).catch(() => null);
     if (!remote) {
-      throw new Error(`归属 Bot 所在主机当前离线或不可达（${chosen.hostId}）`);
+      throw new BotHandoffPreSendError(
+        "host_unreachable",
+        `归属 Bot 所在主机当前离线或不可达（${chosen.hostId}）`,
+      );
     }
     try {
       return await send(remote, chosen.target, chosen.hostId);
@@ -599,7 +644,8 @@ export async function deliverPromptToOwningBot(params: {
     allHostsScanned,
   });
   if (!chosen) {
-    throw new Error(
+    throw new BotHandoffPreSendError(
+      "not_found",
       preferredBotMatch ? `未找到归属 Bot（${preferredBotMatch}）` : "未找到归属 Bot",
     );
   }
@@ -609,7 +655,8 @@ export async function deliverPromptToOwningBot(params: {
 
   const remote = await params.paseo.hosts.client(chosen.hostId).catch(() => null);
   if (!remote) {
-    throw new Error(
+    throw new BotHandoffPreSendError(
+      "host_unreachable",
       preferredBotMatch ? `未找到归属 Bot（${preferredBotMatch}）` : "未找到归属 Bot",
     );
   }

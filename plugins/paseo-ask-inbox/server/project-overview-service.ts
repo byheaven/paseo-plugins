@@ -5,6 +5,7 @@ import {
   canonicalMarkdownItemKey,
   computeProjectAutonomyBrake,
   deleteGoalInOverviewMarkdown,
+  findOverviewDuplicateProjectKeys,
   parseOverviewMarkdown,
   reorderGoalsInOverviewMarkdown,
   resetProjectBrakeInOverviewMarkdown,
@@ -18,14 +19,14 @@ import {
   type VisionPrStatus,
 } from "../shared/project-overview";
 import type { AskInboxConfig, ProjectOverviewProjectConfig } from "../shared/settings";
-import { deliverPromptToOwningBot } from "./bot-handoff";
+import { deliverPromptToOwningBot, isBotHandoffPreSendError } from "./bot-handoff";
 import {
   addQuickCapture,
-  readRecentCaptures,
+  readCaptureSummary,
   recoverPendingCaptures,
   undoQuickCapture,
 } from "./capture-store";
-import { DispatchLedger, type DispatchRecord } from "./dispatch-ledger";
+import { DispatchLedger, isNewerDispatchRecord, type DispatchRecord } from "./dispatch-ledger";
 import { GithubProjectionStore, type GhRunner } from "./github-projection";
 import { SerializedMarkdownWriter, sha256Text } from "./markdown-writer";
 import { collectSessionProjection } from "./overview-session-projection";
@@ -116,6 +117,8 @@ export class ProjectOverviewService {
   private readonly deliverToBot?: typeof deliverPromptToOwningBot;
   private readonly listeners = new Set<SnapshotListener>();
   private lastSnapshot: HostProjectOverviewSnapshot | null = null;
+  private snapshotSeq = 0;
+  private lastEmittedSeq = 0;
   private lastPaseo: Paseo | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -172,23 +175,33 @@ export class ProjectOverviewService {
     this.listeners.clear();
   }
 
-  private emit(snapshot: HostProjectOverviewSnapshot): void {
+  private emit(snapshot: HostProjectOverviewSnapshot, seq: number): HostProjectOverviewSnapshot {
     // H12: Never emit snapshots without a resolved authoritative host serverId.
-    if (!snapshot.serverId) return;
-    this.lastSnapshot = snapshot;
+    if (!snapshot.serverId) return snapshot;
+    // Drop out-of-order snapshots from slower earlier reads so newer recovery state is never overwritten.
+    if (seq < this.lastEmittedSeq) {
+      return this.lastSnapshot ?? snapshot;
+    }
+    this.lastEmittedSeq = seq;
+    const monotonicMs = Math.max(snapshot.fetchedAtMs, (this.lastSnapshot?.fetchedAtMs ?? 0) + 1);
+    const ordered =
+      monotonicMs === snapshot.fetchedAtMs ? snapshot : { ...snapshot, fetchedAtMs: monotonicMs };
+    this.lastSnapshot = ordered;
     for (const listener of this.listeners) {
       try {
-        listener(snapshot);
+        listener(ordered);
       } catch {
         // Isolate subscriber errors.
       }
     }
+    return ordered;
   }
 
   async getSnapshot(
     paseo: Paseo,
-    options: { readonly force?: boolean } = {},
+    options: { readonly force?: boolean; readonly recover?: boolean } = {},
   ): Promise<HostProjectOverviewSnapshot> {
+    const seq = ++this.snapshotSeq;
     this.lastPaseo = paseo;
     const config = this.getConfig();
     const ov = config.projectOverview;
@@ -210,11 +223,11 @@ export class ProjectOverviewService {
         projects: [],
         recentCaptures: [],
       };
-      this.emit(empty);
-      return empty;
+      return this.emit(empty, seq);
     }
 
-    if (ov.writeMode === "primary") {
+    // Only recover pending captures when an authorized client explicitly requests it after verifying single-primary ownership.
+    if (ov.writeMode === "primary" && options.recover === true) {
       void recoverPendingCaptures({
         config,
         getLatestConfig: this.getConfig,
@@ -222,12 +235,19 @@ export class ProjectOverviewService {
         ledger: this.ledger,
         writer: this.writer,
         deliverToBot: this.deliverToBot,
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (!this.disposed && res.attempted > 0) {
+            void this.getSnapshot(paseo, { force: false, recover: false }).catch(() => {});
+          }
+        })
+        .catch(() => {});
     }
 
     let overviewError: string | undefined;
     let revision = "";
     let parsedDoc = parseOverviewMarkdown("");
+    let bomDuplicateKeys: string[] = [];
     if (ov.overviewPath.trim()) {
       const checked = await this.writer.readFileChecked(ov.overviewPath, { allowMissing: true });
       if (!checked.ok) {
@@ -235,29 +255,48 @@ export class ProjectOverviewService {
       } else {
         revision = checked.fullRevision;
         parsedDoc = parseOverviewMarkdown(checked.content);
+        bomDuplicateKeys = findOverviewDuplicateProjectKeys(checked.content);
       }
     }
     const humanRevision = computeHumanGoalsRevision(parsedDoc);
 
-    const [recentCaptures, dispatchRecords, sessions] = await Promise.all([
-      readRecentCaptures({ config, writer: this.writer, limit: 15 }),
-      this.ledger.list(),
+    const [captureSummary, dispatchRecords, sessions] = await Promise.all([
+      readCaptureSummary({ config, writer: this.writer, limit: 15 }),
+      this.ledger.list().catch((err) => {
+        if (!overviewError) {
+          overviewError = err instanceof Error ? err.message : String(err);
+        }
+        return [] as readonly DispatchRecord[];
+      }),
       collectSessionProjection(paseo).catch(() => ({
         byBacklogId: new Map(),
         byDispatchId: new Map(),
         bySessionRef: new Map(),
       })),
     ]);
+    const recentCaptures = captureSummary.recentCaptures;
+
+    const allDuplicateKeys = Array.from(
+      new Set([...parsedDoc.duplicateProjectKeys, ...bomDuplicateKeys]),
+    );
+    if (allDuplicateKeys.length > 0 && !overviewError) {
+      overviewError = `总览文件存在重复的项目区块（${allDuplicateKeys.join(", ")}），请去重后再执行项目交办`;
+    }
 
     const latestDispatchByKey = new Map<string, DispatchRecord>();
     for (const rec of dispatchRecords) {
       const prev = latestDispatchByKey.get(rec.itemKey);
-      if (!prev || rec.generation > prev.generation || rec.updatedAt > prev.updatedAt) {
+      if (!prev || isNewerDispatchRecord(rec, prev)) {
         latestDispatchByKey.set(rec.itemKey, rec);
       }
     }
 
-    const parsedByKey = new Map(parsedDoc.projects.map((p) => [p.key, p]));
+    const duplicateProjectSet = new Set(allDuplicateKeys);
+    const parsedByKey = new Map<string, (typeof parsedDoc.projects)[number]>();
+    for (const p of parsedDoc.projects) {
+      if (duplicateProjectSet.has(p.key)) continue;
+      parsedByKey.set(p.key, p);
+    }
     const configByKey = new Map(ov.projects.map((p) => [p.key, p]));
     const allKeys = new Set<string>([
       ...ov.projects.map((p) => p.key),
@@ -389,10 +428,13 @@ export class ProjectOverviewService {
       fetchedAtMs: Date.now(),
       projects,
       recentCaptures,
+      pendingCaptureCount: captureSummary.pendingCaptureCount,
+      ...(captureSummary.nextPendingCaptureRetryAtMs !== undefined
+        ? { nextPendingCaptureRetryAtMs: captureSummary.nextPendingCaptureRetryAtMs }
+        : {}),
       ...(overviewError ? { overviewError } : {}),
     };
-    this.emit(snapshot);
-    return snapshot;
+    return this.emit(snapshot, seq);
   }
 
   async ensureSnapshot(paseo: Paseo): Promise<HostProjectOverviewSnapshot> {
@@ -442,15 +484,32 @@ export class ProjectOverviewService {
       allowCreate: input.action === "add",
       guardBeforeCommit: () => this.guardPrimaryCommit(),
       transform: (current) => {
-        // M2: Verify human-owned goal revision when provided, while tolerating independent Agent metric/item refreshes!
-        if (input.expectedRevision) {
+        const expectedRev = input.expectedRevision?.trim();
+        if (input.action !== "add" && !expectedRev) {
+          return {
+            ok: false,
+            error: "缺少目标版本号（expectedRevision），请刷新核对后再保存",
+          };
+        }
+        if (expectedRev) {
           const fullRev = sha256Text(current);
-          const humanRev = computeHumanGoalsRevision(parseOverviewMarkdown(current));
-          if (input.expectedRevision !== fullRev && input.expectedRevision !== humanRev) {
-            return {
-              ok: false,
-              error: "目标已被其他设备修改，请先刷新核对后再保存",
-            };
+          if (input.action === "delete") {
+            // Deletion removes the entire goal block (including execution items), so it MUST bind strictly to the full file revision.
+            if (expectedRev !== fullRev) {
+              return {
+                ok: false,
+                error: "总览文件已有最新变更（可能包含新增执行项），请先刷新核对后再删除目标",
+              };
+            }
+          } else {
+            // M2: Verify human-owned goal revision while tolerating independent Agent metric/item refreshes.
+            const humanRev = computeHumanGoalsRevision(parseOverviewMarkdown(current));
+            if (expectedRev !== fullRev && expectedRev !== humanRev) {
+              return {
+                ok: false,
+                error: "目标已被其他设备修改，请先刷新核对后再保存",
+              };
+            }
           }
         }
         if (input.action === "add") {
@@ -504,6 +563,7 @@ export class ProjectOverviewService {
    */
   private async resolveAuthoritativeItemForDispatch(params: {
     readonly projectKey: string;
+    readonly goalId?: string;
     readonly itemKey: string;
     readonly overviewPath: string;
     readonly projectConfig: ProjectOverviewProjectConfig;
@@ -524,37 +584,76 @@ export class ProjectOverviewService {
     | { ok: false; error: string }
   > {
     if (params.itemKey.startsWith("md:")) {
+      const requestedGoalId = params.goalId?.trim();
+      if (!requestedGoalId) {
+        return { ok: false, error: "Markdown 条目交办缺少所属目标 ID（goalId）" };
+      }
       const checked = await this.writer.readFileChecked(params.overviewPath);
       if (!checked.ok) return { ok: false, error: checked.error };
       const doc = parseOverviewMarkdown(checked.content);
-      const proj = doc.projects.find((p) => p.key === params.projectKey);
-      if (!proj) return { ok: false, error: `未找到目标项目（${params.projectKey}）` };
+      const bomDupKeys = findOverviewDuplicateProjectKeys(checked.content);
+      const projMatches = doc.projects.filter((p) => p.key === params.projectKey);
+      if (
+        projMatches.length > 1 ||
+        doc.duplicateProjectKeys.includes(params.projectKey) ||
+        bomDupKeys.includes(params.projectKey)
+      ) {
+        return {
+          ok: false,
+          error: `总览文件中存在重复的项目区块（${params.projectKey}），已停止交办以避免误派`,
+        };
+      }
+      if (projMatches.length === 0) {
+        return { ok: false, error: `未找到目标项目（${params.projectKey}）` };
+      }
+      const proj = projMatches[0]!;
+      const matches: Array<{
+        goalId: string;
+        item: (typeof proj.goals)[number]["items"][number];
+      }> = [];
       for (const goal of proj.goals) {
         for (const it of goal.items) {
           if (canonicalMarkdownItemKey(proj.key, it.id) === params.itemKey) {
-            if (it.status === "done" || it.status === "dropped") {
-              return { ok: false, error: "已结案或已放弃的条目不允许再次交办" };
-            }
-            if (it.autonomy === "blocked") {
-              return { ok: false, error: "该条目已标记为 blocked，禁止自动或快捷交办" };
-            }
-            return {
-              ok: true,
-              item: {
-                itemKey: params.itemKey,
-                projectKey: proj.key,
-                goalId: goal.id,
-                title: it.title,
-                rationale: it.rationale,
-                url: it.url,
-                status: it.status,
-                autonomy: it.autonomy,
-              },
-            };
+            matches.push({ goalId: goal.id, item: it });
           }
         }
       }
-      return { ok: false, error: `总览文件中未找到可派发条目（${params.itemKey}）` };
+      if (matches.length === 0) {
+        return { ok: false, error: `总览文件中未找到可派发条目（${params.itemKey}）` };
+      }
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          error: `项目「${proj.key}」内存在重复的执行项 ID（${params.itemKey}），已停止交办以避免误派`,
+        };
+      }
+      const matched = matches[0]!;
+      if (matched.goalId !== requestedGoalId) {
+        return {
+          ok: false,
+          error: `条目所属目标不匹配（期望 ${requestedGoalId}，实际 ${matched.goalId}），请刷新后重试`,
+        };
+      }
+      const it = matched.item;
+      if (it.status === "done" || it.status === "dropped") {
+        return { ok: false, error: "已结案或已放弃的条目不允许再次交办" };
+      }
+      if (it.autonomy === "blocked") {
+        return { ok: false, error: "该条目已标记为 blocked，禁止自动或快捷交办" };
+      }
+      return {
+        ok: true,
+        item: {
+          itemKey: params.itemKey,
+          projectKey: proj.key,
+          goalId: matched.goalId,
+          title: it.title,
+          rationale: it.rationale,
+          url: it.url,
+          status: it.status,
+          autonomy: it.autonomy,
+        },
+      };
     }
 
     if (params.itemKey.startsWith("gh:")) {
@@ -619,6 +718,7 @@ export class ProjectOverviewService {
 
     const authItem = await this.resolveAuthoritativeItemForDispatch({
       projectKey: proj.key,
+      goalId: input.goalId,
       itemKey: input.itemKey,
       overviewPath: check.overviewPath,
       projectConfig: proj,
@@ -699,8 +799,7 @@ export class ProjectOverviewService {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const definite =
-        /未找到归属 Bot|匹配不唯一|离线|不可达|未完整扫描|未找到主 Bot|已中止交办/.test(message);
+      const definite = isBotHandoffPreSendError(err);
       await this.ledger.updateDispatch(begin.record.dispatchId, {
         state: definite ? "failed" : "delivery-unknown",
         error: message,
@@ -784,6 +883,7 @@ export class ProjectOverviewService {
   ): Promise<{ ok: boolean; error?: string }> {
     const check = this.assertPrimaryWrite();
     if (!check.ok) return { ok: false, error: check.error };
+    const resetAt = new Date().toISOString();
     const res = await this.writer.updateWithTransform({
       rawPath: check.overviewPath,
       allowCreate: false,
@@ -791,12 +891,45 @@ export class ProjectOverviewService {
       transform: (current) => {
         const r = resetProjectBrakeInOverviewMarkdown(current, {
           projectKey,
-          resetAt: new Date().toISOString(),
+          resetAt,
         });
-        return r.ok ? { ok: true, nextContent: r.content } : r;
+        if (!r.ok) return r;
+        const verifiedDoc = parseOverviewMarkdown(r.content);
+        const verifiedProj = verifiedDoc.projects.find((p) => p.key === projectKey);
+        const allItems = verifiedProj?.goals.flatMap((g) => g.items) ?? [];
+        const verifiedBrake = computeProjectAutonomyBrake(allItems, verifiedProj?.brakeResetAt);
+        if (!verifiedProj || verifiedProj.brakeResetAt !== resetAt || verifiedBrake.tripped) {
+          return { ok: false, error: "恢复自主状态后校验未生效，请检查项目头部格式与代码块闭合" };
+        }
+        return { ok: true, nextContent: r.content };
       },
     });
     if (res.status !== "saved") return { ok: false, error: res.error };
+
+    // Post-write verification on disk: confirm no concurrent external writer clobbered the brake reset.
+    const onDisk = await this.writer.readFileChecked(check.overviewPath);
+    if (!onDisk.ok) {
+      return { ok: false, error: onDisk.error };
+    }
+    const diskDoc = parseOverviewMarkdown(onDisk.content);
+    const diskDupKeys = findOverviewDuplicateProjectKeys(onDisk.content);
+    const diskProjMatches = diskDoc.projects.filter((p) => p.key === projectKey);
+    const diskProj = diskProjMatches[0];
+    const diskItems = diskProj?.goals.flatMap((g) => g.items) ?? [];
+    const diskBrake = computeProjectAutonomyBrake(diskItems, diskProj?.brakeResetAt);
+    if (
+      diskProjMatches.length !== 1 ||
+      diskDupKeys.includes(projectKey) ||
+      !diskProj ||
+      diskProj.brakeResetAt !== resetAt ||
+      diskBrake.tripped
+    ) {
+      return {
+        ok: false,
+        error: "重置自主状态后被外部写入覆盖或文件结构变化，请刷新后重试",
+      };
+    }
+
     void this.getSnapshot(paseo).catch(() => {});
     return { ok: true };
   }
@@ -870,6 +1003,7 @@ export class ProjectOverviewService {
       config: this.getConfig(),
       getLatestConfig: this.getConfig,
       captureId,
+      ledger: this.ledger,
       writer: this.writer,
     });
     if (res.ok) {

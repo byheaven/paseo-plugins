@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { OVERVIEW_BACKLOG_LABEL_KEY } from "../shared/project-overview";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
+import { BotHandoffPreSendError } from "./bot-handoff";
 import { ProjectOverviewService } from "./project-overview-service";
 
 function makeMockPaseo(agents: Array<Record<string, unknown>>) {
@@ -168,6 +169,256 @@ test("B3, B4 & B8: archived live session never marks item done; explicit settlem
     const snapBroken = await service.getSnapshot(brokenPaseo);
     assert.equal(snapBroken.serverId, "");
     assert.equal(emitted, 0);
+
+    service.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & duplicate-ID rejection, typed pre-send errors, and explicit-only capture recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-overview-precond-"));
+  const paseoHome = join(dir, "paseo-home");
+  const overviewPath = join(dir, "projects-overview.md");
+  const capturePath = join(dir, "quick-captures.md");
+  try {
+    const seed = [
+      "## Alpha <!-- project:alpha -->",
+      "- **自主状态**: active <!-- autonomy:status -->",
+      "",
+      "### [g-1] Goal One",
+      "- **状态**: on-track <!-- goal-status -->",
+      '- [dup-1] [open] First goal task <!-- meta:{"origin":"human","autonomy":"manual","kind":"task"} -->',
+      '- [u-1] [open] Unique goal one task <!-- meta:{"origin":"human","autonomy":"manual","kind":"task"} -->',
+      "",
+      "### [g-2] Goal Two",
+      "- **状态**: on-track <!-- goal-status -->",
+      '- [dup-1] [open] Second goal task <!-- meta:{"origin":"human","autonomy":"manual","kind":"task"} -->',
+      '- [u-2] [open] Unique goal two task <!-- meta:{"origin":"human","autonomy":"manual","kind":"task"} -->',
+      "",
+    ].join("\n");
+    await writeFile(overviewPath, seed, "utf8");
+    await writeFile(
+      capturePath,
+      '# Quick Captures\n\n- [cap-pend-1] [pending] 2026-12-20T00:00:00Z <!-- capture:{"req":"r1"} -->\n  > Pending capture waiting for confirmed primary\n',
+      "utf8",
+    );
+
+    const cfg: AskInboxConfig = {
+      ...DEFAULT_ASK_INBOX_CONFIG,
+      projectOverview: {
+        ...DEFAULT_ASK_INBOX_CONFIG.projectOverview,
+        enabled: true,
+        writeMode: "primary",
+        overviewPath,
+        capturePath,
+        captureMatchPrimaryBot: true,
+        projects: [
+          {
+            key: "alpha",
+            label: "Alpha",
+            order: 1,
+            teamRepo: false,
+            botMatch: "AlphaBot",
+            matchPrimaryBot: false,
+            githubSources: [],
+          },
+        ],
+      },
+    };
+
+    const deliveredPrompts: string[] = [];
+    let nextError: Error | null = null;
+    const service = new ProjectOverviewService({
+      getConfig: () => cfg,
+      paseoHome,
+      deliverToBot: async (p) => {
+        if (nextError) {
+          const e = nextError;
+          nextError = null;
+          throw e;
+        }
+        deliveredPrompts.push(p.prompt);
+        return { botServerId: "srv-primary", botAgentId: "bot-alpha", botName: "AlphaBot" };
+      },
+    });
+    const paseo = makeMockPaseo([]);
+
+    // 1. Passive getSnapshot() MUST NOT auto-dispatch pending captures
+    const passiveSnap = await service.getSnapshot(paseo);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(deliveredPrompts.length, 0);
+
+    // Explicit recover: true DOES recover pending captures
+    await service.getSnapshot(paseo, { recover: true });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(deliveredPrompts.length, 1);
+    assert.ok(deliveredPrompts[0]?.includes("cap-pend-1"));
+
+    // 2. Mandatory expectedRevision on update, delete, reorder
+    const noRevUpdate = await service.mutateGoal(
+      { action: "update", projectKey: "alpha", goalId: "g-1", title: "Unchecked" },
+      paseo,
+    );
+    assert.equal(noRevUpdate.ok, false);
+
+    const noRevDelete = await service.mutateGoal(
+      { action: "delete", projectKey: "alpha", goalId: "g-1" },
+      paseo,
+    );
+    assert.equal(noRevDelete.ok, false);
+
+    const noRevReorder = await service.mutateGoal(
+      { action: "reorder", projectKey: "alpha", orderedGoalIds: ["g-2", "g-1"] },
+      paseo,
+    );
+    assert.equal(noRevReorder.ok, false);
+
+    // With valid humanRevision, update succeeds
+    const okUpdate = await service.mutateGoal(
+      {
+        action: "update",
+        projectKey: "alpha",
+        goalId: "g-1",
+        title: "Goal One Checked",
+        expectedRevision: passiveSnap.humanRevision,
+      },
+      paseo,
+    );
+    assert.equal(okUpdate.ok, true);
+
+    // 3. Duplicate item ID across goals is rejected (fail-closed)
+    const dupDispatch = await service.dispatchExecutionItem(
+      { projectKey: "alpha", goalId: "g-2", itemKey: "md:alpha:dup-1", title: "Second goal task" },
+      paseo,
+    );
+    assert.equal(dupDispatch.ok, false);
+
+    // Mismatched goalId for a unique item is also rejected
+    const wrongGoalDispatch = await service.dispatchExecutionItem(
+      { projectKey: "alpha", goalId: "g-1", itemKey: "md:alpha:u-2", title: "Unique goal two task" },
+      paseo,
+    );
+    assert.equal(wrongGoalDispatch.ok, false);
+
+    // 4. Typed BotHandoffPreSendError classifies as failed (deliveryUnknown: false), while generic Error -> deliveryUnknown: true
+    nextError = new BotHandoffPreSendError("ambiguous_target", "主 Bot 存在多个匹配项，已停止投递");
+    const preSendFail = await service.dispatchExecutionItem(
+      { projectKey: "alpha", goalId: "g-1", itemKey: "md:alpha:u-1", title: "Unique goal one task" },
+      paseo,
+    );
+    assert.equal(preSendFail.ok, false);
+    assert.equal(preSendFail.deliveryUnknown, false);
+
+    nextError = new Error("transport timeout");
+    const unknownFail = await service.dispatchExecutionItem(
+      { projectKey: "alpha", goalId: "g-2", itemKey: "md:alpha:u-2", title: "Unique goal two task" },
+      paseo,
+    );
+    assert.equal(unknownFail.ok, false);
+    assert.equal(unknownFail.deliveryUnknown, true);
+
+    // 5. Goal delete MUST bind strictly to full file revision (rejecting humanRevision when an execution item was added concurrently)
+    const snapBeforeItem = await service.getSnapshot(paseo);
+    const curRaw = await (await import("node:fs/promises")).readFile(overviewPath, "utf8");
+    await writeFile(
+      overviewPath,
+      curRaw.replace(
+        "### [g-1] Goal One Checked\n",
+        '### [g-1] Goal One Checked\n- [u-new] [open] Newly added concurrent task <!-- meta:{"origin":"agent","autonomy":"manual","kind":"task"} -->\n',
+      ),
+      "utf8",
+    );
+    const delWithHumanRev = await service.mutateGoal(
+      {
+        action: "delete",
+        projectKey: "alpha",
+        goalId: "g-1",
+        expectedRevision: snapBeforeItem.humanRevision,
+      },
+      paseo,
+    );
+    assert.equal(delWithHumanRev.ok, false);
+
+    // 6. Markdown dispatch with missing/empty goalId MUST fail closed
+    const missingGoalDispatch = await service.dispatchExecutionItem(
+      { projectKey: "alpha", itemKey: "md:alpha:u-1", title: "Unique goal one task" },
+      paseo,
+    );
+    assert.equal(missingGoalDispatch.ok, false);
+
+    // 7. Duplicate project sections reject dispatch AND surface overviewError
+    const dupProjRaw = [
+      "## Alpha First <!-- project:alpha -->",
+      "### [g-1] Goal One",
+      '- [u-1] [open] First project task <!-- meta:{"origin":"human","autonomy":"manual","kind":"task"} -->',
+      "",
+      "## Alpha Second <!-- project:alpha -->",
+      "### [g-1] Goal One",
+      '- [u-1] [open] Second project task <!-- meta:{"origin":"human","autonomy":"manual","kind":"task"} -->',
+      "",
+    ].join("\n");
+    await writeFile(overviewPath, dupProjRaw, "utf8");
+    const dupProjSnap = await service.getSnapshot(paseo);
+    assert.ok(dupProjSnap.overviewError?.includes("重复的项目区块"));
+    const dupProjDispatch = await service.dispatchExecutionItem(
+      { projectKey: "alpha", goalId: "g-1", itemKey: "md:alpha:u-1", title: "Second project task" },
+      paseo,
+    );
+    assert.equal(dupProjDispatch.ok, false);
+
+    // 7b. BOM-prefixed duplicate project also fails closed in both snapshot and dispatch
+    await writeFile(overviewPath, `\uFEFF${dupProjRaw}`, "utf8");
+    const bomDupSnap = await service.getSnapshot(paseo);
+    assert.ok(bomDupSnap.overviewError?.includes("重复的项目区块"));
+    const bomDupDispatch = await service.dispatchExecutionItem(
+      { projectKey: "alpha", goalId: "g-1", itemKey: "md:alpha:u-1", title: "Second project task" },
+      paseo,
+    );
+    assert.equal(bomDupDispatch.ok, false);
+
+    // 8. Full-queue pendingCaptureCount still reports pending entries buried behind >15 triaged entries
+    const manyCaptures = [
+      "# Quick Captures",
+      "",
+      '- [cap-old-pend] [pending] 2026-12-20T00:00:00Z <!-- capture:{"req":"old-p"} -->',
+      "  > Older pending capture",
+      ...Array.from({ length: 16 }, (_, idx) => [
+        `- [cap-tri-${idx}] [triaged] 2026-12-20T01:${String(idx).padStart(2, "0")}:00Z <!-- capture:{"req":"t-${idx}"} -->`,
+        `  > Triaged ${idx}`,
+      ]).flat(),
+      "",
+    ].join("\n");
+    await writeFile(capturePath, manyCaptures, "utf8");
+    const snapMany = await service.getSnapshot(paseo);
+    assert.equal(snapMany.recentCaptures.some((c) => c.status === "pending"), false);
+    assert.equal(snapMany.pendingCaptureCount, 1);
+
+    // 9. Out-of-order slower snapshot cannot overwrite a newer post-recovery snapshot carrying cooldown retryAtMs
+    let agentsCall = 0;
+    const emittedSnaps: Array<number | undefined> = [];
+    const unsub = service.subscribe((s) => emittedSnaps.push(s.nextPendingCaptureRetryAtMs));
+    const racingPaseo = {
+      hosts: {
+        list: async () => ({ self: { serverId: "srv-primary", label: "Primary" }, hosts: [] }),
+        client: async () => null,
+      },
+      agents: {
+        list: async () => {
+          agentsCall += 1;
+          if (agentsCall === 1) {
+            await new Promise((r) => setTimeout(r, 120));
+          }
+          return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+        },
+      },
+    } as never;
+    nextError = new BotHandoffPreSendError("host_unreachable", "offline during recovery");
+    await service.getSnapshot(racingPaseo, { recover: true });
+    await new Promise((r) => setTimeout(r, 60));
+    unsub();
+    // Last emitted retry timestamp MUST be > 0 (post-recovery cooldown), never reverted to 0 by slow first read!
+    assert.ok((emittedSnaps[emittedSnaps.length - 1] ?? 0) > 0);
 
     service.dispose();
   } finally {

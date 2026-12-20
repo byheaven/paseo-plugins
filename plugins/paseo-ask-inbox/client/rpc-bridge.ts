@@ -53,8 +53,14 @@ import {
   registerHostDraftTransport,
 } from "./draft-store";
 import {
+  beginOverviewConnection,
+  computeCrossHostOverviewState,
+  endOverviewConnection,
   markHostOverviewOffline,
+  markHostOverviewUnsettled,
+  markHostOverviewUnsupported,
   receiveHostOverviewSnapshot,
+  registerOverviewHost,
 } from "./overview-store";
 import { webDraftStorageAdapter, webInboxCacheStorageAdapter } from "./web";
 
@@ -100,13 +106,14 @@ export interface ClientScheduleMeta {
 interface HostRpcBundle {
   registration: number;
   inboxEpoch: number;
+  overviewEpoch: number;
   readFile: ReadFileInvoker;
   listSchedules: ListSchedulesInvoker;
   actOnCard: CardActionInvoker;
   handoffErroredAgent: HandoffErrorInvoker;
   settleReport: SettleReportInvoker;
   fetchInboxSnapshot: (refresh?: boolean) => Promise<HostInboxSnapshot>;
-  fetchOverviewSnapshot: (refresh?: boolean) => Promise<HostProjectOverviewSnapshot>;
+  fetchOverviewSnapshot: (refresh?: boolean, recover?: boolean) => Promise<HostProjectOverviewSnapshot>;
   mutateOverviewGoal: (input: OverviewGoalInput) => Promise<OverviewGoalOutput>;
   dispatchOverviewItem: (input: OverviewDispatchInput) => Promise<OverviewDispatchOutput>;
   settleOverviewItem: (input: OverviewSettleInput) => Promise<OverviewSettleOutput>;
@@ -409,6 +416,8 @@ export function connectInboxHostRpc(
   let disposed = false;
   let receivedInitialPush = false;
   let inboxStreamUnsupported = false;
+  let overviewStreamState: "idle" | "live" | "disconnected" | "unsupported" = "idle";
+  let lastUnregisteredOverviewServerId: string | null = null;
   let restoredOnce = false;
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
@@ -426,13 +435,15 @@ export function connectInboxHostRpc(
   const bundle: HostRpcBundle = {
     registration: state.nextRegistration,
     inboxEpoch: 0,
+    overviewEpoch: 0,
     readFile: (input) => client.rpc(readLinkedFileRpc, input),
     listSchedules: () => client.rpc(listSchedulesMetaRpc, {}),
     actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
     handoffErroredAgent: (input) => client.rpc(handoffErroredAgentRpc, input),
     settleReport: (input) => client.rpc(settleReportRpc, input),
     fetchInboxSnapshot: (refresh = false) => client.rpc(inboxSnapshotRpc, { refresh }),
-    fetchOverviewSnapshot: (refresh = false) => client.rpc(overviewSnapshotRpc, { refresh }),
+    fetchOverviewSnapshot: (refresh = false, recover = false) =>
+      client.rpc(overviewSnapshotRpc, { refresh, ...(recover ? { recover: true } : {}) }),
     mutateOverviewGoal: (input) => client.rpc(overviewMutateGoalRpc, input),
     dispatchOverviewItem: (input) => client.rpc(overviewDispatchItemRpc, input),
     settleOverviewItem: (input) => client.rpc(overviewSettleItemRpc, input),
@@ -494,6 +505,8 @@ export function connectInboxHostRpc(
     apply: (agentId, ops) => client.rpc(applyAnnotationOpsRpc, { agentId, ...ops }),
   };
 
+  beginOverviewConnection(bundle.registration);
+
   const registerHost = (resolvedId: string): boolean => {
     if (disposed || !resolvedId) return false;
     const current = state.hosts.get(resolvedId);
@@ -509,6 +522,13 @@ export function connectInboxHostRpc(
     releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
     if (inboxStreamUnsupported) markHostSubscriptionUnsupported(resolvedId);
     else markHostSubscriptionActive(resolvedId, false);
+    registerOverviewHost(resolvedId, bundle.registration);
+    if (overviewStreamState === "unsupported") {
+      markHostOverviewUnsupported(resolvedId, bundle.registration);
+    } else if (overviewStreamState === "disconnected") {
+      markHostOverviewUnsettled(resolvedId, bundle.registration);
+    }
+    endOverviewConnection(bundle.registration);
     notifyHostWaiters(resolvedId, bundle);
     return true;
   };
@@ -562,14 +582,30 @@ export function connectInboxHostRpc(
       const resolvedId = snapshot.serverId?.trim();
       if (!resolvedId || resolvedId === "local") return;
       if (hostId && hostId !== resolvedId) return;
+      if (!hostId) lastUnregisteredOverviewServerId = resolvedId;
+      overviewStreamState = "live";
       receiveHostOverviewSnapshot(snapshot, bundle.registration);
     },
     onDisconnected: () => {
-      if (hostId && state.hosts.get(hostId) === bundle) {
-        markHostOverviewOffline(hostId, bundle.registration);
+      bundle.overviewEpoch += 1;
+      overviewStreamState = "disconnected";
+      const targetId =
+        hostId && state.hosts.get(hostId) === bundle
+          ? hostId
+          : !hostId
+            ? lastUnregisteredOverviewServerId
+            : null;
+      if (targetId) {
+        // Overview stream drop while host stays connected pauses recovery until role is re-confirmed.
+        markHostOverviewUnsettled(targetId, bundle.registration);
       }
     },
-    onUnsupported: () => {},
+    onUnsupported: () => {
+      overviewStreamState = "unsupported";
+      if (hostId && state.hosts.get(hostId) === bundle) {
+        markHostOverviewUnsupported(hostId, bundle.registration);
+      }
+    },
     isDisposed: () => disposed,
   });
 
@@ -627,11 +663,14 @@ export function connectInboxHostRpc(
     releaseDraftTransport = null;
     releaseWebDraftLifecycle();
     releaseWebInboxCacheLifecycle();
+    endOverviewConnection(bundle.registration);
     state.connect.delete(connect);
     if (hostId && state.hosts.get(hostId) === bundle) {
       state.hosts.delete(hostId);
       markHostSubscriptionActive(hostId, false);
       markHostOverviewOffline(hostId, bundle.registration);
+    } else if (!hostId && lastUnregisteredOverviewServerId && !state.hosts.has(lastUnregisteredOverviewServerId)) {
+      markHostOverviewOffline(lastUnregisteredOverviewServerId, bundle.registration);
     }
   };
 }
@@ -959,14 +998,17 @@ export async function refreshOverviewOnConnectedHosts(force = true): Promise<voi
   await Promise.all(
     entries.map(async ([serverId, bundle]) => {
       const reg = bundle.registration;
+      const epoch = bundle.overviewEpoch;
       try {
         const snap = await withBoundedTimeout(
-          bundle.fetchOverviewSnapshot(force),
+          bundle.fetchOverviewSnapshot(force, false),
           8_000,
           "HOST_OVERVIEW_TIMEOUT",
         );
-        // H11: Drop stale refresh responses if host disconnected or re-registered while in flight.
-        if (getSharedState().hosts.get(serverId) !== bundle) return;
+        // Drop stale refresh responses if host disconnected, re-registered, or overview stream dropped while in flight.
+        if (getSharedState().hosts.get(serverId) !== bundle || bundle.overviewEpoch !== epoch) {
+          return;
+        }
         if (snap && snap.serverId === serverId && serverId !== "local") {
           receiveHostOverviewSnapshot(snap, reg);
         }
@@ -975,6 +1017,34 @@ export async function refreshOverviewOnConnectedHosts(force = true): Promise<voi
       }
     }),
   );
+}
+
+/** Triggers pending capture recovery ONLY after all connected hosts report roles and a unique online primary is confirmed. */
+export async function recoverOverviewCapturesOnPrimary(serverId: string): Promise<boolean> {
+  const state = computeCrossHostOverviewState();
+  if (!state.recoveryReady || state.multiPrimaryConflict || state.primaryHostId !== serverId) {
+    return false;
+  }
+  const bundle = getSharedState().hosts.get(serverId);
+  if (!bundle) return false;
+  const reg = bundle.registration;
+  const epoch = bundle.overviewEpoch;
+  try {
+    const snap = await withBoundedTimeout(
+      bundle.fetchOverviewSnapshot(false, true),
+      8_000,
+      "HOST_OVERVIEW_TIMEOUT",
+    );
+    if (getSharedState().hosts.get(serverId) !== bundle || bundle.overviewEpoch !== epoch) {
+      return false;
+    }
+    if (snap && snap.serverId === serverId && serverId !== "local") {
+      receiveHostOverviewSnapshot(snap, reg);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function mutateOverviewGoalOnHost(
