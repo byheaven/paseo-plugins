@@ -8,7 +8,9 @@ import type { HostProjectOverviewSnapshot } from "../shared/project-overview";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { ProjectOverviewService } from "../server/project-overview-service";
 import {
+  computeCrossHostOverviewState,
   receiveHostOverviewSnapshot,
+  registerOverviewHost,
   resetOverviewStoreForTests,
 } from "./overview-store";
 
@@ -246,8 +248,16 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
     } as never);
     await new Promise((r) => setTimeout(r, 20));
 
-    // Two online primaries -> multiPrimaryConflict=true -> recovery MUST be blocked
+    // Unsettled second connected host (Host B registered, hasn't reported yet) -> recoveryReady MUST stay false!
+    registerOverviewHost("srv-b", 1);
     receiveHostOverviewSnapshot(snapA, 1);
+    expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
+    const blockedWhileUnsettled = await recoverOverviewCapturesOnPrimary("srv-a");
+    expect(blockedWhileUnsettled).toBe(false);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(delivered.length).toBe(0);
+
+    // Two online primaries -> multiPrimaryConflict=true -> recovery MUST be blocked
     receiveHostOverviewSnapshot(snapB, 1);
     const blocked = await recoverOverviewCapturesOnPrimary("srv-a");
     expect(blocked).toBe(false);

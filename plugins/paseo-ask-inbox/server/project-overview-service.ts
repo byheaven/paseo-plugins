@@ -21,7 +21,7 @@ import type { AskInboxConfig, ProjectOverviewProjectConfig } from "../shared/set
 import { deliverPromptToOwningBot, isBotHandoffPreSendError } from "./bot-handoff";
 import {
   addQuickCapture,
-  readRecentCaptures,
+  readCaptureSummary,
   recoverPendingCaptures,
   undoQuickCapture,
 } from "./capture-store";
@@ -240,8 +240,8 @@ export class ProjectOverviewService {
     }
     const humanRevision = computeHumanGoalsRevision(parsedDoc);
 
-    const [recentCaptures, dispatchRecords, sessions] = await Promise.all([
-      readRecentCaptures({ config, writer: this.writer, limit: 15 }),
+    const [captureSummary, dispatchRecords, sessions] = await Promise.all([
+      readCaptureSummary({ config, writer: this.writer, limit: 15 }),
       this.ledger.list().catch((err) => {
         if (!overviewError) {
           overviewError = err instanceof Error ? err.message : String(err);
@@ -254,6 +254,11 @@ export class ProjectOverviewService {
         bySessionRef: new Map(),
       })),
     ]);
+    const recentCaptures = captureSummary.recentCaptures;
+
+    if (parsedDoc.duplicateProjectKeys.length > 0 && !overviewError) {
+      overviewError = `总览文件存在重复的项目区块（${Array.from(new Set(parsedDoc.duplicateProjectKeys)).join(", ")}），请去重后再执行项目交办`;
+    }
 
     const latestDispatchByKey = new Map<string, DispatchRecord>();
     for (const rec of dispatchRecords) {
@@ -263,7 +268,12 @@ export class ProjectOverviewService {
       }
     }
 
-    const parsedByKey = new Map(parsedDoc.projects.map((p) => [p.key, p]));
+    const duplicateProjectSet = new Set(parsedDoc.duplicateProjectKeys);
+    const parsedByKey = new Map<string, (typeof parsedDoc.projects)[number]>();
+    for (const p of parsedDoc.projects) {
+      if (duplicateProjectSet.has(p.key)) continue;
+      parsedByKey.set(p.key, p);
+    }
     const configByKey = new Map(ov.projects.map((p) => [p.key, p]));
     const allKeys = new Set<string>([
       ...ov.projects.map((p) => p.key),
@@ -395,6 +405,10 @@ export class ProjectOverviewService {
       fetchedAtMs: Date.now(),
       projects,
       recentCaptures,
+      pendingCaptureCount: captureSummary.pendingCaptureCount,
+      ...(captureSummary.nextPendingCaptureRetryAtMs !== undefined
+        ? { nextPendingCaptureRetryAtMs: captureSummary.nextPendingCaptureRetryAtMs }
+        : {}),
       ...(overviewError ? { overviewError } : {}),
     };
     this.emit(snapshot);
@@ -455,15 +469,25 @@ export class ProjectOverviewService {
             error: "缺少目标版本号（expectedRevision），请刷新核对后再保存",
           };
         }
-        // M2: Verify human-owned goal revision while tolerating independent Agent metric/item refreshes.
         if (expectedRev) {
           const fullRev = sha256Text(current);
-          const humanRev = computeHumanGoalsRevision(parseOverviewMarkdown(current));
-          if (expectedRev !== fullRev && expectedRev !== humanRev) {
-            return {
-              ok: false,
-              error: "目标已被其他设备修改，请先刷新核对后再保存",
-            };
+          if (input.action === "delete") {
+            // Deletion removes the entire goal block (including execution items), so it MUST bind strictly to the full file revision.
+            if (expectedRev !== fullRev) {
+              return {
+                ok: false,
+                error: "总览文件已有最新变更（可能包含新增执行项），请先刷新核对后再删除目标",
+              };
+            }
+          } else {
+            // M2: Verify human-owned goal revision while tolerating independent Agent metric/item refreshes.
+            const humanRev = computeHumanGoalsRevision(parseOverviewMarkdown(current));
+            if (expectedRev !== fullRev && expectedRev !== humanRev) {
+              return {
+                ok: false,
+                error: "目标已被其他设备修改，请先刷新核对后再保存",
+              };
+            }
           }
         }
         if (input.action === "add") {
@@ -538,11 +562,24 @@ export class ProjectOverviewService {
     | { ok: false; error: string }
   > {
     if (params.itemKey.startsWith("md:")) {
+      const requestedGoalId = params.goalId?.trim();
+      if (!requestedGoalId) {
+        return { ok: false, error: "Markdown 条目交办缺少所属目标 ID（goalId）" };
+      }
       const checked = await this.writer.readFileChecked(params.overviewPath);
       if (!checked.ok) return { ok: false, error: checked.error };
       const doc = parseOverviewMarkdown(checked.content);
-      const proj = doc.projects.find((p) => p.key === params.projectKey);
-      if (!proj) return { ok: false, error: `未找到目标项目（${params.projectKey}）` };
+      const projMatches = doc.projects.filter((p) => p.key === params.projectKey);
+      if (projMatches.length === 0) {
+        return { ok: false, error: `未找到目标项目（${params.projectKey}）` };
+      }
+      if (projMatches.length > 1 || doc.duplicateProjectKeys.includes(params.projectKey)) {
+        return {
+          ok: false,
+          error: `总览文件中存在重复的项目区块（${params.projectKey}），已停止交办以避免误派`,
+        };
+      }
+      const proj = projMatches[0]!;
       const matches: Array<{
         goalId: string;
         item: (typeof proj.goals)[number]["items"][number];
@@ -564,10 +601,10 @@ export class ProjectOverviewService {
         };
       }
       const matched = matches[0]!;
-      if (params.goalId && matched.goalId !== params.goalId) {
+      if (matched.goalId !== requestedGoalId) {
         return {
           ok: false,
-          error: `条目所属目标不匹配（期望 ${params.goalId}，实际 ${matched.goalId}），请刷新后重试`,
+          error: `条目所属目标不匹配（期望 ${requestedGoalId}，实际 ${matched.goalId}），请刷新后重试`,
         };
       }
       const it = matched.item;
@@ -819,6 +856,7 @@ export class ProjectOverviewService {
   ): Promise<{ ok: boolean; error?: string }> {
     const check = this.assertPrimaryWrite();
     if (!check.ok) return { ok: false, error: check.error };
+    const resetAt = new Date().toISOString();
     const res = await this.writer.updateWithTransform({
       rawPath: check.overviewPath,
       allowCreate: false,
@@ -826,9 +864,17 @@ export class ProjectOverviewService {
       transform: (current) => {
         const r = resetProjectBrakeInOverviewMarkdown(current, {
           projectKey,
-          resetAt: new Date().toISOString(),
+          resetAt,
         });
-        return r.ok ? { ok: true, nextContent: r.content } : r;
+        if (!r.ok) return r;
+        const verifiedDoc = parseOverviewMarkdown(r.content);
+        const verifiedProj = verifiedDoc.projects.find((p) => p.key === projectKey);
+        const allItems = verifiedProj?.goals.flatMap((g) => g.items) ?? [];
+        const verifiedBrake = computeProjectAutonomyBrake(allItems, verifiedProj?.brakeResetAt);
+        if (!verifiedProj || verifiedProj.brakeResetAt !== resetAt || verifiedBrake.tripped) {
+          return { ok: false, error: "恢复自主状态后校验未生效，请检查项目头部格式与代码块闭合" };
+        }
+        return { ok: true, nextContent: r.content };
       },
     });
     if (res.status !== "saved") return { ok: false, error: res.error };

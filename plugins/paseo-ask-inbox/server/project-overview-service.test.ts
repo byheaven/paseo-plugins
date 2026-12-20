@@ -318,6 +318,72 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
     assert.equal(unknownFail.ok, false);
     assert.equal(unknownFail.deliveryUnknown, true);
 
+    // 5. Goal delete MUST bind strictly to full file revision (rejecting humanRevision when an execution item was added concurrently)
+    const snapBeforeItem = await service.getSnapshot(paseo);
+    const curRaw = await (await import("node:fs/promises")).readFile(overviewPath, "utf8");
+    await writeFile(
+      overviewPath,
+      curRaw.replace(
+        "### [g-1] Goal One Checked\n",
+        '### [g-1] Goal One Checked\n- [u-new] [open] Newly added concurrent task <!-- meta:{"origin":"agent","autonomy":"manual","kind":"task"} -->\n',
+      ),
+      "utf8",
+    );
+    const delWithHumanRev = await service.mutateGoal(
+      {
+        action: "delete",
+        projectKey: "alpha",
+        goalId: "g-1",
+        expectedRevision: snapBeforeItem.humanRevision,
+      },
+      paseo,
+    );
+    assert.equal(delWithHumanRev.ok, false);
+
+    // 6. Markdown dispatch with missing/empty goalId MUST fail closed
+    const missingGoalDispatch = await service.dispatchExecutionItem(
+      { projectKey: "alpha", itemKey: "md:alpha:u-1", title: "Unique goal one task" },
+      paseo,
+    );
+    assert.equal(missingGoalDispatch.ok, false);
+
+    // 7. Duplicate project sections reject dispatch AND surface overviewError
+    const dupProjRaw = [
+      "## Alpha First <!-- project:alpha -->",
+      "### [g-1] Goal One",
+      '- [u-1] [open] First project task <!-- meta:{"origin":"human","autonomy":"manual","kind":"task"} -->',
+      "",
+      "## Alpha Second <!-- project:alpha -->",
+      "### [g-1] Goal One",
+      '- [u-1] [open] Second project task <!-- meta:{"origin":"human","autonomy":"manual","kind":"task"} -->',
+      "",
+    ].join("\n");
+    await writeFile(overviewPath, dupProjRaw, "utf8");
+    const dupProjSnap = await service.getSnapshot(paseo);
+    assert.ok(dupProjSnap.overviewError?.includes("重复的项目区块"));
+    const dupProjDispatch = await service.dispatchExecutionItem(
+      { projectKey: "alpha", goalId: "g-1", itemKey: "md:alpha:u-1", title: "Second project task" },
+      paseo,
+    );
+    assert.equal(dupProjDispatch.ok, false);
+
+    // 8. Full-queue pendingCaptureCount still reports pending entries buried behind >15 triaged entries
+    const manyCaptures = [
+      "# Quick Captures",
+      "",
+      '- [cap-old-pend] [pending] 2026-12-20T00:00:00Z <!-- capture:{"req":"old-p"} -->',
+      "  > Older pending capture",
+      ...Array.from({ length: 16 }, (_, idx) => [
+        `- [cap-tri-${idx}] [triaged] 2026-12-20T01:${String(idx).padStart(2, "0")}:00Z <!-- capture:{"req":"t-${idx}"} -->`,
+        `  > Triaged ${idx}`,
+      ]).flat(),
+      "",
+    ].join("\n");
+    await writeFile(capturePath, manyCaptures, "utf8");
+    const snapMany = await service.getSnapshot(paseo);
+    assert.equal(snapMany.recentCaptures.some((c) => c.status === "pending"), false);
+    assert.equal(snapMany.pendingCaptureCount, 1);
+
     service.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });

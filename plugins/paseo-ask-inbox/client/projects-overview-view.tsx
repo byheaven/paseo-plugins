@@ -76,46 +76,69 @@ export function ProjectsOverviewView({
     readonly title: string;
     readonly note: string;
     readonly expectedRevision: string;
+    readonly expectedFullRevision: string;
   } | null>(null);
   const [captureText, setCaptureText] = useState("");
   const [captureSubmitting, setCaptureSubmitting] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [localReceipt, setLocalReceipt] = useState<QuickCaptureItem | null>(null);
   const pendingCaptureReqIdRef = useRef<string | null>(null);
-  const lastRecoveredKeyRef = useRef<string>("");
+  const lastRecoveredAttemptRef = useRef<{ key: string; atMs: number } | null>(null);
 
   const readHostId = overview.primaryHostId ?? overview.activeHostId;
   const writeHostId = overview.primaryHostId;
 
-  const pendingCaptureSignature = useMemo(
-    () =>
-      overview.recentCaptures
-        .filter((c) => c.status === "pending")
-        .map((c) => c.id)
-        .sort()
-        .join(","),
-    [overview.recentCaptures],
-  );
-
-  // Trigger capture recovery only after cross-host store confirms a unique online primary host.
+  // Trigger capture recovery only after all connected hosts report roles and a unique online primary is confirmed.
   useEffect(() => {
     if (
-      !overview.canWrite ||
+      !overview.recoveryReady ||
       overview.multiPrimaryConflict ||
       !overview.primaryHostId ||
-      !pendingCaptureSignature
+      overview.pendingCaptureCount <= 0
     ) {
+      if (overview.pendingCaptureCount <= 0) {
+        lastRecoveredAttemptRef.current = null;
+      }
       return;
     }
-    const key = `${overview.primaryHostId}:${pendingCaptureSignature}`;
-    if (lastRecoveredKeyRef.current === key) return;
-    lastRecoveredKeyRef.current = key;
-    void recoverOverviewCapturesOnPrimary(overview.primaryHostId);
+
+    const hostId = overview.primaryHostId;
+    const retryAtMs = overview.nextPendingCaptureRetryAtMs ?? 0;
+    const nowMs = Date.now();
+    const delayMs = retryAtMs > nowMs ? retryAtMs - nowMs : 0;
+    const attemptKey = `${hostId}:${overview.pendingCaptureCount}:${retryAtMs}`;
+
+    let cancelled = false;
+    const runRecovery = () => {
+      if (cancelled) return;
+      const prev = lastRecoveredAttemptRef.current;
+      if (prev && prev.key === attemptKey && Date.now() - prev.atMs < 5_000) return;
+      lastRecoveredAttemptRef.current = { key: attemptKey, atMs: Date.now() };
+      void recoverOverviewCapturesOnPrimary(hostId).then((ok) => {
+        if (!ok && lastRecoveredAttemptRef.current?.key === attemptKey) {
+          lastRecoveredAttemptRef.current = null;
+        }
+      });
+    };
+
+    if (delayMs === 0) {
+      runRecovery();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = setTimeout(runRecovery, Math.min(delayMs, 300_000));
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [
-    overview.canWrite,
+    overview.recoveryReady,
     overview.multiPrimaryConflict,
     overview.primaryHostId,
-    pendingCaptureSignature,
+    overview.pendingCaptureCount,
+    overview.nextPendingCaptureRetryAtMs,
   ]);
 
   const exceptionCount = useMemo(() => {
@@ -249,11 +272,11 @@ export function ProjectsOverviewView({
     }
   };
 
-  const handleDeleteGoal = async (projectKey: string, goalId: string, frozenRevision?: string) => {
+  const handleDeleteGoal = async (projectKey: string, goalId: string, frozenFullRevision?: string) => {
     if (!writeHostId) return;
-    const expectedRevision = frozenRevision ?? overview.humanRevision;
+    const expectedRevision = frozenFullRevision ?? overview.revision;
     if (!expectedRevision) {
-      toast.show("缺少目标版本号，请刷新后重试", { variant: "error" });
+      toast.show("缺少总览文件版本号，请刷新后重试", { variant: "error" });
       return;
     }
     setBusyKey(`del-goal:${goalId}`);
@@ -679,7 +702,7 @@ export function ProjectsOverviewView({
                     accessibilityRole="button"
                     disabled={busyKey !== null}
                     onPress={() =>
-                      void handleDeleteGoal(project.key, goal.id, editingGoal.expectedRevision)
+                      void handleDeleteGoal(project.key, goal.id, editingGoal.expectedFullRevision)
                     }
                   >
                     <Text style={{ color: colors.statusDanger, fontSize: type.caption }}>删除目标</Text>
@@ -727,6 +750,7 @@ export function ProjectsOverviewView({
                         title: goal.title,
                         note: goal.note ?? "",
                         expectedRevision: overview.humanRevision,
+                        expectedFullRevision: overview.revision,
                       })
                     }
                   >

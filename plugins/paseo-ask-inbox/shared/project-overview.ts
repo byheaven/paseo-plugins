@@ -141,6 +141,8 @@ export const hostProjectOverviewSnapshotSchema = z.object({
   fetchedAtMs: z.number().int().nonnegative(),
   projects: z.array(overviewProjectSchema),
   recentCaptures: z.array(quickCaptureItemSchema),
+  pendingCaptureCount: z.number().int().nonnegative().optional(),
+  nextPendingCaptureRetryAtMs: z.number().int().nonnegative().optional(),
   overviewError: z.string().optional(),
 });
 export type HostProjectOverviewSnapshot = z.output<typeof hostProjectOverviewSnapshotSchema>;
@@ -226,6 +228,21 @@ function isFenceClose(line: string, open: FenceState): boolean {
       ? new RegExp(`^[ ]{0,3}\`{${open.length},}[ \\t]*$`)
       : new RegExp(`^[ ]{0,3}~{${open.length},}[ \\t]*$`);
   return pattern.test(line);
+}
+
+function hasUnclosedCodeFence(text: string): boolean {
+  const lines = scanLines(text);
+  let fence: FenceState | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const clean = stripLineZeroBom(lines[i]!.text, i);
+    if (fence) {
+      if (isFenceClose(clean, fence)) fence = null;
+      continue;
+    }
+    const opened = matchFenceOpen(clean);
+    if (opened) fence = opened;
+  }
+  return fence !== null;
 }
 
 function matchAtxHeading(line: string): { level: number; text: string } | null {
@@ -325,15 +342,21 @@ interface ScannedHeading {
   readonly kind: "atx" | "setext";
 }
 
-/** Shared CommonMark heading scanner (ATX, Setext, fences, and leading BOM) for both Vision and Overview. */
-function scanMarkdownHeadings(lines: readonly LineSpan[], minLineIndex: number): ScannedHeading[] {
+/** Shared CommonMark heading scanner (ATX, Setext, fences, optional line-0 BOM) for both Vision and Overview. */
+function scanMarkdownHeadings(
+  lines: readonly LineSpan[],
+  minLineIndex: number,
+  options: { readonly stripLeadingBom?: boolean } = {},
+): ScannedHeading[] {
   const headings: ScannedHeading[] = [];
   let fence: FenceState | null = null;
   let blockMinLine = minLineIndex;
+  const clean = (text: string, idx: number) =>
+    options.stripLeadingBom ? stripLineZeroBom(text, idx) : text;
 
   for (let i = minLineIndex; i < lines.length; i += 1) {
     const line = lines[i]!;
-    const cleanText = stripLineZeroBom(line.text, i);
+    const cleanText = clean(line.text, i);
     if (fence) {
       if (isFenceClose(cleanText, fence)) {
         fence = null;
@@ -368,7 +391,7 @@ function scanMarkdownHeadings(lines: readonly LineSpan[], minLineIndex: number):
       if (paraStart >= blockMinLine) {
         const paraText = lines
           .slice(paraStart, i)
-          .map((l, offset) => stripLineZeroBom(l.text, paraStart + offset).trim())
+          .map((l, offset) => clean(l.text, paraStart + offset).trim())
           .join(" ")
           .trim();
         headings.push({
@@ -378,7 +401,7 @@ function scanMarkdownHeadings(lines: readonly LineSpan[], minLineIndex: number):
           start: lines[paraStart]!.start,
           rawEnd: line.rawEnd,
           text: paraText,
-          cleanLine: stripLineZeroBom(lines[paraStart]!.text, paraStart),
+          cleanLine: clean(lines[paraStart]!.text, paraStart),
           rawLine: lines[paraStart]!.text,
           kind: "setext",
         });
@@ -397,7 +420,9 @@ export function findMarkdownSection(source: string, sectionHeading: string): Mar
 
   const lines = scanLines(source);
   const fmEnd = findFrontmatterEndLine(lines);
-  const allHeadings = scanMarkdownHeadings(lines, Math.max(0, fmEnd + 1));
+  const allHeadings = scanMarkdownHeadings(lines, Math.max(0, fmEnd + 1), {
+    stripLeadingBom: true,
+  });
   const matches = allHeadings.filter(
     (h) =>
       h.kind === "atx" &&
@@ -627,6 +652,7 @@ export interface ParsedOverviewProject {
   readonly key: string;
   readonly label: string;
   readonly startOffset: number;
+  readonly headerEndOffset: number;
   readonly endOffset: number;
   readonly visionSummary?: string;
   readonly primaryMetric?: ProjectMetric;
@@ -782,7 +808,10 @@ function parseItemMeta(rawJson: string | undefined): {
 export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
   const lines = scanLines(source);
   const fmEnd = findFrontmatterEndLine(lines);
-  const allHeadings = scanMarkdownHeadings(lines, Math.max(0, fmEnd + 1));
+  // Keep stripLeadingBom=false so overview mutations never expand baseline deletion scope to BOM-prefixed headers.
+  const allHeadings = scanMarkdownHeadings(lines, Math.max(0, fmEnd + 1), {
+    stripLeadingBom: false,
+  });
   const h2Bounds = allHeadings.filter((h) => h.level <= 2);
 
   const projects: ParsedOverviewProject[] = [];
@@ -829,6 +858,7 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
     }
 
     const headerEndLine = h3Bounds.length > 0 ? h3Bounds[0]!.lineIndex : endLineIndex;
+    const headerEndOffset = h3Bounds.length > 0 ? h3Bounds[0]!.start : endOffset;
     let headerFence: FenceState | null = null;
     for (let i = bound.endLineIndex + 1; i < headerEndLine; i += 1) {
       const text = stripLineZeroBom(lines[i]!.text, i);
@@ -936,6 +966,7 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
       key,
       label,
       startOffset: bound.start,
+      headerEndOffset,
       endOffset,
       visionSummary,
       primaryMetric,
@@ -1194,12 +1225,21 @@ export function reorderGoalsInOverviewMarkdown(
     const raw = source.slice(g.startOffset, g.endOffset);
     const body = raw.replace(/(?:\r\n|\n|\r)+$/, "");
     return {
+      id: g.id,
       startOffset: g.startOffset,
       endOffset: g.endOffset,
       body,
       sep: raw.slice(body.length),
     };
   });
+  for (const slot of slots) {
+    if (hasUnclosedCodeFence(slot.body)) {
+      return {
+        ok: false,
+        error: `目标区块（${slot.id}）包含未闭合的代码块，已停止重排以免吞掉后续内容，请先闭合代码块`,
+      };
+    }
+  }
   const bodyById = new Map(goals.map((g, idx) => [g.id, slots[idx]!.body]));
 
   const chunks: string[] = [];
@@ -1212,9 +1252,25 @@ export function reorderGoalsInOverviewMarkdown(
     cursor = slot.endOffset;
   }
   chunks.push(source.slice(cursor));
+  const nextContent = chunks.join("");
+
+  // Post-verify re-parsed structure so unclosed fences or malformed boundaries can never swallow goals.
+  const verifiedDoc = parseOverviewMarkdown(nextContent);
+  const verifiedProj = verifiedDoc.projects.find((p) => p.key === params.projectKey);
+  const verifiedIds = verifiedProj?.goals.map((g) => g.id) ?? [];
+  if (
+    verifiedDoc.projects.length !== doc.projects.length ||
+    verifiedIds.length !== params.orderedGoalIds.length ||
+    verifiedIds.some((id, idx) => id !== params.orderedGoalIds[idx])
+  ) {
+    return {
+      ok: false,
+      error: "重排后的 Markdown 结构校验未通过，已停止写入以防内容丢失",
+    };
+  }
   return {
     ok: true,
-    content: chunks.join(""),
+    content: nextContent,
   };
 }
 
@@ -1373,25 +1429,43 @@ export function resetProjectBrakeInOverviewMarkdown(
   if (!projRes.ok) return projRes;
 
   const proj = projRes.project;
-  const headerEnd = proj.goals.length > 0 ? proj.goals[0]!.startOffset : proj.endOffset;
+  const headerEnd = proj.headerEndOffset;
   const rawHeader = source.slice(proj.startOffset, headerEnd);
   const lines = scanLines(rawHeader);
   let replaced = false;
+  let fence: FenceState | null = null;
   const out: string[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    const m = line.text.match(AUTONOMY_LINE_RE);
-    if (m) {
-      const notePart = m[2]?.trim() ? ` · ${m[2].trim()}` : "";
-      out.push(`- **自主状态**: active${notePart} <!-- autonomy:status brakeResetAt:${params.resetAt} -->${line.eol}`);
-      replaced = true;
-      continue;
+    const cleanText = proj.startOffset === 0 ? stripLineZeroBom(line.text, i) : line.text;
+    if (i > 0) {
+      if (fence) {
+        if (isFenceClose(cleanText, fence)) fence = null;
+        out.push(`${line.text}${line.eol}`);
+        continue;
+      }
+      const opened = matchFenceOpen(cleanText);
+      if (opened) {
+        fence = opened;
+        out.push(`${line.text}${line.eol}`);
+        continue;
+      }
+      const m = cleanText.match(AUTONOMY_LINE_RE);
+      if (m) {
+        const notePart = m[2]?.trim() ? ` · ${m[2].trim()}` : "";
+        out.push(`- **自主状态**: active${notePart} <!-- autonomy:status brakeResetAt:${params.resetAt} -->${line.eol || eol}`);
+        replaced = true;
+        continue;
+      }
     }
     out.push(`${line.text}${line.eol}`);
   }
   if (!replaced) {
     const insertEol = lines[0]?.eol || eol;
+    if (out.length > 0 && !/(?:\r\n|\n|\r)$/.test(out[0]!)) {
+      out[0] = `${out[0]}${insertEol}`;
+    }
     out.splice(1, 0, `- **自主状态**: active <!-- autonomy:status brakeResetAt:${params.resetAt} -->${insertEol}`);
   }
 

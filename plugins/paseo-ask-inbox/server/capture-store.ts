@@ -106,8 +106,14 @@ function scanCaptureLines(source: string): CaptureLine[] {
   return out;
 }
 
-/** H8: Fence-aware capture parser tracking exact character offsets and per-block EOL. */
-export function parseCaptureMarkdown(source: string): ParsedCaptureEntry[] {
+function stripCaptureLineZeroBom(text: string, lineIndex: number): string {
+  return lineIndex === 0 ? text.replace(/^\uFEFF/, "") : text;
+}
+
+function parseCaptureMarkdownWithState(source: string): {
+  readonly entries: ParsedCaptureEntry[];
+  readonly hasUnclosedFence: boolean;
+} {
   const lines = scanCaptureLines(source);
   const entries: ParsedCaptureEntry[] = [];
   let fence: { char: "`" | "~"; len: number } | null = null;
@@ -115,23 +121,24 @@ export function parseCaptureMarkdown(source: string): ParsedCaptureEntry[] {
 
   while (i < lines.length) {
     const line = lines[i]!;
+    const cleanText = stripCaptureLineZeroBom(line.text, i);
     if (fence) {
       const closeRe =
         fence.char === "`"
           ? new RegExp(`^[ ]{0,3}\`{${fence.len},}[ \\t]*$`)
           : new RegExp(`^[ ]{0,3}~{${fence.len},}[ \\t]*$`);
-      if (closeRe.test(line.text)) fence = null;
+      if (closeRe.test(cleanText)) fence = null;
       i += 1;
       continue;
     }
-    const openM = line.text.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+    const openM = cleanText.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
     if (openM && !(openM[1]![0] === "`" && (openM[2] ?? "").includes("`"))) {
       fence = { char: openM[1]![0] as "`" | "~", len: openM[1]!.length };
       i += 1;
       continue;
     }
 
-    const m = line.text.match(CAPTURE_HEADER_RE);
+    const m = cleanText.match(CAPTURE_HEADER_RE);
     if (!m) {
       i += 1;
       continue;
@@ -168,7 +175,12 @@ export function parseCaptureMarkdown(source: string): ParsedCaptureEntry[] {
       eol: blockEol,
     });
   }
-  return entries;
+  return { entries, hasUnclosedFence: fence !== null };
+}
+
+/** H8: Fence-aware capture parser tracking exact character offsets, line-0 BOM, and per-block EOL. */
+export function parseCaptureMarkdown(source: string): ParsedCaptureEntry[] {
+  return parseCaptureMarkdownWithState(source).entries;
 }
 
 function formatCaptureBlock(
@@ -225,19 +237,58 @@ function toPublicCaptureItem(entry: ParsedCaptureEntry): QuickCaptureItem {
   };
 }
 
+export async function readCaptureSummary(params: {
+  readonly config: AskInboxConfig;
+  readonly writer: SerializedMarkdownWriter;
+  readonly limit?: number;
+  readonly nowMs?: number;
+}): Promise<{
+  readonly recentCaptures: QuickCaptureItem[];
+  readonly pendingCaptureCount: number;
+  readonly nextPendingCaptureRetryAtMs?: number;
+}> {
+  if (!params.config.projectOverview.enabled) {
+    return { recentCaptures: [], pendingCaptureCount: 0 };
+  }
+  const capturePath = params.config.projectOverview.capturePath.trim();
+  if (!capturePath) {
+    return { recentCaptures: [], pendingCaptureCount: 0 };
+  }
+  const checked = await params.writer.readFileChecked(capturePath, { allowMissing: true });
+  if (!checked.ok || !checked.exists) {
+    return { recentCaptures: [], pendingCaptureCount: 0 };
+  }
+  const parsed = parseCaptureMarkdown(checked.content);
+  const limit = params.limit ?? 20;
+  const nowMs = params.nowMs ?? Date.now();
+  let pendingCaptureCount = 0;
+  let earliestRetryAtMs: number | undefined;
+
+  for (const entry of parsed) {
+    if (entry.status !== "pending") continue;
+    pendingCaptureCount += 1;
+    const lastMs = entry.lastAttemptAt ? Date.parse(entry.lastAttemptAt) || 0 : 0;
+    const readyAtMs = lastMs > 0 ? lastMs + RETRY_COOLDOWN_MS * Math.max(1, entry.retries) : 0;
+    const effectiveMs = readyAtMs <= nowMs ? 0 : readyAtMs;
+    if (earliestRetryAtMs === undefined || effectiveMs < earliestRetryAtMs) {
+      earliestRetryAtMs = effectiveMs;
+    }
+  }
+
+  return {
+    recentCaptures: parsed.slice(-limit).reverse().map(toPublicCaptureItem),
+    pendingCaptureCount,
+    ...(earliestRetryAtMs !== undefined ? { nextPendingCaptureRetryAtMs: earliestRetryAtMs } : {}),
+  };
+}
+
 export async function readRecentCaptures(params: {
   readonly config: AskInboxConfig;
   readonly writer: SerializedMarkdownWriter;
   readonly limit?: number;
 }): Promise<QuickCaptureItem[]> {
-  if (!params.config.projectOverview.enabled) return [];
-  const capturePath = params.config.projectOverview.capturePath.trim();
-  if (!capturePath) return [];
-  const checked = await params.writer.readFileChecked(capturePath, { allowMissing: true });
-  if (!checked.ok || !checked.exists) return [];
-  const parsed = parseCaptureMarkdown(checked.content);
-  const limit = params.limit ?? 20;
-  return parsed.slice(-limit).reverse().map(toPublicCaptureItem);
+  const summary = await readCaptureSummary(params);
+  return summary.recentCaptures;
 }
 
 async function dispatchCaptureToBot(params: {
@@ -472,7 +523,14 @@ export async function addQuickCapture(params: {
     allowCreate: true,
     guardBeforeCommit: guardPrimary,
     transform: (current, exists) => {
-      const existing = parseCaptureMarkdown(current);
+      const parsedBefore = parseCaptureMarkdownWithState(current);
+      if (parsedBefore.hasUnclosedFence) {
+        return {
+          ok: false,
+          error: "速记文件包含未闭合的代码块，已停止写入以免新速记被吞掉，请先闭合代码块",
+        };
+      }
+      const existing = parsedBefore.entries;
       const dup = existing.find((e) => e.clientRequestId === reqId);
       if (dup) {
         // M1: Reject same clientRequestId reused for a different capture body.
@@ -499,9 +557,9 @@ export async function addQuickCapture(params: {
         eol,
       );
       const nextContent = `${header}${eol}${eol}${block}`;
-      const parsed = parseCaptureMarkdown(nextContent);
-      const created = parsed.find((e) => e.id === newId);
-      if (!created) {
+      const parsedAfter = parseCaptureMarkdownWithState(nextContent);
+      const created = parsedAfter.entries.find((e) => e.id === newId);
+      if (parsedAfter.hasUnclosedFence || !created) {
         return {
           ok: false,
           error: "速记文件包含未闭合的代码块，已停止写入以免新速记被吞掉，请先闭合代码块",

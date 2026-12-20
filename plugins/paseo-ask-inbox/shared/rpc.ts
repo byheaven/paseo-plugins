@@ -293,15 +293,25 @@ export const overviewMutateGoalRpc = defineRpc({
 
 export const overviewDispatchItemRpc = defineRpc({
   name: "ask-inbox.overview.item.dispatch",
-  input: z.object({
-    projectKey: z.string().min(1).max(64),
-    goalId: z.string().max(64).optional(),
-    itemKey: z.string().min(1).max(200),
-    title: z.string().trim().min(1).max(240),
-    note: z.string().max(1000).optional(),
-    url: z.string().max(512).optional(),
-    force: z.boolean().optional(),
-  }),
+  input: z
+    .object({
+      projectKey: z.string().min(1).max(64),
+      goalId: z.string().max(64).optional(),
+      itemKey: z.string().min(1).max(200),
+      title: z.string().trim().min(1).max(240),
+      note: z.string().max(1000).optional(),
+      url: z.string().max(512).optional(),
+      force: z.boolean().optional(),
+    })
+    .superRefine((data, ctx) => {
+      if (data.itemKey.startsWith("md:") && !data.goalId?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["goalId"],
+          message: "Markdown 条目交办必须提供非空 goalId",
+        });
+      }
+    }),
   output: z.object({
     ok: z.boolean(),
     dispatchId: z.string().optional(),

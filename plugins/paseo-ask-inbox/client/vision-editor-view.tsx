@@ -217,6 +217,7 @@ export function VisionEditorView({
   const [saving, setSaving] = useState(false);
   const loadSeqRef = useRef(0);
   const draftVersionRef = useRef(0);
+  const inFlightSaveProjectRef = useRef<string | null>(null);
   const selectedKeyRef = useRef(selectedKey);
   selectedKeyRef.current = selectedKey;
   const draftsByProjectRef = useRef<Record<string, ProjectVisionDraft>>({});
@@ -233,8 +234,10 @@ export function VisionEditorView({
       const baseBlobSha = existing?.baseBlobSha ?? baseLoaded?.baseBlobSha;
       const drifted =
         Boolean(existing && baseLoaded && hasVisionBaseDrift(existing, baseLoaded));
+      const saveInFlight = inFlightSaveProjectRef.current === selectedKey;
 
-      if (baseContent !== undefined && nextText === baseContent && !drifted) {
+      // Never delete the draft while a save for this project is in flight; editing back to old base is a newer edit!
+      if (baseContent !== undefined && nextText === baseContent && !drifted && !saveInFlight) {
         delete draftsByProjectRef.current[selectedKey];
         return;
       }
@@ -331,6 +334,7 @@ export function VisionEditorView({
     const submittedDraft = draft;
     const preservedDraft = draftsByProjectRef.current[targetProjectKey];
     const submittedVersion = preservedDraft?.version ?? draftVersionRef.current;
+    inFlightSaveProjectRef.current = targetProjectKey;
     setSaving(true);
     setConflictState(null);
     try {
@@ -427,6 +431,9 @@ export function VisionEditorView({
     } catch (err) {
       toast.show(err instanceof Error ? err.message : "保存失败", { variant: "error" });
     } finally {
+      if (inFlightSaveProjectRef.current === targetProjectKey) {
+        inFlightSaveProjectRef.current = null;
+      }
       setSaving(false);
     }
   };

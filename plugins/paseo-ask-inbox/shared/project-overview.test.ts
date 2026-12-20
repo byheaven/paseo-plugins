@@ -461,9 +461,9 @@ test("Markdown structural preservation: Setext boundary, in-place reorder, Commo
     assert.ok(!secC.body.includes("CSharp body."));
   }
 
-  // 4. UTF-8 BOM on first line of overview must still parse first project, and fenced metrics in header are ignored
-  const bomAndFenced = [
-    "\uFEFF## Alpha <!-- project:alpha -->",
+  // 4. Fenced metrics & autonomy lines in project header are ignored; BOM-prefixed overview header does not expand delete scope
+  const fencedHeader = [
+    "## Alpha <!-- project:alpha -->",
     "```md",
     "- **主指标**: Fake Fenced Metric · 99% · +99% <!-- metric:primary updated:2026-12-01 -->",
     "- **自主状态**: paused <!-- autonomy:status -->",
@@ -475,11 +475,57 @@ test("Markdown structural preservation: Setext boundary, in-place reorder, Commo
     "- **状态**: on-track <!-- goal-status -->",
     "",
   ].join("\n");
-  const parsedBom = parseOverviewMarkdown(bomAndFenced);
-  assert.equal(parsedBom.projects.length, 1);
-  assert.equal(parsedBom.projects[0]?.key, "alpha");
-  assert.equal(parsedBom.projects[0]?.primaryMetric?.name, "Real Metric");
-  assert.equal(parsedBom.projects[0]?.autonomyState, "active");
+  const parsedFenced = parseOverviewMarkdown(fencedHeader);
+  assert.equal(parsedFenced.projects.length, 1);
+  assert.equal(parsedFenced.projects[0]?.key, "alpha");
+  assert.equal(parsedFenced.projects[0]?.primaryMetric?.name, "Real Metric");
+  assert.equal(parsedFenced.projects[0]?.autonomyState, "active");
+
+  // Reset brake ignores fenced autonomy example and inserts/updates real header line outside fence
+  const fencedBrakeDoc = [
+    "## Alpha <!-- project:alpha -->",
+    "```md",
+    "- **自主状态**: paused <!-- autonomy:status -->",
+    "```",
+    "",
+    "### [g-1] Goal One",
+    '- [i-1] [dropped] A <!-- meta:{"origin":"agent","autonomy":"auto","kind":"proposal","outcome":"dropped","settledAt":"2026-12-20T08:00:00Z"} -->',
+    '- [i-2] [dropped] B <!-- meta:{"origin":"agent","autonomy":"auto","kind":"proposal","outcome":"dropped","settledAt":"2026-12-20T09:00:00Z"} -->',
+    "",
+  ].join("\n");
+  const resetBrake = resetProjectBrakeInOverviewMarkdown(fencedBrakeDoc, {
+    projectKey: "alpha",
+    resetAt: "2026-12-20T10:00:00Z",
+  });
+  assert.equal(resetBrake.ok, true);
+  if (resetBrake.ok) {
+    assert.ok(resetBrake.content.includes("```md\n- **自主状态**: paused <!-- autonomy:status -->\n```"));
+    const reparsed = parseOverviewMarkdown(resetBrake.content);
+    assert.equal(reparsed.projects[0]?.brakeResetAt, "2026-12-20T10:00:00Z");
+    const brakeAfter = computeProjectAutonomyBrake(
+      reparsed.projects[0]!.goals.flatMap((g) => g.items),
+      reparsed.projects[0]?.brakeResetAt,
+    );
+    assert.equal(brakeAfter.tripped, false);
+  }
+
+  // Reorder rejects goals containing an unclosed code fence so subsequent goals are never swallowed
+  const unclosedFenceReorder = [
+    "## Alpha <!-- project:alpha -->",
+    "### [g-1] Goal One",
+    "- **状态**: on-track <!-- goal-status -->",
+    "",
+    "### [g-2] Goal Two",
+    "- **状态**: on-track <!-- goal-status -->",
+    "```md",
+    "unclosed code block",
+    "",
+  ].join("\n");
+  const badReorder = reorderGoalsInOverviewMarkdown(unclosedFenceReorder, {
+    projectKey: "alpha",
+    orderedGoalIds: ["g-2", "g-1"],
+  });
+  assert.equal(badReorder.ok, false);
 
   // 5. Mixed CRLF/LF file: upserting an LF-terminated item line must preserve its newline (never join next line)
   const mixedEol =

@@ -55,7 +55,9 @@ import {
 import {
   computeCrossHostOverviewState,
   markHostOverviewOffline,
+  markHostOverviewUnsupported,
   receiveHostOverviewSnapshot,
+  registerOverviewHost,
 } from "./overview-store";
 import { webDraftStorageAdapter, webInboxCacheStorageAdapter } from "./web";
 
@@ -410,6 +412,7 @@ export function connectInboxHostRpc(
   let disposed = false;
   let receivedInitialPush = false;
   let inboxStreamUnsupported = false;
+  let overviewStreamUnsupported = false;
   let restoredOnce = false;
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
@@ -482,7 +485,12 @@ export function connectInboxHostRpc(
           client.subscribe(annotationSessionEventsSub, { agentId }, push, { onClosed }),
         onEvent,
         onDisconnected: () => {},
-        onUnsupported: () => {},
+        onUnsupported: () => {
+      overviewStreamUnsupported = true;
+      if (hostId && state.hosts.get(hostId) === bundle) {
+        markHostOverviewUnsupported(hostId, bundle.registration);
+      }
+    },
         isDisposed: () => disposed,
       });
       annotationWatches.add(watch);
@@ -511,6 +519,8 @@ export function connectInboxHostRpc(
     releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
     if (inboxStreamUnsupported) markHostSubscriptionUnsupported(resolvedId);
     else markHostSubscriptionActive(resolvedId, false);
+    registerOverviewHost(resolvedId, bundle.registration);
+    if (overviewStreamUnsupported) markHostOverviewUnsupported(resolvedId, bundle.registration);
     notifyHostWaiters(resolvedId, bundle);
     return true;
   };
@@ -571,7 +581,12 @@ export function connectInboxHostRpc(
         markHostOverviewOffline(hostId, bundle.registration);
       }
     },
-    onUnsupported: () => {},
+    onUnsupported: () => {
+      overviewStreamUnsupported = true;
+      if (hostId && state.hosts.get(hostId) === bundle) {
+        markHostOverviewUnsupported(hostId, bundle.registration);
+      }
+    },
     isDisposed: () => disposed,
   });
 
@@ -979,10 +994,10 @@ export async function refreshOverviewOnConnectedHosts(force = true): Promise<voi
   );
 }
 
-/** Triggers pending capture recovery ONLY after client confirms a unique online primary host. */
+/** Triggers pending capture recovery ONLY after all connected hosts report roles and a unique online primary is confirmed. */
 export async function recoverOverviewCapturesOnPrimary(serverId: string): Promise<boolean> {
   const state = computeCrossHostOverviewState();
-  if (!state.canWrite || state.multiPrimaryConflict || state.primaryHostId !== serverId) {
+  if (!state.recoveryReady || state.multiPrimaryConflict || state.primaryHostId !== serverId) {
     return false;
   }
   const bundle = getSharedState().hosts.get(serverId);

@@ -400,21 +400,25 @@ test("Capture state machine: blocks in-flight & delivery-unknown undo, prevents 
     );
     assert.equal(afterTriaged?.status, "triaged");
 
-    // 5. Unclosed code fence in capture file fails closed without writing invisible entry or crashing
-    const fencePath = join(dir, "unclosed-fence.md");
-    const unclosedSeed = "# Quick Captures\n\n```md\nunclosed example\n";
-    await writeFile(fencePath, unclosedSeed, "utf8");
-    const fenceCfg = makeCaptureConfig(fencePath);
-    const fenceRes = await addQuickCapture({
-      config: fenceCfg,
-      text: "Should fail cleanly",
-      clientRequestId: "req-fence-1",
-      paseo: {} as never,
-      ledger,
-      writer,
-    });
-    assert.equal(fenceRes.ok, false);
-    assert.equal(await readFile(fencePath, "utf8"), unclosedSeed);
+    // 5. Unclosed code fence (including with leading UTF-8 BOM!) fails closed without writing invisible entry or crashing
+    for (const [name, seedText] of [
+      ["unclosed-fence.md", "# Quick Captures\n\n```md\nunclosed example\n"],
+      ["bom-unclosed-tilde.md", "\uFEFF~~~md\nunclosed tilde fence\n"],
+    ] as const) {
+      const fencePath = join(dir, name);
+      await writeFile(fencePath, seedText, "utf8");
+      const fenceCfg = makeCaptureConfig(fencePath);
+      const fenceRes = await addQuickCapture({
+        config: fenceCfg,
+        text: "Should fail cleanly",
+        clientRequestId: `req-${name}`,
+        paseo: {} as never,
+        ledger,
+        writer,
+      });
+      assert.equal(fenceRes.ok, false);
+      assert.equal(await readFile(fencePath, "utf8"), seedText);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

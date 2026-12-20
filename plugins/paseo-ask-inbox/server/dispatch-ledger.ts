@@ -47,6 +47,19 @@ interface LedgerFile {
   readonly records: DispatchRecord[];
 }
 
+const VALID_DISPATCH_KINDS = new Set<DispatchKind>(["item", "vision-pr", "capture"]);
+const VALID_DISPATCH_STATES = new Set<DispatchState>([
+  "pending-send",
+  "queued-to-bot",
+  "delivery-unknown",
+  "in-progress",
+  "pr-open",
+  "merged",
+  "closed",
+  "done",
+  "dropped",
+  "failed",
+]);
 const ACTIVE_STATES = new Set<DispatchState>([
   "pending-send",
   "queued-to-bot",
@@ -66,6 +79,10 @@ export function isNewerDispatchRecord(
   return candidate.updatedAt > current.updatedAt;
 }
 
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
 function isValidDispatchRecord(value: unknown): value is DispatchRecord {
   if (!value || typeof value !== "object") return false;
   const rec = value as Record<string, unknown>;
@@ -73,23 +90,70 @@ function isValidDispatchRecord(value: unknown): value is DispatchRecord {
     typeof rec.dispatchId === "string" &&
     rec.dispatchId.length > 0 &&
     typeof rec.generation === "number" &&
-    Number.isFinite(rec.generation) &&
+    Number.isInteger(rec.generation) &&
+    rec.generation >= 1 &&
+    typeof rec.kind === "string" &&
+    VALID_DISPATCH_KINDS.has(rec.kind as DispatchKind) &&
     typeof rec.itemKey === "string" &&
     rec.itemKey.length > 0 &&
+    typeof rec.projectKey === "string" &&
+    rec.projectKey.length > 0 &&
+    typeof rec.revision === "string" &&
+    typeof rec.intendedTarget === "string" &&
     typeof rec.state === "string" &&
-    rec.state.length > 0
+    VALID_DISPATCH_STATES.has(rec.state as DispatchState) &&
+    typeof rec.createdAt === "string" &&
+    rec.createdAt.length > 0 &&
+    typeof rec.updatedAt === "string" &&
+    rec.updatedAt.length > 0 &&
+    isOptionalString(rec.messageId) &&
+    isOptionalString(rec.botAgentId) &&
+    isOptionalString(rec.botName) &&
+    isOptionalString(rec.proposalPath) &&
+    isOptionalString(rec.proposalSha256) &&
+    isOptionalString(rec.baseCommitSha) &&
+    isOptionalString(rec.baseBlobSha) &&
+    isOptionalString(rec.prUrl) &&
+    isOptionalString(rec.settledAt) &&
+    isOptionalString(rec.error)
   );
 }
 
+/**
+ * Capacity pruning with two invariants:
+ * 1. Drop superseded historical generations first so pruning can NEVER re-expose an older generation's state.
+ * 2. Only drop terminal sole-records afterwards; never drop any active latest record.
+ */
 function trimLedgerRecords(records: readonly DispatchRecord[]): DispatchRecord[] {
   if (records.length <= MAX_LEDGER_RECORDS) return [...records];
+  const latestByItem = new Map<string, DispatchRecord>();
+  for (const rec of records) {
+    const prev = latestByItem.get(rec.itemKey);
+    if (!prev || isNewerDispatchRecord(rec, prev)) {
+      latestByItem.set(rec.itemKey, rec);
+    }
+  }
+
   const excess = records.length - MAX_LEDGER_RECORDS;
   const dropIndices = new Set<number>();
+
+  // Pass 1: prune oldest superseded generations first.
   for (let i = 0; i < records.length && dropIndices.size < excess; i += 1) {
-    if (!ACTIVE_STATES.has(records[i]!.state)) {
+    const rec = records[i]!;
+    if (latestByItem.get(rec.itemKey) !== rec) {
       dropIndices.add(i);
     }
   }
+
+  // Pass 2: prune oldest terminal latest records (now guaranteed sole record for their itemKey).
+  for (let i = 0; i < records.length && dropIndices.size < excess; i += 1) {
+    if (dropIndices.has(i)) continue;
+    const rec = records[i]!;
+    if (!ACTIVE_STATES.has(rec.state)) {
+      dropIndices.add(i);
+    }
+  }
+
   return records.filter((_, idx) => !dropIndices.has(idx));
 }
 

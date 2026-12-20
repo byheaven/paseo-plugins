@@ -146,6 +146,95 @@ test("DispatchLedger pruning keeps active entries, never poisons cache on write 
     );
     const listAfterFail = await brokenLedger.list();
     assert.equal(listAfterFail.length, 0);
+
+    // 4. Corrupt enum state (valid JSON, typo state "delivery-unknow") must fail closed
+    const badStateHome = join(dir, "bad-state-home");
+    const badStateDir = join(badStateHome, "plugin-data", "paseo-ask-inbox");
+    await mkdir(badStateDir, { recursive: true });
+    await writeFile(
+      join(badStateDir, "overview-dispatches.json"),
+      JSON.stringify({
+        version: 1,
+        records: [
+          {
+            dispatchId: "d-typo",
+            generation: 1,
+            kind: "capture",
+            itemKey: "capture:cap-1",
+            projectKey: "_capture",
+            revision: "cap-1",
+            intendedTarget: "primary-bot",
+            state: "delivery-unknow",
+            createdAt: "2026-12-20T00:00:00Z",
+            updatedAt: "2026-12-20T00:00:00Z",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const badStateLedger = new DispatchLedger({ paseoHome: badStateHome });
+    await assert.rejects(badStateLedger.list(), /损坏|无法读取/i);
+
+    // 5. Capacity pruning drops superseded older generations FIRST and never re-exposes gen 1 delivery-unknown after gen 2 done
+    const pruneHome = join(dir, "prune-gen-home");
+    const pruneDir = join(pruneHome, "plugin-data", "paseo-ask-inbox");
+    await mkdir(pruneDir, { recursive: true });
+    const pruneRecords: Array<Record<string, unknown>> = [
+      {
+        dispatchId: "d-x-1",
+        generation: 1,
+        kind: "item",
+        itemKey: "md:alpha:x-target",
+        projectKey: "alpha",
+        revision: "r1",
+        intendedTarget: "AlphaBot",
+        state: "delivery-unknown",
+        createdAt: "2026-12-20T00:00:00Z",
+        updatedAt: "2026-12-20T00:00:00Z",
+      },
+      {
+        dispatchId: "d-x-2",
+        generation: 2,
+        kind: "item",
+        itemKey: "md:alpha:x-target",
+        projectKey: "alpha",
+        revision: "r1",
+        intendedTarget: "AlphaBot",
+        state: "done",
+        createdAt: "2026-12-20T00:01:00Z",
+        updatedAt: "2026-12-20T00:01:00Z",
+      },
+    ];
+    for (let i = 0; i < 498; i += 1) {
+      pruneRecords.push({
+        dispatchId: `pad-${i}`,
+        generation: 1,
+        kind: "item",
+        itemKey: `md:alpha:pad-${i}`,
+        projectKey: "alpha",
+        revision: "r",
+        intendedTarget: "AlphaBot",
+        state: "done",
+        createdAt: "2026-12-20T00:02:00Z",
+        updatedAt: "2026-12-20T00:02:00Z",
+      });
+    }
+    await writeFile(
+      join(pruneDir, "overview-dispatches.json"),
+      JSON.stringify({ version: 1, records: pruneRecords }),
+      "utf8",
+    );
+    const pruneLedger = new DispatchLedger({ paseoHome: pruneHome });
+    await pruneLedger.beginDispatch({
+      kind: "item",
+      itemKey: "md:alpha:trigger-trim",
+      projectKey: "alpha",
+      revision: "r",
+      intendedTarget: "AlphaBot",
+    });
+    const latestX = await pruneLedger.latestForItem("md:alpha:x-target");
+    assert.equal(latestX?.generation, 2);
+    assert.equal(latestX?.state, "done");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
