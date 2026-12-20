@@ -52,6 +52,7 @@ const { ProjectsOverviewView } = await import("./projects-overview-view");
 const {
   connectInboxHostRpc,
   recoverOverviewCapturesOnPrimary,
+  refreshOverviewOnConnectedHosts,
   resetRpcBridgeForTests,
 } = await import("./rpc-bridge");
 
@@ -304,6 +305,54 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
     await new Promise((r) => setTimeout(r, 20));
     expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
     releaseHostB();
+
+    // Unregistered connecting host (hosts.list() still pending) MUST also block recoveryReady!
+    const releaseHostPending = connectInboxHostRpc({
+      paseo: { hosts: { list: () => new Promise(() => {}) } },
+      rpc: async () => ({ failed: 0 }),
+      subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
+      composers: () => [],
+    } as never);
+    // Even if all previously registered hosts look settled, pending new connection blocks recoveryReady
+    receiveHostOverviewSnapshot({ ...snapB, writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 30 }, 1);
+    expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
+    releaseHostPending();
+
+    // Stale pre-disconnect refreshOverviewOnConnectedHosts response MUST NOT re-settle a disconnected host!
+    let resolveStaleRefresh!: (snap: HostProjectOverviewSnapshot) => void;
+    let dropHostCStream!: (err?: unknown) => void;
+    const releaseHostC = connectInboxHostRpc({
+      paseo: { hosts: { list: async () => ({ self: { serverId: "srv-c", label: "Host C" }, hosts: [] }) } },
+      rpc: async (def: { name: string }) => {
+        if (def.name === "ask-inbox.overview.snapshot") {
+          return new Promise<HostProjectOverviewSnapshot>((resolve) => {
+            resolveStaleRefresh = resolve;
+          });
+        }
+        return { failed: 0 };
+      },
+      subscribe: (
+        def: { name: string },
+        _input: unknown,
+        _onEvent: unknown,
+        opts?: { onClosed?: (err?: unknown) => void },
+      ) => {
+        if (def.name === "ask-inbox.overview.events") {
+          dropHostCStream = opts?.onClosed ?? (() => {});
+        }
+        return { ready: Promise.resolve(), release: async () => {} };
+      },
+      composers: () => [],
+    } as never);
+    await new Promise((r) => setTimeout(r, 20));
+    const refreshP = refreshOverviewOnConnectedHosts(true);
+    await new Promise((r) => setTimeout(r, 10));
+    // Overview stream drops BEFORE the in-flight refresh resolves
+    dropHostCStream(new Error("dropped mid-refresh"));
+    resolveStaleRefresh({ ...snapB, serverId: "srv-c", writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 40 });
+    await refreshP;
+    expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
+    releaseHostC();
 
     // Single online primary (Host B becomes replica) -> recovery succeeds once
     receiveHostOverviewSnapshot({ ...snapB, writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 10 }, 1);

@@ -53,7 +53,9 @@ import {
   registerHostDraftTransport,
 } from "./draft-store";
 import {
+  beginOverviewConnection,
   computeCrossHostOverviewState,
+  endOverviewConnection,
   markHostOverviewOffline,
   markHostOverviewUnsettled,
   markHostOverviewUnsupported,
@@ -104,6 +106,7 @@ export interface ClientScheduleMeta {
 interface HostRpcBundle {
   registration: number;
   inboxEpoch: number;
+  overviewEpoch: number;
   readFile: ReadFileInvoker;
   listSchedules: ListSchedulesInvoker;
   actOnCard: CardActionInvoker;
@@ -432,6 +435,7 @@ export function connectInboxHostRpc(
   const bundle: HostRpcBundle = {
     registration: state.nextRegistration,
     inboxEpoch: 0,
+    overviewEpoch: 0,
     readFile: (input) => client.rpc(readLinkedFileRpc, input),
     listSchedules: () => client.rpc(listSchedulesMetaRpc, {}),
     actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
@@ -501,6 +505,8 @@ export function connectInboxHostRpc(
     apply: (agentId, ops) => client.rpc(applyAnnotationOpsRpc, { agentId, ...ops }),
   };
 
+  beginOverviewConnection(bundle.registration);
+
   const registerHost = (resolvedId: string): boolean => {
     if (disposed || !resolvedId) return false;
     const current = state.hosts.get(resolvedId);
@@ -522,6 +528,7 @@ export function connectInboxHostRpc(
     } else if (overviewStreamState === "disconnected") {
       markHostOverviewUnsettled(resolvedId, bundle.registration);
     }
+    endOverviewConnection(bundle.registration);
     notifyHostWaiters(resolvedId, bundle);
     return true;
   };
@@ -580,6 +587,7 @@ export function connectInboxHostRpc(
       receiveHostOverviewSnapshot(snapshot, bundle.registration);
     },
     onDisconnected: () => {
+      bundle.overviewEpoch += 1;
       overviewStreamState = "disconnected";
       const targetId =
         hostId && state.hosts.get(hostId) === bundle
@@ -655,6 +663,7 @@ export function connectInboxHostRpc(
     releaseDraftTransport = null;
     releaseWebDraftLifecycle();
     releaseWebInboxCacheLifecycle();
+    endOverviewConnection(bundle.registration);
     state.connect.delete(connect);
     if (hostId && state.hosts.get(hostId) === bundle) {
       state.hosts.delete(hostId);
@@ -989,14 +998,17 @@ export async function refreshOverviewOnConnectedHosts(force = true): Promise<voi
   await Promise.all(
     entries.map(async ([serverId, bundle]) => {
       const reg = bundle.registration;
+      const epoch = bundle.overviewEpoch;
       try {
         const snap = await withBoundedTimeout(
           bundle.fetchOverviewSnapshot(force, false),
           8_000,
           "HOST_OVERVIEW_TIMEOUT",
         );
-        // H11: Drop stale refresh responses if host disconnected or re-registered while in flight.
-        if (getSharedState().hosts.get(serverId) !== bundle) return;
+        // Drop stale refresh responses if host disconnected, re-registered, or overview stream dropped while in flight.
+        if (getSharedState().hosts.get(serverId) !== bundle || bundle.overviewEpoch !== epoch) {
+          return;
+        }
         if (snap && snap.serverId === serverId && serverId !== "local") {
           receiveHostOverviewSnapshot(snap, reg);
         }
@@ -1016,13 +1028,16 @@ export async function recoverOverviewCapturesOnPrimary(serverId: string): Promis
   const bundle = getSharedState().hosts.get(serverId);
   if (!bundle) return false;
   const reg = bundle.registration;
+  const epoch = bundle.overviewEpoch;
   try {
     const snap = await withBoundedTimeout(
       bundle.fetchOverviewSnapshot(false, true),
       8_000,
       "HOST_OVERVIEW_TIMEOUT",
     );
-    if (getSharedState().hosts.get(serverId) !== bundle) return false;
+    if (getSharedState().hosts.get(serverId) !== bundle || bundle.overviewEpoch !== epoch) {
+      return false;
+    }
     if (snap && snap.serverId === serverId && serverId !== "local") {
       receiveHostOverviewSnapshot(snap, reg);
     }

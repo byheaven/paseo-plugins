@@ -38,6 +38,7 @@ interface HostOverviewSlot {
 
 interface OverviewStoreInternals {
   readonly slots: Map<string, HostOverviewSlot>;
+  readonly pendingConnections: Set<number>;
   readonly listeners: Set<() => void>;
   cachedState: CrossHostOverviewState | null;
 }
@@ -49,6 +50,7 @@ function getInternals(): OverviewStoreInternals {
   if (!g[STORE_KEY]) {
     g[STORE_KEY] = {
       slots: new Map(),
+      pendingConnections: new Set(),
       listeners: new Set(),
       cachedState: null,
     };
@@ -66,6 +68,19 @@ function notify(): void {
       // Isolate listener errors.
     }
   }
+}
+
+export function beginOverviewConnection(registration: number): void {
+  const s = getInternals();
+  if (s.pendingConnections.has(registration)) return;
+  s.pendingConnections.add(registration);
+  notify();
+}
+
+export function endOverviewConnection(registration: number): void {
+  const s = getInternals();
+  if (!s.pendingConnections.delete(registration)) return;
+  notify();
 }
 
 export function registerOverviewHost(serverId: string, registration = 0): void {
@@ -190,6 +205,7 @@ export function removeHostOverviewSlot(serverId: string): void {
 export function resetOverviewStoreForTests(): void {
   const s = getInternals();
   s.slots.clear();
+  s.pendingConnections.clear();
   notify();
 }
 
@@ -249,9 +265,9 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     return disabled;
   }
 
-  const hasUnsettledOnlineHost = allSlots.some(
-    (sl) => sl.online && !sl.reported && !sl.unsupported,
-  );
+  const hasUnsettledOnlineHost =
+    s.pendingConnections.size > 0 ||
+    allSlots.some((sl) => sl.online && !sl.reported && !sl.unsupported);
 
   const onlinePrimaries = enabledSlots
     .filter((sl) => sl.online && sl.snapshot.writeMode === "primary")
