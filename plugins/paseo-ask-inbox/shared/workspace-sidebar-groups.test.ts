@@ -8,7 +8,7 @@ import {
   isVisibleSidebarWorkspace,
   resolveDoneWorkspaceTimeGroup,
   resolveWorkspaceSidebarGroupKey,
-  resolveWorkspaceStatusBucket,
+  resolveWorkspaceWork,
   sidebarWorkspacesPrefsSchema,
   workspaceActivityTimestamp,
 } from "./workspace-sidebar-groups";
@@ -47,21 +47,22 @@ describe("workspace-sidebar-groups", () => {
     ).toBe(false);
   });
 
-  test("keeps waiting workspaces in the expanded running section and prefers the indicator", () => {
+  test("keeps work reported by either status in the expanded running section", () => {
     const rows = [
       { id: "child", name: "Child", indicator: "waiting", status: "done" },
       { id: "watch", name: "Watch", indicator: null, status: "waiting" },
-      { id: "finished", name: "Finished", indicator: "done", status: "waiting" },
+      { id: "raw", name: "Raw", indicator: "done", status: "waiting" },
+      { id: "finished", name: "Finished", indicator: "done", status: "done" },
     ];
     const summary = buildWorkspaceStatusSummary(rows.map(row => ({
       key: resolveWorkspaceSidebarGroupKey(row, Date.now()),
       items: [row.id],
     })));
     expect(summary.sections.map(section => [section.key, section.items])).toEqual([
-      ["running", ["child", "watch"]],
+      ["running", ["child", "watch", "raw"]],
       ["done", ["finished"]],
     ]);
-    expect(summary.runningCount).toBe(2);
+    expect(summary.runningCount).toBe(3);
   });
 
   test("keeps the live waiting clock ahead of older conversation activity", () => {
@@ -79,17 +80,27 @@ describe("workspace-sidebar-groups", () => {
       expect(compareSidebarWorkspaces(waiting, running, activity)).toBeLessThan(0);
     }
     expect(workspaceActivityTimestamp({ ...row, indicator: "done", status: "waiting" }, activity))
-      .toBe(lastReply);
+      .toBe(Date.parse(row.statusEnteredAt));
+  });
+
+  test("an awaited agent can be masked by a failure, but cannot revive a newer completion", () => {
+    const activity = new Map([["host", {
+      generatedAtMs: 1_000, byWorkspace: {}, awaiting: new Set(["same"]),
+    }]]);
+    const row = { id: "same", hostId: "host", name: "Example", status: "failed" };
+    expect(resolveWorkspaceSidebarGroupKey(row, 2_000, activity)).toBe("running");
+    expect(resolveWorkspaceSidebarGroupKey({ ...row, hostId: "other" }, 2_000, activity)).toStartWith("done:");
+    const done = { ...row, status: "done", statusEnteredAt: new Date(1_500).toISOString() };
+    expect(resolveWorkspaceSidebarGroupKey(done, 2_000, activity)).toStartWith("done:");
   });
 
   test("collapses attention, needs_input, failed and done into done", () => {
-    expect(resolveWorkspaceStatusBucket("running", "done")).toBe("running");
-    expect(resolveWorkspaceStatusBucket(null, "running")).toBe("running");
-    expect(resolveWorkspaceStatusBucket("attention", "attention")).toBe("done");
-    expect(resolveWorkspaceStatusBucket("needs_input", "needs_input")).toBe("done");
-    expect(resolveWorkspaceStatusBucket("failed", "failed")).toBe("done");
-    expect(resolveWorkspaceStatusBucket("done", "done")).toBe("done");
-    expect(resolveWorkspaceStatusBucket("unknown", "unknown")).toBe("done");
+    const row = { id: "one", name: "Example" };
+    expect(resolveWorkspaceWork({ ...row, indicator: "running", status: "done" })).toBe("running");
+    expect(resolveWorkspaceWork({ ...row, indicator: null, status: "running" })).toBe("running");
+    for (const status of ["attention", "needs_input", "failed", "done", "unknown"]) {
+      expect(resolveWorkspaceSidebarGroupKey({ ...row, indicator: status, status }, 0)).toStartWith("done:");
+    }
   });
 
   test("reading a finished or failed chat cannot move its row, day or age", () => {

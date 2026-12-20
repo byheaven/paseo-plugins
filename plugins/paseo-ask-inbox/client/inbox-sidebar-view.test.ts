@@ -29,11 +29,16 @@ mock.module("@getpaseo/plugin/client", () => ({
 const { createInboxSidebarView } = await import("./inbox-sidebar-view");
 const Sidebar = createInboxSidebarView(() => {});
 
-function renderSidebar(indicator: string | null, status: string) {
-  const ref = createEntityRefs().workspace("local", "watch");
-  const workspace = { ref, id: ref.id, name: "Review", indicator, status };
+function renderSidebar(indicator: string | null, status: string, members: Record<string, unknown>[] = []) {
+  const refs = createEntityRefs();
+  const ref = refs.workspace("remote", "watch");
+  const workspace = { ref, hostId: ref.hostId, id: ref.id, name: "Review", indicator, status };
+  const agents = members.map(({ hostId = ref.hostId, workspaceId = ref.id, ...fields }, i) => ({
+    ref: refs.agent(hostId, String(i)), workspace: refs.workspace(hostId, workspaceId),
+    hostId, workspaceId, status: "idle", backgroundWork: { count: 0 }, ...fields,
+  }));
   const source = {
-    getSnapshot: () => ({ workspaces: [workspace], agents: [] }),
+    getSnapshot: () => ({ workspaces: [workspace], agents }),
     getWorkspace: () => workspace,
     subscribe: () => () => {},
   };
@@ -55,6 +60,7 @@ test("the default drawer counts waiting work and shows a visible and spoken badg
     renderSidebar("waiting", "waiting"),
     renderSidebar("waiting", "done"),
     renderSidebar(null, "waiting"),
+    renderSidebar("done", "waiting"),
   ]) {
     expect(html).toContain(">1 运行中</span>");
     expect(html).toContain('aria-label="打开工作区 Review（等待中）"');
@@ -63,7 +69,29 @@ test("the default drawer counts waiting work and shows a visible and spoken badg
   const running = renderSidebar("running", "waiting");
   expect(running).toContain('aria-label="打开工作区 Review"');
   expect(running).not.toContain("等待中");
-  expect(renderSidebar("done", "waiting")).not.toContain("打开工作区 Review");
+});
+
+test("a stale workspace and finished siblings cannot hide an attached turn or a live wait", () => {
+  const root = { backgroundWork: { count: 1 } };
+  const finished = { parentAgentId: "0", requiresAttention: true, attentionReason: "finished" };
+  const child = { parentAgentId: "0", status: "running" };
+  for (const members of [[root, finished, child, finished], [{}, child], [{ status: "initializing" }]]) {
+    const html = renderSidebar("attention", "attention", members);
+    expect(html).toContain(">1 运行中</span>");
+    expect(html).toContain('aria-label="打开工作区 Review"');
+  }
+  expect(renderSidebar("attention", "attention", [root])).toContain("打开工作区 Review（等待中）");
+  expect(renderSidebar("waiting", "waiting", [child])).not.toContain("等待中");
+});
+
+test("finished, hidden and unrelated turns cannot keep a workspace running", () => {
+  const busy = { status: "running" };
+  const html = renderSidebar("attention", "attention", [
+    { requiresAttention: true, attentionReason: "finished" },
+    { ...busy, background: true }, { ...busy, labels: { "paseo-bots.helper": "task" } },
+    { ...busy, workspaceId: "other" }, { ...busy, hostId: "local" },
+  ]);
+  expect(html).not.toContain("打开工作区 Review");
 });
 
 test("waiting never hides a failure or a request for input", () => {
@@ -71,5 +99,8 @@ test("waiting never hides a failure or a request for input", () => {
     const html = renderSidebar("waiting", status);
     expect(html).toContain(`>${label}</span>`);
     expect(html).not.toContain("等待中");
+    const mixed = renderSidebar(status, status, [{ status: "running", parentAgentId: "root" }]);
+    expect(mixed).toContain(`aria-label="打开工作区 Review（${label}）"`);
+    expect(renderSidebar(status, status)).not.toContain("打开工作区 Review");
   }
 });

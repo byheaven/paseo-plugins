@@ -139,6 +139,7 @@ export const hostInboxSnapshotSchema = z.object({
   revision: z.number().int().nonnegative(),
   items: z.array(inboxItemSchema),
   workspaceActivityAtMs: z.record(z.string(), z.number().int().positive()).optional(),
+  awaitingWorkspaceIds: z.array(z.string()).optional(),
   pendingAnnotationAgentIds: z.array(z.string()).optional(),
   primaryReturnTarget: primaryReturnTargetSchema.nullable(),
   primaryReturnCandidates: z.array(primaryReturnCandidateSchema).optional(),

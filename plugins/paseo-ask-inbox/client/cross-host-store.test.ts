@@ -26,6 +26,7 @@ import {
   getSettledAtMap,
   hydrateDeviceInboxCache,
   markHostConnectingTimeout,
+  markHostSubscriptionActive,
   markHostSyncFailed,
   markHostSyncing,
   noteHostConnecting,
@@ -583,6 +584,31 @@ test("workspace activity survives a cold start and follows each host independent
   receiveHostSnapshot(makeSnapshot("b", "B", [], now), "subscription");
   assert.equal(read().has("b"), false);
   assert.equal(read().get("a")?.byWorkspace.common, 950);
+  resetCrossHostStoreForTests();
+});
+
+test("an awaited agent counts only on its live host, never from a cache or stale revision", () => {
+  const now = 10_000;
+  const snapshot = {
+    ...makeSnapshot("a", "A", [], now), workspaceActivityAtMs: {}, awaitingWorkspaceIds: ["common"],
+  };
+  const read = (status = "online") => deriveCrossHostInboxView({
+    hosts: [{ serverId: "a", label: "A", status }], slots: getAllHostInboxSlots(), nowMs: now,
+  }).workspaceActivityByHost.get("a")?.awaiting?.has("common") ?? false;
+  resetCrossHostStoreForTests({ now: () => now });
+  receiveHostSnapshot(snapshot, "subscription");
+  assert.equal(read(), true);
+  assert.equal(read("offline"), false);
+  assert.equal(boundSnapshotForCache(snapshot).awaitingWorkspaceIds, undefined);
+  markHostSubscriptionActive("a", false);
+  assert.equal(read(), false);
+  receiveHostSnapshot(snapshot, "subscription");
+  assert.equal(read(), true);
+  markHostSyncing("a", "subscription");
+  assert.equal(read(), false);
+  receiveHostSnapshot({ ...snapshot, revision: snapshot.revision + 1, awaitingWorkspaceIds: [] }, "subscription");
+  receiveHostSnapshot(snapshot, "subscription");
+  assert.equal(read(), false);
   resetCrossHostStoreForTests();
 });
 

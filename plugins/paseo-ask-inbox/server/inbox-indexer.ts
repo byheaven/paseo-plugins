@@ -259,6 +259,12 @@ async function listActiveWorkspaceMap(paseo: ServerPaseo): Promise<Map<string, s
   return null;
 }
 
+// Client agent snapshots expose counted background work but omit awaited agents.
+function awaitsAgent(agent: ListedAgent & { readonly waitingOn?: number }): boolean {
+  const work = agent.backgroundWork;
+  return (agent.waitingOn ?? 0) > (work?.runningCount ?? work?.count ?? 0);
+}
+
 function snapshotSignature(snapshot: HostInboxSnapshot, latestPromptMs: number): string {
   return JSON.stringify({
     latestPromptMs,
@@ -267,6 +273,7 @@ function snapshotSignature(snapshot: HostInboxSnapshot, latestPromptMs: number):
     primaryReturnTarget: snapshot.primaryReturnTarget,
     primaryReturnCandidates: snapshot.primaryReturnCandidates ?? [],
     workspaceActivityAtMs: snapshot.workspaceActivityAtMs,
+    awaitingWorkspaceIds: snapshot.awaitingWorkspaceIds,
     pendingAnnotationAgentIds: snapshot.pendingAnnotationAgentIds,
     items: snapshot.items,
   });
@@ -713,6 +720,7 @@ export class InboxIndexer {
 
     const items: InboxItem[] = [];
     const workspaceAgents: ListedAgent[] = [];
+    const awaitingWorkspaceIds = new Set<string>();
     const competingQuestions: NativeQuestionInboxItem[][] = [];
     const botChats: Array<{ bot: BotIdentity; target: PrimaryReturnTarget }> = [];
     const textCandidates: Array<{
@@ -741,6 +749,9 @@ export class InboxIndexer {
         continue;
       }
 
+      if (agent.workspaceId && !agent.background && awaitsAgent(agent)) {
+        awaitingWorkspaceIds.add(agent.workspaceId);
+      }
       const parentLink = extractParentAgentLink(agent);
       const sameWorkspaceChild = isSameWorkspaceParentMatch({
         agentId: agent.id,
@@ -1157,6 +1168,7 @@ export class InboxIndexer {
       generatedAtMs: nowMs,
       revision: this.revision,
       workspaceActivityAtMs: Object.fromEntries([...activity].sort(([a], [b]) => a.localeCompare(b))),
+      ...(awaitingWorkspaceIds.size ? { awaitingWorkspaceIds: [...awaitingWorkspaceIds].sort() } : {}),
       ...(pendingAnnotationAgentIds.length > 0 ? { pendingAnnotationAgentIds } : {}),
       items,
       primaryReturnTarget: pickPrimary(botChats)?.target ?? null,

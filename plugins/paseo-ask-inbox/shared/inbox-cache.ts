@@ -228,6 +228,7 @@ export function boundSnapshotForCache(
     ...snapshot,
     items: sorted,
   };
+  delete candidate.awaitingWorkspaceIds;
   if (estimateUtf8Bytes(candidate) <= maxBytes) {
     return candidate;
   }

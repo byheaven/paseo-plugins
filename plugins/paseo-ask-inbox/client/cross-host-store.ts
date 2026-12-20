@@ -1106,9 +1106,13 @@ export function deriveCrossHostInboxView(params: {
     const slot = params.slots.get(host.serverId);
     const usable = extractUsableSnapshot(slot);
     if (usable.snapshot?.workspaceActivityAtMs) {
+      const live = host.status === "online" && slot?.phase === "ready" &&
+        slot.source !== "fallback" && isHostSubscriptionActive(host.serverId);
       workspaceActivityByHost.set(host.serverId, {
         generatedAtMs: slot?.source === "fallback" ? 0 : usable.snapshot.generatedAtMs,
         byWorkspace: usable.snapshot.workspaceActivityAtMs,
+        awaiting: live && usable.snapshot.awaitingWorkspaceIds
+          ? new Set(usable.snapshot.awaitingWorkspaceIds) : undefined,
       });
     }
     for (const agentId of usable.snapshot?.pendingAnnotationAgentIds ?? []) {

@@ -1,4 +1,4 @@
-import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { PluginAgentSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   type AgentRef,
   type PluginClientContext,
@@ -13,6 +13,7 @@ import {
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
+import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
@@ -24,9 +25,11 @@ import {
   formatWorkspaceMetaLine,
   isVisibleSidebarWorkspace,
   resolveWorkspaceSidebarGroupKey,
+  resolveWorkspaceWork,
   workspaceActivityTimestamp,
   type WorkspaceActivityByHost,
   type WorkspaceSortInput,
+  type WorkspaceWork,
   type DoneWorkspaceTimeGroupKey,
   type WorkspaceStatusBucketKey,
 } from "../shared/workspace-sidebar-groups";
@@ -78,8 +81,31 @@ function bucketDotColor(key: WorkspaceStatusBucketKey, colors: PluginTheme["colo
   return colors.foregroundMuted;
 }
 
+function visibleMember(agent: PluginAgentSnapshot): boolean {
+  return !agent.background && !isHiddenHelperAgent(agent);
+}
+
+function useMemberWorkByWorkspace() {
+  // A plain collection of refs stays identical across status-only changes.
+  const running = useAgents({
+    where: agent => (agent.status === "running" || agent.status === "initializing") && visibleMember(agent),
+    groupBy: agent => agent.workspace.key,
+  });
+  const waiting = useAgents({
+    where: agent => agent.backgroundWork?.count > 0 && visibleMember(agent),
+    groupBy: agent => agent.workspace.key,
+  });
+  return useMemo(() => {
+    const work = new Map<string, WorkspaceWork>();
+    for (const group of waiting) work.set(group.key, "waiting");
+    for (const group of running) work.set(group.key, "running");
+    return work;
+  }, [running, waiting]);
+}
+
 function workspaceStatusBadge(
   { indicator, status }: Pick<WorkspaceSortInput, "indicator" | "status">,
+  work: WorkspaceWork | null,
   theme: PluginTheme,
 ) {
   if (indicator === "failed" || status === "failed") {
@@ -88,7 +114,7 @@ function workspaceStatusBadge(
   if (indicator === "needs_input" || status === "needs_input") {
     return { color: theme.colors.statusWarning, label: "待回复" };
   }
-  if ((indicator || status) === "waiting") {
+  if (work === "waiting") {
     const accent = accentTextColor(theme);
     const selectedContrast = wcagContrastRatio(accent, theme.colors.surface2);
     const color = (selectedContrast ?? 0) >= 4.5 ? accent : theme.colors.foreground;
@@ -109,6 +135,7 @@ function formatInboxWaitAge(askedAt: number, nowMs: number): string {
 
 interface WorkspaceStatusRowProps {
   readonly workspaceActivityByHost: WorkspaceActivityByHost;
+  readonly memberWork?: WorkspaceWork;
   readonly reference: WorkspaceRef;
   readonly activeKey: string | null;
   readonly compact: boolean;
@@ -123,6 +150,7 @@ interface WorkspaceStatusRowProps {
 
 const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
   workspaceActivityByHost,
+  memberWork,
   reference,
   activeKey,
   compact,
@@ -145,14 +173,15 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
   const type = typeScale(theme, compact);
   const isActive = activeKey === reference.key;
   const title = (workspace.title ?? workspace.name).trim() || workspace.name;
+  const row = { ...workspace, memberWork };
   const metaLine = formatWorkspaceMetaLine({
     projectDisplayName: workspace.projectDisplayName,
     hostLabel,
     showHost,
-    activityMs: workspaceActivityTimestamp(workspace, workspaceActivityByHost),
+    activityMs: workspaceActivityTimestamp(row, workspaceActivityByHost),
     nowMs,
   });
-  const statusBadge = workspaceStatusBadge(workspace, theme);
+  const statusBadge = workspaceStatusBadge(workspace, resolveWorkspaceWork(row, workspaceActivityByHost), theme);
   const showPinnedBadge = Boolean(workspace.pinnedAt) && !inPinnedGroup;
 
   return (
@@ -272,16 +301,21 @@ export function createInboxSidebarView(
       return () => clearInterval(timer);
     }, []);
 
+    const memberWork = useMemberWorkByWorkspace();
     const workspacesQuery = useMemo(() => {
       const anchorNowMs = Date.now();
+      const row = (workspace: PluginWorkspaceSnapshot) => {
+        const work = memberWork.get(workspace.ref.key);
+        return work ? { ...workspace, memberWork: work } : workspace;
+      };
       return {
         where: isVisibleSidebarWorkspace,
         orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) =>
-          compareSidebarWorkspaces(a, b, workspaceActivityByHost),
+          compareSidebarWorkspaces(row(a), row(b), workspaceActivityByHost),
         groupBy: (workspace: PluginWorkspaceSnapshot) =>
-          resolveWorkspaceSidebarGroupKey(workspace, anchorNowMs, workspaceActivityByHost),
+          resolveWorkspaceSidebarGroupKey(row(workspace), anchorNowMs, workspaceActivityByHost),
       };
-    }, [dayKey, workspaceActivityByHost]);
+    }, [dayKey, workspaceActivityByHost, memberWork]);
 
     const workspaceGroups = useWorkspaces(workspacesQuery);
     const agentRefs = useAgents();
@@ -974,6 +1008,7 @@ export function createInboxSidebarView(
                                     {timeGroup.items.map((ref) => (
                                       <WorkspaceStatusRow
                                         workspaceActivityByHost={workspaceActivityByHost}
+                                        memberWork={memberWork.get(ref.key)}
                                         key={ref.key}
                                         reference={ref}
                                         activeKey={activeWorkspaceKey}
@@ -998,6 +1033,7 @@ export function createInboxSidebarView(
                           {section.items.map((ref) => (
                             <WorkspaceStatusRow
                               workspaceActivityByHost={workspaceActivityByHost}
+                              memberWork={memberWork.get(ref.key)}
                               key={ref.key}
                               reference={ref}
                               activeKey={activeWorkspaceKey}

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { CALENDAR_TIME_BUCKETS, resolveCalendarTimeBucket } from "./time-buckets";
 
 export type WorkspaceStatusBucketKey = "running" | "done";
+export type WorkspaceWork = "running" | "waiting";
 
 export type DoneWorkspaceTimeGroupKey =
   | "pinned"
@@ -83,6 +84,7 @@ export interface WorkspaceVisibilityInput {
 export interface HostWorkspaceActivity {
   readonly generatedAtMs: number;
   readonly byWorkspace: Readonly<Record<string, number>>;
+  readonly awaiting?: ReadonlySet<string>;
 }
 
 export type WorkspaceActivityByHost = ReadonlyMap<string, HostWorkspaceActivity>;
@@ -98,6 +100,7 @@ export interface WorkspaceSortInput {
   readonly createdAt?: string | null;
   readonly indicator?: string | null;
   readonly status?: string | null;
+  readonly memberWork?: WorkspaceWork;
 }
 
 export interface WorkspaceDoneTimeSection<T> {
@@ -129,11 +132,19 @@ function isRunningOrWaiting(status: string | null | undefined): boolean {
   return status === "running" || status === "waiting";
 }
 
-export function resolveWorkspaceStatusBucket(
-  indicator: string | null | undefined,
-  status?: string | null,
-): WorkspaceStatusBucketKey {
-  return isRunningOrWaiting(indicator || status) ? "running" : "done";
+export function resolveWorkspaceWork(
+  workspace: WorkspaceSortInput,
+  activity?: WorkspaceActivityByHost,
+): WorkspaceWork | null {
+  const { indicator, status, memberWork } = workspace;
+  if (memberWork === "running" || indicator === "running" || status === "running") return "running";
+  if (memberWork === "waiting" || indicator === "waiting" || status === "waiting") return "waiting";
+  const host = activity?.get(workspace.hostId ?? "");
+  if (!host?.awaiting?.has(workspace.id)) return null;
+  // A new completion can arrive before the host's next inbox refresh.
+  if ((status === "done" || status === "attention") &&
+    parseIsoTimestamp(workspace.statusEnteredAt) > host.generatedAtMs) return null;
+  return "waiting";
 }
 
 function parseIsoTimestamp(value: string | null | undefined): number {
@@ -149,9 +160,9 @@ export function workspaceActivityTimestamp(
   const host = activity?.get(workspace.hostId ?? "");
   const timeline = host?.byWorkspace[workspace.id] ?? 0;
   const prompt = parseIsoTimestamp(workspace.lastPromptAt);
-  const status = workspace.indicator || workspace.status;
   // Only active work and pending input have a status clock unaffected by a read.
-  const live = isRunningOrWaiting(status) || status === "needs_input";
+  const live = resolveWorkspaceWork(workspace, activity) !== null ||
+    workspace.indicator === "needs_input" || workspace.status === "needs_input";
   // The native prompt can include maintenance turns or a tab that has since been archived.
   if (!live && timeline > 0 && host && prompt <= host.generatedAtMs) return timeline;
   return Math.max(
@@ -178,8 +189,7 @@ export function resolveWorkspaceSidebarGroupKey(
   nowMs: number,
   activity?: WorkspaceActivityByHost,
 ): string {
-  const bucket = resolveWorkspaceStatusBucket(workspace.indicator, workspace.status);
-  if (bucket === "running") {
+  if (resolveWorkspaceWork(workspace, activity)) {
     return "running";
   }
   return `done:${resolveDoneWorkspaceTimeGroup(workspace, nowMs, activity)}`;

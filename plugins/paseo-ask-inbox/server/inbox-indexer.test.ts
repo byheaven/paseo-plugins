@@ -134,6 +134,42 @@ function createIndexerHarness(records: MockAgentRecord[]) {
   };
 }
 
+test("a subscription reports an awaited agent and its release even without new timeline activity", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "workspace-wait-"));
+  const when = "2026-12-05T07:00:00Z";
+  const root = {
+    id: "root", workspaceId: "wks-1", title: "Parent", cwd: "/project", provider: "mock",
+    status: "idle", updatedAt: when, lastUserMessageAt: when, createdAt: when, archivedAt: null,
+    labels: {}, metadata: {}, pendingPermissions: [], rows: [], waitingOn: 0, localWaitingOn: 0,
+  };
+  const child = { ...root, id: "child", labels: { "paseo.parent-agent-id": root.id } };
+  const harness = createIndexerHarness([
+    root, child, { ...root, id: "hidden", background: true, waitingOn: 1 },
+    { ...root, id: "past", archivedAt: when, waitingOn: 1 },
+    { ...root, id: "shell", waitingOn: 1, backgroundWork: { count: 1 } },
+  ]);
+  const indexer = new InboxIndexer({
+    cacheFilePath: join(dir, "cache.json"), loadSchedules: async () => [], reconcileIntervalMs: 0,
+  });
+  try {
+    const updates: string[][] = [];
+    indexer.subscribe(snapshot => updates.push(hostInboxSnapshotSchema.parse(snapshot).awaitingWorkspaceIds ?? []));
+    const refresh = () => indexer.refresh(harness.paseo as never);
+    await refresh();
+    child.waitingOn = 1;
+    await refresh();
+    root.waitingOn = root.localWaitingOn = 1;
+    child.waitingOn = 0;
+    await refresh();
+    root.waitingOn = root.localWaitingOn = 0;
+    await refresh();
+    assert.deepEqual(updates, [[], ["wks-1"], []]);
+  } finally {
+    indexer.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("workspace time follows real turns across reads, missed scans, restarts and agent changes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "workspace-activity-"));
   const now = Date.parse("2026-12-18T00:20:00Z");
