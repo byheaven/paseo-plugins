@@ -62,7 +62,7 @@ import {
   lookupModelThinkingOptionIds,
   resolveEffectiveThinkingOption,
 } from "../shared/thinking-mapping";
-import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
+import { isAntigravityProvider, isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
 import { resolveHostRoute } from "./omp-auth";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
@@ -256,6 +256,16 @@ const SAME_FAMILY_REROUTE_FAMILIES = new Set<ProviderBaseFamily>([
   "better-paseo-antigravity",
 ]);
 
+// A newer revision can withdraw a verified reading, but cannot add one after the dispatch wait.
+function finalUsageSnapshot(
+  cache: SmartRouterUsageCache, current: UsageSnapshot, initial: UsageSnapshot,
+): UsageSnapshot {
+  if (cache.getReportsRevision() === current.revision && !current.reports.some(r => isAntigravityProvider(r.sourceId))) {
+    return current;
+  }
+  return cache.peekUsageSnapshot(initial.reports);
+}
+
 export async function handleAgentCreateBefore(
   payload: AgentCreatePayload,
   context: {
@@ -389,6 +399,7 @@ export async function handleAgentCreateBefore(
 
     const guardNativeFast = eligibleSubscription && verifiedInitialFamily === "codex" && checkNativeFast;
     let usageSnapshot: UsageSnapshot | null = null;
+    let initialSnapshot: UsageSnapshot | null = null;
     let hostProvidersForDirect: Awaited<
       ReturnType<SmartRouterUsageCache["getHostProviders"]>
     > | null = null;
@@ -413,6 +424,7 @@ export async function handleAgentCreateBefore(
         context.cooldownStore ? context.cooldownStore.listActive(probeNowMs) : Promise.resolve([]),
       ]);
       usageSnapshot = snap;
+      initialSnapshot = snap;
       hostProvidersForDirect = hp;
       prevFastOn = fastPrev;
       prevFastOnByProvider = fastPrevMap;
@@ -629,13 +641,10 @@ export async function handleAgentCreateBefore(
       finalSettingsUsable &&
       finalVerifiedFamily !== null &&
       !isFamilyDisabled(finalVerifiedFamily, finalDisabledFamilies) &&
-      usageSnapshot !== null
+      usageSnapshot !== null && initialSnapshot !== null
     ) {
       // If background refresh updated the cache while we waited, switch atomically to the latest snapshot (P0 #3).
-      const finalSnapshot =
-        context.usageCache.getReportsRevision() !== usageSnapshot.revision
-          ? context.usageCache.peekUsageSnapshot()
-          : usageSnapshot;
+      const finalSnapshot = finalUsageSnapshot(context.usageCache, usageSnapshot, initialSnapshot);
       const finalCooldowns = context.cooldownStore
         ? context.cooldownStore.peekActive(finalNowMs)
         : [];
@@ -1010,10 +1019,7 @@ export async function handleAgentCreateBefore(
     ? context.isAgySubagentWaitGuardEnabled()
     : latestConfig.policy.antigravitySubagentWaitGuard === true;
 
-  const finalRouteSnap =
-    context.usageCache.getReportsRevision() !== routeSnap.revision
-      ? context.usageCache.peekUsageSnapshot()
-      : routeSnap;
+  const finalRouteSnap = finalUsageSnapshot(context.usageCache, routeSnap, initialRouteSnap);
   const reports = finalRouteSnap.reports;
   const liveRouteHostProviders = context.usageCache.peekHostProviders();
   const hostProviders = liveRouteHostProviders.snapshotLoaded

@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { parseSmartRouterConfig } from "../shared/settings";
 import { resolveSmartRoute, selectPoolWindows } from "../shared/routing-engine";
 import { AntigravityUsage } from "./antigravity-usage";
+import { DecisionLogStore } from "./decision-log";
 import { parseAntigravityUsagePayload } from "./engine-profile-probes";
 import { readHostProviderMetaResult } from "./provider-profile-store";
+import { handleAgentCreateBefore } from "./route-hook";
 import { SmartRouterUsageCache } from "./usage-cache";
 import { createSmartRouterUsageSource } from "./usage-source";
 
@@ -275,6 +277,106 @@ describe("Antigravity subscription demand", () => {
       expect(state.queried).toHaveLength(2);
       expect(cache.peekOfficialAntigravityUsage()?.status).toBe("unavailable");
     } finally { await close(); }
+  });
+
+  test("a slow automatic reading survives create and preview timeouts and serves the next dispatch", async () => {
+    const { cache, host, state, home, close } = await setup();
+    let finish!: () => void;
+    const verified = new Promise<void>(resolve => { finish = resolve; });
+    try {
+      state.configured = [official];
+      state.onIdentity = () => state.identityChecks === 1 ? Bun.sleep(1_000) : verified;
+      state.onQuery = () => Bun.sleep(5_600);
+      const started = performance.now();
+      const warming = cache.scheduleAntigravityRefresh(host);
+      const [dispatch, preview] = await Promise.all([
+        cache.getUsageSnapshotForCreateHook(host, demand),
+        cache.refreshUsage(host, { ...demand, backgroundAntigravity: true }),
+      ]);
+      expect(performance.now() - started).toBeLessThan(8_000);
+      expect(state.identityChecks).toBe(2);
+      expect(dispatch.reports.some(r => r.sourceId === official && r.windows.length)).toBe(false);
+      expect(dispatch.slotAccountIds.has(official)).toBe(false);
+      expect(preview.some(r => r.sourceId === official && r.windows.length)).toBe(false);
+      await Bun.sleep(200);
+      finish();
+      await warming;
+      expect(cache.peekOfficialAntigravityUsage()?.status).toBe("available");
+      const next = await cache.getUsageSnapshotForCreateHook(host, demand);
+      expect(next.reports.find(r => r.sourceId === official)?.windows).toHaveLength(4);
+      expect(state.queried).toEqual([home]);
+    } finally { finish(); await close(); }
+  }, 10_000);
+
+  test("a slow sibling cannot hide an account verified inside the dispatch wait", async () => {
+    const { cache, host, state, close } = await setup();
+    let finish!: () => void;
+    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    try {
+      await cache.refreshUsage(host, demand);
+      state.onQuery = () => blocked;
+      const snap = await cache.getUsageSnapshotForCreateHook(host, { antigravityProviders: "all", waitBudgetMs: 100 });
+      finish();
+      await cache.refreshUsage(host, { antigravityProviders: [isolated] });
+      expect(snap.reports.find(r => r.sourceId === official)?.windows).toHaveLength(4);
+      expect(snap.slotAccountIds.has(official)).toBe(true);
+      expect(snap.reports.some(r => r.sourceId === isolated)).toBe(false);
+      expect(cache.getSlotResolvedAccountId(isolated)).toBeTruthy();
+    } finally { finish(); await close(); }
+  });
+
+  test("a joining reader's catalog failure cannot cancel a probe or erase its replacement", async () => {
+    const { cache, host, state, close } = await setup();
+    let finish!: () => void;
+    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    try {
+      await cache.refreshUsage(host, demand);
+      state.remaining = 0.25;
+      let entered!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      state.onQuery = () => { entered(); return blocked; };
+      const refreshing = cache.refreshUsage(host, { ...demand, forceAntigravity: true });
+      await started;
+      const catalog = cache.getHostProviders.bind(cache);
+      cache.getHostProviders = async () => { throw new Error("catalog unavailable"); };
+      const joined = await cache.getUsageSnapshotForCreateHook(host, demand);
+      expect(joined.reports.some(r => r.sourceId === official)).toBe(false);
+      cache.getHostProviders = catalog;
+      finish();
+      await refreshing;
+      expect(cache.peekOfficialAntigravityUsage()?.windows[0]?.remainingPct).toBe(25);
+      expect(state.queried).toHaveLength(2);
+    } finally { finish(); await close(); }
+  });
+
+  test("a cache revision after the dispatch wait cannot admit late quota at final selection", async () => {
+    const { cache, host, state, home, close } = await setup();
+    let finish!: () => void;
+    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    try {
+      state.configured = [official];
+      state.onQuery = () => blocked;
+      const warming = cache.scheduleAntigravityRefresh(host);
+      const snapshot = cache.getUsageSnapshotForCreateHook.bind(cache);
+      cache.getUsageSnapshotForCreateHook = (api, options) => snapshot(api, { ...options, waitBudgetMs: 50 });
+      cache.getKnownProtectedProviders = async () => {
+        finish();
+        await warming;
+        return new Set();
+      };
+      const route = settings.routes[0]!;
+      const config = parseSmartRouterConfig({ routes: [{ ...route, candidates: [route.candidates[0]] }] });
+      const create = () => handleAgentCreateBefore({
+        request: { config: { provider: "smart-router" as never, cwd: home, model: route.id }, workspaceId: "work" },
+      }, {
+        paseo: host, getConfig: () => config, usageCache: cache,
+        decisionLog: new DecisionLogStore(join(home, "decisions.json")), now: () => state.now,
+      });
+      await expect(create()).rejects.toThrow(/Work/);
+      expect(cache.peekOfficialAntigravityUsage()?.status).toBe("available");
+      expect((await create())?.config.provider).toBe(official);
+      expect(state.queried).toEqual([home]);
+    } finally { finish(); await close(); }
   });
 
   test("the entire probe shares a deadline, even if the CLI never resolves after cancellation", async () => {

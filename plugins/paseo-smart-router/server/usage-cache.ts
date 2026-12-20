@@ -1,4 +1,6 @@
-import { ANTIGRAVITY_BUDGET_MS, AntigravityUsage, type AntigravityDemand } from "./antigravity-usage";
+import {
+  ANTIGRAVITY_BUDGET_MS, ANTIGRAVITY_RUN_MS, AntigravityUsage, type AntigravityDemand,
+} from "./antigravity-usage";
 import { isUltraReport } from "../shared/omp-quota";
 import { supplementOmpUsage } from "./omp-quota";
 import type { CooldownStore } from "./cooldown-store";
@@ -1092,6 +1094,7 @@ export class SmartRouterUsageCache {
 
   private requestAntigravity(
     paseo: Paseo | null, options?: AntigravityDemand,
+    onReading?: (report: NormalizedUsageReport) => void,
   ): Promise<void> | undefined {
     const ids = options?.antigravityProviders;
     const agy = this.antigravity;
@@ -1105,22 +1108,24 @@ export class SmartRouterUsageCache {
     const background = options?.backgroundAntigravity === true && !force;
     const release = background ? undefined : agy.beginVerification(ids);
     if (release) this.reportsRevision++;
-    const deadline = performance.now() + ANTIGRAVITY_BUDGET_MS;
+    const started = performance.now();
     let timer: ReturnType<typeof setTimeout>;
-    const fail = () => {
-      if (seq !== this.invalidationSeq) return;
-      if (ids === "all") agy.invalidate();
-      else for (const id of ids) agy.invalidate(id);
-    };
+    const discardOld = agy.onCatalogFailure(ids);
     const ready = Promise.all([this.getHostProviders(paseo), this.getProviderMeta()]);
     return Promise.race([
       ready,
       new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ANTIGRAVITY_BUDGET_MS); }),
     ])
       .then(async result => {
+        clearTimeout(timer);
         if (seq !== this.invalidationSeq || this.disposed) return;
-        if (!result || this.providerMetaReadError ||
-            isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) return fail();
+        if (!result || performance.now() - started >= ANTIGRAVITY_BUDGET_MS) {
+          return discardOld();
+        }
+        if (this.providerMetaReadError ||
+            isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) {
+          return agy.invalidate();
+        }
         const [host] = result;
         // Include healthy stock providers synthesized from the live catalog after both reads settle.
         const meta = buildProviderMetaMap(this.peekProviderMeta());
@@ -1129,18 +1134,22 @@ export class SmartRouterUsageCache {
         for (const id of targets) {
           if (!isRouterAntigravity(id)) continue;
           const slot = meta.get(id);
-          const remaining = deadline - performance.now();
+          const remaining = started + ANTIGRAVITY_RUN_MS - performance.now();
           if (!host.availableProviders.has(id) || host.disabledProviders.has(id) ||
               !slot || !eligibleAntigravity(slot) || remaining <= 0) {
             agy.invalidate(id);
             continue;
           }
-          pending.push(agy.refresh(slot, force, background, remaining));
+          pending.push(agy.refresh(slot, force, background, remaining).then(report => {
+            if (report) onReading?.(report);
+          }));
         }
         release?.();
         await Promise.all(pending);
       })
-      .catch(fail)
+      .catch(() => {
+        if (seq === this.invalidationSeq) discardOld();
+      })
       .finally(() => {
         clearTimeout(timer);
         release?.();
@@ -1149,8 +1158,25 @@ export class SmartRouterUsageCache {
       });
   }
 
-  private combinedUsage() {
-    const extra = this.currentAntigravityReports();
+  // A caller owns its wait, never the shared probe. Keep only readings it saw finish in time.
+  private waitForAntigravity(paseo: Paseo | null, options?: AntigravityDemand, budgetMs = ANTIGRAVITY_BUDGET_MS) {
+    const until = performance.now() + Math.min(budgetMs, ANTIGRAVITY_BUDGET_MS);
+    const verified: NormalizedUsageReport[] = [];
+    const pending = this.requestAntigravity(paseo, options, report => {
+      if (performance.now() < until) verified.push(report);
+    });
+    if (!pending) return;
+    let timer: ReturnType<typeof setTimeout>;
+    return Promise.race([
+      pending,
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, Math.max(0, until - performance.now()));
+      }),
+    ]).then(() => verified.slice()).finally(() => clearTimeout(timer));
+  }
+
+  private combinedUsage(verified?: readonly NormalizedUsageReport[]) {
+    const extra = this.currentAntigravityReports().filter(report => !verified || verified.includes(report));
     if (!extra.length) return { reports: this.reports, fetchedAtMs: this.fetchedAtMs };
     if (this.isExpired()) {
       return {
@@ -1173,9 +1199,9 @@ export class SmartRouterUsageCache {
     return this.reportsRevision;
   }
 
-  peekUsageSnapshot(): UsageSnapshot {
+  peekUsageSnapshot(verified?: readonly NormalizedUsageReport[]): UsageSnapshot {
     const now = this.nowMs();
-    const { reports, fetchedAtMs } = this.combinedUsage();
+    const { reports, fetchedAtMs } = this.combinedUsage(verified);
     const age = fetchedAtMs > 0 ? now - fetchedAtMs : Number.POSITIVE_INFINITY;
     const slotAccountIds = new Map(this.slotAccountIds);
     for (const r of reports) {
@@ -1699,31 +1725,12 @@ export class SmartRouterUsageCache {
       skipBackgroundRefresh?: boolean;
     },
   ): Promise<UsageSnapshot> {
-    const pending = this.requestAntigravity(paseo, options);
+    const pending = this.waitForAntigravity(paseo, options, options?.waitBudgetMs);
     const base = this.baseUsageSnapshotForCreateHook(paseo, options);
     if (!pending) return base;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const [ready] = await Promise.all([
-        Promise.race([
-          pending.then(() => true),
-          new Promise<false>(resolve => {
-            timer = setTimeout(() => resolve(false), options?.waitBudgetMs ?? ANTIGRAVITY_BUDGET_MS + 100);
-          }),
-        ]),
-        base,
-      ]);
-      const snapshot = this.peekUsageSnapshot();
-      if (snapshot.isExpired) return { ...snapshot, reports: [], fetchedAtMs: 0 };
-      if (ready) return snapshot;
-      // A pending login check must not authorize dispatch from the previous login.
-      const ids = options?.antigravityProviders;
-      const reports = snapshot.reports.filter(r => !isAntigravityProvider(r.sourceId) ||
-        r.sourceId === "better-paseo-antigravity" || (ids !== "all" && !ids?.includes(r.sourceId)));
-      return { ...snapshot, reports };
-    } finally {
-      clearTimeout(timer);
-    }
+    const [verified] = await Promise.all([pending, base]);
+    const snapshot = this.peekUsageSnapshot(verified);
+    return snapshot.isExpired ? { ...snapshot, reports: [], fetchedAtMs: 0 } : snapshot;
   }
 
   private async baseUsageSnapshotForCreateHook(
@@ -1788,8 +1795,8 @@ export class SmartRouterUsageCache {
     paseo: Paseo | null,
     options?: AntigravityDemand & { forceRefresh?: boolean },
   ): Promise<NormalizedUsageReport[]> {
-    await Promise.all([this.refreshBaseUsage(paseo, options), this.requestAntigravity(paseo, options)]);
-    return this.peekReports();
+    const [, verified] = await Promise.all([this.refreshBaseUsage(paseo, options), this.waitForAntigravity(paseo, options)]);
+    return this.combinedUsage(verified).reports;
   }
 
   private async refreshBaseUsage(
