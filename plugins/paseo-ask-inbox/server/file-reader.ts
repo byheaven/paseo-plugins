@@ -163,7 +163,7 @@ function isWithinRoot(candidatePath: string, rootPath: string): boolean {
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
-function isSensitivePath(filePath: string): boolean {
+export function isSensitivePath(filePath: string): boolean {
   if (isInternalPluginDataPath(filePath)) return true;
 
   const segments = filePath.split(sep).filter(Boolean);

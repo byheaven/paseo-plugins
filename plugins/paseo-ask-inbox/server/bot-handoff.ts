@@ -35,7 +35,9 @@ interface BotChat {
 interface HostBotDirectory {
   readonly hostId: string;
   readonly paMatch: BotChat | null;
+  readonly paMatches: readonly BotChat[];
   readonly paPrimary: BotChat | null;
+  readonly paPrimaries: readonly BotChat[];
   readonly paSecondary: BotChat | null;
   readonly otherBots: readonly BotChat[];
   readonly sawWholeDirectory: boolean;
@@ -155,6 +157,8 @@ async function collectHostDirectory(
   const preferredMatch = options.preferredBotMatch?.trim() || "";
   const repoToken = options.repoToken?.trim().toLowerCase() || "";
   const otherBots: BotChat[] = [];
+  const paMatches: BotChat[] = [];
+  const paPrimaries: BotChat[] = [];
   let paMatch: BotChat | null = null;
   let paPrimary: BotChat | null = null;
   let paSecondary: BotChat | null = null;
@@ -177,12 +181,19 @@ async function collectHostDirectory(
         otherBots.push(chat);
         continue;
       }
+      const matchesPreferred = preferredMatch
+        ? contains(agent.title, preferredMatch) || contains(agent.cwd, preferredMatch)
+        : false;
+      if (matchesPreferred) {
+        paMatches.push(chat);
+      }
       if (bot.isPrimary) {
         paPrimary ??= chat;
+        paPrimaries.push(chat);
         continue;
       }
       const matchesOwner = preferredMatch
-        ? contains(agent.title, preferredMatch) || contains(agent.cwd, preferredMatch)
+        ? matchesPreferred
         : repoToken && agent.title?.trim().toLowerCase() === repoToken;
       if (matchesOwner) {
         paMatch ??= chat;
@@ -194,7 +205,16 @@ async function collectHostDirectory(
     cursor = page.pageInfo.nextCursor;
   }
 
-  return { hostId, paMatch, paPrimary, paSecondary, otherBots, sawWholeDirectory };
+  return {
+    hostId,
+    paMatch,
+    paMatches,
+    paPrimary,
+    paPrimaries,
+    paSecondary,
+    otherBots,
+    sawWholeDirectory,
+  };
 }
 
 function selectBotFromDirectories(
@@ -283,6 +303,99 @@ export async function findBotOnApi(
   })?.target ?? null;
 }
 
+async function selectStrictBotFromDirectories(
+  directories: readonly HostBotDirectory[],
+  options: {
+    readonly preferredBotMatch?: string | null;
+    readonly requirePrimaryBot?: boolean;
+    readonly allHostsScanned: boolean;
+    readonly isActivePaseoBot: ActivePaseoBotCheck;
+  },
+): Promise<{ readonly hostId: string; readonly target: BotTarget }> {
+  const preferredMatch = options.preferredBotMatch?.trim() || "";
+  const complete = options.allHostsScanned && directories.every((dir) => dir.sawWholeDirectory);
+  if (!complete) {
+    throw new Error(
+      preferredMatch
+        ? `Bot 目录未完整扫描，已停止投递（${preferredMatch}）`
+        : "Bot 目录未完整扫描，已停止投递",
+    );
+  }
+
+  const filterActiveOtherBots = async (
+    list: readonly { hostId: string; chat: BotChat }[],
+  ): Promise<Array<{ hostId: string; chat: BotChat }>> => {
+    const active: Array<{ hostId: string; chat: BotChat }> = [];
+    for (const entry of list) {
+      if (entry.chat.bot.source === "paseo-bots") {
+        const botId = entry.chat.bot.botId;
+        if (!botId || !(await options.isActivePaseoBot(botId))) continue;
+      }
+      active.push(entry);
+    }
+    return active;
+  };
+
+  if (preferredMatch) {
+    const paMatches = directories.flatMap((dir) =>
+      dir.paMatches.map((chat) => ({ hostId: dir.hostId, chat })),
+    );
+    const rawOtherMatches = directories.flatMap((dir) =>
+      dir.otherBots
+        .filter(({ target }) => contains(target.botName, preferredMatch))
+        .map((chat) => ({ hostId: dir.hostId, chat })),
+    );
+    const otherMatches = await filterActiveOtherBots(rawOtherMatches);
+    // H1: Unify candidates across ALL bot sources so a PA bot never silently wins over a colliding active bot.
+    const candidates = [...paMatches, ...otherMatches];
+    if (candidates.length === 0) {
+      throw new Error(`未找到归属 Bot（${preferredMatch}）`);
+    }
+    const distinctKeys = new Set(
+      candidates.map(({ hostId, chat }) =>
+        chat.bot.source === "personal-assistants"
+          ? `${hostId}:pa:${chat.target.agentId}`
+          : `${hostId}:${botGroupKey(chat.bot)}`,
+      ),
+    );
+    if (distinctKeys.size > 1) {
+      throw new Error(`归属 Bot 匹配不唯一，存在多个匹配项（${preferredMatch}）`);
+    }
+    const [picked] = candidates;
+    return { hostId: picked!.hostId, target: picked!.chat.target };
+  }
+
+  if (options.requirePrimaryBot) {
+    const paPrimaries = directories.flatMap((dir) =>
+      dir.paPrimaries.map((chat) => ({ hostId: dir.hostId, chat })),
+    );
+    const rawOtherPrimaries = directories.flatMap((dir) =>
+      dir.otherBots
+        .filter(({ bot }) => bot.isPrimary)
+        .map((chat) => ({ hostId: dir.hostId, chat })),
+    );
+    const otherPrimaries = await filterActiveOtherBots(rawOtherPrimaries);
+    const allPrimaries = [...paPrimaries, ...otherPrimaries];
+    if (allPrimaries.length === 0) {
+      throw new Error("未找到主 Bot");
+    }
+    const distinctKeys = new Set(
+      allPrimaries.map(({ hostId, chat }) =>
+        chat.bot.source === "personal-assistants"
+          ? `${hostId}:pa:${chat.target.agentId}`
+          : `${hostId}:${botGroupKey(chat.bot)}`,
+      ),
+    );
+    if (distinctKeys.size > 1) {
+      throw new Error("主 Bot 存在多个匹配项，已停止投递");
+    }
+    const [picked] = allPrimaries;
+    return { hostId: picked!.hostId, target: picked!.chat.target };
+  }
+
+  throw new Error("严格归属模式需要明确指定归属 Bot 或主 Bot");
+}
+
 export async function deliverPromptToOwningBot(params: {
   paseo: Paseo;
   sourceAgentId?: string | null;
@@ -291,18 +404,25 @@ export async function deliverPromptToOwningBot(params: {
   parentServerId: string | null;
   reportToChatId: string | null;
   preferredBotMatch: string | null;
+  preferredServerId?: string | null;
+  requirePrimaryBot?: boolean;
+  strictOwner?: boolean;
   prompt: string;
   messageId: string;
   canSend?: () => Promise<boolean>;
   abortedMessage?: string;
   isActivePaseoBot?: ActivePaseoBotCheck;
-}): Promise<{ botName: string; botAgentId: string }> {
+}): Promise<{ botServerId: string | null; botName: string; botAgentId: string }> {
   const preferredBotMatch = params.preferredBotMatch?.trim() || null;
+  const preferredServerId = params.preferredServerId?.trim() || null;
   const repoToken = basenameToken(params.cwd);
   const excludeAgentId = params.sourceAgentId ?? null;
   const isActivePaseoBot = params.isActivePaseoBot ?? defaultActivePaseoBotCheck();
 
-  const send = async (api: Pick<Paseo, "agents">, bot: BotTarget) => {
+  const directory = await params.paseo.hosts.list().catch(() => null);
+  const selfServerId = directory?.self?.serverId ?? null;
+
+  const send = async (api: Pick<Paseo, "agents">, bot: BotTarget, resolvedServerId: string | null) => {
     if (params.canSend && !(await params.canSend())) {
       throw new Error(params.abortedMessage ?? "本次交办已取消");
     }
@@ -310,11 +430,104 @@ export async function deliverPromptToOwningBot(params: {
       activeTurnBehavior: "queue",
       messageId: params.messageId,
     });
-    return { botName: bot.botName, botAgentId: bot.agentId };
+    return { botServerId: resolvedServerId, botName: bot.botName, botAgentId: bot.agentId };
   };
 
-  const directory = await params.paseo.hosts.list().catch(() => null);
-  const selfServerId = directory?.self?.serverId ?? null;
+  if (params.strictOwner) {
+    if (preferredServerId) {
+      if (selfServerId && preferredServerId === selfServerId) {
+        const localDir = await collectHostDirectory(params.paseo, selfServerId, {
+          excludeAgentId,
+          preferredBotMatch,
+          repoToken: null,
+        });
+        const chosen = await selectStrictBotFromDirectories([localDir], {
+          preferredBotMatch,
+          requirePrimaryBot: params.requirePrimaryBot,
+          allHostsScanned: true,
+          isActivePaseoBot,
+        });
+        return await send(params.paseo, chosen.target, selfServerId);
+      }
+      const targetHost = (directory?.hosts ?? []).find(
+        (h) => h.serverId === preferredServerId && h.enabled && h.status === "online",
+      );
+      if (!targetHost) {
+        throw new Error(`归属 Bot 所在主机当前离线或不可达（${preferredServerId}）`);
+      }
+      const remote = await params.paseo.hosts.client(preferredServerId).catch(() => null);
+      if (!remote) {
+        throw new Error(`归属 Bot 所在主机当前离线或不可达（${preferredServerId}）`);
+      }
+      try {
+        const remoteDir = await collectHostDirectory(remote, preferredServerId, {
+          preferredBotMatch,
+          repoToken: null,
+        });
+        const chosen = await selectStrictBotFromDirectories([remoteDir], {
+          preferredBotMatch,
+          requirePrimaryBot: params.requirePrimaryBot,
+          allHostsScanned: true,
+          isActivePaseoBot,
+        });
+        return await send(remote, chosen.target, preferredServerId);
+      } finally {
+        await remote.dispose().catch(() => {});
+      }
+    }
+
+    const localDir = await collectHostDirectory(params.paseo, LOCAL_HOST_KEY, {
+      excludeAgentId,
+      preferredBotMatch,
+      repoToken: null,
+    });
+    const remoteHosts = (directory?.hosts ?? []).filter(
+      (h) => h.enabled && h.status === "online" && h.serverId && h.serverId !== selfServerId,
+    );
+    const hasUnscannableEnabledHost = (directory?.hosts ?? []).some(
+      (h) => h.enabled && (!h.serverId || (h.serverId !== selfServerId && h.status !== "online")),
+    );
+    const directories: HostBotDirectory[] = [localDir];
+    let allHostsScanned = directory !== null && !hasUnscannableEnabledHost;
+
+    for (const host of remoteHosts) {
+      const serverId = host.serverId!;
+      const remote = await params.paseo.hosts.client(serverId).catch(() => null);
+      if (!remote) {
+        allHostsScanned = false;
+        continue;
+      }
+      try {
+        directories.push(
+          await collectHostDirectory(remote, serverId, {
+            preferredBotMatch,
+            repoToken: null,
+          }),
+        );
+      } finally {
+        await remote.dispose().catch(() => {});
+      }
+    }
+
+    const chosen = await selectStrictBotFromDirectories(directories, {
+      preferredBotMatch,
+      requirePrimaryBot: params.requirePrimaryBot,
+      allHostsScanned,
+      isActivePaseoBot,
+    });
+    if (chosen.hostId === LOCAL_HOST_KEY) {
+      return await send(params.paseo, chosen.target, selfServerId);
+    }
+    const remote = await params.paseo.hosts.client(chosen.hostId).catch(() => null);
+    if (!remote) {
+      throw new Error(`归属 Bot 所在主机当前离线或不可达（${chosen.hostId}）`);
+    }
+    try {
+      return await send(remote, chosen.target, chosen.hostId);
+    } finally {
+      await remote.dispose().catch(() => {});
+    }
+  }
 
   if (params.parentAgentId) {
     const parentIsRemote = Boolean(
@@ -325,14 +538,14 @@ export async function deliverPromptToOwningBot(params: {
       if (remote) {
         try {
           const parent = await readBotChat(remote, params.parentAgentId);
-          if (parent) return await send(remote, parent.target);
+          if (parent) return await send(remote, parent.target, params.parentServerId);
         } finally {
           await remote.dispose().catch(() => {});
         }
       }
     } else {
       const parent = await readBotChat(params.paseo, params.parentAgentId, excludeAgentId);
-      if (parent) return await send(params.paseo, parent.target);
+      if (parent) return await send(params.paseo, parent.target, selfServerId);
     }
   }
 
@@ -343,7 +556,7 @@ export async function deliverPromptToOwningBot(params: {
       excludeAgentId,
       isActivePaseoBot,
     );
-    if (reported) return await send(params.paseo, reported.target);
+    if (reported) return await send(params.paseo, reported.target, selfServerId);
   }
 
   const localDir = await collectHostDirectory(params.paseo, LOCAL_HOST_KEY, {
@@ -351,9 +564,9 @@ export async function deliverPromptToOwningBot(params: {
     preferredBotMatch,
     repoToken,
   });
-  if (localDir.paMatch) return await send(params.paseo, localDir.paMatch.target);
+  if (localDir.paMatch) return await send(params.paseo, localDir.paMatch.target, selfServerId);
   if (localDir.paPrimary && !preferredBotMatch && !repoToken) {
-    return await send(params.paseo, localDir.paPrimary.target);
+    return await send(params.paseo, localDir.paPrimary.target, selfServerId);
   }
 
   const remoteHosts = (directory?.hosts ?? []).filter(
@@ -391,7 +604,7 @@ export async function deliverPromptToOwningBot(params: {
     );
   }
   if (chosen.hostId === LOCAL_HOST_KEY) {
-    return await send(params.paseo, chosen.target);
+    return await send(params.paseo, chosen.target, selfServerId);
   }
 
   const remote = await params.paseo.hosts.client(chosen.hostId).catch(() => null);
@@ -401,7 +614,7 @@ export async function deliverPromptToOwningBot(params: {
     );
   }
   try {
-    return await send(remote, chosen.target);
+    return await send(remote, chosen.target, chosen.hostId);
   } finally {
     await remote.dispose().catch(() => {});
   }

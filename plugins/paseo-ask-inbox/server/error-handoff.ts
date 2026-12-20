@@ -138,7 +138,7 @@ export async function handoffErroredAgentToBot(
     onHistoryRecorded?: (record: HistoryLedgerRecord) => unknown;
     now?: () => number;
   },
-): Promise<{ ok: true; botName: string; botAgentId: string }> {
+): Promise<{ ok: true; botServerId: string | null; botName: string; botAgentId: string }> {
   const handle = paseo.agents.ref(input.agentId);
   const snapshot = (await handle.refresh())?.agent;
   if (!snapshot) throw new Error("目标会话暂时不可用");
@@ -311,5 +311,10 @@ export async function handoffErroredAgentToBot(
     }),
   ).catch(() => {});
 
-  return { ok: true, botName: handoff.botName, botAgentId: handoff.botAgentId };
+  return {
+    ok: true,
+    botServerId: handoff.botServerId,
+    botName: handoff.botName,
+    botAgentId: handoff.botAgentId,
+  };
 }

@@ -4,6 +4,7 @@ import { useCallback } from "react";
 import type { AnnotationSessionEvent } from "../shared/chat-annotation-record";
 import type { HistoryLedgerRecord, HostHistorySnapshot } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
+import type { HostProjectOverviewSnapshot } from "../shared/project-overview";
 import {
   actOnAskCardRpc,
   annotationSessionEventsSub,
@@ -17,6 +18,16 @@ import {
   inboxEventsSub,
   inboxSnapshotRpc,
   listSchedulesMetaRpc,
+  overviewCaptureAddRpc,
+  overviewCaptureUndoRpc,
+  overviewDispatchItemRpc,
+  overviewEventsSub,
+  overviewMutateGoalRpc,
+  overviewResetBrakeRpc,
+  overviewSettleItemRpc,
+  overviewSnapshotRpc,
+  overviewVisionReadRpc,
+  overviewVisionSaveRpc,
   readLinkedFileRpc,
   restorePendingCardsRpc,
   settleReportRpc,
@@ -41,6 +52,10 @@ import {
   reconcileLocalDraftsWithActiveItems,
   registerHostDraftTransport,
 } from "./draft-store";
+import {
+  markHostOverviewOffline,
+  receiveHostOverviewSnapshot,
+} from "./overview-store";
 import { webDraftStorageAdapter, webInboxCacheStorageAdapter } from "./web";
 
 type ReadFileInput = RpcInput<typeof readLinkedFileRpc>;
@@ -62,6 +77,20 @@ type SettleReportInput = RpcInput<typeof settleReportRpc>;
 type SettleReportOutput = RpcOutput<typeof settleReportRpc>;
 type SettleReportInvoker = (input: SettleReportInput) => Promise<SettleReportOutput>;
 
+type OverviewGoalInput = RpcInput<typeof overviewMutateGoalRpc>;
+type OverviewGoalOutput = RpcOutput<typeof overviewMutateGoalRpc>;
+type OverviewDispatchInput = RpcInput<typeof overviewDispatchItemRpc>;
+type OverviewDispatchOutput = RpcOutput<typeof overviewDispatchItemRpc>;
+type OverviewSettleInput = RpcInput<typeof overviewSettleItemRpc>;
+type OverviewSettleOutput = RpcOutput<typeof overviewSettleItemRpc>;
+type OverviewResetBrakeOutput = RpcOutput<typeof overviewResetBrakeRpc>;
+type OverviewVisionReadOutput = RpcOutput<typeof overviewVisionReadRpc>;
+type OverviewVisionSaveInput = RpcInput<typeof overviewVisionSaveRpc>;
+type OverviewVisionSaveOutput = RpcOutput<typeof overviewVisionSaveRpc>;
+type OverviewCaptureAddInput = RpcInput<typeof overviewCaptureAddRpc>;
+type OverviewCaptureAddOutput = RpcOutput<typeof overviewCaptureAddRpc>;
+type OverviewCaptureUndoOutput = RpcOutput<typeof overviewCaptureUndoRpc>;
+
 export interface ClientScheduleMeta {
   id: string;
   name: string;
@@ -77,6 +106,15 @@ interface HostRpcBundle {
   handoffErroredAgent: HandoffErrorInvoker;
   settleReport: SettleReportInvoker;
   fetchInboxSnapshot: (refresh?: boolean) => Promise<HostInboxSnapshot>;
+  fetchOverviewSnapshot: (refresh?: boolean) => Promise<HostProjectOverviewSnapshot>;
+  mutateOverviewGoal: (input: OverviewGoalInput) => Promise<OverviewGoalOutput>;
+  dispatchOverviewItem: (input: OverviewDispatchInput) => Promise<OverviewDispatchOutput>;
+  settleOverviewItem: (input: OverviewSettleInput) => Promise<OverviewSettleOutput>;
+  resetOverviewBrake: (projectKey: string) => Promise<OverviewResetBrakeOutput>;
+  readOverviewVision: (projectKey: string) => Promise<OverviewVisionReadOutput>;
+  saveOverviewVision: (input: OverviewVisionSaveInput) => Promise<OverviewVisionSaveOutput>;
+  addOverviewCapture: (input: OverviewCaptureAddInput) => Promise<OverviewCaptureAddOutput>;
+  undoOverviewCapture: (captureId: string) => Promise<OverviewCaptureUndoOutput>;
   fetchHistoryLedger: () => Promise<HostHistorySnapshot>;
   appendHistoryRecord: (record: HistoryLedgerRecord) => Promise<{ ok: boolean }>;
   removeDismissedHistory: (
@@ -380,6 +418,9 @@ export function connectInboxHostRpc(
 
   let inboxResilient: ReturnType<typeof openResilientSubscription<HostInboxSnapshot>> | null = null;
   let draftsResilient: ReturnType<typeof openResilientSubscription<unknown>> | null = null;
+  let overviewResilient: ReturnType<
+    typeof openResilientSubscription<HostProjectOverviewSnapshot>
+  > | null = null;
 
   state.nextRegistration = (state.nextRegistration ?? 0) + 1;
   const bundle: HostRpcBundle = {
@@ -391,6 +432,15 @@ export function connectInboxHostRpc(
     handoffErroredAgent: (input) => client.rpc(handoffErroredAgentRpc, input),
     settleReport: (input) => client.rpc(settleReportRpc, input),
     fetchInboxSnapshot: (refresh = false) => client.rpc(inboxSnapshotRpc, { refresh }),
+    fetchOverviewSnapshot: (refresh = false) => client.rpc(overviewSnapshotRpc, { refresh }),
+    mutateOverviewGoal: (input) => client.rpc(overviewMutateGoalRpc, input),
+    dispatchOverviewItem: (input) => client.rpc(overviewDispatchItemRpc, input),
+    settleOverviewItem: (input) => client.rpc(overviewSettleItemRpc, input),
+    resetOverviewBrake: (projectKey) => client.rpc(overviewResetBrakeRpc, { projectKey }),
+    readOverviewVision: (projectKey) => client.rpc(overviewVisionReadRpc, { projectKey }),
+    saveOverviewVision: (input) => client.rpc(overviewVisionSaveRpc, input),
+    addOverviewCapture: (input) => client.rpc(overviewCaptureAddRpc, input),
+    undoOverviewCapture: (captureId) => client.rpc(overviewCaptureUndoRpc, { captureId }),
     fetchHistoryLedger: () => client.rpc(historyListRpc, {}),
     appendHistoryRecord: (record) => client.rpc(historyAppendRpc, { record }),
     removeDismissedHistory: (agentId, target) => {
@@ -418,6 +468,7 @@ export function connectInboxHostRpc(
     reconnectSubscriptions: () => {
       inboxResilient?.reconnectNow();
       draftsResilient?.reconnectNow();
+      overviewResilient?.reconnectNow();
       for (const watch of annotationWatches) watch.reconnectNow();
     },
   };
@@ -504,6 +555,24 @@ export function connectInboxHostRpc(
     isDisposed: () => disposed,
   });
 
+  overviewResilient = openResilientSubscription<HostProjectOverviewSnapshot>({
+    start: (onEvent, onClosed) => client.subscribe(overviewEventsSub, {}, onEvent, { onClosed }),
+    onEvent: (snapshot) => {
+      // H12: Never let overview snapshots bind hostId or accept placeholder "local" IDs.
+      const resolvedId = snapshot.serverId?.trim();
+      if (!resolvedId || resolvedId === "local") return;
+      if (hostId && hostId !== resolvedId) return;
+      receiveHostOverviewSnapshot(snapshot, bundle.registration);
+    },
+    onDisconnected: () => {
+      if (hostId && state.hosts.get(hostId) === bundle) {
+        markHostOverviewOffline(hostId, bundle.registration);
+      }
+    },
+    onUnsupported: () => {},
+    isDisposed: () => disposed,
+  });
+
   let connecting: Promise<void> | undefined;
   function connect(): Promise<void> {
     if (disposed || hostId || !client.paseo) return Promise.resolve();
@@ -553,6 +622,7 @@ export function connectInboxHostRpc(
     disposed = true;
     inboxResilient?.release();
     draftsResilient?.release();
+    overviewResilient?.release();
     releaseDraftTransport?.();
     releaseDraftTransport = null;
     releaseWebDraftLifecycle();
@@ -561,6 +631,7 @@ export function connectInboxHostRpc(
     if (hostId && state.hosts.get(hostId) === bundle) {
       state.hosts.delete(hostId);
       markHostSubscriptionActive(hostId, false);
+      markHostOverviewOffline(hostId, bundle.registration);
     }
   };
 }
@@ -881,6 +952,127 @@ export function resetRpcBridgeForTests(): void {
   state.connect.clear();
   state.scheduleCache.clear();
   state.hostWaiters?.clear();
+}
+
+export async function refreshOverviewOnConnectedHosts(force = true): Promise<void> {
+  const entries = Array.from(getSharedState().hosts.entries());
+  await Promise.all(
+    entries.map(async ([serverId, bundle]) => {
+      const reg = bundle.registration;
+      try {
+        const snap = await withBoundedTimeout(
+          bundle.fetchOverviewSnapshot(force),
+          8_000,
+          "HOST_OVERVIEW_TIMEOUT",
+        );
+        // H11: Drop stale refresh responses if host disconnected or re-registered while in flight.
+        if (getSharedState().hosts.get(serverId) !== bundle) return;
+        if (snap && snap.serverId === serverId && serverId !== "local") {
+          receiveHostOverviewSnapshot(snap, reg);
+        }
+      } catch {
+        // Older host or transient error; keep existing snapshot.
+      }
+    }),
+  );
+}
+
+export async function mutateOverviewGoalOnHost(
+  serverId: string,
+  input: OverviewGoalInput,
+): Promise<OverviewGoalOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
+  if (waited.status !== "ready") {
+    return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
+  }
+  return withBoundedTimeout(waited.bundle.mutateOverviewGoal(input), 10_000, "保存目标超时");
+}
+
+export async function dispatchOverviewItemOnHost(
+  serverId: string,
+  input: OverviewDispatchInput,
+): Promise<OverviewDispatchOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
+  if (waited.status !== "ready") {
+    return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
+  }
+  return withBoundedTimeout(waited.bundle.dispatchOverviewItem(input), 15_000, "交办超时");
+}
+
+export async function settleOverviewItemOnHost(
+  serverId: string,
+  input: OverviewSettleInput,
+): Promise<OverviewSettleOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
+  if (waited.status !== "ready") {
+    return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
+  }
+  return withBoundedTimeout(waited.bundle.settleOverviewItem(input), 10_000, "结案操作超时");
+}
+
+export async function resetOverviewBrakeOnHost(
+  serverId: string,
+  projectKey: string,
+): Promise<OverviewResetBrakeOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
+  if (waited.status !== "ready") {
+    return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
+  }
+  return withBoundedTimeout(waited.bundle.resetOverviewBrake(projectKey), 10_000, "恢复自主超时");
+}
+
+export async function readOverviewVisionOnHost(
+  serverId: string,
+  projectKey: string,
+): Promise<OverviewVisionReadOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
+  if (waited.status !== "ready") {
+    return {
+      ok: false,
+      projectKey,
+      projectLabel: projectKey,
+      editMode: "readonly",
+      canWrite: false,
+      content: "",
+      fullRevision: "",
+      lastModifiedMs: 0,
+      error: "目标主机尚未连接，暂时无法读取 Vision",
+    };
+  }
+  return withBoundedTimeout(waited.bundle.readOverviewVision(projectKey), 10_000, "读取 Vision 超时");
+}
+
+export async function saveOverviewVisionOnHost(
+  serverId: string,
+  input: OverviewVisionSaveInput,
+): Promise<OverviewVisionSaveOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
+  if (waited.status !== "ready") {
+    return { status: "error", error: "主写入主机当前离线，请稍后重试" };
+  }
+  return withBoundedTimeout(waited.bundle.saveOverviewVision(input), 15_000, "保存 Vision 超时");
+}
+
+export async function addOverviewCaptureOnHost(
+  serverId: string,
+  input: OverviewCaptureAddInput,
+): Promise<OverviewCaptureAddOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
+  if (waited.status !== "ready") {
+    return { ok: false, error: "主写入主机当前离线，请稍后重试" };
+  }
+  return withBoundedTimeout(waited.bundle.addOverviewCapture(input), 15_000, "记录速记超时");
+}
+
+export async function undoOverviewCaptureOnHost(
+  serverId: string,
+  captureId: string,
+): Promise<OverviewCaptureUndoOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
+  if (waited.status !== "ready") {
+    return { ok: false, error: "主写入主机当前离线，请稍后重试" };
+  }
+  return withBoundedTimeout(waited.bundle.undoOverviewCapture(captureId), 10_000, "撤销速记超时");
 }
 
 export function useReadLinkedFile(): (

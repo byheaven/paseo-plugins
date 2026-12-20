@@ -1,0 +1,239 @@
+import { useSyncExternalStore } from "react";
+import type {
+  HostProjectOverviewSnapshot,
+  OverviewProject,
+  QuickCaptureItem,
+} from "../shared/project-overview";
+
+export interface CrossHostOverviewState {
+  readonly enabled: boolean;
+  readonly isLoading: boolean;
+  readonly primaryHostId: string | null;
+  readonly activeHostId: string | null;
+  readonly activeHostLabel: string | null;
+  readonly writeMode: "primary" | "replica" | "readonly";
+  readonly canWrite: boolean;
+  readonly primaryOfflineReadOnly: boolean;
+  readonly multiPrimaryConflict: boolean;
+  readonly revision: string;
+  readonly humanRevision: string;
+  readonly projects: readonly OverviewProject[];
+  readonly recentCaptures: readonly QuickCaptureItem[];
+  readonly overviewError?: string;
+  readonly fetchedAtMs: number;
+}
+
+interface HostOverviewSlot {
+  readonly serverId: string;
+  readonly snapshot: HostProjectOverviewSnapshot;
+  readonly receivedAtMs: number;
+  readonly online: boolean;
+  readonly registration: number;
+}
+
+interface OverviewStoreInternals {
+  readonly slots: Map<string, HostOverviewSlot>;
+  readonly listeners: Set<() => void>;
+  cachedState: CrossHostOverviewState | null;
+}
+
+const STORE_KEY = Symbol.for("paseo-ask-inbox.overview-store.v2");
+const g = globalThis as typeof globalThis & { [STORE_KEY]?: OverviewStoreInternals };
+
+function getInternals(): OverviewStoreInternals {
+  if (!g[STORE_KEY]) {
+    g[STORE_KEY] = {
+      slots: new Map(),
+      listeners: new Set(),
+      cachedState: null,
+    };
+  }
+  return g[STORE_KEY]!;
+}
+
+function notify(): void {
+  const s = getInternals();
+  s.cachedState = null;
+  for (const listener of s.listeners) {
+    try {
+      listener();
+    } catch {
+      // Isolate listener errors.
+    }
+  }
+}
+
+export function receiveHostOverviewSnapshot(
+  snapshot: HostProjectOverviewSnapshot,
+  registration = 0,
+): boolean {
+  // H12: Never accept empty or placeholder serverIds.
+  const serverId = snapshot.serverId?.trim();
+  if (!serverId || serverId === "local") return false;
+
+  const s = getInternals();
+  const prev = s.slots.get(serverId);
+  // H11: Reject snapshots from an older registration epoch or older timestamp on the same registration.
+  if (prev) {
+    if (registration > 0 && prev.registration > registration) return false;
+    if (
+      registration > 0 &&
+      prev.registration === registration &&
+      !prev.online &&
+      snapshot.fetchedAtMs <= prev.snapshot.fetchedAtMs
+    ) {
+      return false;
+    }
+    if (
+      prev.registration === registration &&
+      snapshot.fetchedAtMs < prev.snapshot.fetchedAtMs
+    ) {
+      return false;
+    }
+  }
+
+  s.slots.set(serverId, {
+    serverId,
+    snapshot,
+    receivedAtMs: Date.now(),
+    online: true,
+    registration: Math.max(registration, prev?.registration ?? 0),
+  });
+  notify();
+  return true;
+}
+
+export function markHostOverviewOffline(serverId: string, registration = 0): void {
+  const s = getInternals();
+  const prev = s.slots.get(serverId);
+  if (!prev) return;
+  if (registration > 0 && prev.registration > registration) return;
+  if (!prev.online && prev.registration >= registration) return;
+  s.slots.set(serverId, {
+    ...prev,
+    online: false,
+    registration: Math.max(prev.registration, registration),
+  });
+  notify();
+}
+
+export function removeHostOverviewSlot(serverId: string): void {
+  const s = getInternals();
+  if (!s.slots.delete(serverId)) return;
+  notify();
+}
+
+export function resetOverviewStoreForTests(): void {
+  const s = getInternals();
+  s.slots.clear();
+  notify();
+}
+
+export function computeCrossHostOverviewState(): CrossHostOverviewState {
+  const s = getInternals();
+  if (s.cachedState) return s.cachedState;
+
+  const allSlots = Array.from(s.slots.values());
+  if (allSlots.length === 0) {
+    const loading: CrossHostOverviewState = {
+      enabled: false,
+      isLoading: true,
+      primaryHostId: null,
+      activeHostId: null,
+      activeHostLabel: null,
+      writeMode: "readonly",
+      canWrite: false,
+      primaryOfflineReadOnly: false,
+      multiPrimaryConflict: false,
+      revision: "",
+      humanRevision: "",
+      projects: [],
+      recentCaptures: [],
+      fetchedAtMs: 0,
+    };
+    s.cachedState = loading;
+    return loading;
+  }
+
+  const enabledSlots = allSlots.filter((slot) => slot.snapshot.enabled);
+  if (enabledSlots.length === 0) {
+    const disabled: CrossHostOverviewState = {
+      enabled: false,
+      isLoading: false,
+      primaryHostId: null,
+      activeHostId: null,
+      activeHostLabel: null,
+      writeMode: "readonly",
+      canWrite: false,
+      primaryOfflineReadOnly: false,
+      multiPrimaryConflict: false,
+      revision: "",
+      humanRevision: "",
+      projects: [],
+      recentCaptures: [],
+      fetchedAtMs: Math.max(...allSlots.map((sl) => sl.snapshot.fetchedAtMs)),
+    };
+    s.cachedState = disabled;
+    return disabled;
+  }
+
+  const onlinePrimaries = enabledSlots
+    .filter((sl) => sl.online && sl.snapshot.writeMode === "primary")
+    .sort((a, b) => b.snapshot.fetchedAtMs - a.snapshot.fetchedAtMs);
+
+  // H11: Fail closed to read-only if multiple online hosts simultaneously declare writeMode="primary".
+  const multiPrimaryConflict = onlinePrimaries.length > 1;
+  const uniqueOnlinePrimary = onlinePrimaries.length === 1 ? onlinePrimaries[0]! : null;
+
+  const anyOnlineEnabled = enabledSlots
+    .filter((sl) => sl.online)
+    .sort((a, b) => b.snapshot.fetchedAtMs - a.snapshot.fetchedAtMs)[0];
+
+  const freshestAny = enabledSlots
+    .slice()
+    .sort((a, b) => b.snapshot.fetchedAtMs - a.snapshot.fetchedAtMs)[0];
+
+  const chosen = uniqueOnlinePrimary ?? anyOnlineEnabled ?? freshestAny!;
+  const primaryHostId = uniqueOnlinePrimary ? uniqueOnlinePrimary.serverId : null;
+  const primaryOfflineReadOnly =
+    !multiPrimaryConflict &&
+    !uniqueOnlinePrimary &&
+    (enabledSlots.some((sl) => sl.snapshot.writeMode === "primary" && !sl.online) ||
+      chosen.snapshot.writeMode === "replica");
+
+  const next: CrossHostOverviewState = {
+    enabled: true,
+    isLoading: false,
+    primaryHostId,
+    activeHostId: chosen.serverId,
+    activeHostLabel: chosen.snapshot.hostLabel,
+    writeMode: uniqueOnlinePrimary ? "primary" : "readonly",
+    canWrite: Boolean(uniqueOnlinePrimary) && !multiPrimaryConflict,
+    primaryOfflineReadOnly,
+    multiPrimaryConflict,
+    revision: chosen.snapshot.revision,
+    humanRevision: chosen.snapshot.humanRevision ?? chosen.snapshot.revision,
+    projects: chosen.snapshot.projects,
+    recentCaptures: chosen.snapshot.recentCaptures,
+    ...(chosen.snapshot.overviewError ? { overviewError: chosen.snapshot.overviewError } : {}),
+    fetchedAtMs: chosen.snapshot.fetchedAtMs,
+  };
+  s.cachedState = next;
+  return next;
+}
+
+export function subscribeCrossHostOverview(listener: () => void): () => void {
+  const s = getInternals();
+  s.listeners.add(listener);
+  return () => {
+    s.listeners.delete(listener);
+  };
+}
+
+export function useCrossHostOverview(): CrossHostOverviewState {
+  return useSyncExternalStore(
+    subscribeCrossHostOverview,
+    computeCrossHostOverviewState,
+    computeCrossHostOverviewState,
+  );
+}

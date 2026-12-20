@@ -2,7 +2,7 @@ import { buildStructuredCardFingerprint } from "./drafts";
 import { fingerprintString } from "./question-parser";
 import type { InboxItem, InboxViewMode } from "./types";
 
-export type InboxNavigationViewParam = "pending" | "history" | "auto";
+export type InboxNavigationViewParam = "pending" | "projects" | "history" | "auto";
 
 export function inboxNoticeParams(
   data: Readonly<Record<string, unknown>> | undefined,
@@ -85,6 +85,9 @@ export function resolveEntryParamViewMode(params: {
   }
   if (params.viewParam === "history") {
     return { settled: true, viewMode: "history" };
+  }
+  if (params.viewParam === "projects") {
+    return { settled: true, viewMode: "projects" };
   }
   if (params.viewParam === "pending") {
     return { settled: true, viewMode: "pending" };

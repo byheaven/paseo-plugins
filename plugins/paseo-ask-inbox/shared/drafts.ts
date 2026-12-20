@@ -84,7 +84,7 @@ export type HostDraftsSnapshot = z.output<typeof hostDraftsSnapshotSchema>;
 
 export const inboxViewStateSchema = z.object({
   selectedFingerprint: z.string().max(320).nullable().default(null),
-  viewMode: z.enum(["pending", "history"]).default("pending"),
+  viewMode: z.enum(["pending", "projects", "history"]).default("pending"),
   groupMode: z.enum(["project", "host", "time"]).default("project"),
   typeFilter: z.enum(["all", "approvals", "errors", "questions", "reports"]).default("all"),
   historyGroupMode: z.enum(["time", "project", "host"]).default("time"),

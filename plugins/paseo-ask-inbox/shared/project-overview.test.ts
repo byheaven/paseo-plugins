@@ -1,0 +1,404 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  addGoalInOverviewMarkdown,
+  canonicalGithubItemKey,
+  canonicalMarkdownItemKey,
+  computeProjectAutonomyBrake,
+  deleteGoalInOverviewMarkdown,
+  findMarkdownSection,
+  parseOverviewMarkdown,
+  patchGoalAgentFieldsInOverviewMarkdown,
+  reorderGoalsInOverviewMarkdown,
+  resetProjectBrakeInOverviewMarkdown,
+  spliceMarkdownSectionBody,
+  splitVisionDisplaySections,
+  updateGoalInOverviewMarkdown,
+  upsertExecutionItemInOverviewMarkdown,
+} from "./project-overview";
+
+const SAMPLE_OUTPUT_DOC = [
+  "---",
+  "title: Output",
+  "dateModified: 2026-12-20T09:00:00+08:00",
+  "---",
+  "",
+  "Intro note preserved verbatim.",
+  "",
+  "## Vision",
+  "",
+  "Core thesis paragraph.",
+  "",
+  "```mermaid",
+  "flowchart LR",
+  "## Not A Heading Inside Mermaid",
+  "A --> B",
+  "```",
+  "",
+  "### Sub-heading inside Vision",
+  "Details kept inside section.",
+  "",
+  "## Authorities",
+  "",
+  "~~~base",
+  "views:",
+  "  - type: table",
+  "## Not A Heading Inside Base",
+  "~~~",
+  "",
+  "Tail prose.",
+  "",
+].join("\n");
+
+test("B9: findMarkdownSection respects YAML frontmatter, mermaid, and ~~~base fences", () => {
+  const sec = findMarkdownSection(SAMPLE_OUTPUT_DOC, "## Vision");
+  assert.equal(sec.status, "found");
+  if (sec.status !== "found") return;
+  assert.equal(sec.headingLine, "## Vision");
+  assert.equal(sec.headingLevel, 2);
+  assert.ok(sec.body.includes("## Not A Heading Inside Mermaid"));
+  assert.ok(sec.body.includes("### Sub-heading inside Vision"));
+  assert.ok(!sec.body.includes("## Authorities"));
+  assert.ok(!sec.body.includes("~~~base"));
+});
+
+test("B9: spliceMarkdownSectionBody preserves YAML, CRLF, BOM, and surrounding sections byte-for-byte", () => {
+  const crlfBomDoc = `\uFEFF${SAMPLE_OUTPUT_DOC.replace(/\n/g, "\r\n")}`;
+  const nextBody = "\nUpdated thesis with 中文多字节字符。\n\n### Kept H3\n\n---\n\nThematic break after blank line is allowed.\n\n```md\n## Fake heading inside fence is allowed\n```\n";
+  const res = spliceMarkdownSectionBody(crlfBomDoc, "## Vision", nextBody);
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+
+  assert.ok(res.content.startsWith("\uFEFF---\r\ntitle: Output\r\n"));
+  assert.ok(res.content.includes("Updated thesis with 中文多字节字符。"));
+  assert.ok(res.content.includes("## Authorities\r\n\r\n~~~base\r\n"));
+  assert.ok(res.content.endsWith("Tail prose.\r\n"));
+  // Verify exact byte-for-byte preservation outside Vision body
+  const beforeOrig = findMarkdownSection(crlfBomDoc, "## Vision");
+  const afterRes = findMarkdownSection(res.content, "## Vision");
+  assert.equal(beforeOrig.status, "found");
+  assert.equal(afterRes.status, "found");
+  if (beforeOrig.status !== "found" || afterRes.status !== "found") return;
+  assert.equal(
+    res.content.slice(0, afterRes.bodyStart),
+    crlfBomDoc.slice(0, beforeOrig.bodyStart),
+  );
+  assert.equal(
+    res.content.slice(afterRes.sectionEnd),
+    crlfBomDoc.slice(beforeOrig.sectionEnd),
+  );
+});
+
+test("B9: spliceMarkdownSectionBody rejects ATX H1/H2 escape, Setext H1/H2 escape, unclosed fence, and duplicate headings", () => {
+  // ATX H2 escape
+  const atxH2 = spliceMarkdownSectionBody(SAMPLE_OUTPUT_DOC, "## Vision", "\nGood line\n\n## Escaped Section\n");
+  assert.equal(atxH2.ok, false);
+
+  // ATX H1 escape
+  const atxH1 = spliceMarkdownSectionBody(SAMPLE_OUTPUT_DOC, "## Vision", "\n# Top Escape\n");
+  assert.equal(atxH1.ok, false);
+
+  // Setext H2 escape (paragraph immediately followed by ---)
+  const setextH2 = spliceMarkdownSectionBody(SAMPLE_OUTPUT_DOC, "## Vision", "\nFake Heading\n---\nBody\n");
+  assert.equal(setextH2.ok, false);
+
+  // Setext H1 escape (paragraph immediately followed by ===)
+  const setextH1 = spliceMarkdownSectionBody(SAMPLE_OUTPUT_DOC, "## Vision", "\nFake Title\n===\n");
+  assert.equal(setextH1.ok, false);
+
+  // Unclosed code fence swallowing ## Authorities
+  const unclosedFence = spliceMarkdownSectionBody(SAMPLE_OUTPUT_DOC, "## Vision", "\n```ts\nconst x = 1;\n");
+  assert.equal(unclosedFence.ok, false);
+
+  // Duplicate target heading in source
+  const dupDoc = `${SAMPLE_OUTPUT_DOC}\n## Vision\nDuplicate\n`;
+  const dup = spliceMarkdownSectionBody(dupDoc, "## Vision", "\nSafe body\n");
+  assert.equal(dup.ok, false);
+});
+
+const SAMPLE_OVERVIEW_MD = [
+  "---",
+  "title: Projects Overview",
+  "---",
+  "",
+  "Top custom prose kept verbatim.",
+  "",
+  "## Social App <!-- project:social -->",
+  "- **愿景摘要**: Low-friction real connection",
+  "- **主指标**: 7 日核心留存 · 41.2% · +2.4% <!-- metric:primary updated:2026-12-20 -->",
+  "- **制衡指标**: 误触打扰率 · 0.6% · 稳态 <!-- metric:counter updated:2026-12-20 -->",
+  "- **自主状态**: active · 节奏正常，当前无需决策 <!-- autonomy:status -->",
+  "",
+  "### [g-1] 重做首屏冷启动",
+  "- **说明**: 聚焦前 30 秒",
+  "- **状态**: on-track <!-- goal-status -->",
+  "- **简报**: 灰度分流已完成，观测次日回访 <!-- goal-summary updated:2026-12-20T08:00:00Z -->",
+  '- [i-1] [in-progress] 首屏好友近况排序灰度 <!-- meta:{"origin":"agent","autonomy":"auto","kind":"task","session":"srv-a/agent-9","updated":"2026-12-20T08:00:00Z"} -->',
+  '- [i-2] [open] 新用户空态文案改版 <!-- meta:{"origin":"agent","autonomy":"manual","kind":"proposal","rationale":"降低冷启动流失","updated":"2026-12-20T07:00:00Z"} -->',
+  "",
+  "### [g-2] 验证熟人轻互动模型",
+  "- **状态**: behind <!-- goal-status -->",
+  "- **简报**: 样本不足 <!-- goal-summary updated:2026-12-20T08:00:00Z -->",
+  "",
+  "## Free Scratch Section",
+  "Untouched non-project section.",
+  "",
+].join("\n");
+
+test("parseOverviewMarkdown parses projects, paired metrics, goals, items, and preserves unknown sections", () => {
+  const parsed = parseOverviewMarkdown(SAMPLE_OVERVIEW_MD);
+  assert.equal(parsed.projects.length, 1);
+  const social = parsed.projects[0]!;
+  assert.equal(social.key, "social");
+  assert.equal(social.label, "Social App");
+  assert.equal(social.primaryMetric?.name, "7 日核心留存");
+  assert.equal(social.primaryMetric?.value, "41.2%");
+  assert.equal(social.primaryMetric?.delta, "+2.4%");
+  assert.equal(social.counterMetric?.name, "误触打扰率");
+  assert.equal(social.counterMetric?.value, "0.6%");
+  assert.equal(social.goals.length, 2);
+  assert.equal(social.goals[0]?.id, "g-1");
+  assert.equal(social.goals[0]?.title, "重做首屏冷启动");
+  assert.equal(social.goals[0]?.note, "聚焦前 30 秒");
+  assert.equal(social.goals[0]?.status, "on-track");
+  assert.equal(social.goals[0]?.items.length, 2);
+  assert.equal(social.goals[0]?.items[0]?.session?.serverId, "srv-a");
+  assert.equal(social.goals[0]?.items[0]?.session?.agentId, "agent-9");
+  assert.equal(social.goals[1]?.status, "behind");
+});
+
+test("B14: human goal edits preserve agent metrics/items and unknown prose, while agent patches never resurrect deleted goals", () => {
+  // 1. Human renames g-1 and adds a new goal g-3
+  const renamed = updateGoalInOverviewMarkdown(SAMPLE_OVERVIEW_MD, {
+    projectKey: "social",
+    goalId: "g-1",
+    title: "重做首屏冷启动，30 秒内看到真实好友",
+    note: "只看真实互动",
+  });
+  assert.equal(renamed.ok, true);
+  if (!renamed.ok) return;
+  assert.ok(renamed.content.includes("Top custom prose kept verbatim."));
+  assert.ok(renamed.content.includes("## Free Scratch Section\nUntouched non-project section."));
+  const afterRename = parseOverviewMarkdown(renamed.content);
+  assert.equal(afterRename.projects[0]?.goals[0]?.title, "重做首屏冷启动，30 秒内看到真实好友");
+  assert.equal(afterRename.projects[0]?.goals[0]?.items.length, 2);
+
+  // 2. Human adds a goal
+  const added = addGoalInOverviewMarkdown(renamed.content, {
+    projectKey: "social",
+    projectLabel: "Social App",
+    goalId: "g-3",
+    title: "守住零骚扰底线",
+  });
+  assert.equal(added.ok, true);
+  if (!added.ok) return;
+  assert.equal(parseOverviewMarkdown(added.content).projects[0]?.goals.length, 3);
+
+  // 3. Human reorders goals [g-2, g-3, g-1]
+  const reordered = reorderGoalsInOverviewMarkdown(added.content, {
+    projectKey: "social",
+    orderedGoalIds: ["g-2", "g-3", "g-1"],
+  });
+  assert.equal(reordered.ok, true);
+  if (!reordered.ok) return;
+  assert.deepEqual(
+    parseOverviewMarkdown(reordered.content).projects[0]?.goals.map((g) => g.id),
+    ["g-2", "g-3", "g-1"],
+  );
+
+  // 4. Human deletes g-2
+  const deleted = deleteGoalInOverviewMarkdown(reordered.content, {
+    projectKey: "social",
+    goalId: "g-2",
+  });
+  assert.equal(deleted.ok, true);
+  if (!deleted.ok) return;
+  assert.deepEqual(
+    parseOverviewMarkdown(deleted.content).projects[0]?.goals.map((g) => g.id),
+    ["g-3", "g-1"],
+  );
+
+  // 5. Agent tries to patch deleted g-2 -> MUST FAIL CLOSED, never resurrect!
+  const stalePatch = patchGoalAgentFieldsInOverviewMarkdown(deleted.content, {
+    projectKey: "social",
+    goalId: "g-2",
+    status: "on-track",
+    summary: "Should not resurrect",
+    updatedAt: "2026-12-20T10:00:00Z",
+  });
+  assert.equal(stalePatch.ok, false);
+
+  // 6. Agent patches surviving g-1 -> updates status/summary WITHOUT touching human title or note!
+  const okPatch = patchGoalAgentFieldsInOverviewMarkdown(deleted.content, {
+    projectKey: "social",
+    goalId: "g-1",
+    status: "behind",
+    summary: "次日回访略降，正在定位",
+    updatedAt: "2026-12-20T10:05:00Z",
+  });
+  assert.equal(okPatch.ok, true);
+  if (!okPatch.ok) return;
+  const patchedGoal = parseOverviewMarkdown(okPatch.content).projects[0]?.goals.find((g) => g.id === "g-1");
+  assert.equal(patchedGoal?.title, "重做首屏冷启动，30 秒内看到真实好友");
+  assert.equal(patchedGoal?.note, "只看真实互动");
+  assert.equal(patchedGoal?.status, "behind");
+  assert.equal(patchedGoal?.summary, "次日回访略降，正在定位");
+
+  // 7. Agent upserts execution item by captureId/itemId idempotently
+  const upserted = upsertExecutionItemInOverviewMarkdown(okPatch.content, {
+    projectKey: "social",
+    goalId: "g-1",
+    item: {
+      id: "i-cap-1",
+      status: "open",
+      title: "首屏先看 3 位好友近况",
+      origin: "human",
+      autonomy: "manual",
+      kind: "idea",
+      captureId: "cap-99",
+      updatedAt: "2026-12-20T10:06:00Z",
+    },
+  });
+  assert.equal(upserted.ok, true);
+  if (!upserted.ok) return;
+  // Calling again with same captureId updates in-place instead of duplicating
+  const upsertedAgain = upsertExecutionItemInOverviewMarkdown(upserted.content, {
+    projectKey: "social",
+    goalId: "g-1",
+    item: {
+      id: "i-cap-1-dup",
+      status: "open",
+      title: "首屏先看 3 位好友近况（补充）",
+      origin: "human",
+      autonomy: "manual",
+      kind: "idea",
+      captureId: "cap-99",
+      updatedAt: "2026-12-20T10:07:00Z",
+    },
+  });
+  assert.equal(upsertedAgain.ok, true);
+  if (!upsertedAgain.ok) return;
+  const g1Items = parseOverviewMarkdown(upsertedAgain.content).projects[0]?.goals.find((g) => g.id === "g-1")?.items ?? [];
+  assert.equal(g1Items.filter((item) => item.captureId === "cap-99").length, 1);
+});
+
+test("B5 & B8: canonical keys normalize consistently and autonomous brake trips on 2 consecutive drops and resets cleanly", () => {
+  assert.equal(canonicalMarkdownItemKey("social", "i-1"), "md:social:i-1");
+  assert.equal(canonicalGithubItemKey("Org/App", 42), "gh:org/app#42");
+
+  const items = [
+    {
+      id: "a1",
+      status: "dropped" as const,
+      title: "Proposal 1",
+      origin: "agent" as const,
+      autonomy: "auto" as const,
+      kind: "proposal" as const,
+      outcome: "dropped" as const,
+      settledAt: "2026-12-20T09:00:00Z",
+    },
+    {
+      id: "a2",
+      status: "done" as const,
+      title: "Task 2",
+      origin: "agent" as const,
+      autonomy: "auto" as const,
+      kind: "task" as const,
+      outcome: "reverted" as const,
+      settledAt: "2026-12-20T08:00:00Z",
+    },
+    {
+      id: "h1",
+      status: "dropped" as const,
+      title: "Manual idea dropped (ignored by autonomous brake)",
+      origin: "human" as const,
+      autonomy: "manual" as const,
+      kind: "idea" as const,
+      outcome: "dropped" as const,
+      settledAt: "2026-12-20T10:00:00Z",
+    },
+  ];
+  const tripped = computeProjectAutonomyBrake(items);
+  assert.equal(tripped.tripped, true);
+  assert.equal(tripped.consecutiveNegative, 2);
+
+  // Resetting brake after 09:30 clears tripped state
+  const cleared = computeProjectAutonomyBrake(items, "2026-12-20T09:30:00Z");
+  assert.equal(cleared.tripped, false);
+  assert.equal(cleared.consecutiveNegative, 0);
+
+  const resetMd = resetProjectBrakeInOverviewMarkdown(SAMPLE_OVERVIEW_MD, {
+    projectKey: "social",
+    resetAt: "2026-12-20T10:30:00Z",
+  });
+  assert.equal(resetMd.ok, true);
+  if (!resetMd.ok) return;
+  assert.equal(parseOverviewMarkdown(resetMd.content).projects[0]?.brakeResetAt, "2026-12-20T10:30:00Z");
+});
+
+test("splitVisionDisplaySections splits reading sections while keeping fenced headings intact", () => {
+  const md = "# Title\n\nIntro\n\n## Section 1\nBody 1\n```md\n## Inside Fence\n```\n\n## Section 2\nBody 2\n";
+  const sections = splitVisionDisplaySections(md);
+  assert.equal(sections.length, 3);
+  assert.equal(sections[0]?.heading, "# Title");
+  assert.equal(sections[1]?.heading, "## Section 1");
+  assert.ok(sections[1]?.body.includes("## Inside Fence"));
+  assert.equal(sections[2]?.heading, "## Section 2");
+});
+
+test("H9 & H10: lone CR heading blocked, BOM heading without YAML found, multiline Setext preserved, fenced goal lines untouched, plain H3 survives goal delete", () => {
+  // Lone CR smuggling H2 must fail
+  const crSmuggle = spliceMarkdownSectionBody(SAMPLE_OUTPUT_DOC, "## Vision", "\nSafe\r## Smuggled\n");
+  assert.equal(crSmuggle.ok, false);
+
+  // BOM without YAML on first heading
+  const bomFirst = "\uFEFF## Vision\n\nBody.\n\n## Next\nKeep.\n";
+  const bomSec = findMarkdownSection(bomFirst, "## Vision");
+  assert.equal(bomSec.status, "found");
+  const bomSplice = spliceMarkdownSectionBody(bomFirst, "## Vision", "\nNew body.\n\n");
+  assert.equal(bomSplice.ok, true);
+  if (bomSplice.ok) {
+    assert.ok(bomSplice.content.startsWith("\uFEFF## Vision\n"));
+    assert.ok(bomSplice.content.includes("## Next\nKeep.\n"));
+  }
+
+  // Multi-line Setext heading after Vision keeps line 1 outside Vision body
+  const multilineSetext = "## Vision\n\nVision body.\n\nSetext line 1\nSetext line 2\n-----\nNext body.\n";
+  const mSec = findMarkdownSection(multilineSetext, "## Vision");
+  assert.equal(mSec.status, "found");
+  if (mSec.status === "found") {
+    assert.ok(!mSec.body.includes("Setext line 1"));
+    assert.ok(!mSec.body.includes("Setext line 2"));
+  }
+
+  // Fenced example lines inside goal untouched on update, and plain ### subsection survives delete
+  const fencedAndPlain = [
+    "## Alpha <!-- project:alpha -->",
+    "### [g-1] Goal One",
+    "```md",
+    "- **说明**: Fenced example note",
+    "- **状态**: behind <!-- goal-status -->",
+    "```",
+    "- **状态**: on-track <!-- goal-status -->",
+    "",
+    "### Plain Notes Subsection",
+    "Keep this plain subsection verbatim.",
+    "",
+  ].join("\n");
+  const upd = updateGoalInOverviewMarkdown(fencedAndPlain, {
+    projectKey: "alpha",
+    goalId: "g-1",
+    title: "Goal One Updated",
+    note: "Real human note",
+  });
+  assert.equal(upd.ok, true);
+  if (upd.ok) {
+    assert.ok(upd.content.includes("- **说明**: Fenced example note"));
+    assert.ok(upd.content.includes("- **说明**: Real human note"));
+    const del = deleteGoalInOverviewMarkdown(upd.content, { projectKey: "alpha", goalId: "g-1" });
+    assert.equal(del.ok, true);
+    if (del.ok) {
+      assert.ok(del.content.includes("### Plain Notes Subsection\nKeep this plain subsection verbatim."));
+    }
+  }
+});

@@ -19,6 +19,7 @@ import {
   askInboxSettings,
   DEFAULT_ASK_INBOX_CONFIG,
   projectGroupRuleSchema,
+  projectOverviewConfigSchema,
   type AskInboxConfig,
 } from "../shared/settings";
 import { z } from "zod";
@@ -70,6 +71,15 @@ function ReadyAskInboxSettings({
     JSON.stringify(settings.values.projectRules, null, 2),
   );
   const [showAdvanced, setShowAdvanced] = useState(settings.values.projectRules.length > 0);
+  const [overviewEnabled, setOverviewEnabled] = useState(
+    settings.values.projectOverview.enabled,
+  );
+  const [overviewJson, setOverviewJson] = useState(
+    JSON.stringify(settings.values.projectOverview, null, 2),
+  );
+  const [showOverviewConfig, setShowOverviewConfig] = useState(
+    settings.values.projectOverview.enabled,
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -81,6 +91,8 @@ function ReadyAskInboxSettings({
     setHandoffGuidance(settings.values.handoffGuidance);
     setMarkersText(formatLines(settings.values.promptTitlePathMarkers));
     setRulesJson(JSON.stringify(settings.values.projectRules, null, 2));
+    setOverviewEnabled(settings.values.projectOverview.enabled);
+    setOverviewJson(JSON.stringify(settings.values.projectOverview, null, 2));
   }, [settings.revision, settings.values]);
 
   const handleToggleInlineAnnotations = async (nextValue: boolean) => {
@@ -129,6 +141,33 @@ function ReadyAskInboxSettings({
       parsedRules = checked.data;
     }
 
+    let parsedOverview = settings.values.projectOverview;
+    const trimmedOverviewJson = overviewJson.trim();
+    if (trimmedOverviewJson) {
+      let rawOverview: unknown;
+      try {
+        rawOverview = JSON.parse(trimmedOverviewJson);
+      } catch (err) {
+        setValidationError(
+          `项目总览 JSON 格式错误：${err instanceof Error ? err.message : "无法解析"}`,
+        );
+        return;
+      }
+      const checkedOverview = projectOverviewConfigSchema.safeParse({
+        ...(rawOverview && typeof rawOverview === "object" ? rawOverview : {}),
+        enabled: overviewEnabled,
+      });
+      if (!checkedOverview.success) {
+        setValidationError(
+          `项目总览配置校验失败：${checkedOverview.error.issues[0]?.message ?? "字段不合法"}`,
+        );
+        return;
+      }
+      parsedOverview = checkedOverview.data;
+    } else {
+      parsedOverview = { ...DEFAULT_ASK_INBOX_CONFIG.projectOverview, enabled: overviewEnabled };
+    }
+
     const next: AskInboxConfig = {
       ...settings.values,
       inlineChatAnnotations,
@@ -137,6 +176,7 @@ function ReadyAskInboxSettings({
       projectRules: parsedRules,
       handoffGuidance: handoffGuidance.trim(),
       promptTitlePathMarkers: parseLines(markersText),
+      projectOverview: parsedOverview,
     };
 
     const saved = await settings.save(next, settings.revision);
@@ -302,6 +342,58 @@ function ReadyAskInboxSettings({
                 </View>
               </SettingsRow>
             </>
+          ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="项目总览与 Vision 同步">
+        <SettingsCard>
+          <SettingsSwitch
+            label="启用「项目」总览页"
+            hint="在收件箱顶栏展示「项目」标签，绑定开放 Markdown 总览文件、各项目 Vision 文档与自动归类速记队列。多机同步时仅将一台主机设为 writeMode: primary，其余主机设为 replica（只读）。"
+            value={overviewEnabled}
+            disabled={settings.saving}
+            onValueChange={(nextValue) => {
+              setOverviewEnabled(nextValue);
+              if (nextValue) setShowOverviewConfig(true);
+              setSavedNotice(false);
+            }}
+          />
+          <SettingsAction
+            label="项目总览配置（JSON）"
+            hint={
+              settings.values.projectOverview.projects.length > 0
+                ? `已配置 ${settings.values.projectOverview.projects.length} 个项目 · writeMode: ${settings.values.projectOverview.writeMode}`
+                : "配置 overviewPath、capturePath、各项目 vision（direct / bot-pr）与可选只读 GitHub 投影"
+            }
+            actionLabel={showOverviewConfig ? "收起" : "展开"}
+            onPress={() => setShowOverviewConfig((prev) => !prev)}
+          />
+          {showOverviewConfig ? (
+            <SettingsRow
+              label="projectOverview 配置"
+              hint="字段：writeMode (primary|replica|readonly), overviewPath, capturePath, captureBotMatch, projects[]"
+            >
+              <View style={{ width: "100%", marginTop: 8 }}>
+                <TextInput
+                  multiline
+                  value={overviewJson}
+                  onChangeText={(text) => {
+                    setOverviewJson(text);
+                    setSavedNotice(false);
+                  }}
+                  placeholder="{}"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  editable={!settings.saving}
+                  style={{
+                    ...multilineStyle,
+                    fontSize: type.code,
+                    minHeight: 180,
+                    fontFamily: "monospace",
+                  }}
+                />
+              </View>
+            </SettingsRow>
           ) : null}
         </SettingsCard>
       </SettingsSection>

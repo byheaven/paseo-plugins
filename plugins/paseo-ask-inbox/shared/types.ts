@@ -26,7 +26,7 @@ export const HISTORY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const HISTORY_MAX_ITEMS = 300;
 
-export type InboxViewMode = "pending" | "history";
+export type InboxViewMode = "pending" | "projects" | "history";
 
 export type HistoryGroupMode = "time" | "project" | "host";
 

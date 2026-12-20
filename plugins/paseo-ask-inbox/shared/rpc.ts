@@ -13,6 +13,12 @@ import {
   hostHistorySnapshotSchema,
 } from "./history";
 import { hostInboxSnapshotSchema } from "./inbox-snapshot";
+import {
+  executionItemOutcomeSchema,
+  hostProjectOverviewSnapshotSchema,
+  quickCaptureItemSchema,
+  visionPrStatusSchema,
+} from "./project-overview";
 
 export const readLinkedFileRpc = defineRpc({
   name: "ask-inbox.read-file",
@@ -103,6 +109,7 @@ export const handoffErroredAgentRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
+    botServerId: z.string().nullable().optional(),
     botName: z.string(),
     botAgentId: z.string(),
   }),
@@ -227,5 +234,182 @@ export const settleReportRpc = defineRpc({
     readAtIso: z.string().optional(),
     replyText: z.string().optional(),
     replyClientMessageId: z.string().nullable().optional(),
+  }),
+});
+
+export const overviewSnapshotRpc = defineRpc({
+  name: "ask-inbox.overview.snapshot",
+  input: z.object({
+    refresh: z.boolean().optional(),
+  }),
+  output: hostProjectOverviewSnapshotSchema,
+});
+
+export const overviewEventsSub = defineSubscription({
+  name: "ask-inbox.overview.events",
+  input: z.object({}),
+  event: hostProjectOverviewSnapshotSchema,
+});
+
+export const overviewMutateGoalRpc = defineRpc({
+  name: "ask-inbox.overview.goal.mutate",
+  input: z.discriminatedUnion("action", [
+    z.object({
+      action: z.literal("add"),
+      projectKey: z.string().min(1).max(64),
+      title: z.string().trim().min(1).max(200),
+      note: z.string().max(400).optional(),
+      expectedRevision: z.string().max(128).optional(),
+    }),
+    z.object({
+      action: z.literal("update"),
+      projectKey: z.string().min(1).max(64),
+      goalId: z.string().min(1).max(64),
+      title: z.string().trim().min(1).max(200),
+      note: z.string().max(400).nullable().optional(),
+      expectedRevision: z.string().max(128).optional(),
+    }),
+    z.object({
+      action: z.literal("delete"),
+      projectKey: z.string().min(1).max(64),
+      goalId: z.string().min(1).max(64),
+      expectedRevision: z.string().max(128).optional(),
+    }),
+    z.object({
+      action: z.literal("reorder"),
+      projectKey: z.string().min(1).max(64),
+      orderedGoalIds: z.array(z.string().min(1).max(64)).min(1).max(50),
+      expectedRevision: z.string().max(128).optional(),
+    }),
+  ]),
+  output: z.object({
+    ok: z.boolean(),
+    goalId: z.string().optional(),
+    revision: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const overviewDispatchItemRpc = defineRpc({
+  name: "ask-inbox.overview.item.dispatch",
+  input: z.object({
+    projectKey: z.string().min(1).max(64),
+    goalId: z.string().max(64).optional(),
+    itemKey: z.string().min(1).max(200),
+    title: z.string().trim().min(1).max(240),
+    note: z.string().max(1000).optional(),
+    url: z.string().max(512).optional(),
+    force: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    dispatchId: z.string().optional(),
+    botServerId: z.string().nullable().optional(),
+    botAgentId: z.string().optional(),
+    botName: z.string().optional(),
+    deliveryUnknown: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const overviewSettleItemRpc = defineRpc({
+  name: "ask-inbox.overview.item.settle",
+  input: z.object({
+    projectKey: z.string().min(1).max(64),
+    goalId: z.string().min(1).max(64),
+    itemId: z.string().min(1).max(64),
+    status: z.enum(["done", "dropped"]),
+    outcome: executionItemOutcomeSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const overviewResetBrakeRpc = defineRpc({
+  name: "ask-inbox.overview.brake.reset",
+  input: z.object({
+    projectKey: z.string().min(1).max(64),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const overviewVisionReadRpc = defineRpc({
+  name: "ask-inbox.overview.vision.read",
+  input: z.object({
+    projectKey: z.string().min(1).max(64),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    projectKey: z.string(),
+    projectLabel: z.string(),
+    editMode: z.enum(["direct", "bot-pr", "readonly"]),
+    canWrite: z.boolean(),
+    writeBlockedReason: z.string().optional(),
+    sectionHeading: z.string().optional(),
+    content: z.string(),
+    fullRevision: z.string(),
+    sectionRevision: z.string().optional(),
+    baseCommitSha: z.string().optional(),
+    baseBlobSha: z.string().optional(),
+    targetBranch: z.string().optional(),
+    localCheckoutDirty: z.boolean().optional(),
+    lastModifiedMs: z.number().nonnegative(),
+    prStatus: visionPrStatusSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const overviewVisionSaveRpc = defineRpc({
+  name: "ask-inbox.overview.vision.save",
+  input: z.object({
+    projectKey: z.string().min(1).max(64),
+    content: z.string().max(524_288),
+    expectedFullRevision: z.string().max(128),
+    expectedSectionRevision: z.string().max(128).optional(),
+    baseCommitSha: z.string().max(128).optional(),
+    baseBlobSha: z.string().max(128).optional(),
+    summary: z.string().max(240).optional(),
+    force: z.boolean().optional(),
+  }),
+  output: z.object({
+    status: z.enum(["saved", "pr-dispatched", "delivery-unknown", "conflict", "error"]),
+    fullRevision: z.string().optional(),
+    sectionRevision: z.string().optional(),
+    currentContent: z.string().optional(),
+    baseCommitSha: z.string().optional(),
+    baseBlobSha: z.string().optional(),
+    prStatus: visionPrStatusSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const overviewCaptureAddRpc = defineRpc({
+  name: "ask-inbox.overview.capture.add",
+  input: z.object({
+    text: z.string().trim().min(1).max(8_000),
+    clientRequestId: z.string().trim().min(1).max(96),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    item: quickCaptureItemSchema.optional(),
+    deduplicated: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const overviewCaptureUndoRpc = defineRpc({
+  name: "ask-inbox.overview.capture.undo",
+  input: z.object({
+    captureId: z.string().trim().min(1).max(64),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    removed: z.boolean().optional(),
+    error: z.string().optional(),
   }),
 });

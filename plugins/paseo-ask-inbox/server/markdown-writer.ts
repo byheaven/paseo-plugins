@@ -1,0 +1,575 @@
+import { constants as fsConstants } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  findMarkdownSection,
+  spliceMarkdownSectionBody,
+} from "../shared/project-overview";
+import { isSensitivePath } from "./file-reader";
+
+export const MAX_MARKDOWN_BYTES = 512 * 1024;
+const MAX_BACKUPS_PER_FILE = 20;
+const MARKDOWN_EXT_RE = /\.(?:md|markdown)$/i;
+
+export function resolvePaseoHome(override?: string): string {
+  return override?.trim() || process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+}
+
+export function sha256Text(text: string): string {
+  return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+}
+
+export function expandConfiguredPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0")) return "";
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return resolve(homedir(), trimmed.slice(2));
+  }
+  return isAbsolute(trimmed) ? resolve(trimmed) : "";
+}
+
+export function isSensitiveConfigPath(candidatePath: string): boolean {
+  return isSensitivePath(resolve(candidatePath));
+}
+
+/** Rejects symlinks on any directory component below OS root canonical symlinks (/var, /tmp, /etc). */
+async function hasUserSymlinkComponent(targetPath: string): Promise<boolean> {
+  const OS_ROOT_SYMLINKS = new Set(["/var", "/tmp", "/etc"]);
+  let cur = resolve(targetPath);
+  const chain: string[] = [];
+  while (true) {
+    chain.push(cur);
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const seg = chain[i]!;
+    if (OS_ROOT_SYMLINKS.has(seg)) continue;
+    try {
+      const st = await lstat(seg);
+      if (st.isSymbolicLink()) return true;
+    } catch {
+      // Non-existent leaf allowed when allowMissing=true; existing parents were already checked.
+      break;
+    }
+  }
+  return false;
+}
+
+export async function validateConfiguredMarkdownPath(
+  rawPath: string,
+  options: { readonly allowMissing?: boolean } = {},
+): Promise<
+  | {
+      ok: true;
+      realPath: string;
+      exists: boolean;
+      size: number;
+      mtimeMs: number;
+      mode?: number;
+      dev?: number;
+      ino?: number;
+    }
+  | { ok: false; error: string }
+> {
+  const expanded = expandConfiguredPath(rawPath);
+  if (!expanded) {
+    return { ok: false, error: "路径配置无效，仅支持绝对路径或 ~/ 路径" };
+  }
+  if (isSensitiveConfigPath(expanded)) {
+    return { ok: false, error: "出于安全策略，拒绝访问敏感目录或凭据文件" };
+  }
+  if (!MARKDOWN_EXT_RE.test(expanded)) {
+    return { ok: false, error: "出于安全策略，仅允许读写 .md 或 .markdown 文档" };
+  }
+  if (await hasUserSymlinkComponent(expanded)) {
+    return { ok: false, error: "出于安全策略，拒绝读写包含符号链接的路径" };
+  }
+
+  let lstatInfo;
+  try {
+    lstatInfo = await lstat(expanded);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" && options.allowMissing) {
+      const parentDir = dirname(expanded);
+      let realParent: string;
+      try {
+        realParent = await realpath(parentDir);
+      } catch {
+        return { ok: false, error: "目标文件所在目录不存在" };
+      }
+      if (isSensitiveConfigPath(realParent)) {
+        return { ok: false, error: "目标目录解析到受限敏感路径，已拒绝" };
+      }
+      const candidateReal = join(realParent, basename(expanded));
+      if (isSensitiveConfigPath(candidateReal)) {
+        return { ok: false, error: "目标文件解析到受限敏感路径，已拒绝" };
+      }
+      return {
+        ok: true,
+        realPath: candidateReal,
+        exists: false,
+        size: 0,
+        mtimeMs: 0,
+      };
+    }
+    return { ok: false, error: "目标 Markdown 文件不存在或不可访问" };
+  }
+
+  if (lstatInfo.isSymbolicLink()) {
+    return { ok: false, error: "出于安全策略，拒绝读写符号链接目标" };
+  }
+  if (!lstatInfo.isFile()) {
+    return { ok: false, error: "目标路径不是普通文件" };
+  }
+  if (lstatInfo.size > MAX_MARKDOWN_BYTES) {
+    return { ok: false, error: `文件超过大小上限（${Math.round(MAX_MARKDOWN_BYTES / 1024)} KiB）` };
+  }
+
+  let resolvedReal: string;
+  try {
+    resolvedReal = await realpath(expanded);
+  } catch {
+    return { ok: false, error: "无法解析目标文件真实路径" };
+  }
+  if (isSensitiveConfigPath(resolvedReal) || !MARKDOWN_EXT_RE.test(resolvedReal)) {
+    return { ok: false, error: "文件真实路径不符合安全白名单，已拒绝" };
+  }
+
+  return {
+    ok: true,
+    realPath: resolvedReal,
+    exists: true,
+    size: lstatInfo.size,
+    mtimeMs: lstatInfo.mtimeMs,
+    mode: lstatInfo.mode,
+    dev: lstatInfo.dev,
+    ino: lstatInfo.ino,
+  };
+}
+
+/** H3: Opens with O_NOFOLLOW and reads via the verified file descriptor so stat & read target the exact same inode. */
+async function readNoFollowFile(
+  realPath: string,
+): Promise<{ content: string; mode: number; mtimeMs: number; dev: number; ino: number }> {
+  const flags =
+    fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+  const fh = await open(realPath, flags);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new Error("目标路径不是普通文件");
+    }
+    if (st.size > MAX_MARKDOWN_BYTES) {
+      throw new Error(`文件超过大小上限（${Math.round(MAX_MARKDOWN_BYTES / 1024)} KiB）`);
+    }
+    const buf = Buffer.alloc(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const res = await fh.read(buf, offset, st.size - offset, offset);
+      if (res.bytesRead === 0) break;
+      offset += res.bytesRead;
+    }
+    return {
+      content: buf.subarray(0, offset).toString("utf8"),
+      mode: st.mode,
+      mtimeMs: st.mtimeMs,
+      dev: st.dev,
+      ino: st.ino,
+    };
+  } finally {
+    await fh.close();
+  }
+}
+
+function slugForPath(realPath: string): string {
+  const hash = createHash("sha256").update(realPath).digest("hex").slice(0, 12);
+  const name = basename(realPath).replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 32);
+  return `${name}-${hash}`;
+}
+
+export class SerializedMarkdownWriter {
+  private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly paseoHome?: string;
+
+  constructor(options?: { readonly paseoHome?: string }) {
+    this.paseoHome = options?.paseoHome;
+  }
+
+  private enqueue<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.queues.get(key) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    const tail = next.then(
+      () => {
+        if (this.queues.get(key) === tail) this.queues.delete(key);
+      },
+      () => {
+        if (this.queues.get(key) === tail) this.queues.delete(key);
+      },
+    );
+    this.queues.set(key, tail);
+    return next;
+  }
+
+  private async saveBackup(realPath: string, content: string): Promise<string | null> {
+    try {
+      const backupDir = join(
+        resolvePaseoHome(this.paseoHome),
+        "plugin-data",
+        "paseo-ask-inbox",
+        "backups",
+        slugForPath(realPath),
+      );
+      await mkdir(backupDir, { recursive: true, mode: 0o700 });
+      const ts = new Date().toISOString().replace(/[:.]/g, "-");
+      const digest = sha256Text(content).slice(0, 10);
+      const backupPath = join(backupDir, `${ts}-${digest}.md`);
+      await writeFile(backupPath, content, { encoding: "utf8", mode: 0o600 });
+
+      const entries = (await readdir(backupDir)).sort();
+      if (entries.length > MAX_BACKUPS_PER_FILE) {
+        const toRemove = entries.slice(0, entries.length - MAX_BACKUPS_PER_FILE);
+        await Promise.all(
+          toRemove.map((name) => rm(join(backupDir, name), { force: true }).catch(() => {})),
+        );
+      }
+      return backupPath;
+    } catch {
+      return null;
+    }
+  }
+
+  private async atomicWrite(realPath: string, content: string, preserveMode?: number): Promise<void> {
+    const byteLen = Buffer.byteLength(content, "utf8");
+    if (byteLen > MAX_MARKDOWN_BYTES) {
+      throw new Error(`写入内容超过大小上限（${Math.round(MAX_MARKDOWN_BYTES / 1024)} KiB）`);
+    }
+    const dir = dirname(realPath);
+    const tmpName = `.${basename(realPath)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+    const tmpPath = join(dir, tmpName);
+    const mode = typeof preserveMode === "number" ? preserveMode & 0o777 : 0o644;
+    await writeFile(tmpPath, content, { encoding: "utf8", mode });
+    if (typeof preserveMode === "number") {
+      await chmod(tmpPath, mode).catch(() => {});
+    }
+    try {
+      await rename(tmpPath, realPath);
+    } catch (err) {
+      await unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+
+  async readFileChecked(
+    rawPath: string,
+    options?: { readonly allowMissing?: boolean },
+  ): Promise<
+    | {
+        ok: true;
+        realPath: string;
+        exists: boolean;
+        content: string;
+        fullRevision: string;
+        mtimeMs: number;
+        mode?: number;
+        dev?: number;
+        ino?: number;
+      }
+    | { ok: false; error: string }
+  > {
+    const valid = await validateConfiguredMarkdownPath(rawPath, options);
+    if (!valid.ok) return valid;
+    if (!valid.exists) {
+      return {
+        ok: true,
+        realPath: valid.realPath,
+        exists: false,
+        content: "",
+        fullRevision: sha256Text(""),
+        mtimeMs: 0,
+      };
+    }
+    try {
+      const loaded = await readNoFollowFile(valid.realPath);
+      if (
+        valid.dev !== undefined &&
+        valid.ino !== undefined &&
+        (loaded.dev !== valid.dev || loaded.ino !== valid.ino)
+      ) {
+        return { ok: false, error: "读取期间检测到目标文件身份变化，请重试" };
+      }
+      return {
+        ok: true,
+        realPath: valid.realPath,
+        exists: true,
+        content: loaded.content,
+        fullRevision: sha256Text(loaded.content),
+        mtimeMs: loaded.mtimeMs,
+        mode: loaded.mode,
+        dev: loaded.dev,
+        ino: loaded.ino,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "读取 Markdown 文件失败" };
+    }
+  }
+
+  async writeFull(params: {
+    readonly rawPath: string;
+    readonly nextContent: string;
+    readonly expectedFullRevision: string;
+    readonly allowCreate?: boolean;
+    readonly guardBeforeCommit?: () => string | null;
+  }): Promise<
+    | { status: "saved"; fullRevision: string; backupPath: string | null }
+    | { status: "conflict"; currentContent: string; currentFullRevision: string; error: string }
+    | { status: "error"; error: string }
+  > {
+    const pre = await validateConfiguredMarkdownPath(params.rawPath, {
+      allowMissing: params.allowCreate,
+    });
+    if (!pre.ok) return { status: "error", error: pre.error };
+
+    return this.enqueue(pre.realPath, async () => {
+      const guardErr = params.guardBeforeCommit?.();
+      if (guardErr) return { status: "error", error: guardErr };
+
+      const checked = await this.readFileChecked(params.rawPath, {
+        allowMissing: params.allowCreate,
+      });
+      if (!checked.ok) return { status: "error", error: checked.error };
+
+      if (checked.fullRevision !== params.expectedFullRevision) {
+        return {
+          status: "conflict",
+          currentContent: checked.content,
+          currentFullRevision: checked.fullRevision,
+          error: "文件已被外部（如 Obsidian 同步）修改，请先核对最新内容后再保存",
+        };
+      }
+
+      const backupPath = checked.exists
+        ? await this.saveBackup(checked.realPath, checked.content)
+        : null;
+
+      if (checked.exists) {
+        const latest = await readNoFollowFile(checked.realPath);
+        const latestRev = sha256Text(latest.content);
+        if (latestRev !== params.expectedFullRevision) {
+          return {
+            status: "conflict",
+            currentContent: latest.content,
+            currentFullRevision: latestRev,
+            error: "写入前检测到文件刚被外部修改，已中止覆盖",
+          };
+        }
+      }
+
+      const lateGuard = params.guardBeforeCommit?.();
+      if (lateGuard) return { status: "error", error: lateGuard };
+
+      await this.atomicWrite(checked.realPath, params.nextContent, checked.mode);
+      return {
+        status: "saved",
+        fullRevision: sha256Text(params.nextContent),
+        backupPath,
+      };
+    });
+  }
+
+  async writeSection(params: {
+    readonly rawPath: string;
+    readonly sectionHeading: string;
+    readonly nextBody: string;
+    readonly expectedFullRevision: string;
+    readonly expectedSectionRevision?: string;
+    readonly guardBeforeCommit?: () => string | null;
+  }): Promise<
+    | { status: "saved"; fullRevision: string; sectionRevision: string; backupPath: string | null }
+    | {
+        status: "conflict";
+        currentContent: string;
+        currentFullRevision: string;
+        currentSectionRevision: string;
+        error: string;
+      }
+    | { status: "error"; error: string }
+  > {
+    const pre = await validateConfiguredMarkdownPath(params.rawPath);
+    if (!pre.ok) return { status: "error", error: pre.error };
+
+    return this.enqueue(pre.realPath, async () => {
+      const guardErr = params.guardBeforeCommit?.();
+      if (guardErr) return { status: "error", error: guardErr };
+
+      const checked = await this.readFileChecked(params.rawPath);
+      if (!checked.ok) return { status: "error", error: checked.error };
+
+      const currentSec = findMarkdownSection(checked.content, params.sectionHeading);
+      if (currentSec.status !== "found") {
+        return { status: "error", error: currentSec.reason };
+      }
+      const currentSectionRevision = sha256Text(currentSec.sectionText);
+
+      const fullMatches = checked.fullRevision === params.expectedFullRevision;
+      const sectionMatches =
+        Boolean(params.expectedSectionRevision) &&
+        currentSectionRevision === params.expectedSectionRevision;
+
+      if (!fullMatches && !sectionMatches) {
+        return {
+          status: "conflict",
+          currentContent: currentSec.body,
+          currentFullRevision: checked.fullRevision,
+          currentSectionRevision,
+          error: "目标章节已被外部修改，请先核对最新内容后再保存",
+        };
+      }
+
+      const spliced = spliceMarkdownSectionBody(
+        checked.content,
+        params.sectionHeading,
+        params.nextBody,
+      );
+      if (!spliced.ok) {
+        return { status: "error", error: spliced.error };
+      }
+
+      const backupPath = await this.saveBackup(checked.realPath, checked.content);
+
+      const latest = await readNoFollowFile(checked.realPath);
+      if (sha256Text(latest.content) !== checked.fullRevision) {
+        const latestSec = findMarkdownSection(latest.content, params.sectionHeading);
+        return {
+          status: "conflict",
+          currentContent: latestSec.status === "found" ? latestSec.body : "",
+          currentFullRevision: sha256Text(latest.content),
+          currentSectionRevision:
+            latestSec.status === "found" ? sha256Text(latestSec.sectionText) : "",
+          error: "写入前检测到文件刚被外部修改，已中止覆盖",
+        };
+      }
+
+      const lateGuard = params.guardBeforeCommit?.();
+      if (lateGuard) return { status: "error", error: lateGuard };
+
+      await this.atomicWrite(checked.realPath, spliced.content, checked.mode);
+      const savedSec = findMarkdownSection(spliced.content, params.sectionHeading);
+      return {
+        status: "saved",
+        fullRevision: sha256Text(spliced.content),
+        sectionRevision: savedSec.status === "found" ? sha256Text(savedSec.sectionText) : "",
+        backupPath,
+      };
+    });
+  }
+
+  async updateWithTransform<TExtra = undefined>(params: {
+    readonly rawPath: string;
+    readonly expectedFullRevision?: string;
+    readonly allowCreate?: boolean;
+    readonly guardBeforeCommit?: () => string | null;
+    readonly transform: (
+      currentContent: string,
+      exists: boolean,
+    ) => { ok: true; nextContent: string; extra?: TExtra } | { ok: false; error: string };
+  }): Promise<
+    | { status: "saved"; fullRevision: string; content: string; backupPath: string | null; extra?: TExtra }
+    | { status: "conflict"; currentContent: string; currentFullRevision: string; error: string }
+    | { status: "error"; error: string }
+  > {
+    const pre = await validateConfiguredMarkdownPath(params.rawPath, {
+      allowMissing: params.allowCreate,
+    });
+    if (!pre.ok) return { status: "error", error: pre.error };
+
+    return this.enqueue(pre.realPath, async () => {
+      const guardErr = params.guardBeforeCommit?.();
+      if (guardErr) return { status: "error", error: guardErr };
+
+      const checked = await this.readFileChecked(params.rawPath, {
+        allowMissing: params.allowCreate,
+      });
+      if (!checked.ok) return { status: "error", error: checked.error };
+
+      if (params.expectedFullRevision && checked.fullRevision !== params.expectedFullRevision) {
+        return {
+          status: "conflict",
+          currentContent: checked.content,
+          currentFullRevision: checked.fullRevision,
+          error: "总览文件刚刚有更新，请刷新后再试",
+        };
+      }
+
+      const res = params.transform(checked.content, checked.exists);
+      if (!res.ok) return { status: "error", error: res.error };
+
+      if (res.nextContent === checked.content && checked.exists) {
+        return {
+          status: "saved",
+          fullRevision: checked.fullRevision,
+          content: checked.content,
+          backupPath: null,
+          extra: res.extra,
+        };
+      }
+
+      const backupPath = checked.exists
+        ? await this.saveBackup(checked.realPath, checked.content)
+        : null;
+
+      if (checked.exists) {
+        const latest = await readNoFollowFile(checked.realPath);
+        const latestRev = sha256Text(latest.content);
+        if (latestRev !== checked.fullRevision) {
+          return {
+            status: "conflict",
+            currentContent: latest.content,
+            currentFullRevision: latestRev,
+            error: "写入前检测到文件刚被外部修改，已中止覆盖",
+          };
+        }
+      } else {
+        const st = await stat(checked.realPath).catch(() => null);
+        if (st) {
+          const latest = await readNoFollowFile(checked.realPath);
+          return {
+            status: "conflict",
+            currentContent: latest.content,
+            currentFullRevision: sha256Text(latest.content),
+            error: "文件在写入前已被创建，请重试",
+          };
+        }
+      }
+
+      const lateGuard = params.guardBeforeCommit?.();
+      if (lateGuard) return { status: "error", error: lateGuard };
+
+      await this.atomicWrite(checked.realPath, res.nextContent, checked.mode);
+      return {
+        status: "saved",
+        fullRevision: sha256Text(res.nextContent),
+        content: res.nextContent,
+        backupPath,
+        extra: res.extra,
+      };
+    });
+  }
+}

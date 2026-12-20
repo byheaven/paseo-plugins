@@ -49,11 +49,15 @@ import { isHostLiveForChat } from "./inbox-pane-header";
 import { isAgentChatSupported } from "./live-chat-pane";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { NotificationStatus, useNotificationFocus } from "./notification-focus";
+import { useCrossHostOverview } from "./overview-store";
+import { ProjectsOverviewView } from "./projects-overview-view";
+import { refreshOverviewOnConnectedHosts } from "./rpc-bridge";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { accentTextColor, formatShortWait, typeScale } from "./theme";
 import { useUnsentWork } from "./unsent-work";
 
 const RETURN_TRANSITION_MS = 600;
+let lastConsumedEntryNavKey: string | null = null;
 
 interface ItemSection {
   key: string;
@@ -136,8 +140,16 @@ function InboxScreen({
   const type = typeScale(theme, layout.compact);
   const toast = useToast();
   const initialView = useMemo(() => getInboxViewState(), []);
+  const overview = useCrossHostOverview();
+  const entryViewParam = typeof params.view === "string" ? params.view : null;
+  const entryFocusAt = typeof params.focusAt === "string" ? params.focusAt : "";
+  const entryNavKey = entryViewParam ? `${entryViewParam}:${entryFocusAt}` : null;
   const [viewMode, setViewModeState] = useState<InboxViewMode>(() => {
     if (notice) return "pending";
+    if (entryNavKey && entryNavKey === lastConsumedEntryNavKey) {
+      return initialView.viewMode;
+    }
+    // M4: Never mutate lastConsumedEntryNavKey inside render/useState; let useEffect consume and persist viewMode cleanly.
     const resolved = resolveEntryParamViewMode({
       viewParam: params.view,
       hasAgentTarget: Boolean(params.agentId || params.jumpAgentId),
@@ -212,28 +224,29 @@ function InboxScreen({
   };
 
   useEffect(() => {
-    const viewParam = typeof params.view === "string" ? params.view : null;
-    if (!viewParam) {
+    if (!entryViewParam || !entryNavKey) {
       consumedViewNavRef.current = null;
       return;
     }
-    const focusAt = typeof params.focusAt === "string" ? params.focusAt : "";
-    const navKey = `${viewParam}:${focusAt}`;
-    if (consumedViewNavRef.current === navKey) return;
+    if (consumedViewNavRef.current === entryNavKey || lastConsumedEntryNavKey === entryNavKey) {
+      consumedViewNavRef.current = entryNavKey;
+      return;
+    }
     const resolved = resolveEntryParamViewMode({
-      viewParam,
+      viewParam: entryViewParam,
       hasAgentTarget: Boolean(params.agentId || params.jumpAgentId),
       isLoading: inbox.isLoading,
       pendingCount: inbox.items.length,
     });
     if (!resolved.settled) return;
-    consumedViewNavRef.current = navKey;
+    consumedViewNavRef.current = entryNavKey;
+    lastConsumedEntryNavKey = entryNavKey;
     if (resolved.viewMode) {
       setViewMode(resolved.viewMode);
     }
   }, [
-    params.view,
-    params.focusAt,
+    entryViewParam,
+    entryNavKey,
     params.agentId,
     params.jumpAgentId,
     inbox.isLoading,
@@ -1168,6 +1181,38 @@ function InboxScreen({
                 历史{history.entries.length > 0 ? ` ${history.entries.length}` : ""}
               </Text>
             </Pressable>
+            {overview.enabled || viewMode === "projects" ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: viewMode === "projects" }}
+                testID="inbox-tab-projects"
+                onPress={() => setViewMode("projects")}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  backgroundColor: viewMode === "projects" ? colors.accent : "transparent",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                }}
+              >
+                <Icon
+                  name="Compass"
+                  size={13}
+                  color={viewMode === "projects" ? colors.accentForeground : colors.foregroundMuted}
+                />
+                <Text
+                  style={{
+                    color: viewMode === "projects" ? colors.accentForeground : colors.foregroundMuted,
+                    fontSize: type.sm,
+                    fontWeight: "600",
+                  }}
+                >
+                  项目
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         );
 
@@ -1225,11 +1270,19 @@ function InboxScreen({
 
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={viewMode === "history" ? "刷新历史" : "刷新收件箱"}
+              accessibilityLabel={
+                viewMode === "history"
+                  ? "刷新历史"
+                  : viewMode === "projects"
+                    ? "刷新项目总览"
+                    : "刷新收件箱"
+              }
               disabled={isRefreshing}
               onPress={() => {
                 if (viewMode === "history") {
                   history.refetch();
+                } else if (viewMode === "projects") {
+                  void refreshOverviewOnConnectedHosts(true);
                 } else {
                   inbox.refetch();
                 }
@@ -1449,7 +1502,13 @@ function InboxScreen({
         </View>
       ) : null}
 
-      {viewMode === "history" ? (
+      {viewMode === "projects" ? (
+        <ProjectsOverviewView
+          theme={theme}
+          compact={layout.compact}
+          onOpenAgent={openAgentById}
+        />
+      ) : viewMode === "history" ? (
         <HistoryView
           entries={history.entries}
           isLoading={history.isLoading}

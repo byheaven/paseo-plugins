@@ -23,6 +23,7 @@ import { ServerHistoryStore } from "./server/history-store";
 import { InboxIndexer } from "./server/inbox-indexer";
 import { NoticeQueue } from "./server/notice-queue";
 import { AskNotifier } from "./server/notifier";
+import { ProjectOverviewService } from "./server/project-overview-service";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { listScheduleMeta, localScheduleTitle } from "./server/schedule-meta";
 import {
@@ -31,6 +32,7 @@ import {
 } from "./server/turn-failure-settle";
 import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
 import type { HostInboxSnapshot } from "./shared/inbox-snapshot";
+import type { HostProjectOverviewSnapshot } from "./shared/project-overview";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
 import {
   askInboxSettings,
@@ -51,6 +53,16 @@ import {
   inboxEventsSub,
   inboxSnapshotRpc,
   listSchedulesMetaRpc,
+  overviewCaptureAddRpc,
+  overviewCaptureUndoRpc,
+  overviewDispatchItemRpc,
+  overviewEventsSub,
+  overviewMutateGoalRpc,
+  overviewResetBrakeRpc,
+  overviewSettleItemRpc,
+  overviewSnapshotRpc,
+  overviewVisionReadRpc,
+  overviewVisionSaveRpc,
   readLinkedFileRpc,
   resolveAskCardRpc,
   restorePendingCardsRpc,
@@ -78,6 +90,7 @@ export default function contribute(server: PluginServerContext) {
   const scheduleCleanup = new ScheduleCleanupCoordinator();
   const draftStore = new ServerDraftStore();
   const historyStore = new ServerHistoryStore({ getConfig });
+  const overviewService = new ProjectOverviewService({ getConfig });
   let hostServerId: string | undefined;
   const resolveHostServerId = async (paseo: PluginHandlerContext["paseo"]) => {
     if (hostServerId) return hostServerId;
@@ -114,6 +127,7 @@ export default function contribute(server: PluginServerContext) {
         : DEFAULT_ASK_INBOX_CONFIG;
     inboxIndexer.invalidateAllForSettingsChange();
     historyStore.invalidateHostIdentity();
+    overviewService.invalidate();
   };
 
   const settingsReady = settings?.read().then(applySettingsState).catch(() => {});
@@ -323,6 +337,72 @@ export default function contribute(server: PluginServerContext) {
   server.handle(settleReportRpc, async (input, { paseo }) =>
     settleReportOnServer(input, paseo, makeCardCallbacks(paseo)),
   );
+  server.handle(overviewSnapshotRpc, async ({ refresh }, { paseo }) => {
+    await settingsReady;
+    return overviewService.getSnapshot(paseo, { force: refresh === true });
+  });
+  server.handle(overviewEventsSub, async (_input, { paseo, push, signal }) => {
+    await settingsReady;
+    let latest: HostProjectOverviewSnapshot | null = null;
+    let wake: (() => void) | undefined;
+    const stop = () => wake?.();
+    signal.addEventListener("abort", stop);
+    const unsubscribe = overviewService.subscribe((snapshot) => {
+      latest = snapshot;
+      wake?.();
+    });
+    try {
+      const initial = await overviewService.ensureSnapshot(paseo);
+      latest ??= initial;
+      while (!signal.aborted) {
+        if (!latest) {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          wake = undefined;
+          continue;
+        }
+        const next: HostProjectOverviewSnapshot = latest;
+        latest = null;
+        await push(next);
+      }
+    } finally {
+      signal.removeEventListener("abort", stop);
+      unsubscribe();
+    }
+  });
+  server.handle(overviewMutateGoalRpc, async (input, { paseo }) => {
+    await settingsReady;
+    return overviewService.mutateGoal(input, paseo);
+  });
+  server.handle(overviewDispatchItemRpc, async (input, { paseo }) => {
+    await settingsReady;
+    return overviewService.dispatchExecutionItem(input, paseo);
+  });
+  server.handle(overviewSettleItemRpc, async (input, { paseo }) => {
+    await settingsReady;
+    return overviewService.settleExecutionItem(input, paseo);
+  });
+  server.handle(overviewResetBrakeRpc, async ({ projectKey }, { paseo }) => {
+    await settingsReady;
+    return overviewService.resetProjectBrake(projectKey, paseo);
+  });
+  server.handle(overviewVisionReadRpc, async ({ projectKey }) => {
+    await settingsReady;
+    return overviewService.readVision(projectKey);
+  });
+  server.handle(overviewVisionSaveRpc, async (input, { paseo }) => {
+    await settingsReady;
+    return overviewService.saveVision(input, paseo);
+  });
+  server.handle(overviewCaptureAddRpc, async (input, { paseo }) => {
+    await settingsReady;
+    return overviewService.addCapture(input, paseo);
+  });
+  server.handle(overviewCaptureUndoRpc, async ({ captureId }, { paseo }) => {
+    await settingsReady;
+    return overviewService.undoCapture(captureId, paseo);
+  });
 
   // A changed prompt on refresh reopens the session. Keep each generation's launch stable.
   const stopCreateBefore = server.addHook("agent.create.before", async ({ request }) => {
@@ -359,6 +439,7 @@ export default function contribute(server: PluginServerContext) {
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
     if (!isHiddenHelperAgent(agent)) {
       inboxIndexer.scheduleRefresh(paseo, 150);
+      overviewService.scheduleRefresh(paseo, 250);
     }
   });
 
@@ -383,6 +464,7 @@ export default function contribute(server: PluginServerContext) {
       const nativeReply = notices.releaseTurn(agent.id, turnId, outcome.kind === "completed");
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);
+      overviewService.scheduleRefresh(paseo, 250);
       if (outcome.kind === "completed") {
         notices.cancelTurn(agent.id);
         try {
@@ -411,6 +493,7 @@ export default function contribute(server: PluginServerContext) {
     notices.cancel(agent.id, undefined, true);
     inboxIndexer.invalidateAgent(agent.id);
     inboxIndexer.scheduleRefresh(paseo, 120);
+    overviewService.scheduleRefresh(paseo, 250);
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     notifier.cancelPermissionNotices(agent.id);
@@ -426,6 +509,7 @@ export default function contribute(server: PluginServerContext) {
     }
     inboxIndexer.invalidateAgent(agent.id);
     inboxIndexer.scheduleRefresh(paseo, 120);
+    overviewService.scheduleRefresh(paseo, 250);
   });
   const stopWorkspaceArchive = server.addHook(
     "workspace.archive.after",
@@ -458,6 +542,7 @@ export default function contribute(server: PluginServerContext) {
       }
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);
+      overviewService.scheduleRefresh(paseo, 250);
       await notifier.onPermissionRequested(agent, request, paseo);
     },
   );
@@ -486,6 +571,7 @@ export default function contribute(server: PluginServerContext) {
       }
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);
+      overviewService.scheduleRefresh(paseo, 250);
     },
   );
 
@@ -497,6 +583,7 @@ export default function contribute(server: PluginServerContext) {
     stopDraftReconcile();
     draftStore.dispose();
     historyStore.dispose();
+    overviewService.dispose();
     inboxIndexer.dispose();
     scheduleCleanup.dispose();
     stopCreateBefore();

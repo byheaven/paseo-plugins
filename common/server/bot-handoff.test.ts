@@ -366,3 +366,289 @@ test("cross-host handoff scopes parent by (serverId, agentId), excludes self, an
   );
   assert.deepEqual(sent4, []);
 });
+
+test("strictOwner mode returns botServerId and fails closed on miss, ambiguity, offline host, or incomplete scan", async () => {
+  function hostApi(
+    rows: Array<[Record<string, unknown>, string]>,
+    sent: Array<{ host: string; agentId: string; messageId?: string }>,
+    hostId: string,
+    hasMore = false,
+  ) {
+    const entries = rows.map(([agent, workspaceName]) => ({ agent, project: { workspaceName } }));
+    return {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => entries.find(({ agent }) => agent.id === id) ?? null,
+          send: async (_prompt: string, opts?: { messageId?: string }) => {
+            sent.push({ host: hostId, agentId: id, messageId: opts?.messageId });
+          },
+        }),
+        list: async () => ({ entries, pageInfo: { hasMore, nextCursor: null } }),
+      },
+      dispose: async () => {},
+    };
+  }
+
+  const alphaBot = { ...secondary, id: "bot-alpha", title: "Alpha" };
+  const alphaClone = { ...secondary, id: "bot-alpha-2", title: "Alpha Team" };
+  const betaBot = { ...secondary, id: "bot-beta", title: "Beta" };
+
+  // 1. Returns resolved remote botServerId on strict exact match
+  const sentOk: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const remotePrimary = hostApi([[primary, ""], [alphaBot, ""]], sentOk, "srv-primary");
+  const localOk = {
+    ...hostApi([], sentOk, "srv-local"),
+    hosts: {
+      list: async () => ({
+        self: { serverId: "srv-local" },
+        hosts: [{ serverId: "srv-primary", enabled: true, status: "online" }],
+      }),
+      client: async (serverId: string) => (serverId === "srv-primary" ? remotePrimary : null),
+    },
+  };
+  const okRes = await deliverPromptToOwningBot({
+    paseo: localOk as never,
+    cwd: null,
+    parentAgentId: null,
+    parentServerId: null,
+    reportToChatId: null,
+    preferredBotMatch: "Alpha",
+    preferredServerId: "srv-primary",
+    strictOwner: true,
+    prompt: "strict dispatch",
+    messageId: "disp-1",
+  });
+  assert.deepEqual(okRes, {
+    botServerId: "srv-primary",
+    botAgentId: "bot-alpha",
+    botName: "Alpha",
+  });
+  assert.deepEqual(sentOk, [{ host: "srv-primary", agentId: "bot-alpha", messageId: "disp-1" }]);
+
+  // 2. Miss on preferredBotMatch NEVER falls back to primary or secondary
+  const sentMiss: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const localMiss = {
+    ...hostApi([[primary, ""], [betaBot, ""]], sentMiss, "srv-local"),
+    hosts: {
+      list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+      client: async () => null,
+    },
+  };
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: localMiss as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: "Alpha",
+      strictOwner: true,
+      prompt: "strict miss",
+      messageId: "disp-2",
+    }),
+    /未找到归属 Bot/,
+  );
+  assert.deepEqual(sentMiss, []);
+
+  // 3. Ambiguous preferredBotMatch (>1 distinct matching PA bots) fails closed
+  const sentAmb: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const localAmb = {
+    ...hostApi([[alphaBot, ""], [alphaClone, ""]], sentAmb, "srv-local"),
+    hosts: {
+      list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+      client: async () => null,
+    },
+  };
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: localAmb as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: "Alpha",
+      strictOwner: true,
+      prompt: "strict ambiguous",
+      messageId: "disp-3",
+    }),
+    /存在多个匹配|不唯一/,
+  );
+  assert.deepEqual(sentAmb, []);
+
+  // 4. Offline preferredServerId fails closed even if another host has a matching bot
+  const sentOffline: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const localOffline = {
+    ...hostApi([[alphaBot, ""]], sentOffline, "srv-local"),
+    hosts: {
+      list: async () => ({
+        self: { serverId: "srv-local" },
+        hosts: [{ serverId: "srv-primary", enabled: true, status: "offline" }],
+      }),
+      client: async () => null,
+    },
+  };
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: localOffline as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: "Alpha",
+      preferredServerId: "srv-primary",
+      strictOwner: true,
+      prompt: "strict offline",
+      messageId: "disp-4",
+    }),
+    /离线|不可达/,
+  );
+  assert.deepEqual(sentOffline, []);
+
+  // 5. Incomplete directory scan fails closed in strict mode
+  const sentInc: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const localInc = {
+    ...hostApi([[alphaBot, ""]], sentInc, "srv-local", true),
+    hosts: {
+      list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+      client: async () => null,
+    },
+  };
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: localInc as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: "Alpha",
+      strictOwner: true,
+      prompt: "strict incomplete",
+      messageId: "disp-5",
+    }),
+    /未完整扫描|未找到归属 Bot/,
+  );
+  assert.deepEqual(sentInc, []);
+
+  // 6. requirePrimaryBot routes to unique primary and never falls back to secondary
+  const sentPrimary: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const localPrimary = {
+    ...hostApi([[primary, ""], [betaBot, ""]], sentPrimary, "srv-local"),
+    hosts: {
+      list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+      client: async () => null,
+    },
+  };
+  const primRes = await deliverPromptToOwningBot({
+    paseo: localPrimary as never,
+    cwd: null,
+    parentAgentId: null,
+    parentServerId: null,
+    reportToChatId: null,
+    preferredBotMatch: null,
+    requirePrimaryBot: true,
+    strictOwner: true,
+    prompt: "strict primary",
+    messageId: "disp-6",
+  });
+  assert.deepEqual(primRes, {
+    botServerId: "srv-local",
+    botAgentId: primary.id,
+    botName: primary.title,
+  });
+
+  const sentNoPrimary: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const localOnlySec = {
+    ...hostApi([[betaBot, ""]], sentNoPrimary, "srv-local"),
+    hosts: {
+      list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+      client: async () => null,
+    },
+  };
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: localOnlySec as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: null,
+      requirePrimaryBot: true,
+      strictOwner: true,
+      prompt: "strict no primary",
+      messageId: "disp-7",
+    }),
+    /未找到主 Bot|未找到归属 Bot/,
+  );
+  assert.deepEqual(sentNoPrimary, []);
+
+  // 7. Cross-source collision (PA + active paseo-bots with same name) fails closed; archived paseo-bots is ignored; enabled host with missing serverId fails closed; untitled PA placeholder "Bot" never steals match
+  const activeOtherAlpha = labelled("other-alpha", "alpha-bot-id", "Alpha");
+  const sentCollision: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const localCollision = {
+    ...hostApi([[alphaBot, ""], [activeOtherAlpha, "Alpha"]], sentCollision, "srv-local"),
+    hosts: { list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }), client: async () => null },
+  };
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: localCollision as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: "Alpha",
+      strictOwner: true,
+      prompt: "collision",
+      messageId: "disp-8",
+      isActivePaseoBot: (id) => id === "alpha-bot-id",
+    }),
+    /不唯一/,
+  );
+  assert.deepEqual(sentCollision, []);
+
+  // Enabled host without serverId must block strict global scan
+  const sentUnknownHost: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const localUnknownHost = {
+    ...hostApi([[alphaBot, ""]], sentUnknownHost, "srv-local"),
+    hosts: {
+      list: async () => ({
+        self: { serverId: "srv-local" },
+        hosts: [{ serverId: null, enabled: true, status: "connecting" }],
+      }),
+      client: async () => null,
+    },
+  };
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: localUnknownHost as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: "Alpha",
+      strictOwner: true,
+      prompt: "unscanned host",
+      messageId: "disp-9",
+    }),
+    /未完整扫描/,
+  );
+  assert.deepEqual(sentUnknownHost, []);
+
+  // Untitled PA secondary bot displaying placeholder "Bot" must NOT match preferredBotMatch: "Bot"
+  const untitledSecondary = { ...secondary, id: "untitled-sec", title: "", cwd: "/tmp/other" };
+  const sentPlaceholder: Array<{ host: string; agentId: string; messageId?: string }> = [];
+  const localPlaceholder = {
+    ...hostApi([[primary, ""], [untitledSecondary, ""]], sentPlaceholder, "srv-local"),
+    hosts: { list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }), client: async () => null },
+  };
+  const legacyRes = await deliverPromptToOwningBot({
+    paseo: localPlaceholder as never,
+    cwd: null,
+    parentAgentId: null,
+    parentServerId: null,
+    reportToChatId: null,
+    preferredBotMatch: "Bot",
+    prompt: "legacy",
+    messageId: "disp-10",
+  });
+  assert.equal(legacyRes.botAgentId, primary.id);
+});
