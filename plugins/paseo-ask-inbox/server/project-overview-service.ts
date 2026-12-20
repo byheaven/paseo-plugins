@@ -217,6 +217,7 @@ export class ProjectOverviewService {
         hostLabel,
         enabled: false,
         writeMode: ov.writeMode,
+        captureDispatchMode: ov.captureDispatchMode,
         revision: "",
         humanRevision: "",
         fetchedAtMs: Date.now(),
@@ -226,8 +227,8 @@ export class ProjectOverviewService {
       return this.emit(empty, seq);
     }
 
-    // Only recover pending captures when an authorized client explicitly requests it after verifying single-primary ownership.
-    if (ov.writeMode === "primary" && options.recover === true) {
+    // Only recover pending captures when an authorized client explicitly requests it after verifying single-primary ownership (never in scheduled mode).
+    if (ov.writeMode === "primary" && options.recover === true && ov.captureDispatchMode !== "scheduled") {
       void recoverPendingCaptures({
         config,
         getLatestConfig: this.getConfig,
@@ -261,7 +262,7 @@ export class ProjectOverviewService {
     const humanRevision = computeHumanGoalsRevision(parsedDoc);
 
     const [captureSummary, dispatchRecords, sessions] = await Promise.all([
-      readCaptureSummary({ config, writer: this.writer, limit: 15 }),
+      readCaptureSummary({ config, writer: this.writer, ledger: this.ledger, limit: 15 }),
       this.ledger.list().catch((err) => {
         if (!overviewError) {
           overviewError = err instanceof Error ? err.message : String(err);
@@ -423,6 +424,7 @@ export class ProjectOverviewService {
       hostLabel,
       enabled: true,
       writeMode: ov.writeMode,
+      captureDispatchMode: ov.captureDispatchMode,
       revision,
       humanRevision,
       fetchedAtMs: Date.now(),

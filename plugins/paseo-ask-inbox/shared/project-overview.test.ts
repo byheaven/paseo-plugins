@@ -7,6 +7,8 @@ import {
   computeProjectAutonomyBrake,
   deleteGoalInOverviewMarkdown,
   findMarkdownSection,
+  formatOverviewGoalItemCount,
+  formatQuickCaptureReceipt,
   parseOverviewMarkdown,
   patchGoalAgentFieldsInOverviewMarkdown,
   reorderGoalsInOverviewMarkdown,
@@ -657,4 +659,109 @@ test("Markdown structural preservation: Setext boundary, in-place reorder, Commo
   assert.ok(delFinal.content.startsWith(prefix));
   assert.ok(delFinal.content.includes(midNonGoal));
   assert.ok(delFinal.content.endsWith(suffix));
+});
+
+test("formatOverviewGoalItemCount omits zero/done/dropped-only goals and renders restrained active counts", () => {
+  assert.equal(formatOverviewGoalItemCount([]), null);
+  assert.equal(formatOverviewGoalItemCount([{ status: "dropped" }]), null);
+  assert.equal(formatOverviewGoalItemCount([{ status: "done" }]), null);
+  assert.equal(
+    formatOverviewGoalItemCount([{ status: "done" }, { status: "dropped" }]),
+    null,
+  );
+  assert.equal(
+    formatOverviewGoalItemCount([{ status: "open" }, { status: "done" }, { status: "dropped" }]),
+    "1 项",
+  );
+  assert.equal(
+    formatOverviewGoalItemCount([{ status: "in-progress" }, { status: "in-progress" }]),
+    "2 进行中",
+  );
+  assert.equal(
+    formatOverviewGoalItemCount([
+      { status: "in-progress" },
+      { status: "open" },
+      { status: "done" },
+      { status: "dropped" },
+    ]),
+    "1 进行中 · 共 2 项",
+  );
+});
+
+test("formatQuickCaptureReceipt distinguishes scheduled zero-wakeup, immediate, in-progress claimed, and closed receipt states", () => {
+  const scheduledPending = formatQuickCaptureReceipt(
+    {
+      id: "cap-1",
+      text: "Review release checklist",
+      status: "pending",
+      createdAt: "2026-12-20T12:00:00Z",
+    },
+    "scheduled",
+  );
+  assert.ok(scheduledPending.includes("每日定时统一处理"));
+  assert.ok(!scheduledPending.includes("自动归类"));
+
+  const immediatePending = formatQuickCaptureReceipt(
+    {
+      id: "cap-2",
+      text: "Review release checklist",
+      status: "pending",
+      createdAt: "2026-12-20T12:00:00Z",
+    },
+    "immediate",
+  );
+  assert.ok(immediatePending.includes("自动归类"));
+
+  const claimedInProgress = formatQuickCaptureReceipt(
+    {
+      id: "cap-claimed",
+      text: "Review release checklist",
+      status: "queued",
+      createdAt: "2026-12-20T12:00:00Z",
+      receiptSummary: "Assistant 待处理",
+    },
+    "scheduled",
+  );
+  assert.ok(claimedInProgress.includes("处理中 · Assistant 待处理"));
+  assert.ok(!claimedInProgress.includes("已处理"));
+
+  const processedJournal = formatQuickCaptureReceipt(
+    {
+      id: "cap-3",
+      text: "Review release checklist",
+      status: "triaged",
+      createdAt: "2026-12-20T12:00:00Z",
+      receiptSummary: "已归入 Workflow",
+    },
+    "scheduled",
+  );
+  assert.ok(processedJournal.includes("已处理"));
+  assert.ok(processedJournal.includes("已归入 Workflow"));
+});
+
+test("findMarkdownSection ignores indented --- inside YAML block scalars and targets the real section", () => {
+  const doc = [
+    "---",
+    "title: Notes",
+    "summary: |",
+    "  ---",
+    "  ## Vision",
+    "  Not real frontmatter end",
+    "---",
+    "",
+    "## Vision",
+    "Real vision body.",
+    "",
+  ].join("\n");
+
+  const found = findMarkdownSection(doc, "## Vision");
+  assert.equal(found.status, "found");
+  if (found.status !== "found") return;
+  assert.equal(found.body.trim(), "Real vision body.");
+
+  const spliced = spliceMarkdownSectionBody(doc, "## Vision", "Updated vision body.");
+  assert.equal(spliced.ok, true);
+  if (!spliced.ok) return;
+  assert.ok(spliced.content.includes("summary: |\n  ---\n  ## Vision\n  Not real frontmatter end\n---"));
+  assert.ok(spliced.content.includes("## Vision\nUpdated vision body."));
 });

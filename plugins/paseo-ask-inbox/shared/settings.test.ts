@@ -167,3 +167,108 @@ test("H5 & M3: rejects teamRepo+direct, bot-pr+sectionHeading, duplicate keys, a
   });
   assert.equal(unicodeKey.projectOverview.enabled, false);
 });
+
+test("daily note capture settings validate template, timezone, section heading, and scheduled dispatch mode", () => {
+  const valid = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      overviewPath: "~/notes/projects-overview.md",
+      captureDailyTemplate: "~/notes/daily/{YYYY-MM-DD}.md",
+      captureTimeZone: "Asia/Shanghai",
+      captureSectionHeading: "## [[quick capture]]",
+      captureDispatchMode: "scheduled",
+      projects: [],
+    },
+  });
+  assert.equal(valid.projectOverview.enabled, true);
+  assert.equal(valid.projectOverview.captureDailyTemplate, "~/notes/daily/{YYYY-MM-DD}.md");
+  assert.equal(valid.projectOverview.captureTimeZone, "Asia/Shanghai");
+  assert.equal(valid.projectOverview.captureSectionHeading, "## [[quick capture]]");
+  assert.equal(valid.projectOverview.captureDispatchMode, "scheduled");
+  assert.deepEqual(valid.projectOverview.captureReservedTokens, []);
+
+  const withReserved = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      captureDailyTemplate: "~/notes/daily/{YYYY-MM-DD}.md",
+      captureReservedTokens: ["reserved-marker:", "intake-tag:"],
+      projects: [],
+    },
+  });
+  assert.deepEqual(withReserved.projectOverview.captureReservedTokens, [
+    "reserved-marker:",
+    "intake-tag:",
+  ]);
+
+  // Backwards-compatible default
+  const legacy = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      capturePath: "~/notes/quick-captures.md",
+      projects: [],
+    },
+  });
+  assert.equal(legacy.projectOverview.enabled, true);
+  assert.equal(legacy.projectOverview.captureDispatchMode, "immediate");
+  assert.equal(legacy.projectOverview.captureDailyTemplate, "");
+
+  // Rejects template missing {YYYY-MM-DD}
+  const missingPlaceholder = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      captureDailyTemplate: "~/notes/daily/today.md",
+      projects: [],
+    },
+  });
+  assert.equal(missingPlaceholder.projectOverview.enabled, false);
+
+  // Rejects relative template or path traversal
+  const traversal = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      captureDailyTemplate: "~/notes/../secrets/{YYYY-MM-DD}.md",
+      projects: [],
+    },
+  });
+  assert.equal(traversal.projectOverview.enabled, false);
+
+  // Rejects non-markdown template extension
+  const nonMd = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      captureDailyTemplate: "~/notes/daily/{YYYY-MM-DD}.txt",
+      projects: [],
+    },
+  });
+  assert.equal(nonMd.projectOverview.enabled, false);
+
+  // Rejects invalid IANA time zone
+  const badTz = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      captureDailyTemplate: "~/notes/daily/{YYYY-MM-DD}.md",
+      captureTimeZone: "Mars/Olympus_Mons",
+      projects: [],
+    },
+  });
+  assert.equal(badTz.projectOverview.enabled, false);
+
+  // Rejects non-ATX captureSectionHeading
+  const badHeading = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      captureDailyTemplate: "~/notes/daily/{YYYY-MM-DD}.md",
+      captureSectionHeading: "Quick Capture",
+      projects: [],
+    },
+  });
+  assert.equal(badHeading.projectOverview.enabled, false);
+});

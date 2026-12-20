@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -419,6 +419,89 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
     unsub();
     // Last emitted retry timestamp MUST be > 0 (post-recovery cooldown), never reverted to 0 by slow first read!
     assert.ok((emittedSnaps[emittedSnaps.length - 1] ?? 0) > 0);
+
+    service.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ProjectOverviewService in scheduled daily-note mode exposes captureDispatchMode, reports pendingCaptureCount=0, and guarantees zero Bot wakeups even with recover:true", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-overview-scheduled-"));
+  const paseoHome = join(dir, "paseo-home");
+  const overviewPath = join(dir, "projects-overview.md");
+  const dailyDir = join(dir, "daily");
+  await mkdir(dailyDir, { recursive: true });
+  try {
+    await writeFile(
+      overviewPath,
+      [
+        "## Product <!-- project:prod -->",
+        "### [g-1] Core Goal",
+        "- **状态**: on-track <!-- goal-status -->",
+        '- [i-1] [in-progress] Active item <!-- meta:{"origin":"human","autonomy":"manual","kind":"task"} -->',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const cfg: AskInboxConfig = {
+      ...DEFAULT_ASK_INBOX_CONFIG,
+      projectOverview: {
+        ...DEFAULT_ASK_INBOX_CONFIG.projectOverview,
+        enabled: true,
+        writeMode: "primary",
+        overviewPath,
+        captureDailyTemplate: join(dailyDir, "{YYYY-MM-DD}.md"),
+        captureTimeZone: "Asia/Shanghai",
+        captureSectionHeading: "## [[quick capture]]",
+        captureDispatchMode: "scheduled",
+        captureMatchPrimaryBot: true,
+        projects: [
+          {
+            key: "prod",
+            label: "Product",
+            order: 1,
+            teamRepo: false,
+            matchPrimaryBot: true,
+            githubSources: [],
+          },
+        ],
+      },
+    };
+
+    let botCalls = 0;
+    const service = new ProjectOverviewService({
+      getConfig: () => cfg,
+      paseoHome,
+      deliverToBot: async () => {
+        botCalls += 1;
+        return { botServerId: "srv-primary", botAgentId: "bot-main", botName: "MainBot" };
+      },
+    });
+    const paseo = makeMockPaseo([]);
+
+    const added = await service.addCapture(
+      { text: "Zero-wakeup daily capture", clientRequestId: "req-sched-1" },
+      paseo,
+    );
+    assert.equal(added.ok, true);
+    if (!added.ok) return;
+    assert.equal(added.item.status, "pending");
+
+    const snap = await service.getSnapshot(paseo, { recover: true });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(snap.captureDispatchMode, "scheduled");
+    assert.equal(snap.pendingCaptureCount, 0);
+    assert.equal(snap.recentCaptures.length, 1);
+    assert.equal(snap.recentCaptures[0]?.id, added.item.id);
+    assert.equal(botCalls, 0);
+
+    // Undo works while unprocessed
+    const undone = await service.undoCapture(added.item.id, paseo);
+    assert.equal(undone.ok, true);
+    if (undone.ok) assert.equal(undone.removed, true);
+    assert.equal(botCalls, 0);
 
     service.dispose();
   } finally {

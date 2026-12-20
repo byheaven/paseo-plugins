@@ -12,6 +12,7 @@ export interface CrossHostOverviewState {
   readonly activeHostId: string | null;
   readonly activeHostLabel: string | null;
   readonly writeMode: "primary" | "replica" | "readonly";
+  readonly captureDispatchMode: "immediate" | "scheduled";
   readonly canWrite: boolean;
   readonly recoveryReady: boolean;
   readonly primaryOfflineReadOnly: boolean;
@@ -231,6 +232,7 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
       activeHostId: null,
       activeHostLabel: null,
       writeMode: "readonly",
+      captureDispatchMode: "immediate",
       canWrite: false,
       recoveryReady: false,
       primaryOfflineReadOnly: false,
@@ -256,6 +258,7 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
       activeHostId: null,
       activeHostLabel: null,
       writeMode: "readonly",
+      captureDispatchMode: "immediate",
       canWrite: false,
       recoveryReady: false,
       primaryOfflineReadOnly: false,
@@ -299,9 +302,12 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     (enabledSlots.some((sl) => sl.snapshot.writeMode === "primary" && !sl.online) ||
       chosen.snapshot.writeMode === "replica");
 
+  const captureDispatchMode = chosen.snapshot.captureDispatchMode ?? "immediate";
   const pendingCaptureCount =
-    chosen.snapshot.pendingCaptureCount ??
-    chosen.snapshot.recentCaptures.filter((c) => c.status === "pending").length;
+    captureDispatchMode === "scheduled"
+      ? 0
+      : (chosen.snapshot.pendingCaptureCount ??
+          chosen.snapshot.recentCaptures.filter((c) => c.status === "pending").length);
 
   const next: CrossHostOverviewState = {
     enabled: true,
@@ -310,6 +316,7 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     activeHostId: chosen.serverId,
     activeHostLabel: chosen.snapshot.hostLabel,
     writeMode: uniqueOnlinePrimary ? "primary" : "readonly",
+    captureDispatchMode,
     canWrite: Boolean(uniqueOnlinePrimary) && !multiPrimaryConflict,
     recoveryReady: Boolean(uniqueOnlinePrimary) && !multiPrimaryConflict && !hasUnsettledOnlineHost,
     primaryOfflineReadOnly,

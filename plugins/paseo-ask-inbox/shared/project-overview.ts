@@ -127,6 +127,7 @@ export const quickCaptureItemSchema = z.object({
   filedProjectLabel: z.string().optional(),
   filedGoalId: z.string().optional(),
   filedGoalTitle: z.string().optional(),
+  receiptSummary: z.string().optional(),
   error: z.string().optional(),
 });
 export type QuickCaptureItem = z.output<typeof quickCaptureItemSchema>;
@@ -136,6 +137,7 @@ export const hostProjectOverviewSnapshotSchema = z.object({
   hostLabel: z.string(),
   enabled: z.boolean(),
   writeMode: z.enum(["primary", "replica", "readonly"]),
+  captureDispatchMode: z.enum(["immediate", "scheduled"]).default("immediate"),
   revision: z.string(),
   humanRevision: z.string().optional(),
   fetchedAtMs: z.number().int().nonnegative(),
@@ -146,6 +148,42 @@ export const hostProjectOverviewSnapshotSchema = z.object({
   overviewError: z.string().optional(),
 });
 export type HostProjectOverviewSnapshot = z.output<typeof hostProjectOverviewSnapshotSchema>;
+
+export function formatOverviewGoalItemCount(
+  items: ReadonlyArray<{ readonly status: ExecutionItemStatus }>,
+): string | null {
+  const active = items.filter((it) => it.status === "open" || it.status === "in-progress");
+  if (active.length === 0) return null;
+  const inProgress = active.filter((it) => it.status === "in-progress").length;
+  if (inProgress === 0) return `${active.length} 项`;
+  if (inProgress === active.length) return `${inProgress} 进行中`;
+  return `${inProgress} 进行中 · 共 ${active.length} 项`;
+}
+
+export function formatQuickCaptureReceipt(
+  capture: QuickCaptureItem,
+  dispatchMode: "immediate" | "scheduled" = "immediate",
+): string {
+  const preview = capture.text.replace(/\s+/g, " ").trim().slice(0, 32);
+  if (capture.status === "triaged") {
+    const dest = [capture.filedProjectLabel, capture.filedGoalTitle].filter(Boolean).join(" · ");
+    if (dest) return `已归入 ${dest}：「${preview}」`;
+    if (capture.receiptSummary) return `已处理 · ${capture.receiptSummary}：「${preview}」`;
+    return `已处理：「${preview}」`;
+  }
+  if (capture.status === "queued") {
+    if (capture.receiptSummary) return `处理中 · ${capture.receiptSummary}：「${preview}」`;
+    if (dispatchMode === "scheduled") return `处理中：「${preview}」`;
+    return `已记下，交由 Agent 自动归类：「${preview}」`;
+  }
+  if (capture.status === "failed") {
+    return `归类失败：「${preview}」`;
+  }
+  if (dispatchMode === "scheduled") {
+    return `已记入今日闪念，将于每日定时统一处理：「${preview}」`;
+  }
+  return `已记下，交由 Agent 自动归类：「${preview}」`;
+}
 
 export function canonicalMarkdownItemKey(projectKey: string, itemId: string): string {
   return `md:${projectKey.trim().toLowerCase()}:${itemId.trim()}`;
@@ -300,10 +338,10 @@ function findSetextParagraphStart(
 function findFrontmatterEndLine(lines: readonly LineSpan[]): number {
   if (lines.length === 0) return -1;
   const firstText = lines[0]!.text.replace(/^\uFEFF/, "");
-  if (firstText.trim() !== "---") return -1;
+  if (!/^---[ \t]*$/.test(firstText)) return -1;
   for (let i = 1; i < lines.length; i += 1) {
-    const t = lines[i]!.text.trim();
-    if (t === "---" || t === "...") return i;
+    // YAML frontmatter closing delimiters MUST start at column 0; indented --- inside block scalars is content.
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[i]!.text)) return i;
   }
   return -1;
 }
