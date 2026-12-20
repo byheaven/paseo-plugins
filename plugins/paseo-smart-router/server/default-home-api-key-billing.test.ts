@@ -3,16 +3,25 @@ import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { readAgentErrorRetryState } from "../shared/error-retry";
+import { deriveAccountLifecycleState } from "../shared/provider-family";
 import { resolveSmartRoute } from "../shared/routing-engine";
-import { routingPolicySchema, smartRouteConfigSchema } from "../shared/settings";
+import {
+  parseSmartRouterConfig,
+  routingPolicySchema,
+  smartRouteConfigSchema,
+} from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
+import { DecisionLogStore } from "./decision-log";
 import {
   classifyCodexAuthDotJson,
   inspectCodexIsolatedHome,
   inspectDefaultHomeApiKey,
   readCodexHomeIdentity,
 } from "./engine-profile-probes";
+import { ErrorRetryCoordinator } from "./error-retry";
 import { readHostProviderMetaResult } from "./provider-profile-store";
+import { handleAgentCreateBefore } from "./route-hook";
 import { SmartRouterUsageCache } from "./usage-cache";
 
 const NOW = Date.parse("2026-12-20T08:00:00.000Z");
@@ -742,6 +751,418 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
       } else {
         process.env.CODEX_HOME = prevCodexHome;
       }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("B1: ErrorRetryCoordinator blocks automated retry when default codex switches to an API key", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-b1-error-retry-"));
+    try {
+      const paseoHome = join(dir, ".paseo");
+      let clock = NOW;
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: null,
+        tokens: makeChatgptTokens("acct-retry"),
+      });
+
+      let currentReports: NormalizedUsageReport[] = [makeStaleCodexSubscriptionReport(true)];
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => clock,
+        readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
+        probeUsage: async () => currentReports,
+        probeExtendedProfiles: async () => [],
+      });
+      const paseo = makeMockPaseo(["codex"]);
+      await cache.getHostProviders(paseo);
+      await cache.getProviderMeta(true);
+      await cache.refreshUsage(paseo, { forceRefresh: true });
+
+      const retryConfig = parseSmartRouterConfig({
+        policy: { exhaustionBehavior: "fail_closed" },
+      });
+      const coordinator = new ErrorRetryCoordinator(
+        { reportFailure: async () => {} } as never,
+        {
+          handlingFailure: () => false,
+          isEnabled: () => true,
+          getConfig: () => retryConfig,
+          usageCache: cache,
+          now: () => clock,
+          indexPath: join(dir, "er.json"),
+          legacyIndexPath: join(dir, "legacy-er.json"),
+          checkDiskFreeBytes: async () => 10_000_000_000,
+        },
+      );
+
+      let sendCalls = 0;
+      const meta: Record<string, unknown> = {};
+      const agent = {
+        id: "agt_b1_codex",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        parentAgentId: null,
+        workspaceId: "wks_1",
+        title: "Retry test",
+        cwd: dir,
+        status: "idle",
+        attentionReason: "finished",
+        background: false,
+        activeTurn: null,
+        archivedAt: null,
+        labels: {},
+        metadata: meta,
+        lastUserMessageAt: new Date(clock - 5_000).toISOString(),
+      };
+      const entries = [
+        { turnId: "t1", item: { type: "user_message", text: "work" } },
+        { turnId: "t1", item: { type: "assistant_message", text: "" } },
+      ];
+      const handle = {
+        refresh: async () => ({ agent: { ...agent, metadata: { ...meta } } }),
+        setMetadata: async (patch: Record<string, unknown>) => Object.assign(meta, patch),
+        timeline: { refetch: async () => ({ entries }) },
+        send: async () => {
+          sendCalls += 1;
+        },
+      };
+      const retryPaseo = {
+        ...paseo,
+        agents: { get: async () => handle, ref: () => handle },
+        workspaces: {
+          get: async () => ({ workspace: { id: "wks_1", background: false } }),
+          ref: () => ({
+            inspect: async () => ({ id: "wks_1", background: false }),
+            refresh: async () => ({ workspace: { id: "wks_1", background: false } }),
+          }),
+        },
+      } as unknown as PluginHandlerContext["paseo"];
+
+      await coordinator.onTurnAfter(
+        {
+          agent: agent as never,
+          outcome: { kind: "failed", error: { message: "HTTP 503: upstream service unavailable" } },
+          turnId: "t1",
+        },
+        retryPaseo,
+      );
+      const retryJob = readAgentErrorRetryState(meta);
+      expect(retryJob).not.toBeNull();
+
+      // Switch ~/.codex/auth.json to an API key before the retry fires
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        OPENAI_API_KEY: SYNTHETIC_CODEX_KEY,
+      });
+      currentReports = [];
+      clock += 60_000;
+      const retryRes = await coordinator.triggerNow(
+        { agentId: "agt_b1_codex", jobId: retryJob!.jobId },
+        retryPaseo,
+      );
+      coordinator.dispose();
+      expect(retryRes.triggered).toBe(false);
+      expect(sendCalls).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("B2: catalog failure/unloaded host providers still preserves detected default-home API key billing classification in handleAgentCreateBefore", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-b2-catalog-fail-"));
+    try {
+      const paseoHome = join(dir, ".paseo");
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        OPENAI_API_KEY: SYNTHETIC_CODEX_KEY,
+      });
+      await writeJsonFile(join(dir, ".claude", "settings.json"), {
+        env: { ANTHROPIC_API_KEY: SYNTHETIC_CLAUDE_KEY },
+      });
+
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => NOW,
+        readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
+        probeUsage: async () => [],
+        probeExtendedProfiles: async () => [],
+      });
+      const failingPaseo = {
+        providers: {
+          snapshot: async () => {
+            throw new Error("daemon catalog unavailable");
+          },
+          listAvailable: async () => {
+            throw new Error("daemon catalog unavailable");
+          },
+        },
+      } as unknown as PluginHandlerContext["paseo"];
+
+      const metaBeforeHost = await cache.getProviderMeta(true);
+      expect(metaBeforeHost.find((m) => m.id === "codex")?.billingMode).toBe("metered");
+      expect(metaBeforeHost.find((m) => m.id === "claude")?.billingMode).toBe("metered");
+
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({
+        policy: { exhaustionBehavior: "fail_open_subscription" },
+        routes: [
+          {
+            id: "bug",
+            name: "Bug",
+            strategy: "priority",
+            candidates: [
+              { provider: "codex", model: "gpt-6.3-astra", tier: "primary" },
+              { provider: "claude", model: "claude-opus-5-5", tier: "secondary" },
+            ],
+          },
+        ],
+      });
+
+      let threw = false;
+      try {
+        await handleAgentCreateBefore(
+          {
+            request: {
+              config: { provider: "smart-router" as never, model: "bug", cwd: dir },
+              workspaceId: "wks_1",
+            },
+          },
+          {
+            paseo: failingPaseo,
+            getConfig: () => config,
+            usageCache: cache,
+            decisionLog: log,
+            now: () => NOW,
+          },
+        );
+      } catch {
+        threw = true;
+      }
+      expect(threw).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("B3: handleAgentCreateBefore enforces mid-TTL default-home API key switch across virtual fail_closed and direct same-family reroute", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-b3-route-hook-"));
+    try {
+      const paseoHome = join(dir, ".paseo");
+      const isolatedSubDir = join(dir, ".ai-accounts", "codex", "sub-slot");
+      let clock = NOW;
+
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: null,
+        tokens: makeChatgptTokens("acct-default-sub"),
+      });
+      await writeJsonFile(join(isolatedSubDir, "auth.json"), {
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: null,
+        tokens: makeChatgptTokens("acct-isolated-exhausted"),
+      });
+      await writeJsonFile(join(paseoHome, "config.json"), {
+        agents: {
+          providers: {
+            "codex-sub": {
+              extends: "codex",
+              enabled: true,
+              env: { CODEX_HOME: isolatedSubDir },
+            },
+          },
+        },
+      });
+
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => clock,
+        readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
+        probeUsage: async () => [
+          {
+            ...makeStaleCodexSubscriptionReport(false),
+            sourceId: "codex",
+            accountLabel: SYNTHETIC_MAIL_A,
+          },
+        ],
+        probeExtendedProfiles: async () => [
+          {
+            sourceId: "codex-sub",
+            status: "available",
+            planLabel: "plus",
+            authStatus: "authenticated",
+            observedAt: new Date(clock).toISOString(),
+            windows: [
+              {
+                id: "five_hour",
+                label: "5-hour",
+                usedPct: 100,
+                remainingPct: 0,
+                resetsAt: isoAfterHours(5),
+                durationSeconds: 18_000,
+              },
+              {
+                id: "weekly",
+                label: "Weekly",
+                usedPct: 50,
+                remainingPct: 50,
+                resetsAt: isoAfterHours(168),
+                durationSeconds: 604_800,
+              },
+            ],
+            balances: [],
+          },
+        ],
+      });
+
+      const paseo = makeMockPaseo(["codex", "codex-sub"]);
+      await cache.getHostProviders(paseo);
+      await cache.getProviderMeta(true);
+      await cache.refreshUsage(paseo, { forceRefresh: true });
+
+      // Switch default ~/.codex/auth.json to an API key inside the 5-min TTL
+      clock += 65_000;
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        OPENAI_API_KEY: SYNTHETIC_CODEX_KEY,
+      });
+
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const config = parseSmartRouterConfig({
+        policy: { exhaustionBehavior: "fail_closed", directSameFamilyReroute: true },
+        routes: [
+          {
+            id: "bug",
+            name: "Bug",
+            strategy: "priority",
+            candidates: [{ provider: "codex", model: "gpt-6.3-astra", tier: "primary" }],
+          },
+        ],
+      });
+
+      // 3a) Virtual route under fail_closed must reject metered default codex
+      let virtualRejected = false;
+      try {
+        await handleAgentCreateBefore(
+          {
+            request: {
+              config: { provider: "smart-router" as never, model: "bug", cwd: dir },
+              workspaceId: "wks_1",
+            },
+          },
+          {
+            paseo,
+            getConfig: () => config,
+            usageCache: cache,
+            decisionLog: log,
+            now: () => clock,
+          },
+        );
+      } catch {
+        virtualRejected = true;
+      }
+      expect(virtualRejected).toBe(true);
+
+      // 3b) Direct session on exhausted codex-sub must NOT reroute onto metered default codex
+      const directRes = await handleAgentCreateBefore(
+        {
+          request: {
+            config: { provider: "codex-sub" as never, model: "gpt-6.3-astra", cwd: dir },
+            workspaceId: "wks_1",
+          },
+        },
+        {
+          paseo,
+          getConfig: () => config,
+          usageCache: cache,
+          decisionLog: log,
+          now: () => clock,
+        },
+      );
+      expect(directRes?.config?.provider).not.toBe("codex");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("NB1/NB2/NB3: slow getProviderMeta does not clobber newer mid-TTL API key detection, unauthenticated metered slot is not ready, and unisolated custom profile inherits detection", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-nb123-"));
+    try {
+      const paseoHome = join(dir, ".paseo");
+      let clock = NOW;
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: null,
+        tokens: makeChatgptTokens("acct-nb1"),
+      });
+      await writeJsonFile(join(paseoHome, "config.json"), {
+        agents: {
+          providers: {
+            "codex-unisolated": { extends: "codex", enabled: true },
+          },
+        },
+      });
+
+      // NB2: deriveAccountLifecycleState must not mark unauthenticated metered slot as authenticated_ready
+      expect(
+        deriveAccountLifecycleState({
+          enabled: true,
+          authStatus: "unauthenticated",
+          hasApiKeyEnv: true,
+          billingMode: "metered",
+          isCustomProfile: false,
+          hostAvailable: true,
+        }),
+      ).toBe("created_unauthenticated");
+
+      let releaseMetaRead!: () => void;
+      let holdMetaRead = false;
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => clock,
+        readProviderMetaResult: async () => {
+          if (holdMetaRead) {
+            await new Promise<void>((resolve) => {
+              releaseMetaRead = resolve;
+            });
+          }
+          return readHostProviderMetaResult({ paseoHome, homeOverride: dir });
+        },
+        probeUsage: async () => [makeStaleCodexSubscriptionReport(false)],
+        probeExtendedProfiles: async () => [],
+      });
+
+      const paseo = makeMockPaseo(["codex", "codex-unisolated"]);
+      await cache.getHostProviders(paseo);
+      await cache.getProviderMeta(true);
+      await cache.refreshUsage(paseo, { forceRefresh: true });
+
+      // Start slow getProviderMeta(true) before switching auth.json
+      holdMetaRead = true;
+      const slowMetaPromise = cache.getProviderMeta(true);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Switch ~/.codex/auth.json to API key and detect via refreshDefaultHomeApiKeys
+      clock += 65_000;
+      await writeJsonFile(join(dir, ".codex", "auth.json"), {
+        OPENAI_API_KEY: SYNTHETIC_CODEX_KEY,
+      });
+      await cache.refreshDefaultHomeApiKeys();
+      expect(cache.peekProviderMeta().find((m) => m.id === "codex")?.billingMode).toBe("metered");
+      expect(cache.peekProviderMeta().find((m) => m.id === "codex-unisolated")?.billingMode).toBe(
+        "metered",
+      );
+
+      // Release older slow getProviderMeta(true) -> must NOT clobber newer metered detection
+      releaseMetaRead();
+      holdMetaRead = false;
+      await slowMetaPromise;
+      expect(cache.peekProviderMeta().find((m) => m.id === "codex")?.billingMode).toBe("metered");
+      expect(cache.peekProviderMeta().find((m) => m.id === "codex-unisolated")?.billingMode).toBe(
+        "metered",
+      );
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });

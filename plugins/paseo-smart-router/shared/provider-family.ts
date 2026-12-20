@@ -316,12 +316,12 @@ export function deriveAccountLifecycleState(params: {
   }
 
   const isAuthenticated =
-    params.authStatus === "authenticated" ||
-    params.hasApiKeyEnv === true ||
-    params.billingMode === "metered" ||
-    (!params.isCustomProfile &&
-      params.authStatus !== "unauthenticated" &&
-      (params.usageReportStatus === "available" || params.hostAvailable === true));
+    params.authStatus !== "unauthenticated" &&
+    (params.authStatus === "authenticated" ||
+      params.hasApiKeyEnv === true ||
+      params.billingMode === "metered" ||
+      (!params.isCustomProfile &&
+        (params.usageReportStatus === "available" || params.hostAvailable === true)));
 
   if (isAuthenticated) {
     if (

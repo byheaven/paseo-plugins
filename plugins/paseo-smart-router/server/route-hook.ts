@@ -577,6 +577,10 @@ export async function handleAgentCreateBefore(
       }
     }
 
+    // Refresh lightweight local default-home API key credentials before the final synchronous
+    // barrier so mid-TTL switches on ~/.codex/auth.json or ~/.claude/settings.json take effect immediately.
+    await context.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+
     // === FINAL SYNCHRONOUS VERIFICATION BARRIER (ZERO AWAITS BELOW THIS LINE · P0 #2) ===
     const finalNowMs = context.now ? context.now() : Date.now();
     const finalConfig = context.getConfig();
@@ -998,6 +1002,10 @@ export async function handleAgentCreateBefore(
     }
   }
 
+  // Refresh lightweight local default-home API key credentials before the final synchronous
+  // barrier so mid-TTL switches on ~/.codex/auth.json or ~/.claude/settings.json take effect immediately.
+  await context.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+
   // Final synchronous selection barrier for virtual routes & manual pins (P1 #3 / P1 #5).
   const finalRouteNowMs = context.now ? context.now() : Date.now();
   const latestConfig = context.getConfig();
@@ -1018,6 +1026,8 @@ export async function handleAgentCreateBefore(
   const hostProviders = liveRouteHostProviders.snapshotLoaded
     ? liveRouteHostProviders
     : initialHostProviders;
+  const peekedRouteMeta = context.usageCache.peekProviderMeta();
+  const finalProviderMeta = peekedRouteMeta.length > 0 ? peekedRouteMeta : providerMeta;
   const finalRouteCooldowns = context.cooldownStore
     ? context.cooldownStore.peekActive(finalRouteNowMs)
     : [];
@@ -1037,7 +1047,7 @@ export async function handleAgentCreateBefore(
     disabledProviders: hostProviders.disabledProviders,
     disabledFamilies: latestDisabledFamilies,
     providerControls: latestConfig.providerControls,
-    providerMeta,
+    providerMeta: finalProviderMeta,
     providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
     knownProtectedProviders:
       finalKnownProtected.size > 0 ? finalKnownProtected : knownProtectedProviders,
@@ -1057,7 +1067,7 @@ export async function handleAgentCreateBefore(
     evaluations: resolved.evaluations,
     config: latestConfig,
     reports,
-    providerMeta,
+    providerMeta: finalProviderMeta,
     nowMs: finalRouteNowMs,
     prevFastOn,
     prevFastOnByProvider,
@@ -1080,7 +1090,7 @@ export async function handleAgentCreateBefore(
   const target = {
     targetProvider: winner.provider,
     providerModes: targetProviderCatalog?.modes,
-    providerMeta,
+    providerMeta: finalProviderMeta,
   };
   const requestedModeId = session.options?.plan_mode === true ? "plan" : session.currentModeId;
   const mapped = resolveNativeModeForProvider({
@@ -1151,12 +1161,12 @@ export async function handleAgentCreateBefore(
   // Strip session-level isolation env overrides on BOTH official SDK `request.env` and legacy `config.env`
   // for all smart-routed Codex/Claude/AGY winners (both default and isolated custom slots) so caller env
   // cannot redirect execution away from the account whose quota Smart Router authorized (C3).
-  const winnerMeta = providerMeta.find((m) => m.id === winner.provider);
+  const winnerMeta = finalProviderMeta.find((m) => m.id === winner.provider);
   const shouldStripRoutedEnv =
     Boolean(winnerMeta?.isCustomProfile && winnerMeta.isolatedHomePath) ||
-    isCodexFamily(winner.provider, providerMeta) ||
-    isClaudeFamily(winner.provider, providerMeta) ||
-    isAntigravityFamily(winner.provider, providerMeta);
+    isCodexFamily(winner.provider, finalProviderMeta) ||
+    isClaudeFamily(winner.provider, finalProviderMeta) ||
+    isAntigravityFamily(winner.provider, finalProviderMeta);
   let nextEnv = request.env;
   let envChanged = false;
   if (shouldStripRoutedEnv) {

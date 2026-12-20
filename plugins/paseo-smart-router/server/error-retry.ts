@@ -45,7 +45,9 @@ import {
   LAST_ERROR_METADATA_KEY,
   LEGACY_DISMISSED_RETRY_METADATA_KEY,
   LEGACY_ERROR_RETRY_MESSAGE_PREFIX,
+  SMART_ROUTER_ROUTE_METADATA_KEY,
   parseLastErrorMetadata,
+  parseRouteProvenance,
 } from "../shared/route-metadata";
 import {
   isFamilyDisabled,
@@ -1216,6 +1218,9 @@ export class ErrorRetryCoordinator {
         const retryConfig = this.deps?.getConfig?.();
         if (retryConfig?.providerControls[providerId]?.paused) return "blocked";
         const disabledFamilies = retryConfig?.cluster.disabledFamilies ?? [];
+        if (this.deps?.usageCache) {
+          await this.deps.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+        }
         const providerMeta = this.deps?.usageCache
           ? await this.deps.usageCache.getProviderMeta().catch(() => [])
           : [];
@@ -1224,13 +1229,32 @@ export class ErrorRetryCoordinator {
         if (disabledFamilies.length > 0 && (family === null || isFamilyDisabled(family, disabledFamilies))) {
           return "blocked";
         }
-        // Guard against conflicting duplicate reports (any family) AND Codex free/credits spillover
-        // before auto-retrying so transient retries cannot burn protected credits above subscription
-        // cutoff when `allowCreditsBurn` is off or credits are exhausted/unverifiable (#1, #4, #7).
+        // Guard against conflicting duplicate reports (any family), unauthorized metered API retries,
+        // AND Codex free/credits spillover before auto-retrying so transient retries cannot spend
+        // metered API money or burn protected credits above subscription cutoff (#1, #4, #7).
         if (this.deps?.usageCache && retryConfig) {
           const targetMeta = providerMeta.find((m) => m.id === providerId);
+          if (targetMeta?.authStatus === "unauthenticated") return "blocked";
           const isRealMetered =
             targetMeta?.hasApiKeyEnv === true || targetMeta?.billingMode === "metered";
+          if (isRealMetered) {
+            if (retryConfig.policy.exhaustionBehavior !== "allow_fallback_tier") {
+              return "blocked";
+            }
+            const provenance = parseRouteProvenance(
+              snapshot.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY],
+            );
+            if (provenance && provenance.tier !== "fallback") {
+              return "blocked";
+            }
+            const [knownProtected, knownCredits] = await Promise.all([
+              this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>()),
+              this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
+            ]);
+            if (knownProtected.has(providerId) || knownCredits.has(providerId)) {
+              return "blocked";
+            }
+          }
           let reports = this.deps.usageCache.peekReports();
           const initialMatching = reports.filter(r => matchesUsage(r, providerId, agentModel(snapshot)));
           if (hasConflictingUsageReports(initialMatching)) return "blocked";
