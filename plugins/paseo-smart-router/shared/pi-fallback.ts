@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { detectRateLimitStop, evaluateUsageReadiness } from "./auto-resume";
+import { detectRateLimitStop } from "./auto-resume";
+import type { ProviderRuntimeMeta } from "./provider-family";
+import { compareSameFamilyHealthySlots, evaluateSameFamilySlots } from "./routing-engine";
+import type { HostProviderCatalogEntry } from "./rpc";
+import type { SmartRouterConfig } from "./settings";
 import {
   LEGACY_PI_FALLBACK_METADATA_KEY,
   PI_FALLBACK_MESSAGE_PREFIX,
@@ -154,33 +158,39 @@ export function mapPiGoogleUltraToAntigravity(
   return { model, thinkingOptionId: normalizedThinking };
 }
 
+export const ANTIGRAVITY_FALLBACK_PROVIDERS = ["better-paseo-antigravity", "antigravity"] as const;
+
 export function selectAntigravityFallbackTarget(input: {
   model: string;
+  thinkingOptionId?: string | null;
+  catalog: readonly HostProviderCatalogEntry[];
+  config: SmartRouterConfig;
+  providerMeta?: readonly ProviderRuntimeMeta[];
   reports: readonly NormalizedUsageReport[];
   disabledProviders: ReadonlySet<string>;
   nowMs: number;
-}): { provider: string; modeId: string | null } | null {
-  const candidates: Array<{ provider: string; modeId: string | null }> = [
-    { provider: "better-paseo-antigravity", modeId: "full-access" },
-    { provider: "antigravity", modeId: "default" },
-  ];
-
-  for (const candidate of candidates) {
-    if (input.disabledProviders.has(candidate.provider)) continue;
-    const hasReport = input.reports.some((r) => r.sourceId === candidate.provider);
-    if (hasReport) {
-      const readiness = evaluateUsageReadiness({
-        provider: candidate.provider,
-        model: input.model,
-        reports: input.reports,
-        nowMs: input.nowMs,
-      });
-      if (readiness.status === "exhausted" || readiness.status === "blocked") continue;
+}): HostProviderCatalogEntry | null {
+  const slotIds = ANTIGRAVITY_FALLBACK_PROVIDERS.filter(id => {
+    const entry = input.catalog.find(row => row.id === id);
+    if (!entry?.available || entry.disabled) return false;
+    const model = entry.models.find(row => row.id === input.model);
+    if (!model) return false;
+    if (input.thinkingOptionId && !model.thinkingOptions?.some(t => t.id === input.thinkingOptionId)) {
+      return false;
     }
-    return candidate;
-  }
-
-  return null;
+    const report = input.reports.find(row => row.sourceId === id);
+    const observed = Date.parse(report?.observedAt ?? "");
+    return observed <= input.nowMs && input.nowMs - observed <= 5 * 60_000;
+  });
+  const { routes, policy, providerControls, cluster } = input.config;
+  const healthy = evaluateSameFamilySlots({
+    baseFamily: "better-paseo-antigravity", slotIds, routes, policy, providerControls,
+    disabledFamilies: cluster.disabledFamilies, disabledProviders: input.disabledProviders,
+    model: input.model, providerMeta: input.providerMeta, reports: input.reports,
+    nowMs: input.nowMs, enforceFreeBan: true,
+  }).filter(slot => slot.evaluation.status === "healthy" && !slot.evaluation.isMetered);
+  const target = healthy.sort(compareSameFamilyHealthySlots)[0];
+  return input.catalog.find(entry => entry.id === target?.provider) ?? null;
 }
 
 export function buildPiFallbackPrompt(params: {

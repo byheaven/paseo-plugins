@@ -47,6 +47,7 @@ import { createDeepSeekUsageSource } from "./server/deepseek-usage-source";
 import { ErrorRetryCoordinator } from "./server/error-retry";
 import { createFailureReporter } from "./server/failure-reporter";
 import { invokePluginRpc } from "./server/host-rpc";
+import { antigravitySessionWrap } from "./server/antigravity-launch";
 import { NativeModeGuardCoordinator } from "./server/native-mode-guard";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
 import {
@@ -145,7 +146,7 @@ export function createSmartRouterServer(
       }
       const [providersRes, reportsRes] = await Promise.allSettled([
         usageCache.getHostProviders(api, { forceRefresh: true }),
-        usageCache.refreshUsage(api, { forceRefresh: true }),
+        usageCache.refreshUsage(api, { forceRefresh: true, antigravityProviders: [providerId], forceAntigravity: true }),
       ]);
       const meta = await usageCache.getProviderMeta(false).catch(() => []);
       syncCatalogIfChanged();
@@ -595,6 +596,12 @@ export function createSmartRouterServer(
       throw new Error("本机智能路由配置尚未就绪，暂不允许创建、修改或启用引擎槽位。");
     }
     const result = await manageNativeProviderProfile(input, {
+      canRegisterAntigravityProfiles: async () => {
+        const state = await usageCache.getHostProviders(paseo, { forceRefresh: true });
+        return state.catalogSource === "snapshot" &&
+          state.availableProviders.has("better-paseo-antigravity") &&
+          !state.disabledProviders.has("better-paseo-antigravity");
+      },
       getDisabledFamilies: getAuthoritativeDisabledFamilies,
       withProviderMutationLock: (id, work) => accountLogin.runWithProviderMutationLock(id, work),
     });
@@ -693,7 +700,7 @@ export function createSmartRouterServer(
             : "profile_deleted";
     stateEpoch.bump(changeReason, input.id);
     await usageCache.getHostProviders(paseo, { forceRefresh: true }).catch(() => {});
-    void usageCache.refreshUsage(paseo, { forceRefresh: true }).catch(() => {});
+    void usageCache.refreshUsage(paseo, { forceRefresh: true, antigravityProviders: [input.id] }).catch(() => {});
     if (isAgySubagentWaitGuardEnabled()) {
       void agyScheduleHook.sync({ enabled: true }).catch((error) => {
         console.warn("[smart-router:agy-schedule-hook] profile sync failed", error);
@@ -849,7 +856,11 @@ export function createSmartRouterServer(
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     bindPaseo(paseo);
     nativeModeGuard.onOpenBefore(request);
-    if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
+    const wrap = await antigravitySessionWrap(request.provider);
+    if (wrap && request.wrap) throw new Error("Conflicting session launch wrappers");
+    if (request.purpose === "history" || isHiddenHelperAgent(request)) {
+      return wrap ? { ...request, wrap } : undefined;
+    }
     await ensureSettingsReady();
     const extras = [switchAgentProviderTool, clusterRoutingTool].filter(
       (tool) => !request.tools.some((existing) => existing.name === tool.name),
@@ -866,9 +877,10 @@ export function createSmartRouterServer(
       await agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
     }
     const nextAppendSystemPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
-    if (extras.length === 0 && !nextAppendSystemPrompt) return;
+    if (extras.length === 0 && !nextAppendSystemPrompt && !wrap) return;
     return {
       ...request,
+      ...(wrap ? { wrap } : {}),
       ...(extras.length > 0 ? { tools: [...request.tools, ...extras] } : {}),
       ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
     };

@@ -29,7 +29,7 @@ const config = parseSmartRouterConfig({
   })),
 });
 const agy: NormalizedUsageReport = {
-  sourceId: target.provider, status: "available", planLabel: null, balances: [],
+  sourceId: target.provider, status: "available", planLabel: null, balances: [], observedAt: new Date(now).toISOString(),
   windows: [{ id: "gemini-weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt }],
 };
 function sample(usedPct = 99.4, provider = "google-ai-ultra") {
@@ -125,6 +125,10 @@ for (const scenario of ["child", "warm-child", "rejected", "95%", "offline", "ne
         setMetadata: async (patch: object) => Object.assign(agent.metadata, patch),
       };
       const paseo = {
+        providers: { snapshot: async () => ({ entries: [{
+          provider: target.provider, available: true, models: [{ id: target.model, thinkingOptions: [{ id: "xhigh" }] }],
+          modes: [{ id: "full-access" }],
+        }] }) },
         agents: { ref: () => handle, list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
         workspaces: { ref: () => ({ refresh: async () => ({ background: scenario === "warm-child" }) }) },
       } as never;
@@ -146,13 +150,14 @@ for (const scenario of ["child", "warm-child", "rejected", "95%", "offline", "ne
         },
       };
       const cache = new SmartRouterUsageCache({
-        cooldownStore: store, now: deps.now, statePath: join(dir, "state.json"),
+        cooldownStore: store, now: deps.now, homeOverride: dir, statePath: join(dir, "state.json"),
         probeUsage: deps.probeUsage, readProviderMeta: async () => [],
         probeExtendedProfiles: async () => [], readDisabledProviders: deps.readDisabledProviders,
       });
       if (scenario === "warm-child") await cache.refreshUsage(null);
-      const pi = new PiFallbackCoordinator(scenario === "warm-child"
-        ? { ...deps, usageCache: cache, probeUsage: undefined } : deps);
+      const pi = new PiFallbackCoordinator({
+        ...deps, usageCache: cache, probeUsage: scenario === "warm-child" ? undefined : deps.probeUsage,
+      });
       const ar = new AutoResumeCoordinator({ reportFailure: async () => {} }, {
         ...deps, indexPath: join(dir, "index"), legacyIndexPath: join(dir, "legacy"),
       });

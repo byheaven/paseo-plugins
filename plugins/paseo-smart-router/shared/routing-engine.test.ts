@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { evaluateCodexFastDecision, resolveSmartRoute } from "./routing-engine";
+import {
+  evaluateCodexFastDecision,
+  evaluateSameFamilySlots,
+  partitionSameFamilyTargets,
+  resolveSmartRoute,
+} from "./routing-engine";
 import {
   parseSmartRouterConfig,
   smartRouteConfigSchema,
@@ -1337,4 +1342,24 @@ test("Feature uses configured secondary order after both primaries fill even whe
   expect(resolveSmartRoute({
     ...input, route: { ...route, candidates: [...route.candidates].reverse() },
   })).toMatchObject({ ok: true, winner: { provider: "codex", reason: "secondary_fallback" } });
+});
+
+test("the official Antigravity provider is preferred without a custom profile or plugin override", () => {
+  const reports = ["antigravity", "antigravity-work"].map((sourceId): NormalizedUsageReport => ({
+    sourceId, status: "available", planLabel: null, balances: [],
+    windows: [
+      { id: "gemini-weekly", label: "Weekly", usedPct: 15, remainingPct: 85, resetsAt: null },
+      { id: "3p-weekly", label: "Partner", usedPct: 100, remainingPct: 0, resetsAt: null },
+    ],
+  }));
+  const baseFamily = "better-paseo-antigravity";
+  const evaluated = evaluateSameFamilySlots({
+    baseFamily, slotIds: reports.map(r => r.sourceId), model: "gemini-4-neon",
+    policy: defaultPolicy, routes: [], reports, nowMs: NOW,
+  });
+  const { eligible, excludedReasons } = partitionSameFamilyTargets({
+    evaluated, reports, nowMs: NOW, baseFamily, metaMap: new Map(),
+  });
+  expect(eligible.map(entry => entry.provider)).toEqual(["antigravity"]);
+  expect(excludedReasons.get("antigravity-work")).toBe("unverified_family");
 });

@@ -904,6 +904,7 @@ async function resolveMutatedSlotLifecycle(params: {
 export interface ManageNativeProviderProfileOptions {
   disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
   getDisabledFamilies?: () => ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
+  canRegisterAntigravityProfiles?: () => Promise<boolean>;
   onBeforeMutateProvider?: (providerId: string) => void | Promise<void>;
   withProviderMutationLock?: <T>(providerId: string, work: () => Promise<T>) => Promise<T>;
   paseoHome?: string;
@@ -1303,6 +1304,12 @@ export async function manageNativeProviderProfile(
       ) {
         throw new Error(
           `Antigravity 隔离槽位 ID 必须以 "${prefix}" 开头并以字母或数字结尾（例如 better-paseo-antigravity-work）。`,
+        );
+      }
+      // Paseo's bundled Antigravity provider registers only its own ID. Plugin IDs cannot be extended.
+      if (!(await options?.canRegisterAntigravityProfiles?.().catch(() => false))) {
+        throw new Error(
+          "当前主机未提供 Antigravity 隔离槽位注册。请使用官方 antigravity 主账号，或启用支持隔离槽位的提供方再试。已有目录已保留。",
         );
       }
       const targetHome = await resolveConfinedIsolatedDir(

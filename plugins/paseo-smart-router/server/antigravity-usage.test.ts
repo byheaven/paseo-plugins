@@ -1,0 +1,263 @@
+import { describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseSmartRouterConfig } from "../shared/settings";
+import { resolveSmartRoute, selectPoolWindows } from "../shared/routing-engine";
+import { parseAntigravityUsagePayload } from "./engine-profile-probes";
+import { readHostProviderMetaResult } from "./provider-profile-store";
+import { SmartRouterUsageCache } from "./usage-cache";
+import { createSmartRouterUsageSource } from "./usage-source";
+
+const official = "antigravity";
+const isolated = "antigravity-work";
+const demand = { antigravityProviders: [official] };
+const manual = { antigravityProviders: "all", forceAntigravity: true } as const;
+const now = Date.parse("2026-09-20T16:00:00Z");
+const reset = "2026-09-21T08:00:00Z";
+
+function envelope(remaining = 0.86) {
+  return {
+    status: "SUCCESS",
+    num_turns: 0,
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: remaining, reset_time: reset },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0.75 },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 0.4, reset_time: reset },
+              { id: "3p-5h", window: "5h", remaining_fraction: 0 },
+            ],
+          },
+        ],
+      },
+    },
+  };
+}
+
+const settings = parseSmartRouterConfig({
+  routes: [
+    { id: "work", name: "Work", strategy: "priority", candidates: [
+      { provider: official, model: "gemini-4-neon", tier: "primary" },
+      { provider: isolated, model: "gemini-4-neon", tier: "secondary" },
+    ] },
+  ],
+});
+
+async function setup(onlyOfficial = false) {
+  const home = await mkdtemp(join(tmpdir(), "smart-router-usage-"));
+  const paseoHome = join(home, ".paseo");
+  const slot = join(home, "accounts/work");
+  const data = join(slot, ".gemini", "antigravity-cli");
+  await mkdir(data, { recursive: true });
+  await mkdir(paseoHome);
+  await writeFile(join(data, "antigravity-oauth-token"), "test-presence");
+  const providers = {
+    [official]: { enabled: true, command: ["agy", "--settings", '{"useG1Credits":false}', "acp", "--disable-telemetry"] },
+    [isolated]: {
+      command: ["agy", "acp", "--gemini-dir", join(slot, ".gemini"), "--app-data-dir", "antigravity-cli"],
+      env: { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" },
+    },
+  };
+  const save = () => writeFile(join(paseoHome, "config.json"), JSON.stringify({ agents: { providers } }));
+  await save();
+  const host = {
+    providers: {
+      snapshot: async () => ({ providers: Object.keys(providers).map(provider => ({
+        provider, available: true, models: [{ id: "gemini-4-neon" }],
+      })) }),
+    },
+  };
+  const state = {
+    now,
+    account: "private-user",
+    isolatedAccount: "isolated-user",
+    disabled: false,
+    remaining: 0.86,
+    fail: false,
+    queried: [] as string[],
+    onQuery: async () => {},
+  };
+  const cache = new SmartRouterUsageCache({
+    statePath: join(home, "state.json"),
+    homeOverride: home,
+    now: () => state.now,
+    getDisabledFamilies: () => state.disabled ? ["better-paseo-antigravity"] : [],
+    readDisabledProviders: async () => new Set(),
+    readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: home }),
+    probeUsage: async () => onlyOfficial ? [] : [{
+      sourceId: "codex", status: "available", windows: [], balances: [], planLabel: null,
+    }, {
+      sourceId: official, status: "available", accountLabel: "stale-private", planLabel: null,
+      windows: parseAntigravityUsagePayload(envelope(1)).windows, balances: [],
+      observedAt: "2024-01-01T00:00:00Z",
+    }],
+    antigravity: {
+      identity: async (dir: string) => dir === slot ? state.isolatedAccount : state.account,
+      usage: async (dir: string) => {
+        state.queried.push(dir);
+        await state.onQuery();
+        if (state.fail) throw new Error("private-credential");
+        return parseAntigravityUsagePayload(envelope(dir === slot ? 0.66 : state.remaining)).windows;
+      },
+    },
+  });
+  const source = createSmartRouterUsageSource({ usageCache: cache, getConfig: () => settings, now: () => state.now });
+  const read = () => cache.peekReports().filter(r => r.sourceId !== "codex");
+  const close = async () => { cache.dispose(); await rm(home, { recursive: true, force: true }); };
+  return { home, slot, host: host as never, state, providers, save, cache, source, read, close };
+}
+
+describe("Antigravity subscription demand", () => {
+  test("unknown names, contradictory periods, duplicate buckets and nonzero turns cannot grant a quota", () => {
+    const sample = envelope();
+    sample.command.data.groups[0]!.name = "private-user";
+    const bad = [
+      { id: "unrelated-weekly", window: "weekly", remaining_fraction: 1 },
+      { id: "gemini-5h", window: "weekly", remaining_fraction: 1 },
+      { id: "gemini-weekly", window: "weekly", remaining_fraction: 1.01 },
+    ];
+    sample.command.data.groups[0]!.buckets = bad;
+    const windows = parseAntigravityUsagePayload(sample).windows;
+    expect(windows.map(w => w.id)).toEqual(["3p-weekly", "3p-5h"]);
+    expect(selectPoolWindows(official, "gemini-4-neon", windows)).toEqual({ weekly: null, session: null });
+    expect(selectPoolWindows(official, "claude-opus-5-5", windows).session?.remainingPct).toBe(0);
+    expect(parseAntigravityUsagePayload({ ...envelope(), num_turns: 1 }).windows).toEqual([]);
+    const duplicate = envelope();
+    duplicate.command.data.groups[0]!.buckets.push({ id: "gemini-weekly", window: "weekly", remaining_fraction: 0 });
+    expect(parseAntigravityUsagePayload(duplicate).windows.some(w => w.id === "gemini-weekly")).toBe(false);
+    const named = envelope();
+    named.command.data.groups[0]!.name = "private-user";
+    expect(JSON.stringify(parseAntigravityUsagePayload({ ...named, email: "private-user" }))).not.toContain("private-user");
+  });
+
+  test("a warm global report cannot hide an unqueried account, or keep that account alive past its own expiry", async () => {
+    const { home, slot, host, cache, source, read, state, close } = await setup();
+    try {
+      await cache.refreshUsage(host, { forceRefresh: true });
+      await source.discover({ kind: "session", provider: "smart-router", env: {} });
+      expect(read()).toEqual([]);
+      expect(state.queried).toEqual([]);
+      const [snap] = await Promise.all([
+        cache.getUsageSnapshotForCreateHook(host, demand), cache.refreshUsage(host, demand),
+      ]);
+      expect(snap.reports.find(r => r.sourceId === official)?.windows).toHaveLength(4);
+      expect(read().map(r => r.windows[0]!.remainingPct)).toEqual([86]);
+      expect(state.queried).toEqual([home]);
+      const cards = await source.discover({ kind: "session", provider: "smart-router", env: {} });
+      expect(cards[0]?.report?.status === "available" && cards[0].report.windows.map(w => w.id)).toEqual([
+        "antigravity:gemini-weekly", "antigravity:gemini-5h", "antigravity:3p-weekly", "antigravity:3p-5h",
+      ]);
+      expect(JSON.stringify([cards, read()])).not.toContain("private");
+      state.remaining = 0;
+      await cache.refreshUsage(host, { ...demand, forceRefresh: true });
+      expect(read().map(r => r.windows[0]!.remainingPct)).toEqual([86]);
+      await cache.refreshUsage(host, manual);
+      expect(state.queried.sort()).toEqual([home, home, slot].sort());
+      expect(resolveSmartRoute({
+        route: settings.routes[0]!, policy: settings.policy, reports: cache.peekReports(), nowMs: state.now,
+      })).toMatchObject({ winner: { provider: isolated } });
+      state.now += 270_000;
+      await cache.refreshUsage(host);
+      state.now += 31_000;
+      expect(read()).toEqual([]);
+      expect(state.queried).toHaveLength(3);
+    } finally { await close(); }
+  });
+
+  test("same-login aliases are identifiable for cooldowns without publishing the account in quota reports", async () => {
+    const { host, cache, read, state, close } = await setup();
+    try {
+      state.isolatedAccount = state.account;
+      await cache.refreshUsage(host, manual);
+      expect(cache.getSlotResolvedAccountId(official)).toBeTruthy();
+      expect(cache.getSlotResolvedAccountId(official)).toEqual(cache.getSlotResolvedAccountId(isolated));
+      expect(JSON.stringify(read())).not.toContain(state.account);
+      const snap = await cache.getUsageSnapshotForCreateHook(host, demand);
+      expect(snap.slotAccountIds.get(official)).toBe(cache.getSlotResolvedAccountId(official));
+      cache.invalidateHostProviders(isolated);
+      expect(cache.getSlotResolvedAccountId(isolated)).toBeNull();
+    } finally { await close(); }
+  });
+
+  test("an official-only host serves hot requests and summary cards even while other sources are empty", async () => {
+    const { host, cache, state, source, close } = await setup(true);
+    try {
+      await cache.getUsageSnapshotForCreateHook(host, demand);
+      const hot = await cache.getUsageSnapshotForCreateHook(host, demand);
+      expect(hot.reports[0]?.windows).toHaveLength(4);
+      expect(hot.isExpired).toBe(false);
+      expect(state.queried).toHaveLength(1);
+      const cards = await source.discover({ kind: "session", provider: "smart-router", env: {} });
+      expect(cards[0]?.report?.status === "available" && cards[0].report.windows).toHaveLength(4);
+    } finally { await close(); }
+  });
+
+  test("returning on budget never lends a previous login to the next dispatch", async () => {
+    const { host, cache, state, read, close } = await setup();
+    try {
+      await cache.refreshUsage(host, demand);
+      state.account = "replacement";
+      state.remaining = 0;
+      let finish!: () => void;
+      const barrier = new Promise<void>(resolve => { finish = resolve; });
+      state.onQuery = () => barrier;
+      const limited = await cache.getUsageSnapshotForCreateHook(host, { ...demand, waitBudgetMs: 10 });
+      finish();
+      await cache.refreshUsage(host, demand);
+      expect(limited.reports.some(r => r.sourceId === official && r.windows.length)).toBe(false);
+      expect(read()[0]?.windows[0]?.remainingPct).toBe(0);
+    } finally { await close(); }
+  });
+
+  test("credential switches, probe failures, and host opt-out discard earlier readings", async () => {
+    const { host, cache, read, state, close } = await setup();
+    try {
+      await cache.refreshUsage(host, demand);
+      expect(read()[0]?.windows[0]?.remainingPct).toBe(86);
+      state.account = "changed-user";
+      state.remaining = 0.25;
+      await cache.refreshUsage(host, demand);
+      expect(read()[0]?.windows[0]?.remainingPct).toBe(25);
+      state.fail = true;
+      await cache.refreshUsage(host, manual);
+      expect(read().some(r => r.windows.length)).toBe(false);
+      expect(JSON.stringify(read())).not.toContain("private");
+      state.fail = false;
+      await cache.refreshUsage(host, demand);
+      expect(read().some(r => r.windows.length)).toBe(false);
+      state.now += 61_000;
+      await cache.refreshUsage(host, demand);
+      expect(read()[0]?.windows[0]?.remainingPct).toBe(25);
+      state.disabled = true;
+      await cache.refreshUsage(host, manual);
+      expect(read()).toEqual([]);
+    } finally { await close(); }
+  });
+
+  test("a pending result cannot migrate between identities, outlive host invalidation or authorize a wrapper", async () => {
+    const { host, cache, read, state, providers, save, close } = await setup();
+    try {
+      state.onQuery = async () => { state.account = "changed"; };
+      await cache.refreshUsage(host, demand);
+      expect(read().some(r => r.windows.length)).toBe(false);
+      state.onQuery = async () => { cache.invalidateHostProviders(official); };
+      await cache.refreshUsage(host, manual);
+      expect(read().some(r => r.sourceId === official)).toBe(false);
+      providers[official].command = ["custom-wrapper", "acp"];
+      await save();
+      state.onQuery = async () => {};
+      await cache.refreshUsage(host, demand);
+      expect(read().some(r => r.sourceId === official && r.windows.length)).toBe(false);
+    } finally { await close(); }
+  });
+});

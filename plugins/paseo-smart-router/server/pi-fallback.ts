@@ -11,6 +11,7 @@ import {
   type TimelineToolRowLike,
 } from "../shared/error-retry";
 import {
+  ANTIGRAVITY_FALLBACK_PROVIDERS,
   LEGACY_PI_FALLBACK_METADATA_KEY,
   PI_FALLBACK_COOLDOWN_MS,
   PI_FALLBACK_MESSAGE_PREFIX,
@@ -33,8 +34,7 @@ import {
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import { resolveProviderSwitchMode } from "../shared/mode-mapping";
-import { isFamilyDisabled } from "../shared/provider-family";
-import type { SmartRouterConfig } from "../shared/settings";
+import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
@@ -221,60 +221,32 @@ export class PiFallbackCoordinator {
       const cache = this.deps?.usageCache;
       const forceRefresh = ompQuota && !monthlyError &&
         !ultraMonthlyWindow(cache?.peekReports() ?? [], nowMs)?.exhausted;
+      const query = {
+        forceRefresh, requireFresh: true, waitBudgetMs: 7_500,
+        antigravityProviders: ANTIGRAVITY_FALLBACK_PROVIDERS,
+      };
       const probeReports = this.deps?.probeUsage
-        ? this.deps.probeUsage(paseo, { forceRefresh })
+        ? this.deps.probeUsage(paseo, query)
         : cache
-          ? cache.getUsageSnapshotForCreateHook(paseo, {
-              forceRefresh, requireFresh: forceRefresh, waitBudgetMs: forceRefresh ? 7_500 : undefined,
-            }).then(snapshot => snapshot.reports)
+          ? cache.getUsageSnapshotForCreateHook(paseo, query).then(snapshot => snapshot.reports)
           : Promise.resolve([]);
 
-      const [reports, hostDisabled, cooldowns] = await Promise.all([
+      const [reports, hostDisabled, cooldowns, hostProviders, providerMeta] = await Promise.all([
         probeReports.catch(() => []),
-        (this.deps?.readDisabledProviders ?? readLocalDisabledProviders)().catch(
-          () => new Set<string>(),
-        ),
+        (this.deps?.readDisabledProviders ?? readLocalDisabledProviders)().catch(() => null),
         this.deps?.cooldownStore
-          ? this.deps.cooldownStore.listActive(nowMs).catch(() => [])
+          ? this.deps.cooldownStore.listActive(nowMs).catch(() => null)
           : Promise.resolve([]),
+        cache?.getHostProviders(paseo, { forceRefresh: true }).catch(() => null),
+        cache?.getProviderMeta(true).catch(() => null),
       ]);
 
       const monthly = monthlyError || (ompQuota && (ultraMonthlyWindow(reports, nowMs)?.exhausted === true ||
-        cooldowns.some(c => c.provider === "omp" && c.scope === "google-ai-ultra")));
+        cooldowns?.some(c => c.provider === "omp" && c.scope === "google-ai-ultra")));
       if (monthly) await this.deps?.cooldownStore?.observeOmpQuota(reports, nowMs, monthlyError);
 
-      const config = this.deps?.getConfig?.();
-      if (isFamilyDisabled("better-paseo-antigravity", config?.cluster.disabledFamilies)) {
-        return { handled: false };
-      }
-
-      const blockedProviders = new Set<string>(hostDisabled);
-      const controls = config?.providerControls ?? {};
-      for (const [providerId, ctrl] of Object.entries(controls)) {
-        if (ctrl.paused) blockedProviders.add(providerId);
-      }
-      for (const c of cooldowns) {
-        blockedProviders.add(c.provider);
-      }
-
-      const target = selectAntigravityFallbackTarget({
-        model: mapped.model,
-        reports,
-        disabledProviders: blockedProviders,
-        nowMs,
-      });
-      if (!target) return { handled: false };
-
-      const targetReport = reports.find((r) => r.sourceId === target.provider);
-      if (targetReport && targetReport.status !== "available") {
-        return { handled: false };
-      }
-
-      const [providerMeta, hostProviders] = await Promise.all([
-        this.deps?.usageCache ? this.deps.usageCache.getProviderMeta().catch(() => []) : Promise.resolve([]),
-        this.deps?.usageCache ? this.deps.usageCache.getHostProviders(paseo).catch(() => null) : Promise.resolve(null),
-      ]);
-      const targetCatalog = hostProviders?.catalog.find((c) => c.id === target.provider);
+      if (!hostDisabled || !cooldowns || hostProviders?.catalogSource !== "snapshot" ||
+          !providerMeta || cache?.peekProviderMetaUnavailable()) return { handled: false };
       // The turn or permission mode can change while provider probes are outstanding.
       const fresh = await refreshForRecovery(handle);
       if (!fresh || fresh.provider !== snapshot.provider || agentModel(fresh) !== currentModel ||
@@ -283,16 +255,26 @@ export class PiFallbackCoordinator {
           !(await isEligibleForPiFallback(paseo, fresh, detected.reason, monthly))) {
         return { handled: false };
       }
+      const config = this.deps?.getConfig?.() ?? DEFAULT_SMART_ROUTER_CONFIG;
+      const target = selectAntigravityFallbackTarget({
+        ...mapped, reports, config, catalog: hostProviders.catalog, providerMeta,
+        disabledProviders: new Set([...hostDisabled, ...hostProviders.disabledProviders, ...cooldowns.map(c => c.provider)]),
+        nowMs: this.nowMs(),
+      });
+      // Pi has no selectable modes. Start attended there, and reject missing OMP permissions.
+      const sourceMode = fresh.currentModeId?.trim() || (fresh.provider === "pi" ? "default" : null);
+      if (!target || !sourceMode) return { handled: false };
       const safeMode = resolveProviderSwitchMode({
-        source: fresh,
-        guardEnabled: this.deps?.getConfig?.().policy.nativeUnattendedModeGuard === true,
+        source: { ...fresh, currentModeId: sourceMode },
+        guardEnabled: config.policy.nativeUnattendedModeGuard,
         nowMs,
-        targetProvider: target.provider,
-        targetCandidateModeId: target.modeId,
-        targetProviderModes: targetCatalog?.modes,
+        targetProvider: target.id,
+        targetProviderModes: target.modes,
         providerMeta,
       });
-      if (!safeMode) return { handled: false };
+      if (!safeMode?.modeId || !target.modes.some(m => m.id === safeMode.modeId)) {
+        return { handled: false };
+      }
 
       const nowIso = new Date(nowMs).toISOString();
       const messageId = `${PI_FALLBACK_MESSAGE_PREFIX}${nowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -300,7 +282,7 @@ export class PiFallbackCoordinator {
       const sourceLabel = sourceProvider === "omp" ? "OMP" : "Pi";
       const prompt = buildPiFallbackPrompt({
         reason: detected.reason,
-        targetProvider: target.provider,
+        targetProvider: target.id,
         targetModel: mapped.model,
         sourceProvider,
       });
@@ -310,16 +292,16 @@ export class PiFallbackCoordinator {
         turnId: effectiveTurnId,
         reason: detected.reason,
         fromModel: currentModel,
-        toProvider: target.provider,
+        toProvider: target.id,
         toModel: mapped.model,
       };
 
       try {
         await (this.deps?.switchProvider ?? switchAgentProviderInPlace)({
           agentId: snapshot.id,
-          provider: target.provider,
+          provider: target.id,
           model: mapped.model,
-          modeId: safeMode.modeId ?? target.modeId,
+          modeId: safeMode.modeId,
           thinkingOptionId: mapped.thinkingOptionId,
           ...(safeMode.extraProviderOptions && Object.keys(safeMode.extraProviderOptions).length > 0
             ? { providerOptions: safeMode.extraProviderOptions }
@@ -352,7 +334,7 @@ export class PiFallbackCoordinator {
               at: nowIso,
               fromProvider: sourceProvider,
               fromModel: currentModel,
-              toProvider: target.provider,
+              toProvider: target.id,
               toModel: mapped.model,
               reason:
                 detected.reason === "oauth_expired"
@@ -374,7 +356,7 @@ export class PiFallbackCoordinator {
         routeName: existingRoute?.routeName ?? null,
         agentId: snapshot.id,
         agentTitle: snapshot.title ?? null,
-        provider: target.provider,
+        provider: target.id,
         model: mapped.model,
         thinkingOptionId: mapped.thinkingOptionId,
         serviceTier: null,

@@ -730,6 +730,65 @@ describe("AccountLoginModal honest completion copy driven by refreshState", () =
 });
 
 describe("AccountsSection host disabledFamilies, prefix stripping, and read-only re-attach", () => {
+  test("official quota stays visible while the host loses the ability to register isolated Antigravity slots", async () => {
+    const { AccountsSection } = await import("./accounts-section");
+    const queryClient = new QueryClient();
+    let { rootTag } = mountTree(React.createElement("RCTView"));
+    const host = (id: string) => ({
+      id, label: "Antigravity", available: true, disabled: false,
+      models: [], modes: [], thinkingOptions: [],
+    });
+    const render = async (hasProfiles: boolean) => {
+      const data = makePreview({
+        providers: [host("antigravity"), ...(hasProfiles ? [host("better-paseo-antigravity")] : [])],
+        retainedAccountDirs: [{
+          family: "better-paseo-antigravity", slug: "work", suggestedId: "better-paseo-antigravity-work",
+          redactedPath: "~/.ai-accounts/antigravity/work", hasCredentials: true,
+          detectedKind: "subscription_isolated", lifecycleState: "deleted_dir_retained",
+        }],
+        usage: [{
+          sourceId: "antigravity", status: "available", planLabel: null, balances: [],
+          windows: [
+            { id: "gemini-weekly", label: "weekly", usedPct: 10, remainingPct: 90, resetsAt: null },
+            { id: "3p-weekly", label: "weekly", usedPct: 100, remainingPct: 0, resetsAt: null },
+          ],
+        }],
+      });
+      await act(async () => {
+        rnRenderer.render(
+          <QueryClientProvider client={queryClient}>
+            <PluginRpcProvider invoke={async () => ({})} subscribe={() => Object.assign(() => {}, { ready: Promise.resolve() })}>
+              <AccountsSection theme={THEME} compact={!hasProfiles} data={data} previewPending={false}
+                previewError={null} values={smartRouterSettingsSchema.parse({})} saving={false}
+                nowMs={Date.now()} commit={async () => true} onRefresh={() => {}} />
+            </PluginRpcProvider>
+          </QueryClientProvider>, rootTag,
+        );
+      });
+    };
+    const controls = (label: string) => findNodes(rootTag, n => n.props.accessibilityLabel === label);
+    await render(true);
+    expect(controls("停用 Antigravity · 官方").length).toBeGreaterThan(0);
+    expect(controls("停用 Antigravity · Better").length).toBeGreaterThan(0);
+    expect(controls("重新挂载 Antigravity work").length).toBeGreaterThan(0);
+    await act(async () => { (controls("添加账号或 API 槽位")[0]!.props.onPress as () => void)(); });
+    const family = () => controls("Antigravity").find(n => n.props.accessibilityRole === "radio");
+    expect(family()).toBeTruthy();
+    await act(async () => { (family()!.props.onPress as () => void)(); });
+    await render(false);
+    expect(family()).toBeUndefined();
+    await act(async () => { (controls("取消")[0]!.props.onPress as () => void)(); });
+    ({ rootTag } = mountTree(React.createElement("RCTView")));
+    await render(false);
+    expect(controls("重新挂载 Antigravity work")).toHaveLength(0);
+    const text = collectTexts(rootTag).join(" ");
+    expect(text).toContain("Gemini · 周");
+    expect(text).toContain("Claude / GPT · 周");
+    expect(text).not.toContain("周已满");
+    expect(text).toContain("Claude / GPT 已达限");
+    queryClient.clear();
+  });
+
   test("strips raw internal prefixes, hides disabled-family actions, and re-attaches without apiKey/baseUrl", async () => {
     const { AccountsSection } = await import("./accounts-section");
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });

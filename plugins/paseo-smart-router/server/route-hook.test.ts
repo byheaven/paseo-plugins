@@ -911,3 +911,22 @@ describe("handleAgentCreateBefore", () => {
     }
   });
 });
+
+test("direct official sessions without a permission choice keep native confirmation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "direct-official-"));
+  const cache = new SmartRouterUsageCache({ statePath: join(dir, "state.json"), now: () => NOW, probeUsage: async () => [], readProviderMeta: async () => [], readDisabledProviders: async () => new Set() });
+  try {
+    for (const modeId of [undefined, "plan", "default", "full-access"]) {
+      const request = { config: { provider: "antigravity", model: "gemini-4-neon", modeId, cwd: dir }, workspaceId: "ws" };
+      const res = await handleAgentCreateBefore({ request } as never, {
+        paseo: {} as never, usageCache: cache, decisionLog: new DecisionLogStore(join(dir, "decisions")),
+        getConfig: () => parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: false } }),
+        now: () => NOW,
+      });
+      expect((res ?? request).config.modeId).toBe(modeId ?? "default");
+    }
+  } finally {
+    cache.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

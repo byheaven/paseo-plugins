@@ -397,11 +397,13 @@ export async function handleAgentCreateBefore(
     let knownProtectedProviders = new Set<string>();
     let knownCreditsProviders = new Set<string>();
 
-    if ((canAttemptDirectReroute || guardNativeFast) && verifiedInitialFamily !== null) {
+    const directAntigravity = eligibleSubscription && isAntigravityFamily(request.config.provider, providerMeta);
+    if ((canAttemptDirectReroute || guardNativeFast || directAntigravity) && verifiedInitialFamily !== null) {
       const probeNowMs = context.now ? context.now() : Date.now();
       const [snap, hp, fastPrev, fastPrevMap] = await Promise.all([
         context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
           skipBackgroundRefresh: true,
+          antigravityProviders: directAntigravity ? (canAttemptDirectReroute ? "all" : [request.config.provider]) : [],
         }),
         canAttemptDirectReroute
           ? context.usageCache.getHostProviders(context.paseo)
@@ -854,6 +856,12 @@ export async function handleAgentCreateBefore(
       }
     }
 
+    // The official provider defaults to full access even when unattended mode is opted out.
+    if (effectiveProvider === "antigravity" && !nextConfig.modeId?.trim()) {
+      nextConfig.modeId = "default";
+      modified = true;
+    }
+
     const effectiveAgyWaitGuardEnabled = context.isAgySubagentWaitGuardEnabled
       ? context.isAgySubagentWaitGuardEnabled()
       : finalSettingsUsable && finalConfig.policy.antigravitySubagentWaitGuard === true;
@@ -907,6 +915,7 @@ export async function handleAgentCreateBefore(
     await Promise.all([
       context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
         skipBackgroundRefresh: true,
+        antigravityProviders: route.candidates.filter(c => c.enabled).map(c => c.provider),
       }),
       context.usageCache.getHostProviders(context.paseo),
       context.usageCache.getCodexFastPrevState(),
@@ -1286,7 +1295,10 @@ export async function buildRouterPreview(params: {
       params.discoverRetainedDirs
         ? params.discoverRetainedDirs().catch(() => [] as RetainedAccountDir[])
         : Promise.resolve([] as RetainedAccountDir[]),
-      params.usageCache.refreshUsage(params.paseo, { forceRefresh: forceUsage }),
+      params.usageCache.refreshUsage(params.paseo, {
+        forceRefresh: forceUsage,
+        ...(forceUsage ? { antigravityProviders: "all" as const, forceAntigravity: true } : {}),
+      }),
     ]);
     // Resolve persisted protection/credits state and providerMeta AFTER usage & host provider
     // snapshots settle so fresh reports and healed state are reflected consistently (H10).

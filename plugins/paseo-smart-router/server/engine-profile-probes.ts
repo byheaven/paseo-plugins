@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
+import { z } from "zod";
 import { lstat, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -15,8 +17,7 @@ import type {
 } from "../shared/usage-types";
 import {
   AGY_APP_DATA_DIR_NAME,
-  AGY_CONFLICTING_AUTH_ENV_KEYS,
-  AGY_USAGE_PROBE_SETTINGS,
+  AGY_SESSION_SETTINGS,
   CLAUDE_STRIP_AUTH_ENV_KEYS,
   CODEX_STRIP_AUTH_ENV_KEYS,
   buildToolEnv,
@@ -31,7 +32,6 @@ import {
 const CODEX_PROBE_TIMEOUT_MS = 7_000;
 const CODEX_SIGKILL_GRACE_MS = 1_500;
 const MAX_PROBE_STDOUT_BYTES = 256 * 1024;
-const AGY_PROBE_TIMEOUT_MS = 12_000;
 const CLAUDE_AUTH_PROBE_TIMEOUT_MS = 8_000;
 // Known Antigravity CLI file-backed OAuth credential names (agy 1.5.x).
 const AGY_OAUTH_TOKEN_FILE_RE = /^antigravity-oauth-token(?:-[a-z0-9._-]+)?$/i;
@@ -1121,184 +1121,112 @@ export async function probeIsolatedCodexProfileWithIdentity(
   });
 }
 
+const agyEnvelope = z.object({
+  status: z.literal("SUCCESS"),
+  num_turns: z.literal(0),
+  command: z.object({
+    name: z.literal("usage"),
+    data: z.object({ groups: z.array(z.object({ buckets: z.array(z.unknown()) })) }),
+  }),
+});
+
+const agyBucket = z.object({
+  id: z.enum(["gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"]),
+  disabled: z.boolean().optional(),
+  window: z.enum(["weekly", "5h"]),
+  remaining_fraction: z.number().min(0).max(1),
+  reset_time: z.iso.datetime({ offset: true }).nullish(),
+});
+
 export function parseAntigravityUsagePayload(
   raw: unknown,
-): { windows: NormalizedUsageWindow[]; accountLabel: string | null } {
-  if (!raw || typeof raw !== "object") return { windows: [], accountLabel: null };
-  const parsed = raw as Record<string, unknown>;
+): { windows: NormalizedUsageWindow[]; accountLabel: null } {
+  const result = agyEnvelope.safeParse(raw);
   const windows: NormalizedUsageWindow[] = [];
-
-  const appendBucket = (bucket: Record<string, unknown>, groupName?: string) => {
-    if (bucket.disabled === true) return;
-    const remFrac =
-      typeof bucket.remaining_fraction === "number" && Number.isFinite(bucket.remaining_fraction)
-        ? bucket.remaining_fraction
-        : null;
-    if (remFrac === null || remFrac < 0 || remFrac > 1) return;
-    const rawId = typeof bucket.id === "string" ? bucket.id.trim().toLowerCase() : "";
-    const poolHint = `${groupName ?? ""} ${String(bucket.pool ?? bucket.label ?? bucket.name ?? rawId)}`.toLowerCase();
-    const is3p = rawId.startsWith("3p-") || /claude|gpt|3p|non.?gemini/i.test(poolHint);
-    const windowHint = `${String(bucket.window ?? "")} ${String(bucket.name ?? "")} ${rawId}`.toLowerCase();
-    const isWeekly = /week|7d/i.test(windowHint);
-    const isFiveHour = /\b5h\b|five[_ -]?hour|5[_ -]?hour|5h$/i.test(windowHint);
-    if (!isWeekly && !isFiveHour) return;
-    const id = `${is3p ? "3p" : "gemini"}-${isWeekly ? "weekly" : "5h"}`;
-    if (windows.some((w) => w.id === id)) return;
-    const remainingPct = Math.max(0, Math.min(100, remFrac * 100));
-    windows.push({
-      id,
-      label: groupName
-        ? `${groupName} · ${String(bucket.window ?? bucket.name ?? (isWeekly ? "weekly" : "5h"))}`
-        : String(bucket.label ?? bucket.name ?? id),
-      usedPct: Math.max(0, Math.min(100, 100 - remainingPct)),
-      remainingPct,
-      resetsAt: typeof bucket.reset_time === "string" && bucket.reset_time ? bucket.reset_time : null,
-      durationSeconds: isWeekly ? 604800 : 18000,
-    });
-  };
-
-  const command =
-    parsed.command && typeof parsed.command === "object"
-      ? (parsed.command as Record<string, unknown>)
-      : null;
-  if (
-    parsed.status === "SUCCESS" &&
-    parsed.num_turns === 0 &&
-    command?.name === "usage"
-  ) {
-    const cmdData =
-      command.data && typeof command.data === "object"
-        ? (command.data as Record<string, unknown>)
-        : null;
-    if (Array.isArray(cmdData?.groups)) {
-      for (const rawGroup of cmdData.groups) {
-        if (!rawGroup || typeof rawGroup !== "object") continue;
-        const g = rawGroup as Record<string, unknown>;
-        const groupName = typeof g.name === "string" ? g.name.trim() : undefined;
-        if (!Array.isArray(g.buckets)) continue;
-        for (const b of g.buckets) {
-          if (b && typeof b === "object") appendBucket(b as Record<string, unknown>, groupName);
-        }
-      }
+  if (!result.success) return { windows, accountLabel: null };
+  const buckets = result.data.command.data.groups.flatMap((group) => group.buckets);
+  for (const pool of ["gemini", "3p"]) {
+    const pair: NormalizedUsageWindow[] = [];
+    for (const period of ["weekly", "5h"]) {
+      const id = pool + "-" + period;
+      const matches = buckets.filter((b) => b && typeof b === "object" && "id" in b && b.id === id);
+      if (matches.length !== 1) continue;
+      const bucket = agyBucket.safeParse(matches[0]);
+      if (!bucket.success || bucket.data.disabled || bucket.data.window !== period) continue;
+      const { remaining_fraction, reset_time } = bucket.data;
+      const remainingPct = remaining_fraction * 100;
+      pair.push({
+        id,
+        label: (pool === "gemini" ? "Gemini" : "Claude / GPT") + " · " + period,
+        usedPct: 100 - remainingPct,
+        remainingPct,
+        resetsAt: reset_time && Date.parse(reset_time) > 0 ? reset_time : null,
+        durationSeconds: period === "weekly" ? 604_800 : 18_000,
+      });
     }
+    // A missing weekly or five-hour limit must not let its healthy sibling authorize a route.
+    if (pair.length === 2) windows.push(...pair);
   }
-
-  if (
-    windows.length === 0 &&
-    parsed.status !== "ERROR" &&
-    !command &&
-    Array.isArray(parsed.buckets)
-  ) {
-    for (const b of parsed.buckets) {
-      if (b && typeof b === "object") appendBucket(b as Record<string, unknown>);
-    }
-  }
-
-  const accountLabel =
-    typeof parsed.email === "string" && parsed.email.trim() ? parsed.email.trim() : null;
-  return { windows, accountLabel };
+  return { windows, accountLabel: null };
 }
 
+export interface AntigravityReader {
+  identity(home: string, isolated: boolean, signal?: AbortSignal): Promise<string | null>;
+  usage(home: string, isolated: boolean, signal?: AbortSignal): Promise<NormalizedUsageWindow[]>;
+}
+
+function agyProbeOptions(home: string, isolated: boolean, signal?: AbortSignal) {
+  const env: Record<string, string> = { HOME: home, USERPROFILE: home };
+  const inherited = buildToolEnv();
+  const keys = ["PATH", "USER", "USERNAME", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "PATHEXT"];
+  if (isolated) {
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+  } else {
+    keys.push("SSH_CLIENT", "SSH_TTY", "SSH_CONNECTION", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+      "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "APPDATA", "LOCALAPPDATA");
+  }
+  for (const key of keys) {
+    if (inherited[key]) env[key] = inherited[key];
+  }
+  return { cwd: home, env, signal, timeout: 5_000, maxBuffer: MAX_PROBE_STDOUT_BYTES };
+}
+
+const loginKey = randomBytes(32);
+
+export const antigravityReader: AntigravityReader = {
+  async identity(home, isolated, signal) {
+    const result = await execCommand("agy", ["login", "--status"], agyProbeOptions(home, isolated, signal));
+    const login = /Signed in as\s+([^\s(]+@[^\s(]+)/i.exec(result.stdout)?.[1];
+    return login ? createHmac("sha256", loginKey).update(login.toLowerCase()).digest("hex") : null;
+  },
+  async usage(home, isolated, signal) {
+    const result = await execCommand(
+      "agy", ["--settings", AGY_SESSION_SETTINGS, "usage", "--json"], agyProbeOptions(home, isolated, signal),
+    );
+    return parseAntigravityUsagePayload(JSON.parse(result.stdout)).windows;
+  },
+};
+
+// Login verification is separate from the quota read triggered by a successful login.
 export async function probeIsolatedAntigravityProfile(
   providerId: string,
   accountDir: string,
   signal?: AbortSignal,
   options?: { homeOverride?: string },
 ): Promise<NormalizedUsageReport> {
-  if (signal?.aborted) {
-    return {
-      sourceId: providerId,
-      status: "unavailable",
-      planLabel: null,
-      accountLabel: null,
-      authStatus: "unknown",
-      windows: [],
-      balances: [],
-    };
-  }
   const inspected = await inspectAntigravityIsolatedHome(accountDir, options?.homeOverride);
-  if (!inspected.hasIsolatedCredentials || signal?.aborted) {
-    return {
-      sourceId: providerId,
-      status: "unavailable",
-      planLabel: null,
-      accountLabel: null,
-      authStatus: "unauthenticated",
-      windows: [],
-      balances: [],
-    };
-  }
-
-  const isolatedEnv = buildToolEnv(
-    {
-      HOME: accountDir,
-      USERPROFILE: accountDir,
-      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
-    },
-    AGY_CONFLICTING_AUTH_ENV_KEYS,
-  );
-
-  try {
-    const [usageRes, loginRes] = await Promise.allSettled([
-      execCommand(
-        "agy",
-        ["--settings", AGY_USAGE_PROBE_SETTINGS, "--output-format", "json", "--print", "/usage"],
-        {
-          cwd: accountDir,
-          timeout: AGY_PROBE_TIMEOUT_MS,
-          signal,
-          env: isolatedEnv,
-        },
-      ),
-      execCommand("agy", ["login", "--status"], {
-        cwd: accountDir,
-        timeout: 6_000,
-        signal,
-        env: isolatedEnv,
-      }),
-    ]);
-
-    let accountLabel: string | null = null;
-    if (loginRes.status === "fulfilled") {
-      const match = /Signed in as\s+([^\s(]+)/i.exec(loginRes.value.stdout);
-      if (match?.[1]) accountLabel = match[1].trim();
-    }
-
-    if (usageRes.status !== "fulfilled" || !usageRes.value.stdout.trim()) {
-      return {
-        sourceId: providerId,
-        status: accountLabel ? "error" : "unavailable",
-        planLabel: null,
-        accountLabel,
-        authStatus: accountLabel ? "authenticated" : "unauthenticated",
-        windows: [],
-        balances: [],
-      };
-    }
-
-    const parsed = JSON.parse(usageRes.value.stdout) as Record<string, unknown>;
-    const { windows, accountLabel: usageEmail } = parseAntigravityUsagePayload(parsed);
-    const resolvedEmail = accountLabel ?? usageEmail;
-    return {
-      sourceId: providerId,
-      status: windows.length > 0 ? "available" : "unavailable",
-      planLabel: null,
-      accountLabel: resolvedEmail,
-      authStatus: windows.length > 0 || resolvedEmail ? "authenticated" : "unauthenticated",
-      windows,
-      balances: [],
-    };
-  } catch {
-    return {
-      sourceId: providerId,
-      status: "error",
-      planLabel: null,
-      accountLabel: null,
-      authStatus: "unknown",
-      windows: [],
-      balances: [],
-    };
-  }
+  const identity = inspected.hasIsolatedCredentials && !signal?.aborted
+    ? await antigravityReader.identity(accountDir, true, signal).catch(() => null)
+    : null;
+  return {
+    sourceId: providerId,
+    status: "unavailable",
+    planLabel: null,
+    accountLabel: null,
+    authStatus: identity && !signal?.aborted ? "authenticated" : "unauthenticated",
+    windows: [],
+    balances: [],
+  };
 }
 
 export async function probeExtendedProfileUsages(
@@ -1311,11 +1239,6 @@ export async function probeExtendedProfileUsages(
     probeCodex?: (
       providerId: string,
       codexHome: string,
-      signal?: AbortSignal,
-    ) => Promise<NormalizedUsageReport>;
-    probeAntigravity?: (
-      providerId: string,
-      accountDir: string,
       signal?: AbortSignal,
     ) => Promise<NormalizedUsageReport>;
     probeClaude?: (
@@ -1331,6 +1254,7 @@ export async function probeExtendedProfileUsages(
       !m.familyDisabledOnHost &&
       !isFamilyDisabled(m.baseFamily, options?.disabledFamilies) &&
       m.isCustomProfile &&
+      m.baseFamily !== "better-paseo-antigravity" &&
       !m.hasApiKeyEnv &&
       m.billingMode !== "metered" &&
       Boolean(m.isolatedHomePath) &&
@@ -1342,10 +1266,6 @@ export async function probeExtendedProfileUsages(
     options?.probeCodex ??
     ((id, dir, sig) =>
       probeIsolatedCodexProfile(id, dir, sig, { homeOverride: options?.homeOverride }));
-  const runAgy =
-    options?.probeAntigravity ??
-    ((id, dir, sig) =>
-      probeIsolatedAntigravityProfile(id, dir, sig, { homeOverride: options?.homeOverride }));
   const runClaude =
     options?.probeClaude ??
     ((id, dir, sig) =>
@@ -1355,9 +1275,6 @@ export async function probeExtendedProfileUsages(
     targets.map((meta) => {
       if (meta.baseFamily === "codex" && meta.isolatedHomePath) {
         return runCodex(meta.id, meta.isolatedHomePath, options?.signal);
-      }
-      if (meta.baseFamily === "better-paseo-antigravity" && meta.isolatedHomePath) {
-        return runAgy(meta.id, meta.isolatedHomePath, options?.signal);
       }
       if (meta.baseFamily === "claude" && meta.isolatedHomePath) {
         return runClaude(meta.id, meta.isolatedHomePath, options?.signal);

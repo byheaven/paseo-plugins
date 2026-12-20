@@ -1,0 +1,187 @@
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import type { ProviderRuntimeMeta } from "../shared/provider-family";
+import type { NormalizedUsageReport, NormalizedUsageWindow } from "../shared/usage-types";
+import {
+  antigravityReader,
+  inspectAntigravityIsolatedHome,
+  type AntigravityReader,
+} from "./engine-profile-probes";
+import {
+  AGY_APP_DATA_DIR_NAME,
+  AGY_CONFLICTING_AUTH_ENV_KEYS,
+} from "./isolated-home-guard";
+import { resolvePaseoHome } from "./paths";
+
+const TTL_MS = 5 * 60_000;
+const RETRY_MS = 60_000;
+const config = z.object({
+  agents: z.object({ providers: z.record(z.string(), z.unknown()).optional() }).optional(),
+});
+const settings = z.object({ useG1Credits: z.literal(false) }).strict();
+const profile = z.object({
+  enabled: z.boolean().optional(),
+  command: z.array(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  extends: z.literal("acp").optional(),
+});
+
+export interface AntigravityDemand {
+  antigravityProviders?: readonly string[] | "all";
+  forceAntigravity?: boolean;
+}
+
+interface Sample {
+  home: string;
+  identity: string | null;
+  sampledAt: number;
+  expires: number;
+  report: NormalizedUsageReport;
+}
+
+// A command prefix or environment from an arbitrary provider may select a different login.
+// Recognize the built-in launch and router-owned profiles without executing configured commands.
+async function sameLaunch(meta: ProviderRuntimeMeta, home: string, configPath: string): Promise<boolean> {
+  const text = await readFile(configPath, "utf8").catch((error) => {
+    if (error.code === "ENOENT") return "{}";
+    throw error;
+  });
+  const providers = config.parse(JSON.parse(text.replace(/^\uFEFF/, ""))).agents?.providers;
+  const raw = providers?.[meta.id];
+  const entry = profile.parse(raw === undefined && meta.id === "antigravity" ? {} : raw);
+  if (entry.enabled === false) return false;
+  const env = entry.env ?? {};
+  const isolated = meta.isCustomProfile;
+  for (const [key, value] of Object.entries(env)) {
+    if (key === "PASEO_AGY_SESSION_GUARD" && value === "1") continue;
+    if (isolated && key === "AGY_ADC_AUTH" && value === "") continue;
+    if (isolated && key === "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && value === "1") continue;
+    return false;
+  }
+  const command = entry.command?.slice() ?? ["agy", "acp"];
+  if (command.shift() !== "agy") return false;
+  if (command[0] === "--settings") {
+    settings.parse(JSON.parse(command[1] ?? ""));
+    command.splice(0, 2);
+  }
+  if (command.shift() !== "acp") return false;
+  if (command[0] === "--disable-telemetry") command.shift();
+  if (!isolated) {
+    return meta.id === "antigravity" && !entry.extends && !meta.isolatedHomePath &&
+      command.length === 0 && !AGY_CONFLICTING_AUTH_ENV_KEYS.some(key => process.env[key]);
+  }
+  if (!meta.isolatedHomePath || env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "1" ||
+      command.length !== 4 || command[0] !== "--gemini-dir" ||
+      command[1] !== join(meta.isolatedHomePath, ".gemini") ||
+      command[2] !== "--app-data-dir" || command[3] !== AGY_APP_DATA_DIR_NAME) return false;
+  return (await inspectAntigravityIsolatedHome(meta.isolatedHomePath, home)).hasIsolatedCredentials;
+}
+
+function sample(
+  sourceId: string, home: string, identity: string | null, windows: NormalizedUsageWindow[], sampledAt: number,
+): Sample {
+  const resets = windows.flatMap(w => w.resetsAt ? [Date.parse(w.resetsAt)] : []);
+  const available = windows.length > 0 && resets.every(reset => reset > sampledAt);
+  return {
+    home,
+    identity,
+    sampledAt,
+    expires: available ? Math.min(sampledAt + TTL_MS, ...resets) : sampledAt + RETRY_MS,
+    report: {
+      sourceId,
+      status: available ? "available" : "unavailable",
+      planLabel: null,
+      authStatus: identity ? "authenticated" : "unknown",
+      windows: available ? windows : [],
+      balances: [],
+      observedAt: new Date(sampledAt).toISOString(),
+    },
+  };
+}
+
+export class AntigravityUsage {
+  private readonly samples = new Map<string, Sample>();
+  private readonly pending = new Map<string, { controller: AbortController; result: Promise<void>; force: boolean }>();
+  private readonly home: string;
+  private readonly configPath: string;
+
+  constructor(
+    private readonly now: () => number,
+    private readonly changed: (prev: NormalizedUsageReport | undefined, next: NormalizedUsageReport) => void,
+    private readonly reader: AntigravityReader = antigravityReader,
+    homeOverride?: string,
+  ) {
+    this.home = homeOverride ?? homedir();
+    this.configPath = join(homeOverride ? join(homeOverride, ".paseo") : resolvePaseoHome(), "config.json");
+  }
+
+  invalidate(id?: string): void {
+    if (id) {
+      this.samples.delete(id);
+      this.pending.get(id)?.controller.abort();
+      this.pending.delete(id);
+    } else {
+      this.samples.clear();
+      for (const task of this.pending.values()) task.controller.abort();
+      this.pending.clear();
+    }
+  }
+
+  reports(): NormalizedUsageReport[] {
+    const now = this.now();
+    return Array.from(this.samples.values())
+      .filter(s => !this.pending.has(s.report.sourceId) && s.sampledAt <= now && now < s.expires)
+      .map(s => s.report);
+  }
+
+  identity(id: string): string | null {
+    const sample = this.samples.get(id);
+    const now = this.now();
+    return sample && !this.pending.has(id) && sample.sampledAt <= now && now < sample.expires
+      ? sample.identity
+      : null;
+  }
+
+  refresh(meta: ProviderRuntimeMeta, force: boolean): Promise<void> {
+    const id = meta.id;
+    const inflight = this.pending.get(id);
+    if (inflight) {
+      inflight.force ||= force;
+      return inflight.result;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const prev = this.samples.get(id);
+    const home = meta.isolatedHomePath || this.home;
+    const result = this.read(meta, home, prev, force, signal)
+      .catch(() => sample(id, home, null, [], this.now()))
+      .then(next => {
+        if (signal.aborted) return;
+        this.pending.delete(id);
+        this.samples.set(id, next);
+        if (prev !== next) this.changed(prev?.report, next.report);
+      });
+    this.pending.set(id, { controller, result, force });
+    return result;
+  }
+
+  private async read(
+    meta: ProviderRuntimeMeta, home: string, prev: Sample | undefined, force: boolean, signal: AbortSignal,
+  ): Promise<Sample> {
+    const unknown = () => sample(meta.id, home, null, [], this.now());
+    const now = this.now();
+    const warm = !force && prev && prev.home === home && prev.sampledAt <= now && now < prev.expires;
+    if (warm && !prev.identity) return prev;
+    if (!await sameLaunch(meta, this.home, this.configPath) || signal.aborted) return unknown();
+    const identity = await this.reader.identity(home, meta.isCustomProfile, signal);
+    if (!identity || signal.aborted) return unknown();
+    if (warm && prev.identity === identity && this.now() < prev.expires && !this.pending.get(meta.id)?.force) return prev;
+    const windows = await this.reader.usage(home, meta.isCustomProfile, signal);
+    if (signal.aborted || !await sameLaunch(meta, this.home, this.configPath)) return unknown();
+    // The zero-turn usage response contains no account ID. Discard a read spanning a login change.
+    if (identity !== await this.reader.identity(home, meta.isCustomProfile, signal)) return unknown();
+    return sample(meta.id, home, identity, windows, this.now());
+  }
+}
