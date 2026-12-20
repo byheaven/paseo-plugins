@@ -1175,7 +1175,7 @@ export interface AntigravityReader {
   usage(home: string, isolated: boolean, signal?: AbortSignal): Promise<NormalizedUsageWindow[]>;
 }
 
-function agyProbeOptions(home: string, isolated: boolean, signal?: AbortSignal) {
+function agyProbeOptions(home: string, isolated: boolean, timeout: number, signal?: AbortSignal) {
   const env: Record<string, string> = { HOME: home, USERPROFILE: home };
   const inherited = buildToolEnv();
   const keys = ["PATH", "USER", "USERNAME", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "PATHEXT"];
@@ -1188,20 +1188,20 @@ function agyProbeOptions(home: string, isolated: boolean, signal?: AbortSignal) 
   for (const key of keys) {
     if (inherited[key]) env[key] = inherited[key];
   }
-  return { cwd: home, env, signal, timeout: 5_000, maxBuffer: MAX_PROBE_STDOUT_BYTES };
+  return { cwd: home, env, signal, timeout, maxBuffer: MAX_PROBE_STDOUT_BYTES };
 }
 
 const loginKey = randomBytes(32);
 
 export const antigravityReader: AntigravityReader = {
   async identity(home, isolated, signal) {
-    const result = await execCommand("agy", ["login", "--status"], agyProbeOptions(home, isolated, signal));
+    const result = await execCommand("agy", ["login", "--status"], agyProbeOptions(home, isolated, 5_000, signal));
     const login = /Signed in as\s+([^\s(]+@[^\s(]+)/i.exec(result.stdout)?.[1];
     return login ? createHmac("sha256", loginKey).update(login.toLowerCase()).digest("hex") : null;
   },
   async usage(home, isolated, signal) {
     const result = await execCommand(
-      "agy", ["--settings", AGY_SESSION_SETTINGS, "usage", "--json"], agyProbeOptions(home, isolated, signal),
+      "agy", ["--settings", AGY_SESSION_SETTINGS, "usage", "--json"], agyProbeOptions(home, isolated, 10_000, signal),
     );
     return parseAntigravityUsagePayload(JSON.parse(result.stdout)).windows;
   },

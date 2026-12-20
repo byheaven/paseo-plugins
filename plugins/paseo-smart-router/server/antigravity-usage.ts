@@ -17,6 +17,7 @@ import { resolvePaseoHome } from "./paths";
 
 const TTL_MS = 5 * 60_000;
 export const ANTIGRAVITY_BUDGET_MS = 7_500;
+export const ANTIGRAVITY_RUN_MS = 22_000;
 const RETRY_MS = 60_000;
 const config = z.object({
   agents: z.object({ providers: z.record(z.string(), z.unknown()).optional() }).optional(),
@@ -106,7 +107,11 @@ function sample(
 export class AntigravityUsage {
   private readonly samples = new Map<string, Sample>();
   private readonly verifying = new Set<ReadonlySet<string>>();
-  private readonly pending = new Map<string, { controller: AbortController; result: Promise<void>; force: boolean }>();
+  private readonly pending = new Map<string, {
+    controller: AbortController;
+    result: Promise<NormalizedUsageReport | undefined>;
+    force: boolean;
+  }>();
   private readonly home: string;
   private readonly configPath: string;
 
@@ -130,6 +135,18 @@ export class AntigravityUsage {
       for (const task of this.pending.values()) task.controller.abort();
       this.pending.clear();
     }
+  }
+
+  // A failed catalog lookup can discard the old reading, never another caller's refresh.
+  onCatalogFailure(ids: readonly string[] | "all"): () => void {
+    const before = new Map(this.samples);
+    return () => {
+      for (const [id, prior] of before) {
+        if ((ids === "all" || ids.includes(id)) && !this.pending.has(id) && this.samples.get(id) === prior) {
+          this.samples.delete(id);
+        }
+      }
+    };
   }
 
   // Hide the old login before the first async catalog lookup, including from concurrent snapshots.
@@ -174,7 +191,7 @@ export class AntigravityUsage {
 
   refresh(
     meta: ProviderRuntimeMeta, force: boolean, background: boolean, budgetMs: number,
-  ): Promise<void> {
+  ): Promise<NormalizedUsageReport | undefined> {
     const id = meta.id;
     const inflight = this.pending.get(id);
     if (inflight) {
@@ -185,11 +202,12 @@ export class AntigravityUsage {
     const home = meta.isolatedHomePath || this.home;
     const now = this.now();
     if (!force && background && prev?.home === home && prev.sampledAt <= now && now < prev.expires) {
-      return Promise.resolve();
+      return Promise.resolve(prev.report);
     }
     const controller = new AbortController();
     const { signal } = controller;
     const unavailable = () => sample(id, home, null, [], this.now());
+    const expiresAt = performance.now() + budgetMs;
     let deadline: ReturnType<typeof setTimeout>;
     const stopped = new Promise<Sample>(resolve => {
       signal.addEventListener("abort", () => resolve(unavailable()), { once: true });
@@ -200,9 +218,11 @@ export class AntigravityUsage {
       .then(next => {
         clearTimeout(deadline);
         if (this.pending.get(id)?.controller !== controller) return;
+        if (signal.aborted || performance.now() >= expiresAt) next = unavailable();
         this.pending.delete(id);
         this.samples.set(id, next);
         if (prev !== next) this.changed(prev?.report, next.report);
+        return next.report;
       });
     this.pending.set(id, { controller, result, force });
     return result;
@@ -222,9 +242,10 @@ export class AntigravityUsage {
       return await sameLaunch(meta, this.home, this.configPath) ? prev : unknown();
     }
     const windows = await this.reader.usage(home, meta.isCustomProfile, signal);
-    if (signal.aborted || !await sameLaunch(meta, this.home, this.configPath)) return unknown();
+    if (signal.aborted) return unknown();
+    if (!await sameLaunch(meta, this.home, this.configPath) || signal.aborted) return unknown();
     // The zero-turn usage response contains no account ID. Discard a read spanning a login change.
-    if (identity !== await this.reader.identity(home, meta.isCustomProfile, signal)) return unknown();
+    if (identity !== await this.reader.identity(home, meta.isCustomProfile, signal) || signal.aborted) return unknown();
     return sample(meta.id, home, identity, windows, this.now());
   }
 }
