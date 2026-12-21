@@ -70,6 +70,7 @@ import {
 import { extractPriorUnreadReport, parseReportBlocks, summarizeReport } from "../shared/report-blocks";
 import {
   ASK_INBOX_RECEIPT_UNKNOWN,
+  ASK_INBOX_SEND_REJECTED,
   type actOnAskCardRpc,
   type resolveAskCardRpc,
   type settleReportRpc,
@@ -382,12 +383,36 @@ function unknownReceipt(): Error {
   return new Error(`${ASK_INBOX_RECEIPT_UNKNOWN} 回复回执尚未确认，请勿重复发送`);
 }
 
-function isDefiniteSendRejection(error: unknown, agentId: string): boolean {
-  // The SDK uses plain Error for both refused sends and transport losses.
-  return error instanceof Error && (
-    error.message === "sendAgentMessage rejected" ||
-    error.message === `Agent not found: ${agentId}` ||
-    error.message === "Update the Paseo host to queue a message behind a running turn without an agent sender."
+function isDefiniteSendRejection(error: unknown, agent: Agent): error is Error {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "DaemonRpcError") {
+    return "requestType" in error && error.requestType === "send_agent_message_request" &&
+      "code" in error && error.code === "access_denied";
+  }
+  // The SDK erases accepted:false, and a queue flush can fail *after* admission.
+  // Match only errors raised before enqueueing, never arbitrary RPC or provider failures.
+  if (error.name !== "Error") return false;
+  const { message } = error;
+  const fullQueue = /^Agent (.+) already has [1-9]\d* queued messages$/.exec(message);
+  const unavailable = `Provider '${agent.provider}' is not available.`;
+  const providerRefused = message.startsWith(unavailable) &&
+    message.includes(" Available providers: ") &&
+    message.endsWith(`. Use one of those providers, or install/configure '${agent.provider}'.`);
+  return (
+    fullQueue?.[1] === agent.id ||
+    message === "sendAgentMessage rejected" ||
+    message === "Agent message delivery is closed" ||
+    message === "Agent message is empty" ||
+    message === `Agent not found: ${agent.id}` ||
+    message === `Agent ${agent.id} references unavailable provider '${agent.provider}'` ||
+    message === `Provider '${agent.provider}' is disabled` ||
+    message === `No client registered for provider '${agent.provider}'` ||
+    message === `${unavailable} Please ensure the CLI is installed.` ||
+    providerRefused ||
+    message === `Working directory does not exist: ${agent.cwd}` ||
+    message === `Working directory is not a directory: ${agent.cwd}` ||
+    message === `Failed to access working directory: ${agent.cwd}` ||
+    message === "Update the Paseo host to queue a message behind a running turn without an agent sender."
   );
 }
 
@@ -2232,9 +2257,9 @@ export function actOnAskCard(
     try {
       await handle.send(outgoingText, { messageId: sendId(card), activeTurnBehavior: "queue" });
     } catch (error) {
-      if (isDefiniteSendRejection(error, agent.id)) {
+      if (isDefiniteSendRejection(error, agent)) {
         await handle.setMetadata(buildPendingCardsPatch(cards));
-        throw error;
+        throw new Error(`${ASK_INBOX_SEND_REJECTED} ${error.message}`);
       }
       const received = await findExplicitCardSubmission(handle, pending);
       if (received === undefined) throw unknownReceipt();

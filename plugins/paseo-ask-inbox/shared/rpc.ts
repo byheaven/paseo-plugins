@@ -68,6 +68,7 @@ export const resolveAskCardRpc = defineRpc({
   }),
 });
 
+export const ASK_INBOX_SEND_REJECTED = "ASK_INBOX_SEND_REJECTED";
 export const ASK_INBOX_RECEIPT_UNKNOWN = "ASK_INBOX_RECEIPT_UNKNOWN";
 
 export const actOnAskCardRpc = defineRpc({

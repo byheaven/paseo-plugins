@@ -776,6 +776,7 @@ function pendingInstallation(serverId: string) {
     registered,
     disconnect,
     lookups: () => lookups,
+    streams,
     inbox: (id = serverId) => streams.get(inboxEventsSub.name)!.event({
       serverId: id, hostLabel: id, generatedAtMs: Date.now(), revision: 1, items: [],
       primaryReturnTarget: null,
@@ -789,6 +790,127 @@ function pendingInstallation(serverId: string) {
     }),
   };
 }
+
+test("terminal data streams stay closed while offline and resume without replacing a live inbox", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  resetOverviewStoreForTests();
+  const host = pendingInstallation("target");
+  const target = { serverId: "target", label: "Target" };
+  try {
+    syncKnownHostSummaries([{ ...target, status: "online" }]);
+    host.inbox();
+    host.overview();
+    const liveInbox = host.streams.get(inboxEventsSub.name);
+    host.streams.get(draftEventsSub.name)!.closed(new Error("session ended"));
+    syncKnownHostSummaries([{ ...target, status: "offline" }]);
+    host.streams.get(overviewEventsSub.name)!.closed(new Error("Host not found"));
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    assert.equal(host.streams.has(draftEventsSub.name), false);
+    assert.equal(host.streams.has(overviewEventsSub.name), false);
+    assert.equal(computeCrossHostOverviewState().recoveryReady, false);
+    syncKnownHostSummaries([{ ...target, status: "online" }]);
+    ensureHostSubscription("target");
+    host.drafts();
+    host.overview();
+    assert.equal(computeCrossHostOverviewState().recoveryReady, true);
+    assert.equal(host.streams.get(inboxEventsSub.name), liveInbox);
+    assert.equal(host.lookups(), 1);
+  } finally {
+    host.disconnect();
+    resetOverviewStoreForTests();
+  }
+});
+
+test("an unidentifiable legacy installation cannot block the eligible primary or delay metadata forever", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  resetOverviewStoreForTests();
+  const primary = pendingInstallation("primary");
+  try {
+    primary.inbox();
+    primary.overview();
+    for (const reason of ["rejected", "timeout"]) {
+      const legacy = pendingInstallation("legacy");
+      try {
+        assert.equal(computeCrossHostOverviewState().recoveryReady, false);
+        if (reason === "rejected") {
+          legacy.identity.reject(new Error("directory unavailable"));
+          await Promise.resolve();
+        }
+        for (const stream of [...legacy.streams.values()]) stream.closed(new Error("not registered"));
+        await new Promise((resolve) => setTimeout(resolve, reason === "timeout" ? 1_600 : 0));
+        assert.equal(computeCrossHostOverviewState().recoveryReady, true);
+        assert.equal((await Promise.race([
+          fetchHostScheduleMap("legacy"),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 50)),
+        ]))?.size, 0);
+        assert.equal(legacy.lookups(), 1);
+        if (reason === "timeout") {
+          legacy.identity.resolve({ self: { serverId: "legacy" } });
+          await Promise.resolve();
+          assert.equal(hasHostRpcBundle("legacy"), true);
+        }
+      } finally {
+        legacy.disconnect();
+      }
+    }
+  } finally {
+    primary.disconnect();
+    resetOverviewStoreForTests();
+  }
+});
+
+test("an unresolved installation pauses retries but retains its primary fence until a late event", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  resetOverviewStoreForTests();
+  const primary = pendingInstallation("primary");
+  const late = pendingInstallation("late");
+  try {
+    primary.inbox();
+    primary.overview();
+    late.overview();
+    late.identity.reject(new Error("directory unavailable"));
+    await Promise.resolve();
+    late.streams.get(draftEventsSub.name)!.closed();
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    assert.equal(late.streams.has(draftEventsSub.name), false);
+    assert.equal(computeCrossHostOverviewState().recoveryReady, false);
+    late.inbox();
+    late.drafts();
+    assert.equal(computeCrossHostOverviewState().multiPrimaryConflict, true);
+    assert.equal(late.lookups(), 1);
+  } finally {
+    late.disconnect();
+    primary.disconnect();
+    resetOverviewStoreForTests();
+  }
+});
+
+test("a synchronous unsupported subscription cannot strand an installation during activation", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  resetOverviewStoreForTests();
+  const primary = pendingInstallation("primary");
+  try {
+    primary.inbox();
+    primary.overview();
+    const legacy = createFakeHostClient({ serverId: "legacy" });
+    legacy.subscribe = () => { throw new Error("unsupported subscription"); };
+    const disconnect = connectInboxHostRpc(legacy);
+    try {
+      await Promise.resolve();
+      assert.equal(hasHostRpcBundle("legacy"), true);
+      assert.equal(computeCrossHostOverviewState().recoveryReady, true);
+    } finally {
+      disconnect();
+    }
+  } finally {
+    primary.disconnect();
+    resetOverviewStoreForTests();
+  }
+});
 
 test("an online target can register after concurrent reads start without waking a legacy peer", async () => {
   resetCrossHostStoreForTests();

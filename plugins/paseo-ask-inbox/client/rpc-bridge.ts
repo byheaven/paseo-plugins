@@ -190,6 +190,7 @@ function notifyHostWaiters(serverId: string, bundle: HostRpcBundle): void {
 
 function isUnsupportedSubscriptionError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error ?? "");
+  if (/\b(?:unknown (?:host|server)|(?:host|server) (?:not found|not registered))\b/i.test(msg)) return false;
   return /unknown|not found|not registered|unsupported|no handler/i.test(msg);
 }
 
@@ -285,6 +286,7 @@ function openResilientSubscription<T>(params: {
   onDisconnected: (error: unknown) => void;
   onUnsupported: () => void;
   isDisposed: () => boolean;
+  canReconnect: () => boolean;
 }): {
   reconnectNow: () => void;
   release: () => void;
@@ -303,15 +305,13 @@ function openResilientSubscription<T>(params: {
   };
 
   const scheduleReconnect = () => {
-    if (params.isDisposed() || unsupported || retryTimer !== null) return;
+    if (params.isDisposed() || unsupported || retryTimer !== null || !params.canReconnect()) return;
     const delay =
       RESUBSCRIBE_BACKOFF_MS[Math.min(attempt, RESUBSCRIBE_BACKOFF_MS.length - 1)] ?? 10_000;
     attempt += 1;
     retryTimer = setTimeout(() => {
       retryTimer = null;
-      if (!params.isDisposed() && !unsupported) {
-        open();
-      }
+      if (params.canReconnect()) open();
     }, delay);
   };
 
@@ -342,16 +342,20 @@ function openResilientSubscription<T>(params: {
       void prev.release().catch(() => {});
     }
     const gen = ++generation;
-    const sub = params.start(
-      (event) => {
-        if (gen !== generation || params.isDisposed()) return;
-        attempt = 0;
-        params.onEvent(event);
-      },
-      ({ error }) => {
-        handleFailure(gen, error);
-      },
-    );
+    let sub: ReturnType<typeof params.start>;
+    try {
+      sub = params.start(
+        (event) => {
+          if (gen !== generation || params.isDisposed()) return;
+          attempt = 0;
+          params.onEvent(event);
+        },
+        ({ error }) => handleFailure(gen, error),
+      );
+    } catch (error) {
+      handleFailure(gen, error);
+      return;
+    }
     if (gen === generation) activeSub = sub;
     else void sub.release().catch(() => {});
     void sub.ready.catch((error) => {
@@ -363,7 +367,7 @@ function openResilientSubscription<T>(params: {
 
   return {
     reconnectNow: () => {
-      if (params.isDisposed() || unsupported || activeSub) return;
+      if (params.isDisposed() || unsupported || activeSub || !params.canReconnect()) return;
       attempt = 0;
       open();
     },
@@ -389,6 +393,7 @@ export function connectInboxHostRpc(
   let hostId: string | null = null;
   let disposed = false;
   let inboxStreamUnsupported = false;
+  let draftStreamUnsupported = false;
   let overviewStreamUnsupported = false;
   let pendingOverview: HostProjectOverviewSnapshot | null = null;
   let releaseDraftTransport: (() => void) | null = null;
@@ -457,6 +462,9 @@ export function connectInboxHostRpc(
   };
 
   const isDisposed = () => disposed || (hostId !== null && state.hosts.get(hostId) !== bundle);
+  const canReconnect = () => hostId
+    ? canAddressHost(hostId)
+    : state.pendingRegistrations?.has(bundle.registration) === true;
 
   const annotationTransport: AnnotationTransport = {
     watch: (agentId, onEvent) => {
@@ -467,6 +475,7 @@ export function connectInboxHostRpc(
         onDisconnected: () => {},
         onUnsupported: () => {},
         isDisposed,
+        canReconnect,
       });
       annotationWatches.add(watch);
       return {
@@ -483,9 +492,12 @@ export function connectInboxHostRpc(
   state.pendingRegistrations.add(bundle.registration);
   beginOverviewConnection(bundle.registration);
   const finishRegistration = () => {
+    clearTimeout(identityDeadline);
     state.pendingRegistrations?.delete(bundle.registration);
-    endOverviewConnection(bundle.registration);
+    // A slow, unidentified peer may still be a second primary until its overview is ruled out.
+    if (hostId || disposed || overviewStreamUnsupported) endOverviewConnection(bundle.registration);
   };
+  const identityDeadline = setTimeout(finishRegistration, METADATA_REGISTRATION_WAIT_MS);
 
   const registerHost = (resolvedId: string): boolean => {
     if (disposed || !isHostId(resolvedId)) return false;
@@ -502,6 +514,7 @@ export function connectInboxHostRpc(
       upsertDraft: (input) => client.rpc(upsertDraftRpc, input),
       deleteDraft: (input) => client.rpc(deleteDraftRpc, input),
     });
+    if (draftStreamUnsupported) markHostDraftSyncUnsupported(resolvedId);
     releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
     if (inboxStreamUnsupported) markHostSubscriptionUnsupported(resolvedId);
     else markHostSubscriptionActive(resolvedId, false);
@@ -512,6 +525,7 @@ export function connectInboxHostRpc(
     }
     pendingOverview = null;
     if (overviewStreamUnsupported) markHostOverviewUnsupported(resolvedId, bundle.registration);
+    if (!state.pendingRegistrations?.has(bundle.registration)) bundle.reconnectSubscriptions();
     finishRegistration();
     notifyHostWaiters(resolvedId, bundle);
     options.onRegistered?.(resolvedId);
@@ -543,6 +557,7 @@ export function connectInboxHostRpc(
       if (hostId) markHostSubscriptionUnsupported(hostId);
     },
     isDisposed,
+    canReconnect,
   });
 
   draftsResilient = openResilientSubscription<HostDraftsSnapshot>({
@@ -553,9 +568,11 @@ export function connectInboxHostRpc(
     },
     onDisconnected: () => {},
     onUnsupported: () => {
+      draftStreamUnsupported = true;
       if (hostId) markHostDraftSyncUnsupported(hostId);
     },
     isDisposed,
+    canReconnect,
   });
 
   overviewResilient = openResilientSubscription<HostProjectOverviewSnapshot>({
@@ -575,8 +592,10 @@ export function connectInboxHostRpc(
       overviewStreamUnsupported = true;
       pendingOverview = null;
       if (hostId) markHostOverviewUnsupported(hostId, bundle.registration);
+      else if (!state.pendingRegistrations?.has(bundle.registration)) endOverviewConnection(bundle.registration);
     },
     isDisposed,
+    canReconnect,
   });
 
   // The installation exposes self through its directory even when the data streams are slow.
@@ -586,10 +605,14 @@ export function connectInboxHostRpc(
       directory = await client.paseo.hosts.list();
     } catch {
       // Inbox and draft events can still register this installation.
+      finishRegistration();
       return;
     }
     const { self } = directory;
-    if (!self || !registerHost(self.serverId)) return;
+    if (!self || !registerHost(self.serverId)) {
+      finishRegistration();
+      return;
+    }
     if (!inboxStreamUnsupported && !getHostInboxSlot(self.serverId)) {
       markHostSyncing(self.serverId, "subscription");
     }

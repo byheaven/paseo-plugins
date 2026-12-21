@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { mock, test } from "bun:test";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { NativeQuestionInboxItem, TextQuestionInboxItem } from "../shared/types";
-import { actOnAskCardRpc, historyAppendRpc, inboxEventsSub, inboxSnapshotRpc } from "../shared/rpc";
+import { firstHumanReply } from "../shared/human-reply";
+import { ASK_INBOX_SEND_REJECTED, actOnAskCardRpc, historyAppendRpc, inboxEventsSub, inboxSnapshotRpc } from "../shared/rpc";
 
 const clients = new Map<string, unknown>();
 mock.module("react-native", () => ({ Platform: { OS: "web" } }));
@@ -125,6 +126,18 @@ test("text answers wait for the exact send but advance before a stalled history 
     assert.equal(await Promise.race([sent.then(r => r.status), Bun.sleep(150).then(() => "blocked")]), "sent");
     assert.equal(messages.length, 1);
     assert.ok(messages[0]);
+    const reply = await firstHumanReply({
+      refetch: async () => ({
+        epoch: "epoch", error: null, gap: false, staleCursor: false,
+        startCursor: null, endCursor: null, hasOlder: false, hasNewer: false,
+        entries: [
+          { seqStart: 1, timestamp: new Date(5000).toISOString(), item: { type: "assistant_message", text: h.text.replyText } },
+          { seqStart: 2, timestamp: new Date(5100).toISOString(),
+            item: { type: "user_message", messageId: messages[0], text: "A" } },
+        ],
+      }),
+    }, { createdAt: new Date(5000).toISOString(), anchorText: h.text.replyText });
+    assert.equal(reply?.text, "A", "other views must reconcile this as a plain reply");
     assert.equal(writes, 2);
   } finally { saved(); h.release(); }
 });
@@ -152,5 +165,44 @@ test("native SDK write alone is not a receipt, a different permission resolving 
     assert.equal((await sent).status, "sent");
     assert.equal(listener, undefined);
     assert.equal(getDraftPayload(h.native.fingerprint, "question"), null);
+  } finally { h.release(); }
+});
+
+
+test("a confirmed refusal mentioning a timeout stays editable and permits an explicit retry", async () => {
+  let calls = 0;
+  const h = setup("denied", async (contract) => {
+    if (contract !== actOnAskCardRpc) return {};
+    if (++calls === 1) throw new Error(`${ASK_INBOX_SEND_REJECTED} Provider timeout before enqueue`);
+    return { status: "answered" };
+  });
+  try {
+    await assert.rejects(h.answer, { message: "Provider timeout before enqueue" });
+    assert.deepEqual(getDraftPayload(h.fingerprint, "question")?.answers, draft);
+    assert.equal((await h.answer()).status, "sent");
+    assert.equal(calls, 2);
+  } finally { h.release(); }
+});
+
+test("native resolution reaches a quiet SDK handle even if the first read still has the request", async () => {
+  let pending = true, writes = 0, reads = 0, subscriptions = 0;
+  const h = setup("quiet", async () => ({ ok: true }), {
+    refresh: async () => {
+      reads++;
+      return { agent: { id: "agent", status: "idle", pendingPermissions: pending ? [{ id: "req" }] : [] } };
+    },
+    subscribe: () => { subscriptions++; return () => { subscriptions--; }; },
+    respondToPermission: async () => { writes++; },
+    setMetadata: async () => {},
+  });
+  try {
+    const sent = sendInboxAnswer(h.native, draft);
+    await Bun.sleep(20);
+    assert.equal(getSettledAtMap().has(h.native.fingerprint), false);
+    pending = false;
+    assert.equal(await Promise.race([sent.then(r => r.status), Bun.sleep(480).then(() => "blocked")]), "sent");
+    assert.equal(subscriptions, 0);
+    assert.equal(writes, 1);
+    assert.ok(reads >= 3);
   } finally { h.release(); }
 });

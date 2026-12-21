@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { DaemonRpcError } from "@getpaseo/client";
 import {
   DISMISSED_CARD_METADATA_KEY,
   DISMISSED_CARDS_METADATA_KEY,
@@ -189,16 +190,56 @@ test("an ambiguous send survives restart, concurrent actions and unreadable rece
   assert.equal(restored.sentMessages.length, 0);
 });
 
-test("an explicit native rejection keeps the answer retryable without an automatic retry", async () => {
-  const h = deliveryHarness("native-refusal");
-  const send = h.handle.send;
-  h.handle.send = async () => { throw new Error("sendAgentMessage rejected"); };
-  await assert.rejects(actOnAskCard(h.input, h.paseo as never), /sendAgentMessage rejected/);
-  h.handle.send = send;
-  await restorePendingCards(h.paseo as never);
-  assert.equal(h.sentMessages.length, 0);
-  assert.equal((await actOnAskCard(h.input, h.paseo as never)).status, "answered");
-  assert.deepEqual(h.sentMessages.map(m => m.text), ["Continue"]);
+test("pre-admission refusals allow a user retry even if the provider availability probe timed out", async () => {
+  for (const refusal of [
+    new Error("Agent native-refusal already has 100 queued messages"),
+    new Error("Agent native-refusal references unavailable provider 'codex'"),
+    new Error("Provider 'codex' is not available. Reason: timeout. Available providers: none. Use one of those providers, or install/configure 'codex'."),
+    new Error("Agent message delivery is closed"),
+    new Error("sendAgentMessage rejected"),
+    new DaemonRpcError({
+      requestId: "send-1", requestType: "send_agent_message_request", code: "access_denied",
+      error: "Session is not authorized for send_agent_message_request",
+    }),
+  ]) {
+    const h = deliveryHarness("native-refusal");
+    h.agent.provider = "codex";
+    const send = h.handle.send;
+    h.handle.send = async () => { throw refusal; };
+    await assert.rejects(actOnAskCard(h.input, h.paseo as never), /ASK_INBOX_SEND_REJECTED/);
+    h.handle.send = send;
+    await restorePendingCards(h.paseo as never);
+    assert.equal(h.sentMessages.length, 0);
+    assert.equal((await actOnAskCard(h.input, h.paseo as never)).status, "answered");
+    assert.deepEqual(h.sentMessages.map(m => m.text), ["Continue"]);
+  }
+});
+
+test("a handler or receipt failure cannot prove that queue admission failed", async () => {
+  for (const error of [
+    new Error("agent_request_outcome_unknown"),
+    new Error("agent_request_key_conflict"),
+    new Error("Provider 'codex' is not available. Reason: timeout."),
+    new Error("Agent other already has 100 queued messages"),
+    new DaemonRpcError({
+      requestId: "send-1", requestType: "send_agent_message_request",
+      code: "handler_error", error: "Request failed: timeout",
+    }),
+    new DaemonRpcError({
+      requestId: "other", requestType: "fetch_agents_request",
+      code: "access_denied", error: "Session is not authorized for fetch_agents_request",
+    }),
+  ]) {
+    const h = deliveryHarness("uncertain");
+    h.agent.provider = "codex";
+    const send = h.handle.send;
+    h.handle.send = async () => { throw error; };
+    await assert.rejects(actOnAskCard(h.input, h.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
+    h.handle.send = send;
+    await restorePendingCards(h.paseo as never);
+    await assert.rejects(actOnAskCard(h.input, h.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
+    assert.equal(h.sentMessages.length, 0);
+  }
 });
 
 test("a failed receipt read cannot turn a recorded queue entry into a second delivery", async () => {

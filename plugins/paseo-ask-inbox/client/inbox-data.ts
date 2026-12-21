@@ -14,7 +14,7 @@ import {
   type AskCardData,
   type PermissionTitleLike,
 } from "../shared/ask-card";
-import { ASK_INBOX_RECEIPT_UNKNOWN } from "../shared/rpc";
+import { ASK_INBOX_RECEIPT_UNKNOWN, ASK_INBOX_SEND_REJECTED } from "../shared/rpc";
 import { LIVE_SETTLEMENT_GRACE_MS } from "../shared/inbox-cache";
 import { isCompactionUserMessage } from "../shared/compaction";
 import { hasActiveRecoveryMetadata } from "../shared/recovery-contract";
@@ -1304,6 +1304,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
     const previousInactive = inactiveHosts.current;
     inactiveHosts.current = new Set();
     for (const host of onlineHosts) {
+      ensureHostSubscription(host.serverId);
       const slot = getHostInboxSlot(host.serverId);
       const unsupported = isHostSubscriptionUnsupported(host.serverId);
 
@@ -1321,7 +1322,6 @@ export function useCrossHostInbox(): CrossHostInboxState {
 
       if (!isHostSubscriptionActive(host.serverId)) {
         inactiveHosts.current.add(host.serverId);
-        ensureHostSubscription(host.serverId);
         if (slot?.phase === "ready" && !previousInactive.has(host.serverId)) {
           void refreshHostInboxOnServer(host.serverId, false, HOST_SYNC_SOFT_TIMEOUT_MS).catch(
             () => {},
@@ -2131,7 +2131,13 @@ async function awaitAnswerReceipt<T>(
     receipts.delete(fingerprint);
     return result;
   } catch (error) {
-    if (isConnectionOrTimeoutError(error) || String(error).includes(ASK_INBOX_RECEIPT_UNKNOWN)) {
+    const message = error instanceof Error ? error.message : String(error);
+    const rejected = message.indexOf(ASK_INBOX_SEND_REJECTED);
+    if (rejected >= 0) {
+      receipts.delete(fingerprint);
+      throw new Error(message.slice(rejected + ASK_INBOX_SEND_REJECTED.length).trim() || "目标未接收回复，请重试");
+    }
+    if (isConnectionOrTimeoutError(error) || message.includes(ASK_INBOX_RECEIPT_UNKNOWN)) {
       receipts.set(fingerprint, "unknown");
       refreshHostById(serverId);
       throw new Error(unknownReceiptMessage);
@@ -2149,20 +2155,35 @@ async function respondToNativeQuestion(
   // respondToPermission only writes to the transport. Wait for the exact request to leave the host.
   let confirm!: () => void;
   const resolved = new Promise<void>(resolve => { confirm = resolve; });
+  let finished = false;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   const observe = (agent: PaseoAgent | undefined) => {
-    if (agent && !agent.archivedAt && agent.status !== "closed" &&
-        !agent.pendingPermissions?.some(request => request.id === item.requestId)) {
+    if (!agent || agent.id !== item.agentId || agent.archivedAt || agent.status === "closed") return;
+    if (!agent.pendingPermissions?.some(request => request.id === item.requestId)) {
+      finished = true;
       confirm();
     }
   };
   const unsubscribe = handle.subscribe(update => {
     if (update.kind === "upsert") observe(update.agent);
   });
+  // Borrowed handles need not have an agent directory subscription. Only reread this request.
+  const verify = async (delayMs: number) => {
+    const host = getKnownHostSummary(item.serverId);
+    if (finished || (host && host.status !== "online")) return;
+    const current = await handle.refresh().catch(() => null);
+    observe(current?.agent);
+    if (!finished) retry = setTimeout(() => void verify(Math.min(1_000, delayMs * 3)), delayMs);
+  };
   try {
-    await handle.respondToPermission({ requestId: item.requestId, response });
-    void handle.refresh().then(value => observe(value?.agent)).catch(() => {});
-    await withSoftTimeout(resolved, HOST_SYNC_SOFT_TIMEOUT_MS);
+    const write = handle.respondToPermission({ requestId: item.requestId, response });
+    await withSoftTimeout(write.then(() => {
+      void verify(60);
+      return resolved;
+    }), HOST_SYNC_SOFT_TIMEOUT_MS);
   } finally {
+    finished = true;
+    if (retry !== undefined) clearTimeout(retry);
     unsubscribe();
   }
 }
@@ -2260,7 +2281,7 @@ export async function sendInboxAnswer(
 
   await awaitAnswerReceipt(item.serverId, item.fingerprint, () =>
     handle.send(answerText, {
-      messageId: `ask-inbox:answer:${item.fingerprint}`,
+      messageId: `ask-inbox:text-answer:${item.fingerprint}`,
       activeTurnBehavior: "queue",
     }),
   );

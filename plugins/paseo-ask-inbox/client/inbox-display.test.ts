@@ -7,8 +7,9 @@ import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { normalizeAskUserQuestions, PENDING_CARD_METADATA_KEY, PENDING_CARDS_METADATA_KEY } from "../shared/ask-card";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { hostInboxSnapshotSchema } from "../shared/inbox-snapshot";
+import { buildNativeQuestionItem } from "../shared/native-questions";
 import { actOnAskCardRpc, inboxEventsSub, inboxSnapshotRpc, restorePendingCardsRpc } from "../shared/rpc";
-import type { StructuredQuestionInboxItem } from "../shared/types";
+import type { InboxItem, StructuredQuestionInboxItem } from "../shared/types";
 import { receiveHostSnapshot, resetCrossHostStoreForTests } from "./cross-host-store";
 import {
   getDraftPayload,
@@ -22,8 +23,8 @@ const cached = { serverId: "cached", status: "connecting", label: "Laptop" } as 
 const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" } };
 let hosts: PluginHostSummary[];
 const metadata = new Map<string, unknown>();
-const box = ({ children, testID, onPointerEnter, ref }) =>
-  h("div", { "data-id": testID, onPointerEnter, ref }, children);
+const box = ({ children, testID, onPointerEnter, ref, style }) =>
+  h("div", { "data-id": testID, onPointerEnter, ref, hidden: style?.display === "none" }, children);
 
 mock.module("react-native", () => ({
   Platform: { OS: "web" },
@@ -41,9 +42,10 @@ mock.module("@getpaseo/plugin/client/ui", () => ({
   TextInput: ({ onKeyPress, value, editable }) => h("textarea", {
     onKeyDown: onKeyPress, value, readOnly: true, disabled: !editable,
   }),
-  AgentChat: ({ agentId, hostId }) => h(ChatFooterAskCard, {
-    agentId, host: { id: hostId }, theme, layout: { compact: true },
-  }),
+  AgentChat: ({ agentId, hostId }) => h("div", {},
+    h("textarea", { "data-composer": agentId }),
+    h(ChatFooterAskCard, { agentId, host: { id: hostId }, theme, layout: { compact: true } }),
+  ),
 }));
 mock.module("@getpaseo/plugin/client", () => ({
   useAgent: (id, read) => read({ status: "idle", metadata: metadata.get(id) }),
@@ -74,7 +76,7 @@ function card(host: PluginHostSummary, id: string, projectOrder: number): Struct
   };
 }
 
-function snapshot(host: PluginHostSummary, items: StructuredQuestionInboxItem[], revision = 1) {
+function snapshot(host: PluginHostSummary, items: InboxItem[], revision = 1) {
   return hostInboxSnapshotSchema.parse({
     serverId: host.serverId, hostLabel: host.label, primaryReturnTarget: null,
     items, revision, generatedAtMs: Date.now(),
@@ -162,6 +164,83 @@ test("compact queue keeps a lone cached item selectable but never restores it au
   expect(page.textContent).not.toContain("Answer fresh");
   await render(true, { view: "auto", focusAt: "fresh-entry" });
   expect(page.textContent).toContain("Answer fresh");
+});
+
+test("a visible live composer survives its host sleeping, but a new entry does not reopen the cache", async () => {
+  const current = card(live, "working", 1);
+  const peer = { ...cached, status: "online" } as const;
+  const other = card(peer, "peer", 2);
+  hosts = [live, peer];
+  receiveHostSnapshot(snapshot(peer, [other]), "subscription");
+  connectQueue([current]);
+  await render(true);
+  const page = win.document.body;
+  const composer = page.querySelector('textarea[data-composer="working"]')!;
+  composer.value = "unsent reply";
+  hosts = [{ ...live, status: "connecting" }, peer];
+  await render(true);
+  expect(page.textContent).not.toContain("Answer peer");
+  expect(composer.isConnected).toBe(true);
+  expect(composer.closest("[hidden]")).not.toBeNull();
+  expect(page.textContent).toContain("草稿");
+  await act(() => button("Answer working").click());
+  expect(getDraftPayload(current.fingerprint, "question")?.answers["q-1"].letters).toEqual(["A"]);
+  expect(page.textContent).not.toContain("发送中");
+  hosts = [live, peer];
+  await render(true);
+  await act(() => { receiveHostSnapshot(snapshot(live, [current], 2), "subscription"); });
+  expect(composer.isConnected).toBe(true);
+  expect(composer.closest("[hidden]")).toBeNull();
+  expect(composer.value).toBe("unsent reply");
+  hosts = [{ ...live, status: "connecting" }, peer];
+  await render(true, { view: "auto", focusAt: "new-entry" });
+  expect(page.textContent).toContain("Answer peer");
+  expect(page.textContent).not.toContain("Answer working");
+});
+
+test("a restored live native question keeps the same form slot until leaving the inbox", async () => {
+  const item = buildNativeQuestionItem({
+    serverId: live.serverId, hostLabel: live.label, agentId: "native", workspaceId: null,
+    agentTitle: "Conversation native", workspaceTitle: null, provider: "codex",
+    project: { key: "project", label: "Project", order: 1 },
+    isBot: false, scheduleId: null, askedAt: Date.now(),
+    request: { id: "publish", kind: "question", name: "request_user_input_async", title: "Publish?" },
+  })!;
+  receiveHostSnapshot(snapshot(live, [item]), "subscription");
+  setInboxViewState({ selectedFingerprint: item.fingerprint });
+  await render(false);
+  const form = win.document.querySelector('textarea[data-composer="native"]')!;
+  form.value = "unsaved";
+  hosts = [{ ...live, status: "connecting" }];
+  await render(false);
+  expect(form.isConnected).toBe(true);
+  expect(form.closest("[hidden]")).not.toBeNull();
+  expect(win.document.body.textContent).toContain("草稿");
+  hosts = [live];
+  await render(false);
+  await act(() => { receiveHostSnapshot(snapshot(live, [item], 2), "subscription"); });
+  expect(form.isConnected).toBe(true);
+  expect(form.closest("[hidden]")).toBeNull();
+  expect(form.value).toBe("unsaved");
+  hosts = [{ ...live, status: "connecting" }];
+  await render(false, { view: "pending", focusAt: "another-entry" });
+  expect(form.isConnected).toBe(false);
+  expect(win.document.body.textContent).not.toContain("草稿");
+});
+
+test("a queued successor that goes offline before the receipt never opens automatically", async () => {
+  const current = card(live, "working", 1);
+  const peer = { ...cached, status: "online" } as const;
+  hosts = [live, peer];
+  receiveHostSnapshot(snapshot(peer, [card(peer, "peer", 2)]), "subscription");
+  const ack = connectQueue([current]);
+  await render(true);
+  await act(() => button("Answer working").click());
+  hosts = [live, cached];
+  await render(true);
+  await act(() => ack.resolve(actOnAskCardRpc.output.parse({ status: "answered" })));
+  expect(win.document.body.textContent).toContain("Conversation peer");
+  expect(win.document.body.textContent).not.toMatch(/Answer |Loading/);
 });
 
 test("grouping and skipping never interleave cache, including the last acknowledgement", async () => {

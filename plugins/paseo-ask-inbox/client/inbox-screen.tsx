@@ -382,6 +382,13 @@ function InboxScreen({
     : selectedItem ?? liveItems[0] ?? null;
   const unsentWork = useUnsentWork(orderedItems, inbox.pendingAnnotationAgentKeys);
 
+  // Keep the mounted form through a disconnect, but never carry that permission into a new entry.
+  const openedAt = !notice && viewMode === "pending" && selectedItem ? entryFocusAt : undefined;
+  useLayoutEffect(() => {
+    if (selection.openedAt === openedAt) return;
+    setSelection((current) => current === selection ? { ...current, openedAt } : current);
+  }, [selection, openedAt]);
+
   useEffect(() => {
     if (
       viewMode === "pending" &&
