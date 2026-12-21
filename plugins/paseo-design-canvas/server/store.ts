@@ -695,7 +695,7 @@ export async function exportDesign(storageRoot: string, slug: string): Promise<{
   return { fileName: `${slug}.zip`, zip: writeZip(entries) };
 }
 
-/** Renders a single artboard to a 1x or 2x Retina PNG using sandboxed, script-disabled headless Chrome. */
+/** Renders a single artboard to a 1x or 2x Retina PNG with scripts disabled. */
 export async function exportArtboardPng(
   storageRoot: string,
   slug: string,

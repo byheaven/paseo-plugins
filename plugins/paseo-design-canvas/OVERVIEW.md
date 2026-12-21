@@ -15,12 +15,12 @@ Collaborative HTML artboard canvas for Paseo desktop, web, and mobile apps, orig
 - Syncs portable open-format design bundles (`designs/<slug>/`, including `design.json`, HTML artboards, local assets, `comments.json`, `tweaks.json`/`tweaks.css`, and referenced shared files) to an isolated orphan `design-canvas` branch in the workspace's GitHub repository using safe 3-way content-digest comparison (`B / L / R`) through a separate bare transport repo under `<PASEO_HOME>/design-canvas-sync/` (zero mutation of your business working tree, index, or worktrees; fail-closed public-repository protection unless explicitly allowlisted).
 - Publishes one in-place updated PR Decision Card comment per pull request with immutable commit-pinned 1x PNG previews (`snapshots/<slug>/`, capped at 6 artboards / 4 MB per publish with hash reuse) and a collapsible resolved-comment decision trail.
 - Supports opt-in Living Design tracking (`living.watchPaths` + `reflectedCommit` in `design.json`): surfaces watched code changes to in-PR agents (`design_list`, `design_read`, `design_set_living`) and offers post-merge lazy catch-up candidate generation that requires host-local authorization (remotely pulled manifests never gain automatic execution authority) and never overwrites designs with open comments, corrupt comment files, or concurrent local edits.
-- Exports individual artboards as 2x Retina PNG screenshots (or all artboards as a PNG archive) using sandboxed headless Chrome over a single-shot loopback HTTP CSP server (`script-src 'none'`, DNS blocked).
+- Exports individual artboards as 2x Retina PNG screenshots (or all artboards as a PNG archive) through a sanitized loopback page with an HTTP Content Security Policy.
 - Accepts local raster image (PNG, JPEG, WebP, GIF) drag-and-drop and clipboard paste onto artboards on desktop/web, validating MIME type, magic bytes, and pixel dimensions before saving under `assets/` and inserting or replacing an `<img>` element with conflict checks and undo support.
 
 ## Setup and settings
 
-Requires Paseo `>=0.20.0` (app `>=0.19.2`; native mobile canvas rendering uses Paseo's `HtmlFrame` component introduced in `0.22.0` and displays an upgrade notice on older mobile builds). PNG export, PR Decision Card previews, and native cover thumbnail snapshots require Chrome or Chromium on the daemon host (native Design Home falls back to metadata cover cards when Chrome is unavailable). GitHub branch sync and PR Decision Cards require `git` and an authenticated `gh` CLI on the daemon host.
+Requires Paseo `>=0.20.0` (app `>=0.19.2`; native mobile canvas rendering uses Paseo's `HtmlFrame` component introduced in `0.22.0` and displays an upgrade notice on older mobile builds). PNG export, PR Decision Card previews, and native cover thumbnail snapshots use sandboxed headless Chrome or Chromium by default. Hosts that manage browser sessions can configure a trusted PNG renderer instead. GitHub branch sync and PR Decision Cards require `git` and an authenticated `gh` CLI on the daemon host.
 
 Host settings live under **Settings > Plugins > Design Canvas**:
 
@@ -32,9 +32,21 @@ Host settings live under **Settings > Plugins > Design Canvas**:
 - **Allowed public repositories**: explicit comma-separated `owner/repo` opt-in allowlist (empty by default so public repositories stay local-only).
 - **Living Design post-merge catch-up**: `on` (default) or `off`.
 
+## Optional host PNG renderer
+
+On a POSIX daemon, create `~/.paseo/plugin-settings/paseo-design-canvas/renderer.json` in the daemon user's home with mode `0600`. This setting applies to all workspaces and takes precedence over browser detection and overrides. The plugin ignores `PASEO_HOME` for this setting. The file must belong to the daemon user and have no symbolic or hard links. Keep its parent directories protected from writes by other users.
+
+```json
+{ "executable": "/absolute/path/to/render-png" }
+```
+
+Choose a trusted executable outside project storage. Use its real absolute path, owned by the daemon user or root and protected from writes by others. The plugin runs it directly from the daemon user's home with only `HOME` and `PATH=/usr/bin:/bin` in the environment. The four arguments are the temporary loopback URL, CSS viewport width, CSS viewport height and device scale factor. Render that URL in an isolated browser context, respect the response CSP, block outside network requests and keep browser protections enabled. Write only the PNG bytes at the requested scale to standard output.
+
+An invalid setting or a renderer failure stops that export. The plugin never retries with a separate browser. Existing covers remain readable and Design Home uses a metadata card when a new cover cannot be rendered. Remove the setting to restore default browser discovery.
+
 ## Capabilities, data, and limits
 
-- Reads and writes only within the configured design storage directory (or legacy `<workspace>/design/` when initialized with `canvas.json`), `<PASEO_HOME>/design-canvas/home-catalog.json` (local organization mirror) and `<PASEO_HOME>/design-canvas/repo-auth-cache.json` (verified repository read authorization cache), cached cover thumbnails under `<PASEO_HOME>/design-canvas-cache/covers/`, isolated bare Git transport repos under `<PASEO_HOME>/design-canvas-sync/`, and Living Design candidate staging folders under `<PASEO_HOME>/design-canvas-candidates/`, enforcing symlink-safe path containment on macOS and Linux.
+- Reads the optional host renderer configuration. Stores design data in the configured design storage directory (or legacy `<workspace>/design/` when initialized with `canvas.json`), `<PASEO_HOME>/design-canvas/home-catalog.json` (local organization mirror) and `<PASEO_HOME>/design-canvas/repo-auth-cache.json` (verified repository read authorization cache), cached cover thumbnails under `<PASEO_HOME>/design-canvas-cache/covers/`, isolated bare Git transport repos under `<PASEO_HOME>/design-canvas-sync/`, and Living Design candidate staging folders under `<PASEO_HOME>/design-canvas-candidates/`, enforcing symlink-safe path containment on macOS and Linux.
 - Registers eight agent tools (`design_create`, `design_list`, `design_read`, `design_resolve_comments`, `design_set_tweaks`, `design_sync`, `design_publish_pr`, `design_set_living`) on interactive non-background sessions whose workspace uses the canvas or carries the `design-canvas/enabled` label.
 - Artboards render in opaque-origin sandboxed frames with an offline Content Security Policy; PNG exports and cover snapshots strip scripts and disable network access.
 - Archived-session restore uses the local daemon loopback Unix IPC only after verifying that the target agent belongs to the design's workspace.
