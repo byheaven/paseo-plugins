@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { InboxItem } from "../shared/types";
 import type { DerivedHostState } from "./cross-host-store";
@@ -12,60 +12,21 @@ export function isHostLiveForChat(
   serverId: string,
   hostState: DerivedHostState | undefined,
 ): boolean {
-  if (!hasHostClient(serverId)) return false;
-  if (!hostState) return true;
-  if (hostState.status !== "online") return false;
-  if (hostState.phase === "failed" || hostState.phase === "timeout") return false;
-  return hostState.canMutate;
-}
-
-/** A live chat rides out a brief reconnect; offline, failed, or timed-out hosts degrade to cache. */
-export function useCanEmbedLiveChat(
-  item: Pick<InboxItem, "serverId" | "agentId">,
-  hostState: DerivedHostState | undefined,
-): boolean {
-  const agentKey = `${item.serverId}:${item.agentId}`;
-  const live = isHostLiveForChat(item.serverId, hostState);
-  const status = hostState?.status ?? "online";
-  const phase = hostState?.phase ?? "idle";
-  const transientReconnect =
-    (status === "connecting" || status === "idle") && phase !== "timeout" && phase !== "failed";
-  const [openedChat, setOpenedChat] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (live) setOpenedChat(agentKey);
-    else if (!transientReconnect) setOpenedChat(null);
-  }, [agentKey, live, transientReconnect]);
-
-  if (!isAgentChatSupported()) return false;
-  if (live) return true;
-  return openedChat === agentKey && transientReconnect;
+  return hostState?.canMutate === true && hasHostClient(serverId);
 }
 
 export function chatUnavailableNotice(
-  item: Pick<InboxItem, "kind" | "hostLabel">,
+  item: Pick<InboxItem, "kind">,
   hostState: DerivedHostState | undefined,
 ): string {
-  const label = hostState?.label || item.hostLabel;
-  if (!isAgentChatSupported()) {
+  if (hostState?.canMutate && !isAgentChatSupported()) {
     return item.kind === "report"
       ? "当前客户端不支持内嵌对话，可打开原对话回复"
       : "当前客户端不支持内嵌对话，已切换为精简操作视图。";
   }
-  if (!hostState) {
-    return `${label} 暂不可达，以下为本地缓存；草稿会自动保留，恢复连接后可继续操作。`;
-  }
-  if (hostState.status === "connecting" || hostState.status === "idle") {
-    return hostState.phase === "timeout"
-      ? `${label} 连接超时，以下为本地缓存；草稿会自动保留，恢复连接后可继续操作。`
-      : `正在连接 ${label}，以下为本地缓存；草稿会自动保留，连上后可继续操作。`;
-  }
-  if (hostState.status === "online") {
-    return `${label} 连接中断，以下为本地缓存；草稿会自动保留，恢复连接后可继续操作。`;
-  }
   return item.kind === "report"
-    ? `${label} 离线，主机上线后可回复`
-    : `${label} 当前离线，以下为本地缓存；草稿会自动保留，待主机上线后再提交。`;
+    ? "这是缓存的汇报，暂时无法回复。"
+    : "这是缓存内容，当前只能保存草稿。";
 }
 
 export interface InboxPaneHeaderProps {

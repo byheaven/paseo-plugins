@@ -57,7 +57,6 @@ import {
   isCompactionTurnId,
 } from "../shared/compaction";
 import {
-  findExplicitCardAnswer,
   findExplicitCardAnswers,
   firstHumanReply,
   type HumanReply,
@@ -69,7 +68,12 @@ import {
   stripQuestionNumberPrefix,
 } from "../shared/question-prefix";
 import { extractPriorUnreadReport, parseReportBlocks, summarizeReport } from "../shared/report-blocks";
-import type { actOnAskCardRpc, resolveAskCardRpc, settleReportRpc } from "../shared/rpc";
+import {
+  ASK_INBOX_RECEIPT_UNKNOWN,
+  type actOnAskCardRpc,
+  type resolveAskCardRpc,
+  type settleReportRpc,
+} from "../shared/rpc";
 import type { ProjectGroupRule } from "../shared/settings";
 import {
   HISTORY_METADATA_KEY,
@@ -89,6 +93,7 @@ import { isUserFacingReply } from "../shared/reply-source";
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
 type Agent = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
+type TimelinePage = Awaited<ReturnType<AgentHandle["timeline"]["refetch"]>>;
 
 const registrationSchema = askCardDataSchema.extend({
   origin: z
@@ -105,6 +110,7 @@ type PendingCard = z.infer<typeof registrationSchema>;
 type SettledStatus = Exclude<AskCardData["status"], "pending">;
 
 export interface CardStateCallbacks {
+  readonly onCardAccepted?: (agentId: string, cardId: string) => void;
   readonly onCardSettled?: (agentId: string, cardId: string, status: SettledStatus) => void;
   readonly onErrorCleared?: (agentId: string) => void;
   readonly onReportSettled?: (agentId: string) => void;
@@ -123,11 +129,23 @@ export interface CardStateCallbacks {
 
 const agentWrites = new Map<string, Promise<void>>();
 
-function serialize<T>(agentId: string, work: () => Promise<T>): Promise<T> {
-  const result = (agentWrites.get(agentId) ?? Promise.resolve()).then(work);
+function serialize<T>(
+  agentId: string,
+  work: (settleAfterReply: (settlement: Promise<unknown>) => void) => Promise<T>,
+): Promise<T> {
+  // Release the caller at native acceptance while retaining exclusive ownership of the metadata patch.
+  let settlement: Promise<void> | undefined;
+  const result = (agentWrites.get(agentId) ?? Promise.resolve()).then(() =>
+    work(pending => {
+      settlement = pending.then(
+        () => {},
+        () => console.warn("Ask Inbox could not settle an accepted answer. Reconcile it from the queue or timeline.", agentId),
+      );
+    }),
+  );
   const tail = result.then(
-    () => {},
-    () => {},
+    () => settlement,
+    () => settlement,
   );
   agentWrites.set(agentId, tail);
   void tail.then(() => {
@@ -283,11 +301,11 @@ function stripCardAnchorPrefix(text: string): string {
   return match ? match[1]!.trim() : trimmed;
 }
 
-async function hasLaterConversationActivity(
-  handle: AgentHandle,
+function hasLaterConversationActivity(
+  page: TimelinePage,
   agent: Agent,
   card: PendingCard,
-): Promise<boolean> {
+): boolean {
   const cardOriginTurnId = card.origin?.turnId ?? card.originTurnId ?? null;
   if (agent.activeTurn?.turnId && cardOriginTurnId && agent.activeTurn.turnId !== cardOriginTurnId) {
     return true;
@@ -295,43 +313,33 @@ async function hasLaterConversationActivity(
   if ((agent.status === "running" || agent.status === "initializing") && !card.awaitingTurnEnd) {
     return true;
   }
-  try {
-    const page = await handle.timeline.refetch({
-      direction: "tail",
-      projection: "projected",
-      limit: 20,
-    });
-    if (!page || page.error || !Array.isArray(page.entries)) return false;
-    const compactionTurns = collectCompactionTurnIds(page.entries);
-    const cardCreatedMs = Date.parse(card.createdAt);
-    const cursorSeq = card.origin?.cursor?.seq;
-    const cursorEpoch = card.origin?.cursor?.epoch;
+  const compactionTurns = collectCompactionTurnIds(page.entries);
+  const cardCreatedMs = Date.parse(card.createdAt);
+  const cursorSeq = card.origin?.cursor?.seq;
+  const cursorEpoch = card.origin?.cursor?.epoch;
 
-    for (const row of page.entries) {
-      if (row.turnId && compactionTurns.has(row.turnId)) continue;
-      const rowMs = Date.parse(row.timestamp);
-      const isAfterCursor =
-        cursorSeq !== undefined && cursorEpoch && page.epoch === cursorEpoch
-          ? row.seqStart > cursorSeq
-          : Number.isFinite(cardCreatedMs) && Number.isFinite(rowMs) && rowMs > cardCreatedMs;
-      if (!isAfterCursor) continue;
-      if (row.item.type === "user_message") {
-        const msgId = row.item.clientMessageId ?? row.item.messageId;
-        if (msgId !== sendId(card)) return true;
-        continue;
-      }
-      if (row.item.type !== "assistant_message") continue;
-      if (typeof row.item.text === "string" && row.item.text.trim().startsWith("[System Error]")) {
-        continue;
-      }
-      if (cardOriginTurnId && row.turnId && row.turnId !== cardOriginTurnId) {
-        return true;
-      }
+  for (const row of page.entries) {
+    if (row.turnId && compactionTurns.has(row.turnId)) continue;
+    const rowMs = Date.parse(row.timestamp);
+    const isAfterCursor =
+      cursorSeq !== undefined && cursorEpoch && page.epoch === cursorEpoch
+        ? row.seqStart > cursorSeq
+        : Number.isFinite(cardCreatedMs) && Number.isFinite(rowMs) && rowMs > cardCreatedMs;
+    if (!isAfterCursor) continue;
+    if (row.item.type === "user_message") {
+      const msgId = row.item.clientMessageId ?? row.item.messageId;
+      if (msgId !== sendId(card)) return true;
+      continue;
     }
-    return false;
-  } catch {
-    return false;
+    if (row.item.type !== "assistant_message") continue;
+    if (typeof row.item.text === "string" && row.item.text.trim().startsWith("[System Error]")) {
+      continue;
+    }
+    if (cardOriginTurnId && row.turnId && row.turnId !== cardOriginTurnId) {
+      return true;
+    }
   }
+  return false;
 }
 
 async function currentPendingCards(handle: AgentHandle, agent: Agent): Promise<PendingCard[]> {
@@ -366,89 +374,91 @@ function firstUserReply(
   });
 }
 
-async function readQueueItemsMap(
-  handle: AgentHandle,
-): Promise<Map<string, { readonly id: string; readonly text?: string }>> {
-  const result = new Map<string, { readonly id: string; readonly text?: string }>();
-  const queueApi = (
-    handle as AgentHandle & {
-      queue?: { list?: () => Promise<{ items?: ReadonlyArray<{ id?: string; text?: string }> }> };
-    }
-  ).queue;
-  if (typeof queueApi?.list !== "function") return result;
-  try {
-    const state = await queueApi.list();
-    for (const item of state?.items ?? []) {
-      if (typeof item?.id === "string" && item.id) {
-        result.set(item.id, { id: item.id, text: item.text });
-      }
-    }
-  } catch {
-    // Hosts without queue listing fall back to timeline-only detection.
-  }
-  return result;
+function hasSubmission(card: PendingCard): boolean {
+  return Boolean(card.submissionDisplayText || card.submission);
+}
+
+function unknownReceipt(): Error {
+  return new Error(`${ASK_INBOX_RECEIPT_UNKNOWN} 回复回执尚未确认，请勿重复发送`);
+}
+
+function isDefiniteSendRejection(error: unknown, agentId: string): boolean {
+  // The SDK uses plain Error for both refused sends and transport losses.
+  return error instanceof Error && (
+    error.message === "sendAgentMessage rejected" ||
+    error.message === `Agent not found: ${agentId}` ||
+    error.message === "Update the Paseo host to queue a message behind a running turn without an agent sender."
+  );
 }
 
 async function findExplicitCardSubmissions(
   handle: AgentHandle,
-  cards: readonly Pick<PendingCard, "cardId" | "createdAt" | "origin" | "submission">[],
-  options: { readonly swallowErrors?: boolean } = {},
-): Promise<Map<string, { readonly source: "timeline" | "queue"; readonly text: string }>> {
-  const matches = new Map<string, { readonly source: "timeline" | "queue"; readonly text: string }>();
-  if (cards.length === 0) return matches;
+  cards: readonly PendingCard[],
+  options: {
+    readonly recovery?: boolean;
+    readonly inspectActivity?: (page: TimelinePage) => void;
+  } = {},
+): Promise<Map<string, string>> {
+  const matches = new Map<string, string>();
+  if (!cards.length) return matches;
 
-  const queueItems = await readQueueItemsMap(handle);
-  const needTimeline: Pick<PendingCard, "cardId" | "createdAt" | "origin" | "submission">[] = [];
-  for (const card of cards) {
-    const queued = queueItems.get(sendId(card));
-    if (queued) {
-      matches.set(card.cardId, { source: "queue", text: queued.text || card.submission || "" });
-    } else {
-      needTimeline.push(card);
+  // A queued message may become a timeline entry between reads. Check the queue first.
+  const queue = new Map<string, string>();
+  let queueUnavailable = false;
+  if (handle.queue?.list) {
+    try {
+      const state = await handle.queue.list();
+      for (const item of state.items) queue.set(item.id, item.text);
+    } catch {
+      queueUnavailable = true;
     }
   }
-  if (needTimeline.length === 0) return matches;
+  const needTimeline = cards.filter(card => {
+    const id = sendId(card);
+    if (!queue.has(id)) return true;
+    matches.set(card.cardId, queue.get(id) || card.submissionDisplayText || card.submission || "");
+    return false;
+  });
+  if (!needTimeline.length) return matches;
 
   try {
     const timelineMatches = await findExplicitCardAnswers(
-      handle.timeline,
-      needTimeline.map((card) => ({
+      {
+        async refetch(optionsForPage) {
+          const page = await handle.timeline.refetch(optionsForPage);
+          if (!page.error && !page.gap && !page.staleCursor) options.inspectActivity?.(page);
+          return page;
+        },
+      },
+      needTimeline.map(card => ({
         cardId: card.cardId,
         createdAt: card.createdAt,
         cursor: card.origin?.cursor,
       })),
     );
-    for (const [cardId, reply] of timelineMatches.entries()) {
-      matches.set(cardId, { source: "timeline", text: reply.text });
-    }
+    for (const [cardId, reply] of timelineMatches) matches.set(cardId, reply.text);
   } catch (error) {
-    if (!options.swallowErrors) throw error;
-    console.warn(
-      "Ask Inbox skipped timeline submission recovery after read error:",
-      error instanceof Error ? error.message : String(error),
-    );
+    if (!options.recovery) throw error;
+    console.warn("Ask Inbox could not read the timeline. Pending answers will be checked again on reconciliation.");
+  }
+  if (queueUnavailable && !options.recovery && matches.size < cards.length) {
+    throw new Error("无法核对会话队列，请稍后刷新");
   }
   return matches;
 }
 
 async function findExplicitCardSubmission(
   handle: AgentHandle,
-  card: Pick<PendingCard, "cardId" | "createdAt" | "origin" | "submission">,
-): Promise<{ readonly source: "timeline" | "queue"; readonly text: string } | undefined> {
-  const inTimeline = await findExplicitCardAnswer(handle.timeline, {
-    cardId: card.cardId,
-    createdAt: card.createdAt,
-    cursor: card.origin?.cursor,
-  });
-  if (inTimeline) {
-    return { source: "timeline", text: inTimeline.text };
+  card: PendingCard,
+  inspectActivity?: (page: TimelinePage) => void,
+): Promise<string | undefined> {
+  try {
+    const matches = await findExplicitCardSubmissions(handle, [card], { inspectActivity });
+    return matches.get(card.cardId);
+  } catch (error) {
+    if (hasSubmission(card)) throw unknownReceipt();
+    throw error;
   }
-  const queueItems = await readQueueItemsMap(handle);
-  const queued = queueItems.get(sendId(card));
-  if (queued) {
-    return { source: "queue", text: queued.text || card.submission || "" };
-  }
-  return undefined;
 }
 
 async function historyAgent(agent: Agent, callbacks?: CardStateCallbacks): Promise<Agent> {
@@ -563,6 +573,13 @@ async function settleCard(
   } = {},
 ): Promise<PendingCard[]> {
   const { answer, callbacks, explicitAnswers } = options;
+  if (status === "answered") {
+    try {
+      callbacks?.onCardAccepted?.(agent.id, card.cardId);
+    } catch {
+      console.warn("Ask Inbox could not update an accepted card. Refresh the inbox.", agent.id);
+    }
+  }
   let projectMeta = options.projectMeta;
   if (
     projectMeta === undefined &&
@@ -629,30 +646,14 @@ async function settleCard(
 
   await handle.setMetadata(patch);
   if (recordedLedger) {
-    await Promise.resolve(callbacks?.onHistoryRecorded?.(recordedLedger)).catch(() => {});
+    const recorded = Promise.resolve(callbacks?.onHistoryRecorded?.(recordedLedger)).catch(() => {
+      console.warn("Ask Inbox could not append decision history. The latest decision remains in agent metadata.", agent.id);
+    });
+    // A dismissal can be reopened and removed immediately. Answers have immutable ledger IDs.
+    if (status === "dismissed") await recorded;
   }
   callbacks?.onCardSettled?.(agent.id, card.cardId, status);
   return remaining;
-}
-
-async function sendRecordedAnswer(
-  handle: AgentHandle,
-  agent: Agent,
-  pendingCards: readonly PendingCard[],
-  card: PendingCard,
-  outgoingText: string,
-  displayText: string,
-  callbacks?: CardStateCallbacks,
-  explicitAnswers?: Record<string, HistoryQuestionAnswer>,
-  projectMeta?: AgentProjectMeta,
-): Promise<PendingCard[]> {
-  await handle.send(outgoingText, { messageId: sendId(card), activeTurnBehavior: "queue" });
-  return settleCard(handle, agent, pendingCards, card, "answered", {
-    answer: displayText,
-    callbacks,
-    explicitAnswers,
-    projectMeta,
-  });
 }
 
 function shouldReleaseAwaitingTurnEnd(
@@ -696,11 +697,11 @@ async function reconcilePendingCardsList(
 
   // Step 1: Best-effort single-pass batched recovery for already-sent card answers.
   // A transient timeline read error on one older page must never block turn release or new cards.
-  const submissions = await findExplicitCardSubmissions(handle, cards, { swallowErrors: true });
+  const submissions = await findExplicitCardSubmissions(handle, cards, { recovery: true });
   for (const card of [...cards]) {
     const submitted = submissions.get(card.cardId);
-    if (!submitted) continue;
-    const displayText = card.submissionDisplayText ?? stripCardAnchorPrefix(submitted.text);
+    if (submitted === undefined) continue;
+    const displayText = card.submissionDisplayText ?? stripCardAnchorPrefix(submitted);
     cards = await settleCard(handle, agent, cards, card, "answered", {
       answer: displayText,
       callbacks: options.callbacks,
@@ -1968,29 +1969,13 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
             await handle.setMetadata({ [LAST_ERROR_METADATA_KEY]: null });
             callbacks?.onErrorCleared?.(agent.id);
           }
-          let cards = await reconcilePendingCardsList(handle, agent, {
+          await reconcilePendingCardsList(handle, agent, {
             eventTurnId: null,
             finished: false,
             releaseAwaiting: true,
             callbacks,
             projectMeta,
           });
-          if (cards.length === 0 || !idle(agent)) return;
-          for (const card of [...cards]) {
-            if (!card.submission) continue;
-            const displayText = card.submissionDisplayText ?? stripCardAnchorPrefix(card.submission);
-            cards = await sendRecordedAnswer(
-              handle,
-              agent,
-              cards,
-              card,
-              card.submission,
-              displayText,
-              callbacks,
-              card.submissionAnswers,
-              projectMeta,
-            );
-          }
         });
       } catch (error) {
         failed++;
@@ -2128,9 +2113,10 @@ export function actOnAskCard(
   paseo: Paseo,
   callbacks?: CardStateCallbacks,
 ) {
-  return serialize(input.agentId, async () => {
+  return serialize(input.agentId, async (settleAfterReply) => {
     const handle = paseo.agents.ref(input.agentId);
     const { agent, projectMeta } = await refreshAgentContext(handle);
+    if (agent.id !== input.agentId) throw new Error("会话已变更，请刷新收件箱");
     if (agent.archivedAt || isHiddenHelperAgent(agent)) throw new Error("此会话当前无法处理回复");
     const cards = await currentPendingCards(handle, agent);
 
@@ -2149,16 +2135,16 @@ export function actOnAskCard(
         return { status: "stale" as const };
       }
       if (!dismissed) return { status: "stale" as const };
+      if (cards.some(candidate => candidate.cardId === dismissed.cardId)) return { status: "stale" as const };
 
       const remainingDismissed = dismissedList.filter(
         (candidate) => candidate.cardId !== dismissed!.cardId,
       );
-      if (await findExplicitCardSubmission(handle, dismissed)) {
+      if ((await findExplicitCardSubmission(handle, dismissed)) !== undefined) {
         await handle.setMetadata(buildDismissedCardsPatch(remainingDismissed));
         return { status: "stale" as const };
       }
-      const withoutSameId = cards.filter((candidate) => candidate.cardId !== dismissed!.cardId);
-      if (withoutSameId.length >= MAX_PENDING_CARDS) {
+      if (cards.length >= MAX_PENDING_CARDS) {
         throw new Error(
           `当前会话未答卡片已达 ${MAX_PENDING_CARDS} 张上限，请先处理或忽略旧卡片后再恢复`,
         );
@@ -2169,7 +2155,7 @@ export function actOnAskCard(
         status: "pending",
         reopenedAt: new Date().toISOString(),
       };
-      const nextCards = sortPendingCardsChronologically([...withoutSameId, restored]);
+      const nextCards = sortPendingCardsChronologically([...cards, restored]);
       const patch: Record<string, MetadataJsonValue> = {
         ...buildPendingCardsPatch(nextCards),
         ...buildDismissedCardsPatch(remainingDismissed),
@@ -2194,70 +2180,67 @@ export function actOnAskCard(
 
     const card = cards.find((candidate) => candidate.cardId === input.cardId);
     if (!card) return { status: "stale" as const };
-    const existingSubmission = await findExplicitCardSubmission(handle, card);
-    if (existingSubmission) {
-      const displayText = card.submissionDisplayText ?? stripCardAnchorPrefix(existingSubmission.text);
-      await settleCard(handle, agent, cards, card, "answered", {
-        answer: displayText,
+    let needsAnchor = cards.length > 1;
+    const existingSubmission = await findExplicitCardSubmission(handle, card, page => {
+      needsAnchor ||= hasLaterConversationActivity(page, agent, card);
+    });
+    const acceptAnswer = (submittedCard: PendingCard, answer: string) => {
+      settleAfterReply(settleCard(handle, agent, cards, submittedCard, "answered", {
+        answer,
         callbacks,
-        explicitAnswers: card.submissionAnswers,
+        explicitAnswers: submittedCard.submissionAnswers,
         projectMeta,
-      });
+      }));
+    };
+    if (existingSubmission !== undefined) {
+      acceptAnswer(card, card.submissionDisplayText ?? stripCardAnchorPrefix(existingSubmission));
       return { status: "stale" as const };
     }
 
     if (input.action === "dismiss") {
-      if (card.submission) throw new Error("回复正在确认，请稍后刷新");
+      if (hasSubmission(card)) throw unknownReceipt();
       await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
       return { status: "dismissed" as const };
     }
 
     const answer = input.answerText.trim();
     if (!answer) throw new Error("请先选择选项或输入回复内容");
-    let upgradingLegacySubmission = false;
     if (card.submission) {
-      const recordedDisplay = card.submissionDisplayText ?? stripCardAnchorPrefix(card.submission);
-      const isEquivalentDeduplicated =
-        dedupeAnswerDisplayPrefixes(recordedDisplay) === dedupeAnswerDisplayPrefixes(answer);
-      if (recordedDisplay !== answer && card.submission !== answer && !isEquivalentDeduplicated) {
+      const recorded = card.submissionDisplayText ?? stripCardAnchorPrefix(card.submission);
+      if (dedupeAnswerDisplayPrefixes(recorded) !== dedupeAnswerDisplayPrefixes(answer)) {
         throw new Error("已有另一份回复等待确认，请刷新");
       }
-      upgradingLegacySubmission = recordedDisplay !== answer && isEquivalentDeduplicated;
+      if (!handle.queue?.list || recorded === answer || dedupeAnswerDisplayPrefixes(recorded) !== answer) {
+        throw unknownReceipt();
+      }
+      needsAnchor ||= stripCardAnchorPrefix(card.submission) !== card.submission;
+    } else if (hasSubmission(card)) {
+      throw unknownReceipt();
     }
-    const needsAnchor =
-      cards.length > 1 || (await hasLaterConversationActivity(handle, agent, card));
-    const hadSubmissionAnchor =
-      typeof card.submission === "string" && stripCardAnchorPrefix(card.submission) !== card.submission;
-    const outgoingText =
-      !card.submission || upgradingLegacySubmission
-        ? formatCardAnswerWithAnchor(card, answer, card.submission ? hadSubmissionAnchor : needsAnchor)
-        : card.submission;
-    let workingCards = cards;
-    if (!card.submission || upgradingLegacySubmission) {
-      const updatedCard: PendingCard = {
-        ...card,
-        submission: outgoingText,
-        submissionDisplayText: answer,
-        ...(input.answers && Object.keys(input.answers).length > 0
-          ? { submissionAnswers: input.answers }
-          : {}),
-      };
-      workingCards = cards.map((candidate) =>
-        candidate.cardId === card.cardId ? updatedCard : candidate,
-      );
-      await handle.setMetadata(buildPendingCardsPatch(workingCards));
+
+    // Legacy restore replays the wire-text 'submission' field. Retain only the answer for recovery.
+    const { submission: _legacy, ...original } = card;
+    const answers = input.answers ?? card.submissionAnswers;
+    const pending: PendingCard = {
+      ...original,
+      submissionDisplayText: answer,
+      ...(answers ? { submissionAnswers: answers } : {}),
+    };
+    const workingCards = cards.map(candidate => candidate.cardId === card.cardId ? pending : candidate);
+    await handle.setMetadata(buildPendingCardsPatch(workingCards));
+    const outgoingText = formatCardAnswerWithAnchor(card, answer, needsAnchor);
+    try {
+      await handle.send(outgoingText, { messageId: sendId(card), activeTurnBehavior: "queue" });
+    } catch (error) {
+      if (isDefiniteSendRejection(error, agent.id)) {
+        await handle.setMetadata(buildPendingCardsPatch(cards));
+        throw error;
+      }
+      const received = await findExplicitCardSubmission(handle, pending);
+      if (received === undefined) throw unknownReceipt();
     }
-    await sendRecordedAnswer(
-      handle,
-      agent,
-      workingCards,
-      card,
-      outgoingText,
-      answer,
-      callbacks,
-      input.answers,
-      projectMeta,
-    );
+
+    acceptAnswer(pending, answer);
     return { status: "answered" as const };
   });
 }
@@ -2275,10 +2258,10 @@ export function resolveLegacyCard(
     const card = cards.find((candidate) => candidate.cardId === input.cardId);
     if (!card) return { ok: false };
     const submitted = await findExplicitCardSubmission(handle, card);
-    if (input.status === "dismissed" && !card.submission) {
-      if (submitted) {
+    if (input.status === "dismissed" && !hasSubmission(card)) {
+      if (submitted !== undefined) {
         await settleCard(handle, agent, cards, card, "answered", {
-          answer: card.submissionDisplayText ?? stripCardAnchorPrefix(submitted.text),
+          answer: card.submissionDisplayText ?? stripCardAnchorPrefix(submitted),
           callbacks,
           explicitAnswers: card.submissionAnswers,
           projectMeta,
@@ -2288,9 +2271,9 @@ export function resolveLegacyCard(
       await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
       return { ok: true };
     }
-    if (!submitted) return { ok: false };
+    if (submitted === undefined) return { ok: false };
     await settleCard(handle, agent, cards, card, "answered", {
-      answer: card.submissionDisplayText ?? stripCardAnchorPrefix(submitted.text),
+      answer: card.submissionDisplayText ?? stripCardAnchorPrefix(submitted),
       callbacks,
       explicitAnswers: card.submissionAnswers,
       projectMeta,

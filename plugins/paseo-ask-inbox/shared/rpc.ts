@@ -68,6 +68,8 @@ export const resolveAskCardRpc = defineRpc({
   }),
 });
 
+export const ASK_INBOX_RECEIPT_UNKNOWN = "ASK_INBOX_RECEIPT_UNKNOWN";
+
 export const actOnAskCardRpc = defineRpc({
   name: "ask-inbox.act-on-card",
   input: z.discriminatedUnion("action", [

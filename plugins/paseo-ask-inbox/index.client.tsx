@@ -39,7 +39,6 @@ import { ASK_INBOX_SIDEBAR_VIEW_ID } from "./shared/workspace-sidebar-groups";
 
 export default function contribute(client: PluginClientContext) {
   attachChatAnnotationStorage(webChatAnnotationStorageAdapter);
-  const disconnectRpc = connectInboxHostRpc(client);
 
   const removeScreen = client.addScreen({
     id: ASK_INBOX_SCREEN_ID,
@@ -209,27 +208,16 @@ export default function contribute(client: PluginClientContext) {
 
   applyInlineAnnotationsRegistration(true);
 
-  if (client.paseo?.hosts?.list) {
-    void client.paseo.hosts
-      .list()
-      .then(({ self }) => {
-        if (disposed || !self?.serverId) return;
-        resolvedHostId = self.serverId;
-        unregisterHostController = registerInlineChatAnnotationsController(
-          self.serverId,
-          (enabled, source) => {
-            if (source === "user") {
-              userToggledInSession = true;
-            }
-            applyInlineAnnotationsRegistration(enabled);
-          },
-        );
-        if (!userToggledInSession) {
-          syncInlineChatAnnotationsEnabled(self.serverId, syncedEnabled);
-        }
-      })
-      .catch(() => {});
-  }
+  const disconnectRpc = connectInboxHostRpc(client, {
+    onRegistered(serverId) {
+      resolvedHostId = serverId;
+      unregisterHostController = registerInlineChatAnnotationsController(serverId, (enabled, source) => {
+        if (source === "user") userToggledInSession = true;
+        applyInlineAnnotationsRegistration(enabled);
+      });
+      if (!userToggledInSession) syncInlineChatAnnotationsEnabled(serverId, syncedEnabled);
+    },
+  });
 
   void client
     .rpc(settingsRpc(askInboxSettings.id).read, {})

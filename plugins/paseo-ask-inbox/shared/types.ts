@@ -266,14 +266,14 @@ export interface PrimaryReturnCandidate extends PrimaryReturnTarget {
 export interface HostIssue {
   serverId: string;
   label: string;
-  reason: "offline" | "connecting-timeout" | "timeout" | "failed";
+  reason: "timeout" | "failed";
   showingCache?: boolean;
 }
 
 export interface SyncingHostNotice {
   serverId: string;
   label: string;
-  kind: "connecting" | "syncing";
+  kind: "syncing";
   showingCache?: boolean;
 }
 

@@ -98,6 +98,7 @@ interface CrossHostStoreState {
   remotePositions: Map<string, SnapshotPosition>;
   authoritativeLiveFingerprints: Map<string, Set<string>>;
   hostSummaries: Map<string, PluginHostSummary>;
+  // Older bundles can still be mounted against this shared store during a host update.
   connectingSinceMs: Map<string, number>;
   connectingTimedOut: Set<string>;
   settledAt: Map<string, number>;
@@ -463,9 +464,21 @@ export function getAllHostInboxSlots(): ReadonlyMap<string, HostInboxSlot> {
 export function syncKnownHostSummaries(hosts: readonly PluginHostSummary[]): void {
   const store = getStore();
   store.hostSummaries.clear();
+  let changed = false;
   for (const host of hosts) {
     store.hostSummaries.set(host.serverId, host);
+    if (host.status === "online") continue;
+    const slot = store.slots.get(host.serverId);
+    if (!slot || slot.phase === "cached") continue;
+    // Transport recovery alone cannot certify the pre-disconnect inbox.
+    if (slot.snapshot) {
+      store.slots.set(host.serverId, { ...slot, phase: "cached", snapshotFreshness: "cached" });
+    } else {
+      store.slots.delete(host.serverId);
+    }
+    changed = true;
   }
+  if (changed) emit(store);
 }
 
 export function getKnownHostSummary(serverId: string): PluginHostSummary | undefined {
@@ -478,59 +491,6 @@ export function getKnownHostDisplayLabel(serverId: string, fallbackLabel: string
   if (fromSnapshot) return fromSnapshot;
   const host = getStore().hostSummaries.get(serverId);
   return shortHostLabel(host?.label || fallbackLabel || serverId);
-}
-
-export function getHostConnectingSinceMs(serverId: string): number | undefined {
-  return getStore().connectingSinceMs.get(serverId);
-}
-
-export function getAllConnectingSinceMs(): ReadonlyMap<string, number> {
-  return getStore().connectingSinceMs;
-}
-
-export function getConnectingTimedOutHosts(): ReadonlySet<string> {
-  return getStore().connectingTimedOut;
-}
-
-export function isHostConnectingTimedOut(serverId: string): boolean {
-  return getStore().connectingTimedOut.has(serverId);
-}
-
-export function noteHostConnecting(serverId: string, nowMs?: number): number {
-  const store = getStore();
-  const existing = store.connectingSinceMs.get(serverId);
-  if (existing !== undefined) return existing;
-  const startedAt = nowMs ?? store.now();
-  store.connectingSinceMs.set(serverId, startedAt);
-  return startedAt;
-}
-
-export function markHostConnectingTimeout(serverId: string): void {
-  const store = getStore();
-  if (store.connectingTimedOut.has(serverId)) return;
-  store.connectingTimedOut.add(serverId);
-  emit(store);
-}
-
-export function clearHostConnecting(serverId: string): void {
-  const store = getStore();
-  const removedSince = store.connectingSinceMs.delete(serverId);
-  const removedTimeout = store.connectingTimedOut.delete(serverId);
-  if (removedTimeout || removedSince) {
-    if (removedTimeout) emit(store);
-  }
-}
-
-export function resetConnectingHostTimeouts(nowMs?: number): void {
-  const store = getStore();
-  if (store.connectingTimedOut.size === 0 && store.connectingSinceMs.size === 0) return;
-  const ts = nowMs ?? store.now();
-  const hadTimeouts = store.connectingTimedOut.size > 0;
-  store.connectingTimedOut.clear();
-  for (const serverId of Array.from(store.connectingSinceMs.keys())) {
-    store.connectingSinceMs.set(serverId, ts);
-  }
-  if (hadTimeouts) emit(store);
 }
 
 export function getSettledAtMap(): ReadonlyMap<string, number> {
@@ -816,8 +776,6 @@ export function receiveHostSnapshot(
     store.subscriptionUnsupported.delete(snapshot.serverId);
     store.subscriptionActive.add(snapshot.serverId);
   }
-  store.connectingSinceMs.delete(snapshot.serverId);
-  store.connectingTimedOut.delete(snapshot.serverId);
 
   // If a previously settled item reappears in a live snapshot (reopened on any device,
   // reappeared after an authoritative removal snapshot, or after grace expiry), lift the tombstone.
@@ -886,12 +844,15 @@ export function receiveHostSnapshot(
     previousTarget?.label !== target?.label ||
     JSON.stringify(previousSlotSnapshot?.primaryReturnCandidates ?? []) !==
       JSON.stringify(snapshot.primaryReturnCandidates ?? []);
+  // A subscription event already in transit may arrive after Paseo reported the disconnect.
+  const host = store.hostSummaries.get(snapshot.serverId);
+  const offline = host && host.status !== "online";
   store.slots.set(snapshot.serverId, {
     serverId: snapshot.serverId,
-    phase: "ready",
+    phase: offline ? "cached" : "ready",
     source,
     snapshot,
-    snapshotFreshness: "live",
+    snapshotFreshness: offline ? "cached" : "live",
     cachedAtMs: ts,
     startedAtMs: ts,
     updatedAtMs: ts,
@@ -1004,8 +965,6 @@ export function clearHostSyncSlot(serverId: string): void {
   const deleted = store.slots.delete(serverId);
   store.remotePositions.delete(serverId);
   store.subscriptionActive.delete(serverId);
-  store.connectingSinceMs.delete(serverId);
-  store.connectingTimedOut.delete(serverId);
   if (deleted) emit(store);
 }
 
@@ -1034,17 +993,13 @@ export function resetCrossHostStoreForTests(
 export function deriveCrossHostInboxView(params: {
   readonly hosts: readonly PluginHostSummary[];
   readonly slots: ReadonlyMap<string, HostInboxSlot>;
-  readonly connectingSinceMs?: ReadonlyMap<string, number>;
-  readonly connectingTimedOut?: ReadonlySet<string>;
   readonly settledAt?: ReadonlyMap<string, number>;
   readonly dismissedAgents?: ReadonlyMap<string, number>;
   readonly pendingReadOps?: ReadonlyMap<string, PendingReportReadOp>;
   readonly nowMs?: number;
-  readonly connectingTimeoutMs?: number;
   readonly cacheTtlMs?: number;
 }): DerivedCrossHostInbox {
   const nowMs = params.nowMs ?? Date.now();
-  const connectingTimeoutMs = params.connectingTimeoutMs ?? HOST_SYNC_SOFT_TIMEOUT_MS;
   const cacheTtlMs = params.cacheTtlMs ?? INBOX_CACHE_TTL_MS;
   const emptyNumberMap = new Map<string, number>();
   const settledAt = params.settledAt ?? emptyNumberMap;
@@ -1123,69 +1078,16 @@ export function deriveCrossHostInboxView(params: {
       hasHydratedCache = true;
     }
 
-    if (host.status === "offline" || host.status === "error") {
-      const showingCache = Boolean(usable.snapshot && usable.snapshot.items.length > 0);
-      if (usable.snapshot) {
-        for (const item of usable.snapshot.items) {
-          items.push({ ...item, hostLabel: label });
-        }
+    if (host.status !== "online") {
+      for (const item of usable.snapshot?.items ?? []) {
+        items.push({ ...item, hostLabel: label });
       }
-      hostIssues.push({
-        serverId: host.serverId,
-        label,
-        reason: "offline",
-        ...(showingCache ? { showingCache: true } : {}),
-      });
       hostStates.set(host.serverId, {
         serverId: host.serverId,
         label,
         status: host.status,
         phase: slot?.phase ?? "idle",
-        snapshotFreshness: usable.freshness,
-        cachedAtMs: usable.cachedAtMs,
-        isCachedDisplay: usable.snapshot !== null,
-        canMutate: false,
-      });
-      continue;
-    }
-
-    if (host.status === "connecting" || host.status === "idle") {
-      const showingCache = Boolean(usable.snapshot && usable.snapshot.items.length > 0);
-      if (usable.snapshot) {
-        for (const item of usable.snapshot.items) {
-          items.push({ ...item, hostLabel: label });
-        }
-      }
-
-      const startedAt = params.connectingSinceMs?.get(host.serverId);
-      const timedOut =
-        params.connectingTimedOut?.has(host.serverId) === true ||
-        (startedAt !== undefined && nowMs - startedAt >= connectingTimeoutMs);
-
-      if (timedOut) {
-        hostIssues.push({
-          serverId: host.serverId,
-          label,
-          reason: "connecting-timeout",
-          ...(showingCache ? { showingCache: true } : {}),
-        });
-      } else {
-        syncingHostLabels.push(label);
-        syncingHosts.push({
-          serverId: host.serverId,
-          label,
-          kind: "connecting",
-          ...(showingCache ? { showingCache: true } : {}),
-        });
-        isFetching = true;
-      }
-
-      hostStates.set(host.serverId, {
-        serverId: host.serverId,
-        label,
-        status: host.status,
-        phase: timedOut ? "timeout" : slot?.phase ?? "idle",
-        snapshotFreshness: usable.freshness,
+        snapshotFreshness: usable.snapshot ? "cached" : "none",
         cachedAtMs: usable.cachedAtMs,
         isCachedDisplay: usable.snapshot !== null,
         canMutate: false,
@@ -1262,7 +1164,7 @@ export function deriveCrossHostInboxView(params: {
     }
 
     const syncUnreachable = slot?.phase === "timeout" || slot?.phase === "failed";
-    const isStaleOnlineCache = usable.snapshot !== null && syncUnreachable;
+    const canMutate = usable.freshness === "live" && !syncUnreachable;
 
     hostStates.set(host.serverId, {
       serverId: host.serverId,
@@ -1271,12 +1173,15 @@ export function deriveCrossHostInboxView(params: {
       phase: slot?.phase ?? "idle",
       snapshotFreshness: usable.freshness,
       cachedAtMs: usable.cachedAtMs,
-      isCachedDisplay: isStaleOnlineCache,
-      canMutate: !syncUnreachable,
+      isCachedDisplay: usable.snapshot !== null && !canMutate,
+      canMutate,
     });
   }
 
   sortInboxItems(items);
+  items.sort((a, b) =>
+    Number(hostStates.get(b.serverId)?.canMutate) - Number(hostStates.get(a.serverId)?.canMutate),
+  );
 
   const isLoading = !hasReadyOnlineHost && !hasHydratedCache && syncingHostLabels.length > 0;
   const canRefreshOnlineHosts =
@@ -1301,22 +1206,6 @@ export function deriveCrossHostInboxView(params: {
     isFetching,
     canRefreshOnlineHosts,
   };
-}
-
-export function formatHostIssueLabel(issue: HostIssue): string {
-  const base =
-    issue.reason === "offline"
-      ? `${issue.label} 离线`
-      : issue.reason === "connecting-timeout"
-        ? `${issue.label} 连接超时`
-        : issue.reason === "timeout"
-          ? `${issue.label} 同步超时`
-          : `${issue.label} 读取失败`;
-  return issue.showingCache ? `${base}（缓存）` : base;
-}
-
-export function formatSyncingHostNotice(notice: SyncingHostNotice): string {
-  return notice.kind === "connecting" ? `${notice.label} 连接中…` : `${notice.label} 同步中…`;
 }
 
 export function shouldHoldAbsentSelectedFingerprint(

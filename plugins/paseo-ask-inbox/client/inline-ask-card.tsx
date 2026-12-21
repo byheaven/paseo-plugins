@@ -90,6 +90,7 @@ export function ChatFooterAskCard({
     [pendingCards, snapshot],
   );
 
+  const [submitting, setSubmitting] = useState<AskCardData | null>(null);
   const [localSelectedCardId, setLocalSelectedCardId] = useState<string | null>(preferredCardId);
   const [locallySettledKeys, setLocallySettledKeys] = useState<readonly string[]>([]);
   const visibleInstanceKeysRef = useRef<Set<string>>(new Set());
@@ -112,14 +113,15 @@ export function ChatFooterAskCard({
 
   const chosen = useMemo(
     () =>
-      isControlledByInbox
-        ? selectFooterActiveCard(activeVisibleCards, null, preferredCardId)
+      isControlledByInbox && preferredCardId
+        ? activeVisibleCards.find((card) => card.cardId === preferredCardId)
         : selectFooterActiveCard(activeVisibleCards, localSelectedCardId, preferredCardId),
     [activeVisibleCards, isControlledByInbox, localSelectedCardId, preferredCardId],
   );
 
   // The agent metadata stream can lag the refreshed inbox. Never substitute a sibling card.
-  const activeCard = slot?.noticeCard === undefined ? chosen : slot.noticeCard;
+  const waiting = submitting && (!isControlledByInbox || preferredCardId === submitting.cardId);
+  const activeCard = waiting ? submitting : slot?.noticeCard === undefined ? chosen : slot.noticeCard;
   if (!activeCard || locallySettledKeys.includes(cardInstanceKey(activeCard))) return null;
 
   const isAgentRunning = snapshot?.status === "running" || snapshot?.status === "initializing";
@@ -155,6 +157,7 @@ export function ChatFooterAskCard({
       agentRunning={isAgentRunning}
       switcherCards={activeVisibleCards.length > 1 ? activeVisibleCards : undefined}
       onSelectCard={handleSelectCard}
+      onSubmitting={setSubmitting}
       onCardLocallySettled={() => handleLocalSettled(activeCard)}
     />
   );
@@ -189,6 +192,7 @@ interface InlineQuestionProps {
   switcherCards?: readonly AskCardData[];
   onSelectCard?: (cardId: string) => void;
   onCardLocallySettled?: (cardId: string) => void;
+  onSubmitting?: (card: AskCardData | null) => void;
 }
 
 function InlineQuestion({
@@ -202,6 +206,7 @@ function InlineQuestion({
   switcherCards,
   onSelectCard,
   onCardLocallySettled,
+  onSubmitting,
 }: InlineQuestionProps) {
   const colors = theme.colors;
   const accentText = accentTextColor(theme);
@@ -209,7 +214,11 @@ function InlineQuestion({
   const toast = useToast();
   const slot = useEmbeddedChatSlot();
 
-  const [sending, setSending] = useState(false);
+  const [submitted, setSubmitted] = useState<{
+    draft: InboxAnswerDraft;
+    quick: boolean;
+  } | null>(null);
+  const sending = submitted !== null;
   const [dismissing, setDismissing] = useState(false);
   const [localSettled, setLocalSettled] = useState<{
     status: "answered" | "dismissed" | "stale";
@@ -237,7 +246,8 @@ function InlineQuestion({
     submitDraft,
     () => setErrorText(null),
   );
-  const { draft, index: safeIndex, holdBeforeSend, supportsQuickAutoSend, answeredCount, skippedCount } = deck;
+  const { index: safeIndex, holdBeforeSend, supportsQuickAutoSend, answeredCount, skippedCount } = deck;
+  const draft = submitted?.draft ?? deck.draft;
   const currentQuestion = data.questions[safeIndex]!;
   const fillRecLabel = answeredCount + skippedCount === 0 ? "全选推荐" : "其余按推荐";
 
@@ -355,11 +365,12 @@ function InlineQuestion({
     );
   }
 
-  async function submitDraft(targetDraft: InboxAnswerDraft) {
+  async function submitDraft(targetDraft: InboxAnswerDraft, letter?: string) {
     if (sendingRef.current || dismissing) return;
     sendingRef.current = true;
     slot?.onCardBusyChange?.(cardFingerprint, true);
-    setSending(true);
+    onSubmitting?.(data);
+    setSubmitted({ draft: targetDraft, quick: Boolean(letter) });
     setErrorText(null);
     try {
       const result = await submitInlineAskCardAnswer({
@@ -395,7 +406,8 @@ function InlineQuestion({
       toast.error(message);
     } finally {
       sendingRef.current = false;
-      setSending(false);
+      onSubmitting?.(null);
+      setSubmitted(null);
       slot?.onCardBusyChange?.(cardFingerprint, false);
     }
   }
@@ -586,6 +598,7 @@ function InlineQuestion({
           {supportsQuickAutoSend ? (
             <Pressable
               accessibilityRole="button"
+              disabled={sending || dismissing}
               onPress={() => deck.setHoldBeforeSend((prev) => !prev)}
               style={({ pressed }) => ({
                 minHeight: compact ? 30 : 26,
@@ -718,7 +731,7 @@ function InlineQuestion({
               <Pressable
                 key={opt.letter}
                 accessibilityRole="button"
-                accessibilityState={{ selected }}
+                accessibilityState={{ selected, busy: sending && selected }}
                 disabled={sending || dismissing}
                 {...deck.optionButtonProps(opt.letter)}
                 style={({ pressed }) => ({
@@ -735,7 +748,7 @@ function InlineQuestion({
                   flexDirection: "row",
                   alignItems: "flex-start",
                   gap: compact ? 8 : 10,
-                  opacity: sending || dismissing ? 0.6 : 1,
+                  opacity: (sending && !selected) || dismissing ? 0.6 : 1,
                 })}
               >
                 <View
@@ -775,7 +788,11 @@ function InlineQuestion({
                     >
                       {stripOptionLetterPrefix(opt.label, opt.letter)}
                     </Text>
-                    {opt.recommended ? (
+                    {submitted?.quick && selected ? (
+                      <Text accessibilityLiveRegion="polite" style={{ color: accentText, fontSize: type.sm, fontWeight: "600" }}>
+                        发送中…
+                      </Text>
+                    ) : opt.recommended ? (
                       <View
                         style={{
                           paddingHorizontal: 6,
@@ -843,7 +860,7 @@ function InlineQuestion({
         <Text style={{ color: colors.statusDanger, fontSize: type.sm}}>{errorText}</Text>
       ) : null}
 
-      {!deck.quickSend || deck.enabled ? (
+      {(submitted ? !submitted.quick : !deck.quickSend || deck.enabled) ? (
         <View
           style={{
             flexDirection: "row",
@@ -901,6 +918,7 @@ function InlineQuestion({
             ) : null}
             <Pressable
               accessibilityRole="button"
+              accessibilityState={{ busy: sending }}
               accessibilityLabel={sending ? "发送中…" : deck.action.label}
               disabled={!deck.enabled}
               {...deck.primaryButtonProps}
@@ -913,7 +931,7 @@ function InlineQuestion({
                 justifyContent: "center",
                 flexDirection: "row",
                 gap: 6,
-                opacity: !deck.enabled ? 0.4 : pressed ? 0.85 : 1,
+                opacity: !deck.enabled && !sending ? 0.4 : pressed ? 0.85 : 1,
               })}
             >
               <Icon name={deck.action.kind === "send" ? "Send" : "ArrowRight"} size={14} color={colors.accentForeground} />

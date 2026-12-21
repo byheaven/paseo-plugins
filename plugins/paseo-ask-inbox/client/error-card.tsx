@@ -464,7 +464,7 @@ export function ErrorCard({
           onChangeText={setFollowUp}
           placeholder={
             offline
-              ? "离线暂存排查指示（主机上线后点「重试继续」或「交 Bot 切模」会一并带上）…"
+              ? "补充排查指示…"
               : "可选：补充排查指示（点击「重试继续」或「交 Bot 切模」时一并带上）…"
           }
           placeholderTextColor={colors.foregroundMuted}
@@ -484,12 +484,6 @@ export function ErrorCard({
             lineHeight: type.lineHeight(type.content, 1.45),
           }}
         />
-
-        {offline ? (
-          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
-            主机当前离线，已填写的排查指示会自动保留为草稿；上线后可执行「知道了」「交 Bot 切模」或「重试继续」。
-          </Text>
-        ) : null}
 
         {errorText ? (
           <Text style={{ color: colors.statusDanger, fontSize: type.sm}}>{errorText}</Text>
@@ -597,7 +591,7 @@ export function ErrorCard({
           >
             <Icon name="RotateCw" size={14} color={colors.accentForeground} />
             <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
-              {busy === "retry" ? "发送中…" : offline ? "上线后可重试" : "重试继续"}
+              {busy === "retry" ? "发送中…" : "重试继续"}
             </Text>
           </Pressable>
         </View>

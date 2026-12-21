@@ -17,19 +17,15 @@ import {
   deriveCrossHostInboxView,
   exportDeviceInboxCache,
   flushInboxSnapshotCache,
-  getAllConnectingSinceMs,
   getAllHostInboxSlots,
-  getConnectingTimedOutHosts,
   getDismissedAgentsMap,
   getPendingReadOpsMap,
   getPendingReportReadOps,
   getSettledAtMap,
   hydrateDeviceInboxCache,
-  markHostConnectingTimeout,
   markHostSubscriptionActive,
   markHostSyncFailed,
   markHostSyncing,
-  noteHostConnecting,
   receiveHostSnapshot,
   recordDismissedAgentQuestions,
   recordPendingReportRead,
@@ -257,79 +253,64 @@ test("renders items from fast host immediately while slow host is syncing or tim
   assert.deepEqual(view.hostIssues, [{ serverId: "srv_host_c", label: "Host C", reason: "timeout" }]);
 });
 
-test("exits loading immediately for 0-item empty state when online hosts synced even while Host C is stuck connecting, then degrades Host C after soft timeout", () => {
-  let now = 10_000;
+test("an inactive peer never holds an empty inbox or the primary return path", () => {
+  const now = 10_000;
   resetCrossHostStoreForTests({ now: () => now });
+  const target = { serverId: "srv_host_a", agentId: "nova-1", label: "Nova" };
+  receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [], now, target), "subscription");
+  receiveHostSnapshot(makeSnapshot("srv_host_b", "Host B", [], now), "subscription");
 
-  const hosts: PluginHostSummary[] = [
-    { serverId: "srv_host_a", label: "Host A", status: "online" },
-    { serverId: "srv_host_b", label: "Host B", status: "online" },
-    { serverId: "srv_host_c", label: "Host C", status: "connecting" },
-  ];
-
-  receiveHostSnapshot(
-    makeSnapshot("srv_host_a", "Host A", [], now, {
-      serverId: "srv_host_a",
-      agentId: "nova-1",
-      label: "Nova",
-    }),
-    "subscription",
-    now,
-  );
-  receiveHostSnapshot(makeSnapshot("srv_host_b", "Host B", [], now), "subscription", now);
-  noteHostConnecting("srv_host_c", now);
-
-  // Immediately after Host A/Host B sync with 0 items while Host C is connecting:
-  // Inbox must NOT stay pinned in isLoading (empty state + Return to Nova + Dock badge 0 work immediately).
-  const initialView = deriveCrossHostInboxView({
-    hosts,
-    slots: getAllHostInboxSlots(),
-    connectingSinceMs: getAllConnectingSinceMs(),
-    connectingTimedOut: getConnectingTimedOutHosts(),
-    nowMs: now + 500,
-  });
-  assert.equal(initialView.items.length, 0);
-  assert.equal(initialView.isLoading, false);
-  assert.equal(initialView.hasReadyOnlineHost, true);
-  assert.equal(initialView.canRefreshOnlineHosts, true);
-  assert.deepEqual(initialView.primaryReturnTarget, {
-    serverId: "srv_host_a",
-    agentId: "nova-1",
-    label: "Nova",
-  });
-  assert.deepEqual(initialView.syncingHostLabels, ["Host C"]);
-  assert.deepEqual(initialView.syncingHosts, [
-    { serverId: "srv_host_c", label: "Host C", kind: "connecting" },
-  ]);
-  assert.deepEqual(initialView.hostIssues, []);
-
-  // After HOST_SYNC_SOFT_TIMEOUT_MS, Host C degrades to a calm non-blocking host issue banner and stops pinning isFetching.
-  markHostConnectingTimeout("srv_host_c");
-  const timedOutView = deriveCrossHostInboxView({
-    hosts,
-    slots: getAllHostInboxSlots(),
-    connectingSinceMs: getAllConnectingSinceMs(),
-    connectingTimedOut: getConnectingTimedOutHosts(),
-    nowMs: now + HOST_SYNC_SOFT_TIMEOUT_MS + 100,
-  });
-  assert.equal(timedOutView.isLoading, false);
-  assert.equal(timedOutView.isFetching, false);
-  assert.deepEqual(timedOutView.syncingHostLabels, []);
-  assert.deepEqual(timedOutView.syncingHosts, []);
-  assert.deepEqual(timedOutView.hostIssues, [
-    { serverId: "srv_host_c", label: "Host C", reason: "connecting-timeout" },
-  ]);
+  for (const status of ["connecting", "idle", "offline", "error"] as const) {
+    const hosts = [...THREE_HOSTS.slice(0, 2), { ...THREE_HOSTS[2]!, status }];
+    syncKnownHostSummaries(hosts);
+    for (const nowMs of [now, now + HOST_SYNC_SOFT_TIMEOUT_MS * 3]) {
+      const view = deriveCrossHostInboxView({ hosts, slots: getAllHostInboxSlots(), nowMs });
+      assert.equal(view.items.length, 0);
+      assert.equal(view.isLoading, false);
+      assert.equal(view.isFetching, false);
+      assert.equal(view.canRefreshOnlineHosts, true);
+      assert.deepEqual(view.primaryReturnTarget, target);
+      assert.deepEqual(view.syncingHosts, []);
+      assert.deepEqual(view.hostIssues, []);
+    }
+  }
 });
 
-test("card selection is never pinned by an unrelated connecting host", () => {
-  const syncingHosts = [{ serverId: "srv_host_c", label: "Host C", kind: "connecting" as const }];
+test("live questions precede cached ones across disconnect and reconnect until a new snapshot", () => {
+  const nowMs = 100_000;
+  resetCrossHostStoreForTests({ now: () => nowMs });
+  const laptop = makeTextQuestionItem("srv_host_a", "Host A", "cached", nowMs);
+  const online = makeTextQuestionItem("srv_host_b", "Host B", "active", nowMs - 100);
+  const view = (status: PluginHostSummary["status"]) => {
+    const hosts = [{ ...THREE_HOSTS[0]!, status }, THREE_HOSTS[1]!];
+    syncKnownHostSummaries(hosts);
+    return deriveCrossHostInboxView({ hosts, slots: getAllHostInboxSlots(), nowMs });
+  };
+  view("online");
+  receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [laptop], nowMs), "subscription");
+  receiveHostSnapshot(makeSnapshot("srv_host_b", "Host B", [online], nowMs), "subscription");
+  const before = view("online");
+  assert.equal(before.hostStates.get(laptop.serverId)?.canMutate, true);
+  for (const status of ["offline", "connecting", "online"] as const) {
+    const during = view(status);
+    assert.deepEqual(during.items.map((i) => i.agentId), ["active", "cached"]);
+    assert.equal(during.hostStates.get(laptop.serverId)?.canMutate, false);
+    assert.equal(during.hostStates.get(laptop.serverId)?.isCachedDisplay, true);
+    assert.deepEqual(during.hostIssues, []);
+  }
+  receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [laptop], nowMs + 1), "subscription");
+  assert.equal(view("online").hostStates.get(laptop.serverId)?.canMutate, true);
+});
 
-  // Selected card belonged to Host A (already synced & cleared) while Host C is connecting -> do not hold stale selection.
+test("card selection is never pinned by an unrelated syncing host", () => {
+  const syncingHosts = [{ serverId: "srv_host_c", label: "Host C", kind: "syncing" as const }];
+
+  // Selected card belonged to Host A (already synced & cleared) while Host C is syncing -> do not hold stale selection.
   assert.equal(
     shouldHoldAbsentSelectedFingerprint("card:srv_host_a:agent-1:c1", syncingHosts),
     false,
   );
-  // Selected card belongs to Host C while Host C is still connecting -> hold only until Host C times out.
+  // Selected card belongs to Host C while Host C is still syncing -> hold only until Host C times out.
   assert.equal(
     shouldHoldAbsentSelectedFingerprint("card:srv_host_c:agent-9:c2", syncingHosts),
     true,
@@ -389,7 +370,7 @@ test("exits syncing state once slow host times out and merges late snapshot seam
   assert.equal(recoveredView.items[0]?.agentId, "late-1");
 });
 
-test("hydrates per-host local snapshot cache for instant launch, marks offline cached hosts clearly, and supersedes cache on authoritative live sync", () => {
+test("hydrates per-host local snapshot cache for instant launch, keeps cache read-only, and supersedes cache on authoritative live sync", () => {
   let now = 100_000;
   const webMem = makeMemoryWebCacheAdapter();
   resetCrossHostStoreForTests({ now: () => now, webAdapter: webMem.adapter });
@@ -416,14 +397,11 @@ test("hydrates per-host local snapshot cache for instant launch, marks offline c
     { serverId: "srv_host_c", label: "Host C", status: "connecting" },
   ];
   markHostSyncing("srv_host_a", "subscription", now);
-  noteHostConnecting("srv_host_c", now);
 
   // Frame 1: cached items from BOTH Host A and Host C render immediately with isLoading === false.
   const launchView = deriveCrossHostInboxView({
     hosts,
     slots: getAllHostInboxSlots(),
-    connectingSinceMs: getAllConnectingSinceMs(),
-    connectingTimedOut: getConnectingTimedOutHosts(),
     settledAt: getSettledAtMap(),
     dismissedAgents: getDismissedAgentsMap(),
     nowMs: now,
@@ -433,27 +411,22 @@ test("hydrates per-host local snapshot cache for instant launch, marks offline c
   assert.equal(launchView.items.length, 2);
   assert.equal(launchView.hostStates.get("srv_host_c")?.isCachedDisplay, true);
   assert.equal(launchView.hostStates.get("srv_host_c")?.canMutate, false);
-  assert.equal(launchView.hostStates.get("srv_host_a")?.canMutate, true);
+  assert.equal(launchView.hostStates.get("srv_host_a")?.canMutate, false);
 
   // Authoritative empty live snapshot arrives for Host A -> replaces Host A's cached item completely (no resurrection).
   now += 200;
   receiveHostSnapshot(makeSnapshot("srv_host_a", "Host A", [], now), "subscription", now);
-  markHostConnectingTimeout("srv_host_c");
 
-  const afterM4Live = deriveCrossHostInboxView({
+  const afterPrimarySync = deriveCrossHostInboxView({
     hosts,
     slots: getAllHostInboxSlots(),
-    connectingSinceMs: getAllConnectingSinceMs(),
-    connectingTimedOut: getConnectingTimedOutHosts(),
     settledAt: getSettledAtMap(),
     dismissedAgents: getDismissedAgentsMap(),
     nowMs: now + HOST_SYNC_SOFT_TIMEOUT_MS,
   });
-  assert.equal(afterM4Live.items.length, 1);
-  assert.equal(afterM4Live.items[0]?.serverId, "srv_host_c");
-  assert.deepEqual(afterM4Live.hostIssues, [
-    { serverId: "srv_host_c", label: "Host C", reason: "connecting-timeout", showingCache: true },
-  ]);
+  assert.equal(afterPrimarySync.items.length, 1);
+  assert.equal(afterPrimarySync.items[0]?.serverId, "srv_host_c");
+  assert.deepEqual(afterPrimarySync.hostIssues, []);
 
   // Late mobile AsyncStorage hydration must NEVER overwrite Host A's authoritative live empty snapshot.
   const staleMobileCache = JSON.parse(savedRaw!);
@@ -461,8 +434,6 @@ test("hydrates per-host local snapshot cache for instant launch, marks offline c
   const afterLateHydrate = deriveCrossHostInboxView({
     hosts,
     slots: getAllHostInboxSlots(),
-    connectingSinceMs: getAllConnectingSinceMs(),
-    connectingTimedOut: getConnectingTimedOutHosts(),
     settledAt: getSettledAtMap(),
     dismissedAgents: getDismissedAgentsMap(),
     nowMs: now + HOST_SYNC_SOFT_TIMEOUT_MS + 100,
@@ -850,8 +821,6 @@ test("dismissing agent text-question watermark never suppresses sibling structur
   const view = deriveCrossHostInboxView({
     hosts,
     slots: getAllHostInboxSlots(),
-    connectingSinceMs: getAllConnectingSinceMs(),
-    connectingTimedOut: getConnectingTimedOutHosts(),
     settledAt: getSettledAtMap(),
     dismissedAgents: getDismissedAgentsMap(),
     pendingReadOps: getPendingReadOpsMap(),
@@ -886,8 +855,6 @@ test("dismissing agent text-question watermark never suppresses sibling structur
   const afterFastReopen = deriveCrossHostInboxView({
     hosts,
     slots: getAllHostInboxSlots(),
-    connectingSinceMs: getAllConnectingSinceMs(),
-    connectingTimedOut: getConnectingTimedOutHosts(),
     settledAt: getSettledAtMap(),
     dismissedAgents: getDismissedAgentsMap(),
     pendingReadOps: getPendingReadOpsMap(),

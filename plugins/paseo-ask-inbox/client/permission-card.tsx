@@ -301,12 +301,6 @@ export function PermissionCard({
           }}
         />
 
-        {offline ? (
-          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
-            主机当前离线，已填写的拒绝说明会自动暂存为草稿；上线后可审批执行。
-          </Text>
-        ) : null}
-
         {errorText ? (
           <Text style={{ color: colors.statusDanger, fontSize: type.sm }}>{errorText}</Text>
         ) : null}
@@ -388,7 +382,7 @@ export function PermissionCard({
         >
           <Icon name="Check" size={15} color={colors.accentForeground} />
           <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
-            {busy === "allow" ? "允许中…" : offline ? "上线后可审批" : "允许执行"}
+            {busy === "allow" ? "允许中…" : "允许执行"}
           </Text>
         </Pressable>
       </View>

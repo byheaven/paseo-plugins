@@ -24,8 +24,6 @@ import type {
 } from "../shared/types";
 import {
   HOST_SYNC_SOFT_TIMEOUT_MS,
-  formatHostIssueLabel,
-  formatSyncingHostNotice,
   shouldHoldAbsentSelectedFingerprint,
 } from "./cross-host-store";
 import { getInboxViewState, setInboxViewState } from "./draft-store";
@@ -167,9 +165,10 @@ function InboxScreen({
   const [historyTypeFilter, setHistoryTypeFilterState] = useState<HistoryTypeFilter>(
     () => initialView.historyTypeFilter,
   );
-  const [storedFingerprint, setSelectedFingerprintState] = useState<string | null>(
-    () => initialView.selectedFingerprint ?? inbox.items[0]?.fingerprint ?? null,
-  );
+  const [selection, setSelection] = useState<{
+    fingerprint: string | null;
+    openedAt?: string;
+  }>({ fingerprint: initialView.selectedFingerprint });
   const [pendingFocusTarget, setPendingFocusTarget] = useState<{
     readonly serverId?: string;
     readonly agentId: string;
@@ -180,7 +179,7 @@ function InboxScreen({
   const departedNotice = focus?.state === "missing" ? heldItem : null;
   const selectedFingerprint = notice
     ? focus?.item?.fingerprint ?? processingItem?.fingerprint ?? departedNotice?.fingerprint ?? null
-    : storedFingerprint;
+    : selection.fingerprint;
   const [returnState, setReturnState] = useState<"idle" | "pending" | "opening">("idle");
   const [skippedOrder, setSkippedOrder] = useState<string[]>([]);
   const [mobileListOpen, setMobileListOpen] = useState(false);
@@ -216,10 +215,10 @@ function InboxScreen({
     setHistoryTypeFilterState(next);
     setInboxViewState({ historyTypeFilter: next });
   };
-  const setSelectedFingerprint = (next: string | null) => {
+  const setSelectedFingerprint = (next: string | null, explicit = false) => {
     setNotice(null);
     setHeldItem((current) => (current && current.fingerprint === next ? current : null));
-    setSelectedFingerprintState(next);
+    setSelection({ fingerprint: next, openedAt: explicit ? entryFocusAt : undefined });
     setInboxViewState({ selectedFingerprint: next });
   };
 
@@ -271,11 +270,11 @@ function InboxScreen({
       });
       return;
     }
-    const match = inbox.items.find((item) => item.agentId === jumpAgentId);
+    const match = findInboxItem(inbox.items, { serverId: jumpServerId, agentId: jumpAgentId });
     if (match) {
       setViewMode("pending");
       setTypeFilter("all");
-      setSelectedFingerprint(match.fingerprint);
+      setSelectedFingerprint(match.fingerprint, true);
     }
   }, [params.jumpAgentId, params.jumpServerId, params.focusAt, navigation, inbox.items]);
 
@@ -283,6 +282,11 @@ function InboxScreen({
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, []);
+
+  const isLive = useCallback(
+    (item: InboxItem) => inbox.hostStates.get(item.serverId)?.canMutate === true,
+    [inbox.hostStates],
+  );
 
   const approvalCount = useMemo(
     () => inbox.items.filter((item) => item.kind === "permission").length,
@@ -320,28 +324,27 @@ function InboxScreen({
     return (
       inbox.items.find(
         (candidate) =>
+          isLive(candidate) &&
           candidate.serverId === heldItem.serverId &&
           candidate.agentId === heldItem.agentId &&
           candidate.fingerprint !== heldItem.fingerprint,
       ) ?? null
     );
-  }, [holdingDepartedItem, heldItem, inbox.items]);
+  }, [holdingDepartedItem, heldItem, inbox.items, isLive]);
 
   const filteredItems = useMemo(() => {
-    // Settlement can remove the last item before an explicit header/card action finishes.
-    if (processingItem && !inbox.items.length) return [processingItem];
     const byTypeBase =
       typeFilter === "all"
         ? inbox.items
         : inbox.items.filter((item) => matchesTypeFilter(item, typeFilter));
 
-    // Hold a departed live-chat item until its conversation confirms local settlement vs external closure.
-    const byType =
-      holdingDepartedItem &&
-      heldItem &&
-      !byTypeBase.some((item) => item.fingerprint === heldItem.fingerprint)
-        ? [heldItem, ...byTypeBase]
-        : byTypeBase;
+    // A stream can remove the current card before the submission returns.
+    const inProgress = processingItem && processingItem.fingerprint === selectedFingerprint &&
+      matchesTypeFilter(processingItem, typeFilter);
+    const retain = inProgress ? processingItem : holdingDepartedItem ? heldItem : null;
+    const byType = retain && !byTypeBase.some((item) => item.fingerprint === retain.fingerprint)
+      ? [retain, ...byTypeBase]
+      : byTypeBase;
 
     if (skippedOrder.length === 0) return byType;
     const skipRank = new Map<string, number>();
@@ -354,17 +357,29 @@ function InboxScreen({
       if (rb === undefined) return 1;
       return ra - rb;
     });
-  }, [inbox.items, typeFilter, skippedOrder, processingItem, holdingDepartedItem, heldItem]);
+  }, [inbox.items, typeFilter, skippedOrder, processingItem, selectedFingerprint, holdingDepartedItem, heldItem]);
 
-  const sections = useMemo(
-    () => buildGroupedSections(filteredItems, groupMode),
-    [filteredItems, groupMode],
-  );
+  const { sections, liveItems, orderedItems } = useMemo(() => {
+    // Group each queue separately so sorting by project or host cannot promote a cached card.
+    const live = buildGroupedSections(filteredItems.filter(isLive), groupMode);
+    const cached = buildGroupedSections(filteredItems.filter((item) => !isLive(item)), groupMode);
+    const liveItems = live.flatMap((section) => section.items);
+    return {
+      sections: [...live, ...cached],
+      liveItems,
+      orderedItems: liveItems.concat(cached.flatMap((section) => section.items)),
+    };
+  }, [filteredItems, groupMode, isLive]);
 
-  const orderedItems = useMemo(
-    () => sections.flatMap((section) => section.items),
-    [sections],
-  );
+  const selectedItem = selectedFingerprint
+    ? orderedItems.find((item) =>
+        item.fingerprint === selectedFingerprint &&
+        (selection.openedAt === entryFocusAt || isLive(item) || processingItem?.fingerprint === selectedFingerprint),
+      )
+    : undefined;
+  const activeItem = focus
+    ? focus.item ?? processingItem ?? departedNotice
+    : selectedItem ?? liveItems[0] ?? null;
   const unsentWork = useUnsentWork(orderedItems, inbox.pendingAnnotationAgentKeys);
 
   useEffect(() => {
@@ -396,7 +411,7 @@ function InboxScreen({
           consumedParamAgentRef.current = paramKey;
           setViewMode("pending");
           setTypeFilter("all");
-          setSelectedFingerprint(match.fingerprint);
+          setSelectedFingerprint(match.fingerprint, true);
           return;
         }
         const targetHostSyncing = Boolean(
@@ -409,7 +424,7 @@ function InboxScreen({
     }
 
     if (pendingFocusTarget) {
-      const pendingMatch = findInboxItem(inbox.items, pendingFocusTarget);
+      const pendingMatch = findInboxItem(liveItems, pendingFocusTarget);
       if (pendingMatch) {
         setSelectedFingerprint(pendingMatch.fingerprint);
         setPendingFocusTarget(null);
@@ -417,17 +432,11 @@ function InboxScreen({
       }
     }
 
-    if (orderedItems.length === 0) return;
-    if (
-      selectedFingerprint &&
-      orderedItems.some((item) => item.fingerprint === selectedFingerprint)
-    ) {
-      return;
-    }
+    if (selectedItem || !liveItems.length) return;
     if (shouldHoldAbsentSelectedFingerprint(selectedFingerprint, inbox.syncingHosts)) {
       return;
     }
-    setSelectedFingerprint(orderedItems[0]!.fingerprint);
+    setSelectedFingerprint(liveItems[0]!.fingerprint);
   }, [
     notice,
     params.fingerprint,
@@ -439,19 +448,10 @@ function InboxScreen({
     inbox.items,
     inbox.isLoading,
     inbox.syncingHosts,
-    orderedItems,
+    liveItems,
+    selectedItem,
     selectedFingerprint,
   ]);
-
-  const activeItem = useMemo<InboxItem | null>(() => {
-    if (focus) return focus.item ?? processingItem ?? departedNotice;
-    if (orderedItems.length === 0) return null;
-    if (selectedFingerprint) {
-      const found = orderedItems.find((item) => item.fingerprint === selectedFingerprint);
-      if (found) return found;
-    }
-    return orderedItems[0] ?? null;
-  }, [focus, processingItem, departedNotice, orderedItems, selectedFingerprint]);
 
   useEffect(() => {
     if (!activeItem) return;
@@ -475,30 +475,20 @@ function InboxScreen({
     active: viewMode === "pending" && !fileTarget && !focus?.state,
   });
 
-  useOptionalActionHandler(
-    ASK_INBOX_ACTIONS.next,
-    () => {
-      if (orderedItems.length <= 1) return;
-      const nextIndex = activeIndex >= 0 ? (activeIndex + 1) % orderedItems.length : 0;
-      const nextItem = orderedItems[nextIndex];
-      if (nextItem) setSelectedFingerprint(nextItem.fingerprint);
-    },
-    { scope: inboxScope, enabled: orderedItems.length > 1 },
-  );
-
-  useOptionalActionHandler(
-    ASK_INBOX_ACTIONS.prev,
-    () => {
-      if (orderedItems.length <= 1) return;
-      const prevIndex =
-        activeIndex >= 0
-          ? (activeIndex - 1 + orderedItems.length) % orderedItems.length
-          : orderedItems.length - 1;
-      const prevItem = orderedItems[prevIndex];
-      if (prevItem) setSelectedFingerprint(prevItem.fingerprint);
-    },
-    { scope: inboxScope, enabled: orderedItems.length > 1 },
-  );
+  const hasNext = liveItems.some((item) => item.fingerprint !== activeItem?.fingerprint);
+  const move = (direction: 1 | -1) => {
+    if (!hasNext) return;
+    const current = activeItem && isLive(activeItem) ? activeIndex : -1;
+    const start = current >= 0 ? current : direction > 0 ? -1 : 0;
+    const index = (start + direction + liveItems.length) % liveItems.length;
+    setSelectedFingerprint(liveItems[index]!.fingerprint);
+  };
+  useOptionalActionHandler(ASK_INBOX_ACTIONS.next, () => move(1), {
+    scope: inboxScope, enabled: hasNext,
+  });
+  useOptionalActionHandler(ASK_INBOX_ACTIONS.prev, () => move(-1), {
+    scope: inboxScope, enabled: hasNext,
+  });
 
   useOptionalActionHandler(
     ASK_INBOX_ACTIONS.openAgent,
@@ -575,7 +565,7 @@ function InboxScreen({
 
   const advanceAfterRemoval = (
     item: InboxItem,
-    options: { refetchInbox: boolean; allowAutoReturn: boolean },
+    options: { allowAutoReturn: boolean },
   ) => {
     if (notice && !options.allowAutoReturn) {
       setHeldItem(null);
@@ -595,11 +585,9 @@ function InboxScreen({
     const remainingAll = inbox.items.filter(
       (candidate) => candidate.fingerprint !== item.fingerprint,
     );
-    const remainingVisible = orderedItems.filter(
+    const remainingVisible = liveItems.filter(
       (candidate) => candidate.fingerprint !== item.fingerprint,
     );
-    if (options.refetchInbox) inbox.refetch();
-    history.refetch();
 
     if (!isStillSelected && remainingAll.length > 0) {
       return;
@@ -617,7 +605,7 @@ function InboxScreen({
 
     if (remainingVisible.length === 0 && typeFilter !== "all") {
       setTypeFilter("all");
-      setSelectedFingerprint(remainingAll[0]?.fingerprint ?? null);
+      setSelectedFingerprint(remainingAll.find(isLive)?.fingerprint ?? null);
       return;
     }
 
@@ -629,7 +617,7 @@ function InboxScreen({
           )
         : undefined) ??
       remainingVisible[0] ??
-      remainingAll[0] ??
+      remainingAll.find(isLive) ??
       null;
     if (nextItem && typeFilter !== "all" && !matchesTypeFilter(nextItem, typeFilter)) {
       setTypeFilter("all");
@@ -638,12 +626,12 @@ function InboxScreen({
   };
 
   const handleItemCleared = (item: InboxItem) => {
-    advanceAfterRemoval(item, { refetchInbox: true, allowAutoReturn: true });
+    advanceAfterRemoval(item, { allowAutoReturn: true });
   };
 
   const handleLiveReplied = (item: InboxItem, localAction: boolean) => {
     if (!localAction) {
-      advanceAfterRemoval(item, { refetchInbox: false, allowAutoReturn: false });
+      advanceAfterRemoval(item, { allowAutoReturn: false });
       return;
     }
     markInboxItemAnswered(item.fingerprint);
@@ -658,7 +646,7 @@ function InboxScreen({
         { variant: "success" },
       );
     }
-    advanceAfterRemoval(item, { refetchInbox: true, allowAutoReturn: true });
+    advanceAfterRemoval(item, { allowAutoReturn: true });
   };
 
   const handleLiveResolved = (item: InboxItem, localAction: boolean) => {
@@ -675,14 +663,14 @@ function InboxScreen({
           { variant: "success" },
         );
       }
-      advanceAfterRemoval(item, { refetchInbox: true, allowAutoReturn: true });
+      advanceAfterRemoval(item, { allowAutoReturn: true });
       return;
     }
-    advanceAfterRemoval(item, { refetchInbox: false, allowAutoReturn: false });
+    advanceAfterRemoval(item, { allowAutoReturn: false });
   };
 
   const handleItemClosed = (item: InboxItem) => {
-    advanceAfterRemoval(item, { refetchInbox: false, allowAutoReturn: false });
+    advanceAfterRemoval(item, { allowAutoReturn: false });
   };
 
   const handleItemSuperseded = (successor: InboxItem) => {
@@ -697,15 +685,13 @@ function InboxScreen({
   const handleSkip = (item: InboxItem) => {
     setHeldItem((current) => (current?.fingerprint === item.fingerprint ? null : current));
     setSkippedOrder((prev) => [...prev.filter((fp) => fp !== item.fingerprint), item.fingerprint]);
-    const nextItem = orderedItems.find((candidate) => candidate.fingerprint !== item.fingerprint);
+    const nextItem = liveItems.find((candidate) => candidate.fingerprint !== item.fingerprint);
     if (nextItem) {
       setSelectedFingerprint(nextItem.fingerprint);
     }
   };
 
   const handleHistoryMarkedUnread = (entry: InboxHistoryEntry) => {
-    inbox.refetch();
-    history.refetch();
     setViewMode("pending");
     setTypeFilter("all");
     const match = entry.cardId
@@ -736,14 +722,13 @@ function InboxScreen({
   const renderQueueRow = (item: InboxItem) => {
     const selected = activeItem?.fingerprint === item.fingerprint;
     const itemHasDraft = unsentWork.has(item.fingerprint);
-    const itemIsCached = inbox.hostStates.get(item.serverId)?.isCachedDisplay === true;
     return (
       <Pressable
         key={item.fingerprint}
         accessibilityRole="button"
         accessibilityState={{ selected }}
         onPress={() => {
-          setSelectedFingerprint(item.fingerprint);
+          setSelectedFingerprint(item.fingerprint, true);
           setMobileListOpen(false);
         }}
         style={({ pressed }) => ({
@@ -843,29 +828,6 @@ function InboxScreen({
               Bot
             </Text>
           ) : null}
-          {itemIsCached ? (
-            <View
-              testID={`inbox-queue-cache-badge-${item.agentId}`}
-              style={{
-                paddingHorizontal: 5,
-                paddingVertical: 1,
-                borderRadius: 4,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface0,
-              }}
-            >
-              <Text
-                style={{
-                  color: colors.foregroundMuted,
-                  fontSize: type.badge,
-                  fontWeight: "600",
-                }}
-              >
-                缓存
-              </Text>
-            </View>
-          ) : null}
           {itemHasDraft ? (
             <View
               testID={`inbox-queue-draft-badge-${item.agentId}`}
@@ -910,7 +872,7 @@ function InboxScreen({
   const renderSectionList = () => (
     <>
       {sections.map((section) => (
-        <View key={section.key} style={{ gap: 4, marginBottom: section.label ? 8 : 0 }}>
+        <View key={`${isLive(section.items[0]!)}:${section.key}`} style={{ gap: 4, marginBottom: section.label ? 8 : 0 }}>
           {section.label ? (
             <View
               style={{
@@ -1017,7 +979,7 @@ function InboxScreen({
       hostState={inbox.hostStates.get(item.serverId)}
       theme={theme}
       compact={isCompactPane}
-      hasNext={orderedItems.length > 1}
+      hasNext={hasNext}
       nowMs={nowMs}
       onOpenAgent={handleOpenAgent}
       onOpenFile={handleOpenItemFile}
@@ -1026,15 +988,16 @@ function InboxScreen({
       onLiveResolved={handleLiveResolved}
       onClosed={handleItemClosed}
       onSuperseded={handleItemSuperseded}
-      onBusyChange={(busy) => {
+      onBusyChange={(busy, fingerprint = item.fingerprint) => {
         setProcessingItem((current) =>
-          busy ? item : current?.fingerprint === item.fingerprint ? null : current,
+          busy ? item : current?.fingerprint === fingerprint ? null : current,
         );
       }}
       onSkip={handleSkip}
       onSelectCard={(cardId) =>
         setSelectedFingerprint(
           buildStructuredCardFingerprint(item.serverId, item.agentId, cardId),
+          true,
         )
       }
     />
@@ -1042,11 +1005,7 @@ function InboxScreen({
 
   const isRefreshing =
     viewMode === "history" ? history.isFetching : !inbox.canRefreshOnlineHosts && inbox.isFetching;
-  const statusBannerParts = [
-    ...inbox.hostIssues.map(formatHostIssueLabel),
-    ...(!inbox.isLoading ? inbox.syncingHosts.map(formatSyncingHostNotice) : []),
-  ];
-  const hasHostIssues = inbox.hostIssues.length > 0;
+  const readFailed = inbox.hostIssues.length > 0;
   const isJumpingToAgent = Boolean(
     typeof params.jumpAgentId === "string" && params.jumpAgentId && navigation?.openAgent,
   );
@@ -1461,47 +1420,6 @@ function InboxScreen({
         );
       })()}
 
-      {statusBannerParts.length > 0 ? (
-        <View
-          testID="inbox-host-status-banner"
-          style={{
-            paddingHorizontal: layout.compact ? 14 : 20,
-            paddingVertical: 8,
-            borderBottomWidth: 1,
-            borderBottomColor: colors.border,
-            backgroundColor: colors.surface1,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-            <Icon
-              name={hasHostIssues ? "AlertTriangle" : "Clock"}
-              size={13}
-              color={hasHostIssues ? colors.statusWarning : colors.foregroundMuted}
-            />
-            <Text
-              style={{
-                color: hasHostIssues ? colors.statusWarning : colors.foregroundMuted,
-                fontSize: type.caption,
-                flex: 1,
-              }}
-            >
-              {statusBannerParts.join(" · ")}
-            </Text>
-          </View>
-          {hasHostIssues ? (
-            <Pressable accessibilityRole="button" onPress={() => inbox.refetch()}>
-              <Text style={{ color: accentText, fontSize: type.caption, fontWeight: "600" }}>
-                重试
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-
       {viewMode === "projects" ? (
         <ProjectsOverviewView
           theme={theme}
@@ -1540,12 +1458,9 @@ function InboxScreen({
             gap: 12,
           }}
         >
-          <Icon name="CheckCircle2" size={32} color={colors.statusSuccess} />
+          <Icon name="Inbox" size={32} color={colors.foregroundMuted} />
           <Text style={{ color: colors.foreground, fontSize: type.lg, fontWeight: "600" }}>
-            全部已处理
-          </Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: type.base }}>
-            没有等待回复的提问或未读定时汇报
+            {readFailed ? "未能读取全部待办" : "暂无待处理事项"}
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10, marginTop: 4 }}>
             <Pressable
@@ -1592,6 +1507,10 @@ function InboxScreen({
             ) : null}
           </View>
         </View>
+      ) : layout.compact && !activeItem ? (
+        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 4 }}>
+          {renderSectionList()}
+        </ScrollView>
       ) : layout.compact ? (
         <View style={{ flex: 1, minHeight: 0 }}>
           {orderedItems.length > 1 ? (
@@ -1675,7 +1594,11 @@ function InboxScreen({
           {activeItem ? (
             <View style={{ flex: 1, minHeight: 0 }}>{renderItemPane(activeItem, false)}</View>
           ) : (
-            <View style={{ flex: 1, minHeight: 0 }} />
+            <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.base }}>
+                选择左侧事项查看
+              </Text>
+            </View>
           )}
         </View>
       )}

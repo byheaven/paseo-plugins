@@ -1,0 +1,302 @@
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { Window } from "happy-dom";
+import { act, createElement as h } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { PluginHostSummary } from "@getpaseo/plugin/client";
+import { normalizeAskUserQuestions, PENDING_CARD_METADATA_KEY, PENDING_CARDS_METADATA_KEY } from "../shared/ask-card";
+import { buildStructuredCardFingerprint } from "../shared/drafts";
+import { hostInboxSnapshotSchema } from "../shared/inbox-snapshot";
+import { actOnAskCardRpc, inboxEventsSub, inboxSnapshotRpc, restorePendingCardsRpc } from "../shared/rpc";
+import type { StructuredQuestionInboxItem } from "../shared/types";
+import { receiveHostSnapshot, resetCrossHostStoreForTests } from "./cross-host-store";
+import {
+  getDraftPayload,
+  mergeRemoteDraftsSnapshot,
+  resetDraftStoreForTests,
+  setInboxViewState,
+} from "./draft-store";
+
+const live = { serverId: "live", status: "online", label: "Desk" } as const;
+const cached = { serverId: "cached", status: "connecting", label: "Laptop" } as const;
+const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" } };
+let hosts: PluginHostSummary[];
+const metadata = new Map<string, unknown>();
+const box = ({ children, testID, onPointerEnter, ref }) =>
+  h("div", { "data-id": testID, onPointerEnter, ref }, children);
+
+mock.module("react-native", () => ({
+  Platform: { OS: "web" },
+  View: box, Text: box, TextInput: () => null,
+  Pressable: ({ children, disabled, onPress, accessibilityLabel, accessibilityState }) =>
+    h("button", {
+      disabled, onClick: onPress,
+      "aria-label": accessibilityLabel, "aria-pressed": accessibilityState?.selected,
+    }, children),
+}));
+mock.module("@getpaseo/plugin/client/ui", () => ({
+  Icon: () => null, ProviderIcon: () => null, Modal: () => null,
+  ScrollView: box, Markdown: box, Loading: () => "Loading", SidebarRow: ({ label }) => label,
+  useToast: () => ({ error() {}, show() {} }),
+  TextInput: ({ onKeyPress, value, editable }) => h("textarea", {
+    onKeyDown: onKeyPress, value, readOnly: true, disabled: !editable,
+  }),
+  AgentChat: ({ agentId, hostId }) => h(ChatFooterAskCard, {
+    agentId, host: { id: hostId }, theme, layout: { compact: true },
+  }),
+}));
+mock.module("@getpaseo/plugin/client", () => ({
+  useAgent: (id, read) => read({ status: "idle", metadata: metadata.get(id) }),
+  useHosts: () => hosts,
+  getPaseoClient: () => ({ agents: { ref: () => ({}) } }),
+  useRpc: () => null, useSettings: () => null, useComposers: () => [], usePaseo: () => null,
+}));
+
+const { ChatFooterAskCard } = await import("./inline-ask-card");
+const { AskInboxSidebarItem } = await import("./sidebar-item");
+const { AskInboxScreen } = await import("./inbox-screen");
+const { connectInboxHostRpc, resetRpcBridgeForTests } = await import("./rpc-bridge");
+
+function card(host: PluginHostSummary, id: string, projectOrder: number): StructuredQuestionInboxItem {
+  const questions = normalizeAskUserQuestions([{
+    title: `Question ${id}`, options: [{ label: `Answer ${id}` }], allowCustom: true,
+  }]);
+  const createdAt = new Date().toISOString();
+  const cardData = { cardId: id, status: "pending" as const, questions, createdAt };
+  metadata.set(id, { [PENDING_CARD_METADATA_KEY]: cardData });
+  return {
+    kind: "structured-question", agentId: id, agentTitle: `Conversation ${id}`,
+    serverId: host.serverId, hostLabel: host.label, workspaceId: null, workspaceTitle: null,
+    projectKey: String(projectOrder), projectLabel: `Project ${projectOrder}`, projectOrder,
+    isBot: false, scheduleId: null, provider: "codex", askedAt: Date.now(),
+    fingerprint: buildStructuredCardFingerprint(host.serverId, id, id),
+    cardId: id, cardData, questions, createdAtIso: createdAt, precedingContext: "", replyPromptSummary: "",
+  };
+}
+
+function snapshot(host: PluginHostSummary, items: StructuredQuestionInboxItem[], revision = 1) {
+  return hostInboxSnapshotSchema.parse({
+    serverId: host.serverId, hostLabel: host.label, primaryReturnTarget: null,
+    items, revision, generatedAtMs: Date.now(),
+  });
+}
+
+let win: Window;
+let root: ReturnType<typeof createRoot>;
+let queries: QueryClient;
+let release: (() => void) | undefined;
+
+beforeEach(() => {
+  win = new Window();
+  Object.assign(globalThis, { window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true });
+  root = createRoot(win.document.body);
+  queries = new QueryClient();
+  hosts = [live, cached];
+  metadata.clear();
+  resetDraftStoreForTests();
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+});
+
+afterEach(async () => {
+  await act(() => root.unmount());
+  release?.();
+  release = undefined;
+  queries.clear();
+  await win.happyDOM.close();
+  for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia"]) Reflect.deleteProperty(globalThis, key);
+});
+
+const render = (compact: boolean, params = { view: "pending" }) => act(() => {
+  root.render(h(QueryClientProvider, { client: queries },
+    h(AskInboxScreen, { host: { id: live.serverId }, theme, layout: { compact, platform: "web" }, params }),
+  ));
+});
+
+function button(label: string) {
+  const match = Array.from(win.document.querySelectorAll("button"))
+    .find((node) => node.textContent.includes(label) || node.getAttribute("aria-label") === label);
+  if (!match) throw new Error(`Expected a button for ${label} in ${win.document.body.textContent}`);
+  return match;
+}
+
+function connectQueue(items: StructuredQuestionInboxItem[]) {
+  const ack = Promise.withResolvers<unknown>();
+  release = connectInboxHostRpc({
+    subscribe(contract, _, push) {
+      if (contract === inboxEventsSub) push(snapshot(live, items));
+      return { ready: Promise.resolve(), release: async () => {} };
+    },
+    async rpc(contract) {
+      if (contract === restorePendingCardsRpc) return restorePendingCardsRpc.output.parse({ failed: 0 });
+      if (contract === actOnAskCardRpc) return ack.promise;
+      if (contract === inboxSnapshotRpc) return snapshot(live, items);
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    },
+  });
+  return ack;
+}
+
+test("compact queue keeps a lone cached item selectable but never restores it automatically", async () => {
+  const item = card(cached, "old", 0);
+  hosts = [cached];
+  receiveHostSnapshot(snapshot(cached, [item]), "subscription");
+  setInboxViewState({ selectedFingerprint: item.fingerprint });
+  await render(true);
+  const page = win.document.body;
+  expect(page.textContent).not.toContain("Answer old");
+  expect(page.textContent).not.toContain("缓存");
+  expect(page.textContent).not.toContain("Loading");
+  await act(() => button("Conversation old").click());
+  expect(page.textContent).toContain("草稿");
+  await act(() => button("Answer old").click());
+  expect(getDraftPayload(item.fingerprint, "question")?.answers["q-1"].letters).toEqual(["A"]);
+  const input = page.querySelector("textarea")!;
+  Object.assign(globalThis, { matchMedia: () => ({ matches: true }) });
+  await act(() => { input.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+  expect(page.textContent).not.toMatch(/连接|发送中|发送失败/);
+  hosts = [live, cached];
+  await act(() => { connectQueue([card(live, "fresh", 1)]); });
+  await render(true);
+  expect(button("Answer old").getAttribute("aria-pressed")).toBe("true");
+  expect(page.textContent).not.toContain("Answer fresh");
+  await render(true, { view: "auto", focusAt: "fresh-entry" });
+  expect(page.textContent).toContain("Answer fresh");
+});
+
+test("grouping and skipping never interleave cache, including the last acknowledgement", async () => {
+  const old = card(cached, "old", 1);
+  const other = card(cached, "other", 0);
+  receiveHostSnapshot(snapshot(cached, [old, other]), "subscription");
+  const first = card(live, "first", 1);
+  const second = card(live, "second", 2);
+  const ack = connectQueue([first, second]);
+  await render(false);
+  const page = win.document.body;
+  const order = () => Array.from(page.querySelectorAll("button"))
+    .map(node => node.textContent.match(/Conversation (\w+)/)?.[1]).filter(Boolean);
+  expect(order()).toEqual(["first", "second", "other", "old"]);
+  expect(page.textContent).not.toMatch(/连接中|正在连接/);
+  await act(() => button("跳过到下一条").click());
+  expect(page.textContent).toContain("Answer second");
+  await act(() => button("Answer second").click());
+  await act(() => ack.resolve(actOnAskCardRpc.output.parse({ status: "answered" })));
+  expect(page.textContent).toContain("Answer first");
+  await act(() => button("Answer first").click());
+  expect(order()).toEqual(["other", "old"]);
+  expect(page.textContent).not.toMatch(/Answer |Loading/);
+  await act(() => button("Conversation old").click());
+  expect(page.textContent).toContain("Answer old");
+});
+
+test("a quick answer stays visible and locked until acknowledgement even if both streams advance first", async () => {
+  const current = card(live, "now", 1);
+  const next = card(live, "next", 2);
+  const ack = connectQueue([current, next]);
+  setInboxViewState({ selectedFingerprint: current.fingerprint });
+  await render(true);
+  await act(() => button("Answer now").click());
+  expect(button("Answer now").disabled).toBe(true);
+  expect(win.document.body.textContent).toContain("发送中");
+  await act(() => {
+    metadata.delete(current.agentId);
+    mergeRemoteDraftsSnapshot({
+      serverId: live.serverId, deletedAt: { [current.fingerprint]: Date.now() }, drafts: {},
+    });
+    receiveHostSnapshot(snapshot(live, [next], 2), "subscription");
+  });
+  expect(win.document.body.textContent).toContain("发送中");
+  expect(win.document.body.textContent).not.toContain("Answer next");
+  await act(() => ack.resolve(actOnAskCardRpc.output.parse({ status: "answered" })));
+  expect(win.document.body.textContent).toContain("Answer next");
+  expect(getDraftPayload(current.fingerprint, "question")).toBeNull();
+});
+
+test("a rejected answer leaves the same selected draft on screen", async () => {
+  const current = card(live, "retry", 1);
+  const ack = connectQueue([current]);
+  await render(true);
+  await act(() => button("Answer retry").click());
+  await act(() => ack.reject(new Error("Delivery unavailable")));
+  expect(button("Answer retry").getAttribute("aria-pressed")).toBe("true");
+  expect(win.document.body.textContent).toContain("Delivery unavailable");
+  expect(getDraftPayload(current.fingerprint, "question")?.answers["q-1"].letters).toEqual(["A"]);
+});
+
+test("notification focus waits for the exact target, then survives a missing item", async () => {
+  const item = card(live, "notice", 1);
+  const sibling = card(live, "sibling", 2);
+  const params = {
+    view: "pending", notice: "1", serverId: live.serverId,
+    agentId: item.agentId, fingerprint: item.fingerprint,
+  };
+  hosts = [{ ...live, status: "connecting" }];
+  receiveHostSnapshot(snapshot(live, [item]), "subscription");
+  await render(true, params);
+  const page = win.document.body;
+  expect(page.textContent).not.toMatch(/Answer |Loading|连接中/);
+  hosts = [live];
+  await act(() => { connectQueue([sibling]); });
+  await render(true, params);
+  expect(page.textContent).not.toMatch(/Answer |Loading/);
+  await act(() => button("返回收件箱").click());
+  expect(page.textContent).toContain("Answer sibling");
+});
+
+test("sidebar hover skips cache-only rows and advances to a live peer once accepted", async () => {
+  win.HTMLElement.prototype.showPopover = () => {};
+  win.HTMLElement.prototype.getBoundingClientRect = function () {
+    const top = this.textContent.includes("Conversation beta") ? 80 : 20;
+    return new win.DOMRect(10, top, 240, 40);
+  };
+  const old = card(cached, "desktop", 0);
+  receiveHostSnapshot(snapshot(cached, [old]), "subscription");
+  const beta = card(live, "beta", 2);
+  const ack = connectQueue([card(live, "alpha", 1), beta]);
+  await act(() => root.render(h(AskInboxSidebarItem, {
+    theme, layout: { platform: "web", compact: false },
+  })));
+  const hover = (label: string) => act(async () => {
+    const anchor = button(label).parentElement!;
+    anchor.dispatchEvent(new win.PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+    await new Promise(resolve => setTimeout(resolve, 220));
+  });
+  await hover("Conversation desktop");
+  expect(win.document.body.textContent).not.toContain("Answer desktop");
+  await hover("Conversation alpha");
+  await act(() => button("Answer alpha").click());
+  await act(() => { receiveHostSnapshot(snapshot(live, [beta], 2), "subscription"); });
+  await act(() => { win.dispatchEvent(new win.Event("resize")); });
+  expect(win.document.body.textContent).toContain("发送中");
+  await act(() => ack.resolve(actOnAskCardRpc.output.parse({ status: "answered" })));
+  expect(win.document.body.textContent).toContain("Answer beta");
+  const panel = win.document.querySelector('[data-id="ask-inbox-hover-preview"]');
+  expect(panel?.style.top).toBe("80px");
+  expect(win.document.body.textContent).not.toContain("Answer desktop");
+});
+
+test("three cards in one chat never show the newest card in place of the selected card", async () => {
+  const agentId = "same-chat";
+  const [first, second, third] = ["one", "two", "three"].map((id, index) => ({
+    ...card(live, id, 1),
+    agentId, askedAt: Date.now() + index,
+    fingerprint: buildStructuredCardFingerprint(live.serverId, agentId, id),
+  }));
+  const publish = (...items: StructuredQuestionInboxItem[]) =>
+    metadata.set(agentId, { [PENDING_CARDS_METADATA_KEY]: items.map(item => item.cardData) });
+  publish(first, second, third);
+  const ack = connectQueue([first, second, third]);
+  await render(true);
+  const page = win.document.body;
+  await act(() => button("Answer one").click());
+  publish(third);
+  await render(true);
+  expect(page.textContent).toContain("发送中");
+  expect(page.textContent).not.toContain("Answer three");
+  await act(() => ack.resolve(actOnAskCardRpc.output.parse({ status: "answered" })));
+  expect(page.textContent).not.toContain("Answer three");
+  expect(page.textContent).toContain("Answer two");
+  publish(second, third);
+  await render(true);
+  expect(page.textContent).toContain("Answer two");
+});

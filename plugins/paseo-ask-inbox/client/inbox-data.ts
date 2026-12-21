@@ -1,6 +1,6 @@
 import { getPaseoClient, useHosts, type PluginHostSummary } from "@getpaseo/plugin/client";
 import { focusManager, useQueries } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   ERROR_ACK_AT_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
@@ -14,6 +14,7 @@ import {
   type AskCardData,
   type PermissionTitleLike,
 } from "../shared/ask-card";
+import { ASK_INBOX_RECEIPT_UNKNOWN } from "../shared/rpc";
 import { LIVE_SETTLEMENT_GRACE_MS } from "../shared/inbox-cache";
 import { isCompactionUserMessage } from "../shared/compaction";
 import { hasActiveRecoveryMetadata } from "../shared/recovery-contract";
@@ -107,16 +108,12 @@ import {
 import {
   HOST_SYNC_SOFT_TIMEOUT_MS,
   attachWebInboxCacheLifecycle,
-  clearHostConnecting,
   clearPendingReportRead,
   clearSettledInboxItems,
   deriveCrossHostInboxView,
-  getAllConnectingSinceMs,
   getAllHostInboxSlots,
-  getConnectingTimedOutHosts,
   getCrossHostStoreVersion,
   getDismissedAgentsMap,
-  getHostConnectingSinceMs,
   getHostInboxSlot,
   getHostSnapshotPosition,
   getKnownHostDisplayLabel,
@@ -124,19 +121,15 @@ import {
   getPendingReadOpsMap,
   getPendingReportReadOps,
   getSettledAtMap,
-  isHostConnectingTimedOut,
   isHostSubscriptionActive,
   isHostSubscriptionUnsupported,
-  markHostConnectingTimeout,
   markHostSyncFailed,
   markHostSyncTimeout,
   markHostSyncing,
-  noteHostConnecting,
   receiveHostSnapshot,
   recordDismissedAgentQuestions,
   recordPendingReportRead,
   recordSettledInboxItem,
-  resetConnectingHostTimeouts,
   subscribeCrossHostStore,
   syncKnownHostSummaries,
   type DerivedHostState,
@@ -165,7 +158,6 @@ import {
   refreshHostInboxOnServer,
   removeDismissedHistoryOnHost,
   settleReportOnHost,
-  triggerUnconnectedHostConnects,
   type ClientScheduleMeta,
 } from "./rpc-bridge";
 import { webInboxCacheStorageAdapter } from "./web";
@@ -336,17 +328,11 @@ export function assertHostOnlineForMutation(
   const host = getKnownHostSummary(serverId);
   const slot = getHostInboxSlot(serverId);
   const label = getKnownHostDisplayLabel(serverId, host?.label || fallbackHostLabel || serverId);
-  if (host && host.status !== "online") {
-    if (host.status === "connecting" || host.status === "idle") {
-      throw new Error(`主机 ${label} 正在连接中，暂无法提交操作，已保留当前草稿，请待连接恢复后重试`);
-    }
-    throw new Error(`主机 ${label} 当前离线，暂无法提交操作，已保留当前草稿，请待主机上线后重试`);
+  if ((host && host.status !== "online") || slot?.phase === "cached" || slot?.snapshotFreshness === "cached") {
+    throw new Error("暂时只能保存草稿，恢复同步后请手动发送");
   }
-  if (slot?.phase === "timeout") {
-    throw new Error(`主机 ${label} 连接超时，暂无法提交操作，已保留当前草稿，请待恢复连接后重试`);
-  }
-  if (slot?.phase === "failed") {
-    throw new Error(`主机 ${label} 同步失败，暂无法提交操作，已保留当前草稿，请待恢复连接后重试`);
+  if (slot?.phase === "timeout" || slot?.phase === "failed") {
+    throw new Error(`暂时无法同步 ${label} 的收件箱，已保留草稿`);
   }
 }
 
@@ -1106,6 +1092,7 @@ async function refreshHostSlot(host: PluginHostSummary, force = true): Promise<v
       const current = getHostInboxSlot(host.serverId);
       if (current !== started && current?.phase === "ready") return;
     } catch (error) {
+      if (getHostInboxSlot(host.serverId) !== started) return;
       if (error instanceof Error && error.message === "HOST_SNAPSHOT_TIMEOUT") {
         markHostSyncTimeout(host.serverId);
         return;
@@ -1280,18 +1267,9 @@ export function useCrossHostInbox(): CrossHostInboxState {
     [hosts],
   );
 
-  const connectingHosts = useMemo(
-    () =>
-      hosts
-        .filter((host) => host.status === "connecting" || host.status === "idle")
-        .slice()
-        .sort((a, b) => a.serverId.localeCompare(b.serverId)),
-    [hosts],
-  );
-
   const hostSyncKey = useMemo(() => {
     void storeVersion;
-    const onlinePart = onlineHosts
+    return onlineHosts
       .map((host) => {
         const slot = getHostInboxSlot(host.serverId);
         const unsupported = isHostSubscriptionUnsupported(host.serverId) ? "u" : "s";
@@ -1301,20 +1279,13 @@ export function useCrossHostInbox(): CrossHostInboxState {
         return `on:${host.serverId}:${unsupported}:${active}:${phase}:${freshness}`;
       })
       .join("|");
-    const connectingPart = connectingHosts
-      .map((host) => {
-        const timedOut = isHostConnectingTimedOut(host.serverId) ? "1" : "0";
-        const since = getHostConnectingSinceMs(host.serverId) ?? 0;
-        return `conn:${host.serverId}:${host.status}:${timedOut}:${since}`;
-      })
-      .join("|");
-    return `${onlinePart}#${connectingPart}`;
-  }, [onlineHosts, connectingHosts, storeVersion]);
+  }, [onlineHosts, storeVersion]);
 
   useEffect(() => desktopDockBadge.attach(), []);
   useEffect(() => attachWebInboxCacheLifecycle(webInboxCacheStorageAdapter), []);
 
-  useEffect(() => {
+  // Child notification effects can request the new online installation in this same commit.
+  useLayoutEffect(() => {
     syncKnownHostSummaries(hosts);
   }, [hosts]);
 
@@ -1329,24 +1300,6 @@ export function useCrossHostInbox(): CrossHostInboxState {
     const nowMs = Date.now();
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     const cleanups: Array<() => void> = [];
-
-    for (const host of hosts) {
-      if (host.status !== "connecting" && host.status !== "idle") {
-        clearHostConnecting(host.serverId);
-      }
-    }
-
-    for (const host of connectingHosts) {
-      if (isHostConnectingTimedOut(host.serverId)) continue;
-      const startedAt = noteHostConnecting(host.serverId, nowMs);
-      const elapsed = Math.max(0, nowMs - startedAt);
-      const remaining = Math.max(0, HOST_SYNC_SOFT_TIMEOUT_MS - elapsed);
-      timers.push(
-        setTimeout(() => {
-          markHostConnectingTimeout(host.serverId);
-        }, remaining),
-      );
-    }
 
     const previousInactive = inactiveHosts.current;
     inactiveHosts.current = new Set();
@@ -1391,7 +1344,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
             if (latest?.phase === "ready" && latest.snapshotFreshness !== "cached") return;
             if (isHostSubscriptionUnsupported(host.serverId) || !hasHostRpcBundle(host.serverId)) {
               void runHostFallbackScan(host);
-            } else if (!isHostSubscriptionActive(host.serverId)) {
+            } else {
               void refreshHostSlot(host, false);
             }
           }, fallbackDelay),
@@ -1412,7 +1365,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
       for (const timer of timers) clearTimeout(timer);
       for (const cleanup of cleanups) cleanup();
     };
-  }, [hostSyncKey, hosts, onlineHosts, connectingHosts]);
+  }, [hostSyncKey, onlineHosts]);
 
   useEffect(() => {
     void syncPendingReportReads();
@@ -1423,8 +1376,6 @@ export function useCrossHostInbox(): CrossHostInboxState {
     return deriveCrossHostInboxView({
       hosts,
       slots: getAllHostInboxSlots(),
-      connectingSinceMs: getAllConnectingSinceMs(),
-      connectingTimedOut: getConnectingTimedOutHosts(),
       settledAt: getSettledAtMap(),
       dismissedAgents: getDismissedAgentsMap(),
       pendingReadOps: getPendingReadOpsMap(),
@@ -1435,7 +1386,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
     void localVersion;
     const nowMs = Date.now();
     return derived.items.filter((item) => {
-      const isLiveHost = derived.hostStates.get(item.serverId)?.snapshotFreshness === "live";
+      const isLiveHost = derived.hostStates.get(item.serverId)?.canMutate === true;
       if (
         isLocallySuppressed(dismissedFingerprints, item, isLiveHost, nowMs) ||
         isLocallySuppressed(optimisticHandledFingerprints, item, isLiveHost, nowMs)
@@ -1463,7 +1414,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
     let earliestRemainingMs = Number.POSITIVE_INFINITY;
     let pruned = false;
     for (const item of derived.items) {
-      const isLiveHost = derived.hostStates.get(item.serverId)?.snapshotFreshness === "live";
+      const isLiveHost = derived.hostStates.get(item.serverId)?.canMutate === true;
       if (!isLiveHost) continue;
       for (const map of [dismissedFingerprints, optimisticHandledFingerprints]) {
         const ts = map.get(item.fingerprint);
@@ -1523,8 +1474,6 @@ export function useCrossHostInbox(): CrossHostInboxState {
   const refetch = useCallback(() => {
     timelineScanCache.clear();
     clearScheduleMetaCache();
-    resetConnectingHostTimeouts();
-    triggerUnconnectedHostConnects();
     for (const host of onlineHosts) {
       void refreshHostSlot(host, true);
     }
@@ -2031,7 +1980,7 @@ export function useInboxHistory(enabled: boolean): InboxHistoryState {
     queries: onlineHosts.map((host) => ({
       queryKey: ["paseo-ask-inbox", "history", host.serverId],
       enabled,
-      staleTime: 15_000,
+      staleTime: 0,
       retry: false,
       queryFn: () => fetchHostHistoryEntries(host).catch(() => [] as InboxHistoryEntry[]),
     })),
@@ -2156,6 +2105,72 @@ export async function markHistoryReportUnread(entry: InboxHistoryEntry): Promise
   refreshHostById(entry.serverId, true);
 }
 
+const ANSWER_RECEIPT_TIMEOUT_MS = 15_000;
+const unknownReceiptMessage = "尚未确认是否送达，已保留原答。请查看会话，避免重复发送。";
+
+// Inline, popover and inbox can display the same question at once, even from different installations.
+const receiptKey = Symbol.for("paseo-ask-inbox.pendingAnswerReceipts");
+const receipts = ((globalThis as typeof globalThis & {
+  [receiptKey]?: Map<string, "sending" | "unknown">;
+})[receiptKey] ??= new Map<string, "sending" | "unknown">());
+
+async function awaitAnswerReceipt<T>(
+  serverId: string,
+  fingerprint: string,
+  send: () => Promise<T>,
+): Promise<T> {
+  const prior = receipts.get(fingerprint);
+  if (prior === "sending") throw new Error("正在发送，请稍候");
+  if (prior === "unknown") {
+    refreshHostById(serverId);
+    throw new Error(unknownReceiptMessage);
+  }
+  receipts.set(fingerprint, "sending");
+  try {
+    const result = await withSoftTimeout(send(), ANSWER_RECEIPT_TIMEOUT_MS);
+    receipts.delete(fingerprint);
+    return result;
+  } catch (error) {
+    if (isConnectionOrTimeoutError(error) || String(error).includes(ASK_INBOX_RECEIPT_UNKNOWN)) {
+      receipts.set(fingerprint, "unknown");
+      refreshHostById(serverId);
+      throw new Error(unknownReceiptMessage);
+    }
+    receipts.delete(fingerprint);
+    throw error;
+  }
+}
+
+async function respondToNativeQuestion(
+  handle: ReturnType<PaseoApi["agents"]["ref"]>,
+  item: NativeQuestionInboxItem,
+  response: ReturnType<typeof buildNativePermissionAllowResponse>,
+): Promise<void> {
+  // respondToPermission only writes to the transport. Wait for the exact request to leave the host.
+  let confirm!: () => void;
+  const resolved = new Promise<void>(resolve => { confirm = resolve; });
+  const observe = (agent: PaseoAgent | undefined) => {
+    if (agent && !agent.archivedAt && agent.status !== "closed" &&
+        !agent.pendingPermissions?.some(request => request.id === item.requestId)) {
+      confirm();
+    }
+  };
+  const unsubscribe = handle.subscribe(update => {
+    if (update.kind === "upsert") observe(update.agent);
+  });
+  try {
+    await handle.respondToPermission({ requestId: item.requestId, response });
+    void handle.refresh().then(value => observe(value?.agent)).catch(() => {});
+    await withSoftTimeout(resolved, HOST_SYNC_SOFT_TIMEOUT_MS);
+  } finally {
+    unsubscribe();
+  }
+}
+
+function refreshAfterAnswer(serverId: string): void {
+  if (!isHostSubscriptionActive(serverId)) refreshHostById(serverId);
+}
+
 export async function sendInboxAnswer(
   item: QuestionInboxItem,
   draft: InboxAnswerDraft,
@@ -2197,10 +2212,9 @@ export async function sendInboxAnswer(
       refreshHostById(item.serverId, true);
       return { status: "stale", message: "该提问已被处理，已从收件箱移除" };
     }
-    await handle.respondToPermission({
-      requestId: item.requestId,
-      response,
-    });
+    await awaitAnswerReceipt(item.serverId, item.fingerprint, () =>
+      respondToNativeQuestion(handle, item, response),
+    );
     deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
     recordSettledInboxItem(item.serverId, item.fingerprint);
     const nativeResponse = buildNativeResponsePreview(item, draft);
@@ -2211,12 +2225,12 @@ export async function sendInboxAnswer(
       responsePreview: nativeResponse,
       answers: buildHistoryAnswersFromDraft(item.questions, draft),
     });
-    await Promise.all([
+    void Promise.all([
       handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
       appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
     ]);
     timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-    refreshHostById(item.serverId, true);
+    refreshAfterAnswer(item.serverId);
     return { status: "sent" };
   }
 
@@ -2244,7 +2258,12 @@ export async function sendInboxAnswer(
     return { status: "stale", message: "该对话已有新回复，未重复发送" };
   }
 
-  await handle.send(answerText);
+  await awaitAnswerReceipt(item.serverId, item.fingerprint, () =>
+    handle.send(answerText, {
+      messageId: `ask-inbox:answer:${item.fingerprint}`,
+      activeTurnBehavior: "queue",
+    }),
+  );
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
   const { metadataRecord, ledgerRecord } = buildHistoryRecords({
@@ -2255,12 +2274,12 @@ export async function sendInboxAnswer(
     replyAtIso: latestReply.repliedAtIso,
     answers: buildHistoryAnswersFromDraft(item.questions, draft),
   });
-  await Promise.all([
+  void Promise.all([
     handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
     appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
   ]);
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-  refreshHostById(item.serverId, true);
+  refreshAfterAnswer(item.serverId);
   return { status: "sent" };
 }
 
@@ -3096,14 +3115,18 @@ export async function submitInlineAskCardAnswer(params: {
     includeOptionLabels: true,
   });
   const structuredAnswers = buildHistoryAnswersFromDraft(cardData.questions, draft);
-  const { status } = await actOnCardOnHost(serverId, {
-    agentId,
-    cardId: cardData.cardId,
-    action: "answer",
-    answerText,
-    ...(Object.keys(structuredAnswers).length > 0 ? { answers: structuredAnswers } : {}),
-  });
   const cardFp = buildStructuredCardFingerprint(serverId, agentId, cardData.cardId);
+  const status = await awaitAnswerReceipt(serverId, cardFp, async () => {
+    const result = await actOnCardOnHost(serverId, {
+      agentId,
+      cardId: cardData.cardId,
+      action: "answer",
+      answerText,
+      ...(Object.keys(structuredAnswers).length > 0 ? { answers: structuredAnswers } : {}),
+    });
+    if (result.status !== "answered" && result.status !== "stale") throw new Error(ASK_INBOX_RECEIPT_UNKNOWN);
+    return result.status;
+  });
   deleteLocalDraft(cardFp, { serverId, skipRemoteSync: true });
   recordSettledInboxItem(serverId, cardFp);
   timelineScanCache.delete(`${serverId}/${agentId}`);
@@ -3112,7 +3135,7 @@ export async function submitInlineAskCardAnswer(params: {
     return { status, answerText: "", message: "这张卡已处理，无需再次发送" };
   }
   markInboxItemAnswered(cardFp);
-  refreshHostById(serverId, true);
+  refreshAfterAnswer(serverId);
   return { status: "sent", answerText };
 }
 

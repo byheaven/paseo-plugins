@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { mock, test } from "bun:test";
 import type { PluginClientContext, PluginHostSummary } from "@getpaseo/plugin/client";
+import { subscribePluginRpc, type PluginSubscriptionObserver } from "@getpaseo/plugin/client/host";
 import type { HistoryLedgerRecord } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import {
   actOnAskCardRpc,
+  draftEventsSub,
   handoffErroredAgentRpc,
   historyAppendRpc,
   inboxEventsSub,
   inboxSnapshotRpc,
   listSchedulesMetaRpc,
+  overviewEventsSub,
   restorePendingCardsRpc,
 } from "../shared/rpc";
 import {
@@ -90,9 +93,12 @@ const {
   fetchHostScheduleMap,
   focusAgentOnHost,
   handoffErroredAgentOnHost,
+  hasHostRpcBundle,
+  recoverOverviewCapturesOnPrimary,
   refreshHostInboxOnServer,
   resetRpcBridgeForTests,
 } = await import("./rpc-bridge");
+const { computeCrossHostOverviewState, resetOverviewStoreForTests } = await import("./overview-store");
 
 function createFakeHostClient(options: {
   serverId?: string;
@@ -173,7 +179,7 @@ function createFakeHostClient(options: {
   return client as unknown as PluginClientContext;
 }
 
-test("Host C hanging connect() never blocks Host A/Host B snapshot refresh, schedules, card actions, focus, or history", async () => {
+test("a stalled self lookup never delays another host’s snapshots, schedules, card actions, focus or history", async () => {
   mockPaseoClients.clear();
   resetCrossHostStoreForTests();
   resetRpcBridgeForTests();
@@ -182,12 +188,9 @@ test("Host C hanging connect() never blocks Host A/Host B snapshot refresh, sche
   const hostARpcCalls: string[] = [];
   const hostBRpcCalls: string[] = [];
 
-  // Mount Host C first with a permanently hanging hosts.list() promise.
   const disconnectHostC = connectInboxHostRpc(
     createFakeHostClient({ serverId: "srv_host_c", hangConnect: true }),
-    { connectTimeoutMs: 60_000 },
   );
-  // Mount Host A and Host B with fast connects (15ms delay so waitForHostRpcBundle exercises the connect wait path).
   const disconnectHostA = connectInboxHostRpc(
     createFakeHostClient({
       serverId: "srv_host_a",
@@ -564,19 +567,21 @@ test("offline and connecting host mutation guards block every mutating action wi
     const answerDraft = {
       "q-1": { letters: ["A"], customText: "", useCustom: false },
     };
-    await assert.rejects(() => sendInboxAnswer(structuredItem, answerDraft), /Host C 当前离线/);
-    await assert.rejects(() => sendInboxAnswer(textItem, answerDraft), /Host C 当前离线/);
-    await assert.rejects(() => sendInboxAnswer(nativeItem, answerDraft), /Host B 正在连接中/);
-    await assert.rejects(() => dismissStructuredQuestion(structuredItem), /Host C 当前离线/);
-    await assert.rejects(() => dismissTextQuestion(textItem), /Host C 当前离线/);
-    await assert.rejects(() => dismissNativeQuestion(nativeItem), /Host B 正在连接中/);
-    await assert.rejects(() => respondPermissionApproval(permItem, "allow"), /Host C 当前离线/);
+    const draftOnly = (error: unknown) =>
+      error instanceof Error && error.message.includes("草稿") && !error.message.includes("连接中");
+    await assert.rejects(() => sendInboxAnswer(structuredItem, answerDraft), draftOnly);
+    await assert.rejects(() => sendInboxAnswer(textItem, answerDraft), draftOnly);
+    await assert.rejects(() => sendInboxAnswer(nativeItem, answerDraft), draftOnly);
+    await assert.rejects(() => dismissStructuredQuestion(structuredItem), draftOnly);
+    await assert.rejects(() => dismissTextQuestion(textItem), draftOnly);
+    await assert.rejects(() => dismissNativeQuestion(nativeItem), draftOnly);
+    await assert.rejects(() => respondPermissionApproval(permItem, "allow"), draftOnly);
     assert.equal((await markReportAsRead(reportItem)).status, "queued");
-    await assert.rejects(() => retryErroredAgent(errorItem), /Host C 当前离线/);
-    await assert.rejects(() => handoffErroredAgentToBotAction(errorItem), /Host C 当前离线/);
-    await assert.rejects(() => acknowledgeErrorItem(errorItem), /Host C 当前离线/);
-    await assert.rejects(() => markHistoryReportUnread(historyEntry), /Host C 当前离线/);
-    await assert.rejects(() => restoreDismissedHistoryQuestion(historyEntry), /Host C 当前离线/);
+    await assert.rejects(() => retryErroredAgent(errorItem), draftOnly);
+    await assert.rejects(() => handoffErroredAgentToBotAction(errorItem), draftOnly);
+    await assert.rejects(() => acknowledgeErrorItem(errorItem), draftOnly);
+    await assert.rejects(() => markHistoryReportUnread(historyEntry), draftOnly);
+    await assert.rejects(() => restoreDismissedHistoryQuestion(historyEntry), draftOnly);
 
     assert.equal(await focusAgentOnHost("srv_host_c", "a1"), false);
     assert.equal(await focusAgentOnHost("srv_host_b", "a3"), false);
@@ -749,55 +754,170 @@ test("mutating an already-settled cached item on an online host returns stale, c
   }
 });
 
-test("per-host connect timeout clears stalled connect attempt so host can recover cleanly on retry", async () => {
-  mockPaseoClients.clear();
+function pendingInstallation(serverId: string) {
+  const identity = Promise.withResolvers<{ self: { serverId: string } }>();
+  const streams = new Map<string, PluginSubscriptionObserver>();
+  const registered: string[] = [];
+  let lookups = 0;
+  const client = createFakeHostClient({ serverId });
+  const disconnect = connectInboxHostRpc({
+    ...client,
+    paseo: { hosts: { list: () => { lookups++; return identity.promise; } } },
+    subscribe: (contract, input, onEvent, options) =>
+      subscribePluginRpc(contract, (method, _input, observer) => {
+        streams.set(method, observer);
+        const release = () => { streams.delete(method); };
+        return Object.assign(release, { ready: Promise.resolve(), release: async () => release() });
+      }, input, onEvent, options),
+  } as PluginClientContext, { onRegistered: (id) => registered.push(id) });
+
+  return {
+    identity,
+    registered,
+    disconnect,
+    lookups: () => lookups,
+    inbox: (id = serverId) => streams.get(inboxEventsSub.name)!.event({
+      serverId: id, hostLabel: id, generatedAtMs: Date.now(), revision: 1, items: [],
+      primaryReturnTarget: null,
+    }),
+    drafts: (id = serverId) => streams.get(draftEventsSub.name)!.event({
+      serverId: id, generatedAtMs: Date.now(), revision: 1, drafts: {}, deletedAt: {},
+    }),
+    overview: (id = serverId) => streams.get(overviewEventsSub.name)!.event({
+      serverId: id, hostLabel: id, fetchedAtMs: Date.now(), enabled: true, writeMode: "primary",
+      revision: "1", projects: [], recentCaptures: [],
+    }),
+  };
+}
+
+test("an online target can register after concurrent reads start without waking a legacy peer", async () => {
   resetCrossHostStoreForTests();
   resetRpcBridgeForTests();
-
-  let attemptCount = 0;
-  const recoveringClient = {
-    paseo: {
-      hosts: {
-        list: () => {
-          attemptCount += 1;
-          if (attemptCount === 1) {
-            return new Promise<never>(() => {});
-          }
-          return Promise.resolve({ self: { serverId: "srv_host_c" } });
-        },
-      },
-    },
-    subscribe: () => ({
-      ready: new Promise<void>(() => {}),
-      release: async () => {},
-    }),
-    rpc: async (contract: unknown) => {
-      if (contract === inboxSnapshotRpc) {
-        return {
-          serverId: "srv_host_c",
-          hostLabel: "Host C",
-          generatedAtMs: Date.now(),
-          revision: 2,
-          items: [],
-          primaryReturnTarget: null,
-        };
-      }
-      if (contract === restorePendingCardsRpc) return { failed: 0 };
-      return {};
-    },
-    composers: () => [],
-  } as unknown as PluginClientContext;
-
-  const disconnect = connectInboxHostRpc(recoveringClient, { connectTimeoutMs: 40 });
+  syncKnownHostSummaries([{ serverId: "target", label: "Target", status: "online" }]);
+  const read = refreshHostInboxOnServer("target", true, 500);
+  const focus = focusAgentOnHost("target", "agent", 500);
+  const host = pendingInstallation("target");
+  const bridge = (globalThis as Record<symbol, { connect: Set<() => Promise<void>> }>)[
+    Symbol.for("paseo-ask-inbox.rpc-bridge.v6")
+  ];
+  let probes = 0;
+  const legacyConnect = async () => { probes++; };
+  bridge.connect.add(legacyConnect);
   try {
-    // Wait for initial hung connect() attempt to expire its own bounded timeout.
-    await new Promise((resolve) => setTimeout(resolve, 65));
-    // Now retry refresh -> second hosts.list() attempt succeeds and resolves snapshot cleanly.
-    const snap = await refreshHostInboxOnServer("srv_host_c", true, 500);
-    assert.equal(snap?.serverId, "srv_host_c");
-    assert.ok(attemptCount >= 2);
+    ensureHostSubscription("other");
+    const secondRead = refreshHostInboxOnServer("target", false, 500);
+    await Promise.resolve();
+    host.drafts();
+    const [first, second, focused] = await Promise.all([read, secondRead, focus]);
+    assert.equal(probes, 0);
+    assert.equal(first?.serverId, "target");
+    assert.equal(second?.serverId, "target");
+    assert.equal(focused, true);
+    assert.equal(host.lookups(), 1);
   } finally {
-    disconnect();
+    bridge.connect.delete(legacyConnect);
+    host.disconnect();
+  }
+});
+
+test("an existing fallback host stays readable without waiting on another installation", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  const other = pendingInstallation("other");
+  try {
+    receiveHostSnapshot({
+      serverId: "legacy", hostLabel: "Legacy", generatedAtMs: Date.now(), revision: 1,
+      items: [], primaryReturnTarget: null,
+    }, "fallback");
+    assert.equal(await refreshHostInboxOnServer("legacy", true, 50), null);
+    assert.equal(getAllHostInboxSlots().get("legacy")?.source, "fallback");
+  } finally {
+    other.disconnect();
+  }
+});
+
+test("late data from an offline installation cannot make cached cards live again", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  const host = pendingInstallation("target");
+  try {
+    host.inbox();
+    const read = refreshHostInboxOnServer("target", true, 500);
+    await Promise.resolve();
+    syncKnownHostSummaries([{ serverId: "target", label: "Target", status: "offline" }]);
+    assert.equal(await read, null);
+    assert.equal(getAllHostInboxSlots().get("target")?.snapshotFreshness, "cached");
+  } finally {
+    host.disconnect();
+  }
+});
+
+test("placeholder events never claim an installation and concrete events bind it only once", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  for (const placeholder of ["local", " ", " local "]) {
+    const host = pendingInstallation("real");
+    try {
+      host.inbox(placeholder);
+      host.drafts(placeholder);
+      host.identity.resolve({ self: { serverId: placeholder } });
+      await Promise.resolve();
+      assert.equal(hasHostRpcBundle(placeholder), false);
+      assert.equal(getAllHostInboxSlots().has(placeholder), false);
+      host.inbox();
+      host.drafts();
+      host.inbox("other");
+      assert.equal(isHostSubscriptionActive("real"), true);
+      assert.equal(hasHostRpcBundle("other"), false);
+      assert.deepEqual(host.registered, ["real"]);
+    } finally {
+      host.disconnect();
+    }
+  }
+});
+
+test("a late self lookup and unrelated overview cannot change an installation’s target or primary", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  resetOverviewStoreForTests();
+  const host = pendingInstallation("real");
+  try {
+    host.overview("other");
+    assert.equal(computeCrossHostOverviewState().primaryHostId, null);
+    host.inbox();
+    host.identity.resolve({ self: { serverId: "other" } });
+    await Promise.resolve();
+    assert.equal(hasHostRpcBundle("other"), false);
+    host.overview();
+    const overview = computeCrossHostOverviewState();
+    assert.equal(overview.primaryHostId, "real");
+    assert.equal(overview.recoveryReady, true);
+    syncKnownHostSummaries([{ serverId: "real", status: "offline", label: "Real" }]);
+    assert.equal(await recoverOverviewCapturesOnPrimary("real"), false);
+    assert.deepEqual(host.registered, ["real"]);
+  } finally {
+    host.disconnect();
+    resetOverviewStoreForTests();
+  }
+});
+
+test("a queued card cannot go through a removed or newly offline installation", async () => {
+  for (const lost of ["removed", "offline"]) {
+    resetCrossHostStoreForTests();
+    resetRpcBridgeForTests();
+    const host = pendingInstallation("target");
+    const action = { agentId: "agent", cardId: "card", action: "answer", answerText: "A" } as const;
+    try {
+      const submit = actOnCardOnHost("target", action, 500);
+      host.inbox();
+      if (lost === "removed") host.disconnect();
+      else syncKnownHostSummaries([{ serverId: "target", label: "Target", status: "offline" }]);
+      await assert.rejects(submit);
+      if (lost === "removed") assert.equal(hasHostRpcBundle("target"), false);
+      else assert.equal(await refreshHostInboxOnServer("target", true, 500), null);
+    } finally {
+      if (lost !== "removed") host.disconnect();
+    }
   }
 });
 

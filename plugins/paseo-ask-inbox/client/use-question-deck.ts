@@ -54,7 +54,7 @@ export function useQuestionDeck(
   busy: boolean,
   send: (draft: InboxAnswerDraft, letter?: string) => void,
   onEdit?: () => void,
-  options?: { readonly disableQuickAutoSend?: boolean },
+  options?: { readonly draftOnly?: boolean },
 ) {
   const stored = useItemDraft(target.fingerprint, "question");
   const draft = stored?.answers ?? EMPTY_DRAFT;
@@ -73,13 +73,13 @@ export function useQuestionDeck(
   const question = questions[index];
   const isDeck = questions.length > 1;
   const action = questionAction(questions, draft, index);
-  const enabled = !busy && action.enabled;
+  const enabled = !busy && action.enabled && !(options?.draftOnly && action.kind === "send");
   const currentSkipped = !!question && isSkipped(question, draft);
   const answeredCount = questions.filter((q) => hasAnswer(q, draft)).length;
   const skippedCount = questions.filter((q) => isSkipped(q, draft)).length;
   const recommendedRemaining = isDeck ? recommendedRemainingCount(questions, draft) : 0;
   const supportsQuickAutoSend =
-    !options?.disableQuickAutoSend &&
+    !options?.draftOnly &&
     questions.length === 1 &&
     !question?.multiSelect &&
     (question?.options.length ?? 0) > 0;

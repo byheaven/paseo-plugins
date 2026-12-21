@@ -145,12 +145,21 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const getScheduleName = (scheduleId: string) => inboxIndexer.getScheduleName(scheduleId);
+  const clearCard = (agentId: string, cardId: string, paseo: PluginHandlerContext["paseo"]) => {
+    notices.cancelCard(agentId, cardId);
+    void draftStore.deleteStructuredCard(agentId, cardId, paseo).catch(() => {});
+  };
   const makeCardCallbacks = (
     paseo: Parameters<typeof restorePendingCards>[0],
   ): CardStateCallbacks => ({
-    onCardSettled: (agentId, cardId) => {
-      notices.cancelCard(agentId, cardId);
-      void draftStore.deleteStructuredCard(agentId, cardId, paseo);
+    onCardAccepted: (agentId, cardId) => {
+      clearCard(agentId, cardId, paseo);
+      inboxIndexer.acceptCard(agentId, cardId);
+    },
+    onCardSettled: (agentId, cardId, status) => {
+      if (status !== "answered") clearCard(agentId, cardId, paseo);
+      inboxIndexer.invalidateAgent(agentId);
+      inboxIndexer.scheduleRefresh(paseo, 30);
     },
     onErrorCleared: (agentId) => {
       inboxIndexer.clearTrackedError(agentId);
@@ -255,11 +264,8 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(actOnAskCardRpc, async (input, { paseo }) => {
     const result = await actOnAskCard(input, paseo, makeCardCallbacks(paseo));
-    if (
-      (input.action === "answer" || input.action === "dismiss") &&
-      (result.status === "answered" || result.status === "dismissed" || result.status === "stale")
-    ) {
-      await draftStore.deleteStructuredCard(input.agentId, input.cardId, paseo);
+    if (input.action !== "reopen" && result.status === "stale") {
+      void draftStore.deleteStructuredCard(input.agentId, input.cardId, paseo).catch(() => {});
     }
     inboxIndexer.invalidateAgent(input.agentId);
     inboxIndexer.scheduleRefresh(paseo, 30);

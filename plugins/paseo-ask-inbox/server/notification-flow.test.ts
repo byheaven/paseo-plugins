@@ -5,7 +5,8 @@ import { join } from "node:path";
 import test, { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import contribute from "../index.server.ts";
-import { inboxSnapshotRpc, inboxEventsSub } from "../shared/rpc.ts";
+import { actOnAskCardRpc, inboxSnapshotRpc, inboxEventsSub, historyListRpc } from "../shared/rpc.ts";
+import { HISTORY_METADATA_KEY } from "../shared/types.ts";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot.ts";
 import { fingerprintString } from "../shared/question-parser.ts";
 
@@ -155,6 +156,53 @@ for (const kind of ["structured-question", "native-question"]) {
     assert.equal((await h.snapshot(true)).items[0]?.fingerprint, item.fingerprint);
   }));
 }
+
+test("a queued answer leaves the inbox on acceptance even while post-send metadata is blocked", () => run(async h => {
+  const cardId = await h.post();
+  await h.end(finalReply);
+  h.responses.push("offline");
+  const item = (await h.snapshot(true)).items.find(item => item.kind === "structured-question")!;
+  assert.ok(item);
+  await tick(20);
+  assert.equal(h.sent.length, 1);
+  h.agent.status = "running";
+  h.agent.activeTurn = { turnId: "side-turn" };
+  const handle = h.paseo.agents.ref();
+  const write = handle.setMetadata;
+  const queued: { id: string; text: string }[] = [];
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  Object.assign(handle, {
+    queue: { list: async () => ({ items: queued }) },
+    async send(text: string, { messageId }: { messageId: string }) {
+      queued.push({ id: messageId, text });
+    },
+    async setMetadata(patch: object) {
+      if (HISTORY_METADATA_KEY in patch) await barrier;
+      await write(patch);
+    },
+  });
+  const answer = { action: "answer", agentId: h.agent.id, cardId, answerText: "A. Yes" };
+  const sent = h.emit(actOnAskCardRpc.name, answer);
+  try {
+    const receipt = await Promise.race([sent, delay(100, null)]);
+    assert.deepEqual(queued.map(q => q.id), [`ask-inbox:answer:${cardId}`]);
+    assert.equal(receipt?.status, "answered");
+    for (const refresh of [false, true]) {
+      assert.ok(!(await h.snapshot(refresh)).items.some(i => i.fingerprint === item.fingerprint));
+    }
+    await tick(6_000);
+    assert.equal(h.sent.length, 1);
+  } finally {
+    release();
+    await sent;
+  }
+  const duplicate = await h.emit(actOnAskCardRpc.name, answer);
+  assert.equal(duplicate.status, "stale");
+  assert.equal(queued.length, 1);
+  const history = await h.emit(historyListRpc.name, {});
+  assert.deepEqual(history.entries.map((e: {cardId: string}) => e.cardId), [cardId]);
+}));
 
 for (const kind of ["permission", "native-question", "text-question", "report", "error"]) {
   test(`${kind} never races its index or waits for a blocked turn`, () => run(async h => {

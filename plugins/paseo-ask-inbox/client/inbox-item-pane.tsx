@@ -41,7 +41,6 @@ import {
   chatUnavailableNotice,
   InboxPaneHeader,
   isHostLiveForChat,
-  useCanEmbedLiveChat,
 } from "./inbox-pane-header";
 import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
 import { useLiveItemSettlement } from "./live-item-settlement";
@@ -75,7 +74,7 @@ export interface InboxItemPaneProps {
   readonly onLiveResolved: (item: InboxItem, localAction: boolean) => void;
   readonly onClosed: (item: InboxItem) => void;
   readonly onSuperseded: (successor: InboxItem) => void;
-  readonly onBusyChange: (busy: boolean) => void;
+  readonly onBusyChange: (busy: boolean, fingerprint?: string) => void;
   readonly onSkip: (item: InboxItem) => void;
   readonly onSelectCard?: (cardId: string) => void;
 }
@@ -373,7 +372,7 @@ function NativeQuestionDraftRecoveryStrip({
           })}
         >
           <Text style={{ color: colors.accentForeground, fontSize: type.caption, fontWeight: "600" }}>
-            {busy ? "提交中…" : "直接提交草稿"}
+            {busy ? "发送中…" : "直接提交草稿"}
           </Text>
         </Pressable>
         <Pressable
@@ -910,8 +909,8 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   const errorDraft = useItemDraft(item.fingerprint, "error");
   const nativeDraft = useItemDraft(item.fingerprint, "question");
   const pinnedRequest = props.notification === "request";
-  const canChat = useCanEmbedLiveChat(item, hostState) && !pinnedRequest;
   const canWatch = isHostLiveForChat(item.serverId, hostState);
+  const canChat = canWatch && isAgentChatSupported() && !pinnedRequest;
   const isOfflineHost = !canWatch;
 
   useEffect(() => {
@@ -922,7 +921,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   }, [item.fingerprint]);
 
   useEffect(() => {
-    if (canChat && isAgentChatSupported()) {
+    if (canChat) {
       setMountedChatFp(item.fingerprint);
     }
   }, [canChat, item.fingerprint]);
@@ -1001,7 +1000,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
           setBusyDoneSeq((seq) => seq + 1);
         }
       }
-      onBusyChange(busy);
+      onBusyChange(busy, fingerprint);
     },
     [onBusyChange],
   );
@@ -1489,7 +1488,11 @@ export function InboxItemPane(props: InboxItemPaneProps) {
             composerMode="all"
             placeholder={composerPlaceholderFor(item)}
             preferredCardId={item.kind === "structured-question" ? item.cardId : null}
-            noticeCard={props.notification ? !departed && item.kind === "structured-question" ? item.cardData : null : undefined}
+            noticeCard={
+              item.kind === "structured-question"
+                ? departed ? null : item.cardData
+                : props.notification ? null : undefined
+            }
             onSelectCard={onSelectCard}
             onCardSettled={
               item.kind === "structured-question" ? handleEmbeddedCardSettled : undefined

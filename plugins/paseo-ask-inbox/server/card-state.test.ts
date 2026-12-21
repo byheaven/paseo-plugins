@@ -25,6 +25,7 @@ import {
   reconcileTurn,
   recordResolvedPermissionHistory,
   registerAskCard,
+  resolveLegacyCard,
   restorePendingCards,
   settleReportOnServer,
   shouldClearStoredErrorOnTurn,
@@ -133,6 +134,147 @@ function createHarness(records: StubAgent[]) {
   };
   return { agents, appendedCards, sentMessages, paseo };
 }
+
+function deliveryHarness(agentId: string) {
+  const card = {
+    cardId: "card", createdAt: new Date().toISOString(), status: "pending",
+    questions: [{ id: "q", number: 1, title: "Continue?", multiSelect: false, allowCustom: true, options: [] }],
+  };
+  const agent: StubAgent = {
+    id: agentId, status: "idle", archivedAt: null,
+    metadata: { [PENDING_CARDS_METADATA_KEY]: [card] }, entries: [],
+  };
+  const harness = createHarness([agent]);
+  const handle = harness.paseo.agents.ref(agent.id);
+  harness.paseo.agents.ref = () => handle;
+  const input = { action: "answer" as const, agentId, cardId: card.cardId, answerText: "Continue" };
+  return { ...harness, input, handle, agent };
+}
+
+test("an ambiguous send survives restart, concurrent actions and unreadable receipts without replay", async () => {
+  const h = deliveryHarness("lost-receipt");
+  let deliveries = 0;
+  h.handle.send = async () => {
+    deliveries++;
+    throw new Error("disconnected after dispatch");
+  };
+  const result = await Promise.allSettled([
+    actOnAskCard(h.input, h.paseo as never),
+    actOnAskCard(h.input, h.paseo as never),
+  ]);
+  assert.equal(deliveries, 1);
+  for (const outcome of result) {
+    assert.equal(outcome.status, "rejected");
+    assert.match(outcome.reason.message, /ASK_INBOX_RECEIPT_UNKNOWN/);
+  }
+  const restored = deliveryHarness(h.agent.id);
+  restored.agent.metadata = structuredClone(h.agent.metadata);
+  const paseo = restored.paseo as never;
+  const { list } = restored.handle.queue;
+  restored.handle.queue.list = async () => { throw new Error("offline"); };
+  await restorePendingCards(paseo);
+  assert.equal(restored.sentMessages.length, 0);
+  restored.handle.queue.list = list;
+  await restorePendingCards(paseo);
+  await assert.rejects(actOnAskCard(h.input, paseo), /ASK_INBOX_RECEIPT_UNKNOWN/);
+  await assert.rejects(actOnAskCard({ ...h.input, action: "dismiss" }, paseo));
+  assert.equal((await resolveLegacyCard({ ...h.input, status: "dismissed" }, paseo)).ok, false);
+  assert.equal(restored.sentMessages.length, 0);
+  const history: HistoryLedgerRecord[] = [];
+  restored.agent.queueItems = [{ id: "ask-inbox:answer:card", text: "Continue", state: "queued" }];
+  restored.handle.timeline.refetch = async () => { throw new Error("timeline unavailable"); };
+  await restorePendingCards(paseo, { onHistoryRecorded: record => history.push(record) });
+  assert.deepEqual(history.map(r => r.responseText), ["Continue"]);
+  assert.equal(restored.agent.metadata[PENDING_CARDS_METADATA_KEY], undefined);
+  assert.equal(restored.sentMessages.length, 0);
+});
+
+test("an explicit native rejection keeps the answer retryable without an automatic retry", async () => {
+  const h = deliveryHarness("native-refusal");
+  const send = h.handle.send;
+  h.handle.send = async () => { throw new Error("sendAgentMessage rejected"); };
+  await assert.rejects(actOnAskCard(h.input, h.paseo as never), /sendAgentMessage rejected/);
+  h.handle.send = send;
+  await restorePendingCards(h.paseo as never);
+  assert.equal(h.sentMessages.length, 0);
+  assert.equal((await actOnAskCard(h.input, h.paseo as never)).status, "answered");
+  assert.deepEqual(h.sentMessages.map(m => m.text), ["Continue"]);
+});
+
+test("a failed receipt read cannot turn a recorded queue entry into a second delivery", async () => {
+  const h = deliveryHarness("queue-offline");
+  const { list } = h.handle.queue;
+  h.agent.queueItems = [{ id: "ask-inbox:answer:card", text: "Continue", state: "dispatching" }];
+  h.handle.queue.list = async () => { throw new Error("offline"); };
+  await assert.rejects(actOnAskCard(h.input, h.paseo as never));
+  h.handle.queue.list = list;
+  assert.equal((await actOnAskCard(h.input, h.paseo as never)).status, "stale");
+  assert.equal(h.sentMessages.length, 0);
+});
+
+test("a handle resolving to a different agent cannot receive an answer", async () => {
+  const h = deliveryHarness("requested");
+  h.handle.refresh = async () => ({ agent: { ...h.agent, id: "other" } });
+  await assert.rejects(actOnAskCard(h.input, h.paseo as never));
+  assert.deepEqual(h.sentMessages, []);
+});
+
+test("a lost send response is confirmed by the exact queued message, without replay", async () => {
+  const h = deliveryHarness("accepted-before-disconnect");
+  const queue: NonNullable<StubAgent["queueItems"]> = [{ id: "other", text: "Continue", state: "queued" }];
+  h.agent.queueItems = queue;
+  h.handle.send = async (text, options) => {
+    queue.push({ id: options!.messageId!, text, state: "queued" });
+    throw new Error("lost reply");
+  };
+  const history: HistoryLedgerRecord[] = [];
+  const callbacks = { onHistoryRecorded: (record: HistoryLedgerRecord) => history.push(record) };
+  const [first, duplicate] = await Promise.all([
+    actOnAskCard(h.input, h.paseo as never, callbacks),
+    actOnAskCard({ ...h.input, answerText: "Stop" }, h.paseo as never, callbacks),
+  ]);
+  assert.deepEqual([first.status, duplicate.status], ["answered", "stale"]);
+  assert.deepEqual(queue.map(item => item.id), ["other", "ask-inbox:answer:card"]);
+  assert.deepEqual(history.map(record => record.responseText), ["Continue"]);
+});
+
+test("a failed post-acceptance patch recovers exactly once and a slow ledger cannot block a sibling", async () => {
+  const h = deliveryHarness("post-acceptance-failure");
+  const cards = h.agent.metadata[PENDING_CARDS_METADATA_KEY] as object[];
+  cards.push({ ...cards[0], cardId: "sibling" });
+  const write = h.handle.setMetadata;
+  let failed = false;
+  h.handle.setMetadata = async patch => {
+    if (HISTORY_METADATA_KEY in patch && !failed) {
+      failed = true;
+      throw new Error("lost metadata connection");
+    }
+    await write(patch);
+  };
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const history: HistoryLedgerRecord[] = [];
+  const callbacks = {
+    async onHistoryRecorded(record: HistoryLedgerRecord) {
+      await barrier;
+      history.push(record);
+    },
+  };
+  const submit = (cardId: string) => actOnAskCard({ ...h.input, cardId }, h.paseo as never, callbacks);
+  try {
+    assert.equal((await submit("card")).status, "answered");
+    const subsequent = Promise.all([submit("card"), submit("sibling"), submit("sibling")]);
+    const results = await Promise.race([subsequent, new Promise<null>(resolve => setTimeout(resolve, 200, null))]);
+    assert.deepEqual(results?.map(r => r.status), ["stale", "answered", "stale"]);
+    assert.deepEqual(history, []);
+    assert.ok(failed);
+  } finally {
+    release();
+  }
+  await restorePendingCards(h.paseo as never, callbacks);
+  assert.deepEqual(history.map(r => r.cardId), ["card", "sibling"]);
+  assert.deepEqual(h.sentMessages.map(m => m.messageId), ["ask-inbox:answer:card", "ask-inbox:answer:sibling"]);
+});
 
 test("shouldClearStoredErrorOnTurn clears on new turn start and completed turn only", () => {
   assert.equal(
@@ -2791,6 +2933,17 @@ test("actOnAskCard allows retrying a failed legacy B. B. submission with the ded
     /已有另一份回复等待确认/,
   );
   assert.equal(sentMessages.length, 0);
+
+  const handle = paseo.agents.ref(agent.id);
+  const read = handle.timeline.refetch;
+  paseo.agents.ref = () => handle;
+  handle.timeline.refetch = async () => { throw new Error("unavailable"); };
+  await restorePendingCards(paseo as never);
+  await assert.rejects(actOnAskCard({
+    action: "answer", agentId: agent.id, cardId: legacyCard.cardId, answerText: "B. 直接全量",
+  }, paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
+  assert.equal(sentMessages.length, 0);
+  handle.timeline.refetch = read;
 
   // Retrying the same choice with the deduplicated label succeeds and sends the clean text.
   const res = await actOnAskCard(

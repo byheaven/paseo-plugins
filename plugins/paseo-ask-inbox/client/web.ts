@@ -376,9 +376,10 @@ export function showHoverPreview(
   let composing = false;
   let dragging = false;
   const position = () => {
+    // A stream may remove the row before the send receipt. The selection owns closing or moving.
+    if (!anchor.isConnected) return;
     row = anchor.getBoundingClientRect();
     if (
-      !anchor.isConnected ||
       row.right <= 0 ||
       row.left >= viewport.innerWidth ||
       row.bottom <= 0 ||

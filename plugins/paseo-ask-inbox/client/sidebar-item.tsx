@@ -52,7 +52,7 @@ function AskInboxSidebarHeaderContent({
   const inbox = useCrossHostInbox();
   const { items } = inbox;
   const unsentWork = useUnsentWork(items, inbox.pendingAnnotationAgentKeys);
-  const preview = useInboxPreview(!layout.compact && layout.platform === "web", items);
+  const preview = useInboxPreview(!layout.compact && layout.platform === "web", inbox);
   const count = items.length;
   const colors = theme.colors;
   const type = typeScale(theme, layout.compact);
@@ -110,7 +110,7 @@ function AskInboxSidebarHeaderContent({
     <View>
       <NativeDeviceDraftBridge />
       <View
-        onPointerEnter={(event) => preview.enterRow(event, items[0]?.fingerprint)}
+        onPointerEnter={(event) => preview.enterRow(event, preview.items[0]?.fingerprint)}
         onPointerLeave={preview.leave}
       >
         <SidebarRow
@@ -187,10 +187,10 @@ function AskInboxSidebarHeaderContent({
             const isPreviewed = preview.target?.fingerprint === item.fingerprint;
             const itemHasDraft = unsentWork.has(item.fingerprint);
             const itemHostState = inbox.hostStates.get(item.serverId);
-            const itemIsCached = itemHostState?.isCachedDisplay === true;
             return (
               <View
                 key={item.fingerprint}
+                ref={preview.rowRef(item.fingerprint)}
                 onPointerEnter={(event) => preview.enterRow(event, item.fingerprint)}
                 onPointerLeave={preview.leave}
               >
@@ -198,7 +198,7 @@ function AskInboxSidebarHeaderContent({
                   accessibilityRole="button"
                   onPress={() => {
                     preview.close();
-                    if (item.kind === "report" || (itemHostState && itemHostState.status !== "online")) {
+                    if (item.kind === "report" || !itemHostState?.canMutate) {
                       openScreen({
                         screenId: ASK_INBOX_SCREEN_ID,
                         params: {
@@ -259,23 +259,6 @@ function AskInboxSidebarHeaderContent({
                     >
                       {item.agentTitle}
                     </Text>
-                    {itemIsCached ? (
-                      <View
-                        testID={`inbox-sidebar-cache-badge-${item.agentId}`}
-                        style={{
-                          paddingHorizontal: 5,
-                          paddingVertical: 1,
-                          borderRadius: 4,
-                          borderWidth: 1,
-                          borderColor: colors.border,
-                          backgroundColor: colors.surface0,
-                        }}
-                      >
-                        <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
-                          缓存
-                        </Text>
-                      </View>
-                    ) : null}
                     {itemHasDraft ? (
                       <View
                         testID={`inbox-sidebar-draft-badge-${item.agentId}`}
@@ -332,7 +315,7 @@ function AskInboxSidebarHeaderContent({
           ) : null}
         </View>
       ) : null}
-      <QuickInboxPopover inbox={inbox} preview={preview} theme={theme} openScreen={openScreen} />
+      <QuickInboxPopover preview={preview} theme={theme} openScreen={openScreen} />
     </View>
   );
 }

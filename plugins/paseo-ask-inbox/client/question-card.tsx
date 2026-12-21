@@ -116,14 +116,14 @@ function InboxQuestion({
     sending || dismissing,
     submitDraft,
     () => setErrorText(null),
-    { disableQuickAutoSend: offline },
+    { draftOnly: offline },
   );
   const { draft, index: safeActiveIndex, holdBeforeSend, supportsQuickAutoSend, answeredCount, skippedCount } = deck;
   const currentQuestion = item.questions[safeActiveIndex]!;
-  const primaryDisabled = offline && deck.action.kind === "send" ? true : !deck.enabled;
+  const primaryDisabled = !deck.enabled;
   const primaryLabel =
     offline && deck.action.kind === "send"
-      ? "上线后可发送"
+      ? "暂不可发送"
       : !isDeck && hasNext
         ? "发送并下一条"
         : deck.action.label;
@@ -131,7 +131,7 @@ function InboxQuestion({
 
   const previewText = useMemo(() => previewOutgoingAnswer(item, draft), [item, draft]);
   let footerHint = offline
-    ? "主机离线 · 点选和输入已自动存为本地草稿，上线后可提交"
+    ? "选项和文字会自动保存"
     : deck.quickSend
       ? "点选选项即自动发送，或先填补充说明再点选"
       : "点选选项并可补充说明，或直接输入回复";
@@ -158,7 +158,7 @@ function InboxQuestion({
   );
 
   async function submitDraft(targetDraft: InboxAnswerDraft, letter?: string) {
-    if (sendingRef.current || dismissing) return;
+    if (offline || sendingRef.current || dismissing) return;
     sendingRef.current = true;
     onBusyChange(true);
     setSending(true);
@@ -202,7 +202,7 @@ function InboxQuestion({
   }
 
   const handleDismiss = async () => {
-    if (sendingRef.current || dismissing) return;
+    if (offline || sendingRef.current || dismissing) return;
     onBusyChange(true);
     setDismissing(true);
     setErrorText(null);
@@ -291,26 +291,11 @@ function InboxQuestion({
                 可多选
               </Text>
             </View>
-          ) : offline ? (
-            <View
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface0,
-                marginTop: 2,
-              }}
-            >
-              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
-                离线暂存
-              </Text>
-            </View>
           ) : supportsQuickAutoSend ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={holdBeforeSend ? "切换为点选即发" : "切换为选后再补充说明"}
+              disabled={sending || dismissing}
               onPress={() => deck.setHoldBeforeSend((prev) => !prev)}
               style={({ pressed }) => ({
                 paddingHorizontal: 8,
@@ -932,7 +917,7 @@ function InboxQuestion({
                 deck.action.kind === "send" && deck.action.enabled && previewText ? "500" : "400",
             }}
           >
-            {sending ? "正在发送…" : footerHint}
+            {footerHint}
           </Text>
         </View>
 
@@ -991,6 +976,7 @@ function InboxQuestion({
 
           <Pressable
             accessibilityRole="button"
+            accessibilityState={{ busy: sending }}
             accessibilityLabel={sending ? "发送中…" : primaryLabel}
             disabled={primaryDisabled}
             {...deck.primaryButtonProps}
@@ -1003,7 +989,7 @@ function InboxQuestion({
               alignItems: "center",
               flexDirection: "row",
               gap: 6,
-              opacity: primaryDisabled ? 0.4 : pressed ? 0.85 : 1,
+              opacity: primaryDisabled && !sending ? 0.4 : pressed ? 0.85 : 1,
             })}
           >
             <Icon name={deck.action.kind === "send" ? "Send" : "ArrowRight"} size={14} color={colors.accentForeground} />

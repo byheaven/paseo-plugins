@@ -2,6 +2,7 @@ import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
 import { useCallback } from "react";
 import type { AnnotationSessionEvent } from "../shared/chat-annotation-record";
+import type { HostDraftsSnapshot } from "../shared/drafts";
 import type { HistoryLedgerRecord, HostHistorySnapshot } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import type { HostProjectOverviewSnapshot } from "../shared/project-overview";
@@ -142,7 +143,9 @@ interface HostRpcBundle {
 
 interface SharedRpcBridgeState {
   nextRegistration?: number;
+  pendingRegistrations?: Set<number>;
   hosts: Map<string, HostRpcBundle>;
+  // Mounted v6 installations still register their callbacks here.
   connect: Set<() => Promise<void>>;
   scheduleCache: Map<string, { expiresAt: number; map: Map<string, ClientScheduleMeta> }>;
   hostWaiters?: Map<string, Set<(bundle: HostRpcBundle) => void>>;
@@ -150,11 +153,10 @@ interface SharedRpcBridgeState {
 
 const BRIDGE_KEY = Symbol.for("paseo-ask-inbox.rpc-bridge.v6");
 const SCHEDULE_CACHE_TTL_MS = 30_000;
-export const DEFAULT_HOST_CONNECT_TIMEOUT_MS = 4_000;
-const SCHEDULE_CONNECT_WAIT_MS = 1_500;
+const METADATA_REGISTRATION_WAIT_MS = 1_500;
 const SCHEDULE_RPC_TIMEOUT_MS = 3_000;
-const ACTION_CONNECT_WAIT_MS = 3_000;
-const FOCUS_CONNECT_WAIT_MS = 1_500;
+const ACTION_REGISTRATION_WAIT_MS = 3_000;
+const FOCUS_REGISTRATION_WAIT_MS = 1_500;
 const FILE_READ_TIMEOUT_MS = 8_000;
 
 const sharedGlobal = globalThis as typeof globalThis & {
@@ -215,90 +217,63 @@ type BundleWaitResult =
   | { status: "timeout" }
   | { status: "missing" };
 
-/**
- * Waits exclusively for `serverId`'s own RPC bundle up to `timeoutMs` without
- * letting any other host's stalled `connect()` block resolution.
- */
+function isHostId(serverId: string): boolean {
+  return Boolean(serverId) && serverId === serverId.trim() && serverId !== "local";
+}
+
+function canAddressHost(serverId: string): boolean {
+  const host = getKnownHostSummary(serverId);
+  return isHostId(serverId) && (!host || host.status === "online");
+}
+
+function isCurrentBundle(serverId: string, bundle: HostRpcBundle): boolean {
+  return getSharedState().hosts.get(serverId) === bundle && canAddressHost(serverId);
+}
+
+// A contribution can be replaced or go offline between resolving a waiter and sending its RPC.
+function isCurrentTarget(
+  serverId: string,
+  result: BundleWaitResult,
+): result is { status: "ready"; bundle: HostRpcBundle } {
+  return result.status === "ready" && isCurrentBundle(serverId, result.bundle);
+}
+
+// Optional metadata must not stall fallback scans for hosts without the inbox plugin.
+function metadataRegistrationWaitMs(serverId: string): number {
+  return getSharedState().pendingRegistrations?.size && getHostInboxSlot(serverId)?.source !== "fallback"
+    ? METADATA_REGISTRATION_WAIT_MS
+    : 0;
+}
+
 function waitForHostRpcBundle(
   serverId: string,
   timeoutMs: number,
 ): Promise<BundleWaitResult> {
+  if (!canAddressHost(serverId)) return Promise.resolve({ status: "missing" });
   const state = getSharedState();
   const immediate = state.hosts.get(serverId);
-  if (immediate) {
-    return Promise.resolve({ status: "ready", bundle: immediate });
-  }
-  if (timeoutMs <= 0) {
-    return Promise.resolve({ status: "timeout" });
-  }
+  if (immediate) return Promise.resolve({ status: "ready", bundle: immediate });
+  if (timeoutMs <= 0) return Promise.resolve({ status: "timeout" });
 
-  const connects = Array.from(state.connect);
-  if (connects.length === 0) {
-    return Promise.resolve({ status: "missing" });
-  }
-
+  // Paseo may load the target's contribution after the first read. Only its registration wakes us.
+  const waiters = state.hostWaiters!;
   return new Promise<BundleWaitResult>((resolve) => {
-    let settled = false;
-    let remaining = connects.length;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-
-    const waitersMap = state.hostWaiters!;
+    const listeners = waiters.get(serverId) ?? new Set<(bundle: HostRpcBundle) => void>();
     const onRegistered = (bundle: HostRpcBundle) => {
-      finish({ status: "ready", bundle });
+      clearTimeout(timer);
+      resolve({ status: "ready", bundle });
     };
-
-    const finish = (result: BundleWaitResult) => {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      const set = waitersMap.get(serverId);
-      if (set) {
-        set.delete(onRegistered);
-        if (set.size === 0) waitersMap.delete(serverId);
-      }
-      resolve(result);
-    };
-
-    let set = waitersMap.get(serverId);
-    if (!set) {
-      set = new Set<(bundle: HostRpcBundle) => void>();
-      waitersMap.set(serverId, set);
-    }
-    set.add(onRegistered);
-
-    timer = setTimeout(() => {
-      const lateFound = state.hosts.get(serverId);
-      if (lateFound) {
-        finish({ status: "ready", bundle: lateFound });
-      } else {
-        finish({ status: "timeout" });
-      }
+    const timer = setTimeout(() => {
+      listeners.delete(onRegistered);
+      if (!listeners.size && waiters.get(serverId) === listeners) waiters.delete(serverId);
+      resolve({ status: "timeout" });
     }, timeoutMs);
-
-    const onOneConnectSettled = () => {
-      if (settled) return;
-      const found = state.hosts.get(serverId);
-      if (found) {
-        finish({ status: "ready", bundle: found });
-        return;
-      }
-      remaining -= 1;
-      if (remaining <= 0) {
-        finish({ status: "missing" });
-      }
-    };
-
-    for (const connectFn of connects) {
-      Promise.resolve()
-        .then(() => connectFn())
-        .then(onOneConnectSettled, onOneConnectSettled);
-    }
+    listeners.add(onRegistered);
+    waiters.set(serverId, listeners);
   });
 }
 
+// Paseo handles transport reconnects. Only a terminated subscription needs a fresh handle.
 const RESUBSCRIBE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 10_000] as const;
 
 function openResilientSubscription<T>(params: {
@@ -407,18 +382,15 @@ function openResilientSubscription<T>(params: {
 export function connectInboxHostRpc(
   client: PluginClientContext,
   options: {
-    connectTimeoutMs?: number;
+    onRegistered?: (serverId: string) => void;
   } = {},
 ): () => void {
   const state = getSharedState();
-  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_HOST_CONNECT_TIMEOUT_MS;
   let hostId: string | null = null;
   let disposed = false;
-  let receivedInitialPush = false;
   let inboxStreamUnsupported = false;
-  let overviewStreamState: "idle" | "live" | "disconnected" | "unsupported" = "idle";
-  let lastUnregisteredOverviewServerId: string | null = null;
-  let restoredOnce = false;
+  let overviewStreamUnsupported = false;
+  let pendingOverview: HostProjectOverviewSnapshot | null = null;
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
   const annotationWatches = new Set<{ reconnectNow: () => void }>();
@@ -426,7 +398,7 @@ export function connectInboxHostRpc(
   const releaseWebInboxCacheLifecycle = attachWebInboxCacheLifecycle(webInboxCacheStorageAdapter);
 
   let inboxResilient: ReturnType<typeof openResilientSubscription<HostInboxSnapshot>> | null = null;
-  let draftsResilient: ReturnType<typeof openResilientSubscription<unknown>> | null = null;
+  let draftsResilient: ReturnType<typeof openResilientSubscription<HostDraftsSnapshot>> | null = null;
   let overviewResilient: ReturnType<
     typeof openResilientSubscription<HostProjectOverviewSnapshot>
   > | null = null;
@@ -484,6 +456,8 @@ export function connectInboxHostRpc(
     },
   };
 
+  const isDisposed = () => disposed || (hostId !== null && state.hosts.get(hostId) !== bundle);
+
   const annotationTransport: AnnotationTransport = {
     watch: (agentId, onEvent) => {
       const watch = openResilientSubscription<AnnotationSessionEvent>({
@@ -492,7 +466,7 @@ export function connectInboxHostRpc(
         onEvent,
         onDisconnected: () => {},
         onUnsupported: () => {},
-        isDisposed: () => disposed,
+        isDisposed,
       });
       annotationWatches.add(watch);
       return {
@@ -505,14 +479,23 @@ export function connectInboxHostRpc(
     apply: (agentId, ops) => client.rpc(applyAnnotationOpsRpc, { agentId, ...ops }),
   };
 
+  state.pendingRegistrations ??= new Set<number>();
+  state.pendingRegistrations.add(bundle.registration);
   beginOverviewConnection(bundle.registration);
+  const finishRegistration = () => {
+    state.pendingRegistrations?.delete(bundle.registration);
+    endOverviewConnection(bundle.registration);
+  };
 
   const registerHost = (resolvedId: string): boolean => {
-    if (disposed || !resolvedId) return false;
+    if (disposed || !isHostId(resolvedId)) return false;
     const current = state.hosts.get(resolvedId);
     if (hostId) return hostId === resolvedId && current === bundle;
-    if (current && current.registration > bundle.registration) return false;
     hostId = resolvedId;
+    if (current && current.registration > bundle.registration) {
+      finishRegistration();
+      return false;
+    }
     state.hosts.set(resolvedId, bundle);
     state.scheduleCache.delete(resolvedId);
     releaseDraftTransport = registerHostDraftTransport(resolvedId, {
@@ -522,14 +505,22 @@ export function connectInboxHostRpc(
     releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
     if (inboxStreamUnsupported) markHostSubscriptionUnsupported(resolvedId);
     else markHostSubscriptionActive(resolvedId, false);
-    registerOverviewHost(resolvedId, bundle.registration);
-    if (overviewStreamState === "unsupported") {
-      markHostOverviewUnsupported(resolvedId, bundle.registration);
-    } else if (overviewStreamState === "disconnected") {
-      markHostOverviewUnsettled(resolvedId, bundle.registration);
+    if (pendingOverview?.serverId === resolvedId) {
+      receiveHostOverviewSnapshot(pendingOverview, bundle.registration);
+    } else {
+      registerOverviewHost(resolvedId, bundle.registration);
     }
-    endOverviewConnection(bundle.registration);
+    pendingOverview = null;
+    if (overviewStreamUnsupported) markHostOverviewUnsupported(resolvedId, bundle.registration);
+    finishRegistration();
     notifyHostWaiters(resolvedId, bundle);
+    options.onRegistered?.(resolvedId);
+    void client
+      .rpc(restorePendingCardsRpc, {})
+      .then(({ failed }) => {
+        if (failed) console.warn("Ask Inbox recovery incomplete", resolvedId, failed);
+      })
+      .catch((error) => console.warn("Ask Inbox recovery unavailable", resolvedId, error));
     return true;
   };
 
@@ -538,7 +529,6 @@ export function connectInboxHostRpc(
     onEvent: (snapshot) => {
       if (!registerHost(snapshot.serverId)) return;
       if (!receiveHostSnapshot(snapshot, "subscription")) return;
-      receivedInitialPush = true;
       reconcileLocalDraftsWithActiveItems(
         snapshot.serverId,
         new Set(snapshot.items.map((item) => item.fingerprint)),
@@ -546,111 +536,66 @@ export function connectInboxHostRpc(
     },
     onDisconnected: () => {
       bundle.inboxEpoch += 1;
-      if (hostId && state.hosts.get(hostId) === bundle) {
-        markHostSubscriptionActive(hostId, false);
-      }
+      if (hostId) markHostSubscriptionActive(hostId, false);
     },
     onUnsupported: () => {
       inboxStreamUnsupported = true;
-      if (hostId && state.hosts.get(hostId) === bundle) {
-        markHostSubscriptionUnsupported(hostId);
-      }
+      if (hostId) markHostSubscriptionUnsupported(hostId);
     },
-    isDisposed: () => disposed,
+    isDisposed,
   });
 
-  draftsResilient = openResilientSubscription({
+  draftsResilient = openResilientSubscription<HostDraftsSnapshot>({
     start: (onEvent, onClosed) => client.subscribe(draftEventsSub, {}, onEvent, { onClosed }),
     onEvent: (snapshot) => {
-      const typed = snapshot as Parameters<typeof mergeRemoteDraftsSnapshot>[0];
-      if (!registerHost(typed.serverId)) return;
-      mergeRemoteDraftsSnapshot(typed);
+      if (!registerHost(snapshot.serverId)) return;
+      mergeRemoteDraftsSnapshot(snapshot);
     },
     onDisconnected: () => {},
     onUnsupported: () => {
-      if (hostId) {
-        markHostDraftSyncUnsupported(hostId);
-      }
+      if (hostId) markHostDraftSyncUnsupported(hostId);
     },
-    isDisposed: () => disposed,
+    isDisposed,
   });
 
   overviewResilient = openResilientSubscription<HostProjectOverviewSnapshot>({
     start: (onEvent, onClosed) => client.subscribe(overviewEventsSub, {}, onEvent, { onClosed }),
     onEvent: (snapshot) => {
-      // H12: Never let overview snapshots bind hostId or accept placeholder "local" IDs.
-      const resolvedId = snapshot.serverId?.trim();
-      if (!resolvedId || resolvedId === "local") return;
-      if (hostId && hostId !== resolvedId) return;
-      if (!hostId) lastUnregisteredOverviewServerId = resolvedId;
-      overviewStreamState = "live";
-      receiveHostOverviewSnapshot(snapshot, bundle.registration);
+      if (!isHostId(snapshot.serverId)) return;
+      // Overview roles must belong to this installation before they can affect writing.
+      if (!hostId) pendingOverview = snapshot;
+      else if (hostId === snapshot.serverId) receiveHostOverviewSnapshot(snapshot, bundle.registration);
     },
     onDisconnected: () => {
       bundle.overviewEpoch += 1;
-      overviewStreamState = "disconnected";
-      const targetId =
-        hostId && state.hosts.get(hostId) === bundle
-          ? hostId
-          : !hostId
-            ? lastUnregisteredOverviewServerId
-            : null;
-      if (targetId) {
-        // Overview stream drop while host stays connected pauses recovery until role is re-confirmed.
-        markHostOverviewUnsettled(targetId, bundle.registration);
-      }
+      pendingOverview = null;
+      if (hostId) markHostOverviewUnsettled(hostId, bundle.registration);
     },
     onUnsupported: () => {
-      overviewStreamState = "unsupported";
-      if (hostId && state.hosts.get(hostId) === bundle) {
-        markHostOverviewUnsupported(hostId, bundle.registration);
-      }
+      overviewStreamUnsupported = true;
+      pendingOverview = null;
+      if (hostId) markHostOverviewUnsupported(hostId, bundle.registration);
     },
-    isDisposed: () => disposed,
+    isDisposed,
   });
 
-  let connecting: Promise<void> | undefined;
-  function connect(): Promise<void> {
-    if (disposed || hostId || !client.paseo) return Promise.resolve();
-    if (!connecting) {
-      const attempt = client.paseo.hosts
-        .list()
-        .then(({ self }) => {
-          if (!self?.serverId || !registerHost(self.serverId)) return;
-          if (!receivedInitialPush && !inboxStreamUnsupported && !getHostInboxSlot(self.serverId)) {
-            markHostSyncing(self.serverId, "subscription");
-          }
-          if (!restoredOnce) {
-            restoredOnce = true;
-            void client
-              .rpc(restorePendingCardsRpc, {})
-              .then(({ failed }) => {
-                if (failed) console.warn("Ask Inbox recovery incomplete", self.serverId, failed);
-              })
-              .catch((error) => console.warn("Ask Inbox recovery unavailable", self.serverId, error));
-          }
-        })
-        .catch((error) => {
-          console.warn("Ask Inbox host connection unavailable", error);
-        });
-
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const bounded = Promise.race([
-        attempt,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, connectTimeoutMs);
-        }),
-      ]).finally(() => {
-        if (timer !== null) clearTimeout(timer);
-        if (connecting === bounded) connecting = undefined;
-      });
-      connecting = bounded;
+  // The installation exposes self through its directory even when the data streams are slow.
+  async function identifyInstallation() {
+    let directory;
+    try {
+      directory = await client.paseo.hosts.list();
+    } catch {
+      // Inbox and draft events can still register this installation.
+      return;
     }
-    return connecting;
+    const { self } = directory;
+    if (!self || !registerHost(self.serverId)) return;
+    if (!inboxStreamUnsupported && !getHostInboxSlot(self.serverId)) {
+      markHostSyncing(self.serverId, "subscription");
+    }
   }
 
-  state.connect.add(connect);
-  void connect();
+  if (!hostId) void identifyInstallation();
 
   return () => {
     releaseAnnotationTransport?.();
@@ -663,20 +608,17 @@ export function connectInboxHostRpc(
     releaseDraftTransport = null;
     releaseWebDraftLifecycle();
     releaseWebInboxCacheLifecycle();
-    endOverviewConnection(bundle.registration);
-    state.connect.delete(connect);
+    finishRegistration();
     if (hostId && state.hosts.get(hostId) === bundle) {
       state.hosts.delete(hostId);
       markHostSubscriptionActive(hostId, false);
       markHostOverviewOffline(hostId, bundle.registration);
-    } else if (!hostId && lastUnregisteredOverviewServerId && !state.hosts.has(lastUnregisteredOverviewServerId)) {
-      markHostOverviewOffline(lastUnregisteredOverviewServerId, bundle.registration);
     }
   };
 }
 
 export function hasHostRpcBundle(serverId: string): boolean {
-  return getSharedState().hosts.has(serverId);
+  return isHostId(serverId) && getSharedState().hosts.has(serverId);
 }
 
 /** Reads the host's live composer snapshot without relying on a possibly unmounted component ref. */
@@ -688,21 +630,7 @@ export function resolveLiveComposerOnHost(
 }
 
 export function ensureHostSubscription(serverId: string): void {
-  const bundle = getSharedState().hosts.get(serverId);
-  if (bundle) {
-    bundle.reconnectSubscriptions();
-    return;
-  }
-  triggerUnconnectedHostConnects();
-}
-
-export function triggerUnconnectedHostConnects(): void {
-  const state = getSharedState();
-  for (const connectFn of Array.from(state.connect)) {
-    void Promise.resolve()
-      .then(() => connectFn())
-      .catch(() => {});
-  }
+  if (canAddressHost(serverId)) getSharedState().hosts.get(serverId)?.reconnectSubscriptions();
 }
 
 export async function refreshHostInboxOnServer(
@@ -710,12 +638,18 @@ export async function refreshHostInboxOnServer(
   force = true,
   timeoutMs = 5_000,
 ): Promise<HostInboxSnapshot | null> {
+  if (!hasHostRpcBundle(serverId) && getHostInboxSlot(serverId)?.source === "fallback") return null;
   const deadline = Date.now() + timeoutMs;
-  const waited = await waitForHostRpcBundle(serverId, Math.max(0, deadline - Date.now()));
+  // Leave room for a legacy scan when Paseo has no installation for this host.
+  const registrationMs = getSharedState().pendingRegistrations?.size
+    ? timeoutMs
+    : Math.min(timeoutMs, METADATA_REGISTRATION_WAIT_MS);
+  const waited = await waitForHostRpcBundle(serverId, registrationMs);
   if (waited.status === "timeout") {
+    if (registrationMs < timeoutMs) return null;
     throw new Error("HOST_SNAPSHOT_TIMEOUT");
   }
-  if (waited.status === "missing") {
+  if (!isCurrentTarget(serverId, waited)) {
     return null;
   }
 
@@ -727,9 +661,7 @@ export async function refreshHostInboxOnServer(
   const { bundle } = waited;
   const { inboxEpoch } = bundle;
   const start = getHostSnapshotPosition(serverId);
-  const replaced = () =>
-    getSharedState().hosts.get(serverId) !== bundle || bundle.inboxEpoch !== inboxEpoch;
-  if (replaced()) return null;
+  const replaced = () => !isCurrentBundle(serverId, bundle) || bundle.inboxEpoch !== inboxEpoch;
   try {
     const snapshot: HostInboxSnapshot = await withBoundedTimeout(
       waited.bundle.fetchInboxSnapshot(force),
@@ -781,9 +713,9 @@ export async function fetchHostScheduleMap(
 
   const waited = await waitForHostRpcBundle(
     serverId,
-    options.connectWaitMs ?? SCHEDULE_CONNECT_WAIT_MS,
+    options.connectWaitMs ?? metadataRegistrationWaitMs(serverId),
   );
-  if (waited.status !== "ready") {
+  if (!isCurrentTarget(serverId, waited)) {
     return cached?.map ?? new Map<string, ClientScheduleMeta>();
   }
 
@@ -793,6 +725,7 @@ export async function fetchHostScheduleMap(
       options.rpcTimeoutMs ?? SCHEDULE_RPC_TIMEOUT_MS,
       "HOST_SCHEDULES_TIMEOUT",
     );
+    if (!isCurrentTarget(serverId, waited)) return new Map<string, ClientScheduleMeta>();
     const map = new Map<string, ClientScheduleMeta>();
     for (const item of result.schedules) {
       map.set(item.id, item);
@@ -810,10 +743,10 @@ export async function fetchHostScheduleMap(
 export async function actOnCardOnHost(
   serverId: string,
   input: CardActionInput,
-  connectWaitMs = ACTION_CONNECT_WAIT_MS,
+  connectWaitMs = ACTION_REGISTRATION_WAIT_MS,
 ): Promise<CardActionOutput> {
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
-  if (waited.status !== "ready") {
+  if (!isCurrentTarget(serverId, waited)) {
     throw new Error("此主机的收件箱连接尚未就绪，请稍后重试");
   }
   return waited.bundle.actOnCard(input);
@@ -822,10 +755,10 @@ export async function actOnCardOnHost(
 export async function handoffErroredAgentOnHost(
   serverId: string,
   input: HandoffErrorInput,
-  connectWaitMs = ACTION_CONNECT_WAIT_MS,
+  connectWaitMs = ACTION_REGISTRATION_WAIT_MS,
 ): Promise<HandoffErrorOutput> {
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
-  if (waited.status !== "ready") {
+  if (!isCurrentTarget(serverId, waited)) {
     throw new Error("此主机的收件箱连接尚未就绪，请稍后重试");
   }
   return waited.bundle.handoffErroredAgent(input);
@@ -834,14 +767,10 @@ export async function handoffErroredAgentOnHost(
 export async function focusAgentOnHost(
   serverId: string,
   agentId: string,
-  connectWaitMs = FOCUS_CONNECT_WAIT_MS,
+  connectWaitMs = FOCUS_REGISTRATION_WAIT_MS,
 ): Promise<boolean> {
-  const knownHost = getKnownHostSummary(serverId);
-  if (knownHost && knownHost.status !== "online") {
-    return false;
-  }
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
-  if (waited.status !== "ready") return false;
+  if (!isCurrentTarget(serverId, waited)) return false;
   return waited.bundle.focusAgent(agentId);
 }
 
@@ -854,9 +783,9 @@ export async function fetchHostHistoryLedger(
 ): Promise<HostHistorySnapshot | null> {
   const waited = await waitForHostRpcBundle(
     serverId,
-    options.connectWaitMs ?? SCHEDULE_CONNECT_WAIT_MS,
+    options.connectWaitMs ?? metadataRegistrationWaitMs(serverId),
   );
-  if (waited.status !== "ready") return null;
+  if (!isCurrentTarget(serverId, waited)) return null;
   try {
     return await withBoundedTimeout(
       waited.bundle.fetchHistoryLedger(),
@@ -871,10 +800,10 @@ export async function fetchHostHistoryLedger(
 export async function settleReportOnHost(
   serverId: string,
   input: SettleReportInput,
-  connectWaitMs = ACTION_CONNECT_WAIT_MS,
+  connectWaitMs = ACTION_REGISTRATION_WAIT_MS,
 ): Promise<{ supported: true; result: SettleReportOutput } | { supported: false }> {
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
-  if (waited.status !== "ready") {
+  if (!isCurrentTarget(serverId, waited)) {
     throw new Error("HOST_RPC_UNREACHABLE");
   }
   if (typeof waited.bundle.settleReport !== "function") {
@@ -908,10 +837,10 @@ export async function settleReportOnHost(
 export async function appendHistoryOnHostStrict(
   serverId: string,
   record: HistoryLedgerRecord,
-  connectWaitMs = SCHEDULE_CONNECT_WAIT_MS,
+  connectWaitMs = metadataRegistrationWaitMs(serverId),
 ): Promise<{ supported: boolean; ok: boolean }> {
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
-  if (waited.status !== "ready") {
+  if (!isCurrentTarget(serverId, waited)) {
     throw new Error("HOST_HISTORY_UNREACHABLE");
   }
   if (typeof waited.bundle.appendHistoryRecord !== "function") {
@@ -938,10 +867,10 @@ export async function appendHistoryOnHostStrict(
 export async function appendHistoryOnHost(
   serverId: string,
   record: HistoryLedgerRecord,
-  connectWaitMs = SCHEDULE_CONNECT_WAIT_MS,
+  connectWaitMs = metadataRegistrationWaitMs(serverId),
 ): Promise<boolean> {
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
-  if (waited.status !== "ready") return false;
+  if (!isCurrentTarget(serverId, waited)) return false;
   try {
     const result = await withBoundedTimeout(
       waited.bundle.appendHistoryRecord(record),
@@ -965,10 +894,10 @@ export async function removeDismissedHistoryOnHost(
         readonly kind?: "structured-question" | "native-question" | "text-question" | "report";
         readonly replyAtIso?: string;
       },
-  connectWaitMs = SCHEDULE_CONNECT_WAIT_MS,
+  connectWaitMs = metadataRegistrationWaitMs(serverId),
 ): Promise<boolean> {
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
-  if (waited.status !== "ready") return false;
+  if (!isCurrentTarget(serverId, waited)) return false;
   try {
     const result = await withBoundedTimeout(
       waited.bundle.removeDismissedHistory(agentId, target),
@@ -991,12 +920,14 @@ export function resetRpcBridgeForTests(): void {
   state.connect.clear();
   state.scheduleCache.clear();
   state.hostWaiters?.clear();
+  state.pendingRegistrations?.clear();
 }
 
 export async function refreshOverviewOnConnectedHosts(force = true): Promise<void> {
   const entries = Array.from(getSharedState().hosts.entries());
   await Promise.all(
     entries.map(async ([serverId, bundle]) => {
+      if (!canAddressHost(serverId)) return;
       const reg = bundle.registration;
       const epoch = bundle.overviewEpoch;
       try {
@@ -1006,7 +937,7 @@ export async function refreshOverviewOnConnectedHosts(force = true): Promise<voi
           "HOST_OVERVIEW_TIMEOUT",
         );
         // Drop stale refresh responses if host disconnected, re-registered, or overview stream dropped while in flight.
-        if (getSharedState().hosts.get(serverId) !== bundle || bundle.overviewEpoch !== epoch) {
+        if (!isCurrentBundle(serverId, bundle) || bundle.overviewEpoch !== epoch) {
           return;
         }
         if (snap && snap.serverId === serverId && serverId !== "local") {
@@ -1026,7 +957,7 @@ export async function recoverOverviewCapturesOnPrimary(serverId: string): Promis
     return false;
   }
   const bundle = getSharedState().hosts.get(serverId);
-  if (!bundle) return false;
+  if (!bundle || !canAddressHost(serverId)) return false;
   const reg = bundle.registration;
   const epoch = bundle.overviewEpoch;
   try {
@@ -1035,7 +966,7 @@ export async function recoverOverviewCapturesOnPrimary(serverId: string): Promis
       8_000,
       "HOST_OVERVIEW_TIMEOUT",
     );
-    if (getSharedState().hosts.get(serverId) !== bundle || bundle.overviewEpoch !== epoch) {
+    if (!isCurrentBundle(serverId, bundle) || bundle.overviewEpoch !== epoch) {
       return false;
     }
     if (snap && snap.serverId === serverId && serverId !== "local") {
@@ -1051,8 +982,8 @@ export async function mutateOverviewGoalOnHost(
   serverId: string,
   input: OverviewGoalInput,
 ): Promise<OverviewGoalOutput> {
-  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
-  if (waited.status !== "ready") {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
     return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
   }
   return withBoundedTimeout(waited.bundle.mutateOverviewGoal(input), 10_000, "保存目标超时");
@@ -1062,8 +993,8 @@ export async function dispatchOverviewItemOnHost(
   serverId: string,
   input: OverviewDispatchInput,
 ): Promise<OverviewDispatchOutput> {
-  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
-  if (waited.status !== "ready") {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
     return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
   }
   return withBoundedTimeout(waited.bundle.dispatchOverviewItem(input), 15_000, "交办超时");
@@ -1073,8 +1004,8 @@ export async function settleOverviewItemOnHost(
   serverId: string,
   input: OverviewSettleInput,
 ): Promise<OverviewSettleOutput> {
-  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
-  if (waited.status !== "ready") {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
     return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
   }
   return withBoundedTimeout(waited.bundle.settleOverviewItem(input), 10_000, "结案操作超时");
@@ -1084,8 +1015,8 @@ export async function resetOverviewBrakeOnHost(
   serverId: string,
   projectKey: string,
 ): Promise<OverviewResetBrakeOutput> {
-  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
-  if (waited.status !== "ready") {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
     return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
   }
   return withBoundedTimeout(waited.bundle.resetOverviewBrake(projectKey), 10_000, "恢复自主超时");
@@ -1095,8 +1026,8 @@ export async function readOverviewVisionOnHost(
   serverId: string,
   projectKey: string,
 ): Promise<OverviewVisionReadOutput> {
-  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
-  if (waited.status !== "ready") {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
     return {
       ok: false,
       projectKey,
@@ -1116,8 +1047,8 @@ export async function saveOverviewVisionOnHost(
   serverId: string,
   input: OverviewVisionSaveInput,
 ): Promise<OverviewVisionSaveOutput> {
-  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
-  if (waited.status !== "ready") {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
     return { status: "error", error: "主写入主机当前离线，请稍后重试" };
   }
   return withBoundedTimeout(waited.bundle.saveOverviewVision(input), 15_000, "保存 Vision 超时");
@@ -1127,8 +1058,8 @@ export async function addOverviewCaptureOnHost(
   serverId: string,
   input: OverviewCaptureAddInput,
 ): Promise<OverviewCaptureAddOutput> {
-  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
-  if (waited.status !== "ready") {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
     return { ok: false, error: "主写入主机当前离线，请稍后重试" };
   }
   return withBoundedTimeout(waited.bundle.addOverviewCapture(input), 15_000, "记录速记超时");
@@ -1138,8 +1069,8 @@ export async function undoOverviewCaptureOnHost(
   serverId: string,
   captureId: string,
 ): Promise<OverviewCaptureUndoOutput> {
-  const waited = await waitForHostRpcBundle(serverId, ACTION_CONNECT_WAIT_MS);
-  if (waited.status !== "ready") {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
     return { ok: false, error: "主写入主机当前离线，请稍后重试" };
   }
   return withBoundedTimeout(waited.bundle.undoOverviewCapture(captureId), 10_000, "撤销速记超时");

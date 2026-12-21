@@ -3,11 +3,13 @@ import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { View, type PointerEvent } from "react-native";
 import type { InboxItem } from "../shared/types";
+import type { CrossHostInboxState } from "./inbox-data";
 import { isPreviewAnchor, showHoverPreview } from "./web";
 
 interface PreviewTarget {
   fingerprint: string;
   anchor: unknown;
+  submitting?: InboxItem;
 }
 
 interface HoverTransition {
@@ -16,8 +18,16 @@ interface HoverTransition {
   handle: ReturnType<typeof setTimeout> | null;
 }
 
-export function useInboxPreview(enabled: boolean, items: InboxItem[]) {
+export function useInboxPreview(enabled: boolean, inbox: CrossHostInboxState) {
   const [target, setTarget] = useState<PreviewTarget | null>(null);
+  const items = inbox.items.filter((item) => inbox.hostStates.get(item.serverId)?.canMutate);
+  const rows = useRef(new Map<string, View>());
+  const rowRef = (fingerprint: string) => (node: View | null) => {
+    if (node) rows.current.set(fingerprint, node);
+    else rows.current.delete(fingerprint);
+  };
+  const latestItems = useRef(items);
+  latestItems.current = items;
   const timer = useRef<HoverTransition | null>(null);
   const editing = useRef(false);
   const cancelTimer = useCallback(() => {
@@ -54,7 +64,7 @@ export function useInboxPreview(enabled: boolean, items: InboxItem[]) {
   }, [cancelTimer]);
   useEffect(() => cancelTimer, [cancelTimer]);
   useEffect(() => {
-    if (!enabled || (target && !items.some((item) => item.fingerprint === target.fingerprint)))
+    if (!enabled || (target && !target.submitting && !items.some((item) => item.fingerprint === target.fingerprint)))
       close();
   }, [enabled, target, items, close]);
 
@@ -63,6 +73,7 @@ export function useInboxPreview(enabled: boolean, items: InboxItem[]) {
     if (
       !enabled ||
       !fingerprint ||
+      !items.some((item) => item.fingerprint === fingerprint) ||
       event.nativeEvent.pointerType === "touch" ||
       !isPreviewAnchor(anchor)
     )
@@ -76,11 +87,26 @@ export function useInboxPreview(enabled: boolean, items: InboxItem[]) {
   };
   const select = (fingerprint: string) => {
     cancelTimer();
-    setTarget((previous) => (previous ? { ...previous, fingerprint } : null));
+    setTarget((previous) => (previous ? { anchor: previous.anchor, fingerprint } : null));
+  };
+  const submitting = (item: InboxItem) => {
+    setTarget((prev) => prev?.fingerprint === item.fingerprint ? { ...prev, submitting: item } : prev);
+  };
+  const finish = (item: InboxItem, sent: boolean) => {
+    const next = sent ? latestItems.current.find((entry) => entry.fingerprint !== item.fingerprint) : item;
+    const anchor = sent && next ? rows.current.get(next.fingerprint) : undefined;
+    setTarget((prev) => {
+      if (prev?.submitting !== item) return prev;
+      return next ? { anchor: anchor ?? prev.anchor, fingerprint: next.fingerprint } : null;
+    });
   };
 
   return {
     target,
+    items,
+    submitting,
+    finish,
+    rowRef,
     enterRow,
     enterPanel: cancelTimer,
     approachPanel,

@@ -23,7 +23,7 @@ export function useNotificationFocus(notice: InboxNotice | null, inbox: CrossHos
 
   useEffect(() => {
     if (!notice || !complete) return;
-    if (status === "offline" || status === "error") {
+    if (!host || status !== "online") {
       setCheck(undefined);
       return;
     }
@@ -32,15 +32,13 @@ export function useNotificationFocus(notice: InboxNotice | null, inbox: CrossHos
     let active = true;
     setCheck({ ...read, phase: "checking" });
     const timer = setTimeout(() => setCheck({ ...read, phase: "failed" }), HOST_SYNC_SOFT_TIMEOUT_MS);
-    if (host?.status === "online") {
-      void refreshNoticeHost({ serverId, label: host.label, status: host.status })
-        .catch(() => false)
-        .then((verified) => {
-          if (!active) return;
-          clearTimeout(timer);
-          setCheck({ ...read, phase: verified ? "verified" : "failed" });
-        });
-    }
+    void refreshNoticeHost({ serverId, label: host.label, status })
+      .catch(() => false)
+      .then((verified) => {
+        if (!active) return;
+        clearTimeout(timer);
+        setCheck({ ...read, phase: verified ? "verified" : "failed" });
+      });
     return () => {
       active = false;
       clearTimeout(timer);
@@ -59,7 +57,7 @@ export function useNotificationFocus(notice: InboxNotice | null, inbox: CrossHos
   if (!notice) return null;
   let state: NoticeState;
   if (!complete) state = "incomplete";
-  else if (status === "offline" || status === "error") state = "offline";
+  else if (status !== "online") state = "offline";
   else if (!check || status !== check.status || attempt !== check.attempt) state = "checking";
   else {
     const live = host?.status === "online" && host.canMutate && host.snapshotFreshness === "live";
@@ -88,8 +86,8 @@ export function NotificationStatus({
   const type = typeScale(theme, layout.compact);
   const [title, detail] = {
     checking: ["正在打开通知中的事项…"],
-    offline: ["主机离线", "重新连接后会自动打开这条事项。"],
-    failed: ["暂时无法读取这条事项", "连接恢复后会自动更新，也可以手动重试。"],
+    offline: ["这条事项暂时不可用", "恢复后会自动打开。"],
+    failed: ["暂时无法读取这条事项", "稍后会自动更新，也可以手动重试。"],
     missing: ["这条事项已不在待处理列表", "可能已处理，或对话有了新进展。"],
     incomplete: ["无法定位这条通知对应的事项"],
   }[state];

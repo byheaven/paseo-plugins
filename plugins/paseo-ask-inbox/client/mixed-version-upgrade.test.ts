@@ -11,7 +11,6 @@ import {
   getAllHostInboxSlots,
   hydrateDeviceInboxCache,
   markHostSubscriptionActive,
-  noteHostConnecting,
   receiveHostSnapshot,
   resetCrossHostStoreForTests,
   syncKnownHostSummaries,
@@ -343,7 +342,6 @@ test("mixed-version (fast-check): cross-host-store preserves pre-existing non-em
             { serverId: "srv-new", label: "New Host", status: "online" },
           ];
           syncKnownHostSummaries(hosts);
-          noteHostConnecting("srv-new", nowMs - 1_000);
           markHostSubscriptionActive("srv-new", true);
 
           const newSnap = makeValidatedLegacyInboxSnapshot({
@@ -389,4 +387,51 @@ test("mixed-version (fast-check): cross-host-store preserves pre-existing non-em
     ),
     { numRuns: 32, seed: 20261224 },
   );
+});
+
+test("host sleep, reconnect, late updates and cache restores never promote an unconfirmed peer above live work", () => {
+  fc.assert(fc.property(
+    fc.array(fc.constantFrom("sleep", "idle", "connecting", "online", "snapshot", "hydrate"), {
+      minLength: 3, maxLength: 30,
+    }),
+    (events) => {
+      let now = 1_000_000;
+      resetCrossHostStoreForTests({ now: () => now });
+      const primary = { serverId: "desk", label: "Desk", status: "online" } as const;
+      const peer: PluginHostSummary = { serverId: "peer", label: "Laptop", status: "online" };
+      let status: PluginHostSummary["status"] = "online";
+      let fresh = true;
+      const publish = (serverId: string, itemKind: "text-question" | "report") =>
+        receiveHostSnapshot(makeValidatedLegacyInboxSnapshot({
+          serverId, hostLabel: serverId, generatedAtMs: now, revision: now,
+          itemKind, includeOptionalNewerFields: false,
+        }), "subscription");
+      syncKnownHostSummaries([primary, peer]);
+      publish("desk", "report");
+      publish("peer", "text-question");
+      const cache = exportDeviceInboxCache();
+      for (const event of events) {
+        now += 100;
+        if (event === "snapshot") {
+          publish("peer", "text-question");
+          fresh = status === "online";
+        } else if (event === "hydrate") {
+          hydrateDeviceInboxCache(cache);
+        } else {
+          status = event === "sleep" ? "offline" : event;
+          if (status !== "online") fresh = false;
+          syncKnownHostSummaries([primary, { ...peer, status }]);
+        }
+        const view = deriveCrossHostInboxView({
+          hosts: [primary, { ...peer, status }], slots: getAllHostInboxSlots(), nowMs: now,
+        });
+        assert.equal(view.isLoading, false);
+        assert.deepEqual(view.hostIssues, []);
+        assert.equal(view.hostStates.get("peer")?.canMutate, fresh);
+        assert.equal(view.items.length, 2);
+        if (!fresh) assert.equal(view.items[0]?.serverId, "desk");
+        if (status !== "online") assert.equal(view.isFetching, false);
+      }
+    },
+  ), { numRuns: 90, seed: 20261220 });
 });

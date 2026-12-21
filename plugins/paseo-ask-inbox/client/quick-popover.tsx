@@ -25,7 +25,6 @@ import {
   respondPermissionApproval,
   retryErroredAgent,
   sendInboxAnswer,
-  type CrossHostInboxState,
 } from "./inbox-data";
 import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
@@ -35,15 +34,14 @@ import { typeScale } from "./theme";
 
 interface QuickPreviewProps extends Pick<PluginSidebarItemProps, "theme" | "openScreen"> {
   preview: InboxPreview;
-  inbox: CrossHostInboxState;
 }
 
 export function QuickInboxPopover(props: QuickPreviewProps) {
   const activeFingerprint = props.preview.target?.fingerprint;
   const activeIndex = activeFingerprint
-    ? props.inbox.items.findIndex((item) => item.fingerprint === activeFingerprint)
+    ? props.preview.items.findIndex((item) => item.fingerprint === activeFingerprint)
     : -1;
-  const activeItem = activeIndex >= 0 ? props.inbox.items[activeIndex] : undefined;
+  const activeItem = props.preview.target?.submitting ?? props.preview.items[activeIndex];
 
   return (
     <HoverPreviewSurface preview={props.preview} theme={props.theme}>
@@ -79,7 +77,6 @@ function QuickPreviewItem({
   itemIndex,
   theme,
   openScreen,
-  inbox,
   preview,
 }: QuickPreviewProps & { currentItem: InboxItem; itemIndex: number }) {
   const colors = theme.colors;
@@ -87,14 +84,18 @@ function QuickPreviewItem({
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
-  const itemHostState = inbox.hostStates.get(currentItem.serverId);
-  const itemIsCached = itemHostState?.isCachedDisplay === true;
+  const sending = Boolean(preview.target?.submitting);
 
-  const openFullInbox = (agentId?: string) => {
+  const openFullInbox = () => {
     preview.close();
     openScreen({
       screenId: ASK_INBOX_SCREEN_ID,
-      ...(agentId ? { params: { agentId, focusAt: String(Date.now()) } } : {}),
+      params: {
+        serverId: currentItem.serverId,
+        agentId: currentItem.agentId,
+        fingerprint: currentItem.fingerprint,
+        focusAt: String(Date.now()),
+      },
     });
   };
 
@@ -106,6 +107,7 @@ function QuickPreviewItem({
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
+    preview.submitting(item);
     try {
       const result = await sendInboxAnswer(item, targetDraft);
       markInboxItemAnswered(item.fingerprint);
@@ -117,8 +119,9 @@ function QuickPreviewItem({
             : `已发送给 ${item.agentTitle}`,
         { variant: result.status === "stale" ? "info" : "success" },
       );
-      inbox.refetch();
+      preview.finish(item, true);
     } catch (error) {
+      preview.finish(item, false);
       clearOptimisticAnswered(item.fingerprint);
       toast.error(error instanceof Error ? error.message : "发送失败");
     } finally {
@@ -135,20 +138,17 @@ function QuickPreviewItem({
       if (item.kind === "native-question") {
         if ((await dismissNativeQuestion(item)) === "stale") {
           toast.show("此题已处理", { variant: "info" });
-          inbox.refetch();
           return;
         }
       } else if (item.kind === "structured-question") {
         if ((await dismissStructuredQuestion(item)) === "stale") {
           toast.show("此题已处理", { variant: "info" });
-          inbox.refetch();
           return;
         }
       } else {
         await dismissTextQuestion(item);
       }
       toast.show(`已忽略：${item.agentTitle}`, { variant: "default" });
-      inbox.refetch();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "忽略失败");
     } finally {
@@ -170,7 +170,6 @@ function QuickPreviewItem({
           : `已阅：${item.agentTitle}`,
         { variant: result.status === "stale" || result.status === "queued" ? "info" : "default" },
       );
-      inbox.refetch();
     } catch (error) {
       clearOptimisticAnswered(item.fingerprint);
       toast.error(error instanceof Error ? error.message : "标记已读失败");
@@ -198,7 +197,6 @@ function QuickPreviewItem({
             : `已拒绝 ${item.agentTitle}`,
         { variant: result.status === "stale" ? "info" : "success" },
       );
-      inbox.refetch();
     } catch (error) {
       clearOptimisticAnswered(item.fingerprint);
       toast.error(error instanceof Error ? error.message : "提交审批失败");
@@ -223,7 +221,6 @@ function QuickPreviewItem({
             : `已忽略出错：${item.agentTitle}`,
         { variant: result.status === "stale" ? "info" : retry ? "success" : "default" },
       );
-      inbox.refetch();
     } catch (error) {
       clearOptimisticAnswered(item.fingerprint);
       toast.error(error instanceof Error ? error.message : "操作失败");
@@ -272,7 +269,6 @@ function QuickPreviewItem({
             </Text>
             <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
               · {currentItem.hostLabel}
-              {itemIsCached ? "（缓存）" : ""}
             </Text>
             <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
               ·{" "}
@@ -287,14 +283,14 @@ function QuickPreviewItem({
           </View>
         </View>
 
-        {inbox.items.length > 1 ? (
+        {preview.items.length > 1 && itemIndex >= 0 ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="上一条"
-              disabled={itemIndex === 0}
+              disabled={busy || itemIndex === 0}
               onPress={() => {
-                const prevItem = inbox.items[Math.max(0, itemIndex - 1)];
+                const prevItem = preview.items[Math.max(0, itemIndex - 1)];
                 if (prevItem) preview.select(prevItem.fingerprint);
               }}
               style={{
@@ -311,14 +307,14 @@ function QuickPreviewItem({
               <Icon name="ArrowLeft" size={13} color={colors.foreground} />
             </Pressable>
             <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
-              {itemIndex + 1}/{inbox.items.length}
+              {itemIndex + 1}/{preview.items.length}
             </Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="下一条"
-              disabled={itemIndex >= inbox.items.length - 1}
+              disabled={busy || itemIndex >= preview.items.length - 1}
               onPress={() => {
-                const nextItem = inbox.items[Math.min(inbox.items.length - 1, itemIndex + 1)];
+                const nextItem = preview.items[Math.min(preview.items.length - 1, itemIndex + 1)];
                 if (nextItem) preview.select(nextItem.fingerprint);
               }}
               style={{
@@ -329,7 +325,7 @@ function QuickPreviewItem({
                 borderColor: colors.border,
                 alignItems: "center",
                 justifyContent: "center",
-                opacity: itemIndex >= inbox.items.length - 1 ? 0.35 : 1,
+                opacity: itemIndex >= preview.items.length - 1 ? 0.35 : 1,
               }}
             >
               <Icon name="ArrowRight" size={13} color={colors.foreground} />
@@ -605,7 +601,7 @@ function QuickPreviewItem({
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
-                  onPress={() => openFullInbox(currentItem.agentId)}
+                  onPress={openFullInbox}
                   style={({ pressed }) => ({
                     flex: 1,
                     minHeight: 34,
@@ -836,7 +832,7 @@ function QuickPreviewItem({
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Pressable
                   accessibilityRole="button"
-                  onPress={() => openFullInbox(currentItem.agentId)}
+                  onPress={openFullInbox}
                   style={({ pressed }) => ({
                     flex: 1,
                     minHeight: 34,
@@ -881,10 +877,11 @@ function QuickPreviewItem({
                     </Text>
                   </Pressable>
                 ) : null}
-                {!deck.quickSend || deck.enabled ? (
+                {sending || !deck.quickSend || deck.enabled ? (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={busy ? "发送中…" : deck.action.label}
+                    accessibilityState={{ busy: sending }}
+                    accessibilityLabel={sending ? "发送中…" : deck.action.label}
                     disabled={!deck.enabled}
                     {...deck.primaryButtonProps}
                     style={({ pressed }) => ({
@@ -894,11 +891,11 @@ function QuickPreviewItem({
                       backgroundColor: colors.accent,
                       alignItems: "center",
                       justifyContent: "center",
-                      opacity: !deck.enabled ? 0.4 : pressed ? 0.85 : 1,
+                      opacity: !deck.enabled && !sending ? 0.4 : pressed ? 0.85 : 1,
                     })}
                   >
                     <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
-                      {busy ? "发送中…" : deck.action.label}
+                      {sending ? "发送中…" : deck.action.label}
                     </Text>
                   </Pressable>
                 ) : null}

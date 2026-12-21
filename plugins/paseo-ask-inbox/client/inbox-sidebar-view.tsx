@@ -33,7 +33,6 @@ import {
   type DoneWorkspaceTimeGroupKey,
   type WorkspaceStatusBucketKey,
 } from "../shared/workspace-sidebar-groups";
-import { formatHostIssueLabel, formatSyncingHostNotice } from "./cross-host-store";
 import { useInboxPreview } from "./hover-preview";
 import { useUnsentWork } from "./unsent-work";
 import { useCrossHostInbox } from "./inbox-data";
@@ -287,7 +286,7 @@ export function createInboxSidebarView(
     const { workspacesOpen, expandedBuckets, collapsedDoneTimeGroups } = sidebarPrefs;
     const { items, workspaceActivityByHost } = inbox;
     const unsentWork = useUnsentWork(items, inbox.pendingAnnotationAgentKeys);
-    const preview = useInboxPreview(!compact && layout.platform === "web", items);
+    const preview = useInboxPreview(!compact && layout.platform === "web", inbox);
     const { close: closePreview } = preview;
     const [nowMs, setNowMs] = useState(() => Date.now());
     const dayKey = localCalendarDayKey(nowMs);
@@ -368,7 +367,7 @@ export function createInboxSidebarView(
       (item: InboxItem) => {
         closePreview();
         const hostState = inbox.hostStates.get(item.serverId);
-        if (item.kind === "report" || (hostState && hostState.status !== "online")) {
+        if (item.kind === "report" || !hostState?.canMutate) {
           openInboxScreen({
             screenId: ASK_INBOX_SCREEN_ID,
             params: {
@@ -426,19 +425,9 @@ export function createInboxSidebarView(
 
     const activeWorkspaceKey = active.workspace?.key ?? null;
     const count = items.length;
-    const hasHostIssues = inbox.hostIssues.length > 0;
-    const statusNoticeLabel = [
-      ...inbox.hostIssues.map(formatHostIssueLabel),
-      ...(!inbox.isLoading ? inbox.syncingHosts.map(formatSyncingHostNotice) : []),
-    ].join(" · ");
-    const syncingLabel =
-      inbox.syncingHostLabels.length > 0
-        ? `正在同步 ${inbox.syncingHostLabels.join("、")}…`
-        : "正在同步收件箱…";
-
     const emptyOrLoadingState = inbox.isLoading ? (
       <View style={{ paddingHorizontal: 10, paddingVertical: 14 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>{syncingLabel}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>正在加载待办…</Text>
       </View>
     ) : (
       <View
@@ -450,7 +439,7 @@ export function createInboxSidebarView(
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon name="CheckCircle2" size={15} color={colors.statusSuccess} />
+          <Icon name="Inbox" size={15} color={colors.foregroundMuted} />
           <Text
             style={{
               color: colors.foreground,
@@ -458,18 +447,9 @@ export function createInboxSidebarView(
               fontWeight: "600",
             }}
           >
-            已全部清空
+            {inbox.hostIssues.length > 0 ? "未能读取全部待办" : "暂无待处理事项"}
           </Text>
         </View>
-        <Text
-          style={{
-            color: colors.foregroundMuted,
-            fontSize: type.caption,
-            lineHeight: type.lineHeight(type.caption, 1.45),
-          }}
-        >
-          暂无待回复、审批或未读汇报
-        </Text>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="打开收件箱和历史记录"
@@ -596,68 +576,6 @@ export function createInboxSidebarView(
             </Pressable>
           </View>
 
-          {statusNoticeLabel ? (
-            hasHostIssues ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="重试异常主机同步"
-                testID="inbox-sidebar-host-issue"
-                onPress={() => inbox.refetch()}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  marginHorizontal: 8,
-                  marginBottom: 4,
-                  paddingHorizontal: 8,
-                  paddingVertical: 5,
-                  borderRadius: 7,
-                  backgroundColor: pressed ? colors.surface2 : colors.surface1,
-                })}
-              >
-                <Icon name="AlertTriangle" size={13} color={colors.statusWarning} />
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    flex: 1,
-                    color: colors.foregroundMuted,
-                    fontSize: type.caption,
-                  }}
-                >
-                  {statusNoticeLabel}
-                </Text>
-                <Icon name="RefreshCw" size={12} color={colors.foregroundMuted} />
-              </Pressable>
-            ) : (
-              <View
-                testID="inbox-sidebar-host-syncing"
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  marginHorizontal: 8,
-                  marginBottom: 4,
-                  paddingHorizontal: 8,
-                  paddingVertical: 4,
-                  borderRadius: 7,
-                  backgroundColor: colors.surface1,
-                }}
-              >
-                <Icon name="Clock" size={12} color={colors.foregroundMuted} />
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    flex: 1,
-                    color: colors.foregroundMuted,
-                    fontSize: type.caption,
-                  }}
-                >
-                  {statusNoticeLabel}
-                </Text>
-              </View>
-            )
-          ) : null}
-
           <ScrollView
             testID="inbox-sidebar-items-scroll"
             style={{ flex: 1, minHeight: 0 }}
@@ -674,17 +592,17 @@ export function createInboxSidebarView(
                   active.agent?.hostId === item.serverId && active.agent?.id === item.agentId;
                 const waitAge = formatInboxWaitAge(item.askedAt, nowMs);
                 const itemHasDraft = unsentWork.has(item.fingerprint);
-                const itemIsCached = inbox.hostStates.get(item.serverId)?.isCachedDisplay === true;
 
                 return (
                   <View
                     key={item.fingerprint}
+                    ref={preview.rowRef(item.fingerprint)}
                     onPointerEnter={(event) => preview.enterRow(event, item.fingerprint)}
                     onPointerLeave={preview.leave}
                   >
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`处理 ${item.agentTitle}`}
+                      accessibilityLabel={`查看 ${item.agentTitle}`}
                       testID={`inbox-sidebar-item-${item.agentId}`}
                       onPress={() => handleOpenInboxItem(item)}
                       style={({ pressed }) => ({
@@ -719,29 +637,6 @@ export function createInboxSidebarView(
                         >
                           {item.agentTitle}
                         </Text>
-                        {itemIsCached ? (
-                          <View
-                            testID={`inbox-view-cache-badge-${item.agentId}`}
-                            style={{
-                              paddingHorizontal: 5,
-                              paddingVertical: 1,
-                              borderRadius: 4,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                              backgroundColor: colors.surface0,
-                            }}
-                          >
-                            <Text
-                              style={{
-                                color: colors.foregroundMuted,
-                                fontSize: type.badge,
-                                fontWeight: "600",
-                              }}
-                            >
-                              缓存
-                            </Text>
-                          </View>
-                        ) : null}
                         {itemHasDraft ? (
                           <View
                             testID={`inbox-view-draft-badge-${item.agentId}`}
@@ -1068,7 +963,6 @@ export function createInboxSidebarView(
         </View>
 
         <QuickInboxPopover
-          inbox={inbox}
           preview={preview}
           theme={theme}
           openScreen={openInboxScreen}

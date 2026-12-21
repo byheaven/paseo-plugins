@@ -338,6 +338,7 @@ export class InboxIndexer {
   private readonly scheduleMetaCache = new Map<string, ScheduleMetaEntry>();
   private readonly activityByAgent = new Map<string, CachedActivity>();
   private readonly listeners = new Set<(snapshot: HostInboxSnapshot) => void>();
+  private readonly acceptedCards = new Set<string>();
 
   private cacheLoaded = false;
   private diskDirty = false;
@@ -403,6 +404,20 @@ export class InboxIndexer {
     if (this.scanCache.delete(agentId)) {
       this.markDiskDirty();
     }
+  }
+
+  acceptCard(agentId: string, cardId: string): void {
+    this.acceptedCards.add(JSON.stringify([agentId, cardId]));
+    if (!this.currentSnapshot) return;
+    const items = this.currentSnapshot.items.filter(item => !this.isAcceptedCard(item));
+    if (items.length === this.currentSnapshot.items.length) return;
+    this.currentSignature = "";
+    this.currentSnapshot = { ...this.currentSnapshot, items, revision: ++this.revision };
+    for (const listener of this.listeners) listener(this.currentSnapshot);
+  }
+
+  private isAcceptedCard(item: InboxItem): boolean {
+    return item.kind === "structured-question" && this.acceptedCards.has(JSON.stringify([item.agentId, item.cardId]));
   }
 
   getTrackedReport(agentId: string): ReportInboxItem | null {
@@ -696,6 +711,7 @@ export class InboxIndexer {
     bypassCache: boolean,
   ): Promise<HostInboxSnapshot> {
     await this.ensureDiskCacheLoaded();
+    const absent = new Set(this.acceptedCards);
     const nowMs = this.now();
     const [identity, agentEntries, activeWorkspaces, schedules] = await Promise.all([
       this.resolveHostIdentity(paseo),
@@ -887,6 +903,7 @@ export class InboxIndexer {
       const activityAt = agentActivityMs(agent);
       const pendingCards = parsePendingCardsMetadata(meta);
       for (const pendingCard of pendingCards) {
+        absent.delete(JSON.stringify([agent.id, pendingCard.cardId]));
         if (!isPendingCardVisible(pendingCard, agent.status)) continue;
         const cardCreatedMs = parseIsoMs(pendingCard.createdAt) || activityAt || nowMs;
         const structuredItem: StructuredQuestionInboxItem = {
@@ -1153,10 +1170,13 @@ export class InboxIndexer {
 
     sortInboxItems(items);
 
-    const itemAgentIds = new Set(items.map((item) => item.agentId));
     const allPendingAnnotationAgents = this.getPendingAnnotationAgentIds
       ? await this.getPendingAnnotationAgentIds().catch(() => [] as readonly string[])
       : [];
+    // Acceptance can arrive during any awaited scan, even one started before the send.
+    for (const key of absent) this.acceptedCards.delete(key);
+    const visibleItems = this.acceptedCards.size ? items.filter(item => !this.isAcceptedCard(item)) : items;
+    const itemAgentIds = new Set(visibleItems.map((item) => item.agentId));
     const pendingAnnotationAgentIds = allPendingAnnotationAgents
       .filter((id) => itemAgentIds.has(id))
       .sort();
@@ -1170,7 +1190,7 @@ export class InboxIndexer {
       workspaceActivityAtMs: Object.fromEntries([...activity].sort(([a], [b]) => a.localeCompare(b))),
       ...(awaitingWorkspaceIds.size ? { awaitingWorkspaceIds: [...awaitingWorkspaceIds].sort() } : {}),
       ...(pendingAnnotationAgentIds.length > 0 ? { pendingAnnotationAgentIds } : {}),
-      items,
+      items: visibleItems,
       primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
       primaryReturnCandidates: botChats
         .filter(({ bot }) => bot.isPrimary)
