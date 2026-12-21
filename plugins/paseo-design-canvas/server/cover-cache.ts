@@ -1,16 +1,9 @@
-import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
-import os from "node:os";
+import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
-import { PNG_EXPORT_CSP, prepareHtmlForPngExport } from "./inline";
+import { prepareHtmlForPngExport } from "./inline";
 import { PathError, resolvePaseoHome } from "./paths";
-import { findChromeBinary } from "./png-export";
-
-const execFileAsync = promisify(execFile);
+import { renderPage, resolveRenderer } from "./png-renderer";
 
 const COVER_RENDERER_VERSION = "v2";
 const COVER_WIDTH = 640;
@@ -203,38 +196,6 @@ async function pruneCoverCache(cacheDir: string): Promise<void> {
   }
 }
 
-async function startCoverCspServer(html: string): Promise<{ url: string; close: () => Promise<void> }> {
-  const token = randomBytes(16).toString("hex");
-  const expectedPath = `/${token}`;
-  const body = Buffer.from(html, "utf8");
-  const server = http.createServer((req, res) => {
-    if (req.method !== "GET" || req.url !== expectedPath) {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("Not found");
-      return;
-    }
-    res.writeHead(200, {
-      "Content-Type": "text/html; charset=utf-8",
-      "Content-Length": String(body.length),
-      "Content-Security-Policy": PNG_EXPORT_CSP,
-      "X-Frame-Options": "DENY",
-      "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer",
-      "Cache-Control": "no-store",
-    });
-    res.end(body);
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-  const addr = server.address() as AddressInfo;
-  return {
-    url: `http://127.0.0.1:${addr.port}${expectedPath}`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
-}
-
 async function withCoverRenderSlot<T>(task: () => Promise<T>): Promise<T | null> {
   if (activeCoverRenders >= 1) {
     if (coverWaitQueue.length >= MAX_QUEUE_DEPTH) return null;
@@ -250,9 +211,9 @@ async function withCoverRenderSlot<T>(task: () => Promise<T>): Promise<T | null>
 }
 
 /**
- * Renders or serves a cached `640x400` PNG cover data URL for a design's first artboard.
+ * Renders or serves a cached PNG cover data URL for a design's first artboard.
  * Runs in a bounded, 1-slot low-priority queue separate from user PNG exports, deduplicates
- * concurrent requests by key, and returns `null` cleanly when Chrome is unavailable or busy.
+ * concurrent requests by key, and returns `null` cleanly when the renderer is unavailable or busy.
  */
 export async function getCachedCoverDataUrl(input: {
   storageRoot: string;
@@ -277,58 +238,20 @@ export async function getCachedCoverDataUrl(input: {
       if (cached) return `data:image/png;base64,${cached.toString("base64")}`;
     }
 
-    if (input.chromeBinary === undefined && Date.now() < chromeUnavailableUntil) {
-      return null;
-    }
-    const chrome = input.chromeBinary !== undefined ? input.chromeBinary : await findChromeBinary();
-    if (!chrome) {
-      if (input.chromeBinary === undefined) chromeUnavailableUntil = Date.now() + CHROME_MISSING_TTL_MS;
-      return null;
-    }
-
-    const coverHtml = prepareHtmlForCoverSnapshot(input.inlinedHtml, input.width, input.height);
-    const { viewportWidth, viewportHeight, deviceScaleFactor } = resolveCoverViewport(input.width, input.height);
     const png = await withCoverRenderSlot(async () => {
-      const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paseo-dc-cover-"));
-      const singleShot = await startCoverCspServer(coverHtml);
-      try {
-        const outPath = path.join(tmpDir, "cover.png");
-        const profileDir = path.join(tmpDir, "profile");
-        const args = [
-          "--headless=new",
-          "--disable-gpu",
-          "--disable-dev-shm-usage",
-          "--disable-component-update",
-          "--disable-breakpad",
-          "--password-store=basic",
-          "--use-mock-keychain",
-          "--hide-scrollbars",
-          "--disable-extensions",
-          "--no-first-run",
-          "--disable-background-networking",
-          "--disable-sync",
-          "--metrics-recording-only",
-          "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-          `--user-data-dir=${profileDir}`,
-          `--force-device-scale-factor=${deviceScaleFactor}`,
-          `--window-size=${viewportWidth},${viewportHeight}`,
-          `--screenshot=${outPath}`,
-          singleShot.url,
-        ];
-        await execFileAsync(chrome, args, {
-          timeout: RENDER_TIMEOUT_MS,
-          maxBuffer: 2 * 1024 * 1024,
-        });
-        const bytes = await readFile(outPath);
-        if (bytes.length === 0 || bytes.length > MAX_COVER_BYTES) return null;
-        return bytes;
-      } catch {
+      const coolingDown = input.chromeBinary === undefined && Date.now() < chromeUnavailableUntil;
+      const renderer = await resolveRenderer(coolingDown ? null : input.chromeBinary);
+      if (!renderer) {
+        if (!coolingDown && input.chromeBinary === undefined) chromeUnavailableUntil = Date.now() + CHROME_MISSING_TTL_MS;
         return null;
-      } finally {
-        await singleShot.close().catch(() => {});
-        await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       }
-    });
+      const { viewportWidth, viewportHeight, deviceScaleFactor } = resolveCoverViewport(input.width, input.height);
+      return renderPage(renderer, {
+        html: prepareHtmlForCoverSnapshot(input.inlinedHtml, input.width, input.height),
+        width: viewportWidth, height: viewportHeight, scale: deviceScaleFactor,
+        maxBytes: MAX_COVER_BYTES, timeout: RENDER_TIMEOUT_MS,
+      });
+    }).catch(() => null);
 
     if (!png) return null;
     if (cacheDir) {

@@ -4,7 +4,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { saveDesignAsset, validateImageUpload } from "../server/assets";
 import { prepareHtmlForPngExport } from "../server/inline";
-import { findChromeBinary, renderArtboardToPng, resolveRenderBudget } from "../server/png-export";
+import { resolveRenderer } from "../server/png-renderer";
+import { renderArtboardToPng, resolveRenderBudget } from "../server/png-export";
 import * as store from "../server/store";
 
 /** Builds a minimal valid 1x1 PNG buffer with controllable IHDR width/height. */
@@ -152,10 +153,9 @@ describe("PNG export isolation & budget (P1 + Red-Team #6)", () => {
   });
 
   test(
-    "renders a valid PNG via sandboxed headless Chrome with HTTP CSP when available on host",
+    "renders a valid PNG with HTTP CSP when a renderer is available on the host",
     async () => {
-      const chrome = await findChromeBinary();
-      if (!chrome) return; // Skip cleanly on hosts without Chrome installed
+      if (!(await resolveRenderer())) return;
       const html =
         '<!doctype html><html><head><style>body{margin:0;background:#1e293b;color:#fff;font:24px sans-serif;padding:24px}</style></head><body><h1>PNG OK</h1><script>document.body.style.background="red";</script></body></html>';
       const rendered = await renderArtboardToPng({
@@ -163,7 +163,6 @@ describe("PNG export isolation & budget (P1 + Red-Team #6)", () => {
         width: 390,
         height: 200,
         scale: 2,
-        chromeBinary: chrome,
       });
       // PNG magic header
       expect(rendered.png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");

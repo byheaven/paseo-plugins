@@ -14,7 +14,7 @@ import {
   resolveCoverCacheDir,
   resolveCoverViewport,
 } from "../server/cover-cache";
-import { findChromeBinary } from "../server/png-export";
+import { resolveRenderer } from "../server/png-renderer";
 import * as store from "../server/store";
 import { createDesignAgent, inspectDesignAgent, listWorkspaceAgents, type PaseoApi } from "../server/workspace";
 import { PROTOCOL_MARK } from "../shared/runtime-protocol";
@@ -244,10 +244,10 @@ describe("cover-cache: symlink safety, true-viewport cover rendering, and disk c
   });
 
   test(
-    "renders cover PNG via headless Chrome, caches to disk, and serves cached cover even with chromeBinary=null",
+    "renders cover PNG, caches to disk, and reads cached covers without a native browser",
     async () => {
-      const chrome = await findChromeBinary();
-      if (!chrome) return;
+      const renderer = await resolveRenderer();
+      if (!renderer) return;
       const fakeHome = path.join(tempRoot, "paseo-home");
       await mkdir(fakeHome, { recursive: true });
 
@@ -262,7 +262,6 @@ describe("cover-cache: symlink safety, true-viewport cover rendering, and disk c
         width: 1440,
         height: 900,
         paseoHome: fakeHome,
-        chromeBinary: chrome,
       });
       expect(first).toMatch(/^data:image\/png;base64,/);
 
@@ -290,7 +289,8 @@ describe("cover-cache: symlink safety, true-viewport cover rendering, and disk c
         paseoHome: fakeHome,
         chromeBinary: null,
       });
-      expect(third).toBeNull();
+      if (renderer.kind === "host") expect(third).toMatch(/^data:image\/png;base64,/);
+      else expect(third).toBeNull();
     },
     25_000,
   );
