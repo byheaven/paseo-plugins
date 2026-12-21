@@ -272,3 +272,48 @@ test("daily note capture settings validate template, timezone, section heading, 
   });
   assert.equal(badHeading.projectOverview.enabled, false);
 });
+
+test("captureAdapterCommand validates executable path safety and requires scheduled dispatch mode", () => {
+  const valid = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      captureAdapterCommand: "~/bin/capture-adapter",
+      captureDispatchMode: "scheduled",
+      projects: [],
+    },
+  });
+  assert.equal(valid.projectOverview.enabled, true);
+  assert.equal(valid.projectOverview.captureAdapterCommand, "~/bin/capture-adapter");
+
+  // Rejects immediate dispatch mode with external adapter
+  const immediate = parseAskInboxConfig({
+    projectOverview: {
+      enabled: true,
+      writeMode: "primary",
+      captureAdapterCommand: "/usr/local/bin/capture-adapter",
+      captureDispatchMode: "immediate",
+      projects: [],
+    },
+  });
+  assert.equal(immediate.projectOverview.enabled, false);
+
+  // Rejects relative paths, traversal, or shell/whitespace characters
+  for (const badCmd of [
+    "capture-adapter",
+    "~/bin/../sbin/capture-adapter",
+    "/usr/local/bin/capture adapter --flag",
+    "/usr/local/bin/adapter;rm",
+  ]) {
+    const res = parseAskInboxConfig({
+      projectOverview: {
+        enabled: true,
+        writeMode: "primary",
+        captureAdapterCommand: badCmd,
+        captureDispatchMode: "scheduled",
+        projects: [],
+      },
+    });
+    assert.equal(res.projectOverview.enabled, false, `expected reject for ${badCmd}`);
+  }
+});

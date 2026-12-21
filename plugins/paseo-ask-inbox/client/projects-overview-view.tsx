@@ -1257,6 +1257,16 @@ export function ProjectsOverviewView({
                 </Pressable>
               ) : null}
             </>
+          ) : overview.captureStatusUnavailable ? (
+            <Text
+              testID="overview-quick-capture-unavailable"
+              numberOfLines={1}
+              style={{ color: colors.foregroundMuted, fontSize: type.badge }}
+            >
+              {overview.primaryOfflineReadOnly
+                ? "主写入主机离线 · 暂无法读取最新速记状态"
+                : "速记状态暂不可用"}
+            </Text>
           ) : exceptionCount > 0 ? (
             <Text style={{ color: colors.statusWarning, fontSize: type.badge, fontWeight: "500" }}>
               {overview.projects.length} 个项目 · {exceptionCount} 项需关注
@@ -1371,6 +1381,16 @@ export function ProjectsOverviewView({
                 </Pressable>
               ) : null}
             </View>
+          ) : overview.captureStatusUnavailable ? (
+            <Text
+              testID="overview-quick-capture-unavailable-mobile"
+              numberOfLines={1}
+              style={{ color: colors.foregroundMuted, fontSize: type.badge }}
+            >
+              {overview.primaryOfflineReadOnly
+                ? "主写入主机离线 · 暂无法读取最新速记状态"
+                : "速记状态暂不可用"}
+            </Text>
           ) : null}
           <View
             style={{

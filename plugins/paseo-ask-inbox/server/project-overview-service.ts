@@ -20,6 +20,7 @@ import {
 } from "../shared/project-overview";
 import type { AskInboxConfig, ProjectOverviewProjectConfig } from "../shared/settings";
 import { deliverPromptToOwningBot, isBotHandoffPreSendError } from "./bot-handoff";
+import type { CaptureAdapterRunner } from "./capture-adapter";
 import {
   addQuickCapture,
   readCaptureSummary,
@@ -115,6 +116,7 @@ export class ProjectOverviewService {
   private readonly paseoHome?: string;
   private readonly runGit?: GitRunner;
   private readonly deliverToBot?: typeof deliverPromptToOwningBot;
+  private readonly captureAdapterRunner?: CaptureAdapterRunner;
   private readonly listeners = new Set<SnapshotListener>();
   private lastSnapshot: HostProjectOverviewSnapshot | null = null;
   private snapshotSeq = 0;
@@ -129,6 +131,7 @@ export class ProjectOverviewService {
     readonly runGh?: GhRunner;
     readonly runGit?: GitRunner;
     readonly deliverToBot?: typeof deliverPromptToOwningBot;
+    readonly captureAdapterRunner?: CaptureAdapterRunner;
   }) {
     this.getConfig = options.getConfig;
     this.paseoHome = options.paseoHome;
@@ -137,6 +140,7 @@ export class ProjectOverviewService {
     this.github = new GithubProjectionStore({ runGh: options.runGh });
     this.runGit = options.runGit;
     this.deliverToBot = options.deliverToBot;
+    this.captureAdapterRunner = options.captureAdapterRunner;
   }
 
   subscribe(listener: SnapshotListener): () => void {
@@ -262,7 +266,13 @@ export class ProjectOverviewService {
     const humanRevision = computeHumanGoalsRevision(parsedDoc);
 
     const [captureSummary, dispatchRecords, sessions] = await Promise.all([
-      readCaptureSummary({ config, writer: this.writer, ledger: this.ledger, limit: 15 }),
+      readCaptureSummary({
+        config,
+        writer: this.writer,
+        ledger: this.ledger,
+        captureAdapterRunner: this.captureAdapterRunner,
+        limit: 15,
+      }),
       this.ledger.list().catch((err) => {
         if (!overviewError) {
           overviewError = err instanceof Error ? err.message : String(err);
@@ -430,6 +440,7 @@ export class ProjectOverviewService {
       fetchedAtMs: Date.now(),
       projects,
       recentCaptures,
+      ...(captureSummary.captureStatusUnavailable ? { captureStatusUnavailable: true } : {}),
       pendingCaptureCount: captureSummary.pendingCaptureCount,
       ...(captureSummary.nextPendingCaptureRetryAtMs !== undefined
         ? { nextPendingCaptureRetryAtMs: captureSummary.nextPendingCaptureRetryAtMs }
@@ -993,6 +1004,7 @@ export class ProjectOverviewService {
       ledger: this.ledger,
       writer: this.writer,
       deliverToBot: this.deliverToBot,
+      captureAdapterRunner: this.captureAdapterRunner,
     });
     if (res.ok) {
       void this.getSnapshot(paseo).catch(() => {});
@@ -1007,6 +1019,7 @@ export class ProjectOverviewService {
       captureId,
       ledger: this.ledger,
       writer: this.writer,
+      captureAdapterRunner: this.captureAdapterRunner,
     });
     if (res.ok) {
       void this.getSnapshot(paseo).catch(() => {});

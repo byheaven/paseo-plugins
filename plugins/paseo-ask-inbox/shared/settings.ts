@@ -6,6 +6,7 @@ export const OVERVIEW_PROJECT_KEY_PATTERN = /^[A-Za-z0-9._-]+$/;
 const DAILY_TEMPLATE_PLACEHOLDER = "{YYYY-MM-DD}";
 const MARKDOWN_EXT_PATTERN = /\.(?:md|markdown)$/i;
 const ATX_HEADING_PATTERN = /^#{1,6}[ \t]+\S/;
+const ADAPTER_UNSAFE_CMD_RE = /[\s;|&$`<>\\*?[\]{}()'"!\0]/;
 
 export const captureDispatchModeSchema = z.enum(["immediate", "scheduled"]);
 export type CaptureDispatchMode = z.output<typeof captureDispatchModeSchema>;
@@ -109,6 +110,7 @@ export const projectOverviewConfigSchema = z
     overviewPath: z.string().trim().max(512).default(""),
     capturePath: z.string().trim().max(512).default(""),
     captureDailyTemplate: z.string().trim().max(512).default(""),
+    captureAdapterCommand: z.string().trim().max(512).default(""),
     captureTimeZone: z.string().trim().min(1).max(64).optional(),
     captureSectionHeading: z.string().trim().min(1).max(128).optional(),
     captureDispatchMode: captureDispatchModeSchema.default("immediate"),
@@ -167,6 +169,26 @@ export const projectOverviewConfigSchema = z
         path: ["captureSectionHeading"],
         message: "captureSectionHeading must be a single-line ATX Markdown heading (e.g. '## Quick Capture')",
       });
+    }
+    if (val.captureAdapterCommand) {
+      const cmd = val.captureAdapterCommand;
+      const hasValidRoot = cmd.startsWith("/") || cmd.startsWith("~/") || cmd.startsWith("~\\");
+      const hasTraversal = /(?:^|[\\/])\.\.(?:$|[\\/])/.test(cmd);
+      if (!hasValidRoot || hasTraversal || ADAPTER_UNSAFE_CMD_RE.test(cmd)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["captureAdapterCommand"],
+          message:
+            "captureAdapterCommand must be a single absolute or ~/ executable path without '..', spaces, or shell metacharacters",
+        });
+      }
+      if (val.captureDispatchMode !== "scheduled") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["captureDispatchMode"],
+          message: "captureAdapterCommand requires captureDispatchMode='scheduled'",
+        });
+      }
     }
   });
 

@@ -143,6 +143,7 @@ export const hostProjectOverviewSnapshotSchema = z.object({
   fetchedAtMs: z.number().int().nonnegative(),
   projects: z.array(overviewProjectSchema),
   recentCaptures: z.array(quickCaptureItemSchema),
+  captureStatusUnavailable: z.boolean().optional(),
   pendingCaptureCount: z.number().int().nonnegative().optional(),
   nextPendingCaptureRetryAtMs: z.number().int().nonnegative().optional(),
   overviewError: z.string().optional(),

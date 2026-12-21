@@ -372,7 +372,7 @@ function ReadyAskInboxSettings({
           {showOverviewConfig ? (
             <SettingsRow
               label="projectOverview 配置"
-              hint="字段：writeMode (primary|replica|readonly), overviewPath, captureDailyTemplate (如 ~/notes/daily/{YYYY-MM-DD}.md), captureTimeZone, captureSectionHeading, captureDispatchMode (immediate|scheduled), captureReservedTokens, capturePath, captureBotMatch, projects[]"
+              hint="字段：writeMode (primary|replica|readonly), overviewPath, captureAdapterCommand (可选外部速记适配器可执行路径，需搭配 scheduled), captureDailyTemplate (如 ~/notes/daily/{YYYY-MM-DD}.md), captureTimeZone, captureSectionHeading, captureDispatchMode (immediate|scheduled), captureReservedTokens, capturePath, captureBotMatch, projects[]"
             >
               <View style={{ width: "100%", marginTop: 8 }}>
                 <TextInput

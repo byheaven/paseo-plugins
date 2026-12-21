@@ -21,6 +21,7 @@ export interface CrossHostOverviewState {
   readonly humanRevision: string;
   readonly projects: readonly OverviewProject[];
   readonly recentCaptures: readonly QuickCaptureItem[];
+  readonly captureStatusUnavailable: boolean;
   readonly pendingCaptureCount: number;
   readonly nextPendingCaptureRetryAtMs?: number;
   readonly overviewError?: string;
@@ -40,7 +41,10 @@ interface HostOverviewSlot {
   readonly registration: number;
 }
 
-type LegacyOverviewState = Omit<CrossHostOverviewState, "recoveryReady" | "pendingCaptureCount">;
+type LegacyOverviewState = Omit<
+  CrossHostOverviewState,
+  "recoveryReady" | "pendingCaptureCount" | "captureStatusUnavailable"
+>;
 
 interface OverviewStoreInternals {
   readonly slots: Map<string, HostOverviewSlot>;
@@ -215,7 +219,12 @@ export function resetOverviewStoreForTests(): void {
 
 export function computeCrossHostOverviewState(): CrossHostOverviewState {
   const s = getInternals();
-  const cached = s.cachedState && "recoveryReady" in s.cachedState ? s.cachedState : null;
+  const cached =
+    s.cachedState &&
+    "recoveryReady" in s.cachedState &&
+    "captureStatusUnavailable" in s.cachedState
+      ? s.cachedState
+      : null;
   // Earlier v2 readers can cache a placeholder as disabled before any host reports.
   if (cached?.enabled || cached?.isLoading) return cached;
 
@@ -241,6 +250,7 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
       humanRevision: "",
       projects: [],
       recentCaptures: [],
+      captureStatusUnavailable: false,
       pendingCaptureCount: 0,
       fetchedAtMs: 0,
     };
@@ -267,6 +277,7 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
       humanRevision: "",
       projects: [],
       recentCaptures: [],
+      captureStatusUnavailable: false,
       pendingCaptureCount: 0,
       fetchedAtMs: Math.max(...reportedSlots.map((sl) => sl.snapshot.fetchedAtMs)),
     };
@@ -325,6 +336,7 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     humanRevision: chosen.snapshot.humanRevision ?? chosen.snapshot.revision,
     projects: chosen.snapshot.projects,
     recentCaptures: chosen.snapshot.recentCaptures,
+    captureStatusUnavailable: Boolean(chosen.snapshot.captureStatusUnavailable),
     pendingCaptureCount,
     ...(chosen.snapshot.nextPendingCaptureRetryAtMs !== undefined
       ? { nextPendingCaptureRetryAtMs: chosen.snapshot.nextPendingCaptureRetryAtMs }
