@@ -4,6 +4,12 @@ import type { QuickCaptureItem } from "../shared/project-overview";
 import type { AskInboxConfig } from "../shared/settings";
 import { deliverPromptToOwningBot, isBotHandoffPreSendError } from "./bot-handoff";
 import {
+  runCaptureAdapterAdd,
+  runCaptureAdapterList,
+  runCaptureAdapterUndo,
+  type CaptureAdapterRunner,
+} from "./capture-adapter";
+import {
   isNewerDispatchRecord,
   type DispatchLedger,
   type DispatchRecord,
@@ -34,6 +40,10 @@ const UNDO_BLOCKING_DISPATCH_STATES = new Set<DispatchState>([
 ]);
 
 type CaptureTarget =
+  | {
+      readonly mode: "adapter";
+      readonly command: string;
+    }
   | {
       readonly mode: "daily-journal";
       readonly template: string;
@@ -83,7 +93,8 @@ const ATX_HEADING_PARSE_RE = /^[ ]{0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*$/;
 const ATX_HEADING_LINE_RE = /^[ ]{0,3}#{1,6}(?:[ \t]|$)/;
 const RECEIPT_IN_PROGRESS_MARKER_RE = /:(?:queued|running|waiting)(?::[A-Za-z0-9._-]+)?\s*-->/;
 const RECEIPT_CLOSED_MARKER_RE = /:closed(?::[A-Za-z0-9._-]+)?\s*-->/;
-const RECEIPT_IN_PROGRESS_TEXT_RE = /(?:待处理|处理中|\bqueued\b|\brunning\b|\bwaiting\b)/i;
+const RECEIPT_IN_PROGRESS_TEXT_RE =
+  /^(?:等待|待确认|待登录|待回复|待补充|待完成)|(?:待处理|处理中|进行中|\bqueued\b|\brunning\b|\bwaiting\b|pending-login:|pending-file\b)/i;
 
 // H7: In-process per-capture lock so concurrent recovery scans never double-dispatch.
 const inFlightCaptureIds = new Set<string>();
@@ -95,6 +106,10 @@ function escapeUntrustedTag(text: string): string {
 
 function resolveCaptureTarget(config: AskInboxConfig): CaptureTarget | null {
   const ov = config.projectOverview;
+  const adapterCmd = ov.captureAdapterCommand.trim();
+  if (adapterCmd) {
+    return { mode: "adapter", command: adapterCmd };
+  }
   const template = ov.captureDailyTemplate.trim();
   if (template) {
     const timeZone =
@@ -111,6 +126,19 @@ function resolveCaptureTarget(config: AskInboxConfig): CaptureTarget | null {
   const capturePath = ov.capturePath.trim();
   if (capturePath) {
     return { mode: "queue-file", path: capturePath };
+  }
+  return null;
+}
+
+function checkAdapterStillActive(cfg: AskInboxConfig, expectedCommand: string): string | null {
+  const ov = cfg.projectOverview;
+  if (!ov.enabled) return "项目总览功能未启用";
+  if (ov.writeMode !== "primary") return "当前主机不是主写入主机，已取消速记操作";
+  if (ov.captureDispatchMode !== "scheduled") {
+    return "外部速记适配器仅支持定时统一处理模式（scheduled）";
+  }
+  if (ov.captureAdapterCommand.trim() !== expectedCommand) {
+    return "速记适配器配置已变更，已取消旧操作";
   }
   return null;
 }
@@ -971,25 +999,44 @@ function overlayDailyDispatchState(
 
 export async function readCaptureSummary(params: {
   readonly config: AskInboxConfig;
+  readonly getLatestConfig?: () => AskInboxConfig;
   readonly writer: SerializedMarkdownWriter;
   readonly ledger?: DispatchLedger;
+  readonly captureAdapterRunner?: CaptureAdapterRunner;
   readonly limit?: number;
   readonly nowMs?: number;
 }): Promise<{
   readonly recentCaptures: QuickCaptureItem[];
   readonly pendingCaptureCount: number;
   readonly nextPendingCaptureRetryAtMs?: number;
+  readonly captureStatusUnavailable?: boolean;
 }> {
-  if (!params.config.projectOverview.enabled) {
+  const activeCfg = params.getLatestConfig?.() ?? params.config;
+  if (!activeCfg.projectOverview.enabled) {
     return { recentCaptures: [], pendingCaptureCount: 0 };
   }
-  const target = resolveCaptureTarget(params.config);
+  const target = resolveCaptureTarget(activeCfg);
   if (!target) {
     return { recentCaptures: [], pendingCaptureCount: 0 };
   }
   const limit = params.limit ?? 20;
   const nowMs = params.nowMs ?? Date.now();
-  const isScheduled = params.config.projectOverview.captureDispatchMode === "scheduled";
+  const isScheduled = activeCfg.projectOverview.captureDispatchMode === "scheduled";
+
+  if (target.mode === "adapter") {
+    if (checkAdapterStillActive(params.getLatestConfig?.() ?? activeCfg, target.command) !== null) {
+      return { recentCaptures: [], pendingCaptureCount: 0, captureStatusUnavailable: true };
+    }
+    const res = await runCaptureAdapterList(
+      target.command,
+      { limit, nowMs },
+      params.captureAdapterRunner,
+    );
+    if (!res.ok) {
+      return { recentCaptures: [], pendingCaptureCount: 0, captureStatusUnavailable: true };
+    }
+    return { recentCaptures: res.recentCaptures.slice(0, limit), pendingCaptureCount: 0 };
+  }
 
   if (target.mode === "daily-journal") {
     const paths = recentDailyNotePaths(target, nowMs);
@@ -1453,6 +1500,7 @@ export async function addQuickCapture(params: {
   readonly ledger: DispatchLedger;
   readonly writer: SerializedMarkdownWriter;
   readonly deliverToBot?: typeof deliverPromptToOwningBot;
+  readonly captureAdapterRunner?: CaptureAdapterRunner;
   readonly nowMs?: number;
 }): Promise<{ ok: true; item: QuickCaptureItem; deduplicated: boolean } | { ok: false; error: string }> {
   const latestCfg = () => params.getLatestConfig?.() ?? params.config;
@@ -1486,6 +1534,18 @@ export async function addQuickCapture(params: {
   }
 
   const nowMs = params.nowMs ?? Date.now();
+  if (target.mode === "adapter") {
+    if (initialDispatchMode !== "scheduled") {
+      return { ok: false, error: "外部速记适配器仅支持定时统一处理模式（scheduled）" };
+    }
+    const adapterErr = checkAdapterStillActive(latestCfg(), target.command);
+    if (adapterErr) return { ok: false, error: adapterErr };
+    return await runCaptureAdapterAdd(
+      target.command,
+      { text: trimmed, clientRequestId: reqId, nowMs },
+      params.captureAdapterRunner,
+    );
+  }
   const textHash = sha256Text(trimmed).slice(0, 16);
   const nowIso = new Date(nowMs).toISOString();
   const newId = `cap-${nowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -1763,6 +1823,7 @@ export async function undoQuickCapture(params: {
   readonly captureId: string;
   readonly ledger: DispatchLedger;
   readonly writer: SerializedMarkdownWriter;
+  readonly captureAdapterRunner?: CaptureAdapterRunner;
   readonly nowMs?: number;
 }): Promise<{ ok: true; removed: boolean } | { ok: false; error: string }> {
   const latestCfg = () => params.getLatestConfig?.() ?? params.config;
@@ -1797,6 +1858,16 @@ export async function undoQuickCapture(params: {
         ok: false,
         error: "该条速记已进入投递流程或投递状态不明，无法静默撤销",
       };
+    }
+
+    if (target.mode === "adapter") {
+      const adapterErr = checkAdapterStillActive(latestCfg(), target.command);
+      if (adapterErr) return { ok: false, error: adapterErr };
+      return await runCaptureAdapterUndo(
+        target.command,
+        { captureId: params.captureId, nowMs: params.nowMs ?? Date.now() },
+        params.captureAdapterRunner,
+      );
     }
 
     if (target.mode === "daily-journal") {
@@ -1970,7 +2041,7 @@ export async function recoverPendingCaptures(params: {
     return { attempted: 0, queued: 0, failed: 0 };
   }
   const target = resolveCaptureTarget(cfg);
-  if (!target) {
+  if (!target || target.mode === "adapter") {
     return { attempted: 0, queued: 0, failed: 0 };
   }
   const nowMs = params.nowMs ?? Date.now();

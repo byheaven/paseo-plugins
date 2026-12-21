@@ -171,13 +171,14 @@ export function ProjectsOverviewView({
   }, [overview.projects]);
 
   const latestCapture = useMemo(() => {
+    if (overview.captureStatusUnavailable) return null;
     if (localReceipt) {
       const liveMatch = overview.recentCaptures.find((c) => c.id === localReceipt.item.id);
       if (liveMatch) return liveMatch;
       if (overview.fetchedAtMs <= localReceipt.createdAtMs) return localReceipt.item;
     }
     return overview.recentCaptures[0] ?? null;
-  }, [localReceipt, overview.recentCaptures, overview.fetchedAtMs]);
+  }, [localReceipt, overview.captureStatusUnavailable, overview.recentCaptures, overview.fetchedAtMs]);
 
   if (visionProjectKey && readHostId) {
     return (
@@ -1257,6 +1258,16 @@ export function ProjectsOverviewView({
                 </Pressable>
               ) : null}
             </>
+          ) : overview.captureStatusUnavailable ? (
+            <Text
+              testID="overview-quick-capture-unavailable"
+              numberOfLines={1}
+              style={{ color: colors.foregroundMuted, fontSize: type.badge }}
+            >
+              {overview.primaryOfflineReadOnly
+                ? "主写入主机离线 · 暂无法读取最新速记状态"
+                : "速记状态暂不可用"}
+            </Text>
           ) : exceptionCount > 0 ? (
             <Text style={{ color: colors.statusWarning, fontSize: type.badge, fontWeight: "500" }}>
               {overview.projects.length} 个项目 · {exceptionCount} 项需关注
@@ -1371,6 +1382,16 @@ export function ProjectsOverviewView({
                 </Pressable>
               ) : null}
             </View>
+          ) : overview.captureStatusUnavailable ? (
+            <Text
+              testID="overview-quick-capture-unavailable-mobile"
+              numberOfLines={1}
+              style={{ color: colors.foregroundMuted, fontSize: type.badge }}
+            >
+              {overview.primaryOfflineReadOnly
+                ? "主写入主机离线 · 暂无法读取最新速记状态"
+                : "速记状态暂不可用"}
+            </Text>
           ) : null}
           <View
             style={{
