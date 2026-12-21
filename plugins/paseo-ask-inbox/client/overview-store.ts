@@ -306,11 +306,14 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     .sort((a, b) => b.snapshot.fetchedAtMs - a.snapshot.fetchedAtMs)[0];
 
   const chosen = uniqueOnlinePrimary ?? anyOnlineEnabled ?? freshestAny!;
-  const primaryHostId = uniqueOnlinePrimary ? uniqueOnlinePrimary.serverId : null;
+  const chosenSettledPrimary = Boolean(uniqueOnlinePrimary) && uniqueOnlinePrimary!.reported !== false;
+  const primaryHostId = chosenSettledPrimary ? uniqueOnlinePrimary!.serverId : null;
   const primaryOfflineReadOnly =
     !multiPrimaryConflict &&
-    !uniqueOnlinePrimary &&
-    (enabledSlots.some((sl) => sl.snapshot.writeMode === "primary" && !sl.online) ||
+    !chosenSettledPrimary &&
+    (enabledSlots.some(
+      (sl) => sl.snapshot.writeMode === "primary" && (!sl.online || sl.reported === false),
+    ) ||
       chosen.snapshot.writeMode === "replica");
 
   const captureDispatchMode = chosen.snapshot.captureDispatchMode ?? "immediate";
@@ -326,17 +329,20 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     primaryHostId,
     activeHostId: chosen.serverId,
     activeHostLabel: chosen.snapshot.hostLabel,
-    writeMode: uniqueOnlinePrimary ? "primary" : "readonly",
+    writeMode: chosenSettledPrimary ? "primary" : "readonly",
     captureDispatchMode,
-    canWrite: Boolean(uniqueOnlinePrimary) && !multiPrimaryConflict,
-    recoveryReady: Boolean(uniqueOnlinePrimary) && !multiPrimaryConflict && !hasUnsettledOnlineHost,
+    canWrite: chosenSettledPrimary && !multiPrimaryConflict,
+    recoveryReady: chosenSettledPrimary && !multiPrimaryConflict && !hasUnsettledOnlineHost,
     primaryOfflineReadOnly,
     multiPrimaryConflict,
     revision: chosen.snapshot.revision,
     humanRevision: chosen.snapshot.humanRevision ?? chosen.snapshot.revision,
     projects: chosen.snapshot.projects,
     recentCaptures: chosen.snapshot.recentCaptures,
-    captureStatusUnavailable: Boolean(chosen.snapshot.captureStatusUnavailable),
+    captureStatusUnavailable:
+      Boolean(chosen.snapshot.captureStatusUnavailable) ||
+      !chosen.online ||
+      chosen.reported === false,
     pendingCaptureCount,
     ...(chosen.snapshot.nextPendingCaptureRetryAtMs !== undefined
       ? { nextPendingCaptureRetryAtMs: chosen.snapshot.nextPendingCaptureRetryAtMs }

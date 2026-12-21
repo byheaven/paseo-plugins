@@ -173,7 +173,11 @@ export function formatQuickCaptureReceipt(
     return `已处理：「${preview}」`;
   }
   if (capture.status === "queued") {
-    if (capture.receiptSummary) return `处理中 · ${capture.receiptSummary}：「${preview}」`;
+    if (capture.receiptSummary) {
+      const cleaned = capture.receiptSummary.replace(/^处理中[：:\s·]+/, "").trim();
+      if (!cleaned) return `处理中：「${preview}」`;
+      return `处理中 · ${cleaned}：「${preview}」`;
+    }
     if (dispatchMode === "scheduled") return `处理中：「${preview}」`;
     return `已记下，交由 Agent 自动归类：「${preview}」`;
   }

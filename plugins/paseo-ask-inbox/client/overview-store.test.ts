@@ -6,6 +6,7 @@ import {
   computeCrossHostOverviewState,
   endOverviewConnection,
   markHostOverviewOffline,
+  markHostOverviewUnsettled,
   receiveHostOverviewSnapshot,
   registerOverviewHost,
   resetOverviewStoreForTests,
@@ -101,6 +102,18 @@ test("B2: overview store prefers online primary and degrades replica strictly to
   );
   assert.equal(computeCrossHostOverviewState().captureDispatchMode, "scheduled");
   assert.equal(computeCrossHostOverviewState().captureStatusUnavailable, false);
+
+  // F14: primary subscription drop (unsettled) or all-offline cached snapshot MUST disable writes and flag captureStatusUnavailable!
+  markHostOverviewUnsettled("srv-sched", 5);
+  const unsettled = computeCrossHostOverviewState();
+  assert.equal(unsettled.canWrite, false);
+  assert.equal(unsettled.captureStatusUnavailable, true);
+
+  markHostOverviewOffline("srv-sched", 5);
+  const allOffline = computeCrossHostOverviewState();
+  assert.equal(allOffline.canWrite, false);
+  assert.equal(allOffline.primaryOfflineReadOnly, true);
+  assert.equal(allOffline.captureStatusUnavailable, true);
 });
 
 test("a mounted v2 host stays readable and participates in primary selection during a rolling upgrade", () => {

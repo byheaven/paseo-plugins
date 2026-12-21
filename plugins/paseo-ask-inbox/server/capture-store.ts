@@ -94,7 +94,7 @@ const ATX_HEADING_LINE_RE = /^[ ]{0,3}#{1,6}(?:[ \t]|$)/;
 const RECEIPT_IN_PROGRESS_MARKER_RE = /:(?:queued|running|waiting)(?::[A-Za-z0-9._-]+)?\s*-->/;
 const RECEIPT_CLOSED_MARKER_RE = /:closed(?::[A-Za-z0-9._-]+)?\s*-->/;
 const RECEIPT_IN_PROGRESS_TEXT_RE =
-  /^(?:待处理|处理中|进行中|等待|待确认|待登录|待回复|待补充|待完成|queued\b|running\b|waiting\b|pending[-_])|(?:^|[\s·:])(?:待处理|处理中|\bqueued\b|\brunning\b|\bwaiting\b|pending-login:|pending-file\b)/i;
+  /^(?:等待|待确认|待登录|待回复|待补充|待完成)|(?:待处理|处理中|进行中|\bqueued\b|\brunning\b|\bwaiting\b|pending-login:|pending-file\b)/i;
 
 // H7: In-process per-capture lock so concurrent recovery scans never double-dispatch.
 const inFlightCaptureIds = new Set<string>();
@@ -126,6 +126,19 @@ function resolveCaptureTarget(config: AskInboxConfig): CaptureTarget | null {
   const capturePath = ov.capturePath.trim();
   if (capturePath) {
     return { mode: "queue-file", path: capturePath };
+  }
+  return null;
+}
+
+function checkAdapterStillActive(cfg: AskInboxConfig, expectedCommand: string): string | null {
+  const ov = cfg.projectOverview;
+  if (!ov.enabled) return "项目总览功能未启用";
+  if (ov.writeMode !== "primary") return "当前主机不是主写入主机，已取消速记操作";
+  if (ov.captureDispatchMode !== "scheduled") {
+    return "外部速记适配器仅支持定时统一处理模式（scheduled）";
+  }
+  if (ov.captureAdapterCommand.trim() !== expectedCommand) {
+    return "速记适配器配置已变更，已取消旧操作";
   }
   return null;
 }
@@ -986,6 +999,7 @@ function overlayDailyDispatchState(
 
 export async function readCaptureSummary(params: {
   readonly config: AskInboxConfig;
+  readonly getLatestConfig?: () => AskInboxConfig;
   readonly writer: SerializedMarkdownWriter;
   readonly ledger?: DispatchLedger;
   readonly captureAdapterRunner?: CaptureAdapterRunner;
@@ -997,19 +1011,20 @@ export async function readCaptureSummary(params: {
   readonly nextPendingCaptureRetryAtMs?: number;
   readonly captureStatusUnavailable?: boolean;
 }> {
-  if (!params.config.projectOverview.enabled) {
+  const activeCfg = params.getLatestConfig?.() ?? params.config;
+  if (!activeCfg.projectOverview.enabled) {
     return { recentCaptures: [], pendingCaptureCount: 0 };
   }
-  const target = resolveCaptureTarget(params.config);
+  const target = resolveCaptureTarget(activeCfg);
   if (!target) {
     return { recentCaptures: [], pendingCaptureCount: 0 };
   }
   const limit = params.limit ?? 20;
   const nowMs = params.nowMs ?? Date.now();
-  const isScheduled = params.config.projectOverview.captureDispatchMode === "scheduled";
+  const isScheduled = activeCfg.projectOverview.captureDispatchMode === "scheduled";
 
   if (target.mode === "adapter") {
-    if (params.config.projectOverview.writeMode !== "primary") {
+    if (checkAdapterStillActive(params.getLatestConfig?.() ?? activeCfg, target.command) !== null) {
       return { recentCaptures: [], pendingCaptureCount: 0, captureStatusUnavailable: true };
     }
     const res = await runCaptureAdapterList(
@@ -1520,14 +1535,11 @@ export async function addQuickCapture(params: {
 
   const nowMs = params.nowMs ?? Date.now();
   if (target.mode === "adapter") {
-    if (
-      initialDispatchMode !== "scheduled" ||
-      latestCfg().projectOverview.captureDispatchMode !== "scheduled"
-    ) {
+    if (initialDispatchMode !== "scheduled") {
       return { ok: false, error: "外部速记适配器仅支持定时统一处理模式（scheduled）" };
     }
-    const lateErr = guardPrimary();
-    if (lateErr) return { ok: false, error: lateErr };
+    const adapterErr = checkAdapterStillActive(latestCfg(), target.command);
+    if (adapterErr) return { ok: false, error: adapterErr };
     return await runCaptureAdapterAdd(
       target.command,
       { text: trimmed, clientRequestId: reqId, nowMs },
@@ -1849,8 +1861,8 @@ export async function undoQuickCapture(params: {
     }
 
     if (target.mode === "adapter") {
-      const lateErr = guardPrimary();
-      if (lateErr) return { ok: false, error: lateErr };
+      const adapterErr = checkAdapterStillActive(latestCfg(), target.command);
+      if (adapterErr) return { ok: false, error: adapterErr };
       return await runCaptureAdapterUndo(
         target.command,
         { captureId: params.captureId, nowMs: params.nowMs ?? Date.now() },

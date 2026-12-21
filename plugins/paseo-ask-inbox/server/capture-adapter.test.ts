@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
+import { formatQuickCaptureReceipt } from "../shared/project-overview";
 import {
   addQuickCapture,
   readCaptureSummary,
@@ -300,6 +301,107 @@ test("daily-journal comment-free receipts distinguish waiting prefixes from fini
       nowMs,
     });
     assert.equal(undoWait.ok, false);
+
+    // F13: preserve baseline Chinese in-progress phrases and avoid doubled `处理中 · 处理中：` formatting.
+    const add3 = await addQuickCapture({
+      config: cfg,
+      text: "Baseline phrase item",
+      clientRequestId: "req-w3",
+      paseo: {} as never,
+      ledger,
+      writer,
+      nowMs: nowMs + 2000,
+    });
+    assert.equal(add3.ok, true);
+    if (add3.ok) {
+      const raw2 = await readFile(dayPath, "utf8");
+      await writeFile(
+        dayPath,
+        raw2.replace(
+          /- Baseline phrase item([^\n]*)\n/,
+          "- Baseline phrase item$1\n\t- → 还在处理中\n",
+        ),
+        "utf8",
+      );
+      const summary2 = await readCaptureSummary({ config: cfg, writer, ledger, nowMs });
+      const item3 = summary2.recentCaptures.find((c) => c.id === add3.item.id);
+      assert.equal(item3?.status, "queued");
+    }
+
+    assert.equal(
+      formatQuickCaptureReceipt(
+        { id: "c1", text: "跟进项", status: "queued", createdAt: "2026-12-21T00:00:00Z", receiptSummary: "处理中：跟进" },
+        "scheduled",
+      ),
+      "处理中 · 跟进：「跟进项」",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("F10: hot config changes before adapter spawn cancel execution across snapshot and undo", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-f10-"));
+  try {
+    const cmd = "/usr/local/bin/mock-adapter";
+    let currentCfg = makeAdapterConfig(cmd, "primary", "scheduled");
+    let adapterCalls = 0;
+
+    // 1. Primary -> replica while getSnapshot awaits hosts.list(): adapter MUST NOT run!
+    let resolveHosts!: (val: unknown) => void;
+    let hostCalls = 0;
+    const svc = new ProjectOverviewService({
+      getConfig: () => currentCfg,
+      paseoHome: dir,
+      captureAdapterRunner: async () => {
+        adapterCalls += 1;
+        return { stdout: JSON.stringify({ ok: true, recentCaptures: [] }), stderr: "" };
+      },
+    });
+    const fakePaseo = {
+      hosts: {
+        list: () => {
+          hostCalls += 1;
+          if (hostCalls === 1) {
+            return new Promise((r) => { resolveHosts = r; });
+          }
+          return Promise.resolve({ self: { serverId: "srv-a", label: "Host A" }, hosts: [] });
+        },
+      },
+      agents: { list: async () => ({ agents: [] }) },
+    } as never;
+    const snapPromise = svc.getSnapshot(fakePaseo);
+    currentCfg = makeAdapterConfig(cmd, "replica", "scheduled");
+    resolveHosts({ self: { serverId: "srv-a", label: "Host A" } });
+    const snap = await snapPromise;
+    assert.equal(adapterCalls, 0);
+    assert.equal(snap.captureStatusUnavailable, true);
+    svc.dispose();
+
+    // 2. Adapter removed / switched to immediate while undoQuickCapture awaits ledger lookup: adapter MUST NOT run!
+    const ledger = new DispatchLedger({ paseoHome: dir });
+    const writer = new SerializedMarkdownWriter({ paseoHome: dir });
+    let undoCfg = makeAdapterConfig(cmd, "primary", "scheduled");
+    const slowLedger = {
+      ...ledger,
+      latestForItem: async () => {
+        undoCfg = makeAdapterConfig("", "primary", "immediate");
+        return undefined;
+      },
+    } as unknown as DispatchLedger;
+    const undoRes = await undoQuickCapture({
+      config: makeAdapterConfig(cmd, "primary", "scheduled"),
+      getLatestConfig: () => undoCfg,
+      captureId: "cap-1",
+      ledger: slowLedger,
+      writer,
+      captureAdapterRunner: async () => {
+        adapterCalls += 1;
+        return { stdout: JSON.stringify({ ok: true, removed: true }), stderr: "" };
+      },
+    });
+    assert.equal(undoRes.ok, false);
+    assert.equal(adapterCalls, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

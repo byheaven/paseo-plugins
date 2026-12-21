@@ -267,7 +267,8 @@ export class ProjectOverviewService {
 
     const [captureSummary, dispatchRecords, sessions] = await Promise.all([
       readCaptureSummary({
-        config,
+        config: this.getConfig(),
+        getLatestConfig: this.getConfig,
         writer: this.writer,
         ledger: this.ledger,
         captureAdapterRunner: this.captureAdapterRunner,
@@ -429,12 +430,13 @@ export class ProjectOverviewService {
       a.order !== b.order ? a.order - b.order : a.label.localeCompare(b.label, "zh-CN"),
     );
 
+    const latestOv = this.getConfig().projectOverview;
     const snapshot: HostProjectOverviewSnapshot = {
       serverId,
       hostLabel,
-      enabled: true,
-      writeMode: ov.writeMode,
-      captureDispatchMode: ov.captureDispatchMode,
+      enabled: latestOv.enabled,
+      writeMode: latestOv.writeMode,
+      captureDispatchMode: latestOv.captureDispatchMode,
       revision,
       humanRevision,
       fetchedAtMs: Date.now(),

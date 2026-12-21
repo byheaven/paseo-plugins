@@ -171,13 +171,14 @@ export function ProjectsOverviewView({
   }, [overview.projects]);
 
   const latestCapture = useMemo(() => {
+    if (overview.captureStatusUnavailable) return null;
     if (localReceipt) {
       const liveMatch = overview.recentCaptures.find((c) => c.id === localReceipt.item.id);
       if (liveMatch) return liveMatch;
       if (overview.fetchedAtMs <= localReceipt.createdAtMs) return localReceipt.item;
     }
     return overview.recentCaptures[0] ?? null;
-  }, [localReceipt, overview.recentCaptures, overview.fetchedAtMs]);
+  }, [localReceipt, overview.captureStatusUnavailable, overview.recentCaptures, overview.fetchedAtMs]);
 
   if (visionProjectKey && readHostId) {
     return (
