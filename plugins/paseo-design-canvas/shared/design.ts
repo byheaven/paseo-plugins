@@ -235,6 +235,97 @@ export const rectSchema = z.object({
 });
 export type Rect = z.infer<typeof rectSchema>;
 
+/** Normalized [0..1] point or bounding box inside a target element (e.g., an <img> screenshot). */
+export const anchorRegionSchema = z
+  .object({
+    kind: z.enum(["point", "box"]),
+    x: z.number().min(0).max(1),
+    y: z.number().min(0).max(1),
+    width: z.number().min(0).max(1).optional(),
+    height: z.number().min(0).max(1).optional(),
+  })
+  .strict()
+  .superRefine((region, ctx) => {
+    if (region.kind === "point") {
+      if (region.width !== undefined || region.height !== undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Point region must not set width or height" });
+      }
+      return;
+    }
+    if (region.width === undefined || region.height === undefined || region.width <= 0 || region.height <= 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Box region requires positive normalized width and height" });
+      return;
+    }
+    if (region.x + region.width > 1.001 || region.y + region.height > 1.001) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Box region must stay within normalized [0, 1] bounds" });
+    }
+  });
+export type AnchorRegion = z.infer<typeof anchorRegionSchema>;
+
+/** Resolves a live pin anchor point and optional box rect from an element rect + normalized region. */
+export function resolveRegionGeometry(
+  elementRect: Rect | null,
+  region: AnchorRegion | undefined,
+  fallbackRect: Rect,
+): { pinX: number; pinY: number; boxRect: Rect | null; focusRect: Rect } {
+  const base = elementRect ?? fallbackRect;
+  if (!region) {
+    return {
+      pinX: base.x + base.width,
+      pinY: base.y,
+      boxRect: null,
+      focusRect: base,
+    };
+  }
+  if (!elementRect) {
+    if (region.kind === "box") {
+      return {
+        pinX: fallbackRect.x + fallbackRect.width,
+        pinY: fallbackRect.y,
+        boxRect: fallbackRect,
+        focusRect: fallbackRect,
+      };
+    }
+    return {
+      pinX: fallbackRect.x + fallbackRect.width / 2,
+      pinY: fallbackRect.y + fallbackRect.height / 2,
+      boxRect: null,
+      focusRect: fallbackRect,
+    };
+  }
+  if (region.kind === "point") {
+    const px = elementRect.x + region.x * elementRect.width;
+    const py = elementRect.y + region.y * elementRect.height;
+    return {
+      pinX: px,
+      pinY: py,
+      boxRect: null,
+      focusRect: { x: px - 12, y: py - 12, width: 24, height: 24 },
+    };
+  }
+  const bx = elementRect.x + region.x * elementRect.width;
+  const by = elementRect.y + region.y * elementRect.height;
+  const bw = Math.max(4, (region.width ?? 0) * elementRect.width);
+  const bh = Math.max(4, (region.height ?? 0) * elementRect.height);
+  const boxRect: Rect = { x: bx, y: by, width: bw, height: bh };
+  return {
+    pinX: bx + bw,
+    pinY: by,
+    boxRect,
+    focusRect: boxRect,
+  };
+}
+
+export function formatRegionCoordinates(region: AnchorRegion): string {
+  const pct = (v: number) => `${Math.round(Math.max(0, Math.min(1, v)) * 100)}%`;
+  if (region.kind === "point") {
+    return `point (${pct(region.x)}, ${pct(region.y)})`;
+  }
+  const x2 = Math.min(1, region.x + (region.width ?? 0));
+  const y2 = Math.min(1, region.y + (region.height ?? 0));
+  return `box (x=${pct(region.x)}..${pct(x2)}, y=${pct(region.y)}..${pct(y2)})`;
+}
+
 export const anchorSchema = z.object({
   artboardId: slugSchema,
   dcId: z.string().max(120).optional(),
@@ -243,6 +334,7 @@ export const anchorSchema = z.object({
   text: z.string().max(200),
   html: z.string().max(1200),
   rect: rectSchema,
+  region: anchorRegionSchema.optional(),
 });
 export type Anchor = z.infer<typeof anchorSchema>;
 
@@ -283,11 +375,22 @@ export const commentSchema = z.object({
 });
 export type Comment = z.infer<typeof commentSchema>;
 
-export const commentsFileSchema = z.object({
-  version: z.literal(1),
-  nextNumber: z.number().int().min(1),
-  comments: z.array(commentSchema),
-});
+export const commentsFileSchema = z
+  .object({
+    /** v1 = standard element anchors; v2 = contains at least one region/point anchor (prevents older hosts from stripping region). */
+    version: z.union([z.literal(1), z.literal(2)]),
+    nextNumber: z.number().int().min(1),
+    comments: z.array(commentSchema),
+  })
+  .superRefine((file, ctx) => {
+    if (file.version === 1 && file.comments.some((comment) => Boolean(comment.anchor.region))) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["version"],
+        message: "comments.json version 1 cannot contain region anchors; use version 2",
+      });
+    }
+  });
 export type CommentsFile = z.infer<typeof commentsFileSchema>;
 
 export const EMPTY_COMMENTS: CommentsFile = { version: 1, nextNumber: 1, comments: [] };

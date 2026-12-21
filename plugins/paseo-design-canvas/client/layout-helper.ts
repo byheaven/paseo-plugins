@@ -12,6 +12,171 @@ type Paseo = PluginCommandCapabilities["paseo"];
 
 export const PANEL_ID = "design";
 
+export interface DesignPanelIdentityParams {
+  slug?: string;
+  sourceWorkspaceId?: string;
+  storageKey?: string;
+}
+
+/**
+ * Computes a collision-free Paseo panel tab identity:
+ * - Parameterless opens (e.g. `/canvas`) share the `"default"` namespace (distinct from any slug named `"default"`).
+ * - Explicit design tabs coalesce strictly by `(source scope, slug)`.
+ */
+export function designPanelIdentity(params: DesignPanelIdentityParams): string {
+  if (!params.slug) return "default";
+  const scope = params.sourceWorkspaceId
+    ? `ws:${params.sourceWorkspaceId}`
+    : params.storageKey
+      ? `sk:${params.storageKey}`
+      : "local";
+  return `design:${scope}:${params.slug}`;
+}
+
+export function canonicalDesignKey(input: {
+  slug: string;
+  sourceWorkspaceId?: string | null;
+  storageKey?: string | null;
+  panelWorkspaceId?: string | null;
+}): string {
+  const effectiveWs = input.sourceWorkspaceId ?? input.panelWorkspaceId ?? null;
+  const scope = effectiveWs
+    ? `ws:${effectiveWs}`
+    : input.storageKey
+      ? `sk:${input.storageKey}`
+      : "local";
+  return `design:${scope}:${input.slug}`;
+}
+
+export function isDesignPanelId(panelId: string | undefined): boolean {
+  return panelId === PANEL_ID || Boolean(panelId && panelId.endsWith(`/${PANEL_ID}`));
+}
+
+const mountedDesignTabs = new Map<string, { workspaceId: string; canonicalKey: string; slug: string }>();
+
+/** Records which concrete design a mounted DesignPanel tab is currently showing (verified against layout.get().tabs). */
+export function registerMountedDesignTab(
+  tabId: string,
+  info: { workspaceId: string; canonicalKey: string; slug: string },
+): () => void {
+  mountedDesignTabs.set(tabId, info);
+  return () => {
+    const cur = mountedDesignTabs.get(tabId);
+    if (cur === info) mountedDesignTabs.delete(tabId);
+  };
+}
+
+export function findOpenDesignTab(
+  state: PluginWorkspaceLayoutState,
+  input: {
+    panelWorkspaceId: string;
+    slug: string;
+    sourceWorkspaceId?: string | null;
+    storageKey?: string | null;
+  },
+): { tabId: string; paneId: string | null } | null {
+  const wantedKey = canonicalDesignKey({
+    slug: input.slug,
+    sourceWorkspaceId: input.sourceWorkspaceId ?? null,
+    storageKey: input.storageKey ?? null,
+    panelWorkspaceId: input.sourceWorkspaceId || input.storageKey ? null : input.panelWorkspaceId,
+  });
+
+  for (const tab of state.tabs) {
+    if (!isDesignPanelId(tab.panelId)) continue;
+    const mounted = mountedDesignTabs.get(tab.id);
+    if (mounted) {
+      if (mounted.workspaceId === input.panelWorkspaceId && mounted.canonicalKey === wantedKey) {
+        return { tabId: tab.id, paneId: tab.paneId };
+      }
+      // Mounted tab registry is authoritative for live tabs (e.g., mobile in-place switches); do not fall through to stale params.
+      continue;
+    }
+    const paramSlug = typeof tab.params.slug === "string" ? tab.params.slug : null;
+    if (!paramSlug || paramSlug !== input.slug) continue;
+    const paramWs = typeof tab.params.sourceWorkspaceId === "string" ? tab.params.sourceWorkspaceId : null;
+    const paramSk = typeof tab.params.storageKey === "string" ? tab.params.storageKey : null;
+    const tabKey = canonicalDesignKey({
+      slug: paramSlug,
+      sourceWorkspaceId: paramWs,
+      storageKey: paramSk,
+      panelWorkspaceId: paramWs || paramSk ? null : input.panelWorkspaceId,
+    });
+    if (tabKey === wantedKey) {
+      return { tabId: tab.id, paneId: tab.paneId };
+    }
+  }
+  return null;
+}
+
+/**
+ * Opens a same-project design as a new independent sibling tab inside the SAME pane as `currentTabId`
+ * (or focuses it cleanly if an open tab in this workspace already shows that exact design).
+ */
+export function openDesignInSiblingTab(
+  layout: PluginWorkspaceLayout,
+  input: {
+    currentTabId: string;
+    currentWorkspaceId: string;
+    slug: string;
+    sourceWorkspaceId?: string | null;
+    storageKey?: string | null;
+    title?: string | null;
+  },
+): PluginTabLocation & { reused: boolean } {
+  const state = layout.get();
+  const isSiblingWs = Boolean(input.sourceWorkspaceId && input.sourceWorkspaceId !== input.currentWorkspaceId);
+  const sourceWorkspaceId = isSiblingWs ? input.sourceWorkspaceId! : undefined;
+  const storageKey = !sourceWorkspaceId && !input.sourceWorkspaceId && input.storageKey ? input.storageKey : undefined;
+
+  const existing = findOpenDesignTab(state, {
+    panelWorkspaceId: input.currentWorkspaceId,
+    slug: input.slug,
+    sourceWorkspaceId: sourceWorkspaceId ?? null,
+    storageKey: storageKey ?? null,
+  });
+  if (existing) {
+    layout.focus(existing.tabId);
+    const inExplorer = Boolean(
+      existing.paneId && state.panes.some((pane) => pane.id === existing.paneId && pane.kind === "explorer"),
+    );
+    if (inExplorer) {
+      try {
+        layout.explorer.show();
+      } catch {
+        // Ignore on compact layouts.
+      }
+    }
+    return { ...existing, reused: true };
+  }
+
+  const currentTab = state.tabs.find((t) => t.id === input.currentTabId);
+  const currentPane = currentTab?.paneId ? state.panes.find((p) => p.id === currentTab.paneId) : undefined;
+  let placement: PluginTabPlacement;
+  if (currentPane?.kind === "explorer") {
+    placement = { type: "explorer" };
+  } else if (currentPane?.id) {
+    placement = { type: "pane", paneId: currentPane.id };
+  } else {
+    placement = { type: "explorer" };
+  }
+
+  const params: Record<string, string | undefined> = { slug: input.slug };
+  if (sourceWorkspaceId) params.sourceWorkspaceId = sourceWorkspaceId;
+  else if (storageKey) params.storageKey = storageKey;
+  if (input.title) params.title = input.title;
+
+  const location = layout.open({ panelId: PANEL_ID, params }, { placement, intent: "reveal" });
+  if (placement.type === "explorer") {
+    try {
+      layout.explorer.show();
+    } catch {
+      // Ignore on compact layouts.
+    }
+  }
+  return { ...location, reused: false };
+}
+
 /**
  * React.forwardRef returns a component object (`$$typeof`), not a function. Check both shapes so
  * live Paseo hosts hosting `HtmlFrame` are recognized while older apps degrade gracefully.
@@ -300,13 +465,43 @@ export function openCanvasInWorkspace(
   input?: {
     agentId?: string | null;
     slug?: string | null;
+    sourceWorkspaceId?: string | null;
+    storageKey?: string | null;
+    title?: string | null;
     placement?: PanelPlacement;
   },
 ): PluginTabLocation {
   const placement = input?.placement ?? "explorer";
+  const state = layout.get();
+  if (input?.slug) {
+    const existing = findOpenDesignTab(state, {
+      panelWorkspaceId: layout.workspaceId,
+      slug: input.slug,
+      sourceWorkspaceId: input.sourceWorkspaceId ?? null,
+      storageKey: input.storageKey ?? null,
+    });
+    if (existing) {
+      layout.focus(existing.tabId);
+      const inExplorer = Boolean(
+        existing.paneId && state.panes.some((pane) => pane.id === existing.paneId && pane.kind === "explorer"),
+      );
+      if (inExplorer || placement === "explorer") {
+        try {
+          layout.explorer.show();
+        } catch {
+          // Ignore on compact layouts.
+        }
+      }
+      return existing;
+    }
+  }
+
   const params: Record<string, string | undefined> = {};
   if (input?.agentId) params.agentId = input.agentId;
   if (input?.slug) params.slug = input.slug;
+  if (input?.sourceWorkspaceId) params.sourceWorkspaceId = input.sourceWorkspaceId;
+  else if (input?.storageKey) params.storageKey = input.storageKey;
+  if (input?.title) params.title = input.title;
 
   const target = { panelId: PANEL_ID, ...(Object.keys(params).length ? { params } : {}) };
   const location = layout.open(target, {
@@ -315,8 +510,8 @@ export function openCanvasInWorkspace(
   });
 
   if (placement === "explorer") {
-    const state = layout.get();
-    const explorerPane = state.panes.find((pane) => pane.kind === "explorer");
+    const afterState = layout.get();
+    const explorerPane = afterState.panes.find((pane) => pane.kind === "explorer");
     // If an existing tab was reused inside a main pane, move it into the right explorer sidebar.
     if (location.paneId && (!explorerPane || location.paneId !== explorerPane.id)) {
       try {

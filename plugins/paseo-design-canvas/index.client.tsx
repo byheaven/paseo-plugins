@@ -10,8 +10,14 @@ import {
 import { HOME_SCREEN_ID, homeScreen, HomeSidebarItem } from "./client/home";
 import { label } from "./client/i18n";
 import { PLUGIN_ICON_SVG } from "./client/icons";
-import { getCachedPlacement, openCanvasInWorkspace, PANEL_ID, setCachedPlacement } from "./client/layout-helper";
-import { DesignPanel, designPanelParamsSchema } from "./client/panel";
+import {
+  designPanelIdentity,
+  getCachedPlacement,
+  openCanvasInWorkspace,
+  PANEL_ID,
+  setCachedPlacement,
+} from "./client/layout-helper";
+import { designPanel, designPanelParamsSchema } from "./client/panel";
 import { contributeDesignPills } from "./client/pills";
 import { DesignPreviewScreen, PREVIEW_SCREEN_ID } from "./client/preview";
 import { DesignCanvasSettingsScreen, SETTINGS_SCREEN_ID } from "./client/settings";
@@ -64,7 +70,8 @@ export default function contribute(client: PluginClientContext) {
       locations: ["explorer", "workspace"],
       minWidth: 520,
       params: designPanelParamsSchema,
-      Component: DesignPanel,
+      identity: designPanelIdentity,
+      Component: designPanel(client),
     }),
     // `/canvas <brief>` asks this agent for a design; a bare `/canvas` opens the canvas in the right sidebar.
     client.addSlashCommand({

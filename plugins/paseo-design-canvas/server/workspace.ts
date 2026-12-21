@@ -188,6 +188,14 @@ export async function resolveRpcStorage(
       workspaceId: meta.id,
       config,
     });
+    if (input.storageKey) {
+      const byKey = await resolveStorageLocation({ storageKey: input.storageKey, config });
+      if (path.resolve(byKey.storageRoot) !== path.resolve(resolved.storageRoot)) {
+        throw new Error(
+          `Conflicting storage targets: workspace "${input.workspaceId}" does not match storageKey "${input.storageKey}"`,
+        );
+      }
+    }
     return { ...resolved, meta };
   }
   if (!input.storageKey) {

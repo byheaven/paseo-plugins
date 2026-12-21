@@ -395,7 +395,9 @@ export function updateComments<T>(
       throw isMissing(error) ? new Error(`No design ${slug}`) : error;
     }
     const { file, result } = change(await readComments(storageRoot, slug));
-    await writeFileAtomic(path.join(dir, COMMENTS_FILE), `${JSON.stringify(commentsFileSchema.parse(file), null, 2)}\n`);
+    const version: 1 | 2 = file.comments.some((comment) => Boolean(comment.anchor.region)) ? 2 : 1;
+    const normalized: CommentsFile = { ...file, version };
+    await writeFileAtomic(path.join(dir, COMMENTS_FILE), `${JSON.stringify(commentsFileSchema.parse(normalized), null, 2)}\n`);
     return result;
   });
 }
@@ -794,6 +796,21 @@ export async function importDesign(storageRoot: string, zip: Buffer, meta?: Canv
     const inner = rel.slice(prefix.length);
     if (inner[0] === from) own.push({ rel: inner.slice(1), data: entry.data });
     else if (inner.length >= 2 && !RESERVED.has(inner[0]!) && !inner[0]!.startsWith(".")) shared.push({ rel: inner, data: entry.data });
+  }
+
+  // Validate imported comments.json upfront so legacy v1 files carrying region anchors or malformed payloads never land on disk.
+  const importedComments = own.find((file) => file.rel.length === 1 && file.rel[0] === COMMENTS_FILE);
+  if (importedComments) {
+    let rawComments: unknown;
+    try {
+      rawComments = JSON.parse(importedComments.data.toString("utf8"));
+    } catch (error) {
+      throw new Error(`${from}/${COMMENTS_FILE}: invalid JSON (${error instanceof Error ? error.message : String(error)})`);
+    }
+    const checked = commentsFileSchema.safeParse(rawComments);
+    if (!checked.success) {
+      throw new Error(`${from}/${COMMENTS_FILE}: ${formatZodError(checked.error)}`);
+    }
   }
 
   await initCanvas(storageRoot, meta);
