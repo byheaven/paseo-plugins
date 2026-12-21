@@ -73,6 +73,10 @@ export const listDesigns = defineRpc({
   output: z.object({
     initialized: z.boolean(),
     storagePath: z.string(),
+    storageKey: storageKeySchema.nullable().optional(),
+    projectId: z.string().nullable().optional(),
+    project: z.string().nullable().optional(),
+    repositoryId: z.string().nullable().optional(),
     readOnly: z.boolean(),
     designs: z.array(designSummarySchema),
     version: z.string(),

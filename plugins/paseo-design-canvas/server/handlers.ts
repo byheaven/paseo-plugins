@@ -118,10 +118,11 @@ export function registerHandlers(
 
   server.handle(listDesigns, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
-    const [initialized, slugs, version] = await Promise.all([
+    const [initialized, slugs, version, detectedRepo] = await Promise.all([
       store.isInitialized(storage.storageRoot),
       store.listSlugs(storage.storageRoot),
       store.listVersion(storage.storageRoot),
+      storage.workspaceRoot ? detectGitHubRepo(storage.workspaceRoot).catch(() => null) : Promise.resolve(null),
     ]);
     const designs = await Promise.all(slugs.map((slug) => store.summarize(storage.storageRoot, slug)));
     if (initialized && !storage.readOnly && !input.storageKey) {
@@ -130,6 +131,10 @@ export function registerHandlers(
     return {
       initialized,
       storagePath: storage.storageRoot,
+      storageKey: storage.storageKey,
+      projectId: storage.meta?.projectId ?? null,
+      project: storage.meta?.project ?? null,
+      repositoryId: detectedRepo?.repositoryId ?? null,
       readOnly: storage.readOnly,
       designs,
       version,

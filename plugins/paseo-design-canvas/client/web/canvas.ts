@@ -1,4 +1,12 @@
-import { type Anchor, type Comment, type CommentStatus, isOpen, type MoveStyle, type TextTarget } from "../../shared/design";
+import {
+  type Anchor,
+  type AnchorRegion,
+  type Comment,
+  type CommentStatus,
+  isOpen,
+  type MoveStyle,
+  type TextTarget,
+} from "../../shared/design";
 import { applyTweaksPrompt, buildStableMessageId, commentsPrompt, tweaksPrompt } from "../../shared/prompts";
 import type {
   ArtboardView,
@@ -65,9 +73,63 @@ export type AgentStatus = "initializing" | "idle" | "running" | "error" | "close
 export interface DesignList {
   initialized: boolean;
   storagePath?: string;
+  workspaceId?: string | null;
+  storageKey?: string | null;
+  projectId?: string | null;
+  project?: string | null;
+  repositoryId?: string | null;
   readOnly?: boolean;
   designs: DesignSummary[];
   version: string;
+}
+
+export interface CatalogDesignEntry {
+  cardId: string;
+  slug: string;
+  designId: string | null;
+  title: string;
+  source: "local" | "remote";
+  projectKey: string;
+  projectLabel: string;
+  projectActiveWorkspaceId: string | null;
+  isCurrentProject: boolean;
+  isCurrentStorage: boolean;
+  workspaceId: string | null;
+  storageKey: string | null;
+  directory: string | null;
+  workspaceName: string | null;
+  repositoryId: string | null;
+  remoteCommit: string | null;
+  remoteContentDigest: string | null;
+  pinned: boolean;
+  archived: boolean;
+  artboards: number;
+  openComments: number;
+  contentConflict?: boolean;
+  error: string | null;
+}
+
+export interface CatalogProjectGroup {
+  projectKey: string;
+  label: string;
+  isCurrentProject: boolean;
+  designs: CatalogDesignEntry[];
+}
+
+export interface DesignCatalogSnapshot {
+  currentProjectKey: string | null;
+  groups: CatalogProjectGroup[];
+}
+
+export function formatRegionBadge(region: AnchorRegion | undefined, t: Translate): string | null {
+  if (!region) return null;
+  const pct = (v: number) => String(Math.round(Math.max(0, Math.min(1, v)) * 100));
+  if (region.kind === "point") {
+    return t("regionPoint", { x: pct(region.x), y: pct(region.y) });
+  }
+  const x2 = Math.min(1, region.x + (region.width ?? 0));
+  const y2 = Math.min(1, region.y + (region.height ?? 0));
+  return t("regionBox", { x1: pct(region.x), x2: pct(x2), y1: pct(region.y), y2: pct(y2) });
 }
 
 /** Everything the canvas needs from Paseo, so it can run against fakes in tests. */
@@ -190,6 +252,11 @@ export interface CanvasApi {
     status: string;
     appliedCommit: string | null;
   }>;
+  listAllDesigns?(options?: {
+    refreshRemote?: boolean;
+    onRemoteRefreshed?(fresh: DesignCatalogSnapshot): void;
+  }): Promise<DesignCatalogSnapshot>;
+  openCatalogDesign?(entry: CatalogDesignEntry): Promise<void>;
 }
 
 export interface PersistedCommentDraft {
@@ -214,6 +281,9 @@ export interface CanvasOptions {
   onOpenAgent?(agentId: string): void;
   remoteOpened?: boolean;
   readOnly?: boolean;
+  pinnedSlug?: string | null;
+  siblingWorkspaceNotice?: { workspaceName: string; onOpenWorkspace(): void } | null;
+  onTitleChange?(title: string | null): void;
   pollMs?: number;
 }
 
@@ -222,6 +292,7 @@ export interface CanvasHandle {
   setAgentStatus(status: AgentStatus): void;
   setAgents(agents: readonly WorkspaceAgentSummary[], activeLeftAgentId: string | null): void;
   setLaunchModels?(models: LaunchModelsSnapshot): void;
+  setSiblingWorkspaceNotice?(notice: { workspaceName: string; onOpenWorkspace(): void } | null): void;
   select(slug: string): void;
   expectNew(known: readonly string[]): void;
   destroy(): void;
@@ -376,6 +447,20 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   syncBar.hidden = true;
   syncBar.dataset.testid = "design-canvas-sync-bar";
 
+  const siblingBar = el("div", "dc-sibling-bar");
+  siblingBar.hidden = true;
+  siblingBar.dataset.testid = "design-canvas-sibling-bar";
+  function renderSiblingBar(notice: { workspaceName: string; onOpenWorkspace(): void } | null | undefined): void {
+    siblingBar.innerHTML = "";
+    siblingBar.hidden = !notice;
+    if (!notice) return;
+    siblingBar.append(
+      el("span", "dc-sibling-bar-text", t("siblingWorkspaceBanner", { workspace: notice.workspaceName })),
+      button(t("switchToOwnerWorkspace"), null, () => notice.onOpenWorkspace(), "dc-btn dc-primary"),
+    );
+  }
+  renderSiblingBar(options.siblingWorkspaceNotice);
+
   const body = el("div", "dc-body");
   const viewport = el("div", "dc-viewport");
   const world = el("div", "dc-world");
@@ -517,7 +602,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   propertiesPane.append(tree, props);
   side.append(sideHead, commentsPane, tweaksPane, propertiesPane);
   body.append(viewport, side);
-  root.append(toolbar, syncBar, body);
+  root.append(toolbar, syncBar, siblingBar, body);
   host.append(root);
 
   // ---- State -------------------------------------------------------------------------------
@@ -562,6 +647,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   let menu: HTMLDivElement | null = null;
   let menuRenaming: string | null = null;
   let menuAsking: string | null = null;
+  let menuQuery = "";
+  let catalogSnapshot: DesignCatalogSnapshot | null = null;
+  let lastCatalogRemoteRefreshAt = 0;
+  let openingCatalogCardId: string | null = null;
+  let pendingReveal: { id: string; boardId: string; timer: ReturnType<typeof setTimeout> } | null = null;
+  let lastReportedTitle: string | null | undefined = undefined;
   let rowMenu: { slug: string; node: HTMLDivElement; anchor: HTMLElement } | null = null;
   let popover: { state: Popover; node: HTMLDivElement } | null = null;
   let agentStatus: AgentStatus = null;
@@ -1517,6 +1608,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
           ...(comment.anchor.dcId ? { dcId: comment.anchor.dcId } : {}),
           path: comment.anchor.path,
           rect: comment.anchor.rect,
+          ...(comment.anchor.region ? { region: comment.anchor.region } : {}),
         }));
       post(board, { type: "pins", pins, selectedId });
     }
@@ -1547,7 +1639,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         const head = el("div", "dc-item-head");
         const artboard = design?.artboards.find((candidate) => candidate.id === comment.anchor.artboardId);
         head.append(el("span", `dc-num ${comment.status}`, String(comment.number)), el("span", "", artboard?.title ?? comment.anchor.artboardId));
-        const meta = el("div", "dc-item-meta", comment.anchor.text || comment.anchor.dcId || `<${comment.anchor.tag}>`);
+        const regionText = formatRegionBadge(comment.anchor.region, t);
+        const baseMeta = comment.anchor.text || comment.anchor.dcId || `<${comment.anchor.tag}>`;
+        const meta = el("div", "dc-item-meta", regionText ? `${regionText} · ${baseMeta}` : baseMeta);
         item.append(head, el("div", "dc-item-body", comment.body), meta);
         if (comment.resolution) item.append(el("div", "dc-item-meta", `✓ ${comment.resolution}`));
         item.addEventListener("click", () => revealComment(comment.id));
@@ -1600,15 +1694,44 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     }
   }
 
+  function completeReveal(comment: Comment, board: Board, focusRect: { x: number; y: number; width: number; height: number }, popoverViewport: { x: number; y: number; width: number; height: number }): void {
+    if (!board.placed) return;
+    const { width, height } = viewportSize();
+    setView(
+      centerOn(
+        view,
+        { x: board.placed.x + focusRect.x, y: board.placed.y + focusRect.y, width: focusRect.width, height: focusRect.height },
+        width,
+        height,
+      ),
+      true,
+    );
+    openPopover({ kind: "existing", id: comment.id, boardId: board.view.id, viewport: popoverViewport, editing: false });
+  }
+
   function revealComment(id: string): void {
     const comment = comments.find((candidate) => candidate.id === id);
     if (!comment) return;
     const board = boards.get(comment.anchor.artboardId);
     if (!board?.placed) return;
-    const { width, height } = viewportSize();
-    const rect = comment.anchor.rect;
-    setView(centerOn(view, { x: board.placed.x + rect.x, y: board.placed.y + rect.y, width: rect.width, height: rect.height }, width, height), true);
-    openPopover({ kind: "existing", id, boardId: board.view.id, viewport: rect, editing: false });
+    if (pendingReveal) {
+      clearTimeout(pendingReveal.timer);
+      pendingReveal = null;
+    }
+    if (board.ready) {
+      pendingReveal = {
+        id: comment.id,
+        boardId: board.view.id,
+        timer: setTimeout(() => {
+          if (pendingReveal?.id !== comment.id) return;
+          pendingReveal = null;
+          completeReveal(comment, board, comment.anchor.rect, comment.anchor.rect);
+        }, 120),
+      };
+      post(board, { type: "focus-pin", id: comment.id });
+      return;
+    }
+    completeReveal(comment, board, comment.anchor.rect, comment.anchor.rect);
   }
 
   // ---- Popover -----------------------------------------------------------------------------
@@ -1701,7 +1824,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     if (state.kind === "new") {
       const head = el("div", "dc-popover-head");
       const target = state.picked.dcId ? state.picked.dcId : `<${state.picked.tag}>`;
+      const regionBadge = formatRegionBadge(state.picked.region, t);
       head.append(el("b", "", t("newComment")), el("span", "", target));
+      if (regionBadge) head.append(el("span", "dc-region-chip", regionBadge));
       const existingDraft = slug ? draftBySlug.get(slug) : null;
       const initialText =
         existingDraft && existingDraft.boardId === state.boardId && existingDraft.picked.path === state.picked.path
@@ -1741,7 +1866,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       const comment = comments.find((candidate) => candidate.id === state.id);
       if (!comment) return;
       const head = el("div", "dc-popover-head");
+      const regionBadge = formatRegionBadge(comment.anchor.region, t);
       head.append(el("span", `dc-num ${comment.status}`, String(comment.number)), el("b", "", t(`status_${comment.status}`)));
+      if (regionBadge) head.append(el("span", "dc-region-chip", regionBadge));
       head.append(el("span", "dc-spacer"), button(t("close"), "close", closePopover, "dc-btn dc-icon"));
       node.append(head);
       if (state.editing && !isReadOnly()) {
@@ -2790,17 +2917,50 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   function renderPicker(): void {
     const designs = list?.designs ?? [];
     const current = designs.find((summary) => summary.slug === slug);
-    pickerLabel.textContent = current ? (current.error ? `${current.slug} ⚠` : current.title) : "";
-    picker.hidden = designs.length === 0;
+    const title = current
+      ? current.error
+        ? `${current.slug} ⚠`
+        : current.title
+      : design?.manifest?.title ?? (slug ? slug : t("designPicker"));
+    pickerLabel.textContent = title;
+    const reportedTitle = current ? current.title : design?.manifest?.title ?? null;
+    if (reportedTitle !== lastReportedTitle) {
+      lastReportedTitle = reportedTitle;
+      options.onTitleChange?.(reportedTitle);
+    }
+    picker.hidden = designs.length === 0 && !api.listAllDesigns;
     if (menu) renderMenu();
   }
 
   // ---- Design menu -------------------------------------------------------------------------
 
+  async function refreshCatalog(allowRemoteRefresh: boolean): Promise<void> {
+    if (!api.listAllDesigns) return;
+    const now = Date.now();
+    const shouldRefreshRemote = allowRemoteRefresh && now - lastCatalogRemoteRefreshAt > 45_000;
+    if (shouldRefreshRemote) lastCatalogRemoteRefreshAt = now;
+    try {
+      const next = await api.listAllDesigns({
+        refreshRemote: shouldRefreshRemote,
+        onRemoteRefreshed: (fresh) => {
+          if (destroyed) return;
+          catalogSnapshot = fresh;
+          if (menu) renderMenu();
+        },
+      });
+      if (destroyed) return;
+      catalogSnapshot = next;
+      if (menu) renderMenu();
+    } catch {
+      // Non-blocking catalog refresh; keep current workspace designs available.
+    }
+  }
+
   function openMenu(): void {
     closeMenu();
     menuRenaming = null;
     menuAsking = null;
+    menuQuery = "";
     menu = el("div", "dc-menu");
     menu.setAttribute("role", "menu");
     menu.dataset.testid = "design-canvas-menu";
@@ -2814,6 +2974,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     menu.style.top = `${at.bottom - box.top + 4}px`;
     picker.classList.add("dc-on");
     picker.setAttribute("aria-expanded", "true");
+    void refreshCatalog(true);
     (menu.querySelector<HTMLElement>(".dc-current .dc-menu-pick") ?? menu.querySelector<HTMLElement>(".dc-menu-pick"))?.focus();
   }
 
@@ -2833,10 +2994,11 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     return summary.error ? summary.slug : summary.title;
   }
 
-  function menuRow(summary: DesignSummary): HTMLElement {
+  function menuRow(summary: DesignSummary, catalogEntry?: CatalogDesignEntry): HTMLElement {
     const current = summary.slug === slug;
     const item = el("div", "dc-menu-item");
     item.dataset.design = summary.slug;
+    item.dataset.currentStorage = "true";
     item.classList.toggle("dc-current", current);
     item.classList.toggle("dc-open", rowMenu?.slug === summary.slug);
     const mark = el("span", "dc-menu-icon");
@@ -2901,6 +3063,35 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     pick.append(mark, el("span", "dc-menu-title", titleOf(summary)));
     pick.addEventListener("click", () => {
       closeMenu();
+      if (current) return;
+      if (api.openCatalogDesign) {
+        const localEntry: CatalogDesignEntry = catalogEntry ?? {
+          cardId: `local:current:${summary.slug}`,
+          slug: summary.slug,
+          designId: summary.designId ?? null,
+          title: titleOf(summary),
+          source: "local",
+          projectKey: catalogSnapshot?.currentProjectKey ?? "current",
+          projectLabel: list?.project ?? t("menuCurrentProject"),
+          projectActiveWorkspaceId: list?.workspaceId ?? null,
+          isCurrentProject: true,
+          isCurrentStorage: true,
+          workspaceId: list?.workspaceId ?? null,
+          storageKey: list?.workspaceId ? null : (list?.storageKey ?? null),
+          directory: null,
+          workspaceName: null,
+          repositoryId: list?.repositoryId ?? null,
+          remoteCommit: null,
+          remoteContentDigest: null,
+          pinned: false,
+          archived: false,
+          artboards: summary.artboards,
+          openComments: summary.openComments,
+          error: summary.error,
+        };
+        void handleOpenCatalogEntry(localEntry);
+        return;
+      }
       void selectDesign(summary.slug);
     });
     const actions = el("span", "dc-menu-actions");
@@ -3022,10 +3213,157 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     renderMenu();
   }
 
+  async function handleOpenCatalogEntry(entry: CatalogDesignEntry): Promise<void> {
+    if (!api.openCatalogDesign || openingCatalogCardId) return;
+    if (entry.isCurrentStorage && entry.slug === slug) return;
+    openingCatalogCardId = entry.cardId;
+    if (entry.source === "remote") {
+      toast(t("homePullingDesign"));
+    }
+    try {
+      await api.openCatalogDesign(entry);
+    } catch (error) {
+      fail(error);
+    } finally {
+      openingCatalogCardId = null;
+    }
+  }
+
+  function catalogMenuRow(entry: CatalogDesignEntry): HTMLElement {
+    const localSummary = entry.isCurrentStorage
+      ? (list?.designs ?? []).find((d) => d.slug === entry.slug)
+      : undefined;
+    if (localSummary) {
+      return menuRow(localSummary, entry);
+    }
+    const item = el("div", "dc-menu-item");
+    item.dataset.design = entry.slug;
+    item.dataset.cardId = entry.cardId;
+    const mark = el("span", "dc-menu-icon");
+    if (!entry.isCurrentProject) {
+      mark.innerHTML = icon("arrowUpRight");
+    }
+    const pick = el("button", "dc-menu-pick");
+    pick.type = "button";
+    pick.setAttribute("role", "menuitem");
+    pick.title = entry.isCurrentProject ? entry.title : `${entry.projectLabel} · ${t("menuJumpProject")}`;
+    pick.append(mark, el("span", "dc-menu-title", entry.error ? `${entry.slug} ⚠` : entry.title));
+    if (entry.source === "remote") {
+      pick.append(el("span", "dc-menu-pill dc-pill-remote", t("homeRemoteBadge")));
+    } else if (entry.isCurrentProject && entry.workspaceName) {
+      pick.append(el("span", "dc-menu-pill", entry.workspaceName));
+    }
+    pick.addEventListener("click", () => {
+      closeMenu();
+      void handleOpenCatalogEntry(entry);
+    });
+    item.append(pick);
+    return item;
+  }
+
   function renderMenu(): void {
     if (!menu) return;
+    const activeSearch = doc.activeElement instanceof win!.HTMLInputElement && doc.activeElement.classList.contains("dc-menu-search");
+    const selStart = activeSearch ? (doc.activeElement as HTMLInputElement).selectionStart : null;
+    const selEnd = activeSearch ? (doc.activeElement as HTMLInputElement).selectionEnd : null;
     menu.innerHTML = "";
-    for (const summary of list?.designs ?? []) menu.append(menuRow(summary));
+
+    const catalog = catalogSnapshot;
+    const totalCatalogCount = catalog ? catalog.groups.reduce((sum, g) => sum + g.designs.length, 0) : 0;
+    const q = menuQuery.trim().toLowerCase();
+
+    if (catalog && totalCatalogCount > 8) {
+      const searchWrap = el("div", "dc-menu-search-wrap");
+      const searchInput = el("input", "dc-menu-search");
+      searchInput.type = "search";
+      searchInput.placeholder = t("menuSearchPlaceholder");
+      searchInput.value = menuQuery;
+      searchInput.dataset.testid = "design-canvas-menu-search";
+      searchInput.addEventListener("input", () => {
+        menuQuery = searchInput.value;
+        renderMenu();
+      });
+      searchInput.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          if (menuQuery) {
+            menuQuery = "";
+            renderMenu();
+          } else {
+            closeMenu();
+            picker.focus();
+          }
+        }
+      });
+      searchWrap.append(searchInput);
+      menu.append(searchWrap);
+      if (activeSearch) {
+        searchInput.focus();
+        if (selStart !== null && selEnd !== null) {
+          try {
+            searchInput.setSelectionRange(selStart, selEnd);
+          } catch {
+            // Ignore selection range errors on search input.
+          }
+        }
+      }
+    }
+
+    if (catalog && catalog.groups.length > 0) {
+      let renderedAny = false;
+      const currentGroups = catalog.groups.filter((g) => g.isCurrentProject);
+      const otherGroups = catalog.groups.filter((g) => !g.isCurrentProject);
+
+      const renderGroup = (group: CatalogProjectGroup, showHeading: boolean) => {
+        const filtered = q
+          ? group.designs.filter(
+              (d) =>
+                d.title.toLowerCase().includes(q) ||
+                d.slug.toLowerCase().includes(q) ||
+                group.label.toLowerCase().includes(q),
+            )
+          : group.designs;
+        if (filtered.length === 0) return false;
+        if (showHeading) {
+          const head = el("div", "dc-menu-group");
+          head.append(el("span", "", group.label));
+          menu!.append(head);
+        }
+        for (const entry of filtered) menu!.append(catalogMenuRow(entry));
+        return true;
+      };
+
+      let hadCurrent = false;
+      for (const g of currentGroups) {
+        if (renderGroup(g, true)) {
+          hadCurrent = true;
+          renderedAny = true;
+        }
+      }
+      let addedOtherSep = false;
+      for (const g of otherGroups) {
+        const matches = q
+          ? g.designs.filter(
+              (d) =>
+                d.title.toLowerCase().includes(q) ||
+                d.slug.toLowerCase().includes(q) ||
+                g.label.toLowerCase().includes(q),
+            )
+          : g.designs;
+        if (matches.length === 0) continue;
+        if (hadCurrent && !addedOtherSep) {
+          menu.append(el("div", "dc-menu-sep"));
+          addedOtherSep = true;
+        }
+        if (renderGroup(g, true)) renderedAny = true;
+      }
+      if (!renderedAny) {
+        menu.append(el("div", "dc-menu-empty", t("menuNoMatches")));
+      }
+    } else {
+      for (const summary of list?.designs ?? []) menu.append(menuRow(summary));
+    }
+
     if (isReadOnly()) return;
     menu.append(el("div", "dc-menu-sep"));
     const load = el("button", "dc-menu-pick dc-menu-new");
@@ -3071,7 +3409,34 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       toast(kept.length ? t("designImportedKept", { title, files: kept.join(", ") }) : t("designImported", { title }));
       await loadList();
       hideEmpty();
-      await selectDesign(imported);
+      if (options.pinnedSlug && options.pinnedSlug !== imported && api.openCatalogDesign) {
+        await handleOpenCatalogEntry({
+          cardId: `local:imported:${imported}`,
+          slug: imported,
+          designId: null,
+          title,
+          source: "local",
+          projectKey: catalogSnapshot?.currentProjectKey ?? "current",
+          projectLabel: list?.project ?? t("menuCurrentProject"),
+          projectActiveWorkspaceId: list?.workspaceId ?? null,
+          isCurrentProject: true,
+          isCurrentStorage: true,
+          workspaceId: list?.workspaceId ?? null,
+          storageKey: list?.workspaceId ? null : (list?.storageKey ?? null),
+          directory: null,
+          workspaceName: null,
+          repositoryId: list?.repositoryId ?? null,
+          remoteCommit: null,
+          remoteContentDigest: null,
+          pinned: false,
+          archived: false,
+          artboards: 1,
+          openComments: 0,
+          error: null,
+        });
+      } else {
+        await selectDesign(imported);
+      }
     } catch (error) {
       fail(error);
     } finally {
@@ -3125,7 +3490,8 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       event.preventDefault();
       items[(at + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
     } else if (event.key === "F2" && at >= 0 && !isReadOnly()) {
-      const targetDesign = items[at]!.closest<HTMLElement>(".dc-menu-item")?.dataset.design;
+      const rowEl = items[at]!.closest<HTMLElement>(".dc-menu-item");
+      const targetDesign = rowEl?.dataset.currentStorage === "true" ? rowEl.dataset.design : undefined;
       if (targetDesign) {
         event.preventDefault();
         startRename(targetDesign);
@@ -3227,6 +3593,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         tweakValues = next.tweakValues;
       }
       syncReadOnlyUi();
+      renderPicker();
       showBanner(next.error);
       if (next.manifest) {
         syncBoards(next);
@@ -3259,6 +3626,22 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     syncReadOnlyUi();
     if (changed) renderPicker();
     const slugs = next.designs.map((summary) => summary.slug);
+    if (options.pinnedSlug) {
+      if (!slugs.includes(options.pinnedSlug)) {
+        clearBoards();
+        showBanner(t("designUnavailable"));
+        renderPicker();
+        return;
+      }
+      hideEmpty();
+      if (slug !== options.pinnedSlug) {
+        await selectDesign(options.pinnedSlug, { flush: false });
+      } else if (changed || !design) {
+        await loadDesign();
+      }
+      if (changed) void refreshSyncStatus(false);
+      return;
+    }
     if (slugs.length === 0) {
       showEmpty();
       if (slug) {
@@ -3355,6 +3738,14 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       case "pin":
         openPopover({ kind: "existing", id: message.id, boardId: board.view.id, viewport: message.viewport, editing: false });
         break;
+      case "pin-location": {
+        if (!pendingReveal || pendingReveal.id !== message.id || pendingReveal.boardId !== board.view.id) break;
+        clearTimeout(pendingReveal.timer);
+        pendingReveal = null;
+        const matched = comments.find((candidate) => candidate.id === message.id);
+        if (matched) completeReveal(matched, board, message.rect, message.viewport);
+        break;
+      }
       case "wheel": {
         const screen = toScreen(board.view.id, { x: message.x, y: message.y, width: 0, height: 0 });
         if (screen) wheel(message.deltaX, message.deltaY, message.zoom, screen.x, screen.y);
@@ -3616,6 +4007,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       launchModels = models;
       renderTargetSelects();
     },
+    setSiblingWorkspaceNotice(notice) {
+      renderSiblingBar(notice);
+    },
     select(next) {
       expectingNew = null;
       void selectDesign(next);
@@ -3630,6 +4024,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       void flushPendingTweakSave();
       clearInterval(timer);
       if (toastTimer) clearTimeout(toastTimer);
+      if (pendingReveal) clearTimeout(pendingReveal.timer);
       resizeObserver.disconnect();
       win.removeEventListener("message", onMessage);
       root.removeEventListener("paste", onPaste);

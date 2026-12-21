@@ -1,4 +1,4 @@
-import { type Comment, DESIGN_DIR, type DesignKind, type Manifest } from "./design";
+import { type Comment, DESIGN_DIR, type DesignKind, formatRegionCoordinates, type Manifest } from "./design";
 import { cssValue, effectiveValue, prune, TWEAKS_CSS, type TweakValues } from "./tweaks";
 
 /** The agent label that gives an agent the design tools even before its workspace uses the canvas. */
@@ -39,6 +39,7 @@ export function formatComment(comment: Comment, manifest: Manifest | null): stri
     `#${comment.number} on ${where}`,
     `  Element: <${anchor.tag}> ${element}`,
   ];
+  if (anchor.region) lines.push(`  Region: ${formatRegionCoordinates(anchor.region)} within element`);
   if (anchor.text) lines.push(`  Text: "${oneLine(anchor.text, 120)}"`);
   lines.push(`  Comment: ${comment.body.replace(/\n/g, "\n    ")}`);
   if (comment.status === "resolved" && comment.resolution) lines.push(`  Resolved: ${oneLine(comment.resolution, 200)}`);

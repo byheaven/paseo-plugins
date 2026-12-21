@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { commentStatusSchema, editTextSchema, moveStyleSchema, rectSchema, type TextTarget, textTargetSchema } from "./design";
+import { anchorRegionSchema, commentStatusSchema, editTextSchema, moveStyleSchema, rectSchema, type TextTarget, textTargetSchema } from "./design";
 
 /** Every message carries this marker, so the canvas ignores whatever else a design posts. */
 export const PROTOCOL_MARK = "design-canvas/1";
@@ -15,8 +15,9 @@ export const pickedSchema = z.object({
   tag: z.string().max(40),
   text: z.string().max(200),
   html: z.string().max(1200),
-  /** In page coordinates. */
+  /** In page coordinates (element rect for DOM picks, or point/box rect for region picks). */
   rect: rectSchema,
+  region: anchorRegionSchema.optional(),
 });
 export type Picked = z.infer<typeof pickedSchema>;
 
@@ -27,6 +28,7 @@ export const pinSchema = z.object({
   dcId: z.string().optional(),
   path: z.string(),
   rect: rectSchema,
+  region: anchorRegionSchema.optional(),
 });
 export type Pin = z.infer<typeof pinSchema>;
 
@@ -60,6 +62,8 @@ export type ToRuntime =
   | { mark: typeof PROTOCOL_MARK; type: "zoom-readable" }
   | { mark: typeof PROTOCOL_MARK; type: "zoom-step"; direction: 1 | -1 }
   | { mark: typeof PROTOCOL_MARK; type: "focus-rect"; rect: z.infer<typeof rectSchema> }
+  | { mark: typeof PROTOCOL_MARK; type: "focus-pin"; id: string }
+  | { mark: typeof PROTOCOL_MARK; type: "comment-tool"; tool: "tap" | "box" }
   | { mark: typeof PROTOCOL_MARK; type: "stage-theme"; background: string };
 
 /** A message to the runtime before the marker is added. */
@@ -101,6 +105,8 @@ export const fromRuntimeSchema = z.discriminatedUnion("type", [
   /** `viewport` is the element's box in the iframe's viewport, for placing the comment box. */
   z.object({ ...base, type: z.literal("pick"), picked: pickedSchema, viewport: rectSchema, instanceId: z.string().max(64).optional() }),
   z.object({ ...base, type: z.literal("pin"), id: z.string(), viewport: rectSchema, instanceId: z.string().max(64).optional() }),
+  /** Runtime reply to `focus-pin` with the live-resolved page & viewport rects of the pin/region. */
+  z.object({ ...base, type: z.literal("pin-location"), id: z.string(), rect: rectSchema, viewport: rectSchema, instanceId: z.string().max(64).optional() }),
   z.object({
     ...base,
     type: z.literal("wheel"),

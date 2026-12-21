@@ -21,10 +21,14 @@ export const RUNTIME_SOURCE = String.raw`(function () {
   var scale = 1;
   var hovered = null;
   var picked = null;
+  var pickedRegionRect = null;
+  var commentDrag = null;
+  var suppressCommentClickUntil = 0;
   var host = null;
   var layer = null;
   var hoverBox = null;
   var pickBox = null;
+  var marqueeBox = null;
   var grid = null;
   var selBox = null;
   // The Move tool's selection and the drag in progress
@@ -365,6 +369,109 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     return info;
   }
 
+  function isMediaLeaf(el) {
+    return !!(el && el.nodeType === 1 && /^(IMG|CANVAS|SVG|VIDEO)$/i.test(el.tagName));
+  }
+
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function round4(v) {
+    return Math.round(v * 10000) / 10000;
+  }
+
+  function resolvePinGeometry(pin) {
+    var el = find(pin);
+    var elRect = el ? pageRect(el) : null;
+    var region = pin.region;
+    if (!region) {
+      var base = elRect || pin.rect;
+      return { pinX: base.x + base.width, pinY: base.y, box: null, focus: base };
+    }
+    if (!elRect) {
+      if (region.kind === "box") {
+        return { pinX: pin.rect.x + pin.rect.width, pinY: pin.rect.y, box: pin.rect, focus: pin.rect };
+      }
+      return { pinX: pin.rect.x + pin.rect.width / 2, pinY: pin.rect.y + pin.rect.height / 2, box: null, focus: pin.rect };
+    }
+    if (region.kind === "point") {
+      var px = elRect.x + region.x * elRect.width;
+      var py = elRect.y + region.y * elRect.height;
+      return { pinX: px, pinY: py, box: null, focus: { x: px - 12, y: py - 12, width: 24, height: 24 } };
+    }
+    var bx = elRect.x + region.x * elRect.width;
+    var by = elRect.y + region.y * elRect.height;
+    var bw = Math.max(4, (region.width || 0) * elRect.width);
+    var bh = Math.max(4, (region.height || 0) * elRect.height);
+    var box = { x: bx, y: by, width: bw, height: bh };
+    return { pinX: bx + bw, pinY: by, box: box, focus: box };
+  }
+
+  function rectOverlapRatio(inner, outer) {
+    var x1 = Math.max(inner.x, outer.x);
+    var y1 = Math.max(inner.y, outer.y);
+    var x2 = Math.min(inner.x + inner.width, outer.x + outer.width);
+    var y2 = Math.min(inner.y + inner.height, outer.y + outer.height);
+    var inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+    var area = Math.max(1, inner.width * inner.height);
+    return inter / area;
+  }
+
+  /** Picks the best enclosing media element or [data-dc-id] container for a drawn marquee box. */
+  function findBoxContainer(pageBox, viewBox, fallbackEl) {
+    var cx = viewBox.x + viewBox.width / 2;
+    var cy = viewBox.y + viewBox.height / 2;
+    var bestMedia = null;
+    var bestMediaArea = Infinity;
+    if (typeof document.elementsFromPoint === "function") {
+      var pts = [
+        [cx, cy],
+        [viewBox.x + 2, viewBox.y + 2],
+        [viewBox.x + viewBox.width - 2, viewBox.y + viewBox.height - 2]
+      ];
+      for (var p = 0; p < pts.length; p++) {
+        var stack = document.elementsFromPoint(pts[p][0], pts[p][1]);
+        for (var i = 0; i < stack.length; i++) {
+          var cand = stack[i];
+          if (!isMediaLeaf(cand) || isOurs(cand)) continue;
+          var r = pageRect(cand);
+          if (r.width <= 0 || r.height <= 0) continue;
+          if (rectOverlapRatio(pageBox, r) >= 0.5) {
+            var area = r.width * r.height;
+            if (area < bestMediaArea) {
+              bestMedia = cand;
+              bestMediaArea = area;
+            }
+          }
+        }
+      }
+    }
+    if (bestMedia) return bestMedia;
+    var bestNamed = null;
+    var bestNamedArea = Infinity;
+    var namedEls = document.querySelectorAll("[data-dc-id]");
+    for (var j = 0; j < namedEls.length; j++) {
+      var el = namedEls[j];
+      if (isOurs(el) || el === document.documentElement) continue;
+      var nr = pageRect(el);
+      if (nr.width <= 0 || nr.height <= 0) continue;
+      if (rectOverlapRatio(pageBox, nr) >= 0.85) {
+        var nArea = nr.width * nr.height;
+        if (nArea < bestNamedArea) {
+          bestNamed = el;
+          bestNamedArea = nArea;
+        }
+      }
+    }
+    if (bestNamed) return bestNamed;
+    if (fallbackEl && fallbackEl.nodeType === 1 && !isOurs(fallbackEl) && fallbackEl !== document.documentElement) {
+      var fb = target(fallbackEl, false);
+      if (fb && rectOverlapRatio(pageBox, pageRect(fb)) >= 0.85) return fb;
+    }
+    return document.body || document.documentElement;
+  }
+
   function find(pin) {
     var el = null;
     try {
@@ -604,6 +711,10 @@ export const RUNTIME_SOURCE = String.raw`(function () {
       ".box{position:absolute;pointer-events:none;border-radius:3px;box-sizing:border-box;display:none}",
       ".hover{border:1.5px solid #d97757;background:rgba(217,119,87,.08)}",
       ".pick{border:2px solid #d97757;background:rgba(217,119,87,.12)}",
+      ".marquee{border:1.5px dashed #d97757;background:rgba(217,119,87,.14)}",
+      ".pin-region{position:absolute;pointer-events:none;border-radius:3px;box-sizing:border-box;border:1.5px dashed #d97757;background:rgba(217,119,87,.08)}",
+      ".pin-region.selected{border-style:solid;background:rgba(217,119,87,.16)}",
+      ".pin-region.resolved{opacity:.45}",
       ".hover.move{border-color:#0d99ff;background:transparent}",
       ".sel{border:1.5px solid #0d99ff;border-radius:0}",
       ".sel i{position:absolute;width:8px;height:8px;margin:-4px 0 0 -4px;background:#fff;border:1.5px solid #0d99ff;box-sizing:border-box}",
@@ -629,6 +740,8 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     hoverBox.className = "box hover";
     pickBox = document.createElement("div");
     pickBox.className = "box pick";
+    marqueeBox = document.createElement("div");
+    marqueeBox.className = "box marquee";
     selBox = document.createElement("div");
     selBox.className = "box sel";
     for (var h = 0; h < 4; h++) selBox.appendChild(document.createElement("i"));
@@ -642,6 +755,7 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     root.appendChild(selBox);
     root.appendChild(hoverBox);
     root.appendChild(pickBox);
+    root.appendChild(marqueeBox);
     root.appendChild(layer);
     document.documentElement.appendChild(host);
   }
@@ -661,11 +775,22 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     ensureLayer();
     if (!layer) return;
     grid.style.display = guides ? "block" : "none";
-    var hovering = (mode === "comment" || mode === "move") && hovered && hovered.isConnected && hovered !== selected && !drag && !editing;
+    var hovering = (mode === "comment" || mode === "move") && hovered && hovered.isConnected && hovered !== selected && !drag && !commentDrag && !editing;
     var pointed = layerHover && layerHover.isConnected && layerHover !== selected ? layerHover : null;
     hoverBox.className = "box hover" + (mode === "move" || pointed ? " move" : "");
     place(hoverBox, pointed ? pageRect(pointed) : hovering ? pageRect(hovered) : null, 1.5);
-    place(pickBox, picked && picked.isConnected ? pageRect(picked) : null, 2);
+    place(pickBox, pickedRegionRect ? pickedRegionRect : picked && picked.isConnected ? pageRect(picked) : null, 2);
+    if (commentDrag && commentDrag.dragging) {
+      var mr = {
+        x: Math.min(commentDrag.startX, commentDrag.curX) + window.scrollX,
+        y: Math.min(commentDrag.startY, commentDrag.curY) + window.scrollY,
+        width: Math.abs(commentDrag.curX - commentDrag.startX),
+        height: Math.abs(commentDrag.curY - commentDrag.startY)
+      };
+      place(marqueeBox, mr, 1.5);
+    } else {
+      place(marqueeBox, null, 1.5);
+    }
     var boxed = editing ? editing.span : mode === "move" && selected && selected.isConnected ? selected : null;
     selBox.className = "box sel" + (editing ? " text" : "");
     place(selBox, boxed ? pageRect(boxed) : null, 1.5);
@@ -675,15 +800,26 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     // The visible width: a spinning or overflowing element must not push pins off the artboard
     var maxX = document.documentElement.clientWidth || window.innerWidth;
     pins.forEach(function (pin) {
-      var el = find(pin);
-      var rect = el ? pageRect(el) : pin.rect;
+      var geom = resolvePinGeometry(pin);
+      var color = COLORS[pin.status] || COLORS.pending;
+      if (geom.box) {
+        var regionEl = document.createElement("div");
+        regionEl.className = "pin-region" + (pin.id === selectedId ? " selected" : "") + (pin.status === "resolved" ? " resolved" : "");
+        regionEl.style.left = geom.box.x + "px";
+        regionEl.style.top = geom.box.y + "px";
+        regionEl.style.width = geom.box.width + "px";
+        regionEl.style.height = geom.box.height + "px";
+        regionEl.style.borderColor = color;
+        regionEl.style.borderWidth = (pin.id === selectedId ? 2 : 1.5) * scale + "px";
+        layer.appendChild(regionEl);
+      }
       var dot = document.createElement("div");
       dot.className = "pin" + (pin.id === selectedId ? " selected" : "") + (pin.status === "resolved" ? " resolved" : "");
-      dot.style.background = COLORS[pin.status] || COLORS.pending;
+      dot.style.background = color;
       dot.style.transform = "scale(" + scale * (pin.id === selectedId ? 1.25 : 1) + ")";
       var inset = 14 * scale;
-      dot.style.left = Math.min(Math.max(rect.x + rect.width, inset), maxX - inset) + "px";
-      dot.style.top = Math.max(rect.y, inset) + "px";
+      dot.style.left = Math.min(Math.max(geom.pinX, inset), maxX - inset) + "px";
+      dot.style.top = Math.max(geom.pinY, inset) + "px";
       dot.textContent = String(pin.number);
       dot.title = "#" + pin.number;
       dot.addEventListener("click", function (event) {
@@ -802,10 +938,35 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     var data = event.data;
     if (!data || data.mark !== MARK) return;
     if (data.type === "mode") {
-      mode = ["move", "hand", "comment", "preview"].indexOf(data.mode) >= 0 ? data.mode : "preview";
-      hovered = null;
-      if (mode !== "move") { selected = null; drag = null; endEdit(true); }
+      var nextMode = ["move", "hand", "comment", "preview"].indexOf(data.mode) >= 0 ? data.mode : "preview";
+      if (nextMode !== mode) {
+        mode = nextMode;
+        hovered = null;
+        commentDrag = null;
+        if (mode !== "comment") { picked = null; pickedRegionRect = null; }
+        if (mode !== "move") { selected = null; drag = null; endEdit(true); }
+      }
       showToolCursor();
+    } else if (data.type === "focus-pin") {
+      var wantedPin = null;
+      for (var fi = 0; fi < pins.length; fi++) {
+        if (pins[fi].id === data.id) { wantedPin = pins[fi]; break; }
+      }
+      if (wantedPin) {
+        var fg = resolvePinGeometry(wantedPin);
+        post({
+          type: "pin-location",
+          id: wantedPin.id,
+          rect: fg.focus,
+          viewport: {
+            x: fg.focus.x - window.scrollX,
+            y: fg.focus.y - window.scrollY,
+            width: fg.focus.width,
+            height: fg.focus.height
+          }
+        });
+      }
+      return;
     } else if (data.type === "set-style") {
       var styled = data.dcId ? document.querySelector('[data-dc-id="' + CSS.escape(data.dcId) + '"]') : null;
       if (styled && data.style) applyStyle(styled, data.style);
@@ -829,6 +990,8 @@ export const RUNTIME_SOURCE = String.raw`(function () {
       scale = data.zoom > 0 ? 1 / data.zoom : 1;
     } else if (data.type === "clear-selection") {
       picked = null;
+      pickedRegionRect = null;
+      commentDrag = null;
       selected = null;
       endEdit(true);
     } else if (data.type === "layers") {
@@ -929,6 +1092,149 @@ export const RUNTIME_SOURCE = String.raw`(function () {
   window.addEventListener("pointerup", endDrag, true);
   window.addEventListener("pointercancel", endDrag, true);
 
+  // Comment: unified pointer state machine supporting element click, free point on media, and drag-marquee box.
+  window.addEventListener("pointerdown", function (event) {
+    if (mode !== "comment" || event.button !== 0 || isOurs(event.target)) return;
+    commentDrag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      curX: event.clientX,
+      curY: event.clientY,
+      downTarget: event.target,
+      altKey: !!event.altKey,
+      dragging: false
+    };
+    try {
+      if (document.documentElement && document.documentElement.setPointerCapture) {
+        document.documentElement.setPointerCapture(event.pointerId);
+      }
+    } catch (e) {}
+  }, true);
+
+  window.addEventListener("pointermove", function (event) {
+    if (!commentDrag || event.pointerId !== commentDrag.pointerId) return;
+    commentDrag.curX = event.clientX;
+    commentDrag.curY = event.clientY;
+    var screenDist = Math.hypot(commentDrag.curX - commentDrag.startX, commentDrag.curY - commentDrag.startY) / (scale || 1);
+    if (!commentDrag.dragging && screenDist >= 6) {
+      commentDrag.dragging = true;
+      hovered = null;
+    }
+    if (commentDrag.dragging) schedule();
+  }, true);
+
+  function resolveClickMediaLeaf(downTarget, clientX, clientY, resolvedEl) {
+    if (isMediaLeaf(downTarget)) return downTarget;
+    if (isMediaLeaf(resolvedEl)) return resolvedEl;
+    // Empty transparent overlay wrappers without their own data-dc-id should fall through to an underlying media leaf.
+    if (
+      downTarget &&
+      downTarget.nodeType === 1 &&
+      !downTarget.hasAttribute("data-dc-id") &&
+      typeof document.elementsFromPoint === "function"
+    ) {
+      var stack = document.elementsFromPoint(clientX, clientY);
+      for (var i = 0; i < stack.length; i++) {
+        var cand = stack[i];
+        if (cand === downTarget || isOurs(cand)) continue;
+        if (cand.hasAttribute && cand.hasAttribute("data-dc-id") && !isMediaLeaf(cand)) break;
+        if (isMediaLeaf(cand) && (!resolvedEl || resolvedEl === cand || resolvedEl.contains(cand))) {
+          return cand;
+        }
+      }
+    }
+    return null;
+  }
+
+  function emitCommentClickPick(downTarget, clientX, clientY, altKey) {
+    var el = target(downTarget, altKey);
+    if (!el) return;
+    var mediaEl = resolveClickMediaLeaf(downTarget, clientX, clientY, el);
+    if (mediaEl) {
+      var er = pageRect(mediaEl);
+      var px = clientX + window.scrollX;
+      var py = clientY + window.scrollY;
+      var rx = er.width > 0 ? clamp01((px - er.x) / er.width) : 0.5;
+      var ry = er.height > 0 ? clamp01((py - er.y) / er.height) : 0.5;
+      var pr = { x: px - 12, y: py - 12, width: 24, height: 24 };
+      var vr = { x: clientX - 12, y: clientY - 12, width: 24, height: 24 };
+      picked = mediaEl;
+      pickedRegionRect = { x: px - 6, y: py - 6, width: 12, height: 12 };
+      schedule();
+      var info = describe(mediaEl);
+      info.rect = pr;
+      info.region = { kind: "point", x: round4(rx), y: round4(ry) };
+      post({ type: "pick", picked: info, viewport: vr });
+      return;
+    }
+    picked = el;
+    pickedRegionRect = null;
+    schedule();
+    post({ type: "pick", picked: describe(el), viewport: viewRect(el) });
+  }
+
+  function finishCommentPointer(event, cancelled) {
+    if (!commentDrag || event.pointerId !== commentDrag.pointerId) return;
+    var cd = commentDrag;
+    commentDrag = null;
+    try {
+      if (document.documentElement && document.documentElement.releasePointerCapture) {
+        document.documentElement.releasePointerCapture(event.pointerId);
+      }
+    } catch (e) {}
+    if (cancelled) {
+      schedule();
+      return;
+    }
+    suppressCommentClickUntil = Date.now() + 450;
+    cd.curX = event.clientX;
+    cd.curY = event.clientY;
+    if (cd.dragging) {
+      var vr = {
+        x: Math.min(cd.startX, cd.curX),
+        y: Math.min(cd.startY, cd.curY),
+        width: Math.abs(cd.curX - cd.startX),
+        height: Math.abs(cd.curY - cd.startY)
+      };
+      var pr = { x: vr.x + window.scrollX, y: vr.y + window.scrollY, width: vr.width, height: vr.height };
+      if (pr.width < 4 && pr.height < 4) {
+        schedule();
+        return;
+      }
+      var container = findBoxContainer(pr, vr, cd.downTarget);
+      var cr = pageRect(container);
+      var nx1 = cr.width > 0 ? clamp01((pr.x - cr.x) / cr.width) : 0;
+      var ny1 = cr.height > 0 ? clamp01((pr.y - cr.y) / cr.height) : 0;
+      var nx2 = cr.width > 0 ? clamp01((pr.x + pr.width - cr.x) / cr.width) : 1;
+      var ny2 = cr.height > 0 ? clamp01((pr.y + pr.height - cr.y) / cr.height) : 1;
+      var nx = Math.min(nx1, nx2);
+      var ny = Math.min(ny1, ny2);
+      var nw = Math.max(0.002, Math.min(1 - nx, Math.abs(nx2 - nx1)));
+      var nh = Math.max(0.002, Math.min(1 - ny, Math.abs(ny2 - ny1)));
+      var clampedPr = cr.width > 0 && cr.height > 0
+        ? { x: cr.x + nx * cr.width, y: cr.y + ny * cr.height, width: nw * cr.width, height: nh * cr.height }
+        : pr;
+      var clampedVr = {
+        x: clampedPr.x - window.scrollX,
+        y: clampedPr.y - window.scrollY,
+        width: clampedPr.width,
+        height: clampedPr.height
+      };
+      picked = container;
+      pickedRegionRect = clampedPr;
+      schedule();
+      var info = describe(container);
+      info.rect = clampedPr;
+      info.region = { kind: "box", x: round4(nx), y: round4(ny), width: round4(nw), height: round4(nh) };
+      post({ type: "pick", picked: info, viewport: clampedVr });
+      return;
+    }
+    emitCommentClickPick(cd.downTarget, cd.curX, cd.curY, cd.altKey);
+  }
+  window.addEventListener("pointerup", function (event) { finishCommentPointer(event, false); }, true);
+  window.addEventListener("pointercancel", function (event) { finishCommentPointer(event, true); }, true);
+
   document.addEventListener("click", function (event) {
     if (isOurs(event.target)) return;
     if (inEditor(event.target)) { event.stopPropagation(); return; }
@@ -940,11 +1246,8 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     if (mode === "comment") {
       event.preventDefault();
       event.stopPropagation();
-      var el = target(event.target, event.altKey);
-      if (!el) return;
-      picked = el;
-      schedule();
-      post({ type: "pick", picked: describe(el), viewport: viewRect(el) });
+      if (Date.now() < suppressCommentClickUntil) return;
+      emitCommentClickPick(event.target, event.clientX, event.clientY, event.altKey);
       return;
     }
     var link = event.target && event.target.closest ? event.target.closest("a[href]") : null;
@@ -1026,6 +1329,7 @@ export const RUNTIME_SOURCE = String.raw`(function () {
       schedule();
       return;
     }
+    if (key === "Escape" && commentDrag) { commentDrag = null; schedule(); event.preventDefault(); return; }
     if (key === "Escape" && selected) { selected = null; schedule(); }
     var wanted = key === "Escape" || (event.shiftKey && (key === "G" || key === "g")) ||
       (meta && (key === "=" || key === "+" || key === "-" || key === "0" || key === "z" || key === "Z")) ||

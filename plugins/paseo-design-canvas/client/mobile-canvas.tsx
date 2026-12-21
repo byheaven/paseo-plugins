@@ -33,14 +33,17 @@ import {
 } from "../shared/tweaks";
 import { PLUGIN_ICON_SVG } from "./icons";
 import { isRenderableComponent, resolveEffectiveTargetAgent } from "./layout-helper";
-import type {
-  AgentStatus,
-  CanvasApi,
-  CreateSessionOptions,
-  DesignList,
-  LaunchModelsSnapshot,
-  PersistedCommentDraft,
-  Translate,
+import {
+  type AgentStatus,
+  type CanvasApi,
+  type CatalogDesignEntry,
+  type CreateSessionOptions,
+  type DesignCatalogSnapshot,
+  type DesignList,
+  formatRegionBadge,
+  type LaunchModelsSnapshot,
+  type PersistedCommentDraft,
+  type Translate,
 } from "./web/canvas";
 import { canPickFiles, fileToBase64 } from "./web/files";
 import { buildMobileArtboardHtml } from "./web/mobile-runtime";
@@ -84,6 +87,8 @@ export interface MobileCanvasProps {
   agentStatus: AgentStatus;
   remoteOpened?: boolean;
   readOnly?: boolean;
+  siblingWorkspaceNotice?: { workspaceName: string; onOpenWorkspace(): void } | null;
+  onTitleChange?: (title: string | null) => void;
   onBackToChat?: () => void;
   onOpenAgent?: (agentId: string) => void;
   onCreateSession?: (
@@ -125,6 +130,8 @@ export function MobileCanvas({
   agentStatus,
   remoteOpened = false,
   readOnly: forcedReadOnly = false,
+  siblingWorkspaceNotice = null,
+  onTitleChange,
   onBackToChat,
   onOpenAgent,
   onCreateSession,
@@ -144,6 +151,7 @@ export function MobileCanvas({
   const [mode, setMode] = useState<MobileMode>("preview");
   const modeRef = useRef<MobileMode>("preview");
   modeRef.current = mode;
+  const [commentTool, setCommentTool] = useState<"tap" | "box">("tap");
   const [commentTipDismissed, setCommentTipDismissed] = useState(false);
   const [zoomTipDismissed, setZoomTipDismissed] = useState(false);
   const [zoomState, setZoomState] = useState<{ zoom: number; fitZoom: number; isFit: boolean }>({
@@ -159,6 +167,9 @@ export function MobileCanvas({
 
   // Modal sheets
   const [designsSheetOpen, setDesignsSheetOpen] = useState(false);
+  const [catalogSnapshot, setCatalogSnapshot] = useState<DesignCatalogSnapshot | null>(null);
+  const [openingCatalogCardId, setOpeningCatalogCardId] = useState<string | null>(null);
+  const lastCatalogRemoteRefreshRef = useRef(0);
   const [commentsSheetOpen, setCommentsSheetOpen] = useState(false);
   const [tweaksSheetOpen, setTweaksSheetOpen] = useState(false);
   const [newCommentDraft, setNewCommentDraft] = useState<PendingCommentDraft | null>(null);
@@ -184,7 +195,7 @@ export function MobileCanvas({
   const frameRef = useRef<HtmlFrameHandle>(null);
   const instanceIdRef = useRef<string>(makeInstanceId());
   const frameReadyRef = useRef(false);
-  const pendingFocusRectRef = useRef<{ boardId: string; rect: Rect } | null>(null);
+  const pendingFocusRectRef = useRef<{ boardId: string; rect: Rect; pinId?: string } | null>(null);
   const mountedRef = useRef(true);
   const selectionEpochRef = useRef(0);
   const loadEpochRef = useRef(0);
@@ -472,6 +483,7 @@ export function MobileCanvas({
           ...(c.anchor.dcId ? { dcId: c.anchor.dcId } : {}),
           path: c.anchor.path,
           rect: c.anchor.rect,
+          ...(c.anchor.region ? { region: c.anchor.region } : {}),
         }));
     },
     [comments, showResolved],
@@ -483,9 +495,10 @@ export function MobileCanvas({
     if (!frameReadyRef.current) return;
     postToFrame({ type: "stage-theme", background: theme.surface0 });
     postToFrame({ type: "mode", mode: effectiveReadOnly ? "preview" : mode });
+    postToFrame({ type: "comment-tool", tool: effectiveReadOnly || mode !== "comment" ? "tap" : commentTool });
     postToFrame({ type: "tweaks", vars: overrides(tweaks, tweakValues) });
     postToFrame({ type: "pins", pins: buildPinsForBoard(activeArtboardId), selectedId: selectedPinId });
-  }, [postToFrame, theme.surface0, effectiveReadOnly, mode, tweaks, tweakValues, buildPinsForBoard, activeArtboardId, selectedPinId]);
+  }, [postToFrame, theme.surface0, effectiveReadOnly, mode, commentTool, tweaks, tweakValues, buildPinsForBoard, activeArtboardId, selectedPinId]);
 
   useEffect(() => {
     syncFrameSnapshot();
@@ -633,6 +646,7 @@ export function MobileCanvas({
       setModelPickerOpen(false);
       setRecentChatBanner(null);
       setMode("preview");
+      setCommentTool("tap");
       setZoomState({ zoom: 1, fitZoom: 1, isFit: true });
       if (opts?.notifyParent !== false) onSlugChangeRef.current(nextSlug);
       if (!nextSlug) {
@@ -773,7 +787,8 @@ export function MobileCanvas({
           const pendingFocus = pendingFocusRectRef.current;
           if (pendingFocus && pendingFocus.boardId === activeArtboardId) {
             pendingFocusRectRef.current = null;
-            postToFrame({ type: "focus-rect", rect: pendingFocus.rect });
+            if (pendingFocus.pinId) postToFrame({ type: "focus-pin", id: pendingFocus.pinId });
+            else postToFrame({ type: "focus-rect", rect: pendingFocus.rect });
           }
           break;
         }
@@ -937,9 +952,9 @@ export function MobileCanvas({
     (comment: Comment) => {
       setCommentsSheetOpen(false);
       if (comment.anchor.artboardId === activeArtboardId && frameReadyRef.current) {
-        postToFrame({ type: "focus-rect", rect: comment.anchor.rect });
+        postToFrame({ type: "focus-pin", id: comment.id });
       } else {
-        pendingFocusRectRef.current = { boardId: comment.anchor.artboardId, rect: comment.anchor.rect };
+        pendingFocusRectRef.current = { boardId: comment.anchor.artboardId, rect: comment.anchor.rect, pinId: comment.id };
         setActiveBoardId(comment.anchor.artboardId);
       }
       if (currentSlugRef.current) {
@@ -1225,6 +1240,55 @@ export function MobileCanvas({
   const designs = list?.designs ?? [];
   const currentSummary = designs.find((d) => d.slug === design?.slug) ?? designs.find((d) => d.slug === currentSlugRef.current) ?? null;
   const tweaksChanged = Object.keys(prune(tweaks, tweakValues)).length > 0;
+  const hasCatalog = Boolean(api.listAllDesigns);
+
+  useEffect(() => {
+    const title = currentSummary?.title ?? design?.manifest?.title ?? null;
+    onTitleChange?.(title);
+  }, [currentSummary?.title, design?.manifest?.title, onTitleChange]);
+
+  const refreshMobileCatalog = useCallback(async () => {
+    if (!apiRef.current.listAllDesigns) return;
+    const now = Date.now();
+    const refreshRemote = now - lastCatalogRemoteRefreshRef.current > 45_000;
+    if (refreshRemote) lastCatalogRemoteRefreshRef.current = now;
+    try {
+      const next = await apiRef.current.listAllDesigns({
+        refreshRemote,
+        onRemoteRefreshed: (fresh) => {
+          if (mountedRef.current) setCatalogSnapshot(fresh);
+        },
+      });
+      if (mountedRef.current) setCatalogSnapshot(next);
+    } catch {
+      // Non-blocking catalog refresh.
+    }
+  }, []);
+
+  const handleOpenMobileCatalogEntry = useCallback(
+    async (entry: CatalogDesignEntry) => {
+      if (openingCatalogCardId) return;
+      if (entry.isCurrentStorage && entry.slug === (designRef.current?.slug ?? currentSlugRef.current)) {
+        setDesignsSheetOpen(false);
+        return;
+      }
+      setDesignsSheetOpen(false);
+      if (apiRef.current.openCatalogDesign) {
+        setOpeningCatalogCardId(entry.cardId);
+        if (entry.source === "remote") toast.show(t("homePullingDesign"));
+        try {
+          await apiRef.current.openCatalogDesign(entry);
+        } catch (error) {
+          toast.error(t("error", { error: describe(error) }));
+        } finally {
+          if (mountedRef.current) setOpeningCatalogCardId(null);
+        }
+        return;
+      }
+      selectSlugInternal(entry.slug);
+    },
+    [openingCatalogCardId, selectSlugInternal, t, toast],
+  );
 
   if (!hasHtmlFrame) {
     return (
@@ -1268,11 +1332,12 @@ export function MobileCanvas({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("designPicker")}
-          disabled={designs.length === 0}
+          disabled={designs.length === 0 && !hasCatalog}
           onPress={() => {
             setRenamingSlug(null);
             setConfirmDeleteSlug(null);
             setDesignsSheetOpen(true);
+            void refreshMobileCatalog();
           }}
           style={({ pressed }) => ({
             flexShrink: 1,
@@ -1285,14 +1350,14 @@ export function MobileCanvas({
             flexDirection: "row",
             alignItems: "center",
             gap: 6,
-            opacity: designs.length === 0 ? 0.5 : 1,
+            opacity: designs.length === 0 && !hasCatalog ? 0.5 : 1,
           })}
         >
           <Icon icon={{ svg: PLUGIN_ICON_SVG }} size={15} color={theme.accent} />
           <Text numberOfLines={1} style={{ color: theme.foreground, fontSize: 14, fontWeight: "600", flexShrink: 1 }}>
-            {currentSummary ? (currentSummary.error ? `${currentSummary.slug} ⚠` : currentSummary.title) : t("panelTitle")}
+            {currentSummary ? (currentSummary.error ? `${currentSummary.slug} ⚠` : currentSummary.title) : design?.manifest?.title ?? t("panelTitle")}
           </Text>
-          {designs.length > 0 ? <Icon name="ChevronDown" size={14} color={theme.foregroundMuted} /> : null}
+          {designs.length > 0 || hasCatalog ? <Icon name="ChevronDown" size={14} color={theme.foregroundMuted} /> : null}
         </Pressable>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -1456,6 +1521,42 @@ export function MobileCanvas({
         >
           <Icon name="AlertCircle" size={14} color={theme.statusWarning} />
           <Text style={{ color: theme.foreground, fontSize: 12, flex: 1, lineHeight: 17 }}>{t("readOnlyBanner")}</Text>
+        </View>
+      ) : null}
+
+      {/* Sibling Worktree Notice */}
+      {!effectiveReadOnly && siblingWorkspaceNotice ? (
+        <View
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 7,
+            backgroundColor: theme.surface1,
+            borderBottomWidth: 1,
+            borderColor: theme.accent,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <Text numberOfLines={2} style={{ color: theme.foreground, fontSize: 12, flex: 1, lineHeight: 17 }}>
+            {t("siblingWorkspaceBanner", { workspace: siblingWorkspaceNotice.workspaceName })}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={siblingWorkspaceNotice.onOpenWorkspace}
+            style={{
+              minHeight: 30,
+              paddingHorizontal: 10,
+              borderRadius: 8,
+              backgroundColor: theme.accent,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ color: theme.accentForeground, fontSize: 12, fontWeight: "600" }}>
+              {t("switchToOwnerWorkspace")}
+            </Text>
+          </Pressable>
         </View>
       ) : null}
 
@@ -1830,26 +1931,90 @@ export function MobileCanvas({
           </Pressable>
         ) : null}
 
-        {/* One-time subtle comment-mode guidance pill */}
-        {mode === "comment" && !effectiveReadOnly && !commentTipDismissed && pendingComments.length === 0 && !tweaksVisible && stageHtml ? (
-          <Pressable
-            onPress={() => setCommentTipDismissed(true)}
+        {/* Comment-mode sub-tool switcher (Tap vs Box marquee) + one-time guidance pill */}
+        {mode === "comment" && !effectiveReadOnly && !tweaksVisible && stageHtml ? (
+          <View
+            pointerEvents="box-none"
             style={{
               position: "absolute",
               top: 10,
-              alignSelf: "center",
-              paddingHorizontal: 12,
-              paddingVertical: 6,
-              borderRadius: 16,
-              backgroundColor: theme.foreground,
-              flexDirection: "row",
+              left: 12,
+              right: 12,
               alignItems: "center",
               gap: 6,
             }}
           >
-            <Icon name="MousePointerClick" size={13} color={theme.surface0} />
-            <Text style={{ color: theme.surface0, fontSize: 12, fontWeight: "500" }}>{t("mobileCommentHint")}</Text>
-          </Pressable>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                padding: 3,
+                borderRadius: 18,
+                backgroundColor: theme.surface1,
+                borderWidth: 1,
+                borderColor: theme.border,
+                gap: 2,
+                shadowColor: "#000",
+                shadowOpacity: 0.14,
+                shadowRadius: 8,
+                shadowOffset: { width: 0, height: 3 },
+              }}
+            >
+              {(["tap", "box"] as const).map((toolOption) => {
+                const on = commentTool === toolOption;
+                return (
+                  <Pressable
+                    key={toolOption}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: on }}
+                    onPress={() => setCommentTool(toolOption)}
+                    style={{
+                      minHeight: 28,
+                      paddingHorizontal: 11,
+                      borderRadius: 14,
+                      backgroundColor: on ? theme.accent : "transparent",
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                    }}
+                  >
+                    <Icon
+                      name={toolOption === "tap" ? "MousePointerClick" : "SquareDashed"}
+                      size={13}
+                      color={on ? theme.accentForeground : theme.foregroundMuted}
+                    />
+                    <Text
+                      style={{
+                        color: on ? theme.accentForeground : theme.foreground,
+                        fontSize: 12,
+                        fontWeight: on ? "600" : "500",
+                      }}
+                    >
+                      {t(toolOption === "tap" ? "commentToolTap" : "commentToolBox")}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {!commentTipDismissed && pendingComments.length === 0 ? (
+              <Pressable
+                onPress={() => setCommentTipDismissed(true)}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 5,
+                  borderRadius: 14,
+                  backgroundColor: theme.foreground,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                <Text style={{ color: theme.surface0, fontSize: 11, fontWeight: "500" }}>
+                  {t(commentTool === "box" ? "mobileCommentBoxHint" : "mobileCommentHint")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         ) : null}
 
         {/* Thumb-Reachable Floating Bottom Capsule (hidden while Live Tweaks Dock is visible) */}
@@ -2528,6 +2693,11 @@ export function MobileCanvas({
                 <Text numberOfLines={1} style={{ color: theme.foreground, fontSize: 13, fontWeight: "600" }}>
                   {newCommentDraft.artboardTitle} · {humanAnchorTarget(newCommentDraft.picked)}
                 </Text>
+                {formatRegionBadge(newCommentDraft.picked.region, t) ? (
+                  <Text numberOfLines={1} style={{ color: theme.accent, fontSize: 11, fontWeight: "600" }}>
+                    {formatRegionBadge(newCommentDraft.picked.region, t)}
+                  </Text>
+                ) : null}
                 {newCommentDraft.picked.dcId && newCommentDraft.picked.text ? (
                   <Text numberOfLines={1} style={{ color: theme.foregroundMuted, fontSize: 11 }}>
                     #{newCommentDraft.picked.dcId}
@@ -2622,7 +2792,10 @@ export function MobileCanvas({
                 {(artboards.find((a) => a.id === activeModalComment.anchor.artboardId)?.title ??
                   activeModalComment.anchor.artboardId) +
                   " · " +
-                  humanAnchorTarget(activeModalComment.anchor)}
+                  humanAnchorTarget(activeModalComment.anchor) +
+                  (formatRegionBadge(activeModalComment.anchor.region, t)
+                    ? ` · ${formatRegionBadge(activeModalComment.anchor.region, t)}`
+                    : "")}
               </Text>
 
               {commentModal.editing && !effectiveReadOnly ? (
@@ -3076,11 +3249,200 @@ export function MobileCanvas({
         </Modal.Content>
       </Modal>
 
-      {/* ---- Sheet 4: Design Switcher (Zero "New design" entry!) ---- */}
+      {/* ---- Sheet 4: Design Switcher (All Projects Grouped; Zero "New design" entry!) ---- */}
       <Modal open={designsSheetOpen} onOpenChange={setDesignsSheetOpen} title={t("designPicker")}>
         <Modal.Content>
           <View style={{ gap: 8 }}>
-            {designs.map((summary) => {
+            {catalogSnapshot && catalogSnapshot.groups.length > 0
+              ? catalogSnapshot.groups.map((group) => (
+                  <View key={group.projectKey} style={{ gap: 6, marginTop: group.isCurrentProject ? 0 : 6 }}>
+                    <Text
+                      style={{
+                        color: theme.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: "600",
+                        paddingHorizontal: 2,
+                      }}
+                    >
+                      {group.label}
+                    </Text>
+                    {group.designs.map((entry) => {
+                      const localSummary = entry.isCurrentStorage
+                        ? designs.find((d) => d.slug === entry.slug)
+                        : undefined;
+                      const active = entry.isCurrentStorage && entry.slug === (design?.slug ?? currentSlugRef.current);
+                      const isRenaming = Boolean(localSummary && renamingSlug === entry.slug);
+                      const isDeleting = Boolean(localSummary && confirmDeleteSlug === entry.slug);
+
+                      if (localSummary && isDeleting) {
+                        return (
+                          <View
+                            key={entry.cardId}
+                            style={{
+                              padding: 12,
+                              borderRadius: 10,
+                              borderWidth: 1,
+                              borderColor: theme.statusDanger,
+                              backgroundColor: theme.surface1,
+                              gap: 10,
+                            }}
+                          >
+                            <Text style={{ color: theme.statusDanger, fontSize: 14, fontWeight: "600" }}>
+                              {t("deleteDesignTitle", { title: localSummary.title })}
+                            </Text>
+                            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => setConfirmDeleteSlug(null)}
+                                style={{
+                                  minHeight: 36,
+                                  paddingHorizontal: 12,
+                                  borderRadius: 8,
+                                  borderWidth: 1,
+                                  borderColor: theme.border,
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                }}
+                              >
+                                <Text style={{ color: theme.foregroundMuted, fontSize: 13 }}>{t("cancel")}</Text>
+                              </Pressable>
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => void confirmDelete(localSummary)}
+                                style={{
+                                  minHeight: 36,
+                                  paddingHorizontal: 14,
+                                  borderRadius: 8,
+                                  backgroundColor: theme.statusDanger,
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                }}
+                              >
+                                <Text style={{ color: "#fff", fontSize: 13, fontWeight: "600" }}>{t("deleteConfirm")}</Text>
+                              </Pressable>
+                            </View>
+                          </View>
+                        );
+                      }
+
+                      if (localSummary && isRenaming) {
+                        return (
+                          <View
+                            key={entry.cardId}
+                            style={{
+                              padding: 10,
+                              borderRadius: 10,
+                              borderWidth: 1,
+                              borderColor: theme.accent,
+                              backgroundColor: theme.surface1,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 8,
+                            }}
+                          >
+                            <TextInput
+                              value={renameText}
+                              onChangeText={setRenameText}
+                              autoFocus
+                              style={{
+                                flex: 1,
+                                height: 36,
+                                paddingHorizontal: 10,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.border,
+                                backgroundColor: theme.surface0,
+                                color: theme.foreground,
+                                fontSize: 14,
+                              }}
+                            />
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => void submitRename(localSummary)}
+                              style={{
+                                minHeight: 36,
+                                paddingHorizontal: 12,
+                                borderRadius: 8,
+                                backgroundColor: theme.accent,
+                                alignItems: "center",
+                                justifyContent: "center",
+                              }}
+                            >
+                              <Text style={{ color: theme.accentForeground, fontSize: 13, fontWeight: "600" }}>{t("save")}</Text>
+                            </Pressable>
+                          </View>
+                        );
+                      }
+
+                      return (
+                        <View
+                          key={entry.cardId}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: active ? theme.accent : theme.border,
+                            backgroundColor: active ? theme.surface2 : theme.surface1,
+                            overflow: "hidden",
+                          }}
+                        >
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => void handleOpenMobileCatalogEntry(entry)}
+                            style={{ flex: 1, padding: 12, gap: 3 }}
+                          >
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                              {active ? <Icon name="Check" size={14} color={theme.accent} /> : null}
+                              <Text numberOfLines={1} style={{ color: theme.foreground, fontSize: 14, fontWeight: active ? "600" : "500", flex: 1 }}>
+                                {entry.error ? `${entry.slug} ⚠` : entry.title}
+                              </Text>
+                              {entry.source === "remote" ? (
+                                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: "600" }}>{t("homeRemoteBadge")}</Text>
+                              ) : !entry.isCurrentProject ? (
+                                <Icon name="ChevronRight" size={14} color={theme.foregroundMuted} />
+                              ) : !entry.isCurrentStorage && entry.workspaceName ? (
+                                <Text numberOfLines={1} style={{ color: theme.foregroundMuted, fontSize: 11, maxWidth: 100 }}>
+                                  {entry.workspaceName}
+                                </Text>
+                              ) : null}
+                            </View>
+                            <Text style={{ color: theme.foregroundMuted, fontSize: 12 }}>
+                              {t(entry.artboards === 1 ? "artboards_one" : "artboards_other", { count: String(entry.artboards) })}
+                              {entry.openComments > 0
+                                ? ` · ${t(entry.openComments === 1 ? "openComments_one" : "openComments_other", { count: String(entry.openComments) })}`
+                                : ""}
+                            </Text>
+                          </Pressable>
+                          {!effectiveReadOnly && localSummary ? (
+                            <View style={{ flexDirection: "row", paddingRight: 6, gap: 2 }}>
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={t("renameDesign")}
+                                onPress={() => {
+                                  setRenameText(localSummary.title);
+                                  setRenamingSlug(localSummary.slug);
+                                }}
+                                style={{ width: 36, height: 36, alignItems: "center", justifyContent: "center", borderRadius: 8 }}
+                              >
+                                <Icon name="Pencil" size={15} color={theme.foregroundMuted} />
+                              </Pressable>
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={t("deleteConfirm")}
+                                onPress={() => setConfirmDeleteSlug(localSummary.slug)}
+                                style={{ width: 36, height: 36, alignItems: "center", justifyContent: "center", borderRadius: 8 }}
+                              >
+                                <Icon name="Trash2" size={15} color={theme.statusDanger} />
+                              </Pressable>
+                            </View>
+                          ) : null}
+                        </View>
+                      );
+                    })}
+                  </View>
+                ))
+              : designs.map((summary) => {
               const active = summary.slug === (design?.slug ?? currentSlugRef.current);
               const isRenaming = renamingSlug === summary.slug;
               const isDeleting = confirmDeleteSlug === summary.slug;

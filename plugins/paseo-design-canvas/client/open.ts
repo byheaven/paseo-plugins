@@ -17,6 +17,34 @@ export type Handoff = { kind: "design"; slug: string; remoteOpened?: boolean } |
 
 const pending = new Map<string, Handoff>();
 const listeners = new Map<string, Set<(handoff: Handoff) => void>>();
+const pendingByTab = new Map<string, Handoff>();
+const tabListeners = new Map<string, Set<(handoff: Handoff) => void>>();
+
+/** Passes a design to a specific Design panel tab by tabId without clobbering sibling design tabs. */
+export function handOffToTab(tabId: string, handoff: Handoff): void {
+  const open = tabListeners.get(tabId);
+  if (open?.size) {
+    for (const listener of open) listener(handoff);
+    return;
+  }
+  pendingByTab.set(tabId, handoff);
+}
+
+export function takeTabHandoff(tabId: string): Handoff | undefined {
+  const handoff = pendingByTab.get(tabId);
+  pendingByTab.delete(tabId);
+  return handoff;
+}
+
+export function listenTabHandoff(tabId: string, listener: (handoff: Handoff) => void): () => void {
+  const set = tabListeners.get(tabId) ?? new Set();
+  set.add(listener);
+  tabListeners.set(tabId, set);
+  return () => {
+    set.delete(listener);
+    if (set.size === 0) tabListeners.delete(tabId);
+  };
+}
 
 /** Passes a design to the workspace's Design panel: to the open one, else to the next one that mounts. */
 export function handOff(workspaceId: string, handoff: Handoff): void {
@@ -57,10 +85,12 @@ export async function showWorkspaceCanvas(
     workspaceId: string;
     agentId?: string | null;
     slug?: string | null;
+    title?: string | null;
+    remoteOpened?: boolean;
     placement?: PanelPlacement;
     compact?: boolean;
   },
-): Promise<void> {
+): Promise<{ tabId: string; paneId: string | null }> {
   if (input.agentId) {
     navigation?.openAgent({ agentId: input.agentId });
   } else {
@@ -73,12 +103,16 @@ export async function showWorkspaceCanvas(
   for (;;) {
     try {
       const layout = client.workspaceLayout(input.workspaceId);
-      openCanvasInWorkspace(layout, {
+      const loc = openCanvasInWorkspace(layout, {
         agentId: input.agentId,
         slug: input.slug,
+        title: input.title,
         placement: input.placement ?? "explorer",
       });
-      return;
+      if (input.slug) {
+        handOffToTab(loc.tabId, { kind: "design", slug: input.slug, ...(input.remoteOpened ? { remoteOpened: true } : {}) });
+      }
+      return loc;
     } catch (error) {
       if (Date.now() > deadline) throw error;
       await new Promise((resolve) => setTimeout(resolve, 150));
@@ -145,11 +179,11 @@ export async function openDesignFromHome(input: {
       expectedContentDigest: input.remoteContentDigest ?? null,
       workspaceId: input.preferredWorkspaceId ?? null,
     });
-    handOff(pulled.workspaceId, { kind: "design", slug: pulled.slug, remoteOpened: true });
     await showWorkspaceCanvas(client, navigation, {
       workspaceId: pulled.workspaceId,
       agentId: null,
       slug: pulled.slug,
+      remoteOpened: true,
       placement,
       compact,
     });
@@ -160,7 +194,6 @@ export async function openDesignFromHome(input: {
   const inspected = await client.rpc(inspectDesignAgent, target);
 
   if (inspected.state === "active") {
-    handOff(inspected.workspaceId, { kind: "design", slug });
     await showWorkspaceCanvas(client, navigation, {
       workspaceId: inspected.workspaceId,
       agentId: inspected.agentId,
@@ -179,7 +212,6 @@ export async function openDesignFromHome(input: {
   ) {
     const activeWsId = inspected.workspaceId ?? workspaceId;
     if (activeWsId) {
-      handOff(activeWsId, { kind: "design", slug });
       await showWorkspaceCanvas(client, navigation, {
         workspaceId: activeWsId,
         agentId: null,
@@ -195,7 +227,6 @@ export async function openDesignFromHome(input: {
     const confirmedActiveWsId =
       inspected.workspaceState === "active" ? (inspected.workspaceId ?? workspaceId) : null;
     if (confirmedActiveWsId) {
-      handOff(confirmedActiveWsId, { kind: "design", slug });
       await showWorkspaceCanvas(client, navigation, {
         workspaceId: confirmedActiveWsId,
         agentId: null,
@@ -231,7 +262,6 @@ export async function openDesignFromHome(input: {
   // state === "missing": open the active workspace directly (never spawning a blank session just to view).
   const activeWsId = inspected.workspaceId ?? (inspected.workspaceState === "active" ? workspaceId : null);
   if (activeWsId) {
-    handOff(activeWsId, { kind: "design", slug });
     await showWorkspaceCanvas(client, navigation, {
       workspaceId: activeWsId,
       agentId: inspected.fallbackAgentId ?? null,
@@ -261,7 +291,6 @@ export async function restoreAndOpenDesign(input: {
     ? { storageKey: info.storageKey, slug: info.slug, agentId: info.agentId }
     : { workspaceId: info.workspaceId!, slug: info.slug, agentId: info.agentId };
   const restored = await client.rpc(restoreDesignAgent, target);
-  handOff(restored.workspaceId, { kind: "design", slug: info.slug });
   await showWorkspaceCanvas(client, navigation, {
     workspaceId: restored.workspaceId,
     agentId: restored.agentId,
@@ -285,7 +314,6 @@ export async function createSessionAndOpenDesign(input: {
   const { client, navigation, workspaceId, storageKey, slug, placement, compact } = input;
   const target = workspaceId ? { workspaceId, slug } : { storageKey: storageKey!, slug };
   const created = await client.rpc(createDesignAgent, target);
-  handOff(created.workspaceId, { kind: "design", slug });
   await showWorkspaceCanvas(client, navigation, {
     workspaceId: created.workspaceId,
     agentId: created.agentId,
