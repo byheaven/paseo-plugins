@@ -1,4 +1,4 @@
-import { type PluginSurfaceProps, useSettings, useTranslation } from "@getpaseo/plugin/client";
+import { type PluginSurfaceProps, useRpc, useSettings, useTranslation } from "@getpaseo/plugin/client";
 import {
   Loading,
   ScrollView,
@@ -9,8 +9,10 @@ import {
   SettingsSelect,
   useToast,
 } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Text, View } from "react-native";
+import { listLivingModels } from "../shared/rpc";
 import {
   type DesignCanvasConfig,
   designCanvasSettings,
@@ -21,6 +23,12 @@ import {
 } from "../shared/settings";
 import { messages } from "./i18n";
 import { setCachedPlacement } from "./layout-helper";
+import { modelLabel, type Translate } from "./living-impact";
+import { livingModelChoices } from "./living-models";
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 export const SETTINGS_SCREEN_ID = "settings";
 
@@ -30,6 +38,13 @@ export function DesignCanvasSettingsScreen({ theme, layout }: PluginSurfaceProps
   const state = useSettings(designCanvasSettings);
   const [rootDraft, setRootDraft] = useState<string | null>(null);
   const [publicReposDraft, setPublicReposDraft] = useState<string | null>(null);
+
+  const callListLivingModels = useRpc(listLivingModels);
+  const livingModels = useQuery({
+    queryKey: ["design-canvas-living-models"],
+    queryFn: () => callListLivingModels({}),
+    staleTime: 30_000,
+  });
 
   if (state.status === "loading") return <Loading />;
 
@@ -191,6 +206,30 @@ export function DesignCanvasSettingsScreen({ theme, layout }: PluginSurfaceProps
             ]}
             onValueChange={(val) => void savePatch({ livingCatchupEnabled: val === "on" })}
           />
+          {values.livingCatchupEnabled ? (
+            <SettingsSelect
+              label={t("settingsLivingModel")}
+              hint={[
+                t("settingsLivingModelHint"),
+                livingModels.data?.autoResolved
+                  ? t("settingsLivingModelResolved", { model: modelLabel(livingModels.data.autoResolved) })
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              error={
+                livingModels.error
+                  ? describe(livingModels.error)
+                  : livingModels.data && !livingModels.data.autoResolved
+                    ? t("settingsLivingModelNone")
+                    : null
+              }
+              value={values.livingModelRoute}
+              disabled={state.saving}
+              options={livingModelChoices(livingModels.data?.options ?? [], values.livingModelRoute, t as unknown as Translate)}
+              onValueChange={(livingModelRoute) => void savePatch({ livingModelRoute })}
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 

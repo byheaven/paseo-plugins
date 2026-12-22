@@ -481,7 +481,7 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
     const tab2Events: string[] = [];
     const stop1 = listenTabHandoff("tab-1", (h) => tab1Events.push(h.kind === "design" ? h.slug : "new"));
     const stop2 = listenTabHandoff("tab-2", (h) => tab2Events.push(h.kind === "design" ? h.slug : "new"));
-    handOffToTab("tab-2", { kind: "design", slug: "beta", remoteOpened: true });
+    handOffToTab("tab-2", { kind: "design", slug: "beta" });
     expect(tab1Events).toEqual([]);
     expect(tab2Events).toEqual(["beta"]);
     stop1();

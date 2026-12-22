@@ -25,6 +25,7 @@ import {
   exportDesign,
   getDesign,
   getDesignVersion,
+  getLivingImpact,
   getSyncStatus,
   importDesign,
   initCanvas,
@@ -35,6 +36,7 @@ import {
   listLaunchModels,
   listWorkspaceAgents,
   markCommentsSent,
+  markLivingAligned,
   moveArtboard,
   moveElement,
   publishPrDecisionCard,
@@ -44,9 +46,14 @@ import {
   removeInsertedImage,
   renameDesign,
   resolveSyncConflict,
+  restoreLivingBaselines,
   saveTweaks,
+  startLivingRefresh,
+  suggestLivingScopes,
+  summarizeLivingImpact,
   syncDesigns,
   updateComment,
+  updateLivingScopes,
   uploadAsset,
   verifyWorkspaceAgent,
   type WorkspaceAgentSummary,
@@ -64,7 +71,6 @@ import {
 import { MobileCanvas } from "./mobile-canvas";
 import {
   type Handoff,
-  handOffToTab,
   listenHandoff,
   listenTabHandoff,
   openDesignFromHome,
@@ -159,6 +165,9 @@ export function DesignPanel({
   const isSiblingWorktree = Boolean(effectiveSourceWorkspaceId && effectiveSourceWorkspaceId !== workspaceId);
   const isOrphanedExternal = Boolean(!effectiveSourceWorkspaceId && effectiveStorageKey);
   const boundWorkspaceId = effectiveSourceWorkspaceId ?? (isOrphanedExternal ? null : workspaceId);
+  // Turning Living Design off removes its calls, so the canvas shows no status and offers no action for it.
+  const livingEnabled = settings.status !== "ready" || settings.values.livingCatchupEnabled;
+  const livingWorkspaceId = livingEnabled ? boundWorkspaceId : null;
   const isPinnedTab = !useMobileStage && Boolean(params.slug);
 
   const [siblingWorkspaceName, setSiblingWorkspaceName] = useState<string | null>(null);
@@ -308,6 +317,13 @@ export function DesignPanel({
     publishPrDecisionCard: useRpc(publishPrDecisionCard),
     checkLivingDesigns: useRpc(checkLivingDesigns),
     applyLivingCandidate: useRpc(applyLivingCandidate),
+    getLivingImpact: useRpc(getLivingImpact),
+    summarizeLivingImpact: useRpc(summarizeLivingImpact),
+    startLivingRefresh: useRpc(startLivingRefresh),
+    markLivingAligned: useRpc(markLivingAligned),
+    restoreLivingBaselines: useRpc(restoreLivingBaselines),
+    suggestLivingScopes: useRpc(suggestLivingScopes),
+    updateLivingScopes: useRpc(updateLivingScopes),
   };
 
   const panelMetaRef = useRef<{
@@ -373,16 +389,10 @@ export function DesignPanel({
     if (handoff?.kind === "design") return handoff.slug;
     return tabState.slug;
   });
-  const [remoteOpened, setRemoteOpened] = useState<boolean>(() => {
-    const handoff = initialHandoffRef.current;
-    return Boolean(handoff?.kind === "design" && handoff.remoteOpened);
-  });
   const [commentDraftBySlug, setCommentDraftBySlug] = useState<Record<string, PersistedCommentDraft | null>>({});
   const [expectNewKnown, setExpectNewKnown] = useState<readonly string[] | null>(null);
   const selectedSlugRef = useRef<string | null>(selectedSlug);
   selectedSlugRef.current = selectedSlug;
-  const remoteOpenedRef = useRef<boolean>(remoteOpened);
-  remoteOpenedRef.current = remoteOpened;
   const commentDraftBySlugRef = useRef(commentDraftBySlug);
   commentDraftBySlugRef.current = commentDraftBySlug;
   const createInFlightRef = useRef(false);
@@ -434,12 +444,10 @@ export function DesignPanel({
         if (latest.current.isPinnedTab && params.slug && next.slug !== params.slug) return;
         setExpectNewKnown(null);
         setMobileBinding(null);
-        setRemoteOpened(Boolean(next.remoteOpened));
         selectedSlugRef.current = next.slug;
         setSelectedSlug(next.slug);
         handleRef.current?.select(next.slug);
       } else if (!latest.current.isPinnedTab) {
-        setRemoteOpened(false);
         setExpectNewKnown(next.known);
         handleRef.current?.expectNew(next.known);
       }
@@ -688,7 +696,6 @@ export function DesignPanel({
         let targetSlug = entry.slug;
         let targetWsId: string | null = entry.workspaceId;
         let targetStorageKey: string | null = entry.storageKey;
-        let wasRemote = false;
 
         if (entry.source === "remote") {
           if (!entry.repositoryId) throw new Error("Remote design is missing repository identity.");
@@ -703,7 +710,6 @@ export function DesignPanel({
           targetSlug = pulled.slug;
           targetWsId = pulled.workspaceId;
           targetStorageKey = pulled.storageKey;
-          wasRemote = true;
         }
 
         if (latest.current.useMobileStage) {
@@ -716,13 +722,12 @@ export function DesignPanel({
             slug: targetSlug,
             title: entry.title,
           });
-          setRemoteOpened(wasRemote);
           selectedSlugRef.current = targetSlug;
           setSelectedSlug(targetSlug);
           return;
         }
 
-        const opened = openDesignInSiblingTab(latest.current.workspaceLayout, {
+        openDesignInSiblingTab(latest.current.workspaceLayout, {
           currentTabId: latest.current.tabId,
           currentWorkspaceId: workspaceId,
           slug: targetSlug,
@@ -730,9 +735,6 @@ export function DesignPanel({
           storageKey: !targetWsId ? targetStorageKey : null,
           title: entry.title,
         });
-        if (wasRemote) {
-          handOffToTab(opened.tabId, { kind: "design", slug: targetSlug, remoteOpened: true });
-        }
         return;
       }
 
@@ -891,18 +893,33 @@ export function DesignPanel({
               ...(prNumber ? { prNumber } : {}),
             })
         : undefined,
-      checkLivingDesigns: boundWorkspaceId
-        ? (opts) => latest.current.calls.checkLivingDesigns({ workspaceId: boundWorkspaceId, ...(opts ?? {}) })
-        : undefined,
-      applyLivingCandidate: boundWorkspaceId
-        ? (slug, action, force) =>
-            latest.current.calls.applyLivingCandidate({
-              workspaceId: boundWorkspaceId,
-              slug,
-              action,
-              ...(force ? { force } : {}),
-            })
-        : undefined,
+      ...(livingWorkspaceId
+        ? {
+            checkLivingDesigns: (opts) =>
+              latest.current.calls.checkLivingDesigns({ workspaceId: livingWorkspaceId, ...(opts ?? {}) }),
+            getLivingImpact: (slug, opts) =>
+              latest.current.calls.getLivingImpact({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
+            summarizeLivingImpact: (slug, opts) =>
+              latest.current.calls.summarizeLivingImpact({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
+            startLivingRefresh: (slug, artboardIds, opts) =>
+              latest.current.calls.startLivingRefresh({ workspaceId: livingWorkspaceId, slug, artboardIds, ...(opts ?? {}) }),
+            markLivingAligned: (slug, opts) =>
+              latest.current.calls.markLivingAligned({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
+            restoreLivingBaselines: (slug, snapshot) =>
+              latest.current.calls.restoreLivingBaselines({ workspaceId: livingWorkspaceId, slug, snapshot }),
+            suggestLivingScopes: (slug) =>
+              latest.current.calls.suggestLivingScopes({ workspaceId: livingWorkspaceId, slug }),
+            updateLivingScopes: (slug, scopes) =>
+              latest.current.calls.updateLivingScopes({ workspaceId: livingWorkspaceId, slug, ...scopes }),
+            applyLivingCandidate: (slug, action, expectedRunId) =>
+              latest.current.calls.applyLivingCandidate({
+                workspaceId: livingWorkspaceId,
+                slug,
+                action,
+                ...(expectedRunId ? { expectedRunId } : {}),
+              }),
+          } satisfies Partial<CanvasApi>
+        : {}),
       startDesign: boundWorkspaceId
         ? (targetAgentId, brief) =>
             startDesign({
@@ -914,7 +931,7 @@ export function DesignPanel({
         : undefined,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [storageTargetKey, boundWorkspaceId, createSessionInLeftPane, listAllDesignsForCatalog, openCatalogDesign],
+    [storageTargetKey, boundWorkspaceId, livingWorkspaceId, createSessionInLeftPane, listAllDesignsForCatalog, openCatalogDesign],
   );
 
   const siblingWorkspaceNotice = useMemo(() => {
@@ -950,7 +967,6 @@ export function DesignPanel({
       initialActiveLeftAgentId: latest.current.effectiveLeftAgentId,
       initialLaunchModels: latest.current.launchModels,
       initialCommentDraftBySlug: commentDraftBySlugRef.current,
-      remoteOpened: remoteOpenedRef.current,
       onOpenAgent: openAgentChat,
       onCommentDraftChange: handleCommentDraftChange,
       onSlugChange: handleSlugChange,
@@ -1001,6 +1017,7 @@ export function DesignPanel({
         api={api}
         t={t as unknown as Translate}
         theme={theme.colors}
+        fontSize={theme.fontSize}
         selectedSlug={selectedSlug}
         onSlugChange={handleSlugChange}
         expectNewKnown={expectNewKnown}
@@ -1011,7 +1028,6 @@ export function DesignPanel({
         commentDraftBySlug={commentDraftBySlug}
         onCommentDraftChange={handleCommentDraftChange}
         agentStatus={activeStatus}
-        remoteOpened={remoteOpened}
         siblingWorkspaceNotice={siblingWorkspaceNotice}
         onTitleChange={setCurrentTitle}
         onBackToChat={chatTargetId ? handleBackToChat : undefined}

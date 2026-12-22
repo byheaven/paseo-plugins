@@ -13,9 +13,13 @@ import {
   editTextSchema,
   formatCatalogScopeKey,
   homeCatalogEntrySchema,
+  livingArtboardKindSchema,
+  livingImpactSummarySchema,
   livingRuntimeStatusSchema,
+  livingSummaryRunSchema,
   manifestSchema,
   moveStyleSchema,
+  safeWatchPathSchema,
   slugSchema,
   storageKeySchema,
   textTargetSchema,
@@ -233,6 +237,8 @@ export const homeDesignSchema = designSummarySchema.extend({
   hasLiving: z.boolean(),
   livingStatus: livingRuntimeStatusSchema.nullable(),
   livingCandidateReady: z.boolean(),
+  livingStaleArtboardCount: z.number().int().min(0).optional(),
+  livingTotalArtboardCount: z.number().int().min(0).optional(),
   category: designCategorySchema,
   categoryOverride: designCategorySchema.nullable(),
   pinned: z.boolean(),
@@ -613,9 +619,18 @@ export const designSyncItemSchema = z.object({
   conflictRemoteCommit: z.string().nullable(),
   conflictRemoteDigest: z.string().nullable().optional(),
   livingStatus: livingRuntimeStatusSchema.nullable(),
+  livingHasTracking: z.boolean().optional(),
   livingChangedPaths: z.array(z.string()),
   livingCandidateReady: z.boolean(),
   livingLastError: z.string().nullable().optional(),
+  livingStaleArtboardIds: z.array(slugSchema).optional(),
+  livingStaleCount: z.number().int().min(0).optional(),
+  livingTotalArtboards: z.number().int().min(0).optional(),
+  livingAuthRequired: z.boolean().optional(),
+  livingRunId: z.string().max(64).nullable().optional(),
+  livingSelectedArtboards: z.array(slugSchema).optional(),
+  livingSummaryStatus: z.enum(["idle", "running", "ready", "failed"]).optional(),
+  livingResolvedModel: z.string().max(160).nullable().optional(),
 });
 export type DesignSyncItem = z.infer<typeof designSyncItemSchema>;
 
@@ -720,6 +735,91 @@ export const publishPrDecisionCard = defineRpc({
   }),
 });
 
+export const livingFilteredReasonSchema = z.enum([
+  "ignored_path",
+  "test_or_fixture",
+  "docs_or_config",
+  "comments_or_imports_only",
+]);
+export type LivingFilteredReason = z.infer<typeof livingFilteredReasonSchema>;
+
+export const livingFilteredPathSchema = z.object({
+  path: z.string().max(512),
+  reason: livingFilteredReasonSchema,
+});
+export type LivingFilteredPath = z.infer<typeof livingFilteredPathSchema>;
+
+export const livingArtboardImpactSchema = z.object({
+  artboardId: slugSchema,
+  title: z.string().max(200),
+  file: z.string().max(256),
+  kind: z.enum(["html", "screenshot"]),
+  kindSource: z.enum(["explicit", "auto"]),
+  kindReason: z.string().max(240),
+  status: z.enum(["fresh", "stale", "unknown"]),
+  reflectedCommit: z.string().nullable(),
+  targetCommit: z.string().nullable(),
+  watchPaths: z.array(z.string()),
+  sharedWatchPaths: z.array(z.string()),
+  uiChangedPaths: z.array(z.string()),
+  sharedChangedPaths: z.array(z.string()),
+  filteredPaths: z.array(livingFilteredPathSchema),
+  dirtyPaths: z.array(z.string()),
+  reason: z.string().nullable(),
+});
+export type LivingArtboardImpact = z.infer<typeof livingArtboardImpactSchema>;
+
+export const livingAuthStateSchema = z.object({
+  authorized: z.boolean(),
+  source: z.string().nullable(),
+  reason: z.string().nullable(),
+});
+export type LivingAuthState = z.infer<typeof livingAuthStateSchema>;
+
+export const livingPendingRefreshSchema = z.object({
+  status: livingRuntimeStatusSchema,
+  runId: z.string().nullable(),
+  targetCommit: z.string().nullable(),
+  selectedArtboardIds: z.array(slugSchema),
+  candidateReady: z.boolean(),
+  resolvedModel: z.string().nullable(),
+  lastError: z.string().nullable(),
+  deadlineAt: z.number().nullable(),
+});
+export type LivingPendingRefresh = z.infer<typeof livingPendingRefreshSchema>;
+
+export const livingImpactReportSchema = z.object({
+  slug: slugSchema,
+  designId: z.string().nullable(),
+  livingConfigHash: z.string().nullable(),
+  liveDigest: z.string().nullable(),
+  hasLiving: z.boolean(),
+  livingEnabled: z.boolean(),
+  scopingMode: z.enum(["artboard", "coarse"]),
+  status: livingRuntimeStatusSchema,
+  sourceBranch: z.string().nullable(),
+  targetSource: z.enum(["origin", "head", "none"]),
+  reflectedCommit: z.string().nullable(),
+  targetCommit: z.string().nullable(),
+  originFetched: z.boolean(),
+  checkedAt: z.number(),
+  staleArtboardCount: z.number().int().min(0),
+  totalArtboardCount: z.number().int().min(0),
+  openCommentCount: z.number().int().min(0),
+  hasSyncConflict: z.boolean(),
+  authState: livingAuthStateSchema,
+  sharedWatchPaths: z.array(z.string()),
+  ignorePaths: z.array(z.string()),
+  artboards: z.array(livingArtboardImpactSchema),
+  summary: livingImpactSummarySchema.nullable(),
+  summaryRun: livingSummaryRunSchema.nullable(),
+  pendingRefresh: livingPendingRefreshSchema.nullable(),
+  resolvedModelPreview: z.string().nullable(),
+  resolvedModelError: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type LivingImpactReport = z.infer<typeof livingImpactReportSchema>;
+
 export const livingCheckItemSchema = z.object({
   slug: slugSchema,
   status: livingRuntimeStatusSchema,
@@ -728,6 +828,11 @@ export const livingCheckItemSchema = z.object({
   changedPaths: z.array(z.string()),
   dirtyPaths: z.array(z.string()),
   candidateReady: z.boolean(),
+  staleArtboardIds: z.array(slugSchema).optional(),
+  totalArtboards: z.number().int().min(0).optional(),
+  authRequired: z.boolean().optional(),
+  summaryStatus: z.enum(["idle", "running", "ready", "failed"]).optional(),
+  runId: z.string().nullable().optional(),
   error: z.string().nullable(),
 });
 export type LivingCheckItem = z.infer<typeof livingCheckItemSchema>;
@@ -738,11 +843,169 @@ export const checkLivingDesigns = defineRpc({
     workspaceId: z.string().min(1),
     slug: slugSchema.optional(),
     fetchOrigin: z.boolean().optional(),
+    /** Deprecated: server never auto-spawns LLM agents during open/check. */
     triggerCatchup: z.boolean().optional(),
   }),
   output: z.object({
     defaultBranch: z.string().nullable(),
     items: z.array(livingCheckItemSchema),
+  }),
+});
+
+export const getLivingImpact = defineRpc({
+  name: "get_living_impact",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    fetchOrigin: z.boolean().optional(),
+  }),
+  output: livingImpactReportSchema,
+});
+
+export const summarizeLivingImpact = defineRpc({
+  name: "summarize_living_impact",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    fetchOrigin: z.boolean().optional(),
+    force: z.boolean().optional(),
+    authorizeLocal: z.boolean().optional(),
+    expectedDesignId: z.string().nullable().optional(),
+    expectedLivingConfigHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    expectedTargetCommit: z.string().regex(/^[a-f0-9]{7,40}$/).optional(),
+    expectedLiveDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  }),
+  output: z.object({
+    slug: slugSchema,
+    status: z.enum(["cached", "running", "failed"]),
+    runId: z.string().nullable(),
+    resolvedModel: z.string().nullable(),
+    summary: livingImpactSummarySchema.nullable(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const startLivingRefresh = defineRpc({
+  name: "start_living_refresh",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    artboardIds: z.array(slugSchema).min(1).max(48),
+    authorizeLocal: z.boolean().optional(),
+    expectedDesignId: z.string().nullable().optional(),
+    expectedLivingConfigHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    expectedTargetCommit: z.string().regex(/^[a-f0-9]{7,40}$/).optional(),
+    expectedLiveDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  }),
+  output: z.object({
+    slug: slugSchema,
+    status: livingRuntimeStatusSchema,
+    runId: z.string().nullable(),
+    targetCommit: z.string().nullable(),
+    selectedArtboardIds: z.array(slugSchema),
+    resolvedModel: z.string().nullable(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const livingBaselineSnapshotSchema = z.object({
+  designReflectedCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable(),
+  artboards: z.record(
+    slugSchema,
+    z.object({
+      present: z.boolean(),
+      reflectedCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable().optional(),
+    }),
+  ),
+  postAlignDigest: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type LivingBaselineSnapshot = z.infer<typeof livingBaselineSnapshotSchema>;
+
+export const markLivingAligned = defineRpc({
+  name: "mark_living_aligned",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    artboardIds: z.array(slugSchema).max(48).optional(),
+    targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/).optional(),
+  }),
+  output: z.object({
+    slug: slugSchema,
+    alignedArtboardIds: z.array(slugSchema),
+    targetCommit: z.string(),
+    allAligned: z.boolean(),
+    undoSnapshot: livingBaselineSnapshotSchema,
+  }),
+});
+
+export const restoreLivingBaselines = defineRpc({
+  name: "restore_living_baselines",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    snapshot: livingBaselineSnapshotSchema,
+  }),
+  output: z.object({
+    slug: slugSchema,
+    restored: z.boolean(),
+  }),
+});
+
+export const suggestedArtboardScopeSchema = z.object({
+  watchPaths: z.array(safeWatchPathSchema),
+  kind: z.enum(["html", "screenshot"]),
+  kindReason: z.string(),
+});
+
+export const suggestLivingScopes = defineRpc({
+  name: "suggest_living_scopes",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+  }),
+  output: z.object({
+    slug: slugSchema,
+    sharedWatchPaths: z.array(safeWatchPathSchema),
+    artboards: z.record(slugSchema, suggestedArtboardScopeSchema),
+  }),
+});
+
+export const updateLivingScopes = defineRpc({
+  name: "update_living_scopes",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    slug: slugSchema,
+    sharedWatchPaths: z.array(safeWatchPathSchema).max(32).optional(),
+    ignorePaths: z.array(safeWatchPathSchema).max(32).optional(),
+    artboards: z.record(
+      slugSchema,
+      z.object({
+        watchPaths: z.array(safeWatchPathSchema).max(32).optional(),
+        kind: livingArtboardKindSchema.optional(),
+      }),
+    ),
+  }),
+  output: z.object({
+    slug: slugSchema,
+    livingConfigHash: z.string(),
+    scopingMode: z.enum(["artboard", "coarse"]),
+  }),
+});
+
+export const listLivingModels = defineRpc({
+  name: "list_living_models",
+  input: z.object({}),
+  output: z.object({
+    autoResolved: z.string().nullable(),
+    autoError: z.string().nullable(),
+    options: z.array(
+      z.object({
+        value: z.string(),
+        label: z.string(),
+        description: z.string().nullable().optional(),
+        isRoute: z.boolean(),
+      }),
+    ),
   }),
 });
 
@@ -752,11 +1015,14 @@ export const applyLivingCandidate = defineRpc({
     workspaceId: z.string().min(1),
     slug: slugSchema,
     action: z.enum(["apply", "discard"]),
+    expectedRunId: z.string().max(64).optional(),
+    /** Deprecated: incremental candidates never bypass local-change or comment safety checks. */
     force: z.boolean().optional(),
   }),
   output: z.object({
     slug: slugSchema,
     status: livingRuntimeStatusSchema,
     appliedCommit: z.string().nullable(),
+    error: z.string().nullable().optional(),
   }),
 });

@@ -99,7 +99,5 @@ Without the tool, edit comments.json yourself: set each handled comment's \`stat
   tree. Use \`design_sync\` to sync explicitly; public repositories stay local-only unless allowlisted.
 - **PR Decision Card**: Call \`design_publish_pr\` to snapshot a design, render 1x PNG previews, push
   both atomically to \`design-canvas\`, and update the single in-place Decision Card comment on the PR.
-- **Living Design**: Call \`design_set_living\` with repo-relative \`watchPaths\` (and \`markReflected: true\`
-  after updating the design to match \`HEAD\`) so \`design_list\` and \`design_read\` flag stale designs
-  when watched code changes.
+- **Living Design**: Call \`design_set_living\` with shared \`watchPaths\` or per-artboard \`artboards\` (\`watchPaths\` + \`kind: "html" | "screenshot"\`, plus \`markReflected: true\` or \`markReflectedArtboardIds\` after updating the design to match \`HEAD\`). Canvas checks staleness deterministically at zero LLM cost and separates HTML incremental refreshes from screenshot recapture handoffs.
 `;

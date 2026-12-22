@@ -23,6 +23,7 @@ import {
 import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
 import { messages } from "./i18n";
 import { PLUGIN_ICON_SVG } from "./icons";
+import { livingStaleMeta, type Translate } from "./living-impact";
 import {
   type ArchivedSessionPromptInfo,
   createSessionAndOpenDesign,
@@ -405,11 +406,17 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
     const parts: string[] = [];
     if (card.source === "remote") parts.push(t("homeRemoteBadge"));
     else if (card.contentConflict && card.workspaceName) parts.push(`${card.workspaceName} · ${t("homeConflictCopy")}`);
-    if (card.livingCandidateReady) parts.push(t("homeLivingReadyShort"));
-    else if (card.livingStatus === "stale") parts.push(t("homeLivingStaleShort"));
     const rel = relativeTime(card.updatedAt, now, locale);
     if (rel) parts.push(rel);
     return parts.join(" · ");
+  };
+
+  const livingBadgeForCard = (card: HomeCard): { text: string; tone: "ready" | "stale" } | null => {
+    if (card.livingCandidateReady) return { text: t("homeLivingReadyShort"), tone: "ready" };
+    if (card.livingStatus === "stale") {
+      return { text: livingStaleMeta(card, t as unknown as Translate), tone: "stale" };
+    }
+    return null;
   };
 
   return (
@@ -826,6 +833,7 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
                         card.artboards > 0 ? t("artboards", { count: card.artboards }) : null
                       }
                       meta={metaForCard}
+                      livingBadgeFor={livingBadgeForCard}
                       commentsLabel={(card) =>
                         card.openComments > 0 ? t("openComments", { count: card.openComments }) : null
                       }
@@ -878,6 +886,7 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
                         card.artboards > 0 ? t("artboards", { count: card.artboards }) : null
                       }
                       meta={metaForCard}
+                      livingBadgeFor={livingBadgeForCard}
                       commentsLabel={(card) =>
                         card.openComments > 0 ? t("openComments", { count: card.openComments }) : null
                       }
@@ -1158,6 +1167,7 @@ function Grid({
   kindLabelFor,
   artboardsLabelFor,
   meta,
+  livingBadgeFor,
   commentsLabel,
   remoteBadgeLabel,
   moreLabel,
@@ -1176,6 +1186,7 @@ function Grid({
   kindLabelFor: (card: HomeCard) => string | null;
   artboardsLabelFor: (card: HomeCard) => string | null;
   meta: (card: HomeCard) => string;
+  livingBadgeFor: (card: HomeCard) => { text: string; tone: "ready" | "stale" } | null;
   commentsLabel: (card: HomeCard) => string | null;
   remoteBadgeLabel: string;
   moreLabel: string;
@@ -1206,6 +1217,7 @@ function Grid({
               kindLabel={kindLabelFor(card)}
               artboardsLabel={artboardsLabelFor(card)}
               meta={meta(card)}
+              livingBadge={livingBadgeFor(card)}
               commentsBadge={commentsLabel(card)}
               remoteBadgeLabel={remoteBadgeLabel}
               moreLabel={moreLabel}
@@ -1232,6 +1244,7 @@ function DesignCard({
   kindLabel,
   artboardsLabel,
   meta,
+  livingBadge,
   commentsBadge,
   remoteBadgeLabel,
   moreLabel,
@@ -1251,6 +1264,7 @@ function DesignCard({
   kindLabel: string | null;
   artboardsLabel: string | null;
   meta: string;
+  livingBadge: { text: string; tone: "ready" | "stale" } | null;
   commentsBadge: string | null;
   remoteBadgeLabel: string;
   moreLabel: string;
@@ -1338,9 +1352,43 @@ function DesignCard({
           <Text style={styles.cardTitle} numberOfLines={1}>
             {card.title}
           </Text>
-          <Text style={styles.cardMeta} numberOfLines={1}>
-            {card.error ?? meta}
-          </Text>
+          {card.error ? (
+            <Text style={styles.cardMeta} numberOfLines={1}>
+              {card.error}
+            </Text>
+          ) : livingBadge ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, minWidth: 0 }}>
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: livingBadge.tone === "ready" ? colors.accent : colors.statusWarning,
+                  flexShrink: 0,
+                }}
+              />
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: livingBadge.tone === "ready" ? colors.accent : colors.statusWarning,
+                  fontSize: 12,
+                  fontWeight: "600",
+                  flexShrink: 0,
+                }}
+              >
+                {livingBadge.text}
+              </Text>
+              {meta ? (
+                <Text style={[styles.cardMeta, { flexShrink: 1 }]} numberOfLines={1}>
+                  · {meta}
+                </Text>
+              ) : null}
+            </View>
+          ) : (
+            <Text style={styles.cardMeta} numberOfLines={1}>
+              {meta}
+            </Text>
+          )}
         </Pressable>
 
         <View style={styles.cardActions}>

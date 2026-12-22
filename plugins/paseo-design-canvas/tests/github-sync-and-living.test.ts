@@ -50,6 +50,7 @@ import {
   installLivingCandidate,
   matchWatchPaths,
   resolveCandidateDir,
+  startLivingRefresh,
 } from "../server/living";
 import {
   classifyPublicRenderError,
@@ -845,7 +846,7 @@ describe("Living Design dual-trigger and completion-time overwrite protection", 
     );
     await writeFile(
       path.join(candidateDir, CANDIDATE_READY_MARKER),
-      JSON.stringify({ targetCommit: newMainSha, completedAt: 1999 }),
+      JSON.stringify({ targetCommit: newMainSha, selectedArtboardIds: ["desktop"], completedAt: 1999 }),
       "utf8",
     );
 
@@ -1170,7 +1171,7 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
     );
     await writeFile(
       path.join(incompleteDir, CANDIDATE_READY_MARKER),
-      JSON.stringify({ targetCommit: initialCommit, completedAt: 1 }),
+      JSON.stringify({ targetCommit: initialCommit, selectedArtboardIds: ["desktop"], completedAt: 1 }),
       "utf8",
     );
     const startSnap = await captureDesignSnapshot(storage, "checkout");
@@ -1222,42 +1223,58 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
     });
     expect(spawnedCount).toBe(0);
 
-    // Now push a real change to origin/main and fire 3 CONCURRENT checkLivingDesigns calls -> MUST spawn AT MOST 1 agent!
+    // Now push a real change to origin/main: checkLivingDesigns stays strictly zero-LLM (spawns 0 agents even if triggerCatchup=true),
+    // and 3 CONCURRENT user-triggered startLivingRefresh calls spawn AT MOST 1 agent!
     await runGit(worktreeA, ["add", "."]);
     await runGit(worktreeA, ["commit", "-m", "advance main"]);
     await runGit(worktreeA, ["push", "origin", "main"]);
 
+    const checkedZeroLlm = await checkLivingDesigns({
+      storageRoot: storage,
+      workspaceRoot: worktreeA,
+      workspaceId: "ws-1",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      triggerCatchup: true,
+      paseo: fakePaseo,
+      paseoHome,
+    });
+    expect(spawnedCount).toBe(0);
+    expect(checkedZeroLlm.items[0]?.status).toBe("stale");
+
     const concurrent = await Promise.all([
-      checkLivingDesigns({
+      startLivingRefresh({
         storageRoot: storage,
         workspaceRoot: worktreeA,
         workspaceId: "ws-1",
+        slug: "checkout",
+        artboardIds: ["desktop"],
         config: DEFAULT_DESIGN_CANVAS_CONFIG,
-        triggerCatchup: true,
         paseo: fakePaseo,
         paseoHome,
       }),
-      checkLivingDesigns({
+      startLivingRefresh({
         storageRoot: storage,
         workspaceRoot: worktreeA,
         workspaceId: "ws-1",
+        slug: "checkout",
+        artboardIds: ["desktop"],
         config: DEFAULT_DESIGN_CANVAS_CONFIG,
-        triggerCatchup: true,
         paseo: fakePaseo,
         paseoHome,
       }),
-      checkLivingDesigns({
+      startLivingRefresh({
         storageRoot: storage,
         workspaceRoot: worktreeA,
         workspaceId: "ws-1",
+        slug: "checkout",
+        artboardIds: ["desktop"],
         config: DEFAULT_DESIGN_CANVAS_CONFIG,
-        triggerCatchup: true,
         paseo: fakePaseo,
         paseoHome,
       }),
     ]);
     expect(spawnedCount).toBe(1);
-    expect(concurrent.every((r) => r.items[0]?.status === "running")).toBe(true);
+    expect(concurrent.every((r) => r.status === "running")).toBe(true);
 
     // Verify unresolvedConflict survives offline sync errors and keeps Living safety blocked!
     await store.updateCanvasMetadata(storage, (c) => ({
@@ -1305,7 +1322,7 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
     let listVersion = "lv1";
     let statusCalls = 0;
     let livingStatus: "blocked_by_open_comments" | "candidate_ready" = "blocked_by_open_comments";
-    const applyCalls: Array<{ slug: string; action: "apply" | "discard"; force?: boolean }> = [];
+    const applyCalls: unknown[][] = [];
 
     const api: CanvasApi = {
       listDesigns: async () => ({
@@ -1376,10 +1393,12 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
               livingStatus,
               livingChangedPaths: ["src/ui/Button.tsx"],
               livingCandidateReady: true,
+              livingRunId: "run-7",
             },
           ],
         };
       },
+      getLivingImpact: async () => { throw new Error("only the panel loads the full report"); },
       syncDesigns: async () => ({
         repositoryId: "acme/private-app",
         policy: "allowed_private",
@@ -1387,8 +1406,9 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
         remoteCommit: null,
         results: [{ slug: "checkout", action: "error", commit: null, error: "git fetch failed" }],
       }),
-      applyLivingCandidate: async (slug, action, force) => {
-        applyCalls.push({ slug, action, force });
+      applyLivingCandidate: async (...args) => {
+        applyCalls.push(args);
+        const [slug] = args;
         return { slug, status: "applied", appliedCommit: "2222222222222222222222222222222222222222" };
       },
     };
@@ -1421,9 +1441,11 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
       // 1) blocked_by_open_comments MUST NOT expose any Apply/Overwrite button (only Discard)!
       const syncBar = host.querySelector<HTMLElement>('[data-testid="design-canvas-sync-bar"]')!;
       expect(syncBar.hidden).toBe(false);
-      expect(syncBar.textContent).toContain(en.livingBlockedOpenComments);
-      expect(syncBar.textContent).not.toContain(en.livingApplyCandidate);
-      expect(syncBar.textContent).not.toContain(en.livingOverwriteApply);
+      expect(syncBar.textContent).toContain(en.livingBlocked_comments);
+      expect([...syncBar.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+        en.livingDiscardCandidate,
+        en.livingViewImpact,
+      ]);
 
       // 2) Clicking sync pill when syncDesigns returns action:"error" MUST display failure toast (NOT "Already up to date")!
       const syncPill = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-sync-pill"]')!;
@@ -1433,7 +1455,7 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
       expect(toastEl?.textContent).toContain("git fetch failed");
       expect(toastEl?.textContent).not.toContain(en.syncResultUpToDate);
 
-      // 3) When candidate_ready is active, clicking Apply update passes force=false!
+      // 3) When candidate_ready is active, clicking Apply update names the run on screen and never forces!
       livingStatus = "candidate_ready";
       listVersion = "lv2";
       // Re-trigger refresh by selecting design or clicking sync
@@ -1445,7 +1467,7 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
       expect(applyBtn).toBeTruthy();
       applyBtn!.click();
       await flush();
-      expect(applyCalls).toEqual([{ slug: "checkout", action: "apply", force: false }]);
+      expect(applyCalls).toEqual([["checkout", "apply", "run-7"]]);
       expect(statusCalls).toBeGreaterThanOrEqual(3);
     } finally {
       handle.destroy();
@@ -1942,7 +1964,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     );
     await writeFile(
       path.join(candidateDir, CANDIDATE_READY_MARKER),
-      JSON.stringify({ targetCommit: commitB, completedAt: 2000 }),
+      JSON.stringify({ targetCommit: commitB, runId: "runok", selectedArtboardIds: ["desktop"], completedAt: 2000 }),
       "utf8",
     );
     const checkoutDesignId_6 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
@@ -1956,6 +1978,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
           candidateDir,
+          selectedArtboardIds: ["desktop"],
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 2000,
           lastError: null,
@@ -2303,7 +2326,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     );
     await writeFile(
       path.join(candidateDir, CANDIDATE_READY_MARKER),
-      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      JSON.stringify({ targetCommit: commitB, runId: "runb2", selectedArtboardIds: ["desktop"], completedAt: 1000 }),
       "utf8",
     );
     const checkoutDesignId_10 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
@@ -2317,6 +2340,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
           candidateDir,
+          selectedArtboardIds: ["desktop"],
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
@@ -2396,7 +2420,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     );
     await writeFile(
       path.join(candidateDir, CANDIDATE_READY_MARKER),
-      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      JSON.stringify({ targetCommit: commitB, runId: "runb9", selectedArtboardIds: ["desktop"], completedAt: 1000 }),
       "utf8",
     );
 
@@ -2412,6 +2436,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
           candidateDir,
+          selectedArtboardIds: ["desktop"],
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
@@ -2716,14 +2741,14 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     );
     await writeFile(
       path.join(candidateDir, "desktop.html"),
-      '<!doctype html><html><head><link rel="stylesheet" href="../systems/brand.css"></head><body><main data-dc-id="hero">Candidate With Shared CSS</main></body></html>\n',
+      '<!doctype html><html><head><link rel="stylesheet" href="../systems/brand.css"></head><body><main data-dc-id="hero"><img src="assets/icon.png">Candidate With Referenced Asset</main></body></html>\n',
       "utf8",
     );
-    await mkdir(path.join(candidateDir, ".shared", "systems"), { recursive: true });
-    await writeFile(path.join(candidateDir, ".shared", "systems", "brand.css"), ":root { --brand: #111; }\n", "utf8");
+    await mkdir(path.join(candidateDir, "assets"), { recursive: true });
+    await writeFile(path.join(candidateDir, "assets", "icon.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
     await writeFile(
       path.join(candidateDir, CANDIDATE_READY_MARKER),
-      JSON.stringify({ targetCommit: commitB, completedAt: 1000 }),
+      JSON.stringify({ targetCommit: commitB, runId: "runshared", selectedArtboardIds: ["desktop"], completedAt: 1000 }),
       "utf8",
     );
 
@@ -2738,6 +2763,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           targetCommit: commitB,
           startDigest: startSnap.contentDigest,
           candidateDir,
+          selectedArtboardIds: ["desktop"],
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
@@ -2753,12 +2779,13 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       workspaceId: rpc.workspaceId,
       slug: "checkout",
       action: "apply",
+      expectedRunId: "runshared",
       force: false,
     });
     expect(applied.status).toBe("applied");
     expect(applied.appliedCommit).toBe(commitB);
-    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Candidate With Shared CSS");
-    expect(await readFile(path.join(storage, "systems", "brand.css"), "utf8")).toContain("--brand: #111");
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Candidate With Referenced Asset");
+    expect(await readFile(path.join(storage, "checkout", "assets", "icon.png"))).toHaveLength(8);
 
     // B5: exhausted failed state stays failed (attempts preserved) when origin tracking ref is absent.
     await runGit(worktreeA, ["checkout", "-b", "unpushed-retry-branch"]);

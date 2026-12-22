@@ -477,6 +477,11 @@ export interface InstallBundleOptions {
   beforeSharedWrites?: () => Promise<void>;
   /** Optional final precondition check invoked inside the exclusive design lock right before swapping live targetDir. */
   beforeSwap?: () => Promise<void>;
+  /**
+   * Optional compare-and-swap verifier run on the atomically moved-out `backupDir` AFTER swap
+   * and BEFORE `afterSwap` / backup cleanup. Throwing rolls targetDir back to backupDir with zero loss.
+   */
+  verifyBackupBeforeCommit?: (backupDir: string) => Promise<void>;
   /** Optional post-swap commit step invoked before removing backupDir; throwing rolls targetDir back from backupDir. */
   afterSwap?: () => Promise<void>;
   meta?: store.CanvasMetaUpdate;
@@ -507,6 +512,7 @@ export async function installBundleAtomically(
       "allowOverwriteShared" in options ||
       "beforeSharedWrites" in options ||
       "beforeSwap" in options ||
+      "verifyBackupBeforeCommit" in options ||
       "afterSwap" in options ||
       "meta" in options)
       ? (options as InstallBundleOptions)
@@ -682,6 +688,9 @@ export async function installBundleAtomically(
       try {
         await rename(stagingDir, targetDir);
         swapped = true;
+        if (hadExisting && opts.verifyBackupBeforeCommit) {
+          await opts.verifyBackupBeforeCommit(backupDir);
+        }
         if (opts.afterSwap) {
           await opts.afterSwap();
         }
