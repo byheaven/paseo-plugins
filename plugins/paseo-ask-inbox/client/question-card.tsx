@@ -118,7 +118,7 @@ function InboxQuestion({
     () => setErrorText(null),
     { draftOnly: offline },
   );
-  const { draft, index: safeActiveIndex, holdBeforeSend, supportsQuickAutoSend, answeredCount, skippedCount } = deck;
+  const { draft, index: safeActiveIndex, answeredCount, skippedCount } = deck;
   const currentQuestion = item.questions[safeActiveIndex]!;
   const primaryDisabled = !deck.enabled;
   const primaryLabel =
@@ -132,9 +132,7 @@ function InboxQuestion({
   const previewText = useMemo(() => previewOutgoingAnswer(item, draft), [item, draft]);
   let footerHint = offline
     ? "选项和文字会自动保存"
-    : deck.quickSend
-      ? "点选选项即自动发送，或先填补充说明再点选"
-      : "点选选项并可补充说明，或直接输入回复";
+    : "点选选项并可补充说明，或直接输入回复";
   if (isDeck && !offline) {
     footerHint =
       skippedCount === item.questions.length
@@ -157,7 +155,7 @@ function InboxQuestion({
     [currentQuestion.title],
   );
 
-  async function submitDraft(targetDraft: InboxAnswerDraft, letter?: string) {
+  async function submitDraft(targetDraft: InboxAnswerDraft) {
     if (offline || sendingRef.current || dismissing) return;
     sendingRef.current = true;
     onBusyChange(true);
@@ -172,22 +170,7 @@ function InboxQuestion({
         return;
       }
       markInboxItemAnswered(item.fingerprint);
-      const matchedNativeOpt =
-        item.kind === "native-question" && letter
-          ? item.questions[0]?.options.find((option) => option.letter === letter)
-          : undefined;
-      const chosenHint =
-        item.kind === "native-question" && letter
-          ? matchedNativeOpt
-            ? stripOptionLetterPrefix(matchedNativeOpt.label, matchedNativeOpt.letter)
-            : letter
-          : letter;
-      toast.show(
-        chosenHint
-          ? `已发送 ${chosenHint} 给 ${item.agentTitle}`
-          : `已发送给 ${item.agentTitle}`,
-        { variant: "success" },
-      );
+      toast.show(`已发送给 ${item.agentTitle}`, { variant: "success" });
       onAnsweredOrStale(item);
     } catch (error) {
       clearOptimisticAnswered(item.fingerprint);
@@ -291,32 +274,6 @@ function InboxQuestion({
                 可多选
               </Text>
             </View>
-          ) : supportsQuickAutoSend ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={holdBeforeSend ? "切换为点选即发" : "切换为选后再补充说明"}
-              disabled={sending || dismissing}
-              onPress={() => deck.setHoldBeforeSend((prev) => !prev)}
-              style={({ pressed }) => ({
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: holdBeforeSend ? accentText : colors.border,
-                backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                marginTop: 2,
-              })}
-            >
-              <Text
-                style={{
-                  color: holdBeforeSend ? accentText : colors.foregroundMuted,
-                  fontSize: type.caption,
-                  fontWeight: "500",
-                }}
-              >
-                {holdBeforeSend ? "选后补充" : deck.quickSend ? "点击即发" : "已附补充"}
-              </Text>
-            </Pressable>
           ) : null}
         </View>
 
@@ -457,9 +414,7 @@ function InboxQuestion({
                 hasSelectedLetters
                   ? `为 ${selection.letters.join("+")} 补充说明（可选）…`
                   : question.options.length > 0
-                    ? supportsQuickAutoSend && !holdBeforeSend
-                      ? "先填补充说明再点选选项，或直接输入回复…"
-                      : "补充说明（可与选项同时生效），或直接用自己的话回复…"
+                    ? "补充说明（可与选项同时生效），或直接用自己的话回复…"
                     : "输入你的回复…"
               }
               placeholderTextColor={colors.foregroundMuted}

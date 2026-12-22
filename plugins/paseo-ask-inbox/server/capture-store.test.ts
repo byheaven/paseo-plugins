@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setSystemTime } from "bun:test";
 import { overviewCaptureAddRpc } from "../shared/rpc";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { BotHandoffPreSendError } from "./bot-handoff";
@@ -1398,6 +1399,8 @@ test("F10 & F11: daily-journal immediate mode preserves ledger state & recovery,
     const ledger = new DispatchLedger({ paseoHome });
     const writer = new SerializedMarkdownWriter({ paseoHome });
     const dayMs = Date.parse("2026-12-20T08:00:00Z");
+    // The ledger stamps retries from the system clock, and recovery only scans recent notes.
+    setSystemTime(dayMs);
     const immediateCfg = makeCfg("immediate");
 
     // F10-a: Immediate delivery succeeds -> readCaptureSummary overlays ledger as queued & blocks undo
@@ -1559,6 +1562,7 @@ test("F10 & F11: daily-journal immediate mode preserves ledger state & recovery,
     assert.equal(closedList[0]?.status, "triaged");
     assert.equal(closedList[0]?.receiptSummary, "已归入目标");
   } finally {
+    setSystemTime();
     await rm(dir, { recursive: true, force: true });
   }
 });

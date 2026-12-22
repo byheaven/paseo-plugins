@@ -1,9 +1,6 @@
 import { useEffect, useRef, type KeyboardEvent } from "react";
 import { Platform, type GestureResponderEvent } from "react-native";
-import {
-  normalizeQuestionAnswers,
-  type QuestionDraftPayload,
-} from "../shared/drafts";
+import { questionDraftPayload, type QuestionDraftPayload } from "../shared/drafts";
 import {
   answerFor,
   fillRecommendedRemainingDraft,
@@ -38,29 +35,21 @@ function preventRepeatedActivation(event: KeyboardEvent) {
 }
 
 function readCurrentPayload(fingerprint: string): QuestionDraftPayload {
-  return (
-    getDraftPayload(fingerprint, "question") ?? {
-      kind: "question",
-      answers: {},
-      activeIndex: 0,
-      holdBeforeSend: false,
-    }
-  );
+  return getDraftPayload(fingerprint, "question") ?? questionDraftPayload({}, 0);
 }
 
 export function useQuestionDeck(
   target: QuestionDraftTarget,
   questions: readonly ParsedQuestion[],
   busy: boolean,
-  send: (draft: InboxAnswerDraft, letter?: string) => void,
+  send: (draft: InboxAnswerDraft) => void,
   onEdit?: () => void,
   options?: { readonly draftOnly?: boolean },
 ) {
   const stored = useItemDraft(target.fingerprint, "question");
   const draft = stored?.answers ?? EMPTY_DRAFT;
   const activeIndex = stored?.activeIndex ?? 0;
-  const holdBeforeSend = stored?.holdBeforeSend ?? false;
-  const lastOptionQuestion = useRef<string | null>(null);
+  const lastOption = useRef<{ questionId: string; letter: string } | null>(null);
 
   useEffect(() => {
     const fp = target.fingerprint;
@@ -78,48 +67,26 @@ export function useQuestionDeck(
   const answeredCount = questions.filter((q) => hasAnswer(q, draft)).length;
   const skippedCount = questions.filter((q) => isSkipped(q, draft)).length;
   const recommendedRemaining = isDeck ? recommendedRemainingCount(questions, draft) : 0;
-  const supportsQuickAutoSend =
-    !options?.draftOnly &&
-    questions.length === 1 &&
-    !question?.multiSelect &&
-    (question?.options.length ?? 0) > 0;
-  const quickSend =
-    supportsQuickAutoSend &&
-    !!question &&
-    !holdBeforeSend &&
-    !answerFor(draft, question).customText.trim();
 
-  function persist(
-    next: QuestionDraftPayload,
-    options: { immediate?: boolean; skipRemoteSync?: boolean } = {},
-  ) {
+  function persist(answers: InboxAnswerDraft, nextIndex: number, immediate = true) {
     upsertLocalDraft({
       fingerprint: target.fingerprint,
       serverId: target.serverId,
       agentId: target.agentId,
       workspaceId: target.workspaceId,
-      payload: {
-        kind: "question",
-        answers: normalizeQuestionAnswers(next.answers),
-        activeIndex: Math.max(0, Math.min(next.activeIndex, Math.max(0, questions.length - 1))),
-        holdBeforeSend: next.holdBeforeSend,
-      },
-      immediate: options.immediate,
-      skipRemoteSync: options.skipRemoteSync,
+      payload: questionDraftPayload(
+        answers,
+        Math.max(0, Math.min(nextIndex, Math.max(0, questions.length - 1))),
+      ),
+      immediate,
     });
-  }
-
-  function setHoldBeforeSend(next: boolean | ((prev: boolean) => boolean)) {
-    const current = readCurrentPayload(target.fingerprint);
-    const resolved = typeof next === "function" ? next(current.holdBeforeSend) : next;
-    persist({ ...current, holdBeforeSend: resolved }, { immediate: true });
   }
 
   function goTo(targetIndex: number) {
     if (busy || targetIndex < 0 || targetIndex >= questions.length) return;
     const current = readCurrentPayload(target.fingerprint);
     if (current.activeIndex === targetIndex) return;
-    persist({ ...current, activeIndex: targetIndex }, { immediate: true });
+    persist(current.answers, targetIndex);
   }
 
   function activate() {
@@ -131,9 +98,8 @@ export function useQuestionDeck(
   function toggleOption(letter: string) {
     if (busy || !question) return;
     onEdit?.();
-    const prevPayload = readCurrentPayload(target.fingerprint);
-    const prevDraft = prevPayload.answers;
-    const current = answerFor(prevDraft, question);
+    const { answers } = readCurrentPayload(target.fingerprint);
+    const current = answerFor(answers, question);
     const selected = !current.skipped && current.letters.includes(letter);
     let letters: string[];
     if (question.multiSelect) {
@@ -141,134 +107,82 @@ export function useQuestionDeck(
         ? current.letters.filter((chosen) => chosen !== letter)
         : [...(current.skipped ? [] : current.letters), letter].sort();
     } else {
-      letters = selected && !quickSend ? [] : [letter];
+      letters = selected ? [] : [letter];
     }
     const customText = current.skipped ? "" : current.customText;
-    const nextAnswers: InboxAnswerDraft = {
-      ...prevDraft,
-      [question.id]: {
-        letters,
-        customText,
-        useCustom: !letters.length && !!customText.trim(),
-        skipped: false,
-      },
-    };
-    const nextAction = questionAction(questions, nextAnswers, index);
-    const nextIndex =
-      !quickSend &&
-      !question.multiSelect &&
-      letters.length > 0 &&
-      !customText.trim() &&
-      nextAction.kind === "next"
-        ? nextAction.target
-        : index;
-
     persist(
       {
-        kind: "question",
-        answers: nextAnswers,
-        activeIndex: nextIndex,
-        holdBeforeSend: prevPayload.holdBeforeSend,
+        ...answers,
+        [question.id]: {
+          letters,
+          customText,
+          useCustom: !letters.length && !!customText.trim(),
+          skipped: false,
+        },
       },
-      { immediate: true, skipRemoteSync: quickSend },
+      index,
     );
-
-    if (quickSend) send(nextAnswers, letter);
   }
 
   function updateText(text: string) {
     if (busy || !question) return;
     onEdit?.();
-    const prevPayload = readCurrentPayload(target.fingerprint);
-    const prevDraft = prevPayload.answers;
-    const current = answerFor(prevDraft, question);
+    const { answers } = readCurrentPayload(target.fingerprint);
+    const current = answerFor(answers, question);
     const letters = current.skipped ? [] : current.letters;
-    const nextAnswers: InboxAnswerDraft = {
-      ...prevDraft,
-      [question.id]: {
-        letters,
-        customText: text,
-        useCustom: !letters.length && !!text.trim(),
-        skipped: false,
-      },
-    };
     persist(
       {
-        kind: "question",
-        answers: nextAnswers,
-        activeIndex: index,
-        holdBeforeSend: prevPayload.holdBeforeSend,
+        ...answers,
+        [question.id]: {
+          letters,
+          customText: text,
+          useCustom: !letters.length && !!text.trim(),
+          skipped: false,
+        },
       },
-      { immediate: false },
+      index,
+      false,
     );
   }
 
   function toggleSkipCurrent() {
     if (busy || !question || !isDeck) return;
     onEdit?.();
-    const prevPayload = readCurrentPayload(target.fingerprint);
-    const prevDraft = prevPayload.answers;
-    if (isSkipped(question, prevDraft)) {
-      const nextAnswers: InboxAnswerDraft = {
-        ...prevDraft,
-        [question.id]: { letters: [], customText: "", useCustom: false, skipped: false },
-      };
-      persist(
-        {
-          kind: "question",
-          answers: nextAnswers,
-          activeIndex: index,
-          holdBeforeSend: prevPayload.holdBeforeSend,
-        },
-        { immediate: true },
-      );
-      return;
-    }
+    const { answers } = readCurrentPayload(target.fingerprint);
+    const skipped = !isSkipped(question, answers);
     const nextAnswers: InboxAnswerDraft = {
-      ...prevDraft,
-      [question.id]: { letters: [], customText: "", useCustom: false, skipped: true },
+      ...answers,
+      [question.id]: { letters: [], customText: "", useCustom: false, skipped },
     };
-    const targetIndex = nextUnhandledIndex(questions, nextAnswers, index);
-    persist(
-      {
-        kind: "question",
-        answers: nextAnswers,
-        activeIndex: targetIndex >= 0 ? targetIndex : index,
-        holdBeforeSend: prevPayload.holdBeforeSend,
-      },
-      { immediate: true },
-    );
+    const targetIndex = skipped ? nextUnhandledIndex(questions, nextAnswers, index) : -1;
+    persist(nextAnswers, targetIndex >= 0 ? targetIndex : index);
   }
 
   function fillRecommended() {
     if (busy || !isDeck) return;
     onEdit?.();
-    const prevPayload = readCurrentPayload(target.fingerprint);
     const {
       draft: nextAnswers,
       filledCount,
       nextIndex,
-    } = fillRecommendedRemainingDraft(questions, prevPayload.answers);
-    if (filledCount === 0) return;
-    persist(
-      {
-        kind: "question",
-        answers: nextAnswers,
-        activeIndex: nextIndex,
-        holdBeforeSend: prevPayload.holdBeforeSend,
-      },
-      { immediate: true },
-    );
+    } = fillRecommendedRemainingDraft(questions, readCurrentPayload(target.fingerprint).answers);
+    if (filledCount > 0) persist(nextAnswers, nextIndex);
   }
 
-  function buttonProps(press: () => void, option = false) {
+  function buttonProps(press: () => void, letter?: string) {
     return {
       ...(Platform.OS === "web" && { onKeyDownCapture: preventRepeatedActivation }),
       onPress(event: GestureResponderEvent) {
         const click = event.nativeEvent;
         const repeated = "detail" in click && typeof click.detail === "number" && click.detail > 1;
-        if (repeated && (!option || lastOptionQuestion.current !== question?.id)) return;
-        lastOptionQuestion.current = option ? question.id : null;
+        if (repeated) {
+          const previous = lastOption.current;
+          if (letter === undefined || previous?.questionId !== question?.id) return;
+          // A double-click on a single choice would otherwise select it and clear it again.
+          if (!question?.multiSelect && previous?.letter === letter) return;
+        }
+        lastOption.current =
+          letter !== undefined && question ? { questionId: question.id, letter } : null;
         press();
       },
     };
@@ -284,10 +198,6 @@ export function useQuestionDeck(
     answeredCount,
     skippedCount,
     recommendedRemaining,
-    quickSend,
-    supportsQuickAutoSend,
-    holdBeforeSend,
-    setHoldBeforeSend,
     goTo,
     activate,
     updateText,
@@ -296,6 +206,6 @@ export function useQuestionDeck(
     primaryButtonProps: buttonProps(activate),
     skipButtonProps: buttonProps(toggleSkipCurrent),
     fillRecommendedButtonProps: buttonProps(fillRecommended),
-    optionButtonProps: (letter: string) => buttonProps(() => toggleOption(letter), true),
+    optionButtonProps: (letter: string) => buttonProps(() => toggleOption(letter), letter),
   };
 }
