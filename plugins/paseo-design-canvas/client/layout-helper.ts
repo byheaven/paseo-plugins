@@ -120,20 +120,17 @@ export function openDesignInSiblingTab(
     currentWorkspaceId: string;
     slug: string;
     sourceWorkspaceId?: string | null;
-    storageKey?: string | null;
     title?: string | null;
   },
 ): PluginTabLocation & { reused: boolean } {
   const state = layout.get();
   const isSiblingWs = Boolean(input.sourceWorkspaceId && input.sourceWorkspaceId !== input.currentWorkspaceId);
   const sourceWorkspaceId = isSiblingWs ? input.sourceWorkspaceId! : undefined;
-  const storageKey = !sourceWorkspaceId && !input.sourceWorkspaceId && input.storageKey ? input.storageKey : undefined;
 
   const existing = findOpenDesignTab(state, {
     panelWorkspaceId: input.currentWorkspaceId,
     slug: input.slug,
     sourceWorkspaceId: sourceWorkspaceId ?? null,
-    storageKey: storageKey ?? null,
   });
   if (existing) {
     layout.focus(existing.tabId);
@@ -163,7 +160,6 @@ export function openDesignInSiblingTab(
 
   const params: Record<string, string | undefined> = { slug: input.slug };
   if (sourceWorkspaceId) params.sourceWorkspaceId = sourceWorkspaceId;
-  else if (storageKey) params.storageKey = storageKey;
   if (input.title) params.title = input.title;
 
   const location = layout.open({ panelId: PANEL_ID, params }, { placement, intent: "reveal" });

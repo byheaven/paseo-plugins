@@ -24,13 +24,7 @@ import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
 import { messages } from "./i18n";
 import { PLUGIN_ICON_SVG } from "./icons";
 import { livingStaleMeta, type Translate } from "./living-impact";
-import {
-  type ArchivedSessionPromptInfo,
-  createSessionAndOpenDesign,
-  openDesignFromHome,
-  restoreAndOpenDesign,
-} from "./open";
-import { PREVIEW_SCREEN_ID } from "./preview";
+import { openDesignFromHome } from "./open";
 import { Thumbnail } from "./thumbnail";
 
 export const HOME_SCREEN_ID = "home";
@@ -110,11 +104,7 @@ export function homeScreen(client: PluginClientContext): ComponentType<PluginScr
   };
 }
 
-type SessionPrompt =
-  | { kind: "archived"; info: ArchivedSessionPromptInfo }
-  | { kind: "orphaned"; storageKey: string; directory: string; slug: string };
-
-function Home({ theme, layout, navigation, openScreen, client }: PluginScreenProps & { client: PluginClientContext }) {
+function Home({ theme, layout, navigation, client }: PluginScreenProps & { client: PluginClientContext }) {
   const colors = theme.colors;
   const compact = layout.compact;
   const { t, locale } = useTranslation(messages);
@@ -135,14 +125,10 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
   const [mutatingCardId, setMutatingCardId] = useState<string | null>(null);
   const [refreshingRemote, setRefreshingRemote] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [menuCard, setMenuCard] = useState<HomeCard | null>(null);
   const [innerWidth, setInnerWidth] = useState(0);
-  const [sessionPrompt, setSessionPrompt] = useState<SessionPrompt | null>(null);
-  const [modalAction, setModalAction] = useState<"restore" | "new" | null>(null);
-  const [modalError, setModalError] = useState<string | null>(null);
 
   // One throttled non-blocking remote refresh on mount so Home stays instant while pulling latest cloud state.
   const initialRefreshStarted = useRef(false);
@@ -234,7 +220,6 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
   const handleManualRefreshRemote = useCallback(async () => {
     if (refreshingRemote) return;
     setRefreshingRemote(true);
-    setError(null);
     try {
       const res = await callRefreshRemote({ force: true });
       await home.refetch();
@@ -260,7 +245,6 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
     ) => {
       if (mutatingCardId) return;
       setMutatingCardId(card.cardId);
-      setError(null);
       try {
         await callUpdateState({
           scopeType: card.catalogScopeType,
@@ -284,10 +268,6 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
   async function openCard(card: HomeCard) {
     if (busyCardId) return;
     setBusyCardId(card.cardId);
-    setError(null);
-    if (card.source === "remote") {
-      toast.show(t("homePullingDesign"));
-    }
     try {
       const result = await openDesignFromHome({
         client,
@@ -300,105 +280,24 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
         preferredWorkspaceId: card.projectActiveWorkspaceId,
         workspaceId: card.workspaceId,
         storageKey: card.storageKey,
-        directory: card.directory,
         slug: card.slug,
         placement,
         compact,
       });
-      if (result.kind === "archived") {
-        setModalError(null);
-        setSessionPrompt({ kind: "archived", info: result.info });
-      } else if (result.kind === "orphaned") {
-        setModalError(null);
-        setSessionPrompt({
-          kind: "orphaned",
-          storageKey: result.storageKey,
-          directory: result.directory,
-          slug: result.slug,
-        });
-      } else if (card.source === "remote") {
-        void home.refetch();
-      }
+      if (result.agentError) toast.error(t("homeOpenedWithoutChat", { error: result.agentError }));
+      if (result.fresh || card.source === "remote") void home.refetch();
     } catch (failure) {
-      setError(t("error", { error: describe(failure) }));
+      toast.error(t("homeOpenFailed", { title: card.title, error: describe(failure) }));
     } finally {
       setBusyCardId(null);
-    }
-  }
-
-  async function handleRestoreOriginal() {
-    if (sessionPrompt?.kind !== "archived" || modalAction) return;
-    setModalAction("restore");
-    setModalError(null);
-    try {
-      await restoreAndOpenDesign({
-        client,
-        navigation,
-        info: sessionPrompt.info,
-        placement,
-        compact,
-      });
-      setSessionPrompt(null);
-      void home.refetch();
-    } catch (failure) {
-      setModalError(describe(failure));
-    } finally {
-      setModalAction(null);
-    }
-  }
-
-  async function handleStartNewSession() {
-    if (!sessionPrompt || modalAction) return;
-    setModalAction("new");
-    setModalError(null);
-    try {
-      const input =
-        sessionPrompt.kind === "archived"
-          ? {
-              workspaceId: sessionPrompt.info.workspaceArchived ? null : sessionPrompt.info.workspaceId,
-              storageKey: sessionPrompt.info.storageKey,
-              slug: sessionPrompt.info.slug,
-            }
-          : {
-              workspaceId: null,
-              storageKey: sessionPrompt.storageKey,
-              slug: sessionPrompt.slug,
-            };
-      await createSessionAndOpenDesign({
-        client,
-        navigation,
-        ...input,
-        placement,
-        compact,
-      });
-      setSessionPrompt(null);
-      void home.refetch();
-    } catch (failure) {
-      setModalError(describe(failure));
-    } finally {
-      setModalAction(null);
-    }
-  }
-
-  function handleReadOnlyPreview() {
-    if (!sessionPrompt) return;
-    const storageKey = sessionPrompt.kind === "archived" ? sessionPrompt.info.storageKey : sessionPrompt.storageKey;
-    const slug = sessionPrompt.kind === "archived" ? sessionPrompt.info.slug : sessionPrompt.slug;
-    setSessionPrompt(null);
-    if (storageKey) {
-      openScreen({ screenId: PREVIEW_SCREEN_ID, params: { storageKey, slug } });
     }
   }
 
   const styles = useMemo(() => makeStyles(colors, compact), [colors, compact]);
   const now = Date.now();
 
-  const modalStorageKey =
-    sessionPrompt?.kind === "archived"
-      ? sessionPrompt.info.storageKey
-      : sessionPrompt?.kind === "orphaned"
-        ? sessionPrompt.storageKey
-        : null;
+  const openingLabel = (card: HomeCard): string =>
+    t(card.source === "remote" ? "homePullingDesign" : card.orphaned ? "homeOpeningFresh" : "homeOpening");
 
   let nativeCoverBudgetIndex = 0;
 
@@ -710,7 +609,6 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
             )}
           </View>
 
-          {error ? <Text style={styles.error}>{error}</Text> : null}
           {home.error ? <Text style={styles.error}>{t("error", { error: describe(home.error) })}</Text> : null}
 
           {home.data && sections.length === 0 ? (
@@ -821,6 +719,7 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
                       styles={styles}
                       compact={compact}
                       busyCardId={busyCardId}
+                      openingLabel={openingLabel}
                       mutatingCardId={mutatingCardId}
                       kindLabelFor={(card) => {
                         if (!card.kind) return null;
@@ -874,6 +773,7 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
                       styles={styles}
                       compact={compact}
                       busyCardId={busyCardId}
+                      openingLabel={openingLabel}
                       mutatingCardId={mutatingCardId}
                       kindLabelFor={(card) => {
                         if (!card.kind) return null;
@@ -1048,110 +948,6 @@ function Home({ theme, layout, navigation, openScreen, client }: PluginScreenPro
           ) : null}
         </Modal.Content>
       </Modal>
-
-      {/* Archived/Orphaned Workspace Recovery Modal (only shown when the workspace itself is archived) */}
-      <Modal
-        open={sessionPrompt !== null}
-        onOpenChange={(openNow) => {
-          if (!openNow && !modalAction) setSessionPrompt(null);
-        }}
-        title={t("homeWorkspaceArchivedTitle")}
-      >
-        <Modal.Content>
-          {sessionPrompt?.kind === "archived" ? (
-            <View style={{ gap: 12 }}>
-              <Text style={{ color: colors.foreground, fontSize: 14, lineHeight: 20 }}>
-                {t("archivedModalBody", {
-                  title: sessionPrompt.info.title,
-                  provider: sessionPrompt.info.model
-                    ? `${sessionPrompt.info.provider}/${sessionPrompt.info.model}`
-                    : sessionPrompt.info.provider,
-                })}
-              </Text>
-              {sessionPrompt.info.workspaceArchived ? (
-                <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
-                  {t("archivedModalWorkspaceNote")}
-                </Text>
-              ) : null}
-              {!sessionPrompt.info.canRestore ? (
-                <Text style={{ color: colors.statusWarning, fontSize: 13 }}>
-                  {t("archivedModalCannotRestore", {
-                    reason: sessionPrompt.info.restoreReason ?? "",
-                  })}
-                </Text>
-              ) : null}
-            </View>
-          ) : sessionPrompt?.kind === "orphaned" ? (
-            <Text style={{ color: colors.foreground, fontSize: 14, lineHeight: 20 }}>
-              {t("readOnlyBanner")}
-            </Text>
-          ) : null}
-
-          {modalError ? <Text style={styles.error}>{modalError}</Text> : null}
-
-          <View style={styles.modalActions}>
-            {sessionPrompt?.kind === "archived" && sessionPrompt.info.canRestore ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={modalAction !== null}
-                onPress={() => void handleRestoreOriginal()}
-                style={(state) => [
-                  styles.modalPrimary,
-                  modalAction !== null && styles.disabled,
-                  (state as PressState).hovered && styles.primaryHover,
-                ]}
-              >
-                <Text style={styles.modalPrimaryText}>
-                  {modalAction === "restore" ? t("archivedRestoring") : t("archivedRestore")}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            <Pressable
-              accessibilityRole="button"
-              disabled={modalAction !== null}
-              onPress={() => void handleStartNewSession()}
-              style={(state) => [
-                sessionPrompt?.kind === "archived" && sessionPrompt.info.canRestore
-                  ? styles.modalSecondary
-                  : styles.modalPrimary,
-                modalAction !== null && styles.disabled,
-                (state as PressState).hovered && styles.hover,
-              ]}
-            >
-              <Text
-                style={
-                  sessionPrompt?.kind === "archived" && sessionPrompt.info.canRestore
-                    ? styles.modalSecondaryText
-                    : styles.modalPrimaryText
-                }
-              >
-                {modalAction === "new" ? t("archivedCreating") : t("archivedNewSession")}
-              </Text>
-            </Pressable>
-
-            {modalStorageKey ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={modalAction !== null}
-                onPress={handleReadOnlyPreview}
-                style={(state) => [styles.modalSecondary, (state as PressState).hovered && styles.hover]}
-              >
-                <Text style={styles.modalSecondaryText}>{t("archivedReadOnly")}</Text>
-              </Pressable>
-            ) : null}
-
-            <Pressable
-              accessibilityRole="button"
-              disabled={modalAction !== null}
-              onPress={() => setSessionPrompt(null)}
-              style={(state) => [styles.modalGhost, (state as PressState).hovered && styles.hover]}
-            >
-              <Text style={styles.modalGhostText}>{t("cancel")}</Text>
-            </Pressable>
-          </View>
-        </Modal.Content>
-      </Modal>
     </View>
   );
 }
@@ -1164,6 +960,7 @@ function Grid({
   compact,
   busyCardId,
   mutatingCardId,
+  openingLabel,
   kindLabelFor,
   artboardsLabelFor,
   meta,
@@ -1183,6 +980,7 @@ function Grid({
   compact: boolean;
   busyCardId: string | null;
   mutatingCardId: string | null;
+  openingLabel: (card: HomeCard) => string;
   kindLabelFor: (card: HomeCard) => string | null;
   artboardsLabelFor: (card: HomeCard) => string | null;
   meta: (card: HomeCard) => string;
@@ -1212,7 +1010,7 @@ function Grid({
               compact={compact}
               colors={colors}
               styles={styles}
-              opening={busyCardId === card.cardId}
+              openingLabel={busyCardId === card.cardId ? openingLabel(card) : null}
               mutating={mutatingCardId === card.cardId}
               kindLabel={kindLabelFor(card)}
               artboardsLabel={artboardsLabelFor(card)}
@@ -1239,7 +1037,7 @@ function DesignCard({
   compact,
   colors,
   styles,
-  opening,
+  openingLabel,
   mutating,
   kindLabel,
   artboardsLabel,
@@ -1259,7 +1057,8 @@ function DesignCard({
   compact: boolean;
   colors: Colors;
   styles: Styles;
-  opening: boolean;
+  /** Set while this card is being opened. */
+  openingLabel: string | null;
   mutating: boolean;
   kindLabel: string | null;
   artboardsLabel: string | null;
@@ -1308,7 +1107,7 @@ function DesignCard({
   const showQuickPin = card.pinned || (!compact && hovered);
 
   return (
-    <View style={{ width, opacity: opening || mutating ? 0.6 : 1 }}>
+    <View style={{ width, opacity: mutating ? 0.6 : 1 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={card.title}
@@ -1330,6 +1129,12 @@ function DesignCard({
               kindLabel={kindLabel}
               artboardsLabel={artboardsLabel}
             />
+            {openingLabel ? (
+              <View testID="home-card-opening" style={styles.openingVeil}>
+                <View style={styles.openingVeilTint} />
+                <ActivityIndicator size="small" color={colors.foreground} />
+              </View>
+            ) : null}
 
             {/* Keep thumbnail top corners 100% unobstructed (zero archive badges or overlapping stickers). */}
             {commentsBadge ? (
@@ -1352,7 +1157,11 @@ function DesignCard({
           <Text style={styles.cardTitle} numberOfLines={1}>
             {card.title}
           </Text>
-          {card.error ? (
+          {openingLabel ? (
+            <Text accessibilityLiveRegion="polite" style={styles.cardMeta} numberOfLines={1}>
+              {openingLabel}
+            </Text>
+          ) : card.error ? (
             <Text style={styles.cardMeta} numberOfLines={1}>
               {card.error}
             </Text>
@@ -1566,7 +1375,6 @@ function makeStyles(colors: Colors, compact: boolean) {
     },
     categoryCount: { color: colors.foregroundMuted, fontSize: 12, opacity: 0.7 },
     hover: { backgroundColor: colors.surface2 },
-    primaryHover: { opacity: 0.9 },
     disabled: { opacity: 0.45 },
     error: { color: colors.statusDanger, fontSize: 13 },
     emptyBox: {
@@ -1603,6 +1411,24 @@ function makeStyles(colors: Colors, compact: boolean) {
       borderColor: colors.border,
       overflow: "hidden" as const,
       backgroundColor: colors.surface2,
+    },
+    openingVeil: {
+      position: "absolute" as const,
+      top: 0,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      alignItems: "center" as const,
+      justifyContent: "center" as const,
+    },
+    openingVeilTint: {
+      position: "absolute" as const,
+      top: 0,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      backgroundColor: colors.surface0,
+      opacity: 0.7,
     },
     thumbHover: { borderColor: colors.foregroundMuted },
     thumbTopLeft: {
@@ -1685,34 +1511,5 @@ function makeStyles(colors: Colors, compact: boolean) {
       paddingHorizontal: 4,
     },
     syncNoteText: { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17, flex: 1 },
-    modalActions: { gap: 8, marginTop: 8 },
-    modalPrimary: {
-      height: 40,
-      borderRadius: 9,
-      backgroundColor: colors.accent,
-      alignItems: "center" as const,
-      justifyContent: "center" as const,
-      paddingHorizontal: 14,
-    },
-    modalPrimaryText: { color: colors.accentForeground, fontSize: 14, fontWeight: "600" as const },
-    modalSecondary: {
-      height: 40,
-      borderRadius: 9,
-      borderWidth: 1,
-      borderColor: colors.border,
-      backgroundColor: colors.surface1,
-      alignItems: "center" as const,
-      justifyContent: "center" as const,
-      paddingHorizontal: 14,
-    },
-    modalSecondaryText: { color: colors.foreground, fontSize: 14, fontWeight: "500" as const },
-    modalGhost: {
-      height: 36,
-      borderRadius: 9,
-      alignItems: "center" as const,
-      justifyContent: "center" as const,
-      paddingHorizontal: 14,
-    },
-    modalGhostText: { color: colors.foregroundMuted, fontSize: 13 },
   };
 }

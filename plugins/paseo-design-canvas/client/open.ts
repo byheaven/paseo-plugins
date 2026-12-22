@@ -1,10 +1,5 @@
 import type { PluginClientContext, PluginHostNavigationActions } from "@getpaseo/plugin/client";
-import {
-  createDesignAgent,
-  inspectDesignAgent,
-  pullRemoteDesign,
-  restoreDesignAgent,
-} from "../shared/rpc";
+import { openDesignWorkspace, pullRemoteDesign } from "../shared/rpc";
 import type { PanelPlacement } from "../shared/settings";
 import { openCanvasInWorkspace, PANEL_ID } from "./layout-helper";
 
@@ -119,34 +114,12 @@ export async function showWorkspaceCanvas(
   }
 }
 
-export interface ArchivedSessionPromptInfo {
-  workspaceId: string | null;
-  storageKey: string | null;
-  directory: string;
-  slug: string;
-  agentId: string;
-  workspaceArchived: boolean;
-  title: string;
-  provider: string;
-  model: string | null;
-  archivedAt: string | null;
-  canRestore: boolean;
-  restoreReason: string | null;
-}
-
-export type OpenDesignResult =
-  | { kind: "opened" }
-  | { kind: "archived"; info: ArchivedSessionPromptInfo }
-  | { kind: "orphaned"; storageKey: string; directory: string; slug: string };
-
 /**
- * Opens a design from Design Home:
- * - Remote-only design: pulls that single design into a verified project workspace (pull-only,
- *   never pushing other local designs) and opens it directly.
- * - Active workspace (even if the originating birth session was archived or IPC failed): opens the
- *   workspace + Design Canvas directly without popping up an "Original session is archived" modal (4A/H7).
- * - Archived/orphaned workspace: returns `{ kind: "archived" | "orphaned" }` so Home offers clean
- *   workspace restore / new session / read-only preview options.
+ * Opens a design next to a chat, wherever it lives:
+ * - a design that only exists on GitHub is pulled into a workspace of its project first;
+ * - a design whose workspace is gone gets a new one, without asking.
+ *
+ * Resolves with the reason when the design opened but its new chat could not be started.
  */
 export async function openDesignFromHome(input: {
   client: PluginClientContext;
@@ -159,12 +132,11 @@ export async function openDesignFromHome(input: {
   preferredWorkspaceId?: string | null;
   workspaceId: string | null;
   storageKey: string | null;
-  directory: string | null;
   slug: string;
   placement?: PanelPlacement;
   compact?: boolean;
-}): Promise<OpenDesignResult> {
-  const { client, navigation, workspaceId, storageKey, directory, slug, placement, compact } = input;
+}): Promise<{ fresh: boolean; agentError: string | null }> {
+  const { client, navigation, workspaceId, storageKey, slug, placement, compact } = input;
 
   if (input.source === "remote") {
     if (!input.repositoryId) {
@@ -185,138 +157,21 @@ export async function openDesignFromHome(input: {
       placement,
       compact,
     });
-    return { kind: "opened" };
+    return { fresh: false, agentError: null };
   }
 
-  const target = workspaceId ? { workspaceId, slug } : { storageKey: storageKey!, slug };
-  const inspected = await client.rpc(inspectDesignAgent, target);
-
-  if (inspected.state === "active") {
-    await showWorkspaceCanvas(client, navigation, {
-      workspaceId: inspected.workspaceId,
-      agentId: inspected.agentId,
-      slug,
-      placement,
-      compact,
-    });
-    return { kind: "opened" };
-  }
-
-  // Active workspace with an archived birth session or transient agent-lookup error: open directly without modal!
-  if (
-    inspected.state === "archived" &&
-    !inspected.workspaceArchived &&
-    (inspected.workspaceState === "active" || Boolean(workspaceId))
-  ) {
-    const activeWsId = inspected.workspaceId ?? workspaceId;
-    if (activeWsId) {
-      await showWorkspaceCanvas(client, navigation, {
-        workspaceId: activeWsId,
-        agentId: null,
-        slug,
-        placement,
-        compact,
-      });
-      return { kind: "opened" };
-    }
-  }
-
-  if (inspected.state === "error") {
-    const confirmedActiveWsId =
-      inspected.workspaceState === "active" ? (inspected.workspaceId ?? workspaceId) : null;
-    if (confirmedActiveWsId) {
-      await showWorkspaceCanvas(client, navigation, {
-        workspaceId: confirmedActiveWsId,
-        agentId: null,
-        slug,
-        placement,
-        compact,
-      });
-      return { kind: "opened" };
-    }
-    throw new Error(`Could not inspect original session (${inspected.message}). Please try again.`);
-  }
-
-  if (inspected.state === "archived") {
-    return {
-      kind: "archived",
-      info: {
-        workspaceId: inspected.workspaceId ?? workspaceId,
-        storageKey,
-        directory: directory ?? "",
-        slug,
-        agentId: inspected.agentId,
-        workspaceArchived: inspected.workspaceArchived,
-        title: inspected.title,
-        provider: inspected.provider,
-        model: inspected.model,
-        archivedAt: inspected.archivedAt,
-        canRestore: inspected.canRestore,
-        restoreReason: inspected.restoreReason,
-      },
-    };
-  }
-
-  // state === "missing": open the active workspace directly (never spawning a blank session just to view).
-  const activeWsId = inspected.workspaceId ?? (inspected.workspaceState === "active" ? workspaceId : null);
-  if (activeWsId) {
-    await showWorkspaceCanvas(client, navigation, {
-      workspaceId: activeWsId,
-      agentId: inspected.fallbackAgentId ?? null,
-      slug,
-      placement,
-      compact,
-    });
-    return { kind: "opened" };
-  }
-
-  if (storageKey) {
-    return { kind: "orphaned", storageKey, directory: directory ?? "", slug };
-  }
-  throw new Error("Design has neither an active workspace nor an external storage key");
-}
-
-/** Restores an archived session (and workspace if archived) and opens left chat + right canvas. */
-export async function restoreAndOpenDesign(input: {
-  client: PluginClientContext;
-  navigation: Navigation;
-  info: ArchivedSessionPromptInfo;
-  placement?: PanelPlacement;
-  compact?: boolean;
-}): Promise<{ restoredInPlace: boolean }> {
-  const { client, navigation, info, placement, compact } = input;
-  const target = info.storageKey
-    ? { storageKey: info.storageKey, slug: info.slug, agentId: info.agentId }
-    : { workspaceId: info.workspaceId!, slug: info.slug, agentId: info.agentId };
-  const restored = await client.rpc(restoreDesignAgent, target);
-  await showWorkspaceCanvas(client, navigation, {
-    workspaceId: restored.workspaceId,
-    agentId: restored.agentId,
-    slug: info.slug,
-    placement,
-    compact,
+  // The storage key outlives the workspace, so it still finds a design archived a moment ago.
+  if (!storageKey && !workspaceId) throw new Error("This design has neither a workspace nor a storage folder.");
+  const opened = await client.rpc(openDesignWorkspace, {
+    ...(storageKey ? { storageKey } : { workspaceId: workspaceId! }),
+    slug,
   });
-  return { restoredInPlace: restored.restoredInPlace };
-}
-
-/** Creates a brand-new session for a historical/archived design and opens left chat + right canvas. */
-export async function createSessionAndOpenDesign(input: {
-  client: PluginClientContext;
-  navigation: Navigation;
-  workspaceId: string | null;
-  storageKey: string | null;
-  slug: string;
-  placement?: PanelPlacement;
-  compact?: boolean;
-}): Promise<void> {
-  const { client, navigation, workspaceId, storageKey, slug, placement, compact } = input;
-  const target = workspaceId ? { workspaceId, slug } : { storageKey: storageKey!, slug };
-  const created = await client.rpc(createDesignAgent, target);
   await showWorkspaceCanvas(client, navigation, {
-    workspaceId: created.workspaceId,
-    agentId: created.agentId,
+    workspaceId: opened.workspaceId,
+    agentId: opened.agentId,
     slug,
     placement,
     compact,
   });
+  return { fresh: opened.fresh, agentError: opened.agentError };
 }

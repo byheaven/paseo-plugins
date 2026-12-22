@@ -57,7 +57,7 @@ import * as store from "../server/store";
 import { captureDesignSnapshot, installBundleAtomically, parseRemoteDesignBundle } from "../server/sync-bundle";
 import {
   createDesignAgent,
-  inspectDesignAgent,
+  findWorkspaceChat,
   listLaunchModels,
   type PaseoApi,
   verifyWorkspaceAgent,
@@ -1030,51 +1030,6 @@ describe("B6, H4, H5, H6, H7: idempotent agent creation, Smart Router route inhe
     };
     expect(selectActiveMainAgentId(besideState, null, "tab-canvas")).toBe("agt_left");
   });
-
-  test("H7: inspectDesignAgent reports workspaceState=active even when daemon lookup fails, allowing direct canvas open", async () => {
-    const dir = path.join(tempRoot, "ws-active");
-    const storageRoot = path.join(tempRoot, "storage-active");
-    await mkdir(dir, { recursive: true });
-    await mkdir(storageRoot, { recursive: true });
-    await store.initCanvas(storageRoot, { workspaceId: "wks_live", workspaceRoot: dir });
-    await store.rememberDesignAgent(storageRoot, "alpha", "agt_old");
-
-    const fakePaseo = {
-      agents: { ref: () => ({ refresh: async () => null }), list: async () => ({ entries: [] }) },
-      workspaces: {
-        ref: (id: string) => ({
-          id,
-          directory: dir,
-          refresh: async () => ({ id, workspaceDirectory: dir, archivingAt: null }),
-        }),
-      },
-    } as unknown as PaseoApi;
-
-    const inspected = await inspectDesignAgent(
-      fakePaseo,
-      {
-        storageRoot,
-        storageKey: "ws-active-1",
-        mode: "external",
-        readOnly: false,
-        workspaceRoot: dir,
-        workspaceId: "wks_live",
-      },
-      "alpha",
-      {
-        fetchLocalAgentRecord: async () => {
-          throw new Error("IPC temporarily unavailable");
-        },
-        restoreLocalWorkspace: async () => {},
-        unarchiveOrResumeLocalAgent: async () => ({ agentId: "x", restoredInPlace: true }),
-      },
-    );
-    expect(inspected.state).toBe("error");
-    expect(inspected.workspaceState).toBe("active");
-    if (inspected.state === "error") {
-      expect(inspected.workspaceId).toBe("wks_live");
-    }
-  });
 });
 
 describe("Cross-family PR #59 review regressions (C1-C2, H1-H13, M1-M5)", () => {
@@ -1865,15 +1820,7 @@ describe("Cross-family PR #59 review regressions (C1-C2, H1-H13, M1-M5)", () => 
       }),
     ).rejects.toThrow(/Smart Router route/i);
 
-    const inspectedM1 = await inspectDesignAgent(srPaseo, storage, "alpha", {
-      fetchLocalAgentRecord: async () => ({ agent: null, features: { unarchiveAgent: false } }),
-      restoreLocalWorkspace: async () => {},
-      unarchiveOrResumeLocalAgent: async () => ({ agentId: "x", restoredInPlace: true }),
-    });
-    expect(inspectedM1.state).toBe("missing");
-    if (inspectedM1.state === "missing") {
-      expect(inspectedM1.fallbackAgentId).not.toBe("agt_sibling_ws");
-    }
+    expect(await findWorkspaceChat(srPaseo, "wks_1")).not.toBe("agt_sibling_ws");
   });
 
   test("M2, M4 & M5: refused split reports openedInLeftPane=false & keeps canvas focused; remote cover validates pngSha256; transient index error not cached", async () => {

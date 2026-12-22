@@ -20,7 +20,6 @@ import {
   getSyncStatus,
   importDesign,
   initCanvas,
-  inspectDesignAgent as inspectDesignAgentRpc,
   listDesigns,
   listHome,
   listLaunchModels as listLaunchModelsRpc,
@@ -30,6 +29,7 @@ import {
   markLivingAligned as markLivingAlignedRpc,
   moveArtboard,
   moveElement,
+  openDesignWorkspace as openDesignWorkspaceRpc,
   publishPrDecisionCard as publishPrDecisionCardRpc,
   pullRemoteDesign as pullRemoteDesignRpc,
   refreshHomeRemote as refreshHomeRemoteRpc,
@@ -37,7 +37,6 @@ import {
   removeInsertedImage,
   renameDesign,
   resolveSyncConflict as resolveSyncConflictRpc,
-  restoreDesignAgent as restoreDesignAgentRpc,
   restoreLivingBaselines as restoreLivingBaselinesRpc,
   saveTweaks,
   startLivingRefresh as startLivingRefreshRpc,
@@ -84,16 +83,15 @@ import {
   updateLivingScopes,
 } from "./living";
 import { analyzeLivingImpact, listAllowedLivingModels, resolveLivingTarget, suggestArtboardScopes } from "./living-impact";
+import { openDesignWorkspace } from "./open-workspace";
 import { type ResolvedStorage, resolvePaseoHome, resolveStorageLocation } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
 import * as store from "./store";
 import {
   createDesignAgent,
-  inspectDesignAgent,
   listLaunchModels,
   listWorkspaceAgents,
   resolveRpcStorage,
-  restoreDesignAgent,
   verifyWorkspaceAgent,
   workspaceInfo,
 } from "./workspace";
@@ -101,7 +99,7 @@ import {
 function assertWritable(storage: ResolvedStorage): void {
   if (storage.readOnly) {
     throw new store.ReadOnlyCanvasError(
-      "This design belongs to an archived or removed workspace and is currently open read-only. Rebind or start a session to edit it.",
+      "This design belongs to an archived or removed workspace and is currently open read-only. Open it from Design Home to edit it in a new workspace.",
     );
   }
 }
@@ -479,14 +477,10 @@ export function registerHandlers(
     listLaunchModels(paseo, workspaceId, activeLeftAgentId),
   );
 
-  server.handle(inspectDesignAgentRpc, async (input, { paseo }) => {
-    const storage = await resolveRpcStorage(paseo, input, getConfig());
-    return inspectDesignAgent(paseo, storage, input.slug);
-  });
-
-  server.handle(restoreDesignAgentRpc, async (input, { paseo }) => {
-    const storage = await resolveRpcStorage(paseo, input, getConfig());
-    return restoreDesignAgent(paseo, storage, input.slug, input.agentId);
+  server.handle(openDesignWorkspaceRpc, async (input, { paseo }) => {
+    const config = getConfig();
+    const storage = await resolveRpcStorage(paseo, input, config);
+    return openDesignWorkspace(paseo, storage, input.slug, config);
   });
 
   server.handle(createDesignAgentRpc, async (input, { paseo }) => {

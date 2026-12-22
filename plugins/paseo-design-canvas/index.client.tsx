@@ -19,7 +19,6 @@ import {
 } from "./client/layout-helper";
 import { designPanel, designPanelParamsSchema } from "./client/panel";
 import { contributeDesignPills } from "./client/pills";
-import { DesignPreviewScreen, PREVIEW_SCREEN_ID } from "./client/preview";
 import { DesignCanvasSettingsScreen, SETTINGS_SCREEN_ID } from "./client/settings";
 import { startDesign } from "./client/start";
 
@@ -52,11 +51,6 @@ export default function contribute(client: PluginClientContext) {
       id: HOME_SCREEN_ID,
       title: label("homeTitle"),
       Component: homeScreen(client),
-    }),
-    client.addScreen({
-      id: PREVIEW_SCREEN_ID,
-      title: label("previewTitle"),
-      Component: DesignPreviewScreen,
     }),
     client.addSidebarHeaderItem({
       id: HOME_SCREEN_ID,

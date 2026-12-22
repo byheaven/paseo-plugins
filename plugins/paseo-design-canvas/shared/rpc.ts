@@ -518,61 +518,15 @@ export const listLaunchModels = defineRpc({
   }),
 });
 
-export const workspaceStateSchema = z.enum(["active", "archived", "unknown"]);
-export type WorkspaceState = z.infer<typeof workspaceStateSchema>;
-
-export const inspectDesignAgent = defineRpc({
-  name: "inspect_design_agent",
+/** Finds the design's workspace and chat, creating both when the workspace is archived or deleted. */
+export const openDesignWorkspace = defineRpc({
+  name: "open_design_workspace",
   input: designInput,
-  output: z.discriminatedUnion("state", [
-    z.object({
-      state: z.literal("active"),
-      workspaceState: workspaceStateSchema.optional(),
-      agentId: z.string(),
-      workspaceId: z.string(),
-      title: z.string(),
-      provider: z.string(),
-      model: z.string().nullable(),
-    }),
-    z.object({
-      state: z.literal("archived"),
-      workspaceState: workspaceStateSchema.optional(),
-      agentId: z.string(),
-      workspaceId: z.string().nullable(),
-      workspaceArchived: z.boolean(),
-      title: z.string(),
-      provider: z.string(),
-      model: z.string().nullable(),
-      archivedAt: z.string().nullable(),
-      canRestore: z.boolean(),
-      restoreReason: z.string().nullable(),
-    }),
-    z.object({
-      state: z.literal("missing"),
-      workspaceState: workspaceStateSchema.optional(),
-      workspaceId: z.string().nullable(),
-      directory: z.string().nullable(),
-      fallbackAgentId: z.string().nullable(),
-    }),
-    z.object({
-      state: z.literal("error"),
-      workspaceState: workspaceStateSchema.optional(),
-      workspaceId: z.string().nullable().optional(),
-      agentId: z.string(),
-      message: z.string(),
-    }),
-  ]),
-});
-
-export const restoreDesignAgent = defineRpc({
-  name: "restore_design_agent",
-  input: designInput.extend({
-    agentId: z.string().min(1),
-  }),
   output: z.object({
-    agentId: z.string(),
     workspaceId: z.string(),
-    restoredInPlace: z.boolean(),
+    agentId: z.string().nullable(),
+    fresh: z.boolean(),
+    agentError: z.string().nullable(),
   }),
 });
 
