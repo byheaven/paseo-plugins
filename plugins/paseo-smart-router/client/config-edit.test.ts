@@ -1,14 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_SMART_ROUTER_CONFIG, smartRouterSettingsSchema } from "../shared/settings";
 import {
+  botRuleToDraft,
+  comparableRouteDraft,
   deriveRouteId,
   exportConfigJson,
+  failoverPolicyToSelectValue,
   newRouteDraft,
   parseConfigImport,
   routeToDraft,
+  sameValue,
+  selectValueToFailoverPolicy,
   splitList,
   validateBotRuleDraft,
-  botRuleToDraft,
   validateRouteDraft,
 } from "./config-edit";
 
@@ -282,6 +286,104 @@ describe("bot rules", () => {
     if (edited.ok) {
       expect(edited.rule.key).toBe("web");
       expect(edited.rule.keywords).toEqual(["前端", "UI"]);
+    }
+  });
+});
+
+describe("failoverPolicy & unified recovery normalization", () => {
+  test("round-trips inherit (omitted), wait_only, and custom failoverPolicy and tracks dirty state", () => {
+    const baseRoute = config.routes[0]!;
+    const inheritedDraft = routeToDraft(baseRoute);
+    expect(inheritedDraft.failoverPolicy).toEqual({ mode: "inherit" });
+
+    const inheritedResult = validateRouteDraft(inheritedDraft, config.routes);
+    expect(inheritedResult.ok).toBe(true);
+    if (!inheritedResult.ok) return;
+    expect(inheritedResult.route.failoverPolicy).toBeUndefined();
+
+    const waitOnlyDraft = {
+      ...inheritedDraft,
+      failoverPolicy: selectValueToFailoverPolicy("wait_only"),
+    };
+    expect(sameValue(comparableRouteDraft(waitOnlyDraft, false), comparableRouteDraft(inheritedDraft, false))).toBe(false);
+    expect(failoverPolicyToSelectValue(waitOnlyDraft.failoverPolicy)).toBe("wait_only");
+    const waitOnlyResult = validateRouteDraft(waitOnlyDraft, config.routes);
+    expect(waitOnlyResult.ok).toBe(true);
+    if (!waitOnlyResult.ok) return;
+    expect(waitOnlyResult.route.failoverPolicy).toEqual({ mode: "wait_only" });
+    expect(routeToDraft(waitOnlyResult.route).failoverPolicy).toEqual({ mode: "wait_only" });
+
+    const customDraft = {
+      ...inheritedDraft,
+      failoverPolicy: selectValueToFailoverPolicy("custom:50"),
+    };
+    expect(failoverPolicyToSelectValue(customDraft.failoverPolicy)).toBe("custom:50");
+    const customResult = validateRouteDraft(customDraft, config.routes);
+    expect(customResult.ok).toBe(true);
+    if (!customResult.ok) return;
+    expect(customResult.route.failoverPolicy).toEqual({ mode: "custom", minWaitMinutes: 50 });
+    expect(routeToDraft(customResult.route).failoverPolicy).toEqual({ mode: "custom", minWaitMinutes: 50 });
+
+    const revertedDraft = {
+      ...customDraft,
+      failoverPolicy: selectValueToFailoverPolicy("inherit"),
+    };
+    expect(sameValue(comparableRouteDraft(revertedDraft, false), comparableRouteDraft(inheritedDraft, false))).toBe(true);
+
+    const invalidCustom = validateRouteDraft(
+      { ...inheritedDraft, failoverPolicy: { mode: "custom", minWaitMinutes: 2000 } },
+      config.routes,
+    );
+    expect(invalidCustom.ok).toBe(false);
+    if (!invalidCustom.ok) expect(invalidCustom.field).toBe("failoverPolicy");
+  });
+
+  test("normalizes exportConfigJson and parseConfigImport: omits inherit and clamps botHandoffThresholdMinutes >= 30", () => {
+    for (const [unified, expectedBotMirror] of [
+      [0, 30],
+      [15, 30],
+      [50, 50],
+      [120, 120],
+    ] as const) {
+      const rawCfg = smartRouterSettingsSchema.parse({
+        routes: [
+          {
+            id: "inherit-route",
+            name: "Inherit",
+            failoverPolicy: { mode: "inherit" },
+            candidates: [{ provider: "codex", model: "gpt-5", tier: "primary" }],
+          },
+          {
+            id: "design",
+            name: "Design",
+            failoverPolicy: { mode: "wait_only" },
+            candidates: [{ provider: "claude", model: "opus", tier: "primary" }],
+          },
+        ],
+        recovery: {
+          enabled: true,
+          routeFailoverEnabled: true,
+          routeFailoverMinWaitMinutes: unified,
+          botHandoffThresholdMinutes: unified,
+        },
+      });
+
+      const exported = JSON.parse(exportConfigJson(rawCfg)) as {
+        routes: Array<{ id: string; failoverPolicy?: unknown }>;
+        recovery: { routeFailoverMinWaitMinutes: number; botHandoffThresholdMinutes: number };
+      };
+      expect(exported.routes[0]?.failoverPolicy).toBeUndefined();
+      expect(exported.routes[1]?.failoverPolicy).toEqual({ mode: "wait_only" });
+      expect(exported.recovery.routeFailoverMinWaitMinutes).toBe(unified);
+      expect(exported.recovery.botHandoffThresholdMinutes).toBe(expectedBotMirror);
+
+      const imported = parseConfigImport(JSON.stringify(rawCfg), DEFAULT_SMART_ROUTER_CONFIG);
+      expect(imported.ok).toBe(true);
+      if (!imported.ok) return;
+      expect(imported.config.routes[0]?.failoverPolicy).toBeUndefined();
+      expect(imported.config.routes[1]?.failoverPolicy).toEqual({ mode: "wait_only" });
+      expect(imported.config.recovery.routeFailoverMinWaitMinutes).toBe(unified);
+      expect(imported.config.recovery.botHandoffThresholdMinutes).toBe(expectedBotMirror);
     }
   });
 });

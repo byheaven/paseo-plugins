@@ -1359,6 +1359,7 @@ export function resolveVerifiedSameFamily(params: {
 }
 
 const DEFAULT_CREDITS_BURN_FRESH_TTL_MS = 60_000;
+const MAX_OBSERVED_FUTURE_SKEW_MS = 5_000;
 
 export function isReportObservedAtStale(
   report: NormalizedUsageReport | null | undefined,
@@ -1367,7 +1368,8 @@ export function isReportObservedAtStale(
 ): boolean {
   if (!report?.observedAt) return false;
   const parsed = Date.parse(report.observedAt);
-  if (!Number.isFinite(parsed)) return false;
+  if (!Number.isFinite(parsed)) return true;
+  if (parsed - nowMs > MAX_OBSERVED_FUTURE_SKEW_MS) return true;
   return nowMs - parsed > freshTtlMs;
 }
 
@@ -1384,18 +1386,27 @@ export function isCreditsBurnReportFresh(params: {
 }): boolean {
   if (params.creditsBurnStale === true) return false;
   const freshTtlMs = params.freshTtlMs ?? DEFAULT_CREDITS_BURN_FRESH_TTL_MS;
+  if (freshTtlMs === Number.POSITIVE_INFINITY) return true;
+
+  let hasTrustedTimestamp = params.creditsBurnStale === false;
   if (typeof params.snapshotFetchedAtMs === "number") {
     if (
+      !Number.isFinite(params.snapshotFetchedAtMs) ||
       params.snapshotFetchedAtMs <= 0 ||
+      params.snapshotFetchedAtMs - params.nowMs > MAX_OBSERVED_FUTURE_SKEW_MS ||
       params.nowMs - params.snapshotFetchedAtMs > freshTtlMs
     ) {
       return false;
     }
+    hasTrustedTimestamp = true;
   }
-  if (isReportObservedAtStale(params.report, params.nowMs, freshTtlMs)) {
-    return false;
+  if (params.report?.observedAt !== undefined && params.report.observedAt !== null) {
+    if (isReportObservedAtStale(params.report, params.nowMs, freshTtlMs)) {
+      return false;
+    }
+    hasTrustedTimestamp = true;
   }
-  return true;
+  return hasTrustedTimestamp;
 }
 
 export interface FilterEligibleSameFamilyTargetsInput {
@@ -1503,9 +1514,16 @@ export function partitionSameFamilyTargets(
     }
 
     const entryReport = reportBySource.get(entry.provider);
-    // Never initiate paid credits burn on stale cache or stale upstream observedAt (P0 #3).
+    // Never initiate paid credits burn without verified fresh balance observation (P0 #3).
     if (entry.evaluation.usingCreditsBurn) {
-      if (input.creditsBurnStale || isReportObservedAtStale(entryReport, input.nowMs, freshTtlMs)) {
+      if (
+        !isCreditsBurnReportFresh({
+          report: entryReport,
+          nowMs: input.nowMs,
+          creditsBurnStale: input.creditsBurnStale,
+          freshTtlMs,
+        })
+      ) {
         excludedReasons.set(entry.provider, "stale_credits_balance");
         continue;
       }

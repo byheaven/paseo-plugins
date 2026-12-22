@@ -8,16 +8,20 @@ import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   botMatchRuleSchema,
   normalizeRouteId,
+  normalizeSmartRouterConfigForWrite,
   parseSmartRouterConfig,
   smartRouteConfigSchema,
   smartRouterSettingsSchema,
   type BotMatchRule,
   type RouteCandidate,
+  type RouteFailoverPolicy,
   type RouteStrategy,
   type RouteTier,
   type SmartRouteConfig,
   type SmartRouterConfig,
 } from "../shared/settings";
+
+export const UNIFIED_WAIT_PRESET_MINUTES = [0, 15, 30, 50, 60, 90, 120, 180] as const;
 
 export interface CandidateDraft {
   /** Local list identity; never persisted. */
@@ -41,7 +45,33 @@ export interface RouteDraft {
   name: string;
   description: string;
   strategy: RouteStrategy;
+  failoverPolicy: RouteFailoverPolicy;
   candidates: CandidateDraft[];
+}
+
+export function failoverPolicyToSelectValue(policy: RouteFailoverPolicy): string {
+  if (policy.mode === "wait_only") return "wait_only";
+  if (policy.mode === "custom") return `custom:${policy.minWaitMinutes}`;
+  return "inherit";
+}
+
+export function selectValueToFailoverPolicy(value: string): RouteFailoverPolicy {
+  if (value === "wait_only") return { mode: "wait_only" };
+  if (value.startsWith("custom:")) {
+    const minutes = Number(value.slice("custom:".length));
+    if (Number.isInteger(minutes) && minutes >= 0 && minutes <= 1440) {
+      return { mode: "custom", minWaitMinutes: minutes };
+    }
+  }
+  return { mode: "inherit" };
+}
+
+export function comparableRouteDraft(draft: RouteDraft, makeDefault: boolean): unknown {
+  return {
+    ...draft,
+    makeDefault,
+    candidates: draft.candidates.map(({ key: _key, ...rest }) => rest),
+  };
 }
 
 let draftKeySeq = 0;
@@ -72,6 +102,7 @@ export function routeToDraft(route: SmartRouteConfig): RouteDraft {
     name: route.name,
     description: route.description,
     strategy: route.strategy,
+    failoverPolicy: route.failoverPolicy ?? { mode: "inherit" },
     candidates: route.candidates.map(candidateToDraft),
   };
 }
@@ -112,6 +143,7 @@ export function newRouteDraft(
     name: "",
     description: "",
     strategy: "expiring",
+    failoverPolicy: { mode: "inherit" },
     candidates: [suggestCandidate(providers, "primary", disabledFamilies)],
   };
 }
@@ -144,6 +176,7 @@ function draftToRawRoute(draft: RouteDraft): unknown {
     name: draft.name.trim(),
     description: draft.description.trim(),
     strategy: draft.strategy,
+    ...(draft.failoverPolicy.mode === "inherit" ? {} : { failoverPolicy: draft.failoverPolicy }),
     candidates: draft.candidates.map((candidate) => ({
       ...(candidate.id ? { id: candidate.id } : {}),
       provider: candidate.provider.trim(),
@@ -159,7 +192,7 @@ function draftToRawRoute(draft: RouteDraft): unknown {
   };
 }
 
-export type RouteDraftField = "name" | "id" | "description" | "candidates";
+export type RouteDraftField = "name" | "id" | "description" | "failoverPolicy" | "candidates";
 
 export type RouteValidation =
   | { ok: true; route: SmartRouteConfig }
@@ -188,6 +221,12 @@ export function validateRouteDraft(
   if (clash) return { ok: false, field: "id", message: `已有路由「${clash.name}」使用这个 ID` };
   if (draft.description.trim().length > 240) {
     return { ok: false, field: "description", message: "说明最多 240 个字符" };
+  }
+  if (draft.failoverPolicy.mode === "custom") {
+    const mins = draft.failoverPolicy.minWaitMinutes;
+    if (!Number.isInteger(mins) || mins < 0 || mins > 1440) {
+      return { ok: false, field: "failoverPolicy", message: "限额切模耐心需在 0 到 1440 分钟之间" };
+    }
   }
   if (draft.candidates.length === 0) {
     return { ok: false, field: "candidates", message: "至少添加一个候选引擎" };
@@ -258,8 +297,9 @@ export function sameValue(a: unknown, b: unknown): boolean {
 }
 
 export function exportConfigJson(config: SmartRouterConfig): string {
-  // Re-sanitize through parseSmartRouterConfig so disallowed providerOptions keys can never be exported.
-  return `${JSON.stringify(parseSmartRouterConfig(config), null, 2)}\n`;
+  // Re-sanitize and normalize so disallowed providerOptions keys and redundant inherit overrides
+  // are omitted, and rollback-compat fields stay valid.
+  return `${JSON.stringify(normalizeSmartRouterConfigForWrite(parseSmartRouterConfig(config)), null, 2)}\n`;
 }
 
 const SECTION_LABEL: Record<keyof SmartRouterConfig, string> = {
@@ -370,6 +410,8 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       providerControls: sanitizedControls,
     };
   }
+
+  finalConfig = normalizeSmartRouterConfigForWrite(finalConfig);
 
   return {
     ok: true,

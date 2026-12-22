@@ -11,6 +11,7 @@ import {
   STRATEGY_LABEL,
   TIER_LABEL,
   candidateHealth,
+  formatRouteFailoverNote,
   modelLabel,
   optionLabel,
   providerLabel,
@@ -274,6 +275,7 @@ export function RouteRow({
     rawWinnerProviderText && hasMultipleSameFamilySlots
       ? `${rawWinnerProviderText} · 默认`
       : rawWinnerProviderText;
+  const patienceNote = formatRouteFailoverNote(route.failoverPolicy);
 
   return (
     <View
@@ -427,7 +429,9 @@ export function RouteRow({
         >
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
             <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
-              {`${STRATEGY_LABEL[route.strategy]} · ${route.candidates.length} 个候选`}
+              {[STRATEGY_LABEL[route.strategy], `${route.candidates.length} 个候选`, patienceNote]
+                .filter(Boolean)
+                .join(" · ")}
             </Text>
             {route.description ? (
               <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: type.caption, flexShrink: 1 }}>

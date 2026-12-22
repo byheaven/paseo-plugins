@@ -1218,6 +1218,7 @@ export async function handleAgentCreateBefore(
     nextMetadata[CODEX_CREDITS_TIER_PROVIDER_KEY] = winner.provider;
   }
   delete nextMetadata[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY];
+  delete nextMetadata[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY];
   if (
     shouldStampAgySubagentWaitGuard({
       settingsReady: true,

@@ -14,7 +14,12 @@ import {
   type AccountLoginSessionView,
   type RouterPreviewOutput,
 } from "../shared/rpc";
-import { smartRouterSettings, type SmartRouteConfig, type SmartRouterConfig } from "../shared/settings";
+import {
+  normalizeSmartRouterConfigForWrite,
+  smartRouterSettings,
+  type SmartRouteConfig,
+  type SmartRouterConfig,
+} from "../shared/settings";
 import { AccountLoginModal } from "./account-login-modal";
 import { AccountsSection } from "./accounts-section";
 import { BackupPanel, ImportEditor } from "./backup-section";
@@ -409,7 +414,7 @@ function ReadySmartRouterSettings({
 
   const commit = useCallback(
     async (next: SmartRouterConfig, success?: string) => {
-      const ok = await settings.save(next, settings.revision);
+      const ok = await settings.save(normalizeSmartRouterConfigForWrite(next), settings.revision);
       if (ok) {
         if (success) toast.show(success, { variant: "success" });
       } else {

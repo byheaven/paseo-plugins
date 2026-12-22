@@ -68,6 +68,14 @@ import type { FailureReporter } from "./failure-reporter";
 import { resolveHostRoute } from "./omp-auth";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import {
+  commitRecoverySwitch,
+  defaultAgentRecoveryLock,
+  hasExceededRecoverySwitchBudget,
+  releaseRecoverySwitchIfUnchanged,
+  reserveRecoverySwitch,
+  type AgentRecoveryLock,
+} from "./recovery-switches";
+import {
   agentModel,
   isEnded,
   isSameWorkspaceChild,
@@ -375,6 +383,7 @@ export interface CyberPolicyFailoverCoordinatorDeps {
   isEnabled?: () => boolean;
   handlingFailure?: (agentId: string) => boolean;
   getConfig?: () => SmartRouterConfig;
+  recoveryLock?: AgentRecoveryLock;
   usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   decisionLog?: DecisionLogStore;
@@ -388,14 +397,16 @@ export interface CyberPolicyFailoverCoordinatorDeps {
 }
 
 export class CyberPolicyFailoverCoordinator {
-  private readonly agentLocks = new Map<string, Promise<void>>();
+  private readonly recoveryLock: AgentRecoveryLock;
   private recovering: Promise<void> | undefined;
   private disposed = false;
 
   constructor(
     private readonly reporter: FailureReporter,
     private readonly deps?: CyberPolicyFailoverCoordinatorDeps,
-  ) {}
+  ) {
+    this.recoveryLock = deps?.recoveryLock ?? defaultAgentRecoveryLock;
+  }
 
   dispose(): void {
     this.disposed = true;
@@ -465,16 +476,7 @@ export class CyberPolicyFailoverCoordinator {
   }
 
   private serialize<T>(agentId: string, work: () => Promise<T>): Promise<T> {
-    const result = (this.agentLocks.get(agentId) ?? Promise.resolve()).then(work);
-    const tail = result.then(
-      () => {},
-      () => {},
-    );
-    this.agentLocks.set(agentId, tail);
-    void tail.then(() => {
-      if (this.agentLocks.get(agentId) === tail) this.agentLocks.delete(agentId);
-    });
-    return result;
+    return this.recoveryLock.run(agentId, work);
   }
 
   private async reportTerminal(params: {
@@ -668,6 +670,24 @@ export class CyberPolicyFailoverCoordinator {
         }
       }
 
+      if (hasExceededRecoverySwitchBudget(snapshot.metadata, nowMs)) {
+        await this.reportTerminal({
+          agent: event.agent,
+          turnId: effectiveTurnId,
+          rawError: detected.message,
+          message: buildCyberPolicyTerminalMessage({
+            reason: "loop_guard",
+            detail: "30 分钟内已达自动切模次数上限",
+            rawError: detected.message,
+          }),
+          disposition: "non_retryable",
+          nowIso,
+          paseo,
+          notifyDirectly,
+        });
+        return { handled: true };
+      }
+
       const config = this.getConfig();
       if (!config.recovery.routeFailoverEnabled) {
         await this.reportTerminal({
@@ -776,10 +796,12 @@ export class CyberPolicyFailoverCoordinator {
       }
 
       const routeMeta = parseRouteProvenance(fresh.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
-      const ownRoute =
-        routeMeta && !fresh.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]
-          ? (config.routes.find((r) => r.id === routeMeta.routeId) ?? null)
-          : null;
+      const isRouteBound = Boolean(
+        routeMeta && !fresh.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY],
+      );
+      const ownRoute = isRouteBound
+        ? (config.routes.find((r) => r.id === routeMeta!.routeId) ?? null)
+        : null;
       const sourceCatalog = hostProviders.catalog.find((c) => c.id === fresh.provider);
       const sourceHasModes = sourceCatalog ? sourceCatalog.modes.length > 0 : true;
       const sourceMode = fresh.currentModeId?.trim() || routeMeta?.modeId?.trim() || null;
@@ -804,60 +826,64 @@ export class CyberPolicyFailoverCoordinator {
 
       let target: ResolvedCyberTarget | null = null;
 
-      // Pool 1: Session's own configured route (non-OpenAI candidates).
-      if (ownRoute) {
-        target = selectTargetFromPool({
-          ...commonArgs,
-          route: ownRoute,
-          isConfiguredPool: true,
-        });
-      }
-
-      // Pool 2: Non-OpenAI candidates from other configured routes on this host.
-      if (!target && config.routes.length > 0) {
-        const configuredCandidates = collectConfiguredNonOpenAiCandidates({
-          routes: config.routes,
-          policy: config.policy,
-          providerMeta,
-          providerMetaUnavailable,
-          excludeProviders,
-          skipRouteId: ownRoute?.id ?? null,
-        });
-        if (configuredCandidates.length > 0) {
+      // Pool 1: Route-bound sessions stay strictly inside their own route's enabled non-OpenAI
+      // candidates (and fail closed if that route was deleted or has no healthy non-OpenAI
+      // candidate — never escaping into other routes or pulling Claude from the host catalog, F8).
+      if (isRouteBound) {
+        if (ownRoute) {
           target = selectTargetFromPool({
             ...commonArgs,
-            route: {
-              id: "__configured_non_openai__",
-              name: "configured",
-              description: "",
-              strategy: "priority",
-              candidates: configuredCandidates,
-            },
+            route: ownRoute,
             isConfiguredPool: true,
           });
         }
-      }
-
-      // Pool 3: Live host catalog non-OpenAI subscription providers (for unrouted hosts or fallback).
-      if (!target) {
-        const catalogCandidates = collectCatalogNonOpenAiCandidates({
-          catalog: hostProviders.catalog,
-          providerMeta,
-          providerMetaUnavailable,
-          excludeProviders,
-        });
-        if (catalogCandidates.length > 0) {
-          target = selectTargetFromPool({
-            ...commonArgs,
-            route: {
-              id: "__catalog_non_openai__",
-              name: "catalog",
-              description: "",
-              strategy: "priority",
-              candidates: catalogCandidates,
-            },
-            isConfiguredPool: false,
+      } else {
+        // Pool 2: Unrouted sessions search non-OpenAI candidates from configured routes on this host.
+        if (config.routes.length > 0) {
+          const configuredCandidates = collectConfiguredNonOpenAiCandidates({
+            routes: config.routes,
+            policy: config.policy,
+            providerMeta,
+            providerMetaUnavailable,
+            excludeProviders,
+            skipRouteId: null,
           });
+          if (configuredCandidates.length > 0) {
+            target = selectTargetFromPool({
+              ...commonArgs,
+              route: {
+                id: "__configured_non_openai__",
+                name: "configured",
+                description: "",
+                strategy: "priority",
+                candidates: configuredCandidates,
+              },
+              isConfiguredPool: true,
+            });
+          }
+        }
+
+        // Pool 3: Live host catalog non-OpenAI subscription providers for unrouted sessions.
+        if (!target) {
+          const catalogCandidates = collectCatalogNonOpenAiCandidates({
+            catalog: hostProviders.catalog,
+            providerMeta,
+            providerMetaUnavailable,
+            excludeProviders,
+          });
+          if (catalogCandidates.length > 0) {
+            target = selectTargetFromPool({
+              ...commonArgs,
+              route: {
+                id: "__catalog_non_openai__",
+                name: "catalog",
+                description: "",
+                strategy: "priority",
+                candidates: catalogCandidates,
+              },
+              isConfiguredPool: false,
+            });
+          }
         }
       }
 
@@ -901,6 +927,17 @@ export class CyberPolicyFailoverCoordinator {
         count: (freshPrior?.count ?? 0) + 1,
       };
 
+      const reservation = await reserveRecoverySwitch({
+        handle,
+        metadata: fresh.metadata,
+        trigger: "cyber_policy_failover",
+        fromProvider: fresh.provider,
+        fromModel: currentModel,
+        toProvider: target.provider,
+        toModel: target.model,
+        nowMs: actionNowMs,
+      });
+
       try {
         await (this.deps?.switchProvider ?? switchAgentProviderInPlace)({
           agentId: fresh.id,
@@ -913,6 +950,11 @@ export class CyberPolicyFailoverCoordinator {
           messageId,
         });
       } catch (error) {
+        await releaseRecoverySwitchIfUnchanged({
+          handle,
+          switchId: reservation.id,
+          expectedFromProvider: fresh.provider,
+        });
         console.warn("[smart-router:cyber-policy-failover] provider switch failed", fresh.id, error);
         const switchErr = error instanceof Error ? error.message : "切换请求被拒绝";
         await this.reportTerminal({
@@ -966,7 +1008,12 @@ export class CyberPolicyFailoverCoordinator {
         metaPatch[SMART_ROUTER_ROUTE_METADATA_KEY] = updatedRoute as unknown as JsonValue;
       }
 
-      await handle.setMetadata(metaPatch).catch((error) => {
+      await commitRecoverySwitch({
+        handle,
+        switchId: reservation.id,
+        fallbackRecords: reservation.records,
+        extraPatch: metaPatch,
+      }).catch((error) => {
         console.warn(
           "[smart-router:cyber-policy-failover] failed to persist failover metadata",
           fresh.id,

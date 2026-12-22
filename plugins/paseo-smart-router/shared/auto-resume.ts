@@ -17,16 +17,23 @@ import {
   isAntigravityFamily,
   isClaudeFamily,
   isCodexFamily,
+  modelFamilySchema,
   type ProviderRuntimeMeta,
 } from "./provider-family";
 import { isCreditsBurnReportFresh, selectPoolWindows } from "./routing-engine";
+import type { EffectiveRouteWaitPolicy } from "./settings";
 import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
   isAntigravityProvider,
+  isFiveHourSessionWindow,
+  isFreePlanReport,
   isPaidSubscriptionPlanReport,
   isPartnerModel,
   isProtectedPaidCreditsReport,
+  isSpecialtyQuotaWindow,
+  isThirtyDayFreeWindow,
+  isWeeklySubscriptionWindow,
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "./usage-types";
@@ -59,6 +66,26 @@ export type AutoResumeStatus = z.output<typeof autoResumeStatusSchema>;
 export const autoResumeModeSchema = z.enum(["wait", "delegated"]);
 export type AutoResumeMode = z.output<typeof autoResumeModeSchema>;
 
+export const delegationHandoffReasonSchema = z.enum([
+  "no_candidate",
+  "failover_disabled",
+  "wait_only_long_horizon",
+  "loop_guard",
+  "routed_missing",
+  "direct_opted_out",
+]);
+export type DelegationHandoffReason = z.output<typeof delegationHandoffReasonSchema>;
+
+export const delegationGuardSchema = z.object({
+  scope: z.enum(["in_route", "direct_same_family", "wait_only_long_horizon", "routed_missing"]),
+  routeId: z.string().max(64).nullable().optional(),
+  familyLocked: z.boolean().default(false),
+  sourceModelFamily: modelFamilySchema.default("other"),
+  noAutoDowngrade: z.boolean().default(false),
+  handoffReason: delegationHandoffReasonSchema.optional(),
+});
+export type DelegationGuard = z.output<typeof delegationGuardSchema>;
+
 export const autoResumeStateSchema = z.object({
   jobId: z.string().min(1).max(96),
   stopTurnId: z.string().optional(),
@@ -68,6 +95,7 @@ export const autoResumeStateSchema = z.object({
   model: z.string().max(128).nullable(),
   windowId: z.string().max(96).nullable(),
   windowLabel: z.string().max(120).nullable(),
+  windowKind: z.enum(["session", "weekly", "monthly", "unknown"]).optional(),
   reasonMessage: z.string().min(1).max(600),
   stoppedAt: z.string().min(1).max(64),
   dueAt: z.string().min(1).max(64),
@@ -80,6 +108,10 @@ export const autoResumeStateSchema = z.object({
   status: autoResumeStatusSchema,
   statusNote: z.string().max(240).nullable(),
   delegatedBot: z.string().max(64).nullable().default(null),
+  deliveryStatus: z.enum(["sending", "delivered"]).optional(),
+  thresholdMinutes: z.number().int().min(0).max(1440).nullable().optional(),
+  waitPolicyKind: z.enum(["threshold", "wait_only"]).optional(),
+  delegationGuard: delegationGuardSchema.nullable().optional(),
 });
 
 export type AutoResumeState = z.output<typeof autoResumeStateSchema>;
@@ -104,6 +136,7 @@ export interface DetectedLimitStop {
   resetAtMs: number | null;
   structured: boolean;
   transient: boolean;
+  windowKind?: ExhaustedWindowKind;
 }
 
 export type EligibilityVerdict =
@@ -113,9 +146,25 @@ export type EligibilityVerdict =
       reason: "archived" | "hidden_helper" | "bot" | "background" | "subagent" | "pending_user";
     };
 
+export type ExhaustedWindowKind = "session" | "weekly" | "monthly" | "unknown";
+
+export interface BlockingUsageWindow {
+  id: string;
+  label: string;
+  kind: ExhaustedWindowKind;
+  resetsAtMs: number | null;
+}
+
 export type UsageReadiness =
   | { status: "ready"; windowLabel: string | null; usingCreditsBurn?: boolean }
-  | { status: "exhausted"; windowId: string; windowLabel: string; resetsAtMs: number | null }
+  | {
+      status: "exhausted";
+      windowId: string;
+      windowLabel: string;
+      windowKind: ExhaustedWindowKind;
+      resetsAtMs: number | null;
+      blockingWindows: readonly BlockingUsageWindow[];
+    }
   | { status: "blocked"; reason: "protected_credits"; detail: string }
   | { status: "unverifiable"; detail: string };
 
@@ -232,7 +281,9 @@ export function parseResetInstant(text: string, nowMs: number): number | null {
     return ms;
   };
 
-  const isoMatch = text.match(/\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/);
+  const isoMatch = text.match(
+    /(?:reset(?:s)?|try again|retry|available|until|after|limit)[^\n]{0,40}?\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/i,
+  );
   if (isoMatch) {
     const parsed = clamp(Date.parse(isoMatch[1]!));
     if (parsed !== null) return parsed;
@@ -316,6 +367,15 @@ function resolveNextWallClockMs(
   }
 }
 
+export function inferWindowKindFromText(text: string): ExhaustedWindowKind {
+  if (/\bmonthly\b|\b30[- ]?day\b|月度|月限额/i.test(text)) return "monthly";
+  if (/\bweekly\b|\b7[- ]?day\b|seven[- _]?day|周额度|周限额/i.test(text)) return "weekly";
+  if (/\b5\s*h(?:our)?\b|five[- _]?hour|5\s*小时|session\s+(?:usage\s+)?limit/i.test(text)) {
+    return "session";
+  }
+  return "unknown";
+}
+
 function matchesLimitText(text: string, maxChars: number, rejectQuoted: boolean): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > maxChars) return false;
@@ -355,6 +415,7 @@ export function detectRateLimitStop(input: {
         resetAtMs,
         structured: true,
         transient: !isSub,
+        windowKind: inferWindowKindFromText(display),
       };
     }
 
@@ -367,6 +428,7 @@ export function detectRateLimitStop(input: {
         resetAtMs,
         structured: true,
         transient: !isSub,
+        windowKind: inferWindowKindFromText(message),
       };
     }
   }
@@ -381,6 +443,7 @@ export function detectRateLimitStop(input: {
         resetAtMs,
         structured: true,
         transient: !isSub,
+        windowKind: inferWindowKindFromText(errText),
       };
     }
   }
@@ -395,6 +458,7 @@ export function detectRateLimitStop(input: {
       resetAtMs,
       structured: false,
       transient: !isSub,
+      windowKind: inferWindowKindFromText(closing),
     };
   }
 
@@ -446,8 +510,23 @@ export function selectApplicableWindows(
 
   if (isAntigravityProvider(provider) || isAntigravityFamily(provider, providerMeta)) {
     const targetPrefix = isPartnerModel(model) ? "3p-" : "gemini-";
+    const hasScopedPools = windows.some((w) => {
+      const low = w.id.toLowerCase();
+      return low.startsWith("3p-") || low.startsWith("gemini-");
+    });
     const matched = windows.filter((w) => w.id.toLowerCase().startsWith(targetPrefix));
-    return matched.length > 0 ? matched : windows.slice();
+    // Never cross-borrow Gemini windows for Claude/GPT partner models (or vice versa).
+    return hasScopedPools ? matched : windows.slice();
+  }
+
+  if (isCodexFamily(provider, providerMeta)) {
+    const general = windows.filter(
+      (w) =>
+        !isSpecialtyQuotaWindow(w) &&
+        !isThirtyDayFreeWindow(w) &&
+        (isFiveHourSessionWindow(w) || isWeeklySubscriptionWindow(w)),
+    );
+    return general.length > 0 ? general : windows.filter((w) => !isSpecialtyQuotaWindow(w));
   }
 
   if (isClaudeFamily(provider, providerMeta)) {
@@ -477,6 +556,26 @@ export function selectApplicableWindows(
   }
 
   return windows.slice();
+}
+
+function classifyUsageWindowKind(window: NormalizedUsageWindow): ExhaustedWindowKind {
+  const id = window.id.toLowerCase();
+  if (/month/i.test(id) || (typeof window.durationSeconds === "number" && window.durationSeconds >= 25 * 86_400)) {
+    return "monthly";
+  }
+  if (
+    /5h|five[_-]?hour|session/i.test(id) ||
+    ((window.durationSeconds ?? 0) > 0 && (window.durationSeconds ?? 0) < 86_400)
+  ) {
+    return "session";
+  }
+  if (
+    /weekly|seven[_-]?day|\b7d\b|week/i.test(id) ||
+    (typeof window.durationSeconds === "number" && window.durationSeconds >= 86_400)
+  ) {
+    return "weekly";
+  }
+  return "unknown";
 }
 
 function resolveUsedPct(window: NormalizedUsageWindow): number | null {
@@ -512,14 +611,24 @@ export function evaluateUsageReadiness(input: {
   creditsBurnStale?: boolean;
   snapshotFetchedAtMs?: number | null;
   creditsBurnFreshTtlMs?: number;
+  enforceStrictRecoveryGuards?: boolean;
 }): UsageReadiness {
   const { provider, model, reports, nowMs, providerMeta } = input;
-  const excludeFree = input.excludeFreePlans !== false;
+  const excludeFree = input.enforceStrictRecoveryGuards === true || input.excludeFreePlans !== false;
   const isCodex = isCodexFamily(provider, providerMeta);
   const matching = reports.filter((r) => matchesUsage(r, provider, model));
   const monthly = isOmpUltra(provider, model) && ultraMonthlyWindow(matching, nowMs);
   if (monthly && monthly.exhausted) {
-    return { status: "exhausted", windowId: "monthly", windowLabel: "Google AI Ultra monthly", resetsAtMs: monthly.reset };
+    return {
+      status: "exhausted",
+      windowId: "monthly",
+      windowLabel: "Google AI Ultra monthly",
+      windowKind: "monthly",
+      resetsAtMs: monthly.reset,
+      blockingWindows: [
+        { id: "monthly", label: "Google AI Ultra monthly", kind: "monthly", resetsAtMs: monthly.reset },
+      ],
+    };
   }
 
   if (
@@ -532,6 +641,22 @@ export function evaluateUsageReadiness(input: {
       status: "blocked",
       reason: "protected_credits",
       detail: "检测到 Free 计划或受保护 credits 账户，跳过自动续跑以防误扣",
+    };
+  }
+
+  if (
+    excludeFree &&
+    !isCodex &&
+    matching.some(
+      (r) =>
+        isFreePlanReport(r) ||
+        Boolean(r.planLabel && /\b(?:free|trial)\b/i.test(r.planLabel)),
+    )
+  ) {
+    return {
+      status: "blocked",
+      reason: "protected_credits",
+      detail: "检测到 Free 或试用计划账户，跳过自动恢复",
     };
   }
 
@@ -606,20 +731,39 @@ export function evaluateUsageReadiness(input: {
     if (usingCreditsBurn) return { status: "ready", windowLabel: "Credits", usingCreditsBurn: true };
   }
   if (exhausted.length > 0 && !canBurnCreditsNow) {
-    let chosen = exhausted[0]!;
-    let latestResetMs = parseFutureResetMs(chosen.window.resetsAt, nowMs);
-    for (const candidate of exhausted.slice(1)) {
-      const candidateResetMs = parseFutureResetMs(candidate.window.resetsAt, nowMs);
-      if (candidateResetMs !== null && (latestResetMs === null || candidateResetMs > latestResetMs)) {
+    const blockingWindows: BlockingUsageWindow[] = exhausted.map((entry) => ({
+      id: entry.window.id,
+      label: entry.window.label,
+      kind: classifyUsageWindowKind(entry.window),
+      resetsAtMs: parseFutureResetMs(entry.window.resetsAt, nowMs),
+    }));
+    const kindSeverity = (k: ExhaustedWindowKind): number =>
+      k === "monthly" ? 4 : k === "weekly" ? 3 : k === "unknown" ? 2 : 1;
+    let chosen = blockingWindows[0]!;
+    for (const candidate of blockingWindows.slice(1)) {
+      // Unknown reset time is strictly worse than any finite wait because the slot remains blocked
+      // for an unbounded horizon until that window clears.
+      if (candidate.resetsAtMs === null && chosen.resetsAtMs !== null) {
         chosen = candidate;
-        latestResetMs = candidateResetMs;
+      } else if (candidate.resetsAtMs === null && chosen.resetsAtMs === null) {
+        if (kindSeverity(candidate.kind) > kindSeverity(chosen.kind)) chosen = candidate;
+      } else if (
+        candidate.resetsAtMs !== null &&
+        chosen.resetsAtMs !== null &&
+        (candidate.resetsAtMs > chosen.resetsAtMs ||
+          (candidate.resetsAtMs === chosen.resetsAtMs &&
+            kindSeverity(candidate.kind) > kindSeverity(chosen.kind)))
+      ) {
+        chosen = candidate;
       }
     }
     return {
       status: "exhausted",
-      windowId: chosen.window.id,
-      windowLabel: chosen.window.label,
-      resetsAtMs: latestResetMs,
+      windowId: chosen.id,
+      windowLabel: chosen.label,
+      windowKind: chosen.kind,
+      resetsAtMs: chosen.resetsAtMs,
+      blockingWindows,
     };
   }
 
@@ -716,6 +860,7 @@ export function formatWallClock(tsMs: number): string {
 
 export function formatBadgeLabel(state: AutoResumeState, nowMs: number): string {
   if (state.mode === "delegated") {
+    if (state.deliveryStatus === "sending") return "通知 Bot 中";
     return state.delegatedBot ? `已交 ${state.delegatedBot} 切模` : "已交 Bot 切模";
   }
   if (state.status === "resuming") return "正在续跑";
@@ -723,6 +868,232 @@ export function formatBadgeLabel(state: AutoResumeState, nowMs: number): string 
   const short = Number.isFinite(dueMs) ? formatShortCountdown(dueMs, nowMs) : "";
   if (state.status === "verifying") return short ? `核验余量 ${short}` : "核验余量";
   return short ? `等重置 ${short}` : "等待重置";
+}
+
+export const WAIT_ONLY_SESSION_SKEW_TOLERANCE_MS = 315 * 60_000;
+
+export type RateLimitOriginKind =
+  | "routed_active"
+  | "routed_missing"
+  | "direct_native"
+  | "direct_rerouted"
+  | "direct_opted_out";
+
+export type RateLimitRecoveryDecision =
+  | { kind: "blocked_protected_credits"; detail: string }
+  | { kind: "side_effect_blocked" }
+  | {
+      kind: "try_failover";
+      scope: "in_route" | "direct_same_family";
+      fallbackHandoffScope: "in_route" | "direct_same_family";
+      familyLocked: boolean;
+      effectiveThresholdMinutes: number;
+      effectiveWaitMs: number;
+      resetAtMs: number | null;
+    }
+  | {
+      kind: "bot_handoff";
+      scope: "in_route" | "direct_same_family" | "wait_only_long_horizon" | "routed_missing";
+      handoffReason: DelegationHandoffReason;
+      familyLocked: boolean;
+      noAutoDowngrade: boolean;
+      loopGuardBlocked: boolean;
+      effectiveThresholdMinutes: number;
+      effectiveWaitMs: number;
+      resetAtMs: number | null;
+    }
+  | {
+      kind: "wait";
+      verifying: boolean;
+      transient: boolean;
+      waitPolicyKind: "threshold" | "wait_only";
+      effectiveThresholdMinutes: number | null;
+      resetAtMs: number | null;
+    };
+
+export function decideRateLimitRecovery(input: {
+  originKind: RateLimitOriginKind;
+  routeWaitPolicy: EffectiveRouteWaitPolicy;
+  globalThresholdMinutes: number;
+  routeFailoverEnabled: boolean;
+  readiness: UsageReadiness;
+  detected: { transient: boolean; resetAtMs: number | null; windowKind?: ExhaustedWindowKind };
+  sideEffectBlocked: boolean;
+  loopBudgetExhausted: boolean;
+  nowMs: number;
+}): RateLimitRecoveryDecision {
+  if (input.readiness.status === "blocked") {
+    return { kind: "blocked_protected_credits", detail: input.readiness.detail };
+  }
+  if (input.sideEffectBlocked) {
+    return { kind: "side_effect_blocked" };
+  }
+
+  const blocking =
+    input.readiness.status === "exhausted" ? input.readiness.blockingWindows : [];
+
+  // Aggregate worst-case unblock time across all blocking windows; any unknown reset horizon means
+  // the slot cannot be proven to reopen at a shorter window's reset.
+  let resetAtMs: number | null;
+  if (blocking.length > 0) {
+    let anyUnknown = false;
+    let maxResetMs: number | null = null;
+    for (const w of blocking) {
+      if (w.resetsAtMs === null) {
+        anyUnknown = true;
+      } else if (maxResetMs === null || w.resetsAtMs > maxResetMs) {
+        maxResetMs = w.resetsAtMs;
+      }
+    }
+    resetAtMs = anyUnknown ? null : maxResetMs;
+  } else {
+    resetAtMs = input.detected.resetAtMs;
+  }
+
+  const detectedKind: ExhaustedWindowKind = input.detected.windowKind ?? "unknown";
+  const isHardQuotaExhaustion =
+    input.readiness.status === "exhausted" ||
+    !input.detected.transient ||
+    detectedKind === "weekly" ||
+    detectedKind === "monthly";
+
+  const effectiveWaitMs =
+    resetAtMs !== null
+      ? Math.max(0, resetAtMs - input.nowMs)
+      : isHardQuotaExhaustion
+        ? Number.POSITIVE_INFINITY
+        : 0;
+
+  if (!isHardQuotaExhaustion && resetAtMs === null) {
+    return {
+      kind: "wait",
+      verifying: input.readiness.status === "unverifiable",
+      transient: input.readiness.status === "ready",
+      waitPolicyKind: input.routeWaitPolicy.kind,
+      effectiveThresholdMinutes:
+        input.routeWaitPolicy.kind === "threshold" ? input.routeWaitPolicy.minutes : null,
+      resetAtMs: null,
+    };
+  }
+
+  const isDirect =
+    input.originKind === "direct_native" ||
+    input.originKind === "direct_rerouted" ||
+    input.originKind === "direct_opted_out";
+
+  if (input.routeWaitPolicy.kind === "wait_only") {
+    const globalThresholdMs = input.globalThresholdMinutes * 60_000;
+    const isShortOrSessionWait =
+      blocking.length > 0
+        ? blocking.every((w) => {
+            if (w.resetsAtMs === null) return false;
+            const wWait = Math.max(0, w.resetsAtMs - input.nowMs);
+            if (w.kind === "session") return wWait <= WAIT_ONLY_SESSION_SKEW_TOLERANCE_MS;
+            return wWait < globalThresholdMs;
+          })
+        : resetAtMs !== null &&
+          (detectedKind === "session"
+            ? effectiveWaitMs <= WAIT_ONLY_SESSION_SKEW_TOLERANCE_MS
+            : detectedKind === "weekly" || detectedKind === "monthly"
+              ? effectiveWaitMs < globalThresholdMs
+              : effectiveWaitMs < globalThresholdMs);
+
+    if (isShortOrSessionWait) {
+      return {
+        kind: "wait",
+        verifying: false,
+        transient: false,
+        waitPolicyKind: "wait_only",
+        effectiveThresholdMinutes: null,
+        resetAtMs,
+      };
+    }
+
+    return {
+      kind: "bot_handoff",
+      scope: "wait_only_long_horizon",
+      handoffReason: "wait_only_long_horizon",
+      familyLocked: false,
+      noAutoDowngrade: true,
+      loopGuardBlocked: input.loopBudgetExhausted,
+      effectiveThresholdMinutes: input.globalThresholdMinutes,
+      effectiveWaitMs,
+      resetAtMs,
+    };
+  }
+
+  const thresholdMinutes = input.routeWaitPolicy.minutes;
+  const thresholdMs = thresholdMinutes * 60_000;
+
+  if (resetAtMs !== null && effectiveWaitMs < thresholdMs) {
+    return {
+      kind: "wait",
+      verifying: false,
+      transient: false,
+      waitPolicyKind: "threshold",
+      effectiveThresholdMinutes: thresholdMinutes,
+      resetAtMs,
+    };
+  }
+
+  if (input.routeFailoverEnabled && !input.loopBudgetExhausted) {
+    if (input.originKind === "routed_active") {
+      return {
+        kind: "try_failover",
+        scope: "in_route",
+        fallbackHandoffScope: "in_route",
+        familyLocked: false,
+        effectiveThresholdMinutes: thresholdMinutes,
+        effectiveWaitMs,
+        resetAtMs,
+      };
+    }
+    if (input.originKind === "direct_native" || input.originKind === "direct_rerouted") {
+      return {
+        kind: "try_failover",
+        scope: "direct_same_family",
+        fallbackHandoffScope: "direct_same_family",
+        familyLocked: true,
+        effectiveThresholdMinutes: thresholdMinutes,
+        effectiveWaitMs,
+        resetAtMs,
+      };
+    }
+  }
+
+  const handoffReason: DelegationHandoffReason = input.loopBudgetExhausted
+    ? "loop_guard"
+    : input.originKind === "routed_missing"
+      ? "routed_missing"
+      : input.originKind === "direct_opted_out"
+        ? "direct_opted_out"
+        : !input.routeFailoverEnabled
+          ? "failover_disabled"
+          : "no_candidate";
+
+  return {
+    kind: "bot_handoff",
+    scope:
+      input.originKind === "routed_missing"
+        ? "routed_missing"
+        : isDirect
+          ? "direct_same_family"
+          : "in_route",
+    handoffReason,
+    familyLocked: isDirect,
+    noAutoDowngrade: false,
+    loopGuardBlocked: input.loopBudgetExhausted,
+    effectiveThresholdMinutes: thresholdMinutes,
+    effectiveWaitMs,
+    resetAtMs,
+  };
+}
+
+export function formatWaitThresholdMinutes(minutes: number): string {
+  if (minutes <= 0) return "立即";
+  if (minutes < 60) return `${minutes} 分钟`;
+  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
 }
 
 export function buildRouteFailoverPrompt(params: {
@@ -735,4 +1106,15 @@ export function buildRouteFailoverPrompt(params: {
 }): string {
   const from = params.fromModel ? `${params.fromProvider}/${params.fromModel}` : params.fromProvider;
   return `[智能路由自动切模] 当前会话所属路由「${params.routeName}」的原模型 ${from} 触及配额限额（${params.reason}），已自动原地切换至同路由健康订阅候选 ${params.toProvider}/${params.toModel} 续跑。请先核对当前上下文与磁盘/仓库最新状态，严格继续未完成步骤，严禁重复已完成的写入或外部副作用。请沿用当前对话语言继续。`;
+}
+
+export function buildDirectSameFamilyFailoverPrompt(params: {
+  fromProvider: string;
+  fromModel: string | null;
+  toProvider: string;
+  toModel: string;
+  reason: string;
+}): string {
+  const from = params.fromModel ? `${params.fromProvider}/${params.fromModel}` : params.fromProvider;
+  return `[智能路由同家族续跑] 原直连槽位 ${from} 触及配额限额（${params.reason}），已原地切换至同家族同型号健康订阅槽位 ${params.toProvider}/${params.toModel} 续跑（保持原模型与家族隔离语义不变）。请先核对当前上下文与磁盘/仓库最新状态，严格继续未完成步骤，严禁重复已完成的写入或外部副作用。请沿用当前对话语言继续。`;
 }

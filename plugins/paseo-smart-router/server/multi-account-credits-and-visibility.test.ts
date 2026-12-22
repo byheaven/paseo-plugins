@@ -165,6 +165,7 @@ describe("Red-First: paid subscription + credits policy & allowCreditsBurn guard
       planLabel: "plus",
       accountLabel: "plus@example.com",
       authStatus: "authenticated",
+      observedAt: new Date(NOW).toISOString(),
       windows: [
         { id: "five_hour", label: "5-hour", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(4), durationSeconds: 18000 },
         { id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: isoAfterHours(120), durationSeconds: 604800 },

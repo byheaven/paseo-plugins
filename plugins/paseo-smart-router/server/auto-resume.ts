@@ -12,31 +12,32 @@ import {
   AUTO_RESUME_MAX_VERIFY_CHECKS,
   AUTO_RESUME_METADATA_KEY,
   AUTO_RESUME_SAME_STOP_MS,
-  AUTO_RESUME_WAIT_THRESHOLD_MS,
   LEGACY_AUTO_RESUME_METADATA_KEY,
   ROUTE_FAILOVER_MESSAGE_PREFIX,
   buildAutoResumeMessageId,
+  buildDirectSameFamilyFailoverPrompt,
   buildRouteFailoverPrompt,
   computeDueAtMs,
+  decideRateLimitRecovery,
   detectRateLimitStop,
   evaluateUsageReadiness,
   formatAutoResumeCountdown,
   formatUsageSummaryLines,
+  formatWaitThresholdMinutes,
   formatWallClock,
   readAgentAutoResumeState,
-  shouldWaitForReset,
   type AutoResumeSnapshot,
   type AutoResumeState,
+  type DelegationGuard,
+  type DelegationHandoffReason,
+  type ExhaustedWindowKind,
   type TrackedAutoResumeEntry,
+  type UsageReadiness,
 } from "../shared/auto-resume";
-import { findMatchingBotRule } from "../shared/agent-helpers";
+import { findMatchingBotRule, shouldGuardDispatch } from "../shared/agent-helpers";
 import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
-import { isCompactionTurn } from "../shared/compaction";
-import {
-  detectUnsettledHighRiskTool,
-  trailingAntigravityWarning,
-  type TimelineToolRowLike,
-} from "../shared/error-retry";
+import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
+import { trailingAntigravityWarning } from "../shared/error-retry";
 import {
   isOpenAiTarget,
   parseCyberPolicyFailoverRecord,
@@ -44,23 +45,50 @@ import {
 import {
   CODEX_CREDITS_TIER_PROVIDER_KEY,
   CYBER_POLICY_FAILOVER_METADATA_KEY,
+  DELEGATED_STOP_HISTORY_METADATA_KEY,
   DISMISSED_STOP_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   LEGACY_DISMISSED_STOP_METADATA_KEY,
+  RECOVERY_SWITCHES_METADATA_KEY,
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  classifySessionOrigin,
+  parseDelegatedStopHistory,
   parseLastErrorMetadata,
-  parseRouteProvenance,
+  type SessionOrigin,
 } from "../shared/route-metadata";
 import { resolveProviderSwitchMode } from "../shared/mode-mapping";
 import {
+  buildProviderMetaMap,
+  isAntigravityFamily,
   isFamilyDisabled,
   resolveKnownFamilyOrFailClosed,
+  resolveModelFamily,
   resolveProviderBaseFamily,
   sanitizeCooldownReason,
+  type ProviderBaseFamily,
+  type ProviderRuntimeMeta,
 } from "../shared/provider-family";
-import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
+import {
+  evaluateCodexFastDecision,
+  evaluateSameFamilySlots,
+  filterEligibleSameFamilyTargets,
+  isCreditsBurnReportFresh,
+  resolveProviderBillingMode,
+  resolveVerifiedSameFamily,
+  type SlotAccountIdentity,
+} from "../shared/routing-engine";
+import {
+  DEFAULT_SMART_ROUTER_CONFIG,
+  resolveEffectiveRouteWaitPolicy,
+  resolveUnifiedWaitMinutes,
+  type SmartRouterConfig,
+} from "../shared/settings";
+import {
+  lookupModelThinkingOptionIds,
+  resolveEffectiveThinkingOption,
+} from "../shared/thinking-mapping";
 import { isAntigravityProvider, type NormalizedUsageReport } from "../shared/usage-types";
 import { resolveHostRoute } from "./omp-auth";
 import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
@@ -69,6 +97,17 @@ import type { DecisionLogStore } from "./decision-log";
 import type { FailureReporter } from "./failure-reporter";
 import { resolveLegacyAskInboxDataDir, resolvePluginDataDir } from "./paths";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
+import {
+  commitRecoverySwitch,
+  defaultAgentRecoveryLock,
+  hasExceededRecoverySwitchBudget,
+  inspectStopTurnSafety,
+  listRecentRecoverySwitches,
+  releaseRecoverySwitchIfUnchanged,
+  reserveRecoverySwitch,
+  type AgentRecoveryLock,
+  type TimelinePageLike,
+} from "./recovery-switches";
 import {
   agentModel,
   applyRecoveryFastTier,
@@ -88,8 +127,18 @@ type Paseo = PluginHandlerContext["paseo"];
 
 const TICK_INTERVAL_MS = 30_000;
 const MAX_RESUMES_PER_PROVIDER_PER_TICK = 2;
-const FAILOVER_LOOP_WINDOW_MS = 30 * 60_000;
-const MAX_FAILOVERS_PER_WINDOW = 2;
+const CREDITS_BURN_FRESH_TTL_MS = 60_000;
+const SAME_FAMILY_DIRECT_FAMILIES = new Set<ProviderBaseFamily>([
+  "codex",
+  "claude",
+  "better-paseo-antigravity",
+]);
+
+interface ProbedUsageSnapshot {
+  reports: NormalizedUsageReport[];
+  fetchedAtMs: number | null;
+  slotAccountIds: ReadonlyMap<string, string>;
+}
 
 export interface BotHandoffParams {
   agentId: string;
@@ -109,6 +158,11 @@ export interface BotHandoffParams {
   reasonMessage: string;
   usageSummaryLines: string[];
   jobId: string;
+  familyLocked?: boolean;
+  noAutoDowngrade?: boolean;
+  loopGuardBlocked?: boolean;
+  handoffReason?: DelegationHandoffReason;
+  thresholdMinutes?: number | null;
 }
 
 export interface BotHandoffResult {
@@ -161,11 +215,28 @@ function extractTurnTexts(entries: readonly unknown[], turnId: string | null): {
 
 function formatBotHandoffPrompt(params: BotHandoffParams, handoffGuidance?: string): string {
   const hostLine = params.serverId ? `主机：\`${params.serverId}\`` : "主机：本机";
+  const thresholdLabel =
+    typeof params.thresholdMinutes === "number" && params.thresholdMinutes > 0
+      ? formatWaitThresholdMinutes(params.thresholdMinutes)
+      : "当前等待阈值";
   const resetLine = params.resetAtIso
     ? `${params.resetAtIso}${params.resetCountdown ? `（${params.resetCountdown}）` : ""}`
-    : "未知（超过 5 小时或未提供）";
+    : `未知（超出 ${thresholdLabel} 或未提供）`;
+  const safeReason = sanitizeCooldownReason(params.reasonMessage);
+  const openingLine =
+    params.handoffReason === "failover_disabled"
+      ? "[限额切模交办] 当前主机已关闭自动切模，以下会话触及模型配额限制且预计等待超出阈值，请结合当前模型路由策略与实时余量判断是否需要原地切换模型并继续执行。"
+      : params.handoffReason === "wait_only_long_horizon" || params.noAutoDowngrade
+        ? "[限额切模交办] 以下会话所属路由设为仅等重置，但本次触及周/月限额或未知长时限额，请结合当前模型路由策略与实时余量评估处理。"
+        : params.handoffReason === "loop_guard" || params.loopGuardBlocked
+          ? "[限额切模交办] 以下会话触及模型配额限制且已达 30 分钟切模上限，请核查根因并决定继续等待或人工介入。"
+          : params.handoffReason === "direct_opted_out"
+            ? "[限额切模交办] 以下直连原生会话已显式禁用自动同家族切模并触及配额限制，请结合实时余量与隔离要求决定处理方式。"
+            : params.handoffReason === "routed_missing"
+              ? "[限额切模交办] 以下会话原所属路由已不存在且触及配额限制，请核实后决定处理方式。"
+              : "[限额切模交办] 以下会话触及模型配额限制且无可自动切换的合规健康候选，请结合当前模型路由策略与实时余量判断是否需要原地切换模型并继续执行。";
   const lines = [
-    "[限额切模交办] 以下会话触及模型配额限制且无可自动切换的同路由健康候选（或未绑定路由），请结合当前模型路由策略与实时余量自行判断是否需要原地切换模型并继续执行。",
+    openingLine,
     "",
     `- 会话标题：${params.title}`,
     `- agentId：\`${params.agentId}\``,
@@ -174,8 +245,34 @@ function formatBotHandoffPrompt(params: BotHandoffParams, handoffGuidance?: stri
     ...(params.cwd ? [`- cwd：\`${params.cwd}\``] : []),
     `- 当前配置：\`${params.provider}\` / \`${params.model ?? "default"}\`${params.currentModeId ? `（mode: \`${params.currentModeId}\`）` : ""}`,
     `- 耗尽窗口：${params.windowLabel ?? "未标注"}；预计重置：${resetLine}`,
-    `- 限额原文：${params.reasonMessage}`,
+    `- 限额摘要：${safeReason}`,
   ];
+  if (params.familyLocked) {
+    const familyReason =
+      params.handoffReason === "failover_disabled"
+        ? "该会话为未绑定 Smart Router 路由的直连原生会话（当前主机已关闭自动切模）。"
+        : params.handoffReason === "direct_opted_out"
+          ? "该会话为未绑定 Smart Router 路由的直连原生会话（已禁用自动同家族切模）。"
+          : params.handoffReason === "loop_guard"
+            ? "该会话为未绑定 Smart Router 路由的直连原生会话（已达 30 分钟切模上限）。"
+            : "该会话为未绑定 Smart Router 路由的直连原生会话，且同家族暂无健康兄弟槽位。";
+    lines.push(
+      "",
+      `【家族锁定警告】${familyReason}切模前必须先核实它是否属于跨家族独立审查（Independent judge）、Design Stage 1 三家族并行席位或用户显式指定的模型/家族：若跨家族会破坏独立性或用户指定，请保留等待或提醒用户，切勿擅自跨家族切换；仅在确认安全时，方可调用 \`switch_agent_provider\` 并显式传入 \`crossFamilyReason\` 说明核实依据。`,
+    );
+  }
+  if (params.noAutoDowngrade) {
+    lines.push(
+      "",
+      "【仅等重置路由】该会话所属路由对 5 小时限额设为「仅等重置（不自动降级）」，本次交办仅因遇到周限额或未知重置时间。请优先评估是否等待或按路由策略审慎处理。",
+    );
+  }
+  if (params.loopGuardBlocked) {
+    lines.push(
+      "",
+      "【防循环上限提醒】该会话 30 分钟内已达自动切模上限，禁止继续自动切模，请检查根因或等待重置。",
+    );
+  }
   const guidance = handoffGuidance?.trim();
   if (guidance) lines.push("", `附加指引：${guidance}`);
   if (params.usageSummaryLines.length > 0) {
@@ -183,8 +280,8 @@ function formatBotHandoffPrompt(params: BotHandoffParams, handoffGuidance?: stri
   }
   lines.push(
     "",
-    `- expectedJobId：\`${params.jobId}\`（切换前核对本次等待是否仍然有效）`,
-    "如需原地切换并续跑，请直接调用工具 `switch_agent_provider`（显式传入上述 `expectedJobId`、`agentId`、`provider`、`model`、`modeId`、`thinkingOptionId`、`prompt`，跨主机时传 `serverId`）；如决定等待或改派请直接处理，无需向用户转述此条内部通知。",
+    `- expectedJobId：\`${params.jobId}\`（切换前必须传入以核对本次交办有效性与授权边界）`,
+    "如需原地切换并续跑，请直接调用工具 `switch_agent_provider`（必须传入上述 `expectedJobId`，以及 `agentId`、`provider`、`model`、`modeId`、`thinkingOptionId`、`prompt`，跨主机时传 `serverId`，直连跨家族时传 `crossFamilyReason`）；如决定等待或改派请直接处理，无需向用户转述此条内部通知。",
   );
   return lines.join("\n");
 }
@@ -194,10 +291,15 @@ export interface AutoResumeCoordinatorDeps {
   legacyIndexPath?: string;
   now?: () => number;
   getConfig?: () => SmartRouterConfig;
+  isSettingsUsable?: () => boolean;
+  recoveryLock?: AgentRecoveryLock;
   usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   decisionLog?: DecisionLogStore;
-  probeUsage?: (paseo: Paseo, options?: { forceRefresh?: boolean; antigravityProviders?: readonly string[] }) => Promise<NormalizedUsageReport[]>;
+  probeUsage?: (
+    paseo: Paseo,
+    options?: { forceRefresh?: boolean; antigravityProviders?: "all" | readonly string[] },
+  ) => Promise<NormalizedUsageReport[]>;
   handoffToBot?: (
     paseo: Paseo,
     params: BotHandoffParams,
@@ -209,7 +311,7 @@ export interface AutoResumeCoordinatorDeps {
 export class AutoResumeCoordinator {
   private readonly tracked = new Map<string, TrackedAutoResumeEntry>();
   private readonly listeners = new Set<(snapshot: AutoResumeSnapshot) => void>();
-  private readonly agentLocks = new Map<string, Promise<void>>();
+  private readonly recoveryLock: AgentRecoveryLock;
   private readonly indexed = new Set<string>();
   private readonly canceling = new Set<string>();
   private readonly indexPath: string;
@@ -223,11 +325,13 @@ export class AutoResumeCoordinator {
   private indexWrites: Promise<void> = Promise.resolve();
   private stopWatching: (() => void) | undefined;
   private disposed = false;
+  private configVersion = 0;
 
   constructor(
     private readonly reporter: FailureReporter,
     private readonly deps?: AutoResumeCoordinatorDeps,
   ) {
+    this.recoveryLock = deps?.recoveryLock ?? defaultAgentRecoveryLock;
     this.indexPath = deps?.indexPath ?? resolveIndexPath();
     this.legacyIndexPath = deps?.legacyIndexPath ?? resolveLegacyIndexPath();
   }
@@ -236,10 +340,16 @@ export class AutoResumeCoordinator {
     return this.deps?.getConfig ? this.deps.getConfig() : DEFAULT_SMART_ROUTER_CONFIG;
   }
 
+  private isRecoveryActive(): boolean {
+    if (this.disposed) return false;
+    if (this.deps?.isSettingsUsable && !this.deps.isSettingsUsable()) return false;
+    return this.getConfig().recovery.enabled;
+  }
+
   start(): void {
     if (this.tickTimer || this.disposed) return;
     this.tickTimer = setInterval(() => {
-      if (!this.paseo || this.disposed) return;
+      if (!this.paseo || !this.isRecoveryActive()) return;
       void this.tick(this.paseo).catch((error) => {
         console.warn("[smart-router:auto-resume] tick failed", error);
       });
@@ -255,6 +365,14 @@ export class AutoResumeCoordinator {
     }
     this.stopWatching?.();
     this.listeners.clear();
+  }
+
+  onConfigChanged(paseo: Paseo): void {
+    this.configVersion += 1;
+    if (!this.isRecoveryActive() || this.indexed.size === 0) return;
+    void this.tick(paseo).catch((error) => {
+      console.warn("[smart-router:auto-resume] config-change re-evaluation failed", error);
+    });
   }
 
   snapshot(): AutoResumeSnapshot {
@@ -283,16 +401,7 @@ export class AutoResumeCoordinator {
   }
 
   private serialize<T>(agentId: string, work: () => Promise<T>): Promise<T> {
-    const result = (this.agentLocks.get(agentId) ?? Promise.resolve()).then(work);
-    const tail = result.then(
-      () => {},
-      () => {},
-    );
-    this.agentLocks.set(agentId, tail);
-    void tail.then(() => {
-      if (this.agentLocks.get(agentId) === tail) this.agentLocks.delete(agentId);
-    });
-    return result;
+    return this.recoveryLock.run(agentId, work);
   }
 
   private async ensureAttached(paseo: Paseo): Promise<void> {
@@ -426,13 +535,31 @@ export class AutoResumeCoordinator {
     if (hadIndexed) await this.saveIndex().catch(() => {});
   }
 
-  private async retire(handle: AgentHandle, agent: ResumeAgent, _job: AutoResumeState): Promise<void> {
-    await handle
-      .setMetadata({
+  private async retire(handle: AgentHandle, agent: ResumeAgent, expectedJob: AutoResumeState): Promise<void> {
+    const live = await refreshForRecovery(handle);
+    // Transient refresh failure: never clear metadata or untrack a potentially replaced live job (F15).
+    if (live === undefined) return;
+    if (live === null) {
+      await this.untrackAgent(agent.id);
+      return;
+    }
+    const liveJob = readAgentAutoResumeState((live.metadata as Record<string, unknown> | null) ?? null);
+    if (!liveJob) {
+      await this.untrackAgent(agent.id);
+      return;
+    }
+    if (liveJob.jobId !== expectedJob.jobId) {
+      await this.track(live, liveJob);
+      return;
+    }
+    try {
+      await handle.setMetadata({
         [AUTO_RESUME_METADATA_KEY]: null,
         [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
-      })
-      .catch(() => {});
+      });
+    } catch {
+      return;
+    }
     await this.untrackAgent(agent.id);
   }
 
@@ -458,8 +585,11 @@ export class AutoResumeCoordinator {
       const monthly = isMonthlyAllowanceError(job.reasonMessage);
       const now = this.nowMs();
       const reports = this.deps?.usageCache?.peekReports() ?? [];
-      if (monthly || ultraMonthlyWindow(reports, now)?.exhausted ||
-          (await store?.listActive(now))?.some(c => c.provider === "omp" && c.scope)) {
+      if (
+        monthly ||
+        ultraMonthlyWindow(reports, now)?.exhausted ||
+        (await store?.listActive(now))?.some((c) => c.provider === "omp" && c.scope)
+      ) {
         await store?.observeOmpQuota(reports, now, monthly);
         await this.retire(handle, agent, job);
         return null;
@@ -539,16 +669,25 @@ export class AutoResumeCoordinator {
     try {
       return await this.serialize(input.agentId, async () => {
         const handle = paseo.agents.ref(input.agentId);
-        const snapshot = (await handle.refresh().catch(() => null))?.agent;
-        if (!snapshot) {
+        const snapshot = await refreshForRecovery(handle);
+        // Transient refresh failure: preserve tracking so a replaced live job is never orphaned (F15).
+        if (snapshot === undefined) {
+          return { canceled: false };
+        }
+        if (snapshot === null) {
           await this.untrackAgent(input.agentId);
           return { canceled: false };
         }
         const job = readAgentAutoResumeState(
           (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
         );
-        if (!job || job.jobId !== input.jobId) {
+        if (!job) {
           await this.untrackAgent(input.agentId);
+          return { canceled: false };
+        }
+        // Stale cancel for a replaced job must preserve tracking of the newer live job.
+        if (job.jobId !== input.jobId) {
+          await this.track(snapshot, job);
           return { canceled: false };
         }
         const nowIso = new Date(this.nowMs()).toISOString();
@@ -574,22 +713,57 @@ export class AutoResumeCoordinator {
     }
   }
 
-  private async runProbe(paseo: Paseo, snapshot: ResumeAgent): Promise<NormalizedUsageReport[]> {
+  private resolveProbeProviders(
+    snapshot: ResumeAgent,
+    config: SmartRouterConfig,
+    origin: SessionOrigin,
+  ): "all" | string[] {
+    if (origin.kind === "routed_active" && config.recovery.routeFailoverEnabled) {
+      const candidates = origin.route.candidates
+        .filter((c) => c.enabled && !config.providerControls[c.provider]?.paused)
+        .map((c) => c.provider);
+      return [...new Set([snapshot.provider, ...candidates])];
+    }
+    if (
+      (origin.kind === "direct_native" || origin.kind === "direct_rerouted") &&
+      config.recovery.routeFailoverEnabled &&
+      (isAntigravityProvider(snapshot.provider) ||
+        isAntigravityFamily(snapshot.provider, this.deps?.usageCache?.peekProviderMeta()))
+    ) {
+      return "all";
+    }
+    return [snapshot.provider];
+  }
+
+  private async runProbeSnapshot(
+    paseo: Paseo,
+    snapshot: ResumeAgent,
+    origin: SessionOrigin,
+  ): Promise<ProbedUsageSnapshot> {
     const config = this.getConfig();
-    const origin = parseRouteProvenance(snapshot.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
-    const route = origin && config.recovery.routeFailoverEnabled &&
-      !snapshot.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]
-      ? config.routes.find(r => r.id === origin.routeId)
-      : null;
-    const candidates = route?.candidates
-      .filter(c => c.enabled && !config.providerControls[c.provider]?.paused)
-      .map(c => c.provider) ?? [];
+    const antigravityProviders = this.resolveProbeProviders(snapshot, config, origin);
     const options = {
       forceRefresh: true,
-      antigravityProviders: [...new Set([snapshot.provider, ...candidates])],
+      antigravityProviders,
     };
-    if (this.deps?.probeUsage) return this.deps.probeUsage(paseo, options).catch(() => []);
-    return this.deps?.usageCache?.refreshUsage(paseo, options).catch(() => []) ?? [];
+    if (this.deps?.probeUsage) {
+      const reports = await this.deps.probeUsage(paseo, options).catch(() => []);
+      return {
+        reports,
+        fetchedAtMs: null,
+        slotAccountIds: this.deps?.usageCache?.peekUsageSnapshot().slotAccountIds ?? new Map(),
+      };
+    }
+    if (this.deps?.usageCache) {
+      const reports = await this.deps.usageCache.refreshUsage(paseo, options).catch(() => []);
+      const snap = this.deps.usageCache.peekUsageSnapshot();
+      return {
+        reports,
+        fetchedAtMs: snap.fetchedAtMs > 0 ? snap.fetchedAtMs : null,
+        slotAccountIds: snap.slotAccountIds,
+      };
+    }
+    return { reports: [], fetchedAtMs: null, slotAccountIds: new Map() };
   }
 
   private async runHandoff(
@@ -622,7 +796,7 @@ export class AutoResumeCoordinator {
   }
 
   private async canDelegate(paseo: Paseo, agentId: string, jobId: string): Promise<boolean> {
-    if (this.disposed || this.canceling.has(`${agentId}/${jobId}`)) return false;
+    if (!this.isRecoveryActive() || this.canceling.has(`${agentId}/${jobId}`)) return false;
     const handle = paseo.agents.ref(agentId);
     const snapshot = await refreshForRecovery(handle);
     if (!snapshot || isEnded(snapshot)) return false;
@@ -644,54 +818,48 @@ export class AutoResumeCoordinator {
     handle: AgentHandle;
     snapshot: ResumeAgent;
     model: string | null;
-    entries: readonly unknown[];
-    turnId: string | null;
-    reports: readonly NormalizedUsageReport[];
+    origin?: Extract<SessionOrigin, { kind: "routed_active" }>;
+    usageSnap?: ProbedUsageSnapshot;
     waitMs: number;
     reasonText: string;
-    nowMs: number;
-  }): Promise<{ switched: boolean; blockedBySideEffect?: boolean }> {
-    const config = this.getConfig();
-    if (!config.recovery.routeFailoverEnabled) return { switched: false };
+    stillStopped?: () => Promise<boolean>;
+  }): Promise<{ switched: boolean; staleDecision?: boolean }> {
+    const startConfigVersion = this.configVersion;
+    const initialConfig = this.getConfig();
+    if (!initialConfig.recovery.routeFailoverEnabled) return { switched: false };
 
-    const minWaitMs = config.recovery.routeFailoverMinWaitMinutes * 60_000;
-    if (params.waitMs < minWaitMs) return { switched: false };
+    const resolvedOrigin =
+      params.origin ??
+      classifySessionOrigin(
+        (params.snapshot.metadata as Record<string, unknown> | null) ?? null,
+        initialConfig.routes,
+      );
+    if (resolvedOrigin.kind !== "routed_active") return { switched: false };
+    // Mutual exclusion: direct same-family rerouted sessions never enter cross-family route failover.
+    if (
+      classifySessionOrigin(
+        (params.snapshot.metadata as Record<string, unknown> | null) ?? null,
+        initialConfig.routes,
+      ).kind !== "routed_active"
+    ) {
+      return { switched: false };
+    }
+    const usageSnap: ProbedUsageSnapshot = params.usageSnap ?? {
+      reports: [],
+      fetchedAtMs: null,
+      slotAccountIds: new Map(),
+    };
+    const stillStopped = params.stillStopped ?? (async () => true);
 
-    // Enforce mutual exclusion: direct same-family rerouted sessions must NEVER enter
-    // cross-family in-route failover even if stale `smart-router.route` metadata exists (P1 #12).
-    if (params.snapshot.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]) {
+    const { route: initialRoute, routeMeta } = resolvedOrigin;
+    const evalNowMs = this.nowMs();
+    if (hasExceededRecoverySwitchBudget(params.snapshot.metadata, evalNowMs)) {
       return { switched: false };
     }
 
-    const routeMeta = parseRouteProvenance(
-      params.snapshot.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY],
-    );
-    if (!routeMeta) return { switched: false };
-
-    const route = config.routes.find((r) => r.id === routeMeta.routeId);
-    if (!route) return { switched: false };
-
-    const recentFailovers = routeMeta.switches.filter(
-      (sw) =>
-        (sw.trigger === "quota_failover" || sw.trigger === "cyber_policy_failover") &&
-        params.nowMs - timeMs(sw.at) < FAILOVER_LOOP_WINDOW_MS,
-    );
-    if (recentFailovers.length >= MAX_FAILOVERS_PER_WINDOW) {
-      return { switched: false };
+    if (this.deps?.usageCache) {
+      await this.deps.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
     }
-
-    const sideEffect = detectUnsettledHighRiskTool(
-      params.entries as unknown as readonly TimelineToolRowLike[],
-      params.turnId,
-    );
-    if (sideEffect.blocked) {
-      return { switched: false, blockedBySideEffect: true };
-    }
-
-    const excludeCandidates: Array<{ provider: string; model?: string | null }> = [
-      { provider: params.snapshot.provider, model: params.model },
-      ...recentFailovers.map((sw) => ({ provider: sw.fromProvider, model: sw.fromModel })),
-    ];
 
     const hostProviders = this.deps?.usageCache
       ? await this.deps.usageCache.getHostProviders(params.paseo)
@@ -700,6 +868,7 @@ export class AutoResumeCoordinator {
           disabledProviders: new Set<string>(),
           catalog: [],
           snapshotLoaded: false,
+          catalogSource: "empty" as const,
         };
     const [
       providerMeta,
@@ -715,7 +884,7 @@ export class AutoResumeCoordinator {
         : Promise.resolve(undefined),
       this.deps?.usageCache
         ? this.deps.usageCache.getCodexFastPrevStateByProvider()
-        : Promise.resolve({}),
+        : Promise.resolve({} as Record<string, boolean>),
       this.deps?.usageCache
         ? this.deps.usageCache.getKnownProtectedProviders()
         : Promise.resolve(new Set<string>()),
@@ -723,18 +892,57 @@ export class AutoResumeCoordinator {
         ? this.deps.usageCache.getKnownCreditsProviders()
         : Promise.resolve(new Set<string>()),
       this.deps?.cooldownStore
-        ? this.deps.cooldownStore.listActive(params.nowMs)
+        ? this.deps.cooldownStore.listActive(this.nowMs())
         : Promise.resolve([]),
     ]);
 
-    const sourceFamily = resolveProviderBaseFamily(params.snapshot.provider, providerMeta);
+    // Re-check live config & live session after async probes so mid-probe policy edits (such as
+    // switching a route to `wait_only`, removing a candidate, or disabling a family) or manual
+    // permission downgrades cannot be bypassed by stale snapshots (F9).
+    if (!this.isRecoveryActive()) return { switched: false };
+    const config = this.getConfig();
+    if (!config.recovery.routeFailoverEnabled) {
+      return { switched: false, staleDecision: true };
+    }
+    const freshSnapshot =
+      typeof params.handle.refresh === "function"
+        ? await refreshForRecovery(params.handle)
+        : params.snapshot;
+    if (!freshSnapshot) return { switched: false };
+    if (
+      freshSnapshot.provider !== params.snapshot.provider ||
+      agentModel(freshSnapshot) !== params.model
+    ) {
+      return { switched: false };
+    }
+    const liveOrigin = classifySessionOrigin(
+      (freshSnapshot.metadata as Record<string, unknown> | null) ?? null,
+      config.routes,
+    );
+    if (liveOrigin.kind !== "routed_active" || liveOrigin.route.id !== initialRoute.id) {
+      return { switched: false, staleDecision: true };
+    }
+    const route = liveOrigin.route;
+    if (resolveEffectiveRouteWaitPolicy(route, config.recovery).kind === "wait_only") {
+      return { switched: false, staleDecision: true };
+    }
+
+    const recentSwitches = listRecentRecoverySwitches(freshSnapshot.metadata, this.nowMs());
+    const excludeCandidates: Array<{ provider: string; model?: string | null }> = [
+      { provider: freshSnapshot.provider, model: params.model },
+      ...recentSwitches.map((sw) => ({ provider: sw.fromProvider, model: sw.fromModel })),
+    ];
+
+    const sourceFamily = resolveProviderBaseFamily(freshSnapshot.provider, providerMeta);
     const providerMetaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
     const hadCyberPolicyFailover =
       Boolean(
         parseCyberPolicyFailoverRecord(
-          params.snapshot.metadata?.[CYBER_POLICY_FAILOVER_METADATA_KEY],
+          freshSnapshot.metadata?.[CYBER_POLICY_FAILOVER_METADATA_KEY],
         ),
-      ) || routeMeta.switches.some((sw) => sw.trigger === "cyber_policy_failover");
+      ) ||
+      routeMeta.switches.some((sw) => sw.trigger === "cyber_policy_failover") ||
+      recentSwitches.some((sw) => sw.trigger === "cyber_policy_failover");
     if (hadCyberPolicyFailover) {
       for (const cand of route.candidates) {
         if (isOpenAiTarget(cand.provider, cand.model, providerMeta, providerMetaUnavailable)) {
@@ -742,19 +950,27 @@ export class AutoResumeCoordinator {
         }
       }
     }
-    // Exclude sibling slots sharing the exact same underlying account identity so mid-session
-    // failover never switches from one exhausted slot into another slot backed by the same quota pool (M12).
-    const sourceMeta = providerMeta.find((m) => m.id === params.snapshot.provider);
-    const sourceReport = params.reports.find(r => matchesUsage(r, params.snapshot.provider, agentModel(params.snapshot)));
-    const sourceAcctId = this.deps?.usageCache?.getSlotResolvedAccountId(params.snapshot.provider) ?? null;
+
+    // Exclude sibling slots sharing the exact same underlying account identity.
+    const sourceMeta = providerMeta.find((m) => m.id === freshSnapshot.provider);
+    const sourceReport = usageSnap.reports.find((r) =>
+      matchesUsage(r, freshSnapshot.provider, agentModel(freshSnapshot)),
+    );
+    const sourceAcctId =
+      usageSnap.slotAccountIds.get(freshSnapshot.provider) ??
+      this.deps?.usageCache?.getSlotResolvedAccountId(freshSnapshot.provider) ??
+      null;
     const sourceAcctLabel = (sourceReport?.accountLabel ?? sourceMeta?.accountLabel ?? "")
       .trim()
       .toLowerCase();
     if (sourceFamily !== "other" && (sourceAcctId || sourceAcctLabel)) {
       for (const m of providerMeta) {
-        if (m.id === params.snapshot.provider || m.baseFamily !== sourceFamily) continue;
-        const siblingAcctId = this.deps?.usageCache?.getSlotResolvedAccountId(m.id) ?? null;
-        const siblingReport = params.reports.find((r) => r.sourceId === m.id);
+        if (m.id === freshSnapshot.provider || m.baseFamily !== sourceFamily) continue;
+        const siblingAcctId =
+          usageSnap.slotAccountIds.get(m.id) ??
+          this.deps?.usageCache?.getSlotResolvedAccountId(m.id) ??
+          null;
+        const siblingReport = usageSnap.reports.find((r) => r.sourceId === m.id);
         const siblingAcctLabel = (siblingReport?.accountLabel ?? m.accountLabel ?? "")
           .trim()
           .toLowerCase();
@@ -771,151 +987,1175 @@ export class AutoResumeCoordinator {
       }
     }
 
-    const failoverSnap =
-      !this.deps?.probeUsage && this.deps?.usageCache
-        ? this.deps.usageCache.peekUsageSnapshot()
-        : null;
-    const failoverCreditsBurnStale =
-      failoverSnap !== null && failoverSnap.fetchedAtMs > 0
-        ? params.nowMs - failoverSnap.fetchedAtMs > 60_000
-        : undefined;
+    const strictPolicy = { ...config.policy, excludeFreePlans: true };
+    const maxAttempts = Math.max(1, route.candidates.length);
+    const anyCatalogListsModels = hostProviders.catalog.some((c) => c.models.length > 0);
 
-    const resolved = resolveHostRoute({
-      route,
-      policy: config.policy,
-      reports: params.reports,
-      availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
-      disabledProviders: hostProviders.disabledProviders,
-      disabledFamilies: config.cluster.disabledFamilies,
-      providerControls: config.providerControls,
-      providerMeta,
-      providerMetaUnavailable: this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false,
-      knownProtectedProviders,
-      knownCreditsProviders,
-      cooldowns,
-      preferSameFamily: sourceFamily !== "other" ? sourceFamily : null,
-      forbidMetered: true,
-      nowMs: params.nowMs,
-      codexFastPrevState: prevFastOn,
-      codexFastPrevStateByProvider: prevFastOnByProvider,
-      excludeCandidates,
-      requireHealthy: true,
-      creditsBurnStale: failoverCreditsBurnStale,
-      creditsBurnFreshTtlMs: 60_000,
-    });
+    for (let i = 0; i < maxAttempts; i += 1) {
+      const iterNowMs = this.nowMs();
+      const failoverCreditsBurnStale =
+        usageSnap.fetchedAtMs !== null
+          ? iterNowMs - usageSnap.fetchedAtMs > CREDITS_BURN_FRESH_TTL_MS
+          : undefined;
 
-    if (!resolved.ok) return { switched: false };
-
-    const { winner } = resolved;
-
-    const targetCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
-    const safeMode = resolveProviderSwitchMode({
-      source: { ...params.snapshot, currentModeId: params.snapshot.currentModeId ?? routeMeta.modeId },
-      guardEnabled: this.getConfig().policy.nativeUnattendedModeGuard,
-      nowMs: params.nowMs,
-      targetProviderOptions: winner.providerOptions,
-      targetProvider: winner.provider,
-      targetCandidateModeId: winner.modeId,
-      targetProviderModes: targetCatalog?.modes,
-      providerMeta,
-    });
-    if (!safeMode) {
-      return { switched: false };
-    }
-    const mergedOptions: Record<string, unknown> = {
-      ...winner.providerOptions,
-      ...(safeMode.extraProviderOptions ?? {}),
-    };
-
-    const nowIso = new Date(params.nowMs).toISOString();
-    const messageId = `${ROUTE_FAILOVER_MESSAGE_PREFIX}${params.nowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
-    const safeReason = sanitizeCooldownReason(params.reasonText);
-    const prompt = buildRouteFailoverPrompt({
-      routeName: route.name,
-      fromProvider: params.snapshot.provider,
-      fromModel: params.model,
-      toProvider: winner.provider,
-      toModel: winner.model,
-      reason: safeReason,
-    });
-
-    try {
-      await (this.deps?.switchProvider ?? switchAgentProviderInPlace)({
-        agentId: params.snapshot.id,
-        provider: winner.provider,
-        model: winner.model,
-        modeId: safeMode.modeId ?? null,
-        thinkingOptionId: winner.thinkingOptionId,
-        providerOptions: Object.keys(mergedOptions).length > 0 ? mergedOptions : null,
-        text: prompt,
-        messageId,
+      const resolved = resolveHostRoute({
+        route,
+        policy: strictPolicy,
+        reports: usageSnap.reports,
+        availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
+        disabledProviders: hostProviders.disabledProviders,
+        disabledFamilies: config.cluster.disabledFamilies,
+        providerControls: config.providerControls,
+        providerMeta,
+        providerMetaUnavailable,
+        knownProtectedProviders,
+        knownCreditsProviders,
+        cooldowns,
+        preferSameFamily: sourceFamily !== "other" ? sourceFamily : null,
+        forbidMetered: true,
+        nowMs: iterNowMs,
+        codexFastPrevState: prevFastOn,
+        codexFastPrevStateByProvider: prevFastOnByProvider,
+        excludeCandidates,
+        requireHealthy: true,
+        creditsBurnStale: failoverCreditsBurnStale,
+        creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
       });
-    } catch (error) {
-      console.warn("[smart-router:auto-resume] in-route failover failed", params.snapshot.id, error);
-      return { switched: false };
-    }
 
-    if (winner.codexFast) {
-      void this.deps?.usageCache?.rememberCodexFastPace(winner.codexFast, winner.provider);
-    }
+      if (!resolved.ok) return { switched: false };
+      const { winner } = resolved;
+      const winnerEval = resolved.evaluations.find(
+        (e) => e.candidate.provider === winner.provider && e.candidate.model === winner.model,
+      );
+      const rejectAndContinue = () => {
+        excludeCandidates.push({ provider: winner.provider, model: winner.model });
+      };
 
-    // Preserve creation-time provenance fields immutably; append failover event to switches.
-    const updatedProvenance = {
-      ...routeMeta,
-      switches: [
-        ...routeMeta.switches,
-        {
-          at: nowIso,
-          fromProvider: params.snapshot.provider,
+      const targetCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
+      // Verify model catalog support whenever snapshot catalogs are available; never submit an
+      // unverified empty-catalog target ahead of a verified healthy candidate (F16).
+      if (hostProviders.catalogSource === "snapshot") {
+        if (!targetCatalog || !targetCatalog.available || targetCatalog.disabled) {
+          rejectAndContinue();
+          continue;
+        }
+        if (targetCatalog.models.length === 0) {
+          if (anyCatalogListsModels) {
+            rejectAndContinue();
+            continue;
+          }
+        } else if (!targetCatalog.models.some((m) => m.id === winner.model)) {
+          rejectAndContinue();
+          continue;
+        }
+      }
+
+      const safeMode = resolveProviderSwitchMode({
+        source: {
+          ...freshSnapshot,
+          currentModeId: freshSnapshot.currentModeId ?? routeMeta.modeId,
+        },
+        guardEnabled: config.policy.nativeUnattendedModeGuard,
+        nowMs: iterNowMs,
+        targetProviderOptions: winner.providerOptions,
+        targetProvider: winner.provider,
+        targetCandidateModeId: winner.modeId,
+        targetProviderModes: targetCatalog?.modes,
+        providerMeta,
+      });
+      if (!safeMode) {
+        rejectAndContinue();
+        continue;
+      }
+      if (
+        targetCatalog &&
+        targetCatalog.modes.length > 0 &&
+        (!safeMode.modeId || !targetCatalog.modes.some((m) => m.id === safeMode.modeId))
+      ) {
+        rejectAndContinue();
+        continue;
+      }
+
+      const supportedThinking = lookupModelThinkingOptionIds(
+        hostProviders.catalog,
+        winner.provider,
+        winner.model,
+      );
+      const resolvedThinking = resolveEffectiveThinkingOption({
+        requestedThinkingOptionId: null,
+        winnerDefaultThinkingOptionId: winner.thinkingOptionId,
+        supportedThinkingOptionIds: supportedThinking,
+      });
+
+      const mergedOptions: Record<string, unknown> = {
+        ...winner.providerOptions,
+        ...(safeMode.extraProviderOptions ?? {}),
+      };
+
+      // Pre-commit re-verification AFTER `stillStopped()` so config edits, permission mode
+      // downgrades, and credits TTL expiration cannot slip past (F6, F9).
+      if (!this.isRecoveryActive() || !(await stillStopped())) {
+        return { switched: false };
+      }
+      const latestCfg = this.getConfig();
+      const latestRoute = latestCfg.routes.find((r) => r.id === route.id);
+      const latestWinnerFamily = resolveKnownFamilyOrFailClosed(
+        winner.provider,
+        providerMeta,
+        providerMetaUnavailable,
+      );
+      const candidateStillAllowed = Boolean(
+        this.configVersion === startConfigVersion &&
+          latestCfg.recovery.routeFailoverEnabled &&
+          latestRoute &&
+          resolveEffectiveRouteWaitPolicy(latestRoute, latestCfg.recovery).kind !== "wait_only" &&
+          latestRoute.candidates.some(
+            (c) =>
+              c.enabled !== false && c.provider === winner.provider && c.model === winner.model,
+          ) &&
+          !latestCfg.providerControls[winner.provider]?.paused &&
+          (latestCfg.cluster.disabledFamilies.length === 0 ||
+            (latestWinnerFamily !== null &&
+              !isFamilyDisabled(latestWinnerFamily, latestCfg.cluster.disabledFamilies))),
+      );
+      if (!candidateStillAllowed) {
+        return { switched: false, staleDecision: true };
+      }
+      if (typeof params.handle.refresh === "function") {
+        const preCommitSnap = await refreshForRecovery(params.handle);
+        if (
+          !preCommitSnap ||
+          preCommitSnap.provider !== freshSnapshot.provider ||
+          agentModel(preCommitSnap) !== params.model ||
+          preCommitSnap.currentModeId !== freshSnapshot.currentModeId
+        ) {
+          return { switched: false, staleDecision: true };
+        }
+      }
+
+      const reserveNowMs = this.nowMs();
+      let reservation: { id: string; records: ReturnType<typeof listRecentRecoverySwitches> };
+      try {
+        reservation = await reserveRecoverySwitch({
+          handle: params.handle,
+          metadata: freshSnapshot.metadata,
+          trigger: "quota_failover",
+          fromProvider: freshSnapshot.provider,
           fromModel: params.model,
           toProvider: winner.provider,
           toModel: winner.model,
-          reason: `配额等待 ${Math.round(params.waitMs / 60_000)} 分钟，已自动切换至同路由健康候选（${winner.reasonSummary}）`.slice(
-            0,
-            200,
-          ),
-          trigger: "quota_failover" as const,
+          nowMs: reserveNowMs,
+        });
+      } catch {
+        return { switched: false };
+      }
+
+      // Final credits freshness verification AFTER reservation using current wall clock (F6).
+      const commitNowMs = this.nowMs();
+      if (winnerEval?.usingCreditsBurn) {
+        const postReserveCfg = this.getConfig();
+        const winnerReport = usageSnap.reports.find((r) => r.sourceId === winner.provider);
+        const freshBurn =
+          this.isRecoveryActive() &&
+          postReserveCfg.providerControls[winner.provider]?.allowCreditsBurn === true &&
+          isCreditsBurnReportFresh({
+            report: winnerReport,
+            nowMs: commitNowMs,
+            snapshotFetchedAtMs: usageSnap.fetchedAtMs,
+            freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+          });
+        if (!freshBurn) {
+          await releaseRecoverySwitchIfUnchanged({
+            handle: params.handle,
+            switchId: reservation.id,
+            expectedFromProvider: freshSnapshot.provider,
+          });
+          rejectAndContinue();
+          continue;
+        }
+      }
+
+      const nowIso = new Date(commitNowMs).toISOString();
+      const messageId = `${ROUTE_FAILOVER_MESSAGE_PREFIX}${commitNowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
+      const safeReason = sanitizeCooldownReason(params.reasonText);
+      const prompt = buildRouteFailoverPrompt({
+        routeName: route.name,
+        fromProvider: freshSnapshot.provider,
+        fromModel: params.model,
+        toProvider: winner.provider,
+        toModel: winner.model,
+        reason: safeReason,
+      });
+
+      try {
+        await (this.deps?.switchProvider ?? switchAgentProviderInPlace)({
+          agentId: freshSnapshot.id,
+          provider: winner.provider,
+          model: winner.model,
+          modeId: safeMode.modeId ?? null,
+          thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
+          providerOptions: Object.keys(mergedOptions).length > 0 ? mergedOptions : null,
+          text: prompt,
+          messageId,
+        });
+      } catch (error) {
+        await releaseRecoverySwitchIfUnchanged({
+          handle: params.handle,
+          switchId: reservation.id,
+          expectedFromProvider: freshSnapshot.provider,
+        });
+        console.warn("[smart-router:auto-resume] in-route failover failed", freshSnapshot.id, error);
+        return { switched: false };
+      }
+
+      if (winner.codexFast) {
+        void this.deps?.usageCache?.rememberCodexFastPace(winner.codexFast, winner.provider);
+      }
+
+      const waitSummary = Number.isFinite(params.waitMs)
+        ? `配额等待 ${Math.round(params.waitMs / 60_000)} 分钟`
+        : "配额已耗尽";
+      const updatedProvenance = {
+        ...routeMeta,
+        switches: [
+          ...routeMeta.switches,
+          {
+            at: nowIso,
+            fromProvider: freshSnapshot.provider,
+            fromModel: params.model,
+            toProvider: winner.provider,
+            toModel: winner.model,
+            reason: `${waitSummary}，已自动切换至同路由健康候选（${winner.reasonSummary}）`.slice(
+              0,
+              200,
+            ),
+            trigger: "quota_failover" as const,
+          },
+        ].slice(-10),
+      };
+
+      await commitRecoverySwitch({
+        handle: params.handle,
+        switchId: reservation.id,
+        fallbackRecords: reservation.records,
+        extraPatch: {
+          ...safeMode.guardPatch,
+          [SMART_ROUTER_ROUTE_METADATA_KEY]: updatedProvenance as unknown as JsonValue,
+          [CODEX_CREDITS_TIER_PROVIDER_KEY]:
+            winner.codexFast?.reason === "credits_burn_no_fast" ? winner.provider : null,
+          [AUTO_RESUME_METADATA_KEY]: null,
+          [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
+          [LAST_ERROR_METADATA_KEY]: null,
+          [ERROR_ACK_AT_METADATA_KEY]: nowIso,
         },
-      ].slice(-10),
+      }).catch((error) => {
+        console.warn(
+          "[smart-router:auto-resume] failed to persist failover provenance",
+          freshSnapshot.id,
+          error,
+        );
+      });
+      await this.untrackAgent(freshSnapshot.id);
+
+      void this.deps?.decisionLog?.append({
+        at: nowIso,
+        kind: "failover",
+        routeId: route.id,
+        routeName: route.name,
+        agentId: freshSnapshot.id,
+        agentTitle: freshSnapshot.title ?? null,
+        provider: winner.provider,
+        model: winner.model,
+        thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
+        serviceTier: typeof mergedOptions.service_tier === "string" ? mergedOptions.service_tier : null,
+        codexFastReason: winner.codexFast?.reason,
+        tier: winner.tier,
+        reason: "mid_session_failover",
+        reasonSummary: `同路由限额自动切模（${winner.reasonSummary}）`,
+        quotaSummary: winner.quotaSummary,
+        fromProvider: freshSnapshot.provider,
+        fromModel: params.model,
+      });
+
+      return { switched: true };
+    }
+
+    return { switched: false };
+  }
+
+  private async tryDirectSameFamilyAutoFailover(params: {
+    paseo: Paseo;
+    handle: AgentHandle;
+    snapshot: ResumeAgent;
+    model: string | null;
+    usageSnap: ProbedUsageSnapshot;
+    reasonText: string;
+    stillStopped: () => Promise<boolean>;
+  }): Promise<{ switched: boolean; staleDecision?: boolean }> {
+    const startConfigVersion = this.configVersion;
+    const initialConfig = this.getConfig();
+    if (!initialConfig.recovery.routeFailoverEnabled) return { switched: false };
+
+    const currentModel = params.model?.trim() || "";
+    if (!currentModel) return { switched: false };
+
+    const evalNowMs = this.nowMs();
+    if (hasExceededRecoverySwitchBudget(params.snapshot.metadata, evalNowMs)) {
+      return { switched: false };
+    }
+
+    if (this.deps?.usageCache) {
+      await this.deps.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+    }
+
+    const [
+      hostProviders,
+      providerMeta,
+      prevFastOn,
+      prevFastOnByProvider,
+      knownProtectedProviders,
+      knownCreditsProviders,
+      cooldowns,
+    ] = await Promise.all([
+      this.deps?.usageCache
+        ? this.deps.usageCache.getHostProviders(params.paseo, { forceRefresh: true })
+        : Promise.resolve({
+            availableProviders: new Set<string>(),
+            disabledProviders: new Set<string>(),
+            catalog: [],
+            snapshotLoaded: false,
+            catalogSource: "empty" as const,
+          }),
+      this.deps?.usageCache ? this.deps.usageCache.getProviderMeta() : Promise.resolve([]),
+      this.deps?.usageCache
+        ? this.deps.usageCache.getCodexFastPrevState()
+        : Promise.resolve(undefined),
+      this.deps?.usageCache
+        ? this.deps.usageCache.getCodexFastPrevStateByProvider()
+        : Promise.resolve({} as Record<string, boolean>),
+      this.deps?.usageCache
+        ? this.deps.usageCache.getKnownProtectedProviders()
+        : Promise.resolve(new Set<string>()),
+      this.deps?.usageCache
+        ? this.deps.usageCache.getKnownCreditsProviders()
+        : Promise.resolve(new Set<string>()),
+      this.deps?.cooldownStore
+        ? this.deps.cooldownStore.listActive(this.nowMs())
+        : Promise.resolve([]),
+    ]);
+
+    if (!this.isRecoveryActive()) return { switched: false };
+    const config = this.getConfig();
+    if (!config.recovery.routeFailoverEnabled) {
+      return { switched: false, staleDecision: true };
+    }
+    const freshSnapshot =
+      typeof params.handle.refresh === "function"
+        ? await refreshForRecovery(params.handle)
+        : params.snapshot;
+    if (!freshSnapshot) return { switched: false };
+    if (
+      freshSnapshot.provider !== params.snapshot.provider ||
+      agentModel(freshSnapshot) !== currentModel
+    ) {
+      return { switched: false };
+    }
+
+    if (!hostProviders.snapshotLoaded || hostProviders.catalogSource !== "snapshot") {
+      return { switched: false };
+    }
+
+    const providerMetaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
+    const metaMap = buildProviderMetaMap(providerMeta);
+    const verifiedFamily = resolveVerifiedSameFamily({
+      providerId: freshSnapshot.provider,
+      metaMap,
+      providerMetaUnavailable,
+    });
+    if (!verifiedFamily || !SAME_FAMILY_DIRECT_FAMILIES.has(verifiedFamily)) {
+      return { switched: false };
+    }
+    if (isFamilyDisabled(verifiedFamily, config.cluster.disabledFamilies)) {
+      return { switched: false };
+    }
+
+    const sourceMeta = metaMap.get(freshSnapshot.provider) ?? null;
+    const sourceReports = params.usageSnap.reports.filter((r) => r.sourceId === freshSnapshot.provider);
+    const sourceBilling = resolveProviderBillingMode({
+      providerId: freshSnapshot.provider,
+      controlBillingMode: config.providerControls[freshSnapshot.provider]?.billingMode,
+      meta: sourceMeta,
+      matchingReports: sourceReports,
+      knownProtectedProviders,
+      knownCreditsProviders,
+    });
+    if (sourceBilling === "metered" || sourceMeta?.hasApiKeyEnv) {
+      return { switched: false };
+    }
+
+    const recentSwitches = listRecentRecoverySwitches(freshSnapshot.metadata, this.nowMs());
+    const hadCyberPolicyFailover =
+      Boolean(
+        parseCyberPolicyFailoverRecord(
+          freshSnapshot.metadata?.[CYBER_POLICY_FAILOVER_METADATA_KEY],
+        ),
+      ) || recentSwitches.some((sw) => sw.trigger === "cyber_policy_failover");
+    if (hadCyberPolicyFailover && verifiedFamily === "codex") {
+      return { switched: false };
+    }
+
+    const recentSourceProviders = new Set<string>(recentSwitches.map((sw) => sw.fromProvider));
+    const sameFamilySlotIds = new Set<string>([freshSnapshot.provider]);
+    for (const m of providerMeta) {
+      const fam = resolveVerifiedSameFamily({
+        providerId: m.id,
+        metaMap,
+        providerMetaUnavailable,
+      });
+      if (fam === verifiedFamily && m.enabled && !m.hasApiKeyEnv && m.billingMode !== "metered") {
+        sameFamilySlotIds.add(m.id);
+      }
+    }
+    for (const availId of hostProviders.availableProviders) {
+      const fam = resolveVerifiedSameFamily({
+        providerId: availId,
+        metaMap,
+        providerMetaUnavailable,
+      });
+      if (fam === verifiedFamily) {
+        const m = metaMap.get(availId);
+        if (!m || (m.enabled && !m.hasApiKeyEnv && m.billingMode !== "metered")) {
+          sameFamilySlotIds.add(availId);
+        }
+      }
+    }
+
+    const supportedModelsByProvider = new Map<string, ReadonlySet<string>>();
+    for (const entry of hostProviders.catalog) {
+      if (entry.models.length > 0) {
+        supportedModelsByProvider.set(entry.id, new Set(entry.models.map((m) => m.id)));
+      }
+    }
+
+    const reportBySource = new Map<string, NormalizedUsageReport>();
+    for (const r of params.usageSnap.reports) {
+      if (!reportBySource.has(r.sourceId)) reportBySource.set(r.sourceId, r);
+    }
+    const getSlotAccountIdentity = (providerId: string): SlotAccountIdentity | null => {
+      const accountId =
+        params.usageSnap.slotAccountIds.get(providerId) ??
+        this.deps?.usageCache?.getSlotResolvedAccountId(providerId) ??
+        null;
+      const accountLabel =
+        reportBySource.get(providerId)?.accountLabel ?? metaMap.get(providerId)?.accountLabel ?? null;
+      return accountId || accountLabel ? { accountId, accountLabel } : null;
     };
 
-    await params.handle
-      .setMetadata({
-        ...safeMode.guardPatch,
-        [SMART_ROUTER_ROUTE_METADATA_KEY]: updatedProvenance as unknown as JsonValue,
-        [CODEX_CREDITS_TIER_PROVIDER_KEY]:
-          winner.codexFast?.reason === "credits_burn_no_fast" ? winner.provider : null,
-        [AUTO_RESUME_METADATA_KEY]: null,
+    const postProbeNowMs = this.nowMs();
+    const creditsBurnStale =
+      params.usageSnap.fetchedAtMs !== null
+        ? postProbeNowMs - params.usageSnap.fetchedAtMs > CREDITS_BURN_FRESH_TTL_MS
+        : undefined;
+
+    const evaluated = evaluateSameFamilySlots({
+      baseFamily: verifiedFamily,
+      slotIds: Array.from(sameFamilySlotIds),
+      model: currentModel,
+      routes: config.routes,
+      policy: { ...config.policy, excludeFreePlans: true },
+      reports: params.usageSnap.reports,
+      availableProviders: hostProviders.availableProviders,
+      disabledProviders: hostProviders.disabledProviders,
+      disabledFamilies: config.cluster.disabledFamilies,
+      providerControls: config.providerControls,
+      providerMeta: metaMap,
+      providerMetaUnavailable,
+      knownProtectedProviders,
+      knownCreditsProviders,
+      cooldowns,
+      nowMs: postProbeNowMs,
+      enforceFreeBan: true,
+      creditsBurnStale,
+      creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+    });
+
+    const eligible = filterEligibleSameFamilyTargets({
+      evaluated,
+      baseFamily: verifiedFamily,
+      reports: params.usageSnap.reports,
+      metaMap,
+      providerMetaUnavailable,
+      cooldowns,
+      nowMs: postProbeNowMs,
+      requestedProvider: freshSnapshot.provider,
+      requestedModel: currentModel,
+      supportedModelsByProvider,
+      requireModelCompatibility: true,
+      getSlotAccountIdentity,
+      creditsBurnStale,
+      creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+    }).filter((slot) => !recentSourceProviders.has(slot.provider));
+
+    const sourceThinking = (freshSnapshot as { thinkingOptionId?: string | null }).thinkingOptionId ?? null;
+    const sourceCatalog = hostProviders.catalog.find((c) => c.id === freshSnapshot.provider);
+    const sourceHasModes = sourceCatalog ? sourceCatalog.modes.length > 0 : true;
+    const sourceMode = freshSnapshot.currentModeId?.trim() || (sourceHasModes ? null : "default");
+
+    for (const candidate of eligible) {
+      const targetCatalog = hostProviders.catalog.find((c) => c.id === candidate.provider);
+      if (!targetCatalog?.available || targetCatalog.disabled) continue;
+      if (!targetCatalog.models.some((m) => m.id === currentModel)) continue;
+
+      if (
+        targetCatalog.modes.length > 0 &&
+        !sourceMode &&
+        !(config.policy.nativeUnattendedModeGuard && shouldGuardDispatch(freshSnapshot))
+      ) {
+        continue;
+      }
+
+      const iterNowMs = this.nowMs();
+      const safeMode = resolveProviderSwitchMode({
+        source: sourceMode ? { ...freshSnapshot, currentModeId: sourceMode } : freshSnapshot,
+        guardEnabled: config.policy.nativeUnattendedModeGuard,
+        nowMs: iterNowMs,
+        targetProvider: candidate.provider,
+        targetProviderModes: targetCatalog.modes,
+        providerMeta,
+      });
+      if (!safeMode) continue;
+      if (
+        targetCatalog.modes.length > 0 &&
+        (!safeMode.modeId || !targetCatalog.modes.some((m) => m.id === safeMode.modeId))
+      ) {
+        continue;
+      }
+
+      const supportedThinking = lookupModelThinkingOptionIds(
+        hostProviders.catalog,
+        candidate.provider,
+        currentModel,
+      );
+      const resolvedThinking = resolveEffectiveThinkingOption({
+        requestedThinkingOptionId: sourceThinking,
+        winnerDefaultThinkingOptionId: null,
+        supportedThinkingOptionIds: supportedThinking,
+      });
+
+      const mergedOptions: Record<string, unknown> = { ...(safeMode.extraProviderOptions ?? {}) };
+      let codexFast = null;
+      if (verifiedFamily === "codex" && config.policy.codexFast.enabled) {
+        const targetReports = params.usageSnap.reports.filter((r) => r.sourceId === candidate.provider);
+        codexFast = evaluateCodexFastDecision({
+          policy: config.policy.codexFast,
+          report: targetReports.length === 1 ? targetReports[0] : undefined,
+          nowMs: iterNowMs,
+          usingCreditsBurn: candidate.evaluation.usingCreditsBurn,
+          prevFastOn:
+            prevFastOnByProvider[candidate.provider] ??
+            (candidate.provider === "codex" ? prevFastOn : undefined),
+        });
+        mergedOptions.service_tier = codexFast.serviceTier;
+      }
+
+      if (!this.isRecoveryActive() || !(await params.stillStopped())) {
+        return { switched: false };
+      }
+      const latestCfg = this.getConfig();
+      if (
+        this.configVersion !== startConfigVersion ||
+        !latestCfg.recovery.routeFailoverEnabled ||
+        latestCfg.providerControls[candidate.provider]?.paused ||
+        isFamilyDisabled(verifiedFamily, latestCfg.cluster.disabledFamilies)
+      ) {
+        return { switched: false, staleDecision: true };
+      }
+      if (typeof params.handle.refresh === "function") {
+        const preCommitSnap = await refreshForRecovery(params.handle);
+        if (
+          !preCommitSnap ||
+          preCommitSnap.provider !== freshSnapshot.provider ||
+          agentModel(preCommitSnap) !== currentModel ||
+          preCommitSnap.currentModeId !== freshSnapshot.currentModeId
+        ) {
+          return { switched: false, staleDecision: true };
+        }
+      }
+
+      const reserveNowMs = this.nowMs();
+      let reservation: { id: string; records: ReturnType<typeof listRecentRecoverySwitches> };
+      try {
+        reservation = await reserveRecoverySwitch({
+          handle: params.handle,
+          metadata: freshSnapshot.metadata,
+          trigger: "direct_same_family_failover",
+          fromProvider: freshSnapshot.provider,
+          fromModel: currentModel,
+          toProvider: candidate.provider,
+          toModel: currentModel,
+          nowMs: reserveNowMs,
+        });
+      } catch {
+        return { switched: false };
+      }
+
+      const commitNowMs = this.nowMs();
+      if (candidate.evaluation.usingCreditsBurn) {
+        const postReserveCfg = this.getConfig();
+        const targetReport = reportBySource.get(candidate.provider);
+        const freshBurn =
+          this.isRecoveryActive() &&
+          postReserveCfg.providerControls[candidate.provider]?.allowCreditsBurn === true &&
+          isCreditsBurnReportFresh({
+            report: targetReport,
+            nowMs: commitNowMs,
+            snapshotFetchedAtMs: params.usageSnap.fetchedAtMs,
+            freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+          });
+        if (!freshBurn) {
+          await releaseRecoverySwitchIfUnchanged({
+            handle: params.handle,
+            switchId: reservation.id,
+            expectedFromProvider: freshSnapshot.provider,
+          });
+          continue;
+        }
+      }
+
+      const nowIso = new Date(commitNowMs).toISOString();
+      const messageId = `${ROUTE_FAILOVER_MESSAGE_PREFIX}${commitNowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
+      const safeReason = sanitizeCooldownReason(params.reasonText);
+      const prompt = buildDirectSameFamilyFailoverPrompt({
+        fromProvider: freshSnapshot.provider,
+        fromModel: currentModel,
+        toProvider: candidate.provider,
+        toModel: currentModel,
+        reason: safeReason,
+      });
+
+      try {
+        await (this.deps?.switchProvider ?? switchAgentProviderInPlace)({
+          agentId: freshSnapshot.id,
+          provider: candidate.provider,
+          model: currentModel,
+          modeId: safeMode.modeId ?? null,
+          thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
+          providerOptions: Object.keys(mergedOptions).length > 0 ? mergedOptions : null,
+          text: prompt,
+          messageId,
+        });
+      } catch (error) {
+        await releaseRecoverySwitchIfUnchanged({
+          handle: params.handle,
+          switchId: reservation.id,
+          expectedFromProvider: freshSnapshot.provider,
+        });
+        console.warn(
+          "[smart-router:auto-resume] direct same-family failover failed",
+          freshSnapshot.id,
+          error,
+        );
+        return { switched: false };
+      }
+
+      if (codexFast) {
+        void this.deps?.usageCache?.rememberCodexFastPace(codexFast, candidate.provider);
+      }
+
+      await commitRecoverySwitch({
+        handle: params.handle,
+        switchId: reservation.id,
+        fallbackRecords: reservation.records,
+        extraPatch: {
+          ...safeMode.guardPatch,
+          [SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]: {
+            fromProvider: freshSnapshot.provider,
+            toProvider: candidate.provider,
+            reason: safeReason,
+            at: nowIso,
+          } as unknown as JsonValue,
+          [CODEX_CREDITS_TIER_PROVIDER_KEY]:
+            codexFast?.reason === "credits_burn_no_fast" ? candidate.provider : null,
+          [AUTO_RESUME_METADATA_KEY]: null,
+          [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
+          [LAST_ERROR_METADATA_KEY]: null,
+          [ERROR_ACK_AT_METADATA_KEY]: nowIso,
+        },
+      }).catch(() => {});
+      await this.untrackAgent(freshSnapshot.id);
+
+      void this.deps?.decisionLog?.append({
+        at: nowIso,
+        kind: "failover",
+        routeId: `direct:${verifiedFamily}`,
+        routeName: "直连同家族续跑",
+        agentId: freshSnapshot.id,
+        agentTitle: freshSnapshot.title ?? null,
+        provider: candidate.provider,
+        model: currentModel,
+        thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
+        serviceTier: typeof mergedOptions.service_tier === "string" ? mergedOptions.service_tier : null,
+        codexFastReason: codexFast?.reason,
+        tier: null,
+        reason: "direct_same_family_reroute",
+        reasonSummary: `直连限额自动同家族续跑至 ${candidate.provider}（保持同型号）`,
+        quotaSummary: candidate.evaluation.quotaSummary,
+        fromProvider: freshSnapshot.provider,
+        fromModel: currentModel,
+      });
+
+      return { switched: true };
+    }
+
+    return { switched: false };
+  }
+
+  private async applyRecoveryDecisionUnlocked(params: {
+    paseo: Paseo;
+    handle: AgentHandle;
+    snapshot: ResumeAgent;
+    model: string | null;
+    priorJob: AutoResumeState | null;
+    effectiveTurnId: string | null;
+    reasonMessage: string;
+    detected: { transient: boolean; resetAtMs: number | null; windowKind?: ExhaustedWindowKind };
+    readiness: UsageReadiness;
+    usageSnap: ProbedUsageSnapshot;
+    providerMeta: readonly ProviderRuntimeMeta[];
+    origin: SessionOrigin;
+    attempts: number;
+    verifyChecks: number;
+    sameStop: boolean;
+    notifyDirectly: boolean;
+    timelinePage?: TimelinePageLike | null;
+    closingWarning?: string;
+    skipAutoFailover?: boolean;
+    stillStopped: () => Promise<boolean>;
+    reEvalDepth?: number;
+  }): Promise<{ handled: boolean }> {
+    const config = this.getConfig();
+    const nowMs = this.nowMs();
+    const liveOrigin = classifySessionOrigin(
+      (params.snapshot.metadata as Record<string, unknown> | null) ?? null,
+      config.routes,
+    );
+    const globalThresholdMinutes = resolveUnifiedWaitMinutes(config.recovery);
+    const routeWaitPolicy =
+      liveOrigin.kind === "routed_active"
+        ? resolveEffectiveRouteWaitPolicy(liveOrigin.route, config.recovery)
+        : { kind: "threshold" as const, minutes: globalThresholdMinutes };
+
+    const safety = await inspectStopTurnSafety({
+      handle: params.handle,
+      stopTurnId: params.effectiveTurnId,
+      stoppedAt: params.priorJob?.stoppedAt ?? new Date(nowMs).toISOString(),
+      initialPage: params.timelinePage,
+      closingWarning: params.closingWarning,
+    });
+    const loopBudgetExhausted = hasExceededRecoverySwitchBudget(params.snapshot.metadata, nowMs);
+
+    const decision = decideRateLimitRecovery({
+      originKind: liveOrigin.kind,
+      routeWaitPolicy,
+      globalThresholdMinutes,
+      routeFailoverEnabled: params.skipAutoFailover ? false : config.recovery.routeFailoverEnabled,
+      readiness: params.readiness,
+      detected: params.detected,
+      sideEffectBlocked: safety.blocked,
+      loopBudgetExhausted,
+      nowMs,
+    });
+
+    if (decision.kind === "blocked_protected_credits") {
+      if (params.priorJob) await this.retire(params.handle, params.snapshot, params.priorJob);
+      return { handled: false };
+    }
+
+    if (decision.kind === "side_effect_blocked") {
+      if (params.priorJob) await this.retire(params.handle, params.snapshot, params.priorJob);
+      await this.reporter.reportFailure(
+        {
+          id: params.snapshot.id,
+          workspaceId: params.snapshot.workspaceId,
+          title: params.snapshot.title,
+          cwd: params.snapshot.cwd,
+          archivedAt: params.snapshot.archivedAt,
+          labels: params.snapshot.labels,
+          metadata: (params.snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+        },
+        params.effectiveTurnId,
+        `限额中断且含未落盘高风险操作（${safety.blocked ? safety.toolLabel : "未知工具"}），已暂停自动切模与恢复：${params.reasonMessage}`,
+        params.paseo,
+        {
+          notifyDirectly: params.notifyDirectly,
+          retrySummary: {
+            disposition: "side_effect_blocked",
+            category: "side_effect_blocked",
+            attempts: params.attempts,
+            maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+            blockedTool: safety.blocked ? safety.toolLabel : null,
+            history: [],
+          },
+        },
+      );
+      return { handled: true };
+    }
+
+    // Record runtime auto-cooldown on the exhausted slot before switching or handing off.
+    const isHardExhaustion =
+      params.readiness.status === "exhausted" ||
+      (params.detected.resetAtMs !== null && !params.detected.transient) ||
+      !params.detected.transient;
+    const effectiveResetAtMs =
+      params.readiness.status === "exhausted"
+        ? (params.readiness.resetsAtMs ?? params.detected.resetAtMs)
+        : params.detected.resetAtMs;
+
+    if (this.deps?.cooldownStore && isHardExhaustion) {
+      const maxAutoCooldownMs = 6 * 3_600_000;
+      const untilMs =
+        effectiveResetAtMs !== null && effectiveResetAtMs > nowMs
+          ? Math.min(effectiveResetAtMs, nowMs + maxAutoCooldownMs)
+          : nowMs + 30 * 60_000;
+      await this.deps.cooldownStore
+        .setCooldown({
+          provider: params.snapshot.provider,
+          untilMs,
+          reason: sanitizeCooldownReason(
+            params.readiness.status === "exhausted"
+              ? `${params.readiness.windowLabel} 已用满`
+              : params.reasonMessage,
+          ),
+          nowMs,
+        })
+        .catch(() => {});
+    }
+
+    let handoffDecision: Extract<typeof decision, { kind: "bot_handoff" }> | null = null;
+
+    if (decision.kind === "try_failover") {
+      const reasonText =
+        params.readiness.status === "exhausted"
+          ? `${params.readiness.windowLabel} 已用满`
+          : params.reasonMessage;
+      const failoverResult =
+        decision.scope === "in_route" && liveOrigin.kind === "routed_active"
+          ? await this.tryInRouteAutoFailover({
+              paseo: params.paseo,
+              handle: params.handle,
+              snapshot: params.snapshot,
+              model: params.model,
+              origin: liveOrigin,
+              usageSnap: params.usageSnap,
+              waitMs: decision.effectiveWaitMs,
+              reasonText,
+              stillStopped: params.stillStopped,
+            })
+          : await this.tryDirectSameFamilyAutoFailover({
+              paseo: params.paseo,
+              handle: params.handle,
+              snapshot: params.snapshot,
+              model: params.model,
+              usageSnap: params.usageSnap,
+              reasonText,
+              stillStopped: params.stillStopped,
+            });
+      if (failoverResult.switched) return { handled: true };
+      if (failoverResult.staleDecision && (params.reEvalDepth ?? 0) < 1) {
+        const latestSnapshot =
+          typeof params.handle.refresh === "function"
+            ? (await refreshForRecovery(params.handle)) ?? params.snapshot
+            : params.snapshot;
+        return this.applyRecoveryDecisionUnlocked({
+          ...params,
+          snapshot: latestSnapshot,
+          origin: classifySessionOrigin(
+            (latestSnapshot.metadata as Record<string, unknown> | null) ?? null,
+            this.getConfig().routes,
+          ),
+          reEvalDepth: (params.reEvalDepth ?? 0) + 1,
+        });
+      }
+
+      handoffDecision = {
+        kind: "bot_handoff",
+        scope: decision.fallbackHandoffScope,
+        handoffReason: "no_candidate",
+        familyLocked: decision.familyLocked,
+        noAutoDowngrade: false,
+        loopGuardBlocked: false,
+        effectiveThresholdMinutes: decision.effectiveThresholdMinutes,
+        effectiveWaitMs: decision.effectiveWaitMs,
+        resetAtMs: decision.resetAtMs,
+      };
+    } else if (decision.kind === "bot_handoff") {
+      handoffDecision =
+        params.skipAutoFailover &&
+        config.recovery.routeFailoverEnabled &&
+        decision.handoffReason === "failover_disabled"
+          ? { ...decision, handoffReason: "no_candidate" }
+          : decision;
+    }
+
+    if (handoffDecision) {
+      const delegatedHistory = parseDelegatedStopHistory(
+        params.snapshot.metadata?.[DELEGATED_STOP_HISTORY_METADATA_KEY],
+      );
+      if (
+        (params.priorJob?.mode === "delegated" &&
+          nowMs - timeMs(params.priorJob.stoppedAt) < AUTO_RESUME_SAME_STOP_MS) ||
+        (delegatedHistory &&
+          delegatedHistory.provider === params.snapshot.provider &&
+          delegatedHistory.model === params.model &&
+          nowMs - timeMs(delegatedHistory.at) < AUTO_RESUME_SAME_STOP_MS &&
+          ((params.effectiveTurnId && delegatedHistory.stopTurnId === params.effectiveTurnId) ||
+            (params.priorJob && delegatedHistory.stoppedAt === params.priorJob.stoppedAt)))
+      ) {
+        return { handled: true };
+      }
+
+      const jobId = randomUUID().slice(0, 12);
+      const nowIso = new Date(nowMs).toISOString();
+      const selfServerId =
+        (await params.paseo.hosts
+          ?.list?.()
+          .then((res) => res.self?.serverId ?? null)
+          .catch(() => null)) ?? null;
+      const labels = (params.snapshot.labels as Record<string, string> | null | undefined) ?? {};
+      const title = (params.snapshot.title?.trim() || params.snapshot.id.slice(0, 8)).slice(0, 160);
+      const sourceModelFamily = resolveModelFamily(
+        params.snapshot.provider,
+        params.model,
+        params.providerMeta,
+      );
+      const delegationGuard: DelegationGuard = {
+        scope: handoffDecision.scope,
+        routeId:
+          liveOrigin.kind === "routed_active"
+            ? liveOrigin.route.id
+            : liveOrigin.kind === "routed_missing"
+              ? liveOrigin.routeMeta.routeId
+              : null,
+        familyLocked: handoffDecision.familyLocked,
+        sourceModelFamily,
+        noAutoDowngrade: handoffDecision.noAutoDowngrade,
+        handoffReason: handoffDecision.handoffReason,
+      };
+
+      if (!(await params.stillStopped()) || !this.isRecoveryActive()) return { handled: true };
+
+      // Only record a real exhausted window as `windowLabel`; never surface a healthy probe window
+      // under "用尽窗口" (F18).
+      const windowId = params.readiness.status === "exhausted" ? params.readiness.windowId : null;
+      const windowLabel =
+        params.readiness.status === "exhausted" ? params.readiness.windowLabel : null;
+      const windowKind =
+        params.readiness.status === "exhausted"
+          ? params.readiness.windowKind
+          : params.detected.windowKind && params.detected.windowKind !== "unknown"
+            ? params.detected.windowKind
+            : undefined;
+
+      const delegatedState: AutoResumeState = {
+        ...(params.effectiveTurnId ? { stopTurnId: params.effectiveTurnId } : {}),
+        runtimeModel: params.snapshot.runtimeInfo?.model ?? null,
+        jobId,
+        mode: "delegated",
+        provider: params.snapshot.provider,
+        model: params.model,
+        windowId,
+        windowLabel,
+        ...(windowKind ? { windowKind } : {}),
+        reasonMessage: params.reasonMessage,
+        stoppedAt: params.priorJob?.stoppedAt ?? nowIso,
+        dueAt: new Date(nowMs + AUTO_RESUME_DELEGATE_TIMEOUT_MS).toISOString(),
+        resetAt:
+          handoffDecision.resetAtMs !== null
+            ? new Date(handoffDecision.resetAtMs).toISOString()
+            : null,
+        baseline: params.snapshot.lastUserMessageAt ?? nowIso,
+        attempts: params.attempts,
+        maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+        verifyChecks: params.verifyChecks,
+        lastSentAt: nowIso,
+        status: "waiting",
+        statusNote: "正在通知归属 Bot 处理本次限额",
+        delegatedBot: null,
+        deliveryStatus: "sending",
+        thresholdMinutes: handoffDecision.effectiveThresholdMinutes,
+        waitPolicyKind: routeWaitPolicy.kind,
+        delegationGuard,
+      };
+
+      await params.handle.setMetadata({
+        [AUTO_RESUME_METADATA_KEY]: delegatedState as unknown as JsonValue,
         [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
         [LAST_ERROR_METADATA_KEY]: null,
         [ERROR_ACK_AT_METADATA_KEY]: nowIso,
-      })
-      .catch((error) => {
-        console.warn("[smart-router:auto-resume] failed to persist failover provenance", params.snapshot.id, error);
       });
-    await this.untrackAgent(params.snapshot.id);
+      await this.track(params.snapshot, delegatedState);
 
-    void this.deps?.decisionLog?.append({
-      at: nowIso,
-      kind: "failover",
-      routeId: route.id,
-      routeName: route.name,
+      const thresholdText = formatWaitThresholdMinutes(handoffDecision.effectiveThresholdMinutes);
+      let handoff: BotHandoffResult;
+      try {
+        if (!(await this.canDelegate(params.paseo, params.snapshot.id, jobId))) {
+          return { handled: true };
+        }
+        const reportToChatId = await resolveReportToChatId(params.paseo, params.snapshot);
+        handoff = await this.runHandoff(
+          params.paseo,
+          {
+            agentId: params.snapshot.id,
+            serverId: selfServerId,
+            workspaceId: params.snapshot.workspaceId ?? null,
+            title,
+            cwd: params.snapshot.cwd ?? null,
+            provider: params.snapshot.provider,
+            model: params.model,
+            currentModeId: (params.snapshot as { currentModeId?: string | null }).currentModeId ?? null,
+            parentAgentId: labels["paseo.parent-agent-id"] ?? null,
+            parentServerId: labels["paseo.parent-server-id"] ?? null,
+            reportToChatId,
+            windowLabel,
+            resetAtIso:
+              handoffDecision.resetAtMs !== null
+                ? new Date(handoffDecision.resetAtMs).toISOString()
+                : null,
+            resetCountdown:
+              handoffDecision.resetAtMs !== null
+                ? formatAutoResumeCountdown(handoffDecision.resetAtMs, nowMs)
+                : null,
+            reasonMessage: params.reasonMessage,
+            usageSummaryLines: formatUsageSummaryLines(params.usageSnap.reports),
+            jobId,
+            familyLocked: handoffDecision.familyLocked,
+            noAutoDowngrade: handoffDecision.noAutoDowngrade,
+            loopGuardBlocked: handoffDecision.loopGuardBlocked,
+            handoffReason: handoffDecision.handoffReason,
+            thresholdMinutes: handoffDecision.effectiveThresholdMinutes,
+          },
+          () => this.canDelegate(params.paseo, params.snapshot.id, jobId),
+        );
+      } catch (error) {
+        if (!(await this.canDelegate(params.paseo, params.snapshot.id, jobId))) {
+          return { handled: true };
+        }
+        await this.retire(params.handle, params.snapshot, delegatedState);
+        const reason = error instanceof Error ? error.message : "通知归属 Bot 失败";
+        const prefix = handoffDecision.noAutoDowngrade
+          ? "路由设为仅等重置，但本次重置超出 5 小时窗口，交回 Bot 处理失败"
+          : handoffDecision.handoffReason === "failover_disabled"
+            ? `自动切模已关闭且配额等待超过 ${thresholdText}，交回 Bot 处理失败`
+            : `配额等待超过 ${thresholdText} 且无自动候选，交回 Bot 处理失败`;
+        await this.reporter.reportFailure(
+          {
+            id: params.snapshot.id,
+            workspaceId: params.snapshot.workspaceId,
+            title: params.snapshot.title,
+            cwd: params.snapshot.cwd,
+            archivedAt: params.snapshot.archivedAt,
+            labels: params.snapshot.labels,
+            metadata: (params.snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+          },
+          params.effectiveTurnId,
+          `${prefix}（${reason}）：${params.reasonMessage}`,
+          params.paseo,
+          { notifyDirectly: params.notifyDirectly },
+        );
+        return { handled: true };
+      }
+
+      if (await this.canDelegate(params.paseo, params.snapshot.id, jobId)) {
+        const note = handoffDecision.noAutoDowngrade
+          ? `仅等重置路由遇到长时/周限额，已交由 ${handoff.botName} 评估处理`
+          : handoffDecision.handoffReason === "failover_disabled"
+            ? `自动切模已关闭且等待超过 ${thresholdText}，已交由 ${handoff.botName} 决策`
+            : handoffDecision.handoffReason === "loop_guard"
+              ? `已达 30 分钟切模上限，已交由 ${handoff.botName} 评估处理`
+              : handoffDecision.familyLocked
+                ? `直连会话等待超过 ${thresholdText} 且无同家族兄弟槽位，已交由 ${handoff.botName} 核实并决策`
+                : `等待超过 ${thresholdText} 且无自动候选，已交由 ${handoff.botName} 判断并切换模型`;
+        const delivered: AutoResumeState = {
+          ...delegatedState,
+          delegatedBot: handoff.botName,
+          deliveryStatus: "delivered",
+          statusNote: note,
+        };
+        await params.handle.setMetadata({
+          [AUTO_RESUME_METADATA_KEY]: delivered as unknown as JsonValue,
+          [DELEGATED_STOP_HISTORY_METADATA_KEY]: {
+            at: nowIso,
+            stoppedAt: delivered.stoppedAt,
+            stopTurnId: params.effectiveTurnId ?? null,
+            provider: params.snapshot.provider,
+            model: params.model,
+          } as unknown as JsonValue,
+        });
+        await this.track(params.snapshot, delivered);
+      }
+      return { handled: true };
+    }
+
+    // decision.kind === "wait"
+    const waitDecision = decision as Extract<typeof decision, { kind: "wait" }>;
+    const dueAtMs = computeDueAtMs({
+      resetAtMs: waitDecision.resetAtMs,
+      transient: waitDecision.transient,
+      attempts: params.attempts,
+      verifyChecks: params.verifyChecks,
+      verifying: waitDecision.verifying,
       agentId: params.snapshot.id,
-      agentTitle: params.snapshot.title ?? null,
-      provider: winner.provider,
-      model: winner.model,
-      thinkingOptionId: winner.thinkingOptionId,
-      serviceTier: typeof mergedOptions.service_tier === "string" ? mergedOptions.service_tier : null,
-      codexFastReason: winner.codexFast?.reason,
-      tier: winner.tier,
-      reason: "mid_session_failover",
-      reasonSummary: `同路由限额自动切模（${winner.reasonSummary}）`,
-      quotaSummary: winner.quotaSummary,
-      fromProvider: params.snapshot.provider,
-      fromModel: params.model,
+      nowMs,
     });
 
-    return { switched: true };
+    const nextState: AutoResumeState = {
+      ...(params.effectiveTurnId ? { stopTurnId: params.effectiveTurnId } : {}),
+      runtimeModel: params.snapshot.runtimeInfo?.model ?? null,
+      jobId: params.sameStop && params.priorJob ? params.priorJob.jobId : randomUUID().slice(0, 12),
+      mode: "wait",
+      provider: params.snapshot.provider,
+      model: params.model,
+      windowId: params.readiness.status === "exhausted" ? params.readiness.windowId : null,
+      windowLabel:
+        params.readiness.status === "exhausted" ? params.readiness.windowLabel : null,
+      ...(params.readiness.status === "exhausted"
+        ? { windowKind: params.readiness.windowKind }
+        : params.detected.windowKind && params.detected.windowKind !== "unknown"
+          ? { windowKind: params.detected.windowKind }
+          : {}),
+      reasonMessage: params.reasonMessage,
+      stoppedAt:
+        params.sameStop && params.priorJob ? params.priorJob.stoppedAt : new Date(nowMs).toISOString(),
+      dueAt: new Date(dueAtMs).toISOString(),
+      resetAt:
+        waitDecision.resetAtMs !== null ? new Date(waitDecision.resetAtMs).toISOString() : null,
+      baseline: params.snapshot.lastUserMessageAt ?? new Date(nowMs).toISOString(),
+      attempts: params.attempts,
+      maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+      verifyChecks: params.verifyChecks,
+      lastSentAt: params.sameStop && params.priorJob ? params.priorJob.lastSentAt : null,
+      status: waitDecision.verifying ? "verifying" : "waiting",
+      statusNote:
+        params.readiness.status === "unverifiable"
+          ? "配额暂不可读，将在核验余量后自动续跑"
+          : waitDecision.waitPolicyKind === "wait_only"
+            ? "本路由设为仅等重置，等待原模型额度重置后自动续跑"
+            : params.readiness.status === "exhausted"
+              ? `${params.readiness.windowLabel} 已用满，短等保缓存并在重置后自动续跑`
+              : "瞬时限流，冷却后核验余量续跑",
+      delegatedBot: null,
+      thresholdMinutes: waitDecision.effectiveThresholdMinutes,
+      waitPolicyKind: waitDecision.waitPolicyKind,
+      delegationGuard: null,
+    };
+
+    await params.handle.setMetadata({
+      [AUTO_RESUME_METADATA_KEY]: nextState as unknown as JsonValue,
+      [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
+      [LAST_ERROR_METADATA_KEY]: null,
+    });
+    await this.track(params.snapshot, nextState);
+    return { handled: true };
   }
 
   async onTurnAfter(
@@ -928,9 +2168,10 @@ export class AutoResumeCoordinator {
     paseo: Paseo,
   ): Promise<{ handled: boolean }> {
     await this.ensureAttached(paseo);
-    if (!this.getConfig().recovery.enabled) return { handled: false };
+    if (!this.isRecoveryActive()) return { handled: false };
 
     return this.serialize(event.agent.id, async () => {
+      if (!this.isRecoveryActive()) return { handled: false };
       const handle = paseo.agents.ref(event.agent.id);
       const snapshot = await refreshForRecovery(handle);
       if (!snapshot || this.disposed) return { handled: false };
@@ -944,7 +2185,9 @@ export class AutoResumeCoordinator {
         .refetch({ direction: "tail", limit: 1, wholeTurns: true })
         .catch(() => null);
       const entries = Array.isArray(page?.entries) ? page.entries : [];
-      const lastUserIndex = entries.findLastIndex((row) => row.item.type === "user_message");
+      const lastUserIndex = entries.findLastIndex(
+        (row) => row.item.type === "user_message" && !isCompactionUserMessage(row.item),
+      );
       const lastUser = entries[lastUserIndex];
       let effectiveTurnId = event.turnId ?? lastUser?.turnId ?? null;
 
@@ -1060,17 +2303,14 @@ export class AutoResumeCoordinator {
 
       const model = agentModel(snapshot);
       const ultra = isOmpUltra(snapshot.provider, model);
-      const stopMonthly = async () => {
-        if (priorJob) await this.retire(handle, snapshot, priorJob);
-        await this.reporter.reportFailure(event.agent, effectiveTurnId, detected.message, paseo, {
-          notifyDirectly: event.outcome.kind !== "failed",
-        });
-        return { handled: true };
-      };
-      // Fallback may be disabled, unsafe or rejected. Never requeue this stop as a short retry.
-      if (ultra && [detected.message, ...errorMessages].some(isMonthlyAllowanceError)) {
-        await this.deps?.cooldownStore?.observeOmpQuota(this.deps.usageCache?.peekReports() ?? [], nowMs, true);
-        return stopMonthly();
+      const explicitMonthlyUltra =
+        ultra && [detected.message, ...errorMessages].some(isMonthlyAllowanceError);
+      if (explicitMonthlyUltra) {
+        await this.deps?.cooldownStore?.observeOmpQuota(
+          this.deps.usageCache?.peekReports() ?? [],
+          nowMs,
+          true,
+        );
       }
 
       if (
@@ -1085,12 +2325,29 @@ export class AutoResumeCoordinator {
         return { handled: true };
       }
 
-      // Eligibility gates automatic actions, not observation of an account-wide limit.
-      const ultraReports = ultra ? await this.runProbe(paseo, snapshot) : null;
-      if (ultraReports && (ultraMonthlyWindow(ultraReports, nowMs)?.exhausted ||
-          this.deps?.cooldownStore?.peekActive(nowMs).some(c => c.provider === "omp" && c.scope))) {
-        await this.deps?.cooldownStore?.observeOmpQuota(ultraReports, nowMs);
-        return stopMonthly();
+      const config = this.getConfig();
+      const origin = classifySessionOrigin(
+        (snapshot.metadata as Record<string, unknown> | null) ?? null,
+        config.routes,
+      );
+
+      const ultraSnap = ultra ? await this.runProbeSnapshot(paseo, snapshot, origin) : null;
+      const ultraMonthlyWin = ultraSnap ? ultraMonthlyWindow(ultraSnap.reports, nowMs) : null;
+      const isMonthlyUltraExhausted =
+        explicitMonthlyUltra ||
+        Boolean(
+          ultraSnap &&
+            (ultraMonthlyWin?.exhausted ||
+              this.deps?.cooldownStore
+                ?.peekActive(nowMs)
+                .some((c) => c.provider === "omp" && c.scope)),
+        );
+      if (isMonthlyUltraExhausted && ultraSnap) {
+        await this.deps?.cooldownStore?.observeOmpQuota(
+          ultraSnap.reports,
+          nowMs,
+          explicitMonthlyUltra,
+        );
       }
 
       if (!(await isEligible(paseo, snapshot))) {
@@ -1109,24 +2366,6 @@ export class AutoResumeCoordinator {
         if (effectiveTurnId && reported?.turnId === effectiveTurnId && reported.retrySummary) {
           return { handled: true };
         }
-        const risk = page?.error || page?.gap || page?.staleCursor
-          ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
-          : detectUnsettledHighRiskTool(entries, effectiveTurnId, closingAssistantText);
-        if (risk.blocked) {
-          if (priorJob) await this.retire(handle, snapshot, priorJob);
-          await this.reporter.reportFailure(event.agent, effectiveTurnId, detected.message, paseo, {
-            notifyDirectly: true,
-            retrySummary: {
-              disposition: "side_effect_blocked",
-              category: "side_effect_blocked",
-              attempts,
-              maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
-              blockedTool: risk.toolLabel,
-              history: [],
-            },
-          });
-          return { handled: true };
-        }
       }
 
       if (attempts >= AUTO_RESUME_MAX_ATTEMPTS) {
@@ -1138,7 +2377,7 @@ export class AutoResumeCoordinator {
         return { handled: true };
       }
 
-      const reports = ultraReports ?? await this.runProbe(paseo, snapshot);
+      const usageSnap = ultraSnap ?? (await this.runProbeSnapshot(paseo, snapshot, origin));
       const stillStopped = async () => {
         const fresh = await refreshForRecovery(handle);
         const liveJob = readAgentAutoResumeState(
@@ -1146,7 +2385,7 @@ export class AutoResumeCoordinator {
         );
         return Boolean(
           fresh &&
-            !this.disposed &&
+            this.isRecoveryActive() &&
             !isEnded(fresh) &&
             fresh.provider === snapshot.provider &&
             agentModel(fresh) === model &&
@@ -1172,269 +2411,93 @@ export class AutoResumeCoordinator {
           : Promise.resolve(new Set<string>()),
       ]);
       const policyCfg = this.getConfig();
-      const readiness = evaluateUsageReadiness({
-        provider: snapshot.provider,
-        model,
-        reports,
-        nowMs,
-        providerMeta,
-        weeklyCutoffPct: policyCfg.policy.weeklyCutoffPct,
-        sessionCutoffPct: policyCfg.policy.sessionCutoffPct,
-        excludeFreePlans: policyCfg.policy.excludeFreePlans,
-        allowCreditsBurn: policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
-        knownProtectedProviders,
-        knownCreditsProviders,
-      });
-
-      if (readiness.status === "blocked") {
-        if (priorJob) await this.retire(handle, snapshot, priorJob);
-        return { handled: false };
-      }
-
-      const resetAtMs =
-        readiness.status === "exhausted"
-          ? (readiness.resetsAtMs ?? detected.resetAtMs)
+      const monthlyResetMs =
+        typeof ultraMonthlyWin?.reset === "number" && Number.isFinite(ultraMonthlyWin.reset)
+          ? ultraMonthlyWin.reset
           : detected.resetAtMs;
-
-      const waitMs =
-        resetAtMs !== null
-          ? Math.max(0, resetAtMs - nowMs)
-          : readiness.status === "exhausted"
-            ? Number.POSITIVE_INFINITY
-            : 0;
-
-      // Record runtime auto-cooldown on the exhausted slot so new sessions & sibling failovers
-      // immediately bypass this account until reset (capped at 6h; live quota handles weekly cutoffs).
-      if (
-        this.deps?.cooldownStore &&
-        (readiness.status === "exhausted" || (resetAtMs !== null && !detected.transient))
-      ) {
-        const maxAutoCooldownMs = 6 * 3_600_000;
-        const untilMs =
-          resetAtMs !== null && resetAtMs > nowMs
-            ? Math.min(resetAtMs, nowMs + maxAutoCooldownMs)
-            : nowMs + 30 * 60_000;
-        await this.deps.cooldownStore
-          .setCooldown({
+      const readiness: UsageReadiness = isMonthlyUltraExhausted
+        ? {
+            status: "exhausted",
+            windowId: "monthly",
+            windowLabel: "Monthly",
+            windowKind: "monthly",
+            resetsAtMs: monthlyResetMs && monthlyResetMs > this.nowMs() ? monthlyResetMs : null,
+            blockingWindows: [
+              {
+                id: "monthly",
+                label: "Monthly",
+                kind: "monthly",
+                resetsAtMs: monthlyResetMs && monthlyResetMs > this.nowMs() ? monthlyResetMs : null,
+              },
+            ],
+          }
+        : evaluateUsageReadiness({
             provider: snapshot.provider,
-            untilMs,
-            reason: sanitizeCooldownReason(
-              readiness.status === "exhausted"
-                ? `${readiness.windowLabel} 已用满`
-                : detected.message,
-            ),
-            nowMs,
-          })
-          .catch(() => {});
-      }
-
-      // Routed session mid-session automatic failover when wait >= threshold (default 30m)
-      // and another healthy subscription candidate exists in the same route.
-      if (readiness.status === "exhausted" || (resetAtMs !== null && !detected.transient)) {
-        const failover = await this.tryInRouteAutoFailover({
-          paseo,
-          handle,
-          snapshot,
-          model,
-          entries,
-          turnId: effectiveTurnId,
-          reports,
-          waitMs,
-          reasonText:
-            readiness.status === "exhausted"
-              ? `${readiness.windowLabel} 已用满`
-              : detected.message,
-          nowMs,
-        });
-        if (failover.switched) return { handled: true };
-        if (failover.blockedBySideEffect) {
-          if (priorJob) await this.retire(handle, snapshot, priorJob);
-          await this.reporter.reportFailure(
-            event.agent,
-            effectiveTurnId,
-            `限额中断且含未落盘高风险操作，已暂停自动切模：${detected.message}`,
-            paseo,
-          );
-          return { handled: true };
-        }
-      }
-
-      const botHandoffThresholdMs =
-        this.getConfig().recovery.botHandoffThresholdMinutes * 60_000 ||
-        AUTO_RESUME_WAIT_THRESHOLD_MS;
-      const needsBotHandoff =
-        readiness.status === "exhausted" &&
-        !shouldWaitForReset(resetAtMs, nowMs, botHandoffThresholdMs);
-
-      if (needsBotHandoff) {
-        if (
-          priorJob?.mode === "delegated" &&
-          nowMs - timeMs(priorJob.stoppedAt) < AUTO_RESUME_SAME_STOP_MS
-        ) {
-          return { handled: true };
-        }
-
-        const jobId = randomUUID().slice(0, 12);
-        const nowIso = new Date(nowMs).toISOString();
-        const selfServerId = await paseo.hosts
-          .list()
-          .then((res) => res.self?.serverId ?? null)
-          .catch(() => null);
-        const labels = (snapshot.labels as Record<string, string> | null | undefined) ?? {};
-        const title = (snapshot.title?.trim() || snapshot.id.slice(0, 8)).slice(0, 160);
-
-        if (!(await stillStopped())) return { handled: true };
-        const delegatedState: AutoResumeState = {
-          ...(effectiveTurnId ? { stopTurnId: effectiveTurnId } : {}),
-          runtimeModel: snapshot.runtimeInfo?.model ?? null,
-          jobId,
-          mode: "delegated",
-          provider: snapshot.provider,
-          model,
-          windowId: readiness.windowId,
-          windowLabel: readiness.windowLabel,
-          reasonMessage: detected.message,
-          stoppedAt: nowIso,
-          dueAt: new Date(nowMs + AUTO_RESUME_DELEGATE_TIMEOUT_MS).toISOString(),
-          resetAt: resetAtMs !== null ? new Date(resetAtMs).toISOString() : null,
-          baseline: snapshot.lastUserMessageAt ?? nowIso,
-          attempts: 0,
-          maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
-          verifyChecks: 0,
-          lastSentAt: nowIso,
-          status: "waiting",
-          statusNote: "正在通知归属 Bot 处理本次限额",
-          delegatedBot: null,
-        };
-        await handle.setMetadata({
-          [AUTO_RESUME_METADATA_KEY]: delegatedState as unknown as JsonValue,
-          [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
-          [LAST_ERROR_METADATA_KEY]: null,
-          [ERROR_ACK_AT_METADATA_KEY]: nowIso,
-        });
-        await this.track(snapshot, delegatedState);
-
-        let handoff: BotHandoffResult;
-        try {
-          if (!(await this.canDelegate(paseo, snapshot.id, jobId))) return { handled: true };
-          const reportToChatId = await resolveReportToChatId(paseo, snapshot);
-          handoff = await this.runHandoff(
-            paseo,
-            {
-              agentId: snapshot.id,
-              serverId: selfServerId,
-              workspaceId: snapshot.workspaceId ?? null,
-              title,
-              cwd: snapshot.cwd ?? null,
-              provider: snapshot.provider,
-              model,
-              currentModeId: (snapshot as { currentModeId?: string | null }).currentModeId ?? null,
-              parentAgentId: labels["paseo.parent-agent-id"] ?? null,
-              parentServerId: labels["paseo.parent-server-id"] ?? null,
-              reportToChatId,
-              windowLabel: readiness.windowLabel,
-              resetAtIso: resetAtMs !== null ? new Date(resetAtMs).toISOString() : null,
-              resetCountdown:
-                resetAtMs !== null ? formatAutoResumeCountdown(resetAtMs, nowMs) : null,
-              reasonMessage: detected.message,
-              usageSummaryLines: formatUsageSummaryLines(reports),
-              jobId,
-            },
-            () => this.canDelegate(paseo, snapshot.id, jobId),
-          );
-        } catch (error) {
-          if (!(await this.canDelegate(paseo, snapshot.id, jobId))) return { handled: true };
-          await this.retire(handle, snapshot, delegatedState);
-          const reason = error instanceof Error ? error.message : "通知归属 Bot 失败";
-          await this.reporter.reportFailure(
-            event.agent,
-            effectiveTurnId,
-            `配额重置超过 5 小时，交回 Bot 处理失败（${reason}）：${detected.message}`,
-            paseo,
-          );
-          return { handled: true };
-        }
-        if (await this.canDelegate(paseo, snapshot.id, jobId)) {
-          const delivered: AutoResumeState = {
-            ...delegatedState,
-            delegatedBot: handoff.botName,
-            statusNote: `重置超过 5 小时且无自动候选，已交由 ${handoff.botName} 判断并切换模型`,
-          };
-          await handle.setMetadata({
-            [AUTO_RESUME_METADATA_KEY]: delivered as unknown as JsonValue,
+            model,
+            reports: usageSnap.reports,
+            nowMs: this.nowMs(),
+            providerMeta,
+            weeklyCutoffPct: policyCfg.policy.weeklyCutoffPct,
+            sessionCutoffPct: policyCfg.policy.sessionCutoffPct,
+            excludeFreePlans: true,
+            enforceStrictRecoveryGuards: true,
+            allowCreditsBurn:
+              policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
+            knownProtectedProviders,
+            knownCreditsProviders,
+            snapshotFetchedAtMs: usageSnap.fetchedAtMs,
+            creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
           });
-          await this.track(snapshot, delivered);
-        }
-        return { handled: true };
-      }
 
-      const verifying = readiness.status === "unverifiable";
-      const dueAtMs = computeDueAtMs({
-        resetAtMs,
-        transient: detected.transient && readiness.status === "ready",
-        attempts,
-        verifyChecks: 0,
-        verifying,
-        agentId: snapshot.id,
-        nowMs,
-      });
-
-      const nextState: AutoResumeState = {
-        ...(effectiveTurnId ? { stopTurnId: effectiveTurnId } : {}),
-        runtimeModel: snapshot.runtimeInfo?.model ?? null,
-        jobId: sameStop && priorJob ? priorJob.jobId : randomUUID().slice(0, 12),
-        mode: "wait",
-        provider: snapshot.provider,
+      return this.applyRecoveryDecisionUnlocked({
+        paseo,
+        handle,
+        snapshot,
         model,
-        windowId: readiness.status === "exhausted" ? readiness.windowId : null,
-        windowLabel:
-          readiness.status === "exhausted" || readiness.status === "ready"
-            ? readiness.windowLabel
-            : null,
+        priorJob,
+        effectiveTurnId,
         reasonMessage: detected.message,
-        stoppedAt: sameStop && priorJob ? priorJob.stoppedAt : new Date(nowMs).toISOString(),
-        dueAt: new Date(dueAtMs).toISOString(),
-        resetAt: resetAtMs !== null ? new Date(resetAtMs).toISOString() : null,
-        baseline: snapshot.lastUserMessageAt ?? new Date(nowMs).toISOString(),
+        detected: {
+          transient: isMonthlyUltraExhausted ? false : detected.transient,
+          resetAtMs: isMonthlyUltraExhausted
+            ? monthlyResetMs && monthlyResetMs > this.nowMs()
+              ? monthlyResetMs
+              : null
+            : detected.resetAtMs,
+          windowKind: isMonthlyUltraExhausted ? "monthly" : detected.windowKind,
+        },
+        readiness,
+        usageSnap,
+        providerMeta,
+        origin,
         attempts,
-        maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
         verifyChecks: 0,
-        lastSentAt: sameStop && priorJob ? priorJob.lastSentAt : null,
-        status: verifying ? "verifying" : "waiting",
-        statusNote:
-          readiness.status === "unverifiable"
-            ? "配额暂不可读，将在核验余量后自动续跑"
-            : readiness.status === "exhausted"
-              ? `${readiness.windowLabel} 已用满，等待重置后自动续跑`
-              : "瞬时限流，冷却后核验余量续跑",
-        delegatedBot: null,
-      };
-
-      await handle.setMetadata({
-        [AUTO_RESUME_METADATA_KEY]: nextState as unknown as JsonValue,
-        [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
-        [LAST_ERROR_METADATA_KEY]: null,
+        sameStop,
+        notifyDirectly: event.outcome.kind !== "failed",
+        timelinePage: page,
+        closingWarning: hasWarningMarker && !detected.structured ? closingAssistantText : undefined,
+        skipAutoFailover: isMonthlyUltraExhausted,
+        stillStopped,
       });
-      await this.track(snapshot, nextState);
-      return { handled: true };
     });
   }
 
   async tick(paseo: Paseo): Promise<void> {
-    if (this.ticking) return;
+    if (this.ticking || !this.isRecoveryActive()) return;
     this.ticking = true;
     try {
       await this.ensureAttached(paseo);
+      if (!this.isRecoveryActive()) return;
       if (this.indexDirty) await this.saveIndex().catch(() => {});
       if (!this.indexed.size) return;
 
       const sentPerProvider = new Map<string, number>();
-      let cachedReports: NormalizedUsageReport[] | null = null;
-      const probed = new Set<string>();
       const agentIds = Array.from(this.indexed);
 
       for (const agentId of agentIds) {
+        if (!this.isRecoveryActive()) break;
         await this.serialize(agentId, async () => {
+          if (!this.isRecoveryActive()) return;
           const handle = paseo.agents.ref(agentId);
           const snapshot = await refreshForRecovery(handle);
           if (snapshot === undefined || this.disposed) return;
@@ -1455,8 +2518,8 @@ export class AutoResumeCoordinator {
             }
             return;
           }
-          if (timeMs(job.dueAt) > nowMs) return;
           if (job.mode === "delegated") {
+            if (timeMs(job.dueAt) > nowMs) return;
             await this.retire(handle, snapshot, job);
             await this.reporter.reportFailure(
               {
@@ -1474,14 +2537,39 @@ export class AutoResumeCoordinator {
             return;
           }
 
-          if ((sentPerProvider.get(snapshot.provider) ?? 0) >= MAX_RESUMES_PER_PROVIDER_PER_TICK) {
-            return;
-          }
+          const cfg = this.getConfig();
+          const origin = classifySessionOrigin(
+            (snapshot.metadata as Record<string, unknown> | null) ?? null,
+            cfg.routes,
+          );
+          const routeWaitPolicy =
+            origin.kind === "routed_active"
+              ? resolveEffectiveRouteWaitPolicy(origin.route, cfg.recovery)
+              : { kind: "threshold" as const, minutes: resolveUnifiedWaitMinutes(cfg.recovery) };
+
+          const jobResetMs = job.resetAt ? timeMs(job.resetAt) : 0;
+          const remainingWaitMs =
+            jobResetMs > nowMs
+              ? jobResetMs - nowMs
+              : timeMs(job.dueAt) > nowMs
+                ? timeMs(job.dueAt) - nowMs
+                : 0;
+          const isQuotaWait = Boolean(job.windowId || job.resetAt);
+          // Only trigger early threshold re-evaluation when a future wait still remains; an
+          // already-due job (`remainingWaitMs === 0`) with threshold 0 must check readiness and
+          // resume in-place when quota has recovered (F14).
+          const exceedsThresholdNow =
+            routeWaitPolicy.kind === "threshold" &&
+            isQuotaWait &&
+            remainingWaitMs > 0 &&
+            remainingWaitMs >= routeWaitPolicy.minutes * 60_000;
+
+          if (!exceedsThresholdNow && timeMs(job.dueAt) > nowMs) return;
 
           const isProviderBlockedByPolicy = async (providerId: string): Promise<boolean> => {
-            const cfg = this.getConfig();
-            if (cfg.providerControls[providerId]?.paused) return true;
-            const disabledFamilies = cfg.cluster.disabledFamilies;
+            const latestCfg = this.getConfig();
+            if (latestCfg.providerControls[providerId]?.paused) return true;
+            const disabledFamilies = latestCfg.cluster.disabledFamilies;
             if (disabledFamilies.length === 0) return false;
             const meta = this.deps?.usageCache
               ? await this.deps.usageCache.getProviderMeta().catch(() => [])
@@ -1491,39 +2579,10 @@ export class AutoResumeCoordinator {
             return family === null || isFamilyDisabled(family, disabledFamilies);
           };
 
-          if (await isProviderBlockedByPolicy(snapshot.provider)) {
-            await this.retire(handle, snapshot, job);
-            return;
-          }
-          const activeCooldowns = this.deps?.cooldownStore
-            ? await this.deps.cooldownStore.listActive(nowMs).catch(() => [])
-            : [];
-          const activeCooldown = activeCooldowns.find((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)));
-          if (activeCooldown) {
-            const untilMs = Date.parse(activeCooldown.untilIso);
-            if (Number.isFinite(untilMs) && untilMs > nowMs) {
-              const deferred: AutoResumeState = {
-                ...job,
-                dueAt: new Date(untilMs).toISOString(),
-                status: "waiting",
-                statusNote: `账号 ${snapshot.provider} 仍在冷却中，顺延至冷却结束后复查`,
-              };
-              await handle.setMetadata({
-                [AUTO_RESUME_METADATA_KEY]: deferred as unknown as JsonValue,
-              });
-              await this.track(snapshot, deferred);
-              return;
-            }
-          }
-
-          if (cachedReports === null || (isAntigravityProvider(snapshot.provider) && !probed.has(snapshot.provider))) {
-            cachedReports = await this.runProbe(paseo, snapshot);
-            probed.add(snapshot.provider);
-          }
-
+          const usageSnap = await this.runProbeSnapshot(paseo, snapshot, origin);
           const dispatchable = async () => {
             const fresh = await refreshForRecovery(handle);
-            if (!fresh || this.disposed || this.canceling.has(`${agentId}/${job.jobId}`)) {
+            if (!fresh || !this.isRecoveryActive() || this.canceling.has(`${agentId}/${job.jobId}`)) {
               return false;
             }
             const liveJob = await this.currentJob(paseo, handle, fresh);
@@ -1535,6 +2594,7 @@ export class AutoResumeCoordinator {
             );
           };
           if (!(await dispatchable())) return;
+
           const model = agentModel(snapshot);
           const [providerMeta, knownProtectedProviders, knownCreditsProviders] = await Promise.all([
             this.deps?.usageCache
@@ -1548,25 +2608,21 @@ export class AutoResumeCoordinator {
               : Promise.resolve(new Set<string>()),
           ]);
           const policyCfg = this.getConfig();
-          const resumeSnap =
-            !this.deps?.probeUsage && this.deps?.usageCache
-              ? this.deps.usageCache.peekUsageSnapshot()
-              : null;
           const readiness = evaluateUsageReadiness({
             provider: snapshot.provider,
             model,
-            reports: cachedReports,
-            nowMs,
+            reports: usageSnap.reports,
+            nowMs: this.nowMs(),
             providerMeta,
             weeklyCutoffPct: policyCfg.policy.weeklyCutoffPct,
             sessionCutoffPct: policyCfg.policy.sessionCutoffPct,
-            excludeFreePlans: policyCfg.policy.excludeFreePlans,
+            excludeFreePlans: true,
+            enforceStrictRecoveryGuards: true,
             allowCreditsBurn: policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
             knownProtectedProviders,
             knownCreditsProviders,
-            snapshotFetchedAtMs:
-              resumeSnap !== null && resumeSnap.fetchedAtMs > 0 ? resumeSnap.fetchedAtMs : null,
-            creditsBurnFreshTtlMs: 60_000,
+            snapshotFetchedAtMs: usageSnap.fetchedAtMs,
+            creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
           });
 
           if (readiness.status === "blocked") {
@@ -1587,35 +2643,33 @@ export class AutoResumeCoordinator {
             return;
           }
 
-          if (readiness.status === "exhausted") {
-            const nextDueMs = computeDueAtMs({
-              resetAtMs: readiness.resetsAtMs,
-              transient: false,
+          // Re-evaluate failover / Bot handoff whenever the source slot is still exhausted OR a
+          // policy change made a still-future wait exceed the current threshold — never when live
+          // quota already recovered (`readiness.status === "ready"`, F14).
+          if (readiness.status === "exhausted" || (exceedsThresholdNow && readiness.status !== "ready")) {
+            await this.applyRecoveryDecisionUnlocked({
+              paseo,
+              handle,
+              snapshot,
+              model,
+              priorJob: job,
+              effectiveTurnId: job.stopTurnId ?? null,
+              reasonMessage: job.reasonMessage,
+              detected: {
+                transient: false,
+                resetAtMs: jobResetMs > this.nowMs() ? jobResetMs : null,
+                windowKind: job.windowKind,
+              },
+              readiness,
+              usageSnap,
+              providerMeta,
+              origin,
               attempts: job.attempts,
               verifyChecks: job.verifyChecks,
-              verifying: readiness.resetsAtMs === null,
-              agentId: snapshot.id,
-              nowMs,
+              sameStop: true,
+              notifyDirectly: true,
+              stillStopped: dispatchable,
             });
-            const updated: AutoResumeState = {
-              ...job,
-              windowId: readiness.windowId,
-              windowLabel: readiness.windowLabel,
-              resetAt:
-                readiness.resetsAtMs !== null
-                  ? new Date(readiness.resetsAtMs).toISOString()
-                  : job.resetAt,
-              dueAt: new Date(nextDueMs).toISOString(),
-              status: "waiting",
-              statusNote:
-                readiness.resetsAtMs !== null
-                  ? `${readiness.windowLabel} 仍已用满，顺延至 ${formatWallClock(nextDueMs)} 复查`
-                  : `${readiness.windowLabel} 仍已用满，稍后复查`,
-            };
-            await handle.setMetadata({
-              [AUTO_RESUME_METADATA_KEY]: updated as unknown as JsonValue,
-            });
-            await this.track(snapshot, updated);
             return;
           }
 
@@ -1646,7 +2700,7 @@ export class AutoResumeCoordinator {
               verifyChecks: nextChecks,
               verifying: true,
               agentId: snapshot.id,
-              nowMs,
+              nowMs: this.nowMs(),
             });
             const updated: AutoResumeState = {
               ...job,
@@ -1662,8 +2716,76 @@ export class AutoResumeCoordinator {
             return;
           }
 
+          // Source quota recovered: verify source slot policy, cooldown, concurrency cap, and
+          // unsettled high-risk tool safety before resuming in-place.
+          if ((sentPerProvider.get(snapshot.provider) ?? 0) >= MAX_RESUMES_PER_PROVIDER_PER_TICK) {
+            return;
+          }
+          if (await isProviderBlockedByPolicy(snapshot.provider)) {
+            await this.retire(handle, snapshot, job);
+            return;
+          }
+          const activeCooldowns = this.deps?.cooldownStore
+            ? await this.deps.cooldownStore.listActive(this.nowMs()).catch(() => [])
+            : [];
+          const activeCooldown = activeCooldowns.find((c) =>
+            appliesToModel(c, snapshot.provider, agentModel(snapshot)),
+          );
+          if (activeCooldown) {
+            const untilMs = Date.parse(activeCooldown.untilIso);
+            if (Number.isFinite(untilMs) && untilMs > this.nowMs()) {
+              const deferred: AutoResumeState = {
+                ...job,
+                dueAt: new Date(untilMs).toISOString(),
+                status: "waiting",
+                statusNote: `账号 ${snapshot.provider} 仍在冷却中，顺延至冷却结束后复查`,
+              };
+              await handle.setMetadata({
+                [AUTO_RESUME_METADATA_KEY]: deferred as unknown as JsonValue,
+              });
+              await this.track(snapshot, deferred);
+              return;
+            }
+          }
+
+          const safety = await inspectStopTurnSafety({
+            handle,
+            stopTurnId: job.stopTurnId ?? null,
+            stoppedAt: job.stoppedAt,
+          });
+          if (safety.blocked) {
+            await this.retire(handle, snapshot, job);
+            await this.reporter.reportFailure(
+              {
+                id: snapshot.id,
+                workspaceId: snapshot.workspaceId,
+                title: snapshot.title,
+                cwd: snapshot.cwd,
+                archivedAt: snapshot.archivedAt,
+                labels: snapshot.labels,
+                metadata: (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+              },
+              job.stopTurnId ?? null,
+              `限额等待期间检测到未落盘高风险操作（${safety.toolLabel}），已暂停自动续跑：${job.reasonMessage}`,
+              paseo,
+              {
+                notifyDirectly: true,
+                retrySummary: {
+                  disposition: "side_effect_blocked",
+                  category: "side_effect_blocked",
+                  attempts: job.attempts,
+                  maxAttempts: job.maxAttempts,
+                  blockedTool: safety.toolLabel,
+                  history: [],
+                },
+              },
+            );
+            return;
+          }
+
           const nextAttempts = job.attempts + 1;
-          const nowIso = new Date(nowMs).toISOString();
+          const sendNowMs = this.nowMs();
+          const nowIso = new Date(sendNowMs).toISOString();
           const resumingState: AutoResumeState = {
             ...job,
             attempts: nextAttempts,
@@ -1681,15 +2803,60 @@ export class AutoResumeCoordinator {
             await this.retire(handle, snapshot, job);
             return;
           }
+          // Re-verify credits burn authorization & 60s freshness AFTER async safety/dispatch checks
+          // so stale or revoked credits can never be consumed on wake (F6).
+          const preSendCfg = this.getConfig();
+          const preSendNowMs = this.nowMs();
+          const preSendReport = usageSnap.reports.find((r) =>
+            matchesUsage(r, snapshot.provider, agentModel(snapshot)),
+          );
+          if (readiness.usingCreditsBurn) {
+            const allowStillOn = preSendCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true;
+            const stillFresh =
+              allowStillOn &&
+              isCreditsBurnReportFresh({
+                report: preSendReport,
+                nowMs: preSendNowMs,
+                snapshotFetchedAtMs: usageSnap.fetchedAtMs,
+                freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+              });
+            if (!stillFresh) {
+              if (!allowStillOn) {
+                await this.retire(handle, snapshot, job);
+              } else {
+                const nextDueMs = computeDueAtMs({
+                  resetAtMs: null,
+                  transient: false,
+                  attempts: job.attempts,
+                  verifyChecks: job.verifyChecks + 1,
+                  verifying: true,
+                  agentId: snapshot.id,
+                  nowMs: preSendNowMs,
+                });
+                const deferred: AutoResumeState = {
+                  ...job,
+                  verifyChecks: job.verifyChecks + 1,
+                  dueAt: new Date(nextDueMs).toISOString(),
+                  status: "verifying",
+                  statusNote: "credits 余额读数已过期，稍后重新核验",
+                };
+                await handle.setMetadata({
+                  [AUTO_RESUME_METADATA_KEY]: deferred as unknown as JsonValue,
+                });
+                await this.track(snapshot, deferred);
+              }
+              return;
+            }
+          }
           try {
             await applyRecoveryFastTier({
               handle,
               agent: snapshot,
-              config: this.getConfig(),
+              config: preSendCfg,
               cache: this.deps?.usageCache,
-              report: cachedReports.find(r => matchesUsage(r, snapshot.provider, agentModel(snapshot))),
+              report: preSendReport,
               usingCreditsBurn: readiness.usingCreditsBurn,
-              nowMs,
+              nowMs: preSendNowMs,
             });
             await handle.send(AUTO_RESUME_DEFAULT_PROMPT, {
               messageId: buildAutoResumeMessageId(job.jobId, nextAttempts),
@@ -1702,7 +2869,7 @@ export class AutoResumeCoordinator {
           } catch (error) {
             const errMsg = error instanceof Error ? error.message : "续跑发送失败";
             if (nextAttempts >= job.maxAttempts) {
-              await this.retire(handle, snapshot, job);
+              await this.retire(handle, snapshot, resumingState);
               await this.reporter.reportFailure(
                 {
                   id: snapshot.id,
@@ -1725,7 +2892,7 @@ export class AutoResumeCoordinator {
                 verifyChecks: job.verifyChecks,
                 verifying: false,
                 agentId: snapshot.id,
-                nowMs,
+                nowMs: this.nowMs(),
               });
               const retryState: AutoResumeState = {
                 ...resumingState,
