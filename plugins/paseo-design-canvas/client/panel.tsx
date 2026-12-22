@@ -41,6 +41,7 @@ import {
   moveElement,
   publishPrDecisionCard,
   pullRemoteDesign,
+  recordLivingRecapture,
   refreshHomeRemote,
   rememberDesignAgentRpc,
   removeInsertedImage,
@@ -48,12 +49,10 @@ import {
   resolveSyncConflict,
   restoreLivingBaselines,
   saveTweaks,
-  startLivingRefresh,
-  suggestLivingScopes,
-  summarizeLivingImpact,
   syncDesigns,
+  syncLivingDesign,
+  undoLivingRefresh,
   updateComment,
-  updateLivingScopes,
   uploadAsset,
   verifyWorkspaceAgent,
   type WorkspaceAgentSummary,
@@ -77,7 +76,6 @@ import {
   takeHandoff,
   takeTabHandoff,
 } from "./open";
-import { PREVIEW_SCREEN_ID } from "./preview";
 import { startDesign } from "./start";
 import {
   type AgentStatus,
@@ -136,10 +134,9 @@ export function DesignPanel({
   const { id: tabId, setTitle } = tab;
 
   // On mobile compact stage (no desktop sibling tabs), in-place switching within the same project
-  // may temporarily rebind storage to a sibling worktree or orphaned storageKey.
+  // may temporarily rebind storage to a sibling worktree.
   const [mobileBinding, setMobileBinding] = useState<{
     sourceWorkspaceId: string | null;
-    storageKey: string | null;
     workspaceName: string | null;
     slug: string;
     title: string | null;
@@ -148,9 +145,9 @@ export function DesignPanel({
   const effectiveSourceWorkspaceId = useMobileStage && mobileBinding
     ? mobileBinding.sourceWorkspaceId
     : (params.sourceWorkspaceId ?? null);
-  const effectiveStorageKey = useMobileStage && mobileBinding
-    ? mobileBinding.storageKey
-    : (!effectiveSourceWorkspaceId ? (params.storageKey ?? null) : null);
+  // Tabs saved before archived designs opened in a fresh workspace can still point at a bare storage folder.
+  const effectiveStorageKey =
+    effectiveSourceWorkspaceId || (useMobileStage && mobileBinding) ? null : (params.storageKey ?? null);
 
   // Strictly mutually exclusive storage target for all design RPCs (never pass both workspaceId and storageKey!).
   const storageTarget = useMemo<{ workspaceId?: string; storageKey?: string }>(() => {
@@ -318,12 +315,11 @@ export function DesignPanel({
     checkLivingDesigns: useRpc(checkLivingDesigns),
     applyLivingCandidate: useRpc(applyLivingCandidate),
     getLivingImpact: useRpc(getLivingImpact),
-    summarizeLivingImpact: useRpc(summarizeLivingImpact),
-    startLivingRefresh: useRpc(startLivingRefresh),
+    syncLivingDesign: useRpc(syncLivingDesign),
+    recordLivingRecapture: useRpc(recordLivingRecapture),
+    undoLivingRefresh: useRpc(undoLivingRefresh),
     markLivingAligned: useRpc(markLivingAligned),
     restoreLivingBaselines: useRpc(restoreLivingBaselines),
-    suggestLivingScopes: useRpc(suggestLivingScopes),
-    updateLivingScopes: useRpc(updateLivingScopes),
   };
 
   const panelMetaRef = useRef<{
@@ -691,85 +687,69 @@ export function DesignPanel({
 
   const openCatalogDesign = useCallback(
     async (entry: CatalogDesignEntry): Promise<void> => {
-      // 1. Same project (1B + 2A): desktop opens a new sibling tab in the same pane; mobile switches in-place.
-      if (entry.isCurrentProject) {
-        let targetSlug = entry.slug;
-        let targetWsId: string | null = entry.workspaceId;
-        let targetStorageKey: string | null = entry.storageKey;
-
-        if (entry.source === "remote") {
-          if (!entry.repositoryId) throw new Error("Remote design is missing repository identity.");
-          const pulled = await latest.current.calls.pullRemoteDesign({
-            repositoryId: entry.repositoryId,
-            slug: entry.slug,
-            designId: entry.designId ?? null,
-            expectedCommit: entry.remoteCommit ?? null,
-            expectedContentDigest: entry.remoteContentDigest ?? null,
-            workspaceId,
-          });
-          targetSlug = pulled.slug;
-          targetWsId = pulled.workspaceId;
-          targetStorageKey = pulled.storageKey;
+      // A design whose workspace is gone, or that belongs to another project, opens in its own workspace.
+      const hasWorkspace = entry.source === "remote" || Boolean(entry.workspaceId);
+      if (!entry.isCurrentProject || !hasWorkspace) {
+        const boundClient = latest.current.client;
+        if (!boundClient) {
+          throw new Error("Cross-project navigation requires plugin client context.");
         }
-
-        if (latest.current.useMobileStage) {
-          const nextSourceWs = targetWsId && targetWsId !== workspaceId ? targetWsId : null;
-          const nextStorageKey = !targetWsId ? targetStorageKey : null;
-          setMobileBinding({
-            sourceWorkspaceId: nextSourceWs,
-            storageKey: nextStorageKey,
-            workspaceName: entry.workspaceName,
-            slug: targetSlug,
-            title: entry.title,
-          });
-          selectedSlugRef.current = targetSlug;
-          setSelectedSlug(targetSlug);
-          return;
-        }
-
-        openDesignInSiblingTab(latest.current.workspaceLayout, {
-          currentTabId: latest.current.tabId,
-          currentWorkspaceId: workspaceId,
-          slug: targetSlug,
-          sourceWorkspaceId: targetWsId && targetWsId !== workspaceId ? targetWsId : null,
-          storageKey: !targetWsId ? targetStorageKey : null,
-          title: entry.title,
+        const result = await openDesignFromHome({
+          client: boundClient,
+          navigation: latest.current.navigation,
+          source: entry.source,
+          repositoryId: entry.repositoryId,
+          designId: entry.designId,
+          remoteCommit: entry.remoteCommit,
+          remoteContentDigest: entry.remoteContentDigest,
+          preferredWorkspaceId: entry.projectActiveWorkspaceId,
+          workspaceId: entry.workspaceId,
+          storageKey: entry.storageKey,
+          slug: entry.slug,
+          placement: latest.current.defaultPlacement,
+          compact: latest.current.compact,
         });
+        if (result.agentError) throw new Error(result.agentError);
         return;
       }
 
-      // 2. Different project (1B): jump directly to that project's own workspace/canvas.
-      const boundClient = latest.current.client;
-      if (!boundClient) {
-        throw new Error("Cross-project navigation requires plugin client context.");
+      // Same project: desktop opens a new sibling tab in the same pane; mobile switches in place.
+      let targetSlug = entry.slug;
+      let targetWsId = entry.workspaceId;
+      if (entry.source === "remote") {
+        if (!entry.repositoryId) throw new Error("Remote design is missing repository identity.");
+        const pulled = await latest.current.calls.pullRemoteDesign({
+          repositoryId: entry.repositoryId,
+          slug: entry.slug,
+          designId: entry.designId ?? null,
+          expectedCommit: entry.remoteCommit ?? null,
+          expectedContentDigest: entry.remoteContentDigest ?? null,
+          workspaceId,
+        });
+        targetSlug = pulled.slug;
+        targetWsId = pulled.workspaceId;
       }
-      const result = await openDesignFromHome({
-        client: boundClient,
-        navigation: latest.current.navigation,
-        source: entry.source,
-        repositoryId: entry.repositoryId,
-        designId: entry.designId,
-        remoteCommit: entry.remoteCommit,
-        remoteContentDigest: entry.remoteContentDigest,
-        preferredWorkspaceId: entry.projectActiveWorkspaceId,
-        workspaceId: entry.workspaceId,
-        storageKey: entry.storageKey,
-        directory: entry.directory,
-        slug: entry.slug,
-        placement: latest.current.defaultPlacement,
-        compact: latest.current.compact,
+      const sourceWorkspaceId = targetWsId && targetWsId !== workspaceId ? targetWsId : null;
+
+      if (latest.current.useMobileStage) {
+        setMobileBinding({
+          sourceWorkspaceId,
+          workspaceName: entry.workspaceName,
+          slug: targetSlug,
+          title: entry.title,
+        });
+        selectedSlugRef.current = targetSlug;
+        setSelectedSlug(targetSlug);
+        return;
+      }
+
+      openDesignInSiblingTab(latest.current.workspaceLayout, {
+        currentTabId: latest.current.tabId,
+        currentWorkspaceId: workspaceId,
+        slug: targetSlug,
+        sourceWorkspaceId,
+        title: entry.title,
       });
-      if (result.kind === "archived" && result.info.storageKey) {
-        latest.current.openScreen({
-          screenId: PREVIEW_SCREEN_ID,
-          params: { storageKey: result.info.storageKey, slug: result.info.slug },
-        });
-      } else if (result.kind === "orphaned") {
-        latest.current.openScreen({
-          screenId: PREVIEW_SCREEN_ID,
-          params: { storageKey: result.storageKey, slug: result.slug },
-        });
-      }
     },
     [workspaceId],
   );
@@ -899,25 +879,18 @@ export function DesignPanel({
               latest.current.calls.checkLivingDesigns({ workspaceId: livingWorkspaceId, ...(opts ?? {}) }),
             getLivingImpact: (slug, opts) =>
               latest.current.calls.getLivingImpact({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
-            summarizeLivingImpact: (slug, opts) =>
-              latest.current.calls.summarizeLivingImpact({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
-            startLivingRefresh: (slug, artboardIds, opts) =>
-              latest.current.calls.startLivingRefresh({ workspaceId: livingWorkspaceId, slug, artboardIds, ...(opts ?? {}) }),
+            syncLivingDesign: (slug) =>
+              latest.current.calls.syncLivingDesign({ workspaceId: livingWorkspaceId, slug }),
+            recordLivingRecapture: (slug, recapture) =>
+              latest.current.calls.recordLivingRecapture({ workspaceId: livingWorkspaceId, slug, ...recapture }),
+            undoLivingRefresh: (slug, runId) =>
+              latest.current.calls.undoLivingRefresh({ workspaceId: livingWorkspaceId, slug, runId }),
             markLivingAligned: (slug, opts) =>
               latest.current.calls.markLivingAligned({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
             restoreLivingBaselines: (slug, snapshot) =>
               latest.current.calls.restoreLivingBaselines({ workspaceId: livingWorkspaceId, slug, snapshot }),
-            suggestLivingScopes: (slug) =>
-              latest.current.calls.suggestLivingScopes({ workspaceId: livingWorkspaceId, slug }),
-            updateLivingScopes: (slug, scopes) =>
-              latest.current.calls.updateLivingScopes({ workspaceId: livingWorkspaceId, slug, ...scopes }),
-            applyLivingCandidate: (slug, action, expectedRunId) =>
-              latest.current.calls.applyLivingCandidate({
-                workspaceId: livingWorkspaceId,
-                slug,
-                action,
-                ...(expectedRunId ? { expectedRunId } : {}),
-              }),
+            applyLivingCandidate: (slug, expectedRunId) =>
+              latest.current.calls.applyLivingCandidate({ workspaceId: livingWorkspaceId, slug, expectedRunId }),
           } satisfies Partial<CanvasApi>
         : {}),
       startDesign: boundWorkspaceId

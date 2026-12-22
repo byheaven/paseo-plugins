@@ -1217,13 +1217,12 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
       workspaceRoot: worktreeA,
       workspaceId: "ws-1",
       config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      triggerCatchup: true,
       paseo: fakePaseo,
       paseoHome,
     });
     expect(spawnedCount).toBe(0);
 
-    // Now push a real change to origin/main: checkLivingDesigns stays strictly zero-LLM (spawns 0 agents even if triggerCatchup=true),
+    // Now push a real change to origin/main: checkLivingDesigns stays strictly zero-LLM (spawns 0 agents),
     // and 3 CONCURRENT user-triggered startLivingRefresh calls spawn AT MOST 1 agent!
     await runGit(worktreeA, ["add", "."]);
     await runGit(worktreeA, ["commit", "-m", "advance main"]);
@@ -1234,7 +1233,6 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
       workspaceRoot: worktreeA,
       workspaceId: "ws-1",
       config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      triggerCatchup: true,
       paseo: fakePaseo,
       paseoHome,
     });
@@ -1307,7 +1305,7 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
     if (!safetyAfterOffline.safe) expect(safetyAfterOffline.status).toBe("blocked_by_conflict");
   });
 
-  test("desktop UI reports sync errors honestly, refuses silent force-apply on open comments, and refreshes sync status when list version changes", async () => {
+  test("desktop UI keeps GitHub sync in the menu and reports its errors honestly", async () => {
     const win = new Window({ url: "http://localhost/" });
     const host = win.document.createElement("div") as unknown as HTMLElement;
     Object.defineProperty(host, "clientWidth", { value: 1100 });
@@ -1319,16 +1317,13 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
       (dict[key] ?? key).replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k: string) => values?.[k] ?? "");
     const flush = () => new Promise((resolve) => setTimeout(resolve, 30));
 
-    let listVersion = "lv1";
     let statusCalls = 0;
-    let livingStatus: "blocked_by_open_comments" | "candidate_ready" = "blocked_by_open_comments";
-    const applyCalls: unknown[][] = [];
 
     const api: CanvasApi = {
       listDesigns: async () => ({
         initialized: true,
         designs: [{ slug: "checkout", title: "Checkout", kind: "prototype", artboards: 1, openComments: 1, error: null }],
-        version: listVersion,
+        version: "lv1",
       }),
       getDesign: async () => ({
         slug: "checkout",
@@ -1390,15 +1385,12 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
               lastSuccessfulSyncAt: 1000,
               lastError: null,
               conflictRemoteCommit: null,
-              livingStatus,
-              livingChangedPaths: ["src/ui/Button.tsx"],
-              livingCandidateReady: true,
-              livingRunId: "run-7",
+              livingStatus: null,
+              livingCandidateReady: false,
             },
           ],
         };
       },
-      getLivingImpact: async () => { throw new Error("only the panel loads the full report"); },
       syncDesigns: async () => ({
         repositoryId: "acme/private-app",
         policy: "allowed_private",
@@ -1406,11 +1398,6 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
         remoteCommit: null,
         results: [{ slug: "checkout", action: "error", commit: null, error: "git fetch failed" }],
       }),
-      applyLivingCandidate: async (...args) => {
-        applyCalls.push(args);
-        const [slug] = args;
-        return { slug, status: "applied", appliedCommit: "2222222222222222222222222222222222222222" };
-      },
     };
 
     const handle = mountCanvas({
@@ -1438,37 +1425,17 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
 
     try {
       await flush();
-      // 1) blocked_by_open_comments MUST NOT expose any Apply/Overwrite button (only Discard)!
-      const syncBar = host.querySelector<HTMLElement>('[data-testid="design-canvas-sync-bar"]')!;
-      expect(syncBar.hidden).toBe(false);
-      expect(syncBar.textContent).toContain(en.livingBlocked_comments);
-      expect([...syncBar.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
-        en.livingDiscardCandidate,
-        en.livingViewImpact,
-      ]);
+      expect(host.querySelector<HTMLElement>('[data-testid="design-canvas-sync-bar"]')!.hidden).toBe(true);
+      expect(host.textContent).not.toContain("GitHub");
 
-      // 2) Clicking sync pill when syncDesigns returns action:"error" MUST display failure toast (NOT "Already up to date")!
-      const syncPill = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-sync-pill"]')!;
-      syncPill.click();
+      const before = statusCalls;
+      host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-picker"]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-sync-all"]')!.click();
       await flush();
       const toastEl = host.querySelector<HTMLElement>(".dc-toast");
       expect(toastEl?.textContent).toContain("git fetch failed");
       expect(toastEl?.textContent).not.toContain(en.syncResultUpToDate);
-
-      // 3) When candidate_ready is active, clicking Apply update names the run on screen and never forces!
-      livingStatus = "candidate_ready";
-      listVersion = "lv2";
-      // Re-trigger refresh by selecting design or clicking sync
-      syncPill.click();
-      await flush();
-      const applyBtn = [...syncBar.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-        b.textContent?.includes(en.livingApplyCandidate),
-      );
-      expect(applyBtn).toBeTruthy();
-      applyBtn!.click();
-      await flush();
-      expect(applyCalls).toEqual([["checkout", "apply", "run-7"]]);
-      expect(statusCalls).toBeGreaterThanOrEqual(3);
+      expect(statusCalls).toBe(before + 1);
     } finally {
       handle.destroy();
       win.happyDOM.close();
@@ -1558,7 +1525,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: "bg-1",
           updatedAt: Date.now(),
         },
@@ -1578,8 +1544,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       {
         workspaceId: rpc.workspaceId,
         slug: "checkout",
-        action: "apply",
-        force: false,
       },
     );
     expect(resDefault.appliedCommit).toBeNull();
@@ -1588,8 +1552,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const res = await rpc.call<{ slug: string; status: string; appliedCommit: string | null }>(applyLivingCandidate, {
       workspaceId: rpc.workspaceId,
       slug: "checkout",
-      action: "apply",
-      force: true,
     });
     expect(res.appliedCommit).toBeNull();
     expect(res.status).toBe("running");
@@ -1600,7 +1562,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect(afterCanvas.livingState?.checkout?.candidateDir).toBe(candidateDir);
   });
 
-  test("T2: advancing origin A->B->C supersedes B candidate so B is never auto-applied or stamped with C", async () => {
+  test("T2: rewriting origin A->B to A->C supersedes B candidate so B is never auto-applied or stamped with C", async () => {
     const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
     const storage = path.join(worktreeA, "design");
     const paseoHome = path.join(tempRoot, "t2-home");
@@ -1646,11 +1608,11 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       "utf8",
     );
 
-    // Advance origin to Commit C
+    // Rewrite origin so that it no longer contains B
     await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'C';\n", "utf8");
     await runGit(worktreeA, ["add", "."]);
-    await runGit(worktreeA, ["commit", "-m", "commit C"]);
-    await runGit(worktreeA, ["push", "origin", "main"]);
+    await runGit(worktreeA, ["commit", "--amend", "-m", "commit C"]);
+    await runGit(worktreeA, ["push", "--force", "origin", "main"]);
     const commitC = await runGit(worktreeA, ["rev-parse", "HEAD"]);
 
     // Park candidate B as candidate_ready before checking against C
@@ -1668,19 +1630,17 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: null,
           updatedAt: Date.now(),
         },
       },
     }));
 
-    // T2a: checkLivingDesigns(triggerCatchup: false) must mark B superseded and never retarget candidateDirB to C.
+    // T2a: checkLivingDesigns must mark B superseded and never retarget candidateDirB to C.
     const checkedNoAuto = await checkLivingDesigns({
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgNoAuto,
-      triggerCatchup: false,
       paseoHome,
     });
     expect(checkedNoAuto.items[0]?.status).toBe("superseded");
@@ -1699,14 +1659,12 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const manualAfterAdvance = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
       workspaceId: rpc.workspaceId,
       slug: "checkout",
-      action: "apply",
-      force: true,
     });
     expect(manualAfterAdvance.appliedCommit).toBeNull();
     expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Original Live A");
     expect((await store.readManifest(storage, "checkout")).manifest?.living?.reflectedCommit).toBe(initialCommit);
 
-    // T2b: even with livingCatchupEnabled=true, auto-settle must NOT auto-apply B after origin advanced to C.
+    // T2b: even with livingCatchupEnabled=true, a check must NOT apply B after origin moved to C.
     const checkoutDesignId_3 = (await store.readManifest(storage, "checkout")).manifest!.designId!;
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
@@ -1721,7 +1679,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: null,
           updatedAt: Date.now(),
         },
@@ -1731,7 +1688,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgAuto,
-      triggerCatchup: false,
       paseoHome,
     });
     expect(checkedAuto.items[0]?.status).toBe("superseded");
@@ -1754,7 +1710,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: "bg-b",
           updatedAt: Date.now(),
         },
@@ -1764,7 +1719,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgAuto,
-      triggerCatchup: false,
       paseoHome,
     });
     expect(checkedRunning.items[0]?.status).toBe("superseded");
@@ -1828,7 +1782,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: null,
           updatedAt: Date.now(),
         },
@@ -1982,7 +1935,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 2000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: null,
           updatedAt: Date.now(),
         },
@@ -1999,8 +1951,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const applied = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
       workspaceId: rpc.workspaceId,
       slug: "checkout",
-      action: "apply",
-      force: false,
     });
     expect(applied.status).toBe("applied");
     expect(applied.appliedCommit).toBe(commitB);
@@ -2014,8 +1964,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const repeated = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
       workspaceId: rpc.workspaceId,
       slug: "checkout",
-      action: "apply",
-      force: false,
     });
     expect(repeated.appliedCommit).toBeNull();
     expect(repeated.status).toBe("failed");
@@ -2072,7 +2020,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
             changedPaths: ["src/ui/Button.tsx"],
             lastCheckedAt: 1000,
             lastError: null,
-            attempts: 1,
             backgroundAgentId: nonApplyableStatus === "running" ? "bg-1" : null,
             updatedAt: Date.now(),
           },
@@ -2090,7 +2037,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
         const res = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
           workspaceId: rpc.workspaceId,
           slug: "checkout",
-          action: "apply",
           force,
         });
         expect(res.appliedCommit).toBeNull();
@@ -2101,7 +2047,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     }
   });
 
-  test("T6 (B3 & B4): origin advancing while awaiting agent refresh supersedes B instead of auto-installing B", async () => {
+  test("T6 (B3 & B4): origin being rewritten while awaiting agent refresh supersedes B instead of auto-installing B", async () => {
     const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
     const storage = path.join(worktreeA, "design");
     const paseoHome = path.join(tempRoot, "t6-home");
@@ -2155,7 +2101,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: "bg-b3",
           updatedAt: Date.now(),
         },
@@ -2167,11 +2112,11 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       agents: {
         ref: () => ({
           refresh: async () => {
-            // Advance origin/main from B -> C while checkLivingDesigns awaits agent status!
+            // Replace B with C on origin/main while checkLivingDesigns awaits agent status!
             await writeFile(path.join(worktreeA, "src", "ui", "Button.tsx"), "export const Button = () => 'C';\n", "utf8");
             await runGit(worktreeA, ["add", "."]);
-            await runGit(worktreeA, ["commit", "-m", "commit C"]);
-            await runGit(worktreeA, ["push", "origin", "main"]);
+            await runGit(worktreeA, ["commit", "--amend", "-m", "commit C"]);
+            await runGit(worktreeA, ["push", "--force", "origin", "main"]);
             commitC = await runGit(worktreeA, ["rev-parse", "HEAD"]);
             return { agent: { status: "idle" } };
           },
@@ -2183,7 +2128,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgAuto,
-      triggerCatchup: false,
       paseo: fakePaseo,
       paseoHome,
     });
@@ -2250,7 +2194,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: null,
           updatedAt: Date.now(),
         },
@@ -2262,7 +2205,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgNoAuto,
-      triggerCatchup: false,
       paseoHome,
     });
     expect(checkedOffline.items[0]?.status).toBe("candidate_ready");
@@ -2285,7 +2227,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgNoAuto,
-      triggerCatchup: false,
       paseoHome,
     });
     expect(checkedCorrupt.items[0]?.status).toBe("stale");
@@ -2344,7 +2285,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: null,
           updatedAt: Date.now(),
         },
@@ -2384,7 +2324,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect((await store.readManifest(storage, "checkout")).manifest?.living?.reflectedCommit).toBe(initialCommit);
   });
 
-  test("T9 (B1-B5 hardening): unconfirmed agent exit, null origin in lock, trailing-slash candidateDir, and incomplete manual apply never mutate live design or state", async () => {
+  test("T9 (B1-B5 hardening): unconfirmed agent exit, null origin in lock, trailing-slash candidateDir, and incomplete manual apply never mutate the live design", async () => {
     const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
     const storage = path.join(worktreeA, "design");
     const paseoHome = path.join(tempRoot, "t9-home");
@@ -2440,7 +2380,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: "bg-err",
           updatedAt: Date.now(),
         },
@@ -2459,7 +2398,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgAuto,
-      triggerCatchup: false,
       paseo: failingRefreshPaseo,
       paseoHome,
     });
@@ -2526,7 +2464,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgAuto,
-      triggerCatchup: false,
       paseoHome,
     });
     expect(checkedNoBgId.items[0]?.status).toBe("running");
@@ -2557,7 +2494,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       {
         workspaceId: rpcLocal.workspaceId,
         slug: "checkout",
-        action: "apply",
         force: false,
       },
     );
@@ -2640,7 +2576,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     });
     expect(missingIdStatus.designs[0]?.livingCandidateReady).toBe(false);
 
-    // B5 (retry-exhausted stability): terminal failed state stays failed when triggerCatchup=false.
+    // B5 (retry-exhausted stability): terminal failed state stays failed.
     await store.updateCanvasMetadata(storage, (c) => ({
       ...c,
       livingState: {
@@ -2648,7 +2584,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           ...c.livingState!.checkout!,
           status: "failed",
           candidateDir: null,
-          attempts: 2,
           lastError: "Retry exhausted",
         },
       },
@@ -2657,13 +2592,12 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgAuto,
-      triggerCatchup: false,
       paseoHome,
     });
     expect(checkedExhausted.items[0]?.status).toBe("failed");
     expect((await store.readCanvasFileStrict(storage)).livingState?.checkout?.status).toBe("failed");
 
-    // B5: incomplete candidate (missing declared artboard HTML) is NOT advertised ready and manual apply refuses with zero state mutation.
+    // B5: incomplete candidate (missing declared artboard HTML) is NOT advertised ready, and applying it fails the run without touching the design.
     const incompleteDir = await resolveCandidateDir(storage, "checkout", commitB, paseoHome, "runinc");
     await writeFile(
       path.join(incompleteDir, MANIFEST_FILE),
@@ -2695,12 +2629,11 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const manualInc = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
       workspaceId: rpc.workspaceId,
       slug: "checkout",
-      action: "apply",
-      force: false,
     });
     expect(manualInc.appliedCommit).toBeNull();
-    expect(manualInc.status).toBe("candidate_ready");
-    expect((await store.readCanvasFileStrict(storage)).livingState?.checkout?.status).toBe("candidate_ready");
+    expect(manualInc.status).toBe("failed");
+    expect((await store.readCanvasFileStrict(storage)).livingState?.checkout).toMatchObject({ status: "failed", candidateDir: null });
+    expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Local User Edit");
   });
 
   test("T10 (B6 & B5): candidate adding new shared systems asset installs cleanly without false local-change block, and absent origin preserves exhausted failed state", async () => {
@@ -2767,7 +2700,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: null,
           updatedAt: Date.now(),
         },
@@ -2778,7 +2710,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     const applied = await rpc.call<{ status: string; appliedCommit: string | null }>(applyLivingCandidate, {
       workspaceId: rpc.workspaceId,
       slug: "checkout",
-      action: "apply",
       expectedRunId: "runshared",
       force: false,
     });
@@ -2787,7 +2718,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
     expect(await readFile(path.join(storage, "checkout", "desktop.html"), "utf8")).toContain("Candidate With Referenced Asset");
     expect(await readFile(path.join(storage, "checkout", "assets", "icon.png"))).toHaveLength(8);
 
-    // B5: exhausted failed state stays failed (attempts preserved) when origin tracking ref is absent.
+    // B5: a failed state stays failed when origin tracking ref is absent.
     await runGit(worktreeA, ["checkout", "-b", "unpushed-retry-branch"]);
     const liveManifest = (await store.readManifest(storage, "checkout")).manifest!;
     await writeFile(
@@ -2808,7 +2739,6 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
           changedPaths: ["src/ui/Button.tsx"],
           lastCheckedAt: 1000,
           lastError: "Exhausted retries",
-          attempts: 2,
           backgroundAgentId: null,
           updatedAt: Date.now(),
         },
@@ -2818,14 +2748,12 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
       storageRoot: storage,
       workspaceRoot: worktreeA,
       config: cfgNoAuto,
-      triggerCatchup: false,
       paseoHome,
     });
     expect(checkedMissingOrigin.items[0]?.status).toBe("failed");
     expect(checkedMissingOrigin.items[0]?.targetCommit).toBe(commitB);
     const afterMissingOrigin = await store.readCanvasFileStrict(storage);
     expect(afterMissingOrigin.livingState?.checkout?.status).toBe("failed");
-    expect(afterMissingOrigin.livingState?.checkout?.attempts).toBe(2);
     expect(afterMissingOrigin.livingState?.checkout?.targetCommit).toBe(commitB);
   });
 });

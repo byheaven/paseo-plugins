@@ -1,5 +1,5 @@
 import { isDisallowedLivingModelTarget } from "../shared/settings";
-import type { Translate } from "./living-impact";
+import type { Translate } from "./living";
 
 interface LivingModelOption {
   value: string;

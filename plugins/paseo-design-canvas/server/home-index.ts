@@ -257,7 +257,7 @@ export async function authorizeRegisteredRepo(
  * Unambiguously resolves which canonical project owns an orphaned external canvas (H2).
  * Returns null (placing the design in "unassigned") when signals are absent or contradictory.
  */
-async function resolveOrphanProject(
+export async function resolveOrphanProject(
   registry: ProjectRegistry,
   entry: {
     projectId: string | null;
@@ -451,7 +451,7 @@ export async function buildHomeIndex(
             input.storageRoot,
             slug,
             living?.startDigest ?? null,
-            { requireStartDigest: true },
+            { requireStartDigest: true, run: living },
           ).catch(() => null);
           if (safety) livingStatus = safety.safe ? "candidate_ready" : safety.status;
         }

@@ -1,0 +1,772 @@
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { Window } from "happy-dom";
+import type { ReactElement, ReactNode } from "react";
+import en from "../client/locales/en.json";
+import {
+  artboardLivingStatuses,
+  LivingController,
+  type LivingHost,
+  type LivingNotice,
+  livingBar,
+  livingStaleMeta,
+  modelLabel,
+  type Translate,
+} from "../client/living";
+import { livingModelChoices } from "../client/living-models";
+import { type CanvasApi, mountCanvas } from "../client/web/canvas";
+import type { DesignView, LivingArtboardImpact, LivingImpactReport } from "../shared/rpc";
+
+const THEME = {
+  surface0: "#ffffff",
+  surface1: "#f5f5f5",
+  surface2: "#eaeaea",
+  border: "#dddddd",
+  foreground: "#111111",
+  foregroundMuted: "#666666",
+  accent: "#d97757",
+  accentForeground: "#ffffff",
+  statusInfo: "#3b82f6",
+  statusSuccess: "#16a34a",
+  statusWarning: "#d97706",
+  statusDanger: "#dc2626",
+};
+
+const dict = en as Record<string, string>;
+const t: Translate = (key, values) => {
+  if (!(key in dict)) throw new Error(`Missing translation: ${key}`);
+  return dict[key]!.replace(/\{\{\s*(\w+)\s*\}\}/g, (_, name: string) => values?.[name] ?? "");
+};
+const wait = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const OLD = "a".repeat(40);
+const TARGET = "b".repeat(40);
+const CONFIG_HASH = "1".repeat(64);
+const DIGEST = "2".repeat(64);
+
+function board(id: string, over: Partial<LivingArtboardImpact> = {}): LivingArtboardImpact {
+  return {
+    artboardId: id,
+    title: id.toUpperCase(),
+    file: `${id}.html`,
+    kind: "html",
+    kindSource: "auto",
+    kindReason: "",
+    status: "stale",
+    reflectedCommit: OLD,
+    targetCommit: TARGET,
+    watchPaths: [`src/${id}`],
+    sharedWatchPaths: [],
+    uiChangedPaths: [`src/${id}/View.swift`],
+    sharedChangedPaths: [],
+    filteredPaths: [],
+    dirtyPaths: [],
+    openComments: 0,
+    reason: null,
+    ...over,
+  };
+}
+
+function report(over: Partial<LivingImpactReport> = {}): LivingImpactReport {
+  const artboards = over.artboards ?? [
+    board("home"),
+    board("shop", { kind: "screenshot" }),
+    board("about", { status: "fresh", uiChangedPaths: [] }),
+  ];
+  return {
+    slug: "alpha",
+    designId: "d-1",
+    livingConfigHash: CONFIG_HASH,
+    liveDigest: DIGEST,
+    hasLiving: true,
+    livingEnabled: true,
+    status: "stale",
+    sourceBranch: "main",
+    targetSource: "origin",
+    reflectedCommit: OLD,
+    targetCommit: TARGET,
+    originFetched: false,
+    checkedAt: 1,
+    staleArtboardCount: artboards.filter((b) => b.status === "stale").length,
+    totalArtboardCount: artboards.length,
+    openCommentCount: 0,
+    hasSyncConflict: false,
+    authState: { authorized: true, source: "local_tool", reason: null },
+    sharedWatchPaths: [],
+    ignorePaths: [],
+    artboards,
+    pendingRefresh: null,
+    recapture: null,
+    error: null,
+    ...over,
+  };
+}
+
+type Run = NonNullable<LivingImpactReport["pendingRefresh"]>;
+
+function run(over: Partial<Run> = {}): Run {
+  return {
+    status: "running",
+    runId: "ref-1",
+    targetCommit: TARGET,
+    selectedArtboardIds: ["home"],
+    candidateReady: false,
+    applyWhenReady: true,
+    resolvedModel: null,
+    lastError: null,
+    deadlineAt: null,
+    ...over,
+  };
+}
+
+const FINISHED = run({ status: "candidate_ready", candidateReady: true });
+
+/** A host whose report changes the way the real one does after each call. */
+function fakeLiving(initial: LivingImpactReport) {
+  const calls: Array<{ name: string; args: unknown[] }> = [];
+  const living = {
+    current: initial,
+    calls,
+    named: (name: string) => calls.filter((call) => call.name === name).map((call) => call.args),
+  };
+  const log = (name: string, args: unknown[]) => void calls.push({ name, args });
+  const setStatus = (ids: readonly string[], status: "fresh" | "stale") => {
+    living.current = report({
+      ...living.current,
+      artboards: living.current.artboards.map((b) => (ids.includes(b.artboardId) ? { ...b, status } : b)),
+    });
+  };
+  const idsOf = (kind: "html" | "screenshot") =>
+    living.current.artboards.filter((b) => b.kind === kind && b.status === "stale").map((b) => b.artboardId);
+  const api = {
+    checkLivingDesigns: async () => ({ defaultBranch: "main", items: [] }),
+    getLivingImpact: async (...args) => {
+      log("look", args);
+      return { ...living.current, slug: args[0] };
+    },
+    syncLivingDesign: async (...args) => {
+      log("sync", args);
+      const [html, screenshots] = [idsOf("html"), idsOf("screenshot")];
+      if (html.length > 0) living.current = { ...living.current, pendingRefresh: run({ selectedArtboardIds: html }) };
+      return {
+        report: { ...living.current, originFetched: true },
+        refreshingArtboardIds: html,
+        recaptureArtboardIds: screenshots,
+        paused: null,
+        error: null,
+      };
+    },
+    recordLivingRecapture: async (slug, recapture) => {
+      log("recapture", [slug, recapture]);
+      living.current = { ...living.current, recapture: { ...recapture, sentAt: 1, active: true } };
+      return {};
+    },
+    applyLivingCandidate: async (...args) => {
+      log("apply", args);
+      const ids = living.current.pendingRefresh?.selectedArtboardIds ?? [];
+      living.current = { ...living.current, pendingRefresh: null };
+      setStatus(ids, "fresh");
+      return { status: "applied", undoRunId: args[1] };
+    },
+    undoLivingRefresh: async (...args) => {
+      log("undo", args);
+      setStatus(["home"], "stale");
+      return {};
+    },
+    markLivingAligned: async (...args) => {
+      log("align", args);
+      setStatus(living.current.artboards.map((b) => b.artboardId), "fresh");
+      return { undoSnapshot: { designReflectedCommit: OLD, artboards: {}, postAlignDigest: DIGEST } };
+    },
+    restoreLivingBaselines: async (...args) => {
+      log("restore", args);
+      setStatus(["home", "shop"], "stale");
+      return {};
+    },
+  } satisfies Partial<CanvasApi>;
+  return { living, api };
+}
+
+let cleanup: (() => void) | null = null;
+afterEach(() => {
+  cleanup?.();
+  cleanup = null;
+});
+
+function mountDesktop(
+  initial: LivingImpactReport,
+  opts: { readOnly?: boolean; withAgent?: boolean; api?: Partial<CanvasApi>; syncItem?: Record<string, unknown> } = {},
+) {
+  const win = new Window({ url: "http://localhost/" });
+  const host = win.document.createElement("div") as unknown as HTMLElement;
+  Object.defineProperty(host, "clientWidth", { value: 1200 });
+  win.document.body.append(host as never);
+  const { living, api: livingApi } = fakeLiving(initial);
+  const sent: Array<{ agentId: string; text: string; messageId: string }> = [];
+  const created: string[] = [];
+  const opened: string[] = [];
+  const view = (slug: string): DesignView => ({
+    slug,
+    storagePath: "/store",
+    readOnly: Boolean(opts.readOnly),
+    manifest: {
+      version: 1,
+      title: slug,
+      kind: "prototype",
+      artboards: initial.artboards.map((b) => ({ id: b.artboardId, title: b.title, file: b.file, width: 390, height: 844 })),
+    },
+    error: null,
+    artboards: initial.artboards.map((b) => ({
+      id: b.artboardId,
+      title: b.title,
+      file: b.file,
+      width: 390,
+      height: 844,
+      html: "<body></body>",
+      error: null,
+      version: "v1",
+      source: "s1",
+    })),
+    comments: [],
+    tweakValues: {},
+    version: "dv1",
+  });
+  const api = {
+    listDesigns: async () => ({
+      initialized: true,
+      storagePath: "/store",
+      readOnly: Boolean(opts.readOnly),
+      designs: ["alpha", "beta"].map((slug) => ({ slug, title: slug, kind: "prototype", artboards: 3, openComments: 0, error: null })),
+      version: "l1",
+    }),
+    getDesign: async (slug: string) => view(slug),
+    getDesignVersion: async () => "dv1",
+    getSyncStatus: async () => ({
+      repositoryId: "o/r",
+      defaultBranch: "main",
+      policy: "allowed_private",
+      policyReason: null,
+      activePrNumber: null,
+      activePrUrl: null,
+      designs: [{ slug: "alpha", status: "synced", ...opts.syncItem }],
+    }),
+    sendToAgent: async (agentId: string, text: string, messageId: string) => void sent.push({ agentId, text, messageId }),
+    createSession: async (slug: string) => {
+      created.push(slug);
+      return { agentId: "agt_new", title: "New chat" };
+    },
+    ...livingApi,
+    ...opts.api,
+  } as unknown as CanvasApi;
+  const handle = mountCanvas({
+    host,
+    t,
+    api,
+    theme: THEME,
+    initialSlug: "alpha",
+    readOnly: opts.readOnly,
+    initialAgents: [{ id: "agt_left", title: "Left chat", provider: "x", model: null, status: "idle", updatedAt: null }],
+    initialActiveLeftAgentId: opts.withAgent === false ? null : "agt_left",
+    onSlugChange: () => {},
+    onOpenAgent: (agentId) => void opened.push(agentId),
+    pollMs: 60_000,
+    livingPollMs: 20,
+  });
+  cleanup = () => {
+    handle.destroy();
+    win.happyDOM.close();
+  };
+  const find = <T extends HTMLElement = HTMLButtonElement>(id: string) =>
+    host.querySelector<T>(`[data-testid="design-canvas-${id}"]`);
+  const click = async (id: string) => {
+    const node = find(id);
+    if (!node) throw new Error(`No control "${id}"`);
+    if (node.disabled) throw new Error(`Control "${id}" is disabled`);
+    node.click();
+    await wait();
+  };
+  const bar = () => find<HTMLElement>("sync-bar")!;
+  const buttons = () => [...bar().querySelectorAll("button")].map((node) => node.textContent);
+  const toast = () => host.querySelector<HTMLElement>(".dc-toast");
+  const pressToast = async () => {
+    toast()!.querySelector("button")!.click();
+    await wait();
+  };
+  return { host, handle, living, sent, created, opened, find, click, bar, buttons, toast, pressToast };
+}
+
+const HTML_ONLY = [board("home"), board("about", { status: "fresh" })];
+const SCREENSHOT_ONLY = [board("shop", { kind: "screenshot" }), board("about", { status: "fresh" })];
+
+describe("desktop Living Design", () => {
+  test("a design behind the code shows one line and one button, and no model has run", async () => {
+    const { living, find, bar, buttons } = mountDesktop(report());
+    await wait();
+    expect(living.calls.every((call) => call.name === "look")).toBe(true);
+    // What is known locally shows at once; origin is asked right after, once.
+    expect(living.named("look")).toEqual([["alpha", undefined], ["alpha", { fetchOrigin: true }]]);
+    expect(bar().textContent).toContain("2 artboards need sync");
+    expect(buttons()).toEqual(["Ignore this", "Sync"]);
+    expect(find("stale-badge-home")).toBeTruthy();
+    expect(find("stale-badge-shop")).toBeTruthy();
+    expect(find("stale-badge-about")).toBeNull();
+  });
+
+  test("a design in step with the code shows nothing at all", async () => {
+    const { bar } = mountDesktop(report({ status: "fresh", artboards: [board("home", { status: "fresh" })] }));
+    await wait();
+    expect(bar().hidden).toBe(true);
+  });
+
+  test("one click updates HTML artboards by itself, installs the result, and offers undo", async () => {
+    const { living, click, bar, buttons, toast, pressToast, sent } = mountDesktop(report({ artboards: HTML_ONLY }));
+    await wait();
+    await click("living-sync");
+    expect(living.named("sync")).toEqual([["alpha"]]);
+    expect(bar().textContent).toContain("Syncing HOME");
+    expect(buttons()).toEqual([]);
+
+    living.current = { ...living.current, pendingRefresh: FINISHED };
+    await wait(60);
+    expect(living.named("apply")).toEqual([["alpha", "ref-1"]]);
+    expect(bar().hidden).toBe(true);
+    expect(toast()!.textContent).toContain("Updated HOME");
+    expect(sent).toEqual([]);
+
+    await pressToast();
+    expect(living.named("undo")).toEqual([["alpha", "ref-1"]]);
+    expect(bar().textContent).toContain("1 artboard needs sync");
+  });
+
+  test("a screenshot artboard goes straight to the open chat, with a way to follow it", async () => {
+    const { living, click, sent, created, bar, toast, opened } = mountDesktop(report({ artboards: SCREENSHOT_ONLY }));
+    await wait();
+    await click("living-sync");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ agentId: "agt_left" });
+    expect(sent[0]!.text).toContain("shop.html");
+    expect(sent[0]!.text).toContain("Do not redraw a screen as HTML");
+    expect(sent[0]!.text).toContain(TARGET);
+    expect(created).toEqual([]);
+    expect(living.named("recapture")).toEqual([
+      ["alpha", { agentId: "agt_left", targetCommit: TARGET, artboardIds: ["shop"] }],
+    ]);
+    expect(toast()).toBeNull();
+    expect(bar().textContent).toContain("Recapturing SHOP in chat");
+    await click("living-chat");
+    expect(opened).toEqual(["agt_left"]);
+  });
+
+  test("with no chat open, one is started for the screenshots", async () => {
+    const { click, sent, created } = mountDesktop(report({ artboards: SCREENSHOT_ONLY }), { withAgent: false });
+    await wait();
+    await click("living-sync");
+    expect(created).toEqual(["alpha"]);
+    expect(sent[0]!.agentId).toBe("agt_new");
+  });
+
+  test("a design with both kinds shows one unified progress count, hides redundant agent status, and points to chat if recapture stops", async () => {
+    const { host, handle, living, click, find, sent, bar, buttons, toast, opened } = mountDesktop(report());
+    await wait();
+    handle.setAgents([{ id: "agt_left", title: "Left chat", provider: "x", model: null, status: "running", updatedAt: null }], "agt_left");
+    expect(host.querySelector(".dc-status")?.textContent).toContain("Agent is working");
+
+    await click("living-sync");
+    expect(sent).toHaveLength(1);
+    expect(living.current.pendingRefresh?.selectedArtboardIds).toEqual(["home"]);
+    // One unified progress bar for both artboards, with View progress and no duplicate toast or bottom-left working pill.
+    expect(bar().textContent).toContain("Syncing 2 artboards");
+    expect(buttons()).toEqual(["View progress"]);
+    expect(toast()).toBeNull();
+    expect(host.querySelector(".dc-status")?.textContent).toBe("");
+    expect(find("stale-badge-home")?.dataset.status).toBe("syncing");
+    expect(find("stale-badge-shop")?.dataset.status).toBe("recapturing");
+
+    living.current = { ...living.current, pendingRefresh: FINISHED };
+    await wait(60);
+    expect(bar().textContent).toContain("Recapturing SHOP in chat");
+    expect(find("stale-badge-home")).toBeNull();
+    expect(find("stale-badge-shop")?.dataset.status).toBe("recapturing");
+    expect(toast()!.textContent).toContain("Updated HOME");
+
+    // When the chat stops without marking the screenshot fresh, the bar names it clearly and points to the chat.
+    living.current = { ...living.current, recapture: { ...living.current.recapture!, active: false } };
+    handle.setAgents([{ id: "agt_left", title: "Left chat", provider: "x", model: null, status: "idle", updatedAt: null }], "agt_left");
+    await wait(110);
+    expect(bar().textContent).toContain("SHOP needs recapture in chat");
+    expect(buttons()).toEqual(["Ignore this", "Go to chat"]);
+    expect(find("stale-badge-shop")?.dataset.status).toBe("needs_chat");
+    await click("living-chat");
+    expect(opened).toEqual(["agt_left"]);
+  });
+
+  test("ignoring takes the current code as the new baseline and can be undone", async () => {
+    const { living, click, bar, pressToast } = mountDesktop(report());
+    await wait();
+    await click("living-ignore");
+    expect(living.named("align")).toEqual([["alpha", { targetCommit: TARGET }]]);
+    expect(bar().hidden).toBe(true);
+    await pressToast();
+    expect(living.named("restore")).toHaveLength(1);
+    expect(bar().hidden).toBe(false);
+  });
+
+  test("artboards waiting on comments lead to the comments instead of a sync", async () => {
+    const { host, click, bar, buttons } = mountDesktop(report({ artboards: [board("home", { openComments: 1 })] }));
+    await wait();
+    expect(bar().textContent).toContain("waiting on open comments");
+    expect(buttons()).toEqual(["Ignore this", "View comments"]);
+    await click("living-comments");
+    expect(host.querySelector(".dc-tab.dc-on")!.textContent).toContain("Comments");
+  });
+
+  test("a failure is said in place, and the button is there to try again", async () => {
+    const failing = mountDesktop(report({ artboards: HTML_ONLY }), {
+      api: {
+        syncLivingDesign: async () => {
+          throw new Error("No lightweight model");
+        },
+      },
+    });
+    await wait();
+    await failing.click("living-sync");
+    expect(failing.toast()!.textContent).toContain("No lightweight model");
+    expect(failing.buttons()).toEqual(["Ignore this", "Sync"]);
+  });
+
+  test("GitHub sync stays off the bar until there is a real conflict", async () => {
+    const calm = mountDesktop(report({ artboards: [board("home", { status: "fresh" })] }));
+    await wait();
+    expect(calm.host.textContent).not.toContain("GitHub");
+    calm.handle.destroy();
+    const conflicted = mountDesktop(report(), {
+      syncItem: { status: "conflict", unresolvedConflict: true, conflictReason: "Changed on both sides" },
+      api: { resolveSyncConflict: async (slug) => ({ slug, action: "noop", commit: null }) },
+    });
+    await wait();
+    expect(conflicted.bar().textContent).toContain("Changed on both sides");
+    expect(conflicted.find("living-sync")).toBeNull();
+  });
+
+  test("a slow response for the previous design never reaches the one now on screen", async () => {
+    let release: (value: LivingImpactReport) => void = () => {};
+    const { handle, find, bar } = mountDesktop(report(), {
+      api: {
+        getLivingImpact: (slug) =>
+          slug === "alpha"
+            ? new Promise((resolve) => (release = resolve))
+            : Promise.resolve(report({ slug, artboards: [], hasLiving: false })),
+      },
+    });
+    await wait();
+    handle.select("beta");
+    await wait();
+    release(report());
+    await wait();
+    expect(bar().hidden).toBe(true);
+    expect(find("stale-badge-home")).toBeNull();
+  });
+
+  test("a read-only canvas shows no Living status and calls nothing", async () => {
+    const { living, find, bar } = mountDesktop(report(), { readOnly: true });
+    await wait();
+    expect(living.calls).toEqual([]);
+    expect(bar().hidden).toBe(true);
+    expect(find("stale-badge-home")).toBeNull();
+  });
+});
+
+function controllerFor(initial: LivingImpactReport, over: Partial<LivingHost> = {}) {
+  const { living, api } = fakeLiving(initial);
+  const notices: LivingNotice[] = [];
+  const messages: string[] = [];
+  const controller = new LivingController({
+    api: () => api,
+    flushEdits: async () => {},
+    isEditing: () => false,
+    sendToChat: async (_slug, build) => {
+      messages.push(build("agt").messageId);
+      return { agentId: "agt", title: "Chat" };
+    },
+    designContext: () => ({ manifest: null, storagePath: "/store" }),
+    onDesignChanged: () => {},
+    onLivingChanged: () => {},
+    notify: (notice) => void notices.push(notice),
+    pollMs: 20,
+    ...over,
+  });
+  controller.setSlug("alpha");
+  cleanup = () => controller.destroy();
+  return { controller, living, api, notices, messages };
+}
+
+describe("Living Design controller", () => {
+  test("an update that finished while the canvas was closed installs on the next open", async () => {
+    const { living, notices } = controllerFor(report({ artboards: HTML_ONLY, pendingRefresh: FINISHED }));
+    await wait();
+    expect(living.named("apply")).toHaveLength(1);
+    expect(notices).toMatchObject([{ kind: "applied", count: 1 }]);
+  });
+
+  test("it waits while the user is working on one of those artboards", async () => {
+    let editing = true;
+    const { living } = controllerFor(report({ artboards: HTML_ONLY, pendingRefresh: FINISHED }), { isEditing: () => editing });
+    await wait(50);
+    expect(living.named("apply")).toHaveLength(0);
+    editing = false;
+    await wait(50);
+    expect(living.named("apply")).toHaveLength(1);
+  });
+
+  test("another canvas that was faster is not reported as a problem, and a refusal is not retried forever", async () => {
+    const setup = controllerFor(report({ artboards: HTML_ONLY }));
+    await wait();
+    let attempts = 0;
+    setup.api.applyLivingCandidate = async () => {
+      attempts++;
+      return { status: "failed", undoRunId: "" };
+    };
+    setup.living.current = { ...setup.living.current, pendingRefresh: FINISHED };
+    setup.controller.recheck();
+    await wait(200);
+    expect(attempts).toBe(3);
+    expect(setup.notices).toEqual([]);
+    expect(livingBar(setup.controller.getState())?.kind).toBe("failed");
+  });
+
+  test("nothing but the outcome is shown while an update lands, though the changed design makes the canvas look again", async () => {
+    let recheck = () => {};
+    const setup = controllerFor(report({ artboards: HTML_ONLY }), { onDesignChanged: () => recheck() });
+    recheck = () => setup.controller.recheck();
+    await wait();
+    const look = setup.api.getLivingImpact;
+    setup.api.getLivingImpact = async (...args) => {
+      const seen = await look(...args);
+      await wait(15);
+      return seen;
+    };
+    const bars: string[] = [];
+    setup.controller.subscribe(() => {
+      const kind = livingBar(setup.controller.getState())?.kind ?? "none";
+      if (bars.at(-1) !== kind) bars.push(kind);
+    });
+    setup.living.current = { ...setup.living.current, pendingRefresh: FINISHED };
+    setup.controller.recheck();
+    await wait(200);
+    expect(setup.living.named("apply")).toHaveLength(1);
+    expect(bars).toEqual(["running", "none"]);
+    expect(setup.notices).toHaveLength(1);
+  });
+
+  test("an installed update offers undo even when the canvas could not reload", async () => {
+    const { notices } = controllerFor(report({ artboards: HTML_ONLY, pendingRefresh: FINISHED }), {
+      onDesignChanged: async () => Promise.reject(new Error("reload failed")),
+    });
+    await wait(50);
+    expect(notices).toMatchObject([{ kind: "applied", undo: expect.any(Function) }]);
+  });
+
+  test("moving on to another design does not lose the screenshots that were asked for", async () => {
+    const { controller, api, living, messages } = controllerFor(report({ artboards: SCREENSHOT_ONLY }));
+    await wait();
+    const sync = api.syncLivingDesign;
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    api.syncLivingDesign = async (...args) => {
+      const result = await sync(...args);
+      await gate;
+      return result;
+    };
+    const syncing = controller.sync();
+    await wait(5);
+    controller.setSlug("beta");
+    release();
+    await syncing;
+    expect(messages).toHaveLength(1);
+    expect(living.named("recapture")).toHaveLength(1);
+  });
+
+  test("a parked update from an older version is not installed on its own", async () => {
+    const { living, controller } = controllerFor(
+      report({ artboards: HTML_ONLY, pendingRefresh: { ...FINISHED, applyWhenReady: false } }),
+    );
+    await wait();
+    expect(living.named("apply")).toHaveLength(0);
+    expect(livingBar(controller.getState())?.kind).toBe("stale");
+  });
+
+  test("an update that did not finish, or that met newer edits, says so and can be started again", async () => {
+    const failed = controllerFor(report({ artboards: HTML_ONLY, pendingRefresh: run({ status: "failed" }) }));
+    await wait();
+    expect(livingBar(failed.controller.getState())?.kind).toBe("failed");
+    cleanup?.();
+    const edited = controllerFor(
+      report({ artboards: HTML_ONLY, pendingRefresh: { ...FINISHED, status: "blocked_by_local_changes" } }),
+    );
+    await wait();
+    expect(livingBar(edited.controller.getState())?.kind).toBe("edited");
+    expect(edited.living.named("apply")).toHaveLength(0);
+  });
+
+  test("a chat that stopped early surfaces as needing follow-up, stays stale if newer code lands, and can be asked again", async () => {
+    const { controller, living, messages } = controllerFor(report({ artboards: SCREENSHOT_ONLY }));
+    await wait();
+    await controller.sync();
+    expect(livingBar(controller.getState())).toMatchObject({ kind: "recapturing", count: 1, agentId: "agt" });
+    living.current = { ...living.current, recapture: { ...living.current.recapture!, active: false } };
+    controller.recheck();
+    await wait();
+    expect(livingBar(controller.getState())).toMatchObject({ kind: "recapture_stopped", count: 1, agentId: "agt" });
+    expect(artboardLivingStatuses(controller.getState()).get("shop")).toBe("needs_chat");
+
+    // Once upstream moves to a newer commit, the old stopped recapture no longer claims the bar.
+    living.current = { ...living.current, targetCommit: "c".repeat(40) };
+    controller.recheck();
+    await wait();
+    expect(livingBar(controller.getState())?.kind).toBe("stale");
+
+    await controller.sync();
+    expect(new Set(messages).size).toBe(2);
+  });
+
+  test("when the click finds nothing newer it says so, and says when it could not look", async () => {
+    const setup = controllerFor(report({ artboards: HTML_ONLY }));
+    await wait();
+    const fresh = report({ artboards: [board("home", { status: "fresh" })] });
+    for (const originFetched of [true, false]) {
+      setup.api.syncLivingDesign = async () => ({
+        report: { ...fresh, originFetched },
+        refreshingArtboardIds: [],
+        recaptureArtboardIds: [],
+        paused: null,
+        error: null,
+      });
+      await setup.controller.sync();
+    }
+    expect(setup.notices.map((notice) => notice.kind)).toEqual(["up_to_date", "offline"]);
+  });
+
+  test("polling pauses while the canvas is hidden", async () => {
+    let visible = false;
+    const { living } = controllerFor(report({ artboards: HTML_ONLY, pendingRefresh: run() }), { isVisible: () => visible });
+    await wait();
+    const looks = living.named("look").length;
+    await wait(80);
+    expect(living.named("look")).toHaveLength(looks);
+    visible = true;
+    await wait(60);
+    expect(living.named("look").length).toBeGreaterThan(looks);
+  });
+});
+
+// ---- Mobile: the bar is a plain function of its props, so its element tree can be read directly. ----
+
+const hostElement = (name: string) => name as unknown as never;
+void mock.module("react-native", () => ({
+  ActivityIndicator: hostElement("ActivityIndicator"),
+  Pressable: hostElement("Pressable"),
+  Text: hostElement("Text"),
+  View: hostElement("View"),
+}));
+void mock.module("@getpaseo/plugin/client/ui", () => ({
+  Icon: hostElement("Icon"),
+}));
+
+type Host = ReactElement<Record<string, unknown> & { children?: ReactNode }>;
+
+function flatten(node: ReactNode, out: Array<Host | string> = []): Array<Host | string> {
+  if (node === null || node === undefined || typeof node === "boolean") return out;
+  if (typeof node === "string" || typeof node === "number") return [...out, String(node)];
+  if (Array.isArray(node)) return node.reduce<Array<Host | string>>((all, child) => flatten(child as ReactNode, all), out);
+  const element = node as Host;
+  if (typeof element.type === "function") return flatten((element.type as (props: unknown) => ReactNode)(element.props), out);
+  return flatten(element.props.children, [...out, element]);
+}
+
+describe("mobile Living Design", () => {
+  test("the same one line, one button and one quiet way out, and undo floats without replacing remaining bar actions", async () => {
+    const { LivingBarView, LivingNoticeBanner } = await import("../client/mobile-living");
+    const { controller, living } = controllerFor(report());
+    await wait();
+    const opened: string[] = [];
+    const barTree = () =>
+      flatten(
+        LivingBarView({
+          bar: livingBar(controller.getState()),
+          busy: false,
+          t,
+          colors: THEME as never,
+          onSync: () => void controller.sync(),
+          onIgnore: () => void controller.ignore(),
+          onViewComments() {},
+          onOpenAgent: (id) => void opened.push(id),
+        }),
+      );
+    const buttons = (nodes = barTree()) =>
+      nodes.filter((entry): entry is Host => typeof entry !== "string" && entry.props.accessibilityRole === "button");
+    expect(barTree().filter((entry) => typeof entry === "string")).toEqual(["2 artboards need sync", "Ignore this", "Sync"]);
+    expect(buttons()).toHaveLength(2);
+    (buttons()[1]!.props.onPress as () => void)();
+    await wait();
+    expect(living.named("sync")).toHaveLength(1);
+    expect(barTree().filter((entry) => typeof entry === "string")).toEqual(["Syncing 2 artboards…", "View progress"]);
+
+    // HTML completes while screenshot chat stops: bar stays visible for the remaining artboard alongside a dismissible Undo pill.
+    living.current = { ...living.current, pendingRefresh: FINISHED };
+    await wait(60);
+    living.current = { ...living.current, recapture: { ...living.current.recapture!, active: false } };
+    controller.recheck();
+    await wait();
+    expect(barTree().filter((entry) => typeof entry === "string")).toEqual([
+      "SHOP needs recapture in chat",
+      "Ignore this",
+      "Go to chat",
+    ]);
+    (buttons()[1]!.props.onPress as () => void)();
+    expect(opened).toEqual(["agt"]);
+
+    let undone = false;
+    let dismissed = false;
+    const noticeNodes = flatten(
+      LivingNoticeBanner({
+        notice: { text: "Artboards updated: 1", label: "Undo", run: () => (undone = true) },
+        onDismiss: () => (dismissed = true),
+        t,
+        colors: THEME as never,
+      }),
+    );
+    const noticeBtns = buttons(noticeNodes);
+    expect(noticeBtns).toHaveLength(2);
+    (noticeBtns[0]!.props.onPress as () => void)();
+    (noticeBtns[1]!.props.onPress as () => void)();
+    expect(undone).toBe(true);
+    expect(dismissed).toBe(true);
+  });
+});
+
+describe("Settings and Design home", () => {
+  test("the Living model select never offers the Design route, default route, or Opus, and keeps a vanished choice visible", () => {
+    const options = [
+      { value: "smart-router/default", label: "Default" },
+      { value: "smart-router/mechanical", label: "Mechanical" },
+      { value: "smart-router/design", label: "Design" },
+      { value: "claude/claude-opus-5-6", label: "Opus 5.6" },
+      { value: "smart-router/custom", label: "Custom", description: "claude/opus" },
+      { value: "codex/gpt-mini", label: "GPT mini" },
+    ];
+    expect(livingModelChoices(options, "auto", t).map((choice) => choice.value)).toEqual([
+      "auto",
+      "smart-router/mechanical",
+      "codex/gpt-mini",
+    ]);
+    const missing = livingModelChoices(options, "gemini/flash", t);
+    expect(missing.at(-1)).toEqual({ value: "gemini/flash", label: "gemini/flash (unavailable)" });
+  });
+
+  test("a stale card counts its artboards, and falls back when an older host sends no counts", () => {
+    expect(livingStaleMeta({ livingStaleArtboardCount: 2, livingTotalArtboardCount: 7 }, t)).toBe(dict.homeLivingStaleCount!.replace("{{count}}", "2").replace("{{total}}", "7"));
+    expect(livingStaleMeta({}, t)).toBe("Code updated");
+    expect(modelLabel("smart-router/mechanical")).toBe("Mechanical");
+    expect(modelLabel("claude/claude-haiku-5-5")).toBe("Haiku 5.5");
+    expect(modelLabel("antigravity/gemini-helium")).toBe("Gemini Helium");
+  });
+});

@@ -7,16 +7,12 @@ import {
   commentsFileSchema,
   hasLivingTracking,
   isOpen,
-  type LivingArtboardKind,
   type LivingDesign,
-  type LivingImpactSummary,
   type LivingRuntimeState,
   type LivingRuntimeStatus,
   type LivingScopes,
-  type LivingSummaryRun,
   type Manifest,
   MANIFEST_FILE,
-  projectLegacyWatchPaths,
 } from "../shared/design";
 import type { LivingBaselineSnapshot, LivingCheckItem } from "../shared/rpc";
 import { type DesignCanvasConfig, isDisallowedLivingModelTarget } from "../shared/settings";
@@ -32,7 +28,6 @@ import { hasUnresolvedConflict } from "./github-sync";
 import {
   analyzeLivingImpact,
   classifyArtboardKind,
-  computeSummaryInputHash,
   resolveLivingModelConfig,
   resolveLivingTarget,
 } from "./living-impact";
@@ -41,24 +36,22 @@ import * as store from "./store";
 import {
   captureDesignSnapshot,
   type DesignSnapshot,
+  firstChangedFile,
   installBundleAtomically,
   MAX_BUNDLE_BYTES,
   MAX_BUNDLE_FILES,
   parseRemoteDesignBundle,
+  readMovedOutDesign,
 } from "./sync-bundle";
 import type { PaseoApi } from "./workspace";
 
 export const CANDIDATE_READY_MARKER = ".candidate-ready.json";
 const CANDIDATE_READY_MARKER_MAX_BYTES = 16 * 1024;
 const COMMIT_SHA_RE = /^[a-f0-9]{7,40}$/;
-const MAX_ATTEMPTS_PER_TARGET = 2;
-const MAX_ACTIVE_PER_REPO = 1;
 const STALE_RUNNING_MS = 15 * 60_000;
 const REFRESH_DEADLINE_MS = 10 * 60_000;
-const SUMMARY_DEADLINE_MS = 3 * 60_000;
 const MAX_PERSISTED_PATHS = 64;
 const MAX_PERSISTED_ERROR = 500;
-const MAX_SUMMARY_DIFF_CHARS = 24_000;
 
 export const APPLYABLE_CANDIDATE_STATUSES: ReadonlySet<LivingRuntimeStatus> = new Set([
   "candidate_ready",
@@ -210,12 +203,13 @@ const SUCCESS_AGENT_STATUSES: ReadonlySet<string> = new Set([
   "completed",
   "stopped",
   "archived",
+  // Paseo archives the background agent as soon as it is done, so this says nothing about how it went.
+  "closed",
 ]);
 const FAILED_AGENT_STATUSES: ReadonlySet<string> = new Set([
   "failed",
   "error",
   "cancelled",
-  "closed",
 ]);
 
 /** Single source of truth for whether a persisted Living candidate is complete, bound to its targetCommit & designId, and applyable. */
@@ -575,7 +569,12 @@ export async function evaluateAutoInstallSafety(
   storageRoot: string,
   slug: string,
   expectedStartDigest?: string | null,
-  options?: { requireStartDigest?: boolean; allowOverrideLocalChanges?: boolean },
+  options?: {
+    requireStartDigest?: boolean;
+    allowOverrideLocalChanges?: boolean;
+    /** The refresh in question; feedback on and edits to artboards it does not replace never block it. */
+    run?: Pick<LivingRuntimeState, "selectedArtboardIds" | "startFiles" | "startTracking">;
+  },
 ): Promise<AutoInstallSafetyResult> {
   const manifestRead = await store.readManifest(storageRoot, slug);
   if (!manifestRead.manifest) {
@@ -586,6 +585,19 @@ export async function evaluateAutoInstallSafety(
       safe: false,
       status: "superseded",
       reason: "Living Design tracking is no longer enabled on this design.",
+    };
+  }
+
+  const tracking = options?.run?.startTracking;
+  if (
+    tracking &&
+    ((manifestRead.manifest.living.sourceRef?.trim() || null) !== tracking.sourceRef ||
+      Object.entries(tracking.baselines).some(([id, commit]) => baselineOf(manifestRead.manifest!, id) !== commit))
+  ) {
+    return {
+      safe: false,
+      status: "superseded",
+      reason: "What these artboards follow, or the code they were last compared with, changed while the update ran.",
     };
   }
 
@@ -601,7 +613,8 @@ export async function evaluateAutoInstallSafety(
     };
   }
 
-  const openCount = comments.comments.filter(isOpen).length;
+  const selected = options?.run?.selectedArtboardIds?.length ? new Set(options.run.selectedArtboardIds) : null;
+  const openCount = comments.comments.filter((c) => isOpen(c) && (!selected || selected.has(c.anchor.artboardId))).length;
   if (openCount > 0) {
     return {
       safe: false,
@@ -647,7 +660,13 @@ export async function evaluateAutoInstallSafety(
     };
   }
 
-  if (expectedStartDigest && liveSnap.contentDigest !== expectedStartDigest && !options?.allowOverrideLocalChanges) {
+  const startFiles = selected ? options?.run?.startFiles : undefined;
+  const changedUnderneath = startFiles
+    ? manifestRead.manifest.artboards.some(
+        (board) => selected!.has(board.id) && hashOf(liveSnap.files.get(board.file)) !== startFiles[board.file],
+      )
+    : liveSnap.contentDigest !== expectedStartDigest;
+  if (expectedStartDigest && changedUnderneath && !options?.allowOverrideLocalChanges) {
     return {
       safe: false,
       status: "blocked_by_local_changes",
@@ -656,6 +675,26 @@ export async function evaluateAutoInstallSafety(
   }
 
   return { safe: true, liveDigest: liveSnap.contentDigest, manifest: manifestRead.manifest, liveSnap };
+}
+
+export function hashOf(bytes: Buffer | undefined): string | undefined {
+  return bytes && createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * Whether a refresh made against `commit` still leads to `target`. New upstream commits on top keep it
+ * valid, since it only claims its own commit; a rewritten branch does not.
+ */
+export async function leadsToTarget(
+  runner: CommandRunner,
+  workspaceRoot: string,
+  commit: string | null | undefined,
+  target: string | null,
+): Promise<boolean> {
+  if (!commit || !target) return false;
+  if (commit === target) return true;
+  const res = await runner.run("git", ["-C", workspaceRoot, "merge-base", "--is-ancestor", commit, target]);
+  return res.exitCode === 0;
 }
 
 async function resolveCandidatesBase(paseoHome = resolvePaseoHome()): Promise<string> {
@@ -721,7 +760,7 @@ export async function resolveCandidateDir(
 }
 
 /** Safely deletes a candidate directory ONLY after proving it resides strictly inside `<PASEO_HOME>/design-canvas-candidates/`. */
-async function safeRemoveCandidateDir(candidateDir: string, paseoHome = resolvePaseoHome()): Promise<void> {
+export async function safeRemoveCandidateDir(candidateDir: string, paseoHome = resolvePaseoHome()): Promise<void> {
   try {
     const base = await resolveCandidatesBase(paseoHome);
     const info = await lstat(candidateDir).catch(() => null);
@@ -734,12 +773,11 @@ async function safeRemoveCandidateDir(candidateDir: string, paseoHome = resolveP
   }
 }
 
-async function persistLivingState(
+export async function persistLivingState(
   storageRoot: string,
   slug: string,
   state: LivingRuntimeState,
   meta?: store.CanvasMetaUpdate,
-  options?: { replaceSummary?: boolean },
 ): Promise<void> {
   await store.updateCanvasMetadata(
     storageRoot,
@@ -749,12 +787,8 @@ async function persistLivingState(
         ...state,
         changedPaths: state.changedPaths ? clampPaths(state.changedPaths) : [],
         lastError: clampError(state.lastError),
-        ...(!options?.replaceSummary
-          ? {
-              summary: state.summary !== undefined ? state.summary : (prev?.summary ?? null),
-              summaryRun: state.summaryRun !== undefined ? state.summaryRun : (prev?.summaryRun ?? null),
-            }
-          : {}),
+        recapture: state.recapture !== undefined ? state.recapture : (prev?.recapture ?? null),
+        undo: state.undo !== undefined ? state.undo : (prev?.undo ?? null),
       };
       return {
         ...current,
@@ -782,7 +816,7 @@ async function tryPersistLivingState(
   }
 }
 
-async function readCanvasFileDistinguishingMissing(
+export async function readCanvasFileDistinguishingMissing(
   storageRoot: string,
 ): Promise<{ canvas: CanvasFile | null; unreadable: boolean }> {
   try {
@@ -830,7 +864,12 @@ export async function installLivingCandidate(input: {
   paseo?: PaseoApi;
   paseoHome?: string;
   now?: () => number;
-}): Promise<{ status: LivingRuntimeStatus; appliedCommit: string | null; reason: string | null }> {
+}): Promise<{
+  status: LivingRuntimeStatus;
+  appliedCommit: string | null;
+  undoRunId?: string | null;
+  reason: string | null;
+}> {
   const now = input.now ?? Date.now;
   const paseoHome = input.paseoHome ?? resolvePaseoHome();
   const meta: store.CanvasMetaUpdate = {
@@ -956,6 +995,8 @@ export async function installLivingCandidate(input: {
       ? existingState.selectedArtboardIds
       : (marker.selectedArtboardIds ?? []);
     const isIncremental = selectedArtboardIds.length > 0;
+    const startFiles = existingState?.startFiles;
+    const run = { selectedArtboardIds, startFiles, startTracking: existingState?.startTracking };
     // Refuse legacy whole-design candidates lacking explicit selectedArtboardIds (C2) so upgraded hosts
     // never silently replace design metadata or unselected artboards.
     if (!isIncremental && input.requireIncremental !== false) {
@@ -1022,7 +1063,6 @@ export async function installLivingCandidate(input: {
           changedPaths: existingState?.changedPaths ?? [],
           lastCheckedAt: now(),
           lastError: msg,
-          attempts: 0,
           backgroundAgentId: null,
           updatedAt: now(),
         },
@@ -1097,7 +1137,6 @@ export async function installLivingCandidate(input: {
             changedPaths: existingState?.changedPaths ?? [],
             lastCheckedAt: existingState?.lastCheckedAt ?? now(),
             lastError: `Candidate read failed: ${msg}`,
-            attempts: existingState?.attempts ?? 1,
             backgroundAgentId: existingState?.backgroundAgentId ?? null,
             updatedAt: now(),
           },
@@ -1140,7 +1179,6 @@ export async function installLivingCandidate(input: {
             changedPaths: existingState?.changedPaths ?? [],
             lastCheckedAt: existingState?.lastCheckedAt ?? now(),
             lastError: `Candidate validation failed: ${msg}`,
-            attempts: existingState?.attempts ?? 1,
             backgroundAgentId: existingState?.backgroundAgentId ?? null,
             updatedAt: now(),
           },
@@ -1159,6 +1197,7 @@ export async function installLivingCandidate(input: {
     const safety = await evaluateAutoInstallSafety(input.storageRoot, input.slug, expectedStartDigest, {
       requireStartDigest: !effectiveForce,
       allowOverrideLocalChanges: effectiveForce,
+      run,
     });
     if (!safety.safe) {
       if (input.allowRunningState) {
@@ -1175,7 +1214,6 @@ export async function installLivingCandidate(input: {
             changedPaths: existingState?.changedPaths ?? [],
             lastCheckedAt: now(),
             lastError: safety.reason,
-            attempts: existingState?.attempts ?? 1,
             backgroundAgentId: existingState?.backgroundAgentId ?? null,
             updatedAt: now(),
           },
@@ -1214,7 +1252,6 @@ export async function installLivingCandidate(input: {
             changedPaths: [],
             lastCheckedAt: now(),
             lastError: msg,
-            attempts: 0,
             backgroundAgentId: null,
             updatedAt: now(),
           },
@@ -1240,6 +1277,7 @@ export async function installLivingCandidate(input: {
     const liveDir = path.join(input.storageRoot, input.slug);
     let filesToInstall: Map<string, Buffer>;
     let updatedManifest: Manifest;
+    let undo: { files: Map<string, Buffer>; record: LivingUndoRecord } | null = null;
 
     if (isIncremental) {
       // Live-snapshot base (Red-Team #5): start strictly from verified liveSnap.files, merge ONLY
@@ -1306,6 +1344,9 @@ export async function installLivingCandidate(input: {
       for (const [relPath, candBytes] of parsed.files.entries()) {
         if (ignoredMetaFiles.has(relPath) || selectedFiles.has(relPath)) continue;
         const liveBytes = safety.liveSnap.files.get(relPath);
+        // The live design moved on while the refresh ran; the candidate just holds the older copy.
+        const untouchedSinceStart = startFiles !== undefined && hashOf(candBytes) === startFiles[relPath];
+        if (untouchedSinceStart && (liveBytes || !combinedUpdatedHtml.includes(relPath))) continue;
         if (liveBytes) {
           if (!candBytes.equals(liveBytes)) {
             return {
@@ -1361,12 +1402,21 @@ export async function installLivingCandidate(input: {
         ...(liveDesignId ? { designId: liveDesignId } : {}),
         living: {
           ...prevLiving,
-          watchPaths: projectLegacyWatchPaths(nextScopes, prevLiving.watchPaths),
           reflectedCommit: allAligned ? marker.targetCommit : prevLiving.reflectedCommit,
         },
         livingScopes: nextScopes,
       };
       filesToInstall.set(MANIFEST_FILE, Buffer.from(`${JSON.stringify(updatedManifest, null, 2)}\n`, "utf8"));
+      const replaced = [...selectedFiles].filter((file) => safety.liveSnap.files.has(file));
+      undo = {
+        files: new Map(replaced.map((file) => [file, safety.liveSnap.files.get(file)!])),
+        record: {
+          replaced: Object.fromEntries(replaced.map((file) => [file, hashOf(filesToInstall.get(file))!])),
+          added: Object.fromEntries([...newAssets].map(([file, bytes]) => [file, hashOf(bytes)!])),
+          baselines: snapshotBaselines(safety.manifest, selectedArtboardIds),
+          targetCommit: marker.targetCommit,
+        },
+      };
     } else {
       filesToInstall = new Map<string, Buffer>(parsed.files);
       for (const preservedFile of [COMMENTS_FILE, TWEAKS_FILE, TWEAKS_CSS]) {
@@ -1452,6 +1502,22 @@ export async function installLivingCandidate(input: {
       }
     };
 
+    const undoRunId = undo && existingState?.runId ? existingState.runId : null;
+    let undoDir: string | null = null;
+    if (undo && undoRunId) {
+      try {
+        undoDir = await writeUndoBackup({ ...input, targetCommit, paseoHome, runId: undoRunId, ...undo });
+      } catch (error) {
+        // Nothing replaces an artboard without a way back.
+        return {
+          status: safeRefusalStatus("failed"),
+          appliedCommit: null,
+          reason: `Could not keep a copy of the current artboards for Undo: ${describe(error)}`,
+        };
+      }
+    }
+    const previousUndoDir = existingState?.undo?.dir ?? null;
+
     try {
       await installBundleAtomically(input.storageRoot, input.slug, filesToInstall, {
         mode: "replace-existing",
@@ -1463,6 +1529,7 @@ export async function installLivingCandidate(input: {
           const finalSafety = await evaluateAutoInstallSafety(input.storageRoot, input.slug, expectedStartDigest, {
             requireStartDigest: !effectiveForce,
             allowOverrideLocalChanges: effectiveForce,
+            run,
           });
           if (!finalSafety.safe) {
             throw new CandidateSwapAbortedError({
@@ -1487,30 +1554,13 @@ export async function installLivingCandidate(input: {
           // Atomic compare-and-swap verification on the moved-out live directory (C1):
           // catches any external writer that modified comments.json or unselected artboards
           // after `beforeSharedWrites` and rolls back the directory swap with zero data loss.
-          const backupFiles = new Map<string, Buffer>();
-          const walkBackup = async (cur: string): Promise<void> => {
-            const entries = await readdir(cur, { withFileTypes: true });
-            for (const entry of entries) {
-              if (entry.name === ".DS_Store" || entry.name.endsWith(".tmp")) continue;
-              const full = path.join(cur, entry.name);
-              const st = await lstat(full);
-              if (st.isSymbolicLink()) {
-                throw new CandidateSwapAbortedError({
-                  status: "blocked_by_unreadable_state",
-                  appliedCommit: null,
-                  reason: `Unexpected symlink "${entry.name}" appeared concurrently before installation swap.`,
-                });
-              }
-              if (st.isDirectory()) {
-                if (entry.name.startsWith(".")) continue;
-                await walkBackup(full);
-              } else if (st.isFile()) {
-                const rel = path.relative(backupDir, full).split(path.sep).join("/");
-                backupFiles.set(rel, await readFile(full));
-              }
-            }
-          };
-          await walkBackup(backupDir);
+          const backupFiles = await readMovedOutDesign(backupDir).catch((error: unknown) => {
+            throw new CandidateSwapAbortedError({
+              status: "blocked_by_unreadable_state",
+              appliedCommit: null,
+              reason: `The design changed while the update was being installed (${describe(error)}).`,
+            });
+          });
 
           // Strict comments.json verification on the actual moved-out live copy.
           const backupComments = backupFiles.get(COMMENTS_FILE);
@@ -1525,7 +1575,9 @@ export async function installLivingCandidate(input: {
                 reason: `comments.json became unreadable concurrently before swap (${describe(err)}).`,
               });
             }
-            const openNow = parsedComments.comments.filter(isOpen).length;
+            const openNow = parsedComments.comments.filter(
+              (c) => isOpen(c) && (!isIncremental || selectedArtboardIds.includes(c.anchor.artboardId)),
+            ).length;
             if (openNow > 0) {
               throw new CandidateSwapAbortedError({
                 status: "blocked_by_open_comments",
@@ -1535,27 +1587,13 @@ export async function installLivingCandidate(input: {
             }
           }
 
-          // Compare every non-shared file in the moved-out live directory against our verified liveSnap.
-          const expectedOwnFiles = new Map<string, Buffer>();
-          for (const [k, v] of safety.liveSnap.files.entries()) {
-            if (!k.startsWith(".shared/")) expectedOwnFiles.set(k, v);
-          }
-          if (backupFiles.size !== expectedOwnFiles.size) {
+          const changed = firstChangedFile(safety.liveSnap.files, backupFiles);
+          if (changed) {
             throw new CandidateSwapAbortedError({
               status: "blocked_by_local_changes",
               appliedCommit: null,
-              reason: "Live design files were added or removed concurrently before swap; preserving local state.",
+              reason: `Live file "${changed}" changed concurrently before swap; preserving local edits.`,
             });
-          }
-          for (const [k, expectedBytes] of expectedOwnFiles.entries()) {
-            const actualBytes = backupFiles.get(k);
-            if (!actualBytes || !actualBytes.equals(expectedBytes)) {
-              throw new CandidateSwapAbortedError({
-                status: "blocked_by_local_changes",
-                appliedCommit: null,
-                reason: `Live file "${k}" changed concurrently before swap; preserving local edits.`,
-              });
-            }
           }
         },
         afterSwap: async () => {
@@ -1573,8 +1611,8 @@ export async function installLivingCandidate(input: {
               changedPaths: [],
               lastCheckedAt: now(),
               lastError: null,
-              attempts: 0,
               backgroundAgentId: null,
+              undo: undoDir && undoRunId ? { runId: undoRunId, dir: undoDir } : null,
               updatedAt: now(),
             },
             meta,
@@ -1583,6 +1621,7 @@ export async function installLivingCandidate(input: {
         meta,
       });
     } catch (err) {
+      if (undoDir) await safeRemoveCandidateDir(undoDir, paseoHome);
       if (err instanceof CandidateSwapAbortedError) {
         return err.result;
       }
@@ -1593,18 +1632,108 @@ export async function installLivingCandidate(input: {
       };
     }
     await safeRemoveCandidateDir(candidateDir, paseoHome);
+    if (previousUndoDir) await safeRemoveCandidateDir(previousUndoDir, paseoHome);
 
-    return { status: "applied", appliedCommit: targetCommit, reason: null };
+    return { status: "applied", appliedCommit: targetCommit, undoRunId: undoDir ? undoRunId : null, reason: null };
   });
 }
 
-/** Discards a parked candidate staging directory safely inside the per-design exclusive lock without touching the live design. */
+const UNDO_RECORD_FILE = "undo.json";
+
+/** What it takes to reverse one refresh: hashes of what it wrote, and the baselines it advanced. */
+interface LivingUndoRecord {
+  replaced: Record<string, string>;
+  added: Record<string, string>;
+  baselines: BaselineSnapshot;
+  /** The commit the update advanced its artboards to. */
+  targetCommit: string;
+}
+
+async function writeUndoBackup(input: {
+  storageRoot: string;
+  slug: string;
+  targetCommit: string;
+  runId: string;
+  paseoHome: string;
+  files: ReadonlyMap<string, Buffer>;
+  record: LivingUndoRecord;
+}): Promise<string> {
+  const dir = await resolveCandidateDir(input.storageRoot, input.slug, input.targetCommit, input.paseoHome, `undo${input.runId}`);
+  for (const [file, bytes] of input.files) await writeFile(path.join(dir, file), bytes);
+  await writeFile(path.join(dir, UNDO_RECORD_FILE), JSON.stringify(input.record));
+  return dir;
+}
+
+/** Puts back the artboards the last refresh replaced. Refuses once any of them was edited again. */
+export async function undoLivingRefresh(input: {
+  storageRoot: string;
+  workspaceRoot?: string | null;
+  workspaceId?: string | null;
+  slug: string;
+  runId: string;
+  paseoHome?: string;
+  now?: () => number;
+}): Promise<void> {
+  const now = input.now ?? Date.now;
+  const paseoHome = input.paseoHome ?? resolvePaseoHome();
+  const meta: store.CanvasMetaUpdate = { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot };
+  await store.withDesignLock(input.storageRoot, input.slug, async () => {
+    const canvas = await store.readCanvasFileStrict(input.storageRoot);
+    const state = canvas?.livingState?.[input.slug];
+    if (!state?.undo || state.undo.runId !== input.runId || state.candidateDir) {
+      throw new Error("This update can no longer be undone.");
+    }
+    const { dir } = state.undo;
+    const record = JSON.parse(await readFile(path.join(dir, UNDO_RECORD_FILE), "utf8")) as LivingUndoRecord;
+    const read = await store.readManifest(input.storageRoot, input.slug);
+    if (!read.manifest?.living) throw new Error(read.error ?? "Living Design is no longer enabled on this design.");
+    const live = await captureDesignSnapshot(input.storageRoot, input.slug);
+    for (const [file, hash] of Object.entries(record.replaced)) {
+      if (hashOf(live.files.get(file)) !== hash) {
+        throw new Error("The updated artboards were edited since, so the update was kept.");
+      }
+    }
+    if (Object.keys(record.baselines.artboards).some((id) => baselineOf(read.manifest!, id) !== record.targetCommit)) {
+      throw new Error("The updated artboards were compared with newer code since, so the update was kept.");
+    }
+
+    const files = new Map(live.files);
+    for (const file of Object.keys(record.replaced)) files.set(file, await readFile(path.join(dir, file)));
+    const texts = [...files].filter(([file]) => /\.(html|css)$/.test(file)).map(([, bytes]) => bytes.toString("utf8"));
+    for (const [file, hash] of Object.entries(record.added)) {
+      if (hashOf(files.get(file)) === hash && !texts.some((text) => text.includes(file))) files.delete(file);
+    }
+    const manifest = withBaselines(read.manifest, record.baselines);
+    files.set(MANIFEST_FILE, Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8"));
+
+    await installBundleAtomically(input.storageRoot, input.slug, files, {
+      mode: "replace-existing",
+      expectedExistingDigest: live.contentDigest,
+      allowOverwriteShared: false,
+      verifyBackupBeforeCommit: async (backupDir) => {
+        if (firstChangedFile(live.files, await readMovedOutDesign(backupDir))) {
+          throw new Error("The design was edited just now, so the update was kept. Try again.");
+        }
+      },
+      afterSwap: () =>
+        persistLivingState(input.storageRoot, input.slug, { ...state, status: "stale", undo: null, updatedAt: now() }, meta),
+      meta,
+    });
+    await safeRemoveCandidateDir(dir, paseoHome);
+  });
+}
+
+/**
+ * Discards a parked candidate staging directory safely inside the per-design exclusive lock without
+ * touching the live design. With `failure`, the run counts as failed instead of as never started.
+ */
 export async function discardLivingCandidate(input: {
   storageRoot: string;
   workspaceRoot?: string | null;
   workspaceId?: string | null;
   slug: string;
   expectedRunId?: string | null;
+  failure?: string;
   paseoHome?: string;
   now?: () => number;
 }): Promise<{ status: LivingRuntimeStatus; error: string | null }> {
@@ -1619,11 +1748,12 @@ export async function discardLivingCandidate(input: {
         error: `Candidate runId (${existing.runId}) does not match expected run (${input.expectedRunId}).`,
       };
     }
+    const status = input.failure ? "failed" : "stale";
     await persistLivingState(
       input.storageRoot,
       input.slug,
       {
-        status: "stale",
+        status,
         designId: existing?.designId ?? null,
         runId: null,
         targetCommit: existing?.targetCommit ?? null,
@@ -1635,8 +1765,7 @@ export async function discardLivingCandidate(input: {
         deadlineAt: null,
         changedPaths: existing?.changedPaths ?? [],
         lastCheckedAt: now(),
-        lastError: null,
-        attempts: existing?.attempts ?? 0,
+        lastError: input.failure ?? null,
         backgroundAgentId: null,
         updatedAt: now(),
       },
@@ -1645,7 +1774,7 @@ export async function discardLivingCandidate(input: {
     if (existing?.candidateDir) {
       await safeRemoveCandidateDir(existing.candidateDir, paseoHome);
     }
-    return { status: "stale", error: null };
+    return { status, error: null };
   });
 }
 
@@ -1657,8 +1786,6 @@ export interface CheckLivingInput {
   slug?: string;
   /** When true, fetches `origin/<targetBranch>` first so post-merge commits are observed. */
   fetchOrigin?: boolean;
-  /** When true and `config.livingCatchupEnabled`, spawns bounded background candidate generation. */
-  triggerCatchup?: boolean;
   paseo?: PaseoApi;
   paseoHome?: string;
   runner?: CommandRunner;
@@ -1681,35 +1808,10 @@ export async function checkLivingDesigns(
     const meta: store.CanvasMetaUpdate = { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot };
 
     const repo = await detectGitHubRepo(input.workspaceRoot, { runner }).catch(() => null);
-    const repoNodeId = repo ? await getBoundRepoNodeId(repo.repositoryId, paseoHome) : null;
     const defaultBranch = repo?.defaultBranch ?? (await detectDefaultBranchFromGit(input.workspaceRoot, runner));
 
     const slugs = input.slug ? [input.slug] : await store.listSlugs(input.storageRoot).catch(() => []);
-    const fetchedBranches = new Set<string>();
-    const originShaByBranch = new Map<string, string | null>();
     let originFetched = false;
-
-    async function resolveOriginBranchSha(branch: string | null, opts?: { fresh?: boolean }): Promise<string | null> {
-      if (!branch) return null;
-      if (!opts?.fresh && originShaByBranch.has(branch)) return originShaByBranch.get(branch) ?? null;
-      if (input.fetchOrigin && !fetchedBranches.has(branch)) {
-        fetchedBranches.add(branch);
-        const fetched = await runner
-          .run("git", ["-C", input.workspaceRoot, "fetch", "--no-tags", "--", "origin", branch])
-          .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-        if (fetched.exitCode === 0) originFetched = true;
-      }
-      const rev = await runner.run("git", [
-        "-C",
-        input.workspaceRoot,
-        "rev-parse",
-        "--verify",
-        `refs/remotes/origin/${branch}`,
-      ]);
-      const sha = rev.exitCode === 0 && rev.stdout.trim() ? rev.stdout.trim() : null;
-      originShaByBranch.set(branch, sha);
-      return sha;
-    }
 
     const initialCanvasRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
     const canvas = initialCanvasRead.canvas;
@@ -1733,13 +1835,6 @@ export async function checkLivingDesigns(
       return { defaultBranch, items, originFetched };
     }
 
-    let activeRunning = 0;
-    for (const state of Object.values(canvas?.livingState ?? {})) {
-      if (state.status === "running" && now() - state.updatedAt < STALE_RUNNING_MS) {
-        activeRunning += 1;
-      }
-    }
-
     for (const slug of slugs) {
       const read = await store.readManifest(input.storageRoot, slug);
       const living = read.manifest?.living;
@@ -1757,9 +1852,6 @@ export async function checkLivingDesigns(
       });
       if (initialTarget.originFetched) originFetched = true;
       let originTargetSha = initialTarget.targetCommit;
-      const prevMatchesOrigin = Boolean(
-        prevState?.targetCommit && originTargetSha && prevState.targetCommit === originTargetSha,
-      );
 
       // Distinguish running / exited / failed / unknown background agent state; default to unknown for running candidates
       // so settlement ONLY proceeds once a clean exit is explicitly confirmed for the tracked backgroundAgentId.
@@ -1771,10 +1863,7 @@ export async function checkLivingDesigns(
         prevState?.status === "running" ? "unknown" : "exited";
       let bgFailReason: string | null = null;
 
-      if (deadlineExceeded) {
-        bgAgentState = "failed";
-        bgFailReason = "Background Living refresh timed out before completion.";
-      } else if (prevState?.status === "running" && prevState.backgroundAgentId && input.paseo) {
+      if (prevState?.status === "running" && prevState.backgroundAgentId && input.paseo) {
         const refreshed = await input.paseo.agents.ref(prevState.backgroundAgentId).refresh().catch(() => null);
         const agentStatus = refreshed?.agent?.status;
         if (agentStatus === "running" || agentStatus === "initializing") {
@@ -1787,6 +1876,11 @@ export async function checkLivingDesigns(
         } else {
           bgAgentState = "unknown";
         }
+        const heavyModel = disallowedModelOf(refreshed?.agent as AgentModel | undefined);
+        if (heavyModel) {
+          bgAgentState = "failed";
+          bgFailReason = `The update ran on "${heavyModel}", which Living Design does not allow.`;
+        }
         // Re-resolve target ref after awaiting agent status so advances during refresh are observed before settling (H4).
         const freshTarget = await resolveLivingTarget({
           workspaceRoot: input.workspaceRoot,
@@ -1798,9 +1892,14 @@ export async function checkLivingDesigns(
         originTargetSha = freshTarget.targetCommit;
       }
 
-      // Transition failed or timed-out running refresh cleanly to `failed` (preserving summary state).
-      if (prevState?.status === "running" && bgAgentState === "failed") {
-        const failErr = bgFailReason ?? "Background Living refresh failed.";
+      // Work that finished while nobody was looking still counts, however late it is noticed.
+      if (deadlineExceeded && bgAgentState !== "exited" && bgAgentState !== "failed") {
+        bgAgentState = "failed";
+        bgFailReason = "Background Living refresh timed out before completion.";
+      }
+
+      const failRun = async (failErr: string): Promise<void> => {
+        if (!prevState) return;
         await store.withDesignLock(input.storageRoot, slug, async () => {
           const liveRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
           const cur = liveRead.canvas?.livingState?.[slug];
@@ -1832,14 +1931,21 @@ export async function checkLivingDesigns(
           candidateReady: false,
           error: failErr,
         });
+      };
+
+      if (prevState?.status === "running" && bgAgentState === "failed") {
+        await failRun(bgFailReason ?? "Background Living refresh failed.");
         continue;
       }
 
       // Never auto-install on canvas open/check (C2): a cleanly exited running candidate is ONLY parked as
       // `candidate_ready` awaiting explicit user Apply/Discard (and legacy candidates missing selectedArtboardIds
       // are never auto-installed or promoted).
-      const candidateMatchesOrigin = Boolean(
-        prevState?.targetCommit && originTargetSha && prevState.targetCommit === originTargetSha,
+      const candidateMatchesOrigin = await leadsToTarget(
+        runner,
+        input.workspaceRoot,
+        prevState?.targetCommit,
+        originTargetSha,
       );
       const canSettleStatus =
         prevState?.status === "candidate_ready" ||
@@ -1948,8 +2054,11 @@ export async function checkLivingDesigns(
             continue;
           }
         }
+        if (prevState.status === "running") {
+          await failRun("The refresh finished without a usable result.");
+          continue;
+        }
       }
-      void prevMatchesOrigin;
 
       // Compute per-artboard impact (zero-LLM, noise-filtered, multi-baseline, `--name-status -z`) plus local worktree state.
       const impact = await analyzeLivingImpact({
@@ -1968,15 +2077,6 @@ export async function checkLivingDesigns(
         ...new Set(impact.artboards.flatMap((b) => [...b.uiChangedPaths, ...b.sharedChangedPaths])),
       ].sort();
       const impactDirtyPaths = [...new Set(impact.artboards.flatMap((b) => b.dirtyPaths))].sort();
-      const summaryStatus: LivingCheckItem["summaryStatus"] =
-        impact.summaryRun?.status === "running"
-          ? "running"
-          : impact.summary
-            ? "ready"
-            : impact.summaryRun?.status === "failed"
-              ? "failed"
-              : "idle";
-
       // Preserve active running state ONLY when it belongs to the current designId (also when agent exit is unconfirmed or origin ref is temporarily unavailable).
       const prevMatchesDesign = !read.manifest.designId || !prevState?.designId || prevState.designId === read.manifest.designId;
       const stillRunningSameTarget =
@@ -1986,20 +2086,18 @@ export async function checkLivingDesigns(
         (bgAgentState === "running" ||
           (now() - prevState.updatedAt < STALE_RUNNING_MS && bgAgentState !== "exited" && bgAgentState !== "failed") ||
           (originTargetSha === null && Boolean(prevState.candidateDir))) &&
-        (originTargetSha === null || prevState.targetCommit === originTargetSha);
+        (originTargetSha === null || candidateMatchesOrigin);
       if (stillRunningSameTarget) {
         items.push({
           slug,
           status: "running",
           reflectedCommit: living.reflectedCommit,
-          targetCommit: originTargetSha ?? prevState.targetCommit ?? null,
+          targetCommit: prevState.targetCommit ?? originTargetSha,
           changedPaths: impactChangedPaths.length > 0 ? impactChangedPaths : (prevState.changedPaths ?? []),
           dirtyPaths: impactDirtyPaths,
           candidateReady: false,
           staleArtboardIds,
           totalArtboards: impact.totalArtboardCount,
-          authRequired: !impact.authState.authorized,
-          summaryStatus,
           runId: prevState.runId ?? null,
           error: null,
         });
@@ -2019,14 +2117,12 @@ export async function checkLivingDesigns(
             slug,
             status: prevState.status,
             reflectedCommit: living.reflectedCommit,
-            targetCommit: originTargetSha ?? prevState.targetCommit ?? null,
+            targetCommit: prevState.targetCommit ?? originTargetSha,
             changedPaths: impactChangedPaths.length > 0 ? impactChangedPaths : (prevState.changedPaths ?? []),
             dirtyPaths: impactDirtyPaths,
             candidateReady: ready,
             staleArtboardIds,
             totalArtboards: impact.totalArtboardCount,
-            authRequired: !impact.authState.authorized,
-            summaryStatus,
             runId: prevState.runId ?? null,
             error: prevState.lastError ?? null,
           });
@@ -2065,8 +2161,6 @@ export async function checkLivingDesigns(
             candidateReady: false,
             staleArtboardIds,
             totalArtboards: impact.totalArtboardCount,
-            authRequired: !impact.authState.authorized,
-            summaryStatus,
             runId: null,
             error: "Canvas metadata is unreadable or corrupt.",
           };
@@ -2096,8 +2190,6 @@ export async function checkLivingDesigns(
             candidateReady: ready,
             staleArtboardIds: becameFresh ? [] : staleArtboardIds,
             totalArtboards: impact.totalArtboardCount,
-            authRequired: !impact.authState.authorized,
-            summaryStatus,
             runId: liveState?.runId ?? null,
             error: becameFresh ? null : (liveState?.lastError ?? null),
           };
@@ -2105,101 +2197,30 @@ export async function checkLivingDesigns(
 
         const liveMatchesDesign =
           !read.manifest!.designId || !liveState?.designId || liveState.designId === read.manifest!.designId;
-        const sameTargetAttempts =
-          liveMatchesDesign && liveState?.targetCommit && originTargetSha && liveState.targetCommit === originTargetSha
-            ? (liveState.attempts ?? 0)
-            : 0;
-
+        // A failed update stays visible until there is something newer to say.
         if (
           liveMatchesDesign &&
-          originTargetSha === null &&
           liveState?.status === "failed" &&
-          (liveState.attempts ?? 0) >= MAX_ATTEMPTS_PER_TARGET
+          (originTargetSha === null || (liveState.targetCommit === originTargetSha && reportedStatus !== "fresh"))
         ) {
           return {
             slug,
             status: "failed" as LivingRuntimeStatus,
             reflectedCommit: living.reflectedCommit,
             targetCommit: liveState.targetCommit ?? null,
-            changedPaths: liveState.changedPaths ?? combinedChanged,
+            changedPaths: combinedChanged,
             dirtyPaths: impactDirtyPaths,
             candidateReady: false,
             staleArtboardIds,
             totalArtboards: impact.totalArtboardCount,
-            authRequired: !impact.authState.authorized,
-            summaryStatus,
             runId: null,
             error: liveState.lastError ?? null,
           };
         }
 
-        if (
-          liveMatchesDesign &&
-          originTargetSha &&
-          liveState?.targetCommit === originTargetSha &&
-          sameTargetAttempts >= MAX_ATTEMPTS_PER_TARGET
-        ) {
-          if (liveState.status === "failed") {
-            return {
-              slug,
-              status: "failed" as LivingRuntimeStatus,
-              reflectedCommit: living.reflectedCommit,
-              targetCommit: originTargetSha,
-              changedPaths: combinedChanged,
-              dirtyPaths: impactDirtyPaths,
-              candidateReady: false,
-              staleArtboardIds,
-              totalArtboards: impact.totalArtboardCount,
-              authRequired: !impact.authState.authorized,
-              summaryStatus,
-              runId: null,
-              error: liveState.lastError ?? null,
-            };
-          }
-          if (liveState.candidateDir && (APPLYABLE_CANDIDATE_STATUSES.has(liveState.status) || liveState.status === "running")) {
-            const exhaustedMsg = "Candidate is invalid and retry limit for this target commit has been reached.";
-            const persisted = await tryPersistLivingState(
-              input.storageRoot,
-              slug,
-              {
-                status: "failed",
-                designId: read.manifest!.designId ?? null,
-                runId: null,
-                targetCommit: originTargetSha,
-                startDigest: null,
-                candidateDir: null,
-                staleArtboardIds,
-                changedPaths: combinedChanged,
-                lastCheckedAt: now(),
-                lastError: exhaustedMsg,
-                attempts: sameTargetAttempts,
-                backgroundAgentId: null,
-                updatedAt: now(),
-              },
-              meta,
-            );
-            const ready = persisted ? false : await isLivingCandidateReady(liveState, slug, input.storageRoot);
-            return {
-              slug,
-              status: persisted ? ("failed" as LivingRuntimeStatus) : liveState.status,
-              reflectedCommit: living.reflectedCommit,
-              targetCommit: persisted ? originTargetSha : (liveState.targetCommit ?? originTargetSha),
-              changedPaths: combinedChanged,
-              dirtyPaths: impactDirtyPaths,
-              candidateReady: ready,
-              staleArtboardIds,
-              totalArtboards: impact.totalArtboardCount,
-              authRequired: !impact.authState.authorized,
-              summaryStatus,
-              runId: null,
-              error: persisted ? exhaustedMsg : "Could not persist failed candidate state.",
-            };
-          }
-        }
-
         if (reportedStatus === "stale" || reportedStatus === "fresh" || reportedStatus === "unknown") {
           const supersededOldCandidate = Boolean(
-            liveState?.candidateDir && originTargetSha && liveState.targetCommit && liveState.targetCommit !== originTargetSha,
+            liveState?.candidateDir && originTargetSha && liveState.targetCommit && !candidateMatchesOrigin,
           );
           const nextStatus: LivingRuntimeStatus = supersededOldCandidate ? "superseded" : reportedStatus;
           const nextTarget = supersededOldCandidate ? originTargetSha : reportedTarget;
@@ -2220,7 +2241,6 @@ export async function checkLivingDesigns(
               changedPaths: combinedChanged,
               lastCheckedAt: now(),
               lastError: nextError,
-              attempts: supersededOldCandidate ? 0 : liveMatchesDesign && liveState?.targetCommit === nextTarget ? (liveState.attempts ?? 0) : 0,
               backgroundAgentId: null,
               updatedAt: now(),
             },
@@ -2237,8 +2257,6 @@ export async function checkLivingDesigns(
               candidateReady: false,
               staleArtboardIds,
               totalArtboards: impact.totalArtboardCount,
-              authRequired: !impact.authState.authorized,
-              summaryStatus,
               runId: null,
               error: nextError,
             };
@@ -2254,8 +2272,6 @@ export async function checkLivingDesigns(
             candidateReady: ready,
             staleArtboardIds,
             totalArtboards: impact.totalArtboardCount,
-            authRequired: !impact.authState.authorized,
-            summaryStatus,
             runId: liveState?.runId ?? null,
             error: "Could not persist updated Living Design state.",
           };
@@ -2271,8 +2287,6 @@ export async function checkLivingDesigns(
           candidateReady: reportedCandidateReady,
           staleArtboardIds,
           totalArtboards: impact.totalArtboardCount,
-          authRequired: !impact.authState.authorized,
-          summaryStatus,
           runId: null,
           error: reportedError,
         };
@@ -2285,55 +2299,7 @@ export async function checkLivingDesigns(
   });
 }
 
-// ---- User-Confirmed Summary, Incremental HTML Refresh, Alignment & Scope Migration ---------
-
-async function resolveSummaryOutputPath(
-  storageRoot: string,
-  slug: string,
-  runId: string,
-  paseoHome = resolvePaseoHome(),
-): Promise<string> {
-  const resolvedHome = path.resolve(paseoHome);
-  try {
-    const info = await lstat(resolvedHome);
-    if (info.isSymbolicLink()) throw new PathError(`Refusing symlinked Paseo home: ${resolvedHome}`);
-  } catch (error) {
-    if (!isMissing(error)) throw error;
-    await mkdir(resolvedHome, { recursive: true });
-  }
-  const realHome = await realpath(resolvedHome);
-  const base = path.join(realHome, "design-canvas-summaries");
-  try {
-    const info = await lstat(base);
-    if (info.isSymbolicLink() || !info.isDirectory()) throw new PathError(`Unsafe summaries dir: ${base}`);
-  } catch (error) {
-    if (!isMissing(error)) throw error;
-    await mkdir(base).catch((err) => {
-      if ((err as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw err;
-    });
-  }
-  const realBase = await realpath(base);
-  if (!within(realHome, realBase)) throw new PathError(`Summaries dir escapes Paseo home: ${base}`);
-  const rootHash = createHash("sha1").update(path.resolve(storageRoot)).digest("hex").slice(0, 12);
-  let cur = realBase;
-  for (const seg of [rootHash, slug]) {
-    const next = path.join(cur, seg);
-    try {
-      const info = await lstat(next);
-      if (info.isSymbolicLink() || !info.isDirectory()) throw new PathError(`Unsafe summary subdir: ${next}`);
-    } catch (error) {
-      if (!isMissing(error)) throw error;
-      await mkdir(next).catch((err) => {
-        if ((err as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw err;
-      });
-    }
-    const realNext = await realpath(next);
-    if (!within(realBase, realNext)) throw new PathError(`Summary dir escapes base: ${next}`);
-    cur = realNext;
-  }
-  const safeRun = runId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "run";
-  return path.join(cur, `summary-${safeRun}.json`);
-}
+// ---- Incremental HTML refresh and alignment ---------
 
 interface LocalAuthConfirmAnchors {
   authorizeLocal?: boolean;
@@ -2429,381 +2395,31 @@ async function ensureLocalLivingAuthLocked(input: {
   }
 }
 
-async function assertSpawnedAgentNotDisallowed(
-  paseo: PaseoApi,
-  agentId: string,
-  createdSnapshot?: { provider?: string; model?: string | null },
-): Promise<void> {
-  const checkTarget = (snap?: { provider?: string; model?: string | null } | null) => {
-    if (!snap) return null;
-    if (
-      isDisallowedLivingModelTarget({
-        provider: snap.provider,
-        model: snap.model ?? null,
-        value: snap.model ? `${snap.provider ?? ""}/${snap.model}` : (snap.provider ?? ""),
-      })
-    ) {
-      return `${snap.provider ?? ""}/${snap.model ?? ""}`;
-    }
-    return null;
-  };
-  let violation = checkTarget(createdSnapshot);
-  if (!violation) {
-    const refreshed = await paseo.agents.ref(agentId).refresh().catch(() => null);
-    const liveAgent = refreshed?.agent as { provider?: string; model?: string | null } | undefined;
-    violation = checkTarget(liveAgent);
-  }
-  if (violation) {
-    const ref = paseo.agents.ref(agentId) as { archive?: () => Promise<unknown> };
-    await ref.archive?.().catch(() => {});
-    throw new Error(
-      `Living Design policy violation: spawned agent resolved to disallowed model "${violation}".`,
-    );
-  }
+type AgentModel = { provider?: string; model?: string | null };
+
+/** Names the model an agent runs on when Living Design must not use it. */
+function disallowedModelOf(agent: AgentModel | null | undefined): string | null {
+  if (!agent) return null;
+  const value = agent.model ? `${agent.provider ?? ""}/${agent.model}` : (agent.provider ?? "");
+  return isDisallowedLivingModelTarget({ provider: agent.provider, model: agent.model ?? null, value }) ? value : null;
+}
+
+/** Stops a run whose model is not allowed or cannot be confirmed. A route that switches later is caught when it finishes. */
+async function assertSpawnedAgentNotDisallowed(paseo: PaseoApi, agentId: string, created: AgentModel): Promise<void> {
+  const refreshed = (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent as AgentModel | undefined;
+  const violation = disallowedModelOf(created) ?? disallowedModelOf(refreshed);
+  if (!violation && refreshed) return;
+  const ref = paseo.agents.ref(agentId) as { archive?: () => Promise<unknown> };
+  await ref.archive?.().catch(() => {});
+  throw new Error(
+    violation
+      ? `Living Design policy violation: spawned agent resolved to disallowed model "${violation}".`
+      : "Could not confirm which model the update runs on.",
+  );
 }
 
 /**
- * Generates an on-demand lightweight human-readable impact summary using `resolveLivingModelConfig`
- * (default `smart-router/mechanical`, strictly blocking `design` / Opus).
- * State is stored in `livingState[slug].summaryRun` / `summary` with an isolated output directory.
- */
-export async function summarizeLivingImpact(input: {
-  storageRoot: string;
-  workspaceRoot: string;
-  workspaceId: string;
-  slug: string;
-  config: DesignCanvasConfig;
-  fetchOrigin?: boolean;
-  force?: boolean;
-  authorizeLocal?: boolean;
-  expectedDesignId?: string | null;
-  expectedLivingConfigHash?: string;
-  expectedTargetCommit?: string;
-  expectedLiveDigest?: string;
-  paseo: PaseoApi;
-  paseoHome?: string;
-  runner?: CommandRunner;
-  now?: () => number;
-}): Promise<{
-  slug: string;
-  status: "cached" | "running" | "failed";
-  runId: string | null;
-  outputPath: string | null;
-  resolvedModel: string | null;
-  summary: LivingImpactSummary | null;
-  error: string | null;
-}> {
-  if (!input.config.livingCatchupEnabled) {
-    throw new Error("Living Design is disabled in Design Canvas settings.");
-  }
-  const now = input.now ?? Date.now;
-  const runner = input.runner ?? defaultCommandRunner;
-  const paseoHome = input.paseoHome ?? resolvePaseoHome();
-  const meta: store.CanvasMetaUpdate = { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot };
-
-  const impact = await analyzeLivingImpact({
-    storageRoot: input.storageRoot,
-    workspaceRoot: input.workspaceRoot,
-    slug: input.slug,
-    config: input.config,
-    fetchOrigin: input.fetchOrigin,
-    paseo: input.paseo,
-    paseoHome,
-    runner,
-    now,
-  });
-  if (!impact.hasLiving || !impact.livingConfigHash) {
-    throw new Error(`Design "${input.slug}" does not have Living Design enabled.`);
-  }
-  if (!impact.targetCommit) {
-    throw new Error("No target Git commit is available to summarize.");
-  }
-  const staleBoards = impact.artboards.filter((b) => b.status === "stale");
-  if (staleBoards.length === 0) {
-    throw new Error("No stale artboards detected for this design.");
-  }
-
-  const inputHash = computeSummaryInputHash({
-    designId: impact.designId,
-    livingConfigHash: impact.livingConfigHash,
-    targetCommit: impact.targetCommit,
-    artboards: impact.artboards,
-  });
-
-  const hasStaleAnchorOnCache =
-    (input.expectedDesignId !== undefined && input.expectedDesignId !== impact.designId) ||
-    (Boolean(input.expectedLivingConfigHash) && input.expectedLivingConfigHash !== impact.livingConfigHash) ||
-    (Boolean(input.expectedTargetCommit) && input.expectedTargetCommit !== impact.targetCommit) ||
-    (Boolean(input.expectedLiveDigest) && input.expectedLiveDigest !== impact.liveDigest);
-
-  if (!input.force && !hasStaleAnchorOnCache && impact.summary && impact.summary.inputHash === inputHash) {
-    return {
-      slug: input.slug,
-      status: "cached",
-      runId: null,
-      outputPath: null,
-      resolvedModel: impact.summary.resolvedModel ?? null,
-      summary: impact.summary,
-      error: null,
-    };
-  }
-
-  // Enforce lightweight model policy BEFORE reserving or spawning.
-  const model = await resolveLivingModelConfig(input.paseo, input.config);
-  const repo = await detectGitHubRepo(input.workspaceRoot, { runner }).catch(() => null);
-  const repoNodeId = repo ? await getBoundRepoNodeId(repo.repositoryId, paseoHome) : null;
-
-  const reservation = await store.withDesignLock(input.storageRoot, input.slug, async () => {
-    const manifestRead = await store.readManifest(input.storageRoot, input.slug);
-    if (!manifestRead.manifest?.living) {
-      throw new Error(`Design "${input.slug}" no longer has Living Design enabled.`);
-    }
-    const canvasRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
-    if (canvasRead.unreadable) {
-      throw new Error("Canvas metadata is unreadable or corrupt.");
-    }
-    const liveSnap = await captureDesignSnapshot(input.storageRoot, input.slug);
-    const liveBranch = manifestRead.manifest.living.sourceRef?.trim() || impact.sourceBranch;
-    const lockedTarget = await resolveLivingTarget({
-      workspaceRoot: input.workspaceRoot,
-      sourceBranch: liveBranch,
-      preferredSource: impact.targetSource === "none" ? null : impact.targetSource,
-      fetchOrigin: false,
-      runner,
-    });
-    await ensureLocalLivingAuthLocked({
-      storageRoot: input.storageRoot,
-      slug: input.slug,
-      manifest: manifestRead.manifest,
-      canvas: canvasRead.canvas,
-      repositoryId: repo?.repositoryId ?? null,
-      repoNodeId,
-      targetCommit: lockedTarget.targetCommit,
-      liveDigest: liveSnap.contentDigest,
-      anchors: {
-        authorizeLocal: input.authorizeLocal,
-        expectedDesignId: input.expectedDesignId,
-        expectedLivingConfigHash: input.expectedLivingConfigHash,
-        expectedTargetCommit: input.expectedTargetCommit,
-        expectedLiveDigest: input.expectedLiveDigest,
-      },
-      meta,
-      now,
-    });
-
-    const curState = canvasRead.canvas?.livingState?.[input.slug];
-    if (
-      curState?.summaryRun?.status === "running" &&
-      curState.summaryRun.inputHash === inputHash &&
-      now() <= curState.summaryRun.deadlineAt
-    ) {
-      return {
-        alreadyRunning: true as const,
-        run: curState.summaryRun,
-        title: manifestRead.manifest.title,
-      };
-    }
-
-    const runId = `sum-${randomBytes(4).toString("hex")}`;
-    const outputPath = await resolveSummaryOutputPath(input.storageRoot, input.slug, runId, paseoHome);
-    const run: LivingSummaryRun = {
-      runId,
-      designId: manifestRead.manifest.designId ?? null,
-      targetCommit: impact.targetCommit!,
-      inputHash,
-      outputPath,
-      resolvedModel: model.provider,
-      backgroundAgentId: null,
-      status: "running",
-      startedAt: now(),
-      deadlineAt: now() + SUMMARY_DEADLINE_MS,
-      error: null,
-    };
-    await store.updateCanvasMetadata(
-      input.storageRoot,
-      (c) => {
-        const prev = c.livingState?.[input.slug];
-        return {
-          ...c,
-          livingState: {
-            ...(c.livingState ?? {}),
-            [input.slug]: {
-              status: prev?.status ?? "stale",
-              designId: manifestRead.manifest!.designId ?? null,
-              runId: prev?.runId ?? null,
-              targetCommit: prev?.targetCommit ?? impact.targetCommit,
-              startDigest: prev?.startDigest ?? null,
-              candidateDir: prev?.candidateDir ?? null,
-              selectedArtboardIds: prev?.selectedArtboardIds,
-              staleArtboardIds: staleBoards.map((b) => b.artboardId),
-              resolvedModel: prev?.resolvedModel ?? null,
-              deadlineAt: prev?.deadlineAt ?? null,
-              changedPaths: prev?.changedPaths ?? [],
-              lastCheckedAt: prev?.lastCheckedAt ?? now(),
-              lastError: prev?.lastError ?? null,
-              attempts: prev?.attempts ?? 0,
-              backgroundAgentId: prev?.backgroundAgentId ?? null,
-              summary: prev?.summary ?? null,
-              summaryRun: run,
-              updatedAt: now(),
-            },
-          },
-        };
-      },
-      meta,
-    );
-    return { alreadyRunning: false as const, run, title: manifestRead.manifest.title };
-  });
-
-  if (reservation.alreadyRunning) {
-    return {
-      slug: input.slug,
-      status: "running",
-      runId: reservation.run.runId,
-      outputPath: reservation.run.outputPath,
-      resolvedModel: reservation.run.resolvedModel ?? model.provider,
-      summary: null,
-      error: null,
-    };
-  }
-
-  // Build compact bounded diff excerpts grouped by `(baseline, file)` so multi-baseline designs
-  // never drop a second artboard's diff range for a shared file (M5).
-  const diffSections: string[] = [];
-  let diffBudget = MAX_SUMMARY_DIFF_CHARS;
-  const boardsByBaseFile = new Map<string, { base: string; file: string; artboards: string[] }>();
-  for (const board of staleBoards) {
-    const base = board.reflectedCommit;
-    if (!base) continue;
-    const files = [...new Set([...board.uiChangedPaths, ...board.sharedChangedPaths])];
-    for (const file of files.slice(0, 12)) {
-      const key = `${base}::${file}`;
-      const existing = boardsByBaseFile.get(key);
-      if (existing) existing.artboards.push(board.artboardId);
-      else boardsByBaseFile.set(key, { base, file, artboards: [board.artboardId] });
-    }
-  }
-  for (const entry of boardsByBaseFile.values()) {
-    if (diffBudget <= 0) break;
-    const diffRes = await runner
-      .run("git", ["-C", input.workspaceRoot, "diff", "--unified=2", "--no-color", entry.base, impact.targetCommit!, "--", entry.file])
-      .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-    if (diffRes.exitCode === 0 && diffRes.stdout) {
-      const header = `=== ${entry.file} (${entry.base.slice(0, 7)}..${impact.targetCommit!.slice(0, 7)}) [artboards: ${entry.artboards.join(", ")}] ===\n`;
-      const body = diffRes.stdout.slice(0, Math.min(2500, Math.max(0, diffBudget - header.length)));
-      if (body) {
-        diffSections.push(`${header}${body}`);
-        diffBudget -= header.length + body.length;
-      }
-    }
-  }
-
-  const prompt = [
-    `You are summarizing business-code changes for Living Design "${reservation.title}" (${input.slug}).`,
-    `Target commit: ${impact.targetCommit}`,
-    `Affected artboards:`,
-    ...staleBoards.map(
-      (b) =>
-        `- ${b.artboardId} ("${b.title}", kind=${b.kind}, baseline=${b.reflectedCommit?.slice(0, 7) ?? "none"}): ${[...b.uiChangedPaths, ...b.sharedChangedPaths].slice(0, 15).join(", ")}`,
-    ),
-    "",
-    `Bounded git diff excerpts:`,
-    diffSections.join("\n").slice(0, MAX_SUMMARY_DIFF_CHARS),
-    "",
-    `STRICT RULES:`,
-    `1. Do NOT edit ANY repository files or design files.`,
-    `2. Write ONLY one valid JSON file at: ${reservation.run.outputPath}`,
-    `3. Use concise, plain Chinese user-facing descriptions of UI/layout/copy/interaction changes (ignore internal refactors).`,
-    `4. Exact JSON schema:`,
-    `{`,
-    `  "runId": "${reservation.run.runId}",`,
-    `  "targetCommit": "${impact.targetCommit}",`,
-    `  "generatedAt": ${now()},`,
-    `  "overview": "<1-2 sentence concise summary>",`,
-    `  "artboards": {`,
-    `    "<artboardId>": { "headline": "<short headline>", "bullets": ["<point 1>", "<point 2>"], "visualImpact": "high" | "medium" | "low" | "none" }`,
-    `  }`,
-    `}`,
-  ].join("\n");
-
-  try {
-    const created = await input.paseo.workspaces.ref(input.workspaceId).agents.create({
-      idempotencyKey: reservation.run.runId,
-      title: `Living summary: ${reservation.title}`,
-      background: true,
-      autoArchive: true,
-      labels: { "design-canvas/living-summary": "true" },
-      config: { provider: model.provider },
-      prompt,
-    });
-    await assertSpawnedAgentNotDisallowed(input.paseo, created.id, created as { provider?: string; model?: string | null });
-    await store.withDesignLock(input.storageRoot, input.slug, async () => {
-      const fresh = await readCanvasFileDistinguishingMissing(input.storageRoot);
-      const cur = fresh.canvas?.livingState?.[input.slug];
-      if (!cur || cur.summaryRun?.runId !== reservation.run.runId) return;
-      await store.updateCanvasMetadata(
-        input.storageRoot,
-        (c) => ({
-          ...c,
-          livingState: {
-            ...(c.livingState ?? {}),
-            [input.slug]: {
-              ...cur,
-              summaryRun: { ...cur.summaryRun!, backgroundAgentId: created.id },
-              updatedAt: now(),
-            },
-          },
-        }),
-        meta,
-      );
-    });
-    return {
-      slug: input.slug,
-      status: "running",
-      runId: reservation.run.runId,
-      outputPath: reservation.run.outputPath,
-      resolvedModel: model.provider,
-      summary: null,
-      error: null,
-    };
-  } catch (err) {
-    const msg = `Could not start Living summary: ${describe(err)}`;
-    await store
-      .withDesignLock(input.storageRoot, input.slug, async () => {
-        const fresh = await readCanvasFileDistinguishingMissing(input.storageRoot);
-        const cur = fresh.canvas?.livingState?.[input.slug];
-        if (!cur || cur.summaryRun?.runId !== reservation.run.runId) return;
-        await store.updateCanvasMetadata(
-          input.storageRoot,
-          (c) => ({
-            ...c,
-            livingState: {
-              ...(c.livingState ?? {}),
-              [input.slug]: {
-                ...cur,
-                summaryRun: { ...cur.summaryRun!, status: "failed", error: clampError(msg) },
-                updatedAt: now(),
-              },
-            },
-          }),
-          meta,
-        );
-      })
-      .catch(() => {});
-    return {
-      slug: input.slug,
-      status: "failed",
-      runId: reservation.run.runId,
-      outputPath: reservation.run.outputPath,
-      resolvedModel: model.provider,
-      summary: null,
-      error: msg,
-    };
-  }
-}
-
-/**
- * Starts a user-confirmed incremental Living Design refresh strictly for selected HTML artboards.
+ * Starts a user-requested incremental Living Design refresh strictly for selected HTML artboards.
  * - Rejects screenshot-backed artboards, open comments, unresolved sync conflicts, and unauthorized remote pulls.
  * - Uses `resolveLivingModelConfig` (default `smart-router/mechanical`, strictly blocking `design`/Opus).
  * - Pre-copies verified live snapshot into `candidateDir` and enforces single-flight concurrency per design.
@@ -2887,7 +2503,9 @@ export async function startLivingRefresh(input: {
     if (canvasRead.unreadable) {
       throw new Error("Canvas metadata is unreadable or corrupt.");
     }
-    const safety = await evaluateAutoInstallSafety(input.storageRoot, input.slug);
+    const safety = await evaluateAutoInstallSafety(input.storageRoot, input.slug, null, {
+      run: { selectedArtboardIds: selectedIds },
+    });
     if (!safety.safe) {
       throw new Error(safety.reason);
     }
@@ -3013,8 +2631,13 @@ export async function startLivingRefresh(input: {
         changedPaths: allChanged,
         lastCheckedAt: now(),
         lastError: null,
-        attempts: (curState?.targetCommit === resolvedTargetCommit ? (curState.attempts ?? 0) : 0) + 1,
         backgroundAgentId: null,
+        applyWhenReady: true,
+        startFiles: Object.fromEntries([...safety.liveSnap.files].map(([file, bytes]) => [file, hashOf(bytes)!])),
+        startTracking: {
+          sourceRef: manifestRead.manifest.living.sourceRef?.trim() || null,
+          baselines: Object.fromEntries(selectedIds.map((id) => [id, baselineOf(manifestRead.manifest!, id)])),
+        },
         updatedAt: now(),
       },
       meta,
@@ -3047,26 +2670,21 @@ export async function startLivingRefresh(input: {
 
   const boardLines = selectedIds.map((id) => {
     const b = impactById.get(id)!;
-    const files = [...b.uiChangedPaths, ...b.sharedChangedPaths].slice(0, 20).join(", ") || "(shared changes)";
-    return `- ${b.artboardId} ("${b.title}") -> file: ${b.file} | baseline: ${b.reflectedCommit?.slice(0, 7) ?? "none"} -> ${targetCommit.slice(0, 7)} | changed code: ${files}`;
+    const head = `- ${b.artboardId} ("${b.title}") -> file: ${b.file}`;
+    if (b.status === "unknown") {
+      const paths = [...b.watchPaths, ...b.sharedWatchPaths].join(", ");
+      return `${head} | no usable baseline: compare it with the code at ${targetCommit.slice(0, 7)} under: ${paths}`;
+    }
+    const files = [...b.uiChangedPaths, ...b.sharedChangedPaths].slice(0, 20).join(", ");
+    return `${head} | baseline: ${b.reflectedCommit!.slice(0, 7)} -> ${targetCommit.slice(0, 7)} | changed code: ${files}`;
   });
-  const summarySection = impact.summary
-    ? `\nPreviously generated impact summary:\n${impact.summary.overview}\n${selectedIds
-        .map((id) => {
-          const s = impact.summary?.artboards[id];
-          return s ? `- ${id}: ${s.headline} (${s.bullets.join("; ")})` : "";
-        })
-        .filter(Boolean)
-        .join("\n")}\n`
-    : "";
-
   const designPath = path.join(input.storageRoot, input.slug);
   const prompt = [
     `Incremental Living Design refresh for "${reservation.manifest.title}" (${input.slug}).`,
     `Target commit: ${targetCommit} (branch: ${impact.sourceBranch ?? "main"}).`,
     `ONLY update the following selected HTML artboard(s):`,
     ...boardLines,
-    summarySection,
+    ``,
     `The staging directory ALREADY contains a complete copy of the current design:`,
     `  ${reservation.candidateDir}/`,
     ``,
@@ -3091,7 +2709,7 @@ export async function startLivingRefresh(input: {
       config: { provider: model.provider },
       prompt,
     });
-    await assertSpawnedAgentNotDisallowed(input.paseo, created.id, created as { provider?: string; model?: string | null });
+    await assertSpawnedAgentNotDisallowed(input.paseo, created.id, created as AgentModel);
     await store.withDesignLock(input.storageRoot, input.slug, async () => {
       const fresh = await readCanvasFileDistinguishingMissing(input.storageRoot);
       const cur = fresh.canvas?.livingState?.[input.slug];
@@ -3215,16 +2833,6 @@ export async function markLivingAligned(input: {
 
     const preAlignSnap = await captureDesignSnapshot(input.storageRoot, input.slug).catch(() => null);
     const prevScopes = manifest.livingScopes;
-    const undoArtboards: LivingBaselineSnapshot["artboards"] = {};
-    for (const id of targetIds) {
-      const prevEntry = prevScopes?.artboards?.[id];
-      const hasExplicit = Boolean(prevEntry && "reflectedCommit" in prevEntry);
-      undoArtboards[id] = {
-        present: hasExplicit,
-        ...(hasExplicit ? { reflectedCommit: prevEntry!.reflectedCommit ?? null } : {}),
-      };
-    }
-
     const nextArtboards: NonNullable<LivingScopes["artboards"]> = {
       ...(prevScopes?.artboards ?? {}),
     };
@@ -3252,7 +2860,6 @@ export async function markLivingAligned(input: {
       ...manifest,
       living: {
         ...living,
-        watchPaths: projectLegacyWatchPaths(nextScopes, living.watchPaths),
         reflectedCommit: allAligned ? resolvedCommit : living.reflectedCommit,
       },
       livingScopes: nextScopes,
@@ -3334,12 +2941,79 @@ export async function markLivingAligned(input: {
       targetCommit: resolvedCommit,
       allAligned,
       undoSnapshot: {
-        designReflectedCommit: living.reflectedCommit,
-        artboards: undoArtboards,
+        ...snapshotBaselines(manifest, targetIds),
         postAlignDigest: postAlignSnap.contentDigest,
       },
     };
   });
+}
+
+type BaselineSnapshot = Omit<LivingBaselineSnapshot, "postAlignDigest">;
+
+/** The commit an artboard was last known to match, or null when it was never compared. */
+export function baselineOf(manifest: Manifest, artboardId: string): string | null {
+  const own = manifest.livingScopes?.artboards?.[artboardId];
+  return (own && "reflectedCommit" in own ? own.reflectedCommit : manifest.living?.reflectedCommit) ?? null;
+}
+
+function snapshotBaselines(manifest: Manifest, artboardIds: readonly string[]): BaselineSnapshot {
+  const artboards: BaselineSnapshot["artboards"] = {};
+  for (const id of artboardIds) {
+    const entry = manifest.livingScopes?.artboards?.[id];
+    artboards[id] =
+      entry && "reflectedCommit" in entry ? { present: true, reflectedCommit: entry.reflectedCommit ?? null } : { present: false };
+  }
+  return { designReflectedCommit: manifest.living!.reflectedCommit, artboards };
+}
+
+/** Keeps "inherits the design's baseline" apart from an explicit empty one. */
+function withBaselines(manifest: Manifest, snapshot: BaselineSnapshot): Manifest {
+  const prevLiving = manifest.living!;
+  const prevScopes = manifest.livingScopes;
+  const nextArtboards: NonNullable<LivingScopes["artboards"]> = {
+    ...(prevScopes?.artboards ?? {}),
+  };
+
+  for (const [id, entry] of Object.entries(snapshot.artboards)) {
+    if (!manifest.artboards.some((board) => board.id === id)) continue;
+    const existing = nextArtboards[id];
+    if (entry.present) {
+      nextArtboards[id] = {
+        ...(existing ?? {}),
+        reflectedCommit: entry.reflectedCommit ?? null,
+      };
+    } else if (existing) {
+      const { reflectedCommit: _removed, ...rest } = existing;
+      if (rest.watchPaths?.length || rest.kind) {
+        nextArtboards[id] = rest;
+      } else {
+        delete nextArtboards[id];
+      }
+    }
+  }
+
+  const hasScopesData =
+    Boolean(prevScopes?.sharedWatchPaths?.length) ||
+    Boolean(prevScopes?.ignorePaths?.length) ||
+    Object.keys(nextArtboards).length > 0;
+  const nextScopes: LivingScopes | undefined = hasScopesData
+    ? {
+        version: 1,
+        ...(prevScopes?.sharedWatchPaths ? { sharedWatchPaths: prevScopes.sharedWatchPaths } : {}),
+        ...(prevScopes?.ignorePaths ? { ignorePaths: prevScopes.ignorePaths } : {}),
+        artboards: nextArtboards,
+      }
+    : undefined;
+
+  const { livingScopes: _oldScopes, ...restManifest } = manifest;
+  return {
+    ...restManifest,
+    living: {
+      ...prevLiving,
+      reflectedCommit: snapshot.designReflectedCommit,
+    },
+    ...(nextScopes ? { livingScopes: nextScopes } : {}),
+  };
 }
 
 /**
@@ -3368,52 +3042,7 @@ export async function restoreLivingBaselines(input: {
       throw new Error("Design changed after marking aligned; undo skipped to preserve newer edits.");
     }
 
-    const manifest = read.manifest;
-    const prevLiving = manifest.living!;
-    const prevScopes = manifest.livingScopes;
-    const nextArtboards: NonNullable<LivingScopes["artboards"]> = {
-      ...(prevScopes?.artboards ?? {}),
-    };
-
-    for (const [id, entry] of Object.entries(input.snapshot.artboards)) {
-      const existing = nextArtboards[id];
-      if (entry.present) {
-        nextArtboards[id] = {
-          ...(existing ?? {}),
-          reflectedCommit: entry.reflectedCommit ?? null,
-        };
-      } else if (existing) {
-        const { reflectedCommit: _removed, ...rest } = existing;
-        if (rest.watchPaths?.length || rest.kind) {
-          nextArtboards[id] = rest;
-        } else {
-          delete nextArtboards[id];
-        }
-      }
-    }
-
-    const hasScopesData =
-      Boolean(prevScopes?.sharedWatchPaths?.length) ||
-      Boolean(prevScopes?.ignorePaths?.length) ||
-      Object.keys(nextArtboards).length > 0;
-    const nextScopes: LivingScopes | undefined = hasScopesData
-      ? {
-          version: 1,
-          ...(prevScopes?.sharedWatchPaths ? { sharedWatchPaths: prevScopes.sharedWatchPaths } : {}),
-          ...(prevScopes?.ignorePaths ? { ignorePaths: prevScopes.ignorePaths } : {}),
-          artboards: nextArtboards,
-        }
-      : undefined;
-
-    const { livingScopes: _oldScopes, ...restManifest } = manifest;
-    const restoredManifest: Manifest = {
-      ...restManifest,
-      living: {
-        ...prevLiving,
-        reflectedCommit: input.snapshot.designReflectedCommit,
-      },
-      ...(nextScopes ? { livingScopes: nextScopes } : {}),
-    };
+    const restoredManifest = withBaselines(read.manifest, input.snapshot);
     await store.writeManifest(input.storageRoot, input.slug, restoredManifest);
     const postRestoreSnap = await captureDesignSnapshot(input.storageRoot, input.slug);
 
@@ -3437,162 +3066,5 @@ export async function restoreLivingBaselines(input: {
     }
 
     return { slug: input.slug, restored: true };
-  });
-}
-
-/**
- * Updates per-artboard `livingScopes` (`watchPaths`, `kind`, `sharedWatchPaths`, `ignorePaths`)
- * while preserving existing per-artboard `reflectedCommit` baselines, projecting valid legacy
- * `living.watchPaths`, invalidating stale candidates, and NEVER silently authorizing unauthorized
- * `remote_pull` designs.
- */
-export async function updateLivingScopes(input: {
-  storageRoot: string;
-  workspaceRoot: string;
-  workspaceId?: string | null;
-  slug: string;
-  sharedWatchPaths?: string[];
-  ignorePaths?: string[];
-  artboards: Record<string, { watchPaths?: string[]; kind?: LivingArtboardKind }>;
-  paseoHome?: string;
-  runner?: CommandRunner;
-  now?: () => number;
-}): Promise<{
-  slug: string;
-  livingConfigHash: string;
-  scopingMode: "artboard" | "coarse";
-}> {
-  const runner = input.runner ?? defaultCommandRunner;
-  const now = input.now ?? Date.now;
-  const paseoHome = input.paseoHome ?? resolvePaseoHome();
-  const meta: store.CanvasMetaUpdate = { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot };
-
-  return store.withDesignLock(input.storageRoot, input.slug, async () => {
-    const read = await store.readManifest(input.storageRoot, input.slug);
-    if (!read.manifest || !read.manifest.living) {
-      throw new Error(`Design "${input.slug}" does not have Living Design enabled.`);
-    }
-    const manifest = read.manifest;
-    const prevLiving = manifest.living!;
-    const prevScopes = manifest.livingScopes;
-    const validIds = new Set(manifest.artboards.map((b) => b.id));
-
-    const canvasRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
-    const repo = await detectGitHubRepo(input.workspaceRoot, { runner }).catch(() => null);
-    const repoNodeId = repo ? await getBoundRepoNodeId(repo.repositoryId, paseoHome) : null;
-    const wasAlreadyAuthorized = evaluateLivingExecutionAuth({
-      canvas: canvasRead.canvas,
-      slug: input.slug,
-      manifest,
-      repositoryId: repo?.repositoryId ?? null,
-      repoNodeId,
-    }).authorized;
-
-    const nextArtboards: NonNullable<LivingScopes["artboards"]> = {};
-    for (const board of manifest.artboards) {
-      const prevEntry = prevScopes?.artboards?.[board.id];
-      const patch = input.artboards[board.id];
-      const watchPaths =
-        patch?.watchPaths !== undefined
-          ? patch.watchPaths.filter((p) => p.trim().length > 0)
-          : prevEntry?.watchPaths;
-      const kind = patch?.kind !== undefined ? patch.kind : prevEntry?.kind;
-      const reflectedCommit =
-        prevEntry && "reflectedCommit" in prevEntry ? prevEntry.reflectedCommit : undefined;
-      if ((watchPaths && watchPaths.length > 0) || kind || reflectedCommit !== undefined) {
-        nextArtboards[board.id] = {
-          ...(watchPaths && watchPaths.length > 0 ? { watchPaths } : {}),
-          ...(kind ? { kind } : {}),
-          ...(reflectedCommit !== undefined ? { reflectedCommit } : {}),
-        };
-      }
-    }
-    // Drop keys for removed artboards while retaining valid ones.
-    for (const key of Object.keys(nextArtboards)) {
-      if (!validIds.has(key)) delete nextArtboards[key];
-    }
-
-    const sharedWatchPaths =
-      input.sharedWatchPaths !== undefined
-        ? input.sharedWatchPaths.filter((p) => p.trim().length > 0)
-        : prevScopes?.sharedWatchPaths;
-    const ignorePaths =
-      input.ignorePaths !== undefined
-        ? input.ignorePaths.filter((p) => p.trim().length > 0)
-        : prevScopes?.ignorePaths;
-
-    const nextScopes: LivingScopes = {
-      version: 1,
-      ...(sharedWatchPaths && sharedWatchPaths.length > 0 ? { sharedWatchPaths } : {}),
-      ...(ignorePaths && ignorePaths.length > 0 ? { ignorePaths } : {}),
-      artboards: nextArtboards,
-    };
-
-    const projected = projectLegacyWatchPaths(nextScopes, prevLiving.watchPaths);
-    if (projected.length === 0) {
-      throw new Error("Living Design requires at least one shared or per-artboard watchPath.");
-    }
-
-    const nextLiving: LivingDesign = {
-      ...prevLiving,
-      watchPaths: projected,
-    };
-    const nextManifest: Manifest = {
-      ...manifest,
-      living: nextLiving,
-      livingScopes: nextScopes,
-    };
-    await store.writeManifest(input.storageRoot, input.slug, nextManifest);
-
-    const newConfigHash = store.computeLivingConfigHash(nextLiving, nextScopes);
-
-    // Strictly preserve unauthorized state on remote_pull designs; only update hash if ALREADY fully authorized!
-    if (wasAlreadyAuthorized) {
-      await store.recordLivingAuth(
-        input.storageRoot,
-        input.slug,
-        {
-          authorized: true,
-          repositoryId: repo?.repositoryId ?? null,
-          repoNodeId,
-          designId: nextManifest.designId ?? null,
-          livingConfigHash: newConfigHash,
-          authorizedAt: now(),
-          source: canvasRead.canvas?.livingAuth?.[input.slug]?.source === "local_confirm" ? "local_confirm" : "local_tool",
-        },
-        meta,
-      );
-    }
-
-    // Supersede any in-flight/parked candidate whose inputs changed.
-    const curState = canvasRead.canvas?.livingState?.[input.slug];
-    if (curState && (curState.status === "running" || APPLYABLE_CANDIDATE_STATUSES.has(curState.status))) {
-      const oldCand = curState.candidateDir;
-      await persistLivingState(
-        input.storageRoot,
-        input.slug,
-        {
-          ...curState,
-          status: "superseded",
-          runId: null,
-          startDigest: null,
-          candidateDir: null,
-          selectedArtboardIds: undefined,
-          backgroundAgentId: null,
-          lastCheckedAt: now(),
-          lastError: "Superseded after Living Design artboard scopes were updated.",
-          updatedAt: now(),
-        },
-        meta,
-      );
-      if (oldCand) await safeRemoveCandidateDir(oldCand, paseoHome);
-    }
-
-    const hasArtboardScopes = Object.values(nextArtboards).some((entry) => (entry.watchPaths?.length ?? 0) > 0);
-    return {
-      slug: input.slug,
-      livingConfigHash: newConfigHash,
-      scopingMode: hasArtboardScopes ? "artboard" : "coarse",
-    };
   });
 }

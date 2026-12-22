@@ -16,7 +16,7 @@ import {
 } from "../server/cover-cache";
 import { resolveRenderer } from "../server/png-renderer";
 import * as store from "../server/store";
-import { createDesignAgent, inspectDesignAgent, listWorkspaceAgents, type PaseoApi } from "../server/workspace";
+import { createDesignAgent, listWorkspaceAgents, type PaseoApi } from "../server/workspace";
 import { PROTOCOL_MARK } from "../shared/runtime-protocol";
 
 const THEME = {
@@ -376,38 +376,6 @@ describe("concurrent comment safety, contentVersion separation, workspace inspec
     );
     const afterHtml = await store.viewDesign(tempRoot, "beta");
     expect(afterHtml.artboards[0]!.contentVersion).not.toBe(cv1);
-  });
-
-  test("inspectDesignAgent clears stale workspaceId when workspace is no longer active so orphaned preview works", async () => {
-    const storageRoot = path.join(tempRoot, "orphan-storage");
-    await mkdir(path.join(storageRoot, "old-design"), { recursive: true });
-    await store.initCanvas(storageRoot, { workspaceId: "wks_removed", workspaceRoot: path.join(tempRoot, "gone") });
-
-    const fakePaseo = {
-      agents: { list: async () => ({ entries: [] }) },
-      workspaces: {
-        ref: () => ({
-          refresh: async () => null,
-        }),
-      },
-    } as unknown as PaseoApi;
-
-    const inspected = await inspectDesignAgent(
-      fakePaseo,
-      {
-        storageRoot,
-        storageKey: "gone-1234567890",
-        mode: "external",
-        readOnly: true,
-        workspaceRoot: path.join(tempRoot, "gone"),
-        workspaceId: "wks_removed",
-      },
-      "old-design",
-    );
-    expect(inspected.state).toBe("missing");
-    if (inspected.state === "missing") {
-      expect(inspected.workspaceId).toBeNull();
-    }
   });
 
   test("listWorkspaceAgents paginates past the first page to find agents in older workspaces", async () => {

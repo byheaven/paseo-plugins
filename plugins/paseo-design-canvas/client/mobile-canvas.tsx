@@ -34,15 +34,18 @@ import {
 import { PLUGIN_ICON_SVG } from "./icons";
 import { isRenderableComponent, resolveEffectiveTargetAgent } from "./layout-helper";
 import {
-  hasLivingTracking,
+  artboardLivingLabel,
+  artboardLivingStatuses,
+  isLivingBarWorking,
   livingBar,
-  LivingImpactController,
-  type LivingImpactHost,
+  LivingController,
+  type LivingHost,
   type LivingNotice,
+  livingNoticeAction,
   livingNoticeText,
-  staleArtboardIds,
-} from "./living-impact";
-import { LivingBarView, LivingImpactSheet, LivingImpactSheetFooter, type LivingUndo } from "./mobile-living";
+  NOTICE_ACTION_MS,
+} from "./living";
+import { LivingBarView, LivingNoticeBanner, type LivingUndo } from "./mobile-living";
 import {
   type AgentStatus,
   type CanvasApi,
@@ -62,7 +65,6 @@ type Colors = PluginHostProps["theme"]["colors"];
 type MobileMode = "preview" | "comment";
 
 const LIVING_FOCUS_RECHECK_MS = 5_000;
-const LIVING_UNDO_MS = 8_000;
 
 const COLOR_PRESETS = ["#d97757", "#3b82f6", "#16a34a", "#f59e0b", "#ec4899", "#8b5cf6", "#111827", "#ffffff"];
 
@@ -1037,19 +1039,20 @@ export function MobileCanvas({
 
   // ---- Living Design ----
 
-  const [livingExpanded, setLivingExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [livingUndo, setLivingUndo] = useState<LivingUndo | null>(null);
 
   useEffect(() => {
     if (!livingUndo) return;
-    const timer = setTimeout(() => setLivingUndo(null), LIVING_UNDO_MS);
+    const timer = setTimeout(() => setLivingUndo(null), NOTICE_ACTION_MS);
     return () => clearTimeout(timer);
   }, [livingUndo]);
 
-  const livingHostRef = useRef<LivingImpactHost | null>(null);
+  const livingHostRef = useRef<LivingHost | null>(null);
   livingHostRef.current = {
     api: () => (effectiveReadOnlyRef.current ? {} : apiRef.current),
     flushEdits: flushMobileWrites,
+    isEditing: (targetSlug, artboardIds) =>
+      newCommentDraft?.slug === targetSlug && artboardIds.includes(newCommentDraft.artboardId),
     designContext: (targetSlug) => ({
       manifest: designRef.current?.slug === targetSlug ? designRef.current.manifest : null,
       storagePath: designRef.current?.storagePath ?? listRef.current?.storagePath ?? null,
@@ -1073,28 +1076,30 @@ export function MobileCanvas({
     notify: (notice: LivingNotice) => {
       if (!mountedRef.current) return;
       const text = livingNoticeText(notice, t);
-      setLivingUndo(null);
-      if (notice.kind === "aligned" && notice.undo) {
-        const undo = notice.undo;
-        setLivingUndo({
-          text,
-          run: () => {
-            setLivingUndo(null);
-            undo();
-          },
-        });
-        return;
-      }
-      if (notice.kind === "handed_off") setRecentChatBanner({ agentId: notice.agentId, text });
+      const action = livingNoticeAction(notice, t);
+      setLivingUndo(
+        action
+          ? {
+              text,
+              label: action.label,
+              run: () => {
+                setLivingUndo(null);
+                action.onClick();
+              },
+            }
+          : null,
+      );
+      if (action) return;
       if (notice.kind === "error") toast.error(text);
-      else toast.show(text, notice.kind === "blocked" ? undefined : { variant: "success" });
+      else toast.show(text, notice.kind === "offline" ? undefined : { variant: "success" });
     },
   };
 
-  const livingRef = useRef<LivingImpactController | null>(null);
-  livingRef.current ??= new LivingImpactController({
+  const livingRef = useRef<LivingController | null>(null);
+  livingRef.current ??= new LivingController({
     api: () => livingHostRef.current!.api(),
     flushEdits: (targetSlug) => livingHostRef.current!.flushEdits(targetSlug),
+    isEditing: (targetSlug, artboardIds) => livingHostRef.current!.isEditing(targetSlug, artboardIds),
     designContext: (targetSlug) => livingHostRef.current!.designContext(targetSlug),
     sendToChat: (targetSlug, build) => livingHostRef.current!.sendToChat(targetSlug, build),
     onDesignChanged: (targetSlug) => livingHostRef.current!.onDesignChanged(targetSlug),
@@ -1104,8 +1109,12 @@ export function MobileCanvas({
   });
   const living = livingRef.current;
   const livingState = useSyncExternalStore(living.subscribe, living.getState, living.getState);
-  const staleBoards = useMemo(
-    () => (api.getLivingImpact && !effectiveReadOnly ? staleArtboardIds(livingState) : new Set<string>()),
+  const currentLivingBar = useMemo(
+    () => (!effectiveReadOnly && api.getLivingImpact ? livingBar(livingState) : null),
+    [api.getLivingImpact, effectiveReadOnly, livingState],
+  );
+  const boardLivingStatuses = useMemo(
+    () => (api.getLivingImpact && !effectiveReadOnly ? artboardLivingStatuses(livingState) : new Map()),
     [api.getLivingImpact, effectiveReadOnly, livingState],
   );
 
@@ -1114,12 +1123,19 @@ export function MobileCanvas({
   useEffect(() => {
     living.setSlug(activeSlugForPin);
     setLivingUndo(null);
-    setLivingExpanded(new Set());
   }, [living, activeSlugForPin]);
 
+  const recapture = livingState.report?.recapture ?? null;
+  const recaptureAgentStatus = useMemo(() => {
+    if (!recapture) return null;
+    const match = liveAgents?.find((entry) => entry.id === recapture.agentId);
+    return match ? match.status : agentStatus;
+  }, [agentStatus, liveAgents, recapture]);
   useEffect(() => {
-    living.setSyncItem(activeSyncItem);
-  }, [living, activeSyncItem, activeSlugForPin]);
+    if (!recapture || !api.getLivingImpact || effectiveReadOnly) return;
+    const running = recaptureAgentStatus === "running" || recaptureAgentStatus === "initializing";
+    if (running !== recapture.active) living.recheck(2_000);
+  }, [api.getLivingImpact, effectiveReadOnly, living, recapture, recaptureAgentStatus]);
 
   // A new version of the same design may carry a new baseline, for example after a chat recaptured a screenshot.
   const livingVersionRef = useRef<{ slug: string; version: string } | null>(null);
@@ -1447,32 +1463,6 @@ export function MobileCanvas({
         </Pressable>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {!effectiveReadOnly && api.getLivingImpact && hasLivingTracking(livingState) && !livingBar(livingState) ? (
-            <Pressable
-              testID="living-header-pill"
-              accessibilityRole="button"
-              accessibilityLabel={t("livingFreshPillHint")}
-              onPress={() => living.open()}
-              style={({ pressed }) => ({
-                minHeight: 34,
-                paddingHorizontal: 9,
-                borderRadius: 8,
-                backgroundColor: pressed ? theme.surface2 : theme.surface0,
-                borderWidth: 1,
-                borderColor: theme.border,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 5,
-              })}
-            >
-              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.statusSuccess }} />
-              <Text style={{ color: theme.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
-                {t("livingFreshPillShort")}
-              </Text>
-            </Pressable>
-          ) : null}
-
           {activeArtboard && !zoomState.isFit ? (
             <Pressable
               accessibilityRole="button"
@@ -1557,13 +1547,13 @@ export function MobileCanvas({
             {artboards.map((board) => {
               const active = board.id === activeArtboardId;
               const boardOpenCount = openCountByBoard.get(board.id) ?? 0;
-              const stale = staleBoards.has(board.id);
+              const livingStatus = boardLivingStatuses.get(board.id) ?? null;
               return (
                 <Pressable
                   key={board.id}
                   accessibilityRole="tab"
                   accessibilityState={{ selected: active }}
-                  accessibilityLabel={stale ? `${board.title}, ${t("livingBadge")}` : board.title}
+                  accessibilityLabel={livingStatus ? `${board.title}, ${artboardLivingLabel(livingStatus, t)}` : board.title}
                   onPress={() => {
                     if (board.id === activeArtboardId) {
                       postToFrame({ type: "fit" });
@@ -1595,7 +1585,7 @@ export function MobileCanvas({
                   >
                     {board.title}
                   </Text>
-                  {stale ? (
+                  {livingStatus ? (
                     <View
                       testID={`living-dot-${board.id}`}
                       style={{
@@ -1754,13 +1744,15 @@ export function MobileCanvas({
         </View>
       ) : !effectiveReadOnly && api.getLivingImpact ? (
         <LivingBarView
-          state={livingState}
-          controller={living}
+          bar={currentLivingBar}
+          busy={syncBusy || livingState.busy !== null}
           t={t}
           colors={theme}
           fontSize={fontSize}
-          syncBusy={syncBusy}
-          undo={livingState.open ? null : livingUndo}
+          onSync={() => void living.sync()}
+          onIgnore={() => void living.ignore()}
+          onViewComments={() => setCommentsSheetOpen(true)}
+          onOpenAgent={onOpenAgent}
         />
       ) : null}
 
@@ -1868,8 +1860,8 @@ export function MobileCanvas({
           </View>
         )}
 
-        {/* Subtle Working Indicator */}
-        {targetBusy && design ? (
+        {/* Subtle Working Indicator (hidden when the Living bar already shows sync progress) */}
+        {targetBusy && design && !isLivingBarWorking(currentLivingBar) ? (
           <View
             pointerEvents="none"
             style={{
@@ -1954,7 +1946,7 @@ export function MobileCanvas({
         ) : null}
 
         {/* One-time subtle wide-board zoom affordance pill */}
-        {mode === "preview" && zoomState.isFit && zoomState.fitZoom < 0.65 && !zoomTipDismissed && !tweaksVisible && stageHtml ? (
+        {mode === "preview" && zoomState.isFit && zoomState.fitZoom < 0.65 && !zoomTipDismissed && !tweaksVisible && !livingUndo && stageHtml ? (
           <Pressable
             accessibilityRole="button"
             onPress={() => {
@@ -2069,6 +2061,18 @@ export function MobileCanvas({
               </Pressable>
             ) : null}
           </View>
+        ) : null}
+
+        {/* Dismissible floating undo pill after Living Design updates or ignores */}
+        {!effectiveReadOnly && design ? (
+          <LivingNoticeBanner
+            notice={livingUndo}
+            onDismiss={() => setLivingUndo(null)}
+            t={t}
+            colors={theme}
+            fontSize={fontSize}
+            bottomOffset={tweaksVisible ? 14 : 72}
+          />
         ) : null}
 
         {/* Thumb-Reachable Floating Bottom Capsule (hidden while Live Tweaks Dock is visible) */}
@@ -3895,57 +3899,6 @@ export function MobileCanvas({
               </View>
             ) : null}
           </ScrollView>
-        </Modal.Content>
-      </Modal>
-
-      {/* ---- Sheet 6: What product code changes mean for this design ---- */}
-      <Modal
-        open={livingState.open}
-        onOpenChange={(open) => {
-          if (!open) living.close();
-        }}
-        title={t("livingPanelTitle")}
-      >
-        <Modal.Content scrollable={false} style={{ flex: 1, minHeight: 0 }}>
-          <ScrollView
-            style={{ flex: 1, minHeight: 0 }}
-            contentContainerStyle={{ paddingHorizontal: 18, paddingTop: 10, paddingBottom: 12 }}
-          >
-            <LivingImpactSheet
-              state={livingState}
-              controller={living}
-              t={t}
-              colors={theme}
-              fontSize={fontSize}
-              syncBusy={syncBusy}
-              undo={livingUndo}
-              expanded={livingExpanded}
-              hideFooter
-              onToggle={(key) =>
-                setLivingExpanded((prev) => {
-                  const next = new Set(prev);
-                  if (!next.delete(key)) next.add(key);
-                  return next;
-                })
-              }
-              onShowArtboard={(boardId) => {
-                living.close();
-                setActiveBoardId(boardId);
-                setZoomState({ zoom: 1, fitZoom: 1, isFit: true });
-              }}
-              chatTarget={targetResolution.agent}
-            />
-          </ScrollView>
-          <LivingImpactSheetFooter
-            state={livingState}
-            controller={living}
-            t={t}
-            colors={theme}
-            fontSize={fontSize}
-            syncBusy={syncBusy}
-            undo={livingUndo}
-            chatTarget={targetResolution.agent}
-          />
         </Modal.Content>
       </Modal>
     </View>

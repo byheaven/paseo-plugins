@@ -120,20 +120,17 @@ export function openDesignInSiblingTab(
     currentWorkspaceId: string;
     slug: string;
     sourceWorkspaceId?: string | null;
-    storageKey?: string | null;
     title?: string | null;
   },
 ): PluginTabLocation & { reused: boolean } {
   const state = layout.get();
   const isSiblingWs = Boolean(input.sourceWorkspaceId && input.sourceWorkspaceId !== input.currentWorkspaceId);
   const sourceWorkspaceId = isSiblingWs ? input.sourceWorkspaceId! : undefined;
-  const storageKey = !sourceWorkspaceId && !input.sourceWorkspaceId && input.storageKey ? input.storageKey : undefined;
 
   const existing = findOpenDesignTab(state, {
     panelWorkspaceId: input.currentWorkspaceId,
     slug: input.slug,
     sourceWorkspaceId: sourceWorkspaceId ?? null,
-    storageKey: storageKey ?? null,
   });
   if (existing) {
     layout.focus(existing.tabId);
@@ -163,7 +160,6 @@ export function openDesignInSiblingTab(
 
   const params: Record<string, string | undefined> = { slug: input.slug };
   if (sourceWorkspaceId) params.sourceWorkspaceId = sourceWorkspaceId;
-  else if (storageKey) params.storageKey = storageKey;
   if (input.title) params.title = input.title;
 
   const location = layout.open({ panelId: PANEL_ID, params }, { placement, intent: "reveal" });
@@ -456,6 +452,13 @@ export function toTabPlacement(placement: PanelPlacement): PluginTabPlacement {
   return { type: "focused" };
 }
 
+function findDesignTabOfAgent(state: PluginWorkspaceLayoutState, agentId: string): PluginTabLocation | null {
+  const tabs = state.tabs.filter((tab) => isDesignPanelId(tab.panelId));
+  const unclaimed = tabs.filter((tab) => !tab.params.agentId);
+  const tab = tabs.find((candidate) => candidate.params.agentId === agentId) ?? (unclaimed.length === 1 ? unclaimed[0] : null);
+  return tab ? { tabId: tab.id, paneId: tab.paneId } : null;
+}
+
 /**
  * Opens the Design Canvas panel using Paseo v0.22.0 `workspaceLayout.open` (replacing deprecated
  * `openPanel`). Defaults to the right sidebar (`explorer`) while leaving the left chat pane focused.
@@ -473,27 +476,30 @@ export function openCanvasInWorkspace(
 ): PluginTabLocation {
   const placement = input?.placement ?? "explorer";
   const state = layout.get();
-  if (input?.slug) {
-    const existing = findOpenDesignTab(state, {
-      panelWorkspaceId: layout.workspaceId,
-      slug: input.slug,
-      sourceWorkspaceId: input.sourceWorkspaceId ?? null,
-      storageKey: input.storageKey ?? null,
-    });
-    if (existing) {
-      layout.focus(existing.tabId);
-      const inExplorer = Boolean(
-        existing.paneId && state.panes.some((pane) => pane.id === existing.paneId && pane.kind === "explorer"),
-      );
-      if (inExplorer || placement === "explorer") {
-        try {
-          layout.explorer.show();
-        } catch {
-          // Ignore on compact layouts.
-        }
+  // Asked for by its chat rather than by name: the design already open next to that chat is the one meant.
+  const existing = input?.slug
+    ? findOpenDesignTab(state, {
+        panelWorkspaceId: layout.workspaceId,
+        slug: input.slug,
+        sourceWorkspaceId: input.sourceWorkspaceId ?? null,
+        storageKey: input.storageKey ?? null,
+      })
+    : input?.agentId
+      ? findDesignTabOfAgent(state, input.agentId)
+      : null;
+  if (existing) {
+    layout.focus(existing.tabId);
+    const inExplorer = Boolean(
+      existing.paneId && state.panes.some((pane) => pane.id === existing.paneId && pane.kind === "explorer"),
+    );
+    if (inExplorer || placement === "explorer") {
+      try {
+        layout.explorer.show();
+      } catch {
+        // Ignore on compact layouts.
       }
-      return existing;
     }
+    return existing;
   }
 
   const params: Record<string, string | undefined> = {};

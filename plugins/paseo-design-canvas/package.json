@@ -2,7 +2,7 @@
   "name": "paseo-design-canvas",
   "private": true,
   "version": "1.0.0",
-  "description": "Collaborative HTML artboard canvas for Paseo with external storage, right-sidebar workflow, cross-model queued handoff, archived agent restore, PNG export, and local image upload.",
+  "description": "Collaborative HTML artboard canvas for Paseo with external storage, right-sidebar workflow, cross-model queued handoff, PNG export, and local image upload.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -25,15 +25,11 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },
-  "dependencies": {
-    "ws": "^8.18.0"
-  },
   "devDependencies": {
     "@getpaseo/plugin": "^0.22.0",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "22.20.2",
     "@types/react": "~19.2.0",
-    "@types/ws": "^8.5.14",
     "happy-dom": "^20.0.0",
     "react": "19.1.0",
     "react-native": "0.81.5",

@@ -82,6 +82,30 @@ describe("layout-helper: right sidebar placement & left conversation binding", (
     expect(calls).toContain('move:tab-canvas:{"type":"explorer"}');
     expect(calls).toContain("explorer.show");
   });
+
+  test("the chat's design button returns to the design already open next to it", () => {
+    const focused: string[] = [];
+    let opened = 0;
+    const design = (id: string, agentId?: string) => ({
+      id,
+      panelId: "paseo-design-canvas/design",
+      params: { agentId, slug: id },
+      paneId: "side",
+    });
+    const tabs = [design("shop", "agt_1"), design("profile", "agt_2")];
+    const layout = {
+      workspaceId: "wks_1",
+      open: () => ({ tabId: `new-${++opened}`, paneId: "side" }),
+      focus: (tabId: string) => void focused.push(tabId),
+      explorer: { show() {} },
+      get: () => ({ panes: [{ id: "side", kind: "explorer" }], tabs }),
+    } as unknown as PluginWorkspaceLayout;
+    expect(openCanvasInWorkspace(layout, { agentId: "agt_2" }).tabId).toBe("profile");
+    expect(focused).toEqual(["profile"]);
+    expect(openCanvasInWorkspace(layout, { agentId: "agt_3" }).tabId).toBe("new-1");
+    tabs.push(design("garden"));
+    expect(openCanvasInWorkspace(layout, { agentId: "agt_3" }).tabId).toBe("garden");
+  });
 });
 
 describe("cross-model target resolution & safe queued send (Red-Team #5)", () => {
