@@ -99,11 +99,7 @@ function QuickPreviewItem({
     });
   };
 
-  const handleAnswerSubmit = async (
-    item: QuestionInboxItem,
-    targetDraft: InboxAnswerDraft,
-    hint?: string,
-  ) => {
+  const handleAnswerSubmit = async (item: QuestionInboxItem, targetDraft: InboxAnswerDraft) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
@@ -114,9 +110,7 @@ function QuickPreviewItem({
       toast.show(
         result.status === "stale"
           ? result.message ?? "该对话已更新"
-          : hint
-            ? `已发送 ${hint} 给 ${item.agentTitle}`
-            : `已发送给 ${item.agentTitle}`,
+          : `已发送给 ${item.agentTitle}`,
         { variant: result.status === "stale" ? "info" : "success" },
       );
       preview.finish(item, true);
@@ -240,8 +234,8 @@ function QuickPreviewItem({
     },
     questions,
     busy,
-    (draft, letter) => {
-      if ("questions" in currentItem) void handleAnswerSubmit(currentItem, draft, letter);
+    (draft) => {
+      if ("questions" in currentItem) void handleAnswerSubmit(currentItem, draft);
     },
   );
   const question = questions[deck.index];
@@ -813,7 +807,7 @@ function QuickPreviewItem({
                   accessibilityLabel="快速补充或回复"
                   value={sel.customText}
                   onChangeText={deck.updateText}
-                  placeholder={deck.quickSend ? "先写补充再点选，或直接输入…" : "补充说明或自定义回复…"}
+                  placeholder="补充说明或自定义回复…"
                   placeholderTextColor={colors.foregroundMuted}
                   style={{
                     minHeight: 38,
@@ -877,28 +871,26 @@ function QuickPreviewItem({
                     </Text>
                   </Pressable>
                 ) : null}
-                {sending || !deck.quickSend || deck.enabled ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ busy: sending }}
-                    accessibilityLabel={sending ? "发送中…" : deck.action.label}
-                    disabled={!deck.enabled}
-                    {...deck.primaryButtonProps}
-                    style={({ pressed }) => ({
-                      flex: 1,
-                      minHeight: 34,
-                      borderRadius: 8,
-                      backgroundColor: colors.accent,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      opacity: !deck.enabled && !sending ? 0.4 : pressed ? 0.85 : 1,
-                    })}
-                  >
-                    <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
-                      {sending ? "发送中…" : deck.action.label}
-                    </Text>
-                  </Pressable>
-                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ busy: sending }}
+                  accessibilityLabel={sending ? "发送中…" : deck.action.label}
+                  disabled={!deck.enabled}
+                  {...deck.primaryButtonProps}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minHeight: 34,
+                    borderRadius: 8,
+                    backgroundColor: colors.accent,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: !deck.enabled && !sending ? 0.4 : pressed ? 0.85 : 1,
+                  })}
+                >
+                  <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
+                    {sending ? "发送中…" : deck.action.label}
+                  </Text>
+                </Pressable>
               </View>
             </View>
           );

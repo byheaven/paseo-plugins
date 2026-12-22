@@ -122,6 +122,11 @@ function button(label: string) {
   return match;
 }
 
+async function answer(label: string) {
+  await act(() => button(label).click());
+  await act(() => button("发送").click());
+}
+
 function connectQueue(items: StructuredQuestionInboxItem[]) {
   const ack = Promise.withResolvers<unknown>();
   release = connectInboxHostRpc({
@@ -235,7 +240,7 @@ test("a queued successor that goes offline before the receipt never opens automa
   receiveHostSnapshot(snapshot(peer, [card(peer, "peer", 2)]), "subscription");
   const ack = connectQueue([current]);
   await render(true);
-  await act(() => button("Answer working").click());
+  await answer("Answer working");
   hosts = [live, cached];
   await render(true);
   await act(() => ack.resolve(actOnAskCardRpc.output.parse({ status: "answered" })));
@@ -258,23 +263,23 @@ test("grouping and skipping never interleave cache, including the last acknowled
   expect(page.textContent).not.toMatch(/连接中|正在连接/);
   await act(() => button("跳过到下一条").click());
   expect(page.textContent).toContain("Answer second");
-  await act(() => button("Answer second").click());
+  await answer("Answer second");
   await act(() => ack.resolve(actOnAskCardRpc.output.parse({ status: "answered" })));
   expect(page.textContent).toContain("Answer first");
-  await act(() => button("Answer first").click());
+  await answer("Answer first");
   expect(order()).toEqual(["other", "old"]);
   expect(page.textContent).not.toMatch(/Answer |Loading/);
   await act(() => button("Conversation old").click());
   expect(page.textContent).toContain("Answer old");
 });
 
-test("a quick answer stays visible and locked until acknowledgement even if both streams advance first", async () => {
+test("a sent answer stays visible and locked until acknowledgement even if both streams advance first", async () => {
   const current = card(live, "now", 1);
   const next = card(live, "next", 2);
   const ack = connectQueue([current, next]);
   setInboxViewState({ selectedFingerprint: current.fingerprint });
   await render(true);
-  await act(() => button("Answer now").click());
+  await answer("Answer now");
   expect(button("Answer now").disabled).toBe(true);
   expect(win.document.body.textContent).toContain("发送中");
   await act(() => {
@@ -295,7 +300,7 @@ test("a rejected answer leaves the same selected draft on screen", async () => {
   const current = card(live, "retry", 1);
   const ack = connectQueue([current]);
   await render(true);
-  await act(() => button("Answer retry").click());
+  await answer("Answer retry");
   await act(() => ack.reject(new Error("Delivery unavailable")));
   expect(button("Answer retry").getAttribute("aria-pressed")).toBe("true");
   expect(win.document.body.textContent).toContain("Delivery unavailable");
@@ -343,7 +348,7 @@ test("sidebar hover skips cache-only rows and advances to a live peer once accep
   await hover("Conversation desktop");
   expect(win.document.body.textContent).not.toContain("Answer desktop");
   await hover("Conversation alpha");
-  await act(() => button("Answer alpha").click());
+  await answer("Answer alpha");
   await act(() => { receiveHostSnapshot(snapshot(live, [beta], 2), "subscription"); });
   await act(() => { win.dispatchEvent(new win.Event("resize")); });
   expect(win.document.body.textContent).toContain("发送中");
@@ -367,7 +372,7 @@ test("three cards in one chat never show the newest card in place of the selecte
   const ack = connectQueue([first, second, third]);
   await render(true);
   const page = win.document.body;
-  await act(() => button("Answer one").click());
+  await answer("Answer one");
   publish(third);
   await render(true);
   expect(page.textContent).toContain("发送中");

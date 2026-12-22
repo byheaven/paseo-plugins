@@ -26,7 +26,7 @@ export const questionDraftPayloadSchema = z.object({
   kind: z.literal("question"),
   answers: z.record(z.string(), questionAnswerSelectionSchema),
   activeIndex: z.number().int().min(0).max(64),
-  holdBeforeSend: z.boolean(),
+  holdBeforeSend: z.boolean().default(false),
 });
 
 export const reportDraftPayloadSchema = z.object({
@@ -149,6 +149,20 @@ export function normalizeQuestionAnswers(answers: InboxAnswerDraft): InboxAnswer
     };
   }
   return cleaned;
+}
+
+export function questionDraftPayload(
+  answers: InboxAnswerDraft,
+  activeIndex: number,
+): QuestionDraftPayload {
+  const cleaned = normalizeQuestionAnswers(answers);
+  return {
+    kind: "question",
+    answers: cleaned,
+    activeIndex,
+    // Older installations sharing this draft send on tap unless told to hold.
+    holdBeforeSend: Object.keys(cleaned).length > 0,
+  };
 }
 
 export function isEmptyDraftPayload(payload: InboxDraftPayload): boolean {

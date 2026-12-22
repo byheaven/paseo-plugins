@@ -1,0 +1,209 @@
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { Window } from "happy-dom";
+import { act, createElement as h } from "react";
+import { normalizeAskUserQuestions } from "../shared/ask-card";
+import { buildStructuredCardFingerprint } from "../shared/drafts";
+import type { InboxAnswerDraft, StructuredQuestionInboxItem } from "../shared/types";
+import { getDraftPayload, mergeDeviceCacheSnapshot, resetDraftStoreForTests } from "./draft-store";
+
+// React decides how to handle text input when it loads, so it needs a DOM by then.
+let win = new Window();
+Object.assign(globalThis, { window: win, document: win.document });
+const { createRoot } = await import("react-dom/client");
+
+const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" } };
+const sent: InboxAnswerDraft[] = [];
+const box = ({ children, testID }) => h("div", { "data-id": testID }, children);
+
+mock.module("react-native", () => ({
+  Platform: { OS: "web" },
+  View: box, Text: box,
+  Pressable: ({ children, disabled, onPress, accessibilityLabel, accessibilityState }) =>
+    h("button", {
+      disabled, onClick: onPress,
+      "aria-label": accessibilityLabel, "aria-pressed": accessibilityState?.selected,
+    }, children),
+}));
+mock.module("@getpaseo/plugin/client/ui", () => ({
+  Icon: () => null, ProviderIcon: () => null, Modal: () => null, Loading: () => null, SidebarRow: () => null, ScrollView: box, Markdown: box,
+  useToast: () => ({ error() {}, show() {} }),
+  TextInput: ({ onKeyPress, onChangeText, value, editable, placeholder }) => h("textarea", {
+    onKeyDown: onKeyPress, onChange: (event) => onChangeText(event.target.value),
+    value, placeholder, disabled: !editable,
+  }),
+}));
+mock.module("@getpaseo/plugin/client", () => ({
+  useAgent: () => null, useHosts: () => [], getPaseoClient: () => null,
+  useRpc: () => null, useSettings: () => null, useComposers: () => [], usePaseo: () => null,
+}));
+const accept = async ({ draft }: { draft: InboxAnswerDraft }) => {
+  sent.push(draft);
+  return { status: "sent", answerText: "" };
+};
+const inboxData = { ...await import("./inbox-data") };
+mock.module("./inbox-data", () => ({
+  ...inboxData,
+  submitInlineAskCardAnswer: accept,
+  sendInboxAnswer: (_item: unknown, draft: InboxAnswerDraft) => accept({ draft }),
+}));
+mock.module("./hover-preview", () => ({ HoverPreviewSurface: ({ children }) => children }));
+
+const { InlineAskCard } = await import("./inline-ask-card");
+const { QuestionCard } = await import("./question-card");
+const { QuickInboxPopover } = await import("./quick-popover");
+
+function item(count: number, multiSelect = false): StructuredQuestionInboxItem {
+  const questions = normalizeAskUserQuestions(Array.from({ length: count }, (_, i) => ({
+    title: `Topic ${i + 1}`, multiSelect, allowCustom: true,
+    options: [{ label: `Keep ${i + 1}`, recommended: true }, { label: `Change ${i + 1}` }],
+  })));
+  const createdAt = new Date().toISOString();
+  return {
+    kind: "structured-question", agentId: "agent", agentTitle: "Conversation", serverId: "host",
+    hostLabel: "Desk", workspaceId: null, workspaceTitle: null, projectKey: "p", projectLabel: "Project",
+    projectOrder: 1, isBot: false, scheduleId: null, provider: "codex", askedAt: Date.now(),
+    fingerprint: buildStructuredCardFingerprint("host", "agent", "card"), cardId: "card",
+    cardData: { cardId: "card", status: "pending", questions, createdAt },
+    questions, createdAtIso: createdAt, precedingContext: "", replyPromptSummary: "",
+  };
+}
+
+const noop = () => {};
+const surfaces = {
+  "timeline card": (it) => h(InlineAskCard, {
+    agentId: it.agentId, host: { id: it.serverId }, item: { data: it.cardData }, theme, layout: { compact: true },
+  }),
+  "inbox card": (it) => h(QuestionCard, {
+    item: it, theme, compact: false, hasNext: false, onOpenAgent: noop, onOpenFile: noop,
+    onAnsweredOrStale: noop, onBusyChange: noop, onSkip: noop,
+  }),
+  "quick popover": (it) => h(QuickInboxPopover, {
+    theme, openScreen: noop,
+    preview: {
+      target: { fingerprint: it.fingerprint, anchor: null }, items: [it], panelProps: {},
+      submitting: noop, finish: noop, close: noop, select: noop,
+    },
+  }),
+};
+let root: ReturnType<typeof createRoot>;
+
+beforeEach(() => {
+  win = new Window();
+  Object.assign(globalThis, {
+    window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true, matchMedia: () => ({ matches: true }),
+  });
+  root = createRoot(win.document.body);
+  sent.length = 0;
+  resetDraftStoreForTests({ webAdapter: null });
+});
+
+afterEach(async () => {
+  await act(() => root.unmount());
+  resetDraftStoreForTests({ webAdapter: null });
+  await win.happyDOM.close();
+  for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia"]) Reflect.deleteProperty(globalThis, key);
+});
+
+const page = () => win.document.body.textContent;
+function button(label: string) {
+  const match = Array.from(win.document.querySelectorAll("button"))
+    .find((node) => node.getAttribute("aria-label") === label || (!node.getAttribute("aria-label") && node.textContent.includes(label)));
+  if (!match) throw new Error(`Expected a button for ${label} in ${page()}`);
+  return match;
+}
+const click = (label: string, detail = 1) => act(async () => {
+  button(label).dispatchEvent(new win.MouseEvent("click", { bubbles: true, detail }));
+});
+const type = (text: string) => act(() => {
+  const input = win.document.querySelector("textarea")!;
+  Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text);
+  input.dispatchEvent(new win.Event("input", { bubbles: true }));
+});
+const enter = () => act(async () => {
+  win.document.querySelector("textarea")!
+    .dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+});
+const pressed = (label: string) => button(label).getAttribute("aria-pressed");
+
+for (const [name, surface] of Object.entries(surfaces)) {
+  const show = (it: StructuredQuestionInboxItem) => act(() => root.render(surface(it)));
+
+  test(`${name}: choosing an answer waits for a note and an explicit send`, async () => {
+    await show(item(1));
+    expect(button("发送").disabled).toBe(true);
+    await click("Keep 1");
+    expect(sent).toEqual([]);
+    expect(pressed("Keep 1")).toBe("true");
+    expect(button("发送").disabled).toBe(false);
+    await click("Change 1");
+    expect([pressed("Keep 1"), pressed("Change 1")]).toEqual(["false", "true"]);
+    await type("after the release");
+    expect(sent).toEqual([]);
+    await click("发送");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!["q-1"]).toMatchObject({ letters: ["B"], customText: "after the release" });
+  });
+
+  test(`${name}: a second press clears the choice, a double-click does not`, async () => {
+    await show(item(1));
+    await click("Keep 1");
+    await click("Keep 1", 2);
+    expect(pressed("Keep 1")).toBe("true");
+    await click("Keep 1");
+    expect(pressed("Keep 1")).toBe("false");
+    expect(button("发送").disabled).toBe(true);
+    expect(sent).toEqual([]);
+  });
+
+  test(`${name}: a deck moves only from its button, and Enter still sends the last answer`, async () => {
+    await show(item(2));
+    await click("Keep 1");
+    expect(page()).toContain("Topic 1");
+    expect(page()).not.toContain("Topic 2");
+    await type("only for the pilot");
+    await click("下一题");
+    expect(page()).toContain("Topic 2");
+    await click("Change 2");
+    expect(sent).toEqual([]);
+    await enter();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      "q-1": { letters: ["A"], customText: "only for the pilot" }, "q-2": { letters: ["B"] },
+    });
+  });
+
+  test(`${name}: no send-mode switch or tap-to-send hint remains`, async () => {
+    for (const it of [item(1), item(2), item(1, true)]) {
+      await show(it);
+      for (const choose of [false, true]) {
+        if (choose) await click("Keep 1");
+        const labels = Array.from(win.document.querySelectorAll("[aria-label],[placeholder]"))
+          .map((node) => `${node.getAttribute("aria-label")} ${node.getAttribute("placeholder")}`).join(" ")
+          .replaceAll("仅填入预览，不自动发送", "");
+        expect(`${page()} ${labels}`).not.toMatch(/即发|选后|已附补充|自动发送|再点选/);
+      }
+      await act(() => root.render(null));
+      resetDraftStoreForTests({ webAdapter: null });
+    }
+  });
+}
+
+test("a stored draft from the tap-to-send version is restored and waits for Send", async () => {
+  const it = item(1);
+  mergeDeviceCacheSnapshot({
+    deletedAt: {}, viewState: {} as never,
+    drafts: { [it.fingerprint]: {
+      fingerprint: it.fingerprint, serverId: it.serverId, agentId: it.agentId, updatedAt: Date.now(),
+      payload: {
+        kind: "question", activeIndex: 0, holdBeforeSend: false,
+        answers: { "q-1": { letters: ["A"], customText: "", useCustom: false } },
+      },
+    } },
+  });
+  await act(() => root.render(surfaces["inbox card"](it)));
+  expect(pressed("Keep 1")).toBe("true");
+  await click("Change 1");
+  expect(sent).toEqual([]);
+  // Peers still running that version read this field; true stops them sending on tap.
+  expect(getDraftPayload(it.fingerprint, "question")?.holdBeforeSend).toBe(true);
+});

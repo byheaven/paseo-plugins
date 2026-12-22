@@ -214,10 +214,7 @@ function InlineQuestion({
   const toast = useToast();
   const slot = useEmbeddedChatSlot();
 
-  const [submitted, setSubmitted] = useState<{
-    draft: InboxAnswerDraft;
-    quick: boolean;
-  } | null>(null);
+  const [submitted, setSubmitted] = useState<InboxAnswerDraft | null>(null);
   const sending = submitted !== null;
   const [dismissing, setDismissing] = useState(false);
   const [localSettled, setLocalSettled] = useState<{
@@ -246,8 +243,8 @@ function InlineQuestion({
     submitDraft,
     () => setErrorText(null),
   );
-  const { index: safeIndex, holdBeforeSend, supportsQuickAutoSend, answeredCount, skippedCount } = deck;
-  const draft = submitted?.draft ?? deck.draft;
+  const { index: safeIndex, answeredCount, skippedCount } = deck;
+  const draft = submitted ?? deck.draft;
   const currentQuestion = data.questions[safeIndex]!;
   const fillRecLabel = answeredCount + skippedCount === 0 ? "全选推荐" : "其余按推荐";
 
@@ -365,12 +362,12 @@ function InlineQuestion({
     );
   }
 
-  async function submitDraft(targetDraft: InboxAnswerDraft, letter?: string) {
+  async function submitDraft(targetDraft: InboxAnswerDraft) {
     if (sendingRef.current || dismissing) return;
     sendingRef.current = true;
     slot?.onCardBusyChange?.(cardFingerprint, true);
     onSubmitting?.(data);
-    setSubmitted({ draft: targetDraft, quick: Boolean(letter) });
+    setSubmitted(targetDraft);
     setErrorText(null);
     try {
       const result = await submitInlineAskCardAnswer({
@@ -595,34 +592,6 @@ function InlineQuestion({
               </Text>
             </Pressable>
           ) : null}
-          {supportsQuickAutoSend ? (
-            <Pressable
-              accessibilityRole="button"
-              disabled={sending || dismissing}
-              onPress={() => deck.setHoldBeforeSend((prev) => !prev)}
-              style={({ pressed }) => ({
-                minHeight: compact ? 30 : 26,
-                paddingHorizontal: 9,
-                paddingVertical: 4,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: holdBeforeSend ? accentText : colors.border,
-                backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                justifyContent: "center",
-              })}
-            >
-              <Text
-                style={{
-                  color: holdBeforeSend ? accentText : colors.foregroundMuted,
-                  fontSize: type.badge,
-                  fontWeight: "600",
-                }}
-              >
-                {holdBeforeSend ? "选后补充" : "点选即发"}
-              </Text>
-            </Pressable>
-          ) : null}
-
           <Pressable
             accessibilityRole="button"
             disabled={sending || dismissing}
@@ -788,11 +757,7 @@ function InlineQuestion({
                     >
                       {stripOptionLetterPrefix(opt.label, opt.letter)}
                     </Text>
-                    {submitted?.quick && selected ? (
-                      <Text accessibilityLiveRegion="polite" style={{ color: accentText, fontSize: type.sm, fontWeight: "600" }}>
-                        发送中…
-                      </Text>
-                    ) : opt.recommended ? (
+                    {opt.recommended ? (
                       <View
                         style={{
                           paddingHorizontal: 6,
@@ -860,88 +825,86 @@ function InlineQuestion({
         <Text style={{ color: colors.statusDanger, fontSize: type.sm}}>{errorText}</Text>
       ) : null}
 
-      {(submitted ? !submitted.quick : !deck.quickSend || deck.enabled) ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            paddingTop: 4,
-            borderTopWidth: 1,
-            borderTopColor: colors.border,
-          }}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          paddingTop: 4,
+          borderTopWidth: 1,
+          borderTopColor: colors.border,
+        }}
+      >
+        <Text
+          numberOfLines={1}
+          style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.sm}}
         >
-          <Text
-            numberOfLines={1}
-            style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.sm}}
-          >
-            {deck.action.kind === "send" && deck.action.enabled && previewText
-              ? `将发送：${previewText}`
-              : isDeck && skippedCount === data.questions.length
-                ? "已跳过全部题目，改答任一题或点忽略"
-                : isDeck
-                  ? skippedCount > 0
-                    ? `已答 ${answeredCount} · 跳过 ${skippedCount} / ${data.questions.length}`
-                    : `已答 ${answeredCount} / ${data.questions.length}`
-                  : "点选选项或输入说明后发送"}
-          </Text>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            {isDeck ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={deck.currentSkipped ? "取消跳过此题" : "跳过此题"}
-                disabled={sending || dismissing}
-                {...deck.skipButtonProps}
-                style={({ pressed }) => ({
-                  minHeight: 38,
-                  paddingHorizontal: 12,
-                  borderRadius: 9,
-                  borderWidth: 1,
-                  borderColor: deck.currentSkipped ? accentText : colors.border,
-                  backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  opacity: sending || dismissing ? 0.5 : 1,
-                })}
-              >
-                <Text
-                  style={{
-                    color: deck.currentSkipped ? accentText : colors.foregroundMuted,
-                    fontSize: type.sm,
-                    fontWeight: "500",
-                  }}
-                >
-                  {deck.currentSkipped ? "取消跳过" : "跳过此题"}
-                </Text>
-              </Pressable>
-            ) : null}
+          {deck.action.kind === "send" && deck.action.enabled && previewText
+            ? `将发送：${previewText}`
+            : isDeck && skippedCount === data.questions.length
+              ? "已跳过全部题目，改答任一题或点忽略"
+              : isDeck
+                ? skippedCount > 0
+                  ? `已答 ${answeredCount} · 跳过 ${skippedCount} / ${data.questions.length}`
+                  : `已答 ${answeredCount} / ${data.questions.length}`
+                : "点选选项或输入说明后发送"}
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {isDeck ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityState={{ busy: sending }}
-              accessibilityLabel={sending ? "发送中…" : deck.action.label}
-              disabled={!deck.enabled}
-              {...deck.primaryButtonProps}
+              accessibilityLabel={deck.currentSkipped ? "取消跳过此题" : "跳过此题"}
+              disabled={sending || dismissing}
+              {...deck.skipButtonProps}
               style={({ pressed }) => ({
-                minHeight: compact ? 34 : 38,
-                paddingHorizontal: compact ? 14 : 16,
+                minHeight: 38,
+                paddingHorizontal: 12,
                 borderRadius: 9,
-                backgroundColor: colors.accent,
+                borderWidth: 1,
+                borderColor: deck.currentSkipped ? accentText : colors.border,
+                backgroundColor: pressed ? colors.surface2 : colors.surface0,
                 alignItems: "center",
                 justifyContent: "center",
-                flexDirection: "row",
-                gap: 6,
-                opacity: !deck.enabled && !sending ? 0.4 : pressed ? 0.85 : 1,
+                opacity: sending || dismissing ? 0.5 : 1,
               })}
             >
-              <Icon name={deck.action.kind === "send" ? "Send" : "ArrowRight"} size={14} color={colors.accentForeground} />
-              <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
-                {sending ? "发送中…" : deck.action.label}
+              <Text
+                style={{
+                  color: deck.currentSkipped ? accentText : colors.foregroundMuted,
+                  fontSize: type.sm,
+                  fontWeight: "500",
+                }}
+              >
+                {deck.currentSkipped ? "取消跳过" : "跳过此题"}
               </Text>
             </Pressable>
-          </View>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ busy: sending }}
+            accessibilityLabel={sending ? "发送中…" : deck.action.label}
+            disabled={!deck.enabled}
+            {...deck.primaryButtonProps}
+            style={({ pressed }) => ({
+              minHeight: compact ? 34 : 38,
+              paddingHorizontal: compact ? 14 : 16,
+              borderRadius: 9,
+              backgroundColor: colors.accent,
+              alignItems: "center",
+              justifyContent: "center",
+              flexDirection: "row",
+              gap: 6,
+              opacity: !deck.enabled && !sending ? 0.4 : pressed ? 0.85 : 1,
+            })}
+          >
+            <Icon name={deck.action.kind === "send" ? "Send" : "ArrowRight"} size={14} color={colors.accentForeground} />
+            <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
+              {sending ? "发送中…" : deck.action.label}
+            </Text>
+          </Pressable>
         </View>
-      ) : null}
+      </View>
     </View>
   );
 }

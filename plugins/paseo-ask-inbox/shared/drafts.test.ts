@@ -5,9 +5,12 @@ import {
   DRAFT_TTL_MS,
   deviceDraftsCacheSchema,
   hasVisibleDraftContent,
+  hostDraftsSnapshotSchema,
+  inboxDraftPayloadSchema,
   isDraftPayloadWithinByteLimit,
   isEmptyDraftPayload,
   pruneDraftCollections,
+  questionDraftPayload,
   type InboxDraftRecord,
 } from "./drafts";
 
@@ -85,6 +88,36 @@ test("distinguishes UI-only state from visible draft badge content and empty pay
     displayMode: "board" as const,
   };
   assert.equal(hasVisibleDraftContent(annotatedReport), true);
+});
+
+test("question drafts saved with, or without, the old send-mode field are restored intact", () => {
+  const answers = { "q-1": { letters: ["A"], customText: "after release", useCustom: false } };
+  for (const field of [{ holdBeforeSend: true }, { holdBeforeSend: false }, {}]) {
+    const record = {
+      fingerprint: "card:h:a:c", serverId: "h", agentId: "a", updatedAt: 1,
+      payload: { kind: "question", answers, activeIndex: 1, ...field },
+    };
+    const drafts = { [record.fingerprint]: record };
+    for (const restored of [
+      deviceDraftsCacheSchema.parse({ drafts }),
+      hostDraftsSnapshotSchema.parse({ serverId: "h", revision: 1, generatedAtMs: 1, drafts, deletedAt: {} }),
+    ]) {
+      const { payload } = restored.drafts[record.fingerprint]!;
+      assert.ok(payload.kind === "question");
+      assert.deepEqual(payload.answers, answers);
+      assert.equal(payload.activeIndex, 1);
+      assert.equal(isEmptyDraftPayload(payload), false);
+    }
+  }
+});
+
+test("an answered draft tells older installations to hold, and a cleared one is removed", () => {
+  const selection = { letters: ["A"], customText: "", useCustom: false };
+  const answered = questionDraftPayload({ "q-1": selection }, 0);
+  assert.deepEqual(inboxDraftPayloadSchema.parse(answered), answered);
+  assert.equal(answered.holdBeforeSend, true);
+  const cleared = questionDraftPayload({ "q-1": { ...selection, letters: [] } }, 0);
+  assert.equal(isEmptyDraftPayload(cleared), true);
 });
 
 test("pruneDraftCollections enforces TTL, LRU entry cap, and tombstone precedence", () => {
