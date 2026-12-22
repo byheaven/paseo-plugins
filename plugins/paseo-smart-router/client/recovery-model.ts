@@ -1,5 +1,6 @@
 import {
   formatBadgeLabel,
+  formatWaitThresholdMinutes,
   type AutoResumeState,
   type TrackedAutoResumeEntry,
 } from "../shared/auto-resume";
@@ -118,8 +119,44 @@ export function recoveryHeadline(entry: TrackedRecoveryEntry): string {
       : "回合意外中断，稍后自动重试";
   }
   const { state } = entry;
-  if (state.mode === "delegated") return "重置要等 5 小时以上，已交给 Bot 切换模型";
+  if (state.mode === "delegated") {
+    if (state.deliveryStatus === "sending") {
+      return "正在通知 Bot 评估处理本次限额";
+    }
+    const reason = state.delegationGuard?.handoffReason;
+    const hasThreshold = typeof state.thresholdMinutes === "number" && state.thresholdMinutes > 0;
+    const thresholdText = hasThreshold ? formatWaitThresholdMinutes(state.thresholdMinutes!) : null;
+    if (reason === "wait_only_long_horizon" || state.delegationGuard?.noAutoDowngrade) {
+      return "路由设为仅等重置，但本次等待较长，已交给 Bot 评估处理";
+    }
+    if (reason === "failover_disabled") {
+      return thresholdText
+        ? `自动切模已关闭，等待超过 ${thresholdText}，已交给 Bot 决策`
+        : "自动切模已关闭，已交给 Bot 决策";
+    }
+    if (reason === "loop_guard") {
+      return "已达 30 分钟切模上限，已交给 Bot 决策";
+    }
+    if (reason === "direct_opted_out") {
+      return thresholdText
+        ? `直连会话已禁用自动切模，等待超过 ${thresholdText}，已交给 Bot 决策`
+        : "直连会话已禁用自动切模，已交给 Bot 决策";
+    }
+    if (reason === "routed_missing") {
+      return "所属路由已失效，已交给 Bot 决策";
+    }
+    if (state.delegationGuard?.familyLocked) {
+      return thresholdText
+        ? `直连会话等待超过 ${thresholdText} 且无同家族候选，已交给 Bot 决策`
+        : "直连会话无可用同家族候选，已交给 Bot 决策";
+    }
+    if (thresholdText) {
+      return `等待超过 ${thresholdText} 且无自动候选，已交给 Bot 决策`;
+    }
+    return "无可用自动切换候选，已交给 Bot 决策";
+  }
   if (state.status === "resuming") return "额度已恢复，正在自动续跑";
   if (state.status === "verifying") return "正在核对实时配额余量";
+  if (state.waitPolicyKind === "wait_only") return "本路由设为仅等重置，重置后自动续跑";
   return "模型额度已用尽，重置后自动续跑";
 }

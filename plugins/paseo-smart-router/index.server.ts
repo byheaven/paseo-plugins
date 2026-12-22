@@ -20,6 +20,7 @@ import {
   clearCooldownRpc,
   clusterStatusRpc,
   errorRetryEventsSub,
+  executeSwitchRpc,
   hostHealthRpc,
   manageProviderProfileRpc,
   routerDecisionsRpc,
@@ -30,6 +31,7 @@ import {
 import {
   DEFAULT_SMART_ROUTER_CONFIG,
   SMART_ROUTER_PROVIDER_ID,
+  normalizeSmartRouterConfigForWrite,
   parseSmartRouterConfig,
   smartRouterSettings,
   tryParseSmartRouterConfig,
@@ -57,8 +59,13 @@ import {
   manageNativeProviderProfile,
 } from "./server/provider-profile-store";
 import { buildRouterPreview, handleAgentCreateBefore } from "./server/route-hook";
+import { createAgentRecoveryLock } from "./server/recovery-switches";
 import { HostStateEpochTracker } from "./server/state-epoch";
-import { createSwitchAgentProviderTool } from "./server/switch-tool";
+import {
+  createSwitchAgentProviderTool,
+  executeAuthorizedLocalSwitch,
+  type SwitchToolDeps,
+} from "./server/switch-tool";
 import { SmartRouterUsageCache, hasValidQuotaWindows } from "./server/usage-cache";
 import { createSmartRouterUsageSource } from "./server/usage-source";
 import {
@@ -221,18 +228,25 @@ export function createSmartRouterServer(
     },
   });
   const reporter = createFailureReporter(server);
+  const agentRecoveryLock = createAgentRecoveryLock();
   let initialSettingsReadPromise: Promise<void> = Promise.resolve();
+  const isSettingsUsable = (): boolean =>
+    !disposed && settingsReady && settingsValid && hasLoadedSettingsOnce;
   const ensureSettingsReady = async (): Promise<boolean> => {
     if (!hasLoadedSettingsOnce) {
       await initialSettingsReadPromise.catch(() => {});
     }
     return hasLoadedSettingsOnce;
   };
-  const switchAgentProviderTool = createSwitchAgentProviderTool({
+  const switchToolDeps: SwitchToolDeps = {
     getConfig,
     ensureSettingsReady,
+    isSettingsUsable,
     usageCache,
-  });
+    cooldownStore,
+    recoveryLock: agentRecoveryLock,
+  };
+  const switchAgentProviderTool = createSwitchAgentProviderTool(switchToolDeps);
   const clusterRoutingTool = createClusterRoutingTool({
     getConfig,
     usageCache,
@@ -244,14 +258,17 @@ export function createSmartRouterServer(
   const handlingFailures = new Set<string>();
   const piFallback = new PiFallbackCoordinator({
     getConfig,
+    isSettingsUsable,
+    recoveryLock: agentRecoveryLock,
     usageCache,
     cooldownStore,
     decisionLog,
   });
   const cyberPolicyFailover = new CyberPolicyFailoverCoordinator(reporter, {
     handlingFailure: (id) => handlingFailures.has(id),
-    isEnabled: () => settingsReady && currentConfig.recovery.enabled,
+    isEnabled: () => isSettingsUsable() && currentConfig.recovery.enabled,
     getConfig,
+    recoveryLock: agentRecoveryLock,
     usageCache,
     cooldownStore,
     decisionLog,
@@ -261,16 +278,12 @@ export function createSmartRouterServer(
     usageCache,
   });
   const isAgySubagentWaitGuardEnabled = (): boolean =>
-    !disposed &&
-    settingsReady &&
-    settingsValid &&
-    hasLoadedSettingsOnce &&
-    currentConfig.policy.antigravitySubagentWaitGuard === true;
-  const isSettingsUsable = (): boolean =>
-    !disposed && settingsReady && settingsValid && hasLoadedSettingsOnce;
+    isSettingsUsable() && currentConfig.policy.antigravitySubagentWaitGuard === true;
   const agyScheduleHook = new AgyScheduleHookManager(overrides?.agyScheduleHookDeps);
   const autoResume = new AutoResumeCoordinator(reporter, {
     getConfig,
+    isSettingsUsable,
+    recoveryLock: agentRecoveryLock,
     usageCache,
     cooldownStore,
     decisionLog,
@@ -278,7 +291,7 @@ export function createSmartRouterServer(
   const errorRetry = new ErrorRetryCoordinator(reporter, {
     handlingFailure: (id) => handlingFailures.has(id),
     isEnabled: () =>
-      settingsReady && currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
+      isSettingsUsable() && currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
     getConfig,
     usageCache,
     cooldownStore,
@@ -471,6 +484,9 @@ export function createSmartRouterServer(
     if (lastPaseo) {
       void usageCache.scheduleAntigravityRefresh(lastPaseo);
       startRecovery(lastPaseo);
+      if (isSettingsUsable() && currentConfig.recovery.enabled) {
+        autoResume.onConfigChanged(lastPaseo);
+      }
     } else if (settingsReady && needsRecovery() && !bootstrapping) {
       bootstrapping = true;
       void bootstrapRecovery().finally(() => {
@@ -702,6 +718,13 @@ export function createSmartRouterServer(
             }
             const nextControls = { ...(rawControls as Record<string, unknown>) };
             delete nextControls[input.id];
+            const parsedValues = tryParseSmartRouterConfig({
+              ...readRes.values,
+              providerControls: nextControls,
+            });
+            const nextValues = parsedValues.ok
+              ? normalizeSmartRouterConfigForWrite(parsedValues.config)
+              : { ...readRes.values, providerControls: nextControls };
             const writeRes = await invokePluginRpc<{
               status?: string;
               ok?: boolean;
@@ -712,7 +735,7 @@ export function createSmartRouterServer(
               method: "settings.smart-router.write",
               input: {
                 revision: readRes.revision,
-                values: { ...readRes.values, providerControls: nextControls },
+                values: nextValues,
               },
               timeoutMs: 3_000,
             });
@@ -836,6 +859,11 @@ export function createSmartRouterServer(
   server.handle(cancelAutoResumeRpc, async (input, { paseo }) => {
     lastPaseo = paseo;
     return autoResume.cancel(input, paseo);
+  });
+
+  server.handle(executeSwitchRpc, async (input, { paseo }) => {
+    bindPaseo(paseo);
+    return executeAuthorizedLocalSwitch(input, paseo, switchToolDeps);
   });
 
   server.handle(autoResumeEventsSub, async (_input, { paseo, push, signal }) => {
@@ -970,7 +998,7 @@ export function createSmartRouterServer(
     async ({ agent, outcome, turnId }, { paseo }) => {
       bindPaseo(paseo);
       await nativeModeGuard.onTurnAfter(agent.id, turnId);
-      if (!settingsReady || !currentConfig.recovery.enabled) return;
+      if (!isSettingsUsable() || !currentConfig.recovery.enabled) return;
 
       const claimActive = outcome.kind === "failed" && !isHiddenHelperAgent(agent);
       if (claimActive) {

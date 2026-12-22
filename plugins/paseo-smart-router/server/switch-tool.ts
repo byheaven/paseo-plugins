@@ -1,60 +1,72 @@
 import { randomBytes } from "node:crypto";
-import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
+import { defineAgentTool, type AgentToolDefinition, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { BOT_SWITCH_MESSAGE_PREFIX } from "../shared/auto-resume";
+import {
+  BOT_SWITCH_MESSAGE_PREFIX,
+  evaluateUsageReadiness,
+  readAgentAutoResumeState,
+} from "../shared/auto-resume";
 import { hostHealthSnapshotSchema, type HostHealthSnapshot } from "../shared/cluster";
 import {
   resolveProviderSwitchMode,
   type ProviderModeEntryLike,
 } from "../shared/mode-mapping";
+import { appliesToModel } from "../shared/omp-quota";
 import {
+  buildProviderMetaMap,
   inferBaseFamilyFromId,
+  isCodexFamily,
   isFamilyDisabled,
   resolveKnownFamilyOrFailClosed,
+  resolveModelFamily,
   type ProviderFamilyLookup,
+  type ProviderRuntimeMeta,
 } from "../shared/provider-family";
+import {
+  SMART_ROUTER_ROUTE_METADATA_KEY,
+  classifySessionOrigin,
+  parseRouteProvenance,
+} from "../shared/route-metadata";
+import {
+  isCreditsBurnReportFresh,
+  resolveProviderBillingMode,
+} from "../shared/routing-engine";
+import {
+  executeSwitchInputSchema,
+  executeSwitchOutputSchema,
+  type ExecuteSwitchOutput,
+} from "../shared/rpc";
 import type { SmartRouterConfig } from "../shared/settings";
+import type { NormalizedUsageReport } from "../shared/usage-types";
+import type { CooldownStore } from "./cooldown-store";
 import { invokePluginRpc } from "./host-rpc";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
-import { liveDelegation } from "./resume-lifecycle";
+import {
+  commitRecoverySwitch,
+  defaultAgentRecoveryLock,
+  hasExceededRecoverySwitchBudget,
+  inspectStopTurnSafety,
+  releaseRecoverySwitchIfUnchanged,
+  reserveRecoverySwitch,
+  type AgentRecoveryLock,
+} from "./recovery-switches";
+import {
+  agentModel,
+  isEligible,
+  obsoleteJob,
+  refreshForRecovery,
+  timeMs,
+  type ResumeAgent,
+} from "./resume-lifecycle";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
-const switchAgentProviderInputSchema = z.object({
-  agentId: z.string().min(1).max(128).describe("Target agent ID to switch in-place."),
-  expectedJobId: z
-    .string()
-    .min(1)
-    .max(96)
-    .optional()
-    .describe("For a quota handoff, copy the expectedJobId from the handoff. A retired stop skips the switch."),
-  provider: z
-    .string()
-    .min(1)
-    .max(96)
-    .describe("Destination provider ID (for example claude, codex, or better-paseo-antigravity)."),
-  model: z.string().min(1).max(128).describe("Destination model ID supported by the provider."),
-  modeId: z
-    .string()
-    .min(1)
-    .max(64)
-    .optional()
-    .describe("Optional session mode ID for the destination provider."),
-  thinkingOptionId: z
-    .string()
-    .min(1)
-    .max(64)
-    .optional()
-    .describe("Optional thinking/effort option ID for the destination provider."),
-  providerOptions: z
-    .record(z.string(), z.unknown())
-    .optional()
-    .describe("Optional provider-specific feature values (for example { service_tier: 'priority' })."),
-  prompt: z
-    .string()
-    .trim()
-    .min(1)
-    .max(64000)
-    .describe("Message queued on the target conversation right after switching providers."),
+type Paseo = PluginHandlerContext["paseo"];
+
+const CREDITS_BURN_FRESH_TTL_MS = 60_000;
+
+export type LocalSwitchInput = z.output<typeof executeSwitchInputSchema>;
+
+const switchAgentProviderInputSchema = executeSwitchInputSchema.extend({
   serverId: z
     .string()
     .min(1)
@@ -63,13 +75,541 @@ const switchAgentProviderInputSchema = z.object({
     .describe("Optional linked host serverId when switching an agent hosted on another machine."),
 });
 
-export function createSwitchAgentProviderTool(deps?: {
+export interface SwitchToolDeps {
+  now?: () => number;
   getConfig?: () => SmartRouterConfig;
   ensureSettingsReady?: () => Promise<boolean>;
+  isSettingsUsable?: () => boolean;
   usageCache?: SmartRouterUsageCache;
+  cooldownStore?: CooldownStore;
+  recoveryLock?: AgentRecoveryLock;
   fetchRemoteHostHealth?: (serverId: string) => Promise<HostHealthSnapshot | null>;
+  executeRemoteSwitch?: (
+    serverId: string,
+    input: LocalSwitchInput,
+  ) => Promise<ExecuteSwitchOutput>;
   switchProvider?: (params: ProviderSwitchParams) => Promise<void>;
-}): AgentToolDefinition {
+}
+
+function isRpcMethodMissingError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /method not found|unknown rpc|not registered|unhandled rpc|404/i.test(message);
+}
+
+async function readUsageForDelegatedSwitch(params: {
+  usageCache: SmartRouterUsageCache;
+  paseo: Paseo;
+  allowCreditsBurn: boolean;
+  nowMs: number;
+}): Promise<{ reports: readonly NormalizedUsageReport[]; fetchedAtMs: number | null }> {
+  const { usageCache, paseo, allowCreditsBurn, nowMs } = params;
+  const peeked =
+    typeof usageCache.peekUsageSnapshot === "function"
+      ? usageCache.peekUsageSnapshot()
+      : null;
+  const peekedFreshForCredits = Boolean(
+    peeked &&
+      peeked.reports.length > 0 &&
+      peeked.fetchedAtMs > 0 &&
+      nowMs - peeked.fetchedAtMs <= CREDITS_BURN_FRESH_TTL_MS,
+  );
+  if (
+    typeof usageCache.getUsageSnapshotForCreateHook === "function" &&
+    (allowCreditsBurn ? !peekedFreshForCredits : !peeked || peeked.isExpired)
+  ) {
+    const snap = await usageCache
+      .getUsageSnapshotForCreateHook(paseo, {
+        forceRefresh: allowCreditsBurn && !peekedFreshForCredits,
+        requireFresh: allowCreditsBurn,
+        waitBudgetMs: 5_000,
+      })
+      .catch(() => null);
+    if (snap) {
+      return {
+        reports: snap.reports,
+        fetchedAtMs: snap.fetchedAtMs > 0 ? snap.fetchedAtMs : null,
+      };
+    }
+  }
+  if (peeked) {
+    return {
+      reports: peeked.reports,
+      fetchedAtMs: peeked.fetchedAtMs > 0 ? peeked.fetchedAtMs : null,
+    };
+  }
+  return {
+    reports: usageCache.peekReports(),
+    fetchedAtMs: null,
+  };
+}
+
+function isActiveDelegatedJob(
+  agent: ResumeAgent,
+  jobId: string | null,
+  nowMs: number,
+): ReturnType<typeof readAgentAutoResumeState> {
+  const job = readAgentAutoResumeState(
+    (agent.metadata as Record<string, unknown> | null | undefined) ?? null,
+  );
+  if (!job || job.mode !== "delegated" || nowMs >= timeMs(job.dueAt)) return null;
+  if (jobId !== null && job.jobId !== jobId) return null;
+  return job;
+}
+
+/**
+ * Authoritative local execution of `switch_agent_provider` — called directly for local targets
+ * and invoked via `smart-router.execute-switch` on the target host for cross-host switches so
+ * billing, cooldown, route membership, safety inspection, and the 2/30m switch budget are always
+ * enforced by the host that owns the conversation and its live quotas.
+ */
+export async function executeAuthorizedLocalSwitch(
+  input: LocalSwitchInput,
+  paseo: Paseo,
+  deps?: SwitchToolDeps,
+): Promise<ExecuteSwitchOutput> {
+  const nowFn = deps?.now ?? (() => Date.now());
+  const checkSettingsUsable = async (): Promise<void> => {
+    if (deps?.ensureSettingsReady) {
+      const ready = await deps.ensureSettingsReady();
+      if (!ready) {
+        throw new Error("本机智能路由配置尚未就绪，暂不允许执行跨引擎切换。");
+      }
+    }
+    if (deps?.isSettingsUsable && !deps.isSettingsUsable()) {
+      throw new Error("本机智能路由配置当前不可用或已损坏，暂不允许执行跨引擎切换。");
+    }
+  };
+
+  await checkSettingsUsable();
+
+  const selfServerId = await paseo.hosts
+    .list()
+    .then((directory) => directory.self?.serverId ?? null)
+    .catch(() => null);
+
+  const lock = deps?.recoveryLock ?? defaultAgentRecoveryLock;
+
+  return lock.run(input.agentId, async () => {
+    await checkSettingsUsable();
+
+    const cfg = deps?.getConfig?.();
+    const localProviderMeta: ProviderRuntimeMeta[] = deps?.usageCache
+      ? await deps.usageCache.getProviderMeta().catch(() => [])
+      : [];
+    const metaUnavailable = deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
+
+    const disabledFamilies = cfg?.cluster.disabledFamilies;
+    if (disabledFamilies && disabledFamilies.length > 0) {
+      const targetFamily = resolveKnownFamilyOrFailClosed(
+        input.provider,
+        localProviderMeta,
+        metaUnavailable,
+      );
+      if (targetFamily === null) {
+        throw new Error(
+          `本机配置元数据暂不可读，无法确认目标槽位「${input.provider}」是否属于禁用引擎族，已拒绝切换。`,
+        );
+      }
+      if (isFamilyDisabled(targetFamily, disabledFamilies)) {
+        throw new Error(
+          `本机策略已禁用 ${targetFamily} 引擎族，拒绝将对话切换至「${input.provider}」。`,
+        );
+      }
+    }
+
+    const handle = paseo.agents?.ref?.(input.agentId);
+    const nowMs = nowFn();
+    const sourceResult = handle ? await refreshForRecovery(handle) : null;
+    if (sourceResult === undefined) {
+      if (input.expectedJobId) {
+        throw new Error(`无法读取目标会话「${input.agentId}」的最新状态，拒绝执行配额交办切模。`);
+      }
+      if (!input.modeId?.trim()) {
+        throw new Error(
+          `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
+        );
+      }
+    }
+    const source: ResumeAgent | null = sourceResult ?? null;
+    const liveJob = source ? isActiveDelegatedJob(source, null, nowMs) : null;
+    const hasActiveDelegation = liveJob !== null;
+
+    if (hasActiveDelegation && !input.expectedJobId) {
+      throw new Error(
+        `目标会话「${input.agentId}」当前处于配额交办状态，必须传入匹配的 expectedJobId（\`${liveJob.jobId}\`）以通过限额恢复授权校验。`,
+      );
+    }
+
+    if (input.expectedJobId) {
+      if (
+        !handle ||
+        !source ||
+        !liveJob ||
+        liveJob.jobId !== input.expectedJobId ||
+        source.activeTurn ||
+        source.status === "running" ||
+        source.status === "initializing" ||
+        (await obsoleteJob(handle, source, liveJob)) ||
+        !(await isEligible(paseo, source))
+      ) {
+        return {
+          ok: false,
+          skipped: true,
+          text: "The quota handoff has ended.",
+        };
+      }
+    }
+
+    let usingCreditsBurn = false;
+    let creditsReport: NormalizedUsageReport | undefined;
+    let creditsSnapshotFetchedAtMs: number | null = null;
+
+    if (hasActiveDelegation && source && liveJob && handle) {
+      // 1) Re-check unsettled high-risk tools before allowing Bot-delegated switch (F5).
+      const safety = await inspectStopTurnSafety({
+        handle,
+        stopTurnId: liveJob.stopTurnId ?? null,
+        stoppedAt: liveJob.stoppedAt,
+      });
+      if (safety.blocked) {
+        throw new Error(
+          `目标会话中断回合存在未确认的高风险外部操作（${safety.toolLabel}），禁止执行配额交办切模。`,
+        );
+      }
+
+      // 2) Enforce shared 2/30m recovery switch budget (F4).
+      if (hasExceededRecoverySwitchBudget(source.metadata, nowMs)) {
+        throw new Error("目标会话 30 分钟内已达自动/交办切模次数上限，已拒绝继续切模。");
+      }
+
+      // 3) Reconstruct and enforce route membership & family-lock boundaries even for legacy or
+      // wait_only_long_horizon delegations and deleted routes (F7).
+      const guard = liveJob.delegationGuard ?? null;
+      const routeMeta = parseRouteProvenance(source.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
+      const origin = classifySessionOrigin(source.metadata, cfg?.routes ?? []);
+      const effectiveRouteId =
+        guard?.routeId ??
+        (origin.kind === "routed_active"
+          ? origin.route.id
+          : origin.kind === "routed_missing"
+            ? origin.routeMeta.routeId
+            : routeMeta?.routeId ?? null);
+      const isRouteBound =
+        guard?.scope === "in_route" ||
+        guard?.scope === "wait_only_long_horizon" ||
+        guard?.scope === "routed_missing" ||
+        origin.kind === "routed_active" ||
+        origin.kind === "routed_missing";
+
+      if (isRouteBound) {
+        if (!cfg || !effectiveRouteId) {
+          throw new Error("无法核实路由绑定边界，拒绝执行配额交办切模。");
+        }
+        const route = cfg.routes.find((r) => r.id === effectiveRouteId);
+        if (!route) {
+          throw new Error(
+            `原路由「${effectiveRouteId}」已不存在，无法确认合规候选边界，拒绝越界切模。`,
+          );
+        }
+        const inRoute = route.candidates.some(
+          (c) => c.enabled !== false && c.provider === input.provider && c.model === input.model,
+        );
+        if (!inRoute) {
+          throw new Error(
+            `目标「${input.provider}/${input.model}」不在原路由「${route.name}」的启用候选列表中，拒绝越界切模。`,
+          );
+        }
+      }
+
+      const isFamilyLocked =
+        guard?.familyLocked === true ||
+        (!guard &&
+          !isRouteBound &&
+          (origin.kind === "direct_native" ||
+            origin.kind === "direct_rerouted" ||
+            origin.kind === "direct_opted_out"));
+      if (isFamilyLocked) {
+        const sourceModelFamily =
+          guard?.sourceModelFamily ??
+          resolveModelFamily(source.provider, agentModel(source), localProviderMeta);
+        const targetModelFamily = resolveModelFamily(
+          input.provider,
+          input.model,
+          localProviderMeta,
+        );
+        if (targetModelFamily !== sourceModelFamily && !input.crossFamilyReason?.trim()) {
+          throw new Error(
+            `目标会话属于家族锁定的直连原生会话（原模型族：${sourceModelFamily}），跨家族切换至 ${targetModelFamily} 前必须通过 crossFamilyReason 说明已核实非跨家族独立审查、Design Stage 1 或用户显式锁模会话。`,
+          );
+        }
+      }
+
+      // 4) Enforce pause, cooldown (fail-closed on store error), billing, Free, and fresh credits
+      // guardrails using the shared per-model `evaluateUsageReadiness` contract (F2).
+      if (cfg) {
+        if (cfg.providerControls[input.provider]?.paused) {
+          throw new Error(`目标槽位「${input.provider}」已全局临时停用，拒绝配额交办切模。`);
+        }
+
+        if (deps?.cooldownStore) {
+          let cooldowns;
+          try {
+            cooldowns = await deps.cooldownStore.listActive(nowFn());
+          } catch {
+            throw new Error(
+              `无法核实目标槽位「${input.provider}」的限额冷却状态，已拒绝配额交办切模。`,
+            );
+          }
+          if (cooldowns.some((c) => appliesToModel(c, input.provider, input.model))) {
+            throw new Error(`目标槽位「${input.provider}」当前仍在限额冷却中，拒绝配额交办切模。`);
+          }
+        }
+
+        if (deps?.usageCache) {
+          const allowBurn = cfg.providerControls[input.provider]?.allowCreditsBurn === true;
+          const metaMap = buildProviderMetaMap(localProviderMeta);
+          const targetMeta = metaMap.get(input.provider) ?? null;
+          let knownProtected: ReadonlySet<string>;
+          let knownCredits: ReadonlySet<string>;
+          try {
+            [knownProtected, knownCredits] = await Promise.all([
+              deps.usageCache.getKnownProtectedProviders(),
+              deps.usageCache.getKnownCreditsProviders(),
+            ]);
+          } catch {
+            throw new Error(
+              `无法核实目标槽位「${input.provider}」的受保护账户状态，已拒绝配额交办切模。`,
+            );
+          }
+
+          const usageSnap = await readUsageForDelegatedSwitch({
+            usageCache: deps.usageCache,
+            paseo,
+            allowCreditsBurn: allowBurn,
+            nowMs: nowFn(),
+          });
+          const matching = usageSnap.reports.filter((r) => r.sourceId === input.provider);
+          const billingMode = resolveProviderBillingMode({
+            providerId: input.provider,
+            controlBillingMode: cfg.providerControls[input.provider]?.billingMode,
+            meta: targetMeta,
+            matchingReports: matching,
+            knownProtectedProviders: knownProtected,
+            knownCreditsProviders: knownCredits,
+          });
+          if (billingMode === "metered") {
+            throw new Error(
+              `目标槽位「${input.provider}」属于按量付费 API，配额交办禁止自动切入按量计费。`,
+            );
+          }
+
+          const readinessNowMs = nowFn();
+          const readiness = evaluateUsageReadiness({
+            provider: input.provider,
+            model: input.model,
+            reports: usageSnap.reports,
+            nowMs: readinessNowMs,
+            providerMeta: localProviderMeta,
+            weeklyCutoffPct: cfg.policy.weeklyCutoffPct,
+            sessionCutoffPct: cfg.policy.sessionCutoffPct,
+            excludeFreePlans: true,
+            enforceStrictRecoveryGuards: true,
+            allowCreditsBurn: allowBurn,
+            knownProtectedProviders: knownProtected,
+            knownCreditsProviders: knownCredits,
+            snapshotFetchedAtMs: usageSnap.fetchedAtMs,
+            creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+          });
+
+          if (readiness.status === "blocked") {
+            throw new Error(readiness.detail);
+          }
+          if (readiness.status === "exhausted") {
+            throw new Error(
+              `目标槽位「${input.provider}」当前配额已耗尽或受 credits 保护（${readiness.windowLabel}），拒绝配额交办切模。`,
+            );
+          }
+          if (
+            readiness.status === "unverifiable" &&
+            (allowBurn ||
+              knownCredits.has(input.provider) ||
+              matching.length > 0 ||
+              isCodexFamily(input.provider, localProviderMeta))
+          ) {
+            throw new Error(
+              `无法核实目标槽位「${input.provider}」的新鲜订阅余量或 credits 余额（${readiness.detail}），已拒绝配额交办切模。`,
+            );
+          }
+          if (readiness.status === "ready" && readiness.usingCreditsBurn) {
+            usingCreditsBurn = true;
+            creditsReport = matching.length === 1 ? matching[0] : undefined;
+            creditsSnapshotFetchedAtMs = usageSnap.fetchedAtMs;
+          }
+        }
+      }
+    }
+
+    let targetProviderModes: readonly ProviderModeEntryLike[] | undefined;
+    if (deps?.usageCache) {
+      const hostProviders = await deps.usageCache.getHostProviders(paseo).catch(() => null);
+      targetProviderModes = hostProviders?.catalog.find((c) => c.id === input.provider)?.modes;
+    }
+
+    if (!source && !input.modeId?.trim()) {
+      throw new Error(
+        `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
+      );
+    }
+    const mode = resolveProviderSwitchMode({
+      source,
+      guardEnabled: deps?.getConfig?.().policy.nativeUnattendedModeGuard === true,
+      explicitModeId: input.modeId,
+      targetProvider: input.provider,
+      targetProviderOptions: input.providerOptions,
+      targetProviderModes,
+      providerMeta: localProviderMeta,
+      nowMs: nowFn(),
+    });
+    if (!mode) {
+      throw new Error(
+        `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${source?.currentModeId ?? "unknown"}」，请显式指定 modeId。`,
+      );
+    }
+    const effectiveModeId = mode.modeId ?? null;
+    const mergedProviderOptions = { ...input.providerOptions, ...mode.extraProviderOptions };
+
+    // Final pre-commit re-verification right before reserving budget and executing switch (F3, F6, F10).
+    await checkSettingsUsable();
+    if (hasActiveDelegation && handle && source && liveJob) {
+      const preCommit = await refreshForRecovery(handle);
+      const preCommitNowMs = nowFn();
+      const preCommitJob = preCommit ? isActiveDelegatedJob(preCommit, liveJob.jobId, preCommitNowMs) : null;
+      if (
+        !preCommit ||
+        !preCommitJob ||
+        preCommit.activeTurn ||
+        preCommit.status === "running" ||
+        preCommit.status === "initializing" ||
+        preCommit.provider !== source.provider ||
+        agentModel(preCommit) !== agentModel(source) ||
+        preCommit.currentModeId !== source.currentModeId ||
+        (await obsoleteJob(handle, preCommit, preCommitJob)) ||
+        !(await isEligible(paseo, preCommit))
+      ) {
+        return {
+          ok: false,
+          skipped: true,
+          text: "The quota handoff has ended.",
+        };
+      }
+    }
+
+    const commitNowMs = nowFn();
+    const messageId = `${BOT_SWITCH_MESSAGE_PREFIX}${commitNowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
+
+    const reservation =
+      hasActiveDelegation && handle && source
+        ? await reserveRecoverySwitch({
+            handle,
+            metadata: source.metadata,
+            trigger: "bot_switch",
+            fromProvider: source.provider,
+            fromModel: agentModel(source),
+            toProvider: input.provider,
+            toModel: input.model,
+            nowMs: commitNowMs,
+          })
+        : null;
+
+    if (usingCreditsBurn) {
+      const latestCfg = deps?.getConfig?.();
+      const freshBurn =
+        (!deps?.isSettingsUsable || deps.isSettingsUsable()) &&
+        latestCfg?.providerControls[input.provider]?.allowCreditsBurn === true &&
+        isCreditsBurnReportFresh({
+          report: creditsReport,
+          nowMs: nowFn(),
+          snapshotFetchedAtMs: creditsSnapshotFetchedAtMs,
+          freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+        });
+      if (!freshBurn) {
+        if (reservation && handle && source) {
+          await releaseRecoverySwitchIfUnchanged({
+            handle,
+            switchId: reservation.id,
+            expectedFromProvider: source.provider,
+          });
+        }
+        throw new Error(
+          `目标槽位「${input.provider}」的 credits 余额读数在切模前已过期或授权已关闭，已拒绝切换。`,
+        );
+      }
+    }
+
+    try {
+      await (deps?.switchProvider ?? switchAgentProviderInPlace)({
+        agentId: input.agentId,
+        provider: input.provider,
+        model: input.model,
+        modeId: effectiveModeId,
+        thinkingOptionId: input.thinkingOptionId ?? null,
+        providerOptions: Object.keys(mergedProviderOptions).length ? mergedProviderOptions : null,
+        text: input.prompt,
+        messageId,
+        serverId: null,
+      });
+    } catch (error) {
+      if (reservation && handle && source) {
+        await releaseRecoverySwitchIfUnchanged({
+          handle,
+          switchId: reservation.id,
+          expectedFromProvider: source.provider,
+        });
+      }
+      throw error;
+    }
+
+    if (handle && (mode.guardPatch || reservation)) {
+      if (reservation) {
+        await commitRecoverySwitch({
+          handle,
+          switchId: reservation.id,
+          fallbackRecords: reservation.records,
+          clearDelegationJobId: liveJob?.jobId ?? null,
+          extraPatch: mode.guardPatch ?? undefined,
+        }).catch((error) => {
+          console.warn(
+            "[smart-router:switch] failed to record post-switch metadata",
+            input.agentId,
+            error,
+          );
+        });
+      } else if (mode.guardPatch) {
+        await handle.setMetadata(mode.guardPatch).catch((error) => {
+          console.warn(
+            "[smart-router:switch] failed to record post-switch metadata",
+            input.agentId,
+            error,
+          );
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      text: `Switched agent ${input.agentId} in-place to ${input.provider}/${input.model} and queued continuation prompt.`,
+      agentId: input.agentId,
+      serverId: selfServerId,
+      provider: input.provider,
+      model: input.model,
+      modeId: effectiveModeId,
+      messageId,
+    };
+  });
+}
+
+export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolDefinition {
+  const nowFn = deps?.now ?? (() => Date.now());
   const fetchRemoteHealth =
     deps?.fetchRemoteHostHealth ??
     (async (serverId: string): Promise<HostHealthSnapshot | null> => {
@@ -88,6 +628,19 @@ export function createSwitchAgentProviderTool(deps?: {
       }
     });
 
+  const executeRemoteSwitch =
+    deps?.executeRemoteSwitch ??
+    (async (serverId: string, payload: LocalSwitchInput): Promise<ExecuteSwitchOutput> => {
+      const raw = await invokePluginRpc<unknown>({
+        serverId,
+        pluginId: "paseo-smart-router",
+        method: "smart-router.execute-switch",
+        input: payload,
+        timeoutMs: 25_000,
+      });
+      return executeSwitchOutputSchema.parse(raw);
+    });
+
   return defineAgentTool({
     name: "switch_agent_provider",
     title: "Switch an agent's provider and model in-place",
@@ -95,142 +648,155 @@ export function createSwitchAgentProviderTool(deps?: {
       "Execute an in-place provider/model switch on an existing conversation and queue a continuation prompt. Pure execution tool: pass the exact destination provider, model, optional modeId/thinkingOptionId/providerOptions, and prompt.",
     input: switchAgentProviderInputSchema,
     async execute(input, { paseo }) {
+      const targetServerId = input.serverId?.trim() || null;
+      const selfServerId = await paseo.hosts
+        .list()
+        .then((directory) => directory.self?.serverId ?? null)
+        .catch(() => null);
+
+      const isRemoteTarget = Boolean(targetServerId && targetServerId !== selfServerId);
+      const localPayload: LocalSwitchInput = {
+        agentId: input.agentId,
+        ...(input.expectedJobId !== undefined ? { expectedJobId: input.expectedJobId } : {}),
+        provider: input.provider,
+        model: input.model,
+        ...(input.modeId !== undefined ? { modeId: input.modeId } : {}),
+        ...(input.thinkingOptionId !== undefined
+          ? { thinkingOptionId: input.thinkingOptionId }
+          : {}),
+        ...(input.providerOptions !== undefined ? { providerOptions: input.providerOptions } : {}),
+        prompt: input.prompt,
+        ...(input.crossFamilyReason !== undefined
+          ? { crossFamilyReason: input.crossFamilyReason }
+          : {}),
+      };
+
+      if (!isRemoteTarget) {
+        const res = await executeAuthorizedLocalSwitch(localPayload, paseo, deps);
+        return {
+          text: res.text,
+          structuredContent: res,
+        };
+      }
+
+      // Cross-host switches MUST delegate authorization, budget reservation, and execution to the
+      // target host's authoritative `smart-router.execute-switch` RPC (F1).
+      const shouldTryAuthoritativeRpc =
+        Boolean(deps?.executeRemoteSwitch) ||
+        Boolean(input.expectedJobId) ||
+        (!deps?.switchProvider && !deps?.fetchRemoteHostHealth);
+      if (shouldTryAuthoritativeRpc) {
+        try {
+          const remoteRes = await executeRemoteSwitch(targetServerId!, localPayload);
+          return {
+            text: remoteRes.text.includes(targetServerId!)
+              ? remoteRes.text
+              : `Switched agent ${input.agentId} on ${targetServerId} in-place to ${input.provider}/${input.model} and queued continuation prompt.`,
+            structuredContent: {
+              ...remoteRes,
+              serverId: remoteRes.serverId ?? targetServerId,
+            },
+          };
+        } catch (error) {
+          if (input.expectedJobId || !isRpcMethodMissingError(error)) {
+            if (input.expectedJobId && isRpcMethodMissingError(error)) {
+              throw new Error(
+                `目标主机「${targetServerId}」未提供权威恢复切模接口（smart-router.execute-switch），拒绝绕过目标主机的计费、路由与预算校验执行交办切模。`,
+              );
+            }
+            throw error;
+          }
+          // Non-delegated switch against an older peer without `smart-router.execute-switch`:
+          // fall through to the legacy non-delegated path below (which still refuses active
+          // quota delegations).
+        }
+      }
+
+      // Legacy fallback strictly for non-delegated cross-host switches (or unit tests mocking
+      // `fetchRemoteHostHealth` + `switchProvider` without remote RPC).
       if (deps?.ensureSettingsReady) {
         const ready = await deps.ensureSettingsReady();
         if (!ready) {
           throw new Error("本机智能路由配置尚未就绪，暂不允许执行跨引擎切换。");
         }
       }
+      if (deps?.isSettingsUsable && !deps.isSettingsUsable()) {
+        throw new Error("本机智能路由配置当前不可用或已损坏，暂不允许执行跨引擎切换。");
+      }
 
-      const targetServerId = input.serverId?.trim() || null;
-      const messageId = `${BOT_SWITCH_MESSAGE_PREFIX}${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
-
-      const selfServerId = await paseo.hosts
-        .list()
-        .then((directory) => directory.self?.serverId ?? null)
-        .catch(() => null);
-
-      const enforceLocalPolicy = async () => {
-        const disabledFamilies = deps?.getConfig?.().cluster.disabledFamilies;
-        if (!disabledFamilies || disabledFamilies.length === 0) return;
-        const meta = deps?.usageCache
-          ? await deps.usageCache.getProviderMeta().catch(() => [])
-          : [];
-        const metaUnavailable = deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
-        const targetFamily = resolveKnownFamilyOrFailClosed(
-          input.provider,
-          meta,
-          metaUnavailable,
+      const remoteHealth = await fetchRemoteHealth(targetServerId!);
+      if (!remoteHealth) {
+        throw new Error(
+          `无法确认目标主机「${targetServerId}」的权威策略与能力状态，已拒绝切换至「${input.provider}」。`,
         );
-        if (targetFamily === null) {
+      }
+      if (remoteHealth.disabledFamilies.length > 0) {
+        const remoteFamily =
+          remoteHealth.providerFamilies[input.provider] ?? inferBaseFamilyFromId(input.provider);
+        if (
+          isFamilyDisabled(remoteFamily, remoteHealth.disabledFamilies) ||
+          (remoteFamily === "other" && !remoteHealth.availableProviders.includes(input.provider))
+        ) {
           throw new Error(
-            `本机配置元数据暂不可读，无法确认目标槽位「${input.provider}」是否属于禁用引擎族，已拒绝切换。`,
+            `目标主机「${remoteHealth.label}」策略已禁用 ${remoteFamily} 引擎族，拒绝切换至「${input.provider}」。`,
           );
-        }
-        if (isFamilyDisabled(targetFamily, disabledFamilies)) {
-          throw new Error(
-            `本机策略已禁用 ${targetFamily} 引擎族，拒绝将对话切换至「${input.provider}」。`,
-          );
-        }
-      };
-
-      let remoteHealth: HostHealthSnapshot | null = null;
-      if (!targetServerId || (selfServerId !== null && targetServerId === selfServerId)) {
-        await enforceLocalPolicy();
-      } else {
-        // Check target host's authoritative policy for cross-host switches (or when selfServerId is unknown).
-        if (selfServerId === null) {
-          await enforceLocalPolicy();
-        }
-        remoteHealth = await fetchRemoteHealth(targetServerId);
-        if (!remoteHealth) {
-          throw new Error(
-            `无法确认目标主机「${targetServerId}」的权威策略与能力状态，已拒绝切换至「${input.provider}」。`,
-          );
-        }
-        if (remoteHealth.disabledFamilies.length > 0) {
-          const remoteFamily =
-            remoteHealth.providerFamilies[input.provider] ?? inferBaseFamilyFromId(input.provider);
-          if (
-            isFamilyDisabled(remoteFamily, remoteHealth.disabledFamilies) ||
-            (remoteFamily === "other" && !remoteHealth.availableProviders.includes(input.provider))
-          ) {
-            throw new Error(
-              `目标主机「${remoteHealth.label}」策略已禁用 ${remoteFamily} 引擎族，拒绝切换至「${input.provider}」。`,
-            );
-          }
         }
       }
-      const isRemoteTarget = Boolean(targetServerId && targetServerId !== selfServerId);
-      const remote =
-        isRemoteTarget && targetServerId
-          ? await paseo.hosts.client(targetServerId).catch((error) => {
-              if (input.expectedJobId) throw error;
-              return null;
-            })
-          : null;
-      try {
-        const targetClient = isRemoteTarget ? remote : paseo;
 
-        if (input.expectedJobId) {
-          if (!targetClient) {
-            throw new Error(`无法连接目标主机「${targetServerId}」以核对配额交办状态。`);
-          }
-          if (!(await liveDelegation(targetClient, input.agentId, input.expectedJobId, Date.now()))) {
-            return {
-              text: "The quota handoff has ended.",
-              structuredContent: { ok: false, skipped: true },
-            };
-          }
+      const remote = await paseo.hosts.client(targetServerId!).catch(() => null);
+      try {
+        const handle = remote?.agents?.ref?.(input.agentId);
+        const nowMs = nowFn();
+        const source = handle ? await refreshForRecovery(handle) : null;
+        if (source === undefined && !input.modeId?.trim()) {
+          throw new Error(
+            `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
+          );
+        }
+        const liveSource = source ?? null;
+        if (liveSource && isActiveDelegatedJob(liveSource, null, nowMs)) {
+          throw new Error(
+            `目标主机「${targetServerId}」上的会话「${input.agentId}」处于配额交办状态，必须经目标主机权威接口校验后方可切模。`,
+          );
         }
 
-        const providerMeta: ProviderFamilyLookup = remoteHealth
-          ? Object.entries(remoteHealth.providerFamilies ?? {}).map(([id, baseFamily]) => ({ id, baseFamily }))
-          : await deps?.usageCache?.getProviderMeta().catch(() => []) ?? [];
+        const providerMeta: ProviderFamilyLookup = Object.entries(
+          remoteHealth.providerFamilies ?? {},
+        ).map(([id, baseFamily]) => ({ id, baseFamily }));
+
         let targetProviderModes: readonly ProviderModeEntryLike[] | undefined;
-        if (!isRemoteTarget && deps?.usageCache) {
-          const hostProviders = await deps.usageCache.getHostProviders(paseo).catch(() => null);
-          targetProviderModes = hostProviders?.catalog.find((c) => c.id === input.provider)?.modes;
-        } else if (remote?.providers?.snapshot) {
+        if (remote?.providers?.snapshot) {
           const snap = (await remote.providers.snapshot().catch(() => null)) as {
             entries?: Array<{ provider?: string; id?: string; modes?: readonly ProviderModeEntryLike[] }>;
             providers?: Array<{ provider?: string; id?: string; modes?: readonly ProviderModeEntryLike[] }>;
           } | null;
           const entries = snap?.entries ?? snap?.providers ?? [];
-          targetProviderModes = entries.find(
-            (e) => (e.provider ?? e.id) === input.provider,
-          )?.modes;
+          targetProviderModes = entries.find((e) => (e.provider ?? e.id) === input.provider)?.modes;
         }
 
-        const handle = targetClient?.agents?.ref?.(input.agentId);
-        const guardEnabled = () => isRemoteTarget
-          ? remoteHealth?.nativeUnattendedModeGuard === true
-          : deps?.getConfig?.().policy.nativeUnattendedModeGuard === true;
-        const source = handle && (guardEnabled() || !input.modeId?.trim())
-          ? (await handle.refresh().catch(() => null))?.agent ?? null
-          : null;
-        if (!source && !input.modeId?.trim()) {
+        if (!liveSource && !input.modeId?.trim()) {
           throw new Error(
             `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
           );
         }
         const mode = resolveProviderSwitchMode({
-          source,
-          guardEnabled: guardEnabled(),
+          source: liveSource,
+          guardEnabled: remoteHealth.nativeUnattendedModeGuard === true,
           explicitModeId: input.modeId,
           targetProvider: input.provider,
           targetProviderOptions: input.providerOptions,
           targetProviderModes,
           providerMeta,
-          nowMs: Date.now(),
+          nowMs,
         });
         if (!mode) {
           throw new Error(
-            `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${source?.currentModeId ?? "unknown"}」，请显式指定 modeId。`,
+            `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${liveSource?.currentModeId ?? "unknown"}」，请显式指定 modeId。`,
           );
         }
         const effectiveModeId = mode.modeId ?? null;
         const mergedProviderOptions = { ...input.providerOptions, ...mode.extraProviderOptions };
+        const messageId = `${BOT_SWITCH_MESSAGE_PREFIX}${nowFn().toString(36)}-${randomBytes(3).toString("hex")}`;
 
         await (deps?.switchProvider ?? switchAgentProviderInPlace)({
           agentId: input.agentId,
@@ -243,18 +809,17 @@ export function createSwitchAgentProviderTool(deps?: {
           messageId,
           serverId: targetServerId,
         });
-        if (mode.guardPatch && handle) {
-          await handle.setMetadata(mode.guardPatch).catch((error) => {
-            console.warn("[smart-router:switch] failed to record dispatched mode", input.agentId, error);
-          });
+
+        if (handle && mode.guardPatch) {
+          await handle.setMetadata(mode.guardPatch).catch(() => {});
         }
 
         return {
-          text: `Switched agent ${input.agentId}${targetServerId ? ` on ${targetServerId}` : ""} in-place to ${input.provider}/${input.model} and queued continuation prompt.`,
+          text: `Switched agent ${input.agentId} on ${targetServerId} in-place to ${input.provider}/${input.model} and queued continuation prompt.`,
           structuredContent: {
             ok: true,
             agentId: input.agentId,
-            serverId: targetServerId ?? selfServerId,
+            serverId: targetServerId,
             provider: input.provider,
             model: input.model,
             modeId: effectiveModeId,

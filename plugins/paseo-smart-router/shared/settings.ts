@@ -42,6 +42,17 @@ export const routeCandidateSchema = z.object({
 
 export type RouteCandidate = z.output<typeof routeCandidateSchema>;
 
+export const routeFailoverPolicySchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("inherit") }),
+  z.object({ mode: z.literal("wait_only") }),
+  z.object({
+    mode: z.literal("custom"),
+    minWaitMinutes: z.number().int().min(0).max(1440),
+  }),
+]);
+
+export type RouteFailoverPolicy = z.output<typeof routeFailoverPolicySchema>;
+
 export const smartRouteConfigSchema = z.object({
   id: z
     .string()
@@ -52,6 +63,7 @@ export const smartRouteConfigSchema = z.object({
   name: z.string().trim().min(1).max(64),
   description: z.string().trim().max(240).default(""),
   strategy: routeStrategySchema.default("expiring"),
+  failoverPolicy: routeFailoverPolicySchema.optional(),
   candidates: z.array(routeCandidateSchema).max(20).default([]),
 });
 
@@ -89,12 +101,52 @@ export const recoveryPolicySchema = z.object({
   enabled: z.boolean().default(true),
   routeFailoverEnabled: z.boolean().default(true),
   routeFailoverMinWaitMinutes: z.number().int().min(0).max(1440).default(30),
-  botHandoffThresholdMinutes: z.number().int().min(30).max(1440).default(300),
+  /** Deprecated compatibility mirror synced >= 30 on write for pre-unification plugin rollback. */
+  botHandoffThresholdMinutes: z.number().int().min(0).max(1440).default(30),
   piFallbackEnabled: z.boolean().default(true),
   errorRetryEnabled: z.boolean().default(true),
 });
 
 export type RecoveryPolicyConfig = z.output<typeof recoveryPolicySchema>;
+
+export type EffectiveRouteWaitPolicy =
+  | { kind: "wait_only" }
+  | { kind: "threshold"; minutes: number };
+
+export function resolveUnifiedWaitMinutes(recovery: Pick<RecoveryPolicyConfig, "routeFailoverMinWaitMinutes">): number {
+  const value = recovery.routeFailoverMinWaitMinutes;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 30;
+}
+
+export function resolveEffectiveRouteWaitPolicy(
+  route: Pick<SmartRouteConfig, "failoverPolicy"> | null | undefined,
+  recovery: Pick<RecoveryPolicyConfig, "routeFailoverMinWaitMinutes">,
+): EffectiveRouteWaitPolicy {
+  const override = route?.failoverPolicy;
+  if (override?.mode === "wait_only") return { kind: "wait_only" };
+  if (override?.mode === "custom") return { kind: "threshold", minutes: override.minWaitMinutes };
+  return { kind: "threshold", minutes: resolveUnifiedWaitMinutes(recovery) };
+}
+
+export function normalizeSmartRouterConfigForWrite(config: SmartRouterConfig): SmartRouterConfig {
+  const unifiedWait = resolveUnifiedWaitMinutes(config.recovery);
+  return {
+    ...config,
+    routes: config.routes.map((route) => {
+      if (route.failoverPolicy?.mode === "inherit") {
+        const { failoverPolicy: _omitted, ...rest } = route;
+        return rest;
+      }
+      return route;
+    }),
+    recovery: {
+      ...config.recovery,
+      routeFailoverMinWaitMinutes: unifiedWait,
+      // Older plugin releases enforce min(30) on botHandoffThresholdMinutes; clamp mirror so rollback parses cleanly.
+      botHandoffThresholdMinutes: Math.max(30, unifiedWait),
+    },
+  };
+}
 
 export const botMatchRuleSchema = z.object({
   key: z.string().trim().min(1).max(64),

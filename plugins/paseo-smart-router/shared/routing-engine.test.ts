@@ -1091,6 +1091,7 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
       sourceId: "codex-alt",
       status: "available",
       planLabel: "plus",
+      observedAt: new Date(NOW).toISOString(),
       windows: [
         { id: "five_hour", label: "5h", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(3), durationSeconds: 18000 },
         { id: "weekly", label: "Weekly", usedPct: 16, remainingPct: 84, resetsAt: isoAfterHours(140), durationSeconds: 604800 },

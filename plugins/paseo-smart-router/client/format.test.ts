@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import type { TrackedAutoResumeEntry } from "../shared/auto-resume";
 import type { TrackedErrorRetryEntry } from "../shared/error-retry";
+import { smartRouterSettingsSchema } from "../shared/settings";
 import {
   accountLifecycleBadge,
   cleanProviderDisplayName,
   formatAccountSlotName,
   formatMoment,
   formatResetIn,
+  formatRouteFailoverNote,
   resolvePillPresentation,
+  summarizePolicy,
 } from "./format";
-import { compareRecoveryUrgency, mergeRecoveryEntries } from "./recovery-model";
+import { compareRecoveryUrgency, mergeRecoveryEntries, recoveryHeadline } from "./recovery-model";
 import { tint } from "./theme";
 
 const NOW = Date.parse("2026-12-14T10:00:00.000Z");
@@ -220,5 +223,120 @@ describe("clean account display names and unified lifecycle badges", () => {
         billing: "subscription",
       }).label,
     ).toBe("正常");
+  });
+});
+
+describe("unified recovery summary, route patience note, and dynamic recoveryHeadline", () => {
+  test("summarizePolicy surfaces unified wait threshold when recovery is enabled and omits it when disabled", () => {
+    const enabled = smartRouterSettingsSchema.parse({
+      recovery: {
+        enabled: true,
+        routeFailoverEnabled: true,
+        routeFailoverMinWaitMinutes: 50,
+        errorRetryEnabled: true,
+      },
+    });
+    expect(summarizePolicy(enabled)).toContain("自动切模/续跑/重试（50 分钟线）");
+
+    const handoffOnly = smartRouterSettingsSchema.parse({
+      recovery: {
+        enabled: true,
+        routeFailoverEnabled: false,
+        routeFailoverMinWaitMinutes: 50,
+        errorRetryEnabled: true,
+      },
+    });
+    expect(summarizePolicy(handoffOnly)).toContain("自动续跑/重试（50 分钟线）");
+
+    const immediate = smartRouterSettingsSchema.parse({
+      recovery: {
+        enabled: true,
+        routeFailoverEnabled: true,
+        routeFailoverMinWaitMinutes: 0,
+        errorRetryEnabled: false,
+      },
+    });
+    expect(summarizePolicy(immediate)).toContain("自动切模/续跑（立即切换）");
+
+    const immediateHandoffOnly = smartRouterSettingsSchema.parse({
+      recovery: {
+        enabled: true,
+        routeFailoverEnabled: false,
+        routeFailoverMinWaitMinutes: 0,
+        errorRetryEnabled: false,
+      },
+    });
+    expect(summarizePolicy(immediateHandoffOnly)).toContain("自动续跑（立即交办）");
+
+    const disabled = smartRouterSettingsSchema.parse({
+      recovery: { enabled: false, routeFailoverMinWaitMinutes: 50 },
+    });
+    expect(summarizePolicy(disabled)).toContain("恢复关闭");
+    expect(summarizePolicy(disabled)).not.toContain("50 分钟");
+  });
+
+  test("formatRouteFailoverNote returns null for inherit/undefined and concise labels for overrides", () => {
+    expect(formatRouteFailoverNote(undefined)).toBeNull();
+    expect(formatRouteFailoverNote({ mode: "inherit" })).toBeNull();
+    expect(formatRouteFailoverNote({ mode: "wait_only" })).toBe("仅等重置");
+    expect(formatRouteFailoverNote({ mode: "custom", minWaitMinutes: 50 })).toBe("限额耐心 50 分钟");
+    expect(formatRouteFailoverNote({ mode: "custom", minWaitMinutes: 120 })).toBe("限额耐心 2 小时");
+  });
+
+  test("recoveryHeadline adapts to wait_only, noAutoDowngrade, familyLocked, custom threshold, and missing threshold", () => {
+    const makeQuota = (patch: Partial<TrackedAutoResumeEntry["state"]>) =>
+      mergeRecoveryEntries([{ ...quotaEntry, state: { ...quotaEntry.state, ...patch } }], [])[0]!;
+
+    expect(recoveryHeadline(makeQuota({ mode: "wait", waitPolicyKind: "wait_only" }))).toContain("仅等重置");
+
+    expect(
+      recoveryHeadline(
+        makeQuota({
+          mode: "delegated",
+          thresholdMinutes: 50,
+          delegationGuard: {
+            scope: "wait_only_long_horizon",
+            familyLocked: false,
+            sourceModelFamily: "anthropic",
+            noAutoDowngrade: true,
+          },
+        }),
+      ),
+    ).toContain("仅等重置");
+
+    const familyLocked = recoveryHeadline(
+      makeQuota({
+        mode: "delegated",
+        thresholdMinutes: 50,
+        delegationGuard: {
+          scope: "direct_same_family",
+          familyLocked: true,
+          sourceModelFamily: "anthropic",
+          noAutoDowngrade: false,
+        },
+      }),
+    );
+    expect(familyLocked).toContain("50 分钟");
+    expect(familyLocked).toContain("同家族");
+
+    const customThreshold = recoveryHeadline(
+      makeQuota({
+        mode: "delegated",
+        thresholdMinutes: 50,
+        delegationGuard: null,
+      }),
+    );
+    expect(customThreshold).toContain("50 分钟");
+    expect(customThreshold).not.toContain("5 小时");
+
+    const missingThreshold = recoveryHeadline(
+      makeQuota({
+        mode: "delegated",
+        thresholdMinutes: null,
+        delegationGuard: null,
+      }),
+    );
+    expect(missingThreshold).not.toContain("5 小时");
+    expect(missingThreshold).toContain("Bot");
   });
 });

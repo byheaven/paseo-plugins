@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { DirectNativeModeChangeReason } from "./mode-mapping";
-import { routeTierSchema } from "./settings";
+import { routeTierSchema, type SmartRouteConfig } from "./settings";
 
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
 export const SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY = "smart-router.directReroute";
@@ -10,6 +10,8 @@ export const NATIVE_MODE_GUARD_METADATA_KEY = "smart-router.nativeModeGuard";
 export const AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY = "smart-router.agySubagentWaitGuard";
 export const HANDLED_DISCONNECT_AT_METADATA_KEY = "smart-router.handledDisconnectAt";
 export const RECOVERY_CLAIM_METADATA_KEY = "smart-router.recoveryClaim";
+export const RECOVERY_SWITCHES_METADATA_KEY = "smart-router.recoverySwitches";
+export const DELEGATED_STOP_HISTORY_METADATA_KEY = "smart-router.lastDelegatedStop";
 
 export const AUTO_RESUME_METADATA_KEY = "smart-router.autoResume";
 export const LEGACY_AUTO_RESUME_METADATA_KEY = "ask-inbox.autoResume";
@@ -77,6 +79,16 @@ export const codexFastReasonSchema = z.enum([
 
 export type CodexFastReason = z.output<typeof codexFastReasonSchema>;
 
+export const routeSwitchTriggerSchema = z.enum([
+  "quota_failover",
+  "direct_same_family_failover",
+  "pi_fallback",
+  "cyber_policy_failover",
+  "bot_switch",
+]);
+
+export type RouteSwitchTrigger = z.output<typeof routeSwitchTriggerSchema>;
+
 export const routeSwitchEventSchema = z.object({
   at: z.string().min(1).max(64),
   fromProvider: z.string().min(1).max(96),
@@ -84,10 +96,60 @@ export const routeSwitchEventSchema = z.object({
   toProvider: z.string().min(1).max(96),
   toModel: z.string().min(1).max(128),
   reason: z.string().min(1).max(240),
-  trigger: z.enum(["quota_failover", "pi_fallback", "cyber_policy_failover"]).default("quota_failover"),
+  trigger: routeSwitchTriggerSchema.default("quota_failover"),
 });
 
 export type RouteSwitchEvent = z.output<typeof routeSwitchEventSchema>;
+
+export const recoverySwitchRecordSchema = z.object({
+  id: z.string().min(1).max(96),
+  at: z.string().min(1).max(64),
+  status: z.enum(["pending", "committed"]).default("committed"),
+  trigger: routeSwitchTriggerSchema,
+  fromProvider: z.string().min(1).max(96),
+  fromModel: z.string().max(128).nullable(),
+  toProvider: z.string().min(1).max(96),
+  toModel: z.string().min(1).max(128),
+});
+
+export type RecoverySwitchRecord = z.output<typeof recoverySwitchRecordSchema>;
+
+export function parseRecoverySwitches(raw: unknown): RecoverySwitchRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: RecoverySwitchRecord[] = [];
+  for (const item of raw) {
+    const res = recoverySwitchRecordSchema.safeParse(item);
+    if (res.success) parsed.push(res.data);
+  }
+  return parsed;
+}
+
+export function countRecentRecoverySwitches(
+  records: readonly RecoverySwitchRecord[],
+  nowMs: number,
+  windowMs: number,
+): RecoverySwitchRecord[] {
+  return records.filter((rec) => {
+    const atMs = Date.parse(rec.at);
+    return Number.isFinite(atMs) && nowMs - atMs < windowMs && nowMs - atMs >= -60_000;
+  });
+}
+
+export const delegatedStopHistorySchema = z.object({
+  at: z.string().min(1).max(64),
+  stoppedAt: z.string().min(1).max(64),
+  stopTurnId: z.string().max(128).nullable().optional(),
+  provider: z.string().min(1).max(96),
+  model: z.string().max(128).nullable(),
+});
+
+export type DelegatedStopHistory = z.output<typeof delegatedStopHistorySchema>;
+
+export function parseDelegatedStopHistory(raw: unknown): DelegatedStopHistory | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = delegatedStopHistorySchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
 
 export const routeProvenanceSchema = z.object({
   routeId: z.string().min(1).max(64),
@@ -139,6 +201,42 @@ export const directRerouteProvenanceSchema = z.object({
 });
 
 export type DirectRerouteProvenance = z.output<typeof directRerouteProvenanceSchema>;
+
+export function parseDirectRerouteProvenance(raw: unknown): DirectRerouteProvenance | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = directRerouteProvenanceSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export type SessionOrigin =
+  | { kind: "routed_active"; routeMeta: RouteProvenance; route: SmartRouteConfig }
+  | { kind: "routed_missing"; routeMeta: RouteProvenance }
+  | { kind: "direct_opted_out" }
+  | { kind: "direct_rerouted"; directMeta: DirectRerouteProvenance }
+  | { kind: "direct_native" };
+
+export function classifySessionOrigin(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  routes: readonly SmartRouteConfig[],
+): SessionOrigin {
+  const directMeta = parseDirectRerouteProvenance(
+    metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY],
+  );
+  if (directMeta) {
+    return { kind: "direct_rerouted", directMeta };
+  }
+  const routeMeta = parseRouteProvenance(metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
+  if (routeMeta) {
+    const route = routes.find((r) => r.id === routeMeta.routeId);
+    return route
+      ? { kind: "routed_active", routeMeta, route }
+      : { kind: "routed_missing", routeMeta };
+  }
+  if (hasDirectRerouteOptOut(metadata)) {
+    return { kind: "direct_opted_out" };
+  }
+  return { kind: "direct_native" };
+}
 
 export function hasDirectRerouteOptOut(
   metadata: Record<string, unknown> | null | undefined,

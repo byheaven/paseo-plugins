@@ -16,17 +16,28 @@ import {
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import type { CandidatePreview, HostProviderCatalogEntry } from "../shared/rpc";
-import type { RouteTier, SmartRouteConfig, SmartRouterConfig } from "../shared/settings";
 import {
+  resolveUnifiedWaitMinutes,
+  type RouteFailoverPolicy,
+  type RouteTier,
+  type SmartRouteConfig,
+  type SmartRouterConfig,
+} from "../shared/settings";
+import {
+  UNIFIED_WAIT_PRESET_MINUTES,
+  comparableRouteDraft,
   deriveRouteId,
+  failoverPolicyToSelectValue,
   moveItem,
   moveRouteToFront,
   sameValue,
+  selectValueToFailoverPolicy,
   suggestCandidate,
   upsertRoute,
   validateRouteDraft,
   type CandidateDraft,
   type RouteDraft,
+  type RouteDraftField,
 } from "./config-edit";
 import {
   STRATEGY_HINT,
@@ -34,6 +45,7 @@ import {
   TIER_LABEL,
   TIER_OPTIONS,
   candidateHealth,
+  formatDurationMinutes,
   modelLabel,
   providerLabel,
 } from "./format";
@@ -92,12 +104,41 @@ function listOptions(
   return options;
 }
 
-function comparableDraft(draft: RouteDraft, makeDefault: boolean): unknown {
-  return {
-    ...draft,
-    makeDefault,
-    candidates: draft.candidates.map(({ key: _key, ...rest }) => rest),
-  };
+function failoverPolicyOptions(
+  globalWaitMinutes: number,
+  current: RouteFailoverPolicy,
+): Option[] {
+  const globalLabel =
+    globalWaitMinutes <= 0
+      ? "跟随全局（当前立即）"
+      : `跟随全局（当前 ${formatDurationMinutes(globalWaitMinutes)}）`;
+  const presets: number[] = [...UNIFIED_WAIT_PRESET_MINUTES];
+  if (current.mode === "custom" && !presets.includes(current.minWaitMinutes)) {
+    presets.push(current.minWaitMinutes);
+    presets.sort((a, b) => a - b);
+  }
+  return [
+    { value: "inherit", label: globalLabel },
+    { value: "wait_only", label: "仅等重置（不自动降级）" },
+    ...presets.map((minutes) => ({
+      value: `custom:${minutes}`,
+      label: minutes === 0 ? "不等待（立即切换）" : formatDurationMinutes(minutes),
+    })),
+  ];
+}
+
+function failoverPolicyHint(policy: RouteFailoverPolicy, globalWaitMinutes: number): string {
+  if (policy.mode === "wait_only") {
+    return "5 小时限额原地等重置，不自动降级以保留主力质量；周限额或未知长时限额仍会交由 Bot 评估，并附不降级提示。";
+  }
+  if (policy.mode === "custom") {
+    return policy.minWaitMinutes <= 0
+      ? "此路由不等待重置，遇到限额后立即尝试同路由切模，无可用候选时交给 Bot"
+      : `覆盖全局耐心：短于 ${formatDurationMinutes(policy.minWaitMinutes)} 时原地等重置保缓存，更长等待自动切模或交给 Bot`;
+  }
+  return globalWaitMinutes <= 0
+    ? "跟随全局策略（当前不等待，限额后立即尝试切模或交办）"
+    : `跟随全局策略（当前 ${formatDurationMinutes(globalWaitMinutes)}）：短于此时长原地等重置保缓存，更长等待自动切模或交给 Bot`;
 }
 
 function CandidateEditor({
@@ -356,12 +397,16 @@ export function RouteEditor({
 
   const isNew = draft.originalId === null;
   const isDefault = !isNew && config.routes[0]?.id === draft.originalId;
+  const globalWaitMinutes = resolveUnifiedWaitMinutes(config.recovery);
   const otherIds = config.routes.filter((r) => r.id !== draft.originalId).map((r) => r.id);
   const validation = useMemo(
     () => validateRouteDraft(draft, config.routes),
     [draft, config.routes],
   );
-  const dirty = !sameValue(comparableDraft(draft, makeDefault), comparableDraft(initialDraft, false));
+  const dirty = !sameValue(
+    comparableRouteDraft(draft, makeDefault),
+    comparableRouteDraft(initialDraft, false),
+  );
 
   const draftConfig = useMemo(() => {
     if (!validation.ok) return null;
@@ -473,7 +518,7 @@ export function RouteEditor({
     if (draft.originalId && (await onDelete(draft.originalId))) onClose();
   };
 
-  const fieldError = (field: "name" | "id" | "description" | "candidates") =>
+  const fieldError = (field: RouteDraftField) =>
     attempted && !validation.ok && validation.field === field && validation.candidateIndex === undefined
       ? validation.message
       : null;
@@ -640,20 +685,30 @@ export function RouteEditor({
               </View>
             </Field>
 
-            {isDefault ? (
-              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, lineHeight: 18 }}>
-                这是默认路由：选 Smart Router 但没指定路由时使用它。
-              </Text>
-            ) : (
-              <SettingsCard>
+            <SettingsCard>
+              <SettingsSelect
+                label="限额切模耐心"
+                hint={failoverPolicyHint(draft.failoverPolicy, globalWaitMinutes)}
+                value={failoverPolicyToSelectValue(draft.failoverPolicy)}
+                options={failoverPolicyOptions(globalWaitMinutes, draft.failoverPolicy)}
+                onValueChange={(value) => update({ failoverPolicy: selectValueToFailoverPolicy(value) })}
+                error={fieldError("failoverPolicy")}
+              />
+              {!isDefault ? (
                 <SettingsSwitch
                   label="设为默认路由"
                   hint="选 Smart Router 但没指定路由时使用这一条"
                   value={makeDefault}
                   onValueChange={setMakeDefault}
                 />
-              </SettingsCard>
-            )}
+              ) : null}
+            </SettingsCard>
+
+            {isDefault ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption + 0.5, lineHeight: 18 }}>
+                这是默认路由：选 Smart Router 但没指定路由时使用它。
+              </Text>
+            ) : null}
           </ScrollView>
 
           <View

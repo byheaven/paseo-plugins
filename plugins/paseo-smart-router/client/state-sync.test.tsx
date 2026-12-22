@@ -228,20 +228,29 @@ mock.module("@getpaseo/plugin/client/ui", () => {
     },
     SettingsSelect: ({
       label,
+      hint,
       value,
+      options,
       onValueChange,
       disabled,
     }: {
       label: string;
+      hint?: string;
       value: string;
+      options?: ReadonlyArray<{ value: string; label: string }>;
       onValueChange(v: string): void;
       disabled?: boolean;
-    }) =>
-      React.createElement(
+    }) => {
+      const idRef = React.useRef<string | null>(null);
+      if (!idRef.current) idRef.current = `ctrl-${nextControlSeq++}`;
+      controlCallbacks.set(idRef.current, { label, hint, value, options, onValueChange, disabled });
+      return React.createElement(
         "PaseoSettingsSelect",
-        { label, value, onValueChange, disabled },
+        { label, value, disabled, testControlId: idRef.current },
         React.createElement("RCTText", {}, label),
-      ),
+        hint ? React.createElement("RCTText", {}, hint) : null,
+      );
+    },
     SettingsInput: createHost("PaseoSettingsInput"),
     copyText: async () => {},
     useToast: () => ({
@@ -2596,6 +2605,222 @@ describe("Settings UI declutter, paid+credits display, and atomic allowCreditsBu
     const acctText = collectTexts(acctTag).join(" ");
     expect(acctText).not.toContain("按量 API");
     expect(acctText).toContain("剩 500 credits");
+    queryClient.clear();
+  });
+
+  test("PolicyPanel consolidates global wait into one select visible even when routeFailoverEnabled is OFF, and normalizes rollback mirror", async () => {
+    const { PolicyPanel } = await import("./policy-section");
+    const commits: Array<{ minWait: number; botMirror: number }> = [];
+    const values = smartRouterSettingsSchema.parse({
+      recovery: {
+        enabled: true,
+        routeFailoverEnabled: false,
+        routeFailoverMinWaitMinutes: 50,
+        botHandoffThresholdMinutes: 50,
+      },
+    });
+
+    const { rootTag } = mountTree(React.createElement("RCTView"));
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(PolicyPanel, {
+          theme: THEME,
+          compact: false,
+          values,
+          saving: false,
+          saveError: null,
+          commit: async (next) => {
+            commits.push({
+              minWait: next.recovery.routeFailoverMinWaitMinutes,
+              botMirror: next.recovery.botHandoffThresholdMinutes,
+            });
+            return true;
+          },
+        }),
+        rootTag,
+      );
+    });
+
+    // Collapsed summary displays unified wait line.
+    expect(collectTexts(rootTag).join(" ")).toContain("50 分钟线");
+
+    const expandBtn = findNodes(
+      rootTag,
+      (n) => n.props.accessibilityLabel === "展开或收起配额与恢复策略",
+    )[0];
+    await act(async () => {
+      (expandBtn!.props.onPress as () => void)();
+    });
+
+    const allSelectLabels = findNodes(rootTag, (n) => n.type === "PaseoSettingsSelect").map(
+      (n) => String(n.props.label),
+    );
+    expect(allSelectLabels).not.toContain("等待超过多久交给 Bot");
+    expect(allSelectLabels).toContain("等待超过多久切换或交办");
+
+    const waitSelect = findNodes(
+      rootTag,
+      (n) => n.type === "PaseoSettingsSelect" && n.props.label === "等待超过多久切换或交办",
+    )[0];
+    expect(waitSelect).toBeDefined();
+    const waitProps = controlCallbacks.get(String(waitSelect!.props.testControlId)) as {
+      options: Array<{ value: string; label: string }>;
+      onValueChange: (v: string) => void;
+    };
+    expect(waitProps.options.map((o) => o.value)).toContain("50");
+
+    // Choosing 0 minutes clamps deprecated botHandoffThresholdMinutes mirror to >= 30.
+    await act(async () => {
+      waitProps.onValueChange("0");
+    });
+    expect(commits).toEqual([{ minWait: 0, botMirror: 30 }]);
+  });
+
+  test("RouteRow stays calm at rest and discloses non-default failoverPolicy only when expanded", async () => {
+    const { RouteRow } = await import("./route-card");
+    const route = smartRouterSettingsSchema.parse({
+      routes: [
+        {
+          id: "design",
+          name: "Design",
+          strategy: "priority",
+          failoverPolicy: { mode: "wait_only" },
+          candidates: [{ provider: "claude", model: "opus", tier: "primary" }],
+        },
+      ],
+    }).routes[0]!;
+
+    const { rootTag } = mountTree(React.createElement("RCTView"));
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(RouteRow, {
+          theme: THEME as never,
+          compact: false,
+          route,
+          preview: null,
+          pending: false,
+          isDefault: false,
+          providers: [],
+          providerProfiles: [],
+          fastValue: "priority",
+          onEdit: () => {},
+        }),
+        rootTag,
+      );
+    });
+
+    expect(collectTexts(rootTag).join(" ")).not.toContain("仅等重置");
+
+    const toggle = findNodes(
+      rootTag,
+      (n) => n.props.accessibilityLabel === "Design，展开候选明细",
+    )[0];
+    expect(toggle).toBeDefined();
+    await act(async () => {
+      (toggle!.props.onPress as () => void)();
+    });
+
+    expect(collectTexts(rootTag).join(" ")).toContain("顺位优先 · 1 个候选 · 仅等重置");
+  });
+
+  test("RouteEditor exposes single failoverPolicy select defaulting to global and saves wait_only cleanly", async () => {
+    const { RouteEditor } = await import("./route-editor");
+    const { routeToDraft } = await import("./config-edit");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const saved: Array<{ failoverPolicy?: unknown }> = [];
+    const cfg = smartRouterSettingsSchema.parse({
+      routes: [
+        {
+          id: "design",
+          name: "Design",
+          candidates: [{ provider: "claude", model: "opus", tier: "primary" }],
+        },
+      ],
+      recovery: { routeFailoverMinWaitMinutes: 50, botHandoffThresholdMinutes: 50 },
+    });
+
+    const { rootTag } = mountTree(React.createElement("RCTView"));
+    await act(async () => {
+      rnRenderer.render(
+        React.createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          React.createElement(
+            PluginRpcProvider,
+            {
+              value: {
+                invoke: async () => ({
+                  routes: [],
+                  providers: [],
+                  providerProfiles: [],
+                  disabledFamilies: [],
+                  usage: [],
+                  cooldowns: [],
+                  recentDecisions: [],
+                  usageFetchedAt: null,
+                  stateEpoch: 1,
+                }),
+                subscribe: () => () => {},
+              },
+            },
+            React.createElement(RouteEditor, {
+              theme: THEME as never,
+              compact: false,
+              initialDraft: routeToDraft(cfg.routes[0]!),
+              config: cfg,
+              providers: [
+                {
+                  id: "claude",
+                  label: "Claude",
+                  available: true,
+                  disabled: false,
+                  models: [{ id: "opus", label: "Opus" }],
+                  modes: [],
+                  thinkingOptions: [],
+                },
+              ],
+              saving: false,
+              saveError: null,
+              onSave: async (_next, route) => {
+                saved.push({ failoverPolicy: route.failoverPolicy });
+                return true;
+              },
+              onDelete: async () => true,
+              onClose: () => {},
+            }),
+          ),
+        ),
+        rootTag,
+      );
+    });
+
+    const patienceSelect = findNodes(
+      rootTag,
+      (n) => n.type === "PaseoSettingsSelect" && n.props.label === "限额切模耐心",
+    )[0];
+    expect(patienceSelect).toBeDefined();
+    expect(patienceSelect!.props.value).toBe("inherit");
+    const selectCtrl = controlCallbacks.get(String(patienceSelect!.props.testControlId)) as {
+      options: Array<{ value: string; label: string }>;
+      onValueChange: (v: string) => void;
+    };
+    expect(selectCtrl.options[0]).toEqual({ value: "inherit", label: "跟随全局（当前 50 分钟）" });
+    expect(selectCtrl.options[1]).toEqual({ value: "wait_only", label: "仅等重置（不自动降级）" });
+
+    await act(async () => {
+      selectCtrl.onValueChange("wait_only");
+    });
+
+    const saveBtn = findNodes(
+      rootTag,
+      (n) => n.type === "RNPressable" && n.props.accessibilityLabel === "保存",
+    )[0];
+    expect(saveBtn).toBeDefined();
+    await act(async () => {
+      (saveBtn!.props.onPress as () => void)();
+    });
+
+    expect(saved).toEqual([{ failoverPolicy: { mode: "wait_only" } }]);
     queryClient.clear();
   });
 });

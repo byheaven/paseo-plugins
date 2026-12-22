@@ -8,15 +8,22 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type {
-  BotMatchRule,
-  CodexFastPolicyConfig,
-  ExhaustionBehavior,
-  RecoveryPolicyConfig,
-  RoutingPolicyConfig,
-  SmartRouterConfig,
+import {
+  normalizeSmartRouterConfigForWrite,
+  resolveUnifiedWaitMinutes,
+  type BotMatchRule,
+  type CodexFastPolicyConfig,
+  type ExhaustionBehavior,
+  type RecoveryPolicyConfig,
+  type RoutingPolicyConfig,
+  type SmartRouterConfig,
 } from "../shared/settings";
-import { botRuleToDraft, validateBotRuleDraft, type BotRuleDraft } from "./config-edit";
+import {
+  UNIFIED_WAIT_PRESET_MINUTES,
+  botRuleToDraft,
+  validateBotRuleDraft,
+  type BotRuleDraft,
+} from "./config-edit";
 import {
   EXHAUSTION_HINT,
   EXHAUSTION_OPTIONS,
@@ -268,11 +275,17 @@ export function PolicyPanel({
   };
   const saveRecovery = (field: string, patch: Partial<RecoveryPolicyConfig>) => {
     setLastField(field);
-    void commit({ ...values, recovery: { ...recovery, ...patch } });
+    void commit(
+      normalizeSmartRouterConfigForWrite({
+        ...values,
+        recovery: { ...recovery, ...patch },
+      }),
+    );
   };
 
   const fastOn = policy.codexFast.enabled;
   const recoveryOn = recovery.enabled;
+  const unifiedWaitMinutes = resolveUnifiedWaitMinutes(recovery);
   const resumeAboveDisable = policy.codexFast.resumeAheadPp >= policy.codexFast.disableAheadPp;
 
   return (
@@ -483,27 +496,29 @@ export function PolicyPanel({
               />
               {recoveryOn ? (
                 <>
+                  <SettingsSelect
+                    label="等待超过多久切换或交办"
+                    hint={
+                      recovery.routeFailoverEnabled
+                        ? "短于此时长原地等重置以保留缓存；更长等待会优先自动切模，无可用候选时交给 Bot。单条路由可在编辑弹窗内覆盖「限额切模耐心」。"
+                        : "短于此时长原地等重置以保留缓存；当前已关闭自动切模，超过此时长将直接交给 Bot 决定。单条路由可在编辑弹窗内覆盖「限额切模耐心」。"
+                    }
+                    value={String(unifiedWaitMinutes)}
+                    options={presetOptions(UNIFIED_WAIT_PRESET_MINUTES, unifiedWaitMinutes, formatDurationMinutes)}
+                    onValueChange={(next) =>
+                      saveRecovery("routeFailoverMinWaitMinutes", { routeFailoverMinWaitMinutes: Number(next) })
+                    }
+                    disabled={saving}
+                    error={errorFor("routeFailoverMinWaitMinutes")}
+                  />
                   <SettingsSwitch
-                    label="额度用尽时同路由切模"
-                    hint="通过路由创建的会话，等待重置太久时切到同一路由里健康的候选继续"
+                    label="额度用尽时自动切模"
+                    hint="超出上方等待时长时，路由会话切到同路由健康候选，直连会话尝试切到同家族兄弟订阅（不跨模型族）"
                     value={recovery.routeFailoverEnabled}
                     onValueChange={(next) => saveRecovery("routeFailoverEnabled", { routeFailoverEnabled: next })}
                     disabled={saving}
                     error={errorFor("routeFailoverEnabled")}
                   />
-                  {recovery.routeFailoverEnabled ? (
-                    <SettingsSelect
-                      label="等待超过多久才切模"
-                      hint="更短的等待会原地等重置，保留提示缓存"
-                      value={String(recovery.routeFailoverMinWaitMinutes)}
-                      options={presetOptions([0, 15, 30, 45, 60, 90, 120, 180], recovery.routeFailoverMinWaitMinutes, formatDurationMinutes)}
-                      onValueChange={(next) =>
-                        saveRecovery("routeFailoverMinWaitMinutes", { routeFailoverMinWaitMinutes: Number(next) })
-                      }
-                      disabled={saving}
-                      error={errorFor("routeFailoverMinWaitMinutes")}
-                    />
-                  ) : null}
                   <SettingsSwitch
                     label="Pi 订阅失效时切回 Antigravity"
                     hint="Pi 的 Google AI Ultra 登录过期或月度额度用尽时，自动切到 Antigravity 继续"
@@ -526,17 +541,6 @@ export function PolicyPanel({
 
             <GroupLabel theme={theme}>交给 Bot 处理</GroupLabel>
             <SettingsCard>
-              <SettingsSelect
-                label="等待超过多久交给 Bot"
-                hint="重置要等更久、又没有可切换的候选时，交给负责的 Bot 决定"
-                value={String(recovery.botHandoffThresholdMinutes)}
-                options={presetOptions([30, 60, 120, 180, 300, 480, 720, 1440], recovery.botHandoffThresholdMinutes, formatDurationMinutes)}
-                onValueChange={(next) =>
-                  saveRecovery("botHandoffThresholdMinutes", { botHandoffThresholdMinutes: Number(next) })
-                }
-                disabled={saving || !recoveryOn}
-                error={errorFor("botHandoffThresholdMinutes")}
-              />
               <SettingsAction
                 label="附加说明"
                 hint={botHandoff.handoffGuidance.trim() ? botHandoff.handoffGuidance.trim().slice(0, 80) : "未填写，Bot 会按实时配额自行判断"}

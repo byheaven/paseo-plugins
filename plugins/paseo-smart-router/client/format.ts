@@ -11,12 +11,14 @@ import {
   type RouteReasonCode,
 } from "../shared/route-metadata";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
-import type {
-  ClusterHostRole,
-  ExhaustionBehavior,
-  RouteStrategy,
-  RouteTier,
-  SmartRouterConfig,
+import {
+  resolveUnifiedWaitMinutes,
+  type ClusterHostRole,
+  type ExhaustionBehavior,
+  type RouteFailoverPolicy,
+  type RouteStrategy,
+  type RouteTier,
+  type SmartRouterConfig,
 } from "../shared/settings";
 import type { NormalizedUsageWindow } from "../shared/usage-types";
 import { recoveryLabel, recoveryVisual, type TrackedRecoveryEntry } from "./recovery-model";
@@ -421,6 +423,12 @@ export function formatDurationMinutes(minutes: number): string {
   return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
 }
 
+export function formatRouteFailoverNote(policy: RouteFailoverPolicy | undefined): string | null {
+  if (!policy || policy.mode === "inherit") return null;
+  if (policy.mode === "wait_only") return "仅等重置";
+  return `限额耐心 ${formatDurationMinutes(policy.minWaitMinutes)}`;
+}
+
 export function formatHours(hours: number): string {
   if (hours % 24 === 0 && hours >= 24) return `${hours / 24} 天`;
   return `${hours} 小时`;
@@ -488,7 +496,14 @@ export function summarizePolicy(config: SmartRouterConfig): string {
     if (recovery.routeFailoverEnabled) on.push("切模");
     on.push("续跑");
     if (recovery.errorRetryEnabled) on.push("重试");
-    parts.push(`自动${on.join("/")}`);
+    const waitMinutes = resolveUnifiedWaitMinutes(recovery);
+    const waitLabel =
+      waitMinutes <= 0
+        ? recovery.routeFailoverEnabled
+          ? "立即切换"
+          : "立即交办"
+        : `${formatDurationMinutes(waitMinutes)}线`;
+    parts.push(`自动${on.join("/")}（${waitLabel}）`);
   }
   return parts.join(" · ");
 }

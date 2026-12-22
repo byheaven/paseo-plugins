@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
+  extractParentAgentLink,
   resolveSameWorkspaceChild,
   type SameWorkspaceChildCandidate,
 } from "../shared/agent-helpers";
@@ -226,11 +227,12 @@ export async function isEligible(paseo: Paseo, agent: ResumeAgent): Promise<bool
     ? await paseo.workspaces.ref(agent.workspaceId).refresh()
     : null;
   if (agent.workspaceId && !workspace) return false;
+  const sameWorkspaceChild = await isSameWorkspaceChild(paseo, agent);
   return checkAgentEligibility({
     agent: {
       ...agent,
-      parentAgentId: (await isSameWorkspaceChild(paseo, agent))
-        ? agent.labels["paseo.parent-agent-id"]
+      parentAgentId: sameWorkspaceChild
+        ? (extractParentAgentLink(agent)?.parentAgentId ?? "child")
         : null,
     },
     workspaceBackground: workspace?.background ?? false,

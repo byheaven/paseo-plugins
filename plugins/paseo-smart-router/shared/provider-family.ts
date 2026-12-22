@@ -11,6 +11,27 @@ export const providerBaseFamilySchema = z.enum([
 
 export type ProviderBaseFamily = z.output<typeof providerBaseFamilySchema>;
 
+export const modelFamilySchema = z.enum(["openai", "anthropic", "google", "other"]);
+export type ModelFamily = z.output<typeof modelFamilySchema>;
+
+export function resolveModelFamily(
+  providerId: string,
+  model?: string | null,
+  metaMap?: ProviderFamilyLookup,
+): ModelFamily {
+  const m = (model ?? "").trim().toLowerCase();
+  if (m) {
+    if (/(?:^|\/)(?:claude|anthropic)|(?:claude|opus|sonnet|haiku)/i.test(m)) return "anthropic";
+    if (/(?:^|\/)(?:openai|codex)|(?:^|\/)(?:gpt-|o[134](?:[-.]|$)|chatgpt-)/i.test(m)) return "openai";
+    if (/(?:^|\/)(?:google-ai-ultra|google|gemini)/i.test(m)) return "google";
+  }
+  const base = resolveProviderBaseFamily(providerId, metaMap);
+  if (base === "codex") return "openai";
+  if (base === "claude") return "anthropic";
+  if (base === "better-paseo-antigravity") return "google";
+  return "other";
+}
+
 export const providerBillingModeSchema = z.enum(["subscription", "metered"]);
 export type ProviderBillingMode = z.output<typeof providerBillingModeSchema>;
 

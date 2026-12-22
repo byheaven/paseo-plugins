@@ -40,6 +40,14 @@ import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import {
+  commitRecoverySwitch,
+  defaultAgentRecoveryLock,
+  hasExceededRecoverySwitchBudget,
+  releaseRecoverySwitchIfUnchanged,
+  reserveRecoverySwitch,
+  type AgentRecoveryLock,
+} from "./recovery-switches";
+import {
   agentModel,
   isEnded,
   isSameWorkspaceChild,
@@ -110,6 +118,8 @@ async function isEligibleForPiFallback(
 export interface PiFallbackCoordinatorDeps {
   now?: () => number;
   getConfig?: () => SmartRouterConfig;
+  isSettingsUsable?: () => boolean;
+  recoveryLock?: AgentRecoveryLock;
   usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   decisionLog?: DecisionLogStore;
@@ -120,25 +130,22 @@ export interface PiFallbackCoordinatorDeps {
 }
 
 export class PiFallbackCoordinator {
-  private readonly agentLocks = new Map<string, Promise<void>>();
+  private readonly recoveryLock: AgentRecoveryLock;
 
-  constructor(private readonly deps?: PiFallbackCoordinatorDeps) {}
+  constructor(private readonly deps?: PiFallbackCoordinatorDeps) {
+    this.recoveryLock = deps?.recoveryLock ?? defaultAgentRecoveryLock;
+  }
 
   private nowMs(): number {
     return this.deps?.now ? this.deps.now() : Date.now();
   }
 
+  private isUsable(): boolean {
+    return this.deps?.isSettingsUsable ? this.deps.isSettingsUsable() : true;
+  }
+
   private serialize<T>(agentId: string, work: () => Promise<T>): Promise<T> {
-    const result = (this.agentLocks.get(agentId) ?? Promise.resolve()).then(work);
-    const tail = result.then(
-      () => {},
-      () => {},
-    );
-    this.agentLocks.set(agentId, tail);
-    void tail.then(() => {
-      if (this.agentLocks.get(agentId) === tail) this.agentLocks.delete(agentId);
-    });
-    return result;
+    return this.recoveryLock.run(agentId, work);
   }
 
   async onTurnAfter(
@@ -146,7 +153,9 @@ export class PiFallbackCoordinator {
     paseo: Paseo,
   ): Promise<{ handled: boolean }> {
     if (event.agent.provider !== "pi" && event.agent.provider !== "omp") return { handled: false };
+    if (!this.isUsable()) return { handled: false };
     return this.serialize(event.agent.id, async () => {
+      if (!this.isUsable()) return { handled: false };
       const handle = paseo.agents.ref(event.agent.id);
       const snapshot = await refreshForRecovery(handle);
       if (!snapshot) return { handled: false };
@@ -186,7 +195,8 @@ export class PiFallbackCoordinator {
       if (!detected) return { handled: false };
 
       if (snapshot.provider !== event.agent.provider) return { handled: false };
-      const ompQuota = snapshot.provider === "omp" && detected.reason === "quota_exhausted";
+      const isQuotaStop = detected.reason === "quota_exhausted";
+      const ompQuota = snapshot.provider === "omp" && isQuotaStop;
       const monthlyError = ompQuota && [detected.message, ...errorMessages].some(isMonthlyAllowanceError);
       if (monthlyError && !primaryMonthly) {
         await this.deps?.cooldownStore?.observeOmpQuota(this.deps.usageCache?.peekReports() ?? [], nowMs, true);
@@ -204,6 +214,9 @@ export class PiFallbackCoordinator {
       if (prior) {
         if (effectiveTurnId && prior.turnId === effectiveTurnId) return { handled: true };
         if (nowMs - timeMs(prior.at) < PI_FALLBACK_COOLDOWN_MS) return { handled: false };
+      }
+      if (hasExceededRecoverySwitchBudget(snapshot.metadata, nowMs)) {
+        return { handled: false };
       }
 
       const sideEffect = detectUnsettledHighRiskTool(
@@ -245,6 +258,11 @@ export class PiFallbackCoordinator {
         cooldowns?.some(c => c.provider === "omp" && c.scope === "google-ai-ultra")));
       if (monthly) await this.deps?.cooldownStore?.observeOmpQuota(reports, nowMs, monthlyError);
 
+      // Non-monthly renewable 429s on both Pi and OMP belong to the unified AutoResume state
+      // machine rather than bypassing per-route `wait_only` or unified wait thresholds (F11).
+      if (isQuotaStop && !monthly) return { handled: false };
+
+      if (!this.isUsable()) return { handled: false };
       if (!hostDisabled || !cooldowns || hostProviders?.catalogSource !== "snapshot" ||
           !providerMeta || cache?.peekProviderMetaUnavailable()) return { handled: false };
       // The turn or permission mode can change while provider probes are outstanding.
@@ -252,12 +270,36 @@ export class PiFallbackCoordinator {
       if (!fresh || fresh.provider !== snapshot.provider || agentModel(fresh) !== currentModel ||
           fresh.lastUserMessageAt !== snapshot.lastUserMessageAt ||
           (fresh.activeTurn && fresh.activeTurn.turnId !== effectiveTurnId) ||
+          hasExceededRecoverySwitchBudget(fresh.metadata, this.nowMs()) ||
           !(await isEligibleForPiFallback(paseo, fresh, detected.reason, monthly))) {
         return { handled: false };
       }
       const config = this.deps?.getConfig?.() ?? DEFAULT_SMART_ROUTER_CONFIG;
+      if (!config.recovery.enabled || !config.recovery.piFallbackEnabled) {
+        return { handled: false };
+      }
+      const existingRoute = parseRouteProvenance(fresh.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
+      const configuredRoute = existingRoute
+        ? config.routes.find((r) => r.id === existingRoute.routeId) ?? null
+        : null;
+      // On `wait_only` routes, monthly exhaustion escalates to Bot with `noAutoDowngrade` via
+      // AutoResume instead of auto-downgrading here (F11).
+      if (monthly && configuredRoute?.failoverPolicy?.mode === "wait_only") {
+        return { handled: false };
+      }
+      // If a session is route-bound, restrict strictly to enabled candidates in that route; if
+      // the route was deleted, fail closed rather than searching the entire host catalog (F11).
+      const scopedCatalog = existingRoute
+        ? configuredRoute
+          ? hostProviders.catalog.filter((entry) =>
+              configuredRoute.candidates.some(
+                (c) => c.enabled !== false && c.provider === entry.id && c.model === mapped.model,
+              ),
+            )
+          : []
+        : hostProviders.catalog;
       const target = selectAntigravityFallbackTarget({
-        ...mapped, reports, config, catalog: hostProviders.catalog, providerMeta,
+        ...mapped, reports, config, catalog: scopedCatalog, providerMeta,
         disabledProviders: new Set([...hostDisabled, ...hostProviders.disabledProviders, ...cooldowns.map(c => c.provider)]),
         nowMs: this.nowMs(),
       });
@@ -296,6 +338,17 @@ export class PiFallbackCoordinator {
         toModel: mapped.model,
       };
 
+      const reservation = await reserveRecoverySwitch({
+        handle,
+        metadata: fresh.metadata,
+        trigger: "pi_fallback",
+        fromProvider: sourceProvider,
+        fromModel: currentModel,
+        toProvider: target.id,
+        toModel: mapped.model,
+        nowMs,
+      });
+
       try {
         await (this.deps?.switchProvider ?? switchAgentProviderInPlace)({
           agentId: snapshot.id,
@@ -310,6 +363,11 @@ export class PiFallbackCoordinator {
           messageId,
         });
       } catch (error) {
+        await releaseRecoverySwitchIfUnchanged({
+          handle,
+          switchId: reservation.id,
+          expectedFromProvider: sourceProvider,
+        });
         console.warn("[smart-router:pi-fallback] provider switch failed", snapshot.id, error);
         return { handled: false };
       }
@@ -323,7 +381,6 @@ export class PiFallbackCoordinator {
         [ERROR_ACK_AT_METADATA_KEY]: nowIso,
       };
 
-      const existingRoute = parseRouteProvenance(snapshot.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
       if (existingRoute) {
         // Preserve creation-time provenance fields immutably; append fallback event to switches.
         const updatedRoute = {
@@ -347,7 +404,12 @@ export class PiFallbackCoordinator {
         metaPatch[SMART_ROUTER_ROUTE_METADATA_KEY] = updatedRoute as unknown as JsonValue;
       }
 
-      await handle.setMetadata(metaPatch).catch(() => {});
+      await commitRecoverySwitch({
+        handle,
+        switchId: reservation.id,
+        fallbackRecords: reservation.records,
+        extraPatch: metaPatch,
+      }).catch(() => {});
 
       void this.deps?.decisionLog?.append({
         at: nowIso,

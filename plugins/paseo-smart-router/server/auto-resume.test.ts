@@ -18,7 +18,15 @@ import { SmartRouterUsageCache } from "./usage-cache";
 const NOW = Date.parse("2026-12-14T12:00:00Z");
 const HOUR = 3_600_000;
 
-function createMockEnv(initialAgent: Record<string, unknown>, timelineEntries: unknown[] = [], gap = false) {
+const DEFAULT_TURN_ENTRIES = [
+  { turnId: "turn-1", item: { type: "user_message", text: "Continue task" } },
+];
+
+function createMockEnv(
+  initialAgent: Record<string, unknown>,
+  timelineEntries: unknown[] = DEFAULT_TURN_ENTRIES,
+  gap = false,
+) {
   const agent = {
     id: "agent-1",
     workspaceId: "ws-1",
@@ -366,7 +374,10 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       routes: [{ ...config.routes[0], candidates: [config.routes[0]!.candidates[0], target] }],
       providerControls: { codex: { allowCreditsBurn: true } },
     });
-    const { agent, paseo, reporter } = createMockEnv({});
+    const { agent, paseo, reporter } = createMockEnv(
+      {},
+      [{ turnId: "turn", item: { type: "user_message", text: "Continue task" } }],
+    );
     agent.metadata[SMART_ROUTER_ROUTE_METADATA_KEY] = {
       routeId: "feature", routeName: "Feature", decidedAt: new Date(NOW - HOUR).toISOString(),
       provider: agent.provider, model: agent.model, serviceTier: null, reason: "burn_urgency",
@@ -379,6 +390,7 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       },
       {
         sourceId: "codex", status: "available", planLabel: "plus",
+        observedAt: new Date(NOW).toISOString(),
         windows: [
           { id: "five_hour", label: "5h", usedPct: 100, resetsAt: new Date(NOW + HOUR).toISOString() },
           { id: "weekly", label: "Weekly", usedPct: 10, resetsAt: new Date(NOW + HOUR).toISOString() },
@@ -439,21 +451,24 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
         },
       ];
 
-      const { agent, paseo, reporter } = createMockEnv({
-        metadata: {
-          [SMART_ROUTER_ROUTE_METADATA_KEY]: {
-            routeId: "feature",
-            routeName: "Feature",
-            decidedAt: new Date(NOW - 300_000).toISOString(),
-            provider: "better-paseo-antigravity",
-            model: "gemini-4-neon",
-            tier: "primary",
-            reason: "burn_urgency",
-            reasonSummary: "init",
-            switches: [],
+      const { agent, paseo, reporter } = createMockEnv(
+        {
+          metadata: {
+            [SMART_ROUTER_ROUTE_METADATA_KEY]: {
+              routeId: "feature",
+              routeName: "Feature",
+              decidedAt: new Date(NOW - 300_000).toISOString(),
+              provider: "better-paseo-antigravity",
+              model: "gemini-4-neon",
+              tier: "primary",
+              reason: "burn_urgency",
+              reasonSummary: "init",
+              switches: [],
+            },
           },
         },
-      });
+        [{ turnId: "turn-2", item: { type: "user_message", text: "Continue task" } }],
+      );
 
       const usageCache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
@@ -737,7 +752,12 @@ describe("Quota handoff bot resolution and self-handoff guards", () => {
             },
             send: async () => { sent.push(id); },
             timeline: {
-              refetch: async () => ({ entries: [], gap: false, hasOlder: false, startCursor: null }),
+              refetch: async () => ({
+                entries: DEFAULT_TURN_ENTRIES,
+                gap: false,
+                hasOlder: false,
+                startCursor: null,
+              }),
             },
           }),
         },
@@ -844,7 +864,12 @@ describe("Quota handoff bot resolution and self-handoff guards", () => {
             },
             send: async () => { sent.push(id); },
             timeline: {
-              refetch: async () => ({ entries: [], gap: false, hasOlder: false, startCursor: null }),
+              refetch: async () => ({
+                entries: DEFAULT_TURN_ENTRIES,
+                gap: false,
+                hasOlder: false,
+                startCursor: null,
+              }),
             },
           }),
         },

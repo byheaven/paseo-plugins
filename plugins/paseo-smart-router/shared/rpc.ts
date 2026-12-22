@@ -420,6 +420,38 @@ export const cancelErrorRetryRpc = defineRpc({
   output: z.object({ canceled: z.boolean() }),
 });
 
+export const executeSwitchInputSchema = z.object({
+  agentId: z.string().min(1).max(128),
+  expectedJobId: z.string().min(1).max(96).optional(),
+  provider: z.string().min(1).max(96),
+  model: z.string().min(1).max(128),
+  modeId: z.string().min(1).max(64).optional(),
+  thinkingOptionId: z.string().min(1).max(64).optional(),
+  providerOptions: z.record(z.string(), z.unknown()).optional(),
+  prompt: z.string().trim().min(1).max(64000),
+  crossFamilyReason: z.string().trim().min(1).max(400).optional(),
+});
+
+export const executeSwitchOutputSchema = z.object({
+  ok: z.boolean(),
+  skipped: z.boolean().optional(),
+  text: z.string(),
+  agentId: z.string().optional(),
+  serverId: z.string().nullable().optional(),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  modeId: z.string().nullable().optional(),
+  messageId: z.string().optional(),
+});
+
+export type ExecuteSwitchOutput = z.output<typeof executeSwitchOutputSchema>;
+
+export const executeSwitchRpc = defineRpc({
+  name: "smart-router.execute-switch",
+  input: executeSwitchInputSchema,
+  output: executeSwitchOutputSchema,
+});
+
 export const triggerErrorRetryNowRpc = defineRpc({
   name: "smart-router.trigger-error-retry-now",
   input: z.object({

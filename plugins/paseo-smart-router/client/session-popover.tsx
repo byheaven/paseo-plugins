@@ -298,11 +298,19 @@ function RecoveryDetails({
     );
   } else {
     const { state } = entry;
+    const guardNote = state.delegationGuard?.noAutoDowngrade
+      ? "仅等重置路由（已提醒 Bot 勿自动降级）"
+      : state.delegationGuard?.familyLocked
+        ? "直连家族锁定（跨模型族需 Bot 核实）"
+        : null;
     facts =
       state.mode === "delegated" ? (
         <>
-          <KeyValue theme={theme} label="处理 Bot">{state.delegatedBot ?? "负责的 Bot"}</KeyValue>
+          <KeyValue theme={theme} label="处理 Bot">
+            {state.delegatedBot ?? (state.deliveryStatus === "sending" ? "正在通知中" : "负责的 Bot")}
+          </KeyValue>
           {state.windowLabel ? <KeyValue theme={theme} label="用尽窗口">{state.windowLabel}</KeyValue> : null}
+          {guardNote ? <KeyValue theme={theme} label="切模约束">{guardNote}</KeyValue> : null}
         </>
       ) : (
         <>
