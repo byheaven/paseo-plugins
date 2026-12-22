@@ -6,10 +6,13 @@ import {
   artboardSchema,
   designKindSchema,
   isOpen,
+  livingArtboardKindSchema,
   type LivingDesign,
+  type LivingScopes,
   type Manifest,
   MANIFEST_FILE,
   manifestSchema,
+  projectLegacyWatchPaths,
   README_FILE,
   safeWatchPathSchema,
   slugSchema,
@@ -20,6 +23,7 @@ import { TWEAKS_CSS, tweaksListSchema } from "../shared/tweaks";
 import { defaultCommandRunner, detectGitHubRepo, getBoundRepoNodeId } from "./github-guard";
 import { scheduleAutoSync, syncWorkspaceDesigns } from "./github-sync";
 import { inspectLivingForWorktree } from "./living";
+import { analyzeLivingImpact } from "./living-impact";
 import { designDir, resolveStorageLocation } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
 import * as store from "./store";
@@ -197,24 +201,36 @@ export function createDesignTools(options?: {
           const livingReport = read.manifest?.living
             ? await inspectLivingForWorktree(agent.cwd, slug, read.manifest.living).catch(() => null)
             : null;
-          return { summary, livingReport };
+          const impactReport = read.manifest?.living
+            ? await analyzeLivingImpact({
+                storageRoot: storage.storageRoot,
+                workspaceRoot: agent.cwd,
+                slug,
+                config: getConfig(),
+              }).catch(() => null)
+            : null;
+          return { summary, livingReport, impactReport };
         }),
       );
-      const lines = designs.map(({ summary: design, livingReport }) => {
+      const lines = designs.map(({ summary: design, livingReport, impactReport }) => {
         if (design.error) return `- ${design.slug}: ${design.error}`;
+        const staleBoards = impactReport?.artboards.filter((b) => b.status === "stale") ?? [];
         const livingNote =
-          livingReport?.status === "stale"
-            ? ` [LIVING STALE: ${[...livingReport.changedCommittedPaths, ...livingReport.changedDirtyPaths].slice(0, 5).join(", ")}]`
-            : livingReport?.status === "unknown"
-              ? " [LIVING: baseline unknown]"
-              : "";
+          staleBoards.length > 0
+            ? ` [LIVING STALE: ${staleBoards.length}/${impactReport!.totalArtboardCount} artboards (${staleBoards.map((b) => `${b.artboardId}:${b.kind}`).join(", ")})]`
+            : livingReport?.status === "stale"
+              ? ` [LIVING STALE: ${[...livingReport.changedCommittedPaths, ...livingReport.changedDirtyPaths].slice(0, 5).join(", ")}]`
+              : livingReport?.status === "unknown"
+                ? " [LIVING: baseline unknown]"
+                : "";
         return `- ${design.slug}: "${design.title}" (${design.kind}), ${design.artboards} artboards, ${design.openComments} open comments${livingNote} -> ${designDir(storage.storageRoot, design.slug)}`;
       });
       return text(`Storage: ${storage.storageRoot}\n${lines.join("\n")}`, {
         storageRoot: storage.storageRoot,
         designs: designs.map((d) => ({
           ...d.summary,
-          livingStatus: d.livingReport?.status ?? null,
+          livingStatus: d.impactReport?.status ?? d.livingReport?.status ?? null,
+          livingStaleArtboardIds: d.impactReport?.artboards.filter((b) => b.status === "stale").map((b) => b.artboardId) ?? [],
           livingChangedPaths: d.livingReport
             ? [...d.livingReport.changedCommittedPaths, ...d.livingReport.changedDirtyPaths]
             : [],
@@ -247,8 +263,29 @@ export function createDesignTools(options?: {
       const livingReport = read.manifest.living
         ? await inspectLivingForWorktree(agent.cwd, slug, read.manifest.living).catch(() => null)
         : null;
+      const impactReport = read.manifest.living
+        ? await analyzeLivingImpact({
+            storageRoot: storage.storageRoot,
+            workspaceRoot: agent.cwd,
+            slug,
+            config: getConfig(),
+          }).catch(() => null)
+        : null;
+      const artboardImpactLines =
+        impactReport?.artboards
+          .filter((b) => b.status !== "fresh" || b.dirtyPaths.length > 0)
+          .map(
+            (b) =>
+              `  - ${b.artboardId} (${b.kind}, ${b.status}, baseline=${b.reflectedCommit?.slice(0, 7) ?? "none"}): ${[...b.uiChangedPaths, ...b.sharedChangedPaths].join(", ") || "(none)"}${b.dirtyPaths.length ? ` [dirty: ${b.dirtyPaths.join(", ")}]` : ""}`,
+          ) ?? [];
+      const effectiveLivingStatus =
+        impactReport?.status === "stale" || livingReport?.status === "stale"
+          ? "stale"
+          : (impactReport?.status ?? livingReport?.status);
       const livingSection = livingReport
-        ? `\n\nLiving Design status: ${livingReport.status}${
+        ? `\n\nLiving Design status: ${effectiveLivingStatus}${
+            artboardImpactLines.length ? `\nPer-artboard impact:\n${artboardImpactLines.join("\n")}` : ""
+          }${
             livingReport.changedCommittedPaths.length
               ? `\nChanged since ${livingReport.living.reflectedCommit?.slice(0, 7)}: ${livingReport.changedCommittedPaths.join(", ")}`
               : ""
@@ -265,6 +302,7 @@ export function createDesignTools(options?: {
         comments,
         tweakValues: values,
         livingStatus: livingReport,
+        livingImpact: impactReport,
       });
     },
   });
@@ -406,32 +444,138 @@ export function createDesignTools(options?: {
     name: "design_set_living",
     title: "Configure Living Design watch paths",
     description:
-      "Enable, update, or disable Living Design tracking on a design. Pass repo-relative `watchPaths` (files, directories, or globs). Set `markReflected: true` ONLY after verifying or updating the design to match current HEAD; otherwise `reflectedCommit` stays null (unknown) until reflected. Pass an empty `watchPaths` array to disable Living tracking.",
+      "Enable, update, or disable Living Design tracking on a design. Supports shared `watchPaths`, optional per-artboard `artboards` (`watchPaths`, `kind`: `auto` | `html` | `screenshot`), optional `ignorePaths`, and `markReflected` / `markReflectedArtboardIds`. Pass `disable: true` or empty `watchPaths` (with no artboard watchPaths) to disable Living tracking.",
     input: z.object({
       slug: slugSchema,
-      watchPaths: z.array(safeWatchPathSchema).max(32).describe("Repo-relative files, directories, or globs to watch; empty array disables Living tracking"),
+      watchPaths: z
+        .array(safeWatchPathSchema)
+        .max(32)
+        .optional()
+        .describe("Shared or design-level repo-relative watch paths/globs; empty array with no artboards disables Living tracking"),
       sourceRef: z.string().min(1).max(120).optional().describe("Optional branch name (defaults to repository default branch)"),
-      markReflected: z.boolean().optional().describe("Set true after updating the design to reflect current HEAD"),
+      ignorePaths: z.array(safeWatchPathSchema).max(32).optional().describe("Optional repo-relative ignore globs"),
+      artboards: z
+        .record(
+          slugSchema,
+          z.object({
+            watchPaths: z.array(safeWatchPathSchema).max(32).optional(),
+            kind: livingArtboardKindSchema.optional(),
+          }),
+        )
+        .optional()
+        .describe("Optional per-artboard watchPaths and kind (auto | html | screenshot)"),
+      markReflected: z.boolean().optional().describe("Set true after updating the entire design to reflect current HEAD"),
+      markReflectedArtboardIds: z
+        .array(slugSchema)
+        .max(48)
+        .optional()
+        .describe("Mark only specific artboard IDs reflected at `reflectedCommit` (or HEAD when omitted)"),
+      reflectedCommit: z
+        .string()
+        .regex(/^[a-f0-9]{7,40}$/)
+        .optional()
+        .describe("Explicit Git commit SHA to record when marking reflected (preferred for screenshot recaptures so exact captured commit is recorded instead of worktree HEAD)"),
+      disable: z.boolean().optional().describe("Explicitly disable Living Design tracking"),
     }),
-    async execute({ slug, watchPaths, sourceRef, markReflected }, { agent }) {
+    async execute(
+      { slug, watchPaths, sourceRef, ignorePaths, artboards, markReflected, markReflectedArtboardIds, reflectedCommit: explicitCommit, disable },
+      { agent },
+    ) {
       const storage = await resolveForAgent(agent);
       const read = await store.readManifest(storage.storageRoot, slug);
       if (!read.manifest) return failure(read.error);
-      if (watchPaths.length === 0) {
-        const updated = await store.setLivingDesign(storage.storageRoot, slug, null);
+      const hasBoardPaths = Object.values(artboards ?? {}).some((b) => (b.watchPaths?.length ?? 0) > 0);
+      if (disable || (watchPaths !== undefined && watchPaths.length === 0 && !hasBoardPaths && !markReflectedArtboardIds?.length)) {
+        const updated = await store.setLivingDesign(storage.storageRoot, slug, null, { livingScopes: null });
         return text(`Disabled Living Design tracking on "${slug}".`, { manifest: updated });
       }
-      let reflectedCommit: string | null = read.manifest.living?.reflectedCommit ?? null;
-      if (markReflected) {
-        const head = await defaultCommandRunner.run("git", ["-C", agent.cwd, "rev-parse", "--verify", "HEAD"]);
-        if (head.exitCode !== 0 || !head.stdout.trim()) {
-          return failure("Cannot mark design reflected: workspace has no Git HEAD commit.");
+
+      let resolvedCommit: string | null = null;
+      if (markReflected || (markReflectedArtboardIds && markReflectedArtboardIds.length > 0)) {
+        if (explicitCommit) {
+          const exists = await defaultCommandRunner.run("git", ["-C", agent.cwd, "cat-file", "-e", `${explicitCommit}^{commit}`]);
+          if (exists.exitCode !== 0) {
+            return failure(`Cannot mark design reflected: commit ${explicitCommit.slice(0, 7)} does not exist in this repository.`);
+          }
+          resolvedCommit = explicitCommit;
+        } else {
+          const head = await defaultCommandRunner.run("git", ["-C", agent.cwd, "rev-parse", "--verify", "HEAD"]);
+          if (head.exitCode !== 0 || !head.stdout.trim()) {
+            return failure("Cannot mark design reflected: workspace has no Git HEAD commit.");
+          }
+          resolvedCommit = head.stdout.trim();
         }
-        reflectedCommit = head.stdout.trim();
       }
+
+      // Baseline-only updates (e.g., screenshot recapture writeback) MUST NOT silently grant LLM execution authority on unauthorized remote_pull designs (H3).
+      const isBaselineOnlyUpdate =
+        watchPaths === undefined &&
+        sourceRef === undefined &&
+        ignorePaths === undefined &&
+        artboards === undefined &&
+        Boolean(read.manifest.living);
+
+      const prevLiving = read.manifest.living;
+      const prevScopes = read.manifest.livingScopes;
+      const nextArtboards: NonNullable<LivingScopes["artboards"]> = {
+        ...(prevScopes?.artboards ?? {}),
+      };
+      for (const [id, patch] of Object.entries(artboards ?? {})) {
+        const prev = nextArtboards[id];
+        nextArtboards[id] = {
+          ...(prev ?? {}),
+          ...(patch.watchPaths !== undefined ? { watchPaths: patch.watchPaths } : {}),
+          ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
+        };
+      }
+      if (markReflected && resolvedCommit) {
+        for (const board of read.manifest.artboards) {
+          if (nextArtboards[board.id]) {
+            nextArtboards[board.id] = { ...nextArtboards[board.id], reflectedCommit: resolvedCommit };
+          }
+        }
+      } else if (markReflectedArtboardIds?.length && resolvedCommit) {
+        for (const id of markReflectedArtboardIds) {
+          nextArtboards[id] = { ...(nextArtboards[id] ?? {}), reflectedCommit: resolvedCommit };
+        }
+      }
+
+      const nextShared = watchPaths !== undefined ? watchPaths : prevScopes?.sharedWatchPaths;
+      const nextIgnore = ignorePaths !== undefined ? ignorePaths : prevScopes?.ignorePaths;
+      const hasScopesData =
+        Boolean(nextShared?.length && Object.values(nextArtboards).some((b) => b.watchPaths?.length)) ||
+        Boolean(nextIgnore?.length) ||
+        Object.keys(nextArtboards).length > 0;
+      const nextScopes: LivingScopes | null = hasScopesData
+        ? {
+            version: 1,
+            ...(nextShared && nextShared.length > 0 ? { sharedWatchPaths: nextShared } : {}),
+            ...(nextIgnore && nextIgnore.length > 0 ? { ignorePaths: nextIgnore } : {}),
+            artboards: nextArtboards,
+          }
+        : null;
+
+      const projectedWatchPaths = projectLegacyWatchPaths(
+        nextScopes,
+        watchPaths ?? prevLiving?.watchPaths ?? [],
+      );
+      if (projectedWatchPaths.length === 0) {
+        return failure("Living Design requires at least one watchPath (design-level or per-artboard).");
+      }
+
+      const allBoardsAtResolved =
+        Boolean(resolvedCommit) &&
+        read.manifest.artboards.every((b) => {
+          const cfg = nextArtboards[b.id];
+          const eff = cfg && "reflectedCommit" in cfg ? (cfg.reflectedCommit ?? null) : (prevLiving?.reflectedCommit ?? null);
+          return eff === resolvedCommit;
+        });
+
+      const reflectedCommit: string | null =
+        (markReflected || allBoardsAtResolved) && resolvedCommit ? resolvedCommit : (prevLiving?.reflectedCommit ?? null);
       const living: LivingDesign = {
-        watchPaths,
-        ...(sourceRef ? { sourceRef } : read.manifest.living?.sourceRef ? { sourceRef: read.manifest.living.sourceRef } : {}),
+        watchPaths: projectedWatchPaths,
+        ...(sourceRef ? { sourceRef } : prevLiving?.sourceRef ? { sourceRef: prevLiving.sourceRef } : {}),
         reflectedCommit,
       };
       const detectedRepo = await detectGitHubRepo(agent.cwd).catch(() => null);
@@ -440,6 +584,8 @@ export function createDesignTools(options?: {
         repositoryId: detectedRepo?.repositoryId ?? null,
         repoNodeId: boundNodeId,
         source: "local_tool",
+        livingScopes: nextScopes,
+        preserveAuthState: isBaselineOnlyUpdate,
         meta: {
           workspaceId: agent.workspaceId,
           workspaceRoot: agent.cwd,
@@ -457,7 +603,7 @@ export function createDesignTools(options?: {
         reason: "mutation",
       });
       return text(
-        `Updated Living Design on "${slug}": watching ${watchPaths.join(", ")} (reflectedCommit=${reflectedCommit ? reflectedCommit.slice(0, 7) : "unknown"}).`,
+        `Updated Living Design on "${slug}": watching ${projectedWatchPaths.join(", ")} (reflectedCommit=${reflectedCommit ? reflectedCommit.slice(0, 7) : "unknown"}).`,
         { manifest: updated },
       );
     },

@@ -165,6 +165,33 @@ export const safeWatchPathSchema = z
     "Watch path must be a safe repository-relative path or glob",
   );
 
+export const livingArtboardKindSchema = z.enum(["auto", "html", "screenshot"]);
+export type LivingArtboardKind = z.infer<typeof livingArtboardKindSchema>;
+
+export const livingArtboardConfigSchema = z.object({
+  watchPaths: z.array(safeWatchPathSchema).min(1).max(32).optional(),
+  reflectedCommit: z
+    .string()
+    .regex(/^[a-f0-9]{7,40}$/)
+    .nullable()
+    .optional(),
+  kind: livingArtboardKindSchema.optional(),
+});
+export type LivingArtboardConfig = z.infer<typeof livingArtboardConfigSchema>;
+
+/**
+ * Top-level Living Design per-artboard scope extension stored beside `living` on `design.json`.
+ * Keeping this at top level preserves it across older hosts (whose `manifestSchema` is `looseObject`
+ * while nested `living` strips unknown keys and requires non-empty `watchPaths`).
+ */
+export const livingScopesSchema = z.object({
+  version: z.literal(1).default(1),
+  sharedWatchPaths: z.array(safeWatchPathSchema).max(32).optional(),
+  ignorePaths: z.array(safeWatchPathSchema).max(32).optional(),
+  artboards: z.record(slugSchema, livingArtboardConfigSchema).default({}),
+});
+export type LivingScopes = z.infer<typeof livingScopesSchema>;
+
 export const livingDesignSchema = z.object({
   watchPaths: z.array(safeWatchPathSchema).min(1).max(32),
   sourceRef: z.string().min(1).max(120).optional(),
@@ -174,6 +201,59 @@ export const livingDesignSchema = z.object({
     .nullable(),
 });
 export type LivingDesign = z.infer<typeof livingDesignSchema>;
+
+export function hasLivingTracking(
+  manifest: Pick<Manifest, "living" | "livingScopes"> | null | undefined,
+): boolean {
+  if (!manifest?.living) return false;
+  if (manifest.living.watchPaths.length > 0) return true;
+  if ((manifest.livingScopes?.sharedWatchPaths?.length ?? 0) > 0) return true;
+  return Object.values(manifest.livingScopes?.artboards ?? {}).some((entry) => (entry.watchPaths?.length ?? 0) > 0);
+}
+
+/** Projects a deduplicated legacy `living.watchPaths` union (<=32 entries) without dropping coverage when paths exceed 32. */
+export function projectLegacyWatchPaths(
+  livingScopes: LivingScopes | null | undefined,
+  fallbackWatchPaths: readonly string[] = [],
+): string[] {
+  const combined = new Set<string>();
+  for (const p of livingScopes?.sharedWatchPaths ?? []) combined.add(p);
+  for (const entry of Object.values(livingScopes?.artboards ?? {})) {
+    for (const p of entry.watchPaths ?? []) combined.add(p);
+  }
+  if (combined.size === 0) {
+    for (const p of fallbackWatchPaths) combined.add(p);
+  }
+  let list = [...combined].sort();
+  if (list.length <= 32) return list;
+
+  // Collapse deepest paths to their parent directories while preserving 100% prefix coverage.
+  let current = new Set(list);
+  while (current.size > 32) {
+    let maxDepth = 0;
+    for (const p of current) {
+      const depth = p.split("/").length;
+      if (depth > maxDepth) maxDepth = depth;
+    }
+    if (maxDepth <= 1) break;
+    const next = new Set<string>();
+    for (const p of current) {
+      const segs = p.split("/");
+      if (segs.length === maxDepth) {
+        next.add(segs.slice(0, -1).join("/"));
+      } else {
+        next.add(p);
+      }
+    }
+    current = next;
+  }
+  list = [...current].sort();
+  if (list.length <= 32) return list;
+
+  const fallback = [...new Set(fallbackWatchPaths)].sort();
+  if (fallback.length > 0 && fallback.length <= 32) return fallback;
+  return list.slice(0, 32);
+}
 
 export const storageKeySchema = z
   .string()
@@ -210,6 +290,7 @@ export const manifestSchema = z
     artboards: z.array(artboardSchema).min(1).max(48),
     tweaks: tweaksListSchema.optional(),
     living: livingDesignSchema.optional(),
+    livingScopes: livingScopesSchema.optional(),
   })
   .superRefine((manifest, ctx) => {
     const ids = new Set<string>();
@@ -479,23 +560,66 @@ export const livingRuntimeStatusSchema = z.enum([
 ]);
 export type LivingRuntimeStatus = z.infer<typeof livingRuntimeStatusSchema>;
 
+export const livingVisualImpactSchema = z.enum(["high", "medium", "low", "none"]);
+export type LivingVisualImpact = z.infer<typeof livingVisualImpactSchema>;
+
+export const livingSummaryArtboardSchema = z.object({
+  headline: z.string().min(1).max(240),
+  bullets: z.array(z.string().min(1).max(400)).max(8),
+  visualImpact: livingVisualImpactSchema,
+});
+export type LivingSummaryArtboard = z.infer<typeof livingSummaryArtboardSchema>;
+
+export const livingImpactSummarySchema = z.object({
+  targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/),
+  inputHash: z.string().regex(/^[a-f0-9]{64}$/),
+  generatedAt: z.number().int().min(0),
+  resolvedModel: z.string().max(160).nullable().optional(),
+  overview: z.string().min(1).max(1200),
+  artboards: z.record(slugSchema, livingSummaryArtboardSchema),
+});
+export type LivingImpactSummary = z.infer<typeof livingImpactSummarySchema>;
+
+export const livingSummaryRunSchema = z.object({
+  runId: z.string().min(1).max(64),
+  designId: z.string().min(1).nullable().optional(),
+  targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/),
+  inputHash: z.string().regex(/^[a-f0-9]{64}$/),
+  outputPath: z.string().min(1).max(1024),
+  resolvedModel: z.string().max(160).nullable().optional(),
+  backgroundAgentId: z.string().max(128).nullable().optional(),
+  status: z.enum(["running", "failed"]),
+  startedAt: z.number().int().min(0),
+  deadlineAt: z.number().int().min(0),
+  error: z.string().max(500).nullable().optional(),
+});
+export type LivingSummaryRun = z.infer<typeof livingSummaryRunSchema>;
+
 export const livingRuntimeStateSchema = z.object({
   status: livingRuntimeStatusSchema,
   designId: z.string().min(1).nullable().optional(),
   runId: z.string().max(64).nullable().optional(),
   targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable().optional(),
+  targetSource: z.enum(["origin", "head"]).nullable().optional(),
+  targetBranch: z.string().max(120).nullable().optional(),
   startDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
   candidateDir: z.string().max(1024).nullable().optional(),
+  selectedArtboardIds: z.array(slugSchema).max(48).optional(),
+  staleArtboardIds: z.array(slugSchema).max(48).optional(),
+  resolvedModel: z.string().max(160).nullable().optional(),
+  deadlineAt: z.number().int().min(0).nullable().optional(),
   changedPaths: z.array(z.string().max(512)).max(64).optional(),
   lastCheckedAt: z.number().nullable().optional(),
   lastError: z.string().max(500).nullable().optional(),
   attempts: z.number().int().min(0).optional(),
   backgroundAgentId: z.string().max(128).nullable().optional(),
+  summary: livingImpactSummarySchema.nullable().optional(),
+  summaryRun: livingSummaryRunSchema.nullable().optional(),
   updatedAt: z.number(),
 });
 export type LivingRuntimeState = z.infer<typeof livingRuntimeStateSchema>;
 
-/** Host-local authorization for background Living Design catch-up execution (never synced to GitHub). */
+/** Host-local authorization for Living Design LLM execution (never synced to GitHub). */
 export const livingAuthRecordSchema = z.object({
   authorized: z.boolean(),
   repoNodeId: z.string().min(1).nullable().optional(),
@@ -503,7 +627,7 @@ export const livingAuthRecordSchema = z.object({
   designId: z.string().min(1).nullable().optional(),
   livingConfigHash: z.string().regex(/^[a-f0-9]{64}$/),
   authorizedAt: z.number().int().min(0),
-  source: z.enum(["local_tool", "local_install", "local_import", "remote_pull", "remote_sync"]),
+  source: z.enum(["local_tool", "local_install", "local_import", "local_confirm", "remote_pull", "remote_sync"]),
 });
 export type LivingAuthRecord = z.infer<typeof livingAuthRecordSchema>;
 

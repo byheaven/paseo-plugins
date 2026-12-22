@@ -16,6 +16,7 @@ import {
   getCoverImage,
   getDesign,
   getDesignVersion,
+  getLivingImpact as getLivingImpactRpc,
   getSyncStatus,
   importDesign,
   initCanvas,
@@ -23,8 +24,10 @@ import {
   listDesigns,
   listHome,
   listLaunchModels as listLaunchModelsRpc,
+  listLivingModels as listLivingModelsRpc,
   listWorkspaceAgents as listWorkspaceAgentsRpc,
   markCommentsSent,
+  markLivingAligned as markLivingAlignedRpc,
   moveArtboard,
   moveElement,
   publishPrDecisionCard as publishPrDecisionCardRpc,
@@ -35,10 +38,15 @@ import {
   renameDesign,
   resolveSyncConflict as resolveSyncConflictRpc,
   restoreDesignAgent as restoreDesignAgentRpc,
+  restoreLivingBaselines as restoreLivingBaselinesRpc,
   saveTweaks,
+  startLivingRefresh as startLivingRefreshRpc,
+  suggestLivingScopes as suggestLivingScopesRpc,
+  summarizeLivingImpact as summarizeLivingImpactRpc,
   syncDesigns as syncDesignsRpc,
   updateComment,
   updateHomeDesignState as updateHomeDesignStateRpc,
+  updateLivingScopes as updateLivingScopesRpc,
   uploadAsset,
   usesCanvas,
   verifyWorkspaceAgent as verifyWorkspaceAgentRpc,
@@ -66,9 +74,16 @@ import {
   checkLivingDesigns,
   discardLivingCandidate,
   evaluateAutoInstallSafety,
+  evaluateLivingExecutionAuth,
   installLivingCandidate,
   isLivingCandidateReady,
+  markLivingAligned,
+  restoreLivingBaselines,
+  startLivingRefresh,
+  summarizeLivingImpact,
+  updateLivingScopes,
 } from "./living";
+import { analyzeLivingImpact, listAllowedLivingModels, resolveLivingTarget, suggestArtboardScopes } from "./living-impact";
 import { type ResolvedStorage, resolvePaseoHome, resolveStorageLocation } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
 import * as store from "./store";
@@ -535,11 +550,14 @@ export function registerHandlers(
 
     // Pure status read (C1): never trigger background workspace-wide pushes from getSyncStatus!
     const canvas = await store.readCanvasFileStrict(storage.storageRoot).catch(() => null);
+    const repoNodeId = repo ? await getBoundRepoNodeId(repo.repositoryId, resolvePaseoHome()) : null;
     const slugs = input.slug ? [input.slug] : await store.listSlugs(storage.storageRoot).catch(() => []);
     const designs: DesignSyncItem[] = await Promise.all(
       slugs.map(async (slug) => {
         const sync = canvas?.syncState?.[slug];
         const living = canvas?.livingState?.[slug];
+        const manifestRead = await store.readManifest(storage.storageRoot, slug).catch(() => ({ manifest: null, error: "" }));
+        const manifest = manifestRead.manifest;
         const conflicted = hasUnresolvedConflict(sync);
         const defaultStatus = conflicted
           ? "conflict"
@@ -566,6 +584,24 @@ export function registerHandlers(
             }
           }
         }
+        const livingAuthRequired = manifest?.living
+          ? !evaluateLivingExecutionAuth({
+              canvas,
+              slug,
+              manifest,
+              repositoryId: repo?.repositoryId ?? null,
+              repoNodeId,
+            }).authorized
+          : false;
+        const staleIds = living?.staleArtboardIds ?? [];
+        const summaryStatus: DesignSyncItem["livingSummaryStatus"] =
+          living?.summaryRun?.status === "running"
+            ? "running"
+            : living?.summary
+              ? "ready"
+              : living?.summaryRun?.status === "failed"
+                ? "failed"
+                : "idle";
         return {
           slug,
           status: defaultStatus,
@@ -578,9 +614,18 @@ export function registerHandlers(
           conflictRemoteCommit: sync?.conflictRemoteCommit ?? null,
           conflictRemoteDigest: sync?.conflictRemoteDigest ?? null,
           livingStatus,
+          livingHasTracking: Boolean(manifest?.living),
           livingChangedPaths: living?.changedPaths ?? [],
           livingCandidateReady: ready,
           livingLastError,
+          livingStaleArtboardIds: staleIds,
+          livingStaleCount: staleIds.length,
+          livingTotalArtboards: manifest?.artboards.length ?? 0,
+          livingAuthRequired,
+          livingRunId: living?.runId ?? null,
+          livingSelectedArtboards: living?.selectedArtboardIds ?? [],
+          livingSummaryStatus: summaryStatus,
+          livingResolvedModel: living?.resolvedModel ?? null,
         };
       }),
     );
@@ -672,18 +717,178 @@ export function registerHandlers(
     const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
     assertWritable(storage);
     if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
-    return checkLivingDesigns({
+    const res = await checkLivingDesigns({
       storageRoot: storage.storageRoot,
       workspaceRoot: storage.workspaceRoot,
       workspaceId: storage.workspaceId,
       config,
       slug: input.slug,
       fetchOrigin: input.fetchOrigin,
-      triggerCatchup: input.triggerCatchup,
+      triggerCatchup: false,
+      paseo,
+      now,
+    });
+    return { defaultBranch: res.defaultBranch, items: res.items };
+  });
+
+  server.handle(getLivingImpactRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    // Settle any completed running refresh candidate before returning live impact state.
+    let originFetchedFromCheck = false;
+    if (!storage.readOnly) {
+      const checked = await checkLivingDesigns({
+        storageRoot: storage.storageRoot,
+        workspaceRoot: storage.workspaceRoot,
+        workspaceId: storage.workspaceId,
+        config,
+        slug: input.slug,
+        fetchOrigin: input.fetchOrigin,
+        triggerCatchup: false,
+        paseo,
+        now,
+      }).catch(() => null);
+      originFetchedFromCheck = Boolean(checked?.originFetched);
+    }
+    const report = await analyzeLivingImpact({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      slug: input.slug,
+      config,
+      fetchOrigin: storage.readOnly ? Boolean(input.fetchOrigin) : false,
+      paseo,
+      now,
+    });
+    return {
+      ...report,
+      originFetched: report.originFetched || originFetchedFromCheck,
+    };
+  });
+
+  server.handle(summarizeLivingImpactRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot || !storage.workspaceId) {
+      throw new Error("Workspace directory is unavailable on this host.");
+    }
+    const res = await summarizeLivingImpact({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      slug: input.slug,
+      config,
+      fetchOrigin: input.fetchOrigin,
+      force: input.force,
+      authorizeLocal: input.authorizeLocal,
+      expectedDesignId: input.expectedDesignId,
+      expectedLivingConfigHash: input.expectedLivingConfigHash,
+      expectedTargetCommit: input.expectedTargetCommit,
+      expectedLiveDigest: input.expectedLiveDigest,
+      paseo,
+      now,
+    });
+    return {
+      slug: res.slug,
+      status: res.status,
+      runId: res.runId,
+      resolvedModel: res.resolvedModel,
+      summary: res.summary,
+      error: res.error,
+    };
+  });
+
+  server.handle(startLivingRefreshRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot || !storage.workspaceId) {
+      throw new Error("Workspace directory is unavailable on this host.");
+    }
+    return startLivingRefresh({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      slug: input.slug,
+      artboardIds: input.artboardIds,
+      config,
+      authorizeLocal: input.authorizeLocal,
+      expectedDesignId: input.expectedDesignId,
+      expectedLivingConfigHash: input.expectedLivingConfigHash,
+      expectedTargetCommit: input.expectedTargetCommit,
+      expectedLiveDigest: input.expectedLiveDigest,
       paseo,
       now,
     });
   });
+
+  server.handle(markLivingAlignedRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    const res = await markLivingAligned({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      slug: input.slug,
+      artboardIds: input.artboardIds,
+      targetCommit: input.targetCommit,
+      now,
+    });
+    queueMutationSync(storage, input.slug);
+    return res;
+  });
+
+  server.handle(restoreLivingBaselinesRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    const res = await restoreLivingBaselines({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      slug: input.slug,
+      snapshot: input.snapshot,
+      now,
+    });
+    if (res.restored) queueMutationSync(storage, input.slug);
+    return res;
+  });
+
+  server.handle(suggestLivingScopesRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    return suggestArtboardScopes({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      slug: input.slug,
+    });
+  });
+
+  server.handle(updateLivingScopesRpc, async (input, { paseo }) => {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    assertWritable(storage);
+    if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
+    const res = await updateLivingScopes({
+      storageRoot: storage.storageRoot,
+      workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
+      slug: input.slug,
+      sharedWatchPaths: input.sharedWatchPaths,
+      ignorePaths: input.ignorePaths,
+      artboards: input.artboards,
+      now,
+    });
+    queueMutationSync(storage, input.slug);
+    return res;
+  });
+
+  server.handle(listLivingModelsRpc, async (_input, { paseo }) => listAllowedLivingModels(paseo));
 
   server.handle(applyLivingCandidate, async (input, { paseo }) => {
     const config = await getReadyConfig();
@@ -695,18 +900,46 @@ export function registerHandlers(
         workspaceRoot: storage.workspaceRoot,
         workspaceId: storage.workspaceId,
         slug: input.slug,
+        expectedRunId: input.expectedRunId ?? null,
         now,
       });
-      return { slug: input.slug, status: res.status, appliedCommit: null };
+      return { slug: input.slug, status: res.status, appliedCommit: null, error: res.error };
     }
+    // Enforce live target commit parity on manual apply (H4): if origin/<branch> (or HEAD in head mode)
+    // advanced since the candidate was staged, supersede cleanly instead of installing stale commits!
+    const liveCanvas = await store.readCanvasFileStrict(storage.storageRoot).catch(() => null);
+    const liveManifest = (await store.readManifest(storage.storageRoot, input.slug).catch(() => ({ manifest: null }))).manifest;
+    const staged = liveCanvas?.livingState?.[input.slug];
+    const verifyCurrentOriginSha =
+      storage.workspaceRoot && liveManifest?.living
+        ? async () => {
+            const repo = await detectGitHubRepo(storage.workspaceRoot!).catch(() => null);
+            const branch = staged?.targetBranch ?? liveManifest.living?.sourceRef?.trim() ?? repo?.defaultBranch ?? null;
+            const preferredSource = staged?.targetSource ?? (branch ? "origin" : null);
+            const target = await resolveLivingTarget({
+              workspaceRoot: storage.workspaceRoot!,
+              sourceBranch: branch,
+              preferredSource,
+              fetchOrigin: false,
+            });
+            return target.targetCommit;
+          }
+        : undefined;
+
     const res = await installLivingCandidate({
       storageRoot: storage.storageRoot,
       workspaceRoot: storage.workspaceRoot,
       workspaceId: storage.workspaceId,
       slug: input.slug,
+      expectedRunId: input.expectedRunId ?? null,
+      verifyCurrentOriginSha,
       force: Boolean(input.force),
+      paseo,
       now,
     });
-    return { slug: input.slug, status: res.status, appliedCommit: res.appliedCommit };
+    if (res.status === "applied") {
+      queueMutationSync(storage, input.slug);
+    }
+    return { slug: input.slug, status: res.status, appliedCommit: res.appliedCommit, error: res.reason };
   });
 }

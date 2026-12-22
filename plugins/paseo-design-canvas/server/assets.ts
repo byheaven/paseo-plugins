@@ -98,6 +98,22 @@ function assertDimensions(dims: ImageDimensions | null, mime: string): void {
   }
 }
 
+export function parseImageDimensions(ext: string, data: Buffer): ImageDimensions | null {
+  switch (ext.toLowerCase()) {
+    case ".png":
+      return parsePngDimensions(data);
+    case ".jpg":
+    case ".jpeg":
+      return parseJpegDimensions(data);
+    case ".gif":
+      return parseGifDimensions(data);
+    case ".webp":
+      return parseWebpDimensions(data);
+    default:
+      return null;
+  }
+}
+
 export function validateImageUpload(mimeType: string, data: Buffer): { ext: string } {
   const mime = mimeType.trim().toLowerCase();
   const ext = ALLOWED_MIME[mime];

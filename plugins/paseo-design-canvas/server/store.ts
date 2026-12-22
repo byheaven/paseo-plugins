@@ -16,14 +16,17 @@ import {
   commentsFileSchema,
   type CommentStatus,
   EMPTY_COMMENTS,
+  hasLivingTracking,
   isOpen,
   type LivingAuthRecord,
   type LivingDesign,
+  type LivingScopes,
   type Manifest,
   MANIFEST_FILE,
   manifestSchema,
   type MoveStyle,
   normalizeAgentRecord,
+  projectLegacyWatchPaths,
   README_FILE,
   slugSchema,
   type TextTarget,
@@ -844,7 +847,7 @@ export async function importDesign(storageRoot: string, zip: Buffer, meta?: Canv
               repoNodeId: null,
               designId: manifest.data.designId ?? null,
               livingConfigHash: manifest.data.living
-                ? computeLivingConfigHash(manifest.data.living)
+                ? computeLivingConfigHash(manifest.data.living, manifest.data.livingScopes)
                 : ZERO_LIVING_HASH,
               authorizedAt: Date.now(),
               source: "local_import",
@@ -951,7 +954,7 @@ export async function summarize(storageRoot: string, slug: string): Promise<Desi
     kind: read.manifest.kind,
     artboards: read.manifest.artboards.length,
     openComments,
-    hasLiving: Boolean(read.manifest.living?.watchPaths?.length),
+    hasLiving: hasLivingTracking(read.manifest),
     error: null,
   };
 }
@@ -1291,17 +1294,59 @@ export function renameDesign(storageRoot: string, slug: string, title: string): 
   });
 }
 
-export function computeLivingConfigHash(living: LivingDesign): string {
-  const normalized = {
-    watchPaths: living.watchPaths
-      .map((p) => {
-        const trimmed = p.trim().replace(/^\.\//, "");
-        return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
-      })
-      .sort(),
+function normalizeWatchPathList(paths: readonly string[] | undefined): string[] {
+  if (!paths || paths.length === 0) return [];
+  const norm = paths.map((p) => {
+    const trimmed = p.trim().replace(/^\.\//, "");
+    return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+  });
+  return [...new Set(norm)].sort();
+}
+
+/**
+ * Deterministic hash of Living Design execution scope (`watchPaths`, `sourceRef`, `ignorePaths`,
+ * and per-artboard `watchPaths` / non-auto `kind`). Excludes all `reflectedCommit` baselines so
+ * marking artboards aligned or refreshing them never invalidates host-local `livingAuth`, and
+ * preserves the legacy SHA-256 hash when `livingScopes` has no non-default scope config.
+ */
+export function computeLivingConfigHash(
+  living: LivingDesign,
+  livingScopes?: LivingScopes | null,
+): string {
+  const baseNormalized = {
+    watchPaths: normalizeWatchPathList(living.watchPaths),
     sourceRef: living.sourceRef?.trim() || null,
   };
-  return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+  const sharedWatchPaths = normalizeWatchPathList(livingScopes?.sharedWatchPaths);
+  const ignorePaths = normalizeWatchPathList(livingScopes?.ignorePaths);
+  const artboardEntries: Array<[string, { watchPaths?: string[]; kind?: "html" | "screenshot" }]> = [];
+  for (const [id, cfg] of Object.entries(livingScopes?.artboards ?? {})) {
+    const wp = normalizeWatchPathList(cfg.watchPaths);
+    const explicitKind = cfg.kind === "html" || cfg.kind === "screenshot" ? cfg.kind : undefined;
+    if (wp.length === 0 && !explicitKind) continue;
+    artboardEntries.push([
+      id,
+      {
+        ...(wp.length > 0 ? { watchPaths: wp } : {}),
+        ...(explicitKind ? { kind: explicitKind } : {}),
+      },
+    ]);
+  }
+  artboardEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  if (sharedWatchPaths.length === 0 && ignorePaths.length === 0 && artboardEntries.length === 0) {
+    return createHash("sha256").update(JSON.stringify(baseNormalized)).digest("hex");
+  }
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        ...baseNormalized,
+        ...(sharedWatchPaths.length > 0 ? { sharedWatchPaths } : {}),
+        ...(ignorePaths.length > 0 ? { ignorePaths } : {}),
+        ...(artboardEntries.length > 0 ? { artboards: Object.fromEntries(artboardEntries) } : {}),
+      }),
+    )
+    .digest("hex");
 }
 
 export async function recordLivingAuth(
@@ -1329,32 +1374,49 @@ export function setLivingDesign(
   auth?: {
     repositoryId?: string | null;
     repoNodeId?: string | null;
-    source?: "local_tool" | "local_install";
+    source?: "local_tool" | "local_install" | "local_confirm";
     meta?: CanvasMetaUpdate;
     now?: number;
+    livingScopes?: LivingScopes | null;
+    preserveAuthState?: boolean;
   },
 ): Promise<Manifest> {
   return withDesignLock(storageRoot, slug, async () => {
     const read = await readManifest(storageRoot, slug);
     if (!read.manifest) throw new Error(read.error);
-    const { living: _old, ...rest } = read.manifest;
-    const next: Manifest = living ? { ...rest, living } : rest;
+    const { living: _old, livingScopes: _oldScopes, ...rest } = read.manifest;
+    const nextScopes = auth?.livingScopes !== undefined ? auth.livingScopes : read.manifest.livingScopes;
+    const projectedLiving: LivingDesign | null = living
+      ? {
+          ...living,
+          watchPaths: projectLegacyWatchPaths(nextScopes, living.watchPaths),
+        }
+      : null;
+    const next: Manifest = projectedLiving
+      ? {
+          ...rest,
+          living: projectedLiving,
+          ...(nextScopes ? { livingScopes: nextScopes } : {}),
+        }
+      : rest;
     await writeManifest(storageRoot, slug, next);
-    if (living) {
-      await recordLivingAuth(
-        storageRoot,
-        slug,
-        {
-          authorized: true,
-          repositoryId: auth?.repositoryId ?? null,
-          repoNodeId: auth?.repoNodeId ?? null,
-          designId: next.designId ?? null,
-          livingConfigHash: computeLivingConfigHash(living),
-          authorizedAt: auth?.now ?? Date.now(),
-          source: auth?.source ?? "local_tool",
-        },
-        auth?.meta,
-      );
+    if (projectedLiving) {
+      if (!auth?.preserveAuthState) {
+        await recordLivingAuth(
+          storageRoot,
+          slug,
+          {
+            authorized: true,
+            repositoryId: auth?.repositoryId ?? null,
+            repoNodeId: auth?.repoNodeId ?? null,
+            designId: next.designId ?? null,
+            livingConfigHash: computeLivingConfigHash(projectedLiving, next.livingScopes),
+            authorizedAt: auth?.now ?? Date.now(),
+            source: auth?.source ?? "local_tool",
+          },
+          auth?.meta,
+        );
+      }
     } else {
       await recordLivingAuth(storageRoot, slug, null, auth?.meta).catch(() => {});
     }

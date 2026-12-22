@@ -15,6 +15,41 @@ export const repoSlugSchema = z
   .trim()
   .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, "Use owner/repo format");
 
+const OPUS_TOKEN_RE = /(^|[-_/:\s])opus([-_/:\s0-9.]|$)/i;
+const DESIGN_ROUTE_HINT_RE = /(^|[-_/:\s])design\s*\/\s*ui\b|\bclaude\s+code\s+opus\b/i;
+
+/**
+ * Only explicitly lightweight Smart Router routes are permitted for Living Design workers.
+ * Virtual aliases such as `smart-router/default` (which can resolve to the first configured route,
+ * including `design`/Opus) as well as `design`, `feature`, and `bug` are strictly excluded.
+ */
+export const ALLOWED_LIVING_SMART_ROUTER_MODELS: ReadonlySet<string> = new Set(["mechanical", "general"]);
+
+/**
+ * Single source of truth blocking heavy `design` / Opus routes and unverified virtual routes
+ * from Living Design sync & summary workers.
+ */
+export function isDisallowedLivingModelTarget(input: {
+  provider?: string | null;
+  model?: string | null;
+  value?: string | null;
+  label?: string | null;
+  description?: string | null;
+}): boolean {
+  const value = (input.value ?? "").trim();
+  const slash = value.indexOf("/");
+  const provider = (input.provider ?? (slash > 0 ? value.slice(0, slash) : "")).trim().toLowerCase();
+  const model = (input.model ?? (slash > 0 ? value.slice(slash + 1) : value)).trim().toLowerCase();
+  if (provider === "smart-router" && !ALLOWED_LIVING_SMART_ROUTER_MODELS.has(model)) return true;
+  if (value.toLowerCase().startsWith("smart-router/") && !ALLOWED_LIVING_SMART_ROUTER_MODELS.has(value.slice("smart-router/".length).toLowerCase())) {
+    return true;
+  }
+  const textToInspect = [model, value, input.label ?? "", input.description ?? ""].join(" ");
+  return OPUS_TOKEN_RE.test(textToInspect) || DESIGN_ROUTE_HINT_RE.test(textToInspect);
+}
+
+export const livingModelRouteSchema = z.string().trim().min(1).max(160);
+
 export const designCanvasSettingsSchema = z.object({
   storageMode: storageModeSchema.default("external"),
   externalRoot: z.string().trim().max(512).default(""),
@@ -23,6 +58,7 @@ export const designCanvasSettingsSchema = z.object({
   githubSyncMode: githubSyncModeSchema.default("auto-private"),
   allowedPublicRepos: z.array(repoSlugSchema).max(64).default([]),
   livingCatchupEnabled: z.boolean().default(true),
+  livingModelRoute: livingModelRouteSchema.default("auto"),
 });
 
 export type DesignCanvasConfig = z.output<typeof designCanvasSettingsSchema>;
@@ -55,6 +91,7 @@ export function parseDesignCanvasConfig(raw: unknown): DesignCanvasConfig {
   const pngScale = shape.pngScale.safeParse(obj.pngScale);
   const githubSyncMode = shape.githubSyncMode.safeParse(obj.githubSyncMode);
   const livingCatchupEnabled = shape.livingCatchupEnabled.safeParse(obj.livingCatchupEnabled);
+  const livingModelRoute = shape.livingModelRoute.safeParse(obj.livingModelRoute);
   const allowedPublicRepos = Array.isArray(obj.allowedPublicRepos)
     ? obj.allowedPublicRepos
         .filter((v): v is string => typeof v === "string" && repoSlugSchema.safeParse(v).success)
@@ -69,5 +106,6 @@ export function parseDesignCanvasConfig(raw: unknown): DesignCanvasConfig {
     ...(githubSyncMode.success ? { githubSyncMode: githubSyncMode.data } : {}),
     ...(allowedPublicRepos !== undefined ? { allowedPublicRepos } : {}),
     ...(livingCatchupEnabled.success ? { livingCatchupEnabled: livingCatchupEnabled.data } : {}),
+    ...(livingModelRoute.success ? { livingModelRoute: livingModelRoute.data } : {}),
   });
 }

@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   type DesignSyncState,
   type DesignSyncStatus,
+  hasLivingTracking,
   isOpen,
   REMOTE_CATALOG_PATH,
   type RemoteCatalogFile,
@@ -483,7 +484,7 @@ async function recordRemoteLivingUnauth(
       repoNodeId,
       designId: bundle.designId ?? null,
       livingConfigHash: bundle.manifest.living
-        ? store.computeLivingConfigHash(bundle.manifest.living)
+        ? store.computeLivingConfigHash(bundle.manifest.living, bundle.manifest.livingScopes)
         : ZERO_LIVING_HASH,
       authorizedAt: now(),
       source,
@@ -2207,7 +2208,7 @@ export async function readCachedRemoteRepoIndex(
         kind: bundle.manifest.kind,
         artboards: bundle.manifest.artboards.length,
         openComments: bundle.comments.comments.filter(isOpen).length,
-        hasLiving: Boolean(bundle.manifest.living?.watchPaths?.length),
+        hasLiving: hasLivingTracking(bundle.manifest),
         updatedAt: commitTimeMs,
         remoteCommit: commit,
         contentDigest: bundle.contentDigest,

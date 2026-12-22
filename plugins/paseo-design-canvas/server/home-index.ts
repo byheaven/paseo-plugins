@@ -318,6 +318,8 @@ interface LocalCandidateDesign {
   hasLiving: boolean;
   livingStatus: HomeDesign["livingStatus"];
   livingCandidateReady: boolean;
+  livingStaleArtboardCount: number;
+  livingTotalArtboardCount: number;
   updatedAt: number;
   coverVersion: string | undefined;
   contentDigest: string | null;
@@ -472,6 +474,8 @@ export async function buildHomeIndex(
           hasLiving: Boolean(summary.hasLiving),
           livingStatus,
           livingCandidateReady: candidateReady,
+          livingStaleArtboardCount: living?.staleArtboardIds?.length ?? 0,
+          livingTotalArtboardCount: summary.artboards,
           updatedAt,
           coverVersion,
           contentDigest: snapshot?.contentDigest ?? null,
@@ -638,6 +642,8 @@ export async function buildHomeIndex(
         hasLiving: item.hasLiving,
         livingStatus: item.livingStatus,
         livingCandidateReady: item.livingCandidateReady,
+        livingStaleArtboardCount: item.livingStaleArtboardCount,
+        livingTotalArtboardCount: item.livingTotalArtboardCount,
         category: eff.category,
         categoryOverride: eff.categoryOverride,
         pinned: eff.pinned,

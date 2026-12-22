@@ -14,7 +14,7 @@ Collaborative HTML artboard canvas for Paseo desktop, web, and mobile apps, orig
 - Stores new designs outside your Git working trees by default (`<PASEO_HOME>/design-canvas/<workspace-key>/`) so product repositories and existing `design/` folders stay untouched, while still reading legacy `<workspace>/design/canvas.json` directories when present.
 - Syncs portable open-format design bundles (`designs/<slug>/`, including `design.json`, HTML artboards, local assets, `comments.json`, `tweaks.json`/`tweaks.css`, and referenced shared files) to an isolated orphan `design-canvas` branch in the workspace's GitHub repository using safe 3-way content-digest comparison (`B / L / R`) through a separate bare transport repo under `<PASEO_HOME>/design-canvas-sync/` (zero mutation of your business working tree, index, or worktrees; fail-closed public-repository protection unless explicitly allowlisted).
 - Publishes one in-place updated PR Decision Card comment per pull request with immutable commit-pinned 1x PNG previews (`snapshots/<slug>/`, capped at 6 artboards / 4 MB per publish with hash reuse) and a collapsible resolved-comment decision trail.
-- Supports opt-in Living Design tracking (`living.watchPaths` + `reflectedCommit` in `design.json`): surfaces watched code changes to in-PR agents (`design_list`, `design_read`, `design_set_living`) and offers post-merge lazy catch-up candidate generation that requires host-local authorization (remotely pulled manifests never gain automatic execution authority) and never overwrites designs with open comments, corrupt comment files, or concurrent local edits.
+- Tracks code changes per artboard with opt-in Living Design (`living` in `design.json`): a slim bar and title badges show which artboards are behind the product code, and an impact panel lists the UI files behind each one. Opening a canvas only reads Git. Change summaries and HTML artboard refreshes run a lightweight model when you ask for them, and a refresh stays a preview until you apply it. Screenshot artboards are never overwritten; send them to the agent chat to recapture, or mark them aligned. Designs pulled from GitHub ask for confirmation on this host before a model runs, and open comments or local edits block a refresh. Agents can read and update tracking with `design_list`, `design_read` and `design_set_living`.
 - Exports individual artboards as 2x Retina PNG screenshots (or all artboards as a PNG archive) through a sanitized loopback page with an HTTP Content Security Policy.
 - Accepts local raster image (PNG, JPEG, WebP, GIF) drag-and-drop and clipboard paste onto artboards on desktop/web, validating MIME type, magic bytes, and pixel dimensions before saving under `assets/` and inserting or replacing an `<img>` element with conflict checks and undo support.
 
@@ -30,7 +30,8 @@ Host settings live under **Settings > Plugins > Design Canvas**:
 - **PNG export scale**: `2` (Retina, default) or `1`.
 - **GitHub branch sync**: `auto-private` (automatic for verified private GitHub repos, default), `manual` (explicit sync/publish only), or `off` (local only).
 - **Allowed public repositories**: explicit comma-separated `owner/repo` opt-in allowlist (empty by default so public repositories stay local-only).
-- **Living Design post-merge catch-up**: `on` (default) or `off`.
+- **Living Design change tracking and on-demand refresh**: `on` (default) or `off`.
+- **Living Design lightweight model**: `auto` (default, uses Smart Router Mechanical when available) or a specific lightweight model for change summaries and refreshes. The Design route and Opus models are excluded.
 
 ## Optional host PNG renderer
 

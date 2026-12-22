@@ -45,6 +45,18 @@ import {
 import { icon, type IconName } from "../icons";
 import { resolveEffectiveTargetAgent } from "../layout-helper";
 import {
+  hasLivingTracking,
+  type LivingApi,
+  livingBar,
+  type LivingBar,
+  livingBarText,
+  LivingImpactController,
+  type LivingNotice,
+  livingNoticeText,
+  staleArtboardIds,
+  type Translate,
+} from "../living-impact";
+import {
   downloadBase64File,
   extractClipboardImage,
   fileToBase64,
@@ -64,10 +76,11 @@ import {
   type View,
   zoomAt,
 } from "./layout";
+import { createLivingPanel } from "./living-panel";
 import { buildSrcdoc } from "./runtime";
 import { applyTheme, CANVAS_CSS, type ThemeColors } from "./styles";
 
-export type Translate = (key: string, values?: Record<string, string>) => string;
+export type { Translate } from "../living-impact";
 export type AgentStatus = "initializing" | "idle" | "running" | "error" | "closed" | null;
 
 export interface DesignList {
@@ -146,7 +159,7 @@ export interface LaunchModelsSnapshot {
   providers: readonly LaunchModelProviderGroup[];
 }
 
-export interface CanvasApi {
+export interface CanvasApi extends LivingApi {
   listDesigns(): Promise<DesignList>;
   getDesign(slug: string): Promise<DesignView>;
   getDesignVersion(slug: string): Promise<string>;
@@ -243,14 +256,9 @@ export interface CanvasApi {
     reusedArtboards: number;
     warnings: string[];
   }>;
-  checkLivingDesigns?(options?: { slug?: string; fetchOrigin?: boolean; triggerCatchup?: boolean }): Promise<{
+  checkLivingDesigns?(options?: { slug?: string; fetchOrigin?: boolean }): Promise<{
     defaultBranch: string | null;
     items: LivingCheckItem[];
-  }>;
-  applyLivingCandidate?(slug: string, action: "apply" | "discard", force?: boolean): Promise<{
-    slug: string;
-    status: string;
-    appliedCommit: string | null;
   }>;
   listAllDesigns?(options?: {
     refreshRemote?: boolean;
@@ -279,12 +287,12 @@ export interface CanvasOptions {
   initialCommentDraftBySlug?: Readonly<Record<string, PersistedCommentDraft | null>>;
   onCommentDraftChange?(slug: string, draft: PersistedCommentDraft | null): void;
   onOpenAgent?(agentId: string): void;
-  remoteOpened?: boolean;
   readOnly?: boolean;
   pinnedSlug?: string | null;
   siblingWorkspaceNotice?: { workspaceName: string; onOpenWorkspace(): void } | null;
   onTitleChange?(title: string | null): void;
   pollMs?: number;
+  livingPollMs?: number;
 }
 
 export interface CanvasHandle {
@@ -314,11 +322,12 @@ interface Board {
   tweakCounts: Record<string, number> | null;
   layers: LayerNode[] | null;
   badge: HTMLSpanElement | null;
+  staleBadge: HTMLButtonElement | null;
   dropDepth: number;
   dropBadge: HTMLDivElement | null;
 }
 
-type SideTab = "comments" | "tweaks" | "properties";
+type SideTab = "comments" | "tweaks" | "properties" | "impact";
 
 type UndoEntry =
   | { kind: "element"; slug: string; boardId: string; dcId: string; before: MoveStyle; after: MoveStyle }
@@ -329,6 +338,8 @@ type UndoEntry =
 type Popover =
   | { kind: "new"; boardId: string; picked: Picked; viewport: { x: number; y: number; width: number; height: number } }
   | { kind: "existing"; id: string; boardId: string; viewport: { x: number; y: number; width: number; height: number }; editing: boolean };
+
+const LIVING_FOCUS_RECHECK_MS = 5_000;
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -410,12 +421,26 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   syncPill.type = "button";
   syncPill.hidden = true;
   syncPill.dataset.testid = "design-canvas-sync-pill";
+  syncPill.innerHTML = icon("cloud");
+  const syncPillText = el("span");
+  syncPill.append(syncPillText);
   syncPill.addEventListener("click", () => {
     void triggerSync(slug ?? undefined);
   });
+  const livingPill = el("button", "dc-sync-pill dc-living-pill");
+  livingPill.type = "button";
+  livingPill.hidden = true;
+  livingPill.dataset.testid = "design-canvas-living-pill";
+  livingPill.append(el("span", "dc-living-ok-dot"), el("span", "", t("livingFreshPill")));
+  livingPill.title = t("livingFreshPillHint");
+  livingPill.setAttribute("aria-label", t("livingFreshPillHint"));
+  livingPill.addEventListener("click", () => {
+    if (living.getState().open) living.close();
+    else living.open();
+  });
   const panelButton = button(t("panel"), "sliders", () => togglePanel(), "dc-btn dc-icon");
   panelButton.dataset.testid = "design-canvas-panel";
-  const sideTabButton = (tab: SideTab) => {
+  const sideTabButton = (tab: Exclude<SideTab, "impact">) => {
     const node = button(t(tab), null, () => chooseSide(tab), "dc-tab");
     node.dataset.side = tab;
     return node;
@@ -438,6 +463,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     guidesButton,
     insertImageButton,
     el("span", "dc-spacer"),
+    livingPill,
     syncPill,
     status,
     panelButton,
@@ -472,7 +498,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   resolvedBox.type = "checkbox";
   resolvedToggle.append(resolvedBox, doc.createTextNode(t("showResolved")));
   const sideClose = button(t("close"), "close", () => closeSide(), "dc-btn dc-icon");
-  sideHead.append(propertiesButton, tweaksButton, sideButton, el("span", "dc-spacer"), sideClose);
+  sideHead.append(propertiesButton, tweaksButton, sideButton, el("span", "dc-side-title", t("livingPanelTitle")), el("span", "dc-spacer"), sideClose);
 
   interface SendModeControl {
     wrap: HTMLDivElement;
@@ -600,7 +626,31 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   const props = el("div", "dc-props");
   props.hidden = true;
   propertiesPane.append(tree, props);
-  side.append(sideHead, commentsPane, tweaksPane, propertiesPane);
+  const living = new LivingImpactController({
+    api: () => (isReadOnly() ? {} : api),
+    flushEdits: (targetSlug) => flushBeforeSyncOrPublish(targetSlug),
+    sendToChat: sendLivingHandoff,
+    designContext: (targetSlug) => ({
+      manifest: design?.slug === targetSlug ? design.manifest : null,
+      storagePath: design?.storagePath ?? list?.storagePath ?? null,
+    }),
+    onDesignChanged: async (targetSlug) => {
+      await loadList();
+      if (slug === targetSlug) await loadDesign();
+    },
+    onLivingChanged: () => void refreshSyncStatus(false),
+    notify: showLivingNotice,
+    isVisible: () => !doc.hidden,
+    ...(options.livingPollMs ? { pollMs: options.livingPollMs } : {}),
+  });
+  const impactPanel = createLivingPanel({
+    doc,
+    t,
+    controller: living,
+    onFocusBoard: (boardId) => focusBoard(boardId),
+    chatTarget: () => currentTarget().agent,
+  });
+  side.append(sideHead, commentsPane, tweaksPane, propertiesPane, impactPanel.node);
   body.append(viewport, side);
   root.append(toolbar, syncBar, siblingBar, body);
   host.append(root);
@@ -633,6 +683,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   let showResolved = false;
   let sideTab: SideTab = "comments";
   let sideBeforeComment: SideTab | null | undefined;
+  let sideBeforeImpact: SideTab | null = null;
   let selection: { boardId: string; node: Selection } | null = null;
   const folded = new Set<string>();
   let tweakValues: TweakValues = {};
@@ -692,14 +743,17 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   function renderSyncUi(): void {
-    if (!api.getSyncStatus || isReadOnly() || !syncStateSnapshot) {
+    if (isReadOnly()) {
       syncPill.hidden = true;
+      livingPill.hidden = true;
       syncBar.hidden = true;
       return;
     }
-    const { repositoryId, policy, bySlug } = syncStateSnapshot;
-    const item = slug ? (bySlug.get(slug) ?? null) : null;
-    const showGitHubSync = Boolean(repositoryId && policy !== "non_github" && policy !== "sync_off");
+    const repositoryId = syncStateSnapshot?.repositoryId ?? null;
+    const policy = syncStateSnapshot?.policy ?? null;
+    const bySlug = syncStateSnapshot?.bySlug ?? null;
+    const item = slug && bySlug ? (bySlug.get(slug) ?? null) : null;
+    const showGitHubSync = Boolean(api.getSyncStatus && repositoryId && policy && policy !== "non_github" && policy !== "sync_off");
     const isConflicted = Boolean(item?.unresolvedConflict || item?.status === "conflict");
 
     if (!showGitHubSync) {
@@ -708,24 +762,33 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       syncPill.hidden = false;
       syncPill.disabled = syncBusy;
       syncPill.classList.toggle("dc-sync-danger", isConflicted || item?.status === "error");
-      if (syncBusy) {
-        syncPill.textContent = t("syncingGithub");
-      } else if (isConflicted) {
-        syncPill.textContent = t("syncStatusConflict");
-      } else if (policy === "blocked_public" || item?.status === "public_blocked") {
-        syncPill.textContent = t("syncStatusPublicBlocked");
-      } else if (item?.status === "error") {
-        syncPill.textContent = t("syncStatusError");
-      } else if (item?.status === "synced") {
-        syncPill.textContent = t("syncStatusSynced");
-      } else if (item?.status === "offline") {
-        syncPill.textContent = t("syncStatusOffline");
-      } else {
-        syncPill.textContent = t("syncStatusLocal");
-      }
+      const label = syncBusy
+        ? t("syncingGithub")
+        : isConflicted
+          ? t("syncStatusConflict")
+          : policy === "blocked_public" || item?.status === "public_blocked"
+            ? t("syncStatusPublicBlocked")
+            : item?.status === "error"
+              ? t("syncStatusError")
+              : item?.status === "synced"
+                ? t("syncStatusSynced")
+                : item?.status === "offline"
+                  ? t("syncStatusOffline")
+                  : t("syncStatusLocal");
+      syncPillText.textContent = label;
+      syncPill.title = t("syncPillHint");
+      syncPill.setAttribute("aria-label", `${label}. ${t("syncPillHint")}`);
     }
 
+    const livingState = living.getState();
+    const bar = slug && api.getLivingImpact ? livingBar(livingState) : null;
+    const showFreshLivingPill = Boolean(slug && api.getLivingImpact && hasLivingTracking(livingState) && !bar);
+    livingPill.hidden = !showFreshLivingPill;
+    livingPill.classList.toggle("dc-on", showFreshLivingPill && livingState.open);
+    livingPill.setAttribute("aria-expanded", String(showFreshLivingPill && livingState.open));
+
     syncBar.innerHTML = "";
+    delete syncBar.dataset.living;
     if (showGitHubSync && slug && isConflicted && api.resolveSyncConflict) {
       syncBar.hidden = false;
       syncBar.classList.add("dc-sync-conflict");
@@ -750,45 +813,101 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       return;
     }
 
-    // Living Design banner renders independently of GitHub sync settings so local-only users stay informed.
-    if (slug && item?.livingCandidateReady && api.applyLivingCandidate) {
-      syncBar.hidden = false;
-      syncBar.classList.remove("dc-sync-conflict");
-      const st = item.livingStatus;
-      if (st === "blocked_by_open_comments") {
-        const text = el("span", "dc-sync-bar-text", t("livingBlockedOpenComments"));
-        const discardBtn = button(t("livingDiscardCandidate"), "close", () => void handleLivingCandidate(slug!, "discard", false));
-        syncBar.append(text, discardBtn);
-        return;
-      }
-      if (st === "blocked_by_local_changes") {
-        const text = el("span", "dc-sync-bar-text", t("livingBlockedBanner"));
-        const overwriteBtn = button(t("livingOverwriteApply"), "check", () => void handleLivingCandidate(slug!, "apply", true), "dc-btn dc-primary");
-        const discardBtn = button(t("livingDiscardCandidate"), "close", () => void handleLivingCandidate(slug!, "discard", false));
-        syncBar.append(text, overwriteBtn, discardBtn);
-        return;
-      }
-      if (st === "blocked_by_conflict" || st === "blocked_by_unreadable_state") {
-        const text = el("span", "dc-sync-bar-text", item.livingLastError || t("livingBlockedBanner"));
-        const discardBtn = button(t("livingDiscardCandidate"), "close", () => void handleLivingCandidate(slug!, "discard", false));
-        syncBar.append(text, discardBtn);
-        return;
-      }
-      const text = el("span", "dc-sync-bar-text", t("livingCandidateBanner"));
-      const applyBtn = button(t("livingApplyCandidate"), "check", () => void handleLivingCandidate(slug!, "apply", false), "dc-btn dc-primary");
-      const discardBtn = button(t("livingDiscardCandidate"), "close", () => void handleLivingCandidate(slug!, "discard", false));
-      syncBar.append(text, applyBtn, discardBtn);
-      return;
-    }
+    // Living Design renders independently of GitHub sync settings so local-only users stay informed.
+    syncBar.classList.remove("dc-sync-conflict");
+    syncBar.hidden = !bar;
+    if (bar) renderLivingBar(bar);
+  }
 
-    if (slug && item?.livingStatus === "stale") {
-      syncBar.hidden = false;
-      syncBar.classList.remove("dc-sync-conflict");
-      syncBar.append(el("span", "dc-sync-bar-text", t("livingStaleBanner")));
-      return;
-    }
+  function renderLivingBar(bar: LivingBar): void {
+    const state = living.getState();
+    const busy = state.busy !== null || syncBusy;
+    syncBar.dataset.living = bar.kind;
+    const text = el("span", "dc-sync-bar-text");
+    text.append(el("span", bar.kind === "running" ? "dc-dot" : "dc-living-dot"), doc.createTextNode(livingBarText(bar, t)));
 
-    syncBar.hidden = true;
+    const testButton = (id: string, node: HTMLButtonElement): HTMLButtonElement => {
+      node.dataset.testid = `design-canvas-living-${id}`;
+      return node;
+    };
+    const toggle = testButton(
+      "view",
+      button(
+        t(state.open ? "livingHideImpact" : "livingViewImpact"),
+        null,
+        () => (living.getState().open ? living.close() : living.open()),
+        `dc-btn dc-bar-btn ${!state.open && (bar.kind === "stale" || bar.kind === "unknown") ? "dc-primary" : "dc-outline"}`,
+      ),
+    );
+    toggle.setAttribute("aria-expanded", String(state.open));
+
+    const actions: HTMLButtonElement[] = [];
+    if (bar.kind === "ready") {
+      actions.push(
+        testButton("apply", button(t("livingApplyCandidate"), "check", () => void living.settleCandidate("apply"), "dc-btn dc-bar-btn dc-primary")),
+      );
+    }
+    if (bar.kind === "ready" || bar.kind === "blocked") {
+      actions.push(
+        testButton("discard", button(t("livingDiscardCandidate"), null, () => void living.settleCandidate("discard"), "dc-btn dc-bar-btn")),
+      );
+    }
+    if ((bar.kind === "stale" || bar.kind === "unknown") && !state.open) {
+      const alignLabel = bar.kind === "stale" && bar.count > 1 ? t("livingMarkAllAligned") : t("livingMarkAligned");
+      const align = testButton("align", button(alignLabel, null, () => void living.markAligned(), "dc-btn dc-bar-btn"));
+      align.title = t("livingMarkAlignedHint");
+      actions.push(align);
+    }
+    for (const node of actions) node.disabled = busy;
+    if (bar.kind === "stale" || bar.kind === "unknown") syncBar.append(text, toggle, ...actions);
+    else syncBar.append(text, ...actions, toggle);
+  }
+
+  function showLivingNotice(notice: LivingNotice): void {
+    const { onOpenAgent } = options;
+    const followUp =
+      notice.kind === "aligned" && notice.undo
+        ? { label: t("undo"), onClick: notice.undo }
+        : notice.kind === "handed_off" && onOpenAgent
+          ? { label: t("viewConversation"), onClick: () => onOpenAgent(notice.agentId) }
+          : undefined;
+    toast(livingNoticeText(notice, t), followUp);
+  }
+
+  async function sendLivingHandoff(
+    targetSlug: string,
+    build: (agentId: string) => { text: string; messageId: string },
+  ): Promise<{ agentId: string; title: string } | null> {
+    let target: { id: string; title: string } | null = currentTarget().agent;
+    if (!target) {
+      if (!api.createSession) throw new Error(t("sendNeedLeftChat"));
+      const created = await api.createSession(targetSlug);
+      if (destroyed) return null;
+      target = { id: created.agentId, title: adoptCreatedSession(targetSlug, created) };
+      renderTargetSelects();
+      renderSide();
+    }
+    const message = build(target.id);
+    await api.sendToAgent(target.id, message.text, message.messageId, targetSlug);
+    return { agentId: target.id, title: target.title };
+  }
+
+  function impactShown(): boolean {
+    return !side.hidden && sideTab === "impact";
+  }
+
+  function onLivingState(): void {
+    if (destroyed) return;
+    const { open } = living.getState();
+    if (open && !impactShown()) {
+      sideBeforeImpact = side.hidden ? null : sideTab;
+      setSide("impact");
+    } else if (!open && impactShown()) {
+      setSide(sideBeforeImpact);
+    }
+    impactPanel.render();
+    renderSyncUi();
+    renderStaleBadges();
   }
 
   async function refreshSyncStatus(refreshVisibility = false): Promise<void> {
@@ -803,6 +922,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         policyReason: res.policyReason,
         bySlug: new Map(res.designs.map((d) => [d.slug, d])),
       };
+      living.setSyncItem(slug ? (syncStateSnapshot.bySlug.get(slug) ?? null) : null);
       renderSyncUi();
     } catch {
       // Non-blocking status check; leave local editing uninterrupted.
@@ -914,32 +1034,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     }
   }
 
-  async function handleLivingCandidate(targetSlug: string, action: "apply" | "discard", force: boolean): Promise<void> {
-    if (!api.applyLivingCandidate || syncBusy) return;
-    syncBusy = true;
-    renderSyncUi();
-    try {
-      await flushBeforeSyncOrPublish(targetSlug);
-      const res = await api.applyLivingCandidate(targetSlug, action, force);
-      if (action === "discard") {
-        toast(t("livingCandidateDiscarded"));
-      } else if (res.status === "applied") {
-        toast(t("livingCandidateApplied"));
-        await loadList();
-        if (slug === targetSlug) await loadDesign();
-      } else if (res.status === "blocked_by_open_comments") {
-        toast(t("livingBlockedOpenComments"));
-      } else {
-        toast(t("livingBlockedBanner"));
-      }
-      await refreshSyncStatus(false);
-    } catch (error) {
-      fail(error);
-    } finally {
-      syncBusy = false;
-      renderSyncUi();
-    }
-  }
   let creatingSession = false;
   let expectingNew: Set<string> | null = null;
   let spaceHeld = false;
@@ -1027,6 +1121,30 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     }
   }
 
+  /** Makes a chat created from the canvas the current send target before the next agent poll sees it. */
+  function adoptCreatedSession(
+    targetSlug: string,
+    created: { agentId: string; title?: string },
+    createOpts?: CreateSessionOptions,
+  ): string {
+    const createdTitle = created.title ?? (design?.manifest?.title ?? targetSlug);
+    if (!liveAgents.some((a) => a.id === created.agentId)) {
+      liveAgents = [
+        {
+          id: created.agentId,
+          title: createdTitle,
+          provider: createOpts?.provider?.split("/")[0] ?? "agent",
+          model: createOpts?.provider?.includes("/") ? createOpts.provider.slice(createOpts.provider.indexOf("/") + 1) : null,
+          status: "idle",
+          updatedAt: new Date().toISOString(),
+        },
+        ...liveAgents,
+      ];
+    }
+    activeLeftAgentId = created.agentId;
+    return createdTitle;
+  }
+
   async function triggerCreateNewChat(createOpts?: CreateSessionOptions): Promise<void> {
     const frozenSlug = slug;
     if (isReadOnly() || !frozenSlug || !api.createSession || creatingSession) return;
@@ -1037,21 +1155,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     try {
       const created = await api.createSession(frozenSlug, createOpts);
       if (destroyed) return;
-      const createdTitle = created.title ?? (design?.manifest?.title ?? frozenSlug);
-      if (!liveAgents.some((a) => a.id === created.agentId)) {
-        liveAgents = [
-          {
-            id: created.agentId,
-            title: createdTitle,
-            provider: createOpts?.provider?.split("/")[0] ?? "agent",
-            model: createOpts?.provider?.includes("/") ? createOpts.provider.slice(createOpts.provider.indexOf("/") + 1) : null,
-            status: "idle",
-            updatedAt: new Date().toISOString(),
-          },
-          ...liveAgents,
-        ];
-      }
-      activeLeftAgentId = created.agentId;
+      const createdTitle = adoptCreatedSession(frozenSlug, created, createOpts);
       if (created.openedInLeftPane === false && options.onOpenAgent) {
         const targetId = created.agentId;
         toast(t("sendNewCreatedToast", { agent: createdTitle }), {
@@ -1110,16 +1214,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     root.querySelector(".dc-toast")?.remove();
     const node = el("div", "dc-toast", message);
     if (action) {
+      node.classList.add("dc-toast-interactive");
       const btn = el("button", "dc-toast-action", action.label);
       btn.type = "button";
-      btn.style.marginLeft = "10px";
-      btn.style.padding = "2px 8px";
-      btn.style.borderRadius = "6px";
-      btn.style.border = "1px solid currentColor";
-      btn.style.background = "transparent";
-      btn.style.color = "inherit";
-      btn.style.cursor = "pointer";
-      btn.style.fontWeight = "600";
       btn.addEventListener("click", () => {
         node.remove();
         action.onClick();
@@ -1128,7 +1225,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     }
     root.append(node);
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => node.remove(), action ? 6000 : 3500);
+    toastTimer = setTimeout(() => node.remove(), action ? 8000 : 3500);
   }
 
   function fail(error: unknown): void {
@@ -1461,6 +1558,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   function boardLabel(board: Board): void {
     const { view: artboard } = board;
     board.label.innerHTML = "";
+    board.staleBadge = null;
     const size = artboard.height ? `${artboard.width} × ${artboard.height}` : `${artboard.width}`;
     board.badge = el("span", "dc-count");
     const n = tweakShown && board.tweakCounts ? board.tweakCounts[tweakShown] ?? 0 : 0;
@@ -1481,6 +1579,31 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       });
       board.label.append(pngBtn);
     }
+  }
+
+  function renderStaleBadge(board: Board, stale: boolean): void {
+    if (stale === (board.staleBadge !== null)) return;
+    board.staleBadge?.remove();
+    board.staleBadge = null;
+    if (!stale) return;
+    const badge = el("button", "dc-board-stale");
+    badge.type = "button";
+    badge.dataset.testid = `design-canvas-stale-badge-${board.view.id}`;
+    badge.title = t("livingBadgeHint");
+    badge.setAttribute("aria-label", `${t("livingBadge")}: ${board.view.title}`);
+    badge.append(el("span", "dc-living-dot"), el("span", "dc-board-stale-text", t("livingBadge")));
+    badge.addEventListener("pointerdown", (event) => event.stopPropagation());
+    badge.addEventListener("click", (event) => {
+      event.stopPropagation();
+      living.open(board.view.id);
+    });
+    board.label.querySelector("b")?.after(badge);
+    board.staleBadge = badge;
+  }
+
+  function renderStaleBadges(): void {
+    const stale = api.getLivingImpact && !isReadOnly() ? staleArtboardIds(living.getState()) : new Set<string>();
+    for (const board of boards.values()) renderStaleBadge(board, stale.has(board.view.id));
   }
 
   function loadFrame(board: Board): void {
@@ -1529,6 +1652,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       tweakCounts: null,
       layers: null,
       badge: null,
+      staleBadge: null,
       dropDepth: 0,
       dropBadge: null,
     };
@@ -1575,6 +1699,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       if (resized || reload) queueLayout();
     }
     queueLayout();
+    renderStaleBadges();
     if (selection && !boards.has(selection.boardId)) selection = null;
     renderTree();
   }
@@ -1993,7 +2118,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   function setMode(next: CanvasMode): void {
     if (next === "comment" && mode !== "comment") {
-      const before = side.hidden ? null : sideTab;
+      const before = side.hidden ? null : sideTab === "impact" ? sideBeforeImpact : sideTab;
       setSide("comments");
       sideBeforeComment = before;
     } else if (next !== "comment" && mode === "comment" && sideBeforeComment !== undefined) {
@@ -2020,9 +2145,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   function setSide(tab: SideTab | null): void {
     side.hidden = tab === null;
     if (tab) sideTab = tab;
+    else if (sideTab === "impact") sideTab = sideBeforeImpact ?? "comments";
+    side.classList.toggle("dc-side-impact", sideTab === "impact");
     commentsPane.hidden = sideTab !== "comments";
     tweaksPane.hidden = sideTab !== "tweaks";
     propertiesPane.hidden = sideTab !== "properties";
+    impactPanel.node.hidden = sideTab !== "impact";
     panelButton.classList.toggle("dc-on", tab !== null);
     sideButton.classList.toggle("dc-on", sideTab === "comments");
     tweaksButton.classList.toggle("dc-on", sideTab === "tweaks");
@@ -2030,6 +2158,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     sendTweakScan();
     sendLayers();
     renderTree();
+    if (tab !== "impact") living.close();
   }
 
   function chooseSide(tab: SideTab | null): void {
@@ -2042,7 +2171,8 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   function closeSide(): void {
-    chooseSide(null);
+    if (impactShown()) living.close();
+    else chooseSide(null);
   }
 
   // ---- Properties --------------------------------------------------------------------------
@@ -2192,6 +2322,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       else if (modal) closeModal();
       else if (popover) closePopover();
       else if (mode === "comment") setMode("move");
+      else if (impactShown()) living.close();
       else return false;
     } else return false;
     return true;
@@ -3557,6 +3688,8 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     tweakHoverNames = [];
     clearBoards();
     userMoved = false;
+    living.setSlug(next);
+    living.setSyncItem(next ? (syncStateSnapshot?.bySlug.get(next) ?? null) : null);
     renderTargetSelects();
     renderPicker();
     renderSide();
@@ -3587,8 +3720,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         void loadDesign();
         return;
       }
+      const changedVersion = design !== null && design.version !== next.version;
       design = next;
       comments = next.comments;
+      if (changedVersion) living.recheck();
       if (pendingTweakSave?.slug !== wanted && !tweaksInFlightBySlug.has(wanted)) {
         tweakValues = next.tweakValues;
       }
@@ -3958,6 +4093,13 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   resizeObserver.observe(root);
   resizeObserver.observe(viewport);
 
+  living.setSlug(slug);
+  const stopLiving = living.subscribe(onLivingState);
+  const recheckLiving = () => {
+    if (!doc.hidden) living.recheck(LIVING_FOCUS_RECHECK_MS);
+  };
+  win.addEventListener("focus", recheckLiving);
+  doc.addEventListener("visibilitychange", recheckLiving);
   setMode("move");
   syncNarrowDrawer();
   if (!doc.activeElement || doc.activeElement === doc.body) root.focus({ preventScroll: true });
@@ -3969,7 +4111,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   void refreshSyncStatus(false);
   if (api.checkLivingDesigns && !isReadOnly()) {
     void api
-      .checkLivingDesigns({ fetchOrigin: false, triggerCatchup: !options.remoteOpened })
+      .checkLivingDesigns({ fetchOrigin: false })
       .then(() => refreshSyncStatus(false))
       .catch(() => {});
   }
@@ -4025,6 +4167,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       clearInterval(timer);
       if (toastTimer) clearTimeout(toastTimer);
       if (pendingReveal) clearTimeout(pendingReveal.timer);
+      stopLiving();
+      living.destroy();
+      win.removeEventListener("focus", recheckLiving);
+      doc.removeEventListener("visibilitychange", recheckLiving);
       resizeObserver.disconnect();
       win.removeEventListener("message", onMessage);
       root.removeEventListener("paste", onPaste);
