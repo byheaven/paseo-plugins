@@ -23,7 +23,7 @@ import {
 } from "../shared/settings";
 import { messages } from "./i18n";
 import { setCachedPlacement } from "./layout-helper";
-import { modelLabel, type Translate } from "./living-impact";
+import { modelLabel, type Translate } from "./living";
 import { livingModelChoices } from "./living-models";
 
 function describe(error: unknown): string {

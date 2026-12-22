@@ -2,7 +2,7 @@
   "name": "paseo-design-canvas",
   "private": true,
   "version": "1.0.0",
-  "description": "Collaborative HTML artboard canvas for Paseo with external storage, right-sidebar workflow, cross-model queued handoff, archived agent restore, PNG export, and local image upload.",
+  "description": "Collaborative HTML artboard canvas for Paseo with external storage, right-sidebar workflow, cross-model queued handoff, PNG export, and local image upload.",
   "license": "MIT",
   "repository": {
     "type": "git",

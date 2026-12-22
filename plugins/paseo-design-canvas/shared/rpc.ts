@@ -13,13 +13,9 @@ import {
   editTextSchema,
   formatCatalogScopeKey,
   homeCatalogEntrySchema,
-  livingArtboardKindSchema,
-  livingImpactSummarySchema,
   livingRuntimeStatusSchema,
-  livingSummaryRunSchema,
   manifestSchema,
   moveStyleSchema,
-  safeWatchPathSchema,
   slugSchema,
   storageKeySchema,
   textTargetSchema,
@@ -574,17 +570,12 @@ export const designSyncItemSchema = z.object({
   conflictRemoteDigest: z.string().nullable().optional(),
   livingStatus: livingRuntimeStatusSchema.nullable(),
   livingHasTracking: z.boolean().optional(),
-  livingChangedPaths: z.array(z.string()),
   livingCandidateReady: z.boolean(),
-  livingLastError: z.string().nullable().optional(),
   livingStaleArtboardIds: z.array(slugSchema).optional(),
   livingStaleCount: z.number().int().min(0).optional(),
   livingTotalArtboards: z.number().int().min(0).optional(),
-  livingAuthRequired: z.boolean().optional(),
   livingRunId: z.string().max(64).nullable().optional(),
   livingSelectedArtboards: z.array(slugSchema).optional(),
-  livingSummaryStatus: z.enum(["idle", "running", "ready", "failed"]).optional(),
-  livingResolvedModel: z.string().max(160).nullable().optional(),
 });
 export type DesignSyncItem = z.infer<typeof designSyncItemSchema>;
 
@@ -719,6 +710,7 @@ export const livingArtboardImpactSchema = z.object({
   sharedChangedPaths: z.array(z.string()),
   filteredPaths: z.array(livingFilteredPathSchema),
   dirtyPaths: z.array(z.string()),
+  openComments: z.number().int().min(0),
   reason: z.string().nullable(),
 });
 export type LivingArtboardImpact = z.infer<typeof livingArtboardImpactSchema>;
@@ -736,6 +728,7 @@ export const livingPendingRefreshSchema = z.object({
   targetCommit: z.string().nullable(),
   selectedArtboardIds: z.array(slugSchema),
   candidateReady: z.boolean(),
+  applyWhenReady: z.boolean(),
   resolvedModel: z.string().nullable(),
   lastError: z.string().nullable(),
   deadlineAt: z.number().nullable(),
@@ -749,7 +742,6 @@ export const livingImpactReportSchema = z.object({
   liveDigest: z.string().nullable(),
   hasLiving: z.boolean(),
   livingEnabled: z.boolean(),
-  scopingMode: z.enum(["artboard", "coarse"]),
   status: livingRuntimeStatusSchema,
   sourceBranch: z.string().nullable(),
   targetSource: z.enum(["origin", "head", "none"]),
@@ -765,11 +757,17 @@ export const livingImpactReportSchema = z.object({
   sharedWatchPaths: z.array(z.string()),
   ignorePaths: z.array(z.string()),
   artboards: z.array(livingArtboardImpactSchema),
-  summary: livingImpactSummarySchema.nullable(),
-  summaryRun: livingSummaryRunSchema.nullable(),
   pendingRefresh: livingPendingRefreshSchema.nullable(),
-  resolvedModelPreview: z.string().nullable(),
-  resolvedModelError: z.string().nullable(),
+  recapture: z
+    .object({
+      agentId: z.string(),
+      targetCommit: z.string(),
+      artboardIds: z.array(slugSchema),
+      sentAt: z.number(),
+      /** False once the chat stopped without finishing these artboards. */
+      active: z.boolean(),
+    })
+    .nullable(),
   error: z.string().nullable(),
 });
 export type LivingImpactReport = z.infer<typeof livingImpactReportSchema>;
@@ -784,8 +782,6 @@ export const livingCheckItemSchema = z.object({
   candidateReady: z.boolean(),
   staleArtboardIds: z.array(slugSchema).optional(),
   totalArtboards: z.number().int().min(0).optional(),
-  authRequired: z.boolean().optional(),
-  summaryStatus: z.enum(["idle", "running", "ready", "failed"]).optional(),
   runId: z.string().nullable().optional(),
   error: z.string().nullable(),
 });
@@ -797,8 +793,6 @@ export const checkLivingDesigns = defineRpc({
     workspaceId: z.string().min(1),
     slug: slugSchema.optional(),
     fetchOrigin: z.boolean().optional(),
-    /** Deprecated: server never auto-spawns LLM agents during open/check. */
-    triggerCatchup: z.boolean().optional(),
   }),
   output: z.object({
     defaultBranch: z.string().nullable(),
@@ -816,50 +810,48 @@ export const getLivingImpact = defineRpc({
   output: livingImpactReportSchema,
 });
 
-export const summarizeLivingImpact = defineRpc({
-  name: "summarize_living_impact",
+/**
+ * The one-click update: checks the latest upstream code, starts refreshing the affected HTML
+ * artboards, and names the screenshot artboards the caller should hand to a chat.
+ */
+export const syncLivingDesign = defineRpc({
+  name: "sync_living_design",
   input: z.object({
     workspaceId: z.string().min(1),
     slug: slugSchema,
-    fetchOrigin: z.boolean().optional(),
-    force: z.boolean().optional(),
-    authorizeLocal: z.boolean().optional(),
-    expectedDesignId: z.string().nullable().optional(),
-    expectedLivingConfigHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-    expectedTargetCommit: z.string().regex(/^[a-f0-9]{7,40}$/).optional(),
-    expectedLiveDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   }),
   output: z.object({
     slug: slugSchema,
-    status: z.enum(["cached", "running", "failed"]),
-    runId: z.string().nullable(),
-    resolvedModel: z.string().nullable(),
-    summary: livingImpactSummarySchema.nullable(),
+    report: livingImpactReportSchema,
+    refreshingArtboardIds: z.array(slugSchema),
+    recaptureArtboardIds: z.array(slugSchema),
+    /** Why no HTML artboard is being refreshed although some are affected. */
+    paused: z.enum(["comments", "conflict"]).nullable(),
     error: z.string().nullable(),
   }),
 });
 
-export const startLivingRefresh = defineRpc({
-  name: "start_living_refresh",
+export const recordLivingRecapture = defineRpc({
+  name: "record_living_recapture",
   input: z.object({
     workspaceId: z.string().min(1),
     slug: slugSchema,
+    agentId: z.string().min(1).max(128),
+    targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/),
     artboardIds: z.array(slugSchema).min(1).max(48),
-    authorizeLocal: z.boolean().optional(),
-    expectedDesignId: z.string().nullable().optional(),
-    expectedLivingConfigHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-    expectedTargetCommit: z.string().regex(/^[a-f0-9]{7,40}$/).optional(),
-    expectedLiveDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   }),
-  output: z.object({
+  output: z.object({}),
+});
+
+/** Puts back the artboards the last refresh replaced, unless they were edited since. */
+export const undoLivingRefresh = defineRpc({
+  name: "undo_living_refresh",
+  input: z.object({
+    workspaceId: z.string().min(1),
     slug: slugSchema,
-    status: livingRuntimeStatusSchema,
-    runId: z.string().nullable(),
-    targetCommit: z.string().nullable(),
-    selectedArtboardIds: z.array(slugSchema),
-    resolvedModel: z.string().nullable(),
-    error: z.string().nullable(),
+    runId: z.string().min(1).max(64),
   }),
+  output: z.object({ slug: slugSchema }),
 });
 
 export const livingBaselineSnapshotSchema = z.object({
@@ -905,47 +897,6 @@ export const restoreLivingBaselines = defineRpc({
   }),
 });
 
-export const suggestedArtboardScopeSchema = z.object({
-  watchPaths: z.array(safeWatchPathSchema),
-  kind: z.enum(["html", "screenshot"]),
-  kindReason: z.string(),
-});
-
-export const suggestLivingScopes = defineRpc({
-  name: "suggest_living_scopes",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
-  }),
-  output: z.object({
-    slug: slugSchema,
-    sharedWatchPaths: z.array(safeWatchPathSchema),
-    artboards: z.record(slugSchema, suggestedArtboardScopeSchema),
-  }),
-});
-
-export const updateLivingScopes = defineRpc({
-  name: "update_living_scopes",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
-    sharedWatchPaths: z.array(safeWatchPathSchema).max(32).optional(),
-    ignorePaths: z.array(safeWatchPathSchema).max(32).optional(),
-    artboards: z.record(
-      slugSchema,
-      z.object({
-        watchPaths: z.array(safeWatchPathSchema).max(32).optional(),
-        kind: livingArtboardKindSchema.optional(),
-      }),
-    ),
-  }),
-  output: z.object({
-    slug: slugSchema,
-    livingConfigHash: z.string(),
-    scopingMode: z.enum(["artboard", "coarse"]),
-  }),
-});
-
 export const listLivingModels = defineRpc({
   name: "list_living_models",
   input: z.object({}),
@@ -964,19 +915,19 @@ export const listLivingModels = defineRpc({
 });
 
 export const applyLivingCandidate = defineRpc({
-  name: "apply_living_candidate",
+  // Not "apply_living_candidate": a client from before one-click sync used that name to discard as well.
+  name: "install_living_refresh",
   input: z.object({
     workspaceId: z.string().min(1),
     slug: slugSchema,
-    action: z.enum(["apply", "discard"]),
-    expectedRunId: z.string().max(64).optional(),
-    /** Deprecated: incremental candidates never bypass local-change or comment safety checks. */
-    force: z.boolean().optional(),
+    expectedRunId: z.string().min(1).max(64),
   }),
   output: z.object({
     slug: slugSchema,
     status: livingRuntimeStatusSchema,
     appliedCommit: z.string().nullable(),
+    /** Accepted by `undoLivingRefresh` until the next refresh is applied. */
+    undoRunId: z.string().nullable(),
     error: z.string().nullable().optional(),
   }),
 });

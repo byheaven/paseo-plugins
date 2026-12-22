@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
 import { lstat } from "node:fs/promises";
-import path from "node:path";
 import type { DesignCanvasConfig } from "../shared/settings";
 import { type CommandRunner, defaultCommandRunner } from "./github-guard";
 import { buildProjectRegistry, resolveOrphanProject } from "./home-index";
@@ -28,6 +27,8 @@ export interface OpenedDesignWorkspace {
 }
 
 const inFlight = new Map<string, Promise<{ workspaceId: string; fresh: boolean }>>();
+/** Workspaces created here that still miss something, so the next click finishes them instead of making more. */
+const unfinished = new Map<string, "details" | "chat">();
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -89,13 +90,23 @@ async function bindWorkspace(
   const boundId = (await store.readCanvasFileStrict(storage.storageRoot))?.workspaceId ?? storage.workspaceId;
   if (boundId) {
     const state = await probeWorkspaceState(paseo, boundId);
-    if (state === "active") return { workspaceId: boundId, fresh: false };
+    if (state === "active") {
+      if (unfinished.get(boundId) === "details") await recordDetails(paseo, storage.storageRoot, boundId);
+      return { workspaceId: boundId, fresh: unfinished.has(boundId) };
+    }
     if (state === "unknown") throw new Error("Paseo did not answer while looking up this design's workspace. Try again.");
   }
   const source = await freshWorkspaceSource(paseo, storage, slug, config, options);
   const created = await paseo.workspaces.create({ title, source });
-  const meta = await workspaceInfo(paseo, created.id);
-  await store.initCanvas(storage.storageRoot, {
+  await store.initCanvas(storage.storageRoot, { workspaceId: created.id, rebind: true });
+  unfinished.set(created.id, "details");
+  await recordDetails(paseo, storage.storageRoot, created.id);
+  return { workspaceId: created.id, fresh: true };
+}
+
+async function recordDetails(paseo: PaseoApi, storageRoot: string, workspaceId: string): Promise<void> {
+  const meta = await workspaceInfo(paseo, workspaceId);
+  await store.initCanvas(storageRoot, {
     workspaceId: meta.id,
     workspaceRoot: meta.directory,
     projectId: meta.projectId,
@@ -103,7 +114,7 @@ async function bindWorkspace(
     projectRootPath: meta.projectRootPath,
     workspaceName: meta.name,
   });
-  return { workspaceId: meta.id, fresh: true };
+  unfinished.set(workspaceId, "chat");
 }
 
 /**
@@ -146,6 +157,7 @@ export async function openDesignWorkspace(
     const agent = await createDesignAgent(paseo, { ...storage, readOnly: false, workspaceId }, slug, {
       operationId: `open-${createHash("sha1").update(`${workspaceId}:${slug}`).digest("hex").slice(0, 24)}`,
     });
+    unfinished.delete(workspaceId);
     return { workspaceId, agentId: agent.agentId, fresh, agentError: null };
   } catch (error) {
     return { workspaceId, agentId: null, fresh, agentError: describe(error) };

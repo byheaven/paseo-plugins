@@ -482,130 +482,134 @@ export function createDesignTools(options?: {
       { agent },
     ) {
       const storage = await resolveForAgent(agent);
-      const read = await store.readManifest(storage.storageRoot, slug);
-      if (!read.manifest) return failure(read.error);
-      const hasBoardPaths = Object.values(artboards ?? {}).some((b) => (b.watchPaths?.length ?? 0) > 0);
-      if (disable || (watchPaths !== undefined && watchPaths.length === 0 && !hasBoardPaths && !markReflectedArtboardIds?.length)) {
-        const updated = await store.setLivingDesign(storage.storageRoot, slug, null, { livingScopes: null });
-        return text(`Disabled Living Design tracking on "${slug}".`, { manifest: updated });
-      }
-
-      let resolvedCommit: string | null = null;
-      if (markReflected || (markReflectedArtboardIds && markReflectedArtboardIds.length > 0)) {
-        if (explicitCommit) {
-          const exists = await defaultCommandRunner.run("git", ["-C", agent.cwd, "cat-file", "-e", `${explicitCommit}^{commit}`]);
-          if (exists.exitCode !== 0) {
-            return failure(`Cannot mark design reflected: commit ${explicitCommit.slice(0, 7)} does not exist in this repository.`);
-          }
-          resolvedCommit = explicitCommit;
-        } else {
-          const head = await defaultCommandRunner.run("git", ["-C", agent.cwd, "rev-parse", "--verify", "HEAD"]);
-          if (head.exitCode !== 0 || !head.stdout.trim()) {
-            return failure("Cannot mark design reflected: workspace has no Git HEAD commit.");
-          }
-          resolvedCommit = head.stdout.trim();
+      // An update may be installing at the same moment; both have to end up in the design.
+      return store.withDesignLock(storage.storageRoot, slug, async () => {
+        const read = await store.readManifest(storage.storageRoot, slug);
+        if (!read.manifest) return failure(read.error);
+        const hasBoardPaths = Object.values(artboards ?? {}).some((b) => (b.watchPaths?.length ?? 0) > 0);
+        if (disable || (watchPaths !== undefined && watchPaths.length === 0 && !hasBoardPaths && !markReflectedArtboardIds?.length)) {
+          const updated = await store.setLivingDesign(storage.storageRoot, slug, null, { livingScopes: null });
+          return text(`Disabled Living Design tracking on "${slug}".`, { manifest: updated });
         }
-      }
 
-      // Baseline-only updates (e.g., screenshot recapture writeback) MUST NOT silently grant LLM execution authority on unauthorized remote_pull designs (H3).
-      const isBaselineOnlyUpdate =
-        watchPaths === undefined &&
-        sourceRef === undefined &&
-        ignorePaths === undefined &&
-        artboards === undefined &&
-        Boolean(read.manifest.living);
+        let resolvedCommit: string | null = null;
+        if (markReflected || (markReflectedArtboardIds && markReflectedArtboardIds.length > 0)) {
+          if (explicitCommit) {
+            const exists = await defaultCommandRunner.run("git", ["-C", agent.cwd, "cat-file", "-e", `${explicitCommit}^{commit}`]);
+            if (exists.exitCode !== 0) {
+              return failure(`Cannot mark design reflected: commit ${explicitCommit.slice(0, 7)} does not exist in this repository.`);
+            }
+            resolvedCommit = explicitCommit;
+          } else {
+            const head = await defaultCommandRunner.run("git", ["-C", agent.cwd, "rev-parse", "--verify", "HEAD"]);
+            if (head.exitCode !== 0 || !head.stdout.trim()) {
+              return failure("Cannot mark design reflected: workspace has no Git HEAD commit.");
+            }
+            resolvedCommit = head.stdout.trim();
+          }
+        }
 
-      const prevLiving = read.manifest.living;
-      const prevScopes = read.manifest.livingScopes;
-      const nextArtboards: NonNullable<LivingScopes["artboards"]> = {
-        ...(prevScopes?.artboards ?? {}),
-      };
-      for (const [id, patch] of Object.entries(artboards ?? {})) {
-        const prev = nextArtboards[id];
-        nextArtboards[id] = {
-          ...(prev ?? {}),
-          ...(patch.watchPaths !== undefined ? { watchPaths: patch.watchPaths } : {}),
-          ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
+        // Baseline-only updates (e.g., screenshot recapture writeback) MUST NOT silently grant LLM execution authority on unauthorized remote_pull designs (H3).
+        const isBaselineOnlyUpdate =
+          watchPaths === undefined &&
+          sourceRef === undefined &&
+          ignorePaths === undefined &&
+          artboards === undefined &&
+          Boolean(read.manifest.living);
+
+        const prevLiving = read.manifest.living;
+        const prevScopes = read.manifest.livingScopes;
+        const nextArtboards: NonNullable<LivingScopes["artboards"]> = {
+          ...(prevScopes?.artboards ?? {}),
         };
-      }
-      if (markReflected && resolvedCommit) {
-        for (const board of read.manifest.artboards) {
-          if (nextArtboards[board.id]) {
-            nextArtboards[board.id] = { ...nextArtboards[board.id], reflectedCommit: resolvedCommit };
+        for (const [id, patch] of Object.entries(artboards ?? {})) {
+          const prev = nextArtboards[id];
+          nextArtboards[id] = {
+            ...(prev ?? {}),
+            ...(patch.watchPaths !== undefined ? { watchPaths: patch.watchPaths } : {}),
+            ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
+          };
+        }
+        if (markReflected && resolvedCommit) {
+          for (const board of read.manifest.artboards) {
+            if (nextArtboards[board.id]) {
+              nextArtboards[board.id] = { ...nextArtboards[board.id], reflectedCommit: resolvedCommit };
+            }
+          }
+        } else if (markReflectedArtboardIds?.length && resolvedCommit) {
+          for (const id of markReflectedArtboardIds) {
+            nextArtboards[id] = { ...(nextArtboards[id] ?? {}), reflectedCommit: resolvedCommit };
           }
         }
-      } else if (markReflectedArtboardIds?.length && resolvedCommit) {
-        for (const id of markReflectedArtboardIds) {
-          nextArtboards[id] = { ...(nextArtboards[id] ?? {}), reflectedCommit: resolvedCommit };
+
+        const nextShared = watchPaths !== undefined ? watchPaths : prevScopes?.sharedWatchPaths;
+        const nextIgnore = ignorePaths !== undefined ? ignorePaths : prevScopes?.ignorePaths;
+        const hasScopesData =
+          Boolean(nextShared?.length && Object.values(nextArtboards).some((b) => b.watchPaths?.length)) ||
+          Boolean(nextIgnore?.length) ||
+          Object.keys(nextArtboards).length > 0;
+        const nextScopes: LivingScopes | null = hasScopesData
+          ? {
+              version: 1,
+              ...(nextShared && nextShared.length > 0 ? { sharedWatchPaths: nextShared } : {}),
+              ...(nextIgnore && nextIgnore.length > 0 ? { ignorePaths: nextIgnore } : {}),
+              artboards: nextArtboards,
+            }
+          : null;
+
+        // Recording what an artboard now reflects must not narrow what the design watches.
+        const projectedWatchPaths =
+          isBaselineOnlyUpdate && prevLiving
+            ? prevLiving.watchPaths
+            : projectLegacyWatchPaths(nextScopes, watchPaths ?? prevLiving?.watchPaths ?? []);
+        if (projectedWatchPaths.length === 0) {
+          return failure("Living Design requires at least one watchPath (design-level or per-artboard).");
         }
-      }
 
-      const nextShared = watchPaths !== undefined ? watchPaths : prevScopes?.sharedWatchPaths;
-      const nextIgnore = ignorePaths !== undefined ? ignorePaths : prevScopes?.ignorePaths;
-      const hasScopesData =
-        Boolean(nextShared?.length && Object.values(nextArtboards).some((b) => b.watchPaths?.length)) ||
-        Boolean(nextIgnore?.length) ||
-        Object.keys(nextArtboards).length > 0;
-      const nextScopes: LivingScopes | null = hasScopesData
-        ? {
-            version: 1,
-            ...(nextShared && nextShared.length > 0 ? { sharedWatchPaths: nextShared } : {}),
-            ...(nextIgnore && nextIgnore.length > 0 ? { ignorePaths: nextIgnore } : {}),
-            artboards: nextArtboards,
-          }
-        : null;
+        const allBoardsAtResolved =
+          Boolean(resolvedCommit) &&
+          read.manifest.artboards.every((b) => {
+            const cfg = nextArtboards[b.id];
+            const eff = cfg && "reflectedCommit" in cfg ? (cfg.reflectedCommit ?? null) : (prevLiving?.reflectedCommit ?? null);
+            return eff === resolvedCommit;
+          });
 
-      const projectedWatchPaths = projectLegacyWatchPaths(
-        nextScopes,
-        watchPaths ?? prevLiving?.watchPaths ?? [],
-      );
-      if (projectedWatchPaths.length === 0) {
-        return failure("Living Design requires at least one watchPath (design-level or per-artboard).");
-      }
-
-      const allBoardsAtResolved =
-        Boolean(resolvedCommit) &&
-        read.manifest.artboards.every((b) => {
-          const cfg = nextArtboards[b.id];
-          const eff = cfg && "reflectedCommit" in cfg ? (cfg.reflectedCommit ?? null) : (prevLiving?.reflectedCommit ?? null);
-          return eff === resolvedCommit;
-        });
-
-      const reflectedCommit: string | null =
-        (markReflected || allBoardsAtResolved) && resolvedCommit ? resolvedCommit : (prevLiving?.reflectedCommit ?? null);
-      const living: LivingDesign = {
-        watchPaths: projectedWatchPaths,
-        ...(sourceRef ? { sourceRef } : prevLiving?.sourceRef ? { sourceRef: prevLiving.sourceRef } : {}),
-        reflectedCommit,
-      };
-      const detectedRepo = await detectGitHubRepo(agent.cwd).catch(() => null);
-      const boundNodeId = detectedRepo ? await getBoundRepoNodeId(detectedRepo.repositoryId) : null;
-      const updated = await store.setLivingDesign(storage.storageRoot, slug, living, {
-        repositoryId: detectedRepo?.repositoryId ?? null,
-        repoNodeId: boundNodeId,
-        source: "local_tool",
-        livingScopes: nextScopes,
-        preserveAuthState: isBaselineOnlyUpdate,
-        meta: {
-          workspaceId: agent.workspaceId,
-          workspaceRoot: agent.cwd,
+        const reflectedCommit: string | null =
+          (markReflected || allBoardsAtResolved) && resolvedCommit ? resolvedCommit : (prevLiving?.reflectedCommit ?? null);
+        const living: LivingDesign = {
+          watchPaths: projectedWatchPaths,
+          ...(sourceRef ? { sourceRef } : prevLiving?.sourceRef ? { sourceRef: prevLiving.sourceRef } : {}),
+          reflectedCommit,
+        };
+        const detectedRepo = await detectGitHubRepo(agent.cwd).catch(() => null);
+        const boundNodeId = detectedRepo ? await getBoundRepoNodeId(detectedRepo.repositoryId) : null;
+        const updated = await store.setLivingDesign(storage.storageRoot, slug, living, {
           repositoryId: detectedRepo?.repositoryId ?? null,
-        },
-        now: now(),
+          repoNodeId: boundNodeId,
+          source: "local_tool",
+          livingScopes: nextScopes,
+          preserveAuthState: isBaselineOnlyUpdate,
+          meta: {
+            workspaceId: agent.workspaceId,
+            workspaceRoot: agent.cwd,
+            repositoryId: detectedRepo?.repositoryId ?? null,
+          },
+          now: now(),
+        });
+        scheduleAutoSync({
+          storageRoot: storage.storageRoot,
+          workspaceRoot: agent.cwd,
+          workspaceId: agent.workspaceId,
+          slug,
+          getConfig,
+          getReadyConfig,
+          reason: "mutation",
+        });
+        return text(
+          `Updated Living Design on "${slug}": watching ${projectedWatchPaths.join(", ")} (reflectedCommit=${reflectedCommit ? reflectedCommit.slice(0, 7) : "unknown"}).`,
+          { manifest: updated },
+        );
       });
-      scheduleAutoSync({
-        storageRoot: storage.storageRoot,
-        workspaceRoot: agent.cwd,
-        workspaceId: agent.workspaceId,
-        slug,
-        getConfig,
-        getReadyConfig,
-        reason: "mutation",
-      });
-      return text(
-        `Updated Living Design on "${slug}": watching ${projectedWatchPaths.join(", ")} (reflectedCommit=${reflectedCommit ? reflectedCommit.slice(0, 7) : "unknown"}).`,
-        { manifest: updated },
-      );
     },
   });
 

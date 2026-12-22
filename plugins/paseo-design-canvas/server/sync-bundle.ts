@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   CANVAS_FILE,
@@ -147,6 +148,35 @@ interface CapturedFileRecord {
   data: Buffer;
 }
 
+/** Hidden folders and temporary files are not part of a design, so they never travel with it. */
+function isLocalOnly(entry: Dirent): boolean {
+  return entry.name === ".DS_Store" || entry.name.endsWith(".tmp") || (entry.isDirectory() && entry.name.startsWith("."));
+}
+
+/** Replacing a design's folder keeps what only exists on this machine. */
+async function carryLocalOnlyFiles(fromDir: string, toDir: string): Promise<void> {
+  for (const entry of await readdir(fromDir, { withFileTypes: true })) {
+    const [from, to] = [path.join(fromDir, entry.name), path.join(toDir, entry.name)];
+    if (isLocalOnly(entry)) await cp(from, to, { recursive: true, force: false });
+    else if (entry.isDirectory() && (await lstat(to).catch(() => null))?.isDirectory()) await carryLocalOnlyFiles(from, to);
+  }
+}
+
+/** Every design file in a folder that was just moved aside, to compare with what was read before the move. */
+export async function readMovedOutDesign(dir: string): Promise<Map<string, Buffer>> {
+  const found: Array<{ absPath: string; bundlePath: string }> = [];
+  await collectDesignFilesStrict(dir, dir, found);
+  return new Map(await Promise.all(found.map(async (file) => [file.bundlePath, await readFile(file.absPath)] as const)));
+}
+
+/** Names a design file that differs between a snapshot and the folder moved aside, or null when nothing changed. */
+export function firstChangedFile(snapshot: ReadonlyMap<string, Buffer>, moved: ReadonlyMap<string, Buffer>): string | null {
+  const own = [...snapshot].filter(([file]) => !file.startsWith(".shared/"));
+  for (const [file, bytes] of own) if (!moved.get(file)?.equals(bytes)) return file;
+  for (const file of moved.keys()) if (!snapshot.has(file)) return file;
+  return null;
+}
+
 async function collectDesignFilesStrict(
   designRoot: string,
   currentDir: string,
@@ -155,14 +185,13 @@ async function collectDesignFilesStrict(
   const entries = await readdir(currentDir, { withFileTypes: true });
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
-    if (entry.name === ".DS_Store" || entry.name.endsWith(".tmp")) continue;
+    if (isLocalOnly(entry)) continue;
     const full = path.join(currentDir, entry.name);
     const info = await lstat(full);
     if (info.isSymbolicLink()) {
       throw new BundleValidationError(`Refusing symlink inside design directory: ${path.relative(designRoot, full)}`);
     }
     if (info.isDirectory()) {
-      if (entry.name.startsWith(".")) continue;
       await collectDesignFilesStrict(designRoot, full, out);
     } else if (info.isFile()) {
       if (out.length >= MAX_BUNDLE_FILES) {
@@ -688,8 +717,9 @@ export async function installBundleAtomically(
       try {
         await rename(stagingDir, targetDir);
         swapped = true;
-        if (hadExisting && opts.verifyBackupBeforeCommit) {
-          await opts.verifyBackupBeforeCommit(backupDir);
+        if (hadExisting) {
+          await opts.verifyBackupBeforeCommit?.(backupDir);
+          await carryLocalOnlyFiles(backupDir, targetDir);
         }
         if (opts.afterSwap) {
           await opts.afterSwap();

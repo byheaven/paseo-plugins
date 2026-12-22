@@ -18,7 +18,6 @@ import {
   classifyArtboardKind,
   listAllowedLivingModels,
   resolveLivingModelConfig,
-  suggestArtboardScopes,
 } from "../server/living-impact";
 import {
   CANDIDATE_READY_MARKER,
@@ -28,8 +27,6 @@ import {
   markLivingAligned,
   restoreLivingBaselines,
   startLivingRefresh,
-  summarizeLivingImpact,
-  updateLivingScopes,
 } from "../server/living";
 import { createDesignTools } from "../server/tools";
 import { registerHandlers } from "../server/handlers";
@@ -359,7 +356,6 @@ describe("Per-artboard impact analysis, multi-baseline diffs, renames & noise fi
 
     expect(report.targetCommit).toBe(commit3);
     expect(report.targetSource).toBe("origin");
-    expect(report.scopingMode).toBe("artboard");
 
     const homeBoard = report.artboards.find((b) => b.artboardId === "home")!;
     const profileBoard = report.artboards.find((b) => b.artboardId === "profile")!;
@@ -475,7 +471,7 @@ describe("Airtight lightweight model routing (hard Opus / design block)", () => 
 });
 
 describe("Zero-LLM check, remote_pull trust TOCTOU, screenshot protection & live-snapshot incremental install", () => {
-  test("checkLivingDesigns NEVER spawns LLM agents even when triggerCatchup=true on authorized designs", async () => {
+  test("checkLivingDesigns NEVER spawns LLM agents on authorized designs", async () => {
     const { repoDir, initialCommit } = await initRepoWithOrigin();
     const storageRoot = await makeTempDir("zero-llm");
     await writeFile(path.join(repoDir, "src/home/HomeView.tsx"), "export const HomeView = () => <div>Changed</div>;\n");
@@ -508,7 +504,6 @@ describe("Zero-LLM check, remote_pull trust TOCTOU, screenshot protection & live
       workspaceRoot: repoDir,
       workspaceId: "ws-1",
       config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      triggerCatchup: true,
       paseo,
     });
     expect(spawned.length).toBe(0);
@@ -754,7 +749,7 @@ describe("Zero-LLM check, remote_pull trust TOCTOU, screenshot protection & live
     expect(afterImpact.artboards.find((b) => b.artboardId === "profile")?.status).toBe("stale");
   });
 
-  test("partial alignment invalidates overlapping candidate, and updateLivingScopes never silently authorizes remote_pull", async () => {
+  test("partial alignment invalidates overlapping candidate", async () => {
     const { repoDir, initialCommit } = await initRepoWithOrigin();
     const storageRoot = await makeTempDir("align-inv");
     const paseoHome = await makeTempDir("paseo-home-align");
@@ -788,27 +783,6 @@ describe("Zero-LLM check, remote_pull trust TOCTOU, screenshot protection & live
       "home.html": "<!doctype html><html><body>Home v1</body></html>",
       "profile.html": "<!doctype html><html><body>Profile v1</body></html>",
     });
-
-    // Unauthorized remote_pull -> updateLivingScopes MUST keep authorized = false!
-    await store.recordLivingAuth(storageRoot, "align", {
-      authorized: false,
-      designId: "d-align01",
-      livingConfigHash: store.computeLivingConfigHash(manifest.living!, manifest.livingScopes),
-      authorizedAt: Date.now(),
-      source: "remote_pull",
-    });
-    await updateLivingScopes({
-      storageRoot,
-      workspaceRoot: repoDir,
-      slug: "align",
-      sharedWatchPaths: ["src/shared"],
-      artboards: {
-        home: { watchPaths: ["src/home"], kind: "html" },
-        profile: { watchPaths: ["src/profile"], kind: "html" },
-      },
-    });
-    const canvasAfterScope = await store.readCanvasFileStrict(storageRoot);
-    expect(canvasAfterScope?.livingAuth?.align?.authorized).toBe(false);
 
     // Authorize & start a refresh for ["home", "profile"], then align "home" -> candidate MUST be superseded!
     const impact = await analyzeLivingImpact({
@@ -846,160 +820,6 @@ describe("Zero-LLM check, remote_pull trust TOCTOU, screenshot protection & live
 
     const canvasAfterAlign = await store.readCanvasFileStrict(storageRoot);
     expect(canvasAfterAlign?.livingState?.align?.status).toBe("superseded");
-  });
-
-  test("summary state is isolated from check/refresh, uses mechanical route, and never treats agent error as success", async () => {
-    const { repoDir, initialCommit } = await initRepoWithOrigin();
-    const storageRoot = await makeTempDir("summary-iso");
-    const paseoHome = await makeTempDir("paseo-home-sum");
-
-    await writeFile(path.join(repoDir, "src/home/HomeView.tsx"), "export const HomeView = () => <div>Home v2</div>;\n");
-    await git(repoDir, ["add", "."]);
-    await git(repoDir, ["commit", "-m", "home v2"]);
-    await git(repoDir, ["push", "origin", "main"]);
-    const targetCommit = await git(repoDir, ["rev-parse", "HEAD"]);
-
-    const manifest: Manifest = manifestSchema.parse({
-      version: 1,
-      designId: "d-sum001",
-      title: "Summary Isolation",
-      kind: "prototype",
-      artboards: [{ id: "home", title: "Home", file: "home.html", width: 390 }],
-      living: { watchPaths: ["src/home"], sourceRef: "main", reflectedCommit: initialCommit },
-      livingScopes: { version: 1, artboards: { home: { watchPaths: ["src/home"], kind: "html" } } },
-    });
-    await seedHtmlDesign(storageRoot, "sum", manifest, {
-      "home.html": "<!doctype html><html><body>Home v1</body></html>",
-    });
-    await store.recordLivingAuth(storageRoot, "sum", {
-      authorized: true,
-      designId: "d-sum001",
-      livingConfigHash: store.computeLivingConfigHash(manifest.living!, manifest.livingScopes),
-      authorizedAt: Date.now(),
-      source: "local_tool",
-    });
-
-    const statuses = new Map<string, string>();
-    const { paseo } = makeMockPaseo({
-      agentStatuses: statuses,
-      onCreateAgent: () => {
-        statuses.set("sum-agent-1", "running");
-        return { id: "sum-agent-1" };
-      },
-    });
-
-    const started = await summarizeLivingImpact({
-      storageRoot,
-      workspaceRoot: repoDir,
-      workspaceId: "ws-1",
-      slug: "sum",
-      config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      paseo,
-      paseoHome,
-    });
-    expect(started.status).toBe("running");
-    expect(started.resolvedModel).toBe("smart-router/mechanical");
-
-    // Running checkLivingDesigns MUST NOT clobber summaryRun!
-    await checkLivingDesigns({
-      storageRoot,
-      workspaceRoot: repoDir,
-      workspaceId: "ws-1",
-      slug: "sum",
-      config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      paseo,
-      paseoHome,
-    });
-    const canvasMid = await store.readCanvasFileStrict(storageRoot);
-    expect(canvasMid?.livingState?.sum?.summaryRun?.status).toBe("running");
-
-    // If background agent exits with status "error", summary MUST settle as failed (never cached success).
-    statuses.set("sum-agent-1", "error");
-    const afterErr = await analyzeLivingImpact({
-      storageRoot,
-      workspaceRoot: repoDir,
-      slug: "sum",
-      config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      paseo,
-      paseoHome,
-    });
-    expect(afterErr.summary).toBeNull();
-    expect(afterErr.summaryRun?.status).toBe("failed");
-
-    // If agent completes cleanly and writes valid summary JSON, it settles and caches!
-    const { paseo: paseoOk } = makeMockPaseo({
-      agentStatuses: new Map([["sum-agent-2", "idle"]]),
-      onCreateAgent: () => ({ id: "sum-agent-2" }),
-    });
-    const retry = await summarizeLivingImpact({
-      storageRoot,
-      workspaceRoot: repoDir,
-      workspaceId: "ws-1",
-      slug: "sum",
-      config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      paseo: paseoOk,
-      paseoHome,
-    });
-    const outPath = retry.outputPath!;
-    await writeFile(
-      outPath,
-      JSON.stringify({
-        runId: retry.runId,
-        targetCommit,
-        overview: "Home view heading updated to v2.",
-        artboards: {
-          home: {
-            headline: "Home heading copy changed",
-            bullets: ["Updated HomeView label from v1 to v2"],
-            visualImpact: "medium",
-          },
-        },
-      }),
-      "utf8",
-    );
-    const settled = await analyzeLivingImpact({
-      storageRoot,
-      workspaceRoot: repoDir,
-      slug: "sum",
-      config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      paseo: paseoOk,
-      paseoHome,
-    });
-    expect(settled.summary?.overview).toBe("Home view heading updated to v2.");
-    expect(settled.summary?.artboards.home?.visualImpact).toBe("medium");
-  });
-
-  test("suggestArtboardScopes deterministically maps coarse directories to matching artboards", async () => {
-    const { repoDir, initialCommit } = await initRepoWithOrigin();
-    const storageRoot = await makeTempDir("suggest");
-    const manifest: Manifest = manifestSchema.parse({
-      version: 1,
-      designId: "d-sugg01",
-      title: "Coarse App",
-      kind: "prototype",
-      artboards: [
-        { id: "home-screen", title: "Home Screen", file: "home.html", width: 390 },
-        { id: "profile-page", title: "Profile Page", file: "profile.html", width: 390 },
-      ],
-      living: {
-        watchPaths: ["src/home", "src/profile", "src/shared"],
-        sourceRef: "main",
-        reflectedCommit: initialCommit,
-      },
-    });
-    await seedHtmlDesign(storageRoot, "coarse", manifest, {
-      "home.html": "<!doctype html><html><body><h1>Home</h1></body></html>",
-      "profile.html": "<!doctype html><html><body><h1>Profile</h1></body></html>",
-    });
-
-    const suggested = await suggestArtboardScopes({
-      storageRoot,
-      workspaceRoot: repoDir,
-      slug: "coarse",
-    });
-    expect(suggested.artboards["home-screen"]?.watchPaths).toContain("src/home");
-    expect(suggested.artboards["profile-page"]?.watchPaths).toContain("src/profile");
-    expect(suggested.sharedWatchPaths).toContain("src/shared");
   });
 
   test("discardLivingCandidate rejects mismatched expectedRunId and preserves staleArtboardIds on valid discard", async () => {
@@ -1169,11 +989,11 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
                   body: "Do not lose me!",
                   createdAt: 1,
                   anchor: {
-                    artboardId: "profile",
+                    artboardId: "home",
                     path: "body",
                     tag: "body",
-                    text: "Profile",
-                    html: "<body>Profile</body>",
+                    text: "Home",
+                    html: "<body>Home</body>",
                     rect: { x: 0, y: 0, width: 10, height: 10 },
                   },
                 },
@@ -1245,7 +1065,6 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
           changedPaths: ["src/home/HomeView.tsx"],
           lastCheckedAt: 1000,
           lastError: null,
-          attempts: 1,
           backgroundAgentId: null,
           updatedAt: Date.now(),
         },
@@ -1258,7 +1077,6 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
       workspaceRoot: repoDir,
       workspaceId: "ws-1",
       config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      triggerCatchup: false,
       paseo,
       paseoHome,
     });
@@ -1464,7 +1282,7 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
     expect(spawned).toHaveLength(0);
   });
 
-  test("H4: HEAD-only repo settles and applies cleanly; origin advance B->C supersedes manual apply via RPC", async () => {
+  test("H4: HEAD-only repo settles and applies cleanly; a rewritten origin supersedes the staged update on apply", async () => {
     // Part 1: local repo with NO origin remote
     const headRepo = await makeTempDir("h4-head-repo");
     const headStorage = await makeTempDir("h4-head-storage");
@@ -1538,7 +1356,7 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
     expect(installed.status).toBe("applied");
     expect(installed.appliedCommit).toBe(c2);
 
-    // Part 2: origin mode — once origin advances B->C, manual applyLivingCandidate RPC supersedes B!
+    // Part 2: origin mode — once origin no longer contains B, applying supersedes it
     const { repoDir, initialCommit } = await initRepoWithOrigin();
     const wsStorage = path.join(repoDir, "design");
     const cfgWs = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "workspace" as const };
@@ -1590,11 +1408,11 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
       paseo,
       paseoHome: headHome,
     });
-    // Advance origin/main to C AFTER candidate B is parked!
+    // Replace B with C on origin/main AFTER candidate B is parked!
     await writeFile(path.join(repoDir, "src/home/HomeView.tsx"), "export const HomeView = () => <div>C</div>;\n");
     await git(repoDir, ["add", "."]);
-    await git(repoDir, ["commit", "-m", "C"]);
-    await git(repoDir, ["push", "origin", "main"]);
+    await git(repoDir, ["commit", "--amend", "-m", "C"]);
+    await git(repoDir, ["push", "--force", "origin", "main"]);
 
     const handlers = new Map<string, (input: any, ctx: { paseo: any }) => Promise<any>>();
     registerHandlers(
@@ -1611,7 +1429,7 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
       },
     };
     const manualApply = await handlers.get(applyLivingCandidate.name)!(
-      { workspaceId: "ws-h4", slug: "orig", action: "apply", expectedRunId: startedOrig.runId },
+      { workspaceId: "ws-h4", slug: "orig", expectedRunId: startedOrig.runId },
       { paseo: rpcPaseo },
     );
     expect(manualApply.appliedCommit).toBeNull();
@@ -1687,7 +1505,7 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
     expect(cssbgB.kind).toBe("screenshot");
   });
 
-  test("M1, M2, M3 & M5: atomic baseline restore, non-overlapping align preserves candidate, scope migration drops 0 paths, and multi-baseline summary includes both ranges", async () => {
+  test("atomic baseline restore, non-overlapping align preserves candidate, and over 32 watch paths collapse without losing coverage", async () => {
     const { repoDir, initialCommit } = await initRepoWithOrigin();
     const storageRoot = await makeTempDir("m1235");
     const paseoHome = await makeTempDir("m1235-home");
@@ -1743,20 +1561,7 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
       source: "local_tool",
     });
 
-    // M5: multi-baseline summary prompt MUST include BOTH initialCommit..commitC and commitB..commitC for src/shared/Theme.css!
-    const { paseo, spawned } = makeMockPaseo();
-    await summarizeLivingImpact({
-      storageRoot,
-      workspaceRoot: repoDir,
-      workspaceId: "ws-1",
-      slug: "m1235",
-      config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      paseo,
-      paseoHome,
-    });
-    const summaryPrompt = String(spawned[0]!.prompt);
-    expect(summaryPrompt).toContain(`=== src/shared/Theme.css (${initialCommit.slice(0, 7)}..${commitC.slice(0, 7)})`);
-    expect(summaryPrompt).toContain(`=== src/shared/Theme.css (${commitB.slice(0, 7)}..${commitC.slice(0, 7)})`);
+    const { paseo } = makeMockPaseo();
 
     // M1: mark ALL aligned -> then restoreLivingBaselines restores design-level reflectedCommit, inherited home, explicit commitB profile, and explicit null extra!
     const alignedAll = await markLivingAligned({
@@ -1834,30 +1639,6 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
       paseo,
     });
     expect(appliedHome.status).toBe("applied");
-
-    // M3: suggestArtboardScopes never drops weakly-matched paths; projectLegacyWatchPaths collapses >32 paths cleanly without truncating!
-    const m3Manifest: Manifest = manifestSchema.parse({
-      version: 1,
-      designId: "d-m30001",
-      title: "M3 Scope",
-      kind: "prototype",
-      artboards: [
-        { id: "home", title: "Home", file: "home.html", width: 390 },
-        { id: "profile", title: "Profile", file: "profile.html", width: 390 },
-      ],
-      living: { watchPaths: ["src/home", "src/profiles"], sourceRef: "main", reflectedCommit: initialCommit },
-    });
-    await seedHtmlDesign(storageRoot, "m3", m3Manifest, {
-      "home.html": "<!doctype html><html><body>Home</body></html>",
-      "profile.html": "<!doctype html><html><body>Profile</body></html>",
-    });
-    const sug = await suggestArtboardScopes({ storageRoot, workspaceRoot: repoDir, slug: "m3" });
-    const allSuggested = [
-      ...sug.sharedWatchPaths,
-      ...Object.values(sug.artboards).flatMap((b) => b.watchPaths),
-    ];
-    expect(allSuggested).toContain("src/home");
-    expect(allSuggested).toContain("src/profiles");
 
     const thirtyThree = Array.from({ length: 33 }, (_, i) => `src/mod${Math.floor(i / 4)}/comp${i}.tsx`);
     const projected = projectLegacyWatchPaths({ version: 1, sharedWatchPaths: thirtyThree, artboards: {} }, []);

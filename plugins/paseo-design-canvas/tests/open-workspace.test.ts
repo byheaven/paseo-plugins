@@ -236,6 +236,41 @@ describe("opening a design whose workspace is gone", () => {
       fresh: true,
       agentError: "no credits",
     });
+    host.state.agentError = null;
+    expect(await open(host.paseo, storageKey)).toMatchObject({ workspaceId: host.newId(1), agentId: "agt_new1", fresh: true });
+    expect(host.created).toHaveLength(1);
+  });
+
+  test("a second try after a hiccup finishes the same workspace instead of creating another", async () => {
+    const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    const ref = host.paseo.workspaces.ref;
+    let hiccup = true;
+    host.paseo.workspaces.ref = ((id: string) => {
+      const workspace = ref(id);
+      if (!hiccup || id !== host.newId(1)) return workspace;
+      hiccup = false;
+      return { ...workspace, refresh: async () => Promise.reject(new Error("lookup failed")) };
+    }) as typeof ref;
+    await open(host.paseo, storageKey).catch(() => {});
+    expect(await open(host.paseo, storageKey)).toMatchObject({ workspaceId: host.newId(1), agentId: "agt_new1" });
+    expect(host.created).toHaveLength(1);
+  });
+
+  test("late work for the old workspace does not take the design back", async () => {
+    const { storageKey, storageRoot } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    const { workspaceId } = await open(host.paseo, storageKey);
+    await store.initCanvas(storageRoot, { workspaceId: "wks_old", workspaceRoot: path.join(root, "deleted-worktree") });
+    expect((await store.readCanvasFileStrict(storageRoot))!.workspaceId).toBe(workspaceId);
+  });
+
+  test("the new workspace finds its designs when new ones are kept inside the project", async () => {
+    const { storageKey, storageRoot } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    const { workspaceId } = await open(host.paseo, storageKey);
+    const storage = await resolveRpcStorage(host.paseo, { workspaceId }, { ...config, storageMode: "workspace" });
+    expect(storage.storageRoot).toBe(storageRoot);
   });
 });
 

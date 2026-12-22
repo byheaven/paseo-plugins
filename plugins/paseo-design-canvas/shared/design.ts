@@ -560,40 +560,21 @@ export const livingRuntimeStatusSchema = z.enum([
 ]);
 export type LivingRuntimeStatus = z.infer<typeof livingRuntimeStatusSchema>;
 
-export const livingVisualImpactSchema = z.enum(["high", "medium", "low", "none"]);
-export type LivingVisualImpact = z.infer<typeof livingVisualImpactSchema>;
-
-export const livingSummaryArtboardSchema = z.object({
-  headline: z.string().min(1).max(240),
-  bullets: z.array(z.string().min(1).max(400)).max(8),
-  visualImpact: livingVisualImpactSchema,
-});
-export type LivingSummaryArtboard = z.infer<typeof livingSummaryArtboardSchema>;
-
-export const livingImpactSummarySchema = z.object({
+/** Screenshot artboards handed to a chat for recapture, so a reopened canvas does not ask for them again. */
+export const livingRecaptureSchema = z.object({
+  agentId: z.string().min(1).max(128),
   targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/),
-  inputHash: z.string().regex(/^[a-f0-9]{64}$/),
-  generatedAt: z.number().int().min(0),
-  resolvedModel: z.string().max(160).nullable().optional(),
-  overview: z.string().min(1).max(1200),
-  artboards: z.record(slugSchema, livingSummaryArtboardSchema),
+  artboardIds: z.array(slugSchema).min(1).max(48),
+  sentAt: z.number().int().min(0),
 });
-export type LivingImpactSummary = z.infer<typeof livingImpactSummarySchema>;
+export type LivingRecapture = z.infer<typeof livingRecaptureSchema>;
 
-export const livingSummaryRunSchema = z.object({
+/** Where the artboards replaced by the last refresh are kept until the next one. */
+export const livingUndoSchema = z.object({
   runId: z.string().min(1).max(64),
-  designId: z.string().min(1).nullable().optional(),
-  targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/),
-  inputHash: z.string().regex(/^[a-f0-9]{64}$/),
-  outputPath: z.string().min(1).max(1024),
-  resolvedModel: z.string().max(160).nullable().optional(),
-  backgroundAgentId: z.string().max(128).nullable().optional(),
-  status: z.enum(["running", "failed"]),
-  startedAt: z.number().int().min(0),
-  deadlineAt: z.number().int().min(0),
-  error: z.string().max(500).nullable().optional(),
+  dir: z.string().min(1).max(1024),
 });
-export type LivingSummaryRun = z.infer<typeof livingSummaryRunSchema>;
+export type LivingUndo = z.infer<typeof livingUndoSchema>;
 
 export const livingRuntimeStateSchema = z.object({
   status: livingRuntimeStatusSchema,
@@ -611,10 +592,17 @@ export const livingRuntimeStateSchema = z.object({
   changedPaths: z.array(z.string().max(512)).max(64).optional(),
   lastCheckedAt: z.number().nullable().optional(),
   lastError: z.string().max(500).nullable().optional(),
-  attempts: z.number().int().min(0).optional(),
   backgroundAgentId: z.string().max(128).nullable().optional(),
-  summary: livingImpactSummarySchema.nullable().optional(),
-  summaryRun: livingSummaryRunSchema.nullable().optional(),
+  /** Set on runs the user asked for: a finished one installs without another question. */
+  applyWhenReady: z.boolean().optional(),
+  /** Hash of every design file when the run started, to tell which ones changed underneath it. */
+  startFiles: z.record(z.string(), z.string().max(64)).optional(),
+  /** What the run was asked to follow; tracking changed meanwhile wins over its result. */
+  startTracking: z
+    .object({ sourceRef: z.string().max(120).nullable(), baselines: z.record(z.string(), z.string().nullable()) })
+    .optional(),
+  recapture: livingRecaptureSchema.nullable().optional(),
+  undo: livingUndoSchema.nullable().optional(),
   updatedAt: z.number(),
 });
 export type LivingRuntimeState = z.infer<typeof livingRuntimeStateSchema>;
@@ -651,4 +639,9 @@ export type CanvasFile = z.infer<typeof canvasFileSchema>;
 
 export function isOpen(comment: Comment): boolean {
   return comment.status !== "resolved";
+}
+
+/** Whether at least one artboard names its own code, instead of the whole design sharing one list. */
+export function hasArtboardScopes(scopes: LivingScopes | null | undefined): boolean {
+  return Object.values(scopes?.artboards ?? {}).some((entry) => (entry.watchPaths?.length ?? 0) > 0);
 }

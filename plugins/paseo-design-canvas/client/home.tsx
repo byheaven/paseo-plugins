@@ -23,12 +23,13 @@ import {
 import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
 import { messages } from "./i18n";
 import { PLUGIN_ICON_SVG } from "./icons";
-import { livingStaleMeta, type Translate } from "./living-impact";
+import { livingStaleMeta, type Translate } from "./living";
 import { openDesignFromHome } from "./open";
 import { Thumbnail } from "./thumbnail";
 
 export const HOME_SCREEN_ID = "home";
 
+const WORKSPACE_REVEAL_MS = 2_000;
 const CARD_MIN = 256;
 const CARD_MAX = 376;
 const GAP = 18;
@@ -60,6 +61,16 @@ interface ProjectSectionView {
   liveCards: HomeCard[];
   newCards: HomeCard[];
   totalCount: number;
+}
+
+interface OpeningCard {
+  key: string;
+  label: string;
+}
+
+/** Stays the same while the design moves to its new workspace, unlike the card's id. */
+function openingKey(card: HomeCard): string {
+  return card.storageKey ? `${card.storageKey}:${card.slug}` : card.cardId;
 }
 
 function describe(error: unknown): string {
@@ -122,7 +133,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
   });
   const projects = home.data?.projects ?? [];
 
-  const [busyCardId, setBusyCardId] = useState<string | null>(null);
+  const [opening, setOpening] = useState<OpeningCard | null>(null);
   const [mutatingCardId, setMutatingCardId] = useState<string | null>(null);
   const [refreshingRemote, setRefreshingRemote] = useState(false);
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
@@ -266,8 +277,8 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
   );
 
   async function openCard(card: HomeCard) {
-    if (busyCardId) return;
-    setBusyCardId(card.cardId);
+    if (opening) return;
+    setOpening({ key: openingKey(card), label: openingLabel(card) });
     try {
       const result = await openDesignFromHome({
         client,
@@ -285,11 +296,14 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
         compact,
       });
       if (result.agentError) toast.error(t("homeOpenedWithoutChat", { error: result.agentError }));
-      if (result.fresh || card.source === "remote") void home.refetch();
+      // The host needs a moment to bring up a new workspace; until then the card still says it is opening.
+      setTimeout(() => {
+        setOpening(null);
+        if (result.fresh || card.source === "remote") void home.refetch();
+      }, WORKSPACE_REVEAL_MS);
     } catch (failure) {
       toast.error(t("homeOpenFailed", { title: card.title, error: describe(failure) }));
-    } finally {
-      setBusyCardId(null);
+      setOpening(null);
     }
   }
 
@@ -312,7 +326,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
 
   const livingBadgeForCard = (card: HomeCard): { text: string; tone: "ready" | "stale" } | null => {
     if (card.livingCandidateReady) return { text: t("homeLivingReadyShort"), tone: "ready" };
-    if (card.livingStatus === "stale") {
+    if (card.livingStatus === "stale" || card.livingStatus === "failed") {
       return { text: livingStaleMeta(card, t as unknown as Translate), tone: "stale" };
     }
     return null;
@@ -718,8 +732,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
                       colors={colors}
                       styles={styles}
                       compact={compact}
-                      busyCardId={busyCardId}
-                      openingLabel={openingLabel}
+                      opening={opening}
                       mutatingCardId={mutatingCardId}
                       kindLabelFor={(card) => {
                         if (!card.kind) return null;
@@ -772,8 +785,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
                       colors={colors}
                       styles={styles}
                       compact={compact}
-                      busyCardId={busyCardId}
-                      openingLabel={openingLabel}
+                      opening={opening}
                       mutatingCardId={mutatingCardId}
                       kindLabelFor={(card) => {
                         if (!card.kind) return null;
@@ -958,9 +970,8 @@ function Grid({
   colors,
   styles,
   compact,
-  busyCardId,
+  opening,
   mutatingCardId,
-  openingLabel,
   kindLabelFor,
   artboardsLabelFor,
   meta,
@@ -978,9 +989,8 @@ function Grid({
   colors: Colors;
   styles: Styles;
   compact: boolean;
-  busyCardId: string | null;
+  opening: OpeningCard | null;
   mutatingCardId: string | null;
-  openingLabel: (card: HomeCard) => string;
   kindLabelFor: (card: HomeCard) => string | null;
   artboardsLabelFor: (card: HomeCard) => string | null;
   meta: (card: HomeCard) => string;
@@ -1010,7 +1020,7 @@ function Grid({
               compact={compact}
               colors={colors}
               styles={styles}
-              openingLabel={busyCardId === card.cardId ? openingLabel(card) : null}
+              openingLabel={opening?.key === openingKey(card) ? opening.label : null}
               mutating={mutatingCardId === card.cardId}
               kindLabel={kindLabelFor(card)}
               artboardsLabel={artboardsLabelFor(card)}

@@ -41,6 +41,7 @@ import {
   moveElement,
   publishPrDecisionCard,
   pullRemoteDesign,
+  recordLivingRecapture,
   refreshHomeRemote,
   rememberDesignAgentRpc,
   removeInsertedImage,
@@ -48,12 +49,10 @@ import {
   resolveSyncConflict,
   restoreLivingBaselines,
   saveTweaks,
-  startLivingRefresh,
-  suggestLivingScopes,
-  summarizeLivingImpact,
   syncDesigns,
+  syncLivingDesign,
+  undoLivingRefresh,
   updateComment,
-  updateLivingScopes,
   uploadAsset,
   verifyWorkspaceAgent,
   type WorkspaceAgentSummary,
@@ -316,12 +315,11 @@ export function DesignPanel({
     checkLivingDesigns: useRpc(checkLivingDesigns),
     applyLivingCandidate: useRpc(applyLivingCandidate),
     getLivingImpact: useRpc(getLivingImpact),
-    summarizeLivingImpact: useRpc(summarizeLivingImpact),
-    startLivingRefresh: useRpc(startLivingRefresh),
+    syncLivingDesign: useRpc(syncLivingDesign),
+    recordLivingRecapture: useRpc(recordLivingRecapture),
+    undoLivingRefresh: useRpc(undoLivingRefresh),
     markLivingAligned: useRpc(markLivingAligned),
     restoreLivingBaselines: useRpc(restoreLivingBaselines),
-    suggestLivingScopes: useRpc(suggestLivingScopes),
-    updateLivingScopes: useRpc(updateLivingScopes),
   };
 
   const panelMetaRef = useRef<{
@@ -881,25 +879,18 @@ export function DesignPanel({
               latest.current.calls.checkLivingDesigns({ workspaceId: livingWorkspaceId, ...(opts ?? {}) }),
             getLivingImpact: (slug, opts) =>
               latest.current.calls.getLivingImpact({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
-            summarizeLivingImpact: (slug, opts) =>
-              latest.current.calls.summarizeLivingImpact({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
-            startLivingRefresh: (slug, artboardIds, opts) =>
-              latest.current.calls.startLivingRefresh({ workspaceId: livingWorkspaceId, slug, artboardIds, ...(opts ?? {}) }),
+            syncLivingDesign: (slug) =>
+              latest.current.calls.syncLivingDesign({ workspaceId: livingWorkspaceId, slug }),
+            recordLivingRecapture: (slug, recapture) =>
+              latest.current.calls.recordLivingRecapture({ workspaceId: livingWorkspaceId, slug, ...recapture }),
+            undoLivingRefresh: (slug, runId) =>
+              latest.current.calls.undoLivingRefresh({ workspaceId: livingWorkspaceId, slug, runId }),
             markLivingAligned: (slug, opts) =>
               latest.current.calls.markLivingAligned({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
             restoreLivingBaselines: (slug, snapshot) =>
               latest.current.calls.restoreLivingBaselines({ workspaceId: livingWorkspaceId, slug, snapshot }),
-            suggestLivingScopes: (slug) =>
-              latest.current.calls.suggestLivingScopes({ workspaceId: livingWorkspaceId, slug }),
-            updateLivingScopes: (slug, scopes) =>
-              latest.current.calls.updateLivingScopes({ workspaceId: livingWorkspaceId, slug, ...scopes }),
-            applyLivingCandidate: (slug, action, expectedRunId) =>
-              latest.current.calls.applyLivingCandidate({
-                workspaceId: livingWorkspaceId,
-                slug,
-                action,
-                ...(expectedRunId ? { expectedRunId } : {}),
-              }),
+            applyLivingCandidate: (slug, expectedRunId) =>
+              latest.current.calls.applyLivingCandidate({ workspaceId: livingWorkspaceId, slug, expectedRunId }),
           } satisfies Partial<CanvasApi>
         : {}),
       startDesign: boundWorkspaceId

@@ -26,7 +26,6 @@ import {
   manifestSchema,
   type MoveStyle,
   normalizeAgentRecord,
-  projectLegacyWatchPaths,
   README_FILE,
   slugSchema,
   type TextTarget,
@@ -218,6 +217,8 @@ export interface CanvasMetaUpdate {
   projectRootPath?: string | null;
   repositoryId?: string | null;
   workspaceName?: string | null;
+  /** Moves the folder to this workspace. Otherwise a late write from its previous one must not take it back. */
+  rebind?: boolean;
 }
 
 /**
@@ -259,6 +260,9 @@ export async function initCanvas(storageRoot: string, meta?: CanvasMetaUpdate): 
 
     const updated: CanvasFile = { ...existing };
     let changed = false;
+    if (meta?.workspaceId && existing.workspaceId && existing.workspaceId !== meta.workspaceId && !meta.rebind) {
+      meta = { repositoryId: meta.repositoryId };
+    }
     if (!updated.canvasId) {
       updated.canvasId = `dc-${randomUUID()}`;
       changed = true;
@@ -1386,21 +1390,15 @@ export function setLivingDesign(
     if (!read.manifest) throw new Error(read.error);
     const { living: _old, livingScopes: _oldScopes, ...rest } = read.manifest;
     const nextScopes = auth?.livingScopes !== undefined ? auth.livingScopes : read.manifest.livingScopes;
-    const projectedLiving: LivingDesign | null = living
-      ? {
-          ...living,
-          watchPaths: projectLegacyWatchPaths(nextScopes, living.watchPaths),
-        }
-      : null;
-    const next: Manifest = projectedLiving
+    const next: Manifest = living
       ? {
           ...rest,
-          living: projectedLiving,
+          living,
           ...(nextScopes ? { livingScopes: nextScopes } : {}),
         }
       : rest;
     await writeManifest(storageRoot, slug, next);
-    if (projectedLiving) {
+    if (living) {
       if (!auth?.preserveAuthState) {
         await recordLivingAuth(
           storageRoot,
@@ -1410,7 +1408,7 @@ export function setLivingDesign(
             repositoryId: auth?.repositoryId ?? null,
             repoNodeId: auth?.repoNodeId ?? null,
             designId: next.designId ?? null,
-            livingConfigHash: computeLivingConfigHash(projectedLiving, next.livingScopes),
+            livingConfigHash: computeLivingConfigHash(living, next.livingScopes),
             authorizedAt: auth?.now ?? Date.now(),
             source: auth?.source ?? "local_tool",
           },

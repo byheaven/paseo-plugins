@@ -451,7 +451,7 @@ export async function buildHomeIndex(
             input.storageRoot,
             slug,
             living?.startDigest ?? null,
-            { requireStartDigest: true },
+            { requireStartDigest: true, run: living },
           ).catch(() => null);
           if (safety) livingStatus = safety.safe ? "candidate_ready" : safety.status;
         }

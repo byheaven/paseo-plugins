@@ -162,6 +162,7 @@ function assertMarkerHealthy(status: CanvasMetaStatus): CanvasFile | null {
  * 4. Legacy <workspaceRoot>/design/ ONLY when <workspaceRoot>/design/canvas.json already exists
  *    (so unrelated repo `design/` folders such as `design/mockups/` are never touched).
  * 5. New external directory <externalBase>/<key>.
+ * With `storageMode: "workspace"`, only <workspaceRoot>/design/ and then 2 apply.
  */
 export async function resolveStorageLocation(input: {
   workspaceRoot?: string | null;
@@ -199,9 +200,26 @@ export async function resolveStorageLocation(input: {
 
   const normalizedRoot = await normalizeWorkspacePath(input.workspaceRoot);
 
+  const boundExternal = async (): Promise<ResolvedStorage | null> => {
+    const byId = input.workspaceId ? await findExternalByWorkspaceId(externalBase, input.workspaceId) : null;
+    if (!byId) return null;
+    await assertSafeStorageRoot(byId.dir, externalBase);
+    return {
+      storageRoot: byId.dir,
+      storageKey: byId.key,
+      mode: "external",
+      readOnly: false,
+      workspaceRoot: normalizedRoot,
+      workspaceId: input.workspaceId!,
+    };
+  };
+
   if (config.storageMode === "workspace") {
     const legacy = legacyDesignRoot(normalizedRoot);
     await assertSafeStorageRoot(legacy, normalizedRoot);
+    // A design from an external folder may have been opened in this workspace, which holds none of its own.
+    const bound = (await readCanvasMetaStatus(legacy)).status === "missing" ? await boundExternal() : null;
+    if (bound) return bound;
     return {
       storageRoot: legacy,
       storageKey: null,
@@ -213,20 +231,8 @@ export async function resolveStorageLocation(input: {
   }
 
   // 1. Check for existing external storage bound to this workspaceId (handles renames/moves).
-  if (input.workspaceId) {
-    const byId = await findExternalByWorkspaceId(externalBase, input.workspaceId);
-    if (byId) {
-      await assertSafeStorageRoot(byId.dir, externalBase);
-      return {
-        storageRoot: byId.dir,
-        storageKey: byId.key,
-        mode: "external",
-        readOnly: false,
-        workspaceRoot: normalizedRoot,
-        workspaceId: input.workspaceId,
-      };
-    }
-  }
+  const bound = await boundExternal();
+  if (bound) return bound;
 
   // 2. Deterministic external folder for this normalized workspace path.
   const key = externalStorageKey(normalizedRoot);

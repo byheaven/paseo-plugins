@@ -1,17 +1,11 @@
-import { createHash } from "node:crypto";
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
-  type CanvasFile,
   hasLivingTracking,
   isOpen,
   type LivingArtboardKind,
-  type LivingImpactSummary,
-  livingImpactSummarySchema,
+  type LivingRecapture,
   type LivingRuntimeStatus,
-  type LivingSummaryRun,
-  type Manifest,
-  safeWatchPathSchema,
 } from "../shared/design";
 import type { LivingArtboardImpact, LivingFilteredPath, LivingFilteredReason, LivingImpactReport } from "../shared/rpc";
 import { type DesignCanvasConfig, isDisallowedLivingModelTarget } from "../shared/settings";
@@ -26,12 +20,13 @@ import {
 import { hasUnresolvedConflict } from "./github-sync";
 import {
   APPLYABLE_CANDIDATE_STATUSES,
+  baselineOf,
   evaluateAutoInstallSafety,
   evaluateLivingExecutionAuth,
   isLivingCandidateReady,
   matchWatchPath,
-  matchWatchPaths,
 } from "./living";
+import { findReferencedFiles, inferArtboardScopes, resolveWatchScopes } from "./living-scopes";
 import { resolvePaseoHome } from "./paths";
 import * as store from "./store";
 import { captureDesignSnapshot } from "./sync-bundle";
@@ -40,15 +35,11 @@ import type { PaseoApi } from "./workspace";
 const MAX_HTML_INSPECT_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_HEADER_BYTES = 64 * 1024;
 const MAX_DIFF_INSPECT_BYTES = 256 * 1024;
-const MAX_SUMMARY_FILE_BYTES = 64 * 1024;
 const COMMIT_SHA_RE = /^[a-f0-9]{7,40}$/;
 
 const RASTER_EXTS: ReadonlySet<string> = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const LIGHTWEIGHT_MODEL_RE = /(^|[-_./:\s])(helium|flash|mini|haiku|nano|lite|fast|spark|small)([-_./:\s0-9]|$)/i;
 const SMART_ROUTER_PROVIDER = "smart-router";
-
-const SUCCESS_AGENT_STATUSES: ReadonlySet<string> = new Set(["idle", "completed", "stopped", "archived"]);
-const FAILED_AGENT_STATUSES: ReadonlySet<string> = new Set(["failed", "error", "cancelled", "closed"]);
 
 function within(base: string, target: string): boolean {
   const rel = path.relative(base, target);
@@ -273,6 +264,15 @@ function extractLocalRasterRefsFromCss(cssText: string, cssRelDir: string): stri
   return out;
 }
 
+/** Raster images written into the page itself, as a single-file export of a screenshot does. */
+function extractEmbeddedImages(text: string): Array<{ ext: string; header: Buffer }> {
+  const maxChars = Math.ceil(MAX_IMAGE_HEADER_BYTES / 3) * 4;
+  return [...text.matchAll(/data:image\/(png|jpe?g|webp|gif)[^,"')\s]*,/gi)].map((match) => {
+    const start = match.index + match[0].length;
+    return { ext: `.${match[1]!.toLowerCase()}`, header: Buffer.from(text.slice(start, start + maxChars).split(/["')\s]/)[0]!, "base64") };
+  });
+}
+
 /**
  * Classifies an artboard as `html` (incrementally refreshable by lightweight LLM) or `screenshot`
  * (real device/simulator capture that must NEVER be overwritten with generated HTML).
@@ -322,6 +322,7 @@ export async function classifyArtboardKind(
     };
   }
 
+  const embeddedImages = extractEmbeddedImages(html);
   const hasScreenshotOverlay = /data-uikit-class\s*=|class\s*=\s*["'][^"']*\buikit-hit\b|data-dc-screenshot\b/i.test(html);
   const localImages: string[] = [];
 
@@ -362,6 +363,7 @@ export async function classifyArtboardKind(
       const realCss = await realpath(cssCandidate);
       if (!within(realDesignDir, realCss)) continue;
       const cssText = await readFile(realCss, "utf8");
+      embeddedImages.push(...extractEmbeddedImages(cssText));
       const cssDir = path.posix.dirname(cleanHref.replace(/\\/g, "/"));
       for (const ref of extractLocalRasterRefsFromCss(cssText, cssDir === "." ? "" : cssDir)) {
         localImages.push(ref);
@@ -371,7 +373,7 @@ export async function classifyArtboardKind(
     }
   }
 
-  if (localImages.length === 0) {
+  if (localImages.length === 0 && embeddedImages.length === 0) {
     if (hasScreenshotOverlay) {
       return { kind: "screenshot", source: "auto", reason: "Contains screenshot overlay markers" };
     }
@@ -382,13 +384,19 @@ export async function classifyArtboardKind(
     return {
       kind: "screenshot",
       source: "auto",
-      reason: `Screenshot artboard with ${localImages.length} local image(s) and UI overlay layer`,
+      reason: `Screenshot artboard with ${localImages.length + embeddedImages.length} image(s) and UI overlay layer`,
     };
   }
 
   const uniqueImgs = [...new Set(localImages)];
   let screenSizedCount = 0;
   let unreadableRasterCount = 0;
+  const countImage = (ext: string, header: Buffer): void => {
+    const dims = parseImageDimensions(ext, header);
+    if (!dims) unreadableRasterCount += 1;
+    else if ((dims.width >= 240 && dims.height >= 360) || (dims.width >= 360 && dims.height >= 240)) screenSizedCount += 1;
+  };
+  for (const image of embeddedImages.slice(0, 64)) countImage(image.ext, image.header);
 
   for (const rel of uniqueImgs.slice(0, 64)) {
     const candidate = path.resolve(realDesignDir, rel);
@@ -409,15 +417,7 @@ export async function classifyArtboardKind(
       }
       const raw = await readFile(realImg);
       const slice = raw.length > MAX_IMAGE_HEADER_BYTES ? raw.subarray(0, MAX_IMAGE_HEADER_BYTES) : raw;
-      const dims = parseImageDimensions(path.extname(rel).toLowerCase(), slice);
-      if (!dims) {
-        unreadableRasterCount += 1;
-        continue;
-      }
-      const isScreenSized =
-        (dims.width >= 240 && dims.height >= 360) ||
-        (dims.width >= 360 && dims.height >= 240);
-      if (isScreenSized) screenSizedCount += 1;
+      countImage(path.extname(rel).toLowerCase(), slice);
     } catch {
       unreadableRasterCount += 1;
     }
@@ -544,27 +544,33 @@ function isCommentsOrImportsOnlyDiff(filePath: string, diffText: string): boolea
   const allowHash = HASH_COMMENT_EXTS.has(ext);
   if (!allowSlash && !allowHash) return false;
 
-  const lines = diffText.split("\n");
   let changedLines = 0;
-  for (const line of lines) {
+  const imports: Record<"+" | "-", string[]> = { "+": [], "-": [] };
+  for (const line of diffText.split("\n")) {
     if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@") || line.startsWith("diff ")) continue;
-    if (!line.startsWith("+") && !line.startsWith("-")) continue;
+    const side = line[0];
+    if (side !== "+" && side !== "-") continue;
     changedLines += 1;
     const body = line.slice(1).trim();
     if (body === "") continue;
     if (body.includes("`") || body.includes('"""') || body.includes("'''")) return false;
     const isLineComment = (allowSlash && body.startsWith("//")) || (allowHash && body.startsWith("#"));
     const isSingleLineBlockComment = allowSlash && body.startsWith("/*") && body.endsWith("*/");
-    // Only filter explicit type-only or non-style named imports (never bare side-effect imports like `import "./a.css"`).
+    const isTypeImport = allowSlash && !STYLE_IMPORT_RE.test(body) && /^(?:import\s+type\s+|export\s+type\s+)/.test(body);
+    if (isLineComment || isSingleLineBlockComment || isTypeImport) continue;
+    // Only named imports (never bare side-effect imports like `import "./a.css"`).
     const isPureImport =
       allowSlash &&
       !STYLE_IMPORT_RE.test(body) &&
-      (/^(?:import\s+type\s+|export\s+type\s+)/.test(body) ||
-        /^import\s+(?:[A-Za-z_$][\w$]*|\*\s+as\s+[A-Za-z_$][\w$]*)\s+from\s+["'][^"']+["']\s*;?$/.test(body) ||
+      (/^import\s+(?:[A-Za-z_$][\w$]*|\*\s+as\s+[A-Za-z_$][\w$]*)\s+from\s+["'][^"']+["']\s*;?$/.test(body) ||
         /^import\s+[A-Za-z_][A-Za-z0-9_.]*$/.test(body));
     const isPyImport = allowHash && /^(?:import\s+[A-Za-z_][\w.]*|from\s+[A-Za-z_.][\w.]*\s+import\s+[A-Za-z_][\w,\s*]*)$/.test(body);
-    if (!isLineComment && !isSingleLineBlockComment && !isPureImport && !isPyImport) return false;
+    if (!isPureImport && !isPyImport) return false;
+    imports[side].push(body);
   }
+  // One import in place of another can put a different component on screen under the same name.
+  const [added, removed] = [imports["+"].sort().join("\n"), imports["-"].sort().join("\n")];
+  if (added && removed && added !== removed) return false;
   return changedLines > 0;
 }
 
@@ -620,6 +626,15 @@ async function classifyChangedFile(input: {
   return { ui: true };
 }
 
+/** Names both ends, because a clone made for one branch would otherwise fetch another without remembering it. */
+export async function fetchOriginBranch(runner: CommandRunner, workspaceRoot: string, branch: string): Promise<boolean> {
+  const refspec = `+refs/heads/${branch}:refs/remotes/origin/${branch}`;
+  const fetched = await runner
+    .run("git", ["-C", workspaceRoot, "fetch", "--no-tags", "--", "origin", refspec])
+    .catch(() => ({ exitCode: 1 }));
+  return fetched.exitCode === 0;
+}
+
 /**
  * Shared target commit resolver used identically by impact analysis, candidate settlement,
  * refresh startup, and manual candidate application (H4).
@@ -645,10 +660,7 @@ export async function resolveLivingTarget(input: {
   }
 
   if (input.fetchOrigin && input.sourceBranch) {
-    const fetched = await runner
-      .run("git", ["-C", input.workspaceRoot, "fetch", "--no-tags", "--", "origin", input.sourceBranch])
-      .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-    originFetched = fetched.exitCode === 0;
+    originFetched = await fetchOriginBranch(runner, input.workspaceRoot, input.sourceBranch);
   }
 
   const originRev = input.sourceBranch
@@ -673,58 +685,32 @@ export async function resolveLivingTarget(input: {
   };
 }
 
-async function readVerifiedSummaryOutput(
-  run: LivingSummaryRun,
-): Promise<LivingImpactSummary | null> {
-  try {
-    const st = await lstat(run.outputPath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SUMMARY_FILE_BYTES) return null;
-    const raw = await readFile(run.outputPath, "utf8");
-    const parsedJson = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) return null;
-    if (parsedJson.runId !== run.runId || parsedJson.targetCommit !== run.targetCommit) return null;
-    const validated = livingImpactSummarySchema.safeParse({
-      targetCommit: run.targetCommit,
-      inputHash: run.inputHash,
-      generatedAt: typeof parsedJson.generatedAt === "number" ? parsedJson.generatedAt : Date.now(),
-      resolvedModel: run.resolvedModel ?? null,
-      overview: parsedJson.overview,
-      artboards: parsedJson.artboards ?? {},
-    });
-    return validated.success ? validated.data : null;
-  } catch {
-    return null;
-  }
-}
+/** A chat that takes no turn within this time has not picked the request up. */
+const RECAPTURE_PICKUP_MS = 10_000;
 
-export function computeSummaryInputHash(input: {
-  designId: string | null;
-  livingConfigHash: string;
-  targetCommit: string;
-  artboards: readonly LivingArtboardImpact[];
-}): string {
-  const payload = {
-    designId: input.designId,
-    livingConfigHash: input.livingConfigHash,
-    targetCommit: input.targetCommit,
-    artboards: input.artboards.map((b) => ({
-      id: b.artboardId,
-      kind: b.kind,
-      status: b.status,
-      reflectedCommit: b.reflectedCommit,
-      uiChangedPaths: b.uiChangedPaths,
-      sharedChangedPaths: b.sharedChangedPaths,
-      dirtyPaths: b.dirtyPaths,
-    })),
-  };
-  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+async function inspectRecapture(
+  recapture: LivingRecapture | null,
+  artboards: readonly LivingArtboardImpact[],
+  paseo: PaseoApi | undefined,
+  nowMs: number,
+): Promise<LivingImpactReport["recapture"]> {
+  if (!recapture) return null;
+  const artboardIds = artboards
+    .filter((board) => board.status !== "fresh" && recapture.artboardIds.includes(board.artboardId))
+    .map((board) => board.artboardId);
+  if (artboardIds.length === 0) return null;
+  const refreshed = await paseo?.agents.ref(recapture.agentId).refresh().catch(() => null);
+  const status = refreshed?.agent?.status;
+  const active =
+    status === "running" || status === "initializing" || Math.abs(nowMs - recapture.sentAt) < RECAPTURE_PICKUP_MS;
+  return { ...recapture, artboardIds, active };
 }
 
 /**
  * Pure zero-LLM per-artboard Living Design impact analyzer.
  * Separates immutable committed targets (`origin/<branch>` / `HEAD`) from local uncommitted `dirtyPaths`,
  * runs multi-baseline `--name-status -z` git diffs, filters unmistakable non-UI noise into collapsible
- * `filteredPaths`, classifies HTML vs screenshot artboards, and settles finished summary runs safely.
+ * `filteredPaths`, and classifies HTML vs screenshot artboards.
  */
 export async function analyzeLivingImpact(input: {
   storageRoot: string;
@@ -765,7 +751,6 @@ export async function analyzeLivingImpact(input: {
       liveDigest: null,
       hasLiving: false,
       livingEnabled: input.config.livingCatchupEnabled,
-      scopingMode: "coarse",
       status: "fresh",
       sourceBranch: defaultBranch,
       targetSource: "none",
@@ -781,11 +766,8 @@ export async function analyzeLivingImpact(input: {
       sharedWatchPaths: [],
       ignorePaths: [],
       artboards: [],
-      summary: null,
-      summaryRun: null,
       pendingRefresh: null,
-      resolvedModelPreview: null,
-      resolvedModelError: null,
+      recapture: null,
       error: manifest ? null : manifestRead.error,
     };
   }
@@ -798,17 +780,15 @@ export async function analyzeLivingImpact(input: {
   const [commentsResult, liveSnap] = await Promise.all([
     store
       .readComments(input.storageRoot, input.slug)
-      .then((c) => ({ ok: true as const, openCount: c.comments.filter(isOpen).length }))
+      .then((c) => ({ ok: true as const, open: c.comments.filter(isOpen) }))
       .catch((err) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) })),
     captureDesignSnapshot(input.storageRoot, input.slug).catch(() => null),
   ]);
 
-  const hasArtboardScopes = Object.values(livingScopes?.artboards ?? {}).some(
-    (entry) => (entry.watchPaths?.length ?? 0) > 0,
+  const { shared: sharedWatchPaths, boards: watchPathsByBoard, isUnclaimed, isInferred } = resolveWatchScopes(
+    manifest,
+    await inferArtboardScopes({ storageRoot: input.storageRoot, workspaceRoot: input.workspaceRoot, slug: input.slug, manifest }),
   );
-  const scopingMode: "artboard" | "coarse" = hasArtboardScopes ? "artboard" : "coarse";
-  const sharedWatchPaths =
-    scopingMode === "artboard" ? (livingScopes?.sharedWatchPaths ?? []) : living.watchPaths;
   const ignorePaths = livingScopes?.ignorePaths ?? [];
 
   const sourceBranch = living.sourceRef?.trim() || defaultBranch;
@@ -827,9 +807,7 @@ export async function analyzeLivingImpact(input: {
   const diffByBase = new Map<string, { ok: boolean; changes: DiffPathChange[]; reason: string | null }>();
   const uniqueBaselines = new Set<string>();
   for (const board of manifest.artboards) {
-    const boardCfg = livingScopes?.artboards?.[board.id];
-    const base =
-      boardCfg && "reflectedCommit" in boardCfg ? (boardCfg.reflectedCommit ?? null) : living.reflectedCommit;
+    const base = baselineOf(manifest, board.id);
     if (base) uniqueBaselines.add(base);
   }
 
@@ -875,15 +853,17 @@ export async function analyzeLivingImpact(input: {
 
   for (const board of manifest.artboards) {
     const boardCfg = livingScopes?.artboards?.[board.id];
-    const boardWatchPaths =
-      scopingMode === "artboard" ? (boardCfg?.watchPaths ?? []) : living.watchPaths;
-    const effectiveShared = scopingMode === "artboard" ? sharedWatchPaths : [];
-    const effectiveBaseline =
-      boardCfg && "reflectedCommit" in boardCfg ? (boardCfg.reflectedCommit ?? null) : living.reflectedCommit;
+    const boardWatchPaths = watchPathsByBoard.get(board.id) ?? [];
+    const openComments = commentsResult.ok
+      ? commentsResult.open.filter((comment) => comment.anchor.artboardId === board.id).length
+      : 0;
+    const effectiveBaseline = baselineOf(manifest, board.id);
     const kindRes = await classifyArtboardKind(designDir, board.file, boardCfg?.kind);
-    const allWatchForBoard = [...new Set([...boardWatchPaths, ...effectiveShared])];
-    const dirtyPaths = matchWatchPaths(allDirtyPaths, allWatchForBoard).filter(
-      (p) => !ignorePaths.some((ig) => matchWatchPath(p, ig)),
+    const watchedByBoard = [...boardWatchPaths, ...sharedWatchPaths];
+    const dirtyPaths = allDirtyPaths.filter(
+      (file) =>
+        (watchedByBoard.some((pat) => matchWatchPath(file, pat)) || isUnclaimed(file)) &&
+        !ignorePaths.some((pat) => matchWatchPath(file, pat)),
     );
 
     if (!effectiveBaseline) {
@@ -898,11 +878,12 @@ export async function analyzeLivingImpact(input: {
         reflectedCommit: null,
         targetCommit,
         watchPaths: boardWatchPaths,
-        sharedWatchPaths: effectiveShared,
+        sharedWatchPaths,
         uiChangedPaths: [],
         sharedChangedPaths: [],
         filteredPaths: [],
         dirtyPaths,
+        openComments,
         reason: "Baseline reflectedCommit is unset; mark aligned once verified.",
       });
       continue;
@@ -920,11 +901,12 @@ export async function analyzeLivingImpact(input: {
         reflectedCommit: effectiveBaseline,
         targetCommit: null,
         watchPaths: boardWatchPaths,
-        sharedWatchPaths: effectiveShared,
+        sharedWatchPaths,
         uiChangedPaths: [],
         sharedChangedPaths: [],
         filteredPaths: [],
         dirtyPaths,
+        openComments,
         reason: "No Git target commit available.",
       });
       continue;
@@ -943,11 +925,12 @@ export async function analyzeLivingImpact(input: {
         reflectedCommit: effectiveBaseline,
         targetCommit,
         watchPaths: boardWatchPaths,
-        sharedWatchPaths: effectiveShared,
+        sharedWatchPaths,
         uiChangedPaths: [],
         sharedChangedPaths: [],
         filteredPaths: [],
         dirtyPaths,
+        openComments,
         reason: baseDiff?.reason ?? "Could not inspect diff from baseline commit.",
       });
       continue;
@@ -956,10 +939,17 @@ export async function analyzeLivingImpact(input: {
     const uiSet = new Set<string>();
     const sharedSet = new Set<string>();
     const filteredMap = new Map<string, LivingFilteredReason>();
+    const elsewhere = baseDiff.changes.map((change) => change.path).filter((file) => !watchedByBoard.some((pat) => matchWatchPath(file, pat)));
+    // A folder says which screen a file belongs to, not which other screens show it.
+    const shownHere = isInferred
+      ? await findReferencedFiles({ runner, workspaceRoot: input.workspaceRoot, commit: targetCommit, files: elsewhere, watchPaths: boardWatchPaths })
+      : new Set<string>();
 
     for (const change of baseDiff.changes) {
       const matchedBoard = boardWatchPaths.some((pat) => matchWatchPath(change.path, pat));
-      const matchedShared = effectiveShared.some((pat) => matchWatchPath(change.path, pat));
+      const matchedShared =
+        !matchedBoard &&
+        (sharedWatchPaths.some((pat) => matchWatchPath(change.path, pat)) || isUnclaimed(change.path) || shownHere.has(change.path));
       if (!matchedBoard && !matchedShared) continue;
       const classified = await classifyChangedFile({
         workspaceRoot: input.workspaceRoot,
@@ -996,11 +986,12 @@ export async function analyzeLivingImpact(input: {
       reflectedCommit: effectiveBaseline,
       targetCommit,
       watchPaths: boardWatchPaths,
-      sharedWatchPaths: effectiveShared,
+      sharedWatchPaths,
       uiChangedPaths,
       sharedChangedPaths,
       filteredPaths,
       dirtyPaths,
+      openComments,
       reason: null,
     });
   }
@@ -1019,94 +1010,6 @@ export async function analyzeLivingImpact(input: {
   });
 
   const existingState = canvas?.livingState?.[input.slug] ?? null;
-  let summary: LivingImpactSummary | null = existingState?.summary ?? null;
-  let summaryRun: LivingSummaryRun | null = existingState?.summaryRun ?? null;
-
-  const currentSummaryInputHash = targetCommit
-    ? computeSummaryInputHash({
-        designId: manifest.designId ?? null,
-        livingConfigHash,
-        targetCommit,
-        artboards,
-      })
-    : null;
-
-  // Settle any active summaryRun safely (strict agent exit check + deadline + output schema validation).
-  if (summaryRun && summaryRun.status === "running") {
-    let settledSummary: LivingImpactSummary | null = null;
-    let settledError: string | null = null;
-    let agentDone = false;
-
-    if (now() > summaryRun.deadlineAt) {
-      settledError = "Lightweight summary agent timed out before writing a summary.";
-      agentDone = true;
-    } else if (summaryRun.backgroundAgentId && input.paseo) {
-      const refreshed = await input.paseo.agents.ref(summaryRun.backgroundAgentId).refresh().catch(() => null);
-      const st = refreshed?.agent?.status;
-      if (typeof st === "string" && FAILED_AGENT_STATUSES.has(st)) {
-        settledError = `Summary agent exited with status "${st}".`;
-        agentDone = true;
-      } else if (typeof st === "string" && SUCCESS_AGENT_STATUSES.has(st)) {
-        agentDone = true;
-        settledSummary = await readVerifiedSummaryOutput(summaryRun);
-        if (!settledSummary) {
-          settledError = "Summary agent finished without producing a valid summary output.";
-        }
-      }
-    } else {
-      // Allow tests or offline checks without live paseo handle to settle only if output is valid.
-      settledSummary = await readVerifiedSummaryOutput(summaryRun);
-      if (settledSummary) agentDone = true;
-    }
-
-    if (agentDone) {
-      const targetRunId = summaryRun.runId;
-      await store
-        .withDesignLock(input.storageRoot, input.slug, async () => {
-          const freshCanvas = await store.readCanvasFileStrict(input.storageRoot).catch(() => null);
-          const cur = freshCanvas?.livingState?.[input.slug];
-          if (!cur || cur.summaryRun?.runId !== targetRunId) return;
-          const nextSummary = settledSummary ?? cur.summary ?? null;
-          const nextRun: LivingSummaryRun | null = settledSummary
-            ? null
-            : {
-                ...cur.summaryRun,
-                status: "failed",
-                error: (settledError ?? "Summary failed").slice(0, 500),
-              };
-          await store.updateCanvasMetadata(input.storageRoot, (c) => ({
-            ...c,
-            livingState: {
-              ...(c.livingState ?? {}),
-              [input.slug]: {
-                ...cur,
-                summary: nextSummary,
-                summaryRun: nextRun,
-                updatedAt: now(),
-              },
-            },
-          }));
-        })
-        .catch(() => {});
-
-      if (settledSummary) {
-        summary = settledSummary;
-        summaryRun = null;
-      } else {
-        summaryRun = {
-          ...summaryRun,
-          status: "failed",
-          error: (settledError ?? "Summary failed").slice(0, 500),
-        };
-      }
-    }
-  }
-
-  // Only surface cached summary if its inputHash matches the live target + baselines + watchPaths + diff.
-  if (summary && currentSummaryInputHash && summary.inputHash !== currentSummaryInputHash) {
-    summary = null;
-  }
-
   // Evaluate active/parked refresh candidate state.
   let pendingRefresh: LivingImpactReport["pendingRefresh"] = null;
   let overallStatus: LivingRuntimeStatus =
@@ -1131,7 +1034,7 @@ export async function analyzeLivingImpact(input: {
           input.storageRoot,
           input.slug,
           existingState.startDigest ?? null,
-          { requireStartDigest: true },
+          { requireStartDigest: true, run: existingState },
         ).catch(() => null);
         if (liveSafety) {
           liveRefreshStatus = liveSafety.safe ? "candidate_ready" : liveSafety.status;
@@ -1144,6 +1047,7 @@ export async function analyzeLivingImpact(input: {
         targetCommit: existingState.targetCommit ?? null,
         selectedArtboardIds: existingState.selectedArtboardIds ?? [],
         candidateReady: ready,
+        applyWhenReady: Boolean(existingState.applyWhenReady),
         resolvedModel: existingState.resolvedModel ?? null,
         lastError: liveRefreshError,
         deadlineAt: existingState.deadlineAt ?? null,
@@ -1155,16 +1059,7 @@ export async function analyzeLivingImpact(input: {
     }
   }
 
-  let resolvedModelPreview: string | null = null;
-  let resolvedModelError: string | null = null;
-  if (input.paseo) {
-    try {
-      const resolved = await resolveLivingModelConfig(input.paseo, input.config);
-      resolvedModelPreview = resolved.provider;
-    } catch (err) {
-      resolvedModelError = err instanceof Error ? err.message : String(err);
-    }
-  }
+  const recapture = await inspectRecapture(existingState?.recapture ?? null, artboards, input.paseo, now());
 
   return {
     slug: input.slug,
@@ -1173,7 +1068,6 @@ export async function analyzeLivingImpact(input: {
     liveDigest: liveSnap?.contentDigest ?? null,
     hasLiving: true,
     livingEnabled: input.config.livingCatchupEnabled,
-    scopingMode,
     status: overallStatus,
     sourceBranch,
     targetSource,
@@ -1183,7 +1077,7 @@ export async function analyzeLivingImpact(input: {
     checkedAt: now(),
     staleArtboardCount: staleArtboards.length,
     totalArtboardCount: artboards.length,
-    openCommentCount: commentsResult.ok ? commentsResult.openCount : 0,
+    openCommentCount: commentsResult.ok ? commentsResult.open.length : 0,
     hasSyncConflict: hasUnresolvedConflict(canvas?.syncState?.[input.slug]),
     authState: {
       authorized: authEval.authorized,
@@ -1193,169 +1087,8 @@ export async function analyzeLivingImpact(input: {
     sharedWatchPaths,
     ignorePaths,
     artboards,
-    summary,
-    summaryRun,
     pendingRefresh,
-    resolvedModelPreview,
-    resolvedModelError,
+    recapture,
     error: overallError,
-  };
-}
-
-const SHARED_HINT_RE = /(?:^|\/)(?:shared|common|core|design|uikit|components|tokens|theme|app\.[a-z]+)$/i;
-
-function tokenizeIdentifier(input: string): string[] {
-  const expanded = input
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/[^a-zA-Z0-9]+/g, " ")
-    .toLowerCase();
-  const stop = new Set(["app", "src", "sources", "packages", "apps", "ui", "view", "page", "screen", "index", "and", "the", "for", "with"]);
-  return [...new Set(expanded.split(/\s+/).filter((tok) => tok.length >= 2 && !stop.has(tok)))];
-}
-
-async function expandCandidatePaths(workspaceRoot: string, rawWatchPaths: readonly string[]): Promise<string[]> {
-  const realWs = await realpath(workspaceRoot).catch(() => workspaceRoot);
-  const candidates = new Set<string>();
-
-  for (const watchPath of rawWatchPaths) {
-    const clean = watchPath.trim().replace(/^\.\//, "").replace(/\/+$/, "");
-    if (!clean) continue;
-    if (clean.includes("*") || clean.includes("?")) {
-      candidates.add(clean);
-      continue;
-    }
-    const full = path.resolve(realWs, clean);
-    if (!within(realWs, full)) {
-      candidates.add(clean);
-      continue;
-    }
-    const st = await lstat(full).catch(() => null);
-    if (!st || st.isSymbolicLink() || !st.isDirectory()) {
-      candidates.add(clean);
-      continue;
-    }
-    // If a watched directory holds multiple feature subdirectories (and few direct source files), expand one level for finer per-artboard mapping.
-    const children = await readdir(full, { withFileTypes: true }).catch(() => []);
-    const subdirs = children.filter((c) => c.isDirectory() && !c.name.startsWith("."));
-    const directFiles = children.filter((c) => c.isFile() && !c.name.startsWith("."));
-    if (subdirs.length >= 2 && directFiles.length <= 2 && !SHARED_HINT_RE.test(clean)) {
-      for (const sub of subdirs) {
-        const subRel = `${clean}/${sub.name}`;
-        if (safeWatchPathSchema.safeParse(subRel).success) candidates.add(subRel);
-      }
-      for (const f of directFiles) {
-        const fRel = `${clean}/${f.name}`;
-        if (safeWatchPathSchema.safeParse(fRel).success) candidates.add(fRel);
-      }
-    } else {
-      candidates.add(clean);
-    }
-  }
-  return [...candidates].sort();
-}
-
-/**
- * Zero-LLM deterministic migration helper that inspects coarse design-level `watchPaths`
- * and proposes per-artboard `watchPaths`, shared UI-kit `sharedWatchPaths`, and auto-detected artboard kinds.
- */
-export async function suggestArtboardScopes(input: {
-  storageRoot: string;
-  workspaceRoot: string;
-  slug: string;
-}): Promise<{
-  slug: string;
-  sharedWatchPaths: string[];
-  artboards: Record<string, { watchPaths: string[]; kind: "html" | "screenshot"; kindReason: string }>;
-}> {
-  const read = await store.readManifest(input.storageRoot, input.slug);
-  if (!read.manifest) throw new Error(read.error);
-  const manifest = read.manifest;
-  const designDir = path.join(input.storageRoot, input.slug);
-  const sourceWatchPaths = manifest.living?.watchPaths ?? [];
-  const candidatePaths = await expandCandidatePaths(input.workspaceRoot, sourceWatchPaths);
-
-  const boardTokens = new Map<string, Set<string>>();
-  const boardKinds = new Map<string, ArtboardKindResult>();
-
-  for (const board of manifest.artboards) {
-    const explicitKind = manifest.livingScopes?.artboards?.[board.id]?.kind;
-    boardKinds.set(board.id, await classifyArtboardKind(designDir, board.file, explicitKind));
-    const tokens = new Set<string>([
-      ...tokenizeIdentifier(board.id),
-      ...tokenizeIdentifier(board.title),
-    ]);
-    const html = await readFile(path.join(designDir, board.file), "utf8").catch(() => "");
-    // Extract ASCII tokens from data-dc-id attributes and local asset filenames (works cleanly for Chinese titles too).
-    const attrRe = /(?:data-dc-id|src)\s*=\s*["']([^"']{2,160})["']/gi;
-    let m: RegExpExecArray | null;
-    while ((m = attrRe.exec(html)) !== null) {
-      for (const tok of tokenizeIdentifier(m[1]!)) tokens.add(tok);
-    }
-    boardTokens.set(board.id, tokens);
-  }
-
-  const sharedSet = new Set<string>();
-  const assignedByBoard = new Map<string, Set<string>>();
-  for (const board of manifest.artboards) assignedByBoard.set(board.id, new Set<string>());
-
-  for (const cand of candidatePaths) {
-    if (SHARED_HINT_RE.test(cand)) {
-      sharedSet.add(cand);
-      continue;
-    }
-    const pathTokens = tokenizeIdentifier(cand.split("/").slice(-2).join(" "));
-    const scored: Array<{ id: string; score: number }> = [];
-    for (const board of manifest.artboards) {
-      // Skip overview/index boards when assigning feature module directories.
-      if (/(?:^|-)overview(?:-|$)|(?:^|-)index(?:-|$)/i.test(board.id)) continue;
-      const bToks = boardTokens.get(board.id)!;
-      const idToks = new Set(tokenizeIdentifier(board.id));
-      let score = 0;
-      for (const pt of pathTokens) {
-        if (idToks.has(pt)) score += 4;
-        else if (bToks.has(pt)) score += 2;
-        else {
-          for (const bt of bToks) {
-            if (bt.length >= 4 && pt.length >= 4 && (bt.includes(pt) || pt.includes(bt))) {
-              score += 1;
-              break;
-            }
-          }
-        }
-      }
-      if (score > 0) scored.push({ id: board.id, score });
-    }
-
-    if (scored.length === 0) {
-      sharedSet.add(cand);
-      continue;
-    }
-    scored.sort((a, b) => b.score - a.score);
-    const topScore = scored[0]!.score;
-    const winners = scored.filter((s) => s.score >= Math.max(2, topScore - 1));
-    // Never silently drop weak-matched paths (M3): fall back to sharedWatchPaths so 100% of watched coverage is preserved!
-    if (winners.length === 0 || (winners.length >= 3 && winners.length >= Math.ceil(manifest.artboards.length / 2))) {
-      sharedSet.add(cand);
-    } else {
-      for (const w of winners) assignedByBoard.get(w.id)!.add(cand);
-    }
-  }
-
-  const artboards: Record<string, { watchPaths: string[]; kind: "html" | "screenshot"; kindReason: string }> = {};
-  for (const board of manifest.artboards) {
-    const existing = manifest.livingScopes?.artboards?.[board.id]?.watchPaths;
-    const picked = existing?.length ? existing : [...(assignedByBoard.get(board.id) ?? [])].sort();
-    const kindRes = boardKinds.get(board.id)!;
-    artboards[board.id] = {
-      watchPaths: picked,
-      kind: kindRes.kind,
-      kindReason: kindRes.reason,
-    };
-  }
-
-  return {
-    slug: input.slug,
-    sharedWatchPaths: [...sharedSet].sort(),
-    artboards,
   };
 }
