@@ -813,6 +813,65 @@ describe("Living Design dual-trigger and completion-time overwrite protection", 
     expect(committedReport.changedDirtyPaths).toEqual([]);
   });
 
+  test("recapture at the tracked branch stays fresh in an older worktree until that branch advances", async () => {
+    const { worktreeA, worktreeB, initialCommit } = await setupBareGitAndWorktrees();
+    const { createDesignTools } = await import("../server/tools");
+    const config = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "workspace", githubSyncMode: "off" } as const;
+    const byName = Object.fromEntries(createDesignTools({ getConfig: () => config }).map((t) => [t.name, t]));
+    const ctx = { agent: { id: "ag-1", cwd: worktreeB, workspaceId: "ws-1" } } as never;
+    const slug = "button-spec";
+    const storageRoot = path.join(worktreeB, "design");
+    const sourceRef = "release/ui";
+    await createSampleDesign(storageRoot, slug, {
+      living: { watchPaths: ["src/ui"], sourceRef, reflectedCommit: initialCommit },
+    });
+    const advance = async (label: string) => {
+      await writeFile(path.join(worktreeA, "src/ui/Button.tsx"), `export const Button = () => '${label}';\n`);
+      await runGit(worktreeA, ["commit", "-am", label]);
+      await runGit(worktreeA, ["push", "origin", `HEAD:refs/heads/${sourceRef}`]);
+      await runGit(worktreeB, ["fetch", "origin"]);
+      return runGit(worktreeB, ["rev-parse", `origin/${sourceRef}`]);
+    };
+    const captured = await advance("v2");
+    await byName.design_set_living!.execute({ slug, markReflected: true, reflectedCommit: captured }, ctx);
+    await checkLivingDesigns({ storageRoot, workspaceRoot: worktreeB, slug, config });
+    expect((await store.readCanvasFileStrict(storageRoot)).livingState?.[slug]).toMatchObject({
+      status: "fresh", targetCommit: captured,
+    });
+    const read = await byName.design_read!.execute({ slug }, ctx);
+    expect(read.text).toContain("Living Design status: fresh");
+    expect(read.text).not.toContain("Changed since");
+    expect(read.structuredContent).toMatchObject({
+      livingStatus: { status: "fresh", headCommit: initialCommit, changedCommittedPaths: [] },
+      livingImpact: { status: "fresh", targetCommit: captured },
+    });
+    const list = await byName.design_list!.execute({}, ctx);
+    expect(list.text).not.toContain("LIVING STALE");
+    expect(list.structuredContent).toMatchObject({ designs: [{ livingStatus: "fresh", livingChangedPaths: [] }] });
+
+    await advance("v3");
+    const newer = await byName.design_read!.execute({ slug }, ctx);
+    expect(newer.text).toContain("Living Design status: stale");
+    expect(newer.text).toContain("src/ui/Button.tsx");
+  });
+
+  test("a divergent worktree reports its own commits and dirty files without undoing the captured changes", async () => {
+    const { worktreeA, worktreeB } = await setupBareGitAndWorktrees();
+    await writeFile(path.join(worktreeA, "src/ui/Button.tsx"), "export const Button = () => 'captured';\n");
+    await runGit(worktreeA, ["commit", "-am", "captured"]);
+    await runGit(worktreeA, ["push", "origin", "main"]);
+    await runGit(worktreeB, ["fetch", "origin"]);
+    const reflectedCommit = await runGit(worktreeB, ["rev-parse", "origin/main"]);
+    await writeFile(path.join(worktreeB, "src/ui/Card.tsx"), "export const Card = () => 'local';\n");
+    await runGit(worktreeB, ["add", "."]);
+    await runGit(worktreeB, ["commit", "-m", "local"]);
+    await writeFile(path.join(worktreeB, "src/ui/Badge.tsx"), "export const Badge = () => 'dirty';\n");
+    const report = await inspectLivingForWorktree(worktreeB, "ui", { watchPaths: ["src/ui"], reflectedCommit });
+    expect(report.status).toBe("stale");
+    expect(report.changedCommittedPaths).toEqual(["src/ui/Card.tsx"]);
+    expect(report.changedDirtyPaths).toEqual(["src/ui/Badge.tsx"]);
+  });
+
   test("overwrite protection: blocks candidate install on mid-run open comment (even with force), corrupt comments.json, or concurrent HTML edit, and preserves resolved comments on apply", async () => {
     const { worktreeA, initialCommit } = await setupBareGitAndWorktrees();
     const storage = path.join(tempRoot, "storage-living");
