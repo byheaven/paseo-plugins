@@ -6,13 +6,14 @@ import {
   registerInlineChatAnnotationsController,
   syncInlineChatAnnotationsEnabled,
 } from "./client/chat-annotation-store";
-import { registerCardAnchors } from "./client/card-anchors";
+import { registerCardAnchors, registerCardAnswers } from "./client/card-anchors";
 import { createChatMessageTransformer } from "./client/chat-message-annotator";
 import { ChatMessageWithCards } from "./client/chat-message-with-cards";
 import { ASK_INBOX_ACTIONS } from "./client/inbox-actions";
 import { AskInboxScreen } from "./client/inbox-screen";
 import { createInboxSidebarView } from "./client/inbox-sidebar-view";
 import {
+  AskCardAnswer,
   AskCardCall,
   ChatFooterAskCard,
   InlineAskCard,
@@ -23,9 +24,11 @@ import { createAskInboxSettings } from "./client/settings-screen";
 import { AskInboxSidebarItem } from "./client/sidebar-item";
 import { webChatAnnotationStorageAdapter } from "./client/web";
 import {
+  ASK_CARD_ANSWER_TIMELINE_KIND,
   ASK_CARD_CALL_TIMELINE_KIND,
   ASK_CARD_TIMELINE_KIND,
   ASK_CARD_TIMELINE_VERSION,
+  askCardAnswerDataSchema,
   askCardCallDataSchema,
   askCardDataSchema,
 } from "./shared/ask-card";
@@ -183,6 +186,14 @@ export default function contribute(client: PluginClientContext) {
     Component: AskCardCall,
   });
 
+  const removeAskCardAnswer = client.addTimelineRenderer({
+    kind: ASK_CARD_ANSWER_TIMELINE_KIND,
+    version: 1,
+    schema: askCardAnswerDataSchema,
+    Component: AskCardAnswer,
+  });
+  const removeCardAnswers = registerCardAnswers(client);
+
   const removeChatAnnotationRenderer = client.addTimelineRenderer({
     kind: CHAT_ANNOTATION_TIMELINE_KIND,
     version: CHAT_ANNOTATION_TIMELINE_VERSION,
@@ -266,6 +277,8 @@ export default function contribute(client: PluginClientContext) {
     removeNotificationOpen();
     removeTimelineCard();
     removeAskCardCall();
+    removeCardAnswers();
+    removeAskCardAnswer();
     removeChatFooterCard();
     for (const cleanup of actionCleanups.reverse()) cleanup();
     removeSidebarView();

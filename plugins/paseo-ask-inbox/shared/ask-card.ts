@@ -10,9 +10,19 @@ export const ASK_CARD_TIMELINE_VERSION = 1;
 /** Stands in for the tool call of a question whose turn ended without a reply. */
 export const ASK_CARD_CALL_TIMELINE_KIND = "ask-card-call";
 
+/** Stands in for the message that carried a card's answer to the agent. */
+export const ASK_CARD_ANSWER_TIMELINE_KIND = "ask-card-answer";
+
+export const askCardAnswerDataSchema = z.object({ cardId: z.string(), text: z.string() });
+
+export type AskCardAnswerData = z.output<typeof askCardAnswerDataSchema>;
+
 export const askCardCallDataSchema = z.object({ callId: z.string(), cardId: z.string() });
 
 export type AskCardCallData = z.output<typeof askCardCallDataSchema>;
+
+/** The message that carries a card's answer has this and the card's id as its own id. */
+export const CARD_ANSWER_MESSAGE_ID_PREFIX = "ask-inbox:answer:";
 
 export const PENDING_CARD_METADATA_KEY = "ask-inbox.pendingCard";
 

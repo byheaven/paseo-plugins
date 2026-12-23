@@ -63,6 +63,15 @@ function pad2(value: number): string {
   return String(value).padStart(2, "0");
 }
 
+/** For text that can stay on screen past midnight, where a "today" would turn wrong. */
+export function formatCalendarTimestamp(timestampMs: number, nowMs: number): string {
+  const date = new Date(timestampMs);
+  const year = date.getFullYear();
+  const mmdd = `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  const day = year === new Date(nowMs).getFullYear() ? mmdd : `${year}-${mmdd}`;
+  return `${day} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
 export function formatContextualTimestamp(
   timestampMs: number,
   nowMs: number,

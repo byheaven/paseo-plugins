@@ -20,6 +20,7 @@ import {
   anchorRank,
   askCardDataSchema,
   cardOpenedAt,
+  CARD_ANSWER_MESSAGE_ID_PREFIX,
   formatCardAnswerWithAnchor,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
@@ -373,7 +374,7 @@ function idle(agent: Agent): boolean {
 }
 
 function sendId(card: Pick<PendingCard, "cardId">): string {
-  return "ask-inbox:answer:" + card.cardId;
+  return CARD_ANSWER_MESSAGE_ID_PREFIX + card.cardId;
 }
 
 function firstUserReply(

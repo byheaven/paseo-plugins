@@ -6,7 +6,7 @@ import { formatCardAnchorLabel, type AskCardData } from "../shared/ask-card";
 import { inferHistoryAnswersFromResponseText } from "../shared/history";
 import { formatAnswerText } from "../shared/question-parser";
 import { dedupeAnswerDisplayPrefixes } from "../shared/question-prefix";
-import { formatContextualTimestamp } from "../shared/time-buckets";
+import { formatCalendarTimestamp } from "../shared/time-buckets";
 import { QuestionRecord } from "./question-record";
 import { QuestionStrip, type QuestionState } from "./question-strip";
 import { typeScale } from "./theme";
@@ -193,8 +193,9 @@ function AnsweredCard({ data, status, theme, compact }: SettledAskCardProps) {
           {data.questions.length > 1 ? ` · ${data.questions.length} 题` : ""}
         </Text>
         {Number.isFinite(settledAtMs) ? (
-          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
-            {formatContextualTimestamp(settledAtMs, Date.now())}
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
+            {formatCalendarTimestamp(settledAtMs, Date.now())}
+            {status === "answered" ? " 提交" : ""}
           </Text>
         ) : null}
       </View>

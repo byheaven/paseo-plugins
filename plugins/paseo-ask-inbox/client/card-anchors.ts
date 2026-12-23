@@ -1,7 +1,30 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { ASK_CARD_CALL_TIMELINE_KIND } from "../shared/ask-card";
+import {
+  ASK_CARD_ANSWER_TIMELINE_KIND,
+  ASK_CARD_CALL_TIMELINE_KIND,
+  CARD_ANSWER_MESSAGE_ID_PREFIX,
+} from "../shared/ask-card";
 import { transformAssistantMessageForAnnotations } from "../shared/chat-annotations";
+import { extractCardAnswerId } from "../shared/human-reply";
 import { listAnchors, subscribeSettledCards } from "./settled-card-store";
+
+/**
+ * Hands the message that carried a card's answer to `AskCardAnswer`, which leaves it out where the card
+ * shows the answer. The row itself has to stay: the host starts a turn, and folds its steps, at that row.
+ */
+export function registerCardAnswers(client: Pick<PluginClientContext, "addTimelineTransformer">) {
+  if (typeof client.addTimelineTransformer !== "function") return () => {};
+  return client.addTimelineTransformer({
+    id: "ask-inbox-card-answers",
+    query: { itemType: "user_message" },
+    transform({ item }) {
+      const cardId = extractCardAnswerId(item)?.slice(CARD_ANSWER_MESSAGE_ID_PREFIX.length);
+      if (!cardId) return undefined;
+      const data = { cardId, text: item.text };
+      return { items: [{ type: "plugin", kind: ASK_CARD_ANSWER_TIMELINE_KIND, version: 1, data }] };
+    },
+  });
+}
 
 /**
  * Lets settled cards show inside the conversation. The host caches what a transformer returned for a

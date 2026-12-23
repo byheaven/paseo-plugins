@@ -1,3 +1,4 @@
+import { CARD_ANSWER_MESSAGE_ID_PREFIX } from "./ask-card";
 import { isCompactionUserMessage } from "./compaction";
 import { isRecoverySyntheticMessageId } from "./recovery-contract";
 
@@ -65,13 +66,13 @@ function isHumanMessage(item: TimelineItem): item is TimelineItem & { readonly t
   );
 }
 
-const EXPLICIT_CARD_ANSWER_PREFIX = "ask-inbox:answer:";
-
-function extractCardAnswerId(item: TimelineItem): string | null {
-  if (item.clientMessageId?.startsWith(EXPLICIT_CARD_ANSWER_PREFIX)) {
+export function extractCardAnswerId(
+  item: Pick<TimelineItem, "messageId" | "clientMessageId">,
+): string | null {
+  if (item.clientMessageId?.startsWith(CARD_ANSWER_MESSAGE_ID_PREFIX)) {
     return item.clientMessageId;
   }
-  if (item.messageId?.startsWith(EXPLICIT_CARD_ANSWER_PREFIX)) {
+  if (item.messageId?.startsWith(CARD_ANSWER_MESSAGE_ID_PREFIX)) {
     return item.messageId;
   }
   return null;
@@ -80,7 +81,7 @@ function extractCardAnswerId(item: TimelineItem): string | null {
 function isMatchingReply(item: TimelineItem, cardId?: string): item is TimelineItem & { readonly text: string } {
   if (!isHumanMessage(item)) return false;
   const cardAnswerId = extractCardAnswerId(item);
-  if (cardAnswerId && (!cardId || cardAnswerId !== `${EXPLICIT_CARD_ANSWER_PREFIX}${cardId}`)) {
+  if (cardAnswerId && (!cardId || cardAnswerId !== `${CARD_ANSWER_MESSAGE_ID_PREFIX}${cardId}`)) {
     return false;
   }
   return true;
@@ -276,7 +277,7 @@ export async function findExplicitCardAnswers(
     ExplicitCardAnswerTarget & { readonly createdMs: number }
   >();
   for (const target of targets) {
-    pendingByExpectedId.set(`ask-inbox:answer:${target.cardId}`, {
+    pendingByExpectedId.set(`${CARD_ANSWER_MESSAGE_ID_PREFIX}${target.cardId}`, {
       ...target,
       createdMs: Date.parse(target.createdAt),
     });

@@ -17,6 +17,7 @@ import {
   isSettledBy,
   parsePendingCardsMetadata,
   selectFooterActiveCard,
+  type AskCardAnswerData,
   type AskCardCallData,
   type AskCardData,
 } from "../shared/ask-card";
@@ -242,6 +243,49 @@ export function AskCardCall({
   }
   return (
     <SettledCardInPlace agentId={agentId} card={card} theme={theme} compact={layout.compact} />
+  );
+}
+
+/** The message that carried a card's answer. The card already shows it, so the text only stands in for a missing card. */
+export function AskCardAnswer({
+  agentId,
+  host,
+  item,
+  theme,
+  layout,
+}: PluginTimelineItemProps<AskCardAnswerData>) {
+  const { cardId, text } = item.data;
+  const { pendingCards } = usePendingCards(agentId);
+  const { cards, ready } = useSettledCards(host.id, agentId);
+  const card = cards.get(cardId);
+  // The message can arrive before the host says that its card is settled.
+  const isSending = pendingCards.some((pending) => pending.cardId === cardId);
+  const isShown = card?.status === "answered" && card.anchor !== null;
+  if (isSending || isShown || (!card && !ready)) return null;
+  const type = typeScale(theme, layout.compact);
+  return (
+    <View
+      testID="ask-card-answer-text"
+      style={{
+        alignSelf: "flex-end",
+        maxWidth: "85%",
+        paddingHorizontal: 14,
+        paddingVertical: 10,
+        borderRadius: 14,
+        backgroundColor: theme.colors.surface2,
+      }}
+    >
+      <Text
+        selectable
+        style={{
+          color: theme.colors.foreground,
+          fontSize: type.base,
+          lineHeight: type.lineHeight(type.base, 1.45),
+        }}
+      >
+        {text}
+      </Text>
+    </View>
   );
 }
 

@@ -52,9 +52,9 @@ mock.module("./inbox-data", () => ({
 }));
 
 const { registerSettledCardTransport, resetSettledCardsForTests } = await import("./settled-card-store");
-const { AskCardCall, ChatFooterAskCard, InlineAskCard, registerChatFooterAskCardActive } = await import("./inline-ask-card");
+const { AskCardAnswer, AskCardCall, ChatFooterAskCard, InlineAskCard, registerChatFooterAskCardActive } = await import("./inline-ask-card");
 const { ChatMessageWithCards } = await import("./chat-message-with-cards");
-const { registerCardAnchors } = await import("./card-anchors");
+const { registerCardAnchors, registerCardAnswers } = await import("./card-anchors");
 const { registerAnnotationTransport, syncInlineChatAnnotationsEnabled } = await import("./chat-annotation-store");
 
 const questions = normalizeAskUserQuestions([
@@ -429,6 +429,61 @@ test("only the replies that carry cards are replaced while annotations are off",
   expect(transform(ask)).toBeDefined();
   anchors.dispose();
   expect(transformers.size).toBe(0);
+});
+
+/** What the chat shows for a user message, through the same two steps as the host. */
+const userMessage = (item: Record<string, string>, agentId = "agent") => {
+  let transformer: any;
+  registerCardAnswers({ addTimelineTransformer: (next: any) => ((transformer = next), () => {}) } as never);
+  const result = transformer.transform({ item: { type: "user_message", ...item }, phase: "complete" });
+  // The host opens and folds a turn at this row, so it has to stay even where nothing is visible.
+  if (result) expect(result.items).toHaveLength(1);
+  return result && h(AskCardAnswer, { ...context, agentId, key: `user ${agentId}`, item: { data: result.items[0].data } });
+};
+const answerTexts = () => all('[data-id="ask-card-answer-text"]').map((node) => node.textContent);
+
+test("the message that carried an answer is left out from sending on, and other messages are untouched", async () => {
+  expect(userMessage({ text: "Hello", clientMessageId: "msg-1" })).toBeUndefined();
+  expect(userMessage({ text: "> 回复提问卡：Release window" })).toBeUndefined();
+  const sentText = { text: "The answer", clientMessageId: `ask-inbox:answer:${pending.cardId}` };
+  metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
+  const screen = () => [message("m1"), userMessage(sentText), message("m2"), footer()];
+  await show(...screen());
+  expect(answerTexts()).toEqual([]);
+  await snapshot();
+  // The message can reach this device before the card counts as settled.
+  expect(answerTexts()).toEqual([]);
+  await receive({ kind: "change", upserts: [settled({ answers, anchor: under("m1") })], removes: [] });
+  metadata = {};
+  await show(...screen());
+  expect(order()).toEqual(["Reply m1", "ask-card-answered", "Reply m2"]);
+  expect(answerTexts()).toEqual([]);
+});
+
+test("an answer whose card is not in this conversation keeps its text", async () => {
+  const carried = { text: "The answer", messageId: `ask-inbox:answer:${pending.cardId}` };
+  await show(message("m1"), userMessage(carried));
+  expect(answerTexts()).toEqual([]);
+  await snapshot();
+  expect(answerTexts()).toEqual(["The answer"]);
+  await snapshot(settled({ answers, anchor: under("m1") }));
+  expect(answerTexts()).toEqual([]);
+  // The host looked for the card's place and found none.
+  await snapshot(settled({ answers, anchor: null }));
+  expect(answerTexts()).toEqual(["The answer"]);
+  await snapshot(settled({ status: "dismissed", anchor: under("m1") }));
+  expect(answerTexts()).toEqual(["The answer"]);
+});
+
+test("an answered card says when it was sent, in words that stay true the next day", async () => {
+  const sentAt = new Date();
+  sentAt.setHours(9, 5, 0, 0);
+  await show(message("m1"));
+  await snapshot(settled({ answers, answeredAt: sentAt.toISOString(), anchor: under("m1") }));
+  const two = (value: number) => String(value).padStart(2, "0");
+  expect(page()).toContain(`${two(sentAt.getMonth() + 1)}-${two(sentAt.getDate())} 09:05 提交`);
+  await snapshot(settled({ answers, answeredAt: new Date(2020, 0, 2, 9, 5).toISOString(), anchor: under("m1") }));
+  expect(page()).toContain("2020-01-02 09:05 提交");
 });
 
 test("with annotations off, a reply with a card does not load the conversation's annotations", async () => {
