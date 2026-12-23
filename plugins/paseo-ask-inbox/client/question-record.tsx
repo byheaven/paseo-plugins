@@ -166,8 +166,8 @@ export function QuestionRecord({
                     ) : null}
                     {option.recommended ? (
                       <Tag
-                        color={quiet ? colors.foregroundMuted : accentText}
-                        border={quiet ? colors.border : accentText}
+                        color={inline ? colors.foregroundMuted : accentText}
+                        border={inline ? colors.border : accentText}
                         fill={colors.surface1}
                         size={type.badge}
                       >
