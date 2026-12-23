@@ -130,7 +130,7 @@ export const askUserAsyncQuestionInputSchema = z.object({
 });
 
 export const askUserAsyncInputSchema = z.object({
-  replacesCardId: z.string().min(1).max(96).optional().describe(
+  replacesCardId: z.string().trim().min(1).max(96).optional().describe(
     "When revising an unanswered card from an earlier turn, supply its returned cardId. Omit for independent questions.",
   ),
   summary: z.string().max(200).optional(),

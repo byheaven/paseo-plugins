@@ -955,11 +955,16 @@ function replacedCards(
     if (!match || matches.length !== 1 || hasSubmission(match)) continue;
     if (settled.some(card => card.cardId === match.cardId && card.status === "answered")) continue;
     if (!newer.replacesCardId && settled.some(card =>
-      turnOf(card) && turnOf(card) === turnOf(match) && repeatsDecision(card, newer)
+      card.cardId !== match.cardId && turnOf(card) && turnOf(card) === turnOf(match) && repeatsDecision(card, newer)
     )) continue;
     replaced.add(match);
   }
   return [...replaced];
+}
+
+async function savedCards(agent: Agent, callbacks?: CardStateCallbacks): Promise<AskCardData[]> {
+  const settled = await callbacks?.settledCards?.list(agent.id);
+  return [...(settled ?? []), ...parseSettledCards(agent.metadata?.[UNPUBLISHED_CARDS_METADATA_KEY])];
 }
 
 async function reconcilePendingCardsList(
@@ -968,6 +973,7 @@ async function reconcilePendingCardsList(
   options: {
     readonly eventTurnId: string | null;
     readonly finished: boolean;
+    readonly beforeAction?: boolean;
     readonly callbacks?: CardStateCallbacks;
     readonly projectMeta?: AgentProjectMeta;
   },
@@ -976,11 +982,20 @@ async function reconcilePendingCardsList(
   let cards = await currentPendingCards(handle, agent);
   if (cards.length === 0) return { agent, cards };
 
+  // A stale device may act before the first restore, even after the revision was answered elsewhere.
+  if (options.beforeAction) {
+    const known = await savedCards(agent, options.callbacks);
+    const possible = [...cards, ...known.filter(card => card.status === "answered")];
+    if (!possible.some(next => cards.some(old =>
+      Date.parse(old.createdAt) < Date.parse(next.createdAt) && repeatsDecision(old, next)
+    ))) return { agent, cards };
+  }
+
   // A transient timeline read error on one older page must never block turn release or new cards.
   let checked = true;
   const followUps: number[] = [];
   const submissions = await findExplicitCardSubmissions(handle, cards, {
-    onIncomplete: () => { checked = false; },
+    onIncomplete: options.beforeAction ? undefined : () => { checked = false; },
     inspectActivity: page => {
       for (const row of page.entries) {
         if (isPlainFollowUp(row.item)) followUps.push(Date.parse(row.timestamp));
@@ -1037,12 +1052,12 @@ async function reconcilePendingCardsList(
     return card;
   });
   if (checked) {
-    const settled = await options.callbacks?.settledCards?.list(agent.id).catch(error => {
+    const settled = await savedCards(agent, options.callbacks).catch(error => {
+      if (options.beforeAction) throw error;
       warnUnplaced(agent.id, error);
-      return [];
+      return null;
     });
-    const waiting = parseSettledCards(agent.metadata?.[UNPUBLISHED_CARDS_METADATA_KEY]);
-    const replaced = replacedCards(agent, cards, [...(settled ?? []), ...waiting], followUps);
+    const replaced = settled ? replacedCards(agent, cards, settled, followUps) : [];
     for (const card of replaced) {
       ({ agent, cards } = await settleCard(
         handle, agent, cards, { ...card, reason: "replacement" }, "superseded",
@@ -1050,7 +1065,10 @@ async function reconcilePendingCardsList(
       ));
     }
     // Settlement already committed the release and legacy mirror in the same write.
-    if (replaced.length) return { agent, cards };
+    if (replaced.length) {
+      if (options.beforeAction) void findPlaces(handle, options.callbacks);
+      return { agent, cards };
+    }
   }
   if (mutated) {
     const patch = {
@@ -1059,17 +1077,6 @@ async function reconcilePendingCardsList(
     };
     await handle.setMetadata(patch);
     agent = { ...agent, metadata: { ...agent.metadata, ...patch } };
-  }
-  return { agent, cards };
-}
-
-async function cardsForAction(handle: AgentHandle, agent: Agent, callbacks?: CardStateCallbacks) {
-  const cards = await currentPendingCards(handle, agent);
-  // A client may act before startup recovery, or while a failed receipt lookup is being retried.
-  if (cards.some(next => cards.some(old => old !== next && repeatsDecision(old, next)))) {
-    return reconcilePendingCardsList(handle, agent, {
-      eventTurnId: null, finished: false, callbacks,
-    });
   }
   return { agent, cards };
 }
@@ -2436,7 +2443,9 @@ export function actOnAskCard(
     const { agent: snapshot, projectMeta } = await refreshAgentContext(handle);
     if (snapshot.id !== input.agentId) throw new Error("会话已变更，请刷新收件箱");
     if (snapshot.archivedAt || isHiddenHelperAgent(snapshot)) throw new Error("此会话当前无法处理回复");
-    const { agent, cards } = await cardsForAction(handle, snapshot, callbacks);
+    const { agent, cards } = await reconcilePendingCardsList(handle, snapshot, {
+      eventTurnId: null, finished: false, beforeAction: true, callbacks, projectMeta,
+    });
 
     if (input.action === "reopen") {
       const dismissedList = storedDismissedCards(agent);
@@ -2597,7 +2606,9 @@ export function resolveLegacyCard(
     const handle = paseo.agents.ref(input.agentId);
     const { agent: snapshot, projectMeta } = await refreshAgentContext(handle);
     if (snapshot.archivedAt || isHiddenHelperAgent(snapshot)) return { ok: false };
-    const { agent, cards } = await cardsForAction(handle, snapshot, callbacks);
+    const { agent, cards } = await reconcilePendingCardsList(handle, snapshot, {
+      eventTurnId: null, finished: false, beforeAction: true, callbacks, projectMeta,
+    });
     const card = cards.find((candidate) => candidate.cardId === input.cardId);
     if (!card) return { ok: false };
     const submitted = await findExplicitCardSubmission(handle, card);

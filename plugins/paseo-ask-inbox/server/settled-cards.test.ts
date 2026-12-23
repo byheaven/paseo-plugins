@@ -211,10 +211,11 @@ function revisions() {
   const followUp = async () => {
     await post(deck("original", false), "first");
     await reply("first");
+    await chat.settled(0);
     chat.add({ type: "user_message", text: "Can you check the assumptions first?" }, "second");
   };
   const pending = () => parsePendingCardsMetadata(chat.agent.metadata).map(card => card.cardId);
-  return { ...chat, deck, post, reply, followUp, pending };
+  return Object.assign(chat, { deck, post, reply, followUp, pending });
 }
 
 test("after a plain follow-up a revised deck retires the original in place without answering it", async () => {
@@ -259,8 +260,14 @@ test("restore repairs a pending predecessor of an already answered revision and 
   ];
   chat.agent.metadata[PENDING_CARD_METADATA_KEY] = sibling;
   chat.agent.metadata[PENDING_CARDS_SYNC_METADATA_KEY] = { mirrorCardId: "other" };
+  // A crash after publishing the old card can leave its metadata pending.
+  const original = parsePendingCardsMetadata(chat.agent.metadata)[0]!;
+  await chat.store.record(chat.agent.id, [{
+    ...original, status: "superseded", reason: "replacement", answeredAt: revision.createdAt,
+  }]).then(result => result.saved);
   chat.restart();
   await restorePendingCards(chat.paseo, chat.callbacks);
+  assert.deepEqual(chat.pending(), ["other"]);
   await restorePendingCards(chat.paseo, chat.callbacks);
   assert.deepEqual(chat.pending(), ["other"]);
   assert.deepEqual((await chat.settled(2)).map(card => card.status), ["superseded", "answered"]);
@@ -341,6 +348,9 @@ test("a revision found only in history needs evidence of a later turn", async ()
     summary: "Revision", questions: card.questions, responseText: "Next week",
   } as HistoryLedgerRecord);
   chat.restart();
+  // A stale device can submit before the reconnecting client's first restore.
+  assert.equal((await chat.act("answer", "original")).status, "stale");
+  assert.equal(chat.rows.filter(row => row.item.clientMessageId).length, 0);
   await restorePendingCards(chat.paseo, chat.callbacks);
   assert.deepEqual(chat.pending(), []);
   assert.deepEqual(chat.anchorsOf(await chat.settled(2)), ["first", "later"]);
