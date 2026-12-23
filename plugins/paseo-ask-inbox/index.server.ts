@@ -93,7 +93,9 @@ export default function contribute(server: PluginServerContext) {
   let currentConfig: AskInboxConfig = DEFAULT_ASK_INBOX_CONFIG;
   const getConfig = () => currentConfig;
 
-  const scheduleCleanup = new ScheduleCleanupCoordinator();
+  const scheduleCleanup = new ScheduleCleanupCoordinator({
+    getOptOutLabel: () => currentConfig.idleArchiveOptOutLabel,
+  });
   const draftStore = new ServerDraftStore();
   const historyStore = new ServerHistoryStore({ getConfig });
   const settledCards = new ServerSettledCardStore({

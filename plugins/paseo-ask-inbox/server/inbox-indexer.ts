@@ -956,15 +956,25 @@ export class InboxIndexer {
 
       if (hasActiveRecoveryMetadata(meta)) continue;
 
+      let parentLookupFailed = false;
       const errorDisposition = await classifyInboxError({
         agent,
         hostServerId: identity.serverId,
         nowMs,
         activeWindowMs: ACTIVE_WINDOW_MS,
         knownWorkspaceByAgentId: workspaceByAgentId,
-        lookupParentWorkspaceId: async (parentId) =>
-          (await paseo.agents.ref(parentId).refresh())?.agent.workspaceId ?? null,
+        lookupParentWorkspaceId: async (parentId) => {
+          try {
+            return (await paseo.agents.ref(parentId).refresh())?.agent.workspaceId ?? null;
+          } catch {
+            parentLookupFailed = true;
+            return null;
+          }
+        },
       });
+      if (parentLookupFailed) {
+        scanIncomplete = true;
+      }
       if (errorDisposition.kind === "suppressed_same_workspace_child") {
         continue;
       }

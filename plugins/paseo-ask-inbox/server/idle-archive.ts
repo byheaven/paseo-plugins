@@ -1,14 +1,19 @@
 import { spawn } from "node:child_process";
-import { access, lstat, realpath } from "node:fs/promises";
-import { basename, join, resolve, sep } from "node:path";
+import { randomBytes } from "node:crypto";
+import { access, lstat, readdir, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve, sep } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { residentBot } from "../shared/bot-identity";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
+import { extractPendingReplyFromTimeline } from "../shared/question-parser";
 import type { AskInboxConfig } from "../shared/settings";
+import { isSensitivePath } from "./file-reader";
 import {
   hasBlockingAgentState,
   hasOpenAgentTab,
   type ScheduleCleanupAgent,
+  type TimelineEntryLike,
 } from "./schedule-cleanup";
 import { listActiveScheduleTargets, type ActiveScheduleTargets } from "./schedule-meta";
 
@@ -20,10 +25,10 @@ const INITIAL_SWEEP_DELAY_MS = 2 * MINUTE_MS;
 const MAX_FUTURE_SKEW_MS = 5 * MINUTE_MS;
 const GIT_TIMEOUT_MS = 15_000;
 const MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_INSPECTED_IGNORED_ENTRIES = 500;
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 25;
 
-const ACTIVE_WORKSPACE_STATUSES = new Set(["running", "waiting", "needs_input"]);
 const GIT_IN_PROGRESS_SENTINELS = [
   "MERGE_HEAD",
   "REBASE_HEAD",
@@ -33,37 +38,36 @@ const GIT_IN_PROGRESS_SENTINELS = [
   "rebase-apply",
 ] as const;
 
-const REBUILDABLE_IGNORED_SEGMENTS = new Set([
+const PURE_PACKAGE_CACHE_SEGMENTS = new Set([
   "node_modules",
-  ".next",
-  ".turbo",
-  ".vite",
-  ".cache",
-  ".parcel-cache",
-  "dist",
-  "build",
-  "out",
-  ".wrangler",
-  ".build",
   "deriveddata",
   ".swiftpm",
   "__pycache__",
   ".pytest_cache",
   ".mypy_cache",
   ".venv",
-  "coverage",
-  ".ds_store",
-  "paseo.json",
+  ".turbo",
+  ".vite",
+  ".parcel-cache",
 ]);
 
-const SENSITIVE_BASENAME_PATTERNS = [
-  /^\.env(?:\..+)?$/i,
-  /\.(?:pem|key|p12|pfx|keystore|jks|kdbx)$/i,
-  /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i,
-  /(?:^|[._-])(?:secrets?|credentials?)\.(?:json|ya?ml|toml|env|ini|txt)$/i,
-  /^\.(?:npmrc|netrc)$/i,
-  /\.(?:sqlite|sqlite3|db)(?:-(?:wal|shm))?$/i,
-] as const;
+const INSPECTABLE_BUILD_IGNORED_DIRS = new Set([
+  "dist",
+  "build",
+  "out",
+  ".next",
+  ".build",
+  "coverage",
+]);
+
+const SAFE_IGNORED_SINGLE_FILES = new Set([".ds_store", "paseo.json"]);
+const LOCAL_DB_FILE_PATTERN = /\.(?:sqlite|sqlite3|db)(?:-(?:wal|shm))?$/i;
+
+export interface IdleArchiveScript {
+  readonly lifecycle?: string | null;
+  readonly status?: string | null;
+  readonly running?: boolean;
+}
 
 export interface IdleArchiveWorkspace {
   readonly id: string;
@@ -79,7 +83,8 @@ export interface IdleArchiveWorkspace {
   readonly archivedAt?: string | null;
   readonly status?: string | null;
   readonly setupStatus?: string | null;
-  readonly scripts?: ReadonlyArray<{ readonly status?: string | null; readonly running?: boolean }> | null;
+  readonly heartbeatCount?: number | null;
+  readonly scripts?: readonly IdleArchiveScript[] | null;
   readonly activityAt?: string | null;
   readonly statusEnteredAt?: string | null;
   readonly lastUserMessageAt?: string | null;
@@ -106,17 +111,25 @@ export interface IdleArchiveArchiveResult {
 }
 
 export interface IdleArchiveHost {
-  listWorkspaces(): Promise<IdleArchiveWorkspace[]>;
-  listAgents(): Promise<IdleArchiveAgent[]>;
+  listWorkspaces(): Promise<{ readonly complete: boolean; readonly workspaces: IdleArchiveWorkspace[] }>;
+  listAgents(): Promise<{ readonly complete: boolean; readonly agents: IdleArchiveAgent[] }>;
   listActiveTerminals(): Promise<{ readonly readable: boolean; readonly terminals: IdleArchiveTerminal[] }>;
+  hasUnansweredTimelineQuestion(agent: IdleArchiveAgent): Promise<{ readonly readable: boolean; readonly pending: boolean }>;
   refreshWorkspace(workspaceId: string): Promise<IdleArchiveWorkspace | null>;
   setMetadata(workspaceId: string, patch: Record<string, unknown>): Promise<void>;
   archive(workspaceId: string): Promise<IdleArchiveArchiveResult>;
 }
 
+export interface WorktreeSnapshotReceipt {
+  readonly branchRef: string;
+  readonly prevHead: string;
+  readonly newHead: string;
+  readonly directory: string;
+}
+
 export type WorktreePrepOutcome =
   | { readonly action: "clean" }
-  | { readonly action: "snapshotted"; readonly prevHead: string; readonly directory: string }
+  | { readonly action: "snapshotted"; readonly receipt: WorktreeSnapshotReceipt }
   | { readonly action: "skip"; readonly reason: string };
 
 export interface IdleArchiveSweepSummary {
@@ -144,7 +157,7 @@ export interface IdleArchiveDeps {
     directory: string,
     options: { readonly allowSnapshot: boolean; readonly reverifySafe: () => Promise<boolean> },
   ) => Promise<WorktreePrepOutcome>;
-  readonly rollbackSnapshot?: (directory: string, prevHead: string) => Promise<void>;
+  readonly rollbackSnapshot?: (receipt: WorktreeSnapshotReceipt) => Promise<void>;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
   readonly warn?: (message: string, error?: unknown) => void;
@@ -159,14 +172,24 @@ interface ExecResult {
 function runGit(
   cwd: string,
   args: readonly string[],
-  stdinText?: string,
-  timeoutMs = GIT_TIMEOUT_MS,
+  options?: {
+    readonly stdinText?: string;
+    readonly env?: Record<string, string>;
+    readonly literalPathspecs?: boolean;
+    readonly timeoutMs?: number;
+  },
 ): Promise<ExecResult> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn("git", ["-C", cwd, ...args], {
+    const fullArgs = [
+      ...(options?.literalPathspecs ? ["--literal-pathspecs"] : []),
+      "-C",
+      cwd,
+      ...args,
+    ];
+    const child = spawn("git", fullArgs, {
       stdio: ["pipe", "pipe", "pipe"],
       shell: false,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...(options?.env ?? {}) },
     });
     let stdout = "";
     let stderr = "";
@@ -176,7 +199,7 @@ function runGit(
       settled = true;
       child.kill("SIGKILL");
       rejectPromise(new Error(`git ${args[0] ?? ""} timed out`));
-    }, timeoutMs);
+    }, options?.timeoutMs ?? GIT_TIMEOUT_MS);
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
@@ -197,8 +220,8 @@ function runGit(
       clearTimeout(timer);
       resolvePromise({ code: code ?? 1, stdout, stderr });
     });
-    if (stdinText !== undefined) {
-      child.stdin.write(stdinText);
+    if (options?.stdinText !== undefined) {
+      child.stdin.write(options.stdinText);
     }
     child.stdin.end();
   });
@@ -229,10 +252,14 @@ function isPersonalAssistantsBotsRoot(directory: string | null | undefined): boo
   return normalized.endsWith("/plugin-data/personal-assistants/bots");
 }
 
-function isRunningScript(script: { readonly status?: string | null; readonly running?: boolean }): boolean {
+function isRunningScript(script: IdleArchiveScript): boolean {
   if (script.running === true) return true;
-  const st = (script.status ?? "").toLowerCase();
-  return st === "running" || st === "starting" || st === "initializing";
+  const lifecycle = (script.lifecycle ?? "").toLowerCase();
+  if (lifecycle === "running" || lifecycle === "starting" || lifecycle === "initializing") {
+    return true;
+  }
+  const status = (script.status ?? "").toLowerCase();
+  return status === "running" || status === "starting" || status === "initializing";
 }
 
 function isLiveTerminal(terminal: IdleArchiveTerminal): boolean {
@@ -241,22 +268,12 @@ function isLiveTerminal(terminal: IdleArchiveTerminal): boolean {
   return st !== "exited" && st !== "closed" && st !== "stopped";
 }
 
-function isRebuildableIgnoredPath(relPath: string): boolean {
-  const clean = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-  if (!clean) return false;
-  const segments = clean.split("/");
-  for (const seg of segments) {
-    if (REBUILDABLE_IGNORED_SEGMENTS.has(seg.toLowerCase())) return true;
-  }
-  return segments[segments.length - 1]!.toLowerCase().endsWith(".tsbuildinfo");
-}
-
 export function isSensitiveSnapshotPath(relPath: string): boolean {
   const clean = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   if (!clean) return true;
-  const base = basename(clean);
-  if (SENSITIVE_BASENAME_PATTERNS.some((pattern) => pattern.test(base))) return true;
-  return false;
+  const normalized = clean.split("/").join(sep);
+  if (isSensitivePath(normalized)) return true;
+  return LOCAL_DB_FILE_PATTERN.test(clean);
 }
 
 interface ParsedPorcelainEntry {
@@ -312,6 +329,60 @@ async function hasGitOperationInProgress(directory: string): Promise<boolean> {
   return false;
 }
 
+/**
+ * Inspects an ignored entry reported by `git status --ignored=matching`.
+ * Pure package caches (e.g. `node_modules`) are allowed directly; rebuildable build directories
+ * (`dist`, `build`, `out`, `.next`, `.build`, `coverage`) are walked recursively (bounded) to
+ * guarantee no hidden `.env`, keys, or local DBs sit inside them; all other ignored paths fail closed.
+ */
+async function isSafeIgnoredEntry(directory: string, rawPath: string): Promise<boolean> {
+  const clean = rawPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!clean) return false;
+  if (isSensitiveSnapshotPath(clean)) return false;
+
+  const segments = clean.split("/");
+  const lastSegment = segments[segments.length - 1]!.toLowerCase();
+  if (segments.some((seg) => PURE_PACKAGE_CACHE_SEGMENTS.has(seg.toLowerCase()))) {
+    return true;
+  }
+  if (!rawPath.endsWith("/")) {
+    if (SAFE_IGNORED_SINGLE_FILES.has(lastSegment) || lastSegment.endsWith(".tsbuildinfo")) {
+      return true;
+    }
+    return false;
+  }
+
+  if (!INSPECTABLE_BUILD_IGNORED_DIRS.has(lastSegment)) {
+    return false;
+  }
+
+  // Walk the ignored build directory to ensure no secret/DB files hide inside it.
+  const queue: string[] = [clean];
+  let inspected = 0;
+  while (queue.length > 0) {
+    const relDir = queue.pop()!;
+    let children;
+    try {
+      children = await readdir(resolve(directory, relDir), { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const child of children) {
+      inspected += 1;
+      if (inspected > MAX_INSPECTED_IGNORED_ENTRIES) return false;
+      const childRel = `${relDir}/${child.name}`;
+      if (isSensitiveSnapshotPath(childRel)) return false;
+      if (child.isSymbolicLink()) return false;
+      if (child.isDirectory()) {
+        if (!PURE_PACKAGE_CACHE_SEGMENTS.has(child.name.toLowerCase())) {
+          queue.push(childRel);
+        }
+      }
+    }
+  }
+  return true;
+}
+
 async function validateSnapshotPaths(
   directory: string,
   dirtyPaths: readonly string[],
@@ -319,7 +390,6 @@ async function validateSnapshotPaths(
   const rootReal = await realpath(directory);
   const rootPrefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
 
-  // Reject any submodule entry in the index.
   const stageRes = await runGit(directory, ["ls-files", "--stage", "-z"]);
   if (stageRes.code !== 0) return "git_error";
   for (const line of stageRes.stdout.split("\0")) {
@@ -334,7 +404,6 @@ async function validateSnapshotPaths(
     try {
       info = await lstat(fullPath);
     } catch (error) {
-      // Deleted tracked files won't exist on disk; allow deletion snapshots.
       if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") continue;
       return "stat_failed";
     }
@@ -371,6 +440,10 @@ export async function prepareWorktreeForArchive(
     return { action: "skip", reason: "missing_directory" };
   }
 
+  const tempIndexPath = join(
+    tmpdir(),
+    `paseo-idle-archive-idx-${process.pid}-${randomBytes(6).toString("hex")}`,
+  );
   try {
     if (await hasGitOperationInProgress(directory)) {
       return { action: "skip", reason: "git_operation_in_progress" };
@@ -378,6 +451,7 @@ export async function prepareWorktreeForArchive(
 
     const symRef = await runGit(directory, ["symbolic-ref", "-q", "HEAD"]);
     const isDetached = symRef.code !== 0;
+    const branchRef = symRef.stdout.trim();
     if (isDetached) {
       const refsRes = await runGit(directory, [
         "for-each-ref",
@@ -403,15 +477,19 @@ export async function prepareWorktreeForArchive(
 
     const entries = parsePorcelainV1Z(statusRes.stdout);
     const dirtyPaths = new Set<string>();
+    let hasPreStaged = false;
     for (const entry of entries) {
       if (entry.x === "!" && entry.y === "!") {
-        if (!isRebuildableIgnoredPath(entry.path)) {
+        if (!(await isSafeIgnoredEntry(directory, entry.path))) {
           return { action: "skip", reason: "ignored_files" };
         }
         continue;
       }
       if (isConflictCode(entry.x, entry.y)) {
         return { action: "skip", reason: "git_conflict" };
+      }
+      if (entry.x !== " " && entry.x !== "?") {
+        hasPreStaged = true;
       }
       dirtyPaths.add(entry.path);
       if (entry.origPath) dirtyPaths.add(entry.origPath);
@@ -421,8 +499,12 @@ export async function prepareWorktreeForArchive(
       return { action: "clean" };
     }
 
-    if (!options.allowSnapshot || isDetached) {
+    if (!options.allowSnapshot || isDetached || !branchRef.startsWith("refs/heads/")) {
       return { action: "skip", reason: isDetached ? "detached_dirty" : "dirty" };
+    }
+    // Never overwrite or discard pre-existing staged index contents.
+    if (hasPreStaged) {
+      return { action: "skip", reason: "staged_changes_present" };
     }
 
     const scannedList = [...dirtyPaths].sort();
@@ -439,77 +521,112 @@ export async function prepareWorktreeForArchive(
     }
     const prevHead = headRes.stdout.trim();
 
+    // Build the snapshot commit inside an isolated temporary index so the real worktree index is
+    // untouched until the verified tree commits atomically via CAS update-ref.
+    const isoEnv = { GIT_INDEX_FILE: tempIndexPath };
+    const readTreeRes = await runGit(directory, ["read-tree", prevHead], { env: isoEnv });
+    if (readTreeRes.code !== 0) return { action: "skip", reason: "git_index_failed" };
+
     const addRes = await runGit(
       directory,
       ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-      `${scannedList.join("\0")}\0`,
+      { stdinText: `${scannedList.join("\0")}\0`, env: isoEnv, literalPathspecs: true },
     );
-    if (addRes.code !== 0) {
-      await runGit(directory, ["reset", "--mixed", "HEAD"]).catch(() => {});
-      return { action: "skip", reason: "git_add_failed" };
+    if (addRes.code !== 0) return { action: "skip", reason: "git_add_failed" };
+
+    const diffTreeRes = await runGit(
+      directory,
+      ["diff-index", "--cached", "--name-only", "-z", prevHead],
+      { env: isoEnv },
+    );
+    if (diffTreeRes.code !== 0) return { action: "skip", reason: "git_error" };
+    const changedFiles = diffTreeRes.stdout.split("\0").filter(Boolean);
+    if (changedFiles.length === 0) {
+      // Do not treat disappeared/empty diffs as clean; re-check real working tree.
+      return { action: "skip", reason: "empty_snapshot_diff" };
     }
 
-    // Ensure no concurrent file appeared or remained unstaged after staging exact scanned paths.
-    const postAddStatus = await runGit(directory, [
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "--untracked-files=all",
-      "--ignore-submodules=none",
-    ]);
-    if (postAddStatus.code !== 0) {
-      await runGit(directory, ["reset", "--mixed", "HEAD"]).catch(() => {});
-      return { action: "skip", reason: "git_error" };
-    }
-    for (const entry of parsePorcelainV1Z(postAddStatus.stdout)) {
-      if (entry.x === "?" || entry.y !== " ") {
-        await runGit(directory, ["reset", "--mixed", "HEAD"]).catch(() => {});
-        return { action: "skip", reason: "concurrent_change" };
-      }
-    }
-
-    // Verify staged files match scanned paths and staged blob sizes stay within limit.
-    const cachedNames = await runGit(directory, ["diff", "--cached", "--name-only", "-z"]);
-    if (cachedNames.code !== 0) {
-      await runGit(directory, ["reset", "--mixed", "HEAD"]).catch(() => {});
-      return { action: "skip", reason: "git_error" };
-    }
-    const stagedFiles = cachedNames.stdout.split("\0").filter(Boolean);
-    if (stagedFiles.length === 0) {
-      return { action: "clean" };
-    }
     const allowedSet = new Set(scannedList);
-    for (const staged of stagedFiles) {
-      if (!allowedSet.has(staged) || isSensitiveSnapshotPath(staged)) {
-        await runGit(directory, ["reset", "--mixed", "HEAD"]).catch(() => {});
+    for (const changed of changedFiles) {
+      if (!allowedSet.has(changed) || isSensitiveSnapshotPath(changed)) {
         return { action: "skip", reason: "staged_mismatch" };
       }
-      const sizeRes = await runGit(directory, ["cat-file", "-s", `:${staged}`]);
-      if (sizeRes.code === 0) {
+    }
+
+    const writeTreeRes = await runGit(directory, ["write-tree"], { env: isoEnv });
+    if (writeTreeRes.code !== 0 || !writeTreeRes.stdout.trim()) {
+      return { action: "skip", reason: "git_write_tree_failed" };
+    }
+    const treeOid = writeTreeRes.stdout.trim();
+
+    // Validate every changed entry in the immutable tree object (no submodules, blob size <= 10 MiB).
+    const lsTreeRes = await runGit(
+      directory,
+      ["ls-tree", "-r", "-z", treeOid, "--", ...changedFiles],
+      { literalPathspecs: true },
+    );
+    if (lsTreeRes.code !== 0) return { action: "skip", reason: "git_error" };
+    for (const line of lsTreeRes.stdout.split("\0")) {
+      if (!line) continue;
+      const tabIdx = line.indexOf("\t");
+      if (tabIdx <= 0) return { action: "skip", reason: "git_error" };
+      const header = line.slice(0, tabIdx).split(" ");
+      const mode = header[0];
+      const objType = header[1];
+      const oid = header[2];
+      const entryPath = line.slice(tabIdx + 1);
+      if (mode === "160000" || !oid) return { action: "skip", reason: "submodule_present" };
+      if (isSensitiveSnapshotPath(entryPath)) return { action: "skip", reason: "sensitive_file" };
+      if (objType === "blob") {
+        const sizeRes = await runGit(directory, ["cat-file", "-s", oid]);
+        if (sizeRes.code !== 0) return { action: "skip", reason: "blob_read_failed" };
         const blobBytes = Number.parseInt(sizeRes.stdout.trim(), 10);
         if (!Number.isFinite(blobBytes) || blobBytes > MAX_SNAPSHOT_FILE_BYTES) {
-          await runGit(directory, ["reset", "--mixed", "HEAD"]).catch(() => {});
           return { action: "skip", reason: "oversized_blob" };
         }
       }
     }
 
-    const commitRes = await runGit(directory, [
-      "-c",
-      "core.hooksPath=/dev/null",
-      "-c",
-      "user.name=Paseo Idle Archive",
-      "-c",
-      "user.email=paseo-idle-archive@local",
-      "commit",
-      "--no-verify",
-      "--no-gpg-sign",
+    // Re-check right before creating the commit and moving the branch ref.
+    if (!(await options.reverifySafe())) {
+      return { action: "skip", reason: "state_changed" };
+    }
+
+    const commitTreeRes = await runGit(
+      directory,
+      ["commit-tree", treeOid, "-p", prevHead, "-m", "wip: auto-snapshot before idle archive"],
+      {
+        env: {
+          GIT_AUTHOR_NAME: "Paseo Idle Archive",
+          GIT_AUTHOR_EMAIL: "paseo-idle-archive",
+          GIT_COMMITTER_NAME: "Paseo Idle Archive",
+          GIT_COMMITTER_EMAIL: "paseo-idle-archive",
+        },
+      },
+    );
+    if (commitTreeRes.code !== 0 || !commitTreeRes.stdout.trim()) {
+      return { action: "skip", reason: "git_commit_failed" };
+    }
+    const newHead = commitTreeRes.stdout.trim();
+
+    // Atomic CAS ref update prevents clobbering any concurrent commit on this branch.
+    const updateRefRes = await runGit(directory, [
+      "update-ref",
       "-m",
       "wip: auto-snapshot before idle archive",
+      branchRef,
+      newHead,
+      prevHead,
     ]);
-    if (commitRes.code !== 0) {
-      await runGit(directory, ["reset", "--mixed", "HEAD"]).catch(() => {});
-      return { action: "skip", reason: "git_commit_failed" };
+    if (updateRefRes.code !== 0) {
+      return { action: "skip", reason: "concurrent_branch_update" };
+    }
+
+    // Sync the worktree's index to the committed tree (without touching working tree files).
+    const syncIdxRes = await runGit(directory, ["read-tree", newHead]);
+    if (syncIdxRes.code !== 0) {
+      await rollbackWorktreeSnapshot({ branchRef, prevHead, newHead, directory }).catch(() => {});
+      return { action: "skip", reason: "git_index_sync_failed" };
     }
 
     const finalStatus = await runGit(directory, [
@@ -520,18 +637,34 @@ export async function prepareWorktreeForArchive(
       "--ignore-submodules=none",
     ]);
     if (finalStatus.code !== 0 || parsePorcelainV1Z(finalStatus.stdout).length > 0) {
-      await runGit(directory, ["reset", "--mixed", prevHead]).catch(() => {});
+      await rollbackWorktreeSnapshot({ branchRef, prevHead, newHead, directory }).catch(() => {});
       return { action: "skip", reason: "post_commit_dirty" };
     }
 
-    return { action: "snapshotted", prevHead, directory };
+    return {
+      action: "snapshotted",
+      receipt: { branchRef, prevHead, newHead, directory },
+    };
   } catch {
     return { action: "skip", reason: "git_error" };
+  } finally {
+    await rm(tempIndexPath, { force: true }).catch(() => {});
   }
 }
 
-export async function rollbackWorktreeSnapshot(directory: string, prevHead: string): Promise<void> {
-  await runGit(directory, ["reset", "--mixed", prevHead]);
+/** Atomic CAS rollback: only reverts if the branch still points at our exact snapshot OID. */
+export async function rollbackWorktreeSnapshot(receipt: WorktreeSnapshotReceipt): Promise<void> {
+  const res = await runGit(receipt.directory, [
+    "update-ref",
+    "-m",
+    "wip: rollback idle archive snapshot",
+    receipt.branchRef,
+    receipt.prevHead,
+    receipt.newHead,
+  ]);
+  if (res.code === 0) {
+    await runGit(receipt.directory, ["read-tree", receipt.prevHead]).catch(() => {});
+  }
 }
 
 function createDefaultHost(paseo: Paseo): IdleArchiveHost {
@@ -545,10 +678,15 @@ function createDefaultHost(paseo: Paseo): IdleArchiveHost {
           page: { limit: PAGE_LIMIT, cursor },
         });
         entries.push(...(page.entries as unknown as IdleArchiveWorkspace[]));
-        cursor = page.pageInfo.hasMore ? (page.pageInfo.nextCursor ?? undefined) : undefined;
-        if (!cursor) break;
+        if (!page.pageInfo.hasMore) {
+          return { complete: true, workspaces: entries };
+        }
+        if (!page.pageInfo.nextCursor) {
+          return { complete: false, workspaces: entries };
+        }
+        cursor = page.pageInfo.nextCursor;
       }
-      return entries;
+      return { complete: false, workspaces: entries };
     },
     async listAgents() {
       const entries: IdleArchiveAgent[] = [];
@@ -561,10 +699,15 @@ function createDefaultHost(paseo: Paseo): IdleArchiveHost {
         for (const row of page.entries) {
           entries.push(row.agent as unknown as IdleArchiveAgent);
         }
-        cursor = page.pageInfo.hasMore ? (page.pageInfo.nextCursor ?? undefined) : undefined;
-        if (!cursor) break;
+        if (!page.pageInfo.hasMore) {
+          return { complete: true, agents: entries };
+        }
+        if (!page.pageInfo.nextCursor) {
+          return { complete: false, agents: entries };
+        }
+        cursor = page.pageInfo.nextCursor;
       }
-      return entries;
+      return { complete: false, agents: entries };
     },
     async listActiveTerminals() {
       const terminalsApi = (
@@ -573,23 +716,66 @@ function createDefaultHost(paseo: Paseo): IdleArchiveHost {
             list?: (input?: unknown) => Promise<{
               entries?: IdleArchiveTerminal[];
               terminals?: IdleArchiveTerminal[];
+              pageInfo?: { hasMore?: boolean; nextCursor?: string | null };
             }>;
           };
         }
       ).terminals;
       if (typeof terminalsApi?.list !== "function") {
-        return { readable: true, terminals: [] };
+        return { readable: false, terminals: [] };
       }
       try {
-        const result = await terminalsApi.list({});
-        const list = Array.isArray(result?.entries)
-          ? result.entries
-          : Array.isArray(result?.terminals)
-            ? result.terminals
-            : [];
-        return { readable: true, terminals: list };
+        const collected: IdleArchiveTerminal[] = [];
+        let cursor: string | undefined;
+        for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+          const result = await terminalsApi.list(
+            cursor ? { page: { limit: PAGE_LIMIT, cursor } } : {},
+          );
+          const list = Array.isArray(result?.entries)
+            ? result.entries
+            : Array.isArray(result?.terminals)
+              ? result.terminals
+              : null;
+          if (!list) return { readable: false, terminals: [] };
+          collected.push(...list);
+          if (!result?.pageInfo?.hasMore) {
+            return { readable: true, terminals: collected };
+          }
+          if (!result.pageInfo.nextCursor) {
+            return { readable: false, terminals: [] };
+          }
+          cursor = result.pageInfo.nextCursor;
+        }
+        return { readable: false, terminals: [] };
       } catch {
         return { readable: false, terminals: [] };
+      }
+    },
+    async hasUnansweredTimelineQuestion(agent) {
+      try {
+        const page = await paseo.agents.ref(agent.id).timeline.refetch({
+          direction: "tail",
+          projection: "projected",
+          wholeTurns: true,
+        });
+        if (!page || page.error || !Array.isArray(page.entries)) {
+          return { readable: false, pending: true };
+        }
+        const liveAgent = (page.agent ?? agent) as IdleArchiveAgent;
+        if (liveAgent.archivedAt) return { readable: true, pending: false };
+        if (hasBlockingAgentState(liveAgent) || hasOpenAgentTab(liveAgent.labels) || hasAnyOpenTabFlag(liveAgent.metadata)) {
+          return { readable: true, pending: true };
+        }
+        const rows = page.entries as unknown as TimelineEntryLike[];
+        const rawLastUser = liveAgent.lastUserMessageAt ?? agent.lastUserMessageAt;
+        const lastUserMs = rawLastUser ? Date.parse(rawLastUser) : 0;
+        const pending = extractPendingReplyFromTimeline(
+          rows,
+          Number.isFinite(lastUserMs) ? lastUserMs : 0,
+        );
+        return { readable: true, pending: pending !== null };
+      } catch {
+        return { readable: false, pending: true };
       }
     },
     async refreshWorkspace(workspaceId) {
@@ -705,11 +891,15 @@ export function evaluateWorkspaceProtection(params: {
     nowMs,
   } = params;
 
+  if (!config.idleArchiveEnabled) return { eligible: false, reason: "disabled" };
   if (workspace.archivedAt) return { eligible: false, reason: "archived" };
   if (workspace.archivingAt) return { eligible: false, reason: "archiving" };
   if (workspace.pinnedAt) return { eligible: false, reason: "pinned" };
-  if (workspace.status && ACTIVE_WORKSPACE_STATUSES.has(workspace.status)) {
-    return { eligible: false, reason: `status_${workspace.status}` };
+  if (workspace.status !== "done") {
+    return { eligible: false, reason: `status_${workspace.status ?? "unknown"}` };
+  }
+  if ((workspace.heartbeatCount ?? 0) > 0) {
+    return { eligible: false, reason: "active_heartbeat" };
   }
   if ((workspace.setupStatus ?? "").toLowerCase() === "running") {
     return { eligible: false, reason: "setup_running" };
@@ -732,6 +922,18 @@ export function evaluateWorkspaceProtection(params: {
   }
 
   const wsDir = normalizePath(workspace.workspaceDirectory);
+  if (wsDir && isPaseoOwnedWorktree(workspace)) {
+    for (const schedCwd of scheduleTargets.cwds) {
+      if (
+        wsDir === schedCwd ||
+        schedCwd.startsWith(`${wsDir}${sep}`) ||
+        wsDir.startsWith(`${schedCwd}${sep}`)
+      ) {
+        return { eligible: false, reason: "schedule_target" };
+      }
+    }
+  }
+
   for (const terminal of liveTerminals) {
     if (!isLiveTerminal(terminal)) continue;
     if (terminal.workspaceId && terminal.workspaceId === workspace.id) {
@@ -885,7 +1087,7 @@ export class IdleArchiveCoordinator {
     if (!config.idleArchiveEnabled) {
       return { abortedReason: "disabled", archived: [], snapshotted: [], skipped: [], failed: [] };
     }
-    const run = this.runSweep(paseo, config);
+    const run = this.runSweep(paseo);
     this.inFlight = run;
     try {
       return await run;
@@ -894,7 +1096,7 @@ export class IdleArchiveCoordinator {
     }
   }
 
-  private async runSweep(paseo: Paseo, config: AskInboxConfig): Promise<IdleArchiveSweepSummary> {
+  private async runSweep(paseo: Paseo): Promise<IdleArchiveSweepSummary> {
     const summary: IdleArchiveSweepSummary = {
       archived: [],
       snapshotted: [],
@@ -929,32 +1131,43 @@ export class IdleArchiveCoordinator {
       readable: false,
       agentIds: new Set<string>(),
       workspaceIds: new Set<string>(),
+      cwds: new Set<string>(),
     }));
     if (!scheduleTargets.readable) {
       this.log("[paseo-ask-inbox] idle-archive aborted: schedules unreadable");
       return { ...summary, abortedReason: "schedules_unreadable" };
     }
 
-    const [workspaces, agents, terminalState] = await Promise.all([
+    const [wsList, agentList, terminalState] = await Promise.all([
       host.listWorkspaces(),
       host.listAgents(),
       host.listActiveTerminals(),
     ]);
+    if (!wsList.complete || !agentList.complete) {
+      this.log("[paseo-ask-inbox] idle-archive aborted: incomplete workspace/agent pagination");
+      return { ...summary, abortedReason: "incomplete_enumeration" };
+    }
     if (!terminalState.readable) {
       this.log("[paseo-ask-inbox] idle-archive aborted: terminals unreadable");
       return { ...summary, abortedReason: "terminals_unreadable" };
     }
 
-    const grouped = groupAgentsByWorkspace(workspaces, agents);
+    const workspaces = wsList.workspaces;
+    const grouped = groupAgentsByWorkspace(workspaces, agentList.agents);
     const nowMs = this.now();
 
     for (const workspace of workspaces) {
       if (this.disposed) break;
+      const liveConfig = this.getConfig();
+      if (!liveConfig.idleArchiveEnabled) {
+        return { ...summary, abortedReason: "disabled_mid_sweep" };
+      }
+
       const evaluation = evaluateWorkspaceProtection({
         workspace,
         agents: grouped.get(workspace.id) ?? [],
         allWorkspaces: workspaces,
-        config,
+        config: liveConfig,
         inboxSnapshot: inboxState.snapshot,
         failedInboxAgentIds: inboxState.failedAgentIds,
         pendingAnnotationAgentIds,
@@ -969,15 +1182,22 @@ export class IdleArchiveCoordinator {
         continue;
       }
 
-      const reverifyFresh = async (): Promise<{
+      const expectedDir = normalizePath(workspace.workspaceDirectory);
+      const reverifyFresh = async (requireSnapshotEnabled = false): Promise<{
         readonly safe: boolean;
         readonly idleDays: number;
         readonly reason?: string;
       }> => {
-        const [freshWs, freshAgents, freshTerminals, freshInbox, freshAnn, freshSched] =
+        const cfg = this.getConfig();
+        if (!cfg.idleArchiveEnabled) return { safe: false, idleDays: 0, reason: "disabled" };
+        if (requireSnapshotEnabled && !cfg.idleArchiveSnapshotDirtyWorktrees) {
+          return { safe: false, idleDays: 0, reason: "snapshot_disabled" };
+        }
+        const [freshWs, freshWsList, freshAgentList, freshTerminals, freshInbox, freshAnn, freshSched] =
           await Promise.all([
             host.refreshWorkspace(workspace.id).catch(() => null),
-            host.listAgents().catch(() => null),
+            host.listWorkspaces().catch(() => ({ complete: false, workspaces: [] })),
+            host.listAgents().catch(() => ({ complete: false, agents: [] })),
             host.listActiveTerminals().catch(() => ({ readable: false, terminals: [] })),
             this.getInboxSnapshot(paseo).catch(() => null),
             this.getPendingAnnotationState().catch(() => ({ readable: false, agentIds: [] as readonly string[] })),
@@ -985,11 +1205,13 @@ export class IdleArchiveCoordinator {
               readable: false,
               agentIds: new Set<string>(),
               workspaceIds: new Set<string>(),
+              cwds: new Set<string>(),
             })),
           ]);
         if (
           !freshWs ||
-          !freshAgents ||
+          !freshWsList.complete ||
+          !freshAgentList.complete ||
           !freshTerminals.readable ||
           !freshInbox ||
           freshInbox.incomplete ||
@@ -998,12 +1220,16 @@ export class IdleArchiveCoordinator {
         ) {
           return { safe: false, idleDays: 0, reason: "fresh_read_failed" };
         }
-        const freshGrouped = groupAgentsByWorkspace([freshWs], freshAgents);
+        if (normalizePath(freshWs.workspaceDirectory) !== expectedDir) {
+          return { safe: false, idleDays: 0, reason: "directory_changed" };
+        }
+        const freshGrouped = groupAgentsByWorkspace([freshWs], freshAgentList.agents);
+        const freshMembers = freshGrouped.get(freshWs.id) ?? [];
         const recheck = evaluateWorkspaceProtection({
           workspace: freshWs,
-          agents: freshGrouped.get(freshWs.id) ?? [],
-          allWorkspaces: workspaces,
-          config: this.getConfig(),
+          agents: freshMembers,
+          allWorkspaces: freshWsList.workspaces,
+          config: cfg,
           inboxSnapshot: freshInbox.snapshot,
           failedInboxAgentIds: freshInbox.failedAgentIds,
           pendingAnnotationAgentIds: new Set(freshAnn.agentIds),
@@ -1014,28 +1240,46 @@ export class IdleArchiveCoordinator {
         if (!recheck.eligible) {
           return { safe: false, idleDays: 0, reason: recheck.reason };
         }
+        // Independent unanswered text-question check without Inbox's 7-day display cutoff.
+        for (const member of freshMembers) {
+          if (member.background || member.internal) continue;
+          const tl = await host.hasUnansweredTimelineQuestion(member);
+          if (!tl.readable) {
+            return { safe: false, idleDays: 0, reason: "timeline_unreadable" };
+          }
+          if (tl.pending) {
+            return { safe: false, idleDays: 0, reason: "unanswered_timeline_question" };
+          }
+        }
         return { safe: true, idleDays: recheck.idleDays };
       };
 
-      let snapshotInfo: { readonly prevHead: string; readonly directory: string } | null = null;
+      const prePrepCheck = await reverifyFresh(false);
+      if (!prePrepCheck.safe) {
+        summary.skipped.push({ workspaceId: workspace.id, reason: prePrepCheck.reason ?? "state_changed" });
+        continue;
+      }
+
+      let snapshotReceipt: WorktreeSnapshotReceipt | null = null;
       if (isPaseoOwnedWorktree(workspace)) {
+        const allowSnapshot = this.getConfig().idleArchiveSnapshotDirtyWorktrees;
         const prep = await this.prepareWorktree(workspace.workspaceDirectory ?? "", {
-          allowSnapshot: config.idleArchiveSnapshotDirtyWorktrees,
-          reverifySafe: async () => (await reverifyFresh()).safe,
+          allowSnapshot,
+          reverifySafe: async () => (await reverifyFresh(true)).safe,
         });
         if (prep.action === "skip") {
           summary.skipped.push({ workspaceId: workspace.id, reason: prep.reason });
           continue;
         }
         if (prep.action === "snapshotted") {
-          snapshotInfo = { prevHead: prep.prevHead, directory: prep.directory };
+          snapshotReceipt = prep.receipt;
         }
       }
 
-      const finalCheck = await reverifyFresh();
+      const finalCheck = await reverifyFresh(false);
       if (!finalCheck.safe) {
-        if (snapshotInfo) {
-          await this.rollbackSnapshot(snapshotInfo.directory, snapshotInfo.prevHead).catch((err) => {
+        if (snapshotReceipt) {
+          await this.rollbackSnapshot(snapshotReceipt).catch((err) => {
             this.warn(`[paseo-ask-inbox] failed to rollback WIP snapshot for ${workspace.id}`, err);
           });
         }
@@ -1055,21 +1299,17 @@ export class IdleArchiveCoordinator {
       try {
         archiveResult = await host.archive(workspace.id);
       } catch (error) {
-        if (snapshotInfo) {
-          await this.rollbackSnapshot(snapshotInfo.directory, snapshotInfo.prevHead).catch((err) => {
-            this.warn(`[paseo-ask-inbox] failed to rollback WIP snapshot for ${workspace.id}`, err);
-          });
-        }
+        // Keep the local snapshot intact when archive outcome is unknown (e.g. RPC timeout after start).
         const message = error instanceof Error ? error.message : String(error);
-        this.warn(`[paseo-ask-inbox] idle-archive failed for ${workspace.id}: ${message}`);
+        this.warn(`[paseo-ask-inbox] idle-archive threw for ${workspace.id}: ${message}`);
         summary.failed.push({ workspaceId: workspace.id, error: message });
         continue;
       }
 
       const hasWarnings = Array.isArray(archiveResult.warnings) && archiveResult.warnings.length > 0;
       if (archiveResult.error || hasWarnings || !archiveResult.archivedAt) {
-        if (snapshotInfo) {
-          await this.rollbackSnapshot(snapshotInfo.directory, snapshotInfo.prevHead).catch((err) => {
+        if (snapshotReceipt) {
+          await this.rollbackSnapshot(snapshotReceipt).catch((err) => {
             this.warn(`[paseo-ask-inbox] failed to rollback WIP snapshot for ${workspace.id}`, err);
           });
         }
@@ -1079,10 +1319,10 @@ export class IdleArchiveCoordinator {
         continue;
       }
 
-      if (snapshotInfo) summary.snapshotted.push(workspace.id);
+      if (snapshotReceipt) summary.snapshotted.push(workspace.id);
       summary.archived.push(workspace.id);
       this.log(
-        `[paseo-ask-inbox] idle-archived ${workspace.projectDisplayName ?? ""}/${workspace.name ?? workspace.id} after ${Math.floor(finalCheck.idleDays)} idle days${snapshotInfo ? " (wip snapshot)" : ""}`,
+        `[paseo-ask-inbox] idle-archived ${workspace.projectDisplayName ?? ""}/${workspace.name ?? workspace.id} after ${Math.floor(finalCheck.idleDays)} idle days${snapshotReceipt ? " (wip snapshot)" : ""}`,
       );
     }
 

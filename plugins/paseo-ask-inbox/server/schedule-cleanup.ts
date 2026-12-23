@@ -63,6 +63,7 @@ export interface ScheduleCleanupAgent {
 export interface ScheduleCleanupWorkspace {
   readonly id: string;
   readonly pinnedAt?: string | null;
+  readonly labels?: readonly string[] | null;
   readonly background?: boolean;
   readonly archivingAt?: string | null;
   readonly archivedAt?: string | null;
@@ -92,6 +93,7 @@ export interface ScheduleCleanupResult {
 
 export interface ScheduleCleanupOptions {
   readonly getScheduleMeta?: (scheduleId: string) => Promise<ScheduleMetaEntry | null>;
+  readonly getOptOutLabel?: () => string;
   readonly settleDelayMs?: number;
   readonly log?: (message: string) => void;
   readonly warn?: (message: string, error?: unknown) => void;
@@ -177,11 +179,16 @@ export function hasBlockingAgentState(
   return false;
 }
 
-export function isWorkspaceSafeToArchive(workspace: ScheduleCleanupWorkspace | null | undefined): boolean {
+export function isWorkspaceSafeToArchive(
+  workspace: ScheduleCleanupWorkspace | null | undefined,
+  optOutLabel = "keep",
+): boolean {
   if (!workspace) return false;
   if (workspace.background || workspace.archivingAt || workspace.archivedAt || workspace.pinnedAt) {
     return false;
   }
+  const optOut = optOutLabel.trim();
+  if (optOut && (workspace.labels ?? []).includes(optOut)) return false;
   if (workspace.status && ACTIVE_WORKSPACE_STATUSES.has(workspace.status)) return false;
   return true;
 }
@@ -533,12 +540,14 @@ export class ScheduleCleanupCoordinator {
   private disposed = false;
 
   private readonly getScheduleMeta: (scheduleId: string) => Promise<ScheduleMetaEntry | null>;
+  private readonly getOptOutLabel: () => string;
   private readonly settleDelayMs: number;
   private readonly log: (message: string) => void;
   private readonly warn: (message: string, error?: unknown) => void;
 
   constructor(options?: ScheduleCleanupOptions) {
     this.getScheduleMeta = options?.getScheduleMeta ?? getScheduleMetaById;
+    this.getOptOutLabel = options?.getOptOutLabel ?? (() => "keep");
     this.settleDelayMs = options?.settleDelayMs ?? DEFAULT_NO_REPLY_SETTLE_DELAY_MS;
     this.log = options?.log ?? ((msg) => console.log(msg));
     this.warn = options?.warn ?? ((msg, err) => console.warn(msg, err));
@@ -703,7 +712,7 @@ export class ScheduleCleanupCoordinator {
         return { action: "ignored", reason: "no_reply_state_changed", archivedWorkspaces: [], archivedAgents: [] };
       }
       if (
-        isWorkspaceSafeToArchive(workspace) &&
+        isWorkspaceSafeToArchive(workspace, this.getOptOutLabel()) &&
         canArchiveWorkspaceForAgent(workspaceAgents, liveAgent.id)
       ) {
         try {
@@ -778,7 +787,7 @@ export class ScheduleCleanupCoordinator {
 
     for (const candidate of workspaceCandidates) {
       const workspace = await refreshCleanupWorkspace(paseo, candidate.workspaceId);
-      if (!isWorkspaceSafeToArchive(workspace)) continue;
+      if (!isWorkspaceSafeToArchive(workspace, this.getOptOutLabel())) continue;
 
       let blocked = false;
       for (const member of candidate.agents) {

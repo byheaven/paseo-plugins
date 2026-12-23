@@ -184,7 +184,12 @@ function ReadyAskInboxSettings({
       parsedOverview = { ...DEFAULT_ASK_INBOX_CONFIG.projectOverview, enabled: overviewEnabled };
     }
 
-    const parsedIdleDays = Number.parseInt(idleArchiveDaysText.trim(), 10);
+    const trimmedIdleDays = idleArchiveDaysText.trim();
+    if (!/^\d+$/.test(trimmedIdleDays)) {
+      setValidationError("闲置自动归档天数必须为 1–365 的整数");
+      return;
+    }
+    const parsedIdleDays = Number.parseInt(trimmedIdleDays, 10);
     if (!Number.isFinite(parsedIdleDays) || parsedIdleDays < 1 || parsedIdleDays > 365) {
       setValidationError("闲置自动归档天数必须为 1–365 的整数");
       return;

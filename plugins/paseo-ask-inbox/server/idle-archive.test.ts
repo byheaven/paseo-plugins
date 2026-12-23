@@ -31,10 +31,10 @@ function git(cwd: string, ...args: string[]): string {
     encoding: "utf8",
     env: {
       ...process.env,
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@example.com",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test-author",
+      GIT_COMMITTER_NAME: "Test Author",
+      GIT_COMMITTER_EMAIL: "test-author",
     },
   }).trim();
 }
@@ -43,7 +43,7 @@ function makeTempRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "ask-inbox-idle-archive-"));
   tempDirs.push(dir);
   git(dir, "init", "-b", "main");
-  writeFileSync(join(dir, ".gitignore"), "node_modules/\n.env\n*.db\n");
+  writeFileSync(join(dir, ".gitignore"), "node_modules/\nbuild/\n.wrangler/\n.env\n*.db\n");
   writeFileSync(join(dir, "README.md"), "hello\n");
   git(dir, "add", ".gitignore", "README.md");
   git(dir, "commit", "-m", "initial");
@@ -111,6 +111,9 @@ function createFakeHost(state: {
   agents: IdleArchiveAgent[];
   terminals?: IdleArchiveTerminal[];
   terminalsReadable?: boolean;
+  completeWorkspaces?: boolean;
+  completeAgents?: boolean;
+  pendingTimelineAgentIds?: Set<string>;
   archiveResult?: IdleArchiveArchiveResult;
   onArchive?: (workspaceId: string) => IdleArchiveArchiveResult | Promise<IdleArchiveArchiveResult>;
 }): { host: IdleArchiveHost; archivedIds: string[]; metadataWrites: Array<{ id: string; patch: Record<string, unknown> }> } {
@@ -118,15 +121,21 @@ function createFakeHost(state: {
   const metadataWrites: Array<{ id: string; patch: Record<string, unknown> }> = [];
   const host: IdleArchiveHost = {
     async listWorkspaces() {
-      return state.workspaces;
+      return { complete: state.completeWorkspaces ?? true, workspaces: state.workspaces };
     },
     async listAgents() {
-      return state.agents;
+      return { complete: state.completeAgents ?? true, agents: state.agents };
     },
     async listActiveTerminals() {
       return {
         readable: state.terminalsReadable ?? true,
         terminals: state.terminals ?? [],
+      };
+    },
+    async hasUnansweredTimelineQuestion(agent) {
+      return {
+        readable: true,
+        pending: state.pendingTimelineAgentIds?.has(agent.id) ?? false,
       };
     },
     async refreshWorkspace(id) {
@@ -159,22 +168,32 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     expect(outcome).toEqual({ action: "clean" });
   });
 
-  test("rejects hidden secret inside a brand-new untracked directory", async () => {
-    const dir = makeTempRepo();
-    mkdirSync(join(dir, "newdir"));
-    writeFileSync(join(dir, "newdir", "private.pem"), "-----BEGIN PRIVATE KEY-----\n");
+  test("rejects secrets including .aws/credentials, .envrc, service-account.json, and .p8", async () => {
+    for (const [subpath, content] of [
+      [".aws/credentials", "[default]\naws_secret_access_key=x\n"],
+      [".envrc", "export SECRET=1\n"],
+      ["config/service-account.json", "{\"private_key\":\"x\"}\n"],
+      ["newdir/AuthKey.p8", "-----BEGIN PRIVATE KEY-----\n"],
+    ] as const) {
+      const dir = makeTempRepo();
+      const target = join(dir, subpath);
+      mkdirSync(join(target, ".."), { recursive: true });
+      writeFileSync(target, content);
 
-    const outcome = await prepareWorktreeForArchive(dir, {
-      allowSnapshot: true,
-      reverifySafe: async () => true,
-    });
-    expect(outcome).toEqual({ action: "skip", reason: "sensitive_file" });
+      const outcome = await prepareWorktreeForArchive(dir, {
+        allowSnapshot: true,
+        reverifySafe: async () => true,
+      });
+      expect(outcome).toEqual({ action: "skip", reason: "sensitive_file" });
+    }
   });
 
-  test("rejects non-rebuildable gitignored files like .env while allowing node_modules", async () => {
+  test("rejects hidden .env inside ignored build/ and rejects .wrangler/ while allowing node_modules and clean build/", async () => {
     const dir = makeTempRepo();
     mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
     writeFileSync(join(dir, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+    mkdirSync(join(dir, "build"), { recursive: true });
+    writeFileSync(join(dir, "build", "app.js"), "console.log(1);\n");
     expect(
       await prepareWorktreeForArchive(dir, {
         allowSnapshot: false,
@@ -182,13 +201,37 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
       }),
     ).toEqual({ action: "clean" });
 
-    writeFileSync(join(dir, ".env"), "SECRET=123\n");
+    writeFileSync(join(dir, "build", ".env"), "SECRET=123\n");
     expect(
       await prepareWorktreeForArchive(dir, {
         allowSnapshot: true,
         reverifySafe: async () => true,
       }),
     ).toEqual({ action: "skip", reason: "ignored_files" });
+
+    rmSync(join(dir, "build", ".env"));
+    mkdirSync(join(dir, ".wrangler", "state"), { recursive: true });
+    writeFileSync(join(dir, ".wrangler", "state", "d1.sqlite"), "data\n");
+    expect(
+      await prepareWorktreeForArchive(dir, {
+        allowSnapshot: true,
+        reverifySafe: async () => true,
+      }),
+    ).toEqual({ action: "skip", reason: "ignored_files" });
+  });
+
+  test("skips worktree with pre-existing staged index changes without clobbering staging", async () => {
+    const dir = makeTempRepo();
+    git(dir, "checkout", "-b", "explore/staged");
+    writeFileSync(join(dir, "staged.ts"), "export const a = 1;\n");
+    git(dir, "add", "staged.ts");
+
+    const outcome = await prepareWorktreeForArchive(dir, {
+      allowSnapshot: true,
+      reverifySafe: async () => true,
+    });
+    expect(outcome).toEqual({ action: "skip", reason: "staged_changes_present" });
+    expect(git(dir, "diff", "--cached", "--name-only")).toBe("staged.ts");
   });
 
   test("rejects detached HEAD with unreferenced commits", async () => {
@@ -206,7 +249,7 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     expect(outcome).toEqual({ action: "skip", reason: "detached_unreferenced" });
   });
 
-  test("snapshots ordinary dirty changes locally and rolls back cleanly on failure", async () => {
+  test("snapshots ordinary dirty changes via isolated index + CAS ref and rolls back safely", async () => {
     const dir = makeTempRepo();
     git(dir, "checkout", "-b", "explore/dirty-branch");
     const beforeHead = git(dir, "rev-parse", "HEAD");
@@ -220,11 +263,11 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     });
     expect(outcome.action).toBe("snapshotted");
     if (outcome.action !== "snapshotted") return;
-    expect(outcome.prevHead).toBe(beforeHead);
+    expect(outcome.receipt.prevHead).toBe(beforeHead);
     expect(git(dir, "log", "-1", "--format=%s")).toBe("wip: auto-snapshot before idle archive");
     expect(git(dir, "status", "--porcelain")).toBe("");
 
-    await rollbackWorktreeSnapshot(dir, outcome.prevHead);
+    await rollbackWorktreeSnapshot(outcome.receipt);
     expect(git(dir, "rev-parse", "HEAD")).toBe(beforeHead);
     expect(git(dir, "status", "--porcelain")).toContain("README.md");
   });
@@ -233,11 +276,15 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
 describe("IdleArchiveCoordinator protection boundaries", () => {
   const fakePaseo = {} as Parameters<IdleArchiveCoordinator["sweep"]>[0];
 
-  test("protects pending inbox cards, open tabs, heartbeats, terminals, schedules, bots, pins, and keep labels", async () => {
+  test("protects pending cards, 8+ day timeline questions, open tabs, workspace/agent heartbeats, running lifecycle scripts, non-done statuses, terminals, schedules, bots, pins, and keep labels", async () => {
     const workspaces: IdleArchiveWorkspace[] = [
       makeWorkspace({ id: "wks_done_card", name: "Has pending card despite done status" }),
+      makeWorkspace({ id: "wks_old_q", name: "8-day-old unanswered text question" }),
       makeWorkspace({ id: "wks_open_tab", name: "Has open agent tab" }),
-      makeWorkspace({ id: "wks_heartbeat", name: "Has active heartbeat" }),
+      makeWorkspace({ id: "wks_ws_hb", name: "Has workspace heartbeatCount", heartbeatCount: 2 }),
+      makeWorkspace({ id: "wks_script", name: "Running lifecycle script", scripts: [{ lifecycle: "running" }] }),
+      makeWorkspace({ id: "wks_attention", name: "Attention status", status: "attention" }),
+      makeWorkspace({ id: "wks_failed", name: "Failed status", status: "failed" }),
       makeWorkspace({ id: "wks_terminal", name: "Has live terminal" }),
       makeWorkspace({ id: "wks_schedule", name: "Targeted by schedule" }),
       makeWorkspace({ id: "wks_bot", name: "Resident Bot" }),
@@ -248,12 +295,12 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     ];
     const agents: IdleArchiveAgent[] = [
       makeAgent({ id: "agt_card", workspaceId: "wks_done_card" }),
+      makeAgent({ id: "agt_old_q", workspaceId: "wks_old_q" }),
       makeAgent({
         id: "agt_tab",
         workspaceId: "wks_open_tab",
         labels: { "paseo.open-agent-tab.desktop": "true" },
       }),
-      makeAgent({ id: "agt_hb", workspaceId: "wks_heartbeat", heartbeatCount: 1 }),
       makeAgent({ id: "agt_term", workspaceId: "wks_terminal" }),
       makeAgent({ id: "agt_sched", workspaceId: "wks_schedule" }),
       makeAgent({
@@ -267,6 +314,7 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
       workspaces,
       agents,
       terminals: [{ id: "term_1", workspaceId: "wks_terminal", status: "running" }],
+      pendingTimelineAgentIds: new Set(["agt_old_q"]),
     });
 
     const coordinator = new IdleArchiveCoordinator({
@@ -307,6 +355,7 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
         readable: true,
         agentIds: new Set(["agt_sched"]),
         workspaceIds: new Set(),
+        cwds: new Set(),
       }),
       createHost: () => host,
       now: () => NOW_MS,
@@ -319,8 +368,12 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     expect(archivedIds).toEqual(["wks_eligible"]);
     const skipById = new Map(result.skipped.map((s) => [s.workspaceId, s.reason]));
     expect(skipById.get("wks_done_card")).toBe("inbox_structured-question");
+    expect(skipById.get("wks_old_q")).toBe("unanswered_timeline_question");
     expect(skipById.get("wks_open_tab")).toBe("open_tab");
-    expect(skipById.get("wks_heartbeat")).toBe("active_heartbeat");
+    expect(skipById.get("wks_ws_hb")).toBe("active_heartbeat");
+    expect(skipById.get("wks_script")).toBe("script_running");
+    expect(skipById.get("wks_attention")).toBe("status_attention");
+    expect(skipById.get("wks_failed")).toBe("status_failed");
     expect(skipById.get("wks_terminal")).toBe("live_terminal");
     expect(skipById.get("wks_schedule")).toBe("schedule_target");
     expect(skipById.get("wks_bot")).toBe("resident_bot");
@@ -328,20 +381,26 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     expect(skipById.get("wks_keep")).toBe("opt_out_label");
   });
 
-  test("aborts fail-closed when inbox scan is incomplete or annotations are unreadable", async () => {
+  test("aborts fail-closed when pagination is incomplete or terminals are unreadable", async () => {
     const { host, archivedIds } = createFakeHost({
       workspaces: [makeWorkspace({ id: "wks_eligible" })],
       agents: [makeAgent({ id: "agt_1", workspaceId: "wks_eligible" })],
+      completeAgents: false,
     });
     const coordinator = new IdleArchiveCoordinator({
       getConfig: () => makeConfig(),
       getInboxSnapshot: async () => ({
         snapshot: makeSnapshot(),
-        incomplete: true,
+        incomplete: false,
         failedAgentIds: new Set(),
       }),
       getPendingAnnotationState: async () => ({ readable: true, agentIds: [] }),
-      listScheduleTargets: async () => ({ readable: true, agentIds: new Set(), workspaceIds: new Set() }),
+      listScheduleTargets: async () => ({
+        readable: true,
+        agentIds: new Set(),
+        workspaceIds: new Set(),
+        cwds: new Set(),
+      }),
       createHost: () => host,
       now: () => NOW_MS,
       log: () => {},
@@ -349,7 +408,7 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     });
 
     const result = await coordinator.sweep(fakePaseo);
-    expect(result.abortedReason).toBe("inbox_scan_incomplete");
+    expect(result.abortedReason).toBe("incomplete_enumeration");
     expect(archivedIds).toEqual([]);
   });
 
@@ -380,7 +439,12 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
         failedAgentIds: new Set(),
       }),
       getPendingAnnotationState: async () => ({ readable: true, agentIds: [] }),
-      listScheduleTargets: async () => ({ readable: true, agentIds: new Set(), workspaceIds: new Set() }),
+      listScheduleTargets: async () => ({
+        readable: true,
+        agentIds: new Set(),
+        workspaceIds: new Set(),
+        cwds: new Set(),
+      }),
       createHost: () => host,
       now: () => NOW_MS,
       log: () => {},
