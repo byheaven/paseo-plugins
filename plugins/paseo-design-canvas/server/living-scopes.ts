@@ -10,7 +10,7 @@ import {
 import type { CommandRunner } from "./github-guard";
 import { matchWatchPath } from "./living";
 
-const SHARED_HINT_RE = /(?:^|\/)(?:shared|common|core|design|uikit|components|tokens|theme|app\.[a-z]+)$/i;
+const SHARED_HINT_RE = /(?:^|\/)(?:(?:shared|common|core|design|uikit|components|tokens|theme)(?:\.[a-z0-9]+)?|app\.[a-z]+)$/i;
 const OVERVIEW_ID_RE = /(?:^|-)(?:overview|index)(?:-|$)/i;
 const MAX_PATHS = 32;
 const MAX_SPLIT_LEVELS = 4;
@@ -37,9 +37,10 @@ async function expandWatchPaths(
   workspaceRoot: string,
   watchPaths: readonly string[],
   namesArtboard: (candidate: string) => boolean,
-): Promise<string[]> {
+): Promise<{ candidates: string[]; sharedFileGlobs: string[] }> {
   const root = await realpath(workspaceRoot).catch(() => workspaceRoot);
   const out = new Set<string>();
+  const sharedFileGlobs = new Set<string>();
 
   const add = async (candidate: string, levels: number): Promise<void> => {
     const children = levels > 0 ? await featureFolderChildren(root, candidate) : null;
@@ -47,28 +48,32 @@ async function expandWatchPaths(
       out.add(candidate);
       return;
     }
-    for (const child of children) await add(child, namesArtboard(child) ? 0 : levels - 1);
+    // A single * keeps direct files shared without covering the contents of child folders.
+    if (children.hasFiles) sharedFileGlobs.add(`${candidate}/*`);
+    for (const child of children.folders) await add(child, namesArtboard(child) ? 0 : levels - 1);
   };
   for (const raw of watchPaths) {
     const watched = raw.trim().replace(/^\.\//, "").replace(/\/+$/, "");
     if (watched) await add(watched, MAX_SPLIT_LEVELS);
   }
-  return [...out].sort();
+  return { candidates: [...out].sort(), sharedFileGlobs: [...sharedFileGlobs].sort() };
 }
 
-/** What a folder holds when it mainly groups other folders, else null: it is better followed as a whole. */
-async function featureFolderChildren(root: string, folder: string): Promise<string[] | null> {
+async function featureFolderChildren(root: string, folder: string) {
   const full = path.resolve(root, folder);
   if (/[*?]/.test(folder) || !full.startsWith(`${root}${path.sep}`) || SHARED_HINT_RE.test(folder)) return null;
+  if (!safeWatchPathSchema.safeParse(`${folder}/*`).success) return null;
   const info = await lstat(full).catch(() => null);
   if (!info?.isDirectory()) return null;
   const children = (await readdir(full, { withFileTypes: true }).catch(() => [])).filter((c) => !c.name.startsWith("."));
   const folders = children.filter((c) => c.isDirectory());
-  const files = children.filter((c) => c.isFile());
-  if (folders.length < 2 || folders.length > MAX_FEATURE_FOLDERS || files.length > 2) return null;
-  return [...folders, ...files]
-    .map((child) => `${folder}/${child.name}`)
-    .filter((child) => safeWatchPathSchema.safeParse(child).success);
+  if (folders.length < 2 || folders.length > MAX_FEATURE_FOLDERS) return null;
+  return {
+    folders: folders
+      .map((child) => `${folder}/${child.name}`)
+      .filter((child) => safeWatchPathSchema.safeParse(child).success),
+    hasFiles: children.some((c) => c.isFile()),
+  };
 }
 
 async function artboardTokens(designDir: string, board: Manifest["artboards"][number]): Promise<Set<string>> {
@@ -120,15 +125,21 @@ export async function inferArtboardScopes(input: {
   );
 
   const boardsNamedBy = (candidate: string) => {
-    const pathTokens = SHARED_HINT_RE.test(candidate) ? [] : tokenize(candidate.split("/").slice(-2).join(" "));
+    // A grouping folder's name cannot distinguish its children.
+    const name = watchPaths.includes(candidate) ? candidate.split("/").slice(-2).join(" ") : path.posix.basename(candidate);
+    const pathTokens = SHARED_HINT_RE.test(candidate) ? [] : tokenize(name);
     const scored = boards.map((board) => ({ board, score: scoreMatch(pathTokens, board.idTokens, board.tokens) }));
     const top = Math.max(0, ...scored.map((entry) => entry.score));
     return scored.filter((entry) => entry.score >= Math.max(2, top - 1));
   };
-  const candidates = await expandWatchPaths(input.workspaceRoot, watchPaths, (c) => boardsNamedBy(c).length > 0);
+  const { candidates, sharedFileGlobs } = await expandWatchPaths(
+    input.workspaceRoot,
+    watchPaths,
+    (c) => boardsNamedBy(c).length > 0,
+  );
 
   // Paths someone already named as shared stay shared.
-  const shared: string[] = [...(manifest.livingScopes?.sharedWatchPaths ?? [])];
+  const shared = [...new Set([...(manifest.livingScopes?.sharedWatchPaths ?? []), ...sharedFileGlobs])];
   for (const candidate of candidates) {
     if (shared.includes(candidate)) continue;
     const winners = boardsNamedBy(candidate);
@@ -138,14 +149,18 @@ export async function inferArtboardScopes(input: {
   }
 
   const pathsById = new Map(boards.map((board) => [board.id, board.paths]));
-  const fits = shared.length <= MAX_PATHS && boards.every((board) => board.paths.length <= MAX_PATHS);
-  if (!fits || boards.every((board) => board.paths.length === 0)) return null;
+  if (boards.every((board) => board.paths.length === 0)) return null;
 
   const artboards: LivingScopes["artboards"] = {};
+  // A larger union can collapse back to the original roots and hide new folders from isUnclaimed.
+  const union = new Set(shared);
   for (const board of manifest.artboards) {
     const own = pathsById.get(board.id) ?? [];
     // An overview, or an artboard no folder matches, may show anything the design watches.
-    artboards[board.id] = { ...manifest.livingScopes?.artboards?.[board.id], watchPaths: own.length > 0 ? own : watchPaths };
+    const paths = own.length > 0 ? own : watchPaths;
+    for (const p of paths) union.add(p);
+    if (union.size > MAX_PATHS) return null;
+    artboards[board.id] = { ...manifest.livingScopes?.artboards?.[board.id], watchPaths: paths };
   }
   return {
     version: 1,
