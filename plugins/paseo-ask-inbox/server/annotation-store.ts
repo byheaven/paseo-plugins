@@ -67,6 +67,7 @@ export class ServerAnnotationStore {
   private readonly pendingAgents = new Set<string>();
   private pendingScanPromise: Promise<void> | null = null;
   private pendingIndexLoaded = false;
+  private pendingIndexUnreadable = false;
 
   constructor(options: ServerAnnotationStoreOptions = {}) {
     this.directory = options.directory ?? defaultDirectory();
@@ -78,6 +79,10 @@ export class ServerAnnotationStore {
   async listPendingAgentIds(): Promise<string[]> {
     await this.ensurePendingIndexLoaded();
     return [...this.pendingAgents].sort();
+  }
+
+  hasPendingIndexErrors(): boolean {
+    return this.pendingIndexUnreadable;
   }
 
   async snapshot(agentId: string): Promise<AnnotationSessionEvent> {
@@ -244,7 +249,10 @@ export class ServerAnnotationStore {
               try {
                 const raw = await readFile(this.filePath(agentId), "utf8");
                 const parsed = sessionFileSchema.safeParse(JSON.parse(raw));
-                if (!parsed.success) return;
+                if (!parsed.success) {
+                  this.pendingIndexUnreadable = true;
+                  return;
+                }
                 const deleted = parsed.data.deletedAt;
                 const liveEntries = parsed.data.entries.filter((entry) => {
                   const tombstone = deleted[entry.id] ?? Number.NEGATIVE_INFINITY;
@@ -254,6 +262,7 @@ export class ServerAnnotationStore {
                   this.pendingAgents.add(agentId);
                 }
               } catch {
+                this.pendingIndexUnreadable = true;
               }
             }),
         );

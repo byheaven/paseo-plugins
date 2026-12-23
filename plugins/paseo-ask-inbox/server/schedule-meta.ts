@@ -229,3 +229,114 @@ export async function getScheduleMetaById(scheduleId: string): Promise<ScheduleM
   const list = await listScheduleMeta(true);
   return list.find((entry) => entry.id === trimmed) ?? null;
 }
+
+export interface ActiveScheduleTargets {
+  readonly readable: boolean;
+  readonly agentIds: ReadonlySet<string>;
+  readonly workspaceIds: ReadonlySet<string>;
+  readonly cwds: ReadonlySet<string>;
+}
+
+function normalizeScheduleCwd(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/[\\/]+$/, "");
+}
+
+/** Fail-closed scan of enabled schedules targeting existing agents, workspaces, or worktree cwds. */
+export async function listActiveScheduleTargets(
+  paseoHome = resolvePaseoHome(),
+): Promise<ActiveScheduleTargets> {
+  const agentIds = new Set<string>();
+  const workspaceIds = new Set<string>();
+  const cwds = new Set<string>();
+  const dirState = await readSchedulesDirMtime(paseoHome);
+  if (!dirState.readable) return { readable: false, agentIds, workspaceIds, cwds };
+  if (!dirState.exists) return { readable: true, agentIds, workspaceIds, cwds };
+
+  const dir = join(paseoHome, "schedules");
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return { readable: true, agentIds, workspaceIds, cwds };
+    }
+    return { readable: false, agentIds, workspaceIds, cwds };
+  }
+
+  let readable = true;
+  await Promise.all(
+    names
+      .filter((name) => name.endsWith(".json"))
+      .map(async (file) => {
+        try {
+          const parsed = JSON.parse(await readFile(join(dir, file), "utf8")) as Record<string, unknown>;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            readable = false;
+            return;
+          }
+          if (
+            parsed.enabled === false ||
+            parsed.paused === true ||
+            parsed.status === "paused" ||
+            parsed.status === "disabled"
+          ) {
+            return;
+          }
+          const target =
+            parsed.target && typeof parsed.target === "object" && !Array.isArray(parsed.target)
+              ? (parsed.target as Record<string, unknown>)
+              : null;
+          if (!target || typeof target.type !== "string" || !target.type.trim()) {
+            readable = false;
+            return;
+          }
+
+          if (target.type === "existing-agent" || target.type === "agent") {
+            const agentId = typeof target.agentId === "string" ? target.agentId.trim() : "";
+            const workspaceId = typeof target.workspaceId === "string" ? target.workspaceId.trim() : "";
+            if (!agentId && !workspaceId) {
+              readable = false;
+              return;
+            }
+            if (agentId) agentIds.add(agentId);
+            if (workspaceId) workspaceIds.add(workspaceId);
+          } else if (target.type === "new-agent") {
+            const cfg =
+              target.config && typeof target.config === "object" && !Array.isArray(target.config)
+                ? (target.config as Record<string, unknown>)
+                : null;
+            if (!cfg) {
+              readable = false;
+              return;
+            }
+            const cfgWorkspaceId = typeof cfg.workspaceId === "string" ? cfg.workspaceId.trim() : "";
+            if (cfgWorkspaceId) workspaceIds.add(cfgWorkspaceId);
+            const cfgCwd = normalizeScheduleCwd(cfg.cwd);
+            if (cfgCwd) cwds.add(cfgCwd);
+          } else {
+            readable = false;
+            return;
+          }
+
+          if (Array.isArray(parsed.runs)) {
+            for (const run of parsed.runs) {
+              if (!run || typeof run !== "object" || Array.isArray(run)) continue;
+              const rec = run as Record<string, unknown>;
+              const st = typeof rec.status === "string" ? rec.status.toLowerCase() : "";
+              if (st === "running" || st === "queued" || st === "pending") {
+                if (typeof rec.agentId === "string" && rec.agentId.trim()) agentIds.add(rec.agentId.trim());
+                if (typeof rec.workspaceId === "string" && rec.workspaceId.trim()) {
+                  workspaceIds.add(rec.workspaceId.trim());
+                }
+              }
+            }
+          }
+        } catch {
+          readable = false;
+        }
+      }),
+  );
+
+  return { readable, agentIds, workspaceIds, cwds };
+}

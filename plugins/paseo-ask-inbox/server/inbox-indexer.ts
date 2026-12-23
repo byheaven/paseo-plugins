@@ -357,6 +357,8 @@ export class InboxIndexer {
 
   private readonly instanceId = randomUUID();
   private backgroundActivity: Promise<void> | null = null;
+  private lastScanIncomplete = true;
+  private lastScanFailedAgentIds: ReadonlySet<string> = new Set();
 
   constructor(private readonly options: InboxIndexerOptions = {}) {
     this.paseoHome = options.paseoHome ?? resolvePaseoHome();
@@ -382,6 +384,16 @@ export class InboxIndexer {
 
   peekSnapshot(): HostInboxSnapshot | null {
     return this.currentSnapshot;
+  }
+
+  getLastScanHealth(): {
+    readonly incomplete: boolean;
+    readonly failedAgentIds: ReadonlySet<string>;
+  } {
+    return {
+      incomplete: this.lastScanIncomplete,
+      failedAgentIds: this.lastScanFailedAgentIds,
+    };
   }
 
   isStale(maxAgeMs = REFRESH_STALE_MS): boolean {
@@ -713,11 +725,18 @@ export class InboxIndexer {
     await this.ensureDiskCacheLoaded();
     const absent = new Set(this.acceptedCards);
     const nowMs = this.now();
+    let scanIncomplete = false;
     const [identity, agentEntries, activeWorkspaces, schedules] = await Promise.all([
       this.resolveHostIdentity(paseo),
       listAllAgents(paseo),
-      listActiveWorkspaceMap(paseo).catch(() => null),
-      this.loadSchedules(bypassCache).catch(() => [] as readonly ScheduleMetaEntry[]),
+      listActiveWorkspaceMap(paseo).catch(() => {
+        scanIncomplete = true;
+        return null;
+      }),
+      this.loadSchedules(bypassCache).catch(() => {
+        scanIncomplete = true;
+        return [] as readonly ScheduleMetaEntry[];
+      }),
     ]);
 
     const scheduleMap = new Map<string, ScheduleMetaEntry>();
@@ -937,15 +956,25 @@ export class InboxIndexer {
 
       if (hasActiveRecoveryMetadata(meta)) continue;
 
+      let parentLookupFailed = false;
       const errorDisposition = await classifyInboxError({
         agent,
         hostServerId: identity.serverId,
         nowMs,
         activeWindowMs: ACTIVE_WINDOW_MS,
         knownWorkspaceByAgentId: workspaceByAgentId,
-        lookupParentWorkspaceId: async (parentId) =>
-          (await paseo.agents.ref(parentId).refresh())?.agent.workspaceId ?? null,
+        lookupParentWorkspaceId: async (parentId) => {
+          try {
+            return (await paseo.agents.ref(parentId).refresh())?.agent.workspaceId ?? null;
+          } catch {
+            parentLookupFailed = true;
+            return null;
+          }
+        },
       });
+      if (parentLookupFailed) {
+        scanIncomplete = true;
+      }
       if (errorDisposition.kind === "suppressed_same_workspace_child") {
         continue;
       }
@@ -1171,8 +1200,13 @@ export class InboxIndexer {
     sortInboxItems(items);
 
     const allPendingAnnotationAgents = this.getPendingAnnotationAgentIds
-      ? await this.getPendingAnnotationAgentIds().catch(() => [] as readonly string[])
+      ? await this.getPendingAnnotationAgentIds().catch(() => {
+          scanIncomplete = true;
+          return [] as readonly string[];
+        })
       : [];
+    this.lastScanIncomplete = scanIncomplete;
+    this.lastScanFailedAgentIds = new Set(failedScans);
     // Acceptance can arrive during any awaited scan, even one started before the send.
     for (const key of absent) this.acceptedCards.delete(key);
     const visibleItems = this.acceptedCards.size ? items.filter(item => !this.isAcceptedCard(item)) : items;

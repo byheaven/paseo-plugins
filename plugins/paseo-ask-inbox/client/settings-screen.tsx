@@ -80,6 +80,18 @@ function ReadyAskInboxSettings({
   const [showOverviewConfig, setShowOverviewConfig] = useState(
     settings.values.projectOverview.enabled,
   );
+  const [idleArchiveEnabled, setIdleArchiveEnabled] = useState(
+    settings.values.idleArchiveEnabled,
+  );
+  const [idleArchiveDaysText, setIdleArchiveDaysText] = useState(
+    String(settings.values.idleArchiveDays),
+  );
+  const [idleArchiveOptOutLabel, setIdleArchiveOptOutLabel] = useState(
+    settings.values.idleArchiveOptOutLabel,
+  );
+  const [idleArchiveSnapshotDirty, setIdleArchiveSnapshotDirty] = useState(
+    settings.values.idleArchiveSnapshotDirtyWorktrees,
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -93,6 +105,10 @@ function ReadyAskInboxSettings({
     setRulesJson(JSON.stringify(settings.values.projectRules, null, 2));
     setOverviewEnabled(settings.values.projectOverview.enabled);
     setOverviewJson(JSON.stringify(settings.values.projectOverview, null, 2));
+    setIdleArchiveEnabled(settings.values.idleArchiveEnabled);
+    setIdleArchiveDaysText(String(settings.values.idleArchiveDays));
+    setIdleArchiveOptOutLabel(settings.values.idleArchiveOptOutLabel);
+    setIdleArchiveSnapshotDirty(settings.values.idleArchiveSnapshotDirtyWorktrees);
   }, [settings.revision, settings.values]);
 
   const handleToggleInlineAnnotations = async (nextValue: boolean) => {
@@ -168,6 +184,17 @@ function ReadyAskInboxSettings({
       parsedOverview = { ...DEFAULT_ASK_INBOX_CONFIG.projectOverview, enabled: overviewEnabled };
     }
 
+    const trimmedIdleDays = idleArchiveDaysText.trim();
+    if (!/^\d+$/.test(trimmedIdleDays)) {
+      setValidationError("闲置自动归档天数必须为 1–365 的整数");
+      return;
+    }
+    const parsedIdleDays = Number.parseInt(trimmedIdleDays, 10);
+    if (!Number.isFinite(parsedIdleDays) || parsedIdleDays < 1 || parsedIdleDays > 365) {
+      setValidationError("闲置自动归档天数必须为 1–365 的整数");
+      return;
+    }
+
     const next: AskInboxConfig = {
       ...settings.values,
       inlineChatAnnotations,
@@ -177,6 +204,10 @@ function ReadyAskInboxSettings({
       handoffGuidance: handoffGuidance.trim(),
       promptTitlePathMarkers: parseLines(markersText),
       projectOverview: parsedOverview,
+      idleArchiveEnabled,
+      idleArchiveDays: parsedIdleDays,
+      idleArchiveOptOutLabel: idleArchiveOptOutLabel.trim(),
+      idleArchiveSnapshotDirtyWorktrees: idleArchiveSnapshotDirty,
     };
 
     const saved = await settings.save(next, settings.revision);
@@ -395,6 +426,67 @@ function ReadyAskInboxSettings({
               </View>
             </SettingsRow>
           ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="闲置工作区自动归档">
+        <SettingsCard>
+          <SettingsSwitch
+            label="启用闲置自动归档"
+            hint="后台定期归档超过闲置天数的已完成工作区；自动保护未答收件箱事项、未发送批注、已打开页签、常驻 Bot、活跃终端/心跳、置顶及免归档标签。"
+            value={idleArchiveEnabled}
+            disabled={settings.saving}
+            onValueChange={(nextValue) => {
+              setIdleArchiveEnabled(nextValue);
+              setSavedNotice(false);
+            }}
+          />
+          <SettingsRow
+            label="闲置天数（1–365）"
+            hint="工作区在无新消息、无运行任务且无待办状态持续达到该天数后自动归档"
+          >
+            <View style={{ width: "100%", marginTop: 8 }}>
+              <TextInput
+                value={idleArchiveDaysText}
+                onChangeText={(text) => {
+                  setIdleArchiveDaysText(text);
+                  setSavedNotice(false);
+                }}
+                placeholder="3"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                editable={!settings.saving}
+                style={{ ...multilineStyle, minHeight: 40 }}
+              />
+            </View>
+          </SettingsRow>
+          <SettingsRow
+            label="免归档标签"
+            hint="带有该标签的工作区永不自动归档（留空则仅靠置顶保护）"
+          >
+            <View style={{ width: "100%", marginTop: 8 }}>
+              <TextInput
+                value={idleArchiveOptOutLabel}
+                onChangeText={(text) => {
+                  setIdleArchiveOptOutLabel(text);
+                  setSavedNotice(false);
+                }}
+                placeholder="keep"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                editable={!settings.saving}
+                style={{ ...multilineStyle, minHeight: 40 }}
+              />
+            </View>
+          </SettingsRow>
+          <SettingsSwitch
+            label="归档前为脏 worktree 自动本地 WIP 快照提交"
+            hint="仅针对 Paseo 隔离 worktree：若仅有普通未提交改动（排除密钥/大文件/非重建型忽略文件），归档前先在本地分支打一条 WIP 快照提交（不推送），防止残留目录堆积且不丢改动。"
+            value={idleArchiveSnapshotDirty}
+            disabled={settings.saving}
+            onValueChange={(nextValue) => {
+              setIdleArchiveSnapshotDirty(nextValue);
+              setSavedNotice(false);
+            }}
+          />
         </SettingsCard>
       </SettingsSection>
 

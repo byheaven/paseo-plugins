@@ -21,6 +21,7 @@ import { ServerDraftStore } from "./server/draft-store";
 import { handoffErroredAgentToBot } from "./server/error-handoff";
 import { readLinkedFile } from "./server/file-reader";
 import { ServerHistoryStore } from "./server/history-store";
+import { IdleArchiveCoordinator } from "./server/idle-archive";
 import { InboxIndexer } from "./server/inbox-indexer";
 import { NoticeQueue } from "./server/notice-queue";
 import { AskNotifier } from "./server/notifier";
@@ -92,7 +93,9 @@ export default function contribute(server: PluginServerContext) {
   let currentConfig: AskInboxConfig = DEFAULT_ASK_INBOX_CONFIG;
   const getConfig = () => currentConfig;
 
-  const scheduleCleanup = new ScheduleCleanupCoordinator();
+  const scheduleCleanup = new ScheduleCleanupCoordinator({
+    getOptOutLabel: () => currentConfig.idleArchiveOptOutLabel,
+  });
   const draftStore = new ServerDraftStore();
   const historyStore = new ServerHistoryStore({ getConfig });
   const settledCards = new ServerSettledCardStore({
@@ -121,6 +124,26 @@ export default function contribute(server: PluginServerContext) {
   });
   const notifier = new AskNotifier((notice, paseo) => notices.enqueue(notice, paseo));
   const notices: NoticeQueue = new NoticeQueue(server.notifications, inboxIndexer, notifier);
+  const idleArchive = new IdleArchiveCoordinator({
+    getConfig,
+    getInboxSnapshot: async (paseo) => {
+      const snapshot = await inboxIndexer.getSnapshot(paseo, { force: true });
+      const health = inboxIndexer.getLastScanHealth();
+      return {
+        snapshot,
+        incomplete: health.incomplete,
+        failedAgentIds: health.failedAgentIds,
+      };
+    },
+    getPendingAnnotationState: async () => {
+      try {
+        const agentIds = await annotationStore.listPendingAgentIds();
+        return { readable: !annotationStore.hasPendingIndexErrors(), agentIds };
+      } catch {
+        return { readable: false, agentIds: [] };
+      }
+    },
+  });
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
   const pendingPermissionRequests = new Map<
     string,
@@ -136,6 +159,7 @@ export default function contribute(server: PluginServerContext) {
     inboxIndexer.invalidateAllForSettingsChange();
     historyStore.invalidateHostIdentity();
     overviewService.invalidate();
+    idleArchive.onSettingsChanged();
   };
 
   const settingsReady = settings?.read().then(applySettingsState).catch(() => {});
@@ -240,10 +264,12 @@ export default function contribute(server: PluginServerContext) {
     schedules: await listScheduleMeta(),
   }));
   server.handle(restorePendingCardsRpc, async (_, { paseo }) => runCoalescedRestore(paseo));
-  server.handle(inboxSnapshotRpc, async ({ refresh }, { paseo }) =>
-    inboxIndexer.getSnapshot(paseo, { force: refresh === true }),
-  );
+  server.handle(inboxSnapshotRpc, async ({ refresh }, { paseo }) => {
+    idleArchive.adopt(paseo);
+    return inboxIndexer.getSnapshot(paseo, { force: refresh === true });
+  });
   server.handle(inboxEventsSub, async (_input, { paseo, push, signal }) => {
+    idleArchive.adopt(paseo);
     // Coalesce revisions while a push is in flight. A rejected push closes this subscription.
     let latest: HostInboxSnapshot | null = null;
     let wake: (() => void) | undefined;
@@ -485,6 +511,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+    idleArchive.adopt(paseo);
     if (!isHiddenHelperAgent(agent)) {
       inboxIndexer.scheduleRefresh(paseo, 150);
       overviewService.scheduleRefresh(paseo, 250);
@@ -504,6 +531,7 @@ export default function contribute(server: PluginServerContext) {
   const stopTurnAfter = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
+      idleArchive.adopt(paseo);
       try {
         await reconcileTurn(paseo, agent, turnId, true, outcome.kind, makeCardCallbacks(paseo));
       } catch (error) {
@@ -634,6 +662,7 @@ export default function contribute(server: PluginServerContext) {
     settledCards.dispose();
     overviewService.dispose();
     inboxIndexer.dispose();
+    idleArchive.dispose();
     scheduleCleanup.dispose();
     stopCreateBefore();
     stopCreateAfter();
