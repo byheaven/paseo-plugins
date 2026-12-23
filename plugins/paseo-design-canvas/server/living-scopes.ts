@@ -10,7 +10,7 @@ import {
 import type { CommandRunner } from "./github-guard";
 import { matchWatchPath } from "./living";
 
-const SHARED_HINT_RE = /(?:^|\/)(?:shared|common|core|design|uikit|components|tokens|theme|app\.[a-z]+)$/i;
+const SHARED_HINT_RE = /(?:^|\/)(?:(?:shared|common|core|design|uikit|components|tokens|theme)(?:\.[a-z0-9]+)?|app\.[a-z]+)$/i;
 const OVERVIEW_ID_RE = /(?:^|-)(?:overview|index)(?:-|$)/i;
 const MAX_PATHS = 32;
 const MAX_SPLIT_LEVELS = 4;
@@ -37,9 +37,11 @@ async function expandWatchPaths(
   workspaceRoot: string,
   watchPaths: readonly string[],
   namesArtboard: (candidate: string) => boolean,
-): Promise<string[]> {
+): Promise<{ candidates: string[]; sharedFileGlobs: string[] }> {
   const root = await realpath(workspaceRoot).catch(() => workspaceRoot);
   const out = new Set<string>();
+  const files = new Set<string>();
+  const sharedFileGlobs = new Set<string>();
 
   const add = async (candidate: string, levels: number): Promise<void> => {
     const children = levels > 0 ? await featureFolderChildren(root, candidate) : null;
@@ -47,28 +49,38 @@ async function expandWatchPaths(
       out.add(candidate);
       return;
     }
-    for (const child of children) await add(child, namesArtboard(child) ? 0 : levels - 1);
+    // A single * matches direct files without covering the contents of child folders.
+    if (children.some((entry) => entry.isFile())) sharedFileGlobs.add(`${candidate}/*`);
+    for (const entry of children) {
+      if (entry.isFile() && files.size >= MAX_PATHS) continue;
+      const child = `${candidate}/${entry.name}`;
+      if (!safeWatchPathSchema.safeParse(child).success) continue;
+      if (entry.isFile()) files.add(child);
+      else if (entry.isDirectory()) await add(child, namesArtboard(child) ? 0 : levels - 1);
+    }
   };
   for (const raw of watchPaths) {
     const watched = raw.trim().replace(/^\.\//, "").replace(/\/+$/, "");
     if (watched) await add(watched, MAX_SPLIT_LEVELS);
   }
-  return [...out].sort();
+  // Overviews keep the original roots. Budget for them too, or the legacy projection can
+  // collapse back to those roots and hide newly added files from the unclaimed-path check.
+  if (watchPaths.length + out.size + files.size <= MAX_PATHS) {
+    for (const file of files) out.add(file);
+    sharedFileGlobs.clear();
+  }
+  return { candidates: [...out].sort(), sharedFileGlobs: [...sharedFileGlobs].sort() };
 }
 
-/** What a folder holds when it mainly groups other folders, else null: it is better followed as a whole. */
-async function featureFolderChildren(root: string, folder: string): Promise<string[] | null> {
+async function featureFolderChildren(root: string, folder: string) {
   const full = path.resolve(root, folder);
   if (/[*?]/.test(folder) || !full.startsWith(`${root}${path.sep}`) || SHARED_HINT_RE.test(folder)) return null;
+  if (!safeWatchPathSchema.safeParse(`${folder}/*`).success) return null;
   const info = await lstat(full).catch(() => null);
   if (!info?.isDirectory()) return null;
   const children = (await readdir(full, { withFileTypes: true }).catch(() => [])).filter((c) => !c.name.startsWith("."));
-  const folders = children.filter((c) => c.isDirectory());
-  const files = children.filter((c) => c.isFile());
-  if (folders.length < 2 || folders.length > MAX_FEATURE_FOLDERS || files.length > 2) return null;
-  return [...folders, ...files]
-    .map((child) => `${folder}/${child.name}`)
-    .filter((child) => safeWatchPathSchema.safeParse(child).success);
+  const folderCount = children.filter((c) => c.isDirectory()).length;
+  return folderCount >= 2 && folderCount <= MAX_FEATURE_FOLDERS ? children : null;
 }
 
 async function artboardTokens(designDir: string, board: Manifest["artboards"][number]): Promise<Set<string>> {
@@ -125,10 +137,14 @@ export async function inferArtboardScopes(input: {
     const top = Math.max(0, ...scored.map((entry) => entry.score));
     return scored.filter((entry) => entry.score >= Math.max(2, top - 1));
   };
-  const candidates = await expandWatchPaths(input.workspaceRoot, watchPaths, (c) => boardsNamedBy(c).length > 0);
+  const { candidates, sharedFileGlobs } = await expandWatchPaths(
+    input.workspaceRoot,
+    watchPaths,
+    (c) => boardsNamedBy(c).length > 0,
+  );
 
   // Paths someone already named as shared stay shared.
-  const shared: string[] = [...(manifest.livingScopes?.sharedWatchPaths ?? [])];
+  const shared = [...new Set([...(manifest.livingScopes?.sharedWatchPaths ?? []), ...sharedFileGlobs])];
   for (const candidate of candidates) {
     if (shared.includes(candidate)) continue;
     const winners = boardsNamedBy(candidate);

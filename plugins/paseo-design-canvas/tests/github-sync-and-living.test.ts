@@ -858,15 +858,21 @@ describe("Living Design dual-trigger and completion-time overwrite protection", 
   test("a divergent worktree reports its own commits and dirty files without undoing the captured changes", async () => {
     const { worktreeA, worktreeB } = await setupBareGitAndWorktrees();
     await writeFile(path.join(worktreeA, "src/ui/Button.tsx"), "export const Button = () => 'captured';\n");
+    await writeFile(path.join(worktreeA, "src/ui/Label.tsx"), "export const Label = () => 'upstream';\n");
+    await runGit(worktreeA, ["add", "."]);
     await runGit(worktreeA, ["commit", "-am", "captured"]);
     await runGit(worktreeA, ["push", "origin", "main"]);
     await runGit(worktreeB, ["fetch", "origin"]);
     const reflectedCommit = await runGit(worktreeB, ["rev-parse", "origin/main"]);
+    const living = { watchPaths: ["src/ui"], reflectedCommit };
+    await writeFile(path.join(worktreeB, "src/ui/Button.tsx"), "export const Button = () => 'captured';\n");
+    await runGit(worktreeB, ["commit", "-am", "same change before squash"]);
+    expect((await inspectLivingForWorktree(worktreeB, "ui", living)).status).toBe("fresh");
     await writeFile(path.join(worktreeB, "src/ui/Card.tsx"), "export const Card = () => 'local';\n");
     await runGit(worktreeB, ["add", "."]);
     await runGit(worktreeB, ["commit", "-m", "local"]);
     await writeFile(path.join(worktreeB, "src/ui/Badge.tsx"), "export const Badge = () => 'dirty';\n");
-    const report = await inspectLivingForWorktree(worktreeB, "ui", { watchPaths: ["src/ui"], reflectedCommit });
+    const report = await inspectLivingForWorktree(worktreeB, "ui", living);
     expect(report.status).toBe("stale");
     expect(report.changedCommittedPaths).toEqual(["src/ui/Card.tsx"]);
     expect(report.changedDirtyPaths).toEqual(["src/ui/Badge.tsx"]);

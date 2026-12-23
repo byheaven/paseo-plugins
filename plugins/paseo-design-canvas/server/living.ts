@@ -441,8 +441,8 @@ export interface WorktreeLivingReport {
 }
 
 /**
- * In-PR / authoring worktree staleness inspection: purely local check comparing
- * `living.reflectedCommit` against `HEAD` plus dirty working-tree files. Never performs network calls.
+ * Impact analysis checks the tracked branch. Here only the worktree side of the fork
+ * and dirty files count, since a recapture can already reflect commits ahead of HEAD.
  */
 export async function inspectLivingForWorktree(
   workspaceRoot: string,
@@ -492,14 +492,9 @@ export async function inspectLivingForWorktree(
     };
   }
 
-  const exists = await runner.run("git", [
-    "-C",
-    workspaceRoot,
-    "cat-file",
-    "-e",
-    `${living.reflectedCommit}^{commit}`,
-  ]);
-  if (exists.exitCode !== 0) {
+  const fork = await runner.run("git", ["-C", workspaceRoot, "merge-base", living.reflectedCommit, headCommit]);
+  const common = fork.stdout.trim();
+  if (fork.exitCode !== 0 || !common) {
     return {
       slug,
       living,
@@ -507,21 +502,17 @@ export async function inspectLivingForWorktree(
       headCommit,
       changedCommittedPaths: [],
       changedDirtyPaths,
-      reason: `Baseline commit ${living.reflectedCommit.slice(0, 7)} is not present in this clone (shallow or rebased history).`,
+      reason: `Cannot find a common ancestor of ${living.reflectedCommit.slice(0, 7)} and HEAD. Check for missing or shallow history.`,
     };
   }
 
-  const diffRes = await runner.run("git", [
-    "-C",
-    workspaceRoot,
-    "diff",
-    "--name-only",
-    "-z",
-    living.reflectedCommit,
-    headCommit,
-    "--",
-  ]);
-  if (diffRes.exitCode !== 0) {
+  // After a squash, a local edit can already be present in the capture under a different commit.
+  const bases = common === headCommit ? [] : [...new Set([common, living.reflectedCommit])];
+  const diffs = await Promise.all(
+    bases.map((base) => runner.run("git", ["-C", workspaceRoot, "diff", "--name-only", "-z", base, headCommit, "--"])),
+  );
+  const failed = diffs.find((diff) => diff.exitCode !== 0);
+  if (failed) {
     return {
       slug,
       living,
@@ -529,11 +520,13 @@ export async function inspectLivingForWorktree(
       headCommit,
       changedCommittedPaths: [],
       changedDirtyPaths,
-      reason: diffRes.stderr.trim() || "git diff failed",
+      reason: failed.stderr.trim() || "git diff failed",
     };
   }
 
-  const changedCommittedPaths = matchWatchPaths(parseDiffZPaths(diffRes.stdout), living.watchPaths);
+  const [local = [], sinceCapture] = diffs.map((diff) => parseDiffZPaths(diff.stdout));
+  const different = sinceCapture && new Set(sinceCapture);
+  const changedCommittedPaths = matchWatchPaths(different ? local.filter((p) => different.has(p)) : local, living.watchPaths);
   const stale = changedCommittedPaths.length > 0 || changedDirtyPaths.length > 0;
   return {
     slug,
