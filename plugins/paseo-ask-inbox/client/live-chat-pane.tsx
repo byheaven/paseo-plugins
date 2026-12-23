@@ -48,6 +48,7 @@ export interface LiveChatPaneProps {
   onSelectCard?: (cardId: string) => void;
   onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
   onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
+  onAnnotationSelectionChange?: EmbeddedChatSlot["onAnnotationSelectionChange"];
   onLocalComposerSubmit?: (text: string) => void;
   onLocalPermissionAction?: () => void;
   onOpenAgent: () => void;
@@ -63,6 +64,7 @@ function AnnotatedAgentChat({
   theme,
   onCardSettled,
   onCardBusyChange,
+  onAnnotationSelectionChange,
   onLocalComposerSubmit,
   onLocalPermissionAction,
   children,
@@ -75,6 +77,7 @@ function AnnotatedAgentChat({
   theme: PluginTheme;
   onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
   onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
+  onAnnotationSelectionChange?: EmbeddedChatSlot["onAnnotationSelectionChange"];
   onLocalComposerSubmit?: (text: string) => void;
   onLocalPermissionAction?: () => void;
   children: ReactNode;
@@ -125,6 +128,7 @@ function AnnotatedAgentChat({
       preferredCardId,
       noticeCard,
       onSelectCard,
+      onAnnotationSelectionChange,
       ...(onCardSettled ? { onCardSettled: handleCardSettled } : {}),
       ...(onCardBusyChange ? { onCardBusyChange: handleCardBusyChange } : {}),
     }),
@@ -135,6 +139,7 @@ function AnnotatedAgentChat({
       handleCardSettled,
       onCardBusyChange,
       onCardSettled,
+      onAnnotationSelectionChange,
       onSelectCard,
       pinsBar,
       preferredCardId,
@@ -171,6 +176,7 @@ export function LiveChatPane({
   onSelectCard,
   onCardSettled,
   onCardBusyChange,
+  onAnnotationSelectionChange,
   onLocalComposerSubmit,
   onLocalPermissionAction,
   onOpenAgent,
@@ -191,6 +197,7 @@ export function LiveChatPane({
           theme={theme}
           onCardSettled={onCardSettled}
           onCardBusyChange={onCardBusyChange}
+          onAnnotationSelectionChange={onAnnotationSelectionChange}
           onLocalComposerSubmit={onLocalComposerSubmit}
           onLocalPermissionAction={onLocalPermissionAction}
         >

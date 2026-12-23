@@ -6,7 +6,7 @@ import {
   type PluginTimelineTransformerContribution,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Platform,
   Pressable,
@@ -66,6 +66,7 @@ import {
   isMacDesktopWeb,
   isTouchPointerWeb,
   isWebPointerDragging,
+  keepAnnotationInView,
   markAnnotatableBlockElement,
   markAnnotationChromeElement,
   measureHorizontalGutters,
@@ -170,6 +171,8 @@ function InlineAnnotationEditor({
       ? "写下批注…（Enter 完成，Shift+Enter 换行，⌘Enter 发送）"
       : "写下批注…（Enter 完成，Shift+Enter 换行，Ctrl+Enter 发送）"
     : "对这段写下批注、追问或行动要求…";
+
+  useLayoutEffect(() => keepAnnotationInView(chromeRef.current, "editor"), []);
 
   useEffect(() => {
     markAnnotationChromeElement(chromeRef.current);
@@ -1568,6 +1571,18 @@ export function ChatAnnotatableMessage({
 
   const visibleSelectionPill =
     selectionPill && selectionPill.blockId !== editingBlockId ? selectionPill : null;
+
+  const selecting = visibleSelectionPill !== null;
+  const onSelectionChange = embeddedSlot?.onAnnotationSelectionChange;
+  useLayoutEffect(() => {
+    if (!selecting) return;
+    const releasePosition = keepAnnotationInView(messageRef.current, "selection");
+    onSelectionChange?.(true);
+    return () => {
+      releasePosition();
+      onSelectionChange?.(false);
+    };
+  }, [selecting, onSelectionChange]);
 
   const handleOpenSelectionPill = useCallback(() => {
     if (!visibleSelectionPill) return;

@@ -94,6 +94,7 @@ interface WebDomSelectionLike {
 }
 
 interface WebDomEventLike {
+  readonly type?: string;
   readonly target?: unknown;
   readonly button?: number;
   readonly buttons?: number;
@@ -105,6 +106,13 @@ interface WebDomEventLike {
 }
 
 interface WebWindowLike {
+  requestAnimationFrame?(callback: () => void): number;
+  cancelAnimationFrame?(frame: number): void;
+  ResizeObserver?: EmbeddedChatWindow["ResizeObserver"];
+  MutationObserver?: new (callback: () => void) => {
+    observe(node: unknown, options: { childList: boolean; characterData: boolean; subtree: boolean }): void;
+    disconnect(): void;
+  };
   readonly innerWidth?: number;
   readonly innerHeight?: number;
   localStorage?: WebStorageLike;
@@ -551,6 +559,76 @@ export function isMacDesktopWeb(): boolean {
   return /mac|iphone|ipad|ipod/i.test(label);
 }
 
+interface ChatScroller extends WebDomElementLike {
+  scrollTop: number;
+  readonly scrollHeight: number;
+  readonly clientHeight: number;
+  readonly firstElementChild?: WebDomElementLike | null;
+}
+
+/** Paseo follows the end of the transcript on both new rows and late height changes. */
+export function keepAnnotationInView(node: unknown, mode: "selection" | "editor"): () => void {
+  const win = getWebWindow();
+  const el = asDomElement(node);
+  const scroller = el?.closest?.('[data-testid="agent-chat-scroll"]') as ChatScroller | null;
+  if (!win?.document || !el || !scroller) return () => {};
+
+  const doc = win.document;
+  let anchor: number | null = null;
+  const remember = () => {
+    anchor ??= scroller.scrollTop;
+  };
+  const release = () => {
+    anchor = null;
+  };
+  const restore = () => {
+    if (anchor === null || scroller.scrollTop <= anchor + 1) return;
+    if (mode === "editor" && !el.contains(doc.activeElement)) return;
+    if (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1) {
+      scroller.scrollTop = anchor;
+    }
+  };
+
+  remember();
+  // The host follows new rows both during layout and again on the next animation frame.
+  let frame: number | undefined;
+  const onLayout = () => {
+    if (anchor === null) return;
+    restore();
+    if (frame !== undefined) win.cancelAnimationFrame?.(frame);
+    frame = win.requestAnimationFrame?.(restore);
+  };
+  const changes = win.MutationObserver && new win.MutationObserver(onLayout);
+  changes?.observe(scroller, { childList: true, characterData: true, subtree: true });
+  const sizes = win.ResizeObserver && new win.ResizeObserver(onLayout);
+  sizes?.observe(scroller);
+  if (scroller.firstElementChild) sizes?.observe(scroller.firstElementChild);
+  scroller.addEventListener?.("scroll", restore);
+  // Yield to intentional scrolling until the user returns to the editor.
+  const gestures = ["wheel", "touchmove", "pointerdown"];
+  const onGesture = (event: WebDomEventLike) => {
+    if (event.type === "pointerdown" && mode === "editor" && el.contains(event.target)) {
+      remember();
+    } else {
+      release();
+    }
+  };
+  for (const type of gestures) scroller.addEventListener?.(type, onGesture, true);
+  el.addEventListener?.("focusin", remember);
+  el.addEventListener?.("focusout", release);
+  el.addEventListener?.("input", remember);
+  return () => {
+    if (frame !== undefined) win.cancelAnimationFrame?.(frame);
+    changes?.disconnect();
+    sizes?.disconnect();
+    scroller.removeEventListener?.("scroll", restore);
+    for (const type of gestures) scroller.removeEventListener?.(type, onGesture, true);
+    el.removeEventListener?.("focusin", remember);
+    el.removeEventListener?.("focusout", release);
+    el.removeEventListener?.("input", remember);
+  };
+}
+
 /**
  * Guards against Chinese/Japanese/Korean IME Enter confirmations on desktop web, including
  * Safari/WebKit where `compositionend` fires immediately before the confirming `keydown(Enter)`.
@@ -864,7 +942,10 @@ export function subscribeWebSelectionPill(
     scheduleEvaluate();
   };
   const onViewportShift = () => {
-    if (!mouseDown && !dismissed) evaluate();
+    if (mouseDown || dismissed) return;
+    // The capture listener runs before the transcript restores the reader's scroll position.
+    if (lastKey) scheduleEvaluate();
+    else evaluate();
   };
   const onPointerReset = () => {
     mouseDown = false;

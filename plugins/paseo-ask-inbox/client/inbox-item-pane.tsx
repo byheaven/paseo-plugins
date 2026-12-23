@@ -905,7 +905,10 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   activeFingerprintRef.current = item.fingerprint;
   const suppressComposerIntentRef = useRef(false);
 
-  const hasUnsentNotes = useAnnotationSession(item.serverId, item.agentId).pending.length > 0;
+  const annotations = useAnnotationSession(item.serverId, item.agentId);
+  const [selectingAnnotation, setSelectingAnnotation] = useState(false);
+  const deferAdvance =
+    selectingAnnotation || annotations.editing !== null || annotations.pending.length > 0;
   const errorDraft = useItemDraft(item.fingerprint, "error");
   const nativeDraft = useItemDraft(item.fingerprint, "question");
   const pinnedRequest = props.notification === "request";
@@ -979,6 +982,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
 
   useLiveItemSettlement({
     item,
+    deferAdvance,
     departed,
     successor,
     canWatch,
@@ -1238,27 +1242,27 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   const handleEmbeddedCardSettled = useCallback(
     (event: EmbeddedCardSettledEvent) => {
       if (event.fingerprint !== item.fingerprint) return;
-      if (hasUnsentNotes) {
+      if (deferAdvance) {
         setPendingEmbeddedSettlement({ fingerprint: item.fingerprint, event });
-        toast.show("卡片已处理，仍有未发送批注，暂留在当前对话", { variant: "info" });
+        toast.show("卡片已处理，可以继续批注", { variant: "info" });
         return;
       }
       finalizeEmbeddedSettlement(item, event);
     },
-    [finalizeEmbeddedSettlement, hasUnsentNotes, item, toast],
+    [finalizeEmbeddedSettlement, deferAdvance, item, toast],
   );
 
   useEffect(() => {
     if (
       pendingEmbeddedSettlement &&
       pendingEmbeddedSettlement.fingerprint === item.fingerprint &&
-      !hasUnsentNotes
+      !deferAdvance
     ) {
       const pending = pendingEmbeddedSettlement;
       setPendingEmbeddedSettlement(null);
       finalizeEmbeddedSettlement(item, pending.event);
     }
-  }, [finalizeEmbeddedSettlement, hasUnsentNotes, item, pendingEmbeddedSettlement]);
+  }, [finalizeEmbeddedSettlement, deferAdvance, item, pendingEmbeddedSettlement]);
 
   // Keep the open conversation and its drafts until the settlement observer can close it.
   const settlingNotice = Boolean(props.noticeStatus && departed && canChat && canWatch);
@@ -1494,6 +1498,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
                 : props.notification ? null : undefined
             }
             onSelectCard={onSelectCard}
+            onAnnotationSelectionChange={setSelectingAnnotation}
             onCardSettled={
               item.kind === "structured-question" ? handleEmbeddedCardSettled : undefined
             }

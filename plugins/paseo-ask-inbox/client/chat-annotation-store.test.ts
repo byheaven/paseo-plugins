@@ -317,6 +317,32 @@ describe("sending annotations", () => {
 });
 
 describe("keeping annotations on the session's host", () => {
+  test("clearing the last draft keeps its editor through inbox refresh and sync, until a remote deletion", async () => {
+    const host = new ServerAnnotationStore({ directory });
+    connectHost(host);
+    openSession();
+    const draft = writeNote("Replace me");
+    await eventually(async () => expect(await storedNotes(host)).toHaveLength(1));
+    editExistingAnnotation(HOST, AGENT, draft.id);
+    updateAnnotationNote(HOST, AGENT, draft.id, "");
+
+    // A new subscription can replay the old snapshot before the queued deletion reaches the host.
+    connectHost(host);
+    await eventually(async () => expect(await storedNotes(host)).toEqual([]));
+    expect(session().editing?.id).toBe(draft.id);
+    expect(pendingNotes()).toEqual([]);
+    updateAnnotationNote(HOST, AGENT, draft.id, "Replacement");
+    await eventually(async () =>
+      expect(await storedNotes(host)).toEqual([{ note: "Replacement", sent: false }]),
+    );
+    await host.apply(AGENT, {
+      upserts: [],
+      deletes: [{ id: draft.id, deletedAt: session().editing!.updatedAt + 1 }],
+    });
+    expect(session().editing).toBeNull();
+    expect(pendingNotes()).toEqual([]);
+  });
+
   test("a device that opens the session later sees drafts and sent notes, and live changes", async () => {
     const host = new ServerAnnotationStore({ directory });
     connectHost(host);

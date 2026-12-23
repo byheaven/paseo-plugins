@@ -32,6 +32,7 @@ export interface EmbeddedChatSlot {
   readonly onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
   /** Registers in-flight submit/dismiss activity on an inline ask card so live settlement pauses. */
   readonly onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
+  readonly onAnnotationSelectionChange?: (active: boolean) => void;
 }
 
 const SLOT_CONTEXT_KEY = Symbol.for("paseo-ask-inbox.embedded-chat-slot.v1");

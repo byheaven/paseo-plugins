@@ -888,10 +888,14 @@ export function updateAnnotationNote(
     note: note.slice(0, ANNOTATION_NOTE_MAX_LENGTH),
     updatedAt: Math.max(store.now(), minUpdatedAt),
   };
-  updateSession(store, session, { entries: new Map(session.entries).set(id, entry) });
+  // Clearing deletes the shared draft, then leaves a newer, device-only editor. A delete
+  // wins timestamp ties, including when our own queued delete overlays a fresh snapshot.
+  const cleared = !hasText(entry) && hasText(existing);
+  const local = cleared ? { ...entry, updatedAt: entry.updatedAt + 1 } : entry;
+  updateSession(store, session, { entries: new Map(session.entries).set(id, local) });
   if (hasText(entry)) {
     queueOps(store, serverId, agentId, { upserts: [entry] }, TYPING_FLUSH_DELAY_MS);
-  } else if (hasText(existing)) {
+  } else if (cleared) {
     const deletes = [{ id, deletedAt: entry.updatedAt }];
     queueOps(store, serverId, agentId, { deletes }, TYPING_FLUSH_DELAY_MS);
   }

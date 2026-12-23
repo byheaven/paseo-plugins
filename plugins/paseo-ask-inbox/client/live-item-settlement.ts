@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import type { InboxItem } from "../shared/types";
-import { useAnnotationSession } from "./chat-annotation-store";
 import {
   probeLiveItemSettlementDetails,
   watchLiveItemConversation,
@@ -18,6 +17,7 @@ const MAX_DEPARTED_RETRIES = 4;
 
 export interface UseLiveItemSettlementOptions {
   readonly item: InboxItem;
+  readonly deferAdvance: boolean;
   readonly departed: boolean;
   readonly successor: InboxItem | null;
   readonly canWatch: boolean;
@@ -34,10 +34,11 @@ export interface UseLiveItemSettlementOptions {
  * permission/question resolutions, or external closures. Keeps a departed item mounted just long
  * enough to distinguish verified local completions (which advance and return to Flow when empty)
  * from cross-device or external closures (which settle silently), while never closing or
- * advancing away from unsent inline annotation drafts.
+ * advancing away from an active selection, editor or unsent annotation.
  */
 export function useLiveItemSettlement({
   item,
+  deferAdvance,
   departed,
   successor,
   canWatch,
@@ -48,7 +49,6 @@ export function useLiveItemSettlement({
   onClosed,
   onSuperseded,
 }: UseLiveItemSettlementOptions): void {
-  const hasUnsentNotes = useAnnotationSession(item.serverId, item.agentId).pending.length > 0;
   const [verdict, setVerdict] = useState<{
     fingerprint: string;
     outcome: LiveItemSettlementOutcome;
@@ -170,35 +170,31 @@ export function useLiveItemSettlement({
   }, [busyDoneSeq, canWatch]);
 
   useEffect(() => {
-    if (!verdict || verdict.fingerprint !== item.fingerprint) return;
+    if (deferAdvance || !verdict || verdict.fingerprint !== item.fingerprint) return;
     if (verdict.outcome === "replied") {
-      if (!hasUnsentNotes) {
-        const localAction = matchesLocalReplyIntent(
-          item.serverId,
-          item.agentId,
-          verdict.reply,
-          Date.now(),
-        );
-        callbacks.current.onReplied(item, localAction);
-      }
+      const localAction = matchesLocalReplyIntent(
+        item.serverId,
+        item.agentId,
+        verdict.reply,
+        Date.now(),
+      );
+      callbacks.current.onReplied(item, localAction);
     } else if (verdict.outcome === "resolved") {
-      if (!hasUnsentNotes) {
-        const requestId =
-          item.kind === "permission" || item.kind === "native-question" ? item.requestId : "";
-        const localAction = matchesLocalPermissionIntent(
-          item.serverId,
-          item.agentId,
-          requestId,
-          Date.now(),
-        );
-        callbacks.current.onResolved(item, localAction);
-      }
+      const requestId =
+        item.kind === "permission" || item.kind === "native-question" ? item.requestId : "";
+      const localAction = matchesLocalPermissionIntent(
+        item.serverId,
+        item.agentId,
+        requestId,
+        Date.now(),
+      );
+      callbacks.current.onResolved(item, localAction);
     } else if (verdict.outcome === "closed") {
-      if (!hasUnsentNotes && gateRef.current.accepts("closed", verdict.gen)) {
+      if (gateRef.current.accepts("closed", verdict.gen)) {
         callbacks.current.onClosed(item);
       }
     } else if (departed && successor && gateRef.current.accepts("open", verdict.gen)) {
       callbacks.current.onSuperseded(successor);
     }
-  }, [departed, verdict, hasUnsentNotes, item.fingerprint, successor?.fingerprint]);
+  }, [departed, verdict, deferAdvance, item.fingerprint, successor?.fingerprint]);
 }

@@ -5,6 +5,8 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { normalizeAskUserQuestions, PENDING_CARD_METADATA_KEY, PENDING_CARDS_METADATA_KEY } from "../shared/ask-card";
+import { parseChatBlocks, transformAssistantMessageForAnnotations } from "../shared/chat-annotations";
+import { closeAnnotationEditor, openBlockAnnotationEditor, resetChatAnnotationStoreForTests } from "./chat-annotation-store";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { hostInboxSnapshotSchema } from "../shared/inbox-snapshot";
 import { buildNativeQuestionItem } from "../shared/native-questions";
@@ -23,6 +25,10 @@ const cached = { serverId: "cached", status: "connecting", label: "Laptop" } as 
 const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" } };
 let hosts: PluginHostSummary[];
 const metadata = new Map<string, unknown>();
+const reply = transformAssistantMessageForAnnotations({
+  item: { type: "assistant_message", text: "Review this paragraph.", messageId: "reply" },
+  phase: "complete",
+})!.items[0]!;
 const box = ({ children, testID, onPointerEnter, ref, style }) =>
   h("div", { "data-id": testID, onPointerEnter, ref, hidden: style?.display === "none" }, children);
 
@@ -39,10 +45,14 @@ mock.module("@getpaseo/plugin/client/ui", () => ({
   Icon: () => null, ProviderIcon: () => null, Modal: () => null,
   ScrollView: box, Markdown: box, Loading: () => "Loading", SidebarRow: ({ label }) => label,
   useToast: () => ({ error() {}, show() {} }),
-  TextInput: ({ onKeyPress, value, editable }) => h("textarea", {
-    onKeyDown: onKeyPress, value, readOnly: true, disabled: !editable,
+  TextInput: ({ onKeyPress, value, editable, accessibilityLabel }) => h("textarea", {
+    onKeyDown: onKeyPress, value, readOnly: true, disabled: !editable, "aria-label": accessibilityLabel,
   }),
   AgentChat: ({ agentId, hostId }) => h("div", {},
+    h(ChatAnnotatableMessage, {
+      agentId, host: { id: hostId }, item: reply, timestamp: new Date(100),
+      theme, layout: { compact: true, platform: "web" },
+    }),
     h("textarea", { "data-composer": agentId }),
     h(ChatFooterAskCard, { agentId, host: { id: hostId }, theme, layout: { compact: true } }),
   ),
@@ -50,11 +60,14 @@ mock.module("@getpaseo/plugin/client/ui", () => ({
 mock.module("@getpaseo/plugin/client", () => ({
   useAgent: (id, read) => read({ status: "idle", metadata: metadata.get(id) }),
   useHosts: () => hosts,
-  getPaseoClient: () => ({ agents: { ref: () => ({}) } }),
+  getPaseoClient: () => ({ agents: { ref: (id) => ({
+    refresh: async () => ({ agent: { id, status: "idle", metadata: metadata.get(id) } }),
+  }) } }),
   useRpc: () => null, useSettings: () => null, useComposers: () => [], usePaseo: () => null,
 }));
 
 const { ChatFooterAskCard } = await import("./inline-ask-card");
+const { ChatAnnotatableMessage } = await import("./chat-message-annotator");
 const { AskInboxSidebarItem } = await import("./sidebar-item");
 const { AskInboxScreen } = await import("./inbox-screen");
 const { connectInboxHostRpc, resetRpcBridgeForTests } = await import("./rpc-bridge");
@@ -96,6 +109,7 @@ beforeEach(() => {
   hosts = [live, cached];
   metadata.clear();
   resetDraftStoreForTests();
+  resetChatAnnotationStoreForTests();
   resetCrossHostStoreForTests();
   resetRpcBridgeForTests();
 });
@@ -271,6 +285,32 @@ test("grouping and skipping never interleave cache, including the last acknowled
   expect(page.textContent).not.toMatch(/Answer |Loading/);
   await act(() => button("Conversation old").click());
   expect(page.textContent).toContain("Answer old");
+});
+
+test("a live inbox change keeps the empty annotation editor mounted until the user finishes", async () => {
+  const current = card(live, "current", 1);
+  const next = card(live, "next", 2);
+  const queue = [current];
+  connectQueue(queue);
+  await render(true);
+  const block = parseChatBlocks(reply.data.text)[0]!;
+  await act(() => {
+    openBlockAnnotationEditor({
+      serverId: live.serverId, agentId: current.agentId, messageKey: "msg:reply", messageOrder: 100,
+      blockId: block.id, blockIndex: block.index, blockKind: block.kind, fullBlockQuoteText: block.quoteText,
+    });
+  });
+  const editor = win.document.querySelector('textarea[aria-label="段落批注内容"]')!;
+  editor.focus();
+  await act(() => {
+    metadata.delete(current.agentId);
+    queue.splice(0, 1, next);
+    receiveHostSnapshot(snapshot(live, queue, 2), "subscription");
+  });
+  expect(editor.isConnected).toBe(true);
+  expect(win.document.activeElement).toBe(editor);
+  await act(() => closeAnnotationEditor(live.serverId, current.agentId));
+  expect(win.document.body.textContent).toContain("Answer next");
 });
 
 test("a sent answer stays visible and locked until acknowledgement even if both streams advance first", async () => {
