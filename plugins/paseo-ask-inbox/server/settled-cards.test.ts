@@ -5,13 +5,16 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   askCardDataSchema,
+  normalizeAskUserQuestions,
   parsePendingCardsMetadata,
+  PENDING_CARD_METADATA_KEY,
+  PENDING_CARDS_SYNC_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
   UNPUBLISHED_CARDS_METADATA_KEY,
   type AskCardData,
 } from "../shared/ask-card.ts";
 import type { HistoryLedgerRecord } from "../shared/history.ts";
-import { actOnAskCard, placeSettledCards, reconcileTurn, restorePendingCards } from "./card-state.ts";
+import { actOnAskCard, placeSettledCards, reconcileTurn, registerAskCard, restorePendingCards } from "./card-state.ts";
 import { ServerSettledCardStore } from "./settled-card-store.ts";
 
 type Row = {
@@ -182,6 +185,99 @@ function conversation(cardIds: string[] = ["card"], pageSize = 128) {
     restart() { store = openStore(); },
   };
 }
+
+function revisions() {
+  const chat = conversation([]);
+  const deck = (id: string, revision: boolean): AskCardData => ({
+    ...chat.card(id, revision ? 110 : 1),
+    questions: normalizeAskUserQuestions([
+      { id: "direction", title: revision ? "With this evidence, which route?" : "Which route?" },
+      revision
+        ? { id: "checks", title: "Which checks do we need?" }
+        : { id: "review", title: "How much review?" },
+      { id: "timing", title: "When should we roll out?", options: [{ label: "Next week" }] },
+      { id: "scope", title: revision ? "Which regions?" : "Where should we start?" },
+    ]),
+  });
+  const post = async (card: AskCardData, turn: string) => {
+    chat.turnStarts(turn);
+    await registerAskCard(chat.paseo, chat.agent.id, card, chat.callbacks);
+    chat.askRow(card.cardId, turn);
+  };
+  const reply = async (turn: string) => {
+    chat.add({ type: "assistant_message", text: `Decide ${turn}`, messageId: turn }, turn);
+    await chat.turnEnds(turn);
+  };
+  const followUp = async () => {
+    await post(deck("original", false), "first");
+    await reply("first");
+    chat.add({ type: "user_message", text: "Can you check the assumptions first?" }, "second");
+  };
+  const pending = () => parsePendingCardsMetadata(chat.agent.metadata).map(card => card.cardId);
+  return { ...chat, deck, post, reply, followUp, pending };
+}
+
+test("after a plain follow-up a revised deck retires the original in place without answering it", async () => {
+  const chat = revisions();
+  await chat.followUp();
+  await chat.post(chat.deck("revision", true), "second");
+  await chat.reply("second");
+  assert.deepEqual(chat.pending(), ["revision"]);
+  assert.equal((await chat.act("answer", "original")).status, "stale");
+  const result = await actOnAskCard({
+    action: "answer", agentId: chat.agent.id, cardId: "revision", answerText: "Next week",
+    answers: { timing: { letters: ["A"], customText: "" } },
+  }, chat.paseo, chat.callbacks);
+  assert.equal(result.status, "answered");
+  await chat.settled(2);
+  chat.restart();
+  await restorePendingCards(chat.paseo, chat.callbacks);
+  const cards = await chat.settled(2);
+  assert.deepEqual(chat.pending(), []);
+  assert.deepEqual(chat.anchorsOf(cards), ["first", "second"]);
+  assert.deepEqual(cards.map(card => [card.status, card.reason, card.answeredText]), [
+    ["superseded", "replacement", undefined], ["answered", undefined, "Next week"],
+  ]);
+  assert.deepEqual(chat.history.map(entry => entry.cardId), ["revision"]);
+  assert.equal(chat.rows.filter(row => row.item.clientMessageId).length, 1);
+});
+
+test("restore repairs a pending predecessor of an already answered revision and leaves the next decision alone", async () => {
+  const chat = revisions();
+  await chat.followUp();
+  const revision = chat.deck("revision", true);
+  chat.ask("revision", "second", "reply");
+  await chat.store.record(chat.agent.id, [{
+    ...revision, originTurnId: "second", status: "answered", answeredAt: new Date().toISOString(),
+    answeredText: "Next week",
+  }]).then(result => result.saved);
+  chat.add({ type: "user_message", text: "Next week", clientMessageId: "ask-inbox:answer:revision" }, "third");
+  const sibling = { ...chat.card("other", 130), originTurnId: "third" };
+  chat.ask("other", "third", "later");
+  chat.agent.metadata[PENDING_CARDS_METADATA_KEY] = [
+    ...parsePendingCardsMetadata(chat.agent.metadata), sibling,
+  ];
+  chat.agent.metadata[PENDING_CARD_METADATA_KEY] = sibling;
+  chat.agent.metadata[PENDING_CARDS_SYNC_METADATA_KEY] = { mirrorCardId: "other" };
+  chat.restart();
+  await restorePendingCards(chat.paseo, chat.callbacks);
+  await restorePendingCards(chat.paseo, chat.callbacks);
+  assert.deepEqual(chat.pending(), ["other"]);
+  assert.deepEqual((await chat.settled(2)).map(card => card.status), ["superseded", "answered"]);
+  assert.equal(chat.history.length, 0);
+});
+
+test("two matching decks in one turn are independent even after an answer and restart", async () => {
+  const chat = revisions();
+  await chat.post(chat.deck("one", false), "first");
+  await chat.post(chat.deck("two", true), "first");
+  await chat.reply("first");
+  await chat.act("answer", "two");
+  await chat.settled(1);
+  chat.restart();
+  await restorePendingCards(chat.paseo, chat.callbacks);
+  assert.deepEqual(chat.pending(), ["one"]);
+});
 
 test("a reply is found across pages", async () => {
   const chat = conversation(["one", "two"], 2);
