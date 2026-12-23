@@ -371,7 +371,8 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
-      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const logPath = join(dir, "decisions.json");
+      const log = new DecisionLogStore(logPath);
       const config = parseSmartRouterConfig({
         routes: [
           {
@@ -426,9 +427,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
       expect(res!.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeDefined();
       expect(res!.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]).toBeUndefined();
 
-      // Logged cleanly and parses back under decision log schema
-      await new Promise((r) => setTimeout(r, 15));
-      const entries = await log.list(10);
+      // list waits for pending writes, but only a fresh store reads the file back.
+      await log.list(10);
+      const entries = await new DecisionLogStore(logPath).list(10);
       expect(entries.length).toBe(1);
       expect(entries[0]?.provider).toBe("codex-plus");
       expect(entries[0]?.fromProvider).toBe("codex");

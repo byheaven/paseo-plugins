@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { parseConfigImport } from "../client/config-edit";
 import { evaluateUsageReadiness } from "../shared/auto-resume";
 import {
@@ -39,6 +39,27 @@ const HOUR = 3_600_000;
 
 function isoAfterHours(hours: number): string {
   return new Date(NOW + hours * HOUR).toISOString();
+}
+
+// refreshUsage returns before the background write replaces the previous file.
+async function waitForPersistedProtectedProviders(statePath: string, expected: string[]) {
+  const timeoutMs = 2_000;
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    const raw = await readFile(statePath, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    const actual: unknown = raw === null ? "file missing" : JSON.parse(raw).protectedProviders;
+    if (Bun.deepEquals(actual, expected)) return;
+    if (performance.now() >= deadline) {
+      throw new Error(
+        `Timed out after ${timeoutMs}ms waiting for ${basename(statePath)} to persist ` +
+          `protectedProviders=${JSON.stringify(expected)}, last saw ${JSON.stringify(actual)}`,
+      );
+    }
+    await Bun.sleep(10);
+  }
 }
 
 function makeFakeJwt(payload: Record<string, unknown>): string {
@@ -516,10 +537,7 @@ describe("Red-First: multi-account Codex & Claude CLI attribution and state heal
       const protectedAfter = await cache.getKnownProtectedProviders();
       expect(protectedAfter.has("codex")).toBe(false);
       expect(protectedAfter.has("codex-alt")).toBe(false);
-      // Allow serialized persist to flush
-      await new Promise((r) => setTimeout(r, 30));
-      const persisted = JSON.parse(await readFile(statePath, "utf8")) as { protectedProviders: string[] };
-      expect(persisted.protectedProviders).toEqual([]);
+      await waitForPersistedProtectedProviders(statePath, []);
     } finally {
       await rm(fakeHome, { recursive: true, force: true });
     }
@@ -1641,15 +1659,15 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
 
       // #11: disposed old instance finishing after new instance saved cannot overwrite newer persisted state
       const sharedStatePath = join(dir, "reload-state.json");
-      let releaseOldProbe!: () => void;
+      const oldProbeStarted = Promise.withResolvers<void>();
+      const resumeOldProbe = Promise.withResolvers<void>();
       const oldCache = new SmartRouterUsageCache({
         statePath: sharedStatePath,
         homeOverride: dir,
         now: () => currentNow,
         probeUsage: async () => {
-          await new Promise<void>((r) => {
-            releaseOldProbe = r;
-          });
+          oldProbeStarted.resolve();
+          await resumeOldProbe.promise;
           return [
             {
               sourceId: "codex",
@@ -1665,7 +1683,7 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         probeExtendedProfiles: async () => [],
       });
       const oldPending = oldCache.refreshUsage(null, { forceRefresh: true });
-      await new Promise((r) => setTimeout(r, 15));
+      await oldProbeStarted.promise;
       oldCache.dispose();
 
       const newCache = new SmartRouterUsageCache({
@@ -1685,10 +1703,13 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
         probeExtendedProfiles: async () => [],
       });
-      await newCache.refreshUsage(null, { forceRefresh: true });
-      releaseOldProbe();
-      await oldPending;
-      await new Promise((r) => setTimeout(r, 25));
+      try {
+        await newCache.refreshUsage(null, { forceRefresh: true });
+        await waitForPersistedProtectedProviders(sharedStatePath, ["codex-free"]);
+      } finally {
+        resumeOldProbe.resolve();
+        await oldPending;
+      }
       const diskAfter = JSON.parse(await readFile(sharedStatePath, "utf8")) as { protectedProviders?: string[] };
       expect(diskAfter.protectedProviders).toContain("codex-free");
     } finally {
