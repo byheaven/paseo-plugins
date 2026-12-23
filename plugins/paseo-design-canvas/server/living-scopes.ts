@@ -154,14 +154,17 @@ export async function inferArtboardScopes(input: {
   }
 
   const pathsById = new Map(boards.map((board) => [board.id, board.paths]));
-  const fits = shared.length <= MAX_PATHS && boards.every((board) => board.paths.length <= MAX_PATHS);
-  if (!fits || boards.every((board) => board.paths.length === 0)) return null;
+  if (boards.every((board) => board.paths.length === 0)) return null;
 
   const artboards: LivingScopes["artboards"] = {};
+  const union = new Set(shared);
   for (const board of manifest.artboards) {
     const own = pathsById.get(board.id) ?? [];
     // An overview, or an artboard no folder matches, may show anything the design watches.
-    artboards[board.id] = { ...manifest.livingScopes?.artboards?.[board.id], watchPaths: own.length > 0 ? own : watchPaths };
+    const paths = own.length > 0 ? own : watchPaths;
+    for (const p of paths) union.add(p);
+    if (union.size > MAX_PATHS) return null;
+    artboards[board.id] = { ...manifest.livingScopes?.artboards?.[board.id], watchPaths: paths };
   }
   return {
     version: 1,

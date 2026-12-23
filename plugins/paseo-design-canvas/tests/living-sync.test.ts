@@ -287,6 +287,20 @@ describe("artboards follow their own code without being told", () => {
     }
   });
 
+  test("a new shared folder is not lost when the combined scopes exceed the legacy path budget", async () => {
+    const baseline = await pushUpstream({
+      ...Object.fromEntries(Array.from({ length: 27 }, (_, i) => [`src/Home-${i}/Tile.swift`, "let size = 4\n"])),
+      "src/Layout.swift": "let inset = 4\n",
+      "src/Router.swift": "let count = 2\n",
+      "src/Palette.swift": "let tint = 3\n",
+    });
+    await trackWithOverview(["src"], baseline);
+    await click();
+    await pushUpstream({ "src/Core/Brand.swift": "let color = 8\n" });
+    await git(repoDir, "fetch", "origin", "main");
+    expect(staleIds(await open())).toEqual(["home", "profile", "camera", "overview"]);
+  });
+
   test("the feature folder limit keeps oversized trees intact", async () => {
     const features = ["Home", "Profile", "Camera"];
     for (let i = 4; i < 65; i++) {
