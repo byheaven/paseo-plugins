@@ -10,9 +10,9 @@ A monorepo of independently installable [Paseo](https://paseo.sh) plugins for mu
 
 An interactive multi-model design canvas for Paseo (English & Simplified Chinese UI; forked from MIT-licensed `961853266hyt/paseo-plugins:plugins/design-canvas`): renders offline HTML/CSS/SVG artboards beside your conversation in the right Explorer sidebar by default, supports pinned element comments, visual tweaks, inline text/move edits, cross-model target-agent selection with non-interrupting queued delivery, archived session restoration from Design Home, one-click Retina PNG export (single artboard & batch `.zip`), local image drag-and-drop / clipboard paste, and external zero-pollution storage (`~/.paseo/design-canvas/`).
 
-- **Install from Git**:
+- **Install (recommended — per-plugin static registry pin)**:
   ```sh
-  paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-design-canvas
+  paseo plugin install byheaven.github.io/byheaven/paseo-design-canvas
   ```
 - **Overview & capabilities**: [plugins/paseo-design-canvas/OVERVIEW.md](plugins/paseo-design-canvas/OVERVIEW.md)
 
@@ -20,9 +20,9 @@ An interactive multi-model design canvas for Paseo (English & Simplified Chinese
 
 Cross-host inbox and inline chat card plugin for Paseo (currently Chinese UI copy): aggregates non-blocking `ask_user_async` question cards, plain-text reply markers, native tool permission approvals, terminal error alerts, and unread scheduled reports across connected hosts—with embedded live chat, cross-device persistent drafts, block-level report annotations, an optional inbox-first sidebar view, and one-tap bot handoff for terminal failures.
 
-- **Install from Git**:
+- **Install (recommended — per-plugin static registry pin)**:
   ```sh
-  paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-ask-inbox
+  paseo plugin install byheaven.github.io/byheaven/paseo-ask-inbox
   ```
 - **Overview & capabilities**: [plugins/paseo-ask-inbox/OVERVIEW.md](plugins/paseo-ask-inbox/OVERVIEW.md)
 
@@ -30,9 +30,9 @@ Cross-host inbox and inline chat card plugin for Paseo (currently Chinese UI cop
 
 Native creation-time multi-provider smart routing and unified session recovery plugin for Paseo (currently Chinese UI copy): registers a virtual `smart-router` provider that rewrites new sessions in `agent.create.before` directly onto native host providers (`claude`, `codex`, `better-paseo-antigravity`, and more) with zero proxy overhead, selects tiers by live quota burn urgency and expiring-window priority, adapts Codex `service_tier` pace automatically, keeps aggregated multi-pool quotas visible inside `list_profiles`, and unifies mid-session quota failover (`>=30m` wait auto-switch), auto-resume, Pi subscription fallback, transient error auto-retry, and `switch_agent_provider`.
 
-- **Install from Git**:
+- **Install (recommended — per-plugin static registry pin)**:
   ```sh
-  paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-smart-router
+  paseo plugin install byheaven.github.io/byheaven/paseo-smart-router
   ```
 - **Overview & capabilities**: [plugins/paseo-smart-router/OVERVIEW.md](plugins/paseo-smart-router/OVERVIEW.md)
 
@@ -40,9 +40,9 @@ Native creation-time multi-provider smart routing and unified session recovery p
 
 Automatically runs native `/compact` on idle long-context bot conversations (with a per-session opt-in toggle in the composer pill for any normal workspace conversation) after per-provider prompt-cache windows expire, displays live entry-call cache hit ratio and idle duration above the composer across Antigravity, Claude Code, and Codex, and tracks compaction impact and cache-hit trends in a cross-host dashboard (currently Chinese UI copy).
 
-- **Install from Git**:
+- **Install (recommended — per-plugin static registry pin)**:
   ```sh
-  paseo plugin install git:byheaven/paseo-plugins:plugins/paseo-idle-compact
+  paseo plugin install byheaven.github.io/byheaven/paseo-idle-compact
   ```
 - **Overview & capabilities**: [plugins/paseo-idle-compact/OVERVIEW.md](plugins/paseo-idle-compact/OVERVIEW.md)
 
@@ -52,16 +52,38 @@ All three plugins recognise bot chats from [`zwmmm/personal-assistants`](https:/
 
 ## Updating Installed Plugins
 
-When installed from Git, update all plugins on a host directly against `main`:
+Each plugin publishes its own verified commit pin at `https://byheaven.github.io/plugins/byheaven/<plugin-id>.json` automatically after `main` CI passes. Only plugins whose `plugins/<plugin-id>/` subtree changed advance their pin, so updating one plugin never triggers false update prompts on untouched siblings (direct `git:byheaven/paseo-plugins:plugins/<id>` installs remain possible, but track monorepo `main` HEAD across all four plugins).
+
+Update specific plugins by ID (avoid `--all` when unrelated third-party plugins are installed; update `paseo-ask-inbox` before `paseo-smart-router` when both have updates):
 
 ```sh
-paseo plugin update --all --yes
+paseo plugin update paseo-ask-inbox --yes
+paseo plugin update paseo-smart-router --yes
+paseo plugin update paseo-design-canvas --yes
+paseo plugin update paseo-idle-compact --yes
 ```
 
-For a remote daemon host:
+For a remote daemon host, add `--host <host:port>` before `plugin`:
 
 ```sh
-paseo --host <host:port> plugin update --all --yes
+paseo --host <host:port> plugin update paseo-ask-inbox --yes
+```
+
+To roll back a registry-installed plugin, push a forward `git revert` commit on `main` (Paseo registry pins do not accept `--ref` downgrades and treat ancestor pins as `installed-newer`).
+
+### Migrating from Direct Git Installs (Preserve Settings)
+
+Existing direct `git:` installs cannot switch to the static registry via `paseo plugin update`, reinstalling directly fails with an ID conflict, and `paseo plugin remove` deletes `~/.paseo/plugin-settings/<plugin-id>/` (including non-RPC files such as `renderer.json`) while preserving `~/.paseo/plugin-data/<plugin-id>/`. Run this sequence on the daemon host for each plugin (migrate `paseo-ask-inbox` before `paseo-smart-router` during a quiet window with no active turns):
+
+```sh
+id=paseo-ask-inbox
+backup="$HOME/tmp/paseo-plugin-settings-backup/$id"
+mkdir -p "$(dirname "$backup")"
+[ -d "$HOME/.paseo/plugin-settings/$id" ] && cp -a "$HOME/.paseo/plugin-settings/$id" "$backup"
+paseo plugin remove "$id"
+[ -d "$backup" ] && cp -a "$backup" "$HOME/.paseo/plugin-settings/$id"
+paseo plugin install "byheaven.github.io/byheaven/$id"
+paseo plugin ls "$id" --json
 ```
 
 ## Development

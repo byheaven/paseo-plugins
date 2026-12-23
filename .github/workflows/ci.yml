@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'main-ci-and-publish' || format('non-main-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 jobs:
   check-common:
     name: Check shared source
@@ -19,7 +23,7 @@ jobs:
       - name: Plugin copies match the original
         run: node scripts/sync-common.mjs --check
       - name: Unit tests
-        run: bun test common
+        run: bun test common scripts
   check-plugin:
     name: Check ${{ matrix.plugin }}
     runs-on: ubuntu-latest
@@ -115,3 +119,91 @@ jobs:
               --external @tanstack/react-query --external zod \
               --outdir "$out/build-pack/client"
           )
+
+  publish-registry:
+    name: Publish static plugin registry
+    needs: [check-common, check-plugin]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    environment: plugin-registry
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Update and publish changed plugin manifests
+        env:
+          REGISTRY_DEPLOY_KEY: ${{ secrets.REGISTRY_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REGISTRY_DEPLOY_KEY:-}" ]; then
+            echo "REGISTRY_DEPLOY_KEY secret is missing in environment plugin-registry" >&2
+            exit 1
+          fi
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          key_file="$tmp_dir/deploy_key"
+          known_hosts="$tmp_dir/known_hosts"
+          reg_dir="$tmp_dir/registry"
+          report_file="$tmp_dir/report.json"
+
+          umask 077
+          printf '%s\n' "$REGISTRY_DEPLOY_KEY" > "$key_file"
+          chmod 600 "$key_file"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$known_hosts"
+
+          export GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_hosts"
+          export GIT_AUTHOR_NAME="byheaven"
+          export GIT_AUTHOR_EMAIL="30173023+byheaven@users.noreply.github.com"
+          export GIT_COMMITTER_NAME="byheaven"
+          export GIT_COMMITTER_EMAIL="30173023+byheaven@users.noreply.github.com"
+
+          for attempt in 1 2 3; do
+            git -C "$GITHUB_WORKSPACE" fetch --no-tags --quiet origin main
+            rm -rf "$reg_dir"
+            git clone --depth=1 --branch main git@github.com:byheaven/byheaven.github.io.git "$reg_dir"
+            node scripts/update-plugin-registry.mjs \
+              --source-repo "$GITHUB_WORKSPACE" \
+              --registry-dir "$reg_dir" \
+              --target "$GITHUB_SHA" \
+              --main-ref refs/remotes/origin/main \
+              --report-file "$report_file"
+
+            updated_list="$(node -e '
+              const fs = require("node:fs");
+              const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              process.stdout.write(report.updated.map((entry) => entry.pluginId).join(", "));
+            ' "$report_file")"
+
+            if [ -z "$updated_list" ]; then
+              echo "No plugin manifests to push (unchanged or superseded by newer main)."
+              break
+            fi
+
+            git -C "$reg_dir" add -- plugins/byheaven/
+            git -C "$reg_dir" commit -m "chore(registry): update ${updated_list} to ${GITHUB_SHA:0:7}"
+            node scripts/update-plugin-registry.mjs --check-commit --registry-dir "$reg_dir"
+
+            if git -C "$reg_dir" push origin HEAD:refs/heads/main; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Failed to push static registry update after 3 attempts" >&2
+              exit 1
+            fi
+            echo "Registry push raced (attempt $attempt); re-fetching and recomputing from latest remote state..." >&2
+            sleep 2
+          done
+
+          # Always verify all four live HTTPS manifests (including no-op reruns and push-ack retries).
+          node scripts/update-plugin-registry.mjs \
+            --verify-urls "https://byheaven.github.io" \
+            --expect-report "$report_file" \
+            --timeout-ms 180000

@@ -1,0 +1,21 @@
+# Repository Guide (`byheaven/paseo-plugins`)
+
+## Layout & Shared Source
+
+- Four independently installable Paseo plugins live under `plugins/<plugin-id>/`: `paseo-ask-inbox`, `paseo-design-canvas`, `paseo-idle-compact`, and `paseo-smart-router`.
+- Shared source lives in `common/` and is copied into each consuming plugin so every plugin builds and packs standalone. After editing `common/`, run `node scripts/sync-common.mjs` and verify `node scripts/sync-common.mjs --check` plus `bun test common scripts`.
+- Keep this public repository strictly generic and sanitized: no personal emails, local home paths, host names/IPs, bot/schedule IDs, or private configs. Commit author and committer must use GitHub's noreply identity (`30173023+byheaven@users.noreply.github.com`).
+
+## Per-Plugin Static Registry Releases
+
+- Installed daemons track per-plugin commits through the custom static Paseo Registry at `https://byheaven.github.io/plugins/byheaven/<plugin-id>.json` (`paseo plugin install byheaven.github.io/byheaven/<plugin-id>`).
+- On every `push` to `main`, after `check-common` and all four `check-plugin` CI jobs pass, `.github/workflows/ci.yml` runs `publish-registry` (`scripts/update-plugin-registry.mjs`):
+  - Compares each plugin's `plugins/<plugin-id>` Git subtree hash between its currently published manifest commit and `main` HEAD (catching file moves, deletions, and synced `common/` copies with zero rename blind spots).
+  - Advances ONLY manifests whose `plugins/<plugin-id>` subtree actually changed; edits limited to root docs, `docs/`, `.github/`, `scripts/`, or `common/*.test.ts` produce zero registry updates.
+  - Verifies live HTTPS `200` responses with `redirect: "error"` before reporting green.
+- Never hand-edit `byheaven/byheaven.github.io` manifests during normal releases. Wait for `push: main` CI (`publish-registry`) to pass, then update only the affected plugin ID(s) on target hosts (avoid `--all`, which checks unrelated third-party plugins). When both `paseo-ask-inbox` and `paseo-smart-router` update on the same host, update `paseo-ask-inbox` before `paseo-smart-router`.
+
+## Rollback
+
+- Paseo registry installations reject `--ref` overrides and classify ancestor pins as `installed-newer`. To roll back a broken release, push a forward `git revert` commit to `main`, let `publish-registry` publish the new descendant SHA for the reverted plugin, and run `paseo plugin update <plugin-id> --yes`.
+- Before removing and reinstalling any plugin on a host, back up the entire `~/.paseo/plugin-settings/<plugin-id>/` directory (preserving modes) and restore it on disk before `install`, because `paseo plugin remove` deletes `plugin-settings/<plugin-id>` (including non-RPC files such as `renderer.json`) while keeping `plugin-data/<plugin-id>`.
