@@ -229,3 +229,66 @@ export async function getScheduleMetaById(scheduleId: string): Promise<ScheduleM
   const list = await listScheduleMeta(true);
   return list.find((entry) => entry.id === trimmed) ?? null;
 }
+
+export interface ActiveScheduleTargets {
+  readonly readable: boolean;
+  readonly agentIds: ReadonlySet<string>;
+  readonly workspaceIds: ReadonlySet<string>;
+}
+
+/** Fail-closed scan of enabled schedules targeting existing agents or workspaces. */
+export async function listActiveScheduleTargets(
+  paseoHome = resolvePaseoHome(),
+): Promise<ActiveScheduleTargets> {
+  const agentIds = new Set<string>();
+  const workspaceIds = new Set<string>();
+  const dirState = await readSchedulesDirMtime(paseoHome);
+  if (!dirState.readable) return { readable: false, agentIds, workspaceIds };
+  if (!dirState.exists) return { readable: true, agentIds, workspaceIds };
+
+  const dir = join(paseoHome, "schedules");
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return { readable: true, agentIds, workspaceIds };
+    }
+    return { readable: false, agentIds, workspaceIds };
+  }
+
+  let readable = true;
+  await Promise.all(
+    names
+      .filter((name) => name.endsWith(".json"))
+      .map(async (file) => {
+        try {
+          const parsed = JSON.parse(await readFile(join(dir, file), "utf8")) as Record<string, unknown>;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            readable = false;
+            return;
+          }
+          if (parsed.enabled === false || parsed.paused === true || parsed.status === "paused") return;
+          const target =
+            parsed.target && typeof parsed.target === "object" && !Array.isArray(parsed.target)
+              ? (parsed.target as Record<string, unknown>)
+              : null;
+          if (!target) return;
+          const agentId = typeof target.agentId === "string" ? target.agentId.trim() : "";
+          if (agentId) agentIds.add(agentId);
+          const workspaceId = typeof target.workspaceId === "string" ? target.workspaceId.trim() : "";
+          if (workspaceId) workspaceIds.add(workspaceId);
+          const cfg =
+            target.config && typeof target.config === "object" && !Array.isArray(target.config)
+              ? (target.config as Record<string, unknown>)
+              : null;
+          const cfgWorkspaceId = typeof cfg?.workspaceId === "string" ? cfg.workspaceId.trim() : "";
+          if (cfgWorkspaceId) workspaceIds.add(cfgWorkspaceId);
+        } catch {
+          readable = false;
+        }
+      }),
+  );
+
+  return { readable, agentIds, workspaceIds };
+}

@@ -206,6 +206,11 @@ export const askInboxSettingsSchema = z.object({
   handoffGuidance: z.string().max(2000).default(""),
   promptTitlePathMarkers: z.array(z.string().trim().min(1).max(256)).default([]),
   projectOverview: projectOverviewConfigSchema.default(DEFAULT_PROJECT_OVERVIEW_CONFIG),
+  idleArchiveEnabled: z.boolean().default(false),
+  idleArchiveDays: z.number().int().min(1).max(365).default(3),
+  idleArchiveIntervalMinutes: z.number().int().min(5).max(1440).default(180),
+  idleArchiveOptOutLabel: z.string().trim().max(64).default("keep"),
+  idleArchiveSnapshotDirtyWorktrees: z.boolean().default(false),
 });
 
 export type AskInboxConfig = z.output<typeof askInboxSettingsSchema>;
@@ -272,6 +277,31 @@ export function parseAskInboxConfig(raw: unknown): AskInboxConfig {
       shape.projectOverview,
       record.projectOverview,
       DEFAULT_ASK_INBOX_CONFIG.projectOverview,
+    ),
+    idleArchiveEnabled: parseField(
+      shape.idleArchiveEnabled,
+      record.idleArchiveEnabled,
+      DEFAULT_ASK_INBOX_CONFIG.idleArchiveEnabled,
+    ),
+    idleArchiveDays: parseField(
+      shape.idleArchiveDays,
+      record.idleArchiveDays,
+      DEFAULT_ASK_INBOX_CONFIG.idleArchiveDays,
+    ),
+    idleArchiveIntervalMinutes: parseField(
+      shape.idleArchiveIntervalMinutes,
+      record.idleArchiveIntervalMinutes,
+      DEFAULT_ASK_INBOX_CONFIG.idleArchiveIntervalMinutes,
+    ),
+    idleArchiveOptOutLabel: parseField(
+      shape.idleArchiveOptOutLabel,
+      record.idleArchiveOptOutLabel,
+      DEFAULT_ASK_INBOX_CONFIG.idleArchiveOptOutLabel,
+    ),
+    idleArchiveSnapshotDirtyWorktrees: parseField(
+      shape.idleArchiveSnapshotDirtyWorktrees,
+      record.idleArchiveSnapshotDirtyWorktrees,
+      DEFAULT_ASK_INBOX_CONFIG.idleArchiveSnapshotDirtyWorktrees,
     ),
   };
 }
