@@ -1,17 +1,13 @@
 import type { LivingArtboardImpact, LivingImpactReport } from "../shared/rpc";
 import type { DesignCanvasConfig } from "../shared/settings";
 import { type CommandRunner, defaultCommandRunner } from "./github-guard";
-import {
-  checkLivingDesigns,
-  discardLivingCandidate,
-  persistLivingState,
-  readCanvasFileDistinguishingMissing,
-  startLivingRefresh,
-} from "./living";
-import { analyzeLivingImpact } from "./living-impact";
+import { checkLivingDesigns, discardLivingCandidate, startLivingRefresh } from "./living";
+import { analyzeLivingImpact, resolveLivingModelConfig } from "./living-impact";
+import { startLivingRecapture } from "./living-recapture";
 import { inferArtboardScopes } from "./living-scopes";
 import * as store from "./store";
-import type { PaseoApi } from "./workspace";
+import { captureDesignSnapshot } from "./sync-bundle";
+import { type PaseoApi, probeWorkspaceState } from "./workspace";
 
 const STALE_ANCHOR_RE = /changed (?:locally )?before confirmation/;
 
@@ -21,6 +17,7 @@ export interface LivingSyncInput {
   workspaceId: string;
   slug: string;
   config: DesignCanvasConfig;
+  getConfig?: () => DesignCanvasConfig;
   paseo: PaseoApi;
   paseoHome?: string;
   runner?: CommandRunner;
@@ -31,95 +28,275 @@ export interface LivingSyncResult {
   slug: string;
   report: LivingImpactReport;
   refreshingArtboardIds: string[];
+  /** Always empty so older unrefreshed clients never send recapture prompts into the left chat. */
   recaptureArtboardIds: string[];
+  /** Screenshot artboards currently being recaptured by the host-managed standalone session. */
+  recapturingArtboardIds: string[];
+  /** Agent ID of the host-managed standalone screenshot recapture session, when active. */
+  recaptureAgentId: string | null;
   paused: "comments" | "conflict" | null;
   error: string | null;
 }
 
 /**
- * Everything one click on "sync" does on the host: looks at the latest upstream code, then starts
- * refreshing the affected HTML artboards. Artboards made of real screenshots are only named, because
- * an agent in a chat has to run the app to capture them again. The click is the user's go-ahead for
- * the run and for installing what it produces.
+ * Everything one click on "Sync" does on the host:
+ * 1. Enforces `livingCatchupEnabled` and active workspace state BEFORE touching disk or models.
+ * 2. Fetches latest upstream code and computes per-artboard impact while pinning the clicked `designId`.
+ * 3. Resolves ONE compliant lightweight non-Opus model (`livingModelRoute`, default `smart-router/mechanical`)
+ *    shared by BOTH HTML refreshes and standalone screenshot recapture sessions.
+ * 4. Independently starts HTML incremental refresh AND/OR an isolated host-side screenshot recapture
+ *    session (never touching the left design chat, never stealing focus, never using Opus/`design`).
  */
 export async function syncLivingDesign(input: LivingSyncInput): Promise<LivingSyncResult> {
+  const activeConfig = () => input.getConfig?.() ?? input.config;
+  if (!activeConfig().livingCatchupEnabled) {
+    throw new Error("Living Design is disabled in Design Canvas settings.");
+  }
+
+  const wsState = await probeWorkspaceState(input.paseo, input.workspaceId);
+  if (wsState === "archived") {
+    throw new Error("This workspace is archived or being archived; reopen the design in an active workspace to sync.");
+  }
+
   const runner = input.runner ?? defaultCommandRunner;
-  const analyze = (): Promise<LivingImpactReport> => analyzeLivingImpact({ ...input, runner, fetchOrigin: false });
+  const analyze = (): Promise<LivingImpactReport> =>
+    analyzeLivingImpact({
+      ...input,
+      config: activeConfig(),
+      runner,
+      fetchOrigin: false,
+    });
 
-  const { originFetched } = await checkLivingDesigns({ ...input, runner, fetchOrigin: true });
-  let report = await analyze();
-  const done = (rest: Partial<LivingSyncResult> = {}): LivingSyncResult => ({
-    slug: input.slug,
-    report: { ...report, originFetched },
-    refreshingArtboardIds: [],
-    recaptureArtboardIds: [],
-    paused: null,
-    error: null,
-    ...rest,
+  // Pin clicked design identity BEFORE fetching origin or writing inferred scopes so a concurrent
+  // remote replacement (including replacing a legacy design lacking designId) can never be auto-authorized (P1-3).
+  const initialManifest = (await store.readManifest(input.storageRoot, input.slug)).manifest;
+  if (!initialManifest?.living) {
+    throw new Error(`Design "${input.slug}" does not follow any code.`);
+  }
+  const clickedDesignId = initialManifest.designId ?? null;
+  const clickedLegacyDigest =
+    clickedDesignId === null
+      ? ((await captureDesignSnapshot(input.storageRoot, input.slug).catch(() => null))?.contentDigest ?? null)
+      : null;
+
+  const { originFetched } = await checkLivingDesigns({
+    ...input,
+    config: activeConfig(),
+    runner,
+    fetchOrigin: true,
   });
-  if (!report.hasLiving) throw new Error(`Design "${input.slug}" does not follow any code.`);
+  let report = await analyze();
 
-  const pending = report.pendingRefresh;
-  if (pending?.status === "running" || (pending?.applyWhenReady && pending.status === "candidate_ready")) {
-    return done({ refreshingArtboardIds: pending.selectedArtboardIds });
+  const isolatedActiveRecapture = (r: LivingImpactReport) =>
+    r.recapture && r.recapture.isolated === true && r.recapture.active ? r.recapture : null;
+
+  const done = (rest: Partial<LivingSyncResult> = {}): LivingSyncResult => {
+    const activeRec = isolatedActiveRecapture(report);
+    return {
+      slug: input.slug,
+      report: { ...report, originFetched },
+      refreshingArtboardIds: [],
+      recaptureArtboardIds: [],
+      recapturingArtboardIds: activeRec ? activeRec.artboardIds : [],
+      recaptureAgentId: activeRec ? activeRec.agentId : null,
+      paused: null,
+      error: null,
+      ...rest,
+    };
+  };
+
+  if (!report.hasLiving) throw new Error(`Design "${input.slug}" does not follow any code.`);
+  if (
+    (report.designId ?? null) !== clickedDesignId ||
+    (clickedLegacyDigest !== null && report.liveDigest !== null && report.liveDigest !== clickedLegacyDigest)
+  ) {
+    return done({
+      error: "This design was replaced while syncing. Look at the new version, then sync again.",
+    });
   }
   if (report.hasSyncConflict) return done({ paused: "conflict" });
   if (report.status === "blocked_by_unreadable_state") return done({ error: report.error });
-  // A finished run held back by a comment installs once that comment is settled; any other leftover starts over.
-  if (pending?.candidateReady && !(pending.applyWhenReady && pending.status === "blocked_by_open_comments")) {
+
+  const pending = report.pendingRefresh;
+  const htmlAlreadyRunning = Boolean(
+    pending?.status === "running" || (pending?.applyWhenReady && pending.status === "candidate_ready"),
+  );
+  // A finished HTML run held back by a comment installs once settled; any other leftover starts over.
+  if (!htmlAlreadyRunning && pending?.candidateReady && !(pending.applyWhenReady && pending.status === "blocked_by_open_comments")) {
     await discardLivingCandidate({ ...input, expectedRunId: pending.runId });
   }
 
   await fetchMissingBaselines(report, input.workspaceRoot, runner);
-  await applyInferredScopes(input);
+  await applyInferredScopes(input, clickedDesignId, clickedLegacyDigest);
   report = await analyze();
 
-  const affected = report.artboards.filter(
-    (board) => board.targetCommit && (board.status === "stale" || board.status === "unknown"),
-  );
-  // An open comment is feedback on what is there now, so that artboard waits until it is settled.
-  const ready = affected.filter((board) => board.openComments === 0);
-  const beingRecaptured = report.recapture?.active ? report.recapture.artboardIds : [];
-  const recaptureArtboardIds = idsOf(ready.filter((board) => board.kind === "screenshot")).filter(
-    (id) => !beingRecaptured.includes(id),
-  );
-  const refreshingArtboardIds = idsOf(ready.filter((board) => board.kind === "html"));
-  if (refreshingArtboardIds.length === 0) {
-    return done({ recaptureArtboardIds, paused: affected.length > 0 && ready.length === 0 ? "comments" : null });
+  if ((report.designId ?? null) !== clickedDesignId) {
+    return done({
+      error: "This design was replaced while syncing. Look at the new version, then sync again.",
+    });
+  }
+  if (!activeConfig().livingCatchupEnabled) {
+    throw new Error("Living Design is disabled in Design Canvas settings.");
   }
 
-  const start = () =>
-    startLivingRefresh({
-      ...input,
-      runner,
-      artboardIds: refreshingArtboardIds,
-      authorizeLocal: true,
-      expectedDesignId: report.designId,
-      expectedLivingConfigHash: report.livingConfigHash ?? undefined,
-      expectedTargetCommit: report.targetCommit ?? undefined,
-      expectedLiveDigest: report.liveDigest ?? undefined,
+  const computePlan = (currentReport: LivingImpactReport) => {
+    const affected = currentReport.artboards.filter(
+      (board) => board.targetCommit && (board.status === "stale" || board.status === "unknown"),
+    );
+    const ready = affected.filter((board) => board.openComments === 0);
+    const activeHtml =
+      currentReport.pendingRefresh?.status === "running" ||
+      (currentReport.pendingRefresh?.applyWhenReady && currentReport.pendingRefresh.status === "candidate_ready");
+    const htmlIds = activeHtml ? [] : idsOf(ready.filter((board) => board.kind === "html"));
+    const existingRecapture = isolatedActiveRecapture(currentReport);
+    const sameCommitActiveRecapture = Boolean(
+      existingRecapture &&
+        currentReport.targetCommit &&
+        existingRecapture.targetCommit === currentReport.targetCommit,
+    );
+    const activeRecaptureIds = sameCommitActiveRecapture ? existingRecapture!.artboardIds : [];
+    const screenshotReadyIds = idsOf(ready.filter((board) => board.kind === "screenshot"));
+    // Only skip screenshot start when the active isolated recapture for THIS exact targetCommit already covers every ready screenshot artboard.
+    const screenshotIdsToStart =
+      screenshotReadyIds.length > 0 && screenshotReadyIds.every((id) => activeRecaptureIds.includes(id))
+        ? []
+        : screenshotReadyIds;
+    return {
+      affected,
+      ready,
+      activeHtml,
+      activeHtmlIds: activeHtml ? (currentReport.pendingRefresh?.selectedArtboardIds ?? []) : [],
+      htmlIds,
+      screenshotIdsToStart,
+      activeRecaptureIds,
+    };
+  };
+
+  let plan = computePlan(report);
+  const needsModel = plan.htmlIds.length > 0 || plan.screenshotIdsToStart.length > 0;
+
+  if (!needsModel) {
+    const allBlockedByComments =
+      plan.affected.length > 0 && plan.ready.length === 0 && !plan.activeHtml && plan.activeRecaptureIds.length === 0;
+    return done({
+      refreshingArtboardIds: plan.activeHtmlIds,
+      paused: allBlockedByComments ? "comments" : null,
     });
+  }
+
+  // Resolve ONE compliant lightweight non-Opus model up front so missing/disallowed models fail closed before spawning either worker.
+  let model;
   try {
-    const started = await start().catch(async (error: unknown) => {
-      // Something was saved between looking and starting; look once more.
+    model = await resolveLivingModelConfig(input.paseo, activeConfig());
+  } catch (err) {
+    return done({
+      refreshingArtboardIds: plan.activeHtmlIds,
+      error: describe(err),
+    });
+  }
+
+  const errors: string[] = [];
+  let refreshingArtboardIds = [...plan.activeHtmlIds];
+  let recapturingArtboardIds = [...plan.activeRecaptureIds];
+  let recaptureAgentId: string | null = isolatedActiveRecapture(report)?.agentId ?? null;
+
+  const withSingleStaleRetry = async <T>(
+    run: (curReport: LivingImpactReport, curPlan: ReturnType<typeof computePlan>) => Promise<T>,
+  ): Promise<T> => {
+    try {
+      return await run(report, plan);
+    } catch (error) {
       if (!STALE_ANCHOR_RE.test(describe(error))) throw error;
-      const clicked = report;
+      const prev = report;
       report = await analyze();
-      if (report.designId !== clicked.designId || report.livingConfigHash !== clicked.livingConfigHash) {
+      if (
+        (report.designId ?? null) !== clickedDesignId ||
+        (report.designId ?? null) !== (prev.designId ?? null) ||
+        report.livingConfigHash !== prev.livingConfigHash
+      ) {
         throw new Error("This design was replaced while syncing. Look at the new version, then sync again.");
       }
-      return start();
-    });
+      plan = computePlan(report);
+      return await run(report, plan);
+    }
+  };
+
+  // 1. Start HTML incremental refresh (if needed).
+  if (plan.htmlIds.length > 0) {
+    try {
+      const started = await withSingleStaleRetry(async (curReport, curPlan) => {
+        if (curPlan.htmlIds.length === 0) return null;
+        return startLivingRefresh({
+          ...input,
+          config: activeConfig(),
+          getConfig: activeConfig,
+          preResolvedModel: model,
+          runner,
+          artboardIds: curPlan.htmlIds,
+          authorizeLocal: true,
+          expectedDesignId: clickedDesignId,
+          expectedLivingConfigHash: curReport.livingConfigHash ?? undefined,
+          expectedTargetCommit: curReport.targetCommit ?? undefined,
+          expectedLiveDigest: curReport.liveDigest ?? undefined,
+        });
+      });
+      if (started) {
+        if (started.status === "running") {
+          refreshingArtboardIds = started.selectedArtboardIds;
+        } else if (started.error) {
+          errors.push(started.error);
+        }
+      }
+    } catch (error) {
+      errors.push(describe(error));
+    }
     report = await analyze();
-    if (started.status !== "running") return done({ recaptureArtboardIds, error: started.error });
-    return done({ refreshingArtboardIds, recaptureArtboardIds });
-  } catch (error) {
-    return done({ recaptureArtboardIds, error: describe(error) });
+    plan = computePlan(report);
   }
+
+  // 2. Independently start standalone non-Opus screenshot recapture (if needed).
+  if (plan.screenshotIdsToStart.length > 0) {
+    try {
+      const startedRecapture = await withSingleStaleRetry(async (curReport, curPlan) => {
+        if (curPlan.screenshotIdsToStart.length === 0) return null;
+        return startLivingRecapture({
+          ...input,
+          config: activeConfig(),
+          getConfig: activeConfig,
+          preResolvedModel: model,
+          runner,
+          artboardIds: curPlan.screenshotIdsToStart,
+          authorizeLocal: true,
+          expectedDesignId: clickedDesignId,
+          expectedLivingConfigHash: curReport.livingConfigHash ?? undefined,
+          expectedTargetCommit: curReport.targetCommit ?? undefined,
+          expectedLiveDigest: curReport.liveDigest ?? undefined,
+        });
+      });
+      if (startedRecapture) {
+        recapturingArtboardIds = startedRecapture.artboardIds;
+        recaptureAgentId = startedRecapture.agentId;
+      }
+    } catch (error) {
+      errors.push(describe(error));
+    }
+    report = await analyze();
+  }
+
+  const finalActiveRec = isolatedActiveRecapture(report);
+  return done({
+    refreshingArtboardIds,
+    recapturingArtboardIds: finalActiveRec ? finalActiveRec.artboardIds : recapturingArtboardIds,
+    recaptureAgentId: finalActiveRec ? finalActiveRec.agentId : recaptureAgentId,
+    error: errors.length > 0 ? errors.join(" ") : null,
+  });
 }
 
-/** Remembers which chat was asked to recapture which artboards, so every open canvas shows it. */
-export async function recordLivingRecapture(input: {
+/**
+ * Deprecated legacy client-handoff RPC handler kept as an intentional no-op so unrefreshed clients
+ * cannot overwrite host-managed standalone recapture state with a left-chat agentId.
+ */
+export async function recordLivingRecapture(_input: {
   storageRoot: string;
   workspaceRoot?: string | null;
   workspaceId?: string | null;
@@ -129,18 +306,7 @@ export async function recordLivingRecapture(input: {
   artboardIds: string[];
   now?: () => number;
 }): Promise<void> {
-  const now = input.now ?? Date.now;
-  const { agentId, targetCommit, artboardIds } = input;
-  await store.withDesignLock(input.storageRoot, input.slug, async () => {
-    const { canvas } = await readCanvasFileDistinguishingMissing(input.storageRoot);
-    const state = canvas?.livingState?.[input.slug] ?? { status: "stale" as const, targetCommit, updatedAt: now() };
-    await persistLivingState(
-      input.storageRoot,
-      input.slug,
-      { ...state, recapture: { agentId, targetCommit, artboardIds, sentAt: now() } },
-      { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot },
-    );
-  });
+  // Host-side syncLivingDesign exclusively owns livingState.recapture now.
 }
 
 /** A shallow clone, or a baseline from a deleted branch, may lack a commit that origin still has. */
@@ -157,10 +323,19 @@ async function fetchMissingBaselines(report: LivingImpactReport, workspaceRoot: 
  * Stores the worked-out artboard scopes in the design. The design's own list stays as it was, so older
  * versions of this plugin still see it and anything the guess left out keeps being noticed.
  */
-async function applyInferredScopes(input: LivingSyncInput): Promise<void> {
+async function applyInferredScopes(
+  input: LivingSyncInput,
+  expectedDesignId: string | null,
+  expectedLegacyDigest: string | null,
+): Promise<void> {
   await store.withDesignLock(input.storageRoot, input.slug, async () => {
     const { manifest } = await store.readManifest(input.storageRoot, input.slug);
     if (!manifest) return;
+    if ((manifest.designId ?? null) !== expectedDesignId) return;
+    if (expectedLegacyDigest !== null) {
+      const snap = await captureDesignSnapshot(input.storageRoot, input.slug).catch(() => null);
+      if (!snap || snap.contentDigest !== expectedLegacyDigest) return;
+    }
     const livingScopes = await inferArtboardScopes({ ...input, manifest });
     if (livingScopes) await store.writeManifest(input.storageRoot, input.slug, { ...manifest, livingScopes });
   });

@@ -1259,7 +1259,7 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
     const fakePaseo = {
       providers: {
         snapshot: async () => ({
-          entries: [{ provider: "codex", enabled: true, models: [{ id: "gpt-6", isDefault: true }] }],
+          entries: [{ provider: "codex", enabled: true, models: [{ id: "gpt-6-mini", isDefault: true }] }],
         }),
       },
       workspaces: {
@@ -1267,13 +1267,18 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
           agents: {
             create: async () => {
               spawnedCount += 1;
-              return { id: `bg-${spawnedCount}` };
+              const id = `bg-${spawnedCount}`;
+              return { id, current: () => ({ id, provider: "codex", model: "gpt-6-mini", status: "idle" }) };
             },
           },
         }),
       },
       agents: {
-        ref: () => ({ refresh: async () => ({ agent: { status: "running" } }) }),
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, provider: "codex", model: "gpt-6-mini", status: "running" } }),
+          send: async () => {},
+          archive: async () => {},
+        }),
       },
     } as never;
 
@@ -2183,7 +2188,7 @@ describe("Living Design candidate readiness & targetCommit identity binding", ()
             await runGit(worktreeA, ["commit", "--amend", "-m", "commit C"]);
             await runGit(worktreeA, ["push", "--force", "origin", "main"]);
             commitC = await runGit(worktreeA, ["rev-parse", "HEAD"]);
-            return { agent: { status: "idle" } };
+            return { agent: { status: "idle", provider: "antigravity", model: "gemini-helium" } };
           },
         }),
       },

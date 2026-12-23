@@ -102,40 +102,53 @@ export function LivingBarView(props: LivingBarProps) {
         minHeight: TOUCH + 4,
         paddingLeft: 12,
         paddingRight: 8,
-        paddingVertical: 4,
+        paddingVertical: 6,
         backgroundColor: colors.surface1,
         borderBottomWidth: 1,
         borderColor: colors.border,
         flexDirection: "row",
+        flexWrap: "wrap",
         alignItems: "center",
         gap: 8,
       }}
     >
-      {working ? (
-        <ActivityIndicator size="small" color={colors.accent} />
-      ) : (
-        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: colors.statusWarning }} />
-      )}
-      <Text accessibilityLiveRegion="polite" style={{ color: colors.foreground, fontSize: size, lineHeight: size * 1.45, flex: 1 }}>
-        {livingBarText(bar, t)}
-      </Text>
-      {working ? (
-        bar.agentId && props.onOpenAgent ? button("chat", t("livingViewProgress"), () => props.onOpenAgent?.(bar.agentId!)) : null
-      ) : (
-        <>
-          {button("ignore", t("livingIgnore"), props.onIgnore, { hint: t("livingIgnoreHint") })}
-          {bar.kind === "comments"
-            ? button("comments", t("livingViewComments"), props.onViewComments, { tone: "primary" })
-            : bar.kind === "recapture_stopped" && bar.agentId && props.onOpenAgent
-              ? button("chat", t("livingHandleInChat"), () => props.onOpenAgent?.(bar.agentId!), { tone: "primary" })
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexGrow: 1, flexShrink: 1, minWidth: 150 }}>
+        {working ? (
+          <ActivityIndicator size="small" color={colors.accent} />
+        ) : (
+          <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: colors.statusWarning }} />
+        )}
+        <Text accessibilityLiveRegion="polite" style={{ color: colors.foreground, fontSize: size, lineHeight: size * 1.45, flex: 1 }}>
+          {livingBarText(bar, t)}
+        </Text>
+      </View>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 6, marginLeft: "auto" }}>
+        {working ? (
+          bar.agentId && props.onOpenAgent
+            ? button(
+                "chat",
+                t(bar.waitingPermission ? "livingHandlePermission" : "livingViewProgress"),
+                () => props.onOpenAgent?.(bar.agentId!),
+                bar.waitingPermission ? { tone: "primary" } : undefined,
+              )
+            : null
+        ) : (
+          <>
+            {button("ignore", t("livingIgnore"), props.onIgnore, { hint: t("livingIgnoreHint") })}
+            {bar.agentId && props.onOpenAgent
+              ? button("chat", t("livingViewRecaptureSession"), () => props.onOpenAgent?.(bar.agentId!), { tone: "secondary" })
+              : null}
+            {bar.kind === "comments"
+              ? button("comments", t("livingViewComments"), props.onViewComments, { tone: "primary" })
               : button(
                   "sync",
                   t(bar.kind === "edited" || bar.kind === "recapture_stopped" ? "livingSyncAgain" : "livingSync"),
                   props.onSync,
                   { tone: "primary" },
                 )}
-        </>
-      )}
+          </>
+        )}
+      </View>
     </View>
   );
 }

@@ -1053,21 +1053,6 @@ export function MobileCanvas({
     flushEdits: flushMobileWrites,
     isEditing: (targetSlug, artboardIds) =>
       newCommentDraft?.slug === targetSlug && artboardIds.includes(newCommentDraft.artboardId),
-    designContext: (targetSlug) => ({
-      manifest: designRef.current?.slug === targetSlug ? designRef.current.manifest : null,
-      storagePath: designRef.current?.storagePath ?? listRef.current?.storagePath ?? null,
-    }),
-    sendToChat: async (targetSlug, build) => {
-      let target: { id: string; title: string } | null = targetResolution.agent;
-      if (!target) {
-        if (!effectiveCreateSession) throw new Error(t("mobileSendOptionAutoNone"));
-        const created = await effectiveCreateSession(targetSlug);
-        target = { id: created.agentId, title: created.title ?? designRef.current?.manifest?.title ?? targetSlug };
-      }
-      const message = build(target.id);
-      await apiRef.current.sendToAgent(target.id, message.text, message.messageId, targetSlug);
-      return { agentId: target.id, title: target.title };
-    },
     onDesignChanged: async (targetSlug) => {
       await loadList();
       if (currentSlugRef.current === targetSlug) await loadDesign(targetSlug);
@@ -1100,8 +1085,6 @@ export function MobileCanvas({
     api: () => livingHostRef.current!.api(),
     flushEdits: (targetSlug) => livingHostRef.current!.flushEdits(targetSlug),
     isEditing: (targetSlug, artboardIds) => livingHostRef.current!.isEditing(targetSlug, artboardIds),
-    designContext: (targetSlug) => livingHostRef.current!.designContext(targetSlug),
-    sendToChat: (targetSlug, build) => livingHostRef.current!.sendToChat(targetSlug, build),
     onDesignChanged: (targetSlug) => livingHostRef.current!.onDesignChanged(targetSlug),
     onLivingChanged: (targetSlug) => livingHostRef.current!.onLivingChanged(targetSlug),
     notify: (notice) => livingHostRef.current!.notify(notice),
@@ -1129,10 +1112,11 @@ export function MobileCanvas({
   const recaptureAgentStatus = useMemo(() => {
     if (!recapture) return null;
     const match = liveAgents?.find((entry) => entry.id === recapture.agentId);
-    return match ? match.status : agentStatus;
-  }, [agentStatus, liveAgents, recapture]);
+    // Standalone background recapture sessions are not listed in `liveAgents`; never infer from left chat status.
+    return match ? match.status : null;
+  }, [liveAgents, recapture]);
   useEffect(() => {
-    if (!recapture || !api.getLivingImpact || effectiveReadOnly) return;
+    if (!recapture || !recaptureAgentStatus || !api.getLivingImpact || effectiveReadOnly) return;
     const running = recaptureAgentStatus === "running" || recaptureAgentStatus === "initializing";
     if (running !== recapture.active) living.recheck(2_000);
   }, [api.getLivingImpact, effectiveReadOnly, living, recapture, recaptureAgentStatus]);

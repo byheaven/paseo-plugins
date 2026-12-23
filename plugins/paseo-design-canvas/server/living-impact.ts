@@ -4,11 +4,15 @@ import {
   hasLivingTracking,
   isOpen,
   type LivingArtboardKind,
-  type LivingRecapture,
   type LivingRuntimeStatus,
 } from "../shared/design";
 import type { LivingArtboardImpact, LivingFilteredPath, LivingFilteredReason, LivingImpactReport } from "../shared/rpc";
-import { type DesignCanvasConfig, isDisallowedLivingModelTarget } from "../shared/settings";
+import {
+  type DesignCanvasConfig,
+  isDisallowedLivingModelTarget,
+  isEligibleLivingModelCandidate,
+  LIGHTWEIGHT_LIVING_MODEL_RE,
+} from "../shared/settings";
 import { parseImageDimensions } from "./assets";
 import {
   type CommandRunner,
@@ -26,6 +30,7 @@ import {
   isLivingCandidateReady,
   matchWatchPath,
 } from "./living";
+import { inspectLivingRecapture } from "./living-recapture";
 import { findReferencedFiles, inferArtboardScopes, resolveWatchScopes } from "./living-scopes";
 import { resolvePaseoHome } from "./paths";
 import * as store from "./store";
@@ -38,7 +43,6 @@ const MAX_DIFF_INSPECT_BYTES = 256 * 1024;
 const COMMIT_SHA_RE = /^[a-f0-9]{7,40}$/;
 
 const RASTER_EXTS: ReadonlySet<string> = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
-const LIGHTWEIGHT_MODEL_RE = /(^|[-_./:\s])(helium|flash|mini|haiku|nano|lite|fast|spark|small)([-_./:\s0-9]|$)/i;
 const SMART_ROUTER_PROVIDER = "smart-router";
 
 function within(base: string, target: string): boolean {
@@ -46,9 +50,9 @@ function within(base: string, target: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-function isSmartRouterModelUnavailable(model: { description?: string | null; label?: string | null }): boolean {
-  const text = `${model.label ?? ""} ${model.description ?? ""}`.toLowerCase();
-  return /unavailable|不可用|无可用|no healthy|exhausted|disabled/.test(text);
+export function isScreenSizedDimensions(dims: { width: number; height: number } | null | undefined): boolean {
+  if (!dims) return false;
+  return (dims.width >= 240 && dims.height >= 360) || (dims.width >= 360 && dims.height >= 240);
 }
 
 export interface LivingModelOption {
@@ -66,7 +70,8 @@ export interface ResolvedLivingModel {
 
 /**
  * Lists all compliant lightweight Living Design model options available on this host.
- * Strictly excludes `smart-router/design` and every Opus model or route resolving to Opus.
+ * Shares the exact same `isEligibleLivingModelCandidate` policy as `auto` and explicit selection:
+ * strictly excludes `smart-router/design`, Opus, unconfigured/unavailable routes, and heavy native models.
  */
 export async function listAllowedLivingModels(paseo: PaseoApi): Promise<{
   autoResolved: string | null;
@@ -82,19 +87,25 @@ export async function listAllowedLivingModels(paseo: PaseoApi): Promise<{
     const isRouter = entry.provider === SMART_ROUTER_PROVIDER;
     for (const m of entry.models) {
       if (!m.id || m.isSelectable === false) continue;
-      if (isRouter && isSmartRouterModelUnavailable(m)) continue;
       const value = `${entry.provider}/${m.id}`;
-      if (
-        isDisallowedLivingModelTarget({
-          provider: entry.provider,
-          model: m.id,
-          value,
-          label: m.label,
-          description: m.description,
-        })
-      ) {
-        continue;
-      }
+      const extModel = m as {
+        available?: boolean;
+        disabled?: boolean;
+        status?: string | null;
+      };
+      const eligibility = isEligibleLivingModelCandidate({
+        provider: entry.provider,
+        model: m.id,
+        value,
+        label: m.label,
+        description: m.description,
+        isRouter,
+        isSelectable: m.isSelectable,
+        available: extModel.available,
+        disabled: extModel.disabled,
+        status: extModel.status,
+      });
+      if (!eligibility.eligible) continue;
       options.push({
         value,
         label: m.label?.trim() || value,
@@ -104,22 +115,17 @@ export async function listAllowedLivingModels(paseo: PaseoApi): Promise<{
     }
   }
 
-  // Sort Smart Router lightweight routes first (`mechanical`, `general`), then native lightweight models, then other compliant models.
+  // Sort Smart Router lightweight routes first (`mechanical`, `general`), then native lightweight models.
   const rank = (opt: LivingModelOption): number => {
     const low = opt.value.toLowerCase();
     if (low === "smart-router/mechanical") return 0;
     if (low === "smart-router/general") return 1;
-    if (opt.isRoute) return 4;
-    if (LIGHTWEIGHT_MODEL_RE.test(`${opt.value} ${opt.label}`)) return 2;
-    return 3;
+    if (opt.isRoute) return 3;
+    if (LIGHTWEIGHT_LIVING_MODEL_RE.test(`${opt.value} ${opt.label}`)) return 2;
+    return 4;
   };
   options.sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
-
-  // Keep the settings dropdown focused on genuinely lightweight options (routes + lightweight native models)
-  // so heavy/orchestrator models do not flood or overflow the picker; only fall back to other non-Opus models
-  // when no lightweight options exist on the host.
-  const focused = options.filter((opt) => rank(opt) <= 2);
-  const filteredOptions = (focused.length > 0 ? focused : options.slice(0, 6)).slice(0, 12);
+  const filteredOptions = options.slice(0, 12);
 
   let autoResolved: string | null = null;
   let autoError: string | null = null;
@@ -133,10 +139,10 @@ export async function listAllowedLivingModels(paseo: PaseoApi): Promise<{
 }
 
 /**
- * Resolves a compliant lightweight model/route for Living Design summary & incremental HTML refresh.
- * Hard-blocks `smart-router/design` and any Opus model/route, defaults to `smart-router/mechanical`,
- * falls back to `smart-router/general` -> native lightweight models -> compliant non-Opus models,
- * and never falls back to arbitrary `feature`/`bug`/`design` routes.
+ * Resolves a compliant lightweight model/route for Living Design sync (HTML refresh & screenshot recapture).
+ * Shares `isEligibleLivingModelCandidate` with the settings list: hard-blocks `smart-router/design`,
+ * Opus, unconfigured/unavailable routes, and heavy native models; defaults to `smart-router/mechanical`
+ * -> `smart-router/general` -> lightweight native models, failing closed if none are available.
  */
 export async function resolveLivingModelConfig(
   paseo: PaseoApi,
@@ -163,8 +169,8 @@ export async function resolveLivingModelConfig(
     description: string | null;
     isDefault: boolean;
     isRouter: boolean;
-    disallowed: boolean;
-    unavailable: boolean;
+    eligible: boolean;
+    ineligibleReason?: "disallowed" | "unavailable" | "not_lightweight";
   };
 
   const candidates: Candidate[] = [];
@@ -173,6 +179,23 @@ export async function resolveLivingModelConfig(
     for (const m of entry.models ?? []) {
       if (!m.id || m.isSelectable === false) continue;
       const value = `${entry.provider}/${m.id}`;
+      const extModel = m as {
+        available?: boolean;
+        disabled?: boolean;
+        status?: string | null;
+      };
+      const eligibility = isEligibleLivingModelCandidate({
+        provider: entry.provider,
+        model: m.id,
+        value,
+        label: m.label,
+        description: m.description,
+        isRouter,
+        isSelectable: m.isSelectable,
+        available: extModel.available,
+        disabled: extModel.disabled,
+        status: extModel.status,
+      });
       candidates.push({
         provider: entry.provider,
         model: m.id,
@@ -181,14 +204,8 @@ export async function resolveLivingModelConfig(
         description: m.description?.trim() ?? null,
         isDefault: Boolean(m.isDefault),
         isRouter,
-        disallowed: isDisallowedLivingModelTarget({
-          provider: entry.provider,
-          model: m.id,
-          value,
-          label: m.label,
-          description: m.description,
-        }),
-        unavailable: isRouter && isSmartRouterModelUnavailable(m),
+        eligible: eligibility.eligible,
+        ineligibleReason: eligibility.reason,
       });
     }
   }
@@ -200,20 +217,25 @@ export async function resolveLivingModelConfig(
         `Configured Living Design model "${requested}" is not currently available on this host. Switch Living model to Auto or pick an available lightweight model in Design Canvas settings.`,
       );
     }
-    if (exact.disallowed) {
+    if (!exact.eligible) {
+      if (exact.ineligibleReason === "disallowed") {
+        throw new Error(
+          `Configured Living Design model "${requested}" currently resolves to a disallowed design/Opus model ("${exact.label}"). Switch to a compliant lightweight model.`,
+        );
+      }
+      if (exact.ineligibleReason === "unavailable") {
+        throw new Error(
+          `Configured Living Design route "${requested}" is currently unavailable (${exact.description ?? exact.label}).`,
+        );
+      }
       throw new Error(
-        `Configured Living Design model "${requested}" currently resolves to a disallowed design/Opus model ("${exact.label}"). Switch to a compliant lightweight model.`,
-      );
-    }
-    if (exact.unavailable) {
-      throw new Error(
-        `Configured Living Design route "${requested}" is currently unavailable (${exact.description ?? "no healthy target"}).`,
+        `Configured Living Design model "${requested}" is not a lightweight model. Choose Auto, smart-router/mechanical, smart-router/general, or a lightweight native model (Helium, Flash, Mini, Haiku).`,
       );
     }
     return { provider: exact.value, label: exact.label, isRoute: exact.isRouter };
   }
 
-  const usable = candidates.filter((c) => !c.disallowed && !c.unavailable);
+  const usable = candidates.filter((c) => c.eligible);
 
   // 1. Prefer smart-router/mechanical, then smart-router/general (never arbitrary feature/bug/design).
   const mechanical = usable.find((c) => c.isRouter && c.model.toLowerCase() === "mechanical");
@@ -222,18 +244,15 @@ export async function resolveLivingModelConfig(
   const general = usable.find((c) => c.isRouter && c.model.toLowerCase() === "general");
   if (general) return { provider: general.value, label: general.label, isRoute: true };
 
-  // 2. Native lightweight tier (helium / flash / mini / haiku / nano / lite / fast / small).
-  const nativeUsable = usable.filter((c) => !c.isRouter);
-  const lightweight = nativeUsable.find((c) => LIGHTWEIGHT_MODEL_RE.test(`${c.model} ${c.label}`));
-  if (lightweight) return { provider: lightweight.value, label: lightweight.label, isRoute: false };
-
-  // 3. Any compliant non-Opus native model (prefer default non-Anthropic first).
-  const nonAnthropic = nativeUsable.filter((c) => c.provider.toLowerCase() !== "claude");
+  // 2. Native lightweight tier ONLY (helium / flash / mini / haiku / nano / lite / fast / spark / small).
+  // Never silently fall back to heavy native models when no compliant lightweight model exists.
+  const nativeLightweight = usable.filter((c) => !c.isRouter);
+  const nonAnthropic = nativeLightweight.filter((c) => c.provider.toLowerCase() !== "claude");
   const picked =
     nonAnthropic.find((c) => c.isDefault) ??
     nonAnthropic[0] ??
-    nativeUsable.find((c) => c.isDefault) ??
-    nativeUsable[0];
+    nativeLightweight.find((c) => c.isDefault) ??
+    nativeLightweight[0];
   if (picked) return { provider: picked.value, label: picked.label, isRoute: false };
 
   throw new Error(
@@ -264,6 +283,39 @@ function extractLocalRasterRefsFromCss(cssText: string, cssRelDir: string): stri
   return out;
 }
 
+export interface EmbeddedImageSlot {
+  start: number;
+  end: number;
+  ext: string;
+  bytes: Buffer;
+  screenSized: boolean;
+}
+
+const EMBEDDED_IMAGE_URI_RE = /data:image\/(png|jpe?g|webp|gif)[^,"')\s]*,([A-Za-z0-9+/=_-]*)/gi;
+
+/** Extracts full embedded `data:image/...` slots with exact spans and decoded bytes for validation. */
+export function extractEmbeddedImageSlots(text: string): EmbeddedImageSlot[] {
+  const slots: EmbeddedImageSlot[] = [];
+  for (const match of text.matchAll(EMBEDDED_IMAGE_URI_RE)) {
+    const start = match.index ?? 0;
+    const raw = match[0]!;
+    const subtype = match[1]!.toLowerCase();
+    const ext = subtype === "jpeg" ? ".jpg" : `.${subtype}`;
+    const b64 = match[2] ?? "";
+    const bytes = Buffer.from(b64, "base64");
+    const header = bytes.length > MAX_IMAGE_HEADER_BYTES ? bytes.subarray(0, MAX_IMAGE_HEADER_BYTES) : bytes;
+    const dims = parseImageDimensions(ext, header);
+    slots.push({
+      start,
+      end: start + raw.length,
+      ext,
+      bytes,
+      screenSized: isScreenSizedDimensions(dims),
+    });
+  }
+  return slots;
+}
+
 /** Raster images written into the page itself, as a single-file export of a screenshot does. */
 function extractEmbeddedImages(text: string): Array<{ ext: string; header: Buffer }> {
   const maxChars = Math.ceil(MAX_IMAGE_HEADER_BYTES / 3) * 4;
@@ -271,6 +323,142 @@ function extractEmbeddedImages(text: string): Array<{ ext: string; header: Buffe
     const start = match.index + match[0].length;
     return { ext: `.${match[1]!.toLowerCase()}`, header: Buffer.from(text.slice(start, start + maxChars).split(/["')\s]/)[0]!, "base64") };
   });
+}
+
+export interface ArtboardRasterAssets {
+  /** All local raster references (both screenshots and decorative icons) for shared-asset ownership tracking. */
+  localImages: string[];
+  /** Screen-sized (or fallback) local screenshot files eligible for recapture updates (excludes small decorative icons). */
+  screenshotLocalImages: string[];
+  /** True when any embedded `data:image/...` exists in the HTML or linked CSS. */
+  hasEmbeddedImages: boolean;
+  /** True when the artboard's HTML contains an embedded screenshot target (screen-sized or fallback when no local screenshot exists). */
+  hasEmbeddedScreenshot: boolean;
+}
+
+/**
+ * Extracts local raster references (`<img src>`, inline/linked CSS `url(...)`) and embedded `data:image`
+ * targets for one artboard, distinguishing screen-sized screenshots from small decorative icons.
+ */
+export async function collectArtboardRasterAssets(
+  designDir: string,
+  htmlFile: string,
+): Promise<ArtboardRasterAssets> {
+  try {
+    const realDesignDir = await realpath(designDir);
+    const full = path.join(realDesignDir, htmlFile);
+    const st = await lstat(full);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_HTML_INSPECT_BYTES) {
+      return { localImages: [], screenshotLocalImages: [], hasEmbeddedImages: false, hasEmbeddedScreenshot: false };
+    }
+    const realFull = await realpath(full);
+    if (!within(realDesignDir, realFull)) {
+      return { localImages: [], screenshotLocalImages: [], hasEmbeddedImages: false, hasEmbeddedScreenshot: false };
+    }
+    const html = await readFile(realFull, "utf8");
+    const htmlEmbeddedSlots = extractEmbeddedImageSlots(html);
+    const embeddedImages = extractEmbeddedImages(html);
+    const localImages: string[] = [];
+
+    const imgTagRe = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+    let match: RegExpExecArray | null;
+    while ((match = imgTagRe.exec(html)) !== null) {
+      const rawSrc = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+      if (!rawSrc || /^(?:https?:|data:|blob:|mailto:|#)/i.test(rawSrc)) continue;
+      const clean = rawSrc.split(/[?#]/)[0] ?? "";
+      if (RASTER_EXTS.has(path.extname(clean).toLowerCase())) localImages.push(clean);
+    }
+
+    for (const ref of extractLocalRasterRefsFromCss(html, "")) localImages.push(ref);
+
+    const linkRe = /<link\b[^>]*>/gi;
+    let linkMatch: RegExpExecArray | null;
+    while ((linkMatch = linkRe.exec(html)) !== null) {
+      const tag = linkMatch[0]!;
+      if (!/\brel\s*=\s*["']?[^"'>]*stylesheet/i.test(tag)) continue;
+      const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(tag);
+      const rawHref = (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? "").trim();
+      if (!rawHref || /^(?:https?:|data:|blob:|mailto:|#)/i.test(rawHref)) continue;
+      const cleanHref = rawHref.split(/[?#]/)[0] ?? "";
+      if (!cleanHref.toLowerCase().endsWith(".css")) continue;
+      const cssCandidate = path.resolve(realDesignDir, cleanHref);
+      if (!within(realDesignDir, cssCandidate)) continue;
+      try {
+        const cssStat = await lstat(cssCandidate);
+        if (cssStat.isSymbolicLink() || !cssStat.isFile() || cssStat.size > MAX_CSS_INSPECT_BYTES) continue;
+        const realCss = await realpath(cssCandidate);
+        if (!within(realDesignDir, realCss)) continue;
+        const cssText = await readFile(realCss, "utf8");
+        embeddedImages.push(...extractEmbeddedImages(cssText));
+        const cssDir = path.posix.dirname(cleanHref.replace(/\\/g, "/"));
+        for (const ref of extractLocalRasterRefsFromCss(cssText, cssDir === "." ? "" : cssDir)) {
+          localImages.push(ref);
+        }
+      } catch {
+        // Optional missing stylesheet does not block inspection.
+      }
+    }
+
+    const uniqueLocal = [...new Set(localImages)];
+    const screenSizedLocal: string[] = [];
+    const unreadableLocal: string[] = [];
+
+    for (const rel of uniqueLocal.slice(0, 64)) {
+      const candidate = path.resolve(realDesignDir, rel);
+      if (!within(realDesignDir, candidate)) {
+        unreadableLocal.push(rel);
+        continue;
+      }
+      try {
+        const imgStat = await lstat(candidate);
+        if (imgStat.isSymbolicLink() || !imgStat.isFile()) {
+          unreadableLocal.push(rel);
+          continue;
+        }
+        const realImg = await realpath(candidate);
+        if (!within(realDesignDir, realImg)) {
+          unreadableLocal.push(rel);
+          continue;
+        }
+        const raw = await readFile(realImg);
+        const slice = raw.length > MAX_IMAGE_HEADER_BYTES ? raw.subarray(0, MAX_IMAGE_HEADER_BYTES) : raw;
+        const dims = parseImageDimensions(path.extname(rel).toLowerCase(), slice);
+        if (!dims) unreadableLocal.push(rel);
+        else if (isScreenSizedDimensions(dims)) screenSizedLocal.push(rel);
+      } catch {
+        unreadableLocal.push(rel);
+      }
+    }
+
+    const hasScreenSizedEmbeddedInHtml = htmlEmbeddedSlots.some((slot) => slot.screenSized);
+    const hasAnyEmbeddedInHtml = htmlEmbeddedSlots.length > 0;
+
+    let screenshotLocalImages: string[];
+    let hasEmbeddedScreenshot: boolean;
+    if (screenSizedLocal.length > 0 || hasScreenSizedEmbeddedInHtml) {
+      screenshotLocalImages = [...screenSizedLocal];
+      hasEmbeddedScreenshot = hasScreenSizedEmbeddedInHtml;
+    } else if (unreadableLocal.length > 0) {
+      screenshotLocalImages = [...unreadableLocal];
+      hasEmbeddedScreenshot = hasAnyEmbeddedInHtml;
+    } else if (uniqueLocal.length > 0) {
+      // Explicit screenshot artboards with non-standard small dimensions keep local raster targets.
+      screenshotLocalImages = [...uniqueLocal];
+      hasEmbeddedScreenshot = false;
+    } else {
+      screenshotLocalImages = [];
+      hasEmbeddedScreenshot = hasAnyEmbeddedInHtml;
+    }
+
+    return {
+      localImages: uniqueLocal,
+      screenshotLocalImages,
+      hasEmbeddedImages: embeddedImages.length > 0,
+      hasEmbeddedScreenshot,
+    };
+  } catch {
+    return { localImages: [], screenshotLocalImages: [], hasEmbeddedImages: false, hasEmbeddedScreenshot: false };
+  }
 }
 
 /**
@@ -685,27 +873,6 @@ export async function resolveLivingTarget(input: {
   };
 }
 
-/** A chat that takes no turn within this time has not picked the request up. */
-const RECAPTURE_PICKUP_MS = 10_000;
-
-async function inspectRecapture(
-  recapture: LivingRecapture | null,
-  artboards: readonly LivingArtboardImpact[],
-  paseo: PaseoApi | undefined,
-  nowMs: number,
-): Promise<LivingImpactReport["recapture"]> {
-  if (!recapture) return null;
-  const artboardIds = artboards
-    .filter((board) => board.status !== "fresh" && recapture.artboardIds.includes(board.artboardId))
-    .map((board) => board.artboardId);
-  if (artboardIds.length === 0) return null;
-  const refreshed = await paseo?.agents.ref(recapture.agentId).refresh().catch(() => null);
-  const status = refreshed?.agent?.status;
-  const active =
-    status === "running" || status === "initializing" || Math.abs(nowMs - recapture.sentAt) < RECAPTURE_PICKUP_MS;
-  return { ...recapture, artboardIds, active };
-}
-
 /**
  * Pure zero-LLM per-artboard Living Design impact analyzer.
  * Separates immutable committed targets (`origin/<branch>` / `HEAD`) from local uncommitted `dirtyPaths`,
@@ -715,6 +882,7 @@ async function inspectRecapture(
 export async function analyzeLivingImpact(input: {
   storageRoot: string;
   workspaceRoot: string;
+  workspaceId?: string | null;
   slug: string;
   config: DesignCanvasConfig;
   fetchOrigin?: boolean;
@@ -1025,7 +1193,8 @@ export async function analyzeLivingImpact(input: {
         : null;
   } else if (existingState) {
     const ready = await isLivingCandidateReady(existingState, input.slug, input.storageRoot).catch(() => false);
-    const sameDesign = !manifest.designId || !existingState.designId || existingState.designId === manifest.designId;
+    const sameDesign =
+      existingState.designId === undefined || (existingState.designId ?? null) === (manifest.designId ?? null);
     if (sameDesign && (existingState.status === "running" || ready || existingState.status === "failed")) {
       let liveRefreshStatus = existingState.status;
       let liveRefreshError = existingState.lastError ?? null;
@@ -1059,7 +1228,15 @@ export async function analyzeLivingImpact(input: {
     }
   }
 
-  const recapture = await inspectRecapture(existingState?.recapture ?? null, artboards, input.paseo, now());
+  const recapture = await inspectLivingRecapture({
+    recapture: existingState?.recapture ?? null,
+    reservation: existingState?.recaptureReservation ?? null,
+    artboards,
+    designId: manifest.designId ?? null,
+    workspaceId: input.workspaceId ?? canvas?.workspaceId ?? null,
+    paseo: input.paseo,
+    nowMs: now(),
+  });
 
   return {
     slug: input.slug,

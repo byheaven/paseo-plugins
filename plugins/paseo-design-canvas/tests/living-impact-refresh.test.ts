@@ -145,6 +145,10 @@ function makeMockPaseo(options?: {
     },
   ];
   const agentStatuses = options?.agentStatuses ?? new Map<string, string>();
+  const agentMeta = new Map<
+    string,
+    { provider: string; model: string; metadata: Record<string, unknown>; labels: Record<string, string>; background: boolean }
+  >();
   const paseo = {
     providers: {
       snapshot: async () => ({ entries: providers }),
@@ -156,15 +160,47 @@ function makeMockPaseo(options?: {
             spawned.push(req);
             if (options?.onCreateAgent) return options.onCreateAgent(req);
             const id = `bg-agent-${spawned.length}`;
+            const cfg = (req.config ?? {}) as { provider?: string };
+            const requested = String(cfg.provider ?? "smart-router/mechanical");
+            const isRouter = requested.startsWith("smart-router/");
+            const routeId = isRouter ? requested.slice("smart-router/".length) : null;
+            const resolvedProvider = isRouter ? "antigravity" : requested.split("/")[0] || "antigravity";
+            const resolvedModel = isRouter ? "gemini-helium" : requested.split("/")[1] || "gemini-helium";
             agentStatuses.set(id, "idle");
-            return { id };
+            const meta = {
+              provider: resolvedProvider,
+              model: resolvedModel,
+              background: Boolean(req.background),
+              labels: { ...((req.labels as Record<string, string>) ?? {}) },
+              metadata: {
+                ...((req.metadata as Record<string, unknown>) ?? {}),
+                ...(routeId
+                  ? { "smart-router.route": { routeId, provider: resolvedProvider, model: resolvedModel, switches: [] } }
+                  : {}),
+              },
+            };
+            agentMeta.set(id, meta);
+            return { id, current: () => ({ id, status: agentStatuses.get(id) ?? "idle", ...meta }) };
           },
         },
       }),
     },
     agents: {
       ref: (id: string) => ({
-        refresh: async () => ({ agent: { id, status: agentStatuses.get(id) ?? "idle" } }),
+        refresh: async () => {
+          const meta = agentMeta.get(id);
+          return {
+            agent: {
+              id,
+              status: agentStatuses.get(id) ?? "idle",
+              ...(meta ?? { provider: "antigravity", model: "gemini-helium" }),
+            },
+          };
+        },
+        send: async () => {},
+        archive: async () => {
+          agentStatuses.set(id, "closed");
+        },
       }),
     },
   } as unknown as PaseoApi;
@@ -670,7 +706,7 @@ describe("Zero-LLM check, remote_pull trust TOCTOU, screenshot protection & live
       paseoHome,
     });
     expect(started.status).toBe("running");
-    expect(started.resolvedModel).toBe("smart-router/mechanical");
+    expect(started.resolvedModel).toBe("antigravity/gemini-helium");
     expect(spawned.length).toBe(1);
     expect((spawned[0]!.config as Record<string, unknown>).provider).toBe("smart-router/mechanical");
 
@@ -1420,6 +1456,7 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
       { getConfig: () => cfgWs, getReadyConfig: async () => cfgWs },
     );
     const rpcPaseo = {
+      agents: paseo.agents,
       workspaces: {
         ref: (id: string) => ({
           id,

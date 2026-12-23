@@ -29,7 +29,18 @@ let upstreamDir: string;
 let storageRoot: string;
 let paseoHome: string;
 let initialCommit: string;
-let agents: Map<string, { status: string; prompt: string }>;
+let agents: Map<
+  string,
+  {
+    status: string;
+    prompt: string;
+    provider: string;
+    model: string;
+    background: boolean;
+    labels: Record<string, string>;
+    metadata: Record<string, unknown>;
+  }
+>;
 let paseo: PaseoApi;
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
@@ -131,20 +142,56 @@ beforeEach(async () => {
       }),
     },
     workspaces: {
-      ref: () => ({
+      ref: (wsId: string) => ({
+        refresh: async () => ({ id: wsId, workspaceDirectory: repoDir, archivingAt: null }),
         agents: {
-          create: async (input: { prompt: string; config: { provider: string } }) => {
+          create: async (input: {
+            prompt?: string;
+            background?: boolean;
+            labels?: Record<string, string>;
+            metadata?: Record<string, unknown>;
+            config: { provider: string };
+          }) => {
             const id = `agent-${++spawned}`;
-            agents.set(id, { status: "running", prompt: input.prompt });
-            return { id, provider: "smart-router", model: "mechanical" };
+            const routeId = input.config.provider.startsWith("smart-router/")
+              ? input.config.provider.slice("smart-router/".length)
+              : null;
+            const rec = {
+              status: input.prompt ? "running" : "idle",
+              prompt: input.prompt ?? "",
+              provider: "antigravity",
+              model: "gemini-helium",
+              background: Boolean(input.background),
+              labels: { ...(input.labels ?? {}) },
+              metadata: {
+                ...(input.metadata ?? {}),
+                ...(routeId
+                  ? { "smart-router.route": { routeId, provider: "antigravity", model: "gemini-helium", switches: [] } }
+                  : {}),
+              },
+            };
+            agents.set(id, rec);
+            return { id, current: () => ({ id, workspaceId: wsId, ...rec }) };
           },
         },
       }),
     },
     agents: {
       ref: (id: string) => ({
-        refresh: async () => (agents.has(id) ? { agent: { status: agents.get(id)!.status } } : null),
-        archive: async () => {},
+        refresh: async () => {
+          const rec = agents.get(id);
+          return rec ? { agent: { id, workspaceId: WORKSPACE, ...rec } } : null;
+        },
+        send: async (text: string) => {
+          const rec = agents.get(id);
+          if (!rec) throw new Error(`Unknown agent ${id}`);
+          rec.prompt = text;
+          rec.status = "running";
+        },
+        archive: async () => {
+          const rec = agents.get(id);
+          if (rec) rec.status = "closed";
+        },
       }),
     },
   } as unknown as PaseoApi;
@@ -374,12 +421,16 @@ describe("which artboards a change reaches", () => {
     const png = pngOf(1170, 2532).toString("base64");
     await put(path.join(storageRoot, SLUG), "camera.html", page(`<img src="data:image/png;base64,${png}">`));
     await pushUpstream({ "src/camera/CameraView.tsx": "export const CameraView = () => 'v2';\n" });
-    expect(await click()).toMatchObject({ refreshingArtboardIds: [], recaptureArtboardIds: ["camera"] });
+    expect(await click()).toMatchObject({
+      refreshingArtboardIds: [],
+      recaptureArtboardIds: [],
+      recapturingArtboardIds: ["camera"],
+    });
   });
 });
 
 describe("one click", () => {
-  test("fetches upstream, refreshes the changed HTML artboard, and only names the changed screenshot", async () => {
+  test("fetches upstream, refreshes the changed HTML artboard, and recaptures the changed screenshot in its own session", async () => {
     const target = await pushUpstream({
       "src/profile/ProfileView.tsx": "export const ProfileView = () => 'v2';\n",
       "src/camera/CameraView.tsx": "export const CameraView = () => 'v2';\n",
@@ -387,14 +438,24 @@ describe("one click", () => {
     const result = await click();
     expect(result).toMatchObject({
       refreshingArtboardIds: ["profile"],
-      recaptureArtboardIds: ["camera"],
+      recaptureArtboardIds: [],
+      recapturingArtboardIds: ["camera"],
       paused: null,
       error: null,
-      report: { targetCommit: target, originFetched: true, pendingRefresh: { status: "running", applyWhenReady: true } },
+      report: {
+        targetCommit: target,
+        originFetched: true,
+        pendingRefresh: { status: "running", applyWhenReady: true },
+        recapture: { artboardIds: ["camera"], active: true, isolated: true },
+      },
     });
-    expect(agents.size).toBe(1);
-    expect([...agents.values()][0]!.prompt).toContain("profile.html");
-    expect([...agents.values()][0]!.prompt).not.toContain("camera.html");
+    expect(agents.size).toBe(2);
+    const htmlAgent = [...agents.values()].find((a) => a.labels["design-canvas/living-refresh"] === "true")!;
+    const recaptureAgent = [...agents.values()].find((a) => a.labels["design-canvas/living-recapture"] === "true")!;
+    expect(htmlAgent.prompt).toContain("profile.html");
+    expect(htmlAgent.prompt).not.toContain("camera.html");
+    expect(recaptureAgent.prompt).toContain("camera.html");
+    expect(recaptureAgent.prompt).not.toContain("profile.html");
     // Older versions of the plugin read this list, and it catches whatever the split missed.
     expect((await readDesign()).living?.watchPaths).toEqual(["src"]);
   });
@@ -424,8 +485,14 @@ describe("one click", () => {
       "src/camera/CameraView.tsx": "export const CameraView = () => 'v2';\n",
     });
     await comment("profile");
-    expect(await click()).toMatchObject({ paused: null, refreshingArtboardIds: [], recaptureArtboardIds: ["camera"] });
-    expect(agents.size).toBe(0);
+    expect(await click()).toMatchObject({
+      paused: null,
+      refreshingArtboardIds: [],
+      recaptureArtboardIds: [],
+      recapturingArtboardIds: ["camera"],
+    });
+    expect(agents.size).toBe(1);
+    expect([...agents.values()][0]!.labels["design-canvas/living-recapture"]).toBe("true");
     await comment("home");
     expect(await click()).toMatchObject({ paused: null, refreshingArtboardIds: ["profile"] });
   });
@@ -655,18 +722,28 @@ test("undo refuses once the artboards were compared with newer code", async () =
   expect(await read("profile.html")).toContain("Profile v2");
 });
 
-describe("screenshots handed to a chat", () => {
-  test("stay marked as in progress for everyone until they are recaptured or the chat stops", async () => {
+describe("screenshots recaptured in a standalone session", () => {
+  test("stay marked as in progress across opens and re-clicks until recaptured or stopped", async () => {
     const targetCommit = await pushUpstream({ "src/camera/CameraView.tsx": "export const CameraView = () => 'v2';\n" });
-    await click();
-    agents.set("chat", { status: "running", prompt: "" });
-    await recordLivingRecapture({ ...base(), agentId: "chat", targetCommit, artboardIds: ["camera"], now: () => Date.now() - 3_600_000 });
+    const t0 = Date.now() - 3_600_000;
+    const first = await syncLivingDesign({ ...base(), workspaceId: WORKSPACE, now: () => t0 });
+    expect(first).toMatchObject({
+      recaptureArtboardIds: [],
+      recapturingArtboardIds: ["camera"],
+      recaptureAgentId: "agent-1",
+    });
+    // Deprecated client-side recordLivingRecapture cannot overwrite the standalone session.
+    await recordLivingRecapture({ ...base(), agentId: "chat", targetCommit, artboardIds: ["camera"], now: () => t0 });
     await check();
-    expect((await open()).recapture).toMatchObject({ agentId: "chat", artboardIds: ["camera"], active: true });
-    expect((await click()).recaptureArtboardIds).toEqual([]);
+    expect((await open()).recapture).toMatchObject({ agentId: "agent-1", artboardIds: ["camera"], active: true });
+    expect((await click()).recaptureAgentId).toBe("agent-1");
+    expect(agents.size).toBe(1);
 
-    agents.get("chat")!.status = "idle";
+    agents.get("agent-1")!.status = "idle";
     expect((await open()).recapture?.active).toBe(false);
-    expect((await click()).recaptureArtboardIds).toEqual(["camera"]);
+    const second = await click();
+    expect(second.recapturingArtboardIds).toEqual(["camera"]);
+    expect(second.recaptureAgentId).toBe("agent-2");
+    expect(agents.size).toBe(2);
   });
 });

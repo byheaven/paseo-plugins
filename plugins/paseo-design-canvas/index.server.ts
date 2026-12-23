@@ -7,9 +7,10 @@ import {
   parseDesignCanvasConfig,
 } from "./shared/settings";
 import { registerHandlers } from "./server/handlers";
+import { LIVING_RECAPTURE_LABEL, recordRecaptureOpenCapability } from "./server/living-agent";
 import { resolveStorageLocation } from "./server/paths";
 import { isInitialized } from "./server/store";
-import { createDesignTools } from "./server/tools";
+import { createDesignTools, createRecaptureTools } from "./server/tools";
 
 const SETTINGS_READY_TIMEOUT_MS = 4_000;
 
@@ -66,10 +67,28 @@ export default function contribute(server: PluginServerContext) {
   registerHandlers(server, { getConfig, getReadyConfig });
 
   const tools = createDesignTools({ getConfig, getReadyConfig });
+  const recaptureTools = createRecaptureTools({ getConfig, getReadyConfig });
   // Attach design_* tools selectively on interactive sessions whose workspace uses the canvas or carries the label.
-  // Never attach on background sessions (prevents recursion during Living Design catch-up refreshes) and never block on network I/O.
+  // Background HTML refresh sessions get zero design tools; standalone screenshot recapture sessions get ONLY
+  // their least-privilege agent-bound tools (`design_read` + `design_commit_recapture`).
   const stopHook = server.addHook("agent.open.before", async ({ request }) => {
-    if (request.purpose !== "interactive" || request.background) return;
+    if (request.purpose !== "interactive") return;
+    if (request.background) {
+      if (request.labels[LIVING_RECAPTURE_LABEL] !== "true") return;
+      const disabled = new Set(request.capabilities?.disabledTools ?? []);
+      if (request.capabilities?.tools === false || disabled.has("design_commit_recapture")) {
+        const reason =
+          request.capabilities?.tools === false
+            ? `Provider "${request.provider}" does not support plugin tools required for screenshot recapture ("design_commit_recapture").`
+            : `Tool "design_commit_recapture" is disabled by provider policy on "${request.provider}"; cannot run screenshot recapture.`;
+        recordRecaptureOpenCapability(request.agentId, { canCommit: false, reason });
+        throw new Error(reason);
+      }
+      recordRecaptureOpenCapability(request.agentId, { canCommit: true, reason: null });
+      const allowed = recaptureTools.filter((tool) => !disabled.has(tool.name));
+      if (allowed.length === 0) return;
+      return { ...request, tools: [...request.tools, ...allowed] };
+    }
     if (request.labels[ENABLED_LABEL] !== "true") {
       try {
         const storage = await resolveStorageLocation({

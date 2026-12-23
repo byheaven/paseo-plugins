@@ -114,6 +114,85 @@ export function parseImageDimensions(ext: string, data: Buffer): ImageDimensions
   }
 }
 
+function hasValidPngStructure(buf: Buffer): boolean {
+  if (buf.length < 33) return false;
+  if (buf.toString("ascii", 12, 16) !== "IHDR") return false;
+  let offset = 8;
+  let sawIhdr = false;
+  let sawIdat = false;
+  let sawIend = false;
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.toString("ascii", offset + 4, offset + 8);
+    const next = offset + 12 + length;
+    if (next > buf.length) return false;
+    if (type === "IHDR") sawIhdr = length === 13;
+    else if (type === "IDAT") sawIdat = true;
+    else if (type === "IEND") {
+      sawIend = length === 0;
+      break;
+    }
+    offset = next;
+  }
+  return sawIhdr && sawIdat && sawIend;
+}
+
+function hasValidJpegStructure(buf: Buffer): boolean {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return false;
+  for (let i = buf.length - 2; i >= 2; i--) {
+    if (buf[i] === 0xff && buf[i + 1] === 0xd9) return true;
+  }
+  return false;
+}
+
+function hasValidGifStructure(buf: Buffer): boolean {
+  return buf.length >= 14 && buf[buf.length - 1] === 0x3b;
+}
+
+function hasValidWebpStructure(buf: Buffer): boolean {
+  if (buf.length < 30) return false;
+  const riffSize = buf.readUInt32LE(4);
+  return riffSize >= 12 && riffSize + 8 <= buf.length + 1;
+}
+
+/**
+ * Validates that a raster image buffer is non-empty, within size/dimension limits, and structurally
+ * complete for its file extension (rejects empty files, fake headers, and truncated streams).
+ */
+export function validateRasterImageByExt(ext: string, data: Buffer): ImageDimensions {
+  const normExt = ext.toLowerCase();
+  if (data.length === 0) {
+    throw new Error(`Invalid or corrupted ${normExt} image: file is empty.`);
+  }
+  if (data.length > MAX_UPLOAD_BYTES) {
+    throw new Error(`Image exceeds ${MAX_UPLOAD_BYTES / 1024 / 1024} MB limit.`);
+  }
+  const dims = parseImageDimensions(normExt, data);
+  assertDimensions(dims, normExt);
+  let complete = false;
+  switch (normExt) {
+    case ".png":
+      complete = hasValidPngStructure(data);
+      break;
+    case ".jpg":
+    case ".jpeg":
+      complete = hasValidJpegStructure(data);
+      break;
+    case ".gif":
+      complete = hasValidGifStructure(data);
+      break;
+    case ".webp":
+      complete = hasValidWebpStructure(data);
+      break;
+    default:
+      throw new Error(`Unsupported raster image extension "${normExt}".`);
+  }
+  if (!complete) {
+    throw new Error(`Invalid or truncated ${normExt} image data.`);
+  }
+  return dims!;
+}
+
 export function validateImageUpload(mimeType: string, data: Buffer): { ext: string } {
   const mime = mimeType.trim().toLowerCase();
   const ext = ALLOWED_MIME[mime];

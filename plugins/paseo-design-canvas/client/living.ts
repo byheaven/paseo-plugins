@@ -1,5 +1,3 @@
-import type { Manifest } from "../shared/design";
-import { buildStableMessageId } from "../shared/prompts";
 import type { LivingArtboardImpact, LivingBaselineSnapshot, LivingImpactReport } from "../shared/rpc";
 
 export type Translate = (key: string, values?: Record<string, string>) => string;
@@ -11,13 +9,11 @@ export interface LivingApi {
     report: LivingImpactReport;
     refreshingArtboardIds: string[];
     recaptureArtboardIds: string[];
+    recapturingArtboardIds?: string[];
+    recaptureAgentId?: string | null;
     paused: "comments" | "conflict" | null;
     error: string | null;
   }>;
-  recordLivingRecapture?(
-    slug: string,
-    recapture: { agentId: string; targetCommit: string; artboardIds: string[] },
-  ): Promise<unknown>;
   applyLivingCandidate?(
     slug: string,
     expectedRunId: string,
@@ -25,7 +21,7 @@ export interface LivingApi {
   undoLivingRefresh?(slug: string, runId: string): Promise<unknown>;
   markLivingAligned?(
     slug: string,
-    options: { targetCommit: string },
+    options: { targetCommit: string; artboardIds?: string[] },
   ): Promise<{ undoSnapshot?: LivingBaselineSnapshot }>;
   restoreLivingBaselines?(slug: string, snapshot: LivingBaselineSnapshot): Promise<unknown>;
 }
@@ -55,12 +51,6 @@ export interface LivingHost {
   flushEdits(slug: string): Promise<void>;
   /** Whether the user is in the middle of something on one of these artboards. */
   isEditing(slug: string, artboardIds: readonly string[]): boolean;
-  /** Sends to the open chat, or starts one. */
-  sendToChat(
-    slug: string,
-    build: (agentId: string) => { text: string; messageId: string },
-  ): Promise<{ agentId: string; title: string } | null>;
-  designContext(slug: string): { manifest: Manifest | null; storagePath: string | null };
   onDesignChanged(slug: string): Promise<void> | void;
   onLivingChanged(slug: string): void;
   notify(notice: LivingNotice): void;
@@ -95,8 +85,12 @@ export interface LivingBar {
   total: number;
   /** Titles of the artboards this bar refers to, when naming them removes ambiguity. */
   names?: string[];
-  /** The chat recapturing the screenshots, or waiting on follow-up for them. */
+  /** Specific artboards to align on Ignore when another run is active so Ignore never supersedes active work. */
+  ignoreArtboardIds?: string[];
+  /** The standalone session recapturing the screenshots, or waiting on follow-up for them. */
   agentId?: string;
+  /** True when the standalone recapture session is waiting on a permission approval. */
+  waitingPermission?: boolean;
 }
 
 export type ArtboardLivingStatus = "stale" | "syncing" | "recapturing" | "needs_chat";
@@ -105,15 +99,27 @@ export function isLivingBarWorking(bar: LivingBar | null): boolean {
   return bar !== null && (bar.kind === "checking" || bar.kind === "running" || bar.kind === "recapturing");
 }
 
+function isIsolatedRecapture(recapture: LivingImpactReport["recapture"]): recapture is NonNullable<LivingImpactReport["recapture"]> {
+  return Boolean(recapture && recapture.isolated === true);
+}
+
 function recapturingIds(report: LivingImpactReport): ReadonlySet<string> {
-  return new Set(report.recapture?.active ? report.recapture.artboardIds : []);
+  return new Set(isIsolatedRecapture(report.recapture) && report.recapture.active ? report.recapture.artboardIds : []);
 }
 
 function stoppedRecaptureIds(report: LivingImpactReport): ReadonlySet<string> {
   const recapture = report.recapture;
-  if (!recapture || recapture.active) return new Set();
+  if (!isIsolatedRecapture(recapture) || recapture.active) return new Set();
   if (report.targetCommit && recapture.targetCommit !== report.targetCommit) return new Set();
   return new Set(recapture.artboardIds);
+}
+
+function recaptureJumpAgentId(report: LivingImpactReport): string | undefined {
+  const recapture = report.recapture;
+  if (!isIsolatedRecapture(recapture) || !recapture.agentId) return undefined;
+  if (recapture.active) return recapture.agentId;
+  if (!report.targetCommit || recapture.targetCommit === report.targetCommit) return recapture.agentId;
+  return undefined;
 }
 
 function activeRunIds(state: LivingState): readonly string[] {
@@ -154,6 +160,11 @@ export function livingBar(state: LivingState): LivingBar | null {
 
   const runIds = activeRunIds(state);
   const recapturing = recapturingIds(report);
+  const jumpAgentId = recaptureJumpAgentId(report);
+  const waitingPermission = Boolean(
+    isIsolatedRecapture(report.recapture) && report.recapture.active && report.recapture.state === "waiting_permission",
+  );
+
   if (runIds.length > 0) {
     const activeIds = new Set([...runIds, ...recapturing]);
     return {
@@ -161,16 +172,19 @@ export function livingBar(state: LivingState): LivingBar | null {
       count: activeIds.size,
       total,
       names: artboardTitles(report, activeIds),
-      ...(recapturing.size > 0 ? { agentId: report.recapture!.agentId } : {}),
+      ...(jumpAgentId ? { agentId: jumpAgentId } : {}),
+      ...(waitingPermission ? { waitingPermission: true } : {}),
     };
   }
 
   const run = report.pendingRefresh;
   if (run?.candidateReady && run.applyWhenReady) {
     const count = run.selectedArtboardIds.length;
-    if (run.status === "candidate_ready") return { kind: "failed", count, total };
-    if (run.status === "blocked_by_open_comments") return { kind: "comments", count, total };
-    if (run.status === "blocked_by_local_changes") return { kind: "edited", count, total };
+    const scopedIgnore = recapturing.size > 0 ? { ignoreArtboardIds: [...run.selectedArtboardIds] } : {};
+    const withJump = jumpAgentId ? { agentId: jumpAgentId } : {};
+    if (run.status === "candidate_ready") return { kind: "failed", count, total, ...scopedIgnore, ...withJump };
+    if (run.status === "blocked_by_open_comments") return { kind: "comments", count, total, ...scopedIgnore, ...withJump };
+    if (run.status === "blocked_by_local_changes") return { kind: "edited", count, total, ...scopedIgnore, ...withJump };
   }
 
   const pending = pendingBoards(report);
@@ -182,13 +196,20 @@ export function livingBar(state: LivingState): LivingBar | null {
           total,
           names: artboardTitles(report, recapturing),
           agentId: report.recapture!.agentId,
+          ...(waitingPermission ? { waitingPermission: true } : {}),
         }
       : null;
   }
+
+  const scopedIgnore = recapturing.size > 0 ? { ignoreArtboardIds: pending.map((b) => b.artboardId) } : {};
+  const withJump = jumpAgentId ? { agentId: jumpAgentId } : {};
+
   if (pending.every((board) => board.openComments > 0)) {
-    return { kind: "comments", count: pending.length, total };
+    return { kind: "comments", count: pending.length, total, ...scopedIgnore, ...withJump };
   }
-  if (run?.status === "failed") return { kind: "failed", count: pending.length, total };
+  if (run?.status === "failed") {
+    return { kind: "failed", count: pending.length, total, ...scopedIgnore, ...withJump };
+  }
   const stopped = stoppedRecaptureIds(report);
   if (stopped.size > 0 && pending.every((board) => stopped.has(board.artboardId))) {
     return {
@@ -196,13 +217,14 @@ export function livingBar(state: LivingState): LivingBar | null {
       count: pending.length,
       total,
       names: pending.map((board) => board.title || board.artboardId),
+      ...scopedIgnore,
       agentId: report.recapture!.agentId,
     };
   }
   const stale = pending.filter((board) => board.status === "stale");
   return stale.length > 0
-    ? { kind: "stale", count: stale.length, total }
-    : { kind: "unknown", count: pending.length, total };
+    ? { kind: "stale", count: stale.length, total, ...scopedIgnore, ...withJump }
+    : { kind: "unknown", count: pending.length, total, ...scopedIgnore, ...withJump };
 }
 
 /** Per-artboard Living Design indicator for canvas labels and mobile artboard pills. */
@@ -235,6 +257,9 @@ export function artboardLivingLabel(status: ArtboardLivingStatus, t: Translate):
 
 /** The bar's sentence; both canvases show the same one. */
 export function livingBarText(bar: LivingBar, t: Translate): string {
+  if (bar.waitingPermission && (bar.kind === "recapturing" || bar.kind === "running")) {
+    return t("livingBar_recapture_permission");
+  }
   if (bar.kind === "stale" && bar.count === bar.total) return t("livingBar_staleAll");
   if (bar.kind === "stale" && bar.count === 1) return t("livingBar_stale_one");
   if (bar.kind === "running" || bar.kind === "recapturing" || bar.kind === "recapture_stopped") {
@@ -310,53 +335,12 @@ export function modelLabel(value: string | null | undefined): string {
   return model;
 }
 
-// ---- Chat handoff ----------------------------------------------------------------------------
-
-const HANDOFF_FILE_LIMIT = 20;
-
-/** The message that asks an agent to recapture screenshot artboards from the running product. */
-export function recapturePrompt(input: {
-  slug: string;
-  manifest: Manifest | null;
-  storagePath: string | null;
-  report: LivingImpactReport;
-  artboardIds: readonly string[];
-}): string {
-  const { slug, manifest, storagePath, report, artboardIds } = input;
-  const boards = report.artboards.filter((board) => artboardIds.includes(board.artboardId));
-  const dir = storagePath ? `${storagePath.replace(/\/+$/, "")}/${slug}/` : `design/${slug}/`;
-  const target = report.targetSource === "origin" ? `origin/${report.sourceBranch ?? "main"}` : "HEAD";
-  const commit = report.targetCommit ?? target;
-  const sections = boards.map((board) => {
-    const files = [...new Set([...board.uiChangedPaths, ...board.sharedChangedPaths])];
-    const more = files.length - HANDOFF_FILE_LIMIT;
-    return [
-      `- ${board.artboardId} ("${board.title}", ${board.file})`,
-      ...(board.status === "unknown"
-        ? [`  Never compared with the code. It follows: ${[...board.watchPaths, ...board.sharedWatchPaths].join(", ")}`]
-        : [
-            `  Commits: ${board.reflectedCommit}..${commit}`,
-            `  Changed files: ${files.slice(0, HANDOFF_FILE_LIMIT).join(", ")}${more > 0 ? ` (+${more} more)` : ""}`,
-          ]),
-    ].join("\n");
-  });
-  const one = boards.length === 1;
-  return [
-    `Please recapture ${one ? "this screenshot artboard" : `these ${boards.length} screenshot artboards`} of the design "${manifest?.title ?? slug}" in ${dir}. The product code behind ${one ? "it" : "them"} changed on ${target} (${commit.slice(0, 7)}):`,
-    "",
-    sections.join("\n\n"),
-    "",
-    `These artboards show real product captures. Run the app at ${commit}, capture the same screens and states again, and replace the image files in ${dir}. Do not redraw a screen as HTML. Keep existing overlays and data-dc-id attributes.`,
-    "",
-    `When a capture is in place, call design_set_living for "${slug}" with markReflectedArtboardIds listing the artboards you updated${report.targetCommit ? ` and reflectedCommit set to "${report.targetCommit}"` : ""}, so the design shows them as up to date. If a screen did not visibly change, keep its image and still list it.`,
-  ].join("\n");
-}
-
 // ---- Controller ------------------------------------------------------------------------------
 
 /**
  * Keeps the open design in step with the product code, for the desktop and mobile canvases alike.
- * One call to `sync` is the user's go-ahead: it starts the run, and a finished run installs itself.
+ * One call to `sync` is the user's go-ahead: the host updates HTML artboards and launches an
+ * isolated non-Opus session for screenshot artboards without touching the left design chat.
  * Every response is checked against the design it was asked for, so switching designs never shows or
  * acts on the previous one.
  */
@@ -409,7 +393,6 @@ export class LivingController {
       if (!syncLivingDesign) return;
       this.applyAttempts.clear();
       this.patch({ stuckRunId: null });
-      const context = this.host.designContext(slug);
       await this.host.flushEdits(slug);
       if (!current()) return;
       const result = await syncLivingDesign(slug);
@@ -419,11 +402,15 @@ export class LivingController {
         this.patch({ report: result.report });
         this.host.onLivingChanged(slug);
       }
-      // The click covers the screenshots too, even when another design is on screen by now.
-      if (result.recaptureArtboardIds.length > 0) {
-        await this.requestRecapture(slug, { ...context, report: result.report, artboardIds: result.recaptureArtboardIds });
-      }
       if (!current()) return;
+      // Never fall back to sending screenshot recapture prompts to the left chat even against an older host
+      // (even when that host also returns a legacy stopped recapture record).
+      if (result.recaptureArtboardIds.length > 0) {
+        return {
+          kind: "error",
+          error: "Host plugin update required to sync screenshot artboards in an isolated session.",
+        };
+      }
       if (result.error) return { kind: "error", error: result.error };
       if (result.paused || livingBar({ ...this.state, busy: null }) !== null) return;
       const reached = result.report.originFetched || result.report.targetSource === "head";
@@ -431,13 +418,18 @@ export class LivingController {
     });
   }
 
-  /** Accepts the design as it is: the current code becomes its new baseline. */
+  /** Accepts the design (or the non-running subset shown in the bar) as it is: current code becomes its new baseline. */
   ignore(): Promise<void> {
+    const barAtClick = livingBar(this.state);
+    const scopedArtboardIds = barAtClick?.ignoreArtboardIds;
     return this.act("ignore", async (slug, current) => {
       const { markLivingAligned, restoreLivingBaselines } = this.host.api();
       const targetCommit = this.state.report?.targetCommit;
       if (!markLivingAligned || !targetCommit) return;
-      const { undoSnapshot } = await markLivingAligned(slug, { targetCommit });
+      const { undoSnapshot } = await markLivingAligned(slug, {
+        targetCommit,
+        ...(scopedArtboardIds?.length ? { artboardIds: scopedArtboardIds } : {}),
+      });
       if (!current()) return;
       const restore = undoSnapshot && restoreLivingBaselines ? () => restoreLivingBaselines(slug, undoSnapshot) : null;
       this.host.onLivingChanged(slug);
@@ -459,21 +451,6 @@ export class LivingController {
       this.host.onLivingChanged(slug);
       return { kind: "undone" };
     });
-  }
-
-  private async requestRecapture(slug: string, request: Omit<Parameters<typeof recapturePrompt>[0], "slug">): Promise<void> {
-    if (this.destroyed) return;
-    const { report, artboardIds } = request;
-    const targetCommit = report.targetCommit!;
-    const text = recapturePrompt({ slug, ...request });
-    // Two open canvases sending the same request land as one message; asking again later is a new one.
-    const previous = report.recapture ? [`after:${report.recapture.sentAt}`] : [];
-    const sent = await this.host.sendToChat(slug, (agentId) => ({
-      text,
-      messageId: buildStableMessageId("living-recapture", slug, [agentId, targetCommit, ...artboardIds, ...previous]),
-    }));
-    if (!sent) return;
-    await this.host.api().recordLivingRecapture?.(slug, { agentId: sent.agentId, targetCommit, artboardIds: [...artboardIds] });
   }
 
   /** Installs a finished run. A canvas that was closed meanwhile does it on the next open. */
@@ -586,7 +563,7 @@ export class LivingController {
     const wait =
       run?.status === "running" || (run?.applyWhenReady && run.candidateReady)
         ? poll
-        : report.recapture?.active
+        : isIsolatedRecapture(report.recapture) && report.recapture.active
           ? poll * RECAPTURE_POLL_FACTOR
           : null;
     if (wait === null) return;

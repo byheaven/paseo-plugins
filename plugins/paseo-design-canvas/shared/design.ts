@@ -560,14 +560,59 @@ export const livingRuntimeStatusSchema = z.enum([
 ]);
 export type LivingRuntimeStatus = z.infer<typeof livingRuntimeStatusSchema>;
 
-/** Screenshot artboards handed to a chat for recapture, so a reopened canvas does not ask for them again. */
+/** Persisted requested model/route expectation so runtime and commit-time checks verify full route provenance. */
+export const livingRequestedModelSchema = z.object({
+  provider: z.string().min(1).max(160),
+  isRoute: z.boolean(),
+});
+export type LivingRequestedModel = z.infer<typeof livingRequestedModelSchema>;
+
+/** Screenshot artboards handed to a standalone recapture session, so a reopened canvas does not ask for them again. */
 export const livingRecaptureSchema = z.object({
   agentId: z.string().min(1).max(128),
   targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/),
+  targetSource: z.enum(["origin", "head"]).nullable().optional(),
+  targetBranch: z.string().max(120).nullable().optional(),
   artboardIds: z.array(slugSchema).min(1).max(48),
   sentAt: z.number().int().min(0),
+  runId: z.string().min(1).max(64).optional(),
+  designId: z.string().min(1).nullable().optional(),
+  workspaceId: z.string().min(1).max(128).optional(),
+  requestedModel: livingRequestedModelSchema.nullable().optional(),
+  resolvedModel: z.string().max(160).nullable().optional(),
+  stagingDir: z.string().max(1024).nullable().optional(),
+  isolated: z.boolean().optional(),
+  startFiles: z.record(z.string(), z.string().max(64)).optional(),
+  startTracking: z
+    .object({ sourceRef: z.string().max(120).nullable(), baselines: z.record(z.string(), z.string().nullable()) })
+    .optional(),
 });
 export type LivingRecapture = z.infer<typeof livingRecaptureSchema>;
+
+/** Durable pre-dispatch reservation preventing duplicate recapture spawns across races and daemon restarts. */
+export const livingRecaptureReservationSchema = z.object({
+  runId: z.string().min(1).max(64),
+  designId: z.string().min(1).nullable().optional(),
+  workspaceId: z.string().min(1).max(128).optional(),
+  targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/),
+  targetSource: z.enum(["origin", "head"]).nullable().optional(),
+  targetBranch: z.string().max(120).nullable().optional(),
+  artboardIds: z.array(slugSchema).min(1).max(48),
+  agentId: z.string().min(1).max(128).nullable().optional(),
+  messageId: z.string().max(256).nullable().optional(),
+  phase: z.enum(["creating", "sending", "running", "failed"]),
+  requestedModel: livingRequestedModelSchema.nullable().optional(),
+  resolvedModel: z.string().max(160).nullable().optional(),
+  stagingDir: z.string().max(1024).nullable().optional(),
+  startFiles: z.record(z.string(), z.string().max(64)).optional(),
+  startTracking: z
+    .object({ sourceRef: z.string().max(120).nullable(), baselines: z.record(z.string(), z.string().nullable()) })
+    .optional(),
+  startedAt: z.number().int().min(0),
+  updatedAt: z.number().int().min(0),
+  lastError: z.string().max(500).nullable().optional(),
+});
+export type LivingRecaptureReservation = z.infer<typeof livingRecaptureReservationSchema>;
 
 /** Where the artboards replaced by the last refresh are kept until the next one. */
 export const livingUndoSchema = z.object({
@@ -587,7 +632,11 @@ export const livingRuntimeStateSchema = z.object({
   candidateDir: z.string().max(1024).nullable().optional(),
   selectedArtboardIds: z.array(slugSchema).max(48).optional(),
   staleArtboardIds: z.array(slugSchema).max(48).optional(),
+  requestedModel: livingRequestedModelSchema.nullable().optional(),
   resolvedModel: z.string().max(160).nullable().optional(),
+  dispatchPhase: z.enum(["creating", "sending", "sent"]).nullable().optional(),
+  sentAt: z.number().int().min(0).nullable().optional(),
+  dispatchMessageId: z.string().max(256).nullable().optional(),
   deadlineAt: z.number().int().min(0).nullable().optional(),
   changedPaths: z.array(z.string().max(512)).max(64).optional(),
   lastCheckedAt: z.number().nullable().optional(),
@@ -602,6 +651,7 @@ export const livingRuntimeStateSchema = z.object({
     .object({ sourceRef: z.string().max(120).nullable(), baselines: z.record(z.string(), z.string().nullable()) })
     .optional(),
   recapture: livingRecaptureSchema.nullable().optional(),
+  recaptureReservation: livingRecaptureReservationSchema.nullable().optional(),
   undo: livingUndoSchema.nullable().optional(),
   updatedAt: z.number(),
 });

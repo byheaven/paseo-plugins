@@ -24,6 +24,7 @@ import { defaultCommandRunner, detectGitHubRepo, getBoundRepoNodeId } from "./gi
 import { scheduleAutoSync, syncWorkspaceDesigns } from "./github-sync";
 import { inspectLivingForWorktree } from "./living";
 import { analyzeLivingImpact } from "./living-impact";
+import { commitLivingRecapture, findBoundRecaptureForAgent } from "./living-recapture";
 import { designDir, resolveStorageLocation } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
 import * as store from "./store";
@@ -623,4 +624,126 @@ export function createDesignTools(options?: {
     designPublishPr,
     designSetLiving,
   ];
+}
+
+/**
+ * Least-privilege tools attached exclusively to standalone Living Design screenshot recapture
+ * sessions (`design-canvas/living-recapture`). Both tools bind strictly to the calling `agent.id`
+ * and `workspaceId` against the host's persisted recapture record—never trusting labels alone and
+ * never allowing changes to watchPaths, Living authorization, or unrelated designs.
+ */
+export function createRecaptureTools(options?: {
+  now?: () => number;
+  getConfig?: () => DesignCanvasConfig;
+  getReadyConfig?: () => Promise<DesignCanvasConfig>;
+}): AgentToolDefinition[] {
+  const now = options?.now ?? Date.now;
+  const getConfig = options?.getConfig ?? (() => DEFAULT_DESIGN_CANVAS_CONFIG);
+  const getReadyConfig = options?.getReadyConfig ?? (async () => getConfig());
+
+  async function resolveForAgent(agent: { cwd: string; workspaceId: string | null }) {
+    return resolveStorageLocation({
+      workspaceRoot: agent.cwd,
+      workspaceId: agent.workspaceId,
+      config: getConfig(),
+    });
+  }
+
+  const scopedDesignRead = defineAgentTool({
+    name: "design_read",
+    title: "Read bound recapture design",
+    description:
+      "Read the manifest, staging directory, and Living Design impact for the specific design bound to this screenshot recapture session.",
+    input: z.object({
+      slug: slugSchema.optional().describe("Optional design slug (must match this session's bound design)"),
+    }),
+    async execute({ slug }, { agent, paseo }) {
+      const storage = await resolveForAgent(agent);
+      const bound = await findBoundRecaptureForAgent({
+        storageRoot: storage.storageRoot,
+        agentId: agent.id,
+        workspaceId: agent.workspaceId,
+      });
+      if (!bound) {
+        return failure("This session is not bound to an active Living Design screenshot recapture run.");
+      }
+      if (slug && slug !== bound.slug) {
+        return failure(`This recapture session is bound to "${bound.slug}" and cannot read "${slug}".`);
+      }
+      const read = await store.readManifest(storage.storageRoot, bound.slug);
+      if (!read.manifest) return failure(read.error);
+      const impact = await analyzeLivingImpact({
+        storageRoot: storage.storageRoot,
+        workspaceRoot: agent.cwd,
+        workspaceId: agent.workspaceId,
+        slug: bound.slug,
+        config: getConfig(),
+        paseo,
+      }).catch(() => null);
+      const stagingNote = bound.recapture.stagingDir
+        ? `Staging directory (write updated screenshots here only): ${bound.recapture.stagingDir}`
+        : "Staging directory: unavailable";
+      const boundNote = `Bound recapture targetCommit: ${bound.recapture.targetCommit}\nBound screenshot artboards: ${bound.recapture.artboardIds.join(", ")}`;
+      return text(
+        `${stagingNote}\n${boundNote}\n\n${MANIFEST_FILE}:\n${JSON.stringify(read.manifest, null, 2)}`,
+        {
+          slug: bound.slug,
+          stagingDir: bound.recapture.stagingDir ?? null,
+          targetCommit: bound.recapture.targetCommit,
+          artboardIds: bound.recapture.artboardIds,
+          manifest: read.manifest,
+          livingImpact: impact,
+        },
+      );
+    },
+  });
+
+  const designCommitRecapture = defineAgentTool({
+    name: "design_commit_recapture",
+    title: "Commit recaptured screenshots",
+    description:
+      "Atomically installs the updated screenshot image(s) from this session's isolated staging directory into the bound design and advances the reflected commit for the recaptured screenshot artboards.",
+    input: z.object({
+      artboardIds: z
+        .array(slugSchema)
+        .min(1)
+        .max(48)
+        .optional()
+        .describe("Subset (or all) of this session's bound screenshot artboard IDs to commit; defaults to all bound artboards"),
+      unchangedArtboards: z
+        .record(slugSchema, z.string().trim().min(1).max(300))
+        .optional()
+        .describe("Optional map of bound artboard ID -> brief reason when a screen did not visibly change and kept its existing image"),
+    }),
+    async execute({ artboardIds, unchangedArtboards }, { agent, paseo }) {
+      const storage = await resolveForAgent(agent);
+      try {
+        const res = await commitLivingRecapture({
+          storageRoot: storage.storageRoot,
+          workspaceRoot: agent.cwd,
+          workspaceId: agent.workspaceId,
+          agentId: agent.id,
+          artboardIds,
+          unchangedArtboards,
+          config: getConfig(),
+          getConfig,
+          getReadyConfig,
+          paseo,
+          now,
+        });
+        const remaining =
+          res.remainingArtboardIds.length > 0
+            ? ` Remaining artboards in this run: ${res.remainingArtboardIds.join(", ")}.`
+            : " All bound screenshot artboards are now aligned.";
+        return text(
+          `Committed screenshot recapture for "${res.slug}" (${res.committedArtboardIds.join(", ")}) at ${res.targetCommit.slice(0, 7)}.${remaining}`,
+          res,
+        );
+      } catch (error) {
+        return failure(error instanceof Error ? error.message : String(error));
+      }
+    },
+  });
+
+  return [scopedDesignRead, designCommitRecapture];
 }

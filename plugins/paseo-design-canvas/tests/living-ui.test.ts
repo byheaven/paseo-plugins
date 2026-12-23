@@ -137,6 +137,7 @@ function fakeLiving(initial: LivingImpactReport) {
   };
   const idsOf = (kind: "html" | "screenshot") =>
     living.current.artboards.filter((b) => b.kind === kind && b.status === "stale").map((b) => b.artboardId);
+  let recaptureSeq = 0;
   const api = {
     checkLivingDesigns: async () => ({ defaultBranch: "main", items: [] }),
     getLivingImpact: async (...args) => {
@@ -147,18 +148,33 @@ function fakeLiving(initial: LivingImpactReport) {
       log("sync", args);
       const [html, screenshots] = [idsOf("html"), idsOf("screenshot")];
       if (html.length > 0) living.current = { ...living.current, pendingRefresh: run({ selectedArtboardIds: html }) };
+      let recaptureAgentId: string | null = null;
+      if (screenshots.length > 0) {
+        recaptureAgentId = `agt_recap_${++recaptureSeq}`;
+        living.current = {
+          ...living.current,
+          recapture: {
+            agentId: recaptureAgentId,
+            targetCommit: living.current.targetCommit ?? TARGET,
+            artboardIds: screenshots,
+            sentAt: 1,
+            active: true,
+            state: "running",
+            resolvedModel: "antigravity/gemini-helium",
+            error: null,
+            isolated: true,
+          },
+        };
+      }
       return {
         report: { ...living.current, originFetched: true },
         refreshingArtboardIds: html,
-        recaptureArtboardIds: screenshots,
+        recaptureArtboardIds: [],
+        recapturingArtboardIds: screenshots,
+        recaptureAgentId,
         paused: null,
         error: null,
       };
-    },
-    recordLivingRecapture: async (slug, recapture) => {
-      log("recapture", [slug, recapture]);
-      living.current = { ...living.current, recapture: { ...recapture, sentAt: 1, active: true } };
-      return {};
     },
     applyLivingCandidate: async (...args) => {
       log("apply", args);
@@ -337,66 +353,61 @@ describe("desktop Living Design", () => {
     expect(bar().textContent).toContain("1 artboard needs sync");
   });
 
-  test("a screenshot artboard goes straight to the open chat, with a way to follow it", async () => {
+  test("a screenshot artboard recaptures in a standalone session without touching the left chat, with a direct link to inspect it", async () => {
     const { living, click, sent, created, bar, toast, opened } = mountDesktop(report({ artboards: SCREENSHOT_ONLY }));
     await wait();
     await click("living-sync");
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ agentId: "agt_left" });
-    expect(sent[0]!.text).toContain("shop.html");
-    expect(sent[0]!.text).toContain("Do not redraw a screen as HTML");
-    expect(sent[0]!.text).toContain(TARGET);
+    expect(sent).toEqual([]);
     expect(created).toEqual([]);
-    expect(living.named("recapture")).toEqual([
-      ["alpha", { agentId: "agt_left", targetCommit: TARGET, artboardIds: ["shop"] }],
-    ]);
+    expect(living.named("sync")).toEqual([["alpha"]]);
     expect(toast()).toBeNull();
-    expect(bar().textContent).toContain("Recapturing SHOP in chat");
+    expect(bar().textContent).toContain("Recapturing SHOP");
     await click("living-chat");
-    expect(opened).toEqual(["agt_left"]);
+    expect(opened).toEqual(["agt_recap_1"]);
   });
 
-  test("with no chat open, one is started for the screenshots", async () => {
-    const { click, sent, created } = mountDesktop(report({ artboards: SCREENSHOT_ONLY }), { withAgent: false });
+  test("with no left chat open, screenshots still recapture in a standalone host session without opening a chat", async () => {
+    const { click, sent, created, opened } = mountDesktop(report({ artboards: SCREENSHOT_ONLY }), { withAgent: false });
     await wait();
     await click("living-sync");
-    expect(created).toEqual(["alpha"]);
-    expect(sent[0]!.agentId).toBe("agt_new");
+    expect(created).toEqual([]);
+    expect(sent).toEqual([]);
+    await click("living-chat");
+    expect(opened).toEqual(["agt_recap_1"]);
   });
 
-  test("a design with both kinds shows one unified progress count, hides redundant agent status, and points to chat if recapture stops", async () => {
+  test("a design with both kinds shows one unified progress count, keeps left chat status independent, and lets the user view or retry if recapture stops", async () => {
     const { host, handle, living, click, find, sent, bar, buttons, toast, opened } = mountDesktop(report());
     await wait();
     handle.setAgents([{ id: "agt_left", title: "Left chat", provider: "x", model: null, status: "running", updatedAt: null }], "agt_left");
     expect(host.querySelector(".dc-status")?.textContent).toContain("Agent is working");
 
     await click("living-sync");
-    expect(sent).toHaveLength(1);
+    expect(sent).toEqual([]);
     expect(living.current.pendingRefresh?.selectedArtboardIds).toEqual(["home"]);
-    // One unified progress bar for both artboards, with View progress and no duplicate toast or bottom-left working pill.
+    // One unified progress bar for both artboards, with View progress and independent left-chat working status.
     expect(bar().textContent).toContain("Syncing 2 artboards");
     expect(buttons()).toEqual(["View progress"]);
     expect(toast()).toBeNull();
-    expect(host.querySelector(".dc-status")?.textContent).toBe("");
+    expect(host.querySelector(".dc-status")?.textContent).toContain("Agent is working");
     expect(find("stale-badge-home")?.dataset.status).toBe("syncing");
     expect(find("stale-badge-shop")?.dataset.status).toBe("recapturing");
 
     living.current = { ...living.current, pendingRefresh: FINISHED };
     await wait(60);
-    expect(bar().textContent).toContain("Recapturing SHOP in chat");
+    expect(bar().textContent).toContain("Recapturing SHOP");
     expect(find("stale-badge-home")).toBeNull();
     expect(find("stale-badge-shop")?.dataset.status).toBe("recapturing");
     expect(toast()!.textContent).toContain("Updated HOME");
 
-    // When the chat stops without marking the screenshot fresh, the bar names it clearly and points to the chat.
-    living.current = { ...living.current, recapture: { ...living.current.recapture!, active: false } };
-    handle.setAgents([{ id: "agt_left", title: "Left chat", provider: "x", model: null, status: "idle", updatedAt: null }], "agt_left");
+    // When the standalone session stops without marking the screenshot fresh, the bar offers Ignore, View session, and Sync again.
+    living.current = { ...living.current, recapture: { ...living.current.recapture!, active: false, state: "stopped" } };
     await wait(110);
-    expect(bar().textContent).toContain("SHOP needs recapture in chat");
-    expect(buttons()).toEqual(["Ignore this", "Go to chat"]);
+    expect(bar().textContent).toContain("Screenshot sync stopped for SHOP");
+    expect(buttons()).toEqual(["Ignore this", "View session", "Sync again"]);
     expect(find("stale-badge-shop")?.dataset.status).toBe("needs_chat");
     await click("living-chat");
-    expect(opened).toEqual(["agt_left"]);
+    expect(opened).toEqual(["agt_recap_1"]);
   });
 
   test("ignoring takes the current code as the new baseline and can be undone", async () => {
@@ -478,16 +489,10 @@ describe("desktop Living Design", () => {
 function controllerFor(initial: LivingImpactReport, over: Partial<LivingHost> = {}) {
   const { living, api } = fakeLiving(initial);
   const notices: LivingNotice[] = [];
-  const messages: string[] = [];
   const controller = new LivingController({
     api: () => api,
     flushEdits: async () => {},
     isEditing: () => false,
-    sendToChat: async (_slug, build) => {
-      messages.push(build("agt").messageId);
-      return { agentId: "agt", title: "Chat" };
-    },
-    designContext: () => ({ manifest: null, storagePath: "/store" }),
     onDesignChanged: () => {},
     onLivingChanged: () => {},
     notify: (notice) => void notices.push(notice),
@@ -496,7 +501,7 @@ function controllerFor(initial: LivingImpactReport, over: Partial<LivingHost> = 
   });
   controller.setSlug("alpha");
   cleanup = () => controller.destroy();
-  return { controller, living, api, notices, messages };
+  return { controller, living, api, notices };
 }
 
 describe("Living Design controller", () => {
@@ -565,8 +570,8 @@ describe("Living Design controller", () => {
     expect(notices).toMatchObject([{ kind: "applied", undo: expect.any(Function) }]);
   });
 
-  test("moving on to another design does not lose the screenshots that were asked for", async () => {
-    const { controller, api, living, messages } = controllerFor(report({ artboards: SCREENSHOT_ONLY }));
+  test("moving on to another design does not cancel the host-side screenshot sync, and fails closed on an older host payload", async () => {
+    const { controller, api, living } = controllerFor(report({ artboards: SCREENSHOT_ONLY }));
     await wait();
     const sync = api.syncLivingDesign;
     let release = () => {};
@@ -581,8 +586,22 @@ describe("Living Design controller", () => {
     controller.setSlug("beta");
     release();
     await syncing;
-    expect(messages).toHaveLength(1);
-    expect(living.named("recapture")).toHaveLength(1);
+    expect(living.named("sync")).toEqual([["alpha"]]);
+    expect(living.current.recapture?.agentId).toBe("agt_recap_1");
+
+    // Older host returning legacy recaptureArtboardIds without host-managed recapture fails closed instead of touching left chat.
+    cleanup?.();
+    const legacy = controllerFor(report({ artboards: SCREENSHOT_ONLY }));
+    await wait();
+    legacy.api.syncLivingDesign = async () => ({
+      report: { ...legacy.living.current, recapture: null },
+      refreshingArtboardIds: [],
+      recaptureArtboardIds: ["shop"],
+      paused: null,
+      error: null,
+    });
+    await legacy.controller.sync();
+    expect(legacy.notices).toMatchObject([{ kind: "error", error: expect.stringMatching(/Host plugin update required/i) }]);
   });
 
   test("a parked update from an older version is not installed on its own", async () => {
@@ -607,15 +626,15 @@ describe("Living Design controller", () => {
     expect(edited.living.named("apply")).toHaveLength(0);
   });
 
-  test("a chat that stopped early surfaces as needing follow-up, stays stale if newer code lands, and can be asked again", async () => {
-    const { controller, living, messages } = controllerFor(report({ artboards: SCREENSHOT_ONLY }));
+  test("a standalone recapture session that stopped early surfaces as needing follow-up, stays stale if newer code lands, and can be rerun", async () => {
+    const { controller, living } = controllerFor(report({ artboards: SCREENSHOT_ONLY }));
     await wait();
     await controller.sync();
-    expect(livingBar(controller.getState())).toMatchObject({ kind: "recapturing", count: 1, agentId: "agt" });
-    living.current = { ...living.current, recapture: { ...living.current.recapture!, active: false } };
+    expect(livingBar(controller.getState())).toMatchObject({ kind: "recapturing", count: 1, agentId: "agt_recap_1" });
+    living.current = { ...living.current, recapture: { ...living.current.recapture!, active: false, state: "stopped" } };
     controller.recheck();
     await wait();
-    expect(livingBar(controller.getState())).toMatchObject({ kind: "recapture_stopped", count: 1, agentId: "agt" });
+    expect(livingBar(controller.getState())).toMatchObject({ kind: "recapture_stopped", count: 1, agentId: "agt_recap_1" });
     expect(artboardLivingStatuses(controller.getState()).get("shop")).toBe("needs_chat");
 
     // Once upstream moves to a newer commit, the old stopped recapture no longer claims the bar.
@@ -625,7 +644,7 @@ describe("Living Design controller", () => {
     expect(livingBar(controller.getState())?.kind).toBe("stale");
 
     await controller.sync();
-    expect(new Set(messages).size).toBe(2);
+    expect(livingBar(controller.getState())).toMatchObject({ kind: "recapturing", count: 1, agentId: "agt_recap_2" });
   });
 
   test("when the click finds nothing newer it says so, and says when it could not look", async () => {
@@ -710,19 +729,32 @@ describe("mobile Living Design", () => {
     expect(living.named("sync")).toHaveLength(1);
     expect(barTree().filter((entry) => typeof entry === "string")).toEqual(["Syncing 2 artboards…", "View progress"]);
 
-    // HTML completes while screenshot chat stops: bar stays visible for the remaining artboard alongside a dismissible Undo pill.
+    // HTML completes while standalone screenshot session stops: bar stays visible with Ignore, View session, and Sync again alongside Undo pill.
     living.current = { ...living.current, pendingRefresh: FINISHED };
     await wait(60);
-    living.current = { ...living.current, recapture: { ...living.current.recapture!, active: false } };
+    living.current = { ...living.current, recapture: { ...living.current.recapture!, active: false, state: "stopped" } };
     controller.recheck();
     await wait();
     expect(barTree().filter((entry) => typeof entry === "string")).toEqual([
-      "SHOP needs recapture in chat",
+      "Screenshot sync stopped for SHOP",
       "Ignore this",
-      "Go to chat",
+      "View session",
+      "Sync again",
     ]);
     (buttons()[1]!.props.onPress as () => void)();
-    expect(opened).toEqual(["agt"]);
+    expect(opened).toEqual(["agt_recap_1"]);
+
+    // Permission-waiting standalone session highlights Review permission.
+    living.current = {
+      ...living.current,
+      recapture: { ...living.current.recapture!, active: true, state: "waiting_permission" },
+    };
+    controller.recheck();
+    await wait();
+    expect(barTree().filter((entry) => typeof entry === "string")).toEqual([
+      "Screenshot sync session is waiting for permission",
+      "Review permission",
+    ]);
 
     let undone = false;
     let dismissed = false;

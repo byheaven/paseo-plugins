@@ -18,6 +18,13 @@ export const repoSlugSchema = z
 const OPUS_TOKEN_RE = /(^|[-_/:\s])opus([-_/:\s0-9.]|$)/i;
 const DESIGN_ROUTE_HINT_RE = /(^|[-_/:\s])design\s*\/\s*ui\b|\bclaude\s+code\s+opus\b/i;
 
+/** Native models qualified for lightweight Living Design sync (HTML incremental refresh & screenshot recapture). */
+export const LIGHTWEIGHT_LIVING_MODEL_RE =
+  /(^|[-_./:\s])(helium|flash|mini|haiku|nano|lite|fast|spark|small)([-_./:\s0-9]|$)/i;
+
+const SMART_ROUTER_UNAVAILABLE_RE =
+  /unavailable|unconfigured|no candidates|not configured|no healthy|exhausted|disabled|不可用|无可用|未配置|尚未配置|无候选|没有可用|已耗尽|已禁用/i;
+
 /**
  * Only explicitly lightweight Smart Router routes are permitted for Living Design workers.
  * Virtual aliases such as `smart-router/default` (which can resolve to the first configured route,
@@ -46,6 +53,85 @@ export function isDisallowedLivingModelTarget(input: {
   }
   const textToInspect = [model, value, input.label ?? "", input.description ?? ""].join(" ");
   return OPUS_TOKEN_RE.test(textToInspect) || DESIGN_ROUTE_HINT_RE.test(textToInspect);
+}
+
+/**
+ * Detects whether a Smart Router virtual route entry is unavailable or lacks configured candidates,
+ * checking structured availability flags first and falling back to Smart Router catalog annotations.
+ */
+export function isSmartRouterModelUnavailable(model: {
+  label?: string | null;
+  description?: string | null;
+  isSelectable?: boolean;
+  available?: boolean;
+  disabled?: boolean;
+  status?: string | null;
+}): boolean {
+  if (model.isSelectable === false || model.available === false || model.disabled === true) return true;
+  const status = (model.status ?? "").trim().toLowerCase();
+  if (status === "unavailable" || status === "disabled" || status === "error" || status === "unconfigured") {
+    return true;
+  }
+  const text = `${model.label ?? ""} ${model.description ?? ""}`;
+  return SMART_ROUTER_UNAVAILABLE_RE.test(text);
+}
+
+/**
+ * Shared lightweight eligibility check used identically by settings options, explicit `livingModelRoute`,
+ * and `auto` resolution so heavy native models and unconfigured Smart Router routes are rejected everywhere.
+ */
+export function isEligibleLivingModelCandidate(input: {
+  provider: string;
+  model: string;
+  value?: string;
+  label?: string | null;
+  description?: string | null;
+  isRouter?: boolean;
+  isSelectable?: boolean;
+  available?: boolean;
+  disabled?: boolean;
+  status?: string | null;
+}): { eligible: boolean; reason?: "disallowed" | "unavailable" | "not_lightweight" } {
+  const provider = input.provider.trim();
+  const model = input.model.trim();
+  const value = (input.value ?? `${provider}/${model}`).trim();
+  const isRouter = input.isRouter ?? provider.toLowerCase() === "smart-router";
+
+  if (
+    isDisallowedLivingModelTarget({
+      provider,
+      model,
+      value,
+      label: input.label,
+      description: input.description,
+    })
+  ) {
+    return { eligible: false, reason: "disallowed" };
+  }
+
+  if (isRouter) {
+    if (!ALLOWED_LIVING_SMART_ROUTER_MODELS.has(model.toLowerCase())) {
+      return { eligible: false, reason: "disallowed" };
+    }
+    if (
+      isSmartRouterModelUnavailable({
+        label: input.label,
+        description: input.description,
+        isSelectable: input.isSelectable,
+        available: input.available,
+        disabled: input.disabled,
+        status: input.status,
+      })
+    ) {
+      return { eligible: false, reason: "unavailable" };
+    }
+    return { eligible: true };
+  }
+
+  if (!LIGHTWEIGHT_LIVING_MODEL_RE.test(`${model} ${input.label ?? ""}`)) {
+    return { eligible: false, reason: "not_lightweight" };
+  }
+  return { eligible: true };
 }
 
 export const livingModelRouteSchema = z.string().trim().min(1).max(160);

@@ -764,8 +764,12 @@ export const livingImpactReportSchema = z.object({
       targetCommit: z.string(),
       artboardIds: z.array(slugSchema),
       sentAt: z.number(),
-      /** False once the chat stopped without finishing these artboards. */
+      /** False once the recapture session stopped or failed without finishing these artboards. */
       active: z.boolean(),
+      state: z.enum(["running", "waiting_permission", "stopped", "failed", "unknown"]).optional(),
+      resolvedModel: z.string().nullable().optional(),
+      error: z.string().nullable().optional(),
+      isolated: z.boolean().optional(),
     })
     .nullable(),
   error: z.string().nullable(),
@@ -812,7 +816,9 @@ export const getLivingImpact = defineRpc({
 
 /**
  * The one-click update: checks the latest upstream code, starts refreshing the affected HTML
- * artboards, and names the screenshot artboards the caller should hand to a chat.
+ * artboards, and launches a standalone non-Opus recapture session on the host for affected
+ * screenshot artboards. `recaptureArtboardIds` stays empty so unrefreshed clients never send
+ * recapture prompts into the left design chat.
  */
 export const syncLivingDesign = defineRpc({
   name: "sync_living_design",
@@ -824,8 +830,13 @@ export const syncLivingDesign = defineRpc({
     slug: slugSchema,
     report: livingImpactReportSchema,
     refreshingArtboardIds: z.array(slugSchema),
+    /** Legacy client-handoff field kept empty so older unrefreshed tabs never touch the left chat. */
     recaptureArtboardIds: z.array(slugSchema),
-    /** Why no HTML artboard is being refreshed although some are affected. */
+    /** Screenshot artboards currently being recaptured by the host-managed standalone session. */
+    recapturingArtboardIds: z.array(slugSchema).optional(),
+    /** Agent ID of the host-managed standalone screenshot recapture session, when active. */
+    recaptureAgentId: z.string().nullable().optional(),
+    /** Why no artboard was started although some are affected. */
     paused: z.enum(["comments", "conflict"]).nullable(),
     error: z.string().nullable(),
   }),
@@ -864,6 +875,10 @@ export const livingBaselineSnapshotSchema = z.object({
     }),
   ),
   postAlignDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  /** Populated on subset alignments so unrelated artboard updates (e.g. screenshot commits) do not break Undo. */
+  scopedArtboardIds: z.array(slugSchema).max(48).optional(),
+  expectedAlignedCommit: z.string().regex(/^[a-f0-9]{7,40}$/).optional(),
+  scopedFileHashes: z.record(z.string(), z.string().max(64)).optional(),
 });
 export type LivingBaselineSnapshot = z.infer<typeof livingBaselineSnapshotSchema>;
 

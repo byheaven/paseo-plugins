@@ -85,7 +85,7 @@ import {
   restoreLivingBaselines,
   undoLivingRefresh,
 } from "./living";
-import { recordLivingRecapture, syncLivingDesign } from "./living-sync";
+import { syncLivingDesign } from "./living-sync";
 import { analyzeLivingImpact, listAllowedLivingModels, resolveLivingTarget } from "./living-impact";
 import { openDesignWorkspace } from "./open-workspace";
 import { type ResolvedStorage, resolvePaseoHome, resolveStorageLocation } from "./paths";
@@ -720,6 +720,7 @@ export function registerHandlers(
     const report = await analyzeLivingImpact({
       storageRoot: storage.storageRoot,
       workspaceRoot: storage.workspaceRoot,
+      workspaceId: storage.workspaceId,
       slug: input.slug,
       config,
       fetchOrigin: storage.readOnly ? Boolean(input.fetchOrigin) : false,
@@ -745,25 +746,14 @@ export function registerHandlers(
       workspaceId: storage.workspaceId,
       slug: input.slug,
       config,
+      getConfig,
       paseo,
       now,
     });
   });
 
-  server.handle(recordLivingRecaptureRpc, async (input, { paseo }) => {
-    const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
-    assertWritable(storage);
-    await recordLivingRecapture({
-      storageRoot: storage.storageRoot,
-      workspaceRoot: storage.workspaceRoot,
-      workspaceId: storage.workspaceId,
-      slug: input.slug,
-      agentId: input.agentId,
-      targetCommit: input.targetCommit,
-      artboardIds: input.artboardIds,
-      now,
-    });
+  server.handle(recordLivingRecaptureRpc, async () => {
+    // Legacy client-handoff RPC kept as a compatibility no-op: host-side syncLivingDesign owns livingState.recapture.
     return {};
   });
 
@@ -860,8 +850,11 @@ export function registerHandlers(
     });
     if (res.status === "applied") {
       queueMutationSync(storage, input.slug);
-    } else if (res.status === "candidate_ready") {
-      // Nothing stands in its way, yet the result itself was refused; keeping it would refuse it forever.
+    } else if (
+      res.status === "candidate_ready" ||
+      (res.status === "failed" && res.reason && /policy violation|workspace is archived/i.test(res.reason))
+    ) {
+      // Nothing stands in its way, yet the result itself was refused (or violated policy); discard so it cannot remain parked.
       await discardLivingCandidate({
         storageRoot: storage.storageRoot,
         workspaceRoot: storage.workspaceRoot,

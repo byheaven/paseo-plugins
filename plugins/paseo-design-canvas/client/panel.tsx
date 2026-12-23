@@ -41,7 +41,6 @@ import {
   moveElement,
   publishPrDecisionCard,
   pullRemoteDesign,
-  recordLivingRecapture,
   refreshHomeRemote,
   rememberDesignAgentRpc,
   removeInsertedImage,
@@ -316,7 +315,6 @@ export function DesignPanel({
     applyLivingCandidate: useRpc(applyLivingCandidate),
     getLivingImpact: useRpc(getLivingImpact),
     syncLivingDesign: useRpc(syncLivingDesign),
-    recordLivingRecapture: useRpc(recordLivingRecapture),
     undoLivingRefresh: useRpc(undoLivingRefresh),
     markLivingAligned: useRpc(markLivingAligned),
     restoreLivingBaselines: useRpc(restoreLivingBaselines),
@@ -881,8 +879,6 @@ export function DesignPanel({
               latest.current.calls.getLivingImpact({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
             syncLivingDesign: (slug) =>
               latest.current.calls.syncLivingDesign({ workspaceId: livingWorkspaceId, slug }),
-            recordLivingRecapture: (slug, recapture) =>
-              latest.current.calls.recordLivingRecapture({ workspaceId: livingWorkspaceId, slug, ...recapture }),
             undoLivingRefresh: (slug, runId) =>
               latest.current.calls.undoLivingRefresh({ workspaceId: livingWorkspaceId, slug, runId }),
             markLivingAligned: (slug, opts) =>

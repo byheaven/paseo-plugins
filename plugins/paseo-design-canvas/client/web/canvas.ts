@@ -613,11 +613,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       artboardIds.some(
         (id) => boards.get(id)?.editing || (popover?.state.kind === "new" && popover.state.boardId === id),
       ),
-    sendToChat: sendLivingHandoff,
-    designContext: (targetSlug) => ({
-      manifest: design?.slug === targetSlug ? design.manifest : null,
-      storagePath: design?.storagePath ?? list?.storagePath ?? null,
-    }),
     onDesignChanged: async (targetSlug) => {
       await loadList();
       if (slug === targetSlug) await loadDesign();
@@ -781,15 +776,21 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     };
     if (working) {
       if (bar.agentId && options.onOpenAgent) {
-        action("chat", t("livingViewProgress"), () => options.onOpenAgent?.(bar.agentId!), "");
+        action(
+          "chat",
+          t(bar.waitingPermission ? "livingHandlePermission" : "livingViewProgress"),
+          () => options.onOpenAgent?.(bar.agentId!),
+          bar.waitingPermission ? "dc-primary" : "",
+        );
       }
       return;
     }
     action("ignore", t("livingIgnore"), () => void living.ignore(), "dc-quiet").title = t("livingIgnoreHint");
+    if (bar.agentId && options.onOpenAgent) {
+      action("chat", t("livingViewRecaptureSession"), () => options.onOpenAgent?.(bar.agentId!), "");
+    }
     if (bar.kind === "comments") {
       action("comments", t("livingViewComments"), () => chooseSide("comments"), "dc-primary");
-    } else if (bar.kind === "recapture_stopped" && bar.agentId && options.onOpenAgent) {
-      action("chat", t("livingHandleInChat"), () => options.onOpenAgent?.(bar.agentId!), "dc-primary");
     } else {
       action(
         "sync",
@@ -802,24 +803,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   function showLivingNotice(notice: LivingNotice): void {
     toast(livingNoticeText(notice, t), livingNoticeAction(notice, t));
-  }
-
-  async function sendLivingHandoff(
-    targetSlug: string,
-    build: (agentId: string) => { text: string; messageId: string },
-  ): Promise<{ agentId: string; title: string } | null> {
-    let target: { id: string; title: string } | null = currentTarget().agent;
-    if (!target) {
-      if (!api.createSession) throw new Error(t("sendNeedLeftChat"));
-      const created = await api.createSession(targetSlug);
-      if (destroyed) return null;
-      target = { id: created.agentId, title: adoptCreatedSession(targetSlug, created) };
-      renderTargetSelects();
-      renderSide();
-    }
-    const message = build(target.id);
-    await api.sendToAgent(target.id, message.text, message.messageId, targetSlug);
-    return { agentId: target.id, title: target.title };
   }
 
   function onLivingState(): void {
@@ -4022,9 +4005,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   function renderStatus(): void {
     status.innerHTML = "";
-    const bar = slug && api.getLivingImpact && !isReadOnly() ? livingBar(living.getState()) : null;
-    if (isLivingBarWorking(bar)) return;
     const target = currentTarget().agent;
+    const bar = slug && api.getLivingImpact && !isReadOnly() ? livingBar(living.getState()) : null;
+    if (isLivingBarWorking(bar) && bar?.agentId && target?.id === bar.agentId) return;
     const busy =
       target?.status === "running" ||
       target?.status === "initializing" ||
@@ -4039,10 +4022,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const recapture = living.getState().report?.recapture;
     if (!recapture) return;
     const agent = liveAgents.find((entry) => entry.id === recapture.agentId);
-    const agentRunning =
-      agent?.status === "running" ||
-      agent?.status === "initializing" ||
-      (!agent && (agentStatus === "running" || agentStatus === "initializing"));
+    // Standalone background recapture sessions do not appear in `liveAgents`; never infer from left chat status.
+    if (!agent) return;
+    const agentRunning = agent.status === "running" || agent.status === "initializing";
     if (agentRunning !== recapture.active) living.recheck(2_000);
   }
 
