@@ -68,7 +68,6 @@ interface StubAgent {
 
 function createHarness(records: StubAgent[]) {
   const agents = new Map(records.map((r) => [r.id, r]));
-  const appendedCards: Array<{ agentId: string; id: string; status: string }> = [];
   const sentMessages: Array<{ agentId: string; text: string; messageId?: string }> = [];
   const paseo = {
     agents: {
@@ -109,14 +108,6 @@ function createHarness(records: StubAgent[]) {
             },
           },
           timeline: {
-            async append(item: { id: string; data?: { status?: string } }) {
-              appendedCards.push({
-                agentId: id,
-                id: item.id,
-                status: String(item.data?.status ?? ""),
-              });
-              return { seq: record.entries.length + appendedCards.length };
-            },
             async refetch() {
               return {
                 error: null,
@@ -133,7 +124,7 @@ function createHarness(records: StubAgent[]) {
       },
     },
   };
-  return { agents, appendedCards, sentMessages, paseo };
+  return { agents, sentMessages, paseo };
 }
 
 function deliveryHarness(agentId: string) {
@@ -529,7 +520,7 @@ test("dismissing a structured card records dismissed watermark, history, and sup
     ],
   };
 
-  const { agents, appendedCards, paseo } = createHarness([agent]);
+  const { agents, paseo } = createHarness([agent]);
   const dismissed = await actOnAskCard(
     { action: "dismiss", agentId: agent.id, cardId: "ask-sync-1" },
     paseo as never,
@@ -559,8 +550,6 @@ test("dismissing a structured card records dismissed watermark, history, and sup
   assert.equal(metaAfterReopen[QUESTION_DISMISSED_AT_METADATA_KEY], undefined);
   assert.equal(metaAfterReopen[DISMISSED_CARD_METADATA_KEY], undefined);
   assert.equal(metaAfterReopen[HISTORY_METADATA_KEY], undefined);
-  const lastRow = appendedCards.at(-1)!;
-  assert.deepEqual([lastRow.id, lastRow.status], ["ask-sync-1", "dismissed"]);
 
   await actOnAskCard(
     { action: "dismiss", agentId: agent.id, cardId: "ask-sync-1" },
@@ -602,7 +591,7 @@ test("dismissing a structured card records dismissed watermark, history, and sup
   assert.equal(agents.get(agent.id)!.metadata[DISMISSED_CARD_METADATA_KEY], undefined);
 });
 
-test("dismissing and restoring a card on a closed agent clears metadata without failing when timeline.append throws Unknown agent", async () => {
+test("dismissing and restoring a card on a closed agent clears metadata", async () => {
   const closedAgent: StubAgent = {
     id: "agent-closed-f44",
     status: "closed",
@@ -663,22 +652,6 @@ test("dismissing and restoring a card on a closed agent clears metadata without 
   };
 
   const { agents, paseo } = createHarness([closedAgent, settledStuckAgent]);
-  const origRef = paseo.agents.ref.bind(paseo.agents);
-  paseo.agents.ref = (id: string) => {
-    const handle = origRef(id);
-    return {
-      ...handle,
-      timeline: {
-        ...handle.timeline,
-        async append() {
-          throw new Error(
-            `Request failed: Unknown agent '${id}' requestType=agent.timeline.append.request code=handler_error`,
-          );
-        },
-      },
-    };
-  };
-
   const dismissed = await actOnAskCard(
     { action: "dismiss", agentId: closedAgent.id, cardId: "ask-closed-1" },
     paseo as never,

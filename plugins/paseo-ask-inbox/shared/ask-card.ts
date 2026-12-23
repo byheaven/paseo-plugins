@@ -7,6 +7,13 @@ export const ASK_CARD_TIMELINE_KIND = "ask-card";
 
 export const ASK_CARD_TIMELINE_VERSION = 1;
 
+/** Stands in for the tool call of a question whose turn ended without a reply. */
+export const ASK_CARD_CALL_TIMELINE_KIND = "ask-card-call";
+
+export const askCardCallDataSchema = z.object({ callId: z.string(), cardId: z.string() });
+
+export type AskCardCallData = z.output<typeof askCardCallDataSchema>;
+
 export const PENDING_CARD_METADATA_KEY = "ask-inbox.pendingCard";
 
 export const PENDING_CARDS_METADATA_KEY = "ask-inbox.pendingCards";
@@ -19,7 +26,7 @@ export const DISMISSED_CARD_METADATA_KEY = "ask-inbox.dismissedCard";
 
 export const DISMISSED_CARDS_METADATA_KEY = "ask-inbox.dismissedCards";
 
-/** Settled cards whose chat row is not written yet. */
+/** Earlier versions kept settled cards here until their chat row was written. Now only imported. */
 export const UNPUBLISHED_CARDS_METADATA_KEY = "ask-inbox.unpublishedCards";
 
 export const STRUCTURED_CARD_TURNS_METADATA_KEY = "ask-inbox.structuredCardTurns";
@@ -52,6 +59,23 @@ export const askCardQuestionSchema = z.object({
 
 export const askCardStatusSchema = z.enum(["pending", "answered", "dismissed", "superseded"]);
 
+/**
+ * Where a settled card shows: under one assistant message, or in place of the question's tool call
+ * when its turn ended without a reply.
+ */
+export const askCardAnchorSchema = z.union([
+  z.object({ callId: z.string().min(1).max(256) }),
+  z.object({
+    messageId: z.string().max(256).optional(),
+    /** Another reply has the same id and text, so the time decides. */
+    repeated: z.boolean().optional(),
+    contentHash: z.string().max(64),
+    at: z.string().max(64),
+  }),
+]);
+
+export type AskCardAnchor = z.output<typeof askCardAnchorSchema>;
+
 export const askCardDataSchema = z.object({
   cardId: z.string().min(1).max(96),
   createdAt: z.string().min(1).max(64),
@@ -63,9 +87,8 @@ export const askCardDataSchema = z.object({
   answeredAt: z.string().max(64).optional(),
   answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
   reason: z.enum(["replacement", "relocated"]).optional(),
-  /** The card's chat row, and whether that row already holds its place in the conversation. */
-  rowId: z.string().max(160).optional(),
-  rowPlaced: z.boolean().optional(),
+  /** Null once the question is known to be gone from the conversation. */
+  anchor: askCardAnchorSchema.nullable().optional(),
   originTurnId: z.string().nullable().optional(),
   awaitingTurnEnd: z.boolean().optional(),
   reopenedAt: z.string().max(64).optional(),
@@ -239,8 +262,39 @@ export function parseSettledCards(raw: unknown): AskCardData[] {
   });
 }
 
-export function findSettledCard(raw: unknown, cardId: string): AskCardData | undefined {
-  return parseSettledCards(raw).find((card) => card.cardId === cardId);
+export interface SettledCardChange {
+  readonly upserts: readonly AskCardData[];
+  readonly removes: readonly string[];
+}
+
+type Settlement = Pick<AskCardData, "answeredAt">;
+
+export function isNewerSettlement(card: Settlement, than: Settlement): boolean {
+  return parseMetadataTimestampMs(card.answeredAt) > parseMetadataTimestampMs(than.answeredAt);
+}
+
+/** A reply is a better place than the question's tool call, and any place is better than none. */
+export function anchorRank(anchor: AskCardAnchor | null | undefined): number {
+  if (anchor === undefined) return 0;
+  if (anchor === null) return 1;
+  return "callId" in anchor ? 2 : 3;
+}
+
+/** Names one opening of a card: an ignored card that is reopened is a new one. */
+export function cardOpenedAt(card: Pick<AskCardData, "createdAt" | "reopenedAt">): string {
+  return card.reopenedAt ?? card.createdAt;
+}
+
+/** An open card and its settled copy overlap for a moment. The later event is the truth. */
+export function isSettledBy(
+  open: Pick<AskCardData, "createdAt" | "reopenedAt">,
+  settled: Settlement | undefined,
+): boolean {
+  return (
+    !!settled &&
+    parseMetadataTimestampMs(settled.answeredAt) >=
+      parseMetadataTimestampMs(cardOpenedAt(open))
+  );
 }
 
 export function sortPendingCardsChronologically<T extends { readonly createdAt: string }>(

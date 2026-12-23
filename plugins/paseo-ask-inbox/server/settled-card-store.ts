@@ -1,0 +1,270 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import {
+  anchorRank,
+  askCardAnchorSchema,
+  isNewerSettlement,
+  parseSettledCards,
+  type AskCardAnchor,
+  type AskCardData,
+  type SettledCardChange,
+} from "../shared/ask-card";
+import type { HistoryLedgerRecord } from "../shared/history";
+import { settledCardFromHistory } from "./settled-cards";
+
+const MAX_CACHED_SESSIONS = 64;
+/** Months of use in the busiest conversation. The oldest cards go first. */
+const MAX_CARDS_PER_SESSION = 1_000;
+const RETRY_DELAY_MS = 5_000;
+
+const sessionFileSchema = z.object({
+  version: z.literal(1),
+  cards: z.array(z.unknown()),
+  places: z.record(z.string(), askCardAnchorSchema.nullable()).optional(),
+});
+
+interface Session {
+  readonly cards: Map<string, AskCardData>;
+  /** Where cards that are still open will stand once they are settled. */
+  readonly places: Map<string, AskCardAnchor | null>;
+}
+type Listener = (change: SettledCardChange) => void;
+
+export interface ServerSettledCardStoreOptions {
+  readonly directory?: string;
+  /** Decisions kept before settled cards had a store of their own. */
+  readonly readHistory: (agentId: string) => Promise<readonly HistoryLedgerRecord[]>;
+  readonly retryDelayMs?: number;
+}
+
+function defaultDirectory(): string {
+  const home = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+  return join(home, "plugin-data", "paseo-ask-inbox", "settled-cards");
+}
+
+function newestFirst(cards: Iterable<AskCardData>): AskCardData[] {
+  return [...cards].sort((a, b) => (b.answeredAt ?? "").localeCompare(a.answeredAt ?? ""));
+}
+
+function put(session: Session, card: AskCardData): AskCardData | null {
+  const known = session.cards.get(card.cardId);
+  if (known && isNewerSettlement(known, card)) return null;
+  const { anchor: _anchor, ...rest } = card;
+  // The question never moves, so a better place found earlier stays right.
+  const anchor = [card.anchor, known?.anchor, session.places.get(card.cardId)].reduce((best, next) =>
+    anchorRank(next) > anchorRank(best) ? next : best,
+  );
+  const next = anchor === undefined ? rest : { ...rest, anchor };
+  if (known && JSON.stringify(known) === JSON.stringify(next)) return null;
+  session.places.delete(card.cardId);
+  session.cards.set(card.cardId, next);
+  return next;
+}
+
+/** Settled question cards with their place in the conversation, one file per agent on its own host. */
+export class ServerSettledCardStore {
+  private readonly directory: string;
+  private readonly readHistory: ServerSettledCardStoreOptions["readHistory"];
+  private readonly retryDelayMs: number;
+  private readonly sessions = new Map<string, Promise<Session>>();
+  /** Calls at work per session. Reading it from disk again meanwhile would lose their changes. */
+  private readonly users = new Map<string, number>();
+  private readonly writes = new Map<string, Promise<boolean>>();
+  private readonly retries = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly listeners = new Map<string, Set<Listener>>();
+  private disposed = false;
+
+  constructor(options: ServerSettledCardStoreOptions) {
+    this.directory = options.directory ?? defaultDirectory();
+    this.readHistory = options.readHistory;
+    this.retryDelayMs = options.retryDelayMs ?? RETRY_DELAY_MS;
+  }
+
+  /** Newest first. */
+  list(agentId: string): Promise<AskCardData[]> {
+    return this.use(agentId, async ({ cards }) => newestFirst(cards.values()));
+  }
+
+  /** The places found so far for cards that are still open. */
+  openPlaces(agentId: string): Promise<ReadonlyMap<string, AskCardAnchor | null>> {
+    return this.use(agentId, async ({ places }) => new Map(places));
+  }
+
+  /** Shows the cards at once. `saved` resolves to whether they are also on disk. */
+  async record(
+    agentId: string,
+    cards: readonly AskCardData[],
+  ): Promise<{ readonly saved: Promise<boolean> }> {
+    return this.use(agentId, async (session) => {
+      const upserts = cards.flatMap((card) => put(session, card) ?? []);
+      if (upserts.length) this.notify(agentId, { upserts, removes: [] });
+      const pending = this.writes.get(agentId);
+      const unsaved = upserts.length > 0 || this.retries.has(agentId);
+      return { saved: unsaved ? this.save(agentId, session) : (pending ?? Promise.resolve(true)) };
+    });
+  }
+
+  /** Keeps the place found for each settled card, and for each of the `open` cards. */
+  async place(
+    agentId: string,
+    found: ReadonlyMap<string, AskCardAnchor | null>,
+    open: ReadonlySet<string>,
+  ): Promise<void> {
+    await this.use(agentId, async (session) => {
+      const { cards, places } = session;
+      const upserts: AskCardData[] = [];
+      let changed = false;
+      for (const [cardId, anchor] of found) {
+        const card = cards.get(cardId);
+        const known = card ? card.anchor : places.get(cardId);
+        if (anchorRank(anchor) < anchorRank(known)) continue;
+        if (JSON.stringify(anchor) === JSON.stringify(known)) continue;
+        if (card) {
+          const placed = { ...card, anchor };
+          cards.set(cardId, placed);
+          upserts.push(placed);
+        } else if (open.has(cardId)) {
+          places.set(cardId, anchor);
+          changed = true;
+        }
+      }
+      for (const cardId of places.keys()) {
+        if (!open.has(cardId)) changed = places.delete(cardId);
+      }
+      if (upserts.length) this.notify(agentId, { upserts, removes: [] });
+      if (upserts.length || changed) await this.save(agentId, session);
+    });
+  }
+
+  async remove(agentId: string, cardIds: readonly string[]): Promise<void> {
+    await this.use(agentId, async (session) => {
+      const removes: string[] = [];
+      for (const cardId of cardIds) {
+        const card = session.cards.get(cardId);
+        if (!card) continue;
+        session.cards.delete(cardId);
+        // Open again, and still asked in the same place.
+        if (card.anchor !== undefined) session.places.set(cardId, card.anchor);
+        removes.push(cardId);
+      }
+      if (!removes.length) return;
+      this.notify(agentId, { upserts: [], removes });
+      await this.save(agentId, session);
+    });
+  }
+
+  subscribe(agentId: string, listener: Listener): () => void {
+    const listeners = this.listeners.get(agentId) ?? new Set<Listener>();
+    this.listeners.set(agentId, listeners.add(listener));
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size && this.listeners.get(agentId) === listeners) {
+        this.listeners.delete(agentId);
+      }
+    };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.retries.values()) clearTimeout(timer);
+  }
+
+  private notify(agentId: string, change: SettledCardChange): void {
+    for (const listener of this.listeners.get(agentId) ?? []) listener(change);
+  }
+
+  private async use<T>(agentId: string, work: (session: Session) => Promise<T>): Promise<T> {
+    this.users.set(agentId, (this.users.get(agentId) ?? 0) + 1);
+    const loading = this.sessions.get(agentId) ?? this.read(agentId);
+    // Most recently used last, so the limit drops the oldest session.
+    this.sessions.delete(agentId);
+    this.sessions.set(agentId, loading);
+    try {
+      return await work(await loading);
+    } catch (error) {
+      if (await loading.then(() => false, () => true)) this.sessions.delete(agentId);
+      throw error;
+    } finally {
+      const left = this.users.get(agentId)! - 1;
+      if (left) this.users.set(agentId, left);
+      else this.users.delete(agentId);
+      this.dropIdleSessions();
+    }
+  }
+
+  private dropIdleSessions(): void {
+    for (const agentId of this.sessions.keys()) {
+      if (this.sessions.size <= MAX_CACHED_SESSIONS) return;
+      const busy = [this.users, this.writes, this.retries, this.listeners].some((map) =>
+        map.has(agentId),
+      );
+      if (!busy) this.sessions.delete(agentId);
+    }
+  }
+
+  private async read(agentId: string): Promise<Session> {
+    const session: Session = { cards: new Map(), places: new Map() };
+    const path = this.path(agentId);
+    const raw = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      throw error;
+    });
+    if (raw !== null) {
+      try {
+        const { cards, places } = sessionFileSchema.parse(JSON.parse(raw));
+        for (const card of parseSettledCards(cards)) session.cards.set(card.cardId, card);
+        for (const [id, anchor] of Object.entries(places ?? {})) session.places.set(id, anchor);
+      } catch (error) {
+        await rename(path, `${path}.unreadable-${Date.now()}`);
+        console.error("Ask Inbox set aside an unreadable settled card file", agentId, error);
+      }
+    }
+    const history = await this.readHistory(agentId).catch(() => []);
+    for (const card of parseSettledCards(history.map(settledCardFromHistory))) {
+      const known = session.cards.get(card.cardId);
+      if (!known || isNewerSettlement(card, known)) put(session, card);
+    }
+    return session;
+  }
+
+  private path(agentId: string): string {
+    return join(this.directory, `${agentId}.json`);
+  }
+
+  private save(agentId: string, session: Session): Promise<boolean> {
+    const write = (this.writes.get(agentId) ?? Promise.resolve(true)).then(() =>
+      this.write(agentId, session),
+    );
+    this.writes.set(agentId, write);
+    void write.then(() => {
+      if (this.writes.get(agentId) === write) this.writes.delete(agentId);
+    });
+    return write;
+  }
+
+  private async write(agentId: string, session: Session): Promise<boolean> {
+    clearTimeout(this.retries.get(agentId));
+    this.retries.delete(agentId);
+    const path = this.path(agentId);
+    const all = newestFirst(session.cards.values());
+    const cards = all.slice(0, MAX_CARDS_PER_SESSION);
+    for (const { cardId } of all.slice(MAX_CARDS_PER_SESSION)) session.cards.delete(cardId);
+    try {
+      await mkdir(this.directory, { recursive: true });
+      const content = { version: 1, cards, places: Object.fromEntries(session.places) };
+      await writeFile(`${path}.tmp`, JSON.stringify(content), { encoding: "utf8", mode: 0o600 });
+      await rename(`${path}.tmp`, path);
+      return true;
+    } catch (error) {
+      if (!this.disposed) {
+        console.warn("Ask Inbox could not save settled cards and will try again:", agentId, error);
+        const retry = setTimeout(() => void this.save(agentId, session), this.retryDelayMs);
+        retry.unref();
+        this.retries.set(agentId, retry);
+      }
+      return false;
+    }
+  }
+}

@@ -16,7 +16,10 @@ import {
   PENDING_CARDS_METADATA_KEY,
   PENDING_CARDS_SYNC_METADATA_KEY,
   STRUCTURED_CARD_TURNS_METADATA_KEY,
+  UNPUBLISHED_CARDS_METADATA_KEY,
+  anchorRank,
   askCardDataSchema,
+  cardOpenedAt,
   formatCardAnswerWithAnchor,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
@@ -24,6 +27,7 @@ import {
   normalizeAskCardOriginTurnId,
   parseLastErrorMetadata,
   parseMetadataTimestampMs,
+  parseSettledCards,
   parseStructuredCardTurnsMetadata,
   reconcileDismissedCardsWithLegacyMirror,
   reconcilePendingCardsWithLegacyMirror,
@@ -91,13 +95,8 @@ import {
   type TextQuestionInboxItem,
 } from "../shared/types";
 import { isUserFacingReply } from "../shared/reply-source";
-import {
-  buildSettledCard,
-  buildWaitingCardsPatch,
-  publishWaitingCards,
-  reserveCardRow,
-  waitingCards,
-} from "./settled-card-rows";
+import type { ServerSettledCardStore } from "./settled-card-store";
+import { buildSettledCard, locateCards } from "./settled-cards";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
@@ -119,6 +118,10 @@ type PendingCard = z.infer<typeof registrationSchema>;
 type SettledStatus = Exclude<AskCardData["status"], "pending">;
 
 export interface CardStateCallbacks {
+  readonly settledCards?: Pick<
+    ServerSettledCardStore,
+    "list" | "openPlaces" | "place" | "record" | "remove"
+  >;
   readonly onCardAccepted?: (agentId: string, cardId: string) => void;
   readonly onCardSettled?: (agentId: string, cardId: string, status: SettledStatus) => void;
   readonly onErrorCleared?: (agentId: string) => void;
@@ -604,8 +607,13 @@ async function settleCard(
     readonly callbacks?: CardStateCallbacks;
     readonly explicitAnswers?: Record<string, HistoryQuestionAnswer>;
     readonly projectMeta?: AgentProjectMeta;
+    /** The card as an earlier reply already reported it. */
+    readonly settled?: AskCardData;
   } = {},
-): Promise<{ readonly agent: Agent; readonly cards: PendingCard[] }> {
+): Promise<{
+  readonly agent: Agent;
+  readonly cards: PendingCard[];
+}> {
   const { answer, callbacks, explicitAnswers } = options;
   if (status === "answered") {
     try {
@@ -623,13 +631,15 @@ async function settleCard(
     const refreshed = await handle.refresh().catch(() => null);
     projectMeta = extractProjectMeta(refreshed?.project);
   }
-  const answeredAt = new Date().toISOString();
-  const settledCard = buildSettledCard(card, {
-    status,
-    settledAt: answeredAt,
-    answer,
-    answers: explicitAnswers,
-  });
+  const settled =
+    options.settled ??
+    buildSettledCard(card, {
+      status,
+      settledAt: new Date().toISOString(),
+      answer,
+      answers: explicitAnswers,
+    });
+  const answeredAt = settled.answeredAt!;
   const remaining = pendingCards.filter((candidate) => candidate.cardId !== card.cardId);
   const existingDismissed = storedDismissedCards(agent).filter(
     (candidate) => candidate.cardId !== card.cardId,
@@ -637,7 +647,6 @@ async function settleCard(
   const patch: Record<string, MetadataJsonValue> = {
     ...buildPendingCardsPatch(remaining),
     ...buildStructuredCardTurnsPatch(agent.metadata, [card, ...remaining]),
-    ...buildWaitingCardsPatch(agent.metadata, card.cardId, settledCard),
   };
   let recordedLedger: HistoryLedgerRecord | null = null;
 
@@ -685,7 +694,26 @@ async function settleCard(
     Object.assign(patch, buildDismissedCardsPatch(existingDismissed));
   }
 
-  await handle.setMetadata(patch);
+  // Shown before the open card goes away, so no app ever has neither.
+  if (callbacks?.settledCards && !(await saveCards(callbacks.settledCards, agent.id, [settled]))) {
+    const waiting = agent.metadata?.[UNPUBLISHED_CARDS_METADATA_KEY];
+    patch[UNPUBLISHED_CARDS_METADATA_KEY] = [
+      ...(Array.isArray(waiting) ? waiting : []),
+      JSON.parse(JSON.stringify(settled)),
+    ];
+  }
+  try {
+    await handle.setMetadata(patch);
+  } catch (error) {
+    if (status !== "dismissed") throw error;
+    // The host can apply a write and then fail to say so.
+    const current = await handle.refresh().catch(() => null);
+    if (!current) throw error;
+    if (storedPendingCards(current.agent).some(({ cardId }) => cardId === card.cardId)) {
+      await callbacks?.settledCards?.remove(agent.id, [card.cardId]);
+      throw error;
+    }
+  }
   if (recordedLedger) {
     const recorded = Promise.resolve(callbacks?.onHistoryRecorded?.(recordedLedger)).catch(() => {
       console.warn("Ask Inbox could not append decision history. The latest decision remains in agent metadata.", agent.id);
@@ -695,28 +723,160 @@ async function settleCard(
   }
   callbacks?.onCardSettled?.(agent.id, card.cardId, status);
   // The next card settled in the same pass must build on this patch, not on the older snapshot.
-  return { agent: { ...agent, metadata: { ...agent.metadata, ...patch } }, cards: remaining };
+  return {
+    agent: { ...agent, metadata: { ...agent.metadata, ...patch } },
+    cards: remaining,
+  };
 }
 
-const ROW_RETRY_DELAYS_MS = [2_000, 15_000, 60_000];
-
-/** Runs inside the agent's serialized work. A failed write is tried again while the plugin runs. */
-async function showSettledCards(
-  handle: AgentHandle,
+/** Whether the cards are on disk. They are shown either way. */
+async function saveCards(
+  store: NonNullable<CardStateCallbacks["settledCards"]>,
   agentId: string,
-  endedTurnId?: string | null,
-  attempt = 0,
-): Promise<void> {
-  const shown = await publishWaitingCards(handle, endedTurnId).catch(() => false);
-  if (shown) return;
-  const delay = ROW_RETRY_DELAYS_MS[attempt];
-  if (delay === undefined) {
-    console.warn("Ask Inbox could not show a settled card in the chat. It will be tried again after the next turn.", agentId);
-    return;
+  cards: readonly AskCardData[],
+): Promise<boolean> {
+  try {
+    return await (await store.record(agentId, cards)).saved;
+  } catch (error) {
+    console.warn("Ask Inbox could not read the settled cards of", agentId, error);
+    return false;
   }
-  setTimeout(() => {
-    void serialize(agentId, () => showSettledCards(handle, agentId, undefined, attempt + 1));
-  }, delay).unref();
+}
+
+/** The host can report the turn that just ended as active for a moment longer. */
+function isAskingTurnActive(
+  agent: Agent,
+  { originTurnId }: Pick<AskCardData, "originTurnId">,
+  endedTurnId?: string | null,
+): boolean {
+  return !!originTurnId && originTurnId !== endedTurnId && agent.activeTurn?.turnId === originTurnId;
+}
+
+function askingTurnId(card: Pick<PendingCard, "originTurnId"> & Partial<Pick<PendingCard, "origin">>) {
+  return card.origin?.turnId ?? card.originTurnId;
+}
+
+/**
+ * Moves cards that wait in metadata into the store: from an earlier version, or from a moment when the
+ * disk refused them. Whatever cannot be read or checked now stays there for the next time.
+ */
+async function adoptWaitingCards(
+  handle: AgentHandle,
+  agent: Agent,
+  store: NonNullable<CardStateCallbacks["settledCards"]>,
+): Promise<void> {
+  const raw = agent.metadata?.[UNPUBLISHED_CARDS_METADATA_KEY];
+  if (!Array.isArray(raw)) return;
+  const waiting = raw.map((value) => ({ value, card: parseSettledCards([value])[0] }));
+  const dismissed = waiting.flatMap(({ card }) => (card?.status === "dismissed" ? [card] : []));
+  // An earlier version never connected a later answer to a card that had been ignored.
+  const answers = await findExplicitCardSubmissions(handle, dismissed).catch(() => null);
+  const adopted = waiting.flatMap(({ value, card }) => {
+    if (!card || (card.status === "dismissed" && !answers)) return [];
+    const submitted = card.status === "dismissed" ? answers?.get(card.cardId) : undefined;
+    const answer = submitted === undefined ? undefined : stripCardAnchorPrefix(submitted);
+    const settled = buildSettledCard(card, {
+      status: answer === undefined ? (card.status as SettledStatus) : "answered",
+      settledAt: card.answeredAt ?? new Date().toISOString(),
+      answer: answer ?? card.answeredText,
+      answers: card.answers,
+      anchor: card.anchor,
+    });
+    return [{ value, settled }];
+  });
+  if (!adopted.length) return;
+  const saved = await saveCards(store, agent.id, adopted.map(({ settled }) => settled));
+  if (!saved || agent.archivedAt) return;
+  const done = new Set(adopted.map(({ value }) => value));
+  const left = raw.filter((value) => !done.has(value));
+  await handle.setMetadata({ [UNPUBLISHED_CARDS_METADATA_KEY]: left.length ? left : null });
+}
+
+/** Runs inside the agent's serialized work, and brings the store in line with the open cards. */
+async function reconcileSettledCards(
+  handle: AgentHandle,
+  callbacks?: CardStateCallbacks,
+): Promise<void> {
+  const store = callbacks?.settledCards;
+  if (!store) return;
+  try {
+    const { agent } = await refreshAgentContext(handle);
+    await adoptWaitingCards(handle, agent, store);
+    const settled = await store.list(agent.id);
+    // The plugin can stop halfway through ignoring or reopening a card. The open card is the truth.
+    for (const { cardId, reopenedAt } of storedPendingCards(agent)) {
+      const ignored = settled.some((card) => card.cardId === cardId && card.status === "dismissed");
+      if (ignored) await store.remove(agent.id, [cardId]);
+      if (ignored || reopenedAt) await callbacks?.onHistoryDismissedReopened?.(agent.id, cardId);
+    }
+  } catch (error) {
+    warnUnplaced(handle.id, error);
+  }
+}
+
+function warnUnplaced(agentId: string, error: unknown): void {
+  console.warn(
+    "Ask Inbox could not bring settled cards up to date. The next turn or visit tries again.",
+    agentId,
+    error instanceof Error ? error.message : String(error),
+  );
+}
+
+const placing = new Map<string, Promise<void>>();
+/** The end of a turn can reach the timeline a little late, so an early miss is not the last word. */
+const PLACE_AGAIN_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * Finds the place of every open and settled card that needs one. An open card gets its place when its
+ * turn ends, so it is known by the time a person answers. Reading a long conversation takes a while,
+ * so this never holds up the agent's serialized work.
+ */
+function findPlaces(
+  handle: AgentHandle,
+  callbacks?: CardStateCallbacks,
+  endedTurnId?: string | null,
+): Promise<void> {
+  const store = callbacks?.settledCards;
+  if (!store) return Promise.resolve();
+  const run = (placing.get(handle.id) ?? Promise.resolve()).then(async () => {
+    try {
+      const { agent } = await refreshAgentContext(handle);
+      const openCards = storedPendingCards(agent);
+      const open = new Set(openCards.map(({ cardId }) => cardId));
+      const places = await store.openPlaces(agent.id);
+      const settled = (await store.list(agent.id)).filter(({ cardId }) => !open.has(cardId));
+      const cards = [
+        ...openCards.map((card) => ({ ...card, anchor: places.get(card.cardId) })),
+        ...settled,
+      ]
+        .map((card) => ({ ...card, originTurnId: askingTurnId(card) }))
+        .filter((card) => {
+          if (isAskingTurnActive(agent, card, endedTurnId)) return false;
+          if (endedTurnId && card.originTurnId === endedTurnId) return true;
+          const rank = anchorRank(card.anchor);
+          const recent = Date.now() - Date.parse(card.createdAt) < PLACE_AGAIN_MS;
+          return rank === 0 || (rank < 3 && recent);
+        });
+      if (cards.length) await store.place(agent.id, await locateCards(handle.timeline, cards), open);
+    } catch (error) {
+      warnUnplaced(handle.id, error);
+    }
+  });
+  placing.set(handle.id, run);
+  void run.then(() => {
+    if (placing.get(handle.id) === run) placing.delete(handle.id);
+  });
+  return run;
+}
+
+export async function placeSettledCards(
+  paseo: Paseo,
+  agentId: string,
+  callbacks?: CardStateCallbacks,
+): Promise<void> {
+  const handle = paseo.agents.ref(agentId);
+  await serialize(agentId, () => reconcileSettledCards(handle, callbacks));
+  await findPlaces(handle, callbacks);
 }
 
 function shouldReleaseAwaitingTurnEnd(
@@ -1965,7 +2125,10 @@ export function reconcileTurn(
         error instanceof Error ? error.message : String(error),
       );
     }
-    if (finished) await showSettledCards(handle, agent.id, turnId);
+    if (finished) {
+      await reconcileSettledCards(handle, callbacks);
+      void findPlaces(handle, callbacks, turnId);
+    }
     if (!hasTrackedTextQuestion && !maybeReport && !extractScheduleId(agent.labels)) return;
     const tracked = callbacks?.getTrackedTextQuestion?.(agent.id);
     if (!(await isUserFacingReply(paseo, agent, { tracked }))) return;
@@ -1999,31 +2162,6 @@ async function hasLaterRecoveredReply(
   });
 }
 
-/** An older version of this plugin can reopen and answer a card without knowing about its waiting row. */
-async function dropAnsweredDismissals(handle: AgentHandle): Promise<void> {
-  const { agent } = await refreshAgentContext(handle);
-  const dismissed = waitingCards(agent.metadata).filter((card) => card.status === "dismissed");
-  if (!dismissed.length) return;
-  const answered = await findExplicitCardSubmissions(handle, dismissed);
-  let { metadata } = agent;
-  let patch: Record<string, MetadataJsonValue> = {};
-  for (const card of dismissed) {
-    const submitted = answered.get(card.cardId);
-    if (submitted === undefined) continue;
-    patch = buildWaitingCardsPatch(
-      metadata,
-      card.cardId,
-      buildSettledCard(card, {
-        status: "answered",
-        settledAt: card.answeredAt ?? new Date().toISOString(),
-        answer: stripCardAnchorPrefix(submitted),
-      }),
-    );
-    metadata = { ...metadata, ...patch };
-  }
-  if (Object.keys(patch).length) await handle.setMetadata(patch);
-}
-
 export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCallbacks) {
   let cursor: string | undefined;
   let failed = 0;
@@ -2037,7 +2175,7 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
       const hasStoredError = Boolean(
         parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]),
       );
-      const hasWaitingCard = waitingCards(snapshot.metadata).length > 0;
+      const hasWaitingCard = Boolean(snapshot.metadata?.[UNPUBLISHED_CARDS_METADATA_KEY]);
       if ((!hasStoredCard && !hasStoredError && !hasWaitingCard) || snapshot.archivedAt || isHiddenHelperAgent(snapshot))
         continue;
       try {
@@ -2067,8 +2205,8 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
             callbacks,
             projectMeta,
           });
-          await dropAnsweredDismissals(handle);
-          await showSettledCards(handle, agent.id);
+          await reconcileSettledCards(handle, callbacks);
+          void findPlaces(handle, callbacks);
         });
       } catch (error) {
         failed++;
@@ -2253,7 +2391,6 @@ export function actOnAskCard(
         ...buildPendingCardsPatch(nextCards),
         ...buildDismissedCardsPatch(remainingDismissed),
         ...buildStructuredCardTurnsPatch(agent.metadata, nextCards),
-        ...buildWaitingCardsPatch(agent.metadata, dismissed.cardId),
       };
       const latestHistory = agent.metadata?.[HISTORY_METADATA_KEY];
       if (
@@ -2266,25 +2403,32 @@ export function actOnAskCard(
         patch[HISTORY_METADATA_KEY] = null;
       }
       await handle.setMetadata(patch);
+      await callbacks?.settledCards?.remove(agent.id, [dismissed.cardId]);
       await Promise.resolve(
         callbacks?.onHistoryDismissedReopened?.(agent.id, dismissed.cardId),
       ).catch(() => {});
+      void findPlaces(handle, callbacks);
       return { status: "reopened" as const };
     }
 
     const card = cards.find((candidate) => candidate.cardId === input.cardId);
     if (!card) return { status: "stale" as const };
+    if (input.openedAt && input.openedAt !== cardOpenedAt(card)) {
+      const reason = "这张卡刚被重新打开，请核对后再试";
+      throw new Error(input.action === "answer" ? `${ASK_INBOX_SEND_REJECTED} ${reason}` : reason);
+    }
     let needsAnchor = cards.length > 1;
     const existingSubmission = await findExplicitCardSubmission(handle, card, page => {
       needsAnchor ||= hasLaterConversationActivity(page, agent, card);
     });
-    const acceptAnswer = (submittedCard: PendingCard, answer: string) => {
+    const acceptAnswer = (submittedCard: PendingCard, answer: string, settled?: AskCardData) => {
       settleAfterReply(settleCard(handle, agent, cards, submittedCard, "answered", {
         answer,
         callbacks,
         explicitAnswers: submittedCard.submissionAnswers,
         projectMeta,
-      }).then(() => showSettledCards(handle, agent.id)));
+        settled,
+      }).then(() => { void findPlaces(handle, callbacks); }));
     };
     if (existingSubmission !== undefined) {
       acceptAnswer(card, card.submissionDisplayText ?? stripCardAnchorPrefix(existingSubmission));
@@ -2294,7 +2438,7 @@ export function actOnAskCard(
     if (input.action === "dismiss") {
       if (hasSubmission(card)) throw unknownReceipt();
       await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
-      settleAfterReply(showSettledCards(handle, agent.id));
+      void findPlaces(handle, callbacks);
       return { status: "dismissed" as const };
     }
 
@@ -2316,15 +2460,12 @@ export function actOnAskCard(
     // Legacy restore replays the wire-text 'submission' field. Retain only the answer for recovery.
     const { submission: _legacy, ...original } = card;
     const answers = input.answers ?? card.submissionAnswers;
-    // Before the answer goes out, so the card stands right above it.
-    const { place } = await reserveCardRow(handle, card);
     const withCard = (next: PendingCard) =>
       buildPendingCardsPatch(
-        cards.map(candidate => candidate.cardId === card.cardId ? { ...next, ...place } : candidate),
+        cards.map(candidate => candidate.cardId === card.cardId ? next : candidate),
       );
     const pending: PendingCard = {
       ...original,
-      ...place,
       submissionDisplayText: answer,
       ...(answers ? { submissionAnswers: answers } : {}),
     };
@@ -2347,7 +2488,15 @@ export function actOnAskCard(
       if (received === undefined) throw unknownReceipt();
     }
 
-    acceptAnswer(pending, answer);
+    const settled = buildSettledCard(pending, {
+      status: "answered",
+      settledAt: new Date().toISOString(),
+      answer,
+      answers,
+    });
+    // The device learns of the settled card before this call returns, so it never shows neither.
+    await callbacks?.settledCards?.record(agent.id, [settled]).catch(() => {});
+    acceptAnswer(pending, answer, settled);
     return { status: "answered" as const };
   });
 }
@@ -2357,7 +2506,7 @@ export function resolveLegacyCard(
   paseo: Paseo,
   callbacks?: CardStateCallbacks,
 ) {
-  return serialize(input.agentId, async (settleAfterReply) => {
+  return serialize(input.agentId, async () => {
     const handle = paseo.agents.ref(input.agentId);
     const { agent, projectMeta } = await refreshAgentContext(handle);
     if (agent.archivedAt || isHiddenHelperAgent(agent)) return { ok: false };
@@ -2373,11 +2522,11 @@ export function resolveLegacyCard(
           explicitAnswers: card.submissionAnswers,
           projectMeta,
         });
-        settleAfterReply(showSettledCards(handle, agent.id));
+        void findPlaces(handle, callbacks);
         return { ok: false };
       }
       await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
-      settleAfterReply(showSettledCards(handle, agent.id));
+      void findPlaces(handle, callbacks);
       return { ok: true };
     }
     if (submitted === undefined) return { ok: false };
@@ -2387,7 +2536,7 @@ export function resolveLegacyCard(
       explicitAnswers: card.submissionAnswers,
       projectMeta,
     });
-    settleAfterReply(showSettledCards(handle, agent.id));
+    void findPlaces(handle, callbacks);
     return { ok: true };
   });
 }

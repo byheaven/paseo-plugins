@@ -8,6 +8,7 @@ import { formatAnswerText } from "../shared/question-parser";
 import { dedupeAnswerDisplayPrefixes } from "../shared/question-prefix";
 import { formatContextualTimestamp } from "../shared/time-buckets";
 import { QuestionRecord } from "./question-record";
+import { QuestionStrip, type QuestionState } from "./question-strip";
 import { typeScale } from "./theme";
 
 export type SettledCardStatus = Exclude<AskCardData["status"], "pending"> | "stale";
@@ -39,10 +40,58 @@ function Questions({
 }: Pick<SettledAskCardProps, "data" | "theme" | "compact"> & {
   readonly answers?: AskCardData["answers"];
 }) {
-  const isDeck = data.questions.length > 1;
+  const { questions } = data;
+  const [selected, setSelected] = useState(0);
+  // A chat read at its end stays pinned there, so a card that shrinks and grows would move its buttons.
+  const [tallest, setTallest] = useState(0);
+  const index = Math.min(selected, questions.length - 1);
+  const question = questions[index]!;
+  const isDeck = questions.length > 1;
+  const stateOf = ({ id }: { readonly id: string }): QuestionState => {
+    const answer = answers?.[id];
+    if (!answer) return null;
+    return answer.skipped ? "skipped" : "answered";
+  };
   return (
-    <View style={{ gap: compact ? 14 : 18 }}>
-      {data.questions.map((question) => (
+    <View style={{ gap: compact ? 10 : 12 }}>
+      {isDeck ? (
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+          <View style={{ flex: 1 }}>
+            <QuestionStrip
+              questions={questions}
+              index={index}
+              stateOf={stateOf}
+              pressProps={(at) => ({ onPress: () => setSelected(at) })}
+              theme={theme}
+              compact={compact}
+            />
+          </View>
+          <View style={{ flexDirection: "row", gap: 2 }}>
+            <StepButton
+              label="上一题"
+              icon="ChevronLeft"
+              disabled={index === 0}
+              onPress={() => setSelected(index - 1)}
+              theme={theme}
+              compact={compact}
+            />
+            <StepButton
+              label="下一题"
+              icon="ChevronRight"
+              disabled={index === questions.length - 1}
+              onPress={() => setSelected(index + 1)}
+              theme={theme}
+              compact={compact}
+            />
+          </View>
+        </View>
+      ) : null}
+      <View
+        style={isDeck ? { minHeight: tallest } : null}
+        onLayout={({ nativeEvent }) =>
+          setTallest((height) => Math.max(height, nativeEvent.layout.height))
+        }
+      >
         <QuestionRecord
           key={question.id}
           inline
@@ -52,8 +101,45 @@ function Questions({
           theme={theme}
           compact={compact}
         />
-      ))}
+      </View>
     </View>
+  );
+}
+
+function StepButton({
+  label,
+  icon,
+  disabled,
+  onPress,
+  theme,
+  compact,
+}: Pick<SettledAskCardProps, "theme" | "compact"> & {
+  readonly label: string;
+  readonly icon: "ChevronLeft" | "ChevronRight";
+  readonly disabled: boolean;
+  readonly onPress: () => void;
+}) {
+  const size = compact ? 34 : 28;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      hitSlop={4}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        width: size,
+        height: size,
+        borderRadius: 8,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+        opacity: disabled ? 0.35 : 1,
+      })}
+    >
+      <Icon name={icon} size={16} color={theme.colors.foregroundMuted} />
+    </Pressable>
   );
 }
 

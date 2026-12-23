@@ -6,14 +6,14 @@ import {
   registerInlineChatAnnotationsController,
   syncInlineChatAnnotationsEnabled,
 } from "./client/chat-annotation-store";
-import {
-  ChatAnnotatableMessage,
-  createChatMessageTransformer,
-} from "./client/chat-message-annotator";
+import { registerCardAnchors } from "./client/card-anchors";
+import { createChatMessageTransformer } from "./client/chat-message-annotator";
+import { ChatMessageWithCards } from "./client/chat-message-with-cards";
 import { ASK_INBOX_ACTIONS } from "./client/inbox-actions";
 import { AskInboxScreen } from "./client/inbox-screen";
 import { createInboxSidebarView } from "./client/inbox-sidebar-view";
 import {
+  AskCardCall,
   ChatFooterAskCard,
   InlineAskCard,
   registerChatFooterAskCardActive,
@@ -23,8 +23,10 @@ import { createAskInboxSettings } from "./client/settings-screen";
 import { AskInboxSidebarItem } from "./client/sidebar-item";
 import { webChatAnnotationStorageAdapter } from "./client/web";
 import {
+  ASK_CARD_CALL_TIMELINE_KIND,
   ASK_CARD_TIMELINE_KIND,
   ASK_CARD_TIMELINE_VERSION,
+  askCardCallDataSchema,
   askCardDataSchema,
 } from "./shared/ask-card";
 import {
@@ -174,12 +176,20 @@ export default function contribute(client: PluginClientContext) {
     Component: InlineAskCard,
   });
 
+  const removeAskCardCall = client.addTimelineRenderer({
+    kind: ASK_CARD_CALL_TIMELINE_KIND,
+    version: 1,
+    schema: askCardCallDataSchema,
+    Component: AskCardCall,
+  });
+
   const removeChatAnnotationRenderer = client.addTimelineRenderer({
     kind: CHAT_ANNOTATION_TIMELINE_KIND,
     version: CHAT_ANNOTATION_TIMELINE_VERSION,
     schema: chatAnnotationTimelineDataSchema,
-    Component: ChatAnnotatableMessage,
+    Component: ChatMessageWithCards,
   });
+  const cardAnchors = registerCardAnchors(client);
 
   let disposed = false;
   let syncedEnabled = true;
@@ -204,6 +214,7 @@ export default function contribute(client: PluginClientContext) {
       removeAnnotationSurfaces?.();
       removeAnnotationSurfaces = null;
     }
+    cardAnchors.setAnnotationsEnabled(enabled);
   };
 
   applyInlineAnnotationsRegistration(true);
@@ -211,6 +222,7 @@ export default function contribute(client: PluginClientContext) {
   const disconnectRpc = connectInboxHostRpc(client, {
     onRegistered(serverId) {
       resolvedHostId = serverId;
+      cardAnchors.setHost(serverId);
       unregisterHostController = registerInlineChatAnnotationsController(serverId, (enabled, source) => {
         if (source === "user") userToggledInSession = true;
         applyInlineAnnotationsRegistration(enabled);
@@ -248,10 +260,12 @@ export default function contribute(client: PluginClientContext) {
     removeChatTransformer = null;
     removeAnnotationSurfaces?.();
     removeAnnotationSurfaces = null;
+    cardAnchors.dispose();
     removeChatAnnotationRenderer();
     disconnectRpc();
     removeNotificationOpen();
     removeTimelineCard();
+    removeAskCardCall();
     removeChatFooterCard();
     for (const cleanup of actionCleanups.reverse()) cleanup();
     removeSidebarView();

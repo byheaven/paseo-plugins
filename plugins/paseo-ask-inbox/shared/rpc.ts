@@ -71,6 +71,9 @@ export const resolveAskCardRpc = defineRpc({
 export const ASK_INBOX_SEND_REJECTED = "ASK_INBOX_SEND_REJECTED";
 export const ASK_INBOX_RECEIPT_UNKNOWN = "ASK_INBOX_RECEIPT_UNKNOWN";
 
+/** The opening this device showed, so a late request cannot settle a card that was reopened since. */
+const cardOpeningSchema = z.string().max(64).optional();
+
 export const actOnAskCardRpc = defineRpc({
   name: "ask-inbox.act-on-card",
   input: z.discriminatedUnion("action", [
@@ -80,11 +83,13 @@ export const actOnAskCardRpc = defineRpc({
       cardId: z.string().min(1).max(96),
       answerText: z.string().trim().min(1).max(64000),
       answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
+      openedAt: cardOpeningSchema,
     }),
     z.object({
       action: z.literal("dismiss"),
       agentId: z.string().min(1).max(128),
       cardId: z.string().min(1).max(96),
+      openedAt: cardOpeningSchema,
     }),
     z.object({
       action: z.literal("reopen"),
@@ -92,7 +97,9 @@ export const actOnAskCardRpc = defineRpc({
       cardId: z.string().min(1).max(96).optional(),
     }),
   ]),
-  output: z.object({ status: z.enum(["answered", "dismissed", "reopened", "stale"]) }),
+  output: z.object({
+    status: z.enum(["answered", "dismissed", "reopened", "stale"]),
+  }),
 });
 
 export const restorePendingCardsRpc = defineRpc({
@@ -213,6 +220,32 @@ export const applyAnnotationOpsRpc = defineRpc({
   name: "ask-inbox.annotations.apply",
   input: annotationOpsSchema.extend({ agentId: annotationAgentIdSchema }),
   output: annotationApplyResultSchema,
+});
+
+/**
+ * The snapshot can come in several events, and replaces everything known before. A dropped connection
+ * can start another one halfway.
+ */
+export const settledCardEventSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("snapshot"),
+    first: z.boolean(),
+    done: z.boolean(),
+    cards: z.array(askCardDataSchema),
+  }),
+  z.object({
+    kind: z.literal("change"),
+    upserts: z.array(askCardDataSchema),
+    removes: z.array(z.string()),
+  }),
+]);
+
+export type SettledCardEvent = z.output<typeof settledCardEventSchema>;
+
+export const settledCardEventsSub = defineSubscription({
+  name: "ask-inbox.settled-cards.events",
+  input: z.object({ agentId: annotationAgentIdSchema }),
+  event: settledCardEventSchema,
 });
 
 export const settleReportRpc = defineRpc({

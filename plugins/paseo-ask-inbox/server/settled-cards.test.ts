@@ -1,0 +1,612 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  askCardDataSchema,
+  parsePendingCardsMetadata,
+  PENDING_CARDS_METADATA_KEY,
+  UNPUBLISHED_CARDS_METADATA_KEY,
+  type AskCardData,
+} from "../shared/ask-card.ts";
+import type { HistoryLedgerRecord } from "../shared/history.ts";
+import { actOnAskCard, placeSettledCards, reconcileTurn, restorePendingCards } from "./card-state.ts";
+import { ServerSettledCardStore } from "./settled-card-store.ts";
+
+type Row = {
+  seqStart: number;
+  turnId: string | null;
+  timestamp: string;
+  item: Record<string, unknown> & { type: string };
+};
+
+/** A conversation read in pages the way the host serves it. Its first turn asked `cardIds` and then replied. */
+function conversation(cardIds: string[] = ["card"], pageSize = 128) {
+  const startedAt = Date.now() - 60_000;
+  const card = (cardId: string, index: number): AskCardData => ({
+    cardId,
+    createdAt: new Date(startedAt + index).toISOString(),
+    status: "pending",
+    summary: `Summary ${cardId}`,
+    context: "Only the inbox shows this",
+    questions: [
+      {
+        id: "q-1", number: 1, title: "Which route?", multiSelect: false, allowCustom: true,
+        options: [
+          { letter: "A", label: "Keep", description: "No change", recommended: true },
+          { letter: "B", label: "Change", recommended: false },
+        ],
+      },
+      { id: "q-2", number: 2, title: "Anything else?", multiSelect: false, allowCustom: true, options: [] },
+    ],
+  });
+  const agent = {
+    id: `agent-${Math.random().toString(36).slice(2)}`,
+    status: "idle",
+    archivedAt: null as string | null,
+    activeTurn: null as { turnId: string } | null,
+    metadata: {} as Record<string, unknown>,
+  };
+  const rows: Row[] = [];
+  const queued: { id: string; text: string }[] = [];
+  const history: HistoryLedgerRecord[] = [];
+  const directory = mkdtempSync(join(tmpdir(), "settled-cards-"));
+  const openStore = () =>
+    new ServerSettledCardStore({
+      directory,
+      readHistory: async (agentId) => history.filter((entry) => entry.agentId === agentId),
+    });
+  let store = openStore();
+  const callbacks = {
+    get settledCards() { return store; },
+    onHistoryRecorded: (record: HistoryLedgerRecord) => { history.push(record); },
+    onHistoryDismissedReopened: (_agentId: string, cardId?: string) => {
+      const at = history.findIndex((entry) => entry.cardId === cardId && entry.action === "dismissed");
+      if (at >= 0) history.splice(at, 1);
+    },
+  };
+  const faults: {
+    send?: () => Promise<never>;
+    metadata?: (patch: Record<string, unknown>) => Promise<void>;
+    metadataApplies?: boolean;
+    readsLeft?: number;
+  } = {};
+  const writtenRows: unknown[] = [];
+  const add = (item: Row["item"], turnId: string | null) => {
+    const timestamp = new Date(startedAt + 100 + rows.length).toISOString();
+    rows.push({ seqStart: rows.length + 1, turnId, timestamp, item });
+  };
+  const askRow = (cardId: string, turnId: string) =>
+    add({
+      type: "tool_call", callId: `call-${cardId}`, name: "mcp__paseo__ask_user_async", status: "completed",
+      detail: { type: "unknown", input: {}, output: `Interactive question registered (cardId: ${cardId}). End the reply.` },
+    }, turnId);
+  const ask = (cardId: string, turnId: string, replyId: string | null) => {
+    add({ type: "assistant_message", text: "Let me look first", messageId: `${turnId}-early` }, turnId);
+    askRow(cardId, turnId);
+    if (replyId) add({ type: "assistant_message", text: `Reply ${replyId}`, messageId: replyId }, turnId);
+  };
+  if (cardIds.length) {
+    add({ type: "user_message", text: "Start" }, "t1");
+    add({ type: "assistant_message", text: "Let me look first", messageId: "m0" }, "t1");
+    agent.metadata[PENDING_CARDS_METADATA_KEY] = cardIds.map((cardId, index) => {
+      const cursor = { epoch: "1", seq: rows.length };
+      askRow(cardId, "t1");
+      return { ...card(cardId, index), originTurnId: "t1", origin: { turnId: "t1", cursor } };
+    });
+    add({ type: "assistant_message", text: "Which route?", messageId: "m1" }, "t1");
+  }
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
+      ref: () => ({
+        refresh: async () => ({ agent: { ...agent } }),
+        id: agent.id,
+        async setMetadata(patch: Record<string, unknown>) {
+          if (faults.metadataApplies !== false) {
+            // Like the host, replace the object: a snapshot taken earlier must stay as it was.
+            const next = { ...agent.metadata, ...structuredClone(patch) };
+            for (const [key, value] of Object.entries(patch)) if (value === null) delete next[key];
+            agent.metadata = next;
+          }
+          await faults.metadata?.(patch);
+        },
+        async send(text: string, options: { messageId: string }) {
+          await faults.send?.();
+          if (agent.activeTurn) queued.push({ id: options.messageId, text });
+          else add({ type: "user_message", text, clientMessageId: options.messageId }, "answer");
+        },
+        queue: { list: async () => ({ held: false, items: queued }) },
+        timeline: {
+          async append(row: unknown) { writtenRows.push(row); },
+          async refetch(options: {
+            direction: "tail" | "before" | "after"; limit: number; cursor?: { epoch: string; seq: number };
+          }) {
+            if (faults.readsLeft !== undefined && faults.readsLeft-- <= 0) throw new Error("timeline unavailable");
+            const seq = options.cursor?.seq ?? 0;
+            const size = Math.min(options.limit, pageSize);
+            const entries = options.direction === "after"
+              ? rows.filter((row) => row.seqStart > seq).slice(0, size)
+              : rows.filter((row) => options.direction === "tail" || row.seqStart < seq).slice(-size);
+            const first = entries[0]?.seqStart ?? 0;
+            const last = entries.at(-1)?.seqStart ?? 0;
+            return {
+              error: null, epoch: "1", staleCursor: false, gap: false, agent, entries,
+              hasOlder: first > 1, hasNewer: last > 0 && last < rows.length,
+              startCursor: { epoch: "1", seq: first }, endCursor: { epoch: "1", seq: last },
+              window: { maxSeq: rows.length },
+            };
+          },
+        },
+      }),
+    },
+  } as never;
+  const turnEnds = (turnId: string) => {
+    agent.status = "idle";
+    agent.activeTurn = null;
+    return reconcileTurn(paseo, agent as never, turnId, true, "completed", callbacks);
+  };
+  const turnStarts = (turnId: string) => {
+    agent.status = "running";
+    agent.activeTurn = { turnId };
+  };
+  const act = (action: "answer" | "dismiss" | "reopen", cardId = "card", openedAt?: string) =>
+    actOnAskCard(
+      action === "answer"
+        ? {
+            action, agentId: agent.id, cardId, openedAt, answerText: "1. B. Change\n2. 跳过",
+            answers: {
+              "q-1": { letters: ["B"], customText: "After the release" },
+              "q-2": { letters: [], customText: "", skipped: true },
+            },
+          }
+        : { action, agentId: agent.id, cardId, openedAt },
+      paseo,
+      callbacks,
+    );
+  const settled = async (count: number) => {
+    // Answers settle after the call returns, and finding a place follows on its own.
+    await placeSettledCards(paseo, agent.id, callbacks);
+    const cards = [...await store.list(agent.id)].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    assert.equal(cards.length, count);
+    return cards;
+  };
+  const anchorsOf = (cards: readonly AskCardData[]) =>
+    cards.map(({ anchor }) =>
+      anchor ? ("callId" in anchor ? anchor.callId : anchor.messageId) : anchor,
+    );
+  return {
+    act, add, agent, anchorsOf, ask, askRow, callbacks, card, directory, faults, history, paseo, rows, settled, turnEnds, turnStarts, writtenRows,
+    get store() { return store; },
+    restart() { store = openStore(); },
+  };
+}
+
+test("a reply is found across pages", async () => {
+  const chat = conversation(["one", "two"], 2);
+  for (let turn = 2; turn < 6; turn += 1) {
+    chat.add({ type: "user_message", text: "More" }, `t${turn}`);
+    chat.add({ type: "assistant_message", text: "More", messageId: `m${turn}` }, `t${turn}`);
+  }
+  await chat.act("answer", "one");
+  await chat.act("dismiss", "two");
+  assert.deepEqual(chat.anchorsOf(await chat.settled(2)), ["m1", "m1"]);
+});
+
+test("two answers given back to back during a running turn stand under the reply that asked, before the answer returns", async () => {
+  const chat = conversation(["one", "two"]);
+  await chat.turnEnds("t1");
+  await chat.settled(0);
+  chat.turnStarts("t2");
+  chat.add({ type: "assistant_message", text: "Working on something else", messageId: "m2" }, "t2");
+  // Looking up what the history needs takes time, and the card must not wait for it.
+  Object.assign(chat.agent, { labels: { "paseo.schedule-id": "nightly" } });
+  Object.assign(chat.callbacks, {
+    getScheduleName: () => new Promise((resolve) => { setTimeout(() => resolve("Nightly"), 10); }),
+  });
+  const shown: AskCardData[] = [];
+  chat.store.subscribe(chat.agent.id, ({ upserts }) => { shown.push(...upserts); });
+  // Its place is known since the asking turn ended, so an unreadable timeline cannot delay it.
+  for (const id of ["one", "two"]) {
+    const result = await chat.act("answer", id);
+    assert.equal(result.status, "answered");
+    assert.deepEqual([shown.at(-1)!.cardId, ...chat.anchorsOf(shown.slice(-1))], [id, "m1"]);
+  }
+  await chat.settled(2);
+  assert.equal(shown.length, 2);
+  await chat.turnEnds("t2");
+  assert.deepEqual(chat.anchorsOf(await chat.settled(2)), ["m1", "m1"]);
+  // Nothing is added to the conversation, so nothing can end up at its end.
+  assert.deepEqual(chat.writtenRows, []);
+});
+
+test("an answered card keeps its options, choices and note, without the inbox context", async () => {
+  const chat = conversation();
+  await chat.act("answer");
+  const [card] = await chat.settled(1);
+  const shown = askCardDataSchema.parse(card);
+  assert.equal(shown.questions[0]!.options[0]!.description, "No change");
+  assert.deepEqual(shown.answers, {
+    "q-1": { letters: ["B"], customText: "After the release" },
+    "q-2": { letters: [], customText: "", skipped: true },
+  });
+  assert.equal(shown.context, undefined);
+  assert.deepEqual(parsePendingCardsMetadata(chat.agent.metadata), []);
+});
+
+test("settled cards never add to the agent's metadata", async () => {
+  const chat = conversation(["one", "two"]);
+  await chat.act("answer", "one");
+  await chat.act("answer", "two");
+  await chat.settled(2);
+  assert.equal(chat.agent.metadata[UNPUBLISHED_CARDS_METADATA_KEY], undefined);
+});
+
+test("the host pushes a settled card before the open card goes away", async () => {
+  const chat = conversation();
+  const seen: string[] = [];
+  chat.store.subscribe(chat.agent.id, (change) => {
+    seen.push(...change.upserts.map(({ status }) => status));
+    seen.push(`open:${parsePendingCardsMetadata(chat.agent.metadata).length}`);
+  });
+  await chat.act("answer");
+  await chat.settled(1);
+  assert.deepEqual(seen.slice(0, 2), ["answered", "open:1"]);
+});
+
+test("a card survives a restart, and an ignored one can be reopened and answered again", async () => {
+  const chat = conversation();
+  await chat.act("dismiss");
+  assert.equal((await chat.settled(1))[0]!.status, "dismissed");
+  chat.restart();
+  assert.equal((await chat.settled(1))[0]!.status, "dismissed");
+  assert.equal((await chat.act("reopen")).status, "reopened");
+  await chat.settled(0);
+  await chat.act("answer");
+  chat.restart();
+  const [card] = await chat.settled(1);
+  assert.equal(card!.status, "answered");
+  assert.deepEqual(chat.anchorsOf([card!]), ["m1"]);
+});
+
+test("a dismissal the host refused, or that a crash cut short, leaves the card open", async () => {
+  const chat = conversation();
+  chat.faults.metadata = async () => { throw new Error("refused"); };
+  chat.faults.metadataApplies = false;
+  await assert.rejects(chat.act("dismiss"));
+  delete chat.faults.metadata;
+  await chat.settled(0);
+  assert.equal(parsePendingCardsMetadata(chat.agent.metadata).length, 1);
+
+  const open = parsePendingCardsMetadata(chat.agent.metadata)[0]!;
+  await chat.store.record(chat.agent.id, [
+    { ...open, status: "dismissed", answeredAt: new Date().toISOString() },
+  ]);
+  await placeSettledCards(chat.paseo, chat.agent.id, chat.callbacks);
+  await chat.settled(0);
+});
+
+test("cards an earlier version left waiting in metadata move to their reply, once", async () => {
+  const chat = conversation([]);
+  const waiting = (cardId: string, status: "answered" | "dismissed") => ({
+    ...chat.card(cardId, 0), context: undefined, status, answeredAt: new Date().toISOString(),
+    rowId: `${cardId}:later`, rowPlaced: true,
+  });
+  chat.ask("one", "t2", "m-one");
+  chat.ask("two", "t3", "m-two");
+  chat.agent.metadata[UNPUBLISHED_CARDS_METADATA_KEY] = [
+    waiting("one", "answered"), waiting("two", "dismissed"),
+  ];
+  chat.turnStarts("t4");
+  await restorePendingCards(chat.paseo, chat.callbacks);
+  assert.deepEqual(chat.anchorsOf(await chat.settled(2)), ["m-one", "m-two"]);
+  assert.equal(chat.agent.metadata[UNPUBLISHED_CARDS_METADATA_KEY], undefined);
+  await restorePendingCards(chat.paseo, chat.callbacks);
+  await chat.settled(2);
+});
+
+test("a waiting ignored card that an older version reopened and answered comes back as answered", async () => {
+  const chat = conversation([]);
+  chat.ask("card", "t2", "m-card");
+  chat.agent.metadata[UNPUBLISHED_CARDS_METADATA_KEY] = [
+    { ...chat.card("card", 0), status: "dismissed", answeredAt: new Date().toISOString() },
+  ];
+  chat.add({ type: "user_message", text: "1. B. Change", clientMessageId: "ask-inbox:answer:card" }, "t3");
+  await restorePendingCards(chat.paseo, chat.callbacks);
+  const [card] = await chat.settled(1);
+  assert.equal(card!.status, "answered");
+  assert.equal(card!.answeredText, "1. B. Change");
+});
+
+test("cards decided before this version come from the decision history and are placed on first use", async () => {
+  const chat = conversation([]);
+  chat.ask("old", "t2", "m-old");
+  chat.history.push({
+    id: `${chat.agent.id}:old:answered`, agentId: chat.agent.id, kind: "structured-question", action: "answered",
+    handledAtMs: Date.now(), replyAtIso: chat.card("old", 0).createdAt, cardId: "old", summary: "Old",
+    questions: chat.card("old", 0).questions, responseText: "1. A. Keep",
+    answers: { "q-1": { letters: ["A"], customText: "" } },
+  } as never);
+  await placeSettledCards(chat.paseo, chat.agent.id, chat.callbacks);
+  const [card] = await chat.settled(1);
+  assert.equal(card!.answers!["q-1"]!.letters[0], "A");
+  assert.deepEqual(chat.anchorsOf([card!]), ["m-old"]);
+});
+
+test("a card is placed inside its own part of the conversation", async () => {
+  const chat = conversation([]);
+  // A message sent into the running turn starts a new part on screen, so a later reply is not the asking one.
+  chat.ask("steered", "t2", "m-asked");
+  chat.add({ type: "user_message", text: "Also check this" }, "t2");
+  chat.add({ type: "assistant_message", text: "Checked", messageId: "m-steered" }, "t2");
+  // A turn can also end on the question itself, without a reply.
+  chat.ask("silent", "t3", null);
+  chat.add({ type: "user_message", text: "Next" }, "t4");
+  chat.add({ type: "assistant_message", text: "Sure", messageId: "m4" }, "t4");
+  // Rewinding removes the question from the conversation, and its card with it.
+  const cards = ["steered", "silent", "rewound"].map((id, index) => ({
+    ...chat.card(id, index), originTurnId: id === "rewound" ? "gone" : null,
+    status: "answered" as const, answeredAt: new Date().toISOString(),
+  }));
+  await chat.store.record(chat.agent.id, cards);
+  await placeSettledCards(chat.paseo, chat.agent.id, chat.callbacks);
+  assert.deepEqual(chat.anchorsOf(await chat.settled(3)), ["m-asked", "call-silent", null]);
+});
+
+test("a card settled before its own turn ends waits for the reply that ends it", async () => {
+  const chat = conversation();
+  const reply = chat.rows.pop()!;
+  chat.turnStarts("t1");
+  await chat.act("dismiss");
+  assert.deepEqual(chat.anchorsOf(await chat.settled(1)), [undefined]);
+  chat.rows.push(reply);
+  // The host still names the turn as active while it reports the end.
+  await reconcileTurn(chat.paseo, chat.agent as never, "t1", true, "completed", chat.callbacks);
+  assert.deepEqual(chat.anchorsOf(await chat.settled(1)), ["m1"]);
+});
+
+test("a timeline that cannot be read never blocks the answer, and the card is placed later", async () => {
+  const chat = conversation();
+  await chat.act("dismiss");
+  await chat.act("reopen");
+  chat.faults.readsLeft = 1;
+  assert.equal((await chat.act("answer")).status, "answered");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  delete chat.faults.readsLeft;
+  await placeSettledCards(chat.paseo, chat.agent.id, chat.callbacks);
+  assert.deepEqual(chat.anchorsOf(await chat.settled(1)), ["m1"]);
+});
+
+test("a refused answer leaves the card open and records nothing as answered", async () => {
+  const chat = conversation();
+  let shownWhileSending = -1;
+  for (const message of ["Agent message delivery is closed", "socket closed"]) {
+    chat.faults.send = async () => {
+      shownWhileSending = (await chat.store.list(chat.agent.id)).length;
+      throw new Error(message);
+    };
+    await assert.rejects(chat.act("answer"));
+    assert.equal(shownWhileSending, 0);
+    await chat.settled(0);
+    assert.equal(parsePendingCardsMetadata(chat.agent.metadata).length, 1);
+  }
+});
+
+test("an answer that could not be recorded is not sent and can be tried again", async () => {
+  const chat = conversation();
+  let failures = 1;
+  chat.faults.metadata = async () => {
+    // The host applied the write, and only its reply was lost.
+    if (failures-- > 0) throw new Error("timed out");
+  };
+  await assert.rejects(chat.act("answer"));
+  assert.equal(chat.rows.some((row) => row.item.clientMessageId), false);
+  assert.equal((await chat.act("answer")).status, "answered");
+  await chat.settled(1);
+});
+
+test("two answers recovered in one pass both keep their card", async () => {
+  const chat = conversation(["one", "two"]);
+  for (const id of ["one", "two"]) {
+    chat.faults.send = async () => { throw new Error("socket closed"); };
+    await assert.rejects(chat.act("answer", id));
+    chat.add({ type: "user_message", text: "1. B. Change", clientMessageId: `ask-inbox:answer:${id}` }, "t2");
+  }
+  await chat.turnEnds("t2");
+  assert.deepEqual((await chat.settled(2)).map(({ status }) => status), ["answered", "answered"]);
+});
+
+test("stored cards with a repeated question id keep one answer per question", () => {
+  const chat = conversation();
+  const stored = (chat.agent.metadata[PENDING_CARDS_METADATA_KEY] as AskCardData[])[0]!;
+  stored.questions[1]!.id = "q-1";
+  const [card] = parsePendingCardsMetadata(chat.agent.metadata);
+  assert.equal(new Set(card!.questions.map(({ id }) => id)).size, 2);
+  assert.equal(card!.questions[0]!.id, "q-1");
+});
+
+const settledAs = (card: AskCardData, status: "answered" | "dismissed", extra: object = {}) => ({
+  ...card, context: undefined, status, answeredAt: new Date().toISOString(), ...extra,
+});
+
+test("a question that a wrapper tool asked is found, and output that only quotes a card is not", async () => {
+  const chat = conversation([]);
+  const said = (cardId: string) => `ask_user_async: Interactive question registered (cardId: ${cardId}).`;
+  const wrapped = (callId: string, cardId: string, turnId: string) => chat.add({
+    type: "tool_call", callId, name: "call_mcp_tool", status: "completed",
+    detail: { type: "shell", command: "MCP Tool ask_user_async", output: said(cardId) },
+  }, turnId);
+  wrapped("call-1", "asked", "t2");
+  chat.add({ type: "assistant_message", text: "Which one?", messageId: "m-asked" }, "t2");
+  chat.add({ type: "user_message", text: "Show me the log" }, "t3");
+  wrapped("call-2", "rewound", "t3");
+  wrapped("call-3", "long-ago", "t3");
+  chat.add({ type: "assistant_message", text: "Here is the log", messageId: "m-log" }, "t3");
+  await chat.store.record(chat.agent.id, [
+    settledAs(chat.card("asked", 0), "answered", { originTurnId: "t2" }),
+    settledAs(chat.card("rewound", 1), "answered", { originTurnId: "gone" }),
+    settledAs(chat.card("long-ago", 2), "answered", { createdAt: new Date(Date.now() - 3_600_000).toISOString() }),
+  ]);
+  const cards = await chat.settled(3);
+  assert.deepEqual(
+    Object.fromEntries(cards.map((card) => [card.cardId, chat.anchorsOf([card])[0]])),
+    { asked: "m-asked", rewound: null, "long-ago": null },
+  );
+});
+
+test("a message from another agent starts a new part, like a person's", async () => {
+  const chat = conversation();
+  chat.add({
+    type: "tool_call", callId: "in", name: "agent_message", status: "completed", detail: { type: "unknown" },
+    agentMessage: { event: "message", text: "Done with my part" },
+  }, "t1");
+  chat.add({ type: "assistant_message", text: "Thanks", messageId: "m-thanks" }, "t1");
+  await chat.act("dismiss");
+  assert.deepEqual(chat.anchorsOf(await chat.settled(1)), ["m1"]);
+});
+
+test("a reply that reaches the timeline after the turn ended still gets the card", async () => {
+  const chat = conversation();
+  const [, , question, reply] = chat.rows.splice(0);
+  await chat.act("dismiss");
+  assert.deepEqual(chat.anchorsOf(await chat.settled(1)), [null]);
+  chat.rows.push(question!);
+  assert.deepEqual(chat.anchorsOf(await chat.settled(1)), ["call-card"]);
+  chat.rows.push(reply!);
+  assert.deepEqual(chat.anchorsOf(await chat.settled(1)), ["m1"]);
+  // A rewind afterwards does not move it again.
+  chat.rows.splice(0);
+  assert.deepEqual(chat.anchorsOf(await chat.settled(1)), ["m1"]);
+});
+
+test("a reply with the same id and text as another one is told apart by its time", async () => {
+  const chat = conversation([]);
+  chat.add({ type: "assistant_message", text: "Ok", messageId: "same" }, "t2");
+  chat.askRow("card", "t2");
+  chat.add({ type: "assistant_message", text: "Ok", messageId: "same" }, "t2");
+  await chat.store.record(chat.agent.id, [settledAs(chat.card("card", 0), "answered")]);
+  const [card] = await chat.settled(1);
+  assert.deepEqual({ repeated: true, at: chat.rows.at(-1)!.timestamp }, {
+    repeated: (card!.anchor as { repeated?: boolean }).repeated, at: (card!.anchor as { at: string }).at,
+  });
+});
+
+test("a message id longer than the contract allows never breaks the card", async () => {
+  const chat = conversation([]);
+  chat.ask("card", "t2", "x".repeat(300));
+  await chat.store.record(chat.agent.id, [settledAs(chat.card("card", 0), "answered")]);
+  const [card] = await chat.settled(1);
+  assert.ok(card!.anchor && "contentHash" in card!.anchor);
+  askCardDataSchema.parse(card);
+});
+
+test("a very long conversation is read only so far", async () => {
+  const chat = conversation([], 2);
+  for (let index = 0; index < 150; index += 1) chat.add({ type: "assistant_message", text: "More", messageId: `m${index}` }, "t2");
+  chat.rows.forEach((row) => { row.timestamp = new Date().toISOString(); });
+  await chat.store.record(chat.agent.id, [settledAs(chat.card("card", 0), "answered", { originTurnId: "t0" })]);
+  chat.faults.readsLeft = 50;
+  assert.deepEqual(chat.anchorsOf(await chat.settled(1)), [null]);
+});
+
+test("a request for an earlier opening of a card never settles the one that was opened since", async () => {
+  const chat = conversation();
+  const opened = parsePendingCardsMetadata(chat.agent.metadata)[0]!;
+  await chat.act("dismiss", "card", opened.createdAt);
+  await chat.act("reopen");
+  await assert.rejects(chat.act("answer", "card", opened.createdAt));
+  await assert.rejects(chat.act("dismiss", "card", opened.createdAt));
+  assert.equal(chat.rows.some((row) => row.item.clientMessageId), false);
+  const [reopened] = parsePendingCardsMetadata(chat.agent.metadata);
+  assert.equal((await chat.act("answer", "card", reopened!.reopenedAt)).status, "answered");
+  await chat.settled(1);
+});
+
+test("a dismissal the host applied without confirming it still counts", async () => {
+  const chat = conversation();
+  let failures = 1;
+  chat.faults.metadata = async () => { if (failures-- > 0) throw new Error("timed out"); };
+  assert.equal((await chat.act("dismiss")).status, "dismissed");
+  assert.equal((await chat.settled(1))[0]!.status, "dismissed");
+  assert.equal(chat.history.length, 1);
+});
+
+test("reopening that a crash cut short leaves no ignored copy behind", async () => {
+  const chat = conversation();
+  await chat.act("dismiss");
+  const [ignored] = await chat.settled(1);
+  const [record] = chat.history;
+  await chat.act("reopen");
+  chat.history.push(record!);
+  await chat.store.record(chat.agent.id, [ignored!]);
+  chat.restart();
+  await chat.settled(0);
+  assert.equal(chat.history.length, 0);
+});
+
+test("an answer the disk refused survives a restart, and is not sent again", async () => {
+  const chat = conversation();
+  await chat.settled(0);
+  rmSync(chat.directory, { recursive: true });
+  writeFileSync(chat.directory, "not a directory");
+  await chat.act("answer");
+  await chat.settled(1);
+  rmSync(chat.directory);
+  chat.history.splice(0);
+  chat.restart();
+  const [card] = await chat.settled(1);
+  assert.equal(card!.status, "answered");
+  assert.equal(chat.agent.metadata[UNPUBLISHED_CARDS_METADATA_KEY], undefined);
+  assert.equal(chat.rows.filter((row) => row.item.clientMessageId).length, 1);
+});
+
+test("waiting cards that cannot be checked or read stay in metadata for the next time", async () => {
+  const chat = conversation([]);
+  chat.ask("ignored", "t2", "m-ignored");
+  chat.ask("answered", "t3", "m-answered");
+  chat.add({ type: "user_message", text: "1. B. Change", clientMessageId: "ask-inbox:answer:ignored" }, "t4");
+  const damaged = { cardId: "damaged" };
+  chat.agent.metadata[UNPUBLISHED_CARDS_METADATA_KEY] = [
+    settledAs(chat.card("ignored", 0), "dismissed"), damaged,
+    settledAs(chat.card("answered", 1), "superseded" as never, { reason: "replacement" }),
+  ];
+  chat.faults.readsLeft = 0;
+  await placeSettledCards(chat.paseo, chat.agent.id, chat.callbacks);
+  assert.deepEqual((await chat.store.list(chat.agent.id)).map(({ cardId, reason }) => [cardId, reason]), [["answered", "replacement"]]);
+  delete chat.faults.readsLeft;
+  assert.deepEqual((await chat.settled(2)).map(({ status }) => status), ["answered", "superseded"]);
+  assert.deepEqual(chat.agent.metadata[UNPUBLISHED_CARDS_METADATA_KEY], [damaged]);
+});
+
+test("cards of two conversations moved at the same time are both on disk when the cache is full", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "settled-cards-"));
+  const store = new ServerSettledCardStore({ directory, readHistory: async () => [] });
+  for (let index = 0; index < 64; index += 1) {
+    store.subscribe(`watched-${index}`, () => {});
+    await store.list(`watched-${index}`);
+  }
+  const card = settledAs(conversation().card("card", 0), "answered") as AskCardData;
+  const saved = await Promise.all(["a", "b"].map(async (id) => (await store.record(id, [card])).saved));
+  assert.deepEqual(saved, [true, true]);
+  const reopened = new ServerSettledCardStore({ directory, readHistory: async () => [] });
+  assert.deepEqual([(await reopened.list("a")).length, (await reopened.list("b")).length], [1, 1]);
+  // The next card must not start from a file that the previous one has not reached yet.
+  const next = { ...card, cardId: "next" };
+  await store.record("c", [card]);
+  await (await store.record("c", [next])).saved;
+  assert.equal((await reopened.list("c")).length, 2);
+});
+
+test("a full disk keeps the cards in memory and writes them once there is room", async () => {
+  const directory = join(mkdtempSync(join(tmpdir(), "settled-cards-")), "cards");
+  writeFileSync(directory, "not a directory");
+  const store = new ServerSettledCardStore({ directory, readHistory: async () => [], retryDelayMs: 20 });
+  const card = { ...conversation().card("card", 0), status: "answered" as const, answeredAt: new Date().toISOString() };
+  assert.equal(await (await store.record("agent", [card])).saved, false);
+  assert.equal((await store.list("agent")).length, 1);
+  rmSync(directory);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const reopened = new ServerSettledCardStore({ directory, readHistory: async () => [] });
+  assert.equal((await reopened.list("agent")).length, 1);
+});

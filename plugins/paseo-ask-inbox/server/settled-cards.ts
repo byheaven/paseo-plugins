@@ -1,0 +1,188 @@
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { AskCardAnchor, AskCardData } from "../shared/ask-card";
+import { makeMessageContentHash } from "../shared/chat-annotations";
+import type { HistoryLedgerRecord } from "../shared/history";
+import { isSystemEnvelope } from "../shared/question-parser";
+import type { HistoryQuestionAnswer } from "../shared/types";
+
+type Timeline = ReturnType<PluginHandlerContext["paseo"]["agents"]["ref"]>["timeline"];
+type TimelinePage = Awaited<ReturnType<Timeline["refetch"]>>;
+type TimelineEntry = TimelinePage["entries"][number];
+
+const PAGE_ROWS = 200;
+/** 10,000 rows. The longest conversations have about half of that. */
+const MAX_PAGES = 50;
+const CLOCK_SLACK_MS = 60_000;
+const MAX_ID_LENGTH = 256;
+
+export interface AskedCard {
+  readonly cardId: string;
+  readonly createdAt: string;
+  readonly originTurnId?: string | null;
+}
+
+/** What placing a card needs from a timeline row, without the row's content. */
+interface Row {
+  readonly turnId: string | null;
+  readonly at: string;
+  readonly startsPart: boolean;
+  readonly posted: readonly string[];
+  readonly callId?: string;
+  readonly reply?: { readonly messageId?: string; readonly contentHash: string };
+}
+
+export function buildSettledCard(
+  card: AskCardData,
+  settlement: {
+    readonly status: Exclude<AskCardData["status"], "pending">;
+    readonly settledAt: string;
+    readonly answer?: string;
+    readonly answers?: Record<string, HistoryQuestionAnswer>;
+    readonly anchor?: AskCardAnchor | null;
+  },
+): AskCardData {
+  const { status, settledAt, answer = "", answers = {}, anchor } = settlement;
+  return {
+    cardId: card.cardId,
+    createdAt: card.createdAt,
+    ...(card.summary ? { summary: card.summary } : {}),
+    ...(card.reason ? { reason: card.reason } : {}),
+    questions: card.questions,
+    status,
+    answeredAt: settledAt,
+    ...(card.originTurnId ? { originTurnId: card.originTurnId } : {}),
+    ...(answer ? { answeredText: answer.slice(0, 2_000) } : {}),
+    ...(Object.keys(answers).length ? { answers } : {}),
+    ...(anchor === undefined ? {} : { anchor }),
+  };
+}
+
+export function settledCardFromHistory(record: HistoryLedgerRecord): unknown {
+  if (record.kind !== "structured-question" || !record.cardId) return null;
+  if (record.action !== "answered" && record.action !== "dismissed") return null;
+  const settledAt = new Date(record.handledAtMs).toISOString();
+  return {
+    cardId: record.cardId,
+    createdAt: record.replyAtIso ?? settledAt,
+    summary: record.summary || undefined,
+    questions: record.questions,
+    status: record.action,
+    answeredAt: settledAt,
+    answeredText: record.responseText.slice(0, 2_000) || undefined,
+    answers: record.answers,
+  };
+}
+
+/** How the ask tool, in every version so far, names the card in its result. */
+const POSTED_CARD = /\(cardId: ([\w-]+)\)/g;
+
+function toRow({ item, turnId, timestamp }: TimelineEntry): Row {
+  const row = { turnId: turnId ?? null, at: timestamp, startsPart: false, posted: [] };
+  if (item.type === "user_message") return { ...row, startsPart: true };
+  if (item.type === "assistant_message") {
+    if (!item.text.trim() || isSystemEnvelope(item.text)) return row;
+    // The app drops carriage returns before a message reaches a plugin.
+    const contentHash = makeMessageContentHash(item.text.replace(/\r/g, ""));
+    const named = item.messageId && item.messageId.length <= MAX_ID_LENGTH;
+    return { ...row, reply: { contentHash, ...(named ? { messageId: item.messageId } : {}) } };
+  }
+  if (item.type !== "tool_call") return row;
+  // The app shows another agent's message as if a person had sent it.
+  if (item.agentMessage?.event === "message") return { ...row, startsPart: true };
+  const text = JSON.stringify(item);
+  // Some agents call the tool through a wrapper, so its name can be anywhere in the call.
+  const posted = text.includes("ask_user_async")
+    ? Array.from(text.matchAll(POSTED_CARD), (match) => match[1]!)
+    : [];
+  return { ...row, posted, ...(item.callId.length <= MAX_ID_LENGTH ? { callId: item.callId } : {}) };
+}
+
+async function readBackTo(timeline: Timeline, oldest: number): Promise<Row[]> {
+  const pages: Row[][] = [];
+  let page = await timeline.refetch({
+    direction: "tail",
+    projection: "projected",
+    limit: PAGE_ROWS,
+  });
+  const { epoch } = page;
+  for (;;) {
+    if (page.error) throw new Error(page.error);
+    if (page.staleCursor || page.gap || page.epoch !== epoch) {
+      throw new Error("Timeline changed while reading");
+    }
+    pages.unshift(page.entries.map(toRow));
+    const first = page.entries[0];
+    const cursor = page.startCursor;
+    // A later tool call can quote a card, so only the time of asking ends the search.
+    if (!first || Date.parse(first.timestamp) < oldest || !page.hasOlder || !cursor) break;
+    if (pages.length >= MAX_PAGES) break;
+    page = await timeline.refetch({
+      direction: "before",
+      projection: "projected",
+      cursor,
+      limit: PAGE_ROWS,
+    });
+    if (page.startCursor && page.startCursor.seq >= cursor.seq) break;
+  }
+  return pages.flat();
+}
+
+function findQuestion(rows: readonly Row[], { cardId, createdAt, originTurnId }: AskedCard) {
+  const created = Date.parse(createdAt);
+  // Any later tool output can quote a card. Only its own turn, or its own moment, asked it.
+  const asked = rows.findIndex(
+    ({ posted, turnId, at }) =>
+      posted.includes(cardId) &&
+      (originTurnId && turnId
+        ? turnId === originTurnId
+        : Math.abs(Date.parse(at) - created) <= CLOCK_SLACK_MS),
+  );
+  if (asked >= 0 || !originTurnId) return asked;
+  return rows.findIndex(({ turnId, at }) => turnId === originTurnId && Date.parse(at) >= created);
+}
+
+function locate(rows: readonly Row[], card: AskedCard): AskCardAnchor | null {
+  const start = findQuestion(rows, card);
+  const question = rows[start];
+  if (!question) return null;
+  let turnId = question.turnId;
+  let last: Row | undefined;
+  for (const row of rows.slice(start)) {
+    // The app folds everything before a part's last reply into Steps, and starts a new part here.
+    if (row.startsPart || (row.turnId && turnId && row.turnId !== turnId)) break;
+    turnId ??= row.turnId;
+    if (row.reply) last = row;
+  }
+  if (!last?.reply) {
+    return question.posted.includes(card.cardId) && question.callId
+      ? { callId: question.callId }
+      : null;
+  }
+  const { messageId, contentHash } = last.reply;
+  const repeated =
+    !!messageId &&
+    rows.some(
+      (row) =>
+        row !== last && row.reply?.messageId === messageId && row.reply.contentHash === contentHash,
+    );
+  return {
+    ...(messageId ? { messageId } : {}),
+    ...(repeated ? { repeated } : {}),
+    contentHash,
+    at: last.at,
+  };
+}
+
+/**
+ * Where each card belongs in its conversation: under the reply that ended the asking turn, else in
+ * place of the question's own tool call, else nowhere (null).
+ */
+export async function locateCards(
+  timeline: Timeline,
+  cards: readonly AskedCard[],
+): Promise<Map<string, AskCardAnchor | null>> {
+  if (!cards.length) return new Map();
+  const oldest = Math.min(...cards.map(({ createdAt }) => Date.parse(createdAt))) - CLOCK_SLACK_MS;
+  const rows = await readBackTo(timeline, oldest);
+  return new Map(cards.map((card) => [card.cardId, locate(rows, card)]));
+}

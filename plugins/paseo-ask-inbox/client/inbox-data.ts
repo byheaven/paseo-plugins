@@ -5,6 +5,7 @@ import {
   ERROR_ACK_AT_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
   formatPermissionDisplayTitle,
+  cardOpenedAt,
   formatPermissionInputPreview,
   isPendingCardVisible,
   isQuestionReplyDismissed,
@@ -3138,13 +3139,15 @@ export async function submitInlineAskCardAnswer(params: {
   const structuredAnswers = buildHistoryAnswersFromDraft(cardData.questions, draft);
   const cardFp = buildStructuredCardFingerprint(serverId, agentId, cardData.cardId);
   // An answer of unknown fate blocks a second one, but not after the card was opened again.
-  const receipt = `${cardFp}:${cardData.reopenedAt ?? cardData.createdAt}`;
+  const openedAt = cardOpenedAt(cardData);
+  const receipt = `${cardFp}:${openedAt}`;
   const status = await awaitAnswerReceipt(serverId, receipt, async () => {
     const result = await actOnCardOnHost(serverId, {
       agentId,
       cardId: cardData.cardId,
       action: "answer",
       answerText,
+      openedAt,
       ...(Object.keys(structuredAnswers).length > 0 ? { answers: structuredAnswers } : {}),
     });
     if (result.status !== "answered" && result.status !== "stale") throw new Error(ASK_INBOX_RECEIPT_UNKNOWN);
@@ -3176,6 +3179,7 @@ export async function dismissInlineAskCard(params: {
       agentId,
       cardId: cardData.cardId,
       action: "dismiss",
+      openedAt: cardOpenedAt(cardData),
     });
     deleteLocalDraft(cardFp, {
       serverId,

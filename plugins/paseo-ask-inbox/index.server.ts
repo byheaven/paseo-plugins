@@ -9,6 +9,7 @@ import {
   actOnAskCard,
   clearPendingCardsForWorkspaceOnArchive,
   clearPendingCardsOnArchive,
+  placeSettledCards,
   reconcileTurn,
   recordResolvedPermissionHistory,
   resolveLegacyCard,
@@ -26,10 +27,12 @@ import { AskNotifier } from "./server/notifier";
 import { ProjectOverviewService } from "./server/project-overview-service";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { listScheduleMeta, localScheduleTitle } from "./server/schedule-meta";
+import { ServerSettledCardStore } from "./server/settled-card-store";
 import {
   FAILURE_SETTLE_DELAY_MS,
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
+import type { SettledCardChange } from "./shared/ask-card";
 import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
 import type { HostInboxSnapshot } from "./shared/inbox-snapshot";
 import type { HostProjectOverviewSnapshot } from "./shared/project-overview";
@@ -66,11 +69,13 @@ import {
   readLinkedFileRpc,
   resolveAskCardRpc,
   restorePendingCardsRpc,
+  settledCardEventsSub,
   settleReportRpc,
   upsertDraftRpc,
 } from "./shared/rpc";
 
 const RESTORE_COOLDOWN_MS = 30_000;
+const SNAPSHOT_CARDS = 50;
 
 function untilAborted(signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -90,6 +95,9 @@ export default function contribute(server: PluginServerContext) {
   const scheduleCleanup = new ScheduleCleanupCoordinator();
   const draftStore = new ServerDraftStore();
   const historyStore = new ServerHistoryStore({ getConfig });
+  const settledCards = new ServerSettledCardStore({
+    readHistory: (agentId) => historyStore.listForAgent(agentId),
+  });
   const overviewService = new ProjectOverviewService({ getConfig });
   let hostServerId: string | undefined;
   const resolveHostServerId = async (paseo: PluginHandlerContext["paseo"]) => {
@@ -152,6 +160,7 @@ export default function contribute(server: PluginServerContext) {
   const makeCardCallbacks = (
     paseo: Parameters<typeof restorePendingCards>[0],
   ): CardStateCallbacks => ({
+    settledCards,
     onCardAccepted: (agentId, cardId) => {
       clearCard(agentId, cardId, paseo);
       inboxIndexer.acceptCard(agentId, cardId);
@@ -318,6 +327,35 @@ export default function contribute(server: PluginServerContext) {
         await push(next);
       }
       ready = true;
+      await untilAborted(signal);
+    } finally {
+      unsubscribe();
+    }
+  });
+  server.handle(settledCardEventsSub, async ({ agentId }, { paseo, push, signal }) => {
+    // Subscribe before reading, so a card settled in between arrives after the snapshot, not never.
+    const queued: SettledCardChange[] = [];
+    let ready = false;
+    const pushChange = async ({ upserts, removes }: SettledCardChange) =>
+      push({ kind: "change", upserts: [...upserts], removes: [...removes] });
+    const unsubscribe = settledCards.subscribe(agentId, (change) => {
+      if (ready) void pushChange(change).catch(() => {});
+      else queued.push(change);
+    });
+    try {
+      const cards = await settledCards.list(agentId);
+      for (let at = 0; at === 0 || at < cards.length; at += SNAPSHOT_CARDS) {
+        const next = at + SNAPSHOT_CARDS;
+        await push({
+          kind: "snapshot",
+          first: at === 0,
+          done: next >= cards.length,
+          cards: cards.slice(at, next),
+        });
+      }
+      while (queued.length) await pushChange(queued.shift()!);
+      ready = true;
+      void placeSettledCards(paseo, agentId, makeCardCallbacks(paseo));
       await untilAborted(signal);
     } finally {
       unsubscribe();
@@ -592,6 +630,7 @@ export default function contribute(server: PluginServerContext) {
     stopDraftReconcile();
     draftStore.dispose();
     historyStore.dispose();
+    settledCards.dispose();
     overviewService.dispose();
     inboxIndexer.dispose();
     scheduleCleanup.dispose();

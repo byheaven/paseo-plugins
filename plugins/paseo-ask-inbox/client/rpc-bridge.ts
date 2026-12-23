@@ -31,10 +31,16 @@ import {
   overviewVisionSaveRpc,
   readLinkedFileRpc,
   restorePendingCardsRpc,
+  settledCardEventsSub,
   settleReportRpc,
   upsertDraftRpc,
+  type SettledCardEvent,
 } from "../shared/rpc";
 import { registerAnnotationTransport, type AnnotationTransport } from "./chat-annotation-store";
+import {
+  registerSettledCardTransport,
+  type SettledCardTransport,
+} from "./settled-card-store";
 import {
   attachWebInboxCacheLifecycle,
   getHostInboxSlot,
@@ -398,7 +404,8 @@ export function connectInboxHostRpc(
   let pendingOverview: HostProjectOverviewSnapshot | null = null;
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
-  const annotationWatches = new Set<{ reconnectNow: () => void }>();
+  let releaseSettledCardTransport: (() => void) | null = null;
+  const chatWatches = new Set<{ reconnectNow: () => void }>();
   const releaseWebDraftLifecycle = attachWebDraftLifecycle(webDraftStorageAdapter);
   const releaseWebInboxCacheLifecycle = attachWebInboxCacheLifecycle(webInboxCacheStorageAdapter);
 
@@ -457,7 +464,7 @@ export function connectInboxHostRpc(
       inboxResilient?.reconnectNow();
       draftsResilient?.reconnectNow();
       overviewResilient?.reconnectNow();
-      for (const watch of annotationWatches) watch.reconnectNow();
+      for (const watch of chatWatches) watch.reconnectNow();
     },
   };
 
@@ -477,15 +484,36 @@ export function connectInboxHostRpc(
         isDisposed,
         canReconnect,
       });
-      annotationWatches.add(watch);
+      chatWatches.add(watch);
       return {
         release: () => {
-          annotationWatches.delete(watch);
+          chatWatches.delete(watch);
           watch.release();
         },
       };
     },
     apply: (agentId, ops) => client.rpc(applyAnnotationOpsRpc, { agentId, ...ops }),
+  };
+
+  const settledCardTransport: SettledCardTransport = {
+    watch: (agentId, onEvent, onUnavailable) => {
+      const watch = openResilientSubscription<SettledCardEvent>({
+        start: (push, onClosed) =>
+          client.subscribe(settledCardEventsSub, { agentId }, push, { onClosed }),
+        onEvent,
+        onDisconnected: onUnavailable,
+        onUnsupported: onUnavailable,
+        isDisposed,
+        canReconnect,
+      });
+      chatWatches.add(watch);
+      return {
+        release: () => {
+          chatWatches.delete(watch);
+          watch.release();
+        },
+      };
+    },
   };
 
   state.pendingRegistrations ??= new Set<number>();
@@ -516,6 +544,7 @@ export function connectInboxHostRpc(
     });
     if (draftStreamUnsupported) markHostDraftSyncUnsupported(resolvedId);
     releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
+    releaseSettledCardTransport = registerSettledCardTransport(resolvedId, settledCardTransport);
     if (inboxStreamUnsupported) markHostSubscriptionUnsupported(resolvedId);
     else markHostSubscriptionActive(resolvedId, false);
     if (pendingOverview?.serverId === resolvedId) {
@@ -623,6 +652,8 @@ export function connectInboxHostRpc(
   return () => {
     releaseAnnotationTransport?.();
     releaseAnnotationTransport = null;
+    releaseSettledCardTransport?.();
+    releaseSettledCardTransport = null;
     disposed = true;
     inboxResilient?.release();
     draftsResilient?.release();

@@ -3,10 +3,11 @@ import { Window } from "happy-dom";
 import { act, createElement as h } from "react";
 import {
   PENDING_CARDS_METADATA_KEY,
-  UNPUBLISHED_CARDS_METADATA_KEY,
   normalizeAskUserQuestions,
   type AskCardData,
 } from "../shared/ask-card";
+import { makeMessageContentHash } from "../shared/chat-annotations";
+import type { SettledCardEvent } from "../shared/rpc";
 import { resetDraftStoreForTests } from "./draft-store";
 
 let win = new Window();
@@ -16,6 +17,7 @@ const { createRoot } = await import("react-dom/client");
 const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" } };
 const box = ({ children, testID, accessibilityState }) =>
   h("div", { "data-id": testID, "data-selected": accessibilityState?.selected }, children);
+let answered: AskCardData | undefined;
 let metadata: Record<string, unknown> = {};
 let sent = 0;
 let delivery: Promise<void> | undefined;
@@ -26,14 +28,16 @@ mock.module("react-native", () => ({
   Pressable: ({ children, disabled, onPress, accessibilityLabel, accessibilityState }) =>
     h("button", {
       disabled, onClick: onPress, "aria-label": accessibilityLabel, "aria-expanded": accessibilityState?.expanded,
+      "aria-current": accessibilityState?.selected,
     }, children),
 }));
 mock.module("@getpaseo/plugin/client/ui", () => ({
-  Icon: () => null, useToast: () => ({ error() {}, show() {} }), TextInput: () => h("textarea"),
+  Icon: () => null, Markdown: ({ children }) => h("p", null, children), useToast: () => ({ error() {}, show() {} }), TextInput: () => h("textarea"),
 }));
 mock.module("@getpaseo/plugin/client", () => ({
   useAgent: (_id, select) => select({ status: "idle", metadata }),
-  useHosts: () => [], getPaseoClient: () => null, useRpc: () => null,
+  useHosts: () => [], getPaseoClient: () => null, useRpc: () => null, useSettings: () => null,
+  useComposers: () => [], usePaseo: () => null,
 }));
 const inboxData = { ...await import("./inbox-data") };
 mock.module("./inbox-data", () => ({
@@ -41,12 +45,17 @@ mock.module("./inbox-data", () => ({
   submitInlineAskCardAnswer: async () => {
     sent += 1;
     await delivery;
+    if (answered) push({ kind: "change", upserts: [answered], removes: [] });
     return { status: "sent", answerText: "1A" };
   },
   dismissInlineAskCard: async () => "dismissed",
 }));
 
-const { ChatFooterAskCard, InlineAskCard, registerChatFooterAskCardActive } = await import("./inline-ask-card");
+const { registerSettledCardTransport, resetSettledCardsForTests } = await import("./settled-card-store");
+const { AskCardCall, ChatFooterAskCard, InlineAskCard, registerChatFooterAskCardActive } = await import("./inline-ask-card");
+const { ChatMessageWithCards } = await import("./chat-message-with-cards");
+const { registerCardAnchors } = await import("./card-anchors");
+const { registerAnnotationTransport, syncInlineChatAnnotationsEnabled } = await import("./chat-annotation-store");
 
 const questions = normalizeAskUserQuestions([
   {
@@ -70,6 +79,16 @@ let stopFooter = () => {};
 const context = { agentId: "agent", host: { id: "host" }, theme, layout: { compact: false } };
 const row = (data: AskCardData) => h(InlineAskCard, { ...context, key: "row", item: { data } });
 const footer = () => h(ChatFooterAskCard, { ...context, key: "footer" });
+const message = (messageId: string, text = `Reply ${messageId}`) => h(ChatMessageWithCards, {
+  ...context, layout: { compact: false, platform: "web" }, key: messageId, timestamp: new Date(createdAt),
+  item: { data: { text, messageId, contentHash: makeMessageContentHash(text) } },
+});
+const under = (messageId: string, extra: Record<string, unknown> = {}) => ({
+  messageId, contentHash: makeMessageContentHash(`Reply ${messageId}`), at: createdAt, ...extra,
+});
+let push: (event: SettledCardEvent) => void;
+const receive = (event: SettledCardEvent) => act(() => push(event));
+const snapshot = (...cards: AskCardData[]) => receive({ kind: "snapshot", first: true, done: true, cards });
 const show = (...nodes: ReturnType<typeof h>[]) => act(() => root.render(nodes));
 
 beforeEach(() => {
@@ -83,6 +102,9 @@ beforeEach(() => {
   metadata = {};
   sent = 0;
   delivery = undefined;
+  answered = undefined;
+  resetSettledCardsForTests();
+  registerSettledCardTransport("host", { watch: (_agentId, onEvent) => { push = onEvent; return { release() {} }; } });
   resetDraftStoreForTests({ webAdapter: null });
 });
 
@@ -110,134 +132,327 @@ const answers = {
   "q-2": { letters: [], customText: "", skipped: true },
 };
 
-test("an answered card stays open with every option, the choice, the note, and what was skipped", async () => {
-  await show(row(settled({ answers })));
-  for (const text of [
-    "已回复", "Release window", "Tonight", "Lowest traffic", "推荐", "Tomorrow", "Support is online",
-    "after the release", "Who announces it", "Marketing", "已跳过",
-  ]) expect(page()).toContain(text);
-  expect(chosen()).toEqual(["inbox-history-option-q-1-B"]);
-});
+const answeredCards = () => all('[data-id="ask-card-answered"]').length;
+/** The chat, top to bottom, as one line per message and card. */
+const order = () => all("p, [data-id='ask-card-answered'], [data-id='ask-card-dismissed']")
+  .map((node) => node.getAttribute("data-id") ?? node.textContent);
 
-test("pressing an answered card once or twice changes nothing", async () => {
+for (const annotations of [true, false]) {
+  test(`two answered cards and an ignored one stand under the reply that asked, annotations ${annotations ? "on" : "off"}`, async () => {
+    await act(() => syncInlineChatAnnotationsEnabled("host", annotations));
+    await show(message("m1"), message("m2"), footer());
+    const cards = ["a", "b", "c"].map((id, index) => settled({
+      cardId: id, answers, anchor: under("m1"), createdAt: `2026-12-20T08:00:0${index}.000Z`,
+      ...(index === 2 ? { status: "dismissed" as const } : {}),
+    }));
+    // Another device gets the same snapshot after a refresh, in several parts.
+    await receive({ kind: "snapshot", first: true, done: false, cards: cards.slice(2) });
+    await receive({ kind: "snapshot", first: false, done: true, cards: cards.slice(0, 2) });
+    const cardNodes = ["ask-card-answered", "ask-card-answered", "ask-card-dismissed"];
+    const seen = all("[data-id]").map((node) => node.getAttribute("data-id")!).filter((id) => id.startsWith("ask-card-"));
+    expect(seen).toEqual(cardNodes);
+    expect(page().indexOf("Reply m1")).toBeLessThan(page().indexOf("已回复"));
+    expect(page().indexOf("已忽略")).toBeLessThan(page().indexOf("Reply m2"));
+    await act(() => syncInlineChatAnnotationsEnabled("host", true));
+  });
+}
+
+test("a settled card with several questions shows one at a time, and browsing changes nothing", async () => {
   await show(row(settled({ answers })));
-  const before = page();
-  for (const option of all("[data-selected]")) {
+  await snapshot();
+  expect(page()).toContain("已回复 · 2 题");
+  for (const text of ["Release window", "Tonight", "Lowest traffic", "推荐", "Tomorrow", "after the release"]) {
+    expect(page()).toContain(text);
+  }
+  expect(page()).not.toContain("Who announces it");
+  expect(chosen()).toEqual(["inbox-history-option-q-1-B"]);
+  expect(button("上一题").disabled).toBe(true);
+  await press(button("下一题"));
+  expect(page()).toContain("Who announces it");
+  expect(page()).toContain("已跳过");
+  expect(page()).not.toContain("Release window");
+  expect(button("下一题").disabled).toBe(true);
+  await press(button("第 1 题，已答"));
+  expect(page()).toContain("Release window");
+  await press(button("第 2 题，已跳过"));
+  expect(page()).toContain("Marketing");
+  for (const option of all("[data-id^=inbox-history-option]")) {
     await press(option);
     await press(option, 2);
   }
   expect(sent).toBe(0);
-  expect(page()).toBe(before);
+  expect(chosen()).toEqual([]);
+  expect(all("textarea")).toEqual([]);
+});
+
+test("a settled card with one question has nothing to press", async () => {
+  await show(row(settled({ questions: questions.slice(0, 1), answers })));
+  await snapshot();
+  expect(page()).toContain("after the release");
   expect(all("button, textarea")).toEqual([]);
 });
 
 test("a card answered before choices were kept still shows what was chosen", async () => {
   await show(row(settled({ answeredText: "1B 2A" })));
-  expect(chosen()).toEqual(["inbox-history-option-q-1-B", "inbox-history-option-q-2-A"]);
+  await snapshot();
+  expect(chosen()).toEqual(["inbox-history-option-q-1-B"]);
+  await press(button("下一题"));
+  expect(chosen()).toEqual(["inbox-history-option-q-2-A"]);
 });
 
 test("a question settled by an ordinary reply shows that reply", async () => {
   await show(row(settled({ status: "superseded", answeredText: "Let us wait a week" })));
+  await snapshot();
   expect(page()).toContain("已通过对话回复");
   expect(page()).toContain("Let us wait a week");
   expect(chosen()).toEqual([]);
 });
 
-test("an ignored card is one line that opens and closes in place", async () => {
+test("an ignored card is one line that opens in place and pages through its questions", async () => {
   await show(row(settled({ status: "dismissed", summary: "Release plan" })));
+  await snapshot();
   expect(page()).toBe("已忽略 · Release plan");
   await press(button("已忽略"));
   expect(page()).toContain("Lowest traffic");
+  expect(page()).not.toContain("Who announces it");
+  await press(button("第 2 题"));
+  expect(page()).toContain("Who announces it");
   expect(chosen()).toEqual([]);
-  expect(all("button, textarea")).toHaveLength(1);
   await press(button("已忽略"));
   expect(page()).toBe("已忽略 · Release plan");
   expect(sent).toBe(0);
 });
 
-test("a row stays hidden while its card is still open, including after a reopen", async () => {
-  metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
-  await show(row(settled({ status: "dismissed", summary: "Release plan" })));
-  expect(page()).toBe("");
-  metadata = {};
-  await show(row(settled({ answers })));
-  expect(page()).toContain("已回复");
+test("a row from an earlier version shows only when the card has no place of its own", async () => {
+  const old = settled({ answers });
+  await show(message("m1"), message("m2"), row(old));
+  // Not yet known to be missing from the store, so it must not flash.
+  expect(answeredCards()).toBe(0);
+  // Known, but its place is still being looked up: showing the row would put it at the end first.
+  await snapshot({ ...old, anchor: undefined });
+  expect(answeredCards()).toBe(0);
+  await snapshot({ ...old, anchor: under("m1") });
+  expect(order()).toEqual(["Reply m1", "ask-card-answered", "Reply m2"]);
+  await snapshot({ ...old, anchor: null });
+  expect(order()).toEqual(["Reply m1", "Reply m2", "ask-card-answered"]);
+  await show(message("m1"), row({ ...old, reason: "relocated" }));
+  expect(answeredCards()).toBe(0);
 });
 
-test("a card answered again during a turn shows the new answer over its old row", async () => {
-  metadata = { [UNPUBLISHED_CARDS_METADATA_KEY]: [settled({ answers, rowPlaced: true })] };
+test("a row from an earlier version for a card the host never kept still shows, until it is reopened", async () => {
+  const old = settled({ answers });
+  await show(row(old));
+  await snapshot();
+  expect(answeredCards()).toBe(1);
+  await snapshot({ ...old, anchor: null });
+  // The card can leave the store a moment before it shows up as open again.
+  await receive({ kind: "change", upserts: [], removes: [old.cardId] });
+  expect(answeredCards()).toBe(0);
+});
+
+test("a row from an earlier version stays hidden while its card is open again, and then shows the new answer", async () => {
+  metadata = { [PENDING_CARDS_METADATA_KEY]: [{ ...pending, reopenedAt: "2026-12-20T10:00:00.000Z" }] };
+  await show(row(settled({ status: "dismissed", summary: "Release plan" })));
+  await snapshot();
+  expect(page()).toBe("");
+  metadata = {};
+  await snapshot(settled({ answers, answeredAt: "2026-12-20T11:00:00.000Z", anchor: null }));
   await show(row(settled({ status: "dismissed", summary: "Release plan" })));
   expect(page()).toContain("已回复");
   expect(page()).not.toContain("已忽略");
 });
 
-const reserved = (extra: Partial<AskCardData> = {}): AskCardData => ({
-  ...pending, reason: "relocated", rowId: pending.cardId, ...extra,
+test("a host without the card store still shows the rows it wrote", async () => {
+  let lost = () => {};
+  registerSettledCardTransport("host", {
+    watch: (_agentId, _onEvent, onUnavailable) => { lost = onUnavailable; return { release() {} }; },
+  });
+  await show(row(settled({ answers })));
+  expect(page()).toBe("");
+  await act(() => lost());
+  expect(page()).toContain("已回复");
 });
-const answeredCards = () => all('[data-id="ask-card-answered"]').length;
 
-test("sending from the footer hands the card to the conversation without showing it twice", async () => {
-  pending = { ...pending, questions: questions.slice(0, 1), rowPlaced: true };
+test("sending hands the card to its reply at once, and it is never shown twice or not at all", async () => {
+  pending = { ...pending, questions: questions.slice(0, 1) };
   metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
-  await show(row(reserved()), footer());
-  expect(answeredCards()).toBe(0);
+  const screen = [message("m1"), footer()];
+  await show(...screen);
+  await snapshot();
+  expect(page()).toContain("待你选择");
+  const card = settled({ answers: { "q-1": { letters: ["B"], customText: "" } }, anchor: under("m1") });
+  const shown = () => answeredCards() + (page().includes("发送中") || page().includes("待你选择") ? 1 : 0);
+  answered = card;
   let finish = () => {};
   delivery = new Promise((resolve) => { finish = resolve; });
   await press(button("Tomorrow"));
   await press(button("发送"));
-  expect(answeredCards()).toBe(0);
-  // The host can report the settlement before the reply to this device arrives.
-  const hostCard = settled({ rowPlaced: true, answers: { "q-1": { letters: ["B"], customText: "" } } });
-  metadata = { [UNPUBLISHED_CARDS_METADATA_KEY]: [hostCard] };
-  await show(row(reserved()), footer());
   expect(page()).toContain("发送中");
-  expect(answeredCards()).toBe(0);
-  metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
+  expect(shown()).toBe(1);
   await act(async () => finish());
   expect(sent).toBe(1);
-  // It can also report it later.
-  await show(row(reserved()), footer());
   expect(answeredCards()).toBe(1);
-  expect(chosen()).toEqual(["inbox-history-option-q-1-B"]);
-  expect(all("button, textarea")).toEqual([]);
-  metadata = { [UNPUBLISHED_CARDS_METADATA_KEY]: [hostCard] };
-  await show(row(reserved()), footer());
-  expect(answeredCards()).toBe(1);
+  expect(shown()).toBe(1);
+  // The host drops the open card from the agent a moment later.
   metadata = {};
-  await show(row(reserved()), footer());
-  expect(answeredCards()).toBe(1);
-  await show(row(hostCard), footer());
-  expect(answeredCards()).toBe(1);
+  await show(...screen);
+  expect(shown()).toBe(1);
+  await receive({ kind: "change", upserts: [card], removes: [] });
+  expect(shown()).toBe(1);
 });
 
-test("a card reopened after this device answered it is open again, not answered", async () => {
-  pending = { ...pending, questions: questions.slice(0, 1), rowPlaced: true };
-  metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
-  await show(row(reserved()), footer());
-  await press(button("Tonight"));
+test("the next open card takes over at once when the host reports the answer before replying to this device", async () => {
+  const other: AskCardData = { ...pending, cardId: "other", summary: "Other card", createdAt: "2026-12-20T07:00:00.000Z" };
+  pending = { ...pending, questions: questions.slice(0, 1) };
+  metadata = { [PENDING_CARDS_METADATA_KEY]: [other, pending] };
+  await show(message("m1"), footer());
+  await snapshot();
+  let finish = () => {};
+  delivery = new Promise((resolve) => { finish = resolve; });
+  await press(button("Tomorrow"));
   await press(button("发送"));
+  await receive({ kind: "change", upserts: [settled({ answers, anchor: under("m1") })], removes: [] });
   expect(answeredCards()).toBe(1);
-  metadata = { [PENDING_CARDS_METADATA_KEY]: [{ ...pending, reopenedAt: "2026-12-20T10:00:00.000Z" }] };
-  await show(row(reserved()), footer());
-  expect(answeredCards()).toBe(0);
-  expect(page()).toContain("待你选择");
+  expect(page()).toContain("待确认 · 0/2 题");
+  await act(async () => finish());
+  expect(answeredCards()).toBe(1);
+  expect(page()).toContain("待确认 · 0/2 题");
 });
 
-test("a place given up during a turn stays empty when the card appears below", async () => {
-  const later = { rowId: `${pending.cardId}:later`, rowPlaced: true };
-  metadata = { [UNPUBLISHED_CARDS_METADATA_KEY]: [settled({ answers, ...later })] };
-  await show(row(reserved()));
-  expect(page()).toBe("");
+test("an answer given on another device moves the card here without a gap", async () => {
+  metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
+  await show(message("m1"), footer());
+  await snapshot();
+  await receive({ kind: "change", upserts: [settled({ answers, anchor: under("m1") })], removes: [] });
+  expect(answeredCards()).toBe(1);
+  expect(page()).not.toContain("待确认");
+  // Reopened there: back in the footer, gone from the conversation, whichever event comes first.
+  metadata = { [PENDING_CARDS_METADATA_KEY]: [{ ...pending, reopenedAt: "2026-12-20T10:00:00.000Z" }] };
+  await show(message("m1"), footer());
+  expect(answeredCards()).toBe(0);
+  expect(page()).toContain("待确认");
+  await receive({ kind: "change", upserts: [], removes: [pending.cardId] });
+  expect(answeredCards()).toBe(0);
+});
+
+test("a reconnect halfway through a snapshot starts over, and drops cards the host no longer has", async () => {
+  await show(message("m1"));
+  const [kept, gone] = ["kept", "gone"].map((cardId) => settled({ cardId, answers, anchor: under("m1") }));
+  await receive({ kind: "snapshot", first: true, done: false, cards: [kept!, gone!] });
+  await snapshot(kept!);
+  expect(answeredCards()).toBe(1);
+  // What was shown stays while a new snapshot is on its way.
+  await receive({ kind: "snapshot", first: true, done: false, cards: [] });
+  expect(answeredCards()).toBe(1);
+  await receive({ kind: "snapshot", first: false, done: true, cards: [] });
+  expect(answeredCards()).toBe(0);
+});
+
+test("a card whose place is not known yet stays where it was answered", async () => {
+  metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
+  const screen = [message("m1"), footer()];
+  await show(...screen);
+  // An older settled card without a place is not dragged to the end of the chat.
+  await snapshot(settled({ cardId: "older", answers }));
+  await receive({ kind: "change", upserts: [settled({ answers })], removes: [] });
   metadata = {};
-  await show(row(reserved()));
-  expect(page()).toBe("");
+  await show(...screen);
+  expect(order()).toEqual(["Reply m1", "ask-card-answered"]);
+  expect(all("textarea")).toEqual([]);
+  await receive({ kind: "change", upserts: [settled({ answers, anchor: under("m1") })], removes: [] });
+  expect(order()).toEqual(["Reply m1", "ask-card-answered"]);
+});
+
+test("a message cut in two, or repeated, shows the card once, under the part that asked", async () => {
+  const at = (text: string, messageId: string | undefined, seconds: number) => {
+    const node = message("m1", text);
+    return h(ChatMessageWithCards, {
+      ...node.props, key: `${text}${seconds}`, timestamp: new Date(Date.parse(createdAt) + seconds * 1_000),
+      item: { data: { text, messageId, contentHash: makeMessageContentHash(text) } },
+    });
+  };
+  const anchor = (text: string, extra: object = {}) => ({ contentHash: makeMessageContentHash(text), at: createdAt, ...extra });
+  await show(at("First part", "m1", 0), at("Second part", "m1", 0));
+  await snapshot(settled({ answers, anchor: anchor("Second part", { messageId: "m1" }) }));
+  expect(order()).toEqual(["First part", "Second part", "ask-card-answered"]);
+  await show(at("Ok", undefined, -4), at("Ok", undefined, 0));
+  await snapshot(settled({ answers, anchor: anchor("Ok") }));
+  expect(order()).toEqual(["Ok", "Ok", "ask-card-answered"]);
+  await show(at("Ok", "m1", -4), at("Ok", "m1", 0));
+  await snapshot(settled({ answers, anchor: anchor("Ok", { messageId: "m1", repeated: true }) }));
+  expect(order()).toEqual(["Ok", "Ok", "ask-card-answered"]);
+});
+
+test("only the replies that carry cards are replaced while annotations are off", async () => {
+  const transformers = new Map<string, any>();
+  const anchors = registerCardAnchors({
+    addTimelineTransformer: (item: any) => {
+      expect(transformers.has(item.id)).toBe(false);
+      transformers.set(item.id, item);
+      return () => transformers.delete(item.id);
+    },
+  } as never);
+  const transform = (item: Record<string, unknown>) => {
+    for (const { query, transform } of transformers.values()) {
+      const result = query.itemType === item.type && transform({ item, phase: "complete" });
+      if (result) return result.items[0];
+    }
+  };
+  const reply = (messageId: string) => ({ type: "assistant_message", text: `Reply ${messageId}`, messageId });
+  const ask = { type: "tool_call", callId: "call-1", name: "ask_user_async", detail: { output: `(cardId: ${pending.cardId})` } };
+  anchors.setHost("host");
+  anchors.setAnnotationsEnabled(false);
+  const call = (agentId: string, data: Record<string, unknown>) =>
+    h(AskCardCall, { ...context, agentId, key: `${agentId} ${data.cardId}`, item: { data } });
+  await show(footer());
+  expect(transformers.size).toBe(0);
+  const other = settled({ cardId: "other-card", answers, anchor: { callId: "call-1" } });
+  await snapshot(
+    settled({ cardId: "one", answers, anchor: under("m1") }), settled({ answers, anchor: { callId: "call-1" } }), other,
+  );
+  expect(transform(reply("m1"))?.data.messageId).toBe("m1");
+  expect(transform(reply("m2"))).toBeUndefined();
+  // A turn that ended on the question has no reply. The card takes the place of its tool call.
+  const inPlace = transform(ask);
+  expect(inPlace.data).toEqual({ callId: "call-1", cardId: pending.cardId });
+  // Two questions can share a call id. Neither takes the other's place.
+  expect(transform({ ...ask, detail: { output: "(cardId: other-card)" } }).data.cardId).toBe("other-card");
+  expect(transform({ ...ask, callId: "call-2" })).toBeUndefined();
+  await show(footer(), call("agent", inPlace.data));
+  expect(answeredCards()).toBe(1);
+  // A fork repeats the tool call. The card belongs to the first conversation only.
+  await show(footer(), call("fork", inPlace.data));
+  expect(answeredCards()).toBe(0);
+  // Annotations replace every reply themselves. The tool call still needs its own rule.
+  anchors.setAnnotationsEnabled(true);
+  expect(transform(reply("m1"))).toBeUndefined();
+  expect(transform(ask)).toBeDefined();
+  anchors.dispose();
+  expect(transformers.size).toBe(0);
+});
+
+test("with annotations off, a reply with a card does not load the conversation's annotations", async () => {
+  let watched = 0;
+  const release = registerAnnotationTransport("host", {
+    watch: (agentId: string) => { if (agentId === "plain") watched += 1; return { release() {} }; },
+  } as never);
+  await act(() => syncInlineChatAnnotationsEnabled("host", false));
+  await show(h(ChatMessageWithCards, { ...message("m1").props, key: "plain", agentId: "plain" }));
+  await snapshot(settled({ answers, anchor: under("m1") }));
+  expect(order()).toEqual(["Reply m1", "ask-card-answered"]);
+  expect(watched).toBe(0);
+  await act(() => syncInlineChatAnnotationsEnabled("host", true));
+  expect(watched).toBe(1);
+  release();
 });
 
 test("a text answer that cannot be read back exactly is also shown as written", async () => {
   await show(row(settled({ answeredText: "1. B. Tomorrow\n2. A. Support（补充：x）\n2. unrelated line" })));
-  expect(chosen()).toEqual(["inbox-history-option-q-1-B", "inbox-history-option-q-2-A"]);
+  await snapshot();
+  expect(chosen()).toEqual(["inbox-history-option-q-1-B"]);
   expect(page()).toContain("unrelated line");
   await show(row(settled({ answeredText: "1. B. Tomorrow\n2：跳过" })));
   expect(page()).not.toContain("1. B.");
+  await press(button("第 2 题，已跳过"));
   expect(page()).toContain("已跳过");
 });

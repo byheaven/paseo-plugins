@@ -1,0 +1,39 @@
+import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { Markdown } from "@getpaseo/plugin/client/ui";
+import { View } from "react-native";
+import type { ChatAnnotationTimelineData } from "../shared/chat-annotations";
+import { useInlineChatAnnotationsEnabled } from "./chat-annotation-store";
+import { ChatAnnotatableMessage } from "./chat-message-annotator";
+import { SettledCardInPlace } from "./inline-ask-card";
+import { useCardsUnderMessage } from "./settled-card-store";
+
+/** An agent's reply, followed by the settled question cards it asked. */
+export function ChatMessageWithCards(props: PluginTimelineItemProps<ChatAnnotationTimelineData>) {
+  const { agentId, host, item, layout, theme, timestamp } = props;
+  const annotated = useInlineChatAnnotationsEnabled(host.id);
+  const cards = useCardsUnderMessage(host.id, agentId, {
+    messageId: item.data.messageId,
+    contentHash: item.data.contentHash,
+    timestampMs: timestamp.getTime(),
+  });
+  return (
+    <>
+      {annotated ? (
+        <ChatAnnotatableMessage {...props} />
+      ) : (
+        <View style={{ paddingVertical: 10 }}>
+          <Markdown>{item.data.text}</Markdown>
+        </View>
+      )}
+      {cards.map((card) => (
+        <SettledCardInPlace
+          key={card.cardId}
+          agentId={agentId}
+          card={card}
+          theme={theme}
+          compact={layout.compact}
+        />
+      ))}
+    </>
+  );
+}

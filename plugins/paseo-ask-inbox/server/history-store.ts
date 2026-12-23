@@ -275,6 +275,11 @@ export class ServerHistoryStore {
     return { ok: true, removed };
   }
 
+  async listForAgent(agentId: string): Promise<HistoryLedgerRecord[]> {
+    await this.ensureLoaded();
+    return this.entries.filter((entry) => entry.agentId === agentId);
+  }
+
   async getSnapshot(paseo?: ServerPaseo): Promise<HostHistorySnapshot> {
     await this.ensureLoaded();
     const identity = await this.resolveHostIdentity(paseo);
