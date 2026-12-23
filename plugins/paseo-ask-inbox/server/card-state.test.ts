@@ -559,7 +559,8 @@ test("dismissing a structured card records dismissed watermark, history, and sup
   assert.equal(metaAfterReopen[QUESTION_DISMISSED_AT_METADATA_KEY], undefined);
   assert.equal(metaAfterReopen[DISMISSED_CARD_METADATA_KEY], undefined);
   assert.equal(metaAfterReopen[HISTORY_METADATA_KEY], undefined);
-  assert.deepEqual(appendedCards.map((row) => [row.id, row.status]), [["ask-sync-1", "dismissed"]]);
+  const lastRow = appendedCards.at(-1)!;
+  assert.deepEqual([lastRow.id, lastRow.status], ["ask-sync-1", "dismissed"]);
 
   await actOnAskCard(
     { action: "dismiss", agentId: agent.id, cardId: "ask-sync-1" },

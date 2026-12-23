@@ -21,6 +21,7 @@ import {
   type AskCardData,
 } from "../shared/ask-card";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
+import { buildHistoryAnswersFromDraft } from "../shared/history";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { formatAnswerText } from "../shared/question-parser";
 import {
@@ -47,19 +48,24 @@ export function registerChatFooterAskCardActive(): () => void {
   };
 }
 
-// The footer lets go of an answered card before the host reports it settled. Its chat row may
-// take over at once instead of leaving a moment with neither.
-const settledHere = new Map<string, AskCardData["status"] | "stale">();
-const settledHereListeners = new Set<() => void>();
+type HandledHere =
+  | { readonly phase: "sending" }
+  | { readonly phase: "settled"; readonly instance: string; readonly card: AskCardData };
 
-function markSettledHere(key: string, status: AskCardData["status"] | "stale"): void {
-  settledHere.set(key, status);
-  for (const listener of settledHereListeners) listener();
+// The footer lets go of a card before the host reports it settled. Its chat row takes over at that
+// moment, and stays away until then, so the card is never shown twice or not at all.
+const handledHere = new Map<string, HandledHere>();
+const handledHereListeners = new Set<() => void>();
+
+function markHandledHere(key: string, next: HandledHere | null): void {
+  if (next) handledHere.set(key, next);
+  else handledHere.delete(key);
+  for (const listener of handledHereListeners) listener();
 }
 
-function subscribeSettledHere(listener: () => void): () => void {
-  settledHereListeners.add(listener);
-  return () => settledHereListeners.delete(listener);
+function subscribeHandledHere(listener: () => void): () => void {
+  handledHereListeners.add(listener);
+  return () => handledHereListeners.delete(listener);
 }
 
 function usePendingCards(agentId: string) {
@@ -154,9 +160,8 @@ export function ChatFooterAskCard({
     }
     setLocalSelectedCardId(cardId);
   };
-  const handleLocalSettled = (settledCard: AskCardData, status: SettledCardStatus) => {
+  const handleLocalSettled = (settledCard: AskCardData) => {
     const key = cardInstanceKey(settledCard);
-    markSettledHere(`${agentId}:${key}`, status);
     // If authoritative metadata already removed this exact card instance before the RPC
     // resolved, do not record a stale local hide entry that could mask a future reopen.
     if (visibleInstanceKeysRef.current.has(key)) {
@@ -180,7 +185,7 @@ export function ChatFooterAskCard({
       switcherCards={activeVisibleCards.length > 1 ? activeVisibleCards : undefined}
       onSelectCard={handleSelectCard}
       onSubmitting={setSubmitting}
-      onCardLocallySettled={(status) => handleLocalSettled(activeCard, status)}
+      onCardLocallySettled={() => handleLocalSettled(activeCard)}
     />
   );
 }
@@ -197,20 +202,30 @@ export function InlineAskCard({
     agentId,
     (entry) => entry.metadata?.[UNPUBLISHED_CARDS_METADATA_KEY] ?? null,
   );
-  // A reopened card settled again during a turn keeps its old row until the turn ends.
-  const data = useMemo(
-    () => findSettledCard(waitingRaw, item.data.cardId) ?? item.data,
-    [item.data, waitingRaw],
+  const { cardId } = item.data;
+  const waiting = useMemo(() => findSettledCard(waitingRaw, cardId), [cardId, waitingRaw]);
+  const handled = useSyncExternalStore(subscribeHandledHere, () =>
+    handledHere.get(buildStructuredCardFingerprint(host.id, agentId, cardId)),
   );
-  const open = pendingCards.find((card) => card.cardId === data.cardId);
-  const openKey = open ? `${agentId}:${cardInstanceKey(open)}` : null;
-  const statusHere = useSyncExternalStore(subscribeSettledHere, () =>
-    openKey ? settledHere.get(openKey) : undefined,
-  );
+  const open = pendingCards.find((card) => card.cardId === cardId);
+  const locallySettled =
+    open && handled?.phase === "settled" && handled.instance === cardInstanceKey(open)
+      ? handled.card
+      : undefined;
+  // A row taken during a turn is given up for a later one, and must stay empty.
+  const place = open ?? waiting;
+  const isPlace =
+    !!place?.rowPlaced && (place.rowId ?? cardId) === (item.data.rowId ?? cardId);
+  let data = item.data;
+  if (isPlace) data = (open ? locallySettled : waiting) ?? data;
+  // The host can drop the waiting card a moment before the finished row arrives.
+  const lastShown = useRef<AskCardData | null>(null);
+  if (!place && data.reason === "relocated") data = lastShown.current ?? data;
+  lastShown.current = !open || locallySettled ? data : null;
 
   if (data.reason === "relocated") return null;
   if (data.status !== "pending") {
-    if (openKey && statusHere !== data.status) return null;
+    if (handled?.phase === "sending" || (open && data !== locallySettled)) return null;
     return (
       <SettledAskCard
         data={data}
@@ -245,7 +260,7 @@ interface InlineQuestionProps {
   agentRunning?: boolean;
   switcherCards?: readonly AskCardData[];
   onSelectCard?: (cardId: string) => void;
-  onCardLocallySettled?: (status: SettledCardStatus) => void;
+  onCardLocallySettled?: () => void;
   onSubmitting?: (card: AskCardData | null) => void;
 }
 
@@ -323,6 +338,8 @@ function InlineQuestion({
     sendingRef.current = true;
     slot?.onCardBusyChange?.(cardFingerprint, true);
     onSubmitting?.(data);
+    markHandledHere(cardFingerprint, { phase: "sending" });
+    let settledCard: AskCardData | null = null;
     setSubmitted(targetDraft);
     setErrorText(null);
     try {
@@ -334,7 +351,7 @@ function InlineQuestion({
       });
       if (result.status === "stale") {
         setLocalSettled({ status: "stale", settledAt: new Date().toISOString() });
-        onCardLocallySettled?.("stale");
+        onCardLocallySettled?.();
         if (slot?.onCardSettled) {
           slot.onCardSettled({
             fingerprint: cardFingerprint,
@@ -346,12 +363,16 @@ function InlineQuestion({
         }
         return;
       }
-      setLocalSettled({
+      const settledAt = new Date().toISOString();
+      settledCard = {
+        ...data,
         status: "answered",
-        settledAt: new Date().toISOString(),
+        answeredAt: settledAt,
         answeredText: result.answerText,
-      });
-      onCardLocallySettled?.("answered");
+        answers: buildHistoryAnswersFromDraft(data.questions, targetDraft),
+      };
+      setLocalSettled({ status: "answered", settledAt, answeredText: result.answerText });
+      onCardLocallySettled?.();
       slot?.onCardSettled?.({
         fingerprint: cardFingerprint,
         status: "answered",
@@ -363,6 +384,10 @@ function InlineQuestion({
       toast.error(message);
     } finally {
       sendingRef.current = false;
+      markHandledHere(
+        cardFingerprint,
+        settledCard && { phase: "settled", instance: cardInstanceKey(data), card: settledCard },
+      );
       onSubmitting?.(null);
       setSubmitted(null);
       slot?.onCardBusyChange?.(cardFingerprint, false);
@@ -376,7 +401,7 @@ function InlineQuestion({
     try {
       const status = await dismissInlineAskCard({ serverId: hostId, agentId, cardData: data });
       setLocalSettled({ status, settledAt: new Date().toISOString() });
-      onCardLocallySettled?.(status);
+      onCardLocallySettled?.();
       slot?.onCardSettled?.({
         fingerprint: cardFingerprint,
         status,
@@ -555,7 +580,7 @@ function InlineQuestion({
           <Pressable
             accessibilityRole="button"
             disabled={sending || dismissing}
-            onPress={() => void handleDismiss()}
+            {...deck.buttonProps(() => void handleDismiss())}
             style={({ pressed }) => ({
               minHeight: compact ? 30 : 26,
               paddingHorizontal: 8,
@@ -584,7 +609,7 @@ function InlineQuestion({
                 accessibilityLabel={`第 ${q.number ?? idx + 1} 题，${done ? "已答" : skipped ? "已跳过" : "待答"}`}
                 accessibilityState={{ selected: active }}
                 disabled={sending || dismissing}
-                onPress={() => deck.goTo(idx)}
+                {...deck.buttonProps(() => deck.goTo(idx))}
                 style={{
                   minWidth: compact ? 34 : 28,
                   minHeight: compact ? 34 : 28,

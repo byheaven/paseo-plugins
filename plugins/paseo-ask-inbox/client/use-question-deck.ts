@@ -18,6 +18,7 @@ import type {
 import {
   flushDraft,
   getDraftPayload,
+  getDraftRecord,
   upsertLocalDraft,
   useItemDraft,
 } from "./draft-store";
@@ -45,7 +46,7 @@ interface Press {
   readonly at: number;
   readonly x: number;
   readonly y: number;
-  /** How many clicks the browser counted in a row. Phones do not report it. */
+  /** How many clicks the browser counted in a row, or 0 without a pointer. Phones do not report it. */
   readonly count: number;
 }
 
@@ -65,7 +66,7 @@ function isWithinDoublePress(from: number, to: number): boolean {
   return to >= from && to - from <= DOUBLE_PRESS_MS;
 }
 
-// Confirming can put the next question, or the next inbox card, under the same finger.
+// One press can put the next question, or the next inbox card, under the same finger.
 let lastConfirm: Press | null = null;
 
 function continuesConfirmedPress(press: Press): boolean {
@@ -79,6 +80,23 @@ function continuesConfirmedPress(press: Press): boolean {
   }
   lastConfirm = press;
   return true;
+}
+
+/** Handles the first press of a burst, so the rest cannot reach whatever this press moves there. */
+export function onFirstPress(press: () => void) {
+  return (event: GestureResponderEvent) => {
+    const current = readPress(event);
+    // A keyboard or a screen reader names its target, so nothing can slide under the press.
+    if (current.count === 0) return press();
+    if (continuesConfirmedPress(current) || current.count > 1) return;
+    lastConfirm = current;
+    press();
+  };
+}
+
+/** Changes with every edit, including one made in another place that shows the same question. */
+function draftVersion(fingerprint: string): number {
+  return getDraftRecord(fingerprint)?.updatedAt ?? 0;
 }
 
 function readCurrentPayload(fingerprint: string): QuestionDraftPayload {
@@ -96,7 +114,13 @@ export function useQuestionDeck(
   const stored = useItemDraft(target.fingerprint, "question");
   const draft = stored?.answers ?? EMPTY_DRAFT;
   const activeIndex = stored?.activeIndex ?? 0;
-  const lastOption = useRef<{ questionKey: string; letter: string; at: number } | null>(null);
+  const lastOption = useRef<{
+    questionKey: string;
+    letter: string;
+    at: number;
+    version: number;
+    canSend: boolean;
+  } | null>(null);
   const waitingClear = useRef<{
     timer: ReturnType<typeof setTimeout>;
     apply: () => void;
@@ -197,13 +221,16 @@ export function useQuestionDeck(
   }
 
   /** A double press must not flash the choice off, so a clear waits until it cannot be one. */
-  function clearUnlessPressedAgain(asked: ParsedQuestion, letter: string) {
+  function clearUnlessPressedAgain(asked: ParsedQuestion) {
+    const version = draftVersion(target.fingerprint);
     const apply = () => {
-      const current = readCurrentPayload(target.fingerprint);
-      const selection = answerFor(current.answers, asked);
-      // The same draft is open in the inbox, the popover and the chat. Leave a newer answer alone.
-      if (current.activeIndex !== index || selection.letters.join() !== letter) return;
-      persistSelection(asked, current.answers, { letters: [], customText: selection.customText });
+      // The same draft is open in the inbox, the popover and the chat. Leave a newer edit alone.
+      if (draftVersion(target.fingerprint) !== version) return;
+      const { answers } = readCurrentPayload(target.fingerprint);
+      persistSelection(asked, answers, {
+        letters: [],
+        customText: answerFor(answers, asked).customText,
+      });
     };
     waitingClear.current = { timer: setTimeout(finishWaitingClear, DOUBLE_PRESS_MS), apply };
   }
@@ -214,7 +241,7 @@ export function useQuestionDeck(
     const chosen = current.skipped ? [] : current.letters;
     const selected = chosen.includes(letter);
     if (selected && !asked.multiSelect) {
-      clearUnlessPressedAgain(asked, letter);
+      clearUnlessPressedAgain(asked);
       return;
     }
     let letters = [letter];
@@ -245,20 +272,24 @@ export function useQuestionDeck(
     const previous = lastOption.current;
     // The first click of this run landed on something else, such as the button that led here.
     if (press.count > 1 && previous?.questionKey !== questionKey) return;
-    lastOption.current = { questionKey, letter, at: press.at };
+    const canSend = !options?.draftOnly;
     onEdit?.();
     const again =
       !question.multiSelect &&
       previous?.questionKey === questionKey &&
-      previous.letter === letter;
+      previous.letter === letter &&
+      previous.version === draftVersion(target.fingerprint);
     const isDoublePress = again && isWithinDoublePress(previous.at, press.at);
-    if (!isDoublePress && !(again && press.count > 1)) {
+    if (isDoublePress || (again && press.count > 1)) {
+      keepOption(question, letter);
+    } else {
       finishWaitingClear();
       toggleOption(question, letter);
-      return;
     }
-    keepOption(question, letter);
-    if (!isDoublePress || options?.draftOnly) return;
+    const version = draftVersion(target.fingerprint);
+    lastOption.current = { questionKey, letter, at: press.at, version, canSend };
+    // A pair that began while the host was offline must not send once it is back.
+    if (!isDoublePress || !canSend || !previous.canSend) return;
     lastConfirm = press;
     activate();
   }
@@ -306,12 +337,7 @@ export function useQuestionDeck(
   const ignoreHeldKeys = Platform.OS === "web" && { onKeyDownCapture: preventRepeatedActivation };
 
   function buttonProps(press: () => void) {
-    return {
-      ...ignoreHeldKeys,
-      onPress(event: GestureResponderEvent) {
-        if (readPress(event).count <= 1) press();
-      },
-    };
+    return { ...ignoreHeldKeys, onPress: onFirstPress(press) };
   }
 
   return {
@@ -329,6 +355,7 @@ export function useQuestionDeck(
     updateText,
     toggleSkipCurrent,
     fillRecommended,
+    buttonProps,
     primaryButtonProps: buttonProps(activate),
     skipButtonProps: buttonProps(toggleSkipCurrent),
     fillRecommendedButtonProps: buttonProps(fillRecommended),

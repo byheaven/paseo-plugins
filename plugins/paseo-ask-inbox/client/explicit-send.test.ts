@@ -13,6 +13,7 @@ const { createRoot } = await import("react-dom/client");
 
 const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" } };
 const sent: InboxAnswerDraft[] = [];
+let dismissed = 0;
 const box = ({ children, testID }) => h("div", { "data-id": testID }, children);
 
 mock.module("react-native", () => ({
@@ -44,6 +45,8 @@ const inboxData = { ...await import("./inbox-data") };
 mock.module("./inbox-data", () => ({
   ...inboxData,
   submitInlineAskCardAnswer: accept,
+  dismissInlineAskCard: async () => { dismissed += 1; return "dismissed"; },
+  dismissStructuredQuestion: async () => { dismissed += 1; return "dismissed"; },
   sendInboxAnswer: (_item: unknown, draft: InboxAnswerDraft) => accept({ draft }),
 }));
 mock.module("./hover-preview", () => ({ HoverPreviewSurface: ({ children }) => children }));
@@ -94,6 +97,7 @@ beforeEach(() => {
   });
   root = createRoot(win.document.body);
   sent.length = 0;
+  dismissed = 0;
   resetDraftStoreForTests({ webAdapter: null });
 });
 
@@ -113,11 +117,11 @@ function button(label: string) {
 }
 // Browser events carry their own clock, so a test sets when each press happened, not when it was handled.
 let clock = 0;
-const pressAt = (label: string, at: number, detail = 1) => act(async () => {
+const pressAt = (label: string, at: number, detail = 1, target = button(label)) => act(async () => {
   clock = at;
   const event = new win.MouseEvent("click", { bubbles: true, detail });
   Object.defineProperty(event, "timeStamp", { value: at });
-  button(label).dispatchEvent(event);
+  target.dispatchEvent(event);
 });
 const click = (label: string, detail = 1) => pressAt(label, clock + 1_000, detail);
 const doublePress = async (label: string, gap = 150, detail = 2) => {
@@ -134,6 +138,9 @@ const enter = () => act(async () => {
   win.document.querySelector("textarea")!
     .dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
 });
+const optionIn = (index: number, label: string) =>
+  Array.from(Array.from(win.document.querySelectorAll("section"))[index]!.querySelectorAll("button"))
+    .find((node) => node.textContent.includes(label))!;
 const pressed = (label: string) => button(label).getAttribute("aria-pressed");
 
 for (const [name, surface] of Object.entries(surfaces)) {
@@ -214,6 +221,21 @@ for (const [name, surface] of Object.entries(surfaces)) {
     expect(pressed("Keep 2")).toBe("false");
   });
 
+  test(`${name}: a burst on a button never reaches the button that takes its place`, async () => {
+    await show(item(3));
+    await click("Keep 1");
+    await click("下一题");
+    await pressAt("跳过此题", clock + 100);
+    const ignore = Array.from(win.document.querySelectorAll("button"))
+      .find((node) => node.textContent.includes("忽略"))!;
+    await pressAt("", clock + 100, 1, ignore);
+    expect(page()).toContain("Topic 2");
+    expect(page()).not.toContain("已跳过");
+    expect(dismissed).toBe(0);
+    await doublePress("跳过此题", 100, 1);
+    expect(page()).toContain("Topic 3");
+  });
+
   test(`${name}: fast presses that are not one confirmed choice never send`, async () => {
     await show(item(1));
     await click("Keep 1");
@@ -273,6 +295,44 @@ for (const [name, surface] of Object.entries(surfaces)) {
     }
   });
 }
+
+const twoPlaces = (it: StructuredQuestionInboxItem) => act(() => root.render([
+  h("section", { key: "chat" }, surfaces["timeline card"](it)),
+  h("section", { key: "inbox" }, surfaces["inbox card"](it)),
+]));
+
+test("a press in another place that shows the same question ends a double press", async () => {
+  await twoPlaces(item(1));
+  await pressAt("", clock + 1_000, 1, optionIn(0, "Keep 1"));
+  await pressAt("", clock + 100, 1, optionIn(1, "Change 1"));
+  await pressAt("", clock + 100, 1, optionIn(1, "Keep 1"));
+  await pressAt("", clock + 100, 1, optionIn(0, "Keep 1"));
+  expect(sent).toEqual([]);
+});
+
+test("a waiting clear gives way to a newer edit made in another place", async () => {
+  await twoPlaces(item(1));
+  await pressAt("", clock + 1_000, 1, optionIn(0, "Keep 1"));
+  await pressAt("", clock + 1_000, 1, optionIn(0, "Keep 1"));
+  await pressAt("", clock + 100, 1, optionIn(1, "Change 1"));
+  await pressAt("", clock + 100, 1, optionIn(1, "Keep 1"));
+  await wait(400);
+  expect(optionIn(0, "Keep 1").getAttribute("aria-pressed")).toBe("true");
+});
+
+test("a pair of presses that began offline does not send once the host is back", async () => {
+  const it = item(1);
+  const showCard = (offline: boolean) => act(() => root.render(h(QuestionCard, {
+    item: it, theme, compact: false, offline, hasNext: false, onOpenAgent: noop, onOpenFile: noop,
+    onAnsweredOrStale: noop, onBusyChange: noop, onSkip: noop,
+  })));
+  await showCard(true);
+  await click("Keep 1");
+  await showCard(false);
+  await pressAt("Keep 1", clock + 200, 2);
+  expect(sent).toEqual([]);
+  expect(pressed("Keep 1")).toBe("true");
+});
 
 test("an offline host keeps a double-pressed choice as a draft", async () => {
   const it = item(2);

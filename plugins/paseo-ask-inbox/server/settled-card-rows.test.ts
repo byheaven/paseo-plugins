@@ -41,11 +41,17 @@ function conversation(cardIds: string[] = ["card"]) {
     status: "idle",
     archivedAt: null as string | null,
     activeTurn: null as { turnId: string } | null,
+    lastUserMessageAt: null as string | null,
     metadata: { [PENDING_CARDS_METADATA_KEY]: cardIds.map(card) } as Record<string, unknown>,
   };
   const rows: Row[] = [];
   const queued: { id: string; text: string }[] = [];
-  const faults: { append?: () => Promise<never>; send?: () => Promise<never> } = {};
+  const queue = { held: false };
+  const faults: {
+    append?: (data: AskCardData) => Promise<void>;
+    send?: () => Promise<never>;
+    metadata?: (patch: Record<string, unknown>) => Promise<void>;
+  } = {};
   const add = (item: Row["item"], turnId: string | null) => {
     rows.push({ seqStart: rows.length + 1, turnId, timestamp: new Date().toISOString(), item });
   };
@@ -54,22 +60,23 @@ function conversation(cardIds: string[] = ["card"]) {
     agents: {
       list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
       ref: () => ({
-        refresh: async () => ({ agent }),
+        refresh: async () => ({ agent: { ...agent } }),
         async setMetadata(patch: Record<string, unknown>) {
-          for (const [key, value] of Object.entries(patch)) {
-            if (value === null) delete agent.metadata[key];
-            else agent.metadata[key] = structuredClone(value);
-          }
+          // Like the host, replace the object: a snapshot taken earlier must stay as it was.
+          const next = { ...agent.metadata, ...structuredClone(patch) };
+          for (const [key, value] of Object.entries(patch)) if (value === null) delete next[key];
+          agent.metadata = next;
+          await faults.metadata?.(patch);
         },
         async send(text: string, options: { messageId: string }) {
           await faults.send?.();
           if (agent.activeTurn) queued.push({ id: options.messageId, text });
           else add({ type: "user_message", text, clientMessageId: options.messageId }, "answer");
         },
-        queue: { list: async () => ({ held: false, items: queued }) },
+        queue: { list: async () => ({ held: queue.held, items: queued }) },
         timeline: {
           async append(item: Row["item"] & { id: string; data: unknown }) {
-            await faults.append?.();
+            await faults.append?.(item.data as AskCardData);
             const known = rows.find((row) => row.item.type === "plugin" && row.item.id === item.id);
             const stored = structuredClone(item);
             if (known) known.item = stored;
@@ -106,16 +113,26 @@ function conversation(cardIds: string[] = ["card"]) {
         : { action, agentId: agent.id, cardId },
       paseo,
     );
+  /** Apps never draw a relocated row. */
+  const shownCards = () =>
+    rows.flatMap(({ item }) => {
+      const data = item.data as AskCardData | undefined;
+      return data && data.reason !== "relocated" ? [data] : [];
+    });
   const settled = async (count: number) => {
     // Answers settle after the call returns. The next serialized call waits for them.
     await actOnAskCard({ action: "dismiss", agentId: agent.id, cardId: "none" }, paseo);
-    const cards = rows.flatMap((row) => (row.item.type === "plugin" ? [row.item.data as AskCardData] : []));
+    const cards = shownCards();
     assert.equal(cards.length, count);
     return cards;
   };
   const order = () =>
-    rows.map(({ item }) => (item.type === "plugin" ? `card:${(item.data as AskCardData).cardId}` : item.type));
-  return { act, add, agent, faults, order, paseo, queued, rows, settled, turnEnds, turnStarts };
+    rows.flatMap(({ item }) => {
+      if (item.type !== "plugin") return [item.type];
+      const data = item.data as AskCardData;
+      return data.reason === "relocated" ? [] : [`card:${data.cardId}`];
+    });
+  return { act, add, card, agent, faults, order, paseo, queue, queued, rows, settled, shownCards, turnEnds, turnStarts };
 }
 
 test("answering leaves one complete card directly above the answer", async () => {
@@ -201,7 +218,140 @@ test("a refused answer leaves the card open and records nothing as answered", as
   chat.faults.send = async () => { throw new Error("Agent message delivery is closed"); };
   await assert.rejects(chat.act("answer"));
   assert.equal(parsePendingCardsMetadata(chat.agent.metadata).length, 1);
-  assert.equal((await chat.settled(1))[0]!.status, "pending");
+  await chat.settled(0);
+  delete chat.faults.send;
+  await chat.act("answer");
+  await chat.settled(1);
+  assert.deepEqual(chat.order(), ["assistant_message", "card:card", "user_message"]);
+});
+
+test("nothing says the card was answered before the agent has the answer", async () => {
+  const chat = conversation();
+  let shownWhileSending = -1;
+  chat.faults.send = async () => {
+    shownWhileSending = chat.shownCards().length;
+    throw new Error("socket closed");
+  };
+  await assert.rejects(chat.act("answer"));
+  assert.equal(shownWhileSending, 0);
+  await chat.settled(0);
+});
+
+test("an answer that could not be recorded is not sent and can be tried again", async () => {
+  const chat = conversation();
+  let failures = 1;
+  chat.faults.metadata = async () => {
+    // The host applied the write, and only its reply was lost.
+    if (failures-- > 0) throw new Error("timed out");
+  };
+  await assert.rejects(chat.act("answer"));
+  assert.equal(chat.rows.some((row) => row.item.type === "user_message"), false);
+  assert.equal((await chat.act("answer")).status, "answered");
+  await chat.settled(1);
+});
+
+test("a prompt that arrives while the row is written moves the card below that turn", async () => {
+  const chat = conversation();
+  chat.faults.append = async () => {
+    delete chat.faults.append;
+    chat.turnStarts("t2");
+    chat.agent.lastUserMessageAt = new Date().toISOString();
+  };
+  await chat.act("dismiss");
+  await chat.settled(0);
+  chat.add({ type: "assistant_message", text: "Done" }, "t2");
+  await chat.turnEnds("t2");
+  await chat.settled(1);
+  assert.deepEqual(chat.order(), ["assistant_message", "assistant_message", "card:card"]);
+  // Reopening and answering must find that row again, not the abandoned one.
+  await chat.act("reopen");
+  await chat.act("answer");
+  await chat.settled(1);
+  assert.deepEqual(chat.order(), [
+    "assistant_message", "assistant_message", "card:card", "user_message",
+  ]);
+});
+
+test("a queue held after a stop does not keep the card away", async () => {
+  const chat = conversation();
+  chat.queue.held = true;
+  chat.queued.push({ id: "later", text: "Later" });
+  await chat.act("dismiss");
+  await chat.settled(1);
+});
+
+test("one row the host refuses does not keep other cards out of the chat", async () => {
+  const chat = conversation(["one", "two", "three"]);
+  chat.turnStarts("t2");
+  for (const id of ["one", "two", "three"]) await chat.act("dismiss", id);
+  chat.faults.append = async (data) => {
+    if (data.cardId === "one") throw new Error("refused");
+  };
+  await chat.turnEnds("t2");
+  assert.deepEqual((await chat.settled(2)).map(({ cardId }) => cardId), ["two", "three"]);
+  delete chat.faults.append;
+  await chat.turnEnds("t2");
+  await chat.settled(3);
+});
+
+test("a failed row is written again while the conversation stays idle", async () => {
+  const chat = conversation();
+  let failures = 1;
+  chat.faults.append = async () => {
+    if (failures-- > 0) throw new Error("refused");
+  };
+  await chat.act("dismiss");
+  await chat.settled(0);
+  await new Promise((resolve) => setTimeout(resolve, 2_300));
+  await chat.settled(1);
+});
+
+test("two answers recovered in one pass both keep their card", async () => {
+  const chat = conversation(["one", "two"]);
+  for (const id of ["one", "two"]) {
+    chat.faults.send = async () => { throw new Error("socket closed"); };
+    await assert.rejects(chat.act("answer", id));
+    chat.add({ type: "user_message", text: "1. B. Change", clientMessageId: `ask-inbox:answer:${id}` }, "t2");
+  }
+  await chat.turnEnds("t2");
+  assert.deepEqual((await chat.settled(2)).map(({ status }) => status), ["answered", "answered"]);
+});
+
+test("an ignored card that an older version reopened and answered comes back as answered", async () => {
+  const chat = conversation();
+  chat.turnStarts("t2");
+  await chat.act("dismiss");
+  chat.add({ type: "user_message", text: "1. B. Change", clientMessageId: "ask-inbox:answer:card" }, "t3");
+  chat.agent.status = "idle";
+  chat.agent.activeTurn = null;
+  await restorePendingCards(chat.paseo);
+  const [card] = await chat.settled(1);
+  assert.equal(card!.status, "answered");
+  assert.equal(card!.answeredText, "1. B. Change");
+});
+
+test("apps from before structured answers still get the answer as text", async () => {
+  const chat = conversation();
+  await chat.act("answer");
+  assert.equal((await chat.settled(1))[0]!.answeredText, "1. B. Change\n2. 跳过");
+});
+
+test("a long note stays whole while the row has room", () => {
+  const note = "n".repeat(8_000);
+  const settled = buildSettledCard(conversation().card("card", 0), {
+    status: "answered", settledAt: new Date().toISOString(), answer: "answer",
+    answers: { "q-1": { letters: ["A"], customText: note } },
+  });
+  assert.equal(settled.answers!["q-1"]!.customText, note);
+});
+
+test("stored cards with a repeated question id keep one answer per question", () => {
+  const chat = conversation();
+  const stored = (chat.agent.metadata[PENDING_CARDS_METADATA_KEY] as AskCardData[])[0]!;
+  stored.questions[1]!.id = "q-1";
+  const [card] = parsePendingCardsMetadata(chat.agent.metadata);
+  assert.equal(new Set(card!.questions.map(({ id }) => id)).size, 2);
+  assert.equal(card!.questions[0]!.id, "q-1");
 });
 
 test("the largest card a tool can post stays inside the host's row limit and keeps the choice", () => {

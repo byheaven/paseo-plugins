@@ -18,6 +18,7 @@ const box = ({ children, testID, accessibilityState }) =>
   h("div", { "data-id": testID, "data-selected": accessibilityState?.selected }, children);
 let metadata: Record<string, unknown> = {};
 let sent = 0;
+let delivery: Promise<void> | undefined;
 
 mock.module("react-native", () => ({
   Platform: { OS: "web" },
@@ -39,6 +40,7 @@ mock.module("./inbox-data", () => ({
   ...inboxData,
   submitInlineAskCardAnswer: async () => {
     sent += 1;
+    await delivery;
     return { status: "sent", answerText: "1A" };
   },
   dismissInlineAskCard: async () => "dismissed",
@@ -80,6 +82,7 @@ beforeEach(() => {
   pending = { cardId: `card-${++cardNumber}`, status: "pending", questions, createdAt };
   metadata = {};
   sent = 0;
+  delivery = undefined;
   resetDraftStoreForTests({ webAdapter: null });
 });
 
@@ -94,8 +97,12 @@ afterEach(async () => {
 const page = () => win.document.body.textContent;
 const all = (selector: string) => Array.from(win.document.querySelectorAll(selector));
 const chosen = () => all('[data-selected="true"]').map((node) => node.getAttribute("data-id"));
-const press = (node: Element, detail = 1) =>
-  act(async () => { node.dispatchEvent(new win.MouseEvent("click", { bubbles: true, detail })); });
+let clock = 0;
+const press = (node: Element, detail = 1) => act(async () => {
+  const event = new win.MouseEvent("click", { bubbles: true, detail });
+  Object.defineProperty(event, "timeStamp", { value: (clock += detail > 1 ? 100 : 1_000) });
+  node.dispatchEvent(event);
+});
 const button = (label: string) => all("button")
   .find((node) => (node.getAttribute("aria-label") ?? node.textContent).includes(label))!;
 const answers = {
@@ -158,22 +165,79 @@ test("a row stays hidden while its card is still open, including after a reopen"
 });
 
 test("a card answered again during a turn shows the new answer over its old row", async () => {
-  metadata = { [UNPUBLISHED_CARDS_METADATA_KEY]: [settled({ answers })] };
+  metadata = { [UNPUBLISHED_CARDS_METADATA_KEY]: [settled({ answers, rowPlaced: true })] };
   await show(row(settled({ status: "dismissed", summary: "Release plan" })));
   expect(page()).toContain("已回复");
   expect(page()).not.toContain("已忽略");
 });
 
+const reserved = (extra: Partial<AskCardData> = {}): AskCardData => ({
+  ...pending, reason: "relocated", rowId: pending.cardId, ...extra,
+});
+const answeredCards = () => all('[data-id="ask-card-answered"]').length;
+
 test("sending from the footer hands the card to the conversation without showing it twice", async () => {
-  pending = { ...pending, questions: questions.slice(0, 1) };
+  pending = { ...pending, questions: questions.slice(0, 1), rowPlaced: true };
   metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
-  const answered = settled({ answers: { "q-1": { letters: ["A"], customText: "" } } });
-  await show(row(answered), footer());
-  expect(all('[data-id="ask-card-answered"]')).toHaveLength(0);
+  await show(row(reserved()), footer());
+  expect(answeredCards()).toBe(0);
+  let finish = () => {};
+  delivery = new Promise((resolve) => { finish = resolve; });
+  await press(button("Tomorrow"));
+  await press(button("发送"));
+  expect(answeredCards()).toBe(0);
+  // The host can report the settlement before the reply to this device arrives.
+  const hostCard = settled({ rowPlaced: true, answers: { "q-1": { letters: ["B"], customText: "" } } });
+  metadata = { [UNPUBLISHED_CARDS_METADATA_KEY]: [hostCard] };
+  await show(row(reserved()), footer());
+  expect(page()).toContain("发送中");
+  expect(answeredCards()).toBe(0);
+  metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
+  await act(async () => finish());
+  expect(sent).toBe(1);
+  // It can also report it later.
+  await show(row(reserved()), footer());
+  expect(answeredCards()).toBe(1);
+  expect(chosen()).toEqual(["inbox-history-option-q-1-B"]);
+  expect(all("button, textarea")).toEqual([]);
+  metadata = { [UNPUBLISHED_CARDS_METADATA_KEY]: [hostCard] };
+  await show(row(reserved()), footer());
+  expect(answeredCards()).toBe(1);
+  metadata = {};
+  await show(row(reserved()), footer());
+  expect(answeredCards()).toBe(1);
+  await show(row(hostCard), footer());
+  expect(answeredCards()).toBe(1);
+});
+
+test("a card reopened after this device answered it is open again, not answered", async () => {
+  pending = { ...pending, questions: questions.slice(0, 1), rowPlaced: true };
+  metadata = { [PENDING_CARDS_METADATA_KEY]: [pending] };
+  await show(row(reserved()), footer());
   await press(button("Tonight"));
   await press(button("发送"));
-  expect(sent).toBe(1);
-  // The host has not reported the settlement yet.
-  expect(all('[data-id="ask-card-answered"]')).toHaveLength(1);
-  expect(all("button, textarea")).toEqual([]);
+  expect(answeredCards()).toBe(1);
+  metadata = { [PENDING_CARDS_METADATA_KEY]: [{ ...pending, reopenedAt: "2026-12-20T10:00:00.000Z" }] };
+  await show(row(reserved()), footer());
+  expect(answeredCards()).toBe(0);
+  expect(page()).toContain("待你选择");
+});
+
+test("a place given up during a turn stays empty when the card appears below", async () => {
+  const later = { rowId: `${pending.cardId}:later`, rowPlaced: true };
+  metadata = { [UNPUBLISHED_CARDS_METADATA_KEY]: [settled({ answers, ...later })] };
+  await show(row(reserved()));
+  expect(page()).toBe("");
+  metadata = {};
+  await show(row(reserved()));
+  expect(page()).toBe("");
+});
+
+test("a text answer that cannot be read back exactly is also shown as written", async () => {
+  await show(row(settled({ answeredText: "1. B. Tomorrow\n2. A. Support（补充：x）\n2. unrelated line" })));
+  expect(chosen()).toEqual(["inbox-history-option-q-1-B", "inbox-history-option-q-2-A"]);
+  expect(page()).toContain("unrelated line");
+  await show(row(settled({ answeredText: "1. B. Tomorrow\n2：跳过" })));
+  expect(page()).not.toContain("1. B.");
+  expect(page()).toContain("已跳过");
 });

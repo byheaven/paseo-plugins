@@ -564,6 +564,26 @@ export function fitHistoryRecordWithinByteLimit(
   return next;
 }
 
+/** An ignored card that was reopened and answered has one outcome. */
+function dropReopenedDismissals<
+  Entry extends Pick<InboxHistoryEntry, "agentId" | "cardId" | "action" | "handledAtMs"> & {
+    readonly serverId?: string;
+  },
+>(entries: readonly Entry[]): Entry[] {
+  const key = ({ serverId, agentId, cardId }: Entry) => JSON.stringify([serverId, agentId, cardId]);
+  const answeredAt = new Map<string, number>();
+  for (const entry of entries) {
+    if (!entry.cardId || entry.action !== "answered") continue;
+    answeredAt.set(key(entry), Math.max(entry.handledAtMs, answeredAt.get(key(entry)) ?? 0));
+  }
+  return entries.filter(
+    (entry) =>
+      !entry.cardId ||
+      entry.action !== "dismissed" ||
+      entry.handledAtMs > (answeredAt.get(key(entry)) ?? 0),
+  );
+}
+
 export function pruneHistoryRecords(
   records: readonly HistoryLedgerRecord[],
   nowMs: number,
@@ -587,7 +607,7 @@ export function pruneHistoryRecords(
     }
   }
 
-  return Array.from(byId.values())
+  return dropReopenedDismissals(Array.from(byId.values()))
     .sort((a, b) => b.handledAtMs - a.handledAtMs || a.id.localeCompare(b.id))
     .slice(0, maxItems);
 }
@@ -645,7 +665,7 @@ export function mergeHostHistoryEntries(params: {
     merged.push(legacy);
   }
 
-  return merged.sort((a, b) => b.handledAtMs - a.handledAtMs || a.id.localeCompare(b.id));
+  return dropReopenedDismissals(merged).sort((a, b) => b.handledAtMs - a.handledAtMs || a.id.localeCompare(b.id));
 }
 
 export function isQuestionHistoryKind(kind: InboxItemKind): boolean {

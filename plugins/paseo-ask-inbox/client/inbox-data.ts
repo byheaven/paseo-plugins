@@ -3137,7 +3137,9 @@ export async function submitInlineAskCardAnswer(params: {
   });
   const structuredAnswers = buildHistoryAnswersFromDraft(cardData.questions, draft);
   const cardFp = buildStructuredCardFingerprint(serverId, agentId, cardData.cardId);
-  const status = await awaitAnswerReceipt(serverId, cardFp, async () => {
+  // An answer of unknown fate blocks a second one, but not after the card was opened again.
+  const receipt = `${cardFp}:${cardData.reopenedAt ?? cardData.createdAt}`;
+  const status = await awaitAnswerReceipt(serverId, receipt, async () => {
     const result = await actOnCardOnHost(serverId, {
       agentId,
       cardId: cardData.cardId,

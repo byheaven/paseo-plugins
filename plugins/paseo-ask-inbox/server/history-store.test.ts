@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HistoryLedgerRecord } from "../shared/history";
@@ -343,6 +343,45 @@ describe("ServerHistoryStore", () => {
       expect(snapshot.entries[0]?.questions?.[1]?.title).toBe("2026 年是否切换到 1.5x？");
       expect(snapshot.entries[0]?.questions?.[1]?.options[0]?.label).toBe("A/B test");
       store.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a failed save is kept and lands with the next one", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-history-test-"));
+    const blocker = join(dir, "data");
+    const filePath = join(blocker, "history.json");
+    const open = () => new ServerHistoryStore({ filePath, serverId: "s", hostLabel: "H", now: () => 1_700_000_100_000 });
+    try {
+      await writeFile(blocker, "not a directory");
+      const store = open();
+      await store.append(makeRecord({}));
+      await store.flush();
+      await rm(blocker);
+      await store.flush();
+      store.dispose();
+      const reloaded = open();
+      expect((await reloaded.getSnapshot()).entries).toHaveLength(1);
+      reloaded.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a reopened card is gone from history even if the plugin stops right after", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-history-test-"));
+    const filePath = join(dir, "history.json");
+    const open = () => new ServerHistoryStore({ filePath, serverId: "s", hostLabel: "H", now: () => 1_700_000_100_000 });
+    try {
+      const store = open();
+      await store.append(makeRecord({ id: "agent-1:card-1:dismissed", action: "dismissed" }));
+      await store.flush();
+      await store.removeDismissed("agent-1", { cardId: "card-1" });
+      const reloaded = open();
+      expect((await reloaded.getSnapshot()).entries).toEqual([]);
+      store.dispose();
+      reloaded.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

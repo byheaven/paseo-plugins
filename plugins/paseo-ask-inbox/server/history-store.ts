@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -40,6 +40,7 @@ export interface ServerHistoryStoreOptions {
 }
 
 const DEFAULT_DISK_SAVE_DEBOUNCE_MS = 250;
+const RETRY_DISK_SAVE_MS = 5_000;
 
 function resolvePaseoHome(): string {
   const fromEnv = process.env.PASEO_HOME?.trim();
@@ -66,6 +67,7 @@ export class ServerHistoryStore {
   private diskDirty = false;
   private diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  private writing: Promise<void> = Promise.resolve();
 
   constructor(options: ServerHistoryStoreOptions = {}) {
     this.filePath = options.filePath ?? defaultHistoryPath();
@@ -166,17 +168,22 @@ export class ServerHistoryStore {
     return this.loadPromise;
   }
 
-  private markDirty(): void {
+  private markDirty(delayMs = this.diskSaveDebounceMs): void {
     if (this.disposed) return;
     this.diskDirty = true;
     if (this.diskSaveTimer !== null) return;
     this.diskSaveTimer = setTimeout(() => {
       this.diskSaveTimer = null;
       void this.flush();
-    }, this.diskSaveDebounceMs);
+    }, delayMs);
   }
 
-  async flush(): Promise<void> {
+  flush(): Promise<void> {
+    this.writing = this.writing.then(() => this.write());
+    return this.writing;
+  }
+
+  private async write(): Promise<void> {
     if (!this.diskDirty) return;
     this.diskDirty = false;
     const payload: DiskFile = {
@@ -188,7 +195,10 @@ export class ServerHistoryStore {
       await mkdir(dirname(this.filePath), { recursive: true });
       await writeFile(tmpPath, JSON.stringify(payload), "utf8");
       await rename(tmpPath, this.filePath);
-    } catch {
+    } catch (error) {
+      console.warn("Ask Inbox could not save its history and will try again:", error);
+      this.markDirty(RETRY_DISK_SAVE_MS);
+      await rm(tmpPath, { force: true }).catch(() => {});
     }
   }
 
@@ -259,6 +269,8 @@ export class ServerHistoryStore {
     const removed = before - this.entries.length;
     if (removed > 0) {
       this.markDirty();
+      // Its metadata copy is already gone, so a restart now would bring the record back for good.
+      await this.flush();
     }
     return { ok: true, removed };
   }

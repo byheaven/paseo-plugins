@@ -28,6 +28,7 @@ import {
   reconcileDismissedCardsWithLegacyMirror,
   reconcilePendingCardsWithLegacyMirror,
   sortPendingCardsChronologically,
+  withUniqueQuestionIds,
   type AskCardData,
   type PermissionTitleLike,
   type StructuredCardTurnRecord,
@@ -93,10 +94,9 @@ import { isUserFacingReply } from "../shared/reply-source";
 import {
   buildSettledCard,
   buildWaitingCardsPatch,
-  publishSettledCard,
   publishWaitingCards,
+  reserveCardRow,
   waitingCards,
-  withdrawSettledCard,
 } from "./settled-card-rows";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -197,7 +197,8 @@ function parsePersistedCard(raw: unknown): PendingCard | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const parsed = registrationSchema.safeParse(raw);
   if (!parsed.success) return null;
-  return normalizeAskCardOriginTurnId(parsed.data, raw);
+  const card = normalizeAskCardOriginTurnId(parsed.data, raw);
+  return { ...card, questions: withUniqueQuestionIds(card.questions) };
 }
 
 function storedPendingCards(agent: Pick<Agent, "metadata">): PendingCard[] {
@@ -603,10 +604,8 @@ async function settleCard(
     readonly callbacks?: CardStateCallbacks;
     readonly explicitAnswers?: Record<string, HistoryQuestionAnswer>;
     readonly projectMeta?: AgentProjectMeta;
-    /** The card's chat row, when the caller already wrote it or tried to. */
-    readonly row?: { readonly card: AskCardData; readonly published: boolean };
   } = {},
-): Promise<PendingCard[]> {
+): Promise<{ readonly agent: Agent; readonly cards: PendingCard[] }> {
   const { answer, callbacks, explicitAnswers } = options;
   if (status === "answered") {
     try {
@@ -625,12 +624,12 @@ async function settleCard(
     projectMeta = extractProjectMeta(refreshed?.project);
   }
   const answeredAt = new Date().toISOString();
-  const settledCard =
-    options.row?.card ??
-    buildSettledCard(card, { status, settledAt: answeredAt, answer, answers: explicitAnswers });
-  // The chat hides this row while the card is still pending, so writing it first leaves no gap.
-  const published =
-    options.row?.published ?? (await publishSettledCard(handle, agent, settledCard));
+  const settledCard = buildSettledCard(card, {
+    status,
+    settledAt: answeredAt,
+    answer,
+    answers: explicitAnswers,
+  });
   const remaining = pendingCards.filter((candidate) => candidate.cardId !== card.cardId);
   const existingDismissed = storedDismissedCards(agent).filter(
     (candidate) => candidate.cardId !== card.cardId,
@@ -638,7 +637,7 @@ async function settleCard(
   const patch: Record<string, MetadataJsonValue> = {
     ...buildPendingCardsPatch(remaining),
     ...buildStructuredCardTurnsPatch(agent.metadata, [card, ...remaining]),
-    ...buildWaitingCardsPatch(agent.metadata, card.cardId, published ? undefined : settledCard),
+    ...buildWaitingCardsPatch(agent.metadata, card.cardId, settledCard),
   };
   let recordedLedger: HistoryLedgerRecord | null = null;
 
@@ -695,7 +694,29 @@ async function settleCard(
     if (status === "dismissed") await recorded;
   }
   callbacks?.onCardSettled?.(agent.id, card.cardId, status);
-  return remaining;
+  // The next card settled in the same pass must build on this patch, not on the older snapshot.
+  return { agent: { ...agent, metadata: { ...agent.metadata, ...patch } }, cards: remaining };
+}
+
+const ROW_RETRY_DELAYS_MS = [2_000, 15_000, 60_000];
+
+/** Runs inside the agent's serialized work. A failed write is tried again while the plugin runs. */
+async function showSettledCards(
+  handle: AgentHandle,
+  agentId: string,
+  endedTurnId?: string | null,
+  attempt = 0,
+): Promise<void> {
+  const shown = await publishWaitingCards(handle, endedTurnId).catch(() => false);
+  if (shown) return;
+  const delay = ROW_RETRY_DELAYS_MS[attempt];
+  if (delay === undefined) {
+    console.warn("Ask Inbox could not show a settled card in the chat. It will be tried again after the next turn.", agentId);
+    return;
+  }
+  setTimeout(() => {
+    void serialize(agentId, () => showSettledCards(handle, agentId, undefined, attempt + 1));
+  }, delay).unref();
 }
 
 function shouldReleaseAwaitingTurnEnd(
@@ -725,7 +746,7 @@ function shouldReleaseAwaitingTurnEnd(
 
 async function reconcilePendingCardsList(
   handle: AgentHandle,
-  agent: Agent,
+  snapshot: Agent,
   options: {
     readonly eventTurnId: string | null;
     readonly finished: boolean;
@@ -734,6 +755,7 @@ async function reconcilePendingCardsList(
     readonly projectMeta?: AgentProjectMeta;
   },
 ): Promise<PendingCard[]> {
+  let agent = snapshot;
   let cards = await currentPendingCards(handle, agent);
   if (cards.length === 0) return cards;
 
@@ -744,12 +766,12 @@ async function reconcilePendingCardsList(
     const submitted = submissions.get(card.cardId);
     if (submitted === undefined) continue;
     const displayText = card.submissionDisplayText ?? stripCardAnchorPrefix(submitted);
-    cards = await settleCard(handle, agent, cards, card, "answered", {
+    ({ agent, cards } = await settleCard(handle, agent, cards, card, "answered", {
       answer: displayText,
       callbacks: options.callbacks,
       explicitAnswers: card.submissionAnswers,
       projectMeta: options.projectMeta,
-    });
+    }));
   }
 
   // Step 2: Independently release `awaitingTurnEnd` (and mark legacy running cards on restore).
@@ -1943,11 +1965,7 @@ export function reconcileTurn(
         error instanceof Error ? error.message : String(error),
       );
     }
-    if (finished) {
-      await publishWaitingCards(handle, turnId).catch(() => {
-        console.warn("Ask Inbox could not show a settled card in the chat. It will be tried again after the next turn.", agent.id);
-      });
-    }
+    if (finished) await showSettledCards(handle, agent.id, turnId);
     if (!hasTrackedTextQuestion && !maybeReport && !extractScheduleId(agent.labels)) return;
     const tracked = callbacks?.getTrackedTextQuestion?.(agent.id);
     if (!(await isUserFacingReply(paseo, agent, { tracked }))) return;
@@ -1979,6 +1997,31 @@ async function hasLaterRecoveredReply(
     const rowMs = Date.parse(row.timestamp);
     return Number.isFinite(rowMs) && rowMs > occurredMs;
   });
+}
+
+/** An older version of this plugin can reopen and answer a card without knowing about its waiting row. */
+async function dropAnsweredDismissals(handle: AgentHandle): Promise<void> {
+  const { agent } = await refreshAgentContext(handle);
+  const dismissed = waitingCards(agent.metadata).filter((card) => card.status === "dismissed");
+  if (!dismissed.length) return;
+  const answered = await findExplicitCardSubmissions(handle, dismissed);
+  let { metadata } = agent;
+  let patch: Record<string, MetadataJsonValue> = {};
+  for (const card of dismissed) {
+    const submitted = answered.get(card.cardId);
+    if (submitted === undefined) continue;
+    patch = buildWaitingCardsPatch(
+      metadata,
+      card.cardId,
+      buildSettledCard(card, {
+        status: "answered",
+        settledAt: card.answeredAt ?? new Date().toISOString(),
+        answer: stripCardAnchorPrefix(submitted),
+      }),
+    );
+    metadata = { ...metadata, ...patch };
+  }
+  if (Object.keys(patch).length) await handle.setMetadata(patch);
 }
 
 export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCallbacks) {
@@ -2024,7 +2067,8 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
             callbacks,
             projectMeta,
           });
-          await publishWaitingCards(handle);
+          await dropAnsweredDismissals(handle);
+          await showSettledCards(handle, agent.id);
         });
       } catch (error) {
         failed++;
@@ -2234,18 +2278,13 @@ export function actOnAskCard(
     const existingSubmission = await findExplicitCardSubmission(handle, card, page => {
       needsAnchor ||= hasLaterConversationActivity(page, agent, card);
     });
-    const acceptAnswer = (
-      submittedCard: PendingCard,
-      answer: string,
-      row?: { card: AskCardData; published: boolean },
-    ) => {
+    const acceptAnswer = (submittedCard: PendingCard, answer: string) => {
       settleAfterReply(settleCard(handle, agent, cards, submittedCard, "answered", {
         answer,
-        row,
         callbacks,
         explicitAnswers: submittedCard.submissionAnswers,
         projectMeta,
-      }));
+      }).then(() => showSettledCards(handle, agent.id)));
     };
     if (existingSubmission !== undefined) {
       acceptAnswer(card, card.submissionDisplayText ?? stripCardAnchorPrefix(existingSubmission));
@@ -2255,6 +2294,7 @@ export function actOnAskCard(
     if (input.action === "dismiss") {
       if (hasSubmission(card)) throw unknownReceipt();
       await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
+      settleAfterReply(showSettledCards(handle, agent.id));
       return { status: "dismissed" as const };
     }
 
@@ -2276,35 +2316,38 @@ export function actOnAskCard(
     // Legacy restore replays the wire-text 'submission' field. Retain only the answer for recovery.
     const { submission: _legacy, ...original } = card;
     const answers = input.answers ?? card.submissionAnswers;
+    // Before the answer goes out, so the card stands right above it.
+    const { place } = await reserveCardRow(handle, card);
+    const withCard = (next: PendingCard) =>
+      buildPendingCardsPatch(
+        cards.map(candidate => candidate.cardId === card.cardId ? { ...next, ...place } : candidate),
+      );
     const pending: PendingCard = {
       ...original,
+      ...place,
       submissionDisplayText: answer,
       ...(answers ? { submissionAnswers: answers } : {}),
     };
-    const workingCards = cards.map(candidate => candidate.cardId === card.cardId ? pending : candidate);
-    const settledCard = buildSettledCard(card, {
-      status: "answered",
-      settledAt: new Date().toISOString(),
-      answer,
-      answers,
-    });
-    // Before the answer goes out, so the card stands right above it.
-    const published = await publishSettledCard(handle, agent, settledCard);
-    await handle.setMetadata(buildPendingCardsPatch(workingCards));
+    try {
+      await handle.setMetadata(withCard(pending));
+    } catch {
+      // The write may have landed. Nothing was sent, so it must not look like an answer in flight.
+      await handle.setMetadata(withCard(card)).catch(() => {});
+      throw new Error(`${ASK_INBOX_SEND_REJECTED} 回复未发出，请重试`);
+    }
     const outgoingText = formatCardAnswerWithAnchor(card, answer, needsAnchor);
     try {
       await handle.send(outgoingText, { messageId: sendId(card), activeTurnBehavior: "queue" });
     } catch (error) {
       if (isDefiniteSendRejection(error, agent)) {
-        await handle.setMetadata(buildPendingCardsPatch(cards));
-        if (published) await withdrawSettledCard(handle, settledCard);
+        await handle.setMetadata(withCard(card));
         throw new Error(`${ASK_INBOX_SEND_REJECTED} ${error.message}`);
       }
       const received = await findExplicitCardSubmission(handle, pending);
       if (received === undefined) throw unknownReceipt();
     }
 
-    acceptAnswer(pending, answer, { card: settledCard, published });
+    acceptAnswer(pending, answer);
     return { status: "answered" as const };
   });
 }
@@ -2314,7 +2357,7 @@ export function resolveLegacyCard(
   paseo: Paseo,
   callbacks?: CardStateCallbacks,
 ) {
-  return serialize(input.agentId, async () => {
+  return serialize(input.agentId, async (settleAfterReply) => {
     const handle = paseo.agents.ref(input.agentId);
     const { agent, projectMeta } = await refreshAgentContext(handle);
     if (agent.archivedAt || isHiddenHelperAgent(agent)) return { ok: false };
@@ -2330,9 +2373,11 @@ export function resolveLegacyCard(
           explicitAnswers: card.submissionAnswers,
           projectMeta,
         });
+        settleAfterReply(showSettledCards(handle, agent.id));
         return { ok: false };
       }
       await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
+      settleAfterReply(showSettledCards(handle, agent.id));
       return { ok: true };
     }
     if (submitted === undefined) return { ok: false };
@@ -2342,6 +2387,7 @@ export function resolveLegacyCard(
       explicitAnswers: card.submissionAnswers,
       projectMeta,
     });
+    settleAfterReply(showSettledCards(handle, agent.id));
     return { ok: true };
   });
 }

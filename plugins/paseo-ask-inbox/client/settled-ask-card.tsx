@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { formatCardAnchorLabel, type AskCardData } from "../shared/ask-card";
 import { inferHistoryAnswersFromResponseText } from "../shared/history";
+import { formatAnswerText } from "../shared/question-parser";
 import { dedupeAnswerDisplayPrefixes } from "../shared/question-prefix";
 import { formatContextualTimestamp } from "../shared/time-buckets";
 import { QuestionRecord } from "./question-record";
@@ -56,19 +57,34 @@ function Questions({
   );
 }
 
+/** Older versions kept only the text of the answer. Show that text too unless the choices say it all. */
+function readAnswer(data: AskCardData, status: SettledCardStatus) {
+  const text = (data.answeredText ?? "").trim();
+  if (data.answers) return { answers: data.answers, reply: "" };
+  if (status !== "answered") return { answers: {}, reply: text };
+  const inferred = inferHistoryAnswersFromResponseText(data.questions, text);
+  const draft = Object.fromEntries(
+    Object.entries(inferred).map(([id, answer]) => [
+      id,
+      { ...answer, skipped: answer.skipped === true, useCustom: !answer.letters.length },
+    ]),
+  );
+  const compact = (value: string) => dedupeAnswerDisplayPrefixes(value).replace(/\s+/g, "");
+  const exact = [true, false].some(
+    (includeOptionLabels) =>
+      compact(formatAnswerText(data.questions, draft, { includeOptionLabels })) === compact(text),
+  );
+  if (exact) return { answers: inferred, reply: "" };
+  const choices = Object.fromEntries(
+    Object.entries(inferred).map(([id, answer]) => [id, { ...answer, customText: "" }]),
+  );
+  return { answers: choices, reply: text };
+}
+
 function AnsweredCard({ data, status, theme, compact }: SettledAskCardProps) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
-  // Cards from older versions kept only the text of the answer.
-  const answers = useMemo(
-    () =>
-      data.answers ??
-      (status === "answered"
-        ? inferHistoryAnswersFromResponseText(data.questions, data.answeredText ?? "")
-        : {}),
-    [data.answers, data.answeredText, data.questions, status],
-  );
-  const reply = Object.keys(answers).length ? "" : (data.answeredText ?? "").trim();
+  const { answers, reply } = useMemo(() => readAnswer(data, status), [data, status]);
   const settledAtMs = Date.parse(data.answeredAt ?? "");
 
   return (

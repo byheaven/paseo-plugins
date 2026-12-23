@@ -63,6 +63,9 @@ export const askCardDataSchema = z.object({
   answeredAt: z.string().max(64).optional(),
   answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
   reason: z.enum(["replacement", "relocated"]).optional(),
+  /** The card's chat row, and whether that row already holds its place in the conversation. */
+  rowId: z.string().max(160).optional(),
+  rowPlaced: z.boolean().optional(),
   originTurnId: z.string().nullable().optional(),
   awaitingTurnEnd: z.boolean().optional(),
   reopenedAt: z.string().max(64).optional(),
@@ -125,16 +128,24 @@ function stripRecommendedLabelCue(label: string): string {
   return cleaned || label;
 }
 
+/** Answers are stored by question id, so a repeated id would make one choice answer both questions. */
+export function withUniqueQuestionIds<Question extends { readonly id: string }>(
+  questions: readonly Question[],
+): Question[] {
+  const used = new Set<string>();
+  return questions.map((question, index) => {
+    let { id } = question;
+    while (used.has(id)) id = `${id.slice(0, 48)}-${index + 1}`;
+    used.add(id);
+    return id === question.id ? question : { ...question, id };
+  });
+}
+
 export function normalizeAskUserQuestions(
   rawQuestions: AskUserAsyncInput["questions"],
 ): ParsedQuestion[] {
-  const usedIds = new Set<string>();
-  return rawQuestions.map((raw, qIndex) => {
+  const questions = rawQuestions.map((raw, qIndex) => {
     const questionNumber = qIndex + 1;
-    // Answers are stored by question id, so a repeated id would make one choice answer both.
-    let id = raw.id?.trim() || `q-${questionNumber}`;
-    while (usedIds.has(id)) id = `${id.slice(0, 48)}-${questionNumber}`;
-    usedIds.add(id);
     const rawOptions = raw.options ?? [];
     const options: ParsedOption[] = rawOptions.slice(0, 8).map((opt, oIndex) => {
       const letter = String.fromCharCode(65 + oIndex);
@@ -158,7 +169,7 @@ export function normalizeAskUserQuestions(
     });
 
     return {
-      id,
+      id: raw.id?.trim() || `q-${questionNumber}`,
       number: questionNumber,
       title: stripQuestionNumberPrefix(raw.title, questionNumber),
       options,
@@ -166,6 +177,7 @@ export function normalizeAskUserQuestions(
       allowCustom: raw.allowCustom !== false,
     };
   });
+  return withUniqueQuestionIds(questions);
 }
 
 export function parseMetadataTimestampMs(raw: unknown): number {
@@ -210,7 +222,8 @@ function parseAnyCardMetadata(raw: unknown): AskCardData | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const parsed = askCardDataSchema.safeParse(raw);
   if (!parsed.success) return null;
-  return normalizeAskCardOriginTurnId(parsed.data, raw);
+  const card = normalizeAskCardOriginTurnId(parsed.data, raw);
+  return { ...card, questions: withUniqueQuestionIds(card.questions) };
 }
 
 export function parsePendingCardMetadata(raw: unknown): AskCardData | null {

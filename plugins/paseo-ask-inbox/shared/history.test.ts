@@ -159,6 +159,18 @@ describe("history domain logic", () => {
     expect(merged[1]!.archived).toBe(true);
   });
 
+  test("an ignored card that was reopened and answered keeps only its answer", () => {
+    const at = 1_700_000_000_000;
+    const ignored = makeEntry({ id: "ignored", cardId: "card-1", action: "dismissed", handledAtMs: at });
+    const answered = makeEntry({ id: "answered", cardId: "card-1", handledAtMs: at + 1_000 });
+    const other = makeEntry({ id: "other", cardId: "card-2", action: "dismissed", handledAtMs: at });
+    const ids = (ledgerEntries: typeof ignored[], legacyEntries: typeof ignored[]) =>
+      mergeHostHistoryEntries({ ledgerEntries, legacyEntries }).map(({ id }) => id);
+    expect(ids([ignored, answered, other], [])).toEqual(["answered", "other"]);
+    expect(ids([answered], [ignored])).toEqual(["answered"]);
+    expect(ids([{ ...ignored, handledAtMs: at + 2_000 }, answered], [])).toHaveLength(2);
+  });
+
   test("never deduplicates distinct structured cardIds handled within 15 seconds on the same agent", () => {
     const cardA = makeEntry({
       id: "srv-1:agent-1:card-a:answered",

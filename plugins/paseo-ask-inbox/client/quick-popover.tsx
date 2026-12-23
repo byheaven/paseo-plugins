@@ -28,7 +28,7 @@ import {
 } from "./inbox-data";
 import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
-import { useQuestionDeck } from "./use-question-deck";
+import { onFirstPress, useQuestionDeck } from "./use-question-deck";
 import { doublePressStyle, maximumPreviewHeight } from "./web";
 import { typeScale } from "./theme";
 
@@ -354,7 +354,7 @@ function QuickPreviewItem({
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={() => void handlePermissionDecision(currentItem, "deny")}
+              onPress={onFirstPress(() => void handlePermissionDecision(currentItem, "deny"))}
               style={({ pressed }) => ({
                 flex: 1,
                 minHeight: 34,
@@ -374,7 +374,7 @@ function QuickPreviewItem({
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={() => void handlePermissionDecision(currentItem, "allow")}
+              onPress={onFirstPress(() => void handlePermissionDecision(currentItem, "allow"))}
               style={({ pressed }) => ({
                 flex: 1,
                 minHeight: 34,
@@ -423,7 +423,7 @@ function QuickPreviewItem({
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={() => void handleErrorAction(currentItem, false)}
+              onPress={onFirstPress(() => void handleErrorAction(currentItem, false))}
               style={({ pressed }) => ({
                 flex: 1,
                 minHeight: 34,
@@ -443,7 +443,7 @@ function QuickPreviewItem({
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={() => void handleErrorAction(currentItem, true)}
+              onPress={onFirstPress(() => void handleErrorAction(currentItem, true))}
               style={({ pressed }) => ({
                 flex: 1,
                 minHeight: 34,
@@ -573,7 +573,7 @@ function QuickPreviewItem({
                 <Pressable
                   accessibilityRole="button"
                   disabled={busy}
-                  onPress={() => void handleMarkReportRead(currentItem)}
+                  onPress={onFirstPress(() => void handleMarkReportRead(currentItem))}
                   style={({ pressed }) => ({
                     flex: 1,
                     minHeight: 34,
@@ -645,7 +645,7 @@ function QuickPreviewItem({
                             accessibilityLabel={`第 ${q.number ?? idx + 1} 题，${done ? "已答" : skipped ? "已跳过" : "待答"}`}
                             accessibilityState={{ selected: active }}
                             disabled={busy}
-                            onPress={() => deck.goTo(idx)}
+                            {...deck.buttonProps(() => deck.goTo(idx))}
                             style={{
                               paddingHorizontal: 8,
                               paddingVertical: 2,
@@ -702,7 +702,7 @@ function QuickPreviewItem({
                     accessibilityRole="button"
                     accessibilityLabel="忽略此条提问"
                     disabled={busy}
-                    onPress={() => void handleDismissQuestion(currentItem)}
+                    {...deck.buttonProps(() => void handleDismissQuestion(currentItem))}
                     style={({ pressed }) => ({
                       paddingHorizontal: 7,
                       paddingVertical: 3,

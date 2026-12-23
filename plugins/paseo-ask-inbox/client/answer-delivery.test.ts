@@ -57,7 +57,9 @@ function setup(serverId: string, rpc: (contract: unknown) => Promise<unknown>, h
     },
     rpc,
   } as unknown as PluginClientContext);
-  return { fingerprint, text, native, answer: () => submitInlineAskCardAnswer({ serverId, agentId, cardData, draft }), release };
+  return { fingerprint, text, native, release,
+    answer: (reopenedAt?: string) =>
+      submitInlineAskCardAnswer({ serverId, agentId, cardData: { ...cardData, reopenedAt }, draft }) };
 }
 
 test("a card stays editable on definite failure and an uncertain receipt never triggers a second answer", async () => {
@@ -68,12 +70,25 @@ test("a card stays editable on definite failure and an uncertain receipt never t
     throw new Error(calls === 1 ? "sendAgentMessage rejected" : "socket disconnected");
   });
   try {
-    await assert.rejects(h.answer, /rejected/);
-    await assert.rejects(h.answer, /确认/);
-    await assert.rejects(h.answer, /确认/);
+    await assert.rejects(h.answer(), /rejected/);
+    await assert.rejects(h.answer(), /确认/);
+    await assert.rejects(h.answer(), /确认/);
     assert.equal(calls, 2);
     assert.deepEqual(getDraftPayload(h.fingerprint, "question")?.answers, draft);
     assert.equal(getSettledAtMap().has(h.fingerprint), false);
+  } finally { h.release(); }
+});
+
+test("a card opened again accepts an answer although the fate of the earlier one is unknown", async () => {
+  let calls = 0;
+  const h = setup("reopened", async (contract) => {
+    if (contract !== actOnAskCardRpc) return {};
+    if (++calls === 1) throw new Error("socket disconnected");
+    return { status: "answered" };
+  });
+  try {
+    await assert.rejects(h.answer(), /确认/);
+    assert.equal((await h.answer(new Date(9000).toISOString())).status, "sent");
   } finally { h.release(); }
 });
 
@@ -177,7 +192,7 @@ test("a confirmed refusal mentioning a timeout stays editable and permits an exp
     return { status: "answered" };
   });
   try {
-    await assert.rejects(h.answer, { message: "Provider timeout before enqueue" });
+    await assert.rejects(h.answer(), { message: "Provider timeout before enqueue" });
     assert.deepEqual(getDraftPayload(h.fingerprint, "question")?.answers, draft);
     assert.equal((await h.answer()).status, "sent");
     assert.equal(calls, 2);

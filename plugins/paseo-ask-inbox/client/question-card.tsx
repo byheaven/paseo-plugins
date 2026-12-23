@@ -504,7 +504,7 @@ function InboxQuestion({
               accessibilityRole="button"
               accessibilityLabel="忽略本轮"
               disabled={offline || sending || dismissing}
-              onPress={() => void handleDismiss()}
+              {...deck.buttonProps(() => void handleDismiss())}
               style={({ pressed }) => ({
                 minHeight: 34,
                 paddingHorizontal: 10,
@@ -679,7 +679,7 @@ function InboxQuestion({
                       accessibilityLabel={`第 ${q.number ?? idx + 1} 题，${answered ? "已答" : skipped ? "已跳过" : "待答"}`}
                       accessibilityState={{ selected: active }}
                       disabled={sending || dismissing}
-                      onPress={() => deck.goTo(idx)}
+                      {...deck.buttonProps(() => deck.goTo(idx))}
                       style={{
                         minWidth: 34,
                         height: 30,
@@ -765,7 +765,7 @@ function InboxQuestion({
                   accessibilityRole="button"
                   accessibilityLabel="上一题"
                   disabled={sending || dismissing || safeActiveIndex === 0}
-                  onPress={() => deck.goTo(safeActiveIndex - 1)}
+                  {...deck.buttonProps(() => deck.goTo(safeActiveIndex - 1))}
                   style={({ pressed }) => ({
                     width: 30,
                     height: 30,
@@ -884,7 +884,7 @@ function InboxQuestion({
               accessibilityRole="button"
               accessibilityLabel="暂缓本条，先看下一条"
               disabled={sending || dismissing}
-              onPress={() => onSkip(item)}
+              {...deck.buttonProps(() => onSkip(item))}
               style={({ pressed }) => ({
                 minHeight: 40,
                 paddingHorizontal: 12,
