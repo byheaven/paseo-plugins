@@ -177,6 +177,7 @@ export const dailyDashboardBucketSchema = z.object({
 export type DailyDashboardBucket = z.output<typeof dailyDashboardBucketSchema>;
 
 export const hostDashboardSchema = z.object({
+  refreshState: z.enum(["refreshing", "failed"]).optional(),
   generatedAtMs: z.number(),
   ledgerStartedAtMs: z.number(),
   range: dashboardRangeSchema,
@@ -221,8 +222,10 @@ export const idleCompactDashboardRpc = defineRpc({
   name: "idle-compact.dashboard",
   input: z.object({
     range: dashboardRangeSchema.default("30d"),
+    force: z.boolean().optional(),
+    allowPending: z.boolean().optional(),
   }),
-  output: hostDashboardSchema,
+  output: z.union([hostDashboardSchema, z.object({ pending: z.literal(true) })]),
 });
 
 export const idleCompactEventsSub = defineSubscription({

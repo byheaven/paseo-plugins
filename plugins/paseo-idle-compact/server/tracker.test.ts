@@ -373,7 +373,8 @@ test("coalesces concurrent getDashboard calls, serves warm cache within TTL, and
     assert.equal(d3.generatedAtMs, d1.generatedAtMs);
 
     tracker.applySettings(idleCompactSettings.schema.parse({ tokenThreshold: 150_000 }));
-    await tracker.getDashboard("30d");
+    assert.equal((await tracker.getDashboard("30d")).refreshState, "refreshing");
+    await tracker.getDashboard("30d", { force: true });
     assert.equal(scanCalls, 2);
     tracker.dispose();
   } finally {
@@ -747,5 +748,85 @@ test("internal non-background custom bot sessions never get tracked or auto-comp
     tracker.dispose();
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("expired dashboards immediately serve the last good data, share one refresh and recover on failure", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-stale-"));
+  const clock = Date.now;
+  let now = clock();
+  let scans = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(dir, "ledger.json")), async () => {
+    const call = ++scans;
+    if (call === 2) await gate;
+    if (call === 3) throw new Error("scan failed");
+    return [{ engine: "pi", atMs: now, entryCachedTokens: call, entryTotalTokens: 10, allCachedTokens: call, allTotalTokens: 10, callCount: 1 }];
+  });
+  try {
+    Date.now = () => now;
+    const first = await tracker.getDashboard("30d");
+    now += 121_000;
+    const before = await Promise.race([
+      Promise.all([tracker.getDashboard("30d"), tracker.getDashboard("30d")]),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 100)),
+    ]);
+    assert.ok(before, "stale reads must not wait for the scanner");
+    assert.equal(scans, 2);
+    for (const stale of before) {
+      assert.equal(stale.generatedAtMs, first.generatedAtMs);
+      assert.equal(stale.refreshState, "refreshing");
+    }
+    const fresh = tracker.getDashboard("30d", { force: true });
+    release();
+    assert.equal((await fresh).cache.entryHitPercent, 20);
+    assert.equal(scans, 2);
+    tracker.invalidateDashboardCache();
+    assert.equal((await tracker.getDashboard("30d")).cache.entryHitPercent, 20);
+    await new Promise(resolve => setImmediate(resolve));
+    const failed = await tracker.getDashboard("30d");
+    assert.equal(failed.refreshState, "failed");
+    assert.equal(failed.cache.entryHitPercent, 20);
+    assert.equal((await tracker.getDashboard("30d", { force: true })).cache.entryHitPercent, 40);
+  } finally {
+    Date.now = clock;
+    release();
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an invalidation during a scan stays dirty and forced reads join one follow-up", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-generation-"));
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const running = new Promise<void>((resolve) => { started = resolve; });
+  let scans = 0;
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(dir, "ledger.json")), async () => {
+    const id = ++scans;
+    if (id === 2) {
+      started();
+      await gate;
+    }
+    return [{ engine: "pi", atMs: Date.now(), entryCachedTokens: id, entryTotalTokens: 10, allCachedTokens: id, allTotalTokens: 10, callCount: 1 }];
+  });
+  try {
+    await tracker.getDashboard("7d");
+    const prior = tracker.getDashboard("7d", { force: true });
+    await running;
+    tracker.invalidateDashboardCache();
+    const force = () => tracker.getDashboard("7d", { force: true });
+    const next = Promise.all([force(), force()]);
+    release();
+    await prior;
+    for (const snapshot of await next) assert.equal(snapshot.cache.entryHitPercent, 30);
+    assert.equal(scans, 3);
+    assert.equal((await tracker.getDashboard("7d")).cache.entryHitPercent, 30);
+  } finally {
+    release();
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
   }
 });

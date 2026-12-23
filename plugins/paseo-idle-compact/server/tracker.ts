@@ -80,12 +80,20 @@ const MAX_RECENT_ACTIONS = 20;
 const DASHBOARD_SCAN_MAX_DAYS = 30;
 const DAY_MS = 24 * 60 * 60_000;
 const PENDING_COMPACTION_TTL_MS = 30 * 60_000;
-const DASHBOARD_CACHE_TTL_MS = 15_000;
+const DASHBOARD_CACHE_TTL_MS = 60_000;
+const DASHBOARD_FAILURE_BACKOFF_MS = 5_000;
+
 const HYDRATE_COOLDOWN_MS = 10_000;
 const HYDRATE_OBSERVE_CONCURRENCY = 4;
 const MAX_HYDRATE_PAGES = 20;
 const MAX_COMPACTED_TURNS_CACHE = 500;
 const COMPACT_RECENT_TOLERANCE_MS = 10_000;
+
+interface DashboardState {
+  cached?: { snapshot: HostDashboardSnapshot; revision: number; expiresAt: number };
+  flight?: { task: Promise<HostDashboardSnapshot>; revision: number; startedAt: number };
+  retryAt?: number;
+}
 
 type ListedAgentSnap = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
 type RefreshedAgentSnap = NonNullable<
@@ -122,11 +130,8 @@ export class IdleCompactTracker {
   private readonly ledger: CompactionLedger;
   private readonly scanTurns: typeof scanLocalTranscriptTurns;
   private readonly settings: PluginSettings<typeof idleCompactSettings.schema>;
-  private readonly dashboardCache = new Map<
-    DashboardRange,
-    { snapshot: HostDashboardSnapshot; cachedAtMs: number }
-  >();
-  private readonly dashboardInFlight = new Map<DashboardRange, Promise<HostDashboardSnapshot>>();
+  private readonly dashboards = new Map<DashboardRange, DashboardState>();
+  private dashboardRevision = 0;
   private hydrateInFlight: Promise<void> | null = null;
   private ensureInFlight = new Map<string, Promise<void>>();
   private stopAgentWatch: (() => void) | null = null;
@@ -152,12 +157,13 @@ export class IdleCompactTracker {
   }
 
   invalidateDashboardCache(): void {
-    this.dashboardCache.clear();
+    this.dashboardRevision += 1;
   }
 
   async warmDashboardCache(): Promise<void> {
     if (this.disposed) return;
     await this.getDashboard("30d");
+    if (!this.disposed) await this.getDashboard("7d");
   }
 
   subscribe(listener: (snapshot: StatusSnapshot) => void): () => void {
@@ -208,44 +214,57 @@ export class IdleCompactTracker {
     range: DashboardRange,
     options?: { force?: boolean },
   ): Promise<HostDashboardSnapshot> {
-    const nowMs = Date.now();
+    if (this.disposed) throw new Error("Dashboard tracker closed");
+    const state: DashboardState = this.dashboards.get(range) ?? {};
+    this.dashboards.set(range, state);
+    const now = Date.now();
+    const { cached } = state;
     if (!options?.force) {
-      const cached = this.dashboardCache.get(range);
-      if (cached && nowMs - cached.cachedAtMs < DASHBOARD_CACHE_TTL_MS) {
+      if (state.retryAt && now < state.retryAt) {
+        if (cached) return { ...cached.snapshot, refreshState: "failed" };
+        throw new Error("Dashboard refresh failed");
+      }
+      if (!state.flight && cached && cached.revision === this.dashboardRevision && now < cached.expiresAt) {
         return cached.snapshot;
       }
-      const inFlight = this.dashboardInFlight.get(range);
-      if (inFlight) {
-        return inFlight;
-      }
+    } else if (state.flight && state.flight.revision !== this.dashboardRevision) {
+      // An earlier scan cannot satisfy a force request made after a turn ended.
+      await state.flight.task.catch(() => {});
+      if (this.disposed) throw new Error("Dashboard tracker closed");
     }
 
-    const task = (async () => {
-      await this.syncSettings();
-      await this.ledger.ensureLoaded();
-      const buildNowMs = Date.now();
-      const scanSinceMs =
-        range === "all"
-          ? Math.min(buildNowMs - DASHBOARD_SCAN_MAX_DAYS * DAY_MS, this.ledger.snapshot().startedAtMs)
-          : rangeSinceMs(range, buildNowMs);
-      const turns = await this.scanTurns({ sinceMs: scanSinceMs });
-      const snapshot = buildHostDashboard({
-        nowMs: buildNowMs,
-        range,
-        config: this.config,
-        ledger: this.ledger.snapshot(),
-        turns,
+    if (!state.flight) {
+      const revision = this.dashboardRevision;
+      const task = this.buildDashboard(range).then((snapshot) => {
+        state.cached = { snapshot, revision, expiresAt: Date.now() + DASHBOARD_CACHE_TTL_MS };
+        state.retryAt = undefined;
+        return snapshot;
+      }).catch((error) => {
+        state.retryAt = Date.now() + DASHBOARD_FAILURE_BACKOFF_MS;
+        throw error;
+      }).finally(() => {
+        state.flight = undefined;
       });
-      this.dashboardCache.set(range, { snapshot, cachedAtMs: Date.now() });
-      return snapshot;
-    })().finally(() => {
-      if (this.dashboardInFlight.get(range) === task) {
-        this.dashboardInFlight.delete(range);
-      }
-    });
+      state.flight = { task, revision, startedAt: Date.now() };
+    }
+    if (!cached || options?.force) return state.flight.task;
+    void state.flight.task.catch(() => {});
+    const stalled = now - state.flight.startedAt > 90_000;
+    return { ...cached.snapshot, refreshState: stalled ? "failed" : "refreshing" };
+  }
 
-    this.dashboardInFlight.set(range, task);
-    return task;
+  private async buildDashboard(range: DashboardRange): Promise<HostDashboardSnapshot> {
+    await this.syncSettings();
+    await this.ledger.ensureLoaded();
+    if (this.disposed) throw new Error("Dashboard tracker closed");
+    const nowMs = Date.now();
+    const sinceMs = range === "all"
+      ? Math.min(nowMs - DASHBOARD_SCAN_MAX_DAYS * DAY_MS, this.ledger.snapshot().startedAtMs)
+      : rangeSinceMs(range, nowMs);
+    const turns = await this.scanTurns({ sinceMs });
+    return buildHostDashboard({
+      nowMs, range, turns, config: this.config, ledger: this.ledger.snapshot(),
+    });
   }
 
   async hydrateAgents(paseo: PaseoApi, options?: { force?: boolean }): Promise<void> {
@@ -1618,8 +1637,7 @@ export class IdleCompactTracker {
     this.ensureInFlight.clear();
     this.compactedTurns.clear();
     this.pendingCompactions.clear();
-    this.dashboardCache.clear();
-    this.dashboardInFlight.clear();
+    this.dashboards.clear();
     this.listeners.clear();
     clearTelemetryCaches();
   }

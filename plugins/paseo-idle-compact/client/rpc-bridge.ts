@@ -10,7 +10,7 @@ import {
 export interface RegisteredHostBridge {
   readonly hostId: string;
   readonly label: string;
-  readonly fetchDashboard: (range: DashboardRange) => Promise<HostDashboardSnapshot>;
+  readonly fetchDashboard: (range: DashboardRange, allowPending?: boolean) => Promise<HostDashboardSnapshot | { pending: true }>;
   readonly runSweep: () => Promise<{ checked: number; triggered: number }>;
 }
 
@@ -61,7 +61,7 @@ export function connectIdleCompactHostBridge(
     sharedState.hosts.set(id, {
       hostId: id,
       label,
-      fetchDashboard: (range) => client.rpc(idleCompactDashboardRpc, { range }),
+      fetchDashboard: (range, allowPending) => client.rpc(idleCompactDashboardRpc, { range, allowPending }),
       runSweep: () => client.rpc(idleCompactSweepRpc, {}),
     });
     notifyBridgeChange();

@@ -9,7 +9,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
-import { keepPreviousData, useQueries } from "@tanstack/react-query";
+import { useQueries } from "@tanstack/react-query";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
@@ -28,13 +28,13 @@ import {
   type TaggedCompactionEvent,
 } from "./aggregate";
 import { useRegisteredHostBridges, type RegisteredHostBridge } from "./rpc-bridge";
+import { dashboardIssue, dashboardQuery } from "./dashboard-query";
 import { typeScale } from "./theme";
 
 const RANGE_OPTIONS: readonly { value: DashboardRange; label: string }[] = [
   { value: "7d", label: "7 天" },
   { value: "30d", label: "30 天" },
 ];
-const DASHBOARD_HOST_TIMEOUT_MS = 8_000;
 const GOOD_PERCENT = 80;
 const FAIR_PERCENT = 50;
 const PLOT_HEIGHT = 132;
@@ -49,33 +49,6 @@ type ThemeColors = Theme["colors"];
 type Styles = ReturnType<typeof makeStyles>;
 type HitBand = "good" | "fair" | "poor" | "none";
 type Percent = `${number}%`;
-
-class HostDashboardTimeoutError extends Error {
-  constructor() {
-    super("timeout");
-  }
-}
-
-function fetchDashboardWithTimeout(
-  bridge: RegisteredHostBridge,
-  range: DashboardRange,
-): Promise<HostDashboardSnapshot> {
-  return new Promise<HostDashboardSnapshot>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new HostDashboardTimeoutError());
-    }, DASHBOARD_HOST_TIMEOUT_MS);
-    bridge.fetchDashboard(range).then(
-      (snapshot) => {
-        clearTimeout(timer);
-        resolve(snapshot);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
-}
 
 function hitBand(percent: number | null): HitBand {
   if (percent === null) return "none";
@@ -234,7 +207,7 @@ export function createDashboardScreen(openSettings: () => void) {
         byId.set(host.id, {
           hostId: host.id,
           label: host.label,
-          fetchDashboard: (selectedRange) => fetchLocalDashboard({ range: selectedRange }),
+          fetchDashboard: (selectedRange, allowPending) => fetchLocalDashboard({ range: selectedRange, allowPending }),
           runSweep: () => runLocalSweep({}),
         });
       }
@@ -248,13 +221,7 @@ export function createDashboardScreen(openSettings: () => void) {
     }, [effectiveBridges, hostFilter]);
 
     const hostQueries = useQueries({
-      queries: selectedBridges.map((bridge) => ({
-        queryKey: ["paseo-idle-compact", "dashboard", range, bridge.hostId] as const,
-        queryFn: () => fetchDashboardWithTimeout(bridge, range),
-        refetchInterval: 60_000,
-        retry: false,
-        placeholderData: keepPreviousData,
-      })),
+      queries: selectedBridges.map((bridge) => dashboardQuery(bridge, range)),
     });
     const isSwitching = hostQueries.some((query) => query.isPlaceholderData);
 
@@ -267,6 +234,7 @@ export function createDashboardScreen(openSettings: () => void) {
       const syncingLabels: string[] = [];
       const timedOutLabels: string[] = [];
       const failedLabels: string[] = [];
+      let hasStaleData = false;
 
       for (let i = 0; i < selectedBridges.length; i += 1) {
         const bridge = selectedBridges[i]!;
@@ -274,11 +242,14 @@ export function createDashboardScreen(openSettings: () => void) {
         if (!query) continue;
         if (query.data) {
           fulfilled.push({ hostId: bridge.hostId, hostLabel: bridge.label, snapshot: query.data });
-        } else if (query.isPending) {
+        }
+        const issue = dashboardIssue(query.data, query.error);
+        if (issue && query.data) hasStaleData = true;
+        if (query.isPending) {
           syncingLabels.push(bridge.label);
-        } else if (query.error instanceof HostDashboardTimeoutError) {
+        } else if (issue === "timeout") {
           timedOutLabels.push(bridge.label);
-        } else if (query.isError) {
+        } else if (issue === "failed") {
           failedLabels.push(bridge.label);
         }
       }
@@ -290,6 +261,7 @@ export function createDashboardScreen(openSettings: () => void) {
         const parts: string[] = [];
         if (timedOutLabels.length > 0) parts.push(`${timedOutLabels.join("、")} 同步超时`);
         if (failedLabels.length > 0) parts.push(`${failedLabels.join("、")} 读取失败`);
+        if (hasStaleData) parts.push("保留上次数据");
         note = { text: parts.join(" · "), tone: "warn" };
       } else if (syncingLabels.length > 0 && aggregated) {
         note = { text: `正在同步 ${syncingLabels.join("、")}…`, tone: "muted" };

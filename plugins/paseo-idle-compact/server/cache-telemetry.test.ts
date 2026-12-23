@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   clearTelemetryCaches,
   getTelemetryCacheStats,
-  MAX_SUMMARY_CACHE_FILES,
   scanLocalTranscriptTurns,
 } from "./cache-telemetry.ts";
 import { buildHostDashboard, rangeSinceMs } from "./dashboard.ts";
@@ -233,13 +233,12 @@ test("compacts high-turn transcripts without distorting 7d/30d/all dashboard tot
   }
 });
 
-test("enforces bounded LRU summary cache capacity across many transcripts and refreshes modified files", async () => {
+test("keeps over 512 transcripts warm across engines and refreshes modified files", async () => {
   clearTelemetryCaches();
   const tmpHome = await mkdtemp(path.join(os.tmpdir(), "idle-compact-lru-"));
   try {
     const nowMs = Date.now();
-    const totalFiles = MAX_SUMMARY_CACHE_FILES + 40;
-    const perEngine = Math.ceil(totalFiles / 3);
+    const perEngine = 224;
     const ts = new Date(nowMs - 60_000).toISOString();
 
     const claudeDir = path.join(tmpHome, ".claude", "projects", "-tmp-lru");
@@ -301,11 +300,9 @@ test("enforces bounded LRU summary cache capacity across many transcripts and re
     assert.equal(scanned.length, perEngine * 3);
 
     const stats = getTelemetryCacheStats();
-    assert.ok(
-      stats.fileCount <= MAX_SUMMARY_CACHE_FILES,
-      `cache exceeded file cap: ${stats.fileCount} > ${MAX_SUMMARY_CACHE_FILES}`,
-    );
-
+    assert.equal(stats.fileCount, 672);
+    const warm = await scanLocalTranscriptTurns({ homeDir: tmpHome, sinceMs: nowMs - 86400_000 });
+    assert.deepEqual(warm, scanned);
     // Modifying a file updates its stamp and reflects the new turn on rescan.
     const modifiedPath = path.join(tmpHome, ".gemini", "antigravity-cli", "brain", "agy-0", ".system_generated", "logs", "transcript.jsonl");
     const ts2 = new Date(nowMs - 10_000).toISOString();
@@ -333,3 +330,84 @@ test("enforces bounded LRU summary cache capacity across many transcripts and re
     await rm(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("restarts reuse only verified summaries, recover from broken storage and preserve dashboard totals", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "idle-restart-"));
+  try {
+    const nowMs = Date.now();
+    const dir = path.join(home, ".paseo", "plugin-data", "paseo-idle-compact");
+    const index = path.join(dir, "summaries.json");
+    const sessions = path.join(home, ".claude", "projects", "private-project");
+    const active = path.join(sessions, "private-session.jsonl");
+    const line = (input: number, days = 0) => JSON.stringify({
+      type: "assistant",
+      timestamp: new Date(nowMs - days * 86400_000).toISOString(),
+      message: { id: "private-id", content: "never store this", usage: { input_tokens: input, cache_read_input_tokens: 900 } },
+    });
+    await writeTranscript(active, line(100));
+    await writeTranscript(path.join(sessions, "old.jsonl"), line(300, 12), nowMs - 12 * 86400_000);
+    await writeTranscript(path.join(sessions, "empty.jsonl"), '{"type":"progress"}');
+    await mkdir(dir, { recursive: true });
+    await chmod(dir, 0o755);
+
+    const bundle = await Bun.build({
+      entrypoints: [path.join(import.meta.dir, "cache-telemetry.ts")],
+      target: "node",
+      outdir: home,
+      naming: "scan.mjs",
+    });
+    assert.equal(bundle.success, true);
+    const scan = (days = 30) => JSON.parse(execFileSync("node", ["--input-type=module", "-e", `
+      import fs from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      let reads = 0;
+      const open = fs.open;
+      fs.open = (file, ...rest) => {
+        if (String(file).endsWith(".jsonl")) reads++;
+        return open(file, ...rest);
+      };
+      syncBuiltinESMExports();
+      const { scanLocalTranscriptTurns } = await import("./scan.mjs");
+      const turns = await scanLocalTranscriptTurns({ sinceMs: ${nowMs - days * 86400_000} });
+      console.log(JSON.stringify({ reads, turns }));
+    `], { cwd: home, env: { ...process.env, HOME: home, PASEO_HOME: path.join(home, ".paseo") }, encoding: "utf8", timeout: 5000 }));
+    const cold = scan();
+    assert.equal(cold.reads, 3);
+    assert.equal(cold.turns.length, 2);
+    const warm = scan();
+    assert.equal(warm.reads, 0);
+    const dashboard = (turns: typeof cold.turns) => buildHostDashboard({
+      nowMs, range: "30d", config: baseConfig, ledger: { version: 1, startedAtMs: nowMs - 20 * 86400_000, records: [] }, turns,
+    });
+    assert.deepEqual(dashboard(warm.turns), dashboard(cold.turns));
+    assert.equal(dashboard(warm.turns).cache.turnCount, 2);
+    const raw = await readFile(index, "utf8");
+    assert.doesNotMatch(raw, /private|never store this|jsonl/);
+    assert.equal((await stat(dir)).mode & 0o777, 0o700);
+    assert.equal((await stat(index)).mode & 0o777, 0o600);
+    const firstWrite = (await stat(index)).mtimeMs;
+    assert.equal(scan(7).reads, 0);
+    assert.equal((await stat(index)).mtimeMs, firstWrite);
+    await writeTranscript(active, line(900), nowMs + 2000);
+    const changed = scan(7);
+    assert.equal(changed.reads, 1);
+    assert.equal(dashboard(changed.turns).cache.entryHitPercent, 50);
+    const all = scan();
+    assert.equal(all.reads, 0);
+    assert.equal(all.turns.length, 2);
+    const valid = await readFile(index, "utf8");
+    for (const invalid of ["{", '{"version":0}', valid.replace("900", "901")]) {
+      assert.notEqual(invalid, valid);
+      await writeFile(index, invalid);
+      const rebuilt = scan();
+      assert.equal(rebuilt.reads, 3);
+      assert.deepEqual(dashboard(rebuilt.turns), dashboard(all.turns));
+    }
+    assert.deepEqual(await readdir(dir), ["summaries.json"]);
+    await rm(index);
+    await mkdir(index);
+    assert.deepEqual(dashboard(scan().turns), dashboard(all.turns));
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+}, 15000);

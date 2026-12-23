@@ -17,6 +17,7 @@ import {
 } from "../client/format.ts";
 import { aggregateHostDashboards } from "../client/aggregate.ts";
 import {
+  clearTelemetryCaches,
   computeUsageHitPercent,
   extractAntigravitySessionId,
   extractAntigravityTurns,
@@ -917,6 +918,7 @@ test("supports OMP telemetry via nativeHandle and ~/.omp/agent/sessions, default
     });
     assert.equal(scanned.some((t) => t.engine === "omp" && t.entryCachedTokens === 108_000), true);
   } finally {
+    clearTelemetryCaches();
     await rm(tmpHome, { recursive: true, force: true });
   }
 

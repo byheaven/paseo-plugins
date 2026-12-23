@@ -1,4 +1,12 @@
 import { open, readdir, stat } from "node:fs/promises";
+import {
+  BUCKET_STRIDE,
+  MAX_SCAN_FILES_PER_ENGINE,
+  SummaryIndex,
+  summaryKey,
+  summaryPath,
+  type TranscriptFile,
+} from "./summary-index";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -69,8 +77,8 @@ const TAIL_READ_BYTES = 524_288;
 const MAX_SCAN_FILE_BYTES = 16 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 256 * 1024;
 const MAX_SCAN_LINE_BYTES = 2 * 1024 * 1024;
-const MAX_SCAN_FILES_PER_ENGINE = 250;
-const SCAN_CONCURRENCY = 1;
+const SCAN_CONCURRENCY = 2;
+const DISCOVERY_CONCURRENCY = 16;
 const COMPACT_BUCKET_MS = 5 * 60_000;
 const MAX_TAIL_STATUS_CACHE = 128;
 
@@ -186,8 +194,8 @@ function mayMatchEngineBufferRange(
 
 function findBufInRange(buf: Buffer, needle: Buffer, start: number, end: number): number {
   if (start >= end || end - start < needle.length) return -1;
-  const idx = buf.indexOf(needle, start);
-  return idx !== -1 && idx + needle.length <= end ? idx : -1;
+  // A missing marker must not search the rest of the stream buffer for every line.
+  return buf.subarray(0, end).indexOf(needle, start);
 }
 
 function parseAsciiUintAt(buf: Buffer, start: number, end: number): number | null {
@@ -508,26 +516,14 @@ function tryFastParseClaudeBuffer(
   return null;
 }
 const MAX_EXACT_TURNS_PER_FILE = 64;
-const BUCKET_STRIDE = 7;
-export const MAX_SUMMARY_CACHE_FILES = 512;
-export const MAX_SUMMARY_CACHE_BYTES = 2 * 1024 * 1024;
 export const MAX_CODEX_PATH_CACHE = 512;
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9._-]+$/;
 
-interface CachedFileSummary {
-  stamp: string;
-  mtimeMs: number;
-  engine: EngineKind;
-  // Packed Float64Array with BUCKET_STRIDE=7 slots per bucket:
-  // [atMs, entryCachedTokens, entryTotalTokens, allCachedTokens, allTotalTokens, callCount, turnCount]
-  data: Float64Array;
-}
-
 const codexPathCache = new Map<string, string>();
 const piPathCache = new Map<string, string>();
-const transcriptSummaryCache = new Map<string, CachedFileSummary>();
+let summaryIndex: SummaryIndex | undefined;
 const tailStatusCache = new Map<string, { stamp: string; parsed: ParsedTurnCache | null }>();
-let summaryCacheBytes = 0;
+let scans = new AbortController();
 let scanQueueTail: Promise<unknown> = Promise.resolve();
 
 function getTailStatusCache(
@@ -577,53 +573,19 @@ function setPiPathCache(key: string, fullPath: string): void {
   }
 }
 
-function getSummaryCache(filePath: string, stamp: string): CachedFileSummary | null {
-  const cached = transcriptSummaryCache.get(filePath);
-  if (!cached || cached.stamp !== stamp) return null;
-  transcriptSummaryCache.delete(filePath);
-  transcriptSummaryCache.set(filePath, cached);
-  return cached;
-}
-
-function deleteSummaryCache(filePath: string): void {
-  const existing = transcriptSummaryCache.get(filePath);
-  if (!existing) return;
-  summaryCacheBytes -= existing.data.byteLength;
-  transcriptSummaryCache.delete(filePath);
-}
-
-function putSummaryCache(filePath: string, entry: CachedFileSummary): void {
-  deleteSummaryCache(filePath);
-  if (entry.data.byteLength > MAX_SUMMARY_CACHE_BYTES) return;
-  transcriptSummaryCache.set(filePath, entry);
-  summaryCacheBytes += entry.data.byteLength;
-  while (
-    transcriptSummaryCache.size > MAX_SUMMARY_CACHE_FILES ||
-    summaryCacheBytes > MAX_SUMMARY_CACHE_BYTES
-  ) {
-    const oldestKey = transcriptSummaryCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    deleteSummaryCache(oldestKey);
-  }
-}
-
 export function clearTelemetryCaches(): void {
-  transcriptSummaryCache.clear();
+  scans.abort();
+  scans = new AbortController();
+  summaryIndex?.dispose();
+  summaryIndex = undefined;
   tailStatusCache.clear();
-  summaryCacheBytes = 0;
   codexPathCache.clear();
   piPathCache.clear();
 }
 
 export function getTelemetryCacheStats(): TelemetryCacheStats {
-  let bucketCount = 0;
-  for (const entry of transcriptSummaryCache.values()) {
-    bucketCount += entry.data.length / BUCKET_STRIDE;
-  }
   return {
-    fileCount: transcriptSummaryCache.size,
-    bucketCount,
-    totalBytes: summaryCacheBytes,
+    ...(summaryIndex?.stats() ?? { fileCount: 0, bucketCount: 0, totalBytes: 0 }),
     codexPathCount: codexPathCache.size,
   };
 }
@@ -631,20 +593,20 @@ export function getTelemetryCacheStats(): TelemetryCacheStats {
 export async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
+  worker: (item: T, index: number, slot: number) => Promise<R>,
 ): Promise<R[]> {
   if (items.length === 0) return [];
   const results = new Array<R>(items.length);
   const workerCount = Math.max(1, Math.min(concurrency, items.length));
   let cursor = 0;
-  const runWorker = async () => {
+  const runWorker = async (slot: number) => {
     while (cursor < items.length) {
       const index = cursor;
       cursor += 1;
-      results[index] = await worker(items[index]!, index);
+      results[index] = await worker(items[index]!, index, slot);
     }
   };
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  await Promise.all(Array.from({ length: workerCount }, (_, slot) => runWorker(slot)));
   return results;
 }
 
@@ -1183,17 +1145,17 @@ async function readCachedTailStatus(
 }
 
 async function streamTranscriptLines(
-  filePath: string,
-  engine: EngineKind,
+  file: TranscriptFile,
   scratch: StreamScratch,
   onBuffer: (view: Buffer) => void,
   maxBytes = MAX_SCAN_FILE_BYTES,
-): Promise<boolean> {
+): Promise<"stable" | "changing" | "unreadable"> {
+  const { filePath, engine } = file;
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
     handle = await open(filePath, "r");
     const stats = await handle.stat();
-    if (stats.size <= 0) return true;
+    if (stats.size <= 0) return "changing";
 
     const length = Math.min(stats.size, maxBytes);
     let offset = stats.size - length;
@@ -1272,9 +1234,11 @@ async function streamTranscriptLines(
     ) {
       onBuffer(line.subarray(0, lineBytes));
     }
-    return true;
+    const after = await handle.stat();
+    return offset === endOffset && stats.size === file.size && stats.mtimeMs === file.mtimeMs &&
+      after.size === file.size && after.mtimeMs === file.mtimeMs ? "stable" : "changing";
   } catch {
-    return false;
+    return "unreadable";
   } finally {
     await handle?.close().catch(() => undefined);
   }
@@ -2075,11 +2039,11 @@ function packCompactSummary(turns: readonly ScannedTurnSample[]): Float64Array {
 }
 
 function appendMatchingSamples(
-  summary: CachedFileSummary,
+  data: Float64Array,
+  engine: EngineKind,
   sinceMs: number,
   out: ScannedTurnSample[],
 ): void {
-  const { data, engine } = summary;
   for (let base = 0; base < data.length; base += BUCKET_STRIDE) {
     const atMs = data[base]!;
     if (atMs < sinceMs) continue;
@@ -2096,259 +2060,91 @@ function appendMatchingSamples(
   }
 }
 
-interface CandidateTranscriptFile {
-  engine: EngineKind;
-  filePath: string;
-  size: number;
-  mtimeMs: number;
+async function children(dir: string): Promise<string[]> {
+  const names = await readdir(dir).catch(() => []);
+  return names.map((name) => path.join(dir, name));
 }
 
-async function listRecentAntigravityFiles(
-  homeDir: string,
+async function listRecentFiles(
+  engine: EngineKind,
+  root: string,
   sinceMs: number,
-): Promise<CandidateTranscriptFile[]> {
-  const brainDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain");
-  const candidates: CandidateTranscriptFile[] = [];
-  try {
-    const dirs = await readdir(brainDir);
-    await Promise.all(
-      dirs.map(async (dir) => {
-        const filePath = path.join(brainDir, dir, ".system_generated", "logs", "transcript.jsonl");
-        try {
-          const info = await stat(filePath);
-          if (info.isFile() && info.size > 0 && info.mtimeMs >= sinceMs) {
-            candidates.push({
-              engine: "antigravity",
-              filePath,
-              size: info.size,
-              mtimeMs: info.mtimeMs,
-            });
-          }
-        } catch {
-          return;
-        }
-      }),
-    );
-  } catch {
-    return [];
-  }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return candidates.slice(0, MAX_SCAN_FILES_PER_ENGINE);
-}
-
-async function listRecentClaudeFiles(
-  homeDir: string,
-  sinceMs: number,
-): Promise<CandidateTranscriptFile[]> {
-  const projectsDir = path.join(homeDir, ".claude", "projects");
-  const candidates: CandidateTranscriptFile[] = [];
-  try {
-    const projects = await readdir(projectsDir);
-    await Promise.all(
-      projects.map(async (proj) => {
-        const projDir = path.join(projectsDir, proj);
-        try {
-          const files = await readdir(projDir);
-          await Promise.all(
-            files
-              .filter((name) => name.endsWith(".jsonl"))
-              .map(async (name) => {
-                const filePath = path.join(projDir, name);
-                try {
-                  const info = await stat(filePath);
-                  if (info.isFile() && info.size > 0 && info.mtimeMs >= sinceMs) {
-                    candidates.push({
-                      engine: "claude",
-                      filePath,
-                      size: info.size,
-                      mtimeMs: info.mtimeMs,
-                    });
-                  }
-                } catch {
-                  return;
-                }
-              }),
-          );
-        } catch {
-          return;
-        }
-      }),
-    );
-  } catch {
-    return [];
-  }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return candidates.slice(0, MAX_SCAN_FILES_PER_ENGINE);
-}
-
-async function listRecentCodexFiles(
-  homeDir: string,
-  sinceMs: number,
-): Promise<CandidateTranscriptFile[]> {
-  const root = path.join(homeDir, ".codex", "sessions");
-  const candidates: CandidateTranscriptFile[] = [];
-  try {
-    const years = await readdir(root);
-    for (const year of years) {
-      const yearDir = path.join(root, year);
-      let months: string[];
-      try {
-        months = await readdir(yearDir);
-      } catch {
-        continue;
-      }
-      for (const month of months) {
-        const monthDir = path.join(yearDir, month);
-        let days: string[];
-        try {
-          days = await readdir(monthDir);
-        } catch {
-          continue;
-        }
-        await Promise.all(
-          days.map(async (day) => {
-            const dayDir = path.join(monthDir, day);
-            try {
-              const files = await readdir(dayDir);
-              await Promise.all(
-                files
-                  .filter((name) => name.endsWith(".jsonl"))
-                  .map(async (name) => {
-                    const filePath = path.join(dayDir, name);
-                    try {
-                      const info = await stat(filePath);
-                      if (info.isFile() && info.size > 0 && info.mtimeMs >= sinceMs) {
-                        candidates.push({
-                          engine: "codex",
-                          filePath,
-                          size: info.size,
-                          mtimeMs: info.mtimeMs,
-                        });
-                      }
-                    } catch {
-                      return;
-                    }
-                  }),
-              );
-            } catch {
-              return;
-            }
-          }),
-        );
-      }
+): Promise<TranscriptFile[]> {
+  let paths = await children(root);
+  if (engine === "antigravity") {
+    paths = paths.map((dir) => path.join(dir, ".system_generated", "logs", "transcript.jsonl"));
+  } else {
+    // Codex nests logs by year/month/day. The other engines use one project directory.
+    const levels = engine === "codex" ? 3 : 1;
+    for (let depth = 0; depth < levels; depth++) {
+      paths = (await runWithConcurrency(paths, DISCOVERY_CONCURRENCY, children)).flat();
     }
-  } catch {
-    return [];
+    paths = paths.filter((file) => file.endsWith(".jsonl"));
   }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const candidates: TranscriptFile[] = [];
+  await runWithConcurrency(paths, DISCOVERY_CONCURRENCY, async (filePath) => {
+    const info = await stat(filePath).catch(() => null);
+    if (info?.isFile() && info.size > 0 && info.mtimeMs >= sinceMs) {
+      candidates.push({ engine, filePath, size: info.size, mtimeMs: info.mtimeMs });
+    }
+  });
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.filePath.localeCompare(b.filePath));
   return candidates.slice(0, MAX_SCAN_FILES_PER_ENGINE);
-}
-
-async function listRecentPiFamilyFiles(
-  homeDir: string,
-  sinceMs: number,
-  engine: "pi" | "omp",
-): Promise<CandidateTranscriptFile[]> {
-  const dotDir = engine === "omp" ? ".omp" : ".pi";
-  const sessionsDir = path.join(homeDir, dotDir, "agent", "sessions");
-  const candidates: CandidateTranscriptFile[] = [];
-  try {
-    const dirs = await readdir(sessionsDir);
-    await Promise.all(
-      dirs.map(async (dir) => {
-        const subDir = path.join(sessionsDir, dir);
-        try {
-          const files = await readdir(subDir);
-          await Promise.all(
-            files
-              .filter((name) => name.endsWith(".jsonl"))
-              .map(async (name) => {
-                const filePath = path.join(subDir, name);
-                try {
-                  const info = await stat(filePath);
-                  if (info.isFile() && info.size > 0 && info.mtimeMs >= sinceMs) {
-                    candidates.push({
-                      engine,
-                      filePath,
-                      size: info.size,
-                      mtimeMs: info.mtimeMs,
-                    });
-                  }
-                } catch {
-                  return;
-                }
-              }),
-          );
-        } catch {
-          return;
-        }
-      }),
-    );
-  } catch {
-    return [];
-  }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return candidates.slice(0, MAX_SCAN_FILES_PER_ENGINE);
-}
-
-async function readCachedFileSummary(
-  candidate: CandidateTranscriptFile,
-  getScratch: () => StreamScratch,
-): Promise<CachedFileSummary | null> {
-  const stamp = `${candidate.size}:${Math.floor(candidate.mtimeMs)}`;
-  const cached = getSummaryCache(candidate.filePath, stamp);
-  if (cached) return cached;
-
-  const collected: ScannedTurnSample[] = [];
-  const collector = createTurnCollector(candidate.engine, (turn) => collected.push(turn));
-  const ok = await streamTranscriptLines(
-    candidate.filePath,
-    candidate.engine,
-    getScratch(),
-    (view) => collector.feedBuffer(view),
-  );
-  if (!ok) {
-    deleteSummaryCache(candidate.filePath);
-    return null;
-  }
-  collector.finish();
-
-  const summary: CachedFileSummary = {
-    stamp,
-    mtimeMs: candidate.mtimeMs,
-    engine: candidate.engine,
-    data: packCompactSummary(collected),
-  };
-  putSummaryCache(candidate.filePath, summary);
-  return summary;
 }
 
 export async function scanLocalTranscriptTurns(options: {
   homeDir?: string;
   sinceMs: number;
 }): Promise<ScannedTurnSample[]> {
+  const { signal } = scans;
   const run = async (): Promise<ScannedTurnSample[]> => {
+    if (signal.aborted) return [];
     const homeDir = options.homeDir ?? os.homedir();
-    const [agyFiles, claudeFiles, codexFiles, ompFiles, piFiles] = await Promise.all([
-      listRecentAntigravityFiles(homeDir, options.sinceMs),
-      listRecentClaudeFiles(homeDir, options.sinceMs),
-      listRecentCodexFiles(homeDir, options.sinceMs),
-      listRecentPiFamilyFiles(homeDir, options.sinceMs, "omp"),
-      listRecentPiFamilyFiles(homeDir, options.sinceMs, "pi"),
-    ]);
+    const { sinceMs } = options;
+    const allCandidates = (await Promise.all([
+      listRecentFiles("antigravity", path.join(homeDir, ".gemini", "antigravity-cli", "brain"), sinceMs),
+      listRecentFiles("claude", path.join(homeDir, ".claude", "projects"), sinceMs),
+      listRecentFiles("codex", path.join(homeDir, ".codex", "sessions"), sinceMs),
+      listRecentFiles("omp", path.join(homeDir, ".omp", "agent", "sessions"), sinceMs),
+      listRecentFiles("pi", path.join(homeDir, ".pi", "agent", "sessions"), sinceMs),
+    ])).flat();
 
-    const allCandidates = [...agyFiles, ...claudeFiles, ...codexFiles, ...ompFiles, ...piFiles];
-    let scratch: StreamScratch | null = null;
-    const getScratch = () => {
-      scratch ??= createStreamScratch();
-      return scratch;
-    };
+    if (signal.aborted) return [];
+    const file = summaryPath(options.homeDir);
+    if (summaryIndex?.file !== file) {
+      summaryIndex?.dispose();
+      summaryIndex = new SummaryIndex(file);
+      await summaryIndex.load();
+      if (signal.aborted) return [];
+    }
+    const index = summaryIndex;
+    const now = Date.now();
+    index.prune(now);
+    const keys = allCandidates.map(summaryKey);
+    const active = new Set(keys);
+    const scratch: StreamScratch[] = [];
+    const summaries = await runWithConcurrency(allCandidates, SCAN_CONCURRENCY, async (candidate, i, slot) => {
+      if (signal.aborted) return null;
+      const key = keys[i]!;
+      const cached = index.get(key, candidate, now);
+      if (cached) return cached;
+      const turns: ScannedTurnSample[] = [];
+      const collector = createTurnCollector(candidate.engine, (turn) => turns.push(turn));
+      const status = await streamTranscriptLines(
+        candidate,
+        scratch[slot] ??= createStreamScratch(),
+        (view) => collector.feedBuffer(view),
+      );
+      if (status === "unreadable") return null;
+      collector.finish();
+      const data = packCompactSummary(turns);
+      if (status === "stable") index.put(key, candidate, data, active);
+      return data;
+    });
+    index.scheduleWrite();
     const results: ScannedTurnSample[] = [];
-    await runWithConcurrency(allCandidates, SCAN_CONCURRENCY, async (candidate) => {
-      const summary = await readCachedFileSummary(candidate, getScratch);
-      if (summary) {
-        appendMatchingSamples(summary, options.sinceMs, results);
-      }
+    summaries.forEach((data, i) => {
+      if (data) appendMatchingSamples(data, allCandidates[i]!.engine, options.sinceMs, results);
     });
     return results;
   };
