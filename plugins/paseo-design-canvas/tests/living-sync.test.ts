@@ -245,13 +245,18 @@ describe("artboards follow their own code without being told", () => {
       ...Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`App/Explore/Layout${i}.swift`, "let size = 4\n"])),
     });
     await trackWithOverview(["App/Explore", "src/camera", "src/shared"], baseline);
-    await put(path.join(storageRoot, SLUG), "home.html", page('<div data-dc-id="theme-picker"></div>'));
+    const design = await readDesign();
+    await store.writeManifest(storageRoot, SLUG, {
+      ...design,
+      artboards: design.artboards.map((board) => board.id === "home" ? { ...board, id: "explore-home" } : board),
+    });
+    await put(path.join(storageRoot, SLUG), "home.html", page('<div data-dc-id="explore-layout-theme"></div>'));
 
     await pushUpstream({ [card]: "let radius = 8\n" });
     await git(repoDir, "fetch", "origin", "main");
     const report = await open();
     expect(staleIds(report)).toEqual(["profile", "overview"]);
-    expect(report.artboards.find((b) => b.artboardId === "home")?.watchPaths).toEqual(["App/Explore/HomeFeed"]);
+    expect(report.artboards.find((b) => b.artboardId === "explore-home")?.watchPaths).toEqual(["App/Explore/HomeFeed"]);
     expect(report.artboards.find((b) => b.artboardId === "profile")?.watchPaths).toEqual(["App/Explore/ProfileCard"]);
     expect((await click()).refreshingArtboardIds).toEqual(["profile", "overview"]);
 
@@ -259,7 +264,7 @@ describe("artboards follow their own code without being told", () => {
     await pushUpstream({ [layout]: "let size = 8\n", [shared]: "let spacing = 8\n", [theme]: "let tint = 8\n" });
     await git(repoDir, "fetch", "origin", "main");
     const after = await open();
-    expect(staleIds(after)).toEqual(["home", "profile", "camera", "overview"]);
+    expect(staleIds(after)).toEqual(["explore-home", "profile", "camera", "overview"]);
     for (const board of after.artboards) {
       expect([...board.sharedChangedPaths, ...board.uiChangedPaths]).toEqual(expect.arrayContaining([layout, shared, theme]));
     }
