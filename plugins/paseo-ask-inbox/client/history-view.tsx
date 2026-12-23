@@ -21,8 +21,6 @@ import {
 import { parseQuestionsFromHistoryMarkdown } from "../shared/history-resolver";
 import {
   dedupeAnswerDisplayPrefixes,
-  formatQuestionHeading,
-  stripOptionLetterPrefix,
   stripQuestionNumberPrefix,
 } from "../shared/question-prefix";
 import { formatContextualTimestamp } from "../shared/time-buckets";
@@ -42,6 +40,7 @@ import {
   restoreDismissedHistoryQuestion,
 } from "./inbox-data";
 import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
+import { QuestionRecord } from "./question-record";
 import { accentTextColor, typeScale } from "./theme";
 
 function actionLabel(action: InboxHistoryAction): string {
@@ -668,247 +667,16 @@ export function HistoryView({
           ) : null}
         </View>
 
-        {resolvedQuestions.map((question, qIndex) => {
-          const answer = resolvedAnswers[question.id];
-          const chosenLetters = answer?.letters ?? [];
-          const customText = answer?.customText?.trim() ?? "";
-          const skipped = answer?.skipped === true;
-          const numLabel =
-            question.number !== null ? question.number : isMulti ? qIndex + 1 : null;
-
-          const statusTag = skipped
-            ? { label: "已跳过", accent: false }
-            : chosenLetters.length > 0
-              ? { label: `已选 ${chosenLetters.join("+")}`, accent: true }
-              : customText
-                ? { label: "自定义回复", accent: true }
-                : null;
-
-          return (
-            <View
-              key={question.id}
-              testID={`inbox-history-question-${question.id}`}
-              style={{
-                borderRadius: 12,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface1,
-                padding: compact ? 14 : 16,
-                gap: 10,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-                <Text
-                  selectable
-                  style={{
-                    flex: 1,
-                    color: colors.foreground,
-                    fontSize: type.content,
-                    lineHeight: type.lineHeight(type.content, 1.45),
-                    fontWeight: "600",
-                  }}
-                >
-                  {formatQuestionHeading(question.title, numLabel)}
-                </Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 5, marginTop: 2 }}>
-                  {question.multiSelect ? (
-                    <View
-                      style={{
-                        paddingHorizontal: 6,
-                        paddingVertical: 2,
-                        borderRadius: 5,
-                        backgroundColor: colors.surface2,
-                      }}
-                    >
-                      <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "500" }}>
-                        可多选
-                      </Text>
-                    </View>
-                  ) : null}
-                  {statusTag ? (
-                    <View
-                      style={{
-                        paddingHorizontal: 7,
-                        paddingVertical: 2,
-                        borderRadius: 5,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                        backgroundColor: colors.surface0,
-                      }}
-                    >
-                      <Text
-                        style={{
-                          color: statusTag.accent ? accentText : colors.foregroundMuted,
-                          fontSize: type.badge,
-                          fontWeight: "600",
-                        }}
-                      >
-                        {statusTag.label}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-              </View>
-
-              {question.options.length > 0 ? (
-                <View style={{ gap: 7 }}>
-                  {question.options.map((opt) => {
-                    const isChosen = chosenLetters.includes(opt.letter.toUpperCase());
-                    return (
-                      <View
-                        key={opt.letter}
-                        testID={`inbox-history-option-${question.id}-${opt.letter}`}
-                        accessibilityState={{ selected: isChosen }}
-                        style={{
-                          paddingHorizontal: 12,
-                          paddingVertical: 10,
-                          borderRadius: 9,
-                          borderWidth: isChosen ? 1.5 : 1,
-                          borderColor: isChosen ? colors.accent : colors.border,
-                          backgroundColor: isChosen ? colors.surface2 : colors.surface0,
-                          flexDirection: "row",
-                          alignItems: "flex-start",
-                          gap: 10,
-                        }}
-                      >
-                        <View
-                          style={{
-                            width: 24,
-                            height: 24,
-                            borderRadius: question.multiSelect ? 6 : 12,
-                            borderWidth: 1,
-                            borderColor: isChosen ? colors.accent : colors.border,
-                            backgroundColor: isChosen ? colors.accent : colors.surface1,
-                            alignItems: "center",
-                            justifyContent: "center",
-                            marginTop: 1,
-                          }}
-                        >
-                          <Text
-                            style={{
-                              color: isChosen ? colors.accentForeground : colors.foregroundMuted,
-                              fontSize: type.caption,
-                              fontWeight: "700",
-                            }}
-                          >
-                            {opt.letter}
-                          </Text>
-                        </View>
-
-                        <View style={{ flex: 1, gap: 3 }}>
-                          <View
-                            style={{
-                              flexDirection: "row",
-                              alignItems: "center",
-                              flexWrap: "wrap",
-                              gap: 6,
-                            }}
-                          >
-                            <Text
-                              selectable
-                              style={{
-                                flexShrink: 1,
-                                color: colors.foreground,
-                                fontSize: type.base,
-                                lineHeight: type.lineHeight(type.base, 1.45),
-                                fontWeight: isChosen ? "600" : "500",
-                              }}
-                            >
-                              {stripOptionLetterPrefix(opt.label, opt.letter)}
-                            </Text>
-                            {isChosen ? (
-                              <View
-                                style={{
-                                  flexDirection: "row",
-                                  alignItems: "center",
-                                  gap: 3,
-                                  paddingHorizontal: 6,
-                                  paddingVertical: 1,
-                                  borderRadius: 5,
-                                  backgroundColor: colors.accent,
-                                }}
-                              >
-                                <Icon name="Check" size={10} color={colors.accentForeground} />
-                                <Text
-                                  style={{
-                                    color: colors.accentForeground,
-                                    fontSize: type.badge,
-                                    fontWeight: "700",
-                                  }}
-                                >
-                                  已选
-                                </Text>
-                              </View>
-                            ) : null}
-                            {opt.recommended ? (
-                              <View
-                                style={{
-                                  paddingHorizontal: 6,
-                                  paddingVertical: 1,
-                                  borderRadius: 5,
-                                  borderWidth: 1,
-                                  borderColor: accentText,
-                                  backgroundColor: colors.surface1,
-                                }}
-                              >
-                                <Text
-                                  style={{
-                                    color: accentText,
-                                    fontSize: type.badge,
-                                    fontWeight: "600",
-                                  }}
-                                >
-                                  推荐
-                                </Text>
-                              </View>
-                            ) : null}
-                          </View>
-
-                          {opt.description ? (
-                            <Text
-                              selectable
-                              style={{
-                                color: colors.foregroundMuted,
-                                fontSize: type.sm,
-                                lineHeight: type.lineHeight(type.sm, 1.45),
-                              }}
-                            >
-                              {opt.description}
-                            </Text>
-                          ) : null}
-                        </View>
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : null}
-
-              {customText ? (
-                <View
-                  style={{
-                    borderLeftWidth: 2,
-                    borderLeftColor: colors.accent,
-                    backgroundColor: colors.surface0,
-                    paddingHorizontal: 11,
-                    paddingVertical: 8,
-                    borderRadius: 6,
-                    gap: 3,
-                  }}
-                >
-                  <Text style={{ color: accentText, fontSize: type.caption, fontWeight: "600" }}>
-                    {chosenLetters.length > 0 ? "补充说明" : "自定义回复"}
-                  </Text>
-                  <Text
-                    selectable
-                    style={{ color: colors.foreground, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45)}}
-                  >
-                    {customText}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          );
-        })}
+        {resolvedQuestions.map((question, qIndex) => (
+          <QuestionRecord
+            key={question.id}
+            question={question}
+            displayNumber={question.number ?? (isMulti ? qIndex + 1 : null)}
+            answer={resolvedAnswers[question.id]}
+            theme={theme}
+            compact={compact}
+          />
+        ))}
       </View>
     );
   };

@@ -5,13 +5,15 @@ import type {
 } from "@getpaseo/plugin/client";
 import { useAgent } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   DISMISSED_CARD_METADATA_KEY,
   PENDING_CARD_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
   PENDING_CARDS_SYNC_METADATA_KEY,
+  UNPUBLISHED_CARDS_METADATA_KEY,
+  findSettledCard,
   formatCardAnchorLabel,
   isPendingCardVisible,
   parsePendingCardsMetadata,
@@ -22,8 +24,6 @@ import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { formatAnswerText } from "../shared/question-parser";
 import {
-  dedupeAnswerDisplayPrefixes,
-  formatLabeledOptionText,
   formatQuestionHeading,
   stripOptionLetterPrefix,
   stripQuestionNumberPrefix,
@@ -33,8 +33,10 @@ import { useEmbeddedChatSlot } from "./embedded-chat-slot";
 import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuestionAnswerInput } from "./question-answer-input";
+import { SettledAskCard, type SettledCardStatus } from "./settled-ask-card";
 import { useQuestionDeck } from "./use-question-deck";
 import { accentTextColor, typeScale } from "./theme";
+import { doublePressStyle } from "./web";
 
 let chatFooterActiveCount = 0;
 
@@ -43,6 +45,46 @@ export function registerChatFooterAskCardActive(): () => void {
   return () => {
     chatFooterActiveCount = Math.max(0, chatFooterActiveCount - 1);
   };
+}
+
+// The footer lets go of an answered card before the host reports it settled. Its chat row may
+// take over at once instead of leaving a moment with neither.
+const settledHere = new Map<string, AskCardData["status"] | "stale">();
+const settledHereListeners = new Set<() => void>();
+
+function markSettledHere(key: string, status: AskCardData["status"] | "stale"): void {
+  settledHere.set(key, status);
+  for (const listener of settledHereListeners) listener();
+}
+
+function subscribeSettledHere(listener: () => void): () => void {
+  settledHereListeners.add(listener);
+  return () => settledHereListeners.delete(listener);
+}
+
+function usePendingCards(agentId: string) {
+  const snapshot = useAgent(agentId, (entry) => ({
+    status: entry.status,
+    pendingCardsRaw: entry.metadata?.[PENDING_CARDS_METADATA_KEY] ?? null,
+    pendingCardRaw: entry.metadata?.[PENDING_CARD_METADATA_KEY] ?? null,
+    pendingCardsSyncRaw: entry.metadata?.[PENDING_CARDS_SYNC_METADATA_KEY] ?? null,
+    dismissedCardRaw: entry.metadata?.[DISMISSED_CARD_METADATA_KEY] ?? null,
+    historyRaw: entry.metadata?.[HISTORY_METADATA_KEY] ?? null,
+  }));
+  const pendingCards = useMemo(
+    () =>
+      snapshot
+        ? parsePendingCardsMetadata({
+            [PENDING_CARDS_METADATA_KEY]: snapshot.pendingCardsRaw,
+            [PENDING_CARD_METADATA_KEY]: snapshot.pendingCardRaw,
+            [PENDING_CARDS_SYNC_METADATA_KEY]: snapshot.pendingCardsSyncRaw,
+            [DISMISSED_CARD_METADATA_KEY]: snapshot.dismissedCardRaw,
+            [HISTORY_METADATA_KEY]: snapshot.historyRaw,
+          })
+        : [],
+    [snapshot],
+  );
+  return { snapshot, pendingCards };
 }
 
 function cardInstanceKey(card: Pick<AskCardData, "cardId" | "createdAt" | "reopenedAt">): string {
@@ -59,28 +101,7 @@ export function ChatFooterAskCard({
   const preferredCardId = slot?.preferredCardId ?? null;
   const embeddedOnSelectCard = slot?.onSelectCard;
   const isControlledByInbox = typeof embeddedOnSelectCard === "function";
-  const snapshot = useAgent(agentId, (entry) => ({
-    status: entry.status,
-    pendingCardsRaw: entry.metadata?.[PENDING_CARDS_METADATA_KEY] ?? null,
-    pendingCardRaw: entry.metadata?.[PENDING_CARD_METADATA_KEY] ?? null,
-    pendingCardsSyncRaw: entry.metadata?.[PENDING_CARDS_SYNC_METADATA_KEY] ?? null,
-    dismissedCardRaw: entry.metadata?.[DISMISSED_CARD_METADATA_KEY] ?? null,
-    historyRaw: entry.metadata?.[HISTORY_METADATA_KEY] ?? null,
-  }));
-
-  const pendingCards = useMemo(
-    () =>
-      snapshot
-        ? parsePendingCardsMetadata({
-            [PENDING_CARDS_METADATA_KEY]: snapshot.pendingCardsRaw,
-            [PENDING_CARD_METADATA_KEY]: snapshot.pendingCardRaw,
-            [PENDING_CARDS_SYNC_METADATA_KEY]: snapshot.pendingCardsSyncRaw,
-            [DISMISSED_CARD_METADATA_KEY]: snapshot.dismissedCardRaw,
-            [HISTORY_METADATA_KEY]: snapshot.historyRaw,
-          })
-        : [],
-    [snapshot],
-  );
+  const { snapshot, pendingCards } = usePendingCards(agentId);
 
   const visibleCards = useMemo(
     () =>
@@ -133,8 +154,9 @@ export function ChatFooterAskCard({
     }
     setLocalSelectedCardId(cardId);
   };
-  const handleLocalSettled = (settledCard: AskCardData) => {
+  const handleLocalSettled = (settledCard: AskCardData, status: SettledCardStatus) => {
     const key = cardInstanceKey(settledCard);
+    markSettledHere(`${agentId}:${key}`, status);
     // If authoritative metadata already removed this exact card instance before the RPC
     // resolved, do not record a stale local hide entry that could mask a future reopen.
     if (visibleInstanceKeysRef.current.has(key)) {
@@ -158,24 +180,56 @@ export function ChatFooterAskCard({
       switcherCards={activeVisibleCards.length > 1 ? activeVisibleCards : undefined}
       onSelectCard={handleSelectCard}
       onSubmitting={setSubmitting}
-      onCardLocallySettled={() => handleLocalSettled(activeCard)}
+      onCardLocallySettled={(status) => handleLocalSettled(activeCard, status)}
     />
   );
 }
 
-export function InlineAskCard(props: PluginTimelineItemProps<AskCardData>) {
-  if (props.item.data.reason === "relocated") return null;
-  // When native addChatFooterItem is active, it owns all pending cards;
-  // keep timeline renderer strictly for already-settled historical cards.
-  if (chatFooterActiveCount > 0 && props.item.data.status === "pending") return null;
+export function InlineAskCard({
+  agentId,
+  host,
+  item,
+  theme,
+  layout,
+}: PluginTimelineItemProps<AskCardData>) {
+  const { pendingCards } = usePendingCards(agentId);
+  const waitingRaw = useAgent(
+    agentId,
+    (entry) => entry.metadata?.[UNPUBLISHED_CARDS_METADATA_KEY] ?? null,
+  );
+  // A reopened card settled again during a turn keeps its old row until the turn ends.
+  const data = useMemo(
+    () => findSettledCard(waitingRaw, item.data.cardId) ?? item.data,
+    [item.data, waitingRaw],
+  );
+  const open = pendingCards.find((card) => card.cardId === data.cardId);
+  const openKey = open ? `${agentId}:${cardInstanceKey(open)}` : null;
+  const statusHere = useSyncExternalStore(subscribeSettledHere, () =>
+    openKey ? settledHere.get(openKey) : undefined,
+  );
+
+  if (data.reason === "relocated") return null;
+  if (data.status !== "pending") {
+    if (openKey && statusHere !== data.status) return null;
+    return (
+      <SettledAskCard
+        data={data}
+        status={data.status}
+        theme={theme}
+        compact={layout.compact}
+      />
+    );
+  }
+  // The chat footer owns pending cards wherever the app has one.
+  if (chatFooterActiveCount > 0) return null;
   return (
     <InlineQuestion
-      key={props.item.data.cardId}
-      agentId={props.agentId}
-      hostId={props.host.id}
-      data={props.item.data}
-      theme={props.theme}
-      compact={props.layout.compact}
+      key={data.cardId}
+      agentId={agentId}
+      hostId={host.id}
+      data={data}
+      theme={theme}
+      compact={layout.compact}
       hideSettled={false}
     />
   );
@@ -191,7 +245,7 @@ interface InlineQuestionProps {
   agentRunning?: boolean;
   switcherCards?: readonly AskCardData[];
   onSelectCard?: (cardId: string) => void;
-  onCardLocallySettled?: (cardId: string) => void;
+  onCardLocallySettled?: (status: SettledCardStatus) => void;
   onSubmitting?: (card: AskCardData | null) => void;
 }
 
@@ -218,17 +272,12 @@ function InlineQuestion({
   const sending = submitted !== null;
   const [dismissing, setDismissing] = useState(false);
   const [localSettled, setLocalSettled] = useState<{
-    status: "answered" | "dismissed" | "stale";
+    status: SettledCardStatus;
+    settledAt: string;
     answeredText?: string;
   } | null>(null);
-  const [expandedSettled, setExpandedSettled] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const sendingRef = useRef(false);
-  useEffect(() => {
-    if (data.status !== "pending") setLocalSettled(null);
-  }, [data.status]);
-  const effectiveStatus = data.status === "pending" ? localSettled?.status ?? data.status : data.status;
-  const effectiveAnswer = data.answeredText ?? localSettled?.answeredText ?? "";
 
   const isDeck = data.questions.length > 1;
   const cardFingerprint = buildStructuredCardFingerprint(hostId, agentId, data.cardId);
@@ -253,112 +302,19 @@ function InlineQuestion({
     [data.questions, draft],
   );
 
-  if (data.reason === "relocated") return null;
-
-  if (effectiveStatus !== "pending") {
+  if (localSettled) {
     if (hideSettled) return null;
-    const statusLabel =
-      effectiveStatus === "answered"
-        ? "已回复"
-        : effectiveStatus === "superseded"
-          ? data.reason === "replacement" ? "已被新问题替换" : "已通过对话回复"
-          : effectiveStatus === "stale" ? "此题已处理" : "已忽略";
-    const statusIcon =
-      effectiveStatus === "dismissed" ? "MinusCircle" : "CheckCircle2";
-    const statusColor =
-      effectiveStatus === "dismissed" ? colors.foregroundMuted : colors.statusSuccess;
-
     return (
-      <View
-        style={{
-          marginVertical: 6,
-          borderRadius: 12,
-          borderWidth: 1,
-          borderColor: colors.border,
-          backgroundColor: colors.surface1,
-          overflow: "hidden",
+      <SettledAskCard
+        data={{
+          ...data,
+          answeredAt: localSettled.settledAt,
+          answeredText: localSettled.answeredText,
         }}
-      >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ expanded: expandedSettled }}
-          onPress={() => setExpandedSettled((prev) => !prev)}
-          style={({ pressed }) => ({
-            paddingHorizontal: 14,
-            paddingVertical: 10,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            backgroundColor: pressed ? colors.surface2 : "transparent",
-          })}
-        >
-          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <Icon name={statusIcon} size={16} color={statusColor} />
-            <Text style={{ color: statusColor, fontSize: type.sm, fontWeight: "600" }}>
-              {statusLabel}
-            </Text>
-            {effectiveAnswer ? (
-              <Text
-                numberOfLines={1}
-                style={{ flex: 1, color: colors.foreground, fontSize: type.base, fontWeight: "500" }}
-              >
-                {dedupeAnswerDisplayPrefixes(effectiveAnswer).replace(/\n+/g, " · ")}
-              </Text>
-            ) : (
-              <Text
-                numberOfLines={1}
-                style={{ flex: 1, color: colors.foregroundMuted, fontSize: type.sm}}
-              >
-                {data.questions[0]
-                  ? stripQuestionNumberPrefix(data.questions[0].title, data.questions[0].number)
-                  : data.summary ?? ""}
-              </Text>
-            )}
-          </View>
-          <Icon
-            name={expandedSettled ? "ChevronUp" : "ChevronDown"}
-            size={15}
-            color={colors.foregroundMuted}
-          />
-        </Pressable>
-
-        {expandedSettled ? (
-          <View
-            style={{
-              paddingHorizontal: 14,
-              paddingBottom: 12,
-              paddingTop: 8,
-              borderTopWidth: 1,
-              borderTopColor: colors.border,
-              gap: 10,
-            }}
-          >
-            {data.questions.map((q) => (
-              <View key={q.id} style={{ gap: 4 }}>
-                <Text style={{ color: colors.foreground, fontSize: type.base, fontWeight: "600" }}>
-                  {data.questions.length > 1
-                    ? formatQuestionHeading(q.title, q.number)
-                    : stripQuestionNumberPrefix(q.title, q.number)}
-                </Text>
-                {q.options.map((opt) => {
-                  const cleanLabel = stripOptionLetterPrefix(opt.label, opt.letter);
-                  return (
-                    <Text
-                      key={opt.letter}
-                      style={{ color: colors.foregroundMuted, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
-                    >
-                      {formatLabeledOptionText(opt.letter, opt.label)}
-                      {opt.recommended && !/推荐|recommended/i.test(cleanLabel) ? "（推荐）" : ""}
-                      {opt.description ? `：${opt.description}` : ""}
-                    </Text>
-                  );
-                })}
-              </View>
-            ))}
-          </View>
-        ) : null}
-      </View>
+        status={localSettled.status}
+        theme={theme}
+        compact={compact}
+      />
     );
   }
 
@@ -377,8 +333,8 @@ function InlineQuestion({
         draft: targetDraft,
       });
       if (result.status === "stale") {
-        setLocalSettled({ status: "stale" });
-        onCardLocallySettled?.(data.cardId);
+        setLocalSettled({ status: "stale", settledAt: new Date().toISOString() });
+        onCardLocallySettled?.("stale");
         if (slot?.onCardSettled) {
           slot.onCardSettled({
             fingerprint: cardFingerprint,
@@ -390,8 +346,12 @@ function InlineQuestion({
         }
         return;
       }
-      setLocalSettled({ status: "answered", answeredText: result.answerText });
-      onCardLocallySettled?.(data.cardId);
+      setLocalSettled({
+        status: "answered",
+        settledAt: new Date().toISOString(),
+        answeredText: result.answerText,
+      });
+      onCardLocallySettled?.("answered");
       slot?.onCardSettled?.({
         fingerprint: cardFingerprint,
         status: "answered",
@@ -415,8 +375,8 @@ function InlineQuestion({
     setDismissing(true);
     try {
       const status = await dismissInlineAskCard({ serverId: hostId, agentId, cardData: data });
-      setLocalSettled({ status });
-      onCardLocallySettled?.(data.cardId);
+      setLocalSettled({ status, settledAt: new Date().toISOString() });
+      onCardLocallySettled?.(status);
       slot?.onCardSettled?.({
         fingerprint: cardFingerprint,
         status,
@@ -704,6 +664,7 @@ function InlineQuestion({
                 disabled={sending || dismissing}
                 {...deck.optionButtonProps(opt.letter)}
                 style={({ pressed }) => ({
+                  ...doublePressStyle,
                   paddingHorizontal: compact ? 10 : 12,
                   paddingVertical: compact ? 8 : 11,
                   borderRadius: 10,

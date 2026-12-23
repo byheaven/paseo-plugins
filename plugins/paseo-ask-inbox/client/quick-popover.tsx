@@ -29,7 +29,7 @@ import {
 import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { useQuestionDeck } from "./use-question-deck";
-import { maximumPreviewHeight } from "./web";
+import { doublePressStyle, maximumPreviewHeight } from "./web";
 import { typeScale } from "./theme";
 
 interface QuickPreviewProps extends Pick<PluginSidebarItemProps, "theme" | "openScreen"> {
@@ -741,6 +741,7 @@ function QuickPreviewItem({
                         disabled={busy}
                         {...deck.optionButtonProps(option.letter)}
                         style={({ pressed }) => ({
+                          ...doublePressStyle,
                           paddingHorizontal: 10,
                           paddingVertical: 8,
                           borderRadius: 8,

@@ -104,6 +104,11 @@ function createFakePaseo(agents: Map<string, FakeAgentState>): PaseoApi {
           async commands() {
             return { commands: [{ name: "compact", kind: "command" }] };
           },
+          async setMetadata(patch: Record<string, unknown>) {
+            const a = agents.get(id);
+            assert.ok(a);
+            a.metadata = { ...a.metadata, ...patch };
+          },
           async send(text: string, opts?: { messageId?: string }) {
             const a = agents.get(id);
             assert.ok(a);
@@ -630,6 +635,50 @@ test("evaluateEntry preserves last known usedTokens when idle-closed persisted s
   assert.equal(triggered, true);
   assert.equal(bot.sentCommands.length, 1);
   assert.equal(bot.sentCommands[0]?.text, "/compact");
+  tracker.dispose();
+});
+
+const questionCardRow = { turnId: null, item: { type: "plugin" } };
+
+test("a row another plugin adds after the turn still leaves the conversation due for compaction", async () => {
+  const tracker = new IdleCompactTracker(
+    createFakeSettings(),
+    new CompactionLedger(path.join(os.tmpdir(), `idle-compact-plugin-row-${Date.now()}.json`)),
+    async () => [],
+  );
+  const bot = makeBotAgent("bot-plugin-row", "better-paseo-antigravity");
+  const paseo = createFakePaseo(new Map([[bot.id, bot]]));
+  const dueState = () => tracker.snapshot().tracked[0]?.state;
+  bot.tailEntries.push(questionCardRow);
+
+  await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, "turn-1", paseo);
+  assert.equal(dueState(), "scheduled");
+
+  await tracker.setSessionAuto(bot.id, false, paseo);
+  assert.notEqual(dueState(), "scheduled");
+  await tracker.setSessionAuto(bot.id, true, paseo);
+  assert.equal(dueState(), "scheduled");
+
+  const entry = (tracker as unknown as { tracked: Map<string, { completedAtMs: number }> }).tracked.get(bot.id)!;
+  entry.completedAtMs = Date.now() - 31 * 60_000;
+  assert.equal(await tracker.evaluateEntry(bot.id, paseo), true);
+  assert.equal(bot.sentCommands[0]?.text, "/compact");
+  tracker.dispose();
+});
+
+test("a newer turn still postpones compaction when another plugin's row follows it", async () => {
+  const tracker = new IdleCompactTracker(
+    createFakeSettings(),
+    new CompactionLedger(path.join(os.tmpdir(), `idle-compact-newer-turn-${Date.now()}.json`)),
+    async () => [],
+  );
+  const bot = makeBotAgent("bot-newer-turn", "better-paseo-antigravity");
+  bot.tailEntries.push({ turnId: "turn-2", item: { type: "user_message", text: "more" } }, questionCardRow);
+
+  await tracker.onTurnEnded(
+    hookAgent(bot), { kind: "completed" }, "turn-1", createFakePaseo(new Map([[bot.id, bot]])),
+  );
+  assert.notEqual(tracker.snapshot().tracked[0]?.state, "scheduled");
   tracker.dispose();
 });
 

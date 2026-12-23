@@ -1,4 +1,4 @@
-import { Platform } from "react-native";
+import { Platform, type ViewStyle } from "react-native";
 import {
   computeSelectionPillPosition,
   type RectBox,
@@ -6,6 +6,13 @@ import {
 } from "../shared/desktop-annotation-geometry";
 
 export const maximumPreviewHeight = 480;
+
+/** A double press confirms an option, so the browser must not zoom in or select a word instead. */
+export const doublePressStyle: ViewStyle | null =
+  Platform.OS === "web"
+    ? ({ touchAction: "manipulation", userSelect: "none" } as ViewStyle)
+    : null;
+
 export const WEB_DRAFT_STORAGE_KEY = "paseo-ask-inbox:drafts:v1";
 export const WEB_INBOX_CACHE_STORAGE_KEY = "paseo-ask-inbox:snapshots:v1";
 export const WEB_SIDEBAR_PREFS_STORAGE_KEY = "paseo-ask-inbox:sidebar-prefs:v1";

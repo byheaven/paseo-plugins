@@ -10,7 +10,11 @@ import {
   questionAction,
   recommendedRemainingCount,
 } from "../shared/question-deck";
-import type { InboxAnswerDraft, ParsedQuestion } from "../shared/types";
+import type {
+  InboxAnswerDraft,
+  ParsedQuestion,
+  QuestionAnswerSelection,
+} from "../shared/types";
 import {
   flushDraft,
   getDraftPayload,
@@ -34,6 +38,49 @@ function preventRepeatedActivation(event: KeyboardEvent) {
   }
 }
 
+const DOUBLE_PRESS_MS = 350;
+const SAME_SPOT_PX = 24;
+
+interface Press {
+  readonly at: number;
+  readonly x: number;
+  readonly y: number;
+  /** How many clicks the browser counted in a row. Phones do not report it. */
+  readonly count: number;
+}
+
+function readPress(event: GestureResponderEvent): Press {
+  const native = event.nativeEvent as unknown as Readonly<Record<string, unknown>>;
+  const number = (key: string) => (typeof native[key] === "number" ? native[key] : undefined);
+  return {
+    // The time of the press itself: a busy app may handle two slow presses back to back.
+    at: number("timeStamp") ?? number("timestamp") ?? Date.now(),
+    x: number("pageX") ?? 0,
+    y: number("pageY") ?? 0,
+    count: number("detail") ?? 1,
+  };
+}
+
+function isWithinDoublePress(from: number, to: number): boolean {
+  return to >= from && to - from <= DOUBLE_PRESS_MS;
+}
+
+// Confirming can put the next question, or the next inbox card, under the same finger.
+let lastConfirm: Press | null = null;
+
+function continuesConfirmedPress(press: Press): boolean {
+  if (
+    !lastConfirm ||
+    !isWithinDoublePress(lastConfirm.at, press.at) ||
+    Math.abs(press.x - lastConfirm.x) > SAME_SPOT_PX ||
+    Math.abs(press.y - lastConfirm.y) > SAME_SPOT_PX
+  ) {
+    return false;
+  }
+  lastConfirm = press;
+  return true;
+}
+
 function readCurrentPayload(fingerprint: string): QuestionDraftPayload {
   return getDraftPayload(fingerprint, "question") ?? questionDraftPayload({}, 0);
 }
@@ -49,11 +96,16 @@ export function useQuestionDeck(
   const stored = useItemDraft(target.fingerprint, "question");
   const draft = stored?.answers ?? EMPTY_DRAFT;
   const activeIndex = stored?.activeIndex ?? 0;
-  const lastOption = useRef<{ questionId: string; letter: string } | null>(null);
+  const lastOption = useRef<{ questionKey: string; letter: string; at: number } | null>(null);
+  const waitingClear = useRef<{
+    timer: ReturnType<typeof setTimeout>;
+    apply: () => void;
+  } | null>(null);
 
   useEffect(() => {
     const fp = target.fingerprint;
     return () => {
+      finishWaitingClear();
       flushDraft(fp);
     };
   }, [target.fingerprint]);
@@ -82,38 +134,57 @@ export function useQuestionDeck(
     });
   }
 
+  function cancelWaitingClear() {
+    if (!waitingClear.current) return;
+    clearTimeout(waitingClear.current.timer);
+    waitingClear.current = null;
+  }
+
+  function finishWaitingClear() {
+    const waiting = waitingClear.current;
+    cancelWaitingClear();
+    waiting?.apply();
+  }
+
+  /** Call before anything but an option press, so it neither pairs with one nor overtakes a clear. */
+  function endOptionPresses() {
+    lastOption.current = null;
+    finishWaitingClear();
+  }
+
   function goTo(targetIndex: number) {
     if (busy || targetIndex < 0 || targetIndex >= questions.length) return;
+    endOptionPresses();
     const current = readCurrentPayload(target.fingerprint);
     if (current.activeIndex === targetIndex) return;
     persist(current.answers, targetIndex);
   }
 
   function activate() {
-    if (!enabled) return;
-    if (action.kind === "send") send(draft);
-    else goTo(action.target);
+    if (busy) return;
+    endOptionPresses();
+    const { answers, activeIndex: storedIndex } = readCurrentPayload(target.fingerprint);
+    const next = questionAction(
+      questions,
+      answers,
+      Math.min(storedIndex, Math.max(0, questions.length - 1)),
+    );
+    if (!next.enabled || (options?.draftOnly && next.kind === "send")) return;
+    if (next.kind === "send") send(answers);
+    else goTo(next.target);
   }
 
-  function toggleOption(letter: string) {
-    if (busy || !question) return;
-    onEdit?.();
-    const { answers } = readCurrentPayload(target.fingerprint);
-    const current = answerFor(answers, question);
-    const selected = !current.skipped && current.letters.includes(letter);
-    let letters: string[];
-    if (question.multiSelect) {
-      letters = selected
-        ? current.letters.filter((chosen) => chosen !== letter)
-        : [...(current.skipped ? [] : current.letters), letter].sort();
-    } else {
-      letters = selected ? [] : [letter];
-    }
-    const customText = current.skipped ? "" : current.customText;
+  function persistSelection(
+    asked: ParsedQuestion,
+    answers: InboxAnswerDraft,
+    selection: Pick<QuestionAnswerSelection, "letters" | "customText">,
+    immediate = true,
+  ) {
+    const { letters, customText } = selection;
     persist(
       {
         ...answers,
-        [question.id]: {
+        [asked.id]: {
           letters,
           customText,
           useCustom: !letters.length && !!customText.trim(),
@@ -121,32 +192,94 @@ export function useQuestionDeck(
         },
       },
       index,
+      immediate,
     );
+  }
+
+  /** A double press must not flash the choice off, so a clear waits until it cannot be one. */
+  function clearUnlessPressedAgain(asked: ParsedQuestion, letter: string) {
+    const apply = () => {
+      const current = readCurrentPayload(target.fingerprint);
+      const selection = answerFor(current.answers, asked);
+      // The same draft is open in the inbox, the popover and the chat. Leave a newer answer alone.
+      if (current.activeIndex !== index || selection.letters.join() !== letter) return;
+      persistSelection(asked, current.answers, { letters: [], customText: selection.customText });
+    };
+    waitingClear.current = { timer: setTimeout(finishWaitingClear, DOUBLE_PRESS_MS), apply };
+  }
+
+  function toggleOption(asked: ParsedQuestion, letter: string) {
+    const { answers } = readCurrentPayload(target.fingerprint);
+    const current = answerFor(answers, asked);
+    const chosen = current.skipped ? [] : current.letters;
+    const selected = chosen.includes(letter);
+    if (selected && !asked.multiSelect) {
+      clearUnlessPressedAgain(asked, letter);
+      return;
+    }
+    let letters = [letter];
+    if (asked.multiSelect) {
+      letters = selected
+        ? chosen.filter((other) => other !== letter)
+        : [...chosen, letter].sort();
+    }
+    persistSelection(asked, answers, {
+      letters,
+      customText: current.skipped ? "" : current.customText,
+    });
+  }
+
+  function keepOption(asked: ParsedQuestion, letter: string) {
+    cancelWaitingClear();
+    const { answers } = readCurrentPayload(target.fingerprint);
+    const { letters, customText, skipped } = answerFor(answers, asked);
+    if (!skipped && letters.includes(letter)) return;
+    persistSelection(asked, answers, { letters: [letter], customText });
+  }
+
+  function pressOption(event: GestureResponderEvent, letter: string) {
+    if (busy || !question) return;
+    const press = readPress(event);
+    if (continuesConfirmedPress(press)) return;
+    const questionKey = `${target.fingerprint}:${index}`;
+    const previous = lastOption.current;
+    // The first click of this run landed on something else, such as the button that led here.
+    if (press.count > 1 && previous?.questionKey !== questionKey) return;
+    lastOption.current = { questionKey, letter, at: press.at };
+    onEdit?.();
+    const again =
+      !question.multiSelect &&
+      previous?.questionKey === questionKey &&
+      previous.letter === letter;
+    const isDoublePress = again && isWithinDoublePress(previous.at, press.at);
+    if (!isDoublePress && !(again && press.count > 1)) {
+      finishWaitingClear();
+      toggleOption(question, letter);
+      return;
+    }
+    keepOption(question, letter);
+    if (!isDoublePress || options?.draftOnly) return;
+    lastConfirm = press;
+    activate();
   }
 
   function updateText(text: string) {
     if (busy || !question) return;
+    endOptionPresses();
     onEdit?.();
     const { answers } = readCurrentPayload(target.fingerprint);
     const current = answerFor(answers, question);
-    const letters = current.skipped ? [] : current.letters;
-    persist(
-      {
-        ...answers,
-        [question.id]: {
-          letters,
-          customText: text,
-          useCustom: !letters.length && !!text.trim(),
-          skipped: false,
-        },
-      },
-      index,
+    persistSelection(
+      question,
+      answers,
+      { letters: current.skipped ? [] : current.letters, customText: text },
       false,
     );
   }
 
   function toggleSkipCurrent() {
     if (busy || !question || !isDeck) return;
+    endOptionPresses();
     onEdit?.();
     const { answers } = readCurrentPayload(target.fingerprint);
     const skipped = !isSkipped(question, answers);
@@ -160,6 +293,7 @@ export function useQuestionDeck(
 
   function fillRecommended() {
     if (busy || !isDeck) return;
+    endOptionPresses();
     onEdit?.();
     const {
       draft: nextAnswers,
@@ -169,21 +303,13 @@ export function useQuestionDeck(
     if (filledCount > 0) persist(nextAnswers, nextIndex);
   }
 
-  function buttonProps(press: () => void, letter?: string) {
+  const ignoreHeldKeys = Platform.OS === "web" && { onKeyDownCapture: preventRepeatedActivation };
+
+  function buttonProps(press: () => void) {
     return {
-      ...(Platform.OS === "web" && { onKeyDownCapture: preventRepeatedActivation }),
+      ...ignoreHeldKeys,
       onPress(event: GestureResponderEvent) {
-        const click = event.nativeEvent;
-        const repeated = "detail" in click && typeof click.detail === "number" && click.detail > 1;
-        if (repeated) {
-          const previous = lastOption.current;
-          if (letter === undefined || previous?.questionId !== question?.id) return;
-          // A double-click on a single choice would otherwise select it and clear it again.
-          if (!question?.multiSelect && previous?.letter === letter) return;
-        }
-        lastOption.current =
-          letter !== undefined && question ? { questionId: question.id, letter } : null;
-        press();
+        if (readPress(event).count <= 1) press();
       },
     };
   }
@@ -206,6 +332,9 @@ export function useQuestionDeck(
     primaryButtonProps: buttonProps(activate),
     skipButtonProps: buttonProps(toggleSkipCurrent),
     fillRecommendedButtonProps: buttonProps(fillRecommended),
-    optionButtonProps: (letter: string) => buttonProps(() => toggleOption(letter), letter),
+    optionButtonProps: (letter: string) => ({
+      ...ignoreHeldKeys,
+      onPress: (event: GestureResponderEvent) => pressOption(event, letter),
+    }),
   };
 }

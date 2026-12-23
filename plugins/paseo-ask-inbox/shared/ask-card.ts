@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { historyQuestionAnswerSchema } from "./history";
 import { stripOptionLetterPrefix, stripQuestionNumberPrefix } from "./question-prefix";
 import type { ParsedOption, ParsedQuestion } from "./types";
 
@@ -17,6 +18,9 @@ export const QUESTION_DISMISSED_AT_METADATA_KEY = "ask-inbox.questionDismissedAt
 export const DISMISSED_CARD_METADATA_KEY = "ask-inbox.dismissedCard";
 
 export const DISMISSED_CARDS_METADATA_KEY = "ask-inbox.dismissedCards";
+
+/** Settled cards whose chat row is not written yet. */
+export const UNPUBLISHED_CARDS_METADATA_KEY = "ask-inbox.unpublishedCards";
 
 export const STRUCTURED_CARD_TURNS_METADATA_KEY = "ask-inbox.structuredCardTurns";
 
@@ -57,6 +61,7 @@ export const askCardDataSchema = z.object({
   status: askCardStatusSchema,
   answeredText: z.string().max(2000).optional(),
   answeredAt: z.string().max(64).optional(),
+  answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
   reason: z.enum(["replacement", "relocated"]).optional(),
   originTurnId: z.string().nullable().optional(),
   awaitingTurnEnd: z.boolean().optional(),
@@ -123,8 +128,13 @@ function stripRecommendedLabelCue(label: string): string {
 export function normalizeAskUserQuestions(
   rawQuestions: AskUserAsyncInput["questions"],
 ): ParsedQuestion[] {
+  const usedIds = new Set<string>();
   return rawQuestions.map((raw, qIndex) => {
     const questionNumber = qIndex + 1;
+    // Answers are stored by question id, so a repeated id would make one choice answer both.
+    let id = raw.id?.trim() || `q-${questionNumber}`;
+    while (usedIds.has(id)) id = `${id.slice(0, 48)}-${questionNumber}`;
+    usedIds.add(id);
     const rawOptions = raw.options ?? [];
     const options: ParsedOption[] = rawOptions.slice(0, 8).map((opt, oIndex) => {
       const letter = String.fromCharCode(65 + oIndex);
@@ -148,7 +158,7 @@ export function normalizeAskUserQuestions(
     });
 
     return {
-      id: raw.id?.trim() || `q-${questionNumber}`,
+      id,
       number: questionNumber,
       title: stripQuestionNumberPrefix(raw.title, questionNumber),
       options,
@@ -206,6 +216,18 @@ function parseAnyCardMetadata(raw: unknown): AskCardData | null {
 export function parsePendingCardMetadata(raw: unknown): AskCardData | null {
   const card = parseAnyCardMetadata(raw);
   return card && card.status === "pending" ? card : null;
+}
+
+export function parseSettledCards(raw: unknown): AskCardData[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    const card = parseAnyCardMetadata(entry);
+    return card && card.status !== "pending" ? [card] : [];
+  });
+}
+
+export function findSettledCard(raw: unknown, cardId: string): AskCardData | undefined {
+  return parseSettledCards(raw).find((card) => card.cardId === cardId);
 }
 
 export function sortPendingCardsChronologically<T extends { readonly createdAt: string }>(

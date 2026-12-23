@@ -34,6 +34,7 @@ import {
   findCompactionMessageId,
   idleMinutesForProvider,
   isCompactionTurn,
+  latestTurnId,
   manualCompactionMessageId,
   metadataValueForOverride,
   parsePluginCompactionTrigger,
@@ -1105,7 +1106,7 @@ export class IdleCompactTracker {
       return;
     }
 
-    if (tailEntries.at(-1)?.turnId !== turnId) {
+    if (latestTurnId(tailEntries) !== turnId) {
       this.tracked.set(agent.id, baseEntry);
       this.emit();
       return;
@@ -1238,7 +1239,7 @@ export class IdleCompactTracker {
           wholeTurns: true,
         });
         const tailEntries = entries as unknown as readonly TailTimelineEntry[];
-        const latestTailTurnId = tailEntries.at(-1)?.turnId ?? null;
+        const latestTailTurnId = latestTurnId(tailEntries);
         const alreadyCompacted =
           latestTailTurnId !== null &&
           (this.compactedTurns.get(agentId) === latestTailTurnId ||
@@ -1424,7 +1425,7 @@ export class IdleCompactTracker {
         wholeTurns: true,
       });
       const tailEntries = entries as unknown as readonly TailTimelineEntry[];
-      const latestTailTurnId = tailEntries.at(-1)?.turnId ?? null;
+      const latestTailTurnId = latestTurnId(tailEntries);
       const wasCompactionTurn = isCompactionTurn(tailEntries, entry.turnId);
 
       const decision = evaluateCompactionCandidate(

@@ -31,6 +31,7 @@ import { resolveNativeAnswerValue } from "./native-questions";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { useQuestionDeck } from "./use-question-deck";
 import { accentTextColor, typeScale } from "./theme";
+import { doublePressStyle } from "./web";
 
 function formatWaitAge(askedAt: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - askedAt) / 1000));
@@ -293,6 +294,7 @@ function InboxQuestion({
                   disabled={sending || dismissing}
                   {...deck.optionButtonProps(option.letter)}
                   style={({ pressed }) => ({
+                    ...doublePressStyle,
                     minHeight: 52,
                     paddingHorizontal: 14,
                     paddingVertical: 12,

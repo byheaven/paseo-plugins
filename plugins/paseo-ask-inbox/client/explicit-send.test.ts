@@ -111,9 +111,20 @@ function button(label: string) {
   if (!match) throw new Error(`Expected a button for ${label} in ${page()}`);
   return match;
 }
-const click = (label: string, detail = 1) => act(async () => {
-  button(label).dispatchEvent(new win.MouseEvent("click", { bubbles: true, detail }));
+// Browser events carry their own clock, so a test sets when each press happened, not when it was handled.
+let clock = 0;
+const pressAt = (label: string, at: number, detail = 1) => act(async () => {
+  clock = at;
+  const event = new win.MouseEvent("click", { bubbles: true, detail });
+  Object.defineProperty(event, "timeStamp", { value: at });
+  button(label).dispatchEvent(event);
 });
+const click = (label: string, detail = 1) => pressAt(label, clock + 1_000, detail);
+const doublePress = async (label: string, gap = 150, detail = 2) => {
+  await click(label);
+  await pressAt(label, clock + gap, detail);
+};
+const wait = (ms: number) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
 const type = (text: string) => act(() => {
   const input = win.document.querySelector("textarea")!;
   Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text);
@@ -144,15 +155,90 @@ for (const [name, surface] of Object.entries(surfaces)) {
     expect(sent[0]!["q-1"]).toMatchObject({ letters: ["B"], customText: "after the release" });
   });
 
-  test(`${name}: a second press clears the choice, a double-click does not`, async () => {
+  test(`${name}: a slow second press clears the choice without sending`, async () => {
     await show(item(1));
     await click("Keep 1");
-    await click("Keep 1", 2);
-    expect(pressed("Keep 1")).toBe("true");
     await click("Keep 1");
+    await wait(400);
     expect(pressed("Keep 1")).toBe("false");
     expect(button("发送").disabled).toBe(true);
     expect(sent).toEqual([]);
+  });
+
+  // Phones report no click count, so the same gesture must work without one.
+  for (const detail of [2, 1]) {
+    test(`${name}: a double press sends a new choice with its note (click count ${detail})`, async () => {
+      await show(item(1));
+      await type("after the release");
+      await doublePress("Change 1", 150, detail);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!["q-1"]).toMatchObject({ letters: ["B"], customText: "after the release" });
+    });
+  }
+
+  test(`${name}: a double press on the current choice keeps it and sends once`, async () => {
+    await show(item(1));
+    await click("Keep 1");
+    await click("Keep 1");
+    expect(pressed("Keep 1")).toBe("true");
+    await pressAt("Keep 1", clock + 200, 2);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!["q-1"]).toMatchObject({ letters: ["A"] });
+    await wait(400);
+    expect(sent).toHaveLength(1);
+  });
+
+  test(`${name}: a double press moves through a deck, returns to a gap, then sends`, async () => {
+    await show(item(3));
+    await doublePress("Keep 1");
+    expect(page()).toContain("Topic 2");
+    await click("第 3 题，待答");
+    await doublePress("Change 3");
+    expect(sent).toEqual([]);
+    expect(page()).toContain("Topic 2");
+    await doublePress("Keep 2");
+    expect(page()).toContain("Topic 3");
+    await doublePress("Change 3");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      "q-1": { letters: ["A"] }, "q-2": { letters: ["A"] }, "q-3": { letters: ["B"] },
+    });
+  });
+
+  test(`${name}: extra presses in one burst never touch the next question`, async () => {
+    await show(item(2));
+    await doublePress("Keep 1", 100, 1);
+    await pressAt("Keep 2", clock + 100);
+    await pressAt("Keep 2", clock + 100);
+    expect(sent).toEqual([]);
+    expect(pressed("Keep 2")).toBe("false");
+  });
+
+  test(`${name}: fast presses that are not one confirmed choice never send`, async () => {
+    await show(item(1));
+    await click("Keep 1");
+    await pressAt("Change 1", clock + 100, 2);
+    expect([pressed("Keep 1"), pressed("Change 1")]).toEqual(["false", "true"]);
+    await type("typed between the two presses");
+    await pressAt("Change 1", clock + 100, 1);
+    expect(sent).toEqual([]);
+    await act(() => root.render(null));
+    resetDraftStoreForTests({ webAdapter: null });
+    await show(item(1, true));
+    await click("Change 1");
+    await doublePress("Keep 1");
+    await doublePress("Keep 1", 150, 1);
+    expect(sent).toEqual([]);
+    expect([pressed("Keep 1"), pressed("Change 1")]).toEqual(["false", "true"]);
+  });
+
+  test(`${name}: acting right after clearing a choice uses the cleared state`, async () => {
+    await show(item(1));
+    await click("Keep 1");
+    await click("Keep 1");
+    await click("发送");
+    expect(sent).toEqual([]);
+    expect(pressed("Keep 1")).toBe("false");
   });
 
   test(`${name}: a deck moves only from its button, and Enter still sends the last answer`, async () => {
@@ -187,6 +273,18 @@ for (const [name, surface] of Object.entries(surfaces)) {
     }
   });
 }
+
+test("an offline host keeps a double-pressed choice as a draft", async () => {
+  const it = item(2);
+  await act(() => root.render(h(QuestionCard, {
+    item: it, theme, compact: false, offline: true, hasNext: false, onOpenAgent: noop, onOpenFile: noop,
+    onAnsweredOrStale: noop, onBusyChange: noop, onSkip: noop,
+  })));
+  await doublePress("Keep 1");
+  expect(page()).toContain("Topic 1");
+  expect(pressed("Keep 1")).toBe("true");
+  expect(sent).toEqual([]);
+});
 
 test("a stored draft from the tap-to-send version is restored and waits for Send", async () => {
   const it = item(1);

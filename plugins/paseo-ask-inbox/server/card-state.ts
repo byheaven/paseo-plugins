@@ -90,6 +90,14 @@ import {
   type TextQuestionInboxItem,
 } from "../shared/types";
 import { isUserFacingReply } from "../shared/reply-source";
+import {
+  buildSettledCard,
+  buildWaitingCardsPatch,
+  publishSettledCard,
+  publishWaitingCards,
+  waitingCards,
+  withdrawSettledCard,
+} from "./settled-card-rows";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
@@ -595,6 +603,8 @@ async function settleCard(
     readonly callbacks?: CardStateCallbacks;
     readonly explicitAnswers?: Record<string, HistoryQuestionAnswer>;
     readonly projectMeta?: AgentProjectMeta;
+    /** The card's chat row, when the caller already wrote it or tried to. */
+    readonly row?: { readonly card: AskCardData; readonly published: boolean };
   } = {},
 ): Promise<PendingCard[]> {
   const { answer, callbacks, explicitAnswers } = options;
@@ -615,6 +625,12 @@ async function settleCard(
     projectMeta = extractProjectMeta(refreshed?.project);
   }
   const answeredAt = new Date().toISOString();
+  const settledCard =
+    options.row?.card ??
+    buildSettledCard(card, { status, settledAt: answeredAt, answer, answers: explicitAnswers });
+  // The chat hides this row while the card is still pending, so writing it first leaves no gap.
+  const published =
+    options.row?.published ?? (await publishSettledCard(handle, agent, settledCard));
   const remaining = pendingCards.filter((candidate) => candidate.cardId !== card.cardId);
   const existingDismissed = storedDismissedCards(agent).filter(
     (candidate) => candidate.cardId !== card.cardId,
@@ -622,6 +638,7 @@ async function settleCard(
   const patch: Record<string, MetadataJsonValue> = {
     ...buildPendingCardsPatch(remaining),
     ...buildStructuredCardTurnsPatch(agent.metadata, [card, ...remaining]),
+    ...buildWaitingCardsPatch(agent.metadata, card.cardId, published ? undefined : settledCard),
   };
   let recordedLedger: HistoryLedgerRecord | null = null;
 
@@ -1926,6 +1943,11 @@ export function reconcileTurn(
         error instanceof Error ? error.message : String(error),
       );
     }
+    if (finished) {
+      await publishWaitingCards(handle, turnId).catch(() => {
+        console.warn("Ask Inbox could not show a settled card in the chat. It will be tried again after the next turn.", agent.id);
+      });
+    }
     if (!hasTrackedTextQuestion && !maybeReport && !extractScheduleId(agent.labels)) return;
     const tracked = callbacks?.getTrackedTextQuestion?.(agent.id);
     if (!(await isUserFacingReply(paseo, agent, { tracked }))) return;
@@ -1972,7 +1994,8 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
       const hasStoredError = Boolean(
         parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]),
       );
-      if ((!hasStoredCard && !hasStoredError) || snapshot.archivedAt || isHiddenHelperAgent(snapshot))
+      const hasWaitingCard = waitingCards(snapshot.metadata).length > 0;
+      if ((!hasStoredCard && !hasStoredError && !hasWaitingCard) || snapshot.archivedAt || isHiddenHelperAgent(snapshot))
         continue;
       try {
         await serialize(snapshot.id, async () => {
@@ -2001,6 +2024,7 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
             callbacks,
             projectMeta,
           });
+          await publishWaitingCards(handle);
         });
       } catch (error) {
         failed++;
@@ -2185,6 +2209,7 @@ export function actOnAskCard(
         ...buildPendingCardsPatch(nextCards),
         ...buildDismissedCardsPatch(remainingDismissed),
         ...buildStructuredCardTurnsPatch(agent.metadata, nextCards),
+        ...buildWaitingCardsPatch(agent.metadata, dismissed.cardId),
       };
       const latestHistory = agent.metadata?.[HISTORY_METADATA_KEY];
       if (
@@ -2209,9 +2234,14 @@ export function actOnAskCard(
     const existingSubmission = await findExplicitCardSubmission(handle, card, page => {
       needsAnchor ||= hasLaterConversationActivity(page, agent, card);
     });
-    const acceptAnswer = (submittedCard: PendingCard, answer: string) => {
+    const acceptAnswer = (
+      submittedCard: PendingCard,
+      answer: string,
+      row?: { card: AskCardData; published: boolean },
+    ) => {
       settleAfterReply(settleCard(handle, agent, cards, submittedCard, "answered", {
         answer,
+        row,
         callbacks,
         explicitAnswers: submittedCard.submissionAnswers,
         projectMeta,
@@ -2252,6 +2282,14 @@ export function actOnAskCard(
       ...(answers ? { submissionAnswers: answers } : {}),
     };
     const workingCards = cards.map(candidate => candidate.cardId === card.cardId ? pending : candidate);
+    const settledCard = buildSettledCard(card, {
+      status: "answered",
+      settledAt: new Date().toISOString(),
+      answer,
+      answers,
+    });
+    // Before the answer goes out, so the card stands right above it.
+    const published = await publishSettledCard(handle, agent, settledCard);
     await handle.setMetadata(buildPendingCardsPatch(workingCards));
     const outgoingText = formatCardAnswerWithAnchor(card, answer, needsAnchor);
     try {
@@ -2259,13 +2297,14 @@ export function actOnAskCard(
     } catch (error) {
       if (isDefiniteSendRejection(error, agent)) {
         await handle.setMetadata(buildPendingCardsPatch(cards));
+        if (published) await withdrawSettledCard(handle, settledCard);
         throw new Error(`${ASK_INBOX_SEND_REJECTED} ${error.message}`);
       }
       const received = await findExplicitCardSubmission(handle, pending);
       if (received === undefined) throw unknownReceipt();
     }
 
-    acceptAnswer(pending, answer);
+    acceptAnswer(pending, answer, { card: settledCard, published });
     return { status: "answered" as const };
   });
 }

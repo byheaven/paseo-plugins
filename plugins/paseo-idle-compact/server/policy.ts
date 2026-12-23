@@ -104,6 +104,11 @@ export function idleMinutesForProvider(
   }
 }
 
+/** Rows another plugin adds to an idle conversation carry no turn, so they never count as newer work. */
+export function latestTurnId(entries: readonly TailTimelineEntry[]): string | null {
+  return entries.findLast((entry) => entry.turnId)?.turnId ?? null;
+}
+
 export function isCompactionTurn(
   entries: readonly TailTimelineEntry[],
   turnId: string,
