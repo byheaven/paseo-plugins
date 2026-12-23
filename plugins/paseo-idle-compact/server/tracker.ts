@@ -210,6 +210,26 @@ export class IdleCompactTracker {
     this.emit();
   }
 
+  async getDashboardResponse(
+    range: DashboardRange,
+    { force, allowPending }: { force?: boolean; allowPending?: boolean },
+  ) {
+    const result = this.getDashboard(range, { force });
+    if (!allowPending || force) return result;
+    // Older clients expect a complete snapshot even on a cold host.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        result,
+        new Promise<{ pending: true }>((resolve) => {
+          timer = setTimeout(() => resolve({ pending: true }), 2_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async getDashboard(
     range: DashboardRange,
     options?: { force?: boolean },
@@ -220,9 +240,8 @@ export class IdleCompactTracker {
     const now = Date.now();
     const { cached } = state;
     if (!options?.force) {
-      if (state.retryAt && now < state.retryAt) {
-        if (cached) return { ...cached.snapshot, refreshState: "failed" };
-        throw new Error("Dashboard refresh failed");
+      if (cached && !state.flight && state.retryAt && now < state.retryAt) {
+        return { ...cached.snapshot, refreshState: "failed" };
       }
       if (!state.flight && cached && cached.revision === this.dashboardRevision && now < cached.expiresAt) {
         return cached.snapshot;
@@ -804,12 +823,16 @@ export class IdleCompactTracker {
     turnId: string | null,
     paseo: PaseoApi,
   ): Promise<void> {
-    this.invalidateDashboardCache();
-    if (outcome.kind === "completed" && turnId) {
-      await this.onTurnCompleted(agent, turnId, paseo);
-      return;
+    try {
+      if (outcome.kind === "completed" && turnId) {
+        await this.onTurnCompleted(agent, turnId, paseo);
+      } else {
+        await this.onTurnFailedOrCanceled(agent, outcome, turnId, paseo);
+      }
+    } finally {
+      // A scan started during session refresh may still have read the previous ledger.
+      this.invalidateDashboardCache();
     }
-    await this.onTurnFailedOrCanceled(agent, outcome, turnId, paseo);
   }
 
   private async onTurnFailedOrCanceled(

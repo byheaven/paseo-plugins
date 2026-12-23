@@ -10,6 +10,7 @@ class DashboardPending extends Error {}
 export function dashboardQuery(
   bridge: Pick<RegisteredHostBridge, "hostId" | "fetchDashboard">,
   range: DashboardRange,
+  timeoutMs = DASHBOARD_HOST_TIMEOUT_MS,
 ): UseQueryOptions<HostDashboardSnapshot> {
   return {
     queryKey: ["paseo-idle-compact", "dashboard", range, bridge.hostId],
@@ -19,7 +20,7 @@ export function dashboardQuery(
         const result = await Promise.race([
           bridge.fetchDashboard(range, true),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new HostDashboardTimeoutError()), DASHBOARD_HOST_TIMEOUT_MS);
+            timer = setTimeout(() => reject(new HostDashboardTimeoutError()), timeoutMs);
           }),
         ]);
         if ("pending" in result) throw new DashboardPending();

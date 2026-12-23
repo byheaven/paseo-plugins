@@ -35,3 +35,30 @@ test("a cold but responsive host retries, while a later disconnect retains data 
     client.clear();
   }
 });
+
+test("an unresponsive host times out once and preserves its last snapshot", async () => {
+  const client = new QueryClient();
+  const nowMs = Date.now();
+  const ready = buildHostDashboard({
+    nowMs, range: "30d", turns: [], config: idleCompactSettings.schema.parse({}),
+    ledger: { version: 1, startedAtMs: nowMs, records: [] },
+  });
+  let requests = 0;
+  const query = dashboardQuery({
+    hostId: "silent",
+    fetchDashboard: () => {
+      requests++;
+      return new Promise(() => {});
+    },
+  }, "30d", 10);
+  client.setQueryData(query.queryKey, ready);
+  try {
+    await assert.rejects(client.fetchQuery({ ...query, retryDelay: 1 }));
+    const state = client.getQueryState(query.queryKey)!;
+    assert.equal(requests, 1);
+    assert.equal(state.data, ready);
+    assert.equal(dashboardIssue(state.data, state.error), "timeout");
+  } finally {
+    client.clear();
+  }
+});

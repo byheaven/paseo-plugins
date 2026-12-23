@@ -830,3 +830,88 @@ test("an invalidation during a scan stays dirty and forced reads join one follow
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a dashboard built while compaction is settling refreshes after the ledger write", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-ledger-"));
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(dir, "ledger.json")), async () => []);
+  const bot = makeBotAgent("settling", "antigravity");
+  const paseo = createFakePaseo(new Map([[bot.id, bot]]));
+  try {
+    await tracker.compactNow(bot.id, paseo);
+    const messageId = bot.sentCommands[0]!.messageId!;
+    const turnId = "acp:" + messageId;
+    bot.usedTokens = 12_000;
+    bot.tailEntries = [{ turnId, item: { type: "user_message", text: "/compact", clientMessageId: messageId } }];
+    const ref = paseo.agents.ref(bot.id);
+    const original = ref.timeline.refetch;
+    let before;
+    ref.timeline.refetch = async (options) => {
+      before = await tracker.getDashboard("30d");
+      return original(options);
+    };
+    paseo.agents.ref = () => ref;
+    await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, turnId, paseo);
+    assert.equal(before.compactions.manualCount, 0);
+    assert.equal((await tracker.getDashboard("30d")).refreshState, "refreshing");
+    const current = await tracker.getDashboard("30d", { force: true });
+    assert.equal(current.compactions.manualCount, 1);
+    assert.equal(current.compactions.shedContextTokens, 308_000);
+  } finally {
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit cold retry recovers immediately and stale readers see forced recovery in progress", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-retry-"));
+  let calls = 0;
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(dir, "ledger.json")), async () => {
+    if (++calls % 2) throw new Error("read interrupted");
+    return [];
+  });
+  try {
+    await assert.rejects(tracker.getDashboard("30d"), /interrupted/);
+    assert.equal((await tracker.getDashboard("30d")).range, "30d");
+    await assert.rejects(tracker.getDashboard("30d", { force: true }), /interrupted/);
+    const recovery = tracker.getDashboard("30d", { force: true });
+    assert.equal((await tracker.getDashboard("30d")).refreshState, "refreshing");
+    await recovery;
+    assert.equal((await tracker.getDashboard("30d")).refreshState, undefined);
+    assert.equal(calls, 4);
+  } finally {
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("only opted-in cold callers get pending while legacy and forced requests share the scan", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-pending-"));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let scans = 0;
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(dir, "ledger.json")), async () => {
+    scans++;
+    await gate;
+    return [];
+  });
+  try {
+    const pending = tracker.getDashboardResponse("30d", { allowPending: true });
+    const legacy = tracker.getDashboardResponse("30d", {});
+    const forced = tracker.getDashboardResponse("30d", { allowPending: true, force: true });
+    let completed = 0;
+    for (const result of [legacy, forced]) void result.then(() => { completed++; });
+    assert.deepEqual(await pending, { pending: true });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(completed, 0);
+    release();
+    const ready = await legacy;
+    assert.ok("range" in ready && ready.range === "30d");
+    assert.equal(await forced, ready);
+    assert.equal(await tracker.getDashboardResponse("30d", { allowPending: true }), ready);
+    assert.equal(scans, 1);
+  } finally {
+    release();
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

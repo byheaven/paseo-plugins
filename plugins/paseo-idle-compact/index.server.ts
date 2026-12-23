@@ -71,22 +71,9 @@ export default function contribute(server: PluginServerContext) {
     return tracker.snapshot();
   });
 
-  server.handle(idleCompactDashboardRpc, async ({ range, force, allowPending }) => {
-    const result = tracker.getDashboard(range, { force });
-    if (!allowPending || force) return result;
-    // Older clients expect a complete snapshot even on a cold host.
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        result,
-        new Promise<{ pending: true }>((resolve) => {
-          timer = setTimeout(() => resolve({ pending: true }), 2_000);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  });
+  server.handle(idleCompactDashboardRpc, ({ range, ...options }) =>
+    tracker.getDashboardResponse(range, options),
+  );
 
   server.handle(idleCompactEventsSub, async (_input, { paseo, push, signal }) => {
     void tracker.ensureWatchingAgents(paseo);
