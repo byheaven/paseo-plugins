@@ -96,6 +96,7 @@ export const askCardDataSchema = z.object({
   answeredText: z.string().max(2000).optional(),
   answeredAt: z.string().max(64).optional(),
   answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
+  replacesCardId: z.string().min(1).max(96).optional(),
   reason: z.enum(["replacement", "relocated"]).optional(),
   /** Null once the question is known to be gone from the conversation. */
   anchor: askCardAnchorSchema.nullable().optional(),
@@ -129,6 +130,9 @@ export const askUserAsyncQuestionInputSchema = z.object({
 });
 
 export const askUserAsyncInputSchema = z.object({
+  replacesCardId: z.string().min(1).max(96).optional().describe(
+    "When revising an unanswered card from an earlier turn, supply its returned cardId. Omit for independent questions.",
+  ),
   summary: z.string().max(200).optional(),
   context: z
     .string()

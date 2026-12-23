@@ -70,6 +70,7 @@ export function createAskUserAsyncTool(
       const cardData: AskCardData = {
         cardId,
         createdAt,
+        ...(input.replacesCardId ? { replacesCardId: input.replacesCardId } : {}),
         ...(input.context?.trim() ? { context: input.context.trim() } : {}),
         ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
         questions: questions.map((q, index) => ({

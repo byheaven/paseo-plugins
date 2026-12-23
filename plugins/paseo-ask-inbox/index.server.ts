@@ -167,6 +167,7 @@ export default function contribute(server: PluginServerContext) {
     },
     onCardSettled: (agentId, cardId, status) => {
       if (status !== "answered") clearCard(agentId, cardId, paseo);
+      if (status === "superseded") inboxIndexer.acceptCard(agentId, cardId);
       inboxIndexer.invalidateAgent(agentId);
       inboxIndexer.scheduleRefresh(paseo, 30);
     },

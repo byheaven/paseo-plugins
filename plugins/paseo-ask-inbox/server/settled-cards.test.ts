@@ -279,6 +279,73 @@ test("two matching decks in one turn are independent even after an answer and re
   assert.deepEqual(chat.pending(), ["one"]);
 });
 
+test("a client answering before restore cannot leave an older version open or submit it again", async () => {
+  const chat = revisions();
+  await chat.followUp();
+  await chat.post(chat.deck("revision", true), "second");
+  chat.faults.readsLeft = 0;
+  await chat.reply("second");
+  assert.deepEqual(chat.pending(), ["original", "revision"]);
+  delete chat.faults.readsLeft;
+  assert.equal((await chat.act("answer", "revision")).status, "answered");
+  await chat.settled(2);
+  assert.deepEqual(chat.pending(), []);
+  assert.equal((await chat.act("answer", "original")).status, "stale");
+});
+
+test("a targeted replacement works with rewritten questions and leaves unrelated cards pending", async () => {
+  const chat = revisions();
+  await chat.post(chat.card("a", 1), "first");
+  await chat.post(chat.card("b", 2), "first");
+  await chat.reply("first");
+  await chat.post({ ...chat.deck("revision", true), replacesCardId: "a" }, "second");
+  await chat.reply("second");
+  assert.deepEqual(chat.pending(), ["b", "revision"]);
+  assert.equal((await chat.settled(1))[0]!.cardId, "a");
+});
+
+test("a second turn with positional ids or only one shared question is independent", async () => {
+  const chat = revisions();
+  await chat.post(chat.card("first-defaults", 1), "first");
+  await chat.followUp();
+  await chat.post(chat.card("more-defaults", 115), "second");
+  const review = chat.deck("adjacent", true);
+  await chat.post({ ...review, questions: review.questions.slice(2, 3) }, "second");
+  await chat.reply("second");
+  assert.equal(chat.pending().length, 4);
+  await chat.settled(0);
+});
+
+test("an uncertain submission is preserved and its late receipt takes priority over a revision", async () => {
+  const chat = revisions();
+  await chat.followUp();
+  chat.faults.send = async () => { throw new Error("socket closed"); };
+  await assert.rejects(chat.act("answer", "original"));
+  await chat.post(chat.deck("revision", true), "second");
+  await chat.reply("second");
+  assert.deepEqual(chat.pending(), ["original", "revision"]);
+  chat.add({ type: "user_message", text: "Keep", clientMessageId: "ask-inbox:answer:original" }, "third");
+  await chat.turnEnds("third");
+  assert.equal((await chat.settled(1))[0]!.status, "answered");
+  assert.deepEqual(chat.pending(), ["revision"]);
+});
+
+test("a revision found only in history needs evidence of a later turn", async () => {
+  const chat = revisions();
+  await chat.followUp();
+  const card = chat.deck("revision", true);
+  chat.ask("revision", "second", "later");
+  chat.history.push({
+    id: `${chat.agent.id}:revision:answered`, agentId: chat.agent.id, kind: "structured-question",
+    action: "answered", handledAtMs: Date.now(), replyAtIso: card.createdAt, cardId: card.cardId,
+    summary: "Revision", questions: card.questions, responseText: "Next week",
+  } as HistoryLedgerRecord);
+  chat.restart();
+  await restorePendingCards(chat.paseo, chat.callbacks);
+  assert.deepEqual(chat.pending(), []);
+  assert.deepEqual(chat.anchorsOf(await chat.settled(2)), ["first", "later"]);
+});
+
 test("a reply is found across pages", async () => {
   const chat = conversation(["one", "two"], 2);
   for (let turn = 2; turn < 6; turn += 1) {

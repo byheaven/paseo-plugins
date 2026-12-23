@@ -87,6 +87,11 @@ function isMatchingReply(item: TimelineItem, cardId?: string): item is TimelineI
   return true;
 }
 
+export function isPlainFollowUp(item: TimelineItem): boolean {
+  return isMatchingReply(item) && !!item.text.trim() && !item.text.trimStart().startsWith(">") &&
+    ![item.clientMessageId, item.messageId].some(id => id?.startsWith("ask-inbox-note-"));
+}
+
 function isMatchingAnchorAssistant(
   row: TimelinePage["entries"][number],
   anchorText: string,

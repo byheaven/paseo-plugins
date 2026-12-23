@@ -2574,8 +2574,7 @@ export async function probeLiveItemSettlementDetails(
   }
 
   if (item.kind === "structured-question") {
-    // Pending ask_user_async cards stay open across side quotes, inline annotations, and plain
-    // chat follow-ups — settling only when explicitly answered/dismissed (or agent archived).
+    // Only the host retires a replaced card. A plain follow-up alone never answers one.
     const pendingCards = parsePendingCardsMetadata(meta);
     if (pendingCards.some((card) => card.cardId === item.cardId)) {
       return { outcome: "open" };

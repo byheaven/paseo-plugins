@@ -47,6 +47,7 @@ export function buildSettledCard(
     createdAt: card.createdAt,
     ...(card.summary ? { summary: card.summary } : {}),
     ...(card.reason ? { reason: card.reason } : {}),
+    ...(card.replacesCardId ? { replacesCardId: card.replacesCardId } : {}),
     questions: card.questions,
     status,
     answeredAt: settledAt,
