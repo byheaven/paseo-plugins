@@ -93,9 +93,6 @@ export default function contribute(server: PluginServerContext) {
   let currentConfig: AskInboxConfig = DEFAULT_ASK_INBOX_CONFIG;
   const getConfig = () => currentConfig;
 
-  const scheduleCleanup = new ScheduleCleanupCoordinator({
-    getOptOutLabel: () => currentConfig.idleArchiveOptOutLabel,
-  });
   const draftStore = new ServerDraftStore();
   const historyStore = new ServerHistoryStore({ getConfig });
   const settledCards = new ServerSettledCardStore({
@@ -124,9 +121,8 @@ export default function contribute(server: PluginServerContext) {
   });
   const notifier = new AskNotifier((notice, paseo) => notices.enqueue(notice, paseo));
   const notices: NoticeQueue = new NoticeQueue(server.notifications, inboxIndexer, notifier);
-  const idleArchive = new IdleArchiveCoordinator({
-    getConfig,
-    getInboxSnapshot: async (paseo) => {
+  const archiveReaders = {
+    getInboxSnapshot: async (paseo: PluginHandlerContext["paseo"]) => {
       const snapshot = await inboxIndexer.getSnapshot(paseo, { force: true });
       const health = inboxIndexer.getLastScanHealth();
       return {
@@ -143,6 +139,11 @@ export default function contribute(server: PluginServerContext) {
         return { readable: false, agentIds: [] };
       }
     },
+  };
+  const idleArchive = new IdleArchiveCoordinator({ getConfig, ...archiveReaders });
+  const scheduleCleanup = new ScheduleCleanupCoordinator({
+    getOptOutLabel: () => currentConfig.idleArchiveOptOutLabel,
+    ...archiveReaders,
   });
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
   const pendingPermissionRequests = new Map<

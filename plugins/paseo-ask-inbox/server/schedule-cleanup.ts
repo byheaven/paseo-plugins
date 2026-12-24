@@ -1,26 +1,24 @@
 import type { PluginHandlerContext, PluginHookAgent } from "@getpaseo/plugin/server";
-import { parsePendingCardsMetadata } from "../shared/ask-card";
 import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
-import {
-  hasActiveRecoveryMetadata,
-  isRecoverySyntheticMessageId,
-} from "../shared/recovery-contract";
-import { unacknowledgedError } from "../shared/error-occurrence";
+import { isRecoverySyntheticMessageId } from "../shared/recovery-contract";
 import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
-import {
-  extractParentAgentLink,
-  extractScheduleId,
-  resolveSameWorkspaceChild,
-} from "../shared/project-classifier";
-import {
-  extractPendingReplyFromTimeline,
-  isSystemEnvelope,
-} from "../shared/question-parser";
+import { extractParentAgentLink, extractScheduleId } from "../shared/project-classifier";
+import { isSystemEnvelope } from "../shared/question-parser";
 import {
   extractLatestAssistantReply,
   isNoReplyText,
   parseReportBlocks,
 } from "../shared/report-blocks";
+import { hasBlockingAgentState, type ArchiveAgent } from "./archive-agent";
+import {
+  createArchiveHost,
+  prepareWorktreeForArchive,
+  readArchiveState,
+  workspaceStateBlocker,
+  workspaceBlocker,
+  type IdleArchiveDeps,
+  type IdleArchiveWorkspace,
+} from "./idle-archive";
 import type { ProjectedTimelineRow } from "../shared/types";
 import { getScheduleMetaById, type ScheduleMetaEntry } from "./schedule-meta";
 
@@ -28,47 +26,10 @@ type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
 type AgentSnapshot = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
 
-const ACTIVE_AGENT_STATUSES = new Set(["running", "initializing"]);
-const ACTIVE_WORKSPACE_STATUSES = new Set(["running", "waiting", "needs_input"]);
-const OPEN_AGENT_TAB_PREFIX = "paseo.open-agent-tab.";
-const AGENT_LIST_PAGE_SIZE = 100;
-const MAX_AGENT_LIST_PAGES = 20;
 const DEFAULT_NO_REPLY_SETTLE_DELAY_MS = 500;
 
-export interface ScheduleCleanupAgent {
-  readonly id: string;
-  readonly workspaceId?: string | null;
-  readonly parentAgentId?: string | null;
-  readonly cwd?: string | null;
-  readonly status: string;
-  readonly createdAt?: string | null;
-  readonly updatedAt?: string | null;
-  readonly lastUserMessageAt?: string | null;
-  readonly archivedAt?: string | null;
-  readonly background?: boolean;
-  readonly internal?: boolean;
-  readonly activeTurn?: unknown;
-  readonly backgroundWork?: { readonly count: number } | null;
-  readonly waitingOn?: number;
-  readonly localWaitingOn?: number;
-  readonly pendingPermissions?: ReadonlyArray<{ readonly kind?: string | null }> | null;
-  readonly persistence?: unknown;
-  readonly lastError?: unknown;
-  readonly attentionReason?: string | null;
-  readonly attentionTimestamp?: string | null;
-  readonly labels?: Readonly<Record<string, string>> | null;
-  readonly metadata?: Readonly<Record<string, unknown>> | null;
-}
-
-export interface ScheduleCleanupWorkspace {
-  readonly id: string;
-  readonly pinnedAt?: string | null;
-  readonly labels?: readonly string[] | null;
-  readonly background?: boolean;
-  readonly archivingAt?: string | null;
-  readonly archivedAt?: string | null;
-  readonly status?: string | null;
-}
+export type ScheduleCleanupAgent = ArchiveAgent;
+export type ScheduleCleanupWorkspace = IdleArchiveWorkspace;
 
 export interface TimelineEntryLike extends ProjectedTimelineRow {
   readonly item: {
@@ -91,18 +52,12 @@ export interface ScheduleCleanupResult {
   readonly archivedAgents: string[];
 }
 
-export interface ScheduleCleanupOptions {
+export interface ScheduleCleanupOptions extends Pick<IdleArchiveDeps, "getInboxSnapshot" | "getPendingAnnotationState" | "listScheduleTargets"> {
   readonly getScheduleMeta?: (scheduleId: string) => Promise<ScheduleMetaEntry | null>;
   readonly getOptOutLabel?: () => string;
   readonly settleDelayMs?: number;
   readonly log?: (message: string) => void;
   readonly warn?: (message: string, error?: unknown) => void;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }
 
 function parseTimestampMs(value: unknown): number {
@@ -113,44 +68,6 @@ function parseTimestampMs(value: unknown): number {
 }
 
 
-export function hasOpenAgentTab(labels?: Readonly<Record<string, string>> | null): boolean {
-  if (!labels) return false;
-  for (const [key, value] of Object.entries(labels)) {
-    if (!key.startsWith(OPEN_AGENT_TAB_PREFIX)) continue;
-    const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
-    if (normalized && normalized !== "false" && normalized !== "0") return true;
-  }
-  return false;
-}
-
-export function hasPersistedAsyncQuestions(persistence: unknown): boolean {
-  const persistenceObj = asRecord(persistence);
-  const metadataObj = asRecord(persistenceObj?.metadata);
-  const rawRecords = Array.isArray(metadataObj?.asyncQuestions) ? metadataObj.asyncQuestions : [];
-  for (const rawRecord of rawRecords) {
-    const record = asRecord(rawRecord);
-    if (!record || record.resolution !== undefined) continue;
-    const itemObj = asRecord(record.item);
-    const itemId = typeof itemObj?.id === "string" ? itemObj.id.trim() : "";
-    const rawQuestions = Array.isArray(itemObj?.questions) ? itemObj.questions : [];
-    if (itemId && rawQuestions.length > 0) return true;
-  }
-  return false;
-}
-
-export function isAgentIdle(
-  agent: Pick<
-    ScheduleCleanupAgent,
-    "status" | "activeTurn" | "backgroundWork" | "waitingOn" | "localWaitingOn"
-  >,
-): boolean {
-  if (ACTIVE_AGENT_STATUSES.has(agent.status)) return false;
-  if (agent.activeTurn) return false;
-  if ((agent.backgroundWork?.count ?? 0) > 0) return false;
-  if ((agent.waitingOn ?? 0) > 0 || (agent.localWaitingOn ?? 0) > 0) return false;
-  return true;
-}
-
 export function isTopLevelScheduledAgent(agent: ScheduleCleanupAgent): string | null {
   if (agent.archivedAt || agent.background || isHiddenHelperAgent(agent)) return null;
   if (extractParentAgentLink(agent)) return null;
@@ -158,39 +75,11 @@ export function isTopLevelScheduledAgent(agent: ScheduleCleanupAgent): string | 
   return extractScheduleId(agent.labels as Record<string, string> | null);
 }
 
-export function hasBlockingAgentState(
-  agent: ScheduleCleanupAgent,
-  options?: { readonly allowPendingQuestions?: boolean },
-): boolean {
-  if (!isAgentIdle(agent)) return true;
-  if (agent.status === "error") return true;
-  if (unacknowledgedError(agent)) return true;
-  if (hasActiveRecoveryMetadata(agent.metadata)) return true;
-
-  const permissions = agent.pendingPermissions ?? [];
-  if (options?.allowPendingQuestions) {
-    if (permissions.some((req) => req.kind !== "question")) return true;
-    return false;
-  }
-
-  if (permissions.length > 0) return true;
-  if (hasPersistedAsyncQuestions(agent.persistence)) return true;
-  if (parsePendingCardsMetadata(agent.metadata).length > 0) return true;
-  return false;
-}
-
 export function isWorkspaceSafeToArchive(
   workspace: ScheduleCleanupWorkspace | null | undefined,
   optOutLabel = "keep",
 ): boolean {
-  if (!workspace) return false;
-  if (workspace.background || workspace.archivingAt || workspace.archivedAt || workspace.pinnedAt) {
-    return false;
-  }
-  const optOut = optOutLabel.trim();
-  if (optOut && (workspace.labels ?? []).includes(optOut)) return false;
-  if (workspace.status && ACTIVE_WORKSPACE_STATUSES.has(workspace.status)) return false;
-  return true;
+  return !!workspace && !workspace.background && !workspaceStateBlocker(workspace, optOutLabel);
 }
 
 export function extractTurnAssistantReply(
@@ -295,9 +184,6 @@ export function classifyCompletedScheduleTurn(params: {
     if (hasBlockingAgentState(params.agent, { allowPendingQuestions: false })) {
       return { kind: "ignore", reason: "no_reply_blocked" };
     }
-    if (hasOpenAgentTab(params.agent.labels)) {
-      return { kind: "ignore", reason: "no_reply_open_tab" };
-    }
     return { kind: "no_reply" };
   }
   if (hasBlockingAgentState(params.agent, { allowPendingQuestions: true })) {
@@ -327,8 +213,7 @@ function isDisposableWorkspaceHelper(member: ScheduleCleanupAgent): boolean {
     member.internal === true &&
     !extractParentAgentLink(member) &&
     !hasAnyBotIdentityMarker(member) &&
-    !hasBlockingAgentState(member) &&
-    !hasOpenAgentTab(member.labels)
+    !hasBlockingAgentState(member)
   );
 }
 
@@ -339,12 +224,12 @@ export function canArchiveWorkspaceForAgent(
   for (const member of workspaceAgents) {
     if (member.archivedAt) continue;
     if (member.id === targetAgentId) {
-      if (residentBot(member) || hasBlockingAgentState(member) || hasOpenAgentTab(member.labels)) {
+      if (residentBot(member) || hasBlockingAgentState(member)) {
         return false;
       }
       continue;
     }
-    if (hasBlockingAgentState(member) || hasOpenAgentTab(member.labels)) return false;
+    if (hasBlockingAgentState(member)) return false;
     if (extractParentAgentLink(member)?.parentAgentId === targetAgentId) continue;
     if (isDisposableWorkspaceHelper(member)) continue;
     return false;
@@ -381,8 +266,8 @@ export function selectSupersededScheduleCandidates(params: {
     if (agent.id === currentAgent.id) continue;
     if (isTopLevelScheduledAgent(agent) !== scheduleId) continue;
     const candidateCreatedMs = parseTimestampMs(agent.createdAt);
-    if (currentCreatedMs > 0 && candidateCreatedMs > currentCreatedMs) continue;
-    if (hasBlockingAgentState(agent) || hasOpenAgentTab(agent.labels)) continue;
+    if (!candidateCreatedMs || candidateCreatedMs >= currentCreatedMs) continue;
+    if (hasBlockingAgentState(agent)) continue;
     standaloneAgents.push(agent);
   }
 
@@ -400,7 +285,7 @@ export function selectSupersededScheduleCandidates(params: {
       if (extractScheduleId(member.labels as Record<string, string> | null) === scheduleId) {
         scheduleOwnerIds.add(member.id);
         const memberCreatedMs = parseTimestampMs(member.createdAt);
-        if (currentCreatedMs > 0 && memberCreatedMs > currentCreatedMs) {
+        if (!memberCreatedMs || memberCreatedMs >= currentCreatedMs) {
           hasNewerRun = true;
         }
       }
@@ -409,7 +294,7 @@ export function selectSupersededScheduleCandidates(params: {
     if (scheduleOwnerIds.size === 0 || hasNewerRun) continue;
 
     let eligible = true;
-    const visibleMembers: ScheduleCleanupAgent[] = [];
+    let hasVisibleMember = false;
 
     for (const member of members) {
       if (residentBot(member)) {
@@ -424,17 +309,15 @@ export function selectSupersededScheduleCandidates(params: {
         eligible = false;
         break;
       }
-      if (hasBlockingAgentState(member) || hasOpenAgentTab(member.labels)) {
+      if (hasBlockingAgentState(member)) {
         eligible = false;
         break;
       }
-      if (!isHiddenHelperAgent(member)) {
-        visibleMembers.push(member);
-      }
+      if (!isHiddenHelperAgent(member)) hasVisibleMember = true;
     }
 
-    if (!eligible || visibleMembers.length === 0) continue;
-    workspaceCandidates.push({ workspaceId, agents: visibleMembers });
+    if (!eligible || !hasVisibleMember) continue;
+    workspaceCandidates.push({ workspaceId, agents: members });
   }
 
   workspaceCandidates.sort((a, b) => a.workspaceId.localeCompare(b.workspaceId));
@@ -447,61 +330,6 @@ async function refreshCleanupWorkspace(
   workspaceId: string,
 ): Promise<ScheduleCleanupWorkspace | null> {
   return paseo.workspaces.ref(workspaceId).refresh().catch(() => null);
-}
-
-async function listActiveHostAgents(paseo: Paseo): Promise<ScheduleCleanupAgent[]> {
-  const agents: ScheduleCleanupAgent[] = [];
-  let cursor: string | undefined;
-
-  for (let pageIndex = 0; pageIndex < MAX_AGENT_LIST_PAGES; pageIndex++) {
-    const page = await paseo.agents.list({
-      includeBackground: true,
-      filter: { includeArchived: false },
-      page: cursor
-        ? { limit: AGENT_LIST_PAGE_SIZE, cursor }
-        : { limit: AGENT_LIST_PAGE_SIZE },
-    });
-    for (const entry of page.entries) {
-      agents.push(entry.agent);
-    }
-    const nextCursor = page.pageInfo?.nextCursor ?? undefined;
-    if (!page.pageInfo?.hasMore || !nextCursor || nextCursor === cursor) {
-      break;
-    }
-    cursor = nextCursor;
-  }
-
-  return agents;
-}
-
-async function hasUnansweredTimelineQuestionOrLiveBlocker(
-  paseo: Paseo,
-  agent: ScheduleCleanupAgent,
-  members: readonly ScheduleCleanupAgent[] = [],
-): Promise<boolean> {
-  const page = await paseo.agents.ref(agent.id).timeline.refetch({
-    direction: "tail",
-    projection: "projected",
-    wholeTurns: true,
-  });
-  if (!page || page.error || !Array.isArray(page.entries)) return true;
-
-  const liveAgent = (page.agent ?? agent) as ScheduleCleanupAgent;
-  if (liveAgent.archivedAt) return false;
-  if (hasBlockingAgentState(liveAgent) || hasOpenAgentTab(liveAgent.labels)) return true;
-
-  // Only a confirmed child of this workspace's schedule may skip the text check.
-  const ownedChild = await resolveSameWorkspaceChild({
-    agent: liveAgent,
-    hostServerId: async () => (await paseo.hosts.list()).self?.serverId ?? null,
-    lookupParentWorkspaceId: async id =>
-      members.find(member => member.id === id && isTopLevelScheduledAgent(member))?.workspaceId ?? null,
-  });
-  if (ownedChild) return false;
-  const rows = page.entries as unknown as TimelineEntryLike[];
-  const lastUserMs = parseTimestampMs(liveAgent.lastUserMessageAt ?? agent.lastUserMessageAt);
-  const pendingQuestion = extractPendingReplyFromTimeline(rows, lastUserMs);
-  return pendingQuestion !== null;
 }
 
 async function fetchFullConversationForNoReplyCheck(
@@ -525,7 +353,7 @@ async function fetchFullConversationForNoReplyCheck(
       projection: "projected",
       wholeTurns: true,
     });
-    if (!older || older.error || !Array.isArray(older.entries)) return null;
+    if (!older || older.error || older.gap || older.staleCursor || !Array.isArray(older.entries)) return null;
     combined = [...(older.entries as unknown as TimelineEntryLike[]), ...combined];
     if (!older.hasOlder) return combined;
     cursor = older.startCursor;
@@ -545,12 +373,12 @@ export class ScheduleCleanupCoordinator {
   private readonly log: (message: string) => void;
   private readonly warn: (message: string, error?: unknown) => void;
 
-  constructor(options?: ScheduleCleanupOptions) {
-    this.getScheduleMeta = options?.getScheduleMeta ?? getScheduleMetaById;
-    this.getOptOutLabel = options?.getOptOutLabel ?? (() => "keep");
-    this.settleDelayMs = options?.settleDelayMs ?? DEFAULT_NO_REPLY_SETTLE_DELAY_MS;
-    this.log = options?.log ?? ((msg) => console.log(msg));
-    this.warn = options?.warn ?? ((msg, err) => console.warn(msg, err));
+  constructor(private readonly options: ScheduleCleanupOptions) {
+    this.getScheduleMeta = options.getScheduleMeta ?? getScheduleMetaById;
+    this.getOptOutLabel = options.getOptOutLabel ?? (() => "keep");
+    this.settleDelayMs = options.settleDelayMs ?? DEFAULT_NO_REPLY_SETTLE_DELAY_MS;
+    this.log = options.log ?? ((msg) => console.log(msg));
+    this.warn = options.warn ?? ((msg, err) => console.warn(msg, err));
   }
 
   dispose(): void {
@@ -604,7 +432,7 @@ export class ScheduleCleanupCoordinator {
       limit: 1,
       wholeTurns: true,
     });
-    if (!page || page.error || !Array.isArray(page.entries)) {
+    if (!page || page.error || page.gap || page.staleCursor || !Array.isArray(page.entries)) {
       return { action: "ignored", reason: "timeline_unavailable", archivedWorkspaces: [], archivedAgents: [] };
     }
 
@@ -674,50 +502,104 @@ export class ScheduleCleanupCoordinator {
           return { action: "ignored", reason: "disposed", archivedWorkspaces: [], archivedAgents: [] };
         }
 
-        return this.archiveNoReplyRun(paseo, snapshot.id, scheduleId);
+        return this.archiveNoReplyRun(paseo, snapshot, scheduleId);
       }
 
       return this.archiveSupersededRuns(paseo, snapshot, scheduleId);
     });
   }
 
+  private async safeToArchive(
+    paseo: Paseo,
+    workspace: ScheduleCleanupWorkspace | null,
+    members: readonly ScheduleCleanupAgent[],
+    supersededScheduleId?: string,
+    agentOnly = false,
+  ): Promise<boolean> {
+    const host = createArchiveHost(paseo);
+    for (const member of members) {
+      const timeline = await host.hasUnansweredTimelineQuestion(member);
+      if (!timeline.readable || timeline.pending) return false;
+    }
+
+    if (workspace?.workspaceKind === "worktree" && !agentOnly) {
+      // Only the idle policy can create a WIP snapshot. A schedule never mutates a branch.
+      const result = await prepareWorktreeForArchive(workspace.workspaceDirectory ?? "", {
+        allowSnapshot: false, reverifySafe: async () => false,
+      });
+      if (result.action !== "clean") return false;
+    }
+    // A new manual session, prompt, wait or annotation can arrive while reading history.
+    const [fresh, refreshed] = await Promise.all([
+      readArchiveState(paseo, host, this.options),
+      workspace ? refreshCleanupWorkspace(paseo, workspace.id) : null,
+    ]);
+    if (this.disposed || fresh.error) return false;
+    const { state } = fresh;
+    if (workspace && (
+      !refreshed || refreshed.id !== workspace.id ||
+      refreshed.workspaceKind !== workspace.workspaceKind ||
+      refreshed.workspaceDirectory !== workspace.workspaceDirectory ||
+      refreshed.worktreeSlug !== workspace.worktreeSlug ||
+      !state.allWorkspaces.some(w => w.id === workspace.id && isWorkspaceSafeToArchive(w, this.getOptOutLabel())) ||
+      !isWorkspaceSafeToArchive(refreshed, this.getOptOutLabel())
+    )) return false;
+
+    const current = workspace && !agentOnly
+      ? state.grouped.get(workspace.id) ?? []
+      : state.allAgents.filter(a => a.id === members[0]?.id && !a.archivedAt);
+    if (current.length !== members.length || !current.length) return false;
+    for (const agent of current) {
+      const prior = members.find(a => a.id === agent.id);
+      if (!prior || prior.workspaceId !== agent.workspaceId || prior.updatedAt !== agent.updatedAt ||
+          prior.lastUserMessageAt !== agent.lastUserMessageAt ||
+          isTopLevelScheduledAgent(prior) !== isTopLevelScheduledAgent(agent) ||
+          extractParentAgentLink(prior)?.parentAgentId !== extractParentAgentLink(agent)?.parentAgentId) return false;
+    }
+    if (workspaceBlocker(refreshed, current, state, this.getOptOutLabel(), supersededScheduleId)) return false;
+    return true;
+  }
+
   private async archiveNoReplyRun(
     paseo: Paseo,
-    agentId: string,
+    original: ScheduleCleanupAgent,
     scheduleId: string,
   ): Promise<ScheduleCleanupResult> {
-    const refreshed = await paseo.agents.ref(agentId).refresh();
+    const refreshed = await paseo.agents.ref(original.id).refresh();
     const liveAgent = refreshed?.agent;
     if (!liveAgent || liveAgent.archivedAt) {
       return { action: "noop", reason: "already_archived", archivedWorkspaces: [], archivedAgents: [] };
     }
     if (
+      original.workspaceId !== liveAgent.workspaceId ||
+      original.lastUserMessageAt !== liveAgent.lastUserMessageAt ||
       isTopLevelScheduledAgent(liveAgent) !== scheduleId ||
-      hasBlockingAgentState(liveAgent) ||
-      hasOpenAgentTab(liveAgent.labels)
+      hasBlockingAgentState(liveAgent)
     ) {
       return { action: "ignored", reason: "no_reply_state_changed", archivedWorkspaces: [], archivedAgents: [] };
     }
 
     const workspaceId = liveAgent.workspaceId ?? null;
     if (workspaceId) {
-      const [allAgents, workspace] = await Promise.all([
-        listActiveHostAgents(paseo),
+      const [listing, workspace] = await Promise.all([
+        createArchiveHost(paseo).listAgents(),
         refreshCleanupWorkspace(paseo, workspaceId),
       ]);
-      const workspaceAgents = allAgents.filter((entry) => entry.workspaceId === workspaceId && !entry.archivedAt);
+      const workspaceAgents = listing.agents.filter((entry) => entry.workspaceId === workspaceId && !entry.archivedAt);
       // The agent-only fallback also needs both fresh reads to rule out a new wait.
       const owner = workspaceAgents.find((member) => member.id === liveAgent.id);
-      if (!workspace || workspace.status === "waiting" || !owner || !isAgentIdle(owner)) {
+      const wholeWorkspace = canArchiveWorkspaceForAgent(workspaceAgents, liveAgent.id);
+      if (
+        !listing.complete || !workspace || !isWorkspaceSafeToArchive(workspace, this.getOptOutLabel()) ||
+        !owner || hasBlockingAgentState(owner) || isTopLevelScheduledAgent(owner) !== scheduleId ||
+        !(await this.safeToArchive(paseo, workspace, wholeWorkspace ? workspaceAgents : [owner], undefined, !wholeWorkspace))
+      ) {
         return { action: "ignored", reason: "no_reply_state_changed", archivedWorkspaces: [], archivedAgents: [] };
       }
-      if (
-        isWorkspaceSafeToArchive(workspace, this.getOptOutLabel()) &&
-        canArchiveWorkspaceForAgent(workspaceAgents, liveAgent.id)
-      ) {
+      if (wholeWorkspace) {
         try {
-          const result = await paseo.workspaces.archive(workspaceId);
-          if (!result.error) {
+          const result = await createArchiveHost(paseo).archive(workspaceId);
+          if (!result.error && !result.warnings?.length && result.archivedAt) {
             this.log(
               `[paseo-ask-inbox] archived empty NO_REPLY workspace ${workspaceId} for schedule ${scheduleId} (agent ${liveAgent.id})`,
             );
@@ -749,6 +631,8 @@ export class ScheduleCleanupCoordinator {
           };
         }
       }
+    } else if (!(await this.safeToArchive(paseo, null, [liveAgent]))) {
+      return { action: "ignored", reason: "no_reply_state_changed", archivedWorkspaces: [], archivedAgents: [] };
     }
 
     try {
@@ -775,9 +659,12 @@ export class ScheduleCleanupCoordinator {
     currentAgent: ScheduleCleanupAgent,
     scheduleId: string,
   ): Promise<ScheduleCleanupResult> {
-    const allAgents = await listActiveHostAgents(paseo);
+    const listing = await createArchiveHost(paseo).listAgents();
+    if (!listing.complete) {
+      return { action: "noop", reason: "incomplete_enumeration", archivedWorkspaces: [], archivedAgents: [] };
+    }
     const { workspaceCandidates, standaloneAgents } = selectSupersededScheduleCandidates({
-      allAgents,
+      allAgents: listing.agents,
       scheduleId,
       currentAgent,
     });
@@ -787,20 +674,12 @@ export class ScheduleCleanupCoordinator {
 
     for (const candidate of workspaceCandidates) {
       const workspace = await refreshCleanupWorkspace(paseo, candidate.workspaceId);
-      if (!isWorkspaceSafeToArchive(workspace, this.getOptOutLabel())) continue;
-
-      let blocked = false;
-      for (const member of candidate.agents) {
-        if (await hasUnansweredTimelineQuestionOrLiveBlocker(paseo, member, candidate.agents)) {
-          blocked = true;
-          break;
-        }
-      }
-      if (blocked) continue;
+      if (!workspace || !isWorkspaceSafeToArchive(workspace, this.getOptOutLabel())) continue;
+      if (!(await this.safeToArchive(paseo, workspace, candidate.agents, scheduleId))) continue;
 
       try {
-        const result = await paseo.workspaces.archive(candidate.workspaceId);
-        if (result.error) {
+        const result = await createArchiveHost(paseo).archive(candidate.workspaceId);
+        if (result.error || result.warnings?.length || !result.archivedAt) {
           this.warn(
             `[paseo-ask-inbox] failed to archive superseded workspace ${candidate.workspaceId} for schedule ${scheduleId}: ${result.error}`,
           );
@@ -819,7 +698,7 @@ export class ScheduleCleanupCoordinator {
     }
 
     for (const candidate of standaloneAgents) {
-      if (await hasUnansweredTimelineQuestionOrLiveBlocker(paseo, candidate)) continue;
+      if (!(await this.safeToArchive(paseo, null, [candidate], scheduleId))) continue;
       try {
         await paseo.agents.ref(candidate.id).archive();
         archivedAgents.push(candidate.id);

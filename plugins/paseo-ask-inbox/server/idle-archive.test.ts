@@ -543,7 +543,7 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
       ...["waiting", "initializing", "running", "error", "needs_input"].map(status => ({ status })),
       { waitingOn: 1 }, { localWaitingOn: 1 }, { heartbeatCount: 1 }, { activeTurn: {} },
       { backgroundWork: { count: 1 } }, { pendingPermissions: [{ kind: "tool" }] },
-      { attentionReason: "error", attentionTimestamp: OLD_ISO },
+      { attentionReason: "error", attentionTimestamp: OLD_ISO }, { attentionReason: "permission" },
       { metadata: { "personal-assistants.bot-id": "primary" } },
       { persistence: { metadata: { asyncQuestions: [{ item: { id: "q", questions: [{}] } }] } } },
     ]) {
@@ -567,7 +567,7 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     terminals.push({ cwd: "/tmp/demo/subdir", status: "running" });
     await stays();
     terminals.pop();
-    onPrepare = () => { annotations.push("agt_1"); };
+    onPrepare = () => { annotations[0] = "agt_1"; };
     await stays();
     annotations.pop();
     onPrepare = () => {};

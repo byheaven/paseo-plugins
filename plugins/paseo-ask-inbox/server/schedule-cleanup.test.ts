@@ -10,14 +10,13 @@ import {
   SMART_ROUTER_AUTO_RESUME_METADATA_KEY,
   SMART_ROUTER_ERROR_RETRY_METADATA_KEY,
 } from "../shared/recovery-contract.ts";
+import { hasPersistedAsyncQuestions, isAgentIdle } from "./archive-agent.ts";
 import { unacknowledgedError } from "../shared/error-occurrence.ts";
 import { isNoReplyText } from "../shared/report-blocks.ts";
 import { READ_AT_METADATA_KEY, SCHEDULE_ID_LABEL_KEY } from "../shared/types.ts";
 import {
   ScheduleCleanupCoordinator,
   classifyCompletedScheduleTurn,
-  hasPersistedAsyncQuestions,
-  isAgentIdle,
   isNoReplyTimelineClean,
   isTopLevelScheduledAgent,
   isWorkspaceSafeToArchive,
