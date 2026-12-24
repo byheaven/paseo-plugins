@@ -1,4 +1,5 @@
 import type { ProviderCooldownEntry } from "./provider-family";
+import { DEFAULT_WEEKLY_CUTOFF_PCT } from "./settings";
 import type { NormalizedUsageReport } from "./usage-types";
 
 export function isOmpUltra(provider: string, model: string | null | undefined): boolean {
@@ -27,8 +28,13 @@ export function matchesUsage(
   return isUltraReport(report) === isOmpUltra(provider, model);
 }
 
-export function ultraMonthlyWindow(reports: readonly NormalizedUsageReport[], now: number) {
-  let result: { exhausted: boolean; reset: number | null } | null = null;
+export function ultraMonthlyWindow(
+  reports: readonly NormalizedUsageReport[],
+  now: number,
+  cutoffPct: number = DEFAULT_WEEKLY_CUTOFF_PCT,
+) {
+  const threshold = Number.isFinite(cutoffPct) ? cutoffPct : DEFAULT_WEEKLY_CUTOFF_PCT;
+  let result: { exhausted: boolean; used: number; reset: number | null } | null = null;
   for (const report of reports) {
     if (!isUltraReport(report) || report.status !== "available") continue;
     const window = report.windows.find(w => w.id === "monthly");
@@ -37,10 +43,14 @@ export function ultraMonthlyWindow(reports: readonly NormalizedUsageReport[], no
     if (reset <= now) continue;
     const used = window.usedPct ?? (window.remainingPct == null ? null : 100 - window.remainingPct);
     if (used == null || !Number.isFinite(used) || used < 0 || used > 100) continue;
-    const exhausted = used >= 95;
+    const exhausted = used >= threshold;
     const validReset = Number.isFinite(reset) && reset - now <= 32 * 86_400_000 ? reset : null;
-    if (!result || (exhausted && (!result.exhausted || (validReset ?? 0) > (result.reset ?? 0)))) {
-      result = { exhausted, reset: validReset };
+    if (
+      !result ||
+      (exhausted && (!result.exhausted || (validReset ?? 0) > (result.reset ?? 0))) ||
+      (!result.exhausted && !exhausted && used > result.used)
+    ) {
+      result = { exhausted, used, reset: validReset };
     }
   }
   return result;

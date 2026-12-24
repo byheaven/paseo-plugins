@@ -63,7 +63,7 @@ describe("Antigravity fallback eligibility", () => {
 
   test("requires healthy subscription quota and respects account and family controls", () => {
     const exhausted = report(official);
-    exhausted.windows[1] = { ...exhausted.windows[1]!, usedPct: 95, remainingPct: 5 };
+    exhausted.windows[1] = { ...exhausted.windows[1]!, usedPct: 98, remainingPct: 2 };
     for (const reports of [
       [], [exhausted], [report(official), report(official)],
       [{ ...report(official), status: "error" as const }],

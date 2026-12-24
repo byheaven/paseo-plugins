@@ -54,8 +54,10 @@ import {
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   classifySessionOrigin,
+  hasNoCreditsBurnOptOut,
   parseDelegatedStopHistory,
   parseLastErrorMetadata,
+  stripCreditsBurnFromControls,
   type SessionOrigin,
 } from "../shared/route-metadata";
 import { resolveProviderSwitchMode } from "../shared/mode-mapping";
@@ -89,7 +91,12 @@ import {
   lookupModelThinkingOptionIds,
   resolveEffectiveThinkingOption,
 } from "../shared/thinking-mapping";
-import { isAntigravityProvider, type NormalizedUsageReport } from "../shared/usage-types";
+import {
+  getCodexCreditsRemaining,
+  hasPaidSubscriptionCredits,
+  isAntigravityProvider,
+  type NormalizedUsageReport,
+} from "../shared/usage-types";
 import { resolveHostRoute } from "./omp-auth";
 import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
@@ -137,6 +144,7 @@ const SAME_FAMILY_DIRECT_FAMILIES = new Set<ProviderBaseFamily>([
 interface ProbedUsageSnapshot {
   reports: NormalizedUsageReport[];
   fetchedAtMs: number | null;
+  revision?: number;
   slotAccountIds: ReadonlyMap<string, string>;
 }
 
@@ -584,13 +592,14 @@ export class AutoResumeCoordinator {
       const store = this.deps?.cooldownStore;
       const monthly = isMonthlyAllowanceError(job.reasonMessage);
       const now = this.nowMs();
+      const cutoffPct = this.getConfig().policy.weeklyCutoffPct;
       const reports = this.deps?.usageCache?.peekReports() ?? [];
       if (
         monthly ||
-        ultraMonthlyWindow(reports, now)?.exhausted ||
+        ultraMonthlyWindow(reports, now, cutoffPct)?.exhausted ||
         (await store?.listActive(now))?.some((c) => c.provider === "omp" && c.scope)
       ) {
-        await store?.observeOmpQuota(reports, now, monthly);
+        await store?.observeOmpQuota(reports, now, monthly, cutoffPct);
         await this.retire(handle, agent, job);
         return null;
       }
@@ -760,6 +769,7 @@ export class AutoResumeCoordinator {
       return {
         reports,
         fetchedAtMs: snap.fetchedAtMs > 0 ? snap.fetchedAtMs : null,
+        revision: snap.revision,
         slotAccountIds: snap.slotAccountIds,
       };
     }
@@ -1005,7 +1015,12 @@ export class AutoResumeCoordinator {
         availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
         disabledProviders: hostProviders.disabledProviders,
         disabledFamilies: config.cluster.disabledFamilies,
-        providerControls: config.providerControls,
+        providerControls: hasNoCreditsBurnOptOut(
+          (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+          freshSnapshot.labels ?? null,
+        )
+          ? stripCreditsBurnFromControls(config.providerControls)
+          : config.providerControls,
         providerMeta,
         providerMetaUnavailable,
         knownProtectedProviders,
@@ -1150,29 +1165,87 @@ export class AutoResumeCoordinator {
         return { switched: false };
       }
 
-      // Final credits freshness verification AFTER reservation using current wall clock (F6).
+      // Final pre-commit re-verification AFTER reservation using latest cache revision,
+      // cooldowns, and current wall clock so cache invalidation, credits depletion, or cutoff
+      // crossings during async reservation cannot slip past (F2, F6).
       const commitNowMs = this.nowMs();
-      if (winnerEval?.usingCreditsBurn) {
-        const postReserveCfg = this.getConfig();
-        const winnerReport = usageSnap.reports.find((r) => r.sourceId === winner.provider);
-        const freshBurn =
-          this.isRecoveryActive() &&
-          postReserveCfg.providerControls[winner.provider]?.allowCreditsBurn === true &&
-          isCreditsBurnReportFresh({
-            report: winnerReport,
-            nowMs: commitNowMs,
-            snapshotFetchedAtMs: usageSnap.fetchedAtMs,
-            freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
-          });
-        if (!freshBurn) {
-          await releaseRecoverySwitchIfUnchanged({
-            handle: params.handle,
-            switchId: reservation.id,
-            expectedFromProvider: freshSnapshot.provider,
-          });
-          rejectAndContinue();
-          continue;
+      const postReserveCfg = this.getConfig();
+      const noCreditsBurnInRoute = hasNoCreditsBurnOptOut(
+        (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+        freshSnapshot.labels ?? null,
+      );
+      const latestSnap = this.deps?.usageCache?.peekUsageSnapshot();
+      const cacheChanged = Boolean(
+        latestSnap &&
+          usageSnap.revision !== undefined &&
+          (latestSnap.revision !== usageSnap.revision ||
+            (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null) !== usageSnap.fetchedAtMs ||
+            latestSnap.isExpired),
+      );
+      const commitReports = cacheChanged && latestSnap ? latestSnap.reports : usageSnap.reports;
+      const commitFetchedAtMs = cacheChanged && latestSnap
+        ? (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null)
+        : usageSnap.fetchedAtMs;
+      const commitMatching = commitReports.filter((r) => matchesUsage(r, winner.provider, winner.model));
+      const commitAllowBurn =
+        !noCreditsBurnInRoute && postReserveCfg.providerControls[winner.provider]?.allowCreditsBurn === true;
+      const commitNeedsGuard =
+        Boolean(winnerEval?.usingCreditsBurn) ||
+        commitAllowBurn ||
+        knownCreditsProviders.has(winner.provider) ||
+        commitMatching.some((r) => hasPaidSubscriptionCredits(r));
+      let preCommitBlocked =
+        !this.isRecoveryActive() ||
+        Boolean(
+          this.deps?.cooldownStore
+            ?.peekActive(commitNowMs)
+            .some((c) => appliesToModel(c, winner.provider, winner.model)),
+        );
+      if (!preCommitBlocked && commitNeedsGuard) {
+        const finalReadiness = evaluateUsageReadiness({
+          provider: winner.provider,
+          model: winner.model,
+          reports: commitReports,
+          nowMs: commitNowMs,
+          providerMeta,
+          weeklyCutoffPct: postReserveCfg.policy.weeklyCutoffPct,
+          sessionCutoffPct: postReserveCfg.policy.sessionCutoffPct,
+          excludeFreePlans: true,
+          enforceStrictRecoveryGuards: true,
+          allowCreditsBurn: commitAllowBurn,
+          knownProtectedProviders,
+          knownCreditsProviders,
+          snapshotFetchedAtMs: commitFetchedAtMs,
+          creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+        });
+        if (finalReadiness.status !== "ready") {
+          preCommitBlocked = true;
+        } else if (winnerEval?.usingCreditsBurn) {
+          const winnerReport = commitMatching.length === 1 ? commitMatching[0] : undefined;
+          const effectiveCredits = winnerReport ? getCodexCreditsRemaining(winnerReport) : null;
+          if (
+            !commitAllowBurn ||
+            effectiveCredits === null ||
+            effectiveCredits <= 0 ||
+            !isCreditsBurnReportFresh({
+              report: winnerReport,
+              nowMs: commitNowMs,
+              snapshotFetchedAtMs: commitFetchedAtMs,
+              freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+            })
+          ) {
+            preCommitBlocked = true;
+          }
         }
+      }
+      if (preCommitBlocked) {
+        await releaseRecoverySwitchIfUnchanged({
+          handle: params.handle,
+          switchId: reservation.id,
+          expectedFromProvider: freshSnapshot.provider,
+        });
+        rejectAndContinue();
+        continue;
       }
 
       const nowIso = new Date(commitNowMs).toISOString();
@@ -1467,7 +1540,12 @@ export class AutoResumeCoordinator {
       availableProviders: hostProviders.availableProviders,
       disabledProviders: hostProviders.disabledProviders,
       disabledFamilies: config.cluster.disabledFamilies,
-      providerControls: config.providerControls,
+      providerControls: hasNoCreditsBurnOptOut(
+        (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+        freshSnapshot.labels ?? null,
+      )
+        ? stripCreditsBurnFromControls(config.providerControls)
+        : config.providerControls,
       providerMeta: metaMap,
       providerMetaUnavailable,
       knownProtectedProviders,
@@ -1600,26 +1678,84 @@ export class AutoResumeCoordinator {
       }
 
       const commitNowMs = this.nowMs();
-      if (candidate.evaluation.usingCreditsBurn) {
-        const postReserveCfg = this.getConfig();
-        const targetReport = reportBySource.get(candidate.provider);
-        const freshBurn =
-          this.isRecoveryActive() &&
-          postReserveCfg.providerControls[candidate.provider]?.allowCreditsBurn === true &&
-          isCreditsBurnReportFresh({
-            report: targetReport,
-            nowMs: commitNowMs,
-            snapshotFetchedAtMs: params.usageSnap.fetchedAtMs,
-            freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
-          });
-        if (!freshBurn) {
-          await releaseRecoverySwitchIfUnchanged({
-            handle: params.handle,
-            switchId: reservation.id,
-            expectedFromProvider: freshSnapshot.provider,
-          });
-          continue;
+      const postReserveCfg = this.getConfig();
+      const noCreditsBurnDirect = hasNoCreditsBurnOptOut(
+        (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+        freshSnapshot.labels ?? null,
+      );
+      const latestSnap = this.deps?.usageCache?.peekUsageSnapshot();
+      const cacheChanged = Boolean(
+        latestSnap &&
+          params.usageSnap.revision !== undefined &&
+          (latestSnap.revision !== params.usageSnap.revision ||
+            (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null) !==
+              params.usageSnap.fetchedAtMs ||
+            latestSnap.isExpired),
+      );
+      const commitReports = cacheChanged && latestSnap ? latestSnap.reports : params.usageSnap.reports;
+      const commitFetchedAtMs = cacheChanged && latestSnap
+        ? (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null)
+        : params.usageSnap.fetchedAtMs;
+      const commitMatching = commitReports.filter((r) => matchesUsage(r, candidate.provider, currentModel));
+      const commitAllowBurn =
+        !noCreditsBurnDirect &&
+        postReserveCfg.providerControls[candidate.provider]?.allowCreditsBurn === true;
+      const commitNeedsGuard =
+        Boolean(candidate.evaluation.usingCreditsBurn) ||
+        commitAllowBurn ||
+        knownCreditsProviders.has(candidate.provider) ||
+        commitMatching.some((r) => hasPaidSubscriptionCredits(r));
+      let preCommitBlocked =
+        !this.isRecoveryActive() ||
+        Boolean(
+          this.deps?.cooldownStore
+            ?.peekActive(commitNowMs)
+            .some((c) => appliesToModel(c, candidate.provider, currentModel)),
+        );
+      if (!preCommitBlocked && commitNeedsGuard) {
+        const finalReadiness = evaluateUsageReadiness({
+          provider: candidate.provider,
+          model: currentModel,
+          reports: commitReports,
+          nowMs: commitNowMs,
+          providerMeta,
+          weeklyCutoffPct: postReserveCfg.policy.weeklyCutoffPct,
+          sessionCutoffPct: postReserveCfg.policy.sessionCutoffPct,
+          excludeFreePlans: true,
+          enforceStrictRecoveryGuards: true,
+          allowCreditsBurn: commitAllowBurn,
+          knownProtectedProviders,
+          knownCreditsProviders,
+          snapshotFetchedAtMs: commitFetchedAtMs,
+          creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+        });
+        if (finalReadiness.status !== "ready") {
+          preCommitBlocked = true;
+        } else if (candidate.evaluation.usingCreditsBurn) {
+          const targetReport = commitMatching.length === 1 ? commitMatching[0] : undefined;
+          const effectiveCredits = targetReport ? getCodexCreditsRemaining(targetReport) : null;
+          if (
+            !commitAllowBurn ||
+            effectiveCredits === null ||
+            effectiveCredits <= 0 ||
+            !isCreditsBurnReportFresh({
+              report: targetReport,
+              nowMs: commitNowMs,
+              snapshotFetchedAtMs: commitFetchedAtMs,
+              freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+            })
+          ) {
+            preCommitBlocked = true;
+          }
         }
+      }
+      if (preCommitBlocked) {
+        await releaseRecoverySwitchIfUnchanged({
+          handle: params.handle,
+          switchId: reservation.id,
+          expectedFromProvider: freshSnapshot.provider,
+        });
+        continue;
       }
 
       const nowIso = new Date(commitNowMs).toISOString();
@@ -1812,7 +1948,14 @@ export class AutoResumeCoordinator {
         ? (params.readiness.resetsAtMs ?? params.detected.resetAtMs)
         : params.detected.resetAtMs;
 
-    if (this.deps?.cooldownStore && isHardExhaustion) {
+    const isOmpUltraMonthlyExhaustion =
+      isOmpUltra(params.snapshot.provider, params.model) &&
+      ((params.readiness.status === "exhausted" && params.readiness.windowKind === "monthly") ||
+        params.detected.windowKind === "monthly");
+
+    // Monthly Google AI Ultra exhaustion is scoped strictly to `omp/google-ai-ultra` so unrelated
+    // OMP models (e.g. metered fallbacks) are never locked out by an unscoped provider cooldown.
+    if (this.deps?.cooldownStore && isHardExhaustion && !isOmpUltraMonthlyExhaustion) {
       const maxAutoCooldownMs = 6 * 3_600_000;
       const untilMs =
         effectiveResetAtMs !== null && effectiveResetAtMs > nowMs
@@ -2306,6 +2449,7 @@ export class AutoResumeCoordinator {
 
       const model = agentModel(snapshot);
       const ultra = isOmpUltra(snapshot.provider, model);
+      const initialCutoffPct = this.getConfig().policy.weeklyCutoffPct;
       const explicitMonthlyUltra =
         ultra && [detected.message, ...errorMessages].some(isMonthlyAllowanceError);
       if (explicitMonthlyUltra) {
@@ -2313,6 +2457,7 @@ export class AutoResumeCoordinator {
           this.deps.usageCache?.peekReports() ?? [],
           nowMs,
           true,
+          initialCutoffPct,
         );
       }
 
@@ -2335,7 +2480,10 @@ export class AutoResumeCoordinator {
       );
 
       const ultraSnap = ultra ? await this.runProbeSnapshot(paseo, snapshot, origin) : null;
-      const ultraMonthlyWin = ultraSnap ? ultraMonthlyWindow(ultraSnap.reports, nowMs) : null;
+      const monthlyCutoffPct = this.getConfig().policy.weeklyCutoffPct;
+      const ultraMonthlyWin = ultraSnap
+        ? ultraMonthlyWindow(ultraSnap.reports, nowMs, monthlyCutoffPct)
+        : null;
       const isMonthlyUltraExhausted =
         explicitMonthlyUltra ||
         Boolean(
@@ -2350,6 +2498,7 @@ export class AutoResumeCoordinator {
           ultraSnap.reports,
           nowMs,
           explicitMonthlyUltra,
+          monthlyCutoffPct,
         );
       }
 
@@ -2479,7 +2628,10 @@ export class AutoResumeCoordinator {
             excludeFreePlans: true,
             enforceStrictRecoveryGuards: true,
             allowCreditsBurn:
-              policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
+              !hasNoCreditsBurnOptOut(
+                (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+                snapshot.labels ?? null,
+              ) && policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
             knownProtectedProviders,
             knownCreditsProviders,
             snapshotFetchedAtMs: usageSnap.fetchedAtMs,
@@ -2655,7 +2807,11 @@ export class AutoResumeCoordinator {
             sessionCutoffPct: policyCfg.policy.sessionCutoffPct,
             excludeFreePlans: true,
             enforceStrictRecoveryGuards: true,
-            allowCreditsBurn: policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
+            allowCreditsBurn:
+              !hasNoCreditsBurnOptOut(
+                (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+                snapshot.labels ?? null,
+              ) && policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
             knownProtectedProviders,
             knownCreditsProviders,
             snapshotFetchedAtMs: usageSnap.fetchedAtMs,
@@ -2841,29 +2997,84 @@ export class AutoResumeCoordinator {
             await this.retire(handle, snapshot, job);
             return;
           }
-          // Re-verify credits burn authorization & 60s freshness AFTER async safety/dispatch checks
-          // so stale or revoked credits can never be consumed on wake (F6).
+          // Re-verify live cache revision, cutoff/credits authorization, and cooldowns AFTER async
+          // safety/dispatch checks so invalidated caches, zero credits, or cutoff crossings never send (F2, F6).
           const preSendCfg = this.getConfig();
           const preSendNowMs = this.nowMs();
-          const preSendReport = usageSnap.reports.find((r) =>
+          const preSendNoCreditsBurn = hasNoCreditsBurnOptOut(
+            (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+            snapshot.labels ?? null,
+          );
+          if (
+            this.deps?.cooldownStore
+              ?.peekActive(preSendNowMs)
+              .some((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)))
+          ) {
+            await this.retire(handle, snapshot, job);
+            return;
+          }
+          const latestSnap = this.deps?.usageCache?.peekUsageSnapshot();
+          const cacheChanged = Boolean(
+            latestSnap &&
+              usageSnap.revision !== undefined &&
+              (latestSnap.revision !== usageSnap.revision ||
+                (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null) !==
+                  usageSnap.fetchedAtMs ||
+                latestSnap.isExpired),
+          );
+          const preSendReports = cacheChanged && latestSnap ? latestSnap.reports : usageSnap.reports;
+          const preSendFetchedAtMs = cacheChanged && latestSnap
+            ? (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null)
+            : usageSnap.fetchedAtMs;
+          const preSendMatching = preSendReports.filter((r) =>
             matchesUsage(r, snapshot.provider, agentModel(snapshot)),
           );
-          if (readiness.usingCreditsBurn) {
-            const allowStillOn = preSendCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true;
-            const stillFresh =
-              allowStillOn &&
-              isCreditsBurnReportFresh({
-                report: preSendReport,
-                nowMs: preSendNowMs,
-                snapshotFetchedAtMs: usageSnap.fetchedAtMs,
-                freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
-              });
-            if (!stillFresh) {
-              if (!allowStillOn) {
+          const preSendReport = preSendMatching.length === 1 ? preSendMatching[0] : undefined;
+          const allowStillOn =
+            !preSendNoCreditsBurn &&
+            preSendCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true;
+          const needsPreSendCreditsCheck =
+            Boolean(readiness.usingCreditsBurn) ||
+            allowStillOn ||
+            knownCreditsProviders.has(snapshot.provider) ||
+            preSendMatching.some((r) => hasPaidSubscriptionCredits(r));
+
+          if (needsPreSendCreditsCheck) {
+            const finalReadiness = evaluateUsageReadiness({
+              provider: snapshot.provider,
+              model: agentModel(snapshot),
+              reports: preSendReports,
+              nowMs: preSendNowMs,
+              providerMeta,
+              weeklyCutoffPct: preSendCfg.policy.weeklyCutoffPct,
+              sessionCutoffPct: preSendCfg.policy.sessionCutoffPct,
+              excludeFreePlans: true,
+              enforceStrictRecoveryGuards: true,
+              allowCreditsBurn: allowStillOn,
+              knownProtectedProviders,
+              knownCreditsProviders,
+              snapshotFetchedAtMs: preSendFetchedAtMs,
+              creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+            });
+            const effectiveCredits = preSendReport ? getCodexCreditsRemaining(preSendReport) : null;
+            const burnStillValid =
+              !readiness.usingCreditsBurn ||
+              (allowStillOn &&
+                effectiveCredits !== null &&
+                effectiveCredits > 0 &&
+                isCreditsBurnReportFresh({
+                  report: preSendReport,
+                  nowMs: preSendNowMs,
+                  snapshotFetchedAtMs: preSendFetchedAtMs,
+                  freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+                }));
+            if (finalReadiness.status !== "ready" || !burnStillValid) {
+              if (readiness.usingCreditsBurn && !allowStillOn) {
                 await this.retire(handle, snapshot, job);
               } else {
                 const nextDueMs = computeDueAtMs({
-                  resetAtMs: null,
+                  resetAtMs:
+                    finalReadiness.status === "exhausted" ? finalReadiness.resetsAtMs : null,
                   transient: false,
                   attempts: job.attempts,
                   verifyChecks: job.verifyChecks + 1,
@@ -2876,7 +3087,10 @@ export class AutoResumeCoordinator {
                   verifyChecks: job.verifyChecks + 1,
                   dueAt: new Date(nextDueMs).toISOString(),
                   status: "verifying",
-                  statusNote: "credits 余额读数已过期，稍后重新核验",
+                  statusNote:
+                    finalReadiness.status === "exhausted"
+                      ? "提交前复核命中额度熔断线，稍后重新核验"
+                      : "credits 余额读数已失效或过期，稍后重新核验",
                 };
                 await handle.setMetadata({
                   [AUTO_RESUME_METADATA_KEY]: deferred as unknown as JsonValue,

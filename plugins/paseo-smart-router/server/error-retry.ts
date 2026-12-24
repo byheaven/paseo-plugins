@@ -46,6 +46,7 @@ import {
   LEGACY_DISMISSED_RETRY_METADATA_KEY,
   LEGACY_ERROR_RETRY_MESSAGE_PREFIX,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  hasNoCreditsBurnOptOut,
   parseLastErrorMetadata,
   parseRouteProvenance,
 } from "../shared/route-metadata";
@@ -1265,9 +1266,15 @@ export class ErrorRetryCoordinator {
         return false;
       }
 
+      const noCreditsBurn = hasNoCreditsBurnOptOut(
+        (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+        (snapshot as { labels?: Readonly<Record<string, string>> | null }).labels ?? null,
+      );
+
       const checkRetryPolicy = async (providerId: string): Promise<
         "blocked" | "allowed" | { report: NormalizedUsageReport; usingCreditsBurn: boolean }
       > => {
+        const checkNowMs = this.nowMs();
         const retryConfig = this.deps?.getConfig?.();
         if (retryConfig?.providerControls[providerId]?.paused) return "blocked";
         const disabledFamilies = retryConfig?.cluster.disabledFamilies ?? [];
@@ -1313,16 +1320,17 @@ export class ErrorRetryCoordinator {
           if (hasConflictingUsageReports(initialMatching)) return "blocked";
 
           if (family === "codex" && !isRealMetered) {
-            const allowBurnPre = retryConfig.providerControls[providerId]?.allowCreditsBurn === true;
+            const allowBurnPre = !noCreditsBurn && retryConfig.providerControls[providerId]?.allowCreditsBurn === true;
             const hasReport = initialMatching.length > 0;
             const observedStalePre =
-              allowBurnPre && initialMatching.some((r) => isReportObservedAtStale(r, nowMs, 60_000));
+              allowBurnPre && initialMatching.some((r) => isReportObservedAtStale(r, checkNowMs, 60_000));
             if (!hasReport || this.deps.usageCache.isStale() || observedStalePre) {
               reports = await this.deps.usageCache
                 .refreshUsage(paseo, { forceRefresh: allowBurnPre })
                 .catch(() => reports);
             }
             const retrySnap = this.deps.usageCache.peekUsageSnapshot();
+            reports = retrySnap.reports;
             const [knownProtected, knownCredits] = await Promise.all([
               this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>()),
               this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
@@ -1336,7 +1344,7 @@ export class ErrorRetryCoordinator {
             ) {
               return "blocked";
             }
-            const allowBurn = retryConfig.providerControls[providerId]?.allowCreditsBurn === true;
+            const allowBurn = !noCreditsBurn && retryConfig.providerControls[providerId]?.allowCreditsBurn === true;
             const hasCredits =
               knownCredits.has(providerId) || matching.some((r) => hasPaidSubscriptionCredits(r));
             if (hasCredits || allowBurn) {
@@ -1344,7 +1352,7 @@ export class ErrorRetryCoordinator {
                 provider: providerId,
                 model: (snapshot as { model?: string | null }).model ?? null,
                 reports,
-                nowMs,
+                nowMs: this.nowMs(),
                 providerMeta,
                 weeklyCutoffPct: retryConfig.policy.weeklyCutoffPct,
                 sessionCutoffPct: retryConfig.policy.sessionCutoffPct,
@@ -1352,7 +1360,7 @@ export class ErrorRetryCoordinator {
                 allowCreditsBurn: allowBurn,
                 knownProtectedProviders: knownProtected,
                 knownCreditsProviders: knownCredits,
-                snapshotFetchedAtMs: retrySnap.fetchedAtMs,
+                snapshotFetchedAtMs: retrySnap.fetchedAtMs > 0 ? retrySnap.fetchedAtMs : null,
                 creditsBurnFreshTtlMs: 60_000,
               });
               if (readiness.status !== "ready" || !matching[0]) return "blocked";
@@ -1437,8 +1445,9 @@ export class ErrorRetryCoordinator {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
         return false;
       }
+      const sendNowMs = this.nowMs();
       const nextAttempts = job.attempts + 1;
-      const nowIso = new Date(nowMs).toISOString();
+      const nowIso = new Date(sendNowMs).toISOString();
       const retryingState: ErrorRetryState = {
         ...job,
         attempts: nextAttempts,
@@ -1451,16 +1460,33 @@ export class ErrorRetryCoordinator {
       });
       await this.track(snapshot, retryingState, paseo);
 
+      // Re-verify live cache, credits authorization, and cooldowns AFTER async metadata writes
+      // right before invoking `handle.send()` so concurrent invalidations or cutoff crossings block cleanly.
+      const finalSendNowMs = this.nowMs();
+      if (
+        this.deps?.cooldownStore
+          ?.peekActive(finalSendNowMs)
+          .some((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)))
+      ) {
+        await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
+        return false;
+      }
+      const finalPolicyCheck = await checkRetryPolicy(snapshot.provider);
+      if (finalPolicyCheck === "blocked") {
+        await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
+        return false;
+      }
+
       try {
         const config = this.deps?.getConfig?.();
-        if (config && policyCheck !== "allowed") {
+        if (config && finalPolicyCheck !== "allowed") {
           await applyRecoveryFastTier({
             handle,
             agent: snapshot,
             config,
             cache: this.deps?.usageCache,
-            nowMs,
-            ...policyCheck,
+            nowMs: this.nowMs(),
+            ...finalPolicyCheck,
           });
         }
         await handle.send(selectRetryPrompt(job.category), {

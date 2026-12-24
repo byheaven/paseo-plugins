@@ -240,20 +240,53 @@ describe("resolveSmartRoute", () => {
     expect(res.evaluations[0]?.status).toBe("session_exhausted");
   });
 
-  test("falls back to secondary when all primaries exceed 95% weekly cutoff", () => {
+  test("falls back to secondary when all primaries reach 98% weekly cutoff, while admitting 97.9%", () => {
+    expect(defaultPolicy.weeklyCutoffPct).toBe(98);
+    expect(defaultPolicy.sessionCutoffPct).toBe(98);
+    expect(defaultPolicy.expiringMinRemainingPct).toBe(2);
+
+    const belowCutoff = resolveSmartRoute({
+      route: featureRoute,
+      policy: { ...defaultPolicy, expiringWindowHours: 48 },
+      reports: [
+        {
+          sourceId: "better-paseo-antigravity",
+          status: "available",
+          planLabel: null,
+          windows: [{ id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 98, remainingPct: 2, resetsAt: isoAfterHours(40) }],
+          balances: [],
+        },
+        {
+          sourceId: "claude",
+          status: "available",
+          planLabel: "Pro",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 97.9, remainingPct: 2.1, resetsAt: isoAfterHours(48) }],
+          balances: [],
+        },
+      ],
+      availableProviders: new Set(["better-paseo-antigravity", "claude"]),
+      nowMs: NOW,
+    });
+    expect(belowCutoff.ok).toBe(true);
+    if (!belowCutoff.ok) return;
+    expect(belowCutoff.winner.provider).toBe("claude");
+    expect(belowCutoff.evaluations[1]?.isExpiring).toBe(true);
+    expect(belowCutoff.evaluations[1]?.quotaSummary).toContain("2.1%");
+    expect(belowCutoff.evaluations[0]?.status).toBe("weekly_exhausted");
+
     const reports: NormalizedUsageReport[] = [
       {
         sourceId: "better-paseo-antigravity",
         status: "available",
         planLabel: null,
-        windows: [{ id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 96, remainingPct: 4, resetsAt: isoAfterHours(40) }],
+        windows: [{ id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 98.5, remainingPct: 1.5, resetsAt: isoAfterHours(40) }],
         balances: [],
       },
       {
         sourceId: "claude",
         status: "available",
         planLabel: "Pro",
-        windows: [{ id: "weekly", label: "Weekly", usedPct: 95, remainingPct: 5, resetsAt: isoAfterHours(60) }],
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 98, remainingPct: 2, resetsAt: isoAfterHours(60) }],
         balances: [],
       },
       {
@@ -313,6 +346,99 @@ describe("resolveSmartRoute", () => {
     expect(res.evaluations[0]?.status).toBe("protected_free_plan");
   });
 
+  test("protected credits accounts enforce a hard 98% ceiling even if policy cutoffs are set to 99% or 100%", () => {
+    const protectedRoute = smartRouteConfigSchema.parse({
+      id: "protected-credits",
+      name: "Protected",
+      strategy: "priority",
+      candidates: [{ provider: "codex", model: "gpt-6.3-astra", tier: "primary" }],
+    });
+    const makePaidCredits = (weeklyUsed: number, sessionUsed: number, credits: number): NormalizedUsageReport => ({
+      sourceId: "codex",
+      status: "available",
+      planLabel: "prolite",
+      observedAt: new Date(NOW).toISOString(),
+      windows: [
+        { id: "five_hour", label: "5-hour", usedPct: sessionUsed, remainingPct: 100 - sessionUsed, resetsAt: isoAfterHours(4), durationSeconds: 18000 },
+        { id: "weekly", label: "Weekly", usedPct: weeklyUsed, remainingPct: 100 - weeklyUsed, resetsAt: isoAfterHours(72), durationSeconds: 604800 },
+      ],
+      balances: [{ id: "credits", label: "Credits", remaining: credits, unit: "credits" }],
+    });
+
+    // 97.9% passes without allowCreditsBurn
+    const pass979 = resolveSmartRoute({
+      route: protectedRoute,
+      policy: defaultPolicy,
+      reports: [makePaidCredits(97.9, 97.9, 500)],
+      availableProviders: new Set(["codex"]),
+      nowMs: NOW,
+    });
+    expect(pass979.ok).toBe(true);
+    expect(pass979.evaluations[0]?.status).toBe("healthy");
+
+    // 98% hard-blocks even when policy sets weeklyCutoffPct/sessionCutoffPct to 99 or 100
+    for (const customCutoff of [98, 99, 100]) {
+      const blockedWeekly = resolveSmartRoute({
+        route: protectedRoute,
+        policy: { ...defaultPolicy, weeklyCutoffPct: customCutoff, sessionCutoffPct: customCutoff },
+        reports: [makePaidCredits(98, 20, 500)],
+        availableProviders: new Set(["codex"]),
+        nowMs: NOW,
+      });
+      expect(blockedWeekly.ok).toBe(false);
+      expect(blockedWeekly.evaluations[0]?.status).toBe("weekly_exhausted");
+      expect(blockedWeekly.evaluations[0]?.hasProtectedCredits).toBe(true);
+      expect(blockedWeekly.evaluations[0]?.skipReason).toContain("98%");
+
+      const blockedSession = resolveSmartRoute({
+        route: protectedRoute,
+        policy: { ...defaultPolicy, weeklyCutoffPct: customCutoff, sessionCutoffPct: customCutoff },
+        reports: [makePaidCredits(20, 98, 500)],
+        availableProviders: new Set(["codex"]),
+        nowMs: NOW,
+      });
+      expect(blockedSession.ok).toBe(false);
+      expect(blockedSession.evaluations[0]?.status).toBe("session_exhausted");
+
+      // Opted-in allowCreditsBurn with zero credits also reverts to the hard 98% ceiling
+      const zeroCredits = resolveSmartRoute({
+        route: protectedRoute,
+        policy: { ...defaultPolicy, weeklyCutoffPct: customCutoff, sessionCutoffPct: customCutoff },
+        reports: [makePaidCredits(98, 20, 0)],
+        availableProviders: new Set(["codex"]),
+        providerControls: { codex: { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" } },
+        nowMs: NOW,
+      });
+      expect(zeroCredits.ok).toBe(false);
+      expect(zeroCredits.evaluations[0]?.status).toBe("weekly_exhausted");
+    }
+
+    // Opted-in allowCreditsBurn with verified positive credits stays healthy at >= 98%,
+    // while per-session `stripCreditsBurnFromControls` (noCreditsBurn) enforces subscription-only cutoff.
+    const optedIn = resolveSmartRoute({
+      route: protectedRoute,
+      policy: defaultPolicy,
+      reports: [makePaidCredits(98, 20, 500)],
+      availableProviders: new Set(["codex"]),
+      providerControls: { codex: { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" } },
+      nowMs: NOW,
+    });
+    expect(optedIn.ok).toBe(true);
+    expect(optedIn.evaluations[0]?.usingCreditsBurn).toBe(true);
+
+    const noBurnControls = { codex: { paused: false, billingMode: "auto" as const, allowCreditsBurn: false, note: "" } };
+    const noBurnBlocked = resolveSmartRoute({
+      route: protectedRoute,
+      policy: defaultPolicy,
+      reports: [makePaidCredits(98, 20, 500)],
+      availableProviders: new Set(["codex"]),
+      providerControls: noBurnControls,
+      nowMs: NOW,
+    });
+    expect(noBurnBlocked.ok).toBe(false);
+    expect(noBurnBlocked.evaluations[0]?.status).toBe("weekly_exhausted");
+  });
+
   test("fail_open_subscription stays on subscription tier without auto-escalating to metered fallback", () => {
     const reports: NormalizedUsageReport[] = [
       {
@@ -326,7 +452,7 @@ describe("resolveSmartRoute", () => {
         sourceId: "claude",
         status: "available",
         planLabel: "Pro",
-        windows: [{ id: "weekly", label: "Weekly", usedPct: 97, remainingPct: 3, resetsAt: isoAfterHours(50) }],
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 98, remainingPct: 2, resetsAt: isoAfterHours(50) }],
         balances: [],
       },
       {
@@ -772,7 +898,7 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
         sourceId: "codex-alt",
         status: "available",
         planLabel: "pro",
-        windows: [{ id: "weekly", label: "Weekly", usedPct: 97, remainingPct: 3, resetsAt: isoAfterHours(48), durationSeconds: 604800 }],
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 98, remainingPct: 2, resetsAt: isoAfterHours(48), durationSeconds: 604800 }],
         balances: [],
       },
     ];
@@ -1328,7 +1454,7 @@ test("Feature uses configured secondary order after both primaries fill even whe
     windows: [{ id, label: id, usedPct, remainingPct: 100 - usedPct, resetsAt: isoAfterHours(hours) }],
   });
   const reports = [
-    quota("omp", "monthly", 100, 240), quota("claude", "weekly", 96, 84),
+    quota("omp", "monthly", 100, 240), quota("claude", "weekly", 98, 84),
     quota(agy, "gemini-weekly", 30, 96), quota("codex", "weekly", 10, 2),
   ];
   const input = { route, policy: defaultPolicy, reports, nowMs: NOW };

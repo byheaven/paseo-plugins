@@ -5,6 +5,8 @@ import { routeTierSchema, type SmartRouteConfig } from "./settings";
 
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
 export const SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY = "smart-router.directReroute";
+export const SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY = "smart-router.noCreditsBurn";
+export const SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY = "smart-router.no-credits-burn";
 export const SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY = "smart-router.draftOverride";
 export const CODEX_CREDITS_TIER_PROVIDER_KEY = "smart-router.creditsTierProvider";
 export const NATIVE_MODE_GUARD_METADATA_KEY = "smart-router.nativeModeGuard";
@@ -250,6 +252,26 @@ export function hasDirectRerouteOptOut(
     if (rec.optOut === true || rec.enabled === false) return true;
   }
   return false;
+}
+
+export function hasNoCreditsBurnOptOut(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  labels?: Readonly<Record<string, string>> | null,
+): boolean {
+  const metaVal = metadata?.[SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY];
+  if (metaVal === true || metaVal === "true" || metaVal === "1") return true;
+  const labelVal = labels?.[SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]?.trim().toLowerCase();
+  return labelVal === "true" || labelVal === "1";
+}
+
+export function stripCreditsBurnFromControls(
+  controls: SmartRouteConfig extends never ? never : Readonly<Record<string, { paused: boolean; billingMode: "auto" | "subscription" | "metered"; allowCreditsBurn: boolean; note: string }>>,
+): Record<string, { paused: boolean; billingMode: "auto" | "subscription" | "metered"; allowCreditsBurn: boolean; note: string }> {
+  const out: Record<string, { paused: boolean; billingMode: "auto" | "subscription" | "metered"; allowCreditsBurn: boolean; note: string }> = {};
+  for (const [id, ctrl] of Object.entries(controls)) {
+    out[id] = ctrl.allowCreditsBurn ? { ...ctrl, allowCreditsBurn: false } : ctrl;
+  }
+  return out;
 }
 
 export const draftRouteOverrideSchema = z.object({

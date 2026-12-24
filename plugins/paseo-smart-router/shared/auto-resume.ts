@@ -27,7 +27,12 @@ import {
   type ProviderRuntimeMeta,
 } from "./provider-family";
 import { isCreditsBurnReportFresh, selectPoolWindows } from "./routing-engine";
-import type { EffectiveRouteWaitPolicy } from "./settings";
+import {
+  DEFAULT_SESSION_CUTOFF_PCT,
+  DEFAULT_WEEKLY_CUTOFF_PCT,
+  PROTECTED_CREDITS_MAX_CUTOFF_PCT,
+  type EffectiveRouteWaitPolicy,
+} from "./settings";
 import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
@@ -371,7 +376,8 @@ export function evaluateUsageReadiness(input: {
   const excludeFree = input.enforceStrictRecoveryGuards === true || input.excludeFreePlans !== false;
   const isCodex = isCodexFamily(provider, providerMeta);
   const matching = reports.filter((r) => matchesUsage(r, provider, model));
-  const monthly = isOmpUltra(provider, model) && ultraMonthlyWindow(matching, nowMs);
+  const monthlyCutoffPct = input.weeklyCutoffPct ?? DEFAULT_WEEKLY_CUTOFF_PCT;
+  const monthly = isOmpUltra(provider, model) && ultraMonthlyWindow(matching, nowMs, monthlyCutoffPct);
   if (monthly && monthly.exhausted) {
     return {
       status: "exhausted",
@@ -467,8 +473,12 @@ export function evaluateUsageReadiness(input: {
     (creditsRemaining !== null ||
       Boolean(input.knownCreditsProviders?.has(provider)) ||
       allowCreditsBurn);
-  const weeklyThreshold = enforceCutoff ? (input.weeklyCutoffPct ?? 95) : 100;
-  const sessionThreshold = enforceCutoff ? (input.sessionCutoffPct ?? 95) : 100;
+  const weeklyThreshold = enforceCutoff
+    ? Math.min(input.weeklyCutoffPct ?? DEFAULT_WEEKLY_CUTOFF_PCT, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
+    : 100;
+  const sessionThreshold = enforceCutoff
+    ? Math.min(input.sessionCutoffPct ?? DEFAULT_SESSION_CUTOFF_PCT, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
+    : 100;
 
   const exhausted = measured.filter((entry) => {
     const isSession =

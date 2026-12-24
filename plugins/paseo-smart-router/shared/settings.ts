@@ -82,11 +82,17 @@ export const codexFastPolicySchema = z.object({
 
 export type CodexFastPolicyConfig = z.output<typeof codexFastPolicySchema>;
 
+export const DEFAULT_WEEKLY_CUTOFF_PCT = 98;
+export const DEFAULT_SESSION_CUTOFF_PCT = 98;
+export const DEFAULT_EXPIRING_MIN_REMAINING_PCT = 2;
+/** Hard safety ceiling for paid subscriptions carrying credits without verified `allowCreditsBurn`. */
+export const PROTECTED_CREDITS_MAX_CUTOFF_PCT = 98;
+
 export const routingPolicySchema = z.object({
-  weeklyCutoffPct: z.number().min(50).max(100).default(95),
-  sessionCutoffPct: z.number().min(50).max(100).default(95),
+  weeklyCutoffPct: z.number().min(50).max(100).default(DEFAULT_WEEKLY_CUTOFF_PCT),
+  sessionCutoffPct: z.number().min(50).max(100).default(DEFAULT_SESSION_CUTOFF_PCT),
   expiringWindowHours: z.number().min(1).max(168).default(24),
-  expiringMinRemainingPct: z.number().min(0).max(100).default(5),
+  expiringMinRemainingPct: z.number().min(0).max(100).default(DEFAULT_EXPIRING_MIN_REMAINING_PCT),
   excludeFreePlans: z.boolean().default(true),
   exhaustionBehavior: exhaustionBehaviorSchema.default("fail_open_subscription"),
   nativeUnattendedModeGuard: z.boolean().default(false),

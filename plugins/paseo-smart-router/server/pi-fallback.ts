@@ -165,10 +165,16 @@ export class PiFallbackCoordinator {
         return { handled: false };
       }
 
+      const currentCutoffPct = (this.deps?.getConfig?.() ?? DEFAULT_SMART_ROUTER_CONFIG).policy.weeklyCutoffPct;
       const primaryMonthly = event.agent.provider === "omp" && snapshot.provider === "omp" &&
         event.outcome.kind === "failed" && isMonthlyAllowanceError(event.outcome.error?.message ?? "");
       if (primaryMonthly) {
-        await this.deps?.cooldownStore?.observeOmpQuota(this.deps.usageCache?.peekReports() ?? [], this.nowMs(), true);
+        await this.deps?.cooldownStore?.observeOmpQuota(
+          this.deps.usageCache?.peekReports() ?? [],
+          this.nowMs(),
+          true,
+          currentCutoffPct,
+        );
       }
       const page = await handle.timeline
         .refetch({ direction: "tail", limit: 1, wholeTurns: true })
@@ -199,7 +205,12 @@ export class PiFallbackCoordinator {
       const ompQuota = snapshot.provider === "omp" && isQuotaStop;
       const monthlyError = ompQuota && [detected.message, ...errorMessages].some(isMonthlyAllowanceError);
       if (monthlyError && !primaryMonthly) {
-        await this.deps?.cooldownStore?.observeOmpQuota(this.deps.usageCache?.peekReports() ?? [], nowMs, true);
+        await this.deps?.cooldownStore?.observeOmpQuota(
+          this.deps.usageCache?.peekReports() ?? [],
+          nowMs,
+          true,
+          currentCutoffPct,
+        );
       }
       if (
         page.gap || page.error || page.staleCursor ||
@@ -233,7 +244,7 @@ export class PiFallbackCoordinator {
       // A generic 429 can be the first sign of a new monthly stop, even with a warm cache.
       const cache = this.deps?.usageCache;
       const forceRefresh = ompQuota && !monthlyError &&
-        !ultraMonthlyWindow(cache?.peekReports() ?? [], nowMs)?.exhausted;
+        !ultraMonthlyWindow(cache?.peekReports() ?? [], nowMs, currentCutoffPct)?.exhausted;
       const query = {
         forceRefresh, requireFresh: true, waitBudgetMs: 7_500,
         antigravityProviders: ANTIGRAVITY_FALLBACK_PROVIDERS,
@@ -244,19 +255,27 @@ export class PiFallbackCoordinator {
           ? cache.getUsageSnapshotForCreateHook(paseo, query).then(snapshot => snapshot.reports)
           : Promise.resolve([]);
 
-      const [reports, hostDisabled, cooldowns, hostProviders, providerMeta] = await Promise.all([
+      const [reports, hostDisabled, hostProviders, providerMeta] = await Promise.all([
         probeReports.catch(() => []),
         (this.deps?.readDisabledProviders ?? readLocalDisabledProviders)().catch(() => null),
-        this.deps?.cooldownStore
-          ? this.deps.cooldownStore.listActive(nowMs).catch(() => null)
-          : Promise.resolve([]),
         cache?.getHostProviders(paseo, { forceRefresh: true }).catch(() => null),
         cache?.getProviderMeta(true).catch(() => null),
       ]);
 
-      const monthly = monthlyError || (ompQuota && (ultraMonthlyWindow(reports, nowMs)?.exhausted === true ||
+      // Read live policy and reconciled cooldowns AFTER async probes settle so raising
+      // `weeklyCutoffPct` mid-probe clears threshold cooldowns before judging exhaustion.
+      const postProbeNowMs = this.nowMs();
+      const liveCutoffPct = (this.deps?.getConfig?.() ?? DEFAULT_SMART_ROUTER_CONFIG).policy.weeklyCutoffPct;
+      if (this.deps?.cooldownStore) {
+        await this.deps.cooldownStore.reconcileOmpThresholdCooldown(liveCutoffPct, postProbeNowMs).catch(() => {});
+      }
+      const cooldowns = this.deps?.cooldownStore
+        ? await this.deps.cooldownStore.listActive(postProbeNowMs).catch(() => null)
+        : [];
+
+      const monthly = monthlyError || (ompQuota && (ultraMonthlyWindow(reports, postProbeNowMs, liveCutoffPct)?.exhausted === true ||
         cooldowns?.some(c => c.provider === "omp" && c.scope === "google-ai-ultra")));
-      if (monthly) await this.deps?.cooldownStore?.observeOmpQuota(reports, nowMs, monthlyError);
+      if (monthly) await this.deps?.cooldownStore?.observeOmpQuota(reports, postProbeNowMs, monthlyError, liveCutoffPct);
 
       // Non-monthly renewable 429s on both Pi and OMP belong to the unified AutoResume state
       // machine rather than bypassing per-route `wait_only` or unified wait thresholds (F11).

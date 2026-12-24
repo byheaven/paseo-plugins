@@ -26,13 +26,14 @@ import {
   type NormalizedUsageWindow,
 } from "./usage-types";
 import { CREDITS_BURN_FAST_SUMMARY, type CodexFastReason, type RouteReasonCode } from "./route-metadata";
-import type {
-  CodexFastPolicyConfig,
-  ProviderControlConfig,
-  RouteCandidate,
-  RouteTier,
-  RoutingPolicyConfig,
-  SmartRouteConfig,
+import {
+  PROTECTED_CREDITS_MAX_CUTOFF_PCT,
+  type CodexFastPolicyConfig,
+  type ProviderControlConfig,
+  type RouteCandidate,
+  type RouteTier,
+  type RoutingPolicyConfig,
+  type SmartRouteConfig,
 } from "./settings";
 
 const DEFAULT_WEEKLY_WINDOW_MS = 7 * 24 * 3_600_000;
@@ -679,8 +680,17 @@ function evaluateCandidate(
     };
   }
 
-  if (isOmpUltra(candidate.provider, candidate.model) && ultraMonthlyWindow(matchingReports, input.nowMs)?.exhausted) {
-    return { ...base, status: "in_cooldown", skipReason: "Google AI Ultra 月度额度已达上限", quotaSummary: "月度额度 ≥ 95%" };
+  const monthlyCutoffPct = input.policy.weeklyCutoffPct;
+  if (
+    isOmpUltra(candidate.provider, candidate.model) &&
+    ultraMonthlyWindow(matchingReports, input.nowMs, monthlyCutoffPct)?.exhausted
+  ) {
+    return {
+      ...base,
+      status: "in_cooldown",
+      skipReason: "Google AI Ultra 月度额度已达上限",
+      quotaSummary: `月度额度 ≥ ${monthlyCutoffPct}%`,
+    };
   }
 
   const activeCooldown = findActiveCooldown(candidate, input.cooldowns, input.nowMs);
@@ -740,13 +750,18 @@ function evaluateCandidate(
   const sessionUsedPct = session ? resolveUsedPct(session) : null;
   const sessionRemainingPct = session ? resolveRemainingPct(session) : null;
 
+  const formatRemainingPct = (value: number): string =>
+    value > 0 && value < 10 && Math.abs(value - Math.round(value)) >= 0.05
+      ? Number(value.toFixed(1)).toString()
+      : String(Math.round(value));
+
   const summaryParts: string[] = [];
   if (weeklyRemainingPct !== null) {
     const resetSuffix = hoursToReset !== null ? ` / ${formatDurationCompact(hoursToReset)}` : "";
-    summaryParts.push(`周余 ${Math.round(weeklyRemainingPct)}%${resetSuffix}`);
+    summaryParts.push(`周余 ${formatRemainingPct(weeklyRemainingPct)}%${resetSuffix}`);
   }
   if (sessionRemainingPct !== null) {
-    summaryParts.push(`5h 余 ${Math.round(sessionRemainingPct)}%`);
+    summaryParts.push(`5h 余 ${formatRemainingPct(sessionRemainingPct)}%`);
   }
   const quotaSummary = summaryParts.length > 0 ? summaryParts.join(" · ") : "配额未知";
 
@@ -762,9 +777,16 @@ function evaluateCandidate(
     };
   }
 
-  const weeklyExhausted = weeklyUsedPct !== null && weeklyUsedPct >= input.policy.weeklyCutoffPct;
+  const effectiveWeeklyCutoff = hasProtectedCredits
+    ? Math.min(input.policy.weeklyCutoffPct, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
+    : input.policy.weeklyCutoffPct;
+  const effectiveSessionCutoff = hasProtectedCredits
+    ? Math.min(input.policy.sessionCutoffPct, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
+    : input.policy.sessionCutoffPct;
+
+  const weeklyExhausted = weeklyUsedPct !== null && weeklyUsedPct >= effectiveWeeklyCutoff;
   const sessionExhausted =
-    sessionUsedPct !== null && sessionUsedPct >= input.policy.sessionCutoffPct;
+    sessionUsedPct !== null && sessionUsedPct >= effectiveSessionCutoff;
 
   if (weeklyExhausted || sessionExhausted) {
     // Paid subscription with verified positive credits + explicit per-slot `allowCreditsBurn`:
@@ -805,7 +827,7 @@ function evaluateCandidate(
         hoursToReset,
         sessionUsedPct,
         sessionRemainingPct,
-        skipReason: `周已用 ${Math.round(weeklyUsedPct!)}% ≥ ${input.policy.weeklyCutoffPct}% 熔断线${hasProtectedCredits ? "（已保护剩余 credits）" : ""}`,
+        skipReason: `周已用 ${Math.round(weeklyUsedPct!)}% ≥ ${effectiveWeeklyCutoff}% 熔断线${hasProtectedCredits ? "（已保护剩余 credits）" : ""}`,
         quotaSummary,
       };
     }
@@ -819,7 +841,7 @@ function evaluateCandidate(
       hoursToReset,
       sessionUsedPct,
       sessionRemainingPct,
-      skipReason: `5h 窗口已用 ${Math.round(sessionUsedPct!)}% ≥ ${input.policy.sessionCutoffPct}%${hasProtectedCredits ? "（已保护剩余 credits）" : ""}`,
+      skipReason: `5h 窗口已用 ${Math.round(sessionUsedPct!)}% ≥ ${effectiveSessionCutoff}%${hasProtectedCredits ? "（已保护剩余 credits）" : ""}`,
       quotaSummary,
     };
   }
@@ -948,10 +970,15 @@ function pickFromHealthy(
   const chosen = sorted[0]!;
   if (chosen.isExpiring) {
     const hrs = chosen.hoursToReset !== null ? formatDurationCompact(chosen.hoursToReset) : "即将";
+    const remVal = chosen.weeklyRemainingPct ?? 0;
+    const remText =
+      remVal > 0 && remVal < 10 && Math.abs(remVal - Math.round(remVal)) >= 0.05
+        ? Number(remVal.toFixed(1)).toString()
+        : String(Math.round(remVal));
     return {
       chosen,
       reason: "expiring",
-      summary: `临近重置优先（余 ${Math.round(chosen.weeklyRemainingPct ?? 0)}% / ${hrs}）`,
+      summary: `临近重置优先（余 ${remText}% / ${hrs}）`,
     };
   }
   if (chosen.burnUrgency !== null) {

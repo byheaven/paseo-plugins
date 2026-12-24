@@ -1011,6 +1011,7 @@ export class SmartRouterUsageCache {
       getDisabledFamilies?: () =>
         | ReadonlySet<ProviderBaseFamily>
         | readonly ProviderBaseFamily[];
+      getWeeklyCutoffPct?: () => number;
       antigravity?: AntigravityReader;
       getAntigravityProviders?: () => readonly string[];
       probeUsage?: (
@@ -2066,7 +2067,12 @@ export class SmartRouterUsageCache {
       // The stock source is a manual, potentially stale, account-unbound snapshot.
       const cleanedBase = filterOutSelf(baseReports as AttributedUsageReport[])
         .filter(r => !this.antigravity || !isRouterAntigravity(r.sourceId));
-      await this.deps?.cooldownStore?.observeOmpQuota(cleanedBase, this.nowMs());
+      await this.deps?.cooldownStore?.observeOmpQuota(
+        cleanedBase,
+        this.nowMs(),
+        false,
+        this.deps?.getWeeklyCutoffPct?.(),
+      );
       const attributed = await attributeCliUsageReports(
         cleanedBase,
         metaList,

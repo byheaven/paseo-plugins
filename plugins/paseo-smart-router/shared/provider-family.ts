@@ -97,6 +97,8 @@ export const providerCooldownEntrySchema = z.object({
   untilIso: z.string().min(1).max(64),
   reason: z.string().max(240),
   setAt: z.string().min(1).max(64),
+  trigger: z.enum(["threshold", "explicit_error"]).optional(),
+  observedUsedPct: z.number().min(0).max(100).optional(),
 });
 
 export type ProviderCooldownEntry = z.output<typeof providerCooldownEntrySchema>;

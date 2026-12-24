@@ -78,17 +78,139 @@ describe("OMP Google Ultra monthly budget", () => {
     });
   });
 
-  test("95% is a hard boundary even if every alternative is disabled and the generic policy fails open", () => {
+  test("default 98% and custom policy.weeklyCutoffPct enforce hard monthly boundaries", () => {
     const route = config.routes[0]!;
-    const resolve = (reports: NormalizedUsageReport[], model = source.model) => resolveSmartRoute({
-      route: { ...route, candidates: [{ ...route.candidates[0]!, model }] },
-      reports, policy: config.policy, nowMs: now,
-    });
-    expect(resolve([sample(95)]).ok).toBe(false);
-    expect(resolve([sample(94.9)]).ok).toBe(true);
+    const resolve = (
+      reports: NormalizedUsageReport[],
+      model = source.model,
+      weeklyCutoffPct?: number,
+    ) =>
+      resolveSmartRoute({
+        route: { ...route, candidates: [{ ...route.candidates[0]!, model }] },
+        reports,
+        policy: weeklyCutoffPct === undefined
+          ? config.policy
+          : { ...config.policy, weeklyCutoffPct },
+        nowMs: now,
+      });
+
+    // Default 98%: 97.9% passes, 98% blocks even with fail-open and no alternatives
+    expect(config.policy.weeklyCutoffPct).toBe(98);
+    expect(resolve([sample(97.9)]).ok).toBe(true);
+    const blockedDefault = resolve([sample(98)]);
+    expect(blockedDefault.ok).toBe(false);
+    expect(blockedDefault.evaluations[0]?.quotaSummary).toBe("月度额度 ≥ 98%");
+
+    // Dynamic custom policy cutoffs (90% and 99%)
+    expect(resolve([sample(89.9)], source.model, 90).ok).toBe(true);
+    const blocked90 = resolve([sample(90)], source.model, 90);
+    expect(blocked90.ok).toBe(false);
+    expect(blocked90.evaluations[0]?.quotaSummary).toBe("月度额度 ≥ 90%");
+    expect(resolve([sample(98.5)], source.model, 99).ok).toBe(true);
+    const blocked99 = resolve([sample(99)], source.model, 99);
+    expect(blocked99.ok).toBe(false);
+    expect(blocked99.evaluations[0]?.quotaSummary).toBe("月度额度 ≥ 99%");
+
+    // 30-day durationSeconds on Ultra monthly report must not be misclassified as a Free plan,
+    // while non-Ultra OMP 30-day windows (`ompGoogleUltra: false`) still stay protected.
+    const withDuration = sample(94.9);
+    withDuration.windows[0] = { ...withDuration.windows[0]!, durationSeconds: 2_592_000 };
+    expect(resolve([withDuration]).ok).toBe(true);
+    const nonUltra30d: NormalizedUsageReport = {
+      sourceId: "omp",
+      ompGoogleUltra: false,
+      status: "available",
+      planLabel: null,
+      balances: [],
+      windows: [{ id: "monthly", label: "Monthly", usedPct: 10, remainingPct: 90, resetsAt, durationSeconds: 2_592_000 }],
+    };
+    expect(resolve([nonUltra30d], "other/model").ok).toBe(false);
+
     expect(resolve([]).ok).toBe(true);
     expect(resolve([sample(99, "another-account")]).ok).toBe(true);
     expect(resolve([sample()], "deepseek/deepseek-flash").ok).toBe(true);
+  });
+
+  test("threshold-triggered OMP cooldown clears when cutoff rises, while explicit rejection stays sticky", async () => {
+    await withCooldowns(async (store) => {
+      // Threshold cooldown at 96% under 95% cutoff
+      await store.observeOmpQuota([sample(96)], now, false, 95);
+      expect(store.peekActive(now)).toMatchObject([
+        { provider: "omp", scope: "google-ai-ultra", trigger: "threshold", observedUsedPct: 96 },
+      ]);
+
+      // Raising cutoff to 98% clears the threshold-only cooldown
+      await store.reconcileOmpThresholdCooldown(98, now);
+      expect(store.peekActive(now)).toEqual([]);
+
+      // Re-record threshold cooldown, then upgrade via explicit monthly rejection on same reset
+      await store.observeOmpQuota([sample(96)], now, false, 95);
+      await store.observeOmpQuota([sample(96)], now, true, 95);
+      expect(store.peekActive(now)).toMatchObject([
+        { provider: "omp", scope: "google-ai-ultra", trigger: "explicit_error" },
+      ]);
+
+      // Raising cutoff or receiving a lower reading must NEVER clear explicit rejection
+      await store.reconcileOmpThresholdCooldown(98, now);
+      // Concurrent explicit rejection vs threshold updates must keep explicit_error sticky
+      await store.clearCooldown("omp", now, "google-ai-ultra");
+      await Promise.all([
+        store.observeOmpQuota([sample(96)], now, true, 95),
+        store.observeOmpQuota([sample(96)], now, false, 95),
+        store.observeOmpQuota([sample(10)], now, false, 98),
+      ]);
+      await store.reconcileOmpThresholdCooldown(98, now);
+      expect(store.peekActive(now)).toMatchObject([
+        { provider: "omp", scope: "google-ai-ultra", trigger: "explicit_error" },
+      ]);
+    });
+  });
+
+  test("AutoResume on OMP Ultra monthly exhaustion keeps cooldown Ultra-scoped so other OMP models stay usable", async () => {
+    await withCooldowns(async (store, dir) => {
+      const waitOnlyConfig = parseSmartRouterConfig({
+        routes: [{
+          id: "design", name: "Design", strategy: "priority",
+          failoverPolicy: { mode: "wait_only" },
+          candidates: [
+            { ...source, tier: "primary" },
+            { ...target, tier: "secondary" },
+          ],
+        }],
+      });
+      const agent = {
+        ...source, id: "agent-monthly-scope", currentModeId: "full", thinkingOptionId: "xhigh",
+        status: "idle", workspaceId: "ws", labels: {},
+        metadata: { "smart-router.route": { routeId: "design", routeName: "Design", provider: source.provider, model: source.model, tier: "primary", reason: "primary_order", decidedAt: new Date(now - 5_000).toISOString() } } as Record<string, unknown>,
+        lastUserMessageAt: new Date(now - 1000).toISOString(),
+      };
+      const handle = {
+        refresh: async () => ({ agent: { ...agent } }),
+        timeline: { refetch: async () => ({ entries: [{ turnId: "t1", item: { type: "user_message", text: "go" } }] }) },
+        setMetadata: async (patch: object) => Object.assign(agent.metadata, patch),
+      };
+      const paseo = {
+        providers: { snapshot: async () => ({ entries: [] }) },
+        agents: { ref: () => handle, list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
+        workspaces: { ref: () => ({ refresh: async () => ({ background: false }) }) },
+      } as never;
+      const ar = new AutoResumeCoordinator({ reportFailure: async () => {} }, {
+        now: () => now,
+        getConfig: () => waitOnlyConfig,
+        cooldownStore: store,
+        probeUsage: async () => [sample(98)],
+        indexPath: join(dir, "index"),
+        legacyIndexPath: join(dir, "legacy"),
+      });
+      try {
+        await ar.onTurnAfter({ agent, turnId: "t1", outcome: { kind: "failed", error: { message: monthly } } } as never, paseo);
+        const active = store.peekActive(now);
+        expect(active).toMatchObject([{ provider: "omp", scope: "google-ai-ultra", trigger: "explicit_error" }]);
+        expect(active.some((c) => c.provider === "omp" && !c.scope)).toBe(false);
+      } finally {
+        ar.dispose();
+      }
+    });
   });
 
   test("only a valid, current Google monthly limit is accepted from the native usage fallback", () => {
@@ -108,7 +230,7 @@ describe("OMP Google Ultra monthly budget", () => {
   });
 });
 
-for (const scenario of ["child", "warm-child", "rejected", "95%", "offline", "newer-turn"]) {
+for (const scenario of ["child", "warm-child", "rejected", "98%", "offline", "newer-turn"]) {
   test("monthly recovery owns the stop before switching: " + scenario, async () => {
     await withCooldowns(async (store, dir) => {
       const agent = {
@@ -133,16 +255,16 @@ for (const scenario of ["child", "warm-child", "rejected", "95%", "offline", "ne
         workspaces: { ref: () => ({ refresh: async () => ({ background: scenario === "warm-child" }) }) },
       } as never;
       const event = { agent, turnId: "turn", outcome: { kind: "failed", error: {
-        message: scenario === "95%" || scenario === "warm-child" ? "HTTP 429" : monthly,
+        message: scenario === "98%" || scenario === "warm-child" ? "HTTP 429" : monthly,
       } } } as never;
       const calls: unknown[] = [];
       const deps = {
         now: () => now, getConfig: () => config, cooldownStore: store,
         readDisabledProviders: async () => new Set<string>(),
         probeUsage: async (_paseo: unknown, options?: { forceRefresh?: boolean }) => {
-          if (scenario === "warm-child" && !options?.forceRefresh) return [sample(94), agy];
+          if (scenario === "warm-child" && !options?.forceRefresh) return [sample(97), agy];
           if (scenario === "newer-turn") agent.lastUserMessageAt = new Date(now + 1000).toISOString();
-          return scenario === "offline" || scenario === "rejected" ? [agy] : [sample(95), agy];
+          return scenario === "offline" || scenario === "rejected" ? [agy] : [sample(98), agy];
         },
         switchProvider: async (params: unknown) => {
           calls.push({ params, before: store.peekActive(now).map(e => e.provider) });

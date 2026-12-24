@@ -106,6 +106,12 @@ export function hasSubscriptionQuotaWindows(report: NormalizedUsageReport): bool
 
 export function isFreePlanReport(report: NormalizedUsageReport): boolean {
   if (report.planLabel && /\bfree\b/i.test(report.planLabel)) return true;
+  if (
+    report.sourceId === "omp" &&
+    (report.ompGoogleUltra ?? report.windows.some((w) => w.id === "monthly"))
+  ) {
+    return false;
+  }
   return report.windows.some(isThirtyDayFreeWindow);
 }
 

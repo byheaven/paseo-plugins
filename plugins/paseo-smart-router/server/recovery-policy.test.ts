@@ -200,8 +200,8 @@ function createHarness(options: {
       modes: [{ id: "full-access", isUnattended: true }, { id: "auto" }, { id: "auto-review" }],
     },
     {
-      provider: "codex-oldspaper",
-      label: "Codex · oldspaper",
+      provider: "codex-secondary",
+      label: "Codex · secondary",
       available: true,
       models: [{ id: "gpt-6.3-astra", thinkingOptions: [{ id: "high" }, { id: "xhigh" }, { id: "max" }] }],
       modes: [{ id: "full-access", isUnattended: true }, { id: "auto" }, { id: "auto-review" }],
@@ -323,7 +323,7 @@ describe("Red-First: schema compatibility, unified threshold, and per-route fail
         {
           [SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]: {
             fromProvider: "codex",
-            toProvider: "codex-oldspaper",
+            toProvider: "codex-secondary",
             reason: "5h",
             at: new Date(NOW).toISOString(),
           },
@@ -339,7 +339,7 @@ describe("Red-First: schema compatibility, unified threshold, and per-route fail
     expect(resolveModelFamily("antigravity", "claude-opus-5-5")).toBe("anthropic");
     expect(resolveModelFamily("antigravity", "gpt-6.3-astra")).toBe("openai");
     expect(resolveModelFamily("omp", "google-ai-ultra/gemini-4-neon")).toBe("google");
-    expect(resolveModelFamily("codex-oldspaper", "gpt-6.3-astra")).toBe("openai");
+    expect(resolveModelFamily("codex-secondary", "gpt-6.3-astra")).toBe("openai");
   });
 });
 
@@ -553,7 +553,7 @@ describe("Red-First: M4 Design wait_only, 50m unified threshold, and direct same
           { planLabel: "plus", accountLabel: "acct-slot-a" },
         ),
         makeReport(
-          "codex-oldspaper",
+          "codex-secondary",
           [
             { id: "five_hour", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: new Date(NOW + 4 * HOUR).toISOString(), durationSeconds: 18_000 },
             { id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: new Date(NOW + 80 * HOUR).toISOString(), durationSeconds: 604_800 },
@@ -572,7 +572,7 @@ describe("Red-First: M4 Design wait_only, 50m unified threshold, and direct same
           meta: [
             makeMeta({ id: "codex", accountLabel: "acct-slot-a" }),
             makeMeta({
-              id: "codex-oldspaper",
+              id: "codex-secondary",
               extendsProvider: "codex",
               isCustomProfile: true,
               accountLabel: "acct-slot-b",
@@ -604,7 +604,7 @@ describe("Red-First: M4 Design wait_only, 50m unified threshold, and direct same
         expect(handoffs).toHaveLength(0);
         expect(switches).toHaveLength(1);
         expect(switches[0]).toMatchObject({
-          provider: "codex-oldspaper",
+          provider: "codex-secondary",
           model: "gpt-6.3-astra",
           modeId: "auto",
           thinkingOptionId: "high",

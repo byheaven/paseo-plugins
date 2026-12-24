@@ -34,9 +34,11 @@ import {
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   hasDirectRerouteOptOut,
+  hasNoCreditsBurnOptOut,
   isDraftOverrideEligibleStatus,
   parseDraftRouteOverride,
   parseRouteProvenance,
+  stripCreditsBurnFromControls,
   type DraftRouteOverride,
   type RouteProvenance,
 } from "../shared/route-metadata";
@@ -721,6 +723,11 @@ export async function handleAgentCreateBefore(
         finalSnapshot.fetchedAtMs <= 0 ||
         snapshotAgeMs > 5 * 60_000;
 
+      const noCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+      const effectiveDirectControls = noCreditsBurn
+        ? stripCreditsBurnFromControls(finalConfig.providerControls)
+        : finalConfig.providerControls;
+
       const reroute = selectSameFamilyDirectReroute({
         requestedProvider: request.config.provider,
         requestedModel: request.config.model,
@@ -734,7 +741,7 @@ export async function handleAgentCreateBefore(
           : null,
         disabledProviders: liveHostProvidersForDirect.disabledProviders,
         disabledFamilies: finalDisabledFamilies,
-        providerControls: finalConfig.providerControls,
+        providerControls: effectiveDirectControls,
         providerMeta: finalProviderMeta,
         providerMetaUnavailable: finalMetaUnavailable,
         knownProtectedProviders: effectiveKnownProtected,
@@ -1039,6 +1046,14 @@ export async function handleAgentCreateBefore(
       : Number.POSITIVE_INFINITY;
   const routeCreditsBurnStale = finalRouteSnap.reports.length === 0 || routeSnapAgeMs > 60_000;
 
+  const routeNoCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+  const effectiveRouteControls = routeNoCreditsBurn
+    ? stripCreditsBurnFromControls(latestConfig.providerControls)
+    : latestConfig.providerControls;
+  const effectiveRouteConfig = routeNoCreditsBurn
+    ? { ...latestConfig, providerControls: effectiveRouteControls }
+    : latestConfig;
+
   const resolved = resolveHostRoute({
     route: latestRoute,
     policy: latestConfig.policy,
@@ -1046,7 +1061,7 @@ export async function handleAgentCreateBefore(
     availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
     disabledProviders: hostProviders.disabledProviders,
     disabledFamilies: latestDisabledFamilies,
-    providerControls: latestConfig.providerControls,
+    providerControls: effectiveRouteControls,
     providerMeta: finalProviderMeta,
     providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
     knownProtectedProviders:
@@ -1065,7 +1080,7 @@ export async function handleAgentCreateBefore(
     override: draftOverride,
     route: latestRoute,
     evaluations: resolved.evaluations,
-    config: latestConfig,
+    config: effectiveRouteConfig,
     reports,
     providerMeta: finalProviderMeta,
     nowMs: finalRouteNowMs,

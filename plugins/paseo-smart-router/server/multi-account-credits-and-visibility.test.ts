@@ -1276,12 +1276,12 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
     expect(res2.evaluations[0]?.isMetered).toBe(false);
     expect(res2.evaluations[0]?.hasProtectedCredits).toBe(true);
 
-    // #4: allowCreditsBurn=true with credits=0 and weekly=96% (cutoff 95%) is rejected across default fail-open, manual pin, auto-resume, and cluster-health
+    // #4: allowCreditsBurn=true with credits=0 and weekly=98% (default cutoff 98%) is rejected across default fail-open, manual pin, auto-resume, and cluster-health
     const zeroCreditsReport: NormalizedUsageReport = {
       ...exhaustedPlusWithCredits,
       windows: [
         { id: "five_hour", label: "5-hour", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(4), durationSeconds: 18000 },
-        { id: "weekly", label: "Weekly", usedPct: 96, remainingPct: 4, resetsAt: isoAfterHours(100), durationSeconds: 604800 },
+        { id: "weekly", label: "Weekly", usedPct: 98, remainingPct: 2, resetsAt: isoAfterHours(100), durationSeconds: 604800 },
       ],
       balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
     };
@@ -1308,12 +1308,26 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
       reports: [zeroCreditsReport],
       nowMs: NOW,
       providerMeta: plusMeta,
-      weeklyCutoffPct: 95,
-      sessionCutoffPct: 95,
+      weeklyCutoffPct: 98,
+      sessionCutoffPct: 98,
       excludeFreePlans: true,
       allowCreditsBurn: true,
     });
     expect(readiness4.status).toBe("exhausted");
+
+    // Protected credits cap at 98% even if caller passes weeklyCutoffPct: 100
+    const readinessCapped = evaluateUsageReadiness({
+      provider: "codex-plus",
+      model: "gpt-6.3-astra",
+      reports: [zeroCreditsReport],
+      nowMs: NOW,
+      providerMeta: plusMeta,
+      weeklyCutoffPct: 100,
+      sessionCutoffPct: 100,
+      excludeFreePlans: true,
+      allowCreditsBurn: true,
+    });
+    expect(readinessCapped.status).toBe("exhausted");
 
     // #6: 86400s daily-only window with Plus+credits and windowless available report are both isolated
     const dailyWindowReport: NormalizedUsageReport = {

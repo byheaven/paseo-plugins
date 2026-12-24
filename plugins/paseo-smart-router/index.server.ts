@@ -155,6 +155,8 @@ export function createSmartRouterServer(
     ...overrides?.usageCacheDeps,
     getDisabledFamilies:
       overrides?.usageCacheDeps?.getDisabledFamilies ?? getAuthoritativeDisabledFamilies,
+    getWeeklyCutoffPct:
+      overrides?.usageCacheDeps?.getWeeklyCutoffPct ?? (() => getConfig().policy.weeklyCutoffPct),
   });
   const clusterHealth = new ClusterHealthCollector();
   const decisionLog = new DecisionLogStore();
@@ -412,6 +414,12 @@ export function createSmartRouterServer(
           if (currentConfig.providerControls[providerId]?.allowCreditsBurn !== true) {
             revokedCreditsBurnProviders.delete(providerId);
           }
+        }
+        const nextCutoff = currentConfig.policy.weeklyCutoffPct;
+        void cooldownStore.reconcileOmpThresholdCooldown(nextCutoff).catch(() => {});
+        const cachedReports = usageCache.peekReports();
+        if (cachedReports.length > 0) {
+          void cooldownStore.observeOmpQuota(cachedReports, Date.now(), false, nextCutoff).catch(() => {});
         }
       } else {
         // Parse failure: keep last trusted disabledFamilies & pause restrictions, never authorize credits burn (P1 #11).

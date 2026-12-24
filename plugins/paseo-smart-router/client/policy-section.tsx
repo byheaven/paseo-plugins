@@ -337,7 +337,7 @@ export function PolicyPanel({
             <SettingsCard>
               <SettingsSelect
                 label="周额度熔断线"
-                hint="订阅本周用到这条线后，新会话不再选它"
+                hint="订阅本周（及 OMP Ultra 月度）用到这条线后，新会话不再选它"
                 value={String(policy.weeklyCutoffPct)}
                 options={presetOptions([80, 85, 90, 95, 98, 100], policy.weeklyCutoffPct, pct)}
                 onValueChange={(next) => savePolicy("weeklyCutoffPct", { weeklyCutoffPct: Number(next) })}
@@ -348,14 +348,14 @@ export function PolicyPanel({
                 label="5 小时额度熔断线"
                 hint="5 小时窗口用到这条线后，暂时不选它"
                 value={String(policy.sessionCutoffPct)}
-                options={presetOptions([80, 90, 95, 100], policy.sessionCutoffPct, pct)}
+                options={presetOptions([80, 90, 95, 98, 100], policy.sessionCutoffPct, pct)}
                 onValueChange={(next) => savePolicy("sessionCutoffPct", { sessionCutoffPct: Number(next) })}
                 disabled={saving}
                 error={errorFor("sessionCutoffPct")}
               />
               <SettingsSelect
                 label="快过期的判定"
-                hint="离周重置不到这个时长、且还有余量的订阅优先用"
+                hint="距周重置不超过这个时长、且还有余量的订阅优先用"
                 value={String(policy.expiringWindowHours)}
                 options={presetOptions([6, 12, 24, 36, 48, 72], policy.expiringWindowHours, formatHours)}
                 onValueChange={(next) => savePolicy("expiringWindowHours", { expiringWindowHours: Number(next) })}
@@ -364,9 +364,9 @@ export function PolicyPanel({
               />
               <SettingsSelect
                 label="快过期至少还剩"
-                hint="余量低于这个比例就不算快过期，避免为零头抢优先"
+                hint="余量高于这个比例才算快过期，避免为零头抢优先"
                 value={String(policy.expiringMinRemainingPct)}
-                options={presetOptions([0, 5, 10, 20], policy.expiringMinRemainingPct, pct)}
+                options={presetOptions([0, 2, 5, 10, 20], policy.expiringMinRemainingPct, pct)}
                 onValueChange={(next) => savePolicy("expiringMinRemainingPct", { expiringMinRemainingPct: Number(next) })}
                 disabled={saving}
                 error={errorFor("expiringMinRemainingPct")}

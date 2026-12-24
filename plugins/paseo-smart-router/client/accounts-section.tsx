@@ -21,14 +21,21 @@ import {
   type ProviderRuntimeMeta,
   type RetainedAccountDir,
 } from "../shared/provider-family";
-import { resolveProviderBillingMode } from "../shared/routing-engine";
+import { isUltraReport } from "../shared/omp-quota";
+import {
+  isReportObservedAtStale,
+  resolveProviderBillingMode,
+} from "../shared/routing-engine";
 import {
   clearCooldownRpc,
   manageProviderProfileRpc,
   type AccountLoginSessionView,
   type RouterPreviewOutput,
 } from "../shared/rpc";
-import type { SmartRouterConfig } from "../shared/settings";
+import {
+  PROTECTED_CREDITS_MAX_CUTOFF_PCT,
+  type SmartRouterConfig,
+} from "../shared/settings";
 import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
@@ -905,7 +912,7 @@ function QuotaBarsInline({
       {windows.map((quotaWindow) => {
         const used = windowUsedPct(quotaWindow);
         const remaining = used === null ? null : Math.max(0, Math.min(100, 100 - used));
-        const isWeekly = /week|seven_day|周/i.test(`${quotaWindow.id} ${quotaWindow.label}`);
+        const isWeekly = /week|seven_day|month|周|月/i.test(`${quotaWindow.id} ${quotaWindow.label}`);
         const pool = antigravityPool(report.sourceId, quotaWindow.id);
         const label = pool ? `${pool} · ${isWeekly ? "周" : "5h"}` : quotaWindow.label;
         const cutoff = isWeekly ? config.policy.weeklyCutoffPct : config.policy.sessionCutoffPct;
@@ -1298,7 +1305,14 @@ export function AccountsSection({
                 const ctrl = values.providerControls[profile.id];
                 const paused = ctrl?.paused === true;
                 const allowCreditsBurn = ctrl?.allowCreditsBurn === true;
-                const matchingReports = (data?.usage ?? []).filter((r) => r.sourceId === profile.id);
+                const rawMatchingReports = (data?.usage ?? []).filter((r) => r.sourceId === profile.id);
+                const matchingReports =
+                  profile.id === "omp"
+                    ? (() => {
+                        const ultra = rawMatchingReports.filter(isUltraReport);
+                        return ultra.length > 0 ? ultra : rawMatchingReports;
+                      })()
+                    : rawMatchingReports;
                 const hasReportConflict = hasConflictingUsageReports(matchingReports);
                 const report = hasReportConflict ? undefined : matchingReports[0];
                 const billing = resolveProviderBillingMode({
@@ -1350,14 +1364,21 @@ export function AccountsSection({
                 ) {
                   let weeklyUsed: number | null = null;
                   let sessionUsed: number | null = null;
+                  let monthlyUsed: number | null = null;
                   const limitedPools = new Set<string>();
                   for (const w of report.windows) {
                     const used = windowUsedPct(w);
                     if (used === null) continue;
+                    const isUltraMonthly =
+                      report.sourceId === "omp" &&
+                      (report.ompGoogleUltra === true || w.id.toLowerCase() === "monthly") &&
+                      /month|月/i.test(`${w.id} ${w.label}`);
                     const isWeekly =
-                      /week|seven_day|周/i.test(`${w.id} ${w.label}`) ||
-                      (w.durationSeconds ?? 0) >= 86_400;
+                      !isUltraMonthly &&
+                      (/week|seven_day|周/i.test(`${w.id} ${w.label}`) ||
+                        (w.durationSeconds ?? 0) >= 86_400);
                     const isSession =
+                      !isUltraMonthly &&
                       !isWeekly &&
                       (/5h|five_hour|session/i.test(`${w.id} ${w.label}`) ||
                         ((w.durationSeconds ?? 0) > 0 && (w.durationSeconds ?? 0) < 86_400));
@@ -1365,21 +1386,46 @@ export function AccountsSection({
                     if (pool && used >= (isWeekly ? values.policy.weeklyCutoffPct : values.policy.sessionCutoffPct)) {
                       limitedPools.add(pool);
                     }
-                    if (isWeekly) {
+                    if (isUltraMonthly) {
+                      monthlyUsed = monthlyUsed === null ? used : Math.max(monthlyUsed, used);
+                    } else if (isWeekly) {
                       weeklyUsed = weeklyUsed === null ? used : Math.max(weeklyUsed, used);
                     } else if (isSession) {
                       sessionUsed = sessionUsed === null ? used : Math.max(sessionUsed, used);
                     }
                   }
-                  const weeklyHit = weeklyUsed !== null && weeklyUsed >= values.policy.weeklyCutoffPct;
+                  const creditsObservedStale = Boolean(
+                    report.observedAt && isReportObservedAtStale(report, nowMs, 60_000),
+                  );
+                  const canBurnCreditsNow =
+                    isCodexSlot &&
+                    allowCreditsBurn &&
+                    !creditsObservedStale &&
+                    creditsRemaining !== null &&
+                    creditsRemaining > 0;
+                  const hasProtectedCredits =
+                    isCodexSlot &&
+                    !canBurnCreditsNow &&
+                    (creditsRemaining !== null || allowCreditsBurn);
+                  const effectiveWeeklyCutoff = hasProtectedCredits
+                    ? Math.min(values.policy.weeklyCutoffPct, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
+                    : values.policy.weeklyCutoffPct;
+                  const effectiveSessionCutoff = hasProtectedCredits
+                    ? Math.min(values.policy.sessionCutoffPct, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
+                    : values.policy.sessionCutoffPct;
+
+                  const monthlyHit = monthlyUsed !== null && monthlyUsed >= values.policy.weeklyCutoffPct;
+                  const weeklyHit = weeklyUsed !== null && weeklyUsed >= effectiveWeeklyCutoff;
                   const sessionHit =
-                    sessionUsed !== null && sessionUsed >= values.policy.sessionCutoffPct;
+                    sessionUsed !== null && sessionUsed >= effectiveSessionCutoff;
                   if (limitedPools.size === 2) {
                     quotaState = "both_pools_cutoff";
                   } else if (limitedPools.size === 1) {
                     quotaState = limitedPools.has("Gemini") ? "gemini_cutoff" : "partner_cutoff";
+                  } else if (monthlyHit) {
+                    quotaState = "monthly_cutoff";
                   } else if (weeklyHit || sessionHit) {
-                    if (isCodexSlot && allowCreditsBurn && creditsRemaining !== null && creditsRemaining > 0) {
+                    if (canBurnCreditsNow) {
                       quotaState = "burning_credits";
                     } else if (weeklyHit) {
                       quotaState = weeklyUsed! >= 100 ? "weekly_exhausted" : "weekly_cutoff";

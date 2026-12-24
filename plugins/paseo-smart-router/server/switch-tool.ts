@@ -25,6 +25,7 @@ import {
 import {
   SMART_ROUTER_ROUTE_METADATA_KEY,
   classifySessionOrigin,
+  hasNoCreditsBurnOptOut,
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import {
@@ -37,7 +38,11 @@ import {
   type ExecuteSwitchOutput,
 } from "../shared/rpc";
 import type { SmartRouterConfig } from "../shared/settings";
-import type { NormalizedUsageReport } from "../shared/usage-types";
+import {
+  getCodexCreditsRemaining,
+  hasPaidSubscriptionCredits,
+  type NormalizedUsageReport,
+} from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
 import { invokePluginRpc } from "./host-rpc";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
@@ -101,7 +106,11 @@ async function readUsageForDelegatedSwitch(params: {
   paseo: Paseo;
   allowCreditsBurn: boolean;
   nowMs: number;
-}): Promise<{ reports: readonly NormalizedUsageReport[]; fetchedAtMs: number | null }> {
+}): Promise<{
+  reports: readonly NormalizedUsageReport[];
+  fetchedAtMs: number | null;
+  revision: number | null;
+}> {
   const { usageCache, paseo, allowCreditsBurn, nowMs } = params;
   const peeked =
     typeof usageCache.peekUsageSnapshot === "function"
@@ -128,6 +137,7 @@ async function readUsageForDelegatedSwitch(params: {
       return {
         reports: snap.reports,
         fetchedAtMs: snap.fetchedAtMs > 0 ? snap.fetchedAtMs : null,
+        revision: snap.revision,
       };
     }
   }
@@ -135,11 +145,13 @@ async function readUsageForDelegatedSwitch(params: {
     return {
       reports: peeked.reports,
       fetchedAtMs: peeked.fetchedAtMs > 0 ? peeked.fetchedAtMs : null,
+      revision: peeked.revision,
     };
   }
   return {
     reports: usageCache.peekReports(),
     fetchedAtMs: null,
+    revision: null,
   };
 }
 
@@ -260,9 +272,20 @@ export async function executeAuthorizedLocalSwitch(
       }
     }
 
+    const noCreditsBurn = hasNoCreditsBurnOptOut(
+      (source?.metadata as Record<string, unknown> | null | undefined) ?? null,
+      source?.labels ?? null,
+    );
     let usingCreditsBurn = false;
     let creditsReport: NormalizedUsageReport | undefined;
     let creditsSnapshotFetchedAtMs: number | null = null;
+    let initialUsageSnap: {
+      reports: readonly NormalizedUsageReport[];
+      fetchedAtMs: number | null;
+      revision: number | null;
+    } | null = null;
+    let initialKnownProtected: ReadonlySet<string> = new Set();
+    let initialKnownCredits: ReadonlySet<string> = new Set();
 
     if (hasActiveDelegation && source && liveJob && handle) {
       // 1) Re-check unsettled high-risk tools before allowing Bot-delegated switch (F5).
@@ -366,7 +389,7 @@ export async function executeAuthorizedLocalSwitch(
         }
 
         if (deps?.usageCache) {
-          const allowBurn = cfg.providerControls[input.provider]?.allowCreditsBurn === true;
+          const allowBurn = !noCreditsBurn && cfg.providerControls[input.provider]?.allowCreditsBurn === true;
           const metaMap = buildProviderMetaMap(localProviderMeta);
           const targetMeta = metaMap.get(input.provider) ?? null;
           let knownProtected: ReadonlySet<string>;
@@ -388,6 +411,9 @@ export async function executeAuthorizedLocalSwitch(
             allowCreditsBurn: allowBurn,
             nowMs: nowFn(),
           });
+          initialUsageSnap = usageSnap;
+          initialKnownProtected = knownProtected;
+          initialKnownCredits = knownCredits;
           const matching = usageSnap.reports.filter((r) => r.sourceId === input.provider);
           const billingMode = resolveProviderBillingMode({
             providerId: input.provider,
@@ -521,18 +547,9 @@ export async function executeAuthorizedLocalSwitch(
           })
         : null;
 
-    if (usingCreditsBurn) {
-      const latestCfg = deps?.getConfig?.();
-      const freshBurn =
-        (!deps?.isSettingsUsable || deps.isSettingsUsable()) &&
-        latestCfg?.providerControls[input.provider]?.allowCreditsBurn === true &&
-        isCreditsBurnReportFresh({
-          report: creditsReport,
-          nowMs: nowFn(),
-          snapshotFetchedAtMs: creditsSnapshotFetchedAtMs,
-          freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
-        });
-      if (!freshBurn) {
+    if (hasActiveDelegation) {
+      const preCommitNow = nowFn();
+      const abortWithRelease = async (message: string): Promise<never> => {
         if (reservation && handle && source) {
           await releaseRecoverySwitchIfUnchanged({
             handle,
@@ -540,9 +557,91 @@ export async function executeAuthorizedLocalSwitch(
             expectedFromProvider: source.provider,
           });
         }
-        throw new Error(
-          `目标槽位「${input.provider}」的 credits 余额读数在切模前已过期或授权已关闭，已拒绝切换。`,
+        throw new Error(message);
+      };
+
+      if (deps?.cooldownStore?.peekActive(preCommitNow).some((c) => appliesToModel(c, input.provider, input.model))) {
+        await abortWithRelease(`目标槽位「${input.provider}」在切模前进入限额冷却，已拒绝切换。`);
+      }
+
+      const latestCfg = deps?.getConfig?.();
+      if (deps?.isSettingsUsable && !deps.isSettingsUsable()) {
+        await abortWithRelease("本机智能路由配置在切模前不可用，已拒绝切换。");
+      }
+      if (latestCfg?.providerControls[input.provider]?.paused) {
+        await abortWithRelease(`目标槽位「${input.provider}」已全局停用，已拒绝切换。`);
+      }
+
+      if (deps?.usageCache && latestCfg) {
+        const latestAllowBurn =
+          !noCreditsBurn && latestCfg.providerControls[input.provider]?.allowCreditsBurn === true;
+        const latestSnap =
+          typeof deps.usageCache.peekUsageSnapshot === "function"
+            ? deps.usageCache.peekUsageSnapshot()
+            : null;
+        const cacheChanged = Boolean(
+          latestSnap &&
+            initialUsageSnap &&
+            ((initialUsageSnap.revision !== null && latestSnap.revision !== initialUsageSnap.revision) ||
+              (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null) !== initialUsageSnap.fetchedAtMs ||
+              latestSnap.isExpired),
         );
+        const effectiveReports = cacheChanged && latestSnap
+          ? latestSnap.reports
+          : (initialUsageSnap?.reports ?? deps.usageCache.peekReports());
+        const effectiveFetchedAtMs = cacheChanged && latestSnap
+          ? (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null)
+          : (initialUsageSnap?.fetchedAtMs ?? creditsSnapshotFetchedAtMs);
+        const matchingNow = effectiveReports.filter((r) => r.sourceId === input.provider);
+        const targetIsProtectedOrBurn =
+          usingCreditsBurn ||
+          latestAllowBurn ||
+          initialKnownCredits.has(input.provider) ||
+          matchingNow.some((r) => hasPaidSubscriptionCredits(r)) ||
+          isCodexFamily(input.provider, localProviderMeta);
+
+        if (targetIsProtectedOrBurn) {
+          const finalReadiness = evaluateUsageReadiness({
+            provider: input.provider,
+            model: input.model,
+            reports: effectiveReports,
+            nowMs: preCommitNow,
+            providerMeta: localProviderMeta,
+            weeklyCutoffPct: latestCfg.policy.weeklyCutoffPct,
+            sessionCutoffPct: latestCfg.policy.sessionCutoffPct,
+            excludeFreePlans: true,
+            enforceStrictRecoveryGuards: true,
+            allowCreditsBurn: latestAllowBurn,
+            knownProtectedProviders: initialKnownProtected,
+            knownCreditsProviders: initialKnownCredits,
+            snapshotFetchedAtMs: effectiveFetchedAtMs,
+            creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+          });
+          if (finalReadiness.status !== "ready") {
+            await abortWithRelease(
+              `目标槽位「${input.provider}」的配额或 credits 状态在切模前已失效，已拒绝切换。`,
+            );
+          }
+          if (usingCreditsBurn) {
+            const effectiveReport = matchingNow.length === 1 ? matchingNow[0] : creditsReport;
+            const effectiveCredits = effectiveReport ? getCodexCreditsRemaining(effectiveReport) : null;
+            if (
+              !latestAllowBurn ||
+              effectiveCredits === null ||
+              effectiveCredits <= 0 ||
+              !isCreditsBurnReportFresh({
+                report: effectiveReport,
+                nowMs: preCommitNow,
+                snapshotFetchedAtMs: effectiveFetchedAtMs,
+                freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+              })
+            ) {
+              await abortWithRelease(
+                `目标槽位「${input.provider}」的 credits 余额读数在切模前已过期或授权已关闭，已拒绝切换。`,
+              );
+            }
+          }
+        }
       }
     }
 

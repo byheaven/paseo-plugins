@@ -1,4 +1,5 @@
 import { ultraMonthlyWindow } from "../shared/omp-quota";
+import { DEFAULT_WEEKLY_CUTOFF_PCT } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
@@ -29,9 +30,19 @@ export class CooldownStore {
   private nextExpiryTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private writes = Promise.resolve();
+  private mutations: Promise<unknown> = Promise.resolve();
 
   constructor(filePath?: string) {
     this.filePath = filePath ?? join(resolvePluginDataDir(), "cooldowns.json");
+  }
+
+  private runSerialized<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.mutations.then(work, work);
+    this.mutations = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   private scheduleNextExpiry(nowMs = Date.now()): void {
@@ -203,29 +214,106 @@ export class CooldownStore {
   }
 
   async observeOmpQuota(
-    reports: readonly NormalizedUsageReport[], nowMs: number, monthlyError = false,
+    reports: readonly NormalizedUsageReport[],
+    nowMs: number,
+    monthlyError = false,
+    cutoffPct: number = DEFAULT_WEEKLY_CUTOFF_PCT,
   ): Promise<void> {
-    const window = ultraMonthlyWindow(reports, nowMs);
-    if (!monthlyError && !window?.exhausted) return;
-    await this.ensureLoaded(nowMs);
-    const current = this.entries.get("omp/google-ai-ultra");
-    if (current && Date.parse(current.untilIso) > nowMs &&
-        (!window?.reset || Date.parse(current.untilIso) === window.reset)) {
-      return this.writes;
-    }
-    await this.setCooldown({
-      provider: "omp", scope: "google-ai-ultra", nowMs,
-      untilMs: window?.reset ?? nowMs + 6 * 3_600_000,
-      reason: "Google AI Ultra 月度额度达限",
+    await this.runSerialized(async () => {
+      const window = ultraMonthlyWindow(reports, nowMs, cutoffPct);
+      await this.ensureLoaded(nowMs);
+      const current = this.entries.get("omp/google-ai-ultra");
+      const currentUntilMs = current ? Date.parse(current.untilIso) : Number.NaN;
+      const currentActive = Number.isFinite(currentUntilMs) && currentUntilMs > nowMs;
+
+      if (monthlyError) {
+        const targetUntilMs =
+          window?.reset ??
+          (currentActive ? Math.max(currentUntilMs, nowMs + 6 * 3_600_000) : nowMs + 6 * 3_600_000);
+        if (
+          currentActive &&
+          current!.trigger === "explicit_error" &&
+          currentUntilMs === targetUntilMs
+        ) {
+          await this.writes;
+          return;
+        }
+        await this.setCooldownUnlocked({
+          provider: "omp",
+          scope: "google-ai-ultra",
+          nowMs,
+          untilMs: targetUntilMs,
+          reason: "Google AI Ultra 月度额度达限",
+          trigger: "explicit_error",
+        });
+        return;
+      }
+
+      if (window?.exhausted) {
+        if (currentActive && current!.trigger === "explicit_error") {
+          await this.writes;
+          return;
+        }
+        const targetUntilMs = window.reset ?? nowMs + 6 * 3_600_000;
+        if (
+          currentActive &&
+          current!.trigger === "threshold" &&
+          current!.observedUsedPct === window.used &&
+          (!window.reset || currentUntilMs === window.reset)
+        ) {
+          await this.writes;
+          return;
+        }
+        await this.setCooldownUnlocked({
+          provider: "omp",
+          scope: "google-ai-ultra",
+          nowMs,
+          untilMs: targetUntilMs,
+          reason: "Google AI Ultra 月度额度达限",
+          trigger: "threshold",
+          observedUsedPct: window.used,
+        });
+        return;
+      }
+
+      if (window && !window.exhausted && currentActive && current!.trigger === "threshold") {
+        await this.clearCooldownUnlocked("omp", nowMs, "google-ai-ultra");
+      }
     });
   }
 
-  async setCooldown(params: {
+  async reconcileOmpThresholdCooldown(
+    cutoffPct: number,
+    nowMs = Date.now(),
+  ): Promise<boolean> {
+    if (!Number.isFinite(cutoffPct)) return false;
+    return this.runSerialized(async () => {
+      await this.ensureLoaded(nowMs);
+      const current = this.entries.get("omp/google-ai-ultra");
+      if (
+        !current ||
+        Date.parse(current.untilIso) <= nowMs ||
+        current.trigger !== "threshold" ||
+        typeof current.observedUsedPct !== "number" ||
+        !Number.isFinite(current.observedUsedPct)
+      ) {
+        return false;
+      }
+      if (current.observedUsedPct < cutoffPct) {
+        return this.clearCooldownUnlocked("omp", nowMs, "google-ai-ultra");
+      }
+      return false;
+    });
+  }
+
+  private async setCooldownUnlocked(params: {
     scope?: "google-ai-ultra";
     provider: string;
     untilMs: number;
     reason: string;
     nowMs?: number;
+    trigger?: ProviderCooldownEntry["trigger"];
+    observedUsedPct?: number;
   }): Promise<ProviderCooldownEntry | null> {
     const nowMs = params.nowMs ?? Date.now();
     await this.ensureLoaded(nowMs);
@@ -238,6 +326,10 @@ export class CooldownStore {
       untilIso: new Date(params.untilMs).toISOString(),
       reason: sanitizeCooldownReason(params.reason),
       setAt: new Date(nowMs).toISOString(),
+      ...(params.trigger ? { trigger: params.trigger } : {}),
+      ...(typeof params.observedUsedPct === "number" && Number.isFinite(params.observedUsedPct)
+        ? { observedUsedPct: params.observedUsedPct }
+        : {}),
     };
     this.entries.set(cooldownKey(entry), entry);
     await this.persist().catch(() => {});
@@ -246,7 +338,23 @@ export class CooldownStore {
     return entry;
   }
 
-  async clearCooldown(provider: string, nowMs = Date.now(), scope?: ProviderCooldownEntry["scope"] | null): Promise<boolean> {
+  async setCooldown(params: {
+    scope?: "google-ai-ultra";
+    provider: string;
+    untilMs: number;
+    reason: string;
+    nowMs?: number;
+    trigger?: ProviderCooldownEntry["trigger"];
+    observedUsedPct?: number;
+  }): Promise<ProviderCooldownEntry | null> {
+    return this.runSerialized(() => this.setCooldownUnlocked(params));
+  }
+
+  private async clearCooldownUnlocked(
+    provider: string,
+    nowMs = Date.now(),
+    scope?: ProviderCooldownEntry["scope"] | null,
+  ): Promise<boolean> {
     await this.ensureLoaded(nowMs);
     let existed = false;
     for (const [key, entry] of this.entries) {
@@ -261,5 +369,9 @@ export class CooldownStore {
       this.notify();
     }
     return existed;
+  }
+
+  async clearCooldown(provider: string, nowMs = Date.now(), scope?: ProviderCooldownEntry["scope"] | null): Promise<boolean> {
+    return this.runSerialized(() => this.clearCooldownUnlocked(provider, nowMs, scope));
   }
 }

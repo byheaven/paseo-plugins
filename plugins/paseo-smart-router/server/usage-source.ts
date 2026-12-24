@@ -74,16 +74,22 @@ function formatCreditsCompact(credits: number): string {
   return `${Math.round(credits).toLocaleString("en-US")} credits`;
 }
 
+function formatPctBrief(value: number): string {
+  return value > 0 && value < 10 && Math.abs(value - Math.round(value)) >= 0.05
+    ? Number(value.toFixed(1)).toString()
+    : String(Math.round(value));
+}
+
 function formatSlotQuotaBrief(
   ev: SameFamilySlotEvaluation,
   allowCreditsBurn: boolean,
 ): string {
   const parts: string[] = [];
   if (ev.evaluation.weeklyRemainingPct !== null) {
-    parts.push(`Weekly ${Math.round(ev.evaluation.weeklyRemainingPct)}% rem`);
+    parts.push(`Weekly ${formatPctBrief(ev.evaluation.weeklyRemainingPct)}% rem`);
   }
   if (ev.evaluation.sessionRemainingPct !== null) {
-    parts.push(`5h ${Math.round(ev.evaluation.sessionRemainingPct)}% rem`);
+    parts.push(`5h ${formatPctBrief(ev.evaluation.sessionRemainingPct)}% rem`);
   }
   if (typeof ev.evaluation.creditsRemaining === "number" && ev.evaluation.creditsRemaining > 0) {
     parts.push(formatCreditsCompact(ev.evaluation.creditsRemaining));

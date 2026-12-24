@@ -260,6 +260,7 @@ export function formatAccountSlotName(
  */
 export type AccountQuotaVisualState =
   | "ok"
+  | "monthly_cutoff"
   | "weekly_exhausted"
   | "weekly_cutoff"
   | "session_exhausted"
@@ -320,6 +321,9 @@ export function accountLifecycleBadge(params: {
   if (quotaState === "both_pools_cutoff") return { label: "两组均达限", tone: "danger" };
   if (quotaState === "gemini_cutoff") return { label: "Gemini 已达限", tone: "warning" };
   if (quotaState === "partner_cutoff") return { label: "Claude / GPT 已达限", tone: "warning" };
+  if (quotaState === "monthly_cutoff") {
+    return { label: "月已熔断", tone: "danger" };
+  }
   if (quotaState === "weekly_exhausted") {
     return { label: "周已满", tone: "danger" };
   }
