@@ -63,6 +63,8 @@ function createFixtureRepos() {
   mkdirSync(path.join(sourceRepo, "common/server"), { recursive: true });
   writeFileSync(path.join(sourceRepo, "common/shared/bot-identity.ts"), "export const BOT_ID = 1;\n");
   writeFileSync(path.join(sourceRepo, "common/shared/bot-identity.test.ts"), "// test 1\n");
+  writeFileSync(path.join(sourceRepo, "common/shared/rate-limit.ts"), "export const RATE_LIMIT = 1;\n");
+  writeFileSync(path.join(sourceRepo, "common/shared/rate-limit.test.ts"), "// test 1\n");
   writeFileSync(path.join(sourceRepo, "common/server/bot-handoff.ts"), "export const HANDOFF = 1;\n");
   writeFileSync(path.join(sourceRepo, "common/server/bot-handoff.test.ts"), "// test 1\n");
 

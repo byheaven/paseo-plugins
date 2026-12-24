@@ -319,4 +319,165 @@ describe("ErrorRetryCoordinator on completed turns", () => {
     expect(h.error()).toBeUndefined();
     expect(h.alerts).toHaveLength(0);
   });
+
+  test("rate-limit stop reaching ErrorRetryCoordinator reports failureKind=rate_limit without misleading non_retryable summary and dedupes duplicate completion", async () => {
+    const h = await setup();
+    await h.complete("\n⚠ HTTP 429: too many requests, please try again.\n");
+    await h.complete("\n⚠ HTTP 429: too many requests, please try again.\n");
+    expect(h.job()).toBeNull();
+    expect(h.error()).toMatchObject({
+      turnId: "turn",
+      failureKind: "rate_limit",
+    });
+    expect(h.error()?.retrySummary).toBeUndefined();
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]?.title).toBe("Build task");
+    expect(h.alerts[0]?.body.startsWith("额度受限待切换 · ")).toBe(true);
+    expect(h.alerts[0]?.body).not.toContain("出错");
+    expect(h.alerts[0]?.body).not.toContain("恢复中断");
+  });
+
+  test("resident bot rate-limit with unsettled high-risk tool and vetoed ENOSPC/insufficient_quota + HTTP 429 stay failureKind=error", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-er-veto-"));
+    const now = Date.parse("2026-12-24T12:00:00.000Z");
+    try {
+      const alerts: Array<{ title: string; body: string }> = [];
+      let timelineEntries: unknown[] = [];
+      const agent = {
+        id: "bot-1",
+        workspaceId: "ws-bot",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        status: "error",
+        cwd: "/tmp/repo",
+        title: "Resident Bot",
+        archivedAt: null,
+        background: false,
+        internal: false,
+        activeTurn: null,
+        lastUserMessageAt: new Date(now - 10_000).toISOString(),
+        labels: { "personal-assistants.bot-id": "bot-alpha" },
+        metadata: {} as Record<string, unknown>,
+      };
+      const handle = {
+        refresh: async () => ({ agent: { ...agent, metadata: { ...agent.metadata } } }),
+        setMetadata: async (patch: Record<string, unknown>) => {
+          for (const [k, v] of Object.entries(patch)) {
+            if (v === null) delete agent.metadata[k];
+            else agent.metadata[k] = v;
+          }
+        },
+        send: async () => {},
+        timeline: {
+          refetch: async () => ({ entries: timelineEntries, gap: false, hasOlder: false, startCursor: null }),
+        },
+      };
+      const paseo = {
+        agents: {
+          ref: () => handle,
+          list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
+          subscribe: () => () => {},
+        },
+        workspaces: { ref: () => ({ refresh: async () => ({ id: "ws-bot", background: false }) }) },
+        hosts: { list: async () => ({ self: { serverId: "srv-1" }, hosts: [] }) },
+      };
+      const reporter = createFailureReporter({
+        notifications: {
+          send: async (n: { title: string; body: string }) => {
+            alerts.push(n);
+            return { status: "sent" };
+          },
+        },
+      } as never);
+      const coord = new ErrorRetryCoordinator(reporter, {
+        now: () => now,
+        indexPath: join(dir, "er.json"),
+        legacyIndexPath: join(dir, "legacy-er.json"),
+        checkDiskFreeBytes: async () => 20 * 1024 ** 3,
+      });
+
+      // 1) Resident bot hitting HTTP 429 while git push is running must stay error/side_effect_blocked.
+      timelineEntries = [
+        { turnId: "turn-bot-risk", item: { type: "user_message", text: "Deploy" } },
+        {
+          turnId: "turn-bot-risk",
+          item: {
+            type: "tool_call",
+            callId: "c-push",
+            name: "bash",
+            status: "running",
+            detail: { command: "git push origin main" },
+          },
+        },
+      ];
+      await coord.onTurnAfter(
+        {
+          agent: { ...agent, parentAgentId: null, metadata: {} },
+          turnId: "turn-bot-risk",
+          outcome: { kind: "failed", error: { message: "HTTP 429", code: "rate_limit_exceeded" } },
+        },
+        paseo as never,
+      );
+      expect(agent.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+        turnId: "turn-bot-risk",
+        failureKind: "error",
+        retrySummary: { disposition: "side_effect_blocked" },
+      });
+
+      // 2) Structured insufficient_quota + HTTP 429 must keep explicit failureKind="error".
+      timelineEntries = [{ turnId: "turn-bill", item: { type: "user_message", text: "Work" } }];
+      await coord.onTurnAfter(
+        {
+          agent: { ...agent, parentAgentId: null, metadata: {} },
+          turnId: "turn-bill",
+          outcome: { kind: "failed", error: { message: "HTTP 429", code: "insufficient_quota" } },
+        },
+        paseo as never,
+      );
+      expect(agent.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+        turnId: "turn-bill",
+        failureKind: "error",
+        retrySummary: { disposition: "non_retryable" },
+      });
+
+      // 3) Structured ENOSPC + HTTP 429 and same-turn EDQUOT + HTTP 429 must classify as low_disk error.
+      timelineEntries = [{ turnId: "turn-enospc", item: { type: "user_message", text: "Write" } }];
+      await coord.onTurnAfter(
+        {
+          agent: { ...agent, parentAgentId: null, metadata: {} },
+          turnId: "turn-enospc",
+          outcome: { kind: "failed", error: { message: "HTTP 429", code: "ENOSPC" } },
+        },
+        paseo as never,
+      );
+      expect(agent.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+        turnId: "turn-enospc",
+        failureKind: "error",
+        retrySummary: { disposition: "low_disk" },
+      });
+
+      timelineEntries = [
+        { turnId: "turn-edquot", item: { type: "user_message", text: "Write" } },
+        { turnId: "turn-edquot", item: { type: "error", message: "write failed: EDQUOT" } },
+      ];
+      await coord.onTurnAfter(
+        {
+          agent: { ...agent, parentAgentId: null, metadata: {} },
+          turnId: "turn-edquot",
+          outcome: { kind: "failed", error: { message: "HTTP 429" } },
+        },
+        paseo as never,
+      );
+      expect(agent.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+        turnId: "turn-edquot",
+        failureKind: "error",
+        retrySummary: { disposition: "low_disk" },
+      });
+
+      coord.dispose();
+      reporter.dispose?.();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

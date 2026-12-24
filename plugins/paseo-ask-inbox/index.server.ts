@@ -39,6 +39,11 @@ import type { HostInboxSnapshot } from "./shared/inbox-snapshot";
 import type { HostProjectOverviewSnapshot } from "./shared/project-overview";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
 import {
+  detectRateLimitStop,
+  isVetoedRateLimitFailure,
+  type FailureKind,
+} from "./shared/rate-limit";
+import {
   askInboxSettings,
   DEFAULT_ASK_INBOX_CONFIG,
   parseAskInboxConfig,
@@ -117,6 +122,8 @@ export default function contribute(server: PluginServerContext) {
     waitForReply: (agent, id) =>
       notifier.readingAsyncQuestion(agent.id, id) ||
       notices.waitingForReply(agent.id, id, agent.status, agent.activeTurn?.turnId),
+    isSettlingFailure: (agentId) => notices.isSettlingFailure(agentId),
+    isClaimReleased: (agentId, claimKey) => notices.isClaimReleased(agentId, claimKey),
     onPublished: (snapshot, paseo) => notices.published(snapshot, paseo),
   });
   const notifier = new AskNotifier((notice, paseo) => notices.enqueue(notice, paseo));
@@ -552,6 +559,33 @@ export default function contribute(server: PluginServerContext) {
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
       adoptArchiveHost(paseo);
+      // Register failed-turn settle suppression before awaiting reconcileTurn so concurrent
+      // snapshot refreshes cannot flash an unverified failure during smart-router takeover.
+      if (outcome.kind === "failed") {
+        const detectedLimit = detectRateLimitStop({
+          outcome: { kind: "failed", error: outcome.error },
+          errorMessages: [],
+          closingAssistantText: "",
+          nowMs: Date.now(),
+        });
+        const initialFailureKind: FailureKind | undefined = detectedLimit
+          ? "rate_limit"
+          : isVetoedRateLimitFailure({
+                code: outcome.error?.code,
+                message: outcome.error?.message,
+              })
+            ? "error"
+            : undefined;
+        notices.deferTurn(
+          agent.id,
+          turnId,
+          "failed",
+          paseo,
+          FAILURE_SETTLE_DELAY_MS,
+          outcome.error?.message,
+          initialFailureKind,
+        );
+      }
       try {
         await reconcileTurn(paseo, agent, turnId, true, outcome.kind, makeCardCallbacks(paseo));
       } catch (error) {
@@ -579,8 +613,6 @@ export default function contribute(server: PluginServerContext) {
         } catch (error) {
           console.warn("Ask Inbox schedule cleanup hook failed", agent.id, turnId, error);
         }
-      } else if (outcome.kind === "failed") {
-        notices.deferTurn(agent.id, turnId, "failed", paseo, FAILURE_SETTLE_DELAY_MS, outcome.error?.message);
       }
     },
   );

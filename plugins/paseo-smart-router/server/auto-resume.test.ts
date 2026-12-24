@@ -4,14 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AUTO_RESUME_METADATA_KEY,
+  ERROR_ACK_AT_METADATA_KEY,
+  LAST_ERROR_METADATA_KEY,
+  RECOVERY_CLAIM_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  parseLastErrorMetadata,
+  parseRecoveryClaimMetadata,
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { AutoResumeCoordinator } from "./auto-resume";
 import { DecisionLogStore } from "./decision-log";
-import type { FailureReporter } from "./failure-reporter";
+import { createFailureReporter, type FailureReporter } from "./failure-reporter";
 import type { ProviderSwitchParams } from "./provider-switch";
 import { SmartRouterUsageCache } from "./usage-cache";
 
@@ -908,6 +913,372 @@ describe("Quota handoff bot resolution and self-handoff guards", () => {
       coord.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Quota-limit failure reporting, handoff failure safety, and recoveryClaim ownership", () => {
+  test("createFailureReporter sends mild quota-limit push with notifiedDirectly=true and keeps real faults on fault wording", async () => {
+    const notifications: Array<{ title: string; body: string }> = [];
+    const metadata: Record<string, unknown> = {};
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: "srv-1" } }) },
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: { id: "ag-1", workspaceId: "ws-1", labels: {}, metadata: { ...metadata } },
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            Object.assign(metadata, patch);
+          },
+        }),
+      },
+    };
+    const reporter = createFailureReporter({
+      notifications: {
+        send: async (payload: { title: string; body: string }) => {
+          notifications.push({ title: payload.title, body: payload.body });
+          return { status: "sent" };
+        },
+      },
+    } as never);
+
+    await reporter.reportFailure(
+      { id: "ag-1", title: "", workspaceId: "ws-1", labels: {} },
+      "turn-q1",
+      "You've hit your weekly usage limit",
+      paseo as never,
+      { notifyDirectly: true, failureKind: "rate_limit" },
+    );
+
+    const quotaRecord = parseLastErrorMetadata(metadata[LAST_ERROR_METADATA_KEY]);
+    expect(quotaRecord?.failureKind).toBe("rate_limit");
+    expect(quotaRecord?.notifiedDirectly).toBe(true);
+    expect(notifications[0]?.title).toBe("智能路由 · 额度受限");
+    expect(notifications[0]?.body.startsWith("额度受限待切换 · ")).toBe(true);
+    expect(notifications[0]?.body).not.toContain("出错");
+    expect(notifications[0]?.body).not.toContain("恢复中断");
+
+    await reporter.reportFailure(
+      { id: "ag-1", title: "", workspaceId: "ws-1", labels: {} },
+      "turn-e1",
+      "ENOSPC: no space left on device",
+      paseo as never,
+      {
+        notifyDirectly: true,
+        failureKind: "error",
+        retrySummary: {
+          disposition: "low_disk",
+          category: "low_disk",
+          attempts: 0,
+          maxAttempts: 2,
+          diskFreeBytes: 64 * 1024 * 1024,
+          history: [],
+        },
+      },
+    );
+
+    const faultRecord = parseLastErrorMetadata(metadata[LAST_ERROR_METADATA_KEY]);
+    expect(faultRecord?.failureKind).toBe("error");
+    expect(faultRecord?.notifiedDirectly).toBe(true);
+    expect(notifications[1]?.title).toBe("智能路由 · 恢复中断");
+    expect(notifications[1]?.body).toContain("磁盘空间不足");
+  });
+
+  test("failed Bot handoff never self-ACKs and notifies directly with failureKind=rate_limit", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-handoff-fail-"));
+    try {
+      const reported: Array<{
+        message: string;
+        options?: { notifyDirectly?: boolean; failureKind?: string };
+      }> = [];
+      const { agent, paseo } = createMockEnv({});
+      const reporter: FailureReporter = {
+        reportFailure: async (_a, _turnId, message, _paseo, options) => {
+          reported.push({ message, options });
+        },
+      };
+      const coord = new AutoResumeCoordinator(reporter, {
+        indexPath: join(dir, "index.json"),
+        legacyIndexPath: join(dir, "legacy-index.json"),
+        now: () => NOW,
+        probeUsage: async () => [
+          {
+            sourceId: "better-paseo-antigravity",
+            status: "available",
+            planLabel: null,
+            windows: [
+              { id: "gemini-weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: new Date(NOW + 48 * HOUR).toISOString() },
+            ],
+            balances: [],
+          },
+        ],
+        handoffToBot: async () => {
+          throw new Error("owning bot unreachable");
+        },
+      });
+
+      const res = await coord.onTurnAfter(
+        {
+          agent: {
+            id: agent.id,
+            workspaceId: agent.workspaceId,
+            parentAgentId: null,
+            provider: agent.provider,
+            cwd: agent.cwd,
+            title: agent.title,
+            background: false,
+            metadata: agent.metadata as never,
+          },
+          outcome: {
+            kind: "failed",
+            error: { message: "You have reached your weekly usage limit", code: "rate_limit_exceeded" },
+          },
+          turnId: "turn-1",
+        },
+        paseo as never,
+      );
+
+      expect(res.handled).toBe(true);
+      expect(agent.metadata[ERROR_ACK_AT_METADATA_KEY]).toBeUndefined();
+      expect(reported).toHaveLength(1);
+      expect(reported[0]?.options?.notifyDirectly).toBe(true);
+      expect(reported[0]?.options?.failureKind).toBe("rate_limit");
+      expect(reported[0]?.message).toContain("owning bot unreachable");
+      coord.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("unsettled high-risk tool on a protected-credits account escalates as real fault instead of mild rate_limit", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-side-effect-credits-"));
+    try {
+      const reported: Array<{
+        message: string;
+        options?: { notifyDirectly?: boolean; failureKind?: string; retrySummary?: { disposition?: string } };
+      }> = [];
+      const riskyTimeline = [
+        { turnId: "turn-1", item: { type: "user_message", text: "Push branch" } },
+        {
+          turnId: "turn-1",
+          item: {
+            type: "tool_call",
+            name: "run_command",
+            status: "running",
+            callId: "c-push",
+            detail: { command: "git push origin HEAD:main" },
+          },
+        },
+      ];
+      const { agent, paseo } = createMockEnv(
+        { provider: "codex", model: "gpt-6.3-astra" },
+        riskyTimeline,
+      );
+      const reporter: FailureReporter = {
+        reportFailure: async (_a, _turnId, message, _paseo, options) => {
+          reported.push({ message, options });
+        },
+      };
+      const coord = new AutoResumeCoordinator(reporter, {
+        indexPath: join(dir, "index.json"),
+        legacyIndexPath: join(dir, "legacy-index.json"),
+        now: () => NOW,
+        probeUsage: async () => [
+          {
+            sourceId: "codex",
+            status: "available",
+            planLabel: "Free",
+            windows: [
+              { id: "5h", label: "5h", usedPct: 100, remainingPct: 0, resetsAt: new Date(NOW + 2 * HOUR).toISOString() },
+            ],
+            balances: [{ label: "Credits", remaining: 100 }],
+          },
+        ],
+      });
+
+      const res = await coord.onTurnAfter(
+        {
+          agent: {
+            id: agent.id,
+            workspaceId: agent.workspaceId,
+            parentAgentId: null,
+            provider: agent.provider,
+            cwd: agent.cwd,
+            title: agent.title,
+            background: false,
+            metadata: agent.metadata as never,
+          },
+          outcome: {
+            kind: "failed",
+            error: { message: "You've hit your 5-hour usage limit", code: "rate_limit_exceeded" },
+          },
+          turnId: "turn-1",
+        },
+        paseo as never,
+      );
+
+      expect(res.handled).toBe(true);
+      expect(reported).toHaveLength(1);
+      expect(reported[0]?.options?.failureKind).toBe("error");
+      expect(reported[0]?.options?.retrySummary?.disposition).toBe("side_effect_blocked");
+      coord.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("parseRecoveryClaimMetadata preserves claimId so concurrent turn handlers never wipe a newer turn's claim", () => {
+    const parsed = parseRecoveryClaimMetadata({
+      claimId: "claim-2",
+      turnId: "turn-2",
+      claimedAt: "2026-12-24T12:00:05.000Z",
+      expiresAt: "2026-12-24T12:00:35.000Z",
+    });
+    expect(parsed).toEqual({
+      claimId: "claim-2",
+      turnId: "turn-2",
+      claimedAt: "2026-12-24T12:00:05.000Z",
+      expiresAt: "2026-12-24T12:00:35.000Z",
+    });
+    expect(RECOVERY_CLAIM_METADATA_KEY).toBe("smart-router.recoveryClaim");
+  });
+
+  test("max-attempts quota stop still checks unsettled high-risk tools before reporting rate_limit, and completed prose mentioning 429 is ignored", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-judge-ar-"));
+    try {
+      const reported: Array<{
+        message: string;
+        options?: { failureKind?: string; retrySummary?: { disposition?: string } };
+      }> = [];
+      const { agent, paseo } = createMockEnv(
+        {
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          metadata: {
+            [AUTO_RESUME_METADATA_KEY]: {
+              jobId: "ar-max",
+              stopTurnId: "turn-prev",
+              provider: "codex",
+              model: "gpt-6.3-astra",
+              reasonMessage: "HTTP 429",
+              stoppedAt: new Date(NOW - 120_000).toISOString(),
+              dueAt: new Date(NOW - 60_000).toISOString(),
+              resetAt: null,
+              baseline: null,
+              attempts: 3,
+              maxAttempts: 3,
+              verifyChecks: 0,
+              lastSentAt: new Date(NOW - 60_000).toISOString(),
+              status: "resuming",
+              statusNote: null,
+            },
+          },
+        },
+        [
+          { turnId: "turn-max", item: { type: "user_message", text: "Push release" } },
+          {
+            turnId: "turn-max",
+            item: {
+              type: "tool_call",
+              callId: "call-push",
+              name: "bash",
+              status: "running",
+              detail: { command: "git push origin main" },
+            },
+          },
+        ],
+      );
+      const coord = new AutoResumeCoordinator(
+        {
+          reportFailure: async (_a, _turnId, message, _paseo, options) => {
+            reported.push({ message, options });
+          },
+        },
+        { indexPath: join(dir, "index.json"), legacyIndexPath: join(dir, "legacy.json"), now: () => NOW },
+      );
+      const maxRes = await coord.onTurnAfter(
+        {
+          agent: { ...agent, parentAgentId: null, metadata: agent.metadata as never },
+          outcome: { kind: "failed", error: { message: "HTTP 429", code: "rate_limit_exceeded" } },
+          turnId: "turn-max",
+        },
+        paseo as never,
+      );
+      expect(maxRes.handled).toBe(true);
+      expect(reported[0]?.options?.failureKind).toBe("error");
+      expect(reported[0]?.options?.retrySummary?.disposition).toBe("side_effect_blocked");
+
+      const proseEnv = createMockEnv(
+        { provider: "codex", model: "gpt-6.3-astra" },
+        [
+          { turnId: "turn-ok", item: { type: "user_message", text: "Fix 429 bug" } },
+          {
+            turnId: "turn-ok",
+            item: { type: "assistant_message", text: "Fixed handling of status code 429. All tests pass." },
+          },
+        ],
+      );
+      const proseRes = await coord.onTurnAfter(
+        {
+          agent: { ...proseEnv.agent, parentAgentId: null, metadata: {} },
+          outcome: { kind: "completed" },
+          turnId: "turn-ok",
+        },
+        proseEnv.paseo as never,
+      );
+      expect(proseRes.handled).toBe(false);
+      expect(proseEnv.agent.metadata[AUTO_RESUME_METADATA_KEY]).toBeUndefined();
+      coord.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("createFailureReporter leaves notifiedDirectly unset on rate_limited or thrown send and retries until delivered", async () => {
+    const metadata: Record<string, unknown> = {};
+    let attempts = 0;
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: "srv-1" } }) },
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: { id: "ag-retry", status: "error", workspaceId: "ws-1", labels: {}, metadata: { ...metadata } },
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            Object.assign(metadata, patch);
+          },
+        }),
+      },
+    };
+    const reporter = createFailureReporter(
+      {
+        notifications: {
+          send: async () => {
+            attempts += 1;
+            if (attempts === 1) return { status: "rate_limited" };
+            if (attempts === 2) throw new Error("transient send failure");
+            return { status: "sent" };
+          },
+        },
+      } as never,
+      { retryDelayMs: 15, maxRetries: 3 },
+    );
+    try {
+      await reporter.reportFailure(
+        { id: "ag-retry", title: "Task", workspaceId: "ws-1", labels: {} },
+        "turn-r1",
+        "You've hit your weekly usage limit",
+        paseo as never,
+        { notifyDirectly: true, failureKind: "rate_limit" },
+      );
+      expect(parseLastErrorMetadata(metadata[LAST_ERROR_METADATA_KEY])?.notifiedDirectly).toBeUndefined();
+
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      expect(attempts).toBe(3);
+      expect(parseLastErrorMetadata(metadata[LAST_ERROR_METADATA_KEY])?.notifiedDirectly).toBe(true);
+    } finally {
+      reporter.dispose?.();
     }
   });
 });

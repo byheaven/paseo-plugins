@@ -5,7 +5,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Pressable, Text, TextInput, View } from "react-native";
 import { appendAnnotationsToPrompt } from "../shared/chat-annotations";
 import { formatAnswerText } from "../shared/question-parser";
-import { formatDiskBytes, formatWallClock } from "../shared/recovery-contract";
+import {
+  formatDiskBytes,
+  formatWallClock,
+  isRateLimitErrorItem,
+} from "../shared/recovery-contract";
 import type {
   ErrorInboxItem,
   InboxItem,
@@ -20,8 +24,7 @@ import { deleteLocalDraft, upsertLocalDraft, useItemDraft } from "./draft-store"
 import type { EmbeddedCardSettledEvent } from "./embedded-chat-slot";
 import { ErrorCard } from "./error-card";
 import {
-  errorDiagnosticHeadline,
-  errorSummaryBadgeText,
+  errorItemPresentation,
   hasLowDiskWarning,
   resolveErrorActionFollowUp,
 } from "./error-diagnostics";
@@ -90,7 +93,9 @@ function composerPlaceholderFor(item: InboxItem): string {
     case "permission":
       return "可在上方审批，或直接追问细节…";
     case "error":
-      return "输入排查指示直接发送，或点上方操作…";
+      return isRateLimitErrorItem(item)
+        ? "输入切模或续跑说明直接发送，或点上方操作…"
+        : "输入排查指示直接发送，或点上方操作…";
   }
 }
 
@@ -494,25 +499,24 @@ function ErrorDiagnosticStrip({
   }, [item.fingerprint]);
 
   const summary = item.retrySummary;
-  const rawChipText = errorSummaryBadgeText(summary);
-  const diag = summary ? errorDiagnosticHeadline(summary) : null;
+  const pres = errorItemPresentation(item);
+  const rawChipText = pres.chipText;
   const chipText =
     rawChipText &&
-    diag &&
     summary &&
-    diag.title.includes(`${summary.attempts}/${summary.maxAttempts}`)
+    pres.headlineTitle.includes(`${summary.attempts}/${summary.maxAttempts}`)
       ? null
       : rawChipText;
-  const hasDiskWarn = hasLowDiskWarning(summary);
+  const hasDiskWarn = !pres.isRateLimit && hasLowDiskWarning(summary);
   const expandThreshold = compact ? 48 : 90;
   const hasExtraDetails = Boolean(
-    diag?.detail ||
+    pres.headlineDetail ||
       hasDiskWarn ||
       (summary && summary.history.length > 0) ||
       item.errorMessage.length > expandThreshold ||
       item.errorMessage.includes("\n"),
   );
-  const toneColor = diag?.tone === "warning" ? colors.statusWarning : colors.statusDanger;
+  const toneColor = pres.tone === "warning" ? colors.statusWarning : colors.statusDanger;
   const disabled = busyAction !== null;
   const btnHeight = compact ? 34 : 30;
 
@@ -551,12 +555,12 @@ function ErrorDiagnosticStrip({
         <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <Icon
-              name={diag?.tone === "warning" ? "ShieldAlert" : "AlertTriangle"}
+              name={pres.iconName}
               size={15}
               color={toneColor}
             />
             <Text style={{ color: toneColor, fontSize: type.sm, fontWeight: "600", flexShrink: 1 }}>
-              {diag ? diag.title : "回合执行异常中断"}
+              {pres.headlineTitle}
             </Text>
             {chipText ? (
               <View
@@ -649,9 +653,9 @@ function ErrorDiagnosticStrip({
               {item.errorMessage}
             </Text>
           ) : null}
-          {diag?.detail ? (
+          {pres.headlineDetail ? (
             <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: type.lineHeight(type.caption, 1.45) }}>
-              {diag.detail}
+              {pres.headlineDetail}
             </Text>
           ) : null}
           {hasDiskWarn && typeof summary?.diskFreeBytes === "number" ? (
@@ -826,7 +830,7 @@ function ErrorDiagnosticStrip({
           >
             <Icon name="RotateCw" size={13} color={colors.accentForeground} />
             <Text style={{ color: colors.accentForeground, fontSize: type.caption, fontWeight: "600" }}>
-              {busyAction === "retry" ? "发送中…" : "重试继续"}
+              {busyAction === "retry" ? "发送中…" : pres.isRateLimit ? "继续尝试" : "重试继续"}
             </Text>
           </Pressable>
         </View>
@@ -1158,7 +1162,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
         markInboxItemAnswered(item.fingerprint);
         toast.show(
           result.status === "stale"
-            ? result.message ?? "这条错误已处理"
+            ? result.message ?? (isRateLimitErrorItem(item) ? "这条限额提醒已处理" : "这条错误已处理")
             : `已让 ${item.agentTitle} 继续执行`,
           { variant: result.status === "stale" ? "info" : "success" },
         );
@@ -1211,7 +1215,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
         markInboxItemAnswered(item.fingerprint);
         toast.show(
           result.status === "stale"
-            ? result.message ?? "这条错误已处理"
+            ? result.message ?? (isRateLimitErrorItem(item) ? "这条限额提醒已处理" : "这条错误已处理")
             : `已标记处理：${item.agentTitle}`,
           { variant: result.status === "stale" ? "info" : "default" },
         );

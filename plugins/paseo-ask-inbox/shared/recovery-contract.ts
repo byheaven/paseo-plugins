@@ -1,4 +1,13 @@
 import { z } from "zod";
+import {
+  isRateLimitFailureText,
+  resolveFailureKind,
+  type FailureKind,
+} from "./rate-limit";
+
+export type { FailureKind };
+
+export const failureKindSchema = z.enum(["error", "rate_limit"]);
 
 // Shared metadata contract between paseo-smart-router (writer) and paseo-ask-inbox (reader).
 // Legacy ask-inbox.* keys are still recognized so hosts mid-upgrade stay suppressed cleanly.
@@ -106,19 +115,87 @@ export function hasActiveRecoveryMetadata(
   return hasActiveAutoResumeMetadata(metadata) || hasActiveErrorRetryMetadata(metadata);
 }
 
+export interface ParsedRecoveryClaim {
+  readonly claimId?: string;
+  readonly claimedAt: string;
+  readonly expiresAt?: string;
+  readonly turnId?: string | null;
+}
+
+export function parseRecoveryClaim(raw: unknown): ParsedRecoveryClaim | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const claimedAt = typeof obj.claimedAt === "string" ? obj.claimedAt.trim() : "";
+  const expiresAt = typeof obj.expiresAt === "string" ? obj.expiresAt.trim() : "";
+  if (!claimedAt && !expiresAt) return null;
+  const claimId =
+    typeof obj.claimId === "string" && obj.claimId.trim() ? obj.claimId.trim() : undefined;
+  const turnId =
+    typeof obj.turnId === "string" && obj.turnId.trim()
+      ? obj.turnId.trim()
+      : obj.turnId === null
+        ? null
+        : undefined;
+  return {
+    ...(claimId ? { claimId } : {}),
+    claimedAt: claimedAt || expiresAt,
+    ...(expiresAt ? { expiresAt } : {}),
+    ...(turnId !== undefined ? { turnId } : {}),
+  };
+}
+
+export function readActiveRecoveryClaim(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  nowMs = Date.now(),
+): ParsedRecoveryClaim | null {
+  const claim = parseRecoveryClaim(metadata?.[SMART_ROUTER_RECOVERY_CLAIM_METADATA_KEY]);
+  if (!claim) return null;
+  const expiresMs = claim.expiresAt ? Date.parse(claim.expiresAt) : Number.NaN;
+  if (Number.isFinite(expiresMs)) {
+    return expiresMs > nowMs ? claim : null;
+  }
+  const claimedMs = Date.parse(claim.claimedAt);
+  return Number.isFinite(claimedMs) && nowMs - claimedMs < 30_000 ? claim : null;
+}
+
+export function recoveryClaimKey(claim: ParsedRecoveryClaim): string {
+  return claim.claimId || claim.claimedAt;
+}
+
 export function hasActiveRecoveryClaim(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
   nowMs = Date.now(),
 ): boolean {
-  const raw = metadata?.[SMART_ROUTER_RECOVERY_CLAIM_METADATA_KEY];
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
-  const obj = raw as Record<string, unknown>;
-  const expiresMs = typeof obj.expiresAt === "string" ? Date.parse(obj.expiresAt) : Number.NaN;
-  if (Number.isFinite(expiresMs)) {
-    return expiresMs > nowMs;
-  }
-  const claimedMs = typeof obj.claimedAt === "string" ? Date.parse(obj.claimedAt) : Number.NaN;
-  return Number.isFinite(claimedMs) && nowMs - claimedMs < 30_000;
+  return readActiveRecoveryClaim(metadata, nowMs) !== null;
+}
+
+export function isRateLimitErrorItem(item: {
+  readonly failureKind?: FailureKind;
+  readonly errorMessage: string;
+  readonly retrySummary?: ErrorRetrySummary | null;
+}): boolean {
+  return (
+    resolveFailureKind({
+      explicit: item.failureKind,
+      message: item.errorMessage,
+      retrySummary: item.retrySummary,
+    }) === "rate_limit"
+  );
+}
+
+export function isRateLimitHistoryEntry(entry: {
+  readonly kind: string;
+  readonly failureKind?: FailureKind;
+  readonly summary?: string;
+  readonly askedPromptText?: string;
+}): boolean {
+  if (entry.kind !== "error") return false;
+  if (entry.failureKind === "error") return false;
+  if (entry.failureKind === "rate_limit") return true;
+  return (
+    isRateLimitFailureText(entry.askedPromptText) ||
+    isRateLimitFailureText(entry.summary)
+  );
 }
 
 export function isRecoverySyntheticMessageId(value: string | null | undefined): boolean {

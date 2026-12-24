@@ -13,10 +13,18 @@ import {
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
+import { LAST_ERROR_METADATA_KEY, parseLastErrorMetadata } from "../shared/ask-card";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
+import { resolveFailureKind } from "../shared/rate-limit";
+import {
+  hasActiveRecoveryClaim,
+  hasActiveRecoveryMetadata,
+  isRateLimitErrorItem,
+  parseErrorRetrySummary,
+} from "../shared/recovery-contract";
 import { localCalendarDayKey } from "../shared/time-buckets";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import {
@@ -58,7 +66,7 @@ function inboxRowSubtitle(item: InboxItem): string {
     return `待审批 · ${item.requestTitle}`;
   }
   if (item.kind === "error") {
-    return `出错 · ${item.errorMessage}`;
+    return `${isRateLimitErrorItem(item) ? "额度受限" : "出错"} · ${item.errorMessage}`;
   }
   const firstQuestion = item.questions[0];
   return summarizeQuestionTitle(
@@ -68,10 +76,12 @@ function inboxRowSubtitle(item: InboxItem): string {
   );
 }
 
-function inboxDotColor(kind: InboxItem["kind"], colors: PluginTheme["colors"]): string {
-  if (kind === "permission") return colors.statusWarning;
-  if (kind === "error") return colors.statusDanger;
-  if (kind === "report") return colors.foregroundMuted;
+function inboxDotColor(item: InboxItem, colors: PluginTheme["colors"]): string {
+  if (item.kind === "permission") return colors.statusWarning;
+  if (item.kind === "error") {
+    return isRateLimitErrorItem(item) ? colors.statusWarning : colors.statusDanger;
+  }
+  if (item.kind === "report") return colors.foregroundMuted;
   return colors.accent;
 }
 
@@ -102,13 +112,155 @@ function useMemberWorkByWorkspace() {
   }, [running, waiting]);
 }
 
+type WorkspaceFailureState = "error" | "rate_limit" | "recovering";
+
+const PRE_CLAIM_FAILURE_GRACE_MS = 3_000;
+const TIMED_RECOVERY_RECHECK_MS = 1_500;
+
+function agentMetadataRecord(
+  agent: PluginAgentSnapshot,
+): Readonly<Record<string, unknown>> | null {
+  const raw = agent.metadata;
+  return raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Readonly<Record<string, unknown>>)
+    : null;
+}
+
+function isWithinPreClaimGrace(agent: PluginAgentSnapshot, nowMs: number): boolean {
+  const rawTs = agent.updatedAt || agent.lastActivityAt;
+  if (typeof rawTs !== "string" || !rawTs) return false;
+  const ts = Date.parse(rawTs);
+  return Number.isFinite(ts) && ts <= nowMs + 1_000 && nowMs - ts < PRE_CLAIM_FAILURE_GRACE_MS;
+}
+
+function classifyFailedMemberAgent(
+  agent: PluginAgentSnapshot,
+  inboxErrorKindByAgentKey: ReadonlyMap<string, "error" | "rate_limit">,
+  nowMs: number,
+): WorkspaceFailureState {
+  const meta = agentMetadataRecord(agent);
+  if (hasActiveRecoveryMetadata(meta) || hasActiveRecoveryClaim(meta, nowMs)) {
+    return "recovering";
+  }
+  const inboxKind = inboxErrorKindByAgentKey.get(`${agent.hostId}:${agent.id}`);
+  if (inboxKind === "rate_limit") return "rate_limit";
+  if (inboxKind === "error") return "error";
+  const stored = parseLastErrorMetadata(meta?.[LAST_ERROR_METADATA_KEY]);
+  if (stored) {
+    return resolveFailureKind({
+      explicit: stored.failureKind,
+      message: stored.message,
+      retrySummary: parseErrorRetrySummary(stored.retrySummary),
+    });
+  }
+  if (isWithinPreClaimGrace(agent, nowMs)) {
+    return "recovering";
+  }
+  return "error";
+}
+
+function isTimedFailureSuppression(
+  agent: PluginAgentSnapshot,
+  inboxErrorKindByAgentKey: ReadonlyMap<string, "error" | "rate_limit">,
+  nowMs: number,
+): boolean {
+  const meta = agentMetadataRecord(agent);
+  if (hasActiveRecoveryMetadata(meta)) return false;
+  if (hasActiveRecoveryClaim(meta, nowMs)) return true;
+  if (inboxErrorKindByAgentKey.has(`${agent.hostId}:${agent.id}`)) return false;
+  if (parseLastErrorMetadata(meta?.[LAST_ERROR_METADATA_KEY])) return false;
+  return isWithinPreClaimGrace(agent, nowMs);
+}
+
+function isFailedMember(agent: PluginAgentSnapshot): boolean {
+  return visibleMember(agent) && (agent.status === "error" || agent.attentionReason === "error");
+}
+
+function useWorkspaceFailureStateByWorkspace(
+  inboxItems: readonly InboxItem[],
+): ReadonlyMap<string, WorkspaceFailureState> {
+  const [failureClockMs, setFailureClockMs] = useState(() => Date.now());
+  const inboxErrorKindByAgentKey = useMemo(() => {
+    const map = new Map<string, "error" | "rate_limit">();
+    for (const item of inboxItems) {
+      if (item.kind !== "error") continue;
+      map.set(`${item.serverId}:${item.agentId}`, isRateLimitErrorItem(item) ? "rate_limit" : "error");
+    }
+    return map;
+  }, [inboxItems]);
+
+  const recoveringQuery = useMemo(
+    () => ({
+      where: (agent: PluginAgentSnapshot) =>
+        isFailedMember(agent) &&
+        classifyFailedMemberAgent(agent, inboxErrorKindByAgentKey, failureClockMs) === "recovering",
+      groupBy: (agent: PluginAgentSnapshot) => agent.workspace.key,
+    }),
+    [inboxErrorKindByAgentKey, failureClockMs],
+  );
+  const timedSuppressionQuery = useMemo(
+    () => ({
+      where: (agent: PluginAgentSnapshot) =>
+        isFailedMember(agent) &&
+        isTimedFailureSuppression(agent, inboxErrorKindByAgentKey, failureClockMs),
+      groupBy: (agent: PluginAgentSnapshot) => agent.workspace.key,
+    }),
+    [inboxErrorKindByAgentKey, failureClockMs],
+  );
+  const rateLimitedQuery = useMemo(
+    () => ({
+      where: (agent: PluginAgentSnapshot) =>
+        isFailedMember(agent) &&
+        classifyFailedMemberAgent(agent, inboxErrorKindByAgentKey, failureClockMs) === "rate_limit",
+      groupBy: (agent: PluginAgentSnapshot) => agent.workspace.key,
+    }),
+    [inboxErrorKindByAgentKey, failureClockMs],
+  );
+  const realFaultQuery = useMemo(
+    () => ({
+      where: (agent: PluginAgentSnapshot) =>
+        isFailedMember(agent) &&
+        classifyFailedMemberAgent(agent, inboxErrorKindByAgentKey, failureClockMs) === "error",
+      groupBy: (agent: PluginAgentSnapshot) => agent.workspace.key,
+    }),
+    [inboxErrorKindByAgentKey, failureClockMs],
+  );
+
+  const recovering = useAgents(recoveringQuery);
+  const timedSuppressions = useAgents(timedSuppressionQuery);
+  const rateLimited = useAgents(rateLimitedQuery);
+  const realFault = useAgents(realFaultQuery);
+
+  useEffect(() => {
+    if (timedSuppressions.length === 0) return;
+    const timer = setTimeout(() => {
+      setFailureClockMs(Date.now());
+    }, TIMED_RECOVERY_RECHECK_MS);
+    return () => clearTimeout(timer);
+  }, [timedSuppressions.length, failureClockMs]);
+
+  return useMemo(() => {
+    const state = new Map<string, WorkspaceFailureState>();
+    for (const group of recovering) state.set(group.key, "recovering");
+    for (const group of rateLimited) state.set(group.key, "rate_limit");
+    for (const group of realFault) state.set(group.key, "error");
+    return state;
+  }, [recovering, rateLimited, realFault]);
+}
+
 function workspaceStatusBadge(
   { indicator, status }: Pick<WorkspaceSortInput, "indicator" | "status">,
   work: WorkspaceWork | null,
+  failureState: WorkspaceFailureState | undefined,
   theme: PluginTheme,
 ) {
   if (indicator === "failed" || status === "failed") {
-    return { color: theme.colors.statusDanger, label: "出错" };
+    if (failureState === "rate_limit") {
+      return { color: theme.colors.statusWarning, label: "额度受限" };
+    }
+    if (failureState !== "recovering") {
+      return { color: theme.colors.statusDanger, label: "出错" };
+    }
   }
   if (indicator === "needs_input" || status === "needs_input") {
     return { color: theme.colors.statusWarning, label: "待回复" };
@@ -135,6 +287,7 @@ function formatInboxWaitAge(askedAt: number, nowMs: number): string {
 interface WorkspaceStatusRowProps {
   readonly workspaceActivityByHost: WorkspaceActivityByHost;
   readonly memberWork?: WorkspaceWork;
+  readonly failureState?: WorkspaceFailureState;
   readonly reference: WorkspaceRef;
   readonly activeKey: string | null;
   readonly compact: boolean;
@@ -150,6 +303,7 @@ interface WorkspaceStatusRowProps {
 const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
   workspaceActivityByHost,
   memberWork,
+  failureState,
   reference,
   activeKey,
   compact,
@@ -180,7 +334,12 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
     activityMs: workspaceActivityTimestamp(row, workspaceActivityByHost),
     nowMs,
   });
-  const statusBadge = workspaceStatusBadge(workspace, resolveWorkspaceWork(row, workspaceActivityByHost), theme);
+  const statusBadge = workspaceStatusBadge(
+    workspace,
+    resolveWorkspaceWork(row, workspaceActivityByHost),
+    failureState,
+    theme,
+  );
   const showPinnedBadge = Boolean(workspace.pinnedAt) && !inPinnedGroup;
 
   return (
@@ -301,6 +460,7 @@ export function createInboxSidebarView(
     }, []);
 
     const memberWork = useMemberWorkByWorkspace();
+    const workspaceFailureState = useWorkspaceFailureStateByWorkspace(items);
     const workspacesQuery = useMemo(() => {
       const anchorNowMs = Date.now();
       const row = (workspace: PluginWorkspaceSnapshot) => {
@@ -622,7 +782,7 @@ export function createInboxSidebarView(
                             width: 7,
                             height: 7,
                             borderRadius: 3.5,
-                            backgroundColor: inboxDotColor(item.kind, colors),
+                            backgroundColor: inboxDotColor(item, colors),
                           }}
                         />
                         <Text
@@ -904,6 +1064,7 @@ export function createInboxSidebarView(
                                       <WorkspaceStatusRow
                                         workspaceActivityByHost={workspaceActivityByHost}
                                         memberWork={memberWork.get(ref.key)}
+                                        failureState={workspaceFailureState.get(ref.key)}
                                         key={ref.key}
                                         reference={ref}
                                         activeKey={activeWorkspaceKey}
@@ -929,6 +1090,7 @@ export function createInboxSidebarView(
                             <WorkspaceStatusRow
                               workspaceActivityByHost={workspaceActivityByHost}
                               memberWork={memberWork.get(ref.key)}
+                              failureState={workspaceFailureState.get(ref.key)}
                               key={ref.key}
                               reference={ref}
                               activeKey={activeWorkspaceKey}

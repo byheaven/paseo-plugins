@@ -104,3 +104,109 @@ test("waiting never hides a failure or a request for input", () => {
     expect(renderSidebar(status, status)).not.toContain("打开工作区 Review");
   }
 });
+
+test("failed workspace suppresses red error badge during active recovery/claim, shows mild quota badge on rate limit, and keeps real fault red", () => {
+  const futureIso = new Date(Date.now() + 25_000).toISOString();
+  const nowIso = new Date().toISOString();
+
+  // Fresh un-persisted native failure (pre-claim grace < 3s) suppresses red flash;
+  // once older than 3s with no recovery metadata, red "出错" surfaces cleanly.
+  const preClaimFresh = renderSidebar("waiting", "failed", [
+    {
+      status: "error",
+      attentionReason: "error",
+      updatedAt: nowIso,
+      metadata: {},
+    },
+  ]);
+  expect(preClaimFresh).not.toContain(">出错</span>");
+  expect(preClaimFresh).not.toContain("额度受限");
+
+  const settledUnclaimed = renderSidebar("waiting", "failed", [
+    {
+      status: "error",
+      attentionReason: "error",
+      updatedAt: new Date(Date.now() - 5_000).toISOString(),
+      metadata: {},
+    },
+  ]);
+  expect(settledUnclaimed).toContain(">出错</span>");
+
+  // Active smart-router recoveryClaim suppresses workspace-level "出错" flash.
+  const claiming = renderSidebar("waiting", "failed", [
+    {
+      status: "error",
+      attentionReason: "error",
+      metadata: {
+        "smart-router.recoveryClaim": {
+          claimId: "c-1",
+          claimedAt: nowIso,
+          expiresAt: futureIso,
+        },
+      },
+    },
+  ]);
+  expect(claiming).not.toContain(">出错</span>");
+  expect(claiming).not.toContain("额度受限");
+
+  // Active autoResume metadata also suppresses workspace-level "出错" flash.
+  const autoResuming = renderSidebar("waiting", "failed", [
+    {
+      status: "error",
+      attentionReason: "error",
+      metadata: {
+        "smart-router.autoResume": { jobId: "ar-1", status: "waiting" },
+      },
+    },
+  ]);
+  expect(autoResuming).not.toContain(">出错</span>");
+
+  // Unhandled terminal rate-limit stop renders mild "额度受限" instead of red "出错".
+  const rateLimited = renderSidebar("waiting", "failed", [
+    {
+      status: "error",
+      attentionReason: "error",
+      metadata: {
+        "ask-inbox.lastError": {
+          turnId: "t-1",
+          message: "You've hit your 5-hour usage limit",
+          occurredAt: nowIso,
+          failureKind: "rate_limit",
+        },
+      },
+    },
+  ]);
+  expect(rateLimited).toContain(">额度受限</span>");
+  expect(rateLimited).toContain('aria-label="打开工作区 Review（额度受限）"');
+  expect(rateLimited).not.toContain(">出错</span>");
+
+  // Mixed workspace with one rate-limited agent and one real crash must keep red "出错".
+  const mixedFault = renderSidebar("waiting", "failed", [
+    {
+      status: "error",
+      attentionReason: "error",
+      metadata: {
+        "ask-inbox.lastError": {
+          turnId: "t-1",
+          message: "You've hit your 5-hour usage limit",
+          occurredAt: nowIso,
+          failureKind: "rate_limit",
+        },
+      },
+    },
+    {
+      status: "error",
+      attentionReason: "error",
+      metadata: {
+        "ask-inbox.lastError": {
+          turnId: "t-2",
+          message: "CLI process exited with code 137",
+          occurredAt: nowIso,
+          failureKind: "error",
+        },
+      },
+    },
+  ]);
+  expect(mixedFault).toContain(">出错</span>");
+  expect(mixedFault).not.toContain(">额度受限</span>");
+});

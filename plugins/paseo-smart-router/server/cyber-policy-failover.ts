@@ -505,6 +505,7 @@ export class CyberPolicyFailoverCoordinator {
       ],
     };
     await this.reporter.reportFailure(params.agent, params.turnId, params.message, params.paseo, {
+      failureKind: "error",
       retrySummary: summary,
       notifyDirectly: params.notifyDirectly,
     });

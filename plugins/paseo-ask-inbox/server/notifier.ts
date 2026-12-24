@@ -24,7 +24,9 @@ import {
 import type { Notice } from "./notice-queue";
 import { asyncQuestionTool } from "../shared/native-questions";
 import { isNoReplyText, turnHasAsyncQuestion } from "../shared/report-blocks";
+import { resolveFailureKind, type FailureKind } from "../shared/rate-limit";
 import {
+  hasActiveRecoveryClaim,
   hasActiveRecoveryMetadata,
   type ErrorRetrySummary,
 } from "../shared/recovery-contract";
@@ -197,7 +199,13 @@ export class AskNotifier {
       /(?:^|\n)⚠\ufe0f?[ \t]+[^\r\n]+$/.test(replyText.trimEnd())
     ) {
       const stored = parseLastErrorMetadata(agentMeta?.[LAST_ERROR_METADATA_KEY]);
-      if (stored?.turnId === turnId || hasActiveRecoveryMetadata(agentMeta)) return;
+      if (
+        stored?.turnId === turnId ||
+        hasActiveRecoveryMetadata(agentMeta) ||
+        hasActiveRecoveryClaim(agentMeta)
+      ) {
+        return;
+      }
       // Let the router finish its hook before treating the warning as a report.
       if (deferWarning) return deferWarning(async () => { await this.onTurnCompleted(agent, turnId, paseo); });
     }
@@ -220,7 +228,7 @@ export class AskNotifier {
     turnId: string | null,
     errorMessage: string,
     paseo: ServerPaseoApi,
-    options?: { retrySummary?: ErrorRetrySummary },
+    options?: { retrySummary?: ErrorRetrySummary; failureKind?: FailureKind },
   ): Promise<void> {
     if (this.shouldSkipAgent(agent)) return;
     const fullAgent = agent.labels
@@ -231,6 +239,15 @@ export class AskNotifier {
     const cleaned = errorMessage.trim() || "执行异常中断";
     const occurredAt = new Date().toISOString();
     const retrySummary = options?.retrySummary;
+    const failureKind = resolveFailureKind({
+      explicit: options?.failureKind,
+      message: cleaned,
+      retrySummary,
+    });
+    const persistFailureKind =
+      failureKind === "rate_limit" || options?.failureKind === "error"
+        ? failureKind
+        : undefined;
 
     await paseo.agents
       .ref(agent.id)
@@ -240,6 +257,7 @@ export class AskNotifier {
           message: cleaned.slice(0, 600),
           occurredAt,
           ...(retrySummary ? { retrySummary } : {}),
+          ...(persistFailureKind ? { failureKind: persistFailureKind } : {}),
         },
       });
 

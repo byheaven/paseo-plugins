@@ -924,7 +924,12 @@ export class ErrorRetryCoordinator {
       }
 
       const completed = event.outcome.kind === "completed";
-      if (completed && effectiveTurnId && reported?.turnId === effectiveTurnId && reported.retrySummary) {
+      if (
+        completed &&
+        effectiveTurnId &&
+        reported?.turnId === effectiveTurnId &&
+        (reported.retrySummary || reported.failureKind === "rate_limit")
+      ) {
         return { handled: true };
       }
 
@@ -1002,7 +1007,51 @@ export class ErrorRetryCoordinator {
             classified.message,
             paseo,
             {
+              failureKind: "error",
               retrySummary: summary,
+              notifyDirectly,
+            },
+          );
+          return { handled: true };
+        }
+        if (classified.isRateLimit) {
+          const sideEffect =
+            page?.error || page?.gap || page?.staleCursor || (completed && !entries.length)
+              ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
+              : detectUnsettledHighRiskTool(
+                  entries,
+                  effectiveTurnId,
+                  completed ? closingAssistantText : undefined,
+                );
+          if (sideEffect.blocked) {
+            const summary: ErrorRetrySummary = {
+              disposition: "side_effect_blocked",
+              category: "side_effect_blocked",
+              attempts,
+              maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+              blockedTool: sideEffect.toolLabel,
+              history,
+            };
+            await this.reporter.reportFailure(
+              event.agent,
+              effectiveTurnId,
+              `限额中断且含未落盘高风险操作（${sideEffect.toolLabel}）：${classified.message}`,
+              paseo,
+              {
+                failureKind: "error",
+                retrySummary: summary,
+                notifyDirectly,
+              },
+            );
+            return { handled: true };
+          }
+          await this.reporter.reportFailure(
+            event.agent,
+            effectiveTurnId,
+            classified.message,
+            paseo,
+            {
+              failureKind: "rate_limit",
               notifyDirectly,
             },
           );
@@ -1022,6 +1071,7 @@ export class ErrorRetryCoordinator {
             classified.message,
             paseo,
             {
+              failureKind: "error",
               retrySummary: summary,
               notifyDirectly,
             },
@@ -1054,6 +1104,7 @@ export class ErrorRetryCoordinator {
           history,
         };
         await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
+          failureKind: "error",
           retrySummary: summary,
           notifyDirectly,
         });
@@ -1084,6 +1135,7 @@ export class ErrorRetryCoordinator {
           history,
         };
         await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
+          failureKind: "error",
           retrySummary: summary,
           notifyDirectly,
         });
@@ -1103,6 +1155,7 @@ export class ErrorRetryCoordinator {
           history,
         };
         await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
+          failureKind: "error",
           retrySummary: summary,
           notifyDirectly,
         });
@@ -1346,7 +1399,7 @@ export class ErrorRetryCoordinator {
           job.stopTurnId ?? null,
           job.reasonMessage,
           paseo,
-          { retrySummary: summary, notifyDirectly: true },
+          { failureKind: "error", retrySummary: summary, notifyDirectly: true },
         );
         return false;
       }
@@ -1443,7 +1496,7 @@ export class ErrorRetryCoordinator {
             job.stopTurnId ?? null,
             errMsg,
             paseo,
-            { retrySummary: summary, notifyDirectly: true },
+            { failureKind: "error", retrySummary: summary, notifyDirectly: true },
           );
           return false;
         }

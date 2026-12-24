@@ -220,6 +220,8 @@ describe("Google Ultra mid-turn grant loss", () => {
     for (const outcome of [
       { kind: "failed", error: { message: "Google token refresh failed (503 timeout)" } },
       { kind: "completed" }, { kind: "canceled", reason: "invalid_grant" },
+      { kind: "failed", error: { message: "HTTP 429: flagged for possible cybersecurity risk", code: "cyberPolicy" } },
+      { kind: "failed", error: { message: "HTTP 429: insufficient_quota", code: "insufficient_quota" } },
     ] as const) {
       expect(detectPiGoogleUltraFallback({ ...input, outcome })).toBeNull();
     }

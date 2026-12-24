@@ -74,6 +74,8 @@ import {
   stripOptionLetterPrefix,
   stripQuestionNumberPrefix,
 } from "../shared/question-prefix";
+import { resolveFailureKind, type FailureKind } from "../shared/rate-limit";
+import { parseErrorRetrySummary } from "../shared/recovery-contract";
 import { extractPriorUnreadReport, parseReportBlocks, summarizeReport } from "../shared/report-blocks";
 import {
   ASK_INBOX_RECEIPT_UNKNOWN,
@@ -1597,7 +1599,12 @@ function buildTextQuestionHistoryRecords(params: {
 
 function buildErrorRetriedHistoryRecords(params: {
   agent: Agent;
-  lastError: { readonly message: string; readonly occurredAt: string };
+  lastError: {
+    readonly message: string;
+    readonly occurredAt: string;
+    readonly failureKind?: FailureKind;
+    readonly retrySummary?: unknown;
+  };
   responseText: string;
   handledAtMs: number;
   callbacks?: CardStateCallbacks;
@@ -1623,10 +1630,17 @@ function buildErrorRetriedHistoryRecords(params: {
   const summary = lastError.message.slice(0, 180);
   const responseText = params.responseText.trim();
   const responsePreview = responseText ? trimHistoryPreview(responseText) : "";
-  const askedPromptText = `**执行出错**\n\n${lastError.message}`;
+  const failureKind = resolveFailureKind({
+    explicit: lastError.failureKind,
+    message: lastError.message,
+    retrySummary: parseErrorRetrySummary(lastError.retrySummary),
+  });
+  const isRateLimit = failureKind === "rate_limit";
+  const askedPromptText = `${isRateLimit ? "**额度受限**" : "**执行出错**"}\n\n${lastError.message}`;
 
   const metadataRecord: Record<string, MetadataJsonValue> = {
     kind: "error",
+    failureKind,
     action: "retried",
     handledAt,
     replyAtIso: lastError.occurredAt,
@@ -1647,6 +1661,7 @@ function buildErrorRetriedHistoryRecords(params: {
     workspaceId: agent.workspaceId ?? null,
     provider: agent.provider,
     kind: "error",
+    failureKind,
     action: "retried",
     handledAtMs,
     replyAtIso: lastError.occurredAt || null,
@@ -2188,7 +2203,12 @@ export function reconcileTurn(
         ) {
           const built = buildErrorRetriedHistoryRecords({
             agent: await historyAgent(agent, callbacks),
-            lastError: { message: activeError.message, occurredAt: activeError.occurredAt },
+            lastError: {
+              message: activeError.message,
+              occurredAt: activeError.occurredAt,
+              failureKind: lastError?.failureKind ?? trackedError?.failureKind,
+              retrySummary: lastError?.retrySummary ?? trackedError?.retrySummary,
+            },
             responseText: humanReplyForError.text,
             handledAtMs: parseMetadataIsoMs(humanReplyForError.repliedAt) || Date.now(),
             callbacks,

@@ -5,6 +5,7 @@ import {
   stripOptionLetterPrefix,
   stripQuestionNumberPrefix,
 } from "./question-prefix";
+import { failureKindSchema } from "./recovery-contract";
 import { CALENDAR_TIME_BUCKETS, resolveCalendarTimeBucket } from "./time-buckets";
 import {
   HISTORY_WINDOW_MS,
@@ -71,6 +72,7 @@ export const historyLedgerRecordSchema = z.object({
   workspaceId: z.string().max(128).nullable().default(null),
   provider: z.string().max(64).default(""),
   kind: inboxItemKindSchema,
+  failureKind: failureKindSchema.optional(),
   action: inboxHistoryActionSchema,
   handledAtMs: z.number().int().nonnegative(),
   replyAtIso: z.string().max(64).nullable().default(null),
@@ -494,6 +496,9 @@ export function normalizeHistoryLedgerRecord(record: HistoryLedgerRecord): Histo
       typeof record.workspaceId === "string" ? clampText(record.workspaceId, 128) : null,
     provider: typeof record.provider === "string" ? clampText(record.provider, 64) : "",
     kind: record.kind,
+    ...(record.failureKind === "error" || record.failureKind === "rate_limit"
+      ? { failureKind: record.failureKind }
+      : {}),
     action: record.action,
     handledAtMs:
       typeof record.handledAtMs === "number" && Number.isFinite(record.handledAtMs) && record.handledAtMs >= 0
@@ -649,6 +654,9 @@ export function mergeHostHistoryEntries(params: {
       const existing = merged[matchedIdx]!;
       merged[matchedIdx] = {
         ...existing,
+        ...(existing.failureKind || legacy.failureKind
+          ? { failureKind: existing.failureKind ?? legacy.failureKind }
+          : {}),
         archived: existing.archived || legacy.archived,
         questions: existing.questions && existing.questions.length > 0 ? existing.questions : legacy.questions,
         answers:

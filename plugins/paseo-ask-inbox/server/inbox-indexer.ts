@@ -16,7 +16,11 @@ import {
   type PermissionTitleLike,
 } from "../shared/ask-card";
 import { collectCompactionTurnIds, isCompactionUserMessage } from "../shared/compaction";
-import { hasActiveRecoveryMetadata } from "../shared/recovery-contract";
+import {
+  hasActiveRecoveryMetadata,
+  readActiveRecoveryClaim,
+  recoveryClaimKey,
+} from "../shared/recovery-contract";
 import { classifyInboxError } from "../shared/error-occurrence";
 import {
   inboxItemSchema,
@@ -101,6 +105,8 @@ interface HostIdentity {
 export interface InboxIndexerOptions {
   readonly onPublished?: (snapshot: HostInboxSnapshot, paseo: ServerPaseo) => void;
   readonly waitForReply?: (agent: ListedAgent, requestId: string) => boolean;
+  readonly isSettlingFailure?: (agentId: string) => boolean;
+  readonly isClaimReleased?: (agentId: string, claimKey: string) => boolean;
   readonly paseoHome?: string;
   readonly cacheFilePath?: string;
   readonly loadSchedules?: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
@@ -344,6 +350,7 @@ export class InboxIndexer {
   private diskDirty = false;
   private diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private claimRecheckTimer: ReturnType<typeof setTimeout> | null = null;
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
   private hostIdentity: HostIdentity | null = null;
   private lastPaseo: ServerPaseo | null = null;
@@ -563,6 +570,10 @@ export class InboxIndexer {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.claimRecheckTimer !== null) {
+      clearTimeout(this.claimRecheckTimer);
+      this.claimRecheckTimer = null;
+    }
     if (this.reconcileTimer !== null) {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = null;
@@ -758,6 +769,7 @@ export class InboxIndexer {
     const awaitingWorkspaceIds = new Set<string>();
     const competingQuestions: NativeQuestionInboxItem[][] = [];
     const botChats: Array<{ bot: BotIdentity; target: PrimaryReturnTarget }> = [];
+    let hasClaimSuppressedAgent = false;
     const textCandidates: Array<{
       agent: ListedAgent;
       agentTitle: string;
@@ -955,6 +967,14 @@ export class InboxIndexer {
       if (activityAt > 0 && nowMs - activityAt > ACTIVE_WINDOW_MS) continue;
 
       if (hasActiveRecoveryMetadata(meta)) continue;
+      const activeClaim = readActiveRecoveryClaim(meta, nowMs);
+      if (activeClaim && !this.options.isClaimReleased?.(agent.id, recoveryClaimKey(activeClaim))) {
+        hasClaimSuppressedAgent = true;
+        continue;
+      }
+      if (this.options.isSettlingFailure?.(agent.id)) {
+        continue;
+      }
 
       let parentLookupFailed = false;
       const errorDisposition = await classifyInboxError({
@@ -1000,6 +1020,7 @@ export class InboxIndexer {
           errorMessage: error.message,
           occurredAtIso,
           turnId: error.turnId,
+          failureKind: error.failureKind,
           ...(error.retrySummary ? { retrySummary: error.retrySummary } : {}),
         });
         continue;
@@ -1241,6 +1262,19 @@ export class InboxIndexer {
       }
     } else {
       this.currentSnapshot = { ...this.currentSnapshot!, generatedAtMs: nowMs };
+    }
+    if (hasClaimSuppressedAgent && !this.disposed && this.reconcileIntervalMs > 0) {
+      if (this.claimRecheckTimer === null) {
+        this.claimRecheckTimer = setTimeout(() => {
+          this.claimRecheckTimer = null;
+          if (!this.disposed && this.lastPaseo) {
+            void this.refresh(this.lastPaseo).catch(() => {});
+          }
+        }, 2_000);
+      }
+    } else if (!hasClaimSuppressedAgent && this.claimRecheckTimer !== null) {
+      clearTimeout(this.claimRecheckTimer);
+      this.claimRecheckTimer = null;
     }
     if (!this.disposed && this.hostIdentity) this.options.onPublished?.(this.currentSnapshot, paseo);
     return this.currentSnapshot;

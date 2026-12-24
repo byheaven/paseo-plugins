@@ -12,6 +12,7 @@ import {
 } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
+import { isRateLimitErrorItem, isRateLimitHistoryEntry } from "../shared/recovery-contract";
 import type {
   HistoryGroupMode,
   HistoryTypeFilter,
@@ -292,10 +293,22 @@ function InboxScreen({
     () => inbox.items.filter((item) => item.kind === "permission").length,
     [inbox.items],
   );
-  const errorCount = useMemo(
-    () => inbox.items.filter((item) => item.kind === "error").length,
+  const errorItems = useMemo(
+    () => inbox.items.filter((item) => item.kind === "error"),
     [inbox.items],
   );
+  const errorCount = errorItems.length;
+  const errorFilterLabel = useMemo(() => {
+    let rateLimited = 0;
+    let realFault = 0;
+    for (const item of errorItems) {
+      if (isRateLimitErrorItem(item)) rateLimited += 1;
+      else realFault += 1;
+    }
+    if (rateLimited > 0 && realFault === 0) return "额度受限";
+    if (rateLimited > 0 && realFault > 0) return "异常";
+    return "出错";
+  }, [errorItems]);
   const questionCount = useMemo(
     () =>
       inbox.items.filter(
@@ -859,9 +872,15 @@ function InboxScreen({
               审批
             </Text>
           ) : item.kind === "error" ? (
-            <Text style={{ color: colors.statusDanger, fontSize: type.badge, fontWeight: "700" }}>
-              出错
-            </Text>
+            isRateLimitErrorItem(item) ? (
+              <Text style={{ color: colors.statusWarning, fontSize: type.badge, fontWeight: "700" }}>
+                额度受限
+              </Text>
+            ) : (
+              <Text style={{ color: colors.statusDanger, fontSize: type.badge, fontWeight: "700" }}>
+                出错
+              </Text>
+            )
           ) : item.kind === "report" ? (
             <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
               汇报
@@ -929,6 +948,19 @@ function InboxScreen({
     [history.entries],
   );
 
+  const historyErrorFilterLabel = useMemo(() => {
+    let rateLimited = 0;
+    let realFault = 0;
+    for (const entry of history.entries) {
+      if (entry.kind !== "error") continue;
+      if (isRateLimitHistoryEntry(entry)) rateLimited += 1;
+      else realFault += 1;
+    }
+    if (rateLimited > 0 && realFault === 0) return "额度受限";
+    if (rateLimited > 0 && realFault > 0) return "异常";
+    return "出错";
+  }, [history.entries]);
+
   const historyFilterOptions: Array<{ id: HistoryTypeFilter; label: string; count: number }> = [
     { id: "all", label: "全部", count: historyCounts.all },
     ...(historyCounts.questions > 0 || historyTypeFilter === "questions"
@@ -941,7 +973,7 @@ function InboxScreen({
       ? [{ id: "reports" as const, label: "汇报", count: historyCounts.reports }]
       : []),
     ...(historyCounts.errors > 0 || historyTypeFilter === "errors"
-      ? [{ id: "errors" as const, label: "出错", count: historyCounts.errors }]
+      ? [{ id: "errors" as const, label: historyErrorFilterLabel, count: historyCounts.errors }]
       : []),
     ...(historyCounts.dismissed > 0 || historyTypeFilter === "dismissed"
       ? [{ id: "dismissed" as const, label: "已忽略", count: historyCounts.dismissed }]
@@ -955,7 +987,7 @@ function InboxScreen({
   const filterOptions: Array<{ id: InboxTypeFilter; label: string; count: number }> = [
     { id: "all", label: "全部", count: inbox.items.length },
     ...(approvalCount > 0 ? [{ id: "approvals" as const, label: "审批", count: approvalCount }] : []),
-    ...(errorCount > 0 ? [{ id: "errors" as const, label: "出错", count: errorCount }] : []),
+    ...(errorCount > 0 ? [{ id: "errors" as const, label: errorFilterLabel, count: errorCount }] : []),
     ...(questionCount > 0 ? [{ id: "questions" as const, label: "待答", count: questionCount }] : []),
     ...(reportCount > 0 ? [{ id: "reports" as const, label: "汇报", count: reportCount }] : []),
   ];

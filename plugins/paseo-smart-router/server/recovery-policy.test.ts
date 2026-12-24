@@ -1389,13 +1389,13 @@ describe("Red-First: fast-check state-machine invariants & paired liveness", () 
             nowMs: NOW,
           });
 
-          if (readinessStatus === "blocked") {
-            expect(decision.kind).toBe("blocked_protected_credits");
+          if (sideEffectBlocked) {
+            expect(decision.kind).toBe("side_effect_blocked");
             sawBlocked += 1;
             return;
           }
-          if (sideEffectBlocked) {
-            expect(decision.kind).toBe("side_effect_blocked");
+          if (readinessStatus === "blocked") {
+            expect(decision.kind).toBe("blocked_protected_credits");
             sawBlocked += 1;
             return;
           }

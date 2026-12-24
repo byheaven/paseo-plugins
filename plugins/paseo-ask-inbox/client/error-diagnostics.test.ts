@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   errorDiagnosticHeadline,
+  errorItemPresentation,
   errorSummaryBadgeText,
   hasLowDiskWarning,
   resolveErrorActionFollowUp,
 } from "./error-diagnostics";
+import { isRateLimitHistoryEntry } from "../shared/recovery-contract";
 import {
   matchesLocalPermissionIntent,
   matchesLocalReplyIntent,
@@ -169,4 +171,78 @@ test("local action tracker distinguishes verified local sends and button presses
   assert.equal(matchesLocalPermissionIntent("srv-1", "agent-3", "req-1", baseMs + 1_000), true);
   assert.equal(matchesLocalPermissionIntent("srv-1", "agent-3", "req-2", baseMs + 1_000), false);
   assert.equal(matchesLocalPermissionIntent("srv-1", "agent-3", "req-1", baseMs + 16_000), false);
+});
+
+test("errorItemPresentation and isRateLimitHistoryEntry use mild warning copy for quota limits and keep real faults danger-red", () => {
+  const mixedVersionQuota = errorItemPresentation({
+    errorMessage: "You've hit your 5-hour usage limit",
+    retrySummary: {
+      disposition: "non_retryable",
+      category: "non_retryable",
+      attempts: 0,
+      maxAttempts: 2,
+      history: [],
+    },
+  });
+  assert.equal(mixedVersionQuota.isRateLimit, true);
+  assert.equal(mixedVersionQuota.shortLabel, "额度受限");
+  assert.equal(mixedVersionQuota.badgeLabel, "额度受限");
+  assert.equal(mixedVersionQuota.tone, "warning");
+  assert.equal(mixedVersionQuota.borderTone, "warning");
+  assert.equal(mixedVersionQuota.iconName, "Clock");
+  assert.equal(mixedVersionQuota.chipText, null);
+  assert.ok(!mixedVersionQuota.headlineTitle.includes("出错"));
+  assert.ok(!mixedVersionQuota.headlineTitle.includes("错误"));
+
+  const realCrash = errorItemPresentation({
+    errorMessage: "Maximum recursion limit exceeded",
+    failureKind: "error",
+  });
+  assert.equal(realCrash.isRateLimit, false);
+  assert.equal(realCrash.shortLabel, "出错");
+  assert.equal(realCrash.badgeLabel, "执行出错");
+  assert.equal(realCrash.tone, "danger");
+  assert.equal(realCrash.borderTone, "danger");
+
+  const sideEffectBlocked = errorItemPresentation({
+    errorMessage: "You've hit your 5-hour usage limit",
+    failureKind: "rate_limit",
+    retrySummary: {
+      disposition: "side_effect_blocked",
+      category: "side_effect_blocked",
+      attempts: 0,
+      maxAttempts: 2,
+      blockedTool: "run_command",
+      history: [],
+    },
+  });
+  assert.equal(sideEffectBlocked.isRateLimit, false);
+  assert.equal(sideEffectBlocked.badgeLabel, "执行出错");
+  assert.equal(sideEffectBlocked.borderTone, "danger");
+
+  assert.equal(
+    isRateLimitHistoryEntry({
+      kind: "error",
+      askedPromptText: "**执行出错**\n\nYou've hit your 5-hour limit",
+      summary: "You've hit your 5-hour limit",
+    }),
+    true,
+  );
+  assert.equal(
+    isRateLimitHistoryEntry({
+      kind: "error",
+      failureKind: "rate_limit",
+      askedPromptText: "**额度受限**\n\nPlease wait",
+      summary: "Please wait",
+    }),
+    true,
+  );
+  assert.equal(
+    isRateLimitHistoryEntry({
+      kind: "error",
+      askedPromptText: "**执行出错**\n\nENOSPC: no space left on device",
+      summary: "ENOSPC: no space left on device",
+    }),
+    false,
+  );
 });

@@ -9,12 +9,20 @@ import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import { asyncQuestionTool } from "../shared/native-questions";
 import { fingerprintString, summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
-import { formatDiskBytes } from "../shared/recovery-contract";
+import {
+  failureKindSchema,
+  formatDiskBytes,
+  isRateLimitErrorItem,
+  readActiveRecoveryClaim,
+  recoveryClaimKey,
+  type FailureKind,
+} from "../shared/recovery-contract";
 import { ACTIVE_WINDOW_MS, ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import type { AskNotifier } from "./notifier";
 import {
   evaluateSettledFailure,
   FAILURE_CLAIM_POLL_INTERVAL_MS,
+  MAX_FAILURE_CLAIM_WAIT_MS,
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./turn-failure-settle";
 import type { InboxIndexer } from "./inbox-indexer";
@@ -43,6 +51,8 @@ export type Notice = z.output<typeof noticeSchema>;
 const turnSchema = z.object({
   kind: z.literal("turn"), outcome: z.enum(["completed", "failed"]), agentId: z.string(),
   turnId: z.string().nullable(), notBefore: z.number(),
+  failureKind: failureKindSchema.optional(),
+  fallbackMessage: z.string().max(600).optional(),
 });
 const pendingSchema = z.object({
   notice: z.union([noticeSchema, turnSchema]), createdAt: z.number(),
@@ -82,6 +92,9 @@ function preview(item: InboxItem): string {
       return `待审批 · ${summarizeQuestionTitle(item.description || item.inputPreview || item.requestTitle)}`;
     case "report": return item.summary || "有新的定时汇报待查阅";
     case "error": {
+      if (isRateLimitErrorItem(item)) {
+        return `额度受限待切换 · ${summarizeQuestionTitle(item.errorMessage)}`;
+      }
       const summary = item.retrySummary;
       let prefix = "执行出错";
       if (summary?.disposition === "exhausted") {
@@ -112,6 +125,8 @@ export class NoticeQueue {
   private readonly idleTails = new WeakMap<Pending, string>();
   private readonly attempts = new WeakMap<Pending, number>();
   private readonly fallbackMessages = new Map<string, string>();
+  private readonly releasingFailureTurns = new Set<string>();
+  private readonly releasedClaims = new Map<string, string>();
   private readonly sent = new Set<string>();
   private readonly sending = new Set<string>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -161,21 +176,44 @@ export class NoticeQueue {
 
   deferTurn(
     agentId: string, turnId: string | null, outcome: "completed" | "failed",
-    paseo: Paseo, delay: number, fallbackMessage?: string,
+    paseo: Paseo, delay: number, fallbackMessage?: string, failureKind?: FailureKind,
   ) {
     if (this.stopped) return;
     const now = Date.now();
-    const notice = { kind: "turn" as const, agentId, turnId, outcome, notBefore: now + delay };
+    const cleanedFallback = fallbackMessage?.trim().slice(0, 600) || undefined;
+    const notice = {
+      kind: "turn" as const,
+      agentId,
+      turnId,
+      outcome,
+      notBefore: now + delay,
+      ...(failureKind ? { failureKind } : {}),
+      ...(cleanedFallback ? { fallbackMessage: cleanedFallback } : {}),
+    };
     const key = noticeKey(notice);
     this.remove(key);
+    this.releasedClaims.delete(agentId);
+    this.releasingFailureTurns.delete(agentId);
     this.pending.set(key, { notice, createdAt: now });
-    if (fallbackMessage) this.fallbackMessages.set(key, fallbackMessage);
+    if (cleanedFallback) this.fallbackMessages.set(key, cleanedFallback);
     this.save();
     this.retry(key, paseo, delay);
   }
 
   cancelTurn(agentId: string) {
+    this.releasedClaims.delete(agentId);
+    this.releasingFailureTurns.delete(agentId);
     this.remove(`turn:${agentId}`);
+  }
+
+  isSettlingFailure(agentId: string): boolean {
+    if (this.releasingFailureTurns.has(agentId)) return false;
+    const row = this.pending.get(`turn:${agentId}`);
+    return row?.notice.kind === "turn" && row.notice.outcome === "failed";
+  }
+
+  isClaimReleased(agentId: string, claimKey: string): boolean {
+    return this.releasedClaims.get(agentId) === claimKey;
   }
 
   private async settle(key: string, row: Pending, paseo: Paseo) {
@@ -188,6 +226,7 @@ export class NoticeQueue {
       this.retryRead(key, paseo, FAILURE_CLAIM_POLL_INTERVAL_MS);
       return;
     }
+    let settledWithoutNotify = false;
     if (!live.archivedAt && (!live.lastUserMessageAt || Date.parse(live.lastUserMessageAt) <= createdAt)) {
       if (notice.outcome === "completed") {
         const result = await this.notifier.onTurnCompleted(live, turnId, paseo);
@@ -196,23 +235,51 @@ export class NoticeQueue {
           return;
         }
       } else {
+        const ignorePendingClaim = Date.now() - createdAt >= MAX_FAILURE_CLAIM_WAIT_MS;
+        const timedOutClaim = ignorePendingClaim
+          ? readActiveRecoveryClaim(
+              (live.metadata as Readonly<Record<string, unknown>> | null | undefined) ?? null,
+            )
+          : null;
         const decision = evaluateSettledFailure({
           refreshed: live, turnId, failedAtMs: createdAt,
-          fallbackMessage: this.fallbackMessages.get(key) || live.lastError || "执行异常中断",
-          ignorePendingClaim: Date.now() - createdAt >= MAX_FAILURE_SETTLE_WAIT_MS,
+          fallbackMessage:
+            notice.fallbackMessage || this.fallbackMessages.get(key) || live.lastError || "执行异常中断",
+          initialFailureKind: notice.failureKind,
+          ignorePendingClaim,
         });
         if (!decision.notify && decision.reason === "claim_pending") {
           this.retry(key, paseo, FAILURE_CLAIM_POLL_INTERVAL_MS);
           return;
         }
+        if (timedOutClaim) {
+          this.releasedClaims.set(agentId, recoveryClaimKey(timedOutClaim));
+        }
         if (decision.notify) {
-          await this.notifier.onTurnFailed(live, turnId, decision.message, paseo, {
-            retrySummary: decision.retrySummary,
-          });
+          this.releasingFailureTurns.add(agentId);
+          try {
+            await this.notifier.onTurnFailed(live, turnId, decision.message, paseo, {
+              retrySummary: decision.retrySummary,
+              failureKind: decision.failureKind,
+            });
+          } catch (error) {
+            this.releasingFailureTurns.delete(agentId);
+            throw error;
+          }
+        } else {
+          settledWithoutNotify = true;
         }
       }
+    } else if (notice.outcome === "failed") {
+      settledWithoutNotify = true;
     }
-    if (this.pending.get(key) === row) this.remove(key);
+    if (this.pending.get(key) === row) {
+      this.remove(key);
+      if (settledWithoutNotify) {
+        this.index.invalidateAgent(agentId);
+        this.index.scheduleRefresh(paseo, 40);
+      }
+    }
   }
 
   private async refresh(key: string, paseo: Paseo) {
@@ -296,6 +363,9 @@ export class NoticeQueue {
 
   private remove(key: string) {
     this.fallbackMessages.delete(key);
+    if (key.startsWith("turn:")) {
+      this.releasingFailureTurns.delete(key.slice("turn:".length));
+    }
     clearTimeout(this.timers.get(key));
     this.timers.delete(key);
     if (this.pending.delete(key)) this.save();

@@ -176,3 +176,61 @@ test("a bot's own chat is never handed to a bot", async () => {
     await assert.rejects(handOff(markers), /Bot 会话本身不支持/);
   }
 });
+
+test("rate-limit handoff writes quota-limit wording and failureKind into bot prompt and history without error phrasing", async () => {
+  const prompts: string[] = [];
+  const metaPatches: Record<string, unknown>[] = [];
+  const ledger: Record<string, unknown>[] = [];
+  const taskRow = {
+    id: "task-quota",
+    title: "Quota Task",
+    cwd: "/repo/alpha",
+    provider: "claude",
+    status: "error",
+    labels: {},
+    metadata: {
+      "ask-inbox.lastError": {
+        turnId: "turn-q",
+        message: "You've hit your 5-hour usage limit",
+        occurredAt: "2026-12-24T12:00:00.000Z",
+        failureKind: "rate_limit",
+      },
+    },
+  };
+  const entries = [
+    { agent: taskRow, project: { workspaceName: "Alpha" } },
+    { agent: { labels: {}, metadata: {}, ...assistant }, project: { workspaceName: "Bot" } },
+  ];
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "host" }, hosts: [] }) },
+    workspaces: { ref: () => ({ refresh: async () => null }) },
+    agents: {
+      list: async () => ({ entries, pageInfo: { hasMore: false } }),
+      ref: (id: string) => ({
+        refresh: async () => entries.find(({ agent }) => agent.id === id) ?? null,
+        send: async (text: string) => { prompts.push(text); },
+        setMetadata: async (patch: Record<string, unknown>) => { metaPatches.push(patch); },
+      }),
+    },
+  };
+  await handoffErroredAgentToBot(
+    {
+      agentId: "task-quota",
+      errorMessage: "You've hit your 5-hour usage limit",
+      occurredAtIso: "2026-12-24T12:00:00.000Z",
+    },
+    paseo as never,
+    {
+      usageLines: async () => [],
+      checkDiskFreeBytes: async () => null,
+      onHistoryRecorded: (record) => { ledger.push(record as unknown as Record<string, unknown>); },
+    },
+  );
+  assert.ok(prompts[0]?.includes("[额度受限切模交办]"));
+  assert.ok(!prompts[0]?.includes("[执行出错切模交办]"));
+  const histMeta = metaPatches[0]?.["ask-inbox.history"] as Record<string, unknown> | undefined;
+  assert.equal(histMeta?.failureKind, "rate_limit");
+  assert.ok(String(histMeta?.askedPromptText ?? "").startsWith("**额度受限**"));
+  assert.equal(ledger[0]?.failureKind, "rate_limit");
+  assert.ok(String(ledger[0]?.askedPromptText ?? "").startsWith("**额度受限**"));
+});

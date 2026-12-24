@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { DirectNativeModeChangeReason } from "./mode-mapping";
+import type { FailureKind } from "./rate-limit";
 import { routeTierSchema, type SmartRouteConfig } from "./settings";
 
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
@@ -309,6 +310,8 @@ export interface LastErrorMetadata {
   turnId: string | null;
   message: string;
   occurredAt: string;
+  failureKind?: FailureKind;
+  notifiedDirectly?: boolean;
   retrySummary?: Record<string, unknown>;
 }
 
@@ -317,14 +320,36 @@ export function parseLastErrorMetadata(raw: unknown): LastErrorMetadata | null {
   const obj = raw as Record<string, unknown>;
   if (typeof obj.message !== "string" || !obj.message.trim()) return null;
   if (typeof obj.occurredAt !== "string" || !obj.occurredAt.trim()) return null;
+  const failureKind: FailureKind | undefined =
+    obj.failureKind === "rate_limit" || obj.failureKind === "error" ? obj.failureKind : undefined;
   return {
     turnId: typeof obj.turnId === "string" && obj.turnId.trim() ? obj.turnId.trim() : null,
     message: obj.message.trim(),
     occurredAt: obj.occurredAt.trim(),
+    ...(failureKind ? { failureKind } : {}),
+    ...(obj.notifiedDirectly === true ? { notifiedDirectly: true } : {}),
     ...(obj.retrySummary && typeof obj.retrySummary === "object" && !Array.isArray(obj.retrySummary)
       ? { retrySummary: obj.retrySummary as Record<string, unknown> }
       : {}),
   };
+}
+
+export interface RecoveryClaimMetadata {
+  claimId?: string;
+  turnId: string | null;
+  claimedAt: string;
+  expiresAt: string;
+}
+
+export function parseRecoveryClaimMetadata(raw: unknown): RecoveryClaimMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const claimedAt = typeof obj.claimedAt === "string" ? obj.claimedAt.trim() : "";
+  const expiresAt = typeof obj.expiresAt === "string" ? obj.expiresAt.trim() : "";
+  if (!claimedAt && !expiresAt) return null;
+  const claimId = typeof obj.claimId === "string" && obj.claimId.trim() ? obj.claimId.trim() : undefined;
+  const turnId = typeof obj.turnId === "string" && obj.turnId.trim() ? obj.turnId.trim() : null;
+  return { ...(claimId ? { claimId } : {}), turnId, claimedAt, expiresAt };
 }
 
 export function hasPendingAskCard(raw: unknown): boolean {

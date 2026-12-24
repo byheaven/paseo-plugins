@@ -3,6 +3,7 @@ import { focusManager, useQueries } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   ERROR_ACK_AT_METADATA_KEY,
+  LAST_ERROR_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
   formatPermissionDisplayTitle,
   cardOpenedAt,
@@ -10,6 +11,7 @@ import {
   isPendingCardVisible,
   isQuestionReplyDismissed,
   isReplyOwnedByStructuredCard,
+  parseLastErrorMetadata,
   parseMetadataTimestampMs,
   parsePendingCardsMetadata,
   type AskCardData,
@@ -18,7 +20,12 @@ import {
 import { ASK_INBOX_RECEIPT_UNKNOWN, ASK_INBOX_SEND_REJECTED } from "../shared/rpc";
 import { LIVE_SETTLEMENT_GRACE_MS } from "../shared/inbox-cache";
 import { isCompactionUserMessage } from "../shared/compaction";
-import { hasActiveRecoveryMetadata } from "../shared/recovery-contract";
+import {
+  hasActiveRecoveryClaim,
+  hasActiveRecoveryMetadata,
+  isRateLimitErrorItem,
+} from "../shared/recovery-contract";
+import type { FailureKind } from "../shared/rate-limit";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import {
   acknowledgmentForShownError,
@@ -500,6 +507,7 @@ function setBoundedCache(key: string, value: CachedTimelineScan) {
 export async function scanHostInboxFallbackSnapshot(
   host: PluginHostSummary,
   nowMs: number,
+  options?: { readonly onClaimSuppressed?: () => void },
 ): Promise<HostInboxSnapshot> {
   const client = borrowClient(host.serverId);
   if (!client) {
@@ -692,6 +700,10 @@ export async function scanHostInboxFallbackSnapshot(
     if (activityAt > 0 && nowMs - activityAt > ACTIVE_WINDOW_MS) continue;
 
     if (hasActiveRecoveryMetadata(meta)) continue;
+    if (hasActiveRecoveryClaim(meta, nowMs)) {
+      options?.onClaimSuppressed?.();
+      continue;
+    }
 
     const errorDisposition = await classifyInboxError({
       agent,
@@ -707,6 +719,17 @@ export async function scanHostInboxFallbackSnapshot(
     }
     if (errorDisposition.kind === "surface") {
       const error = errorDisposition.error;
+      const stored = parseLastErrorMetadata(meta?.[LAST_ERROR_METADATA_KEY]);
+      const freshFailureAt = error.occurredAt || parseIsoMs(agent.updatedAt);
+      if (
+        !stored &&
+        freshFailureAt > 0 &&
+        freshFailureAt <= nowMs + 1_000 &&
+        nowMs - freshFailureAt < 3_000
+      ) {
+        options?.onClaimSuppressed?.();
+        continue;
+      }
       const occurredAtIso = error.occurredAt ? new Date(error.occurredAt).toISOString() : "";
       items.push({
         fingerprint: `err:${host.serverId}:${agent.id}:${occurredAtIso}:${fingerprintString(error.message)}`,
@@ -727,6 +750,7 @@ export async function scanHostInboxFallbackSnapshot(
         errorMessage: error.message,
         occurredAtIso,
         turnId: error.turnId,
+        failureKind: error.failureKind,
         ...(error.retrySummary ? { retrySummary: error.retrySummary } : {}),
       });
       continue;
@@ -1039,6 +1063,32 @@ export async function scanHostInboxFallbackSnapshot(
   };
 }
 
+const FALLBACK_CLAIM_RECHECK_MS = 2_000;
+const fallbackClaimRecheckTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearFallbackClaimRecheck(serverId: string): void {
+  const existing = fallbackClaimRecheckTimers.get(serverId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    fallbackClaimRecheckTimers.delete(serverId);
+  }
+}
+
+function scheduleFallbackClaimRecheck(host: PluginHostSummary): void {
+  if (fallbackClaimRecheckTimers.has(host.serverId)) return;
+  if (isHostSubscriptionActive(host.serverId)) return;
+  fallbackClaimRecheckTimers.set(
+    host.serverId,
+    setTimeout(() => {
+      fallbackClaimRecheckTimers.delete(host.serverId);
+      const latestHost = getKnownHostSummary(host.serverId);
+      if (latestHost && latestHost.status !== "online") return;
+      if (isHostSubscriptionActive(host.serverId)) return;
+      void runHostFallbackScan(latestHost ?? host);
+    }, FALLBACK_CLAIM_RECHECK_MS),
+  );
+}
+
 function runHostFallbackScan(host: PluginHostSummary, force = false): Promise<void> {
   const existing = fallbackInFlight.get(host.serverId);
   if (existing && !force) return existing;
@@ -1050,8 +1100,13 @@ function runHostFallbackScan(host: PluginHostSummary, force = false): Promise<vo
     fallbackInFlight.get(host.serverId) !== run || start !== getHostSnapshotPosition(host.serverId);
   run = (async () => {
     try {
+      let hasClaimSuppressed = false;
       const snapshot = await withSoftTimeout(
-        scanHostInboxFallbackSnapshot(host, Date.now()),
+        scanHostInboxFallbackSnapshot(host, Date.now(), {
+          onClaimSuppressed: () => {
+            hasClaimSuppressed = true;
+          },
+        }),
         HOST_SYNC_SOFT_TIMEOUT_MS,
       );
       // An RPC or a push can overtake the slower local scan.
@@ -1061,6 +1116,11 @@ function runHostFallbackScan(host: PluginHostSummary, force = false): Promise<vo
         snapshot.serverId,
         new Set(snapshot.items.map((item) => item.fingerprint)),
       );
+      if (hasClaimSuppressed) {
+        scheduleFallbackClaimRecheck(host);
+      } else {
+        clearFallbackClaimRecheck(host.serverId);
+      }
     } catch (error) {
       if (superseded()) return;
       if (error instanceof Error && error.message === "HOST_TIMEOUT") {
@@ -1544,6 +1604,7 @@ function buildHistoryRecords(params: {
   let questions: QuestionInboxItem["questions"] | undefined;
   let answers: Record<string, HistoryQuestionAnswer> | undefined;
   let cardId: string | undefined;
+  let errorFailureKind: FailureKind | undefined;
 
   if (
     params.item.kind === "structured-question" ||
@@ -1574,7 +1635,9 @@ function buildHistoryRecords(params: {
     if (params.item.inputPreview) lines.push(`\`\`\`\n${params.item.inputPreview}\n\`\`\``);
     askedPromptText = lines.join("\n\n");
   } else if (params.item.kind === "error") {
-    askedPromptText = `**执行出错**\n\n${params.item.errorMessage}`;
+    const rateLimited = isRateLimitErrorItem(params.item);
+    errorFailureKind = rateLimited ? "rate_limit" : "error";
+    askedPromptText = `${rateLimited ? "**额度受限**" : "**执行出错**"}\n\n${params.item.errorMessage}`;
   } else if (params.item.kind === "report") {
     askedPromptText = params.item.replyText.slice(0, 16_000);
   }
@@ -1590,6 +1653,7 @@ function buildHistoryRecords(params: {
 
   const metadataRecord: Record<string, MetadataJsonValue> = {
     kind: params.item.kind,
+    ...(errorFailureKind ? { failureKind: errorFailureKind } : {}),
     action: params.action,
     handledAt,
     title,
@@ -1616,6 +1680,7 @@ function buildHistoryRecords(params: {
     workspaceId: params.item.workspaceId,
     provider: params.item.provider,
     kind: params.item.kind,
+    ...(errorFailureKind ? { failureKind: errorFailureKind } : {}),
     action: params.action,
     handledAtMs,
     replyAtIso: params.replyAtIso ?? null,
@@ -1687,8 +1752,12 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
     if (Object.keys(parsedAnswers).length > 0) answers = parsedAnswers;
   }
 
+  const failureKind: FailureKind | undefined =
+    obj.failureKind === "rate_limit" || obj.failureKind === "error" ? obj.failureKind : undefined;
+
   return {
     kind: kind as InboxItemKind,
+    ...(failureKind ? { failureKind } : {}),
     action,
     handledAt,
     ...(typeof obj.replyAtIso === "string" ? { replyAtIso: obj.replyAtIso } : {}),
@@ -1818,6 +1887,7 @@ export async function fetchHostHistoryEntries(
         workspaceId: agent.workspaceId ?? null,
         provider: agent.provider,
         kind: record ? record.kind : "report",
+        ...(record?.failureKind ? { failureKind: record.failureKind } : {}),
         action: record ? record.action : "read",
         handledAtMs,
         replyAtIso: record?.replyAtIso ?? readAtIso,
@@ -1920,6 +1990,7 @@ export async function fetchHostHistoryEntries(
     workspaceId: rec.workspaceId,
     provider: rec.provider,
     kind: rec.kind,
+    ...(rec.failureKind ? { failureKind: rec.failureKind } : {}),
     action: rec.action,
     handledAtMs: rec.handledAtMs,
     replyAtIso: rec.replyAtIso,
@@ -3346,15 +3417,25 @@ export async function retryErroredAgent(
   customPrompt?: string,
   options?: { readonly clearLocalDraft?: boolean },
 ): Promise<{ status: "sent" | "stale"; message?: string }> {
+  const rateLimited = isRateLimitErrorItem(item);
   const { handle, acknowledgment } = await resolveShownError(item);
   if (!acknowledgment) {
     // Error was already handled elsewhere: settle item without erasing the user's unsent follow-up draft.
     recordSettledInboxItem(item.serverId, item.fingerprint);
     timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
     refreshHostById(item.serverId, true);
-    return { status: "stale", message: "这条错误已处理或已更新，已从收件箱移除" };
+    return {
+      status: "stale",
+      message: rateLimited
+        ? "这条限额提醒已处理或已更新，已从收件箱移除"
+        : "这条错误已处理或已更新，已从收件箱移除",
+    };
   }
-  const promptText = customPrompt?.trim() || "请排查刚才的失败原因并继续完成原任务。";
+  const promptText =
+    customPrompt?.trim() ||
+    (rateLimited
+      ? "请检查当前可用模型或等待额度恢复后继续完成原任务。"
+      : "请排查刚才的失败原因并继续完成原任务。");
   await handle.send(promptText);
   if (options?.clearLocalDraft !== false) {
     deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
@@ -3390,6 +3471,10 @@ export async function handoffErroredAgentToBotAction(
   | { status: "stale"; message: string }
 > {
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
+  const rateLimited = isRateLimitErrorItem(item);
+  const staleMessage = rateLimited
+    ? "这条限额提醒已处理或已更新，已从收件箱移除"
+    : "这条错误已处理或已更新，已从收件箱移除";
   const client = borrowClient(item.serverId);
   if (client) {
     let snapshot: Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>> | null;
@@ -3400,7 +3485,7 @@ export async function handoffErroredAgentToBotAction(
         recordSettledInboxItem(item.serverId, item.fingerprint);
         timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
         refreshHostById(item.serverId, true);
-        return { status: "stale", message: "这条错误已处理或已更新，已从收件箱移除" };
+        return { status: "stale", message: staleMessage };
       }
       throw error;
     }
@@ -3418,7 +3503,7 @@ export async function handoffErroredAgentToBotAction(
         recordSettledInboxItem(item.serverId, item.fingerprint);
         timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
         refreshHostById(item.serverId, true);
-        return { status: "stale", message: "这条错误已处理或已更新，已从收件箱移除" };
+        return { status: "stale", message: staleMessage };
       }
     }
   }
@@ -3441,13 +3526,19 @@ export async function handoffErroredAgentToBotAction(
 export async function acknowledgeErrorItem(
   item: ErrorInboxItem,
 ): Promise<{ status: "sent" | "stale"; message?: string }> {
+  const rateLimited = isRateLimitErrorItem(item);
   const { handle, acknowledgment } = await resolveShownError(item);
   if (!acknowledgment) {
     deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
     recordSettledInboxItem(item.serverId, item.fingerprint);
     timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
     refreshHostById(item.serverId, true);
-    return { status: "stale", message: "这条错误已处理或已更新，已从收件箱移除" };
+    return {
+      status: "stale",
+      message: rateLimited
+        ? "这条限额提醒已处理或已更新，已从收件箱移除"
+        : "这条错误已处理或已更新，已从收件箱移除",
+    };
   }
   const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,

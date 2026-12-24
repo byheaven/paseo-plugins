@@ -1,7 +1,13 @@
 import { isOmpUltra, matchesUsage, ultraMonthlyWindow } from "./omp-quota";
 import { z } from "zod";
 import { isHiddenHelperAgent, residentBot } from "./bot-identity";
-import { isCyberPolicyErrorCode, isCyberPolicyErrorText } from "./cyber-policy-failover";
+import {
+  detectRateLimitStop,
+  inferWindowKindFromText,
+  parseResetInstant,
+  type DetectedLimitStop,
+  type ExhaustedWindowKind,
+} from "./rate-limit";
 import {
   AUTO_RESUME_MESSAGE_PREFIX,
   AUTO_RESUME_METADATA_KEY,
@@ -44,6 +50,11 @@ export {
   AUTO_RESUME_MESSAGE_PREFIX,
   ROUTE_FAILOVER_MESSAGE_PREFIX,
   BOT_SWITCH_MESSAGE_PREFIX,
+  detectRateLimitStop,
+  inferWindowKindFromText,
+  parseResetInstant,
+  type DetectedLimitStop,
+  type ExhaustedWindowKind,
 };
 
 export const AUTO_RESUME_WAIT_THRESHOLD_MS = 5 * 3_600_000;
@@ -131,22 +142,12 @@ export const autoResumeSnapshotSchema = z.object({
 
 export type AutoResumeSnapshot = z.output<typeof autoResumeSnapshotSchema>;
 
-export interface DetectedLimitStop {
-  message: string;
-  resetAtMs: number | null;
-  structured: boolean;
-  transient: boolean;
-  windowKind?: ExhaustedWindowKind;
-}
-
 export type EligibilityVerdict =
   | { eligible: true }
   | {
       eligible: false;
       reason: "archived" | "hidden_helper" | "bot" | "background" | "subagent" | "pending_user";
     };
-
-export type ExhaustedWindowKind = "session" | "weekly" | "monthly" | "unknown";
 
 export interface BlockingUsageWindow {
   id: string;
@@ -167,62 +168,6 @@ export type UsageReadiness =
     }
   | { status: "blocked"; reason: "protected_credits"; detail: string }
   | { status: "unverifiable"; detail: string };
-
-const STRUCTURED_LIMIT_CODES = new Set([
-  "rate_limit",
-  "rate_limit_exceeded",
-  "rate_limit_error",
-  "usage_limit_reached",
-  "usage_limit_exceeded",
-  "resource_exhausted",
-]);
-
-const NON_LIMIT_CODES =
-  /insufficient_quota|credit_balance_exhausted|billing_error|payment_required|context_length_exceeded|invalid_api_key/i;
-
-const NON_LIMIT_PATTERNS = [
-  /context[ _-](?:length|window|size)/i,
-  /(?:prompt|input) is too long/i,
-  /maximum context/i,
-  /too many (?:input )?tokens/i,
-  /insufficient[_ ]quota/i,
-  /credit[_ ]balance/i,
-  /payment[_ ]required/i,
-  /\bbilling\b/i,
-  /prepaid|prepay|insufficient (?:funds|credits)/i,
-  /invalid[_ ]api[_ ]key|unauthorized|authentication failed/i,
-];
-
-const RENEWABLE_LIMIT_PATTERNS = [
-  /you(?:'|’)?ve (?:hit|reached) your (?:usage |session |weekly |daily |5-hour |five-hour )?limit/i,
-  /you have (?:hit|reached) your (?:usage |session |weekly |daily |5-hour |five-hour )?limit/i,
-  /you have exhausted your capacity/i,
-  /(?:usage|session|5-hour|five-hour|weekly|daily|rate) limit\b[\s\S]{0,24}\b(?:reached|exceeded|hit)/i,
-  /usage_limit_(?:reached|exceeded)/i,
-  /rate_limit_(?:exceeded|error)/i,
-  /quota (?:has been )?(?:reached|exceeded|exhausted)/i,
-  /quota will reset/i,
-  /monthly google ai ultra allowance|allowance in third-party apps/i,
-  /resource[_ ]exhausted/i,
-  /too many requests/i,
-  /\bhttp\s*429\b|\bstatus\s*429\b|\berror\s*429\b/i,
-];
-
-const SUBSCRIPTION_LIMIT_PATTERNS = [
-  /you(?:'|’)?ve (?:hit|reached) your/i,
-  /you have (?:hit|reached) your/i,
-  /you have exhausted your capacity/i,
-  /(?:usage|session|5-hour|five-hour|weekly|daily) limit/i,
-  /usage_limit_(?:reached|exceeded)/i,
-  /quota (?:has been )?(?:reached|exceeded|exhausted)/i,
-  /quota will reset/i,
-  /monthly google ai ultra allowance|allowance in third-party apps/i,
-  /resource[_ ]exhausted/i,
-];
-
-const QUOTED_PROSE_PATTERN = /```|~~~|^\s*>|^\s{4,}\S|`/m;
-const MAX_ASSISTANT_NOTICE_CHARS = 500;
-const MAX_ERROR_NOTICE_CHARS = 1200;
 
 export function parseAutoResumeState(raw: unknown): AutoResumeState | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -272,197 +217,6 @@ export function shouldWaitForReset(
   if (resetAtMs === null) return false;
   const delta = resetAtMs - nowMs;
   return delta > 0 && delta < thresholdMs;
-}
-
-export function parseResetInstant(text: string, nowMs: number): number | null {
-  const clamp = (ms: number): number | null => {
-    if (!Number.isFinite(ms)) return null;
-    if (ms <= nowMs || ms > nowMs + AUTO_RESUME_MAX_HORIZON_MS) return null;
-    return ms;
-  };
-
-  const isoMatch = text.match(
-    /(?:reset(?:s)?|try again|retry|available|until|after|limit)[^\n]{0,40}?\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/i,
-  );
-  if (isoMatch) {
-    const parsed = clamp(Date.parse(isoMatch[1]!));
-    if (parsed !== null) return parsed;
-  }
-
-  const epochMatch = text.match(/\|(\d{10,13})\b/);
-  if (epochMatch) {
-    const num = Number(epochMatch[1]);
-    const parsed = clamp(num < 1e12 ? num * 1000 : num);
-    if (parsed !== null) return parsed;
-  }
-
-  const compoundMatch = text.match(
-    /(?:reset(?:s)?|try again|retry|available)\s+(?:in|after)\s+(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?\b/i,
-  );
-  if (compoundMatch && (compoundMatch[1] || compoundMatch[2] || compoundMatch[3] || compoundMatch[4])) {
-    const days = Number(compoundMatch[1] ?? 0);
-    const hours = Number(compoundMatch[2] ?? 0);
-    const mins = Number(compoundMatch[3] ?? 0);
-    const secs = Number(compoundMatch[4] ?? 0);
-    const deltaMs = (((days * 24 + hours) * 60 + mins) * 60 + secs) * 1000;
-    const parsed = clamp(nowMs + deltaMs);
-    if (parsed !== null) return parsed;
-  }
-
-  const decimalRelMatch = text.match(
-    /(?:reset(?:s)?|try again|retry|available)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hr|hours?)\b/i,
-  );
-  if (decimalRelMatch) {
-    const amount = Number(decimalRelMatch[1]);
-    const unit = decimalRelMatch[2]!.toLowerCase();
-    const factor = unit.startsWith("h") ? 3_600_000 : unit.startsWith("m") ? 60_000 : 1000;
-    const parsed = clamp(nowMs + Math.round(amount * factor));
-    if (parsed !== null) return parsed;
-  }
-
-  const wallMatch = text.match(
-    /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*(?:\(([^)]+)\))?/i,
-  );
-  if (wallMatch) {
-    let hour = Number(wallMatch[1]);
-    const minute = Number(wallMatch[2] ?? 0);
-    const meridiem = wallMatch[3]!.toLowerCase();
-    if (hour >= 1 && hour <= 12 && minute >= 0 && minute < 60) {
-      if (meridiem === "am" && hour === 12) hour = 0;
-      if (meridiem === "pm" && hour !== 12) hour += 12;
-      const tz = wallMatch[4]?.trim();
-      const candidate = resolveNextWallClockMs(nowMs, hour, minute, tz);
-      if (candidate !== null) return clamp(candidate);
-    }
-  }
-
-  return null;
-}
-
-function resolveNextWallClockMs(
-  nowMs: number,
-  targetHour: number,
-  targetMinute: number,
-  timeZone?: string,
-): number | null {
-  try {
-    const fmt = new Intl.DateTimeFormat("en-US", {
-      timeZone: timeZone || undefined,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-    const parts = Object.fromEntries(fmt.formatToParts(new Date(nowMs)).map((p) => [p.type, p.value]));
-    const curHour = Number(parts.hour === "24" ? "0" : parts.hour);
-    const curMinute = Number(parts.minute);
-    const curTotal = curHour * 60 + curMinute;
-    const targetTotal = targetHour * 60 + targetMinute;
-    const deltaMins = targetTotal > curTotal ? targetTotal - curTotal : 24 * 60 - curTotal + targetTotal;
-    return nowMs + deltaMins * 60_000;
-  } catch {
-    return null;
-  }
-}
-
-export function inferWindowKindFromText(text: string): ExhaustedWindowKind {
-  if (/\bmonthly\b|\b30[- ]?day\b|月度|月限额/i.test(text)) return "monthly";
-  if (/\bweekly\b|\b7[- ]?day\b|seven[- _]?day|周额度|周限额/i.test(text)) return "weekly";
-  if (/\b5\s*h(?:our)?\b|five[- _]?hour|5\s*小时|session\s+(?:usage\s+)?limit/i.test(text)) {
-    return "session";
-  }
-  return "unknown";
-}
-
-function matchesLimitText(text: string, maxChars: number, rejectQuoted: boolean): boolean {
-  const trimmed = text.trim();
-  if (!trimmed || trimmed.length > maxChars) return false;
-  if (rejectQuoted && QUOTED_PROSE_PATTERN.test(trimmed)) return false;
-  if (NON_LIMIT_PATTERNS.some((pattern) => pattern.test(trimmed))) return false;
-  return RENEWABLE_LIMIT_PATTERNS.some((pattern) => pattern.test(trimmed));
-}
-
-export function detectRateLimitStop(input: {
-  outcome:
-    | { kind: "completed" }
-    | { kind: "failed"; error?: { message?: string; code?: string } | null }
-    | { kind: "canceled"; reason?: string };
-  errorMessages: readonly string[];
-  closingAssistantText: string;
-  nowMs: number;
-}): DetectedLimitStop | null {
-  if (input.outcome.kind === "canceled") return null;
-  if (input.errorMessages.some((errText) => isCyberPolicyErrorText(errText))) return null;
-
-  if (input.outcome.kind === "failed") {
-    const code = (input.outcome.error?.code ?? "").trim();
-    const message = (input.outcome.error?.message ?? "").trim();
-    if (isCyberPolicyErrorCode(code) || isCyberPolicyErrorText(message)) return null;
-    if (code && NON_LIMIT_CODES.test(code)) return null;
-    if (message && NON_LIMIT_PATTERNS.some((pattern) => pattern.test(message))) return null;
-
-    if (code && STRUCTURED_LIMIT_CODES.has(code.toLowerCase())) {
-      const display = message || code;
-      const resetAtMs = parseResetInstant(display, input.nowMs);
-      const isSub =
-        resetAtMs !== null ||
-        SUBSCRIPTION_LIMIT_PATTERNS.some((pattern) => pattern.test(display)) ||
-        /usage_limit|resource_exhausted/i.test(code);
-      return {
-        message: display.slice(0, 600),
-        resetAtMs,
-        structured: true,
-        transient: !isSub,
-        windowKind: inferWindowKindFromText(display),
-      };
-    }
-
-    if (message && matchesLimitText(message, MAX_ERROR_NOTICE_CHARS, false)) {
-      const resetAtMs = parseResetInstant(message, input.nowMs);
-      const isSub =
-        resetAtMs !== null || SUBSCRIPTION_LIMIT_PATTERNS.some((pattern) => pattern.test(message));
-      return {
-        message: message.slice(0, 600),
-        resetAtMs,
-        structured: true,
-        transient: !isSub,
-        windowKind: inferWindowKindFromText(message),
-      };
-    }
-  }
-
-  for (const errText of input.errorMessages) {
-    if (matchesLimitText(errText, MAX_ERROR_NOTICE_CHARS, false)) {
-      const resetAtMs = parseResetInstant(errText, input.nowMs);
-      const isSub =
-        resetAtMs !== null || SUBSCRIPTION_LIMIT_PATTERNS.some((pattern) => pattern.test(errText));
-      return {
-        message: errText.trim().slice(0, 600),
-        resetAtMs,
-        structured: true,
-        transient: !isSub,
-        windowKind: inferWindowKindFromText(errText),
-      };
-    }
-  }
-
-  const closing = input.closingAssistantText.trim();
-  if (closing && matchesLimitText(closing, MAX_ASSISTANT_NOTICE_CHARS, true)) {
-    const resetAtMs = parseResetInstant(closing, input.nowMs);
-    const isSub =
-      resetAtMs !== null || SUBSCRIPTION_LIMIT_PATTERNS.some((pattern) => pattern.test(closing));
-    return {
-      message: closing.slice(0, 600),
-      resetAtMs,
-      structured: false,
-      transient: !isSub,
-      windowKind: inferWindowKindFromText(closing),
-    };
-  }
-
-  return null;
 }
 
 export function checkAgentEligibility(input: {
@@ -922,11 +676,11 @@ export function decideRateLimitRecovery(input: {
   loopBudgetExhausted: boolean;
   nowMs: number;
 }): RateLimitRecoveryDecision {
-  if (input.readiness.status === "blocked") {
-    return { kind: "blocked_protected_credits", detail: input.readiness.detail };
-  }
   if (input.sideEffectBlocked) {
     return { kind: "side_effect_blocked" };
+  }
+  if (input.readiness.status === "blocked") {
+    return { kind: "blocked_protected_credits", detail: input.readiness.detail };
   }
 
   const blocking =

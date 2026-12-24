@@ -2,6 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
+import { isRateLimitErrorItem } from "../shared/recovery-contract";
 import type { InboxItem } from "../shared/types";
 import type { DerivedHostState } from "./cross-host-store";
 import { hasHostClient } from "./inbox-data";
@@ -52,7 +53,9 @@ function headerStatusBadge(
     return { label: "待审批", color: colors.statusWarning };
   }
   if (item.kind === "error") {
-    return { label: "出错", color: colors.statusDanger };
+    return isRateLimitErrorItem(item)
+      ? { label: "额度受限", color: colors.statusWarning }
+      : { label: "出错", color: colors.statusDanger };
   }
   if (item.kind === "report") {
     return { label: "汇报", color: accentText };

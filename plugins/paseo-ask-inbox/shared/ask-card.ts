@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { historyQuestionAnswerSchema } from "./history";
 import { stripOptionLetterPrefix, stripQuestionNumberPrefix } from "./question-prefix";
+import type { FailureKind } from "./rate-limit";
 import type { ParsedOption, ParsedQuestion } from "./types";
 
 export const ASK_CARD_TIMELINE_KIND = "ask-card";
@@ -151,6 +152,8 @@ export interface PersistedErrorRecord {
   message: string;
   occurredAt: string;
   retrySummary?: unknown;
+  failureKind?: FailureKind;
+  notifiedDirectly?: boolean;
 }
 
 function hasRecommendedCue(text: string): boolean {
@@ -664,6 +667,8 @@ export function parseLastErrorMetadata(raw: unknown): PersistedErrorRecord | nul
   const occurredAt = typeof obj.occurredAt === "string" ? obj.occurredAt.trim() : "";
   if (!message || !occurredAt) return null;
   const turnId = typeof obj.turnId === "string" && obj.turnId.trim() ? obj.turnId.trim() : null;
+  const failureKind: FailureKind | undefined =
+    obj.failureKind === "rate_limit" || obj.failureKind === "error" ? obj.failureKind : undefined;
   return {
     turnId,
     message,
@@ -671,6 +676,8 @@ export function parseLastErrorMetadata(raw: unknown): PersistedErrorRecord | nul
     ...(obj.retrySummary && typeof obj.retrySummary === "object" && !Array.isArray(obj.retrySummary)
       ? { retrySummary: obj.retrySummary }
       : {}),
+    ...(failureKind ? { failureKind } : {}),
+    ...(obj.notifiedDirectly === true ? { notifiedDirectly: true } : {}),
   };
 }
 

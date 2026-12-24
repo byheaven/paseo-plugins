@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { askCardDataSchema } from "./ask-card";
-import { errorRetrySummarySchema } from "./recovery-contract";
+import { errorRetrySummarySchema, failureKindSchema } from "./recovery-contract";
 import type { InboxItem, InboxItemKind, PrimaryReturnCandidate, PrimaryReturnTarget } from "./types";
 
 const parsedOptionSchema = z.object({
@@ -99,6 +99,7 @@ export const inboxItemSchema: z.ZodType<InboxItem> = z.discriminatedUnion("kind"
     errorMessage: z.string(),
     occurredAtIso: z.string(),
     turnId: z.string().nullable(),
+    failureKind: failureKindSchema.optional(),
     retrySummary: errorRetrySummarySchema.optional(),
   }),
   z.object({

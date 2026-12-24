@@ -138,7 +138,7 @@ test("evaluateSettledFailure preserves retrySummary written by smart-router and 
     fallbackMessage: "unhandled crash",
     failedAtMs,
   });
-  assert.deepEqual(standalone, { notify: true, message: "unhandled crash" });
+  assert.deepEqual(standalone, { notify: true, message: "unhandled crash", failureKind: "error" });
 });
 
 test("evaluateSettledFailure defers while smart-router.recoveryClaim is active and notifies once expired or ignored", () => {
@@ -174,6 +174,131 @@ test("evaluateSettledFailure defers while smart-router.recoveryClaim is active a
       nowMs: failedAtMs + 25_000,
       ignorePendingClaim: true,
     }),
-    { notify: true, message: "quota exceeded" },
+    { notify: true, message: "quota exceeded", failureKind: "rate_limit" },
+  );
+});
+
+test("evaluateSettledFailure suppresses duplicate direct notifications and prevents stale turn lastError from masking a newer real crash", () => {
+  const failedAtMs = Date.parse("2026-12-14T10:00:10.000Z");
+
+  // Direct failure-reporter push for the same turn suppresses duplicate ask-inbox notification.
+  assert.deepEqual(
+    evaluateSettledFailure({
+      refreshed: {
+        id: "ag-direct",
+        status: "error",
+        metadata: {
+          [LAST_ERROR_METADATA_KEY]: {
+            turnId: "turn-quota",
+            message: "You've hit your 5-hour usage limit",
+            occurredAt: "2026-12-14T10:00:09.500Z",
+            failureKind: "rate_limit",
+            notifiedDirectly: true,
+          },
+        },
+      },
+      turnId: "turn-quota",
+      fallbackMessage: "You've hit your 5-hour usage limit",
+      failedAtMs,
+    }),
+    { notify: false, reason: "already_notified" },
+  );
+
+  // Different turnId within 30s must never reuse stale turn A's rate_limit record to mask turn B's crash.
+  assert.deepEqual(
+    evaluateSettledFailure({
+      refreshed: {
+        id: "ag-new-crash",
+        status: "error",
+        metadata: {
+          [LAST_ERROR_METADATA_KEY]: {
+            turnId: "turn-A",
+            message: "You've hit your 5-hour usage limit",
+            occurredAt: "2026-12-14T10:00:05.000Z",
+            failureKind: "rate_limit",
+            notifiedDirectly: true,
+          },
+        },
+      },
+      turnId: "turn-B",
+      fallbackMessage: "CLI process exited with code 137",
+      failedAtMs,
+    }),
+    { notify: true, message: "CLI process exited with code 137", failureKind: "error" },
+  );
+
+  // When turnId is missing, stored error predating lastUserMessageAt must not mask the newer turn.
+  assert.deepEqual(
+    evaluateSettledFailure({
+      refreshed: {
+        id: "ag-missing-turn",
+        status: "error",
+        lastUserMessageAt: "2026-12-14T10:00:08.000Z",
+        metadata: {
+          [LAST_ERROR_METADATA_KEY]: {
+            turnId: null,
+            message: "You've hit your limit",
+            occurredAt: "2026-12-14T10:00:05.000Z",
+            failureKind: "rate_limit",
+          },
+        },
+      },
+      turnId: null,
+      fallbackMessage: "ENOSPC: no space left on device",
+      failedAtMs,
+    }),
+    { notify: true, message: "ENOSPC: no space left on device", failureKind: "error" },
+  );
+
+  // Structured code initialFailureKind survives when fallback text alone is generic.
+  assert.deepEqual(
+    evaluateSettledFailure({
+      refreshed: { id: "ag-code", status: "error", metadata: {} },
+      turnId: "turn-code",
+      fallbackMessage: "Please wait",
+      failedAtMs,
+      initialFailureKind: "rate_limit",
+    }),
+    { notify: true, message: "Please wait", failureKind: "rate_limit" },
+  );
+
+  // Explicitly vetoed failureKind="error" (e.g. cyberPolicy/context_length_exceeded + HTTP 429)
+  // is never downgraded back to rate_limit.
+  assert.deepEqual(
+    evaluateSettledFailure({
+      refreshed: { id: "ag-veto", status: "error", metadata: {} },
+      turnId: "turn-veto",
+      fallbackMessage: "HTTP 429",
+      failedAtMs,
+      initialFailureKind: "error",
+    }),
+    { notify: true, message: "HTTP 429", failureKind: "error" },
+  );
+
+  // Mixed-version compatibility: older smart-router wrote errorAckAt before a failed handoff
+  // wrote a later matching lastError; notification must not be suppressed.
+  assert.deepEqual(
+    evaluateSettledFailure({
+      refreshed: {
+        id: "ag-legacy-handoff",
+        status: "error",
+        metadata: {
+          [ERROR_ACK_AT_METADATA_KEY]: "2026-12-14T10:00:10.050Z",
+          [LAST_ERROR_METADATA_KEY]: {
+            turnId: "turn-legacy-handoff",
+            message: "配额等待超过 50 分钟且无自动候选，交回 Bot 处理失败（offline）：limit reached",
+            occurredAt: "2026-12-14T10:00:10.500Z",
+          },
+        },
+      },
+      turnId: "turn-legacy-handoff",
+      fallbackMessage: "HTTP 429",
+      failedAtMs,
+    }),
+    {
+      notify: true,
+      message: "配额等待超过 50 分钟且无自动候选，交回 Bot 处理失败（offline）：limit reached",
+      failureKind: "rate_limit",
+    },
   );
 });

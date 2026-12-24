@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { formatMcpIdentity, type PermissionMcpIdentity } from "./agent-helpers";
 import { isHiddenHelperAgent, residentBot } from "./bot-identity";
-import { detectRateLimitStop } from "./auto-resume";
+import { detectRateLimitStop } from "./rate-limit";
 import { isCyberPolicyErrorCode, isCyberPolicyErrorText } from "./cyber-policy-failover";
 import {
   ERROR_RETRY_MESSAGE_PREFIX,
@@ -124,6 +124,7 @@ export type ErrorRetryClassification =
   | {
       retryable: false;
       ignore?: boolean;
+      isRateLimit?: boolean;
       category: "low_disk" | "non_retryable" | "unknown";
       message: string;
     };
@@ -143,7 +144,12 @@ export interface TimelineToolRowLike {
   } | null;
 }
 
-const LOW_DISK_PATTERNS = [/\bENOSPC\b/i, /no space left on device/i, /disk full/i];
+const LOW_DISK_PATTERNS = [
+  /\b(?:ENOSPC|EDQUOT)\b/i,
+  /\bdisk\s+quota\b/i,
+  /no space left on device/i,
+  /disk full/i,
+];
 
 const NON_RETRYABLE_CODES =
   /invalid_api_key|authentication_error|permission_error|insufficient_quota|credit_balance_exhausted|billing_error|payment_required|invalid_request_error|context_length_exceeded|not_found_error|model_not_found/i;
@@ -405,10 +411,12 @@ export function classifyErrorForRetry(input: {
       nowMs: input.nowMs,
     })
   ) {
-    return { retryable: false, category: "non_retryable", message: display };
+    return { retryable: false, isRateLimit: true, category: "non_retryable", message: display };
   }
 
-  if (LOW_DISK_PATTERNS.some((pattern) => pattern.test(combined))) {
+  if (
+    LOW_DISK_PATTERNS.some((pattern) => pattern.test(combined) || (code && pattern.test(code)))
+  ) {
     return { retryable: false, category: "low_disk", message: display };
   }
 

@@ -1,11 +1,20 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
-import { formatDiskBytes, type ErrorRetrySummary } from "../shared/error-retry";
-import { LAST_ERROR_METADATA_KEY } from "../shared/route-metadata";
+import { formatDiskBytes, readAgentErrorRetryState, type ErrorRetrySummary } from "../shared/error-retry";
+import { readAgentAutoResumeState } from "../shared/auto-resume";
+import { resolveFailureKind, type FailureKind } from "../shared/rate-limit";
+import {
+  ERROR_ACK_AT_METADATA_KEY,
+  LAST_ERROR_METADATA_KEY,
+  parseLastErrorMetadata,
+} from "../shared/route-metadata";
 import { isSameWorkspaceChild } from "./resume-lifecycle";
 
 type Paseo = PluginHandlerContext["paseo"];
+
+const DIRECT_NOTIFY_RETRY_DELAY_MS = 6_000;
+const DIRECT_NOTIFY_MAX_RETRIES = 3;
 
 export interface EscalatedAgentLike {
   id: string;
@@ -25,61 +34,269 @@ export interface FailureReporter {
     turnId: string | null,
     errorMessage: string,
     paseo: Paseo,
-    options?: { retrySummary?: ErrorRetrySummary; notifyDirectly?: boolean },
+    options?: { retrySummary?: ErrorRetrySummary; notifyDirectly?: boolean; failureKind?: FailureKind },
   ): Promise<void>;
+  dispose?: () => void;
 }
 
-export function createFailureReporter(server: PluginServerContext): FailureReporter {
+export interface FailureReporterOptions {
+  retryDelayMs?: number;
+  maxRetries?: number;
+}
+
+function isRateLimitedDelivery(result: unknown): boolean {
+  return Boolean(
+    result &&
+      typeof result === "object" &&
+      (result as { status?: unknown }).status === "rate_limited",
+  );
+}
+
+function parseIsoMs(raw: unknown): number {
+  if (typeof raw !== "string") return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function createFailureReporter(
+  server: PluginServerContext,
+  reporterOptions?: FailureReporterOptions,
+): FailureReporter {
+  const retryDelayMs = reporterOptions?.retryDelayMs ?? DIRECT_NOTIFY_RETRY_DELAY_MS;
+  const maxRetries = reporterOptions?.maxRetries ?? DIRECT_NOTIFY_MAX_RETRIES;
+  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const activeTokens = new Map<string, string>();
+  let disposed = false;
+
+  const cancelPendingRetry = (agentId: string) => {
+    const existing = retryTimers.get(agentId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      retryTimers.delete(agentId);
+    }
+    activeTokens.delete(agentId);
+  };
+
+  const markNotifiedDirectly = async (
+    agentId: string,
+    occurredAt: string,
+    baseRecord: Record<string, JsonValue>,
+    paseo: Paseo,
+  ): Promise<void> => {
+    const handle = paseo.agents.ref(agentId);
+    if (typeof handle.refresh === "function") {
+      const live = (await handle.refresh().catch(() => null))?.agent;
+      if (live) {
+        const currentStored = parseLastErrorMetadata(
+          (live.metadata as Record<string, unknown> | null | undefined)?.[LAST_ERROR_METADATA_KEY],
+        );
+        if (currentStored && currentStored.occurredAt !== occurredAt) {
+          return;
+        }
+      }
+    }
+    await handle
+      .setMetadata({
+        [LAST_ERROR_METADATA_KEY]: {
+          ...baseRecord,
+          notifiedDirectly: true,
+        },
+      })
+      .catch(() => {});
+  };
+
+  const trySendDirect = async (payload: {
+    title: string;
+    body: string;
+    key: string;
+    open: { type: "agent"; agentId: string };
+    data: { agentId: string };
+  }): Promise<boolean> => {
+    try {
+      const result = await server.notifications.send(payload);
+      return !isRateLimitedDelivery(result);
+    } catch {
+      return false;
+    }
+  };
+
+  const scheduleDirectRetry = (params: {
+    agentId: string;
+    occurredAt: string;
+    occurredAtMs: number;
+    baseRecord: Record<string, JsonValue>;
+    payload: {
+      title: string;
+      body: string;
+      key: string;
+      open: { type: "agent"; agentId: string };
+      data: { agentId: string };
+    };
+    paseo: Paseo;
+    attempt: number;
+  }) => {
+    if (disposed || params.attempt > maxRetries) return;
+    if (activeTokens.get(params.agentId) !== params.occurredAt) return;
+    const timer = setTimeout(() => {
+      retryTimers.delete(params.agentId);
+      if (disposed || activeTokens.get(params.agentId) !== params.occurredAt) return;
+      void (async () => {
+        const handle = params.paseo.agents.ref(params.agentId);
+        if (typeof handle.refresh === "function") {
+          const live = (await handle.refresh().catch(() => null))?.agent;
+          if (!live || live.archivedAt) {
+            cancelPendingRetry(params.agentId);
+            return;
+          }
+          if (live.activeTurn || live.status === "running" || live.status === "initializing") {
+            cancelPendingRetry(params.agentId);
+            return;
+          }
+          const meta = (live.metadata as Record<string, unknown> | null | undefined) ?? null;
+          if (readAgentAutoResumeState(meta) || readAgentErrorRetryState(meta)) {
+            cancelPendingRetry(params.agentId);
+            return;
+          }
+          const ackMs = parseIsoMs(meta?.[ERROR_ACK_AT_METADATA_KEY]);
+          if (ackMs > 0 && ackMs >= params.occurredAtMs) {
+            cancelPendingRetry(params.agentId);
+            return;
+          }
+          const currentStored = parseLastErrorMetadata(meta?.[LAST_ERROR_METADATA_KEY]);
+          if (
+            !currentStored ||
+            currentStored.occurredAt !== params.occurredAt ||
+            currentStored.notifiedDirectly
+          ) {
+            cancelPendingRetry(params.agentId);
+            return;
+          }
+        }
+        const delivered = await trySendDirect(params.payload);
+        if (disposed || activeTokens.get(params.agentId) !== params.occurredAt) return;
+        if (delivered) {
+          activeTokens.delete(params.agentId);
+          await markNotifiedDirectly(
+            params.agentId,
+            params.occurredAt,
+            params.baseRecord,
+            params.paseo,
+          );
+          return;
+        }
+        scheduleDirectRetry({ ...params, attempt: params.attempt + 1 });
+      })();
+    }, retryDelayMs);
+    (timer as { unref?: () => void }).unref?.();
+    retryTimers.set(params.agentId, timer);
+  };
+
   return {
     async reportFailure(agent, turnId, errorMessage, paseo, options) {
       if (Boolean(agent.archivedAt) || isHiddenHelperAgent(agent)) return;
       if (await isSameWorkspaceChild(paseo, agent)) return;
-      const cleaned = errorMessage.trim() || "执行异常中断";
-      const occurredAt = new Date().toISOString();
-      const retrySummary = options?.retrySummary;
+      cancelPendingRetry(agent.id);
 
-      await paseo.agents
-        .ref(agent.id)
-        .setMetadata({
-          [LAST_ERROR_METADATA_KEY]: {
-            turnId,
-            message: cleaned.slice(0, 600),
-            occurredAt,
-            ...(retrySummary ? { retrySummary: retrySummary as unknown as JsonValue } : {}),
-          },
-        })
-        .catch(() => {});
+      const cleaned = errorMessage.trim() || "执行异常中断";
+      const occurredAtMs = Date.now();
+      const occurredAt = new Date(occurredAtMs).toISOString();
+      const retrySummary = options?.retrySummary;
+      const failureKind = resolveFailureKind({
+        explicit: options?.failureKind,
+        message: cleaned,
+        retrySummary,
+      });
+
+      const persistFailureKind =
+        failureKind === "rate_limit" || options?.failureKind === "error"
+          ? failureKind
+          : undefined;
+
+      const baseRecord: Record<string, JsonValue> = {
+        turnId,
+        message: cleaned.slice(0, 600),
+        occurredAt,
+        ...(persistFailureKind ? { failureKind: persistFailureKind } : {}),
+        ...(retrySummary ? { retrySummary: retrySummary as unknown as JsonValue } : {}),
+      };
 
       // In-turn escalations are picked up by paseo-ask-inbox after its short settle check;
       // asynchronous delayed escalations (timer exhaustion / 15m bot handoff timeout) notify
       // directly so alerts still reach the user without another turn.after event.
-      if (!options?.notifyDirectly) return;
+      if (!options?.notifyDirectly) {
+        await paseo.agents
+          .ref(agent.id)
+          .setMetadata({
+            [LAST_ERROR_METADATA_KEY]: baseRecord,
+          })
+          .catch(() => {});
+        return;
+      }
 
-      const title = agent.title?.trim() || "智能路由 · 恢复中断";
-      let prefix = "恢复中断";
-      if (retrySummary?.disposition === "exhausted") {
-        prefix = `自动重试 ${retrySummary.attempts}/${retrySummary.maxAttempts} 次仍失败`;
-      } else if (retrySummary?.disposition === "low_disk") {
-        const freeText =
-          typeof retrySummary.diskFreeBytes === "number"
-            ? `（仅剩 ${formatDiskBytes(retrySummary.diskFreeBytes)}）`
-            : "";
-        prefix = `磁盘空间不足${freeText}`;
-      } else if (retrySummary?.disposition === "side_effect_blocked") {
-        prefix = "含未落盘高风险操作，已暂停自动重试";
+      const isRateLimit = failureKind === "rate_limit";
+      const title =
+        agent.title?.trim() || (isRateLimit ? "智能路由 · 额度受限" : "智能路由 · 恢复中断");
+      let prefix = isRateLimit ? "额度受限待切换" : "恢复中断";
+      if (!isRateLimit) {
+        if (retrySummary?.disposition === "exhausted") {
+          prefix = `自动重试 ${retrySummary.attempts}/${retrySummary.maxAttempts} 次仍失败`;
+        } else if (retrySummary?.disposition === "low_disk") {
+          const freeText =
+            typeof retrySummary.diskFreeBytes === "number"
+              ? `（仅剩 ${formatDiskBytes(retrySummary.diskFreeBytes)}）`
+              : "";
+          prefix = `磁盘空间不足${freeText}`;
+        } else if (retrySummary?.disposition === "side_effect_blocked") {
+          prefix = "含未落盘高风险操作，已暂停自动重试";
+        }
       }
 
       const body = `${prefix} · ${cleaned.slice(0, 120)}`;
       const key = `smart-router:fail:${agent.id}:${turnId ?? occurredAt}`.slice(0, 128);
-      await server.notifications
-        .send({
-          title,
-          body,
-          key,
-          open: { type: "agent", agentId: agent.id },
-          data: { agentId: agent.id },
+      const payload = {
+        title,
+        body,
+        key,
+        open: { type: "agent" as const, agentId: agent.id },
+        data: { agentId: agent.id },
+      };
+
+      // Send before persisting notifiedDirectly so a rate-limited or thrown direct push never
+      // silences fallback delivery or retries, while keeping the happy path a single metadata write.
+      activeTokens.set(agent.id, occurredAt);
+      const delivered = await trySendDirect(payload);
+      if (delivered) {
+        if (activeTokens.get(agent.id) === occurredAt) {
+          activeTokens.delete(agent.id);
+        }
+      }
+
+      await paseo.agents
+        .ref(agent.id)
+        .setMetadata({
+          [LAST_ERROR_METADATA_KEY]: delivered
+            ? { ...baseRecord, notifiedDirectly: true }
+            : baseRecord,
         })
         .catch(() => {});
+
+      if (!delivered) {
+        scheduleDirectRetry({
+          agentId: agent.id,
+          occurredAt,
+          occurredAtMs,
+          baseRecord,
+          payload,
+          paseo,
+          attempt: 1,
+        });
+      }
+    },
+    dispose() {
+      disposed = true;
+      for (const timer of retryTimers.values()) clearTimeout(timer);
+      retryTimers.clear();
+      activeTokens.clear();
     },
   };
 }

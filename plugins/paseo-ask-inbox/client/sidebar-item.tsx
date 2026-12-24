@@ -5,6 +5,7 @@ import { Pressable, Text, View, type GestureResponderEvent } from "react-native"
 import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
+import { isRateLimitErrorItem } from "../shared/recovery-contract";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import { useCrossHostInbox } from "./inbox-data";
 import { useUnsentWork } from "./unsent-work";
@@ -25,7 +26,7 @@ function inlineSubtitle(item: InboxItem): string {
     return `待审批 · ${item.requestTitle}`;
   }
   if (item.kind === "error") {
-    return `出错 · ${item.errorMessage}`;
+    return `${isRateLimitErrorItem(item) ? "额度受限" : "出错"} · ${item.errorMessage}`;
   }
   const firstQuestion = item.questions[0];
   return summarizeQuestionTitle(
@@ -241,7 +242,9 @@ function AskInboxSidebarHeaderContent({
                           item.kind === "permission"
                             ? colors.statusWarning
                             : item.kind === "error"
-                              ? colors.statusDanger
+                              ? isRateLimitErrorItem(item)
+                                ? colors.statusWarning
+                                : colors.statusDanger
                               : item.kind === "report"
                                 ? colors.foregroundMuted
                                 : colors.accent,

@@ -2,8 +2,53 @@ import {
   ERROR_RETRY_WARN_DISK_BYTES,
   formatDiskBytes,
   formatErrorRetryCategoryLabel,
+  isRateLimitErrorItem,
   type ErrorRetrySummary,
 } from "../shared/recovery-contract";
+import type { ErrorInboxItem } from "../shared/types";
+
+export interface ErrorItemPresentation {
+  readonly isRateLimit: boolean;
+  readonly shortLabel: string;
+  readonly badgeLabel: string;
+  readonly headlineTitle: string;
+  readonly headlineDetail?: string;
+  readonly chipText: string | null;
+  readonly iconName: "Clock" | "ShieldAlert" | "AlertTriangle";
+  readonly tone: "danger" | "warning";
+  readonly borderTone: "danger" | "warning";
+}
+
+export function errorItemPresentation(
+  item: Pick<ErrorInboxItem, "failureKind" | "errorMessage" | "retrySummary">,
+): ErrorItemPresentation {
+  if (isRateLimitErrorItem(item)) {
+    return {
+      isRateLimit: true,
+      shortLabel: "额度受限",
+      badgeLabel: "额度受限",
+      headlineTitle: "当前模型配额已达上限，暂无法自动继续",
+      headlineDetail: "可交由 Bot 切模接管，或等待配额重置后再继续",
+      chipText: null,
+      iconName: "Clock",
+      tone: "warning",
+      borderTone: "warning",
+    };
+  }
+  const summary = item.retrySummary;
+  const diag = summary ? errorDiagnosticHeadline(summary) : null;
+  return {
+    isRateLimit: false,
+    shortLabel: "出错",
+    badgeLabel: "执行出错",
+    headlineTitle: diag ? diag.title : "回合执行异常中断",
+    ...(diag?.detail ? { headlineDetail: diag.detail } : {}),
+    chipText: errorSummaryBadgeText(summary),
+    iconName: diag?.tone === "warning" ? "ShieldAlert" : "AlertTriangle",
+    tone: diag?.tone === "warning" ? "warning" : "danger",
+    borderTone: "danger",
+  };
+}
 
 export function errorSummaryBadgeText(summary: ErrorRetrySummary | undefined): string | null {
   if (!summary) return null;

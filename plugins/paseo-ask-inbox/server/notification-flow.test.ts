@@ -42,7 +42,7 @@ function start(scheduled: boolean) {
   const handlers = new Map<string, Function>();
   const snapshot = async (refresh = false) =>
     inboxSnapshotRpc.output.parse(await handlers.get(inboxSnapshotRpc.name)!({ refresh }, { paseo }));
-  const sent: { key: string; params: object; data: object; snapshot: HostInboxSnapshot }[] = [];
+  const sent: { key: string; title: string; body: string; params: object; data: object; snapshot: HostInboxSnapshot }[] = [];
   const responses: string[] = [];
   const load = () => contribute({
     handle(contract, handler) { handlers.set(contract.name, handler); },
@@ -53,7 +53,14 @@ function start(scheduled: boolean) {
     notifications: {
       async send(payload) {
         const current = await snapshot();
-        sent.push({ key: payload.key!, params: payload.open.params, data: payload.data, snapshot: current });
+        sent.push({
+          key: payload.key!,
+          title: payload.title,
+          body: payload.body,
+          params: payload.open.params,
+          data: payload.data,
+          snapshot: current,
+        });
         const status = responses.shift() ?? "sent";
         if (status === "offline") throw new Error("offline");
         return { status, notificationId: "test" };
@@ -524,4 +531,141 @@ test("a slow permission lookup cannot expose an asynchronous question in the str
   await h.end(finalReply);
   await tick(100);
   h.check("native-question");
+}));
+
+test("3-second smart-router takeover race stays completely silent with zero red flash and zero push", () => run(async h => {
+  h.agent.status = "error";
+  h.agent.activeTurn = null;
+  h.agent.updatedAt = iso();
+  Object.assign(h.agent, {
+    lastError: "You've hit your 5-hour usage limit",
+    attentionReason: "error",
+    attentionTimestamp: iso(),
+  });
+  await h.emit("agent.turn.after", {
+    turnId: "turn-limit",
+    outcome: { kind: "failed", error: { message: "You've hit your 5-hour usage limit", code: "usage_limit_reached" } },
+  });
+
+  // Immediately after failed turn (even before smart-router writes claim), settle window holds silence.
+  assert.deepEqual((await h.snapshot(true)).items, []);
+
+  // Smart-router writes active recoveryClaim while probing quotas (~3s window).
+  h.agent.metadata["smart-router.recoveryClaim"] = {
+    claimId: "claim-1",
+    turnId: "turn-limit",
+    claimedAt: iso(),
+    expiresAt: new Date(Date.now() + 30_000).toISOString(),
+  };
+  await tick(2_600);
+  assert.deepEqual((await h.snapshot(true)).items, []);
+  assert.equal(h.sent.length, 0);
+
+  // Smart-router commits autoResume and clears claim -> remains silent with zero alerts.
+  h.agent.metadata["smart-router.autoResume"] = { jobId: "ar-1", status: "waiting" };
+  delete h.agent.metadata["smart-router.recoveryClaim"];
+  await tick(2_500);
+  assert.deepEqual((await h.snapshot(true)).items, []);
+  assert.equal(h.sent.length, 0);
+}));
+
+test("unhandled rate-limit stop survives reload mid-grace, surfaces mild quota state, and sends quota-limit push copy", () => run(async h => {
+  h.agent.status = "error";
+  h.agent.activeTurn = null;
+  h.agent.updatedAt = iso();
+  Object.assign(h.agent, { lastError: "Please wait", attentionReason: "error", attentionTimestamp: iso() });
+  await h.emit("agent.turn.after", {
+    turnId: "turn-code-limit",
+    outcome: { kind: "failed", error: { message: "Please wait", code: "usage_limit_reached" } },
+  });
+  await tick(500);
+  // Reload mid-grace: persisted failureKind preserves structured usage_limit_reached classification.
+  h.restart();
+  assert.deepEqual((await h.snapshot(true)).items, []);
+  await tick(2_100);
+  await tick(100);
+  const item = h.check("error");
+  assert.equal(item.kind === "error" && item.failureKind, "rate_limit");
+  assert.ok(h.sent[0]?.body.startsWith("额度受限待切换 · "), `unexpected body: ${h.sent[0]?.body}`);
+  assert.ok(!h.sent[0]?.body.includes("执行出错"));
+}));
+
+test("timed-out recoveryClaim stays suppressed past 21s probe window and releases cleanly at 35s", () => run(async h => {
+  h.agent.status = "error";
+  h.agent.activeTurn = null;
+  h.agent.updatedAt = iso();
+  Object.assign(h.agent, {
+    lastError: "You've hit your weekly usage limit",
+    attentionReason: "error",
+    attentionTimestamp: iso(),
+  });
+  h.agent.metadata["smart-router.recoveryClaim"] = {
+    claimId: "stuck-claim",
+    turnId: "turn-stuck",
+    claimedAt: iso(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  await h.emit("agent.turn.after", {
+    turnId: "turn-stuck",
+    outcome: { kind: "failed", error: { message: "You've hit your weekly usage limit", code: "rate_limit_exceeded" } },
+  });
+  // Still suppressed through 21s+ long CLI/SDK probe window (well past prior 20s premature release).
+  for (let i = 0; i < 11; i += 1) {
+    await tick(2_100);
+  }
+  assert.equal(h.sent.length, 0);
+  assert.deepEqual((await h.snapshot(true)).items, []);
+
+  // Cross 35s MAX_FAILURE_CLAIM_WAIT_MS: claim releases and item + mild push surface cleanly.
+  for (let i = 0; i < 7; i += 1) {
+    await tick(2_100);
+  }
+  await tick(100);
+  const item = h.check("error");
+  assert.equal(item.kind === "error" && item.failureKind, "rate_limit");
+  assert.ok(h.sent[0]?.body.startsWith("额度受限待切换 · "));
+}));
+
+test("direct smart-router escalation (notifiedDirectly) avoids duplicate push while surfacing the mild inbox item", () => run(async h => {
+  h.agent.status = "error";
+  h.agent.activeTurn = null;
+  h.agent.updatedAt = iso();
+  await h.emit("agent.turn.after", {
+    turnId: "turn-direct",
+    outcome: { kind: "failed", error: { message: "You've hit your weekly limit", code: "rate_limit_exceeded" } },
+  });
+  h.agent.metadata["ask-inbox.lastError"] = {
+    turnId: "turn-direct",
+    message: "配额等待超过阈值，交回 Bot 处理失败：offline",
+    occurredAt: iso(),
+    failureKind: "rate_limit",
+    notifiedDirectly: true,
+  };
+  await tick(2_600);
+  await tick(100);
+  assert.equal(h.sent.length, 0);
+  const snap = await h.snapshot(true);
+  assert.equal(snap.items.length, 1);
+  assert.equal(snap.items[0]?.kind, "error");
+  assert.equal(snap.items[0]?.kind === "error" && snap.items[0].failureKind, "rate_limit");
+}));
+
+test("real faults (ENOSPC / process crash) stay danger errors with original fault push copy", () => run(async h => {
+  h.agent.status = "error";
+  h.agent.activeTurn = null;
+  h.agent.updatedAt = iso();
+  Object.assign(h.agent, {
+    lastError: "ENOSPC: no space left on device",
+    attentionReason: "error",
+    attentionTimestamp: iso(),
+  });
+  await h.emit("agent.turn.after", {
+    turnId: "turn-disk",
+    outcome: { kind: "failed", error: { message: "ENOSPC: no space left on device" } },
+  });
+  await tick(2_600);
+  await tick(100);
+  const item = h.check("error");
+  assert.equal(item.kind === "error" && item.failureKind, "error");
+  assert.ok(h.sent[0]?.body.startsWith("执行出错 · "));
 }));

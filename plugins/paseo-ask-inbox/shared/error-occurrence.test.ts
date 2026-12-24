@@ -43,12 +43,14 @@ test("a newer native failure reappears even within two seconds and carries its o
     },
   };
   assert.deepEqual(unacknowledgedError(fresh), {
-    message: "Workspace unavailable", turnId: null, occurredAt: Date.parse(nextFailure),
+    message: "Workspace unavailable", turnId: null, occurredAt: Date.parse(nextFailure), failureKind: "error",
   });
 });
 
 test("a legacy undated error is visible until acknowledged and keeps a stable identity", () => {
-  const expected = { message: error.lastError, turnId: null, occurredAt: 0 };
+  const expected = {
+    message: error.lastError, turnId: null, occurredAt: 0, failureKind: "rate_limit" as const,
+  };
   assert.deepEqual(unacknowledgedError(error), expected);
   const edited = { ...error, updatedAt: "2026-12-07T10:45:00.000Z" };
   assert.deepEqual(unacknowledgedError(edited), expected);
@@ -65,7 +67,7 @@ test("a stored failure retains its timestamp and turn until the user continues",
     updatedAt: labelEditedAt,
   };
   assert.deepEqual(unacknowledgedError(stored), {
-    message, turnId: "stop-2", occurredAt: Date.parse(stoppedAt),
+    message, turnId: "stop-2", occurredAt: Date.parse(stoppedAt), failureKind: "error",
   });
   assert.equal(unacknowledgedError({ ...stored, lastUserMessageAt: labelEditedAt }), null);
 });
@@ -102,8 +104,64 @@ test("clears stored error while resumed turn is running or once a later turn fin
       message: "Antigravity CLI exited (exit code 2)",
       turnId: "acp:turn-1",
       occurredAt: Date.parse(stoppedAt),
+      failureKind: "error",
     },
   );
+});
+
+test("failureKind separates quota stops from real faults without leaking stale rate_limit onto a newer native crash", () => {
+  const quotaStored = unacknowledgedError({
+    status: "error",
+    metadata: {
+      [LAST_ERROR_METADATA_KEY]: {
+        message: "Please wait before continuing",
+        turnId: "turn-quota",
+        occurredAt: stoppedAt,
+        failureKind: "rate_limit",
+      },
+    },
+  });
+  assert.equal(quotaStored?.failureKind, "rate_limit");
+
+  // Hard-fault retrySummary vetoes rate_limit even if explicit or text suggests quota.
+  const sideEffectBlocked = unacknowledgedError({
+    status: "error",
+    metadata: {
+      [LAST_ERROR_METADATA_KEY]: {
+        message: "You've hit your 5-hour limit",
+        turnId: "turn-risky",
+        occurredAt: stoppedAt,
+        failureKind: "rate_limit",
+        retrySummary: {
+          disposition: "side_effect_blocked",
+          category: "side_effect_blocked",
+          attempts: 0,
+          maxAttempts: 2,
+          blockedTool: "run_command",
+          history: [],
+        },
+      },
+    },
+  });
+  assert.equal(sideEffectBlocked?.failureKind, "error");
+
+  // Newer native crash never inherits stale stored rate_limit classification.
+  const newerCrash = unacknowledgedError({
+    status: "error",
+    lastError: "Memory limit exceeded (exit code 137)",
+    attentionReason: "error",
+    attentionTimestamp: acknowledgedAt,
+    metadata: {
+      [LAST_ERROR_METADATA_KEY]: {
+        message: "You've hit your 5-hour usage limit",
+        turnId: "turn-old",
+        occurredAt: stoppedAt,
+        failureKind: "rate_limit",
+      },
+    },
+  });
+  assert.equal(newerCrash?.failureKind, "error");
+  assert.equal(newerCrash?.message, "Memory limit exceeded (exit code 137)");
 });
 
 test("handling an open error card preserves a newer failure that arrives during the action", () => {

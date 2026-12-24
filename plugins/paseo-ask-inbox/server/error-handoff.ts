@@ -25,6 +25,7 @@ import {
   formatErrorRetryCategoryLabel,
   parseErrorRetrySummary,
 } from "../shared/recovery-contract";
+import { resolveFailureKind } from "../shared/rate-limit";
 import { trimHistoryPreview, type HistoryLedgerRecord } from "../shared/history";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { HISTORY_METADATA_KEY } from "../shared/types";
@@ -168,10 +169,18 @@ export async function handoffErroredAgentToBot(
   const model = snapshot.model ?? snapshot.runtimeInfo?.model ?? null;
   const storedErr = parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]);
   const retrySummary = parseErrorRetrySummary(storedErr?.retrySummary);
+  const failureKind = resolveFailureKind({
+    explicit: storedErr?.failureKind,
+    message: input.errorMessage,
+    retrySummary,
+  });
+  const isRateLimit = failureKind === "rate_limit";
 
   const config = deps?.getConfig?.() ?? DEFAULT_ASK_INBOX_CONFIG;
   const lines = [
-    "[执行出错切模交办] 以下会话执行失败（经收件箱一键交办），请结合当前模型路由策略与实时余量决定是否原地切换模型/引擎继续完成原任务，或给出排查处理方案。",
+    isRateLimit
+      ? "[额度受限切模交办] 以下会话触及模型配额上限（经收件箱一键交办），请结合当前模型路由策略与实时余量决定是否原地切换模型/引擎继续完成原任务，或给出等待与切换建议。"
+      : "[执行出错切模交办] 以下会话执行失败（经收件箱一键交办），请结合当前模型路由策略与实时余量决定是否原地切换模型/引擎继续完成原任务，或给出排查处理方案。",
     "",
     `- 会话标题：${title}`,
     `- agentId：\`${snapshot.id}\``,
@@ -179,7 +188,7 @@ export async function handoffErroredAgentToBot(
     ...(snapshot.workspaceId ? [`- workspaceId：\`${snapshot.workspaceId}\``] : []),
     ...(snapshot.cwd ? [`- cwd：\`${snapshot.cwd}\``] : []),
     `- 当前配置：\`${snapshot.provider}\` / \`${model ?? "default"}\`${(snapshot as { currentModeId?: string | null }).currentModeId ? `（mode: \`${(snapshot as { currentModeId?: string | null }).currentModeId}\`）` : ""}`,
-    `- 报错原文：${input.errorMessage.trim().slice(0, 800)}`,
+    `${isRateLimit ? "- 限额提示：" : "- 报错原文："}${input.errorMessage.trim().slice(0, 800)}`,
   ];
   const guidance = config.handoffGuidance.trim();
   if (guidance) {
@@ -263,7 +272,7 @@ export async function handoffErroredAgentToBot(
 
   const responseText = `已交由 ${handoff.botName} 评估切模接管${input.note?.trim() ? `：${input.note.trim()}` : ""}`;
   const responsePreview = trimHistoryPreview(responseText);
-  const askedPromptText = `**执行出错**\n\n${input.errorMessage.trim()}`;
+  const askedPromptText = `${isRateLimit ? "**额度受限**" : "**执行出错**"}\n\n${input.errorMessage.trim()}`;
   const replyAtIso = input.occurredAtIso || storedErr?.occurredAt || nowIso;
 
   await handle.setMetadata({
@@ -273,6 +282,7 @@ export async function handoffErroredAgentToBot(
     [ERROR_ACK_AT_METADATA_KEY]: new Date(ackMs).toISOString(),
     [HISTORY_METADATA_KEY]: {
       kind: "error",
+      failureKind,
       action: "delegated",
       handledAt: nowIso,
       replyAtIso,
@@ -295,6 +305,7 @@ export async function handoffErroredAgentToBot(
       workspaceId: snapshot.workspaceId ?? null,
       provider: snapshot.provider,
       kind: "error",
+      failureKind,
       action: "delegated",
       handledAtMs: nowMs,
       replyAtIso,

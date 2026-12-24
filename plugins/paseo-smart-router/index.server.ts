@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { defineRpc } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
@@ -6,6 +7,7 @@ import { isHiddenHelperAgent } from "./shared/bot-identity";
 import { appendAgySubagentWaitPromptIfStamped, isDispatchSchedule } from "./shared/agy-subagent-wait-guard";
 import {
   RECOVERY_CLAIM_METADATA_KEY,
+  parseRecoveryClaimMetadata,
   readAgySubagentWaitGuardStamp,
 } from "./shared/route-metadata";
 import {
@@ -255,7 +257,8 @@ export function createSmartRouterServer(
     stateEpoch,
   });
 
-  const handlingFailures = new Set<string>();
+  const handlingFailureClaims = new Map<string, Set<string>>();
+  const isHandlingFailure = (id: string) => (handlingFailureClaims.get(id)?.size ?? 0) > 0;
   const piFallback = new PiFallbackCoordinator({
     getConfig,
     isSettingsUsable,
@@ -265,7 +268,7 @@ export function createSmartRouterServer(
     decisionLog,
   });
   const cyberPolicyFailover = new CyberPolicyFailoverCoordinator(reporter, {
-    handlingFailure: (id) => handlingFailures.has(id),
+    handlingFailure: isHandlingFailure,
     isEnabled: () => isSettingsUsable() && currentConfig.recovery.enabled,
     getConfig,
     recoveryLock: agentRecoveryLock,
@@ -289,7 +292,7 @@ export function createSmartRouterServer(
     decisionLog,
   });
   const errorRetry = new ErrorRetryCoordinator(reporter, {
-    handlingFailure: (id) => handlingFailures.has(id),
+    handlingFailure: isHandlingFailure,
     isEnabled: () =>
       isSettingsUsable() && currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
     getConfig,
@@ -997,17 +1000,23 @@ export function createSmartRouterServer(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
       bindPaseo(paseo);
-      await nativeModeGuard.onTurnAfter(agent.id, turnId);
-      if (!isSettingsUsable() || !currentConfig.recovery.enabled) return;
-
-      const claimActive = outcome.kind === "failed" && !isHiddenHelperAgent(agent);
-      if (claimActive) {
-        handlingFailures.add(agent.id);
+      const recoveryActive = isSettingsUsable() && currentConfig.recovery.enabled;
+      const claimActive =
+        recoveryActive && outcome.kind === "failed" && !isHiddenHelperAgent(agent);
+      const claimId = claimActive ? randomUUID() : null;
+      if (claimActive && claimId) {
+        let claims = handlingFailureClaims.get(agent.id);
+        if (!claims) {
+          claims = new Set();
+          handlingFailureClaims.set(agent.id, claims);
+        }
+        claims.add(claimId);
         const nowMs = Date.now();
         await paseo.agents
           .ref(agent.id)
           .setMetadata({
             [RECOVERY_CLAIM_METADATA_KEY]: {
+              claimId,
               turnId: turnId ?? null,
               claimedAt: new Date(nowMs).toISOString(),
               expiresAt: new Date(nowMs + 30_000).toISOString(),
@@ -1017,6 +1026,9 @@ export function createSmartRouterServer(
       }
 
       try {
+        await nativeModeGuard.onTurnAfter(agent.id, turnId);
+        if (!recoveryActive) return;
+
         let piFallbackHandled = false;
         if (currentConfig.recovery.piFallbackEnabled) {
           try {
@@ -1061,11 +1073,23 @@ export function createSmartRouterServer(
           }
         }
       } finally {
-        if (claimActive) {
-          handlingFailures.delete(agent.id);
-          await paseo.agents
-            .ref(agent.id)
-            .setMetadata({ [RECOVERY_CLAIM_METADATA_KEY]: null })
+        if (claimActive && claimId) {
+          const claims = handlingFailureClaims.get(agent.id);
+          claims?.delete(claimId);
+          if (claims && claims.size === 0) handlingFailureClaims.delete(agent.id);
+          await agentRecoveryLock
+            .run(agent.id, async () => {
+              const handle = paseo.agents.ref(agent.id);
+              const live = (await handle.refresh().catch(() => null))?.agent;
+              const liveClaim = parseRecoveryClaimMetadata(
+                (live?.metadata as Record<string, unknown> | null | undefined)?.[
+                  RECOVERY_CLAIM_METADATA_KEY
+                ],
+              );
+              if (liveClaim?.claimId === claimId) {
+                await handle.setMetadata({ [RECOVERY_CLAIM_METADATA_KEY]: null }).catch(() => {});
+              }
+            })
             .catch(() => {});
         }
       }
@@ -1113,6 +1137,7 @@ export function createSmartRouterServer(
     cyberPolicyFailover.dispose();
     autoResume.dispose();
     errorRetry.dispose();
+    reporter.dispose?.();
     nativeModeGuard.dispose();
     agyScheduleHook.dispose();
     stopCreateBefore();

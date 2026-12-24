@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { detectRateLimitStop } from "./auto-resume";
+import { detectRateLimitStop } from "./rate-limit";
 import type { ProviderRuntimeMeta } from "./provider-family";
 import { compareSameFamilyHealthySlots, evaluateSameFamilySlots } from "./routing-engine";
 import type { HostProviderCatalogEntry } from "./rpc";
@@ -49,14 +49,6 @@ const PI_OAUTH_EXPIRED_PATTERNS = [
   /(?:access|refresh|auth)\s+token\s+(?:has\s+)?expired/i,
   /authentication failed|not authenticated|login required|requires sign-in/i,
   /\b(?:http|status|error|api error:?)\s*401\b|\bunauthorized\b/i,
-];
-
-const PI_QUOTA_EXHAUSTED_PATTERNS = [
-  /monthly google ai ultra allowance/i,
-  /allowance in third-party apps/i,
-  /quota (?:has been )?(?:reached|exceeded|exhausted)/i,
-  /resource[_ ]exhausted/i,
-  /\b(?:http|status|error|api error:?)\s*429\b/i,
 ];
 
 export function parsePiFallbackRecord(raw: unknown): PiFallbackRecord | null {
@@ -114,13 +106,6 @@ export function detectPiGoogleUltraFallback(input: {
   });
   if (rateLimit) {
     return { reason: "quota_exhausted", message: rateLimit.message };
-  }
-
-  if (combined && PI_QUOTA_EXHAUSTED_PATTERNS.some((pattern) => pattern.test(combined))) {
-    return {
-      reason: "quota_exhausted",
-      message: display || "Google AI Ultra monthly allowance exhausted",
-    };
   }
 
   return null;

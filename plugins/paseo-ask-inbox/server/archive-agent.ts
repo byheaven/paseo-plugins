@@ -1,6 +1,9 @@
 import { parsePendingCardsMetadata } from "../shared/ask-card";
 import { unacknowledgedError } from "../shared/error-occurrence";
-import { hasActiveRecoveryMetadata } from "../shared/recovery-contract";
+import {
+  hasActiveRecoveryClaim,
+  hasActiveRecoveryMetadata,
+} from "../shared/recovery-contract";
 
 export interface ArchiveAgent {
   readonly id: string;
@@ -69,7 +72,7 @@ export function hasBlockingAgentState(
   if (!isAgentIdle(agent)) return true;
   if ((agent.heartbeatCount ?? 0) > 0) return true;
   if (unacknowledgedError(agent)) return true;
-  if (hasActiveRecoveryMetadata(agent.metadata)) return true;
+  if (hasActiveRecoveryMetadata(agent.metadata) || hasActiveRecoveryClaim(agent.metadata)) return true;
 
   const permissions = agent.pendingPermissions ?? [];
   if (options?.allowPendingQuestions) {

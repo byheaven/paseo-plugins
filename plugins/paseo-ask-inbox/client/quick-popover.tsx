@@ -5,6 +5,7 @@ import { Pressable, Text, View } from "react-native";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { formatQuestionHeading, stripOptionLetterPrefix } from "../shared/question-prefix";
 import { parseDailyBoard } from "../shared/daily-board";
+import { isRateLimitErrorItem } from "../shared/recovery-contract";
 import {
   ASK_INBOX_SCREEN_ID,
   type ErrorInboxItem,
@@ -204,15 +205,18 @@ function QuickPreviewItem({
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
+    const rateLimited = isRateLimitErrorItem(item);
     try {
       const result = retry ? await retryErroredAgent(item) : await acknowledgeErrorItem(item);
       markInboxItemAnswered(item.fingerprint);
       toast.show(
         result.status === "stale"
-          ? result.message ?? "这条错误已处理"
+          ? result.message ?? (rateLimited ? "这条限额提醒已处理" : "这条错误已处理")
           : retry
             ? `已让 ${item.agentTitle} 继续执行`
-            : `已忽略出错：${item.agentTitle}`,
+            : rateLimited
+              ? `已确认额度受限：${item.agentTitle}`
+              : `已忽略出错：${item.agentTitle}`,
         { variant: result.status === "stale" ? "info" : retry ? "success" : "default" },
       );
     } catch (error) {
@@ -271,7 +275,9 @@ function QuickPreviewItem({
                 : currentItem.kind === "permission"
                   ? "审批"
                   : currentItem.kind === "error"
-                    ? "出错"
+                    ? isRateLimitErrorItem(currentItem)
+                      ? "额度受限"
+                      : "出错"
                     : "提问"}
             </Text>
           </View>
@@ -392,74 +398,82 @@ function QuickPreviewItem({
           </View>
         </View>
       ) : currentItem.kind === "error" ? (
-        <View style={{ gap: 10 }}>
-          <View
-            style={{
-              padding: 10,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: colors.statusDanger,
-              backgroundColor: colors.surface1,
-              gap: 6,
-            }}
-          >
-            <Text style={{ color: colors.statusDanger, fontSize: type.caption, fontWeight: "700" }}>
-              {currentItem.retrySummary?.disposition === "exhausted"
-                ? `执行出错 · 已自动重试 ${currentItem.retrySummary.attempts}/${currentItem.retrySummary.maxAttempts}`
-                : currentItem.retrySummary?.disposition === "low_disk"
-                  ? "执行出错 · 磁盘空间不足"
-                  : currentItem.retrySummary?.disposition === "side_effect_blocked"
-                    ? "执行出错 · 含未落盘高风险操作"
-                    : "执行出错"}
-            </Text>
-            <Text
-              numberOfLines={4}
-              style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
-            >
-              {currentItem.errorMessage}
-            </Text>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Pressable
-              accessibilityRole="button"
-              disabled={busy}
-              onPress={onFirstPress(() => void handleErrorAction(currentItem, false))}
-              style={({ pressed }) => ({
-                flex: 1,
-                minHeight: 34,
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: pressed ? colors.surface2 : colors.surface1,
-                alignItems: "center",
-                justifyContent: "center",
-                opacity: busy ? 0.5 : 1,
-              })}
-            >
-              <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
-                知道了
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              disabled={busy}
-              onPress={onFirstPress(() => void handleErrorAction(currentItem, true))}
-              style={({ pressed }) => ({
-                flex: 1,
-                minHeight: 34,
-                borderRadius: 8,
-                backgroundColor: colors.accent,
-                alignItems: "center",
-                justifyContent: "center",
-                opacity: busy ? 0.5 : pressed ? 0.85 : 1,
-              })}
-            >
-              <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
-                重试继续
-              </Text>
-            </Pressable>
-          </View>
-        </View>
+        (() => {
+          const rateLimited = isRateLimitErrorItem(currentItem);
+          const toneColor = rateLimited ? colors.statusWarning : colors.statusDanger;
+          return (
+            <View style={{ gap: 10 }}>
+              <View
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: toneColor,
+                  backgroundColor: colors.surface1,
+                  gap: 6,
+                }}
+              >
+                <Text style={{ color: toneColor, fontSize: type.caption, fontWeight: "700" }}>
+                  {rateLimited
+                    ? "额度受限"
+                    : currentItem.retrySummary?.disposition === "exhausted"
+                      ? `执行出错 · 已自动重试 ${currentItem.retrySummary.attempts}/${currentItem.retrySummary.maxAttempts}`
+                      : currentItem.retrySummary?.disposition === "low_disk"
+                        ? "执行出错 · 磁盘空间不足"
+                        : currentItem.retrySummary?.disposition === "side_effect_blocked"
+                          ? "执行出错 · 含未落盘高风险操作"
+                          : "执行出错"}
+                </Text>
+                <Text
+                  numberOfLines={4}
+                  style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
+                >
+                  {currentItem.errorMessage}
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={onFirstPress(() => void handleErrorAction(currentItem, false))}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minHeight: 34,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: pressed ? colors.surface2 : colors.surface1,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: busy ? 0.5 : 1,
+                  })}
+                >
+                  <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
+                    知道了
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={onFirstPress(() => void handleErrorAction(currentItem, true))}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minHeight: 34,
+                    borderRadius: 8,
+                    backgroundColor: colors.accent,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: busy ? 0.5 : pressed ? 0.85 : 1,
+                  })}
+                >
+                  <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
+                    {rateLimited ? "继续尝试" : "重试继续"}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          );
+        })()
       ) : currentItem.kind === "report" ? (
         (() => {
           const board = parseDailyBoard(currentItem.replyText, currentItem.blocks);

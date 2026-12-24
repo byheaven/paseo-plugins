@@ -15,8 +15,7 @@ import {
 import type { ErrorInboxItem } from "../shared/types";
 import { flushDraft, upsertLocalDraft, useItemDraft } from "./draft-store";
 import {
-  errorDiagnosticHeadline,
-  errorSummaryBadgeText,
+  errorItemPresentation,
   hasLowDiskWarning,
 } from "./error-diagnostics";
 import {
@@ -111,7 +110,7 @@ export function ErrorCard({
       markInboxItemAnswered(item.fingerprint);
       toast.show(
         result.status === "stale"
-          ? result.message ?? "这条错误已处理"
+          ? result.message ?? (pres.isRateLimit ? "这条限额提醒已处理" : "这条错误已处理")
           : `已让 ${item.agentTitle} 继续执行`,
         { variant: result.status === "stale" ? "info" : "success" },
       );
@@ -166,7 +165,7 @@ export function ErrorCard({
       markInboxItemAnswered(item.fingerprint);
       toast.show(
         result.status === "stale"
-          ? result.message ?? "这条错误已处理"
+          ? result.message ?? (pres.isRateLimit ? "这条限额提醒已处理" : "这条错误已处理")
           : `已标记处理：${item.agentTitle}`,
         { variant: result.status === "stale" ? "info" : "default" },
       );
@@ -185,9 +184,11 @@ export function ErrorCard({
 
   const padH = compact ? 14 : 24;
   const summary = item.retrySummary;
-  const chipText = errorSummaryBadgeText(summary);
-  const diag = summary ? errorDiagnosticHeadline(summary) : null;
-  const hasDiskWarn = hasLowDiskWarning(summary);
+  const pres = errorItemPresentation(item);
+  const chipText = pres.chipText;
+  const hasDiskWarn = !pres.isRateLimit && hasLowDiskWarning(summary);
+  const badgeColor = pres.borderTone === "warning" ? colors.statusWarning : colors.statusDanger;
+  const headlineColor = pres.tone === "warning" ? colors.statusWarning : colors.statusDanger;
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
@@ -257,11 +258,11 @@ export function ErrorCard({
               borderRadius: 5,
               backgroundColor: colors.surface2,
               borderWidth: 1,
-              borderColor: colors.statusDanger,
+              borderColor: badgeColor,
             }}
           >
-            <Text style={{ color: colors.statusDanger, fontSize: type.badge, fontWeight: "700" }}>
-              执行出错
+            <Text style={{ color: badgeColor, fontSize: type.badge, fontWeight: "700" }}>
+              {pres.badgeLabel}
             </Text>
           </View>
           {chipText ? (
@@ -326,7 +327,7 @@ export function ErrorCard({
           style={{
             borderRadius: 12,
             borderWidth: 1,
-            borderColor: colors.statusDanger,
+            borderColor: badgeColor,
             backgroundColor: colors.surface1,
             padding: 16,
             gap: 12,
@@ -334,23 +335,23 @@ export function ErrorCard({
         >
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
             <Icon
-              name={diag?.tone === "warning" ? "ShieldAlert" : "AlertTriangle"}
+              name={pres.iconName}
               size={18}
-              color={diag?.tone === "warning" ? colors.statusWarning : colors.statusDanger}
+              color={headlineColor}
             />
             <View style={{ flex: 1, gap: 3 }}>
               <Text
                 style={{
-                  color: diag?.tone === "warning" ? colors.statusWarning : colors.statusDanger,
+                  color: headlineColor,
                   fontSize: type.content,
                   fontWeight: "600",
                 }}
               >
-                {diag ? diag.title : "回合执行异常中断"}
+                {pres.headlineTitle}
               </Text>
-              {diag?.detail ? (
+              {pres.headlineDetail ? (
                 <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: type.lineHeight(type.caption, 1.45)}}>
-                  {diag.detail}
+                  {pres.headlineDetail}
                 </Text>
               ) : null}
             </View>
@@ -463,9 +464,13 @@ export function ErrorCard({
           value={followUp}
           onChangeText={setFollowUp}
           placeholder={
-            offline
-              ? "补充排查指示…"
-              : "可选：补充排查指示（点击「重试继续」或「交 Bot 切模」时一并带上）…"
+            pres.isRateLimit
+              ? offline
+                ? "补充切模或续跑说明…"
+                : "可选：补充切模或续跑说明（点击「继续尝试」或「交 Bot 切模」时一并带上）…"
+              : offline
+                ? "补充排查指示…"
+                : "可选：补充排查指示（点击「重试继续」或「交 Bot 切模」时一并带上）…"
           }
           placeholderTextColor={colors.foregroundMuted}
           multiline
@@ -591,7 +596,7 @@ export function ErrorCard({
           >
             <Icon name="RotateCw" size={14} color={colors.accentForeground} />
             <Text style={{ color: colors.accentForeground, fontSize: type.base, fontWeight: "600" }}>
-              {busy === "retry" ? "发送中…" : "重试继续"}
+              {busy === "retry" ? "发送中…" : pres.isRateLimit ? "继续尝试" : "重试继续"}
             </Text>
           </Pressable>
         </View>

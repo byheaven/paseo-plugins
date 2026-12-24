@@ -1788,6 +1788,7 @@ export class AutoResumeCoordinator {
         params.paseo,
         {
           notifyDirectly: params.notifyDirectly,
+          failureKind: "error",
           retrySummary: {
             disposition: "side_effect_blocked",
             category: "side_effect_blocked",
@@ -1987,11 +1988,12 @@ export class AutoResumeCoordinator {
         delegationGuard,
       };
 
+      // Defer ERROR_ACK_AT_METADATA_KEY until handoff delivery succeeds so a failed handoff
+      // never suppresses its own escalation; active delegatedState already keeps Ask Inbox silent.
       await params.handle.setMetadata({
         [AUTO_RESUME_METADATA_KEY]: delegatedState as unknown as JsonValue,
         [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
         [LAST_ERROR_METADATA_KEY]: null,
-        [ERROR_ACK_AT_METADATA_KEY]: nowIso,
       });
       await this.track(params.snapshot, delegatedState);
 
@@ -2060,7 +2062,7 @@ export class AutoResumeCoordinator {
           params.effectiveTurnId,
           `${prefix}（${reason}）：${params.reasonMessage}`,
           params.paseo,
-          { notifyDirectly: params.notifyDirectly },
+          { notifyDirectly: true, failureKind: "rate_limit" },
         );
         return { handled: true };
       }
@@ -2083,6 +2085,7 @@ export class AutoResumeCoordinator {
         };
         await params.handle.setMetadata({
           [AUTO_RESUME_METADATA_KEY]: delivered as unknown as JsonValue,
+          [ERROR_ACK_AT_METADATA_KEY]: nowIso,
           [DELEGATED_STOP_HISTORY_METADATA_KEY]: {
             at: nowIso,
             stoppedAt: delivered.stoppedAt,
@@ -2363,16 +2366,50 @@ export class AutoResumeCoordinator {
 
       if (hasWarningMarker && !detected.structured) {
         const reported = parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]);
-        if (effectiveTurnId && reported?.turnId === effectiveTurnId && reported.retrySummary) {
+        if (
+          effectiveTurnId &&
+          reported?.turnId === effectiveTurnId &&
+          (reported.retrySummary || reported.failureKind === "rate_limit")
+        ) {
           return { handled: true };
         }
       }
 
       if (attempts >= AUTO_RESUME_MAX_ATTEMPTS) {
         if (priorJob) await this.retire(handle, snapshot, priorJob);
+        const safety = await inspectStopTurnSafety({
+          handle,
+          stopTurnId: effectiveTurnId,
+          stoppedAt: priorJob?.stoppedAt ?? new Date(nowMs).toISOString(),
+          initialPage: page,
+          closingWarning:
+            hasWarningMarker && !detected.structured ? closingAssistantText : undefined,
+        });
+        if (safety.blocked) {
+          await this.reporter.reportFailure(
+            event.agent,
+            effectiveTurnId,
+            `限额中断且含未落盘高风险操作（${safety.toolLabel}），已暂停自动切模与恢复：${detected.message}`,
+            paseo,
+            {
+              notifyDirectly: event.outcome.kind !== "failed",
+              failureKind: "error",
+              retrySummary: {
+                disposition: "side_effect_blocked",
+                category: "side_effect_blocked",
+                attempts,
+                maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+                blockedTool: safety.toolLabel,
+                history: [],
+              },
+            },
+          );
+          return { handled: true };
+        }
         const exhaustedMsg = `自动续跑已达 ${AUTO_RESUME_MAX_ATTEMPTS} 次上限，仍触发配额限制：${detected.message}`;
         await this.reporter.reportFailure(event.agent, effectiveTurnId, exhaustedMsg, paseo, {
           notifyDirectly: event.outcome.kind !== "failed",
+          failureKind: "rate_limit",
         });
         return { handled: true };
       }
@@ -2532,7 +2569,7 @@ export class AutoResumeCoordinator {
               null,
               `已通知 ${job.delegatedBot ?? "归属 Bot"} 处理限额切换，但超时未恢复，请手动查看：${job.reasonMessage}`,
               paseo,
-              { notifyDirectly: true },
+              { notifyDirectly: true, failureKind: "rate_limit" },
             );
             return;
           }
@@ -2638,7 +2675,7 @@ export class AutoResumeCoordinator {
               null,
               readiness.detail,
               paseo,
-              { notifyDirectly: true },
+              { notifyDirectly: true, failureKind: "rate_limit" },
             );
             return;
           }
@@ -2689,7 +2726,7 @@ export class AutoResumeCoordinator {
                 null,
                 `连续 ${AUTO_RESUME_MAX_VERIFY_CHECKS} 次无法核验 ${snapshot.provider} 实时配额余量，已停止自动续跑：${job.reasonMessage}`,
                 paseo,
-                { notifyDirectly: true },
+                { notifyDirectly: true, failureKind: "rate_limit" },
               );
               return;
             }
@@ -2770,6 +2807,7 @@ export class AutoResumeCoordinator {
               paseo,
               {
                 notifyDirectly: true,
+                failureKind: "error",
                 retrySummary: {
                   disposition: "side_effect_blocked",
                   category: "side_effect_blocked",

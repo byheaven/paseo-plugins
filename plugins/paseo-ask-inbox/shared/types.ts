@@ -1,6 +1,7 @@
 import type { ParentAgentLink } from "./project-classifier";
 import type { AskCardData } from "./ask-card";
 import type { BotSource } from "./bot-identity";
+import type { FailureKind } from "./rate-limit";
 import type { ErrorRetrySummary } from "./recovery-contract";
 
 export type MetadataJsonValue =
@@ -65,6 +66,7 @@ export type InboxHistoryAction =
 
 export interface InboxHistoryMetadataRecord {
   kind: InboxItemKind;
+  failureKind?: FailureKind;
   action: InboxHistoryAction;
   handledAt: string;
   replyAtIso?: string;
@@ -91,6 +93,7 @@ export interface InboxHistoryEntry {
   workspaceId: string | null;
   provider: string;
   kind: InboxItemKind;
+  failureKind?: FailureKind;
   action: InboxHistoryAction;
   handledAtMs: number;
   replyAtIso: string | null;
@@ -224,6 +227,7 @@ export interface ErrorInboxItem extends InboxItemBase {
   errorMessage: string;
   occurredAtIso: string;
   turnId: string | null;
+  failureKind?: FailureKind;
   retrySummary?: ErrorRetrySummary;
 }
 

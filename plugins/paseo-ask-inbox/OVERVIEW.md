@@ -34,7 +34,7 @@ The host publishes an inbox item before requesting a notification for it. The no
 - Blocking questions and manual approvals alert as soon as the request is actionable. For dispatched and scheduled approvals, other plugins get up to 20 seconds to respond unless the task opts out of Smart Router’s mode guard. A resolved request cancels the alert. If a live recheck fails, the published request still has to be present.
 - Marked text questions, scheduled reports and terminal errors use the same indexed items shown in the inbox. Recovery and auto-archive rules still apply.
 
-The host keeps pending event identifiers and timing in `<PASEO_HOME>/plugin-data/paseo-ask-inbox/pending-notices.json`. After a reload the first inbox scan resumes outstanding work. Retries check the current item again. Old unread items alone do not create alerts. Paseo handles focus suppression, transport and device delivery. Its own attention notifications are independent and can arrive earlier.
+The host keeps pending event identifiers and timing in `<PASEO_HOME>/plugin-data/paseo-ask-inbox/pending-notices.json`. After a reload the first inbox scan resumes outstanding work. Retries check the current item again. Old unread items alone do not create alerts. Paseo handles focus suppression, transport and device delivery. Its own attention notifications are independent and can arrive earlier—disable Paseo's native Error notification switch in client notification settings to keep Unified Inbox as the single notification source (silent during automatic quota recovery, mild quota-limit alerts when unhandled, red alerts for real faults).
 
 Additional workflows built into the plugin:
 

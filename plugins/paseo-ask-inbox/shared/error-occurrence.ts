@@ -3,6 +3,7 @@ import {
   LAST_ERROR_METADATA_KEY,
   parseLastErrorMetadata,
 } from "./ask-card";
+import { resolveFailureKind, type FailureKind } from "./rate-limit";
 import { parseErrorRetrySummary, type ErrorRetrySummary } from "./recovery-contract";
 import {
   resolveSameWorkspaceChild,
@@ -18,10 +19,11 @@ interface AgentErrorSource {
   metadata?: Readonly<Record<string, unknown>> | null;
 }
 
-interface ErrorOccurrence {
+export interface ErrorOccurrence {
   message: string;
   turnId: string | null;
   occurredAt: number;
+  failureKind: FailureKind;
   retrySummary?: ErrorRetrySummary;
 }
 
@@ -58,10 +60,16 @@ export function unacknowledgedError(agent: AgentErrorSource): ErrorOccurrence | 
     }
     if (stored && storedAt >= nativeAt) {
       const retrySummary = parseErrorRetrySummary(stored.retrySummary);
+      const failureKind = resolveFailureKind({
+        explicit: stored.failureKind,
+        message: stored.message,
+        retrySummary,
+      });
       return {
         message: stored.message,
         turnId: stored.turnId,
         occurredAt,
+        failureKind,
         ...(retrySummary ? { retrySummary } : {}),
       };
     }
@@ -69,21 +77,29 @@ export function unacknowledgedError(agent: AgentErrorSource): ErrorOccurrence | 
     return null;
   }
   const fallbackMessage = readMessage(agent.lastError) || "任务执行异常中断";
-  const matchedSummary =
-    stored && stored.message === fallbackMessage
-      ? parseErrorRetrySummary(stored.retrySummary)
-      : null;
+  const matchedStored = Boolean(
+    stored &&
+      stored.message === fallbackMessage &&
+      (!nativeAt || !storedAt || Math.abs(storedAt - nativeAt) <= 30_000),
+  );
+  const matchedSummary = matchedStored ? parseErrorRetrySummary(stored?.retrySummary) : null;
+  const failureKind = resolveFailureKind({
+    explicit: matchedStored ? stored?.failureKind : undefined,
+    message: fallbackMessage,
+    retrySummary: matchedSummary,
+  });
   return {
     message: fallbackMessage,
-    turnId: stored && stored.message === fallbackMessage ? stored.turnId : null,
+    turnId: matchedStored ? stored!.turnId : null,
     occurredAt,
+    failureKind,
     ...(matchedSummary ? { retrySummary: matchedSummary } : {}),
   };
 }
 
 export function acknowledgmentForShownError(
   agent: AgentErrorSource,
-  shown: ErrorOccurrence,
+  shown: Pick<ErrorOccurrence, "occurredAt" | "message" | "turnId">,
   reviewedAt: number,
 ): string | null {
   const current = unacknowledgedError(agent);

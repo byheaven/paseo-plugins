@@ -23,6 +23,7 @@ import {
   dedupeAnswerDisplayPrefixes,
   stripQuestionNumberPrefix,
 } from "../shared/question-prefix";
+import { isRateLimitHistoryEntry } from "../shared/recovery-contract";
 import { formatContextualTimestamp } from "../shared/time-buckets";
 import type {
   HistoryGroupMode,
@@ -68,7 +69,9 @@ function entryDotColor(entry: InboxHistoryEntry, theme: PluginTheme): string {
   const colors = theme.colors;
   if (entry.action === "dismissed") return colors.foregroundMuted;
   if (entry.kind === "permission") return colors.statusWarning;
-  if (entry.kind === "error") return colors.statusDanger;
+  if (entry.kind === "error") {
+    return isRateLimitHistoryEntry(entry) ? colors.statusWarning : colors.statusDanger;
+  }
   if (entry.kind === "report") return colors.foregroundMuted;
   return accentTextColor(theme);
 }
@@ -85,7 +88,9 @@ function responseBannerTitle(entry: InboxHistoryEntry): string {
 function contentSectionTitle(entry: InboxHistoryEntry): string {
   if (entry.kind === "report") return "原汇报内容";
   if (entry.kind === "permission") return "原审批内容";
-  if (entry.kind === "error") return "原报错详情";
+  if (entry.kind === "error") {
+    return isRateLimitHistoryEntry(entry) ? "原限额详情" : "原报错详情";
+  }
   return "原提问与选项";
 }
 
@@ -279,7 +284,11 @@ export function HistoryView({
     return {};
   }, [activeEntry, resolvedQuestions, displayedResponse]);
 
-  const askedMarkdown = contentQuery.data?.askedText || activeEntry?.askedPromptText || "";
+  const rawAskedMarkdown = contentQuery.data?.askedText || activeEntry?.askedPromptText || "";
+  const askedMarkdown =
+    activeEntry && isRateLimitHistoryEntry(activeEntry)
+      ? rawAskedMarkdown.replace(/^\*\*执行出错\*\*(?=\s|$)/, "**额度受限**")
+      : rawAskedMarkdown;
   const contextMarkdown = useMemo(() => {
     if (!activeEntry) return "";
     const fromTimeline = contentQuery.data?.recoveredContext?.trim() ?? "";
@@ -363,7 +372,7 @@ export function HistoryView({
           暂无历史记录
         </Text>
         <Text style={{ color: colors.foregroundMuted, fontSize: type.base, textAlign: "center" }}>
-          最近 30 天内处理过的提问、审批、汇报和错误都会保存在这里
+          最近 30 天内处理过的提问、审批、汇报和异常都会保存在这里
         </Text>
       </View>
     );

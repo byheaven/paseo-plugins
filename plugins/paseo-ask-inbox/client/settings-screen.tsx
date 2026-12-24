@@ -269,6 +269,10 @@ function ReadyAskInboxSettings({
             placeholder="留空则显示完整主机名"
             disabled={settings.saving}
           />
+          <SettingsRow
+            label="通知去重口径"
+            hint="建议在 Paseo 客户端通知设置中关闭原生 Error 推送，由收件箱统一接管限额静默与异常提醒。"
+          />
         </SettingsCard>
       </SettingsSection>
 

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const USERS = {
   "shared/bot-identity.ts": ["paseo-ask-inbox", "paseo-idle-compact", "paseo-smart-router"],
+  "shared/rate-limit.ts": ["paseo-ask-inbox", "paseo-smart-router"],
   "server/bot-handoff.ts": ["paseo-ask-inbox", "paseo-smart-router"],
 };
 
