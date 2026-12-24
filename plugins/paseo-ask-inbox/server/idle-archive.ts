@@ -51,6 +51,7 @@ export interface IdleArchiveScript {
 export interface IdleArchiveWorkspace {
   readonly id: string;
   readonly name?: string | null;
+  readonly title?: string | null;
   readonly projectDisplayName?: string | null;
   readonly workspaceDirectory?: string | null;
   readonly workspaceKind?: string | null;
@@ -130,6 +131,7 @@ export interface IdleArchiveDeps {
     readonly agentIds: readonly string[];
   }>;
   readonly listScheduleTargets?: () => Promise<ActiveScheduleTargets>;
+  readonly beforeSweep?: (paseo: Paseo) => Promise<void>;
   readonly createHost?: (paseo: Paseo) => IdleArchiveHost;
   readonly prepareWorktree?: (
     directory: string,
@@ -939,6 +941,9 @@ export function workspaceBlocker(
     if (terminal.workspaceId && terminal.workspaceId === workspace?.id) {
       return "live_terminal";
     }
+    // Several local workspaces can share a checkout. Only worktree removal affects other terminals there.
+    if (supersededScheduleId && terminal.workspaceId &&
+        (workspace?.workspaceKind === "directory" || workspace?.workspaceKind === "local_checkout")) continue;
     if (wsDir && terminal.cwd && (
       normalizePath(terminal.cwd) === wsDir ||
       (workspace && isPaseoOwnedWorktree(workspace) && terminal.cwd.startsWith(wsDir + sep))
@@ -1016,7 +1021,7 @@ export class IdleArchiveCoordinator {
   private disposed = false;
 
   private readonly getConfig: IdleArchiveDeps["getConfig"];
-  private readonly readers: ArchiveReaders;
+  private readonly readers: IdleArchiveDeps;
   private readonly createHost: (paseo: Paseo) => IdleArchiveHost;
   private readonly prepareWorktree: NonNullable<IdleArchiveDeps["prepareWorktree"]>;
   private readonly rollbackSnapshot: NonNullable<IdleArchiveDeps["rollbackSnapshot"]>;
@@ -1057,7 +1062,9 @@ export class IdleArchiveCoordinator {
 
   private reschedule(initial: boolean): void {
     const config = this.getConfig();
-    const desired = this.paseo && config.idleArchiveEnabled ? config.idleArchiveIntervalMinutes : null;
+    // Schedule replacement remains independent of the opt-in idle archive policy.
+    const desired = this.paseo && (config.idleArchiveEnabled || this.readers.beforeSweep)
+      ? config.idleArchiveIntervalMinutes : null;
     if (desired === this.scheduledIntervalMinutes) return;
     if (this.timer) {
       clearTimeout(this.timer);
@@ -1092,6 +1099,7 @@ export class IdleArchiveCoordinator {
     }
     const config = this.getConfig();
     if (!config.idleArchiveEnabled) {
+      await this.readers.beforeSweep?.(paseo);
       return { abortedReason: "disabled", archived: [], snapshotted: [], skipped: [], failed: [] };
     }
     const run = this.runSweep(paseo);
@@ -1112,6 +1120,7 @@ export class IdleArchiveCoordinator {
     };
     const host = this.createHost(paseo);
 
+    await this.readers.beforeSweep?.(paseo);
     const initial = await readArchiveState(paseo, host, this.readers);
     if (initial.error) {
       this.log("[paseo-ask-inbox] idle-archive aborted: " + initial.error);

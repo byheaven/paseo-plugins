@@ -27,7 +27,7 @@ import { NoticeQueue } from "./server/notice-queue";
 import { AskNotifier } from "./server/notifier";
 import { ProjectOverviewService } from "./server/project-overview-service";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
-import { listScheduleMeta, localScheduleTitle } from "./server/schedule-meta";
+import { getRetainedRuns, listScheduleMeta, localScheduleTitle, SCHEDULE_TITLE_KEY } from "./server/schedule-meta";
 import { ServerSettledCardStore } from "./server/settled-card-store";
 import {
   FAILURE_SETTLE_DELAY_MS,
@@ -140,11 +140,22 @@ export default function contribute(server: PluginServerContext) {
       }
     },
   };
-  const idleArchive = new IdleArchiveCoordinator({ getConfig, ...archiveReaders });
   const scheduleCleanup = new ScheduleCleanupCoordinator({
+    getHostServerId: resolveHostServerId,
+    getRuns: async id => {
+      await settingsReady;
+      return getRetainedRuns(id, undefined, currentConfig.localScheduleWorkspaceTitles);
+    },
     getOptOutLabel: () => currentConfig.idleArchiveOptOutLabel,
     ...archiveReaders,
   });
+  const idleArchive = new IdleArchiveCoordinator({
+    getConfig, ...archiveReaders, beforeSweep: paseo => scheduleCleanup.reconcile(paseo),
+  });
+  const adoptArchiveHost = (paseo: PluginHandlerContext["paseo"]) => {
+    idleArchive.adopt(paseo);
+    scheduleCleanup.adopt(paseo);
+  };
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
   const pendingPermissionRequests = new Map<
     string,
@@ -191,6 +202,7 @@ export default function contribute(server: PluginServerContext) {
       inboxIndexer.acceptCard(agentId, cardId);
     },
     onCardSettled: (agentId, cardId, status) => {
+      scheduleCleanup.requestRecheck(paseo);
       if (status !== "answered") clearCard(agentId, cardId, paseo);
       if (status === "superseded") inboxIndexer.acceptCard(agentId, cardId);
       inboxIndexer.invalidateAgent(agentId);
@@ -206,6 +218,7 @@ export default function contribute(server: PluginServerContext) {
       inboxIndexer.scheduleRefresh(paseo, 40);
     },
     onTextQuestionSettled: (agentId, fingerprint) => {
+      scheduleCleanup.requestRecheck(paseo);
       inboxIndexer.clearTrackedTextQuestion(agentId);
       void draftStore.delete(fingerprint, undefined, paseo).catch(() => {});
       inboxIndexer.invalidateAgent(agentId);
@@ -266,11 +279,11 @@ export default function contribute(server: PluginServerContext) {
   }));
   server.handle(restorePendingCardsRpc, async (_, { paseo }) => runCoalescedRestore(paseo));
   server.handle(inboxSnapshotRpc, async ({ refresh }, { paseo }) => {
-    idleArchive.adopt(paseo);
+    adoptArchiveHost(paseo);
     return inboxIndexer.getSnapshot(paseo, { force: refresh === true });
   });
   server.handle(inboxEventsSub, async (_input, { paseo, push, signal }) => {
-    idleArchive.adopt(paseo);
+    adoptArchiveHost(paseo);
     // Coalesce revisions while a push is in flight. A rejected push closes this subscription.
     let latest: HostInboxSnapshot | null = null;
     let wake: (() => void) | undefined;
@@ -493,11 +506,17 @@ export default function contribute(server: PluginServerContext) {
       const deadline = new AbortController();
       const timer = setTimeout(() => deadline.abort(), 1500);
       const nameWorkspace = async () => {
-        await settingsReady;
-        const title = await localScheduleTitle(request, getConfig());
-        if (title && !disposed && !deadline.signal.aborted) {
-          await paseo.workspaces.ref(workspaceId).setTitle(title);
-        }
+        const handle = paseo.workspaces.ref(workspaceId);
+        const workspace = await handle.refresh();
+        if (!workspace || workspace.id !== workspaceId || workspace.metadata?.[SCHEDULE_TITLE_KEY]) return;
+        const title = await localScheduleTitle(request, undefined, workspace.title);
+        if (!title || disposed || deadline.signal.aborted) return;
+        const latest = await handle.refresh();
+        if (!latest || latest.title !== workspace.title || latest.metadata?.[SCHEDULE_TITLE_KEY] ||
+            disposed || deadline.signal.aborted) return;
+        // A schedule edit must not turn older generated titles into apparent manual renames.
+        await handle.setTitle(title);
+        await handle.setMetadata({ [SCHEDULE_TITLE_KEY]: title });
       };
       await Promise.race([
         nameWorkspace(),
@@ -512,7 +531,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
-    idleArchive.adopt(paseo);
+    adoptArchiveHost(paseo);
     if (!isHiddenHelperAgent(agent)) {
       inboxIndexer.scheduleRefresh(paseo, 150);
       overviewService.scheduleRefresh(paseo, 250);
@@ -532,7 +551,7 @@ export default function contribute(server: PluginServerContext) {
   const stopTurnAfter = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
-      idleArchive.adopt(paseo);
+      adoptArchiveHost(paseo);
       try {
         await reconcileTurn(paseo, agent, turnId, true, outcome.kind, makeCardCallbacks(paseo));
       } catch (error) {
@@ -542,6 +561,7 @@ export default function contribute(server: PluginServerContext) {
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(paseo, 40);
       overviewService.scheduleRefresh(paseo, 250);
+      if (agent.parentAgentId) scheduleCleanup.requestRecheck(paseo);
       if (outcome.kind === "completed") {
         notices.cancelTurn(agent.id);
         try {
@@ -566,6 +586,7 @@ export default function contribute(server: PluginServerContext) {
   );
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
+    if (agent.parentAgentId) scheduleCleanup.requestRecheck(paseo);
     notifier.cancelPermissionNotices(agent.id);
     notices.cancel(agent.id, undefined, true);
     inboxIndexer.invalidateAgent(agent.id);
@@ -573,6 +594,7 @@ export default function contribute(server: PluginServerContext) {
     overviewService.scheduleRefresh(paseo, 250);
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
+    if (agent.parentAgentId) scheduleCleanup.requestRecheck(paseo);
     notifier.cancelPermissionNotices(agent.id);
     notices.cancel(agent.id);
     for (const key of Array.from(pendingPermissionRequests.keys())) {
@@ -627,6 +649,7 @@ export default function contribute(server: PluginServerContext) {
   const stopPermissionAfter = server.addHook(
     "agent.permission.after",
     async ({ agent, requestId, resolution }, { paseo }) => {
+      scheduleCleanup.requestRecheck(paseo);
       if (requestId) {
         notifier.cancelPermissionNotices(agent.id, requestId);
         notices.cancel(agent.id, requestId);

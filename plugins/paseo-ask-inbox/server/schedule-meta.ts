@@ -2,8 +2,8 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execCommand, type PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { z } from "zod";
 import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
-import type { AskInboxConfig } from "../shared/settings";
 import { SCHEDULE_ID_LABEL_KEY } from "../shared/types";
 
 export interface ScheduleMetaEntry {
@@ -30,46 +30,105 @@ function resolvePaseoHome(): string {
 
 type Opening = Pick<
   PluginSessionOpenRequest,
-  "agentId" | "workspaceId" | "cwd" | "reason" | "purpose" | "labels"
+  "workspaceId" | "cwd" | "reason" | "purpose" | "labels"
 >;
 
+export const SCHEDULE_TITLE_KEY = "ask-inbox.scheduleTitle";
+
+const scheduleRecord = z.object({
+  id: z.string(),
+  name: z.string().nullish(),
+  prompt: z.string().optional(),
+  cadence: z.object({ timezone: z.string().nullish() }).optional(),
+  target: z.object({
+    type: z.literal("new-agent"),
+    config: z.object({
+      cwd: z.string().optional(), isolation: z.string().nullish(),
+      workspaceId: z.string().nullish(), archiveOnFinish: z.boolean().optional(),
+    }),
+  }),
+  runs: z.array(z.object({
+    id: z.string().min(1),
+    workspaceId: z.string().nullish(),
+    agentId: z.string().nullable(),
+    status: z.string(),
+    startedAt: z.string(),
+    output: z.string().nullish(),
+  })),
+});
+
+async function readRunHistory(id: string, home: string, legacyTitles?: Readonly<Record<string, string>>) {
+  if (!SCHEDULE_ID.test(id)) return null;
+  try {
+    const raw = await readFile(join(home, "schedules", id + ".json"), "utf8");
+    const schedule = scheduleRecord.parse(JSON.parse(raw));
+    if (schedule.id !== id || schedule.target.config.workspaceId) return null;
+    const name = cleanScheduleDisplayName(schedule.name ?? "");
+    const { cwd, isolation } = schedule.target.config;
+    const legacy = cwd && legacyTitles && Object.hasOwn(legacyTitles, cwd) ? legacyTitles[cwd] : undefined;
+    // Paseo seeds the workspace from the first nonempty prompt line even for an explicitly titled agent.
+    const promptTitle = schedule.prompt?.trim().split(/\r?\n/, 1)[0]?.replace(/\s+/g, " ").slice(0, 60).trim() || null;
+    const clock = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: schedule.cadence?.timezone?.trim() || "UTC",
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+    });
+    // Repeated wall-clock minutes occur on retries and at the end of daylight saving time.
+    const counts = new Map<string, number>();
+    const runs = schedule.runs.map(run => ({ ...run, startedAt: Date.parse(run.startedAt) }))
+      .filter(run => Number.isFinite(run.startedAt))
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(run => {
+        const parts = Object.fromEntries(clock.formatToParts(run.startedAt).map(p => [p.type, p.value]));
+        const stamp = `${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+        const minute = `${parts.year}-${stamp}`;
+        const count = (counts.get(minute) ?? 0) + 1;
+        counts.set(minute, count);
+        const suffix = count === 1 ? "" : ` (${count})`;
+        const local = (isolation ?? "local") === "local";
+        return {
+          ...run, promptTitle,
+          title: local && name ? `${name} · ${stamp}${suffix}` : null,
+          legacyTitle: local && legacy ? `${legacy} · ${minute}` : null,
+        };
+      });
+    return { config: schedule.target.config, runs };
+  } catch {
+    return null;
+  }
+}
+
+export async function getRetainedRuns(
+  id: string, home = resolvePaseoHome(), legacyTitles?: Readonly<Record<string, string>>,
+) {
+  const history = await readRunHistory(id, home, legacyTitles);
+  return history?.config.archiveOnFinish === false ? history.runs : [];
+}
+
+export type ScheduleRun = Awaited<ReturnType<typeof getRetainedRuns>>[number];
+
 export async function localScheduleTitle(
-  request: Opening,
-  config: AskInboxConfig,
+  request: Opening & { readonly title?: string | null },
   home = resolvePaseoHome(),
+  workspaceTitle?: string | null,
 ): Promise<string | null> {
-  const titles = config.localScheduleWorkspaceTitles;
-  if (!titles || !Object.hasOwn(titles, request.cwd)) return null;
-  const prefix = titles[request.cwd];
   const id = request.labels[SCHEDULE_ID_LABEL_KEY];
   const runId = request.labels["paseo.schedule-run"];
   if (
-    !prefix || !id || !SCHEDULE_ID.test(id) || !runId || !request.workspaceId ||
+    !id || !runId || !request.workspaceId ||
     request.reason !== "create" || request.purpose !== "interactive" ||
     request.labels[PARENT_AGENT_ID_LABEL_KEY]
   ) return null;
 
-  // Labels can be copied. Paseo records the workspace before launching the owner,
-  // then binds the agent. Provider switches also say "create" but already have an owner.
-  const raw = await readFile(join(home, "schedules", id + ".json"), "utf8");
-  const schedule = JSON.parse(raw);
-  const target = schedule?.target;
+  // Provider switches also say "create", but Paseo has already bound the run by then.
+  const history = await readRunHistory(id, home);
   if (
-    schedule?.id !== id || target?.type !== "new-agent" ||
-    target.config?.cwd !== request.cwd || (target.config.isolation ?? "local") !== "local" ||
-    !Array.isArray(schedule.runs)
+    !history || (history.config.isolation ?? "local") !== "local" ||
+    !history.config.cwd || normalizeScheduleCwd(history.config.cwd) !== normalizeScheduleCwd(request.cwd)
   ) return null;
-  const run = schedule.runs.find((entry: { id: string }) => entry?.id === runId);
-  if (
-    run?.status !== "running" || run.workspaceId !== request.workspaceId ||
-    run.agentId !== null || !run.startedAt
-  ) return null;
-
-  const stamp = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: schedule.cadence?.timezone ?? "UTC",
-    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
-  }).format(new Date(run.startedAt));
-  return `${prefix} · ${stamp}`;
+  const run = history.runs.find(entry => entry.id === runId);
+  if (workspaceTitle && workspaceTitle !== request.title && workspaceTitle !== run?.promptTitle) return null;
+  return run?.status === "running" && run.workspaceId === request.workspaceId && run.agentId === null
+    ? run.title : null;
 }
 
 export function cleanScheduleDisplayName(rawName: string): string {

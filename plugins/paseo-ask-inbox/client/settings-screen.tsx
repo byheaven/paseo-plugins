@@ -433,7 +433,7 @@ function ReadyAskInboxSettings({
         <SettingsCard>
           <SettingsSwitch
             label="启用闲置自动归档"
-            hint="后台定期归档超过闲置天数的已完成工作区；自动保护未答收件箱事项、未发送批注、已打开页签、常驻 Bot、活跃终端/心跳、置顶及免归档标签。"
+            hint="后台定期归档超过闲置天数的已完成工作区；自动保护未答收件箱事项、未发送批注、常驻 Bot、活跃终端/心跳、置顶及免归档标签。"
             value={idleArchiveEnabled}
             disabled={settings.saving}
             onValueChange={(nextValue) => {
@@ -541,7 +541,7 @@ function ReadyAskInboxSettings({
           />
           <SettingsAction
             label="恢复默认设置"
-            hint="重置当前主机的所有设置，包括分组规则、附加目录和定时工作区命名"
+            hint="重置当前主机的所有设置，包括分组规则、附加目录和闲置归档设置"
             actionLabel="重置"
             disabled={settings.saving}
             onPress={() => void handleReset()}

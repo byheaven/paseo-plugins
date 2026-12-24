@@ -1,4 +1,4 @@
-import type { PluginHandlerContext, PluginHookAgent } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
 import { isRecoverySyntheticMessageId } from "../shared/recovery-contract";
 import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
@@ -20,7 +20,7 @@ import {
   type IdleArchiveWorkspace,
 } from "./idle-archive";
 import type { ProjectedTimelineRow } from "../shared/types";
-import { getScheduleMetaById, type ScheduleMetaEntry } from "./schedule-meta";
+import { getRetainedRuns, SCHEDULE_TITLE_KEY, type ScheduleRun } from "./schedule-meta";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
@@ -53,7 +53,8 @@ export interface ScheduleCleanupResult {
 }
 
 export interface ScheduleCleanupOptions extends Pick<IdleArchiveDeps, "getInboxSnapshot" | "getPendingAnnotationState" | "listScheduleTargets"> {
-  readonly getScheduleMeta?: (scheduleId: string) => Promise<ScheduleMetaEntry | null>;
+  readonly getRuns?: (scheduleId: string) => Promise<readonly ScheduleRun[]>;
+  readonly getHostServerId?: (paseo: Paseo) => Promise<string | undefined>;
   readonly getOptOutLabel?: () => string;
   readonly settleDelayMs?: number;
   readonly log?: (message: string) => void;
@@ -66,7 +67,6 @@ function parseTimestampMs(value: unknown): number {
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : 0;
 }
-
 
 export function isTopLevelScheduledAgent(agent: ScheduleCleanupAgent): string | null {
   if (agent.archivedAt || agent.background || isHiddenHelperAgent(agent)) return null;
@@ -225,111 +225,92 @@ function isDisposableWorkspaceHelper(member: ScheduleCleanupAgent): boolean {
 }
 
 export function canArchiveWorkspaceForAgent(
-  workspaceAgents: readonly ScheduleCleanupAgent[],
+  members: readonly ScheduleCleanupAgent[],
   targetAgentId: string,
+  hostServerId?: string,
 ): boolean {
-  for (const member of workspaceAgents) {
-    if (member.archivedAt) continue;
-    if (member.id === targetAgentId) {
-      if (residentBot(member) || hasBlockingAgentState(member)) {
-        return false;
-      }
-      continue;
+  const active = members.filter(member => !member.archivedAt);
+  if (!active.some(member => member.id === targetAgentId)) return false;
+  if (active.some(member => residentBot(member) || hasBlockingAgentState(member))) return false;
+  const byId = new Map(active.map(member => [member.id, member]));
+  const owned = new Set([targetAgentId]);
+  // Discovery order is arbitrary. Orphans, cycles and children of other hosts stay protected.
+  for (const member of active) {
+    const chain = new Set<string>();
+    let cursor = member;
+    if (isDisposableWorkspaceHelper(cursor)) continue;
+    while (!owned.has(cursor.id)) {
+      if (chain.has(cursor.id)) return false;
+      chain.add(cursor.id);
+      const link = extractParentAgentLink(cursor);
+      if (!link || (link.parentServerId && link.parentServerId !== hostServerId) ||
+          (cursor.parentAgentId && cursor.parentAgentId !== link.parentAgentId)) return false;
+      const parent = byId.get(link.parentAgentId);
+      if (!parent) return false;
+      cursor = parent;
     }
-    if (hasBlockingAgentState(member)) return false;
-    if (extractParentAgentLink(member)?.parentAgentId === targetAgentId) continue;
-    if (isDisposableWorkspaceHelper(member)) continue;
-    return false;
+    for (const id of chain) owned.add(id);
   }
   return true;
 }
 
-export interface SupersededCandidateSelection {
-  readonly workspaceCandidates: Array<{
-    readonly workspaceId: string;
-    readonly agents: ScheduleCleanupAgent[];
-  }>;
-  readonly standaloneAgents: ScheduleCleanupAgent[];
+function boundRun(runs: readonly ScheduleRun[], agent: ScheduleCleanupAgent) {
+  return runs.find(run => run.agentId === agent.id && run.workspaceId === (agent.workspaceId ?? null) &&
+    run.id === agent.labels?.["paseo.schedule-run"]);
 }
 
-export function selectSupersededScheduleCandidates(params: {
-  readonly allAgents: readonly ScheduleCleanupAgent[];
+function keepsGeneratedTitle(workspace: ScheduleCleanupWorkspace, run: ScheduleRun): boolean {
+  const recorded = workspace.metadata?.[SCHEDULE_TITLE_KEY];
+  if (recorded !== undefined) return typeof recorded === "string" && workspace.title === recorded;
+  // Pre-upgrade workspaces have no marker. Only accept exact titles the host or plugin would have written.
+  return !workspace.title || workspace.title === run.title || workspace.title === run.promptTitle ||
+    workspace.title === run.legacyTitle;
+}
+
+function isReplacement(run: ScheduleRun, agent: ScheduleCleanupAgent): boolean {
+  return run.status === "succeeded" && classifyCompletedScheduleTurn({
+    agent, replyText: run.output ?? null, archiveOnFinish: false,
+  }).kind === "substantive";
+}
+
+// The scheduler falls back to an activity summary when a turn has no assistant output.
+async function hasReportMessage(paseo: Paseo, agent: ScheduleCleanupAgent, run: ScheduleRun): Promise<boolean> {
+  const page = await paseo.agents.ref(agent.id).timeline.refetch({
+    direction: "tail", projection: "projected", limit: 100, wholeTurns: true,
+  }).catch(() => null);
+  if (!page || page.error || page.gap || page.staleCursor || !Array.isArray(page.entries)) return false;
+  return page.entries.some(({ item }) => item.type === "assistant_message" &&
+    typeof item.text === "string" && item.text.trim() === run.output?.trim());
+}
+
+interface Replacement {
   readonly scheduleId: string;
-  readonly currentAgent: ScheduleCleanupAgent;
-}): SupersededCandidateSelection {
-  const { allAgents, scheduleId, currentAgent } = params;
-  const currentCreatedMs = parseTimestampMs(currentAgent.createdAt);
-  const byWorkspace = new Map<string, ScheduleCleanupAgent[]>();
-  const standaloneAgents: ScheduleCleanupAgent[] = [];
+  readonly agent: ScheduleCleanupAgent;
+  readonly run: ScheduleRun;
+}
 
-  for (const agent of allAgents) {
-    if (agent.archivedAt) continue;
-    if (agent.workspaceId) {
-      const list = byWorkspace.get(agent.workspaceId);
-      if (list) list.push(agent);
-      else byWorkspace.set(agent.workspaceId, [agent]);
-      continue;
-    }
-    if (agent.id === currentAgent.id) continue;
-    if (isTopLevelScheduledAgent(agent) !== scheduleId) continue;
-    const candidateCreatedMs = parseTimestampMs(agent.createdAt);
-    if (!candidateCreatedMs || candidateCreatedMs >= currentCreatedMs) continue;
-    if (hasBlockingAgentState(agent)) continue;
-    standaloneAgents.push(agent);
+function supersededCandidates(
+  agents: readonly ScheduleCleanupAgent[],
+  runs: readonly ScheduleRun[],
+  replacement: Replacement,
+  hostServerId?: string,
+) {
+  const candidates: { owner: ScheduleCleanupAgent; run: ScheduleRun; members: ScheduleCleanupAgent[] }[] = [];
+  const { scheduleId, agent: current, run: latest } = replacement;
+  for (const owner of agents) {
+    if (owner.id === current.id || isTopLevelScheduledAgent(owner) !== scheduleId) continue;
+    if (owner.workspaceId && owner.workspaceId === current.workspaceId) continue;
+    const run = boundRun(runs, owner);
+    if (!run || run.status !== "succeeded" || run.startedAt >= latest.startedAt) continue;
+    const members = owner.workspaceId
+      ? agents.filter(a => !a.archivedAt && a.workspaceId === owner.workspaceId)
+      : [owner];
+    // A user can return to yesterday's run while today's report is still being prepared.
+    if (members.some(a => parseTimestampMs(a.lastUserMessageAt) >= latest.startedAt)) continue;
+    if (!canArchiveWorkspaceForAgent(members, owner.id, hostServerId)) continue;
+    candidates.push({ owner, run, members });
   }
-
-  const workspaceCandidates: Array<{
-    readonly workspaceId: string;
-    readonly agents: ScheduleCleanupAgent[];
-  }> = [];
-
-  for (const [workspaceId, members] of byWorkspace.entries()) {
-    if (workspaceId === currentAgent.workspaceId) continue;
-    const scheduleOwnerIds = new Set<string>();
-    let hasNewerRun = false;
-
-    for (const member of members) {
-      if (extractScheduleId(member.labels as Record<string, string> | null) === scheduleId) {
-        scheduleOwnerIds.add(member.id);
-        const memberCreatedMs = parseTimestampMs(member.createdAt);
-        if (!memberCreatedMs || memberCreatedMs >= currentCreatedMs) {
-          hasNewerRun = true;
-        }
-      }
-    }
-
-    if (scheduleOwnerIds.size === 0 || hasNewerRun) continue;
-
-    let eligible = true;
-    let hasVisibleMember = false;
-
-    for (const member of members) {
-      if (residentBot(member)) {
-        eligible = false;
-        break;
-      }
-      const isScheduleMember = scheduleOwnerIds.has(member.id);
-      const parentId = extractParentAgentLink(member)?.parentAgentId;
-      const isOwnedChild = Boolean(parentId && scheduleOwnerIds.has(parentId));
-      if (!isScheduleMember && !isOwnedChild) {
-        if (isDisposableWorkspaceHelper(member)) continue;
-        eligible = false;
-        break;
-      }
-      if (hasBlockingAgentState(member)) {
-        eligible = false;
-        break;
-      }
-      if (!isHiddenHelperAgent(member)) hasVisibleMember = true;
-    }
-
-    if (!eligible || !hasVisibleMember) continue;
-    workspaceCandidates.push({ workspaceId, agents: members });
-  }
-
-  workspaceCandidates.sort((a, b) => a.workspaceId.localeCompare(b.workspaceId));
-  standaloneAgents.sort((a, b) => a.id.localeCompare(b.id));
-  return { workspaceCandidates, standaloneAgents };
+  return candidates.sort((a, b) => a.run.startedAt - b.run.startedAt);
 }
 
 async function refreshCleanupWorkspace(
@@ -373,15 +354,17 @@ export class ScheduleCleanupCoordinator {
   private readonly scheduleQueues = new Map<string, Promise<void>>();
   private readonly activeTimers = new Set<ReturnType<typeof setTimeout>>();
   private disposed = false;
+  private recheck: { timer: ReturnType<typeof setTimeout>; attempt: number } | null = null;
+  private adopted = false;
 
-  private readonly getScheduleMeta: (scheduleId: string) => Promise<ScheduleMetaEntry | null>;
+  private readonly getRuns: NonNullable<ScheduleCleanupOptions["getRuns"]>;
   private readonly getOptOutLabel: () => string;
   private readonly settleDelayMs: number;
   private readonly log: (message: string) => void;
   private readonly warn: (message: string, error?: unknown) => void;
 
   constructor(private readonly options: ScheduleCleanupOptions) {
-    this.getScheduleMeta = options.getScheduleMeta ?? getScheduleMetaById;
+    this.getRuns = options.getRuns ?? getRetainedRuns;
     this.getOptOutLabel = options.getOptOutLabel ?? (() => "keep");
     this.settleDelayMs = options.settleDelayMs ?? DEFAULT_NO_REPLY_SETTLE_DELAY_MS;
     this.log = options.log ?? ((msg) => console.log(msg));
@@ -390,6 +373,7 @@ export class ScheduleCleanupCoordinator {
 
   dispose(): void {
     this.disposed = true;
+    if (this.recheck) clearTimeout(this.recheck.timer);
     for (const timer of this.activeTimers) {
       clearTimeout(timer);
     }
@@ -424,8 +408,62 @@ export class ScheduleCleanupCoordinator {
     return result;
   }
 
+  // The turn hook can precede the scheduler's final write. Coalesce launches and child exits.
+  adopt(paseo: Paseo): void {
+    if (this.adopted) return;
+    this.adopted = true;
+    this.requestRecheck(paseo);
+  }
+
+  requestRecheck(paseo: Paseo, attempt = 0): void {
+    const delay = [2_000, 4_000, 12_000, 30_000][attempt];
+    if (this.disposed || delay === undefined || (this.recheck && this.recheck.attempt <= attempt)) return;
+    if (this.recheck) clearTimeout(this.recheck.timer);
+    const timer = setTimeout(() => {
+      this.recheck = null;
+      void this.reconcile(paseo, attempt).catch(error => this.warn("Could not reconcile scheduled runs", error));
+    }, delay);
+    this.recheck = { timer, attempt };
+  }
+
+  async reconcile(paseo: Paseo, attempt = 0): Promise<void> {
+    if (this.disposed) return;
+    const listing = await createArchiveHost(paseo).listAgents();
+    if (!listing.complete) return;
+    const grouped = new Map<string, ScheduleCleanupAgent[]>();
+    for (const agent of listing.agents) {
+      const id = isTopLevelScheduledAgent(agent);
+      if (!id) continue;
+      const owners = grouped.get(id) ?? [];
+      owners.push(agent);
+      grouped.set(id, owners);
+    }
+    for (const [scheduleId, owners] of grouped) {
+      if (this.disposed) return;
+      const runs = await this.getRuns(scheduleId);
+      const reports: Replacement[] = [];
+      for (const agent of owners) {
+        const run = boundRun(runs, agent);
+        if (!run) continue;
+        if (run.status === "running" || agent.activeTurn || agent.status === "running") {
+          this.requestRecheck(paseo, attempt + 1);
+        } else if (run.status === "succeeded" && isNoReplyText(run.output ?? "")) {
+          // Re-enter the same history and live guards even when this is the only run.
+          await this.onTurnCompleted(agent, null, paseo);
+        } else if (owners.length > 1 && isReplacement(run, agent)) {
+          reports.push({ scheduleId, agent, run });
+        }
+      }
+      for (const report of reports.sort((a, b) => b.run.startedAt - a.run.startedAt)) {
+        if (!(await hasReportMessage(paseo, report.agent, report.run))) continue;
+        await this.serialize(scheduleId, () => this.archiveSupersededRuns(paseo, report, runs, listing.agents));
+        break;
+      }
+    }
+  }
+
   async onTurnCompleted(
-    hookAgent: Pick<PluginHookAgent, "id" | "workspaceId" | "parentAgentId" | "background" | "metadata">,
+    hookAgent: Pick<ScheduleCleanupAgent, "id" | "workspaceId" | "parentAgentId" | "background" | "metadata">,
     turnId: string | null,
     paseo: Paseo,
   ): Promise<ScheduleCleanupResult> {
@@ -462,7 +500,15 @@ export class ScheduleCleanupCoordinator {
         return { action: "ignored", reason: "disposed", archivedWorkspaces: [], archivedAgents: [] };
       }
 
-      const scheduleMeta = await this.getScheduleMeta(scheduleId);
+      const runs = await this.getRuns(scheduleId);
+      const run = boundRun(runs, snapshot);
+      if (!run) {
+        return { action: "ignored", reason: "unverified_schedule_run", archivedWorkspaces: [], archivedAgents: [] };
+      }
+      if (run.status === "running" || snapshot.activeTurn || snapshot.status === "running") this.requestRecheck(paseo);
+      if (run.status !== "succeeded") {
+        return { action: "ignored", reason: "unsettled_run", archivedWorkspaces: [], archivedAgents: [] };
+      }
       const rows = page.entries as unknown as TimelineEntryLike[];
       if (isCompactionTurn(rows, turnId)) {
         return {
@@ -481,7 +527,7 @@ export class ScheduleCleanupCoordinator {
       const classification = classifyCompletedScheduleTurn({
         agent: snapshot,
         replyText,
-        archiveOnFinish: scheduleMeta?.archiveOnFinish === true,
+        archiveOnFinish: false,
       });
 
       if (classification.kind === "ignore") {
@@ -494,6 +540,9 @@ export class ScheduleCleanupCoordinator {
       }
 
       if (classification.kind === "no_reply") {
+        if (!isNoReplyText(run.output ?? "")) {
+          return { action: "ignored", reason: "no_reply_output_changed", archivedWorkspaces: [], archivedAgents: [] };
+        }
         const fullRows = await fetchFullConversationForNoReplyCheck(paseo, snapshot.id, page);
         if (!fullRows || !isNoReplyTimelineClean(fullRows, turnId)) {
           return {
@@ -509,10 +558,13 @@ export class ScheduleCleanupCoordinator {
           return { action: "ignored", reason: "disposed", archivedWorkspaces: [], archivedAgents: [] };
         }
 
-        return this.archiveNoReplyRun(paseo, snapshot, scheduleId);
+        return this.archiveNoReplyRun(paseo, snapshot, scheduleId, run);
       }
 
-      return this.archiveSupersededRuns(paseo, snapshot, scheduleId);
+      if (!isReplacement(run, snapshot) || replyText?.trim() !== run.output?.trim()) {
+        return { action: "noop", reason: "no_completed_report", archivedWorkspaces: [], archivedAgents: [] };
+      }
+      return this.archiveSupersededRuns(paseo, { scheduleId, agent: snapshot, run }, runs);
     });
   }
 
@@ -520,7 +572,7 @@ export class ScheduleCleanupCoordinator {
     paseo: Paseo,
     workspace: ScheduleCleanupWorkspace | null,
     members: readonly ScheduleCleanupAgent[],
-    supersededScheduleId?: string,
+    replacement?: Replacement,
     agentOnly = false,
   ): Promise<boolean> {
     const host = createArchiveHost(paseo);
@@ -537,9 +589,10 @@ export class ScheduleCleanupCoordinator {
       if (result.action !== "clean") return false;
     }
     // A new manual session, prompt, wait or annotation can arrive while reading history.
-    const [fresh, refreshed] = await Promise.all([
+    const [fresh, refreshed, runs] = await Promise.all([
       readArchiveState(paseo, host, this.options),
       workspace ? refreshCleanupWorkspace(paseo, workspace.id) : null,
+      replacement ? this.getRuns(replacement.scheduleId) : [],
     ]);
     if (this.disposed || fresh.error) return false;
     const { state } = fresh;
@@ -547,10 +600,10 @@ export class ScheduleCleanupCoordinator {
       agentOnly ? allowsAgentOnlyCleanup(ws) : isWorkspaceSafeToArchive(ws, this.getOptOutLabel());
     if (workspace && (
       !refreshed || refreshed.id !== workspace.id ||
-      refreshed.workspaceKind !== workspace.workspaceKind ||
+      refreshed.workspaceKind !== workspace.workspaceKind || refreshed.title !== workspace.title ||
       refreshed.workspaceDirectory !== workspace.workspaceDirectory ||
       refreshed.worktreeSlug !== workspace.worktreeSlug ||
-      !state.allWorkspaces.some(w => w.id === workspace.id && allowsCleanup(w)) ||
+      !state.allWorkspaces.some(w => w.id === workspace.id && w.title === workspace.title && allowsCleanup(w)) ||
       !allowsCleanup(refreshed)
     )) return false;
 
@@ -562,7 +615,7 @@ export class ScheduleCleanupCoordinator {
       }
     }
     const current = workspace && !agentOnly
-      ? state.grouped.get(workspace.id) ?? []
+      ? state.allAgents.filter(a => !a.archivedAt && a.workspaceId === workspace.id)
       : state.allAgents.filter(a => a.id === members[0]?.id && !a.archivedAt);
     if (current.length !== members.length || !current.length) return false;
     for (const agent of current) {
@@ -570,16 +623,34 @@ export class ScheduleCleanupCoordinator {
       if (!prior || prior.workspaceId !== agent.workspaceId || prior.updatedAt !== agent.updatedAt ||
           prior.lastUserMessageAt !== agent.lastUserMessageAt ||
           isTopLevelScheduledAgent(prior) !== isTopLevelScheduledAgent(agent) ||
+          prior.labels?.["paseo.schedule-run"] !== agent.labels?.["paseo.schedule-run"] ||
+          prior.internal !== agent.internal || prior.parentAgentId !== agent.parentAgentId ||
+          extractParentAgentLink(prior)?.parentServerId !== extractParentAgentLink(agent)?.parentServerId ||
           extractParentAgentLink(prior)?.parentAgentId !== extractParentAgentLink(agent)?.parentAgentId) return false;
     }
-    if (workspaceBlocker(agentOnly ? null : refreshed, current, state, this.getOptOutLabel(), supersededScheduleId)) return false;
-    return true;
+    if (replacement) {
+      const latest = state.allAgents.find(a => a.id === replacement.agent.id);
+      const owner = current.find(a => isTopLevelScheduledAgent(a) === replacement.scheduleId);
+      const newRun = latest && boundRun(runs, latest);
+      const oldRun = owner && boundRun(runs, owner);
+      if (!latest || !newRun || !oldRun || isTopLevelScheduledAgent(latest) !== replacement.scheduleId ||
+          newRun.id !== replacement.run.id || newRun.output !== replacement.run.output ||
+          latest.updatedAt !== replacement.agent.updatedAt || !isReplacement(newRun, latest) ||
+          oldRun.status !== "succeeded" || oldRun.startedAt >= newRun.startedAt ||
+          (refreshed && !keepsGeneratedTitle(refreshed, oldRun))) return false;
+    }
+    // Archiving a parent can cascade beyond the workspace whose members were checked.
+    const memberIds = new Set(current.map(a => a.id));
+    if (state.allAgents.some(a => !a.archivedAt && !memberIds.has(a.id) &&
+        memberIds.has(extractParentAgentLink(a)?.parentAgentId ?? ""))) return false;
+    return !workspaceBlocker(agentOnly ? null : refreshed, current, state, this.getOptOutLabel(), replacement?.scheduleId);
   }
 
   private async archiveNoReplyRun(
     paseo: Paseo,
     original: ScheduleCleanupAgent,
     scheduleId: string,
+    run: ScheduleRun,
   ): Promise<ScheduleCleanupResult> {
     const refreshed = await paseo.agents.ref(original.id).refresh();
     const liveAgent = refreshed?.agent;
@@ -589,6 +660,7 @@ export class ScheduleCleanupCoordinator {
     if (
       original.workspaceId !== liveAgent.workspaceId ||
       original.lastUserMessageAt !== liveAgent.lastUserMessageAt ||
+      original.labels?.["paseo.schedule-run"] !== liveAgent.labels?.["paseo.schedule-run"] ||
       isTopLevelScheduledAgent(liveAgent) !== scheduleId ||
       hasBlockingAgentState(liveAgent)
     ) {
@@ -604,11 +676,11 @@ export class ScheduleCleanupCoordinator {
       const workspaceAgents = listing.agents.filter((entry) => entry.workspaceId === workspaceId && !entry.archivedAt);
       // The agent-only fallback also needs both fresh reads to rule out a new wait.
       const owner = workspaceAgents.find((member) => member.id === liveAgent.id);
-      const wholeWorkspace = canArchiveWorkspaceForAgent(workspaceAgents, liveAgent.id);
+      const wholeWorkspace = canArchiveWorkspaceForAgent(workspaceAgents, liveAgent.id, await this.options.getHostServerId?.(paseo));
       if (
-        !listing.complete || !workspace ||
+        !listing.complete || !workspace || (wholeWorkspace && !keepsGeneratedTitle(workspace, run)) ||
         !(wholeWorkspace ? isWorkspaceSafeToArchive(workspace, this.getOptOutLabel()) : allowsAgentOnlyCleanup(workspace)) ||
-        !owner || hasBlockingAgentState(owner) || isTopLevelScheduledAgent(owner) !== scheduleId ||
+        !owner || !boundRun([run], owner) || hasBlockingAgentState(owner) || isTopLevelScheduledAgent(owner) !== scheduleId ||
         !(await this.safeToArchive(paseo, workspace, wholeWorkspace ? workspaceAgents : [owner], undefined, !wholeWorkspace))
       ) {
         return { action: "ignored", reason: "no_reply_state_changed", archivedWorkspaces: [], archivedAgents: [] };
@@ -673,69 +745,46 @@ export class ScheduleCleanupCoordinator {
 
   private async archiveSupersededRuns(
     paseo: Paseo,
-    currentAgent: ScheduleCleanupAgent,
-    scheduleId: string,
+    replacement: Replacement,
+    runs: readonly ScheduleRun[],
+    agents?: readonly ScheduleCleanupAgent[],
   ): Promise<ScheduleCleanupResult> {
-    const listing = await createArchiveHost(paseo).listAgents();
-    if (!listing.complete) {
-      return { action: "noop", reason: "incomplete_enumeration", archivedWorkspaces: [], archivedAgents: [] };
+    const host = createArchiveHost(paseo);
+    if (!agents) {
+      const listing = await host.listAgents();
+      if (!listing.complete) {
+        return { action: "noop", reason: "incomplete_enumeration", archivedWorkspaces: [], archivedAgents: [] };
+      }
+      agents = listing.agents;
     }
-    const { workspaceCandidates, standaloneAgents } = selectSupersededScheduleCandidates({
-      allAgents: listing.agents,
-      scheduleId,
-      currentAgent,
-    });
-
     const archivedWorkspaces: string[] = [];
     const archivedAgents: string[] = [];
-
-    for (const candidate of workspaceCandidates) {
-      const workspace = await refreshCleanupWorkspace(paseo, candidate.workspaceId);
-      if (!workspace || !isWorkspaceSafeToArchive(workspace, this.getOptOutLabel())) continue;
-      if (!(await this.safeToArchive(paseo, workspace, candidate.agents, scheduleId))) continue;
-
+    const hostId = await this.options.getHostServerId?.(paseo);
+    for (const { owner, run, members } of supersededCandidates(agents, runs, replacement, hostId)) {
+      if (this.disposed) break;
+      const id = owner.workspaceId;
+      const ws = id ? await refreshCleanupWorkspace(paseo, id) : null;
+      if (id && (!isWorkspaceSafeToArchive(ws, this.getOptOutLabel()) || (ws && !keepsGeneratedTitle(ws, run)))) continue;
+      if (!(await this.safeToArchive(paseo, ws, members, replacement))) continue;
       try {
-        const result = await createArchiveHost(paseo).archive(candidate.workspaceId);
-        if (result.error || result.warnings?.length || !result.archivedAt) {
-          this.warn(
-            `[paseo-ask-inbox] failed to archive superseded workspace ${candidate.workspaceId} for schedule ${scheduleId}: ${result.error}`,
-          );
-          continue;
+        if (id) {
+          const result = await host.archive(id);
+          if (result.error || result.warnings?.length || !result.archivedAt) {
+            this.warn(`[paseo-ask-inbox] blocked superseded workspace archive ${id}: ${result.error ?? result.warnings}`);
+            continue;
+          }
+          archivedWorkspaces.push(id);
+        } else {
+          await paseo.agents.ref(owner.id).archive();
+          archivedAgents.push(owner.id);
         }
-        archivedWorkspaces.push(candidate.workspaceId);
-        this.log(
-          `[paseo-ask-inbox] archived superseded schedule workspace ${candidate.workspaceId} for schedule ${scheduleId} (replaced by ${currentAgent.id})`,
-        );
+        this.log(`[paseo-ask-inbox] archived superseded schedule run ${id ?? owner.id} (replaced by ${replacement.agent.id})`);
       } catch (error) {
-        this.warn(
-          `[paseo-ask-inbox] error archiving superseded workspace ${candidate.workspaceId} for schedule ${scheduleId}`,
-          error,
-        );
+        this.warn(`[paseo-ask-inbox] error archiving superseded schedule run ${id ?? owner.id}`, error);
       }
     }
-
-    for (const candidate of standaloneAgents) {
-      if (!(await this.safeToArchive(paseo, null, [candidate], scheduleId))) continue;
-      try {
-        await paseo.agents.ref(candidate.id).archive();
-        archivedAgents.push(candidate.id);
-        this.log(
-          `[paseo-ask-inbox] archived superseded schedule agent ${candidate.id} for schedule ${scheduleId} (replaced by ${currentAgent.id})`,
-        );
-      } catch (error) {
-        this.warn(
-          `[paseo-ask-inbox] error archiving superseded agent ${candidate.id} for schedule ${scheduleId}`,
-          error,
-        );
-      }
-    }
-
-    if (archivedWorkspaces.length === 0 && archivedAgents.length === 0) {
-      return { action: "noop", archivedWorkspaces, archivedAgents };
-    }
-
     return {
-      action: "archived_superseded",
+      action: archivedWorkspaces.length || archivedAgents.length ? "archived_superseded" : "noop",
       archivedWorkspaces,
       archivedAgents,
     };

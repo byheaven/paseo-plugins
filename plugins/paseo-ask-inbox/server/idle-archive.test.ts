@@ -350,6 +350,19 @@ function archiveDeps() {
 describe("IdleArchiveCoordinator protection boundaries", () => {
   const fakePaseo = {} as Parameters<IdleArchiveCoordinator["sweep"]>[0];
 
+  test("a scheduled recheck can run without enabling ordinary idle archiving", async () => {
+    let checks = 0;
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(),
+      getConfig: () => makeConfig({ idleArchiveEnabled: false }),
+      beforeSweep: async () => { checks++; },
+      createHost: () => { throw new Error("unexpected idle archive"); },
+    });
+    expect((await coordinator.sweep(fakePaseo)).abortedReason).toBe("disabled");
+    expect(checks).toBe(1);
+    coordinator.dispose();
+  });
+
   test("protects pending cards, 8+ day timeline questions, heartbeats, running lifecycle scripts, unsafe statuses, terminals, schedules, bots, pins, and keep labels", async () => {
     const workspaces: IdleArchiveWorkspace[] = [
       makeWorkspace({ id: "wks_done_card", name: "Has pending card despite done status" }),

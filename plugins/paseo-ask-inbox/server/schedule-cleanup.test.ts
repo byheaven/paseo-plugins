@@ -148,7 +148,7 @@ function createHarness(options: {
   const annotations: string[] = [];
   const awaitingWorkspaceIds: string[] = [];
   const targets = { readable: true, agentIds: new Set<string>(), workspaceIds: new Set<string>(), cwds: new Set<string>() };
-  const terminals: { workspaceId: string }[] = [];
+  const terminals: { workspaceId: string; cwd?: string }[] = [];
   const pageInfo = { hasMore: false, nextCursor: null };
   const paseo = {
     terminals: { list: async () => ({ entries: terminals }) },
@@ -245,8 +245,17 @@ function createHarness(options: {
     },
   };
 
+  const runs = options.agents.filter(a => a.labels[SCHEDULE_ID_LABEL_KEY]).map(a => {
+    const runId = a.labels["paseo.schedule-run"] ??= "run-" + a.id;
+    return {
+      id: runId, agentId: a.id, workspaceId: a.workspaceId, startedAt: Date.parse(a.createdAt),
+      status: "succeeded", title: "Digest", legacyTitle: null, promptTitle: null,
+      output: String(options.timelines[a.id]?.entries.findLast(e => e.item.type === "assistant_message")?.item.text ?? ""),
+    };
+  });
   const coordinator = new ScheduleCleanupCoordinator({
-    getScheduleMeta: async (id) => schedules[id] ?? null,
+    getRuns: async (id) => schedules[id]?.archiveOnFinish === false
+      ? runs.filter(run => agentMap.get(run.agentId)?.labels[SCHEDULE_ID_LABEL_KEY] === id) : [],
     getPendingAnnotationState: async () => ({ readable: true, agentIds: annotations }),
     getInboxSnapshot: async () => ({
       incomplete: false, failedAgentIds: new Set<string>(),
@@ -281,7 +290,7 @@ function createHarness(options: {
   }
 
   return {
-    coordinator, annotations, awaitingWorkspaceIds, targets, terminals, pageInfo,
+    coordinator, runs, annotations, awaitingWorkspaceIds, targets, terminals, pageInfo,
     api: paseo,
     paseo: paseo as never,
     agentMap,
@@ -1425,4 +1434,140 @@ test("external helper labels on another workspace session never bypass workspace
     assert.equal(hSup.workspaceMap.get("wks_superseded_bot")?.archivedAt, null);
     assert.equal(hSup.agentMap.get("pa-in-old")?.archivedAt, null);
   }
+});
+
+test("a missed completion reconciles only verified runs after all blockers clear", async () => {
+  const old = makeAgent({ id: "old", status: "closed" });
+  const child = makeAgent({ id: "child", workspaceId: old.workspaceId, labels: {}, parentAgentId: old.id });
+  const nested = makeAgent({ id: "nested", workspaceId: old.workspaceId, labels: {},
+    parentAgentId: child.id, status: "running", background: true });
+  const next = makeAgent({ id: "new", createdAt: "2026-12-09T00:30:00Z" });
+  const h = createHarness({ agents: [old, child, nested, next], timelines: {
+    old: { entries: makeTurnTimeline({ turnId: "old", reply: SUBSTANTIVE_REPORT }) },
+    new: { entries: makeTurnTimeline({ turnId: "follow-up", reply: "NO_REPLY",
+      extraRows: makeTurnTimeline({ turnId: "initial", reply: NEXT_SUBSTANTIVE_REPORT }) }) },
+  } });
+  const ws = h.workspaceMap.get(old.workspaceId!)!;
+  const check = async () => {
+    await h.coordinator.reconcile(h.paseo);
+    assert.deepEqual(h.archivedWorkspaceCalls, []);
+  };
+  await check();
+  nested.status = "closed";
+  const run = h.runs.find(r => r.agentId === next.id)!;
+  run.output = NEXT_SUBSTANTIVE_REPORT;
+  for (const patch of [
+    { status: "running" }, { status: "failed" }, { output: "" }, { output: "NO_REPLY" },
+    { id: "wrong" }, { workspaceId: "other" }, { agentId: "other" },
+  ]) {
+    const saved = { ...run };
+    Object.assign(run, patch);
+    await check();
+    Object.assign(run, saved);
+  }
+  ws.title = "Personal notes";
+  await check();
+  ws.title = "Digest";
+  ws.labels = ["keep"];
+  await check();
+  ws.labels = [];
+  h.annotations.push(child.id);
+  await check();
+  h.annotations.pop();
+  old.labels["paseo.schedule-run"] = "copied";
+  await check();
+  old.labels["paseo.schedule-run"] = "run-old";
+  const foreign = makeAgent({ id: "foreign", status: "closed", background: true, workspaceId: ws.id,
+    labels: { "paseo.parent-agent-id": "outside", "paseo.parent-server-id": "remote" } });
+  h.agentMap.set(foreign.id, foreign);
+  await check();
+  h.agentMap.delete(foreign.id);
+  const elsewhere = makeAgent({ id: "elsewhere", parentAgentId: old.id, labels: {}, status: "running" });
+  h.agentMap.set(elsewhere.id, elsewhere);
+  await check();
+  h.agentMap.delete(elsewhere.id);
+  const earlier = old.lastUserMessageAt;
+  old.lastUserMessageAt = next.createdAt;
+  await check();
+  old.lastUserMessageAt = earlier;
+  ws.workspaceDirectory = old.cwd;
+  ws.workspaceKind = "directory";
+  h.terminals.push({ workspaceId: ws.id, cwd: old.cwd });
+  await check();
+  h.terminals[0]!.workspaceId = next.workspaceId!;
+  const ref = h.api.agents.ref;
+  h.api.agents.ref = id => {
+    const handle = ref(id);
+    const read = handle.timeline.refetch;
+    handle.timeline.refetch = async opts => {
+      if (id === old.id) run.status = "failed";
+      return read(opts);
+    };
+    return handle;
+  };
+  await check();
+  h.api.agents.ref = ref;
+  run.status = "succeeded";
+  await h.coordinator.reconcile(h.paseo);
+  await h.coordinator.reconcile(h.paseo);
+  assert.deepEqual(h.archivedWorkspaceCalls, [ws.id]);
+  assert.equal(next.archivedAt, null);
+});
+
+test("activity summaries cannot stand in for an assistant report, even on a later sweep", async () => {
+  const old = makeAgent({ id: "old" });
+  const next = makeAgent({ id: "next", createdAt: "2026-12-09T00:30:00Z" });
+  const entries = makeTurnTimeline({ turnId: "next", reply: NEXT_SUBSTANTIVE_REPORT });
+  const reply = entries.pop()!;
+  const h = createHarness({ agents: [old, next], timelines: { next: { entries } } });
+  const run = h.runs[1]!;
+  for (const text of ["No activity to display.", "[User] Read the daily report", NEXT_SUBSTANTIVE_REPORT]) {
+    run.output = text;
+    await h.coordinator.reconcile(h.paseo);
+    assert.deepEqual(h.archivedWorkspaceCalls, []);
+  }
+  entries.push(reply);
+  await h.coordinator.reconcile(h.paseo);
+  assert.deepEqual(h.archivedWorkspaceCalls, [old.workspaceId]);
+});
+
+test("recorded titles survive schedule edits while prompt and verified legacy titles can retire", async () => {
+  const current = makeAgent({ id: "next", createdAt: "2026-12-09T00:30:00Z" });
+  const history = ["renamed-schedule", "manual", "prompt", "legacy", "lookalike"].map(id => makeAgent({ id }));
+  const h = createHarness({ agents: [...history, current], timelines: {
+    next: { entries: makeTurnTimeline({ turnId: "next", reply: NEXT_SUBSTANTIVE_REPORT }) },
+  } });
+  const titles = ["Old name", "Personal notes", "Read today", "Legacy · 2026-12-08 00:30", "Notes · 2026-12-08 00:30"];
+  for (const [i, agent] of history.entries()) {
+    Object.assign(h.runs[i]!, { promptTitle: "Read today", legacyTitle: titles[3] });
+    const ws = h.workspaceMap.get(agent.workspaceId!)!;
+    ws.title = titles[i];
+    if (i < 2) ws.metadata = { "ask-inbox.scheduleTitle": "Old name" };
+    if (i === 2) h.runs[i]!.title = "";
+  }
+  await h.coordinator.reconcile(h.paseo);
+  assert.deepEqual(h.archivedWorkspaceCalls, ["wks_renamed-schedule", "wks_prompt", "wks_legacy"]);
+});
+
+test("a lone silent run waits for persisted success and still checks the full conversation", async () => {
+  const empty = makeAgent({ id: "empty" });
+  const entries = makeTurnTimeline({ turnId: "t", reply: "NO_REPLY" });
+  const h = createHarness({ agents: [empty], timelines: { empty: { entries } } });
+  const run = h.runs[0]!;
+  run.status = "running";
+  run.output = "NO_REPLY";
+  h.targets.agentIds.add(empty.id);
+  await h.coordinator.onTurnCompleted(empty as never, "t", h.paseo);
+  h.targets.agentIds.clear();
+  await h.coordinator.reconcile(h.paseo);
+  assert.deepEqual(h.archivedWorkspaceCalls, []);
+  run.status = "succeeded";
+  const first = makeTurnTimeline({ turnId: "first", reply: SUBSTANTIVE_REPORT });
+  entries.unshift(...first);
+  await h.coordinator.reconcile(h.paseo);
+  assert.deepEqual(h.archivedWorkspaceCalls, []);
+  entries.splice(0, first.length);
+  await h.coordinator.reconcile(h.paseo);
+  assert.deepEqual(h.archivedWorkspaceCalls, [empty.workspaceId]);
+  h.coordinator.dispose();
 });
