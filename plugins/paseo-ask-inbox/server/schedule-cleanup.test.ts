@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import contribute from "../index.server.ts";
 import { LAST_ERROR_METADATA_KEY, PENDING_CARD_METADATA_KEY } from "../shared/ask-card.ts";
 import {
@@ -12,7 +16,6 @@ import { READ_AT_METADATA_KEY, SCHEDULE_ID_LABEL_KEY } from "../shared/types.ts"
 import {
   ScheduleCleanupCoordinator,
   classifyCompletedScheduleTurn,
-  hasOpenAgentTab,
   hasPersistedAsyncQuestions,
   isAgentIdle,
   isNoReplyTimelineClean,
@@ -143,8 +146,14 @@ function createHarness(options: {
   const archivedWorkspaceCalls: string[] = [];
   const archivedAgentCalls: string[] = [];
 
+  const annotations: string[] = [];
+  const targets = { readable: true, agentIds: new Set<string>(), workspaceIds: new Set<string>(), cwds: new Set<string>() };
+  const terminals: { workspaceId: string }[] = [];
+  const pageInfo = { hasMore: false, nextCursor: null };
   const paseo = {
+    terminals: { list: async () => ({ entries: terminals }) },
     workspaces: {
+      list: async () => ({ entries: [...workspaceMap.values()].filter(ws => !ws.archivedAt), pageInfo }),
       ref(workspaceId: string) {
         return {
           async refresh() {
@@ -175,7 +184,7 @@ function createHarness(options: {
         const entries = (options.listedAgents ?? [...agentMap.values()])
           .filter((agent) => includeArchived || !agent.archivedAt)
           .map((agent) => ({ agent }));
-        return { entries, pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries, pageInfo };
       },
       ref(agentId: string) {
         return {
@@ -238,6 +247,14 @@ function createHarness(options: {
 
   const coordinator = new ScheduleCleanupCoordinator({
     getScheduleMeta: async (id) => schedules[id] ?? null,
+    getPendingAnnotationState: async () => ({ readable: true, agentIds: annotations }),
+    getInboxSnapshot: async () => ({
+      incomplete: false, failedAgentIds: new Set<string>(),
+      snapshot: { items: visibleUnreadScheduleReports().map(agentId => ({
+        agentId, workspaceId: agentMap.get(agentId)?.workspaceId, kind: "report", scheduleId: DIGEST_SCHEDULE_ID,
+      })) },
+    }),
+    listScheduleTargets: async () => targets,
     settleDelayMs: 0,
     log: () => {},
     warn: () => {},
@@ -264,7 +281,8 @@ function createHarness(options: {
   }
 
   return {
-    coordinator,
+    coordinator, annotations, targets, terminals, pageInfo,
+    api: paseo,
     paseo: paseo as never,
     agentMap,
     workspaceMap,
@@ -518,7 +536,7 @@ test("old substantive report + new substantive report archives older workspace s
   assert.deepEqual(h.visibleUnreadScheduleReports(), ["report-day2", "invest-day1"]);
 });
 
-test("never archives non-scheduled sessions, archiveOnFinish=true schedules, or older sessions with pending questions, approvals, open tabs, pins, errors, active work, or foreign agents", async () => {
+test("never archives non-scheduled sessions, archiveOnFinish=true schedules, or older sessions with pending questions, approvals, pins, errors, active work, or foreign agents", async () => {
   const nonScheduled = makeAgent({
     id: "manual-chat",
     workspaceId: "wks_manual",
@@ -702,8 +720,8 @@ test("never archives non-scheduled sessions, archiveOnFinish=true schedules, or 
 
   const result = await h.coordinator.onTurnCompleted(newReport as never, "tnew", h.paseo);
   assert.equal(result.action, "archived_superseded");
-  assert.deepEqual(result.archivedWorkspaces, ["wks_safe"]);
-  assert.deepEqual(h.archivedWorkspaceCalls, ["wks_safe"]);
+  assert.deepEqual(result.archivedWorkspaces, ["wks_open_tab"]);
+  assert.deepEqual(h.archivedWorkspaceCalls, ["wks_open_tab"]);
 
   const protectedIds = [
     "wks_manual",
@@ -711,7 +729,7 @@ test("never archives non-scheduled sessions, archiveOnFinish=true schedules, or 
     "wks_plain_q",
     "wks_perm",
     "wks_codex_q",
-    "wks_open_tab",
+    "wks_safe",
     "wks_pinned",
     "wks_running",
     "wks_bg_work",
@@ -731,6 +749,80 @@ test("never archives non-scheduled sessions, archiveOnFinish=true schedules, or 
     }),
     { kind: "ignore", reason: "archive_on_finish" },
   );
+});
+
+test("only supersedes a tabbed report once all live workspace guards clear", async () => {
+  const old = makeAgent({ id: "old", status: "closed",
+    labels: { [SCHEDULE_ID_LABEL_KEY]: DIGEST_SCHEDULE_ID, "paseo.open-agent-tab.client": "true" } });
+  const current = makeAgent({ id: "new", createdAt: "2026-12-10T00:00:00Z" });
+  const h = createHarness({ agents: [old, current], timelines: {
+    old: { entries: makeTurnTimeline({ turnId: "old", reply: SUBSTANTIVE_REPORT }) },
+    new: { entries: makeTurnTimeline({ turnId: "new", reply: NEXT_SUBSTANTIVE_REPORT }) },
+  } });
+  const ws = h.workspaceMap.get(old.workspaceId!)!;
+  const run = () => h.coordinator.onTurnCompleted(current as never, "new", h.paseo);
+  const stays = async () => {
+    assert.deepEqual((await run()).archivedWorkspaces, []);
+    assert.equal(old.archivedAt, null);
+    assert.equal(ws.archivedAt, null);
+  };
+  for (const patch of [
+    { status: "failed" }, { status: "waiting" }, { status: "unknown" }, { labels: ["keep"] },
+    { heartbeatCount: 1 }, { scripts: [{ lifecycle: "running" }] }, { setupStatus: "running" },
+  ]) {
+    const backup = { ...ws };
+    Object.assign(ws, patch);
+    await stays();
+    for (const key of Object.keys(patch)) delete ws[key];
+    Object.assign(ws, backup);
+  }
+  h.annotations.push(old.id);
+  await stays();
+  h.annotations.pop();
+  h.targets.agentIds.add(old.id);
+  await stays();
+  h.targets.agentIds.clear();
+  h.terminals.push({ workspaceId: ws.id });
+  await stays();
+  h.terminals.pop();
+  h.pageInfo.hasMore = true;
+  await stays();
+  h.pageInfo.hasMore = false;
+
+  const dir = mkdtempSync(join(tmpdir(), "schedule-archive-"));
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", dir]);
+    writeFileSync(join(dir, ".gitignore"), "output/\n");
+    execFileSync("git", ["-C", dir, "add", ".gitignore"]);
+    execFileSync("git", ["-C", dir, "-c", "user.name=Test", "-c", "user.email=test", "commit", "-qm", "fixture"]);
+    Object.assign(ws, { workspaceDirectory: dir, workspaceKind: "worktree", worktreeSlug: "report" });
+    mkdirSync(join(dir, "output"));
+    writeFileSync(join(dir, "output", ".env"), "local");
+    await stays();
+    rmSync(join(dir, "output", ".env"));
+    const api = h.api;
+    const ref = api.agents.ref;
+    api.agents.ref = (id: string) => {
+      const handle = ref(id);
+      const read = handle.timeline.refetch;
+      handle.timeline.refetch = async (...args: unknown[]) => {
+        if (id === old.id) h.agentMap.set("manual", makeAgent({ id: "manual", labels: {}, workspaceId: ws.id }));
+        return read(...args);
+      };
+      return handle;
+    };
+    await stays();
+    api.agents.ref = ref;
+    h.agentMap.delete("manual");
+    const archive = api.workspaces.archive;
+    api.workspaces.archive = async () => ({ archivedAt: null, warnings: ["busy"] });
+    await stays();
+    api.workspaces.archive = archive;
+    assert.deepEqual((await run()).archivedWorkspaces, [ws.id]);
+    assert.equal(current.archivedAt, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("protects newer runs from straggler completions and guards NO_REPLY with prior history or shared workspaces", async () => {
@@ -875,12 +967,9 @@ test("protects newer runs from straggler completions and guards NO_REPLY with pr
     "t1",
     hOpenNoop.paseo,
   );
-  assert.equal(openNoopResult.action, "ignored");
-  assert.equal(openNoopResult.reason, "no_reply_open_tab");
-  assert.equal(hOpenNoop.workspaceMap.get("wks_open_noop")?.archivedAt, null);
+  assert.equal(openNoopResult.action, "archived_no_reply");
+  assert.ok(hOpenNoop.workspaceMap.get("wks_open_noop")?.archivedAt);
 
-  assert.equal(hasOpenAgentTab({ "paseo.open-agent-tab.cid_1": "true" }), true);
-  assert.equal(hasOpenAgentTab({ "paseo.open-agent-tab.cid_1": "false" }), false);
   assert.equal(
     hasPersistedAsyncQuestions({
       metadata: {
@@ -901,6 +990,7 @@ test("protects newer runs from straggler completions and guards NO_REPLY with pr
 test("handles workspace-less scheduled agents by archiving the superseded agent directly", async () => {
   const oldStandalone = makeAgent({
     id: "standalone-old",
+    labels: { [SCHEDULE_ID_LABEL_KEY]: DIGEST_SCHEDULE_ID, "paseo.open-agent-tab.client": "true" },
     workspaceId: null,
     createdAt: "2026-12-08T01:30:00.000Z",
   });

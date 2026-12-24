@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
@@ -43,7 +43,7 @@ function makeTempRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "ask-inbox-idle-archive-"));
   tempDirs.push(dir);
   git(dir, "init", "-b", "main");
-  writeFileSync(join(dir, ".gitignore"), "node_modules/\nbuild/\n.wrangler/\n.env\n*.db\n");
+  writeFileSync(join(dir, ".gitignore"), "node_modules\nbuild/\n.wrangler/\n.env\n*.db\n.cache-output\n.husky/_/\ndist-extra/\n*.xcuserstate\n*.trace\n.generated-*/\n");
   writeFileSync(join(dir, "README.md"), "hello\n");
   git(dir, "add", ".gitignore", "README.md");
   git(dir, "commit", "-m", "initial");
@@ -188,7 +188,7 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     }
   });
 
-  test("rejects hidden .env inside ignored build/ and rejects .wrangler/ while allowing node_modules and clean build/", async () => {
+  test("rejects hidden .env and local databases inside otherwise disposable output", async () => {
     const dir = makeTempRepo();
     mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
     writeFileSync(join(dir, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
@@ -218,6 +218,68 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
         reverifySafe: async () => true,
       }),
     ).toEqual({ action: "skip", reason: "ignored_files" });
+  });
+
+  test("scans arbitrary ignored files and collapsed tool output without descending into packages", async () => {
+    const dir = makeTempRepo();
+    for (const path of [".husky/_/hook", "tools/.generated-run/result.trace", "dist-extra/app.js",
+      "Example.xcodeproj/user.xcuserstate", ".wrangler/tmp/state.json", "log.trace"]) {
+      mkdirSync(join(dir, path, ".."), { recursive: true });
+      writeFileSync(join(dir, path), "generated");
+    }
+    const cache = join(dir, "dist-extra", "node_modules");
+    mkdirSync(cache);
+    for (let n = 0; n < 600; n++) writeFileSync(join(dir, "dist-extra", n + ".js"), "");
+    // A deep package tree would exhaust the scan depth if treated as build output.
+    mkdirSync(join(cache, "pkg/".repeat(100)), { recursive: true });
+    const check = () => prepareWorktreeForArchive(dir, { allowSnapshot: false, reverifySafe: async () => true });
+    expect(await check()).toEqual({ action: "clean" });
+    const output = join(dir, "dist-extra", "artifacts");
+    mkdirSync(output);
+    for (const name of [".env.production", "id_ed25519", "auth.p8", "secrets.json", "local.db",
+      "local.sqlite", "local.sqlite3-wal", "local.sqlite-journal", "local.duckdb.wal", ".git"]) {
+      writeFileSync(join(output, name), "local");
+      expect(await check()).toEqual({ action: "skip", reason: "ignored_files" });
+      rmSync(join(output, name));
+    }
+    chmodSync(output, 0);
+    try {
+      expect(await check()).toEqual({ action: "skip", reason: "ignored_files" });
+    } finally {
+      chmodSync(output, 0o700);
+    }
+    mkdirSync(join(output, "deep/".repeat(80)), { recursive: true });
+    expect(await check()).toEqual({ action: "skip", reason: "ignored_files" });
+  });
+
+  test("does not trust ignored symlinks at the root, inside generated trees or named as caches", async () => {
+    const dir = makeTempRepo();
+    mkdirSync(join(dir, "build"));
+    const outside = mkdtempSync(join(tmpdir(), "archive-outside-"));
+    tempDirs.push(outside);
+    for (const [link, target] of [
+      ["node_modules", outside], ["build/node_modules", outside], ["build/escape", outside],
+      [".cache-output", outside], ["build/missing", "missing-target"], ["build/cycle", ".."],
+    ] as const) {
+      symlinkSync(target, join(dir, link));
+      expect(await prepareWorktreeForArchive(dir, { allowSnapshot: true, reverifySafe: async () => true }))
+        .toEqual({ action: "skip", reason: "ignored_files" });
+      rmSync(join(dir, link));
+    }
+  });
+
+  test("refuses conflicted trees and unfinished git operations even with snapshots enabled", async () => {
+    const dir = makeTempRepo();
+    const check = () => prepareWorktreeForArchive(dir, { allowSnapshot: true, reverifySafe: async () => true });
+    writeFileSync(join(dir, ".git", "REVERT_HEAD"), git(dir, "rev-parse", "HEAD"));
+    expect(await check()).toEqual({ action: "skip", reason: "git_operation_in_progress" });
+    rmSync(join(dir, ".git", "REVERT_HEAD"));
+    const oid = git(dir, "rev-parse", "HEAD:README.md");
+    execFileSync("git", ["-C", dir, "update-index", "--index-info"], {
+      input: "0 " + "0".repeat(oid.length) + "\tREADME.md\n100644 " + oid + " 2\tREADME.md\n",
+    });
+    expect(await check()).toEqual({ action: "skip", reason: "git_conflict" });
+    expect(git(dir, "ls-files", "-u")).toContain("README.md");
   });
 
   test("skips worktree with pre-existing staged index changes without clobbering staging", async () => {
@@ -273,10 +335,22 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
   });
 });
 
+function archiveDeps() {
+  return {
+    getConfig: () => makeConfig(),
+    getInboxSnapshot: async () => ({ snapshot: makeSnapshot(), incomplete: false, failedAgentIds: new Set<string>() }),
+    getPendingAnnotationState: async () => ({ readable: true, agentIds: [] }),
+    listScheduleTargets: async () => ({
+      readable: true, agentIds: new Set<string>(), workspaceIds: new Set<string>(), cwds: new Set<string>(),
+    }),
+    now: () => NOW_MS,
+  };
+}
+
 describe("IdleArchiveCoordinator protection boundaries", () => {
   const fakePaseo = {} as Parameters<IdleArchiveCoordinator["sweep"]>[0];
 
-  test("protects pending cards, 8+ day timeline questions, open tabs, workspace/agent heartbeats, running lifecycle scripts, non-done statuses, terminals, schedules, bots, pins, and keep labels", async () => {
+  test("protects pending cards, 8+ day timeline questions, heartbeats, running lifecycle scripts, unsafe statuses, terminals, schedules, bots, pins, and keep labels", async () => {
     const workspaces: IdleArchiveWorkspace[] = [
       makeWorkspace({ id: "wks_done_card", name: "Has pending card despite done status" }),
       makeWorkspace({ id: "wks_old_q", name: "8-day-old unanswered text question" }),
@@ -364,21 +438,141 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     });
 
     const result = await coordinator.sweep(fakePaseo);
-    expect(result.archived).toEqual(["wks_eligible"]);
-    expect(archivedIds).toEqual(["wks_eligible"]);
+    expect(result.archived).toEqual(["wks_open_tab", "wks_attention", "wks_eligible"]);
+    expect(archivedIds).toEqual(result.archived);
     const skipById = new Map(result.skipped.map((s) => [s.workspaceId, s.reason]));
     expect(skipById.get("wks_done_card")).toBe("inbox_structured-question");
     expect(skipById.get("wks_old_q")).toBe("unanswered_timeline_question");
-    expect(skipById.get("wks_open_tab")).toBe("open_tab");
     expect(skipById.get("wks_ws_hb")).toBe("active_heartbeat");
     expect(skipById.get("wks_script")).toBe("script_running");
-    expect(skipById.get("wks_attention")).toBe("status_attention");
     expect(skipById.get("wks_failed")).toBe("status_failed");
     expect(skipById.get("wks_terminal")).toBe("live_terminal");
     expect(skipById.get("wks_schedule")).toBe("schedule_target");
     expect(skipById.get("wks_bot")).toBe("resident_bot");
     expect(skipById.get("wks_pinned")).toBe("pinned");
     expect(skipById.get("wks_keep")).toBe("opt_out_label");
+  });
+
+  test("rechecks attention and persistent tabs against the live timeline before deleting a worktree", async () => {
+    const directory = makeTempRepo();
+    mkdirSync(join(directory, ".wrangler"));
+    writeFileSync(join(directory, ".wrangler", "output.js"), "");
+    const tab = { "paseo.open-agent-tab.client": "true" };
+    const workspace = makeWorkspace({ workspaceKind: "worktree", worktreeSlug: "feature",
+      workspaceDirectory: directory, status: "attention", metadata: tab });
+    const agent = makeAgent({ status: "closed", labels: tab, metadata: tab });
+    let page = {};
+    let reads = 0;
+    let archived = false;
+    let inFlight = () => {};
+    const paseo = {
+      workspaces: {
+        list: async () => ({ entries: [workspace], pageInfo: { hasMore: false } }),
+        ref: () => ({ refresh: async () => workspace, setMetadata: async () => {} }),
+        archive: async () => {
+          archived = true;
+          return { archivedAt: new Date(NOW_MS).toISOString() };
+        },
+      },
+      agents: {
+        list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
+        ref: () => ({
+          refresh: async () => ({ agent }),
+          timeline: { refetch: async () => {
+            if (++reads === 2) inFlight();
+            return { entries: [], agent, ...page };
+          } },
+        }),
+      },
+      terminals: { list: async () => ({ entries: [] }) },
+    } as unknown as typeof fakePaseo;
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(), log: () => {},
+    });
+    for (const state of [
+      { gap: true }, { staleCursor: true }, { agent: { ...agent, pendingPermissions: [{ kind: "tool" }] } },
+      { entries: [{ timestamp: OLD_ISO, item: { type: "assistant_message", text: "❓ 待你回复\nNext step?" } }] },
+    ]) {
+      reads = 0;
+      page = {};
+      inFlight = () => { page = state; };
+      await coordinator.sweep(paseo);
+      expect(archived).toBe(false);
+    }
+    reads = 0;
+    page = {};
+    inFlight = () => { writeFileSync(join(directory, ".wrangler", ".env"), "local"); };
+    await coordinator.sweep(paseo);
+    expect(archived).toBe(false);
+    rmSync(join(directory, ".wrangler", ".env"), { force: true });
+    inFlight = () => {};
+    expect((await coordinator.sweep(paseo)).archived).toEqual([workspace.id]);
+    expect(archived).toBe(true);
+  });
+
+  test("attention remains protected across busy, waiting, and late input transitions", async () => {
+    const workspace = makeWorkspace({ status: "attention", workspaceKind: "worktree", worktreeSlug: "example" });
+    const members = [makeAgent({ status: "closed" })];
+    const workspaces = [workspace];
+    const terminals: IdleArchiveTerminal[] = [];
+    const questions = new Set<string>();
+    const { host, archivedIds } = createFakeHost({ agents: members, workspaces, terminals, pendingTimelineAgentIds: questions });
+    const annotations: string[] = [];
+    const targets = { readable: true, workspaceIds: new Set<string>(), agentIds: new Set<string>(), cwds: new Set<string>() };
+    let onPrepare = () => {};
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(), createHost: () => host, log: () => {},
+      listScheduleTargets: async () => targets,
+      getPendingAnnotationState: async () => ({ readable: true, agentIds: annotations }),
+      prepareWorktree: async () => { onPrepare(); return { action: "clean" }; },
+    });
+    const stays = async () => {
+      await coordinator.sweep(fakePaseo);
+      expect(archivedIds).toEqual([]);
+    };
+    for (const change of [
+      ...["waiting", "running", "needs_input", "failed", "other", null].map(status => ({ status })),
+      { waitingOn: 1 }, { setupStatus: "running" }, { pinnedAt: OLD_ISO }, { labels: ["keep"] },
+      { heartbeatCount: 1 }, { scripts: [{ lifecycle: "running" }] }, { lastUserMessageAt: RECENT_ISO },
+    ]) {
+      workspaces[0] = { ...workspace, ...change };
+      await stays();
+    }
+    workspaces[0] = workspace;
+    for (const change of [
+      ...["waiting", "initializing", "running", "error", "needs_input"].map(status => ({ status })),
+      { waitingOn: 1 }, { localWaitingOn: 1 }, { heartbeatCount: 1 }, { activeTurn: {} },
+      { backgroundWork: { count: 1 } }, { pendingPermissions: [{ kind: "tool" }] },
+      { attentionReason: "error", attentionTimestamp: OLD_ISO },
+      { metadata: { "personal-assistants.bot-id": "primary" } },
+      { persistence: { metadata: { asyncQuestions: [{ item: { id: "q", questions: [{}] } }] } } },
+    ]) {
+      members.push(makeAgent({ ...change, id: "sibling" }));
+      await stays();
+      members.pop();
+    }
+    members.push(makeAgent({ id: "background", background: true }));
+    questions.add("background");
+    await stays();
+    questions.clear();
+    members.pop();
+    for (const workspaceDirectory of ["/tmp/demo", "/tmp/demo/child", "/tmp"]) {
+      workspaces.push(makeWorkspace({ id: "other", workspaceDirectory, status: "running" }));
+      await stays();
+      workspaces.pop();
+    }
+    targets.cwds.add("/tmp/demo/subdir");
+    await stays();
+    targets.cwds.clear();
+    terminals.push({ cwd: "/tmp/demo/subdir", status: "running" });
+    await stays();
+    terminals.pop();
+    onPrepare = () => { annotations.push("agt_1"); };
+    await stays();
+    annotations.pop();
+    onPrepare = () => {};
+    await coordinator.sweep(fakePaseo);
+    expect(archivedIds).toEqual([workspace.id]);
   });
 
   test("aborts fail-closed when pagination is incomplete or terminals are unreadable", async () => {
