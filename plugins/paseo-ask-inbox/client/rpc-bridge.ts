@@ -6,6 +6,7 @@ import type { HostDraftsSnapshot } from "../shared/drafts";
 import type { HistoryLedgerRecord, HostHistorySnapshot } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import type { HostProjectOverviewSnapshot } from "../shared/project-overview";
+import type { HostSecretRuntimeSnapshot } from "../shared/secret-request";
 import {
   actOnAskCardRpc,
   annotationSessionEventsSub,
@@ -31,6 +32,17 @@ import {
   overviewVisionSaveRpc,
   readLinkedFileRpc,
   restorePendingCardsRpc,
+  secretActRpc,
+  secretKeychainClearRpc,
+  secretKeychainSetRpc,
+  secretKeychainStatusRpc,
+  secretKeychainTicketRpc,
+  secretListBwsRpc,
+  secretProactiveSubmitRpc,
+  secretProactiveTicketRpc,
+  secretRevokeLeaseRpc,
+  secretRuntimeEventsSub,
+  secretRuntimeSnapshotRpc,
   settledCardEventsSub,
   settleReportRpc,
   upsertDraftRpc,
@@ -69,6 +81,11 @@ import {
   receiveHostOverviewSnapshot,
   registerOverviewHost,
 } from "./overview-store";
+import {
+  clearHostSecretSnapshot,
+  markHostSecretRuntimeUnsupported,
+  receiveHostSecretSnapshot,
+} from "./secret-runtime-store";
 import { webDraftStorageAdapter, webInboxCacheStorageAdapter } from "./web";
 
 type ReadFileInput = RpcInput<typeof readLinkedFileRpc>;
@@ -103,6 +120,18 @@ type OverviewVisionSaveOutput = RpcOutput<typeof overviewVisionSaveRpc>;
 type OverviewCaptureAddInput = RpcInput<typeof overviewCaptureAddRpc>;
 type OverviewCaptureAddOutput = RpcOutput<typeof overviewCaptureAddRpc>;
 type OverviewCaptureUndoOutput = RpcOutput<typeof overviewCaptureUndoRpc>;
+type SecretActInput = RpcInput<typeof secretActRpc>;
+type SecretActOutput = RpcOutput<typeof secretActRpc>;
+type SecretRevokeLeaseOutput = RpcOutput<typeof secretRevokeLeaseRpc>;
+type SecretProactiveTicketOutput = RpcOutput<typeof secretProactiveTicketRpc>;
+type SecretProactiveSubmitInput = RpcInput<typeof secretProactiveSubmitRpc>;
+type SecretProactiveSubmitOutput = RpcOutput<typeof secretProactiveSubmitRpc>;
+type SecretKeychainStatusOutput = RpcOutput<typeof secretKeychainStatusRpc>;
+type SecretKeychainTicketOutput = RpcOutput<typeof secretKeychainTicketRpc>;
+type SecretKeychainSetInput = RpcInput<typeof secretKeychainSetRpc>;
+type SecretKeychainSetOutput = RpcOutput<typeof secretKeychainSetRpc>;
+type SecretKeychainClearOutput = RpcOutput<typeof secretKeychainClearRpc>;
+type SecretListBwsOutput = RpcOutput<typeof secretListBwsRpc>;
 
 export interface ClientScheduleMeta {
   id: string;
@@ -114,6 +143,7 @@ interface HostRpcBundle {
   registration: number;
   inboxEpoch: number;
   overviewEpoch: number;
+  secretEpoch: number;
   readFile: ReadFileInvoker;
   listSchedules: ListSchedulesInvoker;
   actOnCard: CardActionInvoker;
@@ -129,6 +159,16 @@ interface HostRpcBundle {
   saveOverviewVision: (input: OverviewVisionSaveInput) => Promise<OverviewVisionSaveOutput>;
   addOverviewCapture: (input: OverviewCaptureAddInput) => Promise<OverviewCaptureAddOutput>;
   undoOverviewCapture: (captureId: string) => Promise<OverviewCaptureUndoOutput>;
+  fetchSecretSnapshot: (refreshCapabilities?: boolean) => Promise<HostSecretRuntimeSnapshot>;
+  actOnSecret: (input: SecretActInput) => Promise<SecretActOutput>;
+  revokeSudoLease: (agentId: string) => Promise<SecretRevokeLeaseOutput>;
+  requestProactiveSecretTicket: (agentId: string) => Promise<SecretProactiveTicketOutput>;
+  submitProactiveSecret: (input: SecretProactiveSubmitInput) => Promise<SecretProactiveSubmitOutput>;
+  fetchKeychainStatus: (refresh?: boolean) => Promise<SecretKeychainStatusOutput>;
+  requestKeychainTicket: () => Promise<SecretKeychainTicketOutput>;
+  setKeychainPassword: (input: SecretKeychainSetInput) => Promise<SecretKeychainSetOutput>;
+  clearKeychainPassword: () => Promise<SecretKeychainClearOutput>;
+  listBwsSecrets: (refresh?: boolean) => Promise<SecretListBwsOutput>;
   fetchHistoryLedger: () => Promise<HostHistorySnapshot>;
   appendHistoryRecord: (record: HistoryLedgerRecord) => Promise<{ ok: boolean }>;
   removeDismissedHistory: (
@@ -401,7 +441,9 @@ export function connectInboxHostRpc(
   let inboxStreamUnsupported = false;
   let draftStreamUnsupported = false;
   let overviewStreamUnsupported = false;
+  let secretStreamUnsupported = false;
   let pendingOverview: HostProjectOverviewSnapshot | null = null;
+  let pendingSecretSnapshot: HostSecretRuntimeSnapshot | null = null;
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
   let releaseSettledCardTransport: (() => void) | null = null;
@@ -414,12 +456,16 @@ export function connectInboxHostRpc(
   let overviewResilient: ReturnType<
     typeof openResilientSubscription<HostProjectOverviewSnapshot>
   > | null = null;
+  let secretResilient: ReturnType<
+    typeof openResilientSubscription<HostSecretRuntimeSnapshot>
+  > | null = null;
 
   state.nextRegistration = (state.nextRegistration ?? 0) + 1;
   const bundle: HostRpcBundle = {
     registration: state.nextRegistration,
     inboxEpoch: 0,
     overviewEpoch: 0,
+    secretEpoch: 0,
     readFile: (input) => client.rpc(readLinkedFileRpc, input),
     listSchedules: () => client.rpc(listSchedulesMetaRpc, {}),
     actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
@@ -436,6 +482,17 @@ export function connectInboxHostRpc(
     saveOverviewVision: (input) => client.rpc(overviewVisionSaveRpc, input),
     addOverviewCapture: (input) => client.rpc(overviewCaptureAddRpc, input),
     undoOverviewCapture: (captureId) => client.rpc(overviewCaptureUndoRpc, { captureId }),
+    fetchSecretSnapshot: (refreshCapabilities = false) =>
+      client.rpc(secretRuntimeSnapshotRpc, { refreshCapabilities }),
+    actOnSecret: (input) => client.rpc(secretActRpc, input),
+    revokeSudoLease: (agentId) => client.rpc(secretRevokeLeaseRpc, { agentId }),
+    requestProactiveSecretTicket: (agentId) => client.rpc(secretProactiveTicketRpc, { agentId }),
+    submitProactiveSecret: (input) => client.rpc(secretProactiveSubmitRpc, input),
+    fetchKeychainStatus: (refresh = false) => client.rpc(secretKeychainStatusRpc, { refresh }),
+    requestKeychainTicket: () => client.rpc(secretKeychainTicketRpc, {}),
+    setKeychainPassword: (input) => client.rpc(secretKeychainSetRpc, input),
+    clearKeychainPassword: () => client.rpc(secretKeychainClearRpc, {}),
+    listBwsSecrets: (refresh = false) => client.rpc(secretListBwsRpc, { refresh }),
     fetchHistoryLedger: () => client.rpc(historyListRpc, {}),
     appendHistoryRecord: (record) => client.rpc(historyAppendRpc, { record }),
     removeDismissedHistory: (agentId, target) => {
@@ -464,6 +521,7 @@ export function connectInboxHostRpc(
       inboxResilient?.reconnectNow();
       draftsResilient?.reconnectNow();
       overviewResilient?.reconnectNow();
+      secretResilient?.reconnectNow();
       for (const watch of chatWatches) watch.reconnectNow();
     },
   };
@@ -554,6 +612,14 @@ export function connectInboxHostRpc(
     }
     pendingOverview = null;
     if (overviewStreamUnsupported) markHostOverviewUnsupported(resolvedId, bundle.registration);
+    if (pendingSecretSnapshot?.serverId === resolvedId) {
+      receiveHostSecretSnapshot(
+        pendingSecretSnapshot,
+        bundle.registration * 1_000_000 + bundle.secretEpoch,
+      );
+    }
+    pendingSecretSnapshot = null;
+    if (secretStreamUnsupported) markHostSecretRuntimeUnsupported(resolvedId);
     if (!state.pendingRegistrations?.has(bundle.registration)) bundle.reconnectSubscriptions();
     finishRegistration();
     notifyHostWaiters(resolvedId, bundle);
@@ -627,6 +693,34 @@ export function connectInboxHostRpc(
     canReconnect,
   });
 
+  secretResilient = openResilientSubscription<HostSecretRuntimeSnapshot>({
+    start: (onEvent, onClosed) => client.subscribe(secretRuntimeEventsSub, {}, onEvent, { onClosed }),
+    onEvent: (snapshot) => {
+      if (!isHostId(snapshot.serverId)) return;
+      if (!hostId) pendingSecretSnapshot = snapshot;
+      else if (hostId === snapshot.serverId) {
+        receiveHostSecretSnapshot(
+          snapshot,
+          bundle.registration * 1_000_000 + bundle.secretEpoch,
+        );
+      }
+    },
+    onDisconnected: () => {
+      bundle.secretEpoch += 1;
+      pendingSecretSnapshot = null;
+      if (hostId) {
+        clearHostSecretSnapshot(hostId, bundle.registration * 1_000_000 + bundle.secretEpoch);
+      }
+    },
+    onUnsupported: () => {
+      secretStreamUnsupported = true;
+      pendingSecretSnapshot = null;
+      if (hostId) markHostSecretRuntimeUnsupported(hostId);
+    },
+    isDisposed,
+    canReconnect,
+  });
+
   // The installation exposes self through its directory even when the data streams are slow.
   async function identifyInstallation() {
     let directory;
@@ -658,6 +752,7 @@ export function connectInboxHostRpc(
     inboxResilient?.release();
     draftsResilient?.release();
     overviewResilient?.release();
+    secretResilient?.release();
     releaseDraftTransport?.();
     releaseDraftTransport = null;
     releaseWebDraftLifecycle();
@@ -667,6 +762,8 @@ export function connectInboxHostRpc(
       state.hosts.delete(hostId);
       markHostSubscriptionActive(hostId, false);
       markHostOverviewOffline(hostId, bundle.registration);
+      bundle.secretEpoch += 1;
+      clearHostSecretSnapshot(hostId, bundle.registration * 1_000_000 + bundle.secretEpoch);
     }
   };
 }
@@ -1128,6 +1225,138 @@ export async function undoOverviewCaptureOnHost(
     return { ok: false, error: "主写入主机当前离线，请稍后重试" };
   }
   return withBoundedTimeout(waited.bundle.undoOverviewCapture(captureId), 10_000, "撤销速记超时");
+}
+
+export async function actOnSecretRequestOnHost(
+  serverId: string,
+  input: SecretActInput,
+): Promise<SecretActOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("目标主机当前不可达，请稍后重试");
+  }
+  return withBoundedTimeout(waited.bundle.actOnSecret(input), 15_000, "凭据授权请求超时");
+}
+
+export async function revokeSudoLeaseOnHost(
+  serverId: string,
+  agentId: string,
+): Promise<SecretRevokeLeaseOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("目标主机当前不可达");
+  }
+  return withBoundedTimeout(waited.bundle.revokeSudoLease(agentId), 8_000, "撤销授权超时");
+}
+
+export async function requestProactiveSecretTicketOnHost(
+  serverId: string,
+  agentId: string,
+): Promise<SecretProactiveTicketOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("目标主机当前不可达，请稍后重试");
+  }
+  return withBoundedTimeout(waited.bundle.requestProactiveSecretTicket(agentId), 8_000, "获取加密票据超时");
+}
+
+export async function submitProactiveSecretOnHost(
+  serverId: string,
+  input: SecretProactiveSubmitInput,
+): Promise<SecretProactiveSubmitOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("目标主机当前不可达，请稍后重试");
+  }
+  return withBoundedTimeout(waited.bundle.submitProactiveSecret(input), 15_000, "提交一次性密钥超时");
+}
+
+export async function fetchHostKeychainStatus(
+  serverId: string,
+  refresh = false,
+): Promise<SecretKeychainStatusOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("当前主机连接尚未就绪");
+  }
+  return withBoundedTimeout(waited.bundle.fetchKeychainStatus(refresh), 15_000, "读取本机安全状态超时");
+}
+
+export async function requestHostKeychainTicket(
+  serverId: string,
+): Promise<SecretKeychainTicketOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("当前主机连接尚未就绪");
+  }
+  return withBoundedTimeout(waited.bundle.requestKeychainTicket(), 8_000, "获取安全票据超时");
+}
+
+export async function setHostKeychainPassword(
+  serverId: string,
+  input: SecretKeychainSetInput,
+): Promise<SecretKeychainSetOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    return { ok: false, available: false, error: "当前主机连接尚未就绪" };
+  }
+  return withBoundedTimeout(waited.bundle.setKeychainPassword(input), 15_000, "写入 Keychain 超时");
+}
+
+export async function clearHostKeychainPassword(
+  serverId: string,
+): Promise<SecretKeychainClearOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    return { ok: false, cleared: false, error: "当前主机连接尚未就绪" };
+  }
+  return withBoundedTimeout(waited.bundle.clearKeychainPassword(), 10_000, "清除 Keychain 超时");
+}
+
+export async function listHostBwsSecrets(
+  serverId: string,
+  refresh = false,
+): Promise<SecretListBwsOutput> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    return { available: false, items: [], error: "目标主机当前不可达" };
+  }
+  return withBoundedTimeout(waited.bundle.listBwsSecrets(refresh), 15_000, "读取 Bitwarden 列表超时");
+}
+
+export async function refreshHostSecretSnapshot(
+  serverId: string,
+  refreshCapabilities = false,
+): Promise<HostSecretRuntimeSnapshot | null> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) return null;
+  const { bundle } = waited;
+  const { secretEpoch } = bundle;
+  const epochToken = bundle.registration * 1_000_000 + secretEpoch;
+  try {
+    const snap = await withBoundedTimeout(
+      bundle.fetchSecretSnapshot(refreshCapabilities),
+      8_000,
+      "HOST_SECRET_SNAPSHOT_TIMEOUT",
+    );
+    // Reject late responses if host disconnected, re-registered, or stream epoch advanced (Finding #10).
+    if (!isCurrentBundle(serverId, bundle) || bundle.secretEpoch !== secretEpoch) {
+      return null;
+    }
+    if (snap && snap.serverId === serverId) {
+      receiveHostSecretSnapshot(snap, epochToken);
+      return snap;
+    }
+    return null;
+  } catch (error) {
+    if (!isCurrentBundle(serverId, bundle) || bundle.secretEpoch !== secretEpoch) {
+      return null;
+    }
+    if (isUnsupportedSubscriptionError(error)) {
+      markHostSecretRuntimeUnsupported(serverId);
+    }
+    return null;
+  }
 }
 
 export function useReadLinkedFile(): (

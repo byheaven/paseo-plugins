@@ -15,7 +15,7 @@ import {
   type InboxAnswerDraft,
   type InboxHistoryAction,
   type InboxHistoryEntry,
-  type InboxItemKind,
+  type PersistedInboxItemKind,
   type ParsedQuestion,
 } from "./types";
 
@@ -676,7 +676,7 @@ export function mergeHostHistoryEntries(params: {
   return dropReopenedDismissals(merged).sort((a, b) => b.handledAtMs - a.handledAtMs || a.id.localeCompare(b.id));
 }
 
-export function isQuestionHistoryKind(kind: InboxItemKind): boolean {
+export function isQuestionHistoryKind(kind: PersistedInboxItemKind): boolean {
   return (
     kind === "structured-question" ||
     kind === "text-question" ||

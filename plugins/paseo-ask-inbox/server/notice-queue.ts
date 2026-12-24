@@ -17,7 +17,7 @@ import {
   recoveryClaimKey,
   type FailureKind,
 } from "../shared/recovery-contract";
-import { ACTIVE_WINDOW_MS, ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
+import { ACTIVE_WINDOW_MS, ASK_INBOX_SCREEN_ID, type PersistedInboxItem } from "../shared/types";
 import type { AskNotifier } from "./notifier";
 import {
   evaluateSettledFailure,
@@ -72,7 +72,7 @@ function noticeKey(n: Pending["notice"]): string {
   }
 }
 
-function matches(n: Notice, item: InboxItem): boolean {
+function matches(n: Notice, item: PersistedInboxItem): boolean {
   if (n.agentId !== item.agentId) return false;
   switch (n.kind) {
     case "structured-question": return item.kind === n.kind && item.cardId === n.cardId;
@@ -86,7 +86,7 @@ function matches(n: Notice, item: InboxItem): boolean {
   }
 }
 
-function preview(item: InboxItem): string {
+function preview(item: PersistedInboxItem): string {
   switch (item.kind) {
     case "permission":
       return `待审批 · ${summarizeQuestionTitle(item.description || item.inputPreview || item.requestTitle)}`;
@@ -397,7 +397,7 @@ export class NoticeQueue {
     }
   }
 
-  private async replyReady(row: Pending, item: InboxItem, paseo: Paseo) {
+  private async replyReady(row: Pending, item: PersistedInboxItem, paseo: Paseo) {
     const n = row.notice;
     if (!("originTurnId" in n) || row.turnEnd === "interrupted") return true;
     const page = await paseo.agents.ref(item.agentId).timeline.refetch({
@@ -439,7 +439,7 @@ export class NoticeQueue {
     return false;
   }
 
-  private async send(key: string, row: Pending, item: InboxItem, paseo: Paseo) {
+  private async send(key: string, row: Pending, item: PersistedInboxItem, paseo: Paseo) {
     if ("originTurnId" in row.notice && !(await this.replyReady(row, item, paseo))) {
       this.retryRead(key, paseo);
       return;

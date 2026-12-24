@@ -13,6 +13,12 @@ import {
   type InboxDraftRecord,
   type InboxViewState,
 } from "../shared/drafts";
+import { SECRET_REQUEST_FINGERPRINT_PREFIX } from "../shared/secret-request";
+
+function sanitizePersistedSelectedFingerprint(fp: string | null): string | null {
+  if (!fp || fp.startsWith(SECRET_REQUEST_FINGERPRINT_PREFIX)) return null;
+  return fp;
+}
 
 export interface WebDraftStorageAdapter {
   readonly isWeb: () => boolean;
@@ -131,7 +137,12 @@ function buildDeviceCache(store: DraftStoreState): DeviceDraftsCache {
   return {
     drafts: persistedDrafts,
     deletedAt: Object.fromEntries(store.deletedAt.entries()),
-    viewState: { ...store.viewState },
+    viewState: {
+      ...store.viewState,
+      selectedFingerprint: sanitizePersistedSelectedFingerprint(
+        store.viewState.selectedFingerprint,
+      ),
+    },
   };
 }
 
@@ -267,7 +278,12 @@ function applyCacheMerge(store: DraftStoreState, cache: DeviceDraftsCache): bool
   }
 
   if (!store.viewStateTouchedInSession) {
-    const nextView = cache.viewState;
+    const nextView: InboxViewState = {
+      ...cache.viewState,
+      selectedFingerprint: sanitizePersistedSelectedFingerprint(
+        cache.viewState.selectedFingerprint,
+      ),
+    };
     if (
       nextView.selectedFingerprint !== store.viewState.selectedFingerprint ||
       nextView.viewMode !== store.viewState.viewMode ||
@@ -276,7 +292,7 @@ function applyCacheMerge(store: DraftStoreState, cache: DeviceDraftsCache): bool
       nextView.historyGroupMode !== store.viewState.historyGroupMode ||
       nextView.historyTypeFilter !== store.viewState.historyTypeFilter
     ) {
-      store.viewState = { ...nextView };
+      store.viewState = nextView;
       changed = true;
     }
   }
@@ -369,8 +385,8 @@ export function setInboxViewState(patch: Partial<InboxViewState>): void {
   const next: InboxViewState = {
     selectedFingerprint:
       patch.selectedFingerprint !== undefined
-        ? patch.selectedFingerprint
-        : store.viewState.selectedFingerprint,
+        ? sanitizePersistedSelectedFingerprint(patch.selectedFingerprint)
+        : sanitizePersistedSelectedFingerprint(store.viewState.selectedFingerprint),
     viewMode: patch.viewMode !== undefined ? patch.viewMode : store.viewState.viewMode,
     groupMode: patch.groupMode !== undefined ? patch.groupMode : store.viewState.groupMode,
     typeFilter: patch.typeFilter !== undefined ? patch.typeFilter : store.viewState.typeFilter,

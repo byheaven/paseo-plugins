@@ -1,7 +1,13 @@
 import { z } from "zod";
 import { askCardDataSchema } from "./ask-card";
 import { errorRetrySummarySchema, failureKindSchema } from "./recovery-contract";
-import type { InboxItem, InboxItemKind, PrimaryReturnCandidate, PrimaryReturnTarget } from "./types";
+import type {
+  InboxItem,
+  InboxItemKind,
+  PersistedInboxItem,
+  PrimaryReturnCandidate,
+  PrimaryReturnTarget,
+} from "./types";
 
 const parsedOptionSchema = z.object({
   letter: z.string(),
@@ -51,7 +57,7 @@ const questionBaseShape = {
   replyPromptSummary: z.string(),
 };
 
-export const inboxItemSchema: z.ZodType<InboxItem> = z.discriminatedUnion("kind", [
+export const inboxItemSchema: z.ZodType<PersistedInboxItem> = z.discriminatedUnion("kind", [
   z.object({
     ...questionBaseShape,
     kind: z.literal("structured-question"),
@@ -159,13 +165,14 @@ export function shortHostLabel(label: string, stripPrefix?: string): string {
 }
 
 function priorityRank(kind: InboxItemKind): number {
+  if (kind === "secret-request") return -1;
   if (kind === "permission") return 0;
   if (kind === "error") return 1;
   if (kind === "report") return 3;
   return 2;
 }
 
-export function sortInboxItems(items: InboxItem[]): InboxItem[] {
+export function sortInboxItems<T extends InboxItem>(items: T[]): T[] {
   return items.sort((a, b) => {
     const rankDiff = priorityRank(a.kind) - priorityRank(b.kind);
     if (rankDiff !== 0) return rankDiff;

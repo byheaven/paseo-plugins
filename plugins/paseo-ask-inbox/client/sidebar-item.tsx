@@ -6,6 +6,7 @@ import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import { isRateLimitErrorItem } from "../shared/recovery-contract";
+import { summarizeSecretRequest } from "../shared/secret-request";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import { useCrossHostInbox } from "./inbox-data";
 import { useUnsentWork } from "./unsent-work";
@@ -19,6 +20,9 @@ import { typeScale } from "./theme";
 const MAX_INLINE_ITEMS = 6;
 
 function inlineSubtitle(item: InboxItem): string {
+  if (item.kind === "secret-request") {
+    return summarizeSecretRequest(item.request);
+  }
   if (item.kind === "report") {
     return item.summary || "定时汇报待阅";
   }
@@ -239,7 +243,7 @@ function AskInboxSidebarHeaderContent({
                         height: 6,
                         borderRadius: 3,
                         backgroundColor:
-                          item.kind === "permission"
+                          item.kind === "secret-request" || item.kind === "permission"
                             ? colors.statusWarning
                             : item.kind === "error"
                               ? isRateLimitErrorItem(item)

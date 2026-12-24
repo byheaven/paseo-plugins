@@ -64,9 +64,9 @@ import {
   ACTIVE_WINDOW_MS,
   READ_AT_METADATA_KEY,
   type ErrorInboxItem,
-  type InboxItem,
   type NativeQuestionInboxItem,
   type PermissionInboxItem,
+  type PersistedInboxItem,
   type PrimaryReturnTarget,
   type ProjectClassification,
   type ProjectedTimelineRow,
@@ -82,7 +82,7 @@ type ListedAgent = Awaited<ReturnType<ServerPaseo["agents"]["list"]>>["entries"]
 
 interface CachedAgentScan {
   cacheKey: string;
-  item: InboxItem | null;
+  item: PersistedInboxItem | null;
 }
 
 interface CachedActivity {
@@ -93,7 +93,7 @@ interface CachedActivity {
 
 interface DiskCacheFile {
   version: 1;
-  entries: Array<{ agentId: string; cacheKey: string; item: InboxItem | null }>;
+  entries: Array<{ agentId: string; cacheKey: string; item: PersistedInboxItem | null }>;
   activity?: Array<CachedActivity & { agentId: string }>;
 }
 
@@ -435,7 +435,7 @@ export class InboxIndexer {
     for (const listener of this.listeners) listener(this.currentSnapshot);
   }
 
-  private isAcceptedCard(item: InboxItem): boolean {
+  private isAcceptedCard(item: PersistedInboxItem): boolean {
     return item.kind === "structured-question" && this.acceptedCards.has(JSON.stringify([item.agentId, item.cardId]));
   }
 
@@ -764,7 +764,7 @@ export class InboxIndexer {
       workspaceByAgentId.set(entry.agent.id, entry.agent.workspaceId ?? null);
     }
 
-    const items: InboxItem[] = [];
+    const items: PersistedInboxItem[] = [];
     const workspaceAgents: ListedAgent[] = [];
     const awaitingWorkspaceIds = new Set<string>();
     const competingQuestions: NativeQuestionInboxItem[][] = [];
@@ -1064,7 +1064,7 @@ export class InboxIndexer {
     const textResults = await runWithConcurrency(
       textCandidates,
       TIMELINE_CONCURRENCY,
-      async (candidate): Promise<InboxItem | null> => {
+      async (candidate): Promise<PersistedInboxItem | null> => {
         const {
           agent,
           agentTitle,
@@ -1369,7 +1369,7 @@ export class InboxIndexer {
     isBot: boolean;
     scheduleId: string | null;
     pendingCards: readonly AskCardData[];
-  }): Promise<{ cacheable: boolean; item: InboxItem | null }> {
+  }): Promise<{ cacheable: boolean; item: PersistedInboxItem | null }> {
     const {
       paseo,
       identity,

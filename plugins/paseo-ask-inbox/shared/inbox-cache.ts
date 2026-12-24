@@ -6,7 +6,7 @@ import {
   sortInboxItems,
   type HostInboxSnapshot,
 } from "./inbox-snapshot";
-import type { InboxItem, InboxItemKind } from "./types";
+import type { PersistedInboxItem, PersistedInboxItemKind } from "./types";
 
 export const INBOX_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const INBOX_CACHE_TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -74,7 +74,7 @@ export const inboxSnapshotDeviceSettings = defineSettings({
   schema: deviceInboxCacheSchema,
 });
 
-export function isQuestionInboxItemKind(kind: InboxItemKind): boolean {
+export function isQuestionInboxItemKind(kind: PersistedInboxItemKind): boolean {
   return kind === "structured-question" || kind === "text-question" || kind === "native-question";
 }
 
@@ -136,7 +136,7 @@ function hasPendingReadOp(
 }
 
 export function isInboxItemSuppressedByLocalState(params: {
-  readonly item: InboxItem;
+  readonly item: PersistedInboxItem;
   readonly isLiveSnapshot: boolean;
   readonly settledAt: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
   readonly dismissedAgents: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
@@ -238,7 +238,7 @@ export function boundSnapshotForCache(
     delete candidate.workspaceActivityAtMs;
     if (estimateUtf8Bytes(candidate) <= maxBytes) return candidate;
   }
-  const kept: InboxItem[] = [];
+  const kept: PersistedInboxItem[] = [];
   for (const item of sorted) {
     const next: HostInboxSnapshot = { ...candidate, items: [...kept, item] };
     if (estimateUtf8Bytes(next) <= maxBytes) {

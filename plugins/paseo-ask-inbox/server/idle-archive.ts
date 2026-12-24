@@ -130,6 +130,11 @@ export interface IdleArchiveDeps {
     readonly readable: boolean;
     readonly agentIds: readonly string[];
   }>;
+  readonly getActiveSecretState?: () => Promise<{
+    readonly readable: boolean;
+    readonly agentIds: readonly string[];
+    readonly workspaceIds: readonly string[];
+  }>;
   readonly listScheduleTargets?: () => Promise<ActiveScheduleTargets>;
   readonly beforeSweep?: (paseo: Paseo) => Promise<void>;
   readonly createHost?: (paseo: Paseo) => IdleArchiveHost;
@@ -841,12 +846,18 @@ export function computeLastActivityMs(
   return { ok: true, lastActivityMs: Math.max(...parsed) };
 }
 
-type ArchiveReaders = Pick<IdleArchiveDeps, "getInboxSnapshot" | "getPendingAnnotationState" | "listScheduleTargets">;
+type ArchiveReaders = Pick<
+  IdleArchiveDeps,
+  "getInboxSnapshot" | "getPendingAnnotationState" | "getActiveSecretState" | "listScheduleTargets"
+>;
 
 export async function readArchiveState(paseo: Paseo, host: IdleArchiveHost, readers: ArchiveReaders) {
-  const [inbox, annotations, schedules, workspaces, agents, terminals] = await Promise.all([
+  const [inbox, annotations, activeSecrets, schedules, workspaces, agents, terminals] = await Promise.all([
     readers.getInboxSnapshot(paseo).catch(() => null),
     readers.getPendingAnnotationState().catch(() => null),
+    readers.getActiveSecretState
+      ? readers.getActiveSecretState().catch(() => null)
+      : Promise.resolve({ readable: true, agentIds: [] as string[], workspaceIds: [] as string[] }),
     (readers.listScheduleTargets ?? listActiveScheduleTargets)().catch(() => null),
     host.listWorkspaces().catch(() => null),
     host.listAgents().catch(() => null),
@@ -855,6 +866,7 @@ export async function readArchiveState(paseo: Paseo, host: IdleArchiveHost, read
   if (!inbox) return { error: "inbox_snapshot_failed" } as const;
   if (inbox.incomplete) return { error: "inbox_scan_incomplete" } as const;
   if (!annotations?.readable) return { error: "annotations_unreadable" } as const;
+  if (!activeSecrets?.readable) return { error: "secret_state_unreadable" } as const;
   if (!schedules?.readable) return { error: "schedules_unreadable" } as const;
   if (!workspaces?.complete || !agents?.complete) return { error: "incomplete_enumeration" } as const;
   if (!terminals?.readable) return { error: "terminals_unreadable" } as const;
@@ -866,6 +878,8 @@ export async function readArchiveState(paseo: Paseo, host: IdleArchiveHost, read
       inboxSnapshot: inbox.snapshot,
       failedInboxAgentIds: inbox.failedAgentIds,
       pendingAnnotationAgentIds: new Set(annotations.agentIds),
+      activeSecretAgentIds: new Set(activeSecrets.agentIds),
+      activeSecretWorkspaceIds: new Set(activeSecrets.workspaceIds),
       liveTerminals: terminals.terminals,
       scheduleTargets: schedules,
     },
@@ -911,7 +925,19 @@ export function workspaceBlocker(
   optOutLabel: string,
   supersededScheduleId?: string,
 ): string | null {
-  const { allWorkspaces, inboxSnapshot, failedInboxAgentIds, pendingAnnotationAgentIds, liveTerminals, scheduleTargets } = state;
+  const {
+    allWorkspaces,
+    inboxSnapshot,
+    failedInboxAgentIds,
+    pendingAnnotationAgentIds,
+    activeSecretAgentIds,
+    activeSecretWorkspaceIds,
+    liveTerminals,
+    scheduleTargets,
+  } = state;
+  if (workspace && activeSecretWorkspaceIds.has(workspace.id)) {
+    return "active_secret_request";
+  }
   if (workspace) {
     const blocker = workspaceStateBlocker(workspace, optOutLabel);
     if (blocker) return blocker;
@@ -970,6 +996,9 @@ export function workspaceBlocker(
     if (pendingAnnotationAgentIds.has(agent.id)) {
       return "pending_annotation";
     }
+    if (activeSecretAgentIds.has(agent.id)) {
+      return "active_secret_request";
+    }
   }
 
   if (workspace && inboxSnapshot.awaitingWorkspaceIds?.includes(workspace.id)) {
@@ -1018,6 +1047,7 @@ export class IdleArchiveCoordinator {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private scheduledIntervalMinutes: number | null = null;
   private inFlight: Promise<IdleArchiveSweepSummary> | null = null;
+  private readonly archivingWorkspaceIds = new Set<string>();
   private disposed = false;
 
   private readonly getConfig: IdleArchiveDeps["getConfig"];
@@ -1038,6 +1068,10 @@ export class IdleArchiveCoordinator {
     this.now = deps.now ?? Date.now;
     this.log = deps.log ?? ((msg) => console.warn(msg));
     this.warn = deps.warn ?? ((msg, err) => console.warn(msg, err ?? ""));
+  }
+
+  isWorkspaceArchiving(workspaceId: string | null | undefined): boolean {
+    return Boolean(workspaceId && this.archivingWorkspaceIds.has(workspaceId));
   }
 
   adopt(paseo: Paseo): void {
@@ -1243,8 +1277,30 @@ export class IdleArchiveCoordinator {
         })
         .catch(() => {});
 
+      // Lock out new secret authorizations and recheck immediately before archive commit so
+      // a secret request created while awaiting setMetadata aborts archive cleanly (Finding #9).
+      this.archivingWorkspaceIds.add(workspace.id);
       let archiveResult: IdleArchiveArchiveResult;
       try {
+        if (this.readers.getActiveSecretState) {
+          const postMetaSecret = await this.readers.getActiveSecretState().catch(() => null);
+          const secretBlocked =
+            !postMetaSecret?.readable ||
+            postMetaSecret.workspaceIds.includes(workspace.id) ||
+            members.some((member) => postMetaSecret.agentIds.includes(member.id));
+          if (secretBlocked) {
+            if (snapshotReceipt) {
+              await this.rollbackSnapshot(snapshotReceipt).catch((err) => {
+                this.warn(`[paseo-ask-inbox] failed to rollback WIP snapshot for ${workspace.id}`, err);
+              });
+            }
+            summary.skipped.push({
+              workspaceId: workspace.id,
+              reason: !postMetaSecret?.readable ? "secret_state_unreadable" : "active_secret_request",
+            });
+            continue;
+          }
+        }
         archiveResult = await host.archive(workspace.id);
       } catch (error) {
         // Keep the local snapshot intact when archive outcome is unknown (e.g. RPC timeout after start).
@@ -1252,6 +1308,8 @@ export class IdleArchiveCoordinator {
         this.warn(`[paseo-ask-inbox] idle-archive threw for ${workspace.id}: ${message}`);
         summary.failed.push({ workspaceId: workspace.id, error: message });
         continue;
+      } finally {
+        this.archivingWorkspaceIds.delete(workspace.id);
       }
 
       const hasWarnings = Array.isArray(archiveResult.warnings) && archiveResult.warnings.length > 0;
