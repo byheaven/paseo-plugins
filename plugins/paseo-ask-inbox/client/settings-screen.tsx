@@ -22,9 +22,16 @@ import {
   projectOverviewConfigSchema,
   type AskInboxConfig,
 } from "../shared/settings";
+import { sealSecretJson } from "../shared/secret-seal";
 import { z } from "zod";
 import { setInlineChatAnnotationsEnabled } from "./chat-annotation-store";
-import { typeScale } from "./theme";
+import {
+  clearHostKeychainPassword,
+  fetchHostKeychainStatus,
+  requestHostKeychainTicket,
+  setHostKeychainPassword,
+} from "./rpc-bridge";
+import { accentTextColor, typeScale } from "./theme";
 
 type ReadySettings = Extract<
   SettingsState<typeof askInboxSettings.schema>,
@@ -92,8 +99,59 @@ function ReadyAskInboxSettings({
   const [idleArchiveSnapshotDirty, setIdleArchiveSnapshotDirty] = useState(
     settings.values.idleArchiveSnapshotDirtyWorktrees,
   );
+  const [secretRuntimeEnabled, setSecretRuntimeEnabled] = useState(
+    settings.values.secretRuntime.enabled,
+  );
+  const [hostSecStatus, setHostSecStatus] = useState<{
+    loading: boolean;
+    supported: boolean;
+    available: boolean;
+    bwsAvailable: boolean;
+    bwsItemCount: number | null;
+    hostLabel: string;
+    error?: string;
+  }>({
+    loading: true,
+    supported: false,
+    available: false,
+    bwsAvailable: false,
+    bwsItemCount: null,
+    hostLabel: "",
+  });
+  const [editingKeychainPassword, setEditingKeychainPassword] = useState(false);
+  const [keychainPasswordInput, setKeychainPasswordInput] = useState("");
+  const [keychainBusy, setKeychainBusy] = useState(false);
+  const [keychainMessage, setKeychainMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(
+    null,
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  const loadHostSecurityStatus = async (refresh = false) => {
+    setHostSecStatus((prev) => ({ ...prev, loading: true, error: undefined }));
+    try {
+      const res = await fetchHostKeychainStatus(hostId, refresh);
+      setHostSecStatus({
+        loading: false,
+        supported: res.supported,
+        available: res.available,
+        bwsAvailable: res.bwsAvailable,
+        bwsItemCount: res.bwsItemCount,
+        hostLabel: res.hostLabel,
+        error: res.error,
+      });
+    } catch (err) {
+      setHostSecStatus((prev) => ({
+        ...prev,
+        loading: false,
+        error: err instanceof Error ? err.message : "读取本机安全状态失败",
+      }));
+    }
+  };
+
+  useEffect(() => {
+    void loadHostSecurityStatus(false);
+  }, [hostId]);
 
   useEffect(() => {
     setInlineChatAnnotations(settings.values.inlineChatAnnotations);
@@ -109,7 +167,83 @@ function ReadyAskInboxSettings({
     setIdleArchiveDaysText(String(settings.values.idleArchiveDays));
     setIdleArchiveOptOutLabel(settings.values.idleArchiveOptOutLabel);
     setIdleArchiveSnapshotDirty(settings.values.idleArchiveSnapshotDirtyWorktrees);
+    setSecretRuntimeEnabled(settings.values.secretRuntime.enabled);
   }, [settings.revision, settings.values]);
+
+  const handleToggleSecretRuntime = async (nextValue: boolean) => {
+    setValidationError(null);
+    setSavedNotice(false);
+    setSecretRuntimeEnabled(nextValue);
+    const saved = await settings.save(
+      {
+        ...settings.values,
+        secretRuntime: {
+          ...settings.values.secretRuntime,
+          enabled: nextValue,
+        },
+      },
+      settings.revision,
+    );
+    if (saved) {
+      setSavedNotice(true);
+    } else {
+      setSecretRuntimeEnabled(settings.values.secretRuntime.enabled);
+    }
+  };
+
+  const handleSaveKeychainPassword = async () => {
+    if (!keychainPasswordInput || keychainBusy) return;
+    setKeychainBusy(true);
+    setKeychainMessage(null);
+    const plain = keychainPasswordInput;
+    try {
+      const { ticket } = await requestHostKeychainTicket(hostId);
+      const sealed = sealSecretJson(ticket, { password: plain });
+      const res = await setHostKeychainPassword(hostId, { ticketId: ticket.id, sealed });
+      setKeychainPasswordInput("");
+      if (res.ok) {
+        setEditingKeychainPassword(false);
+        setHostSecStatus((prev) => ({ ...prev, available: res.available }));
+        setKeychainMessage({ tone: "ok", text: "已加密写入当前主机登录钥匙串" });
+      } else {
+        setKeychainMessage({ tone: "err", text: res.error || "写入钥匙串失败" });
+      }
+    } catch (err) {
+      setKeychainMessage({
+        tone: "err",
+        text: err instanceof Error ? err.message : "写入钥匙串失败",
+      });
+    } finally {
+      setKeychainBusy(false);
+    }
+  };
+
+  const handleClearKeychainPassword = async () => {
+    if (keychainBusy) return;
+    setKeychainBusy(true);
+    setKeychainMessage(null);
+    try {
+      const res = await clearHostKeychainPassword(hostId);
+      setKeychainPasswordInput("");
+      setEditingKeychainPassword(false);
+      if (res.ok) {
+        setHostSecStatus((prev) => ({ ...prev, available: false }));
+        setKeychainMessage({
+          tone: "ok",
+          text: res.cleared ? "已清除本机保存的管理员密码" : "本机未保存管理员密码",
+        });
+      } else {
+        setKeychainMessage({ tone: "err", text: res.error || "清除失败" });
+      }
+    } catch (err) {
+      setKeychainMessage({
+        tone: "err",
+        text: err instanceof Error ? err.message : "清除失败",
+      });
+    } finally {
+      setKeychainBusy(false);
+    }
+  };
 
   const handleToggleInlineAnnotations = async (nextValue: boolean) => {
     setValidationError(null);
@@ -208,6 +342,10 @@ function ReadyAskInboxSettings({
       idleArchiveDays: parsedIdleDays,
       idleArchiveOptOutLabel: idleArchiveOptOutLabel.trim(),
       idleArchiveSnapshotDirtyWorktrees: idleArchiveSnapshotDirty,
+      secretRuntime: {
+        ...settings.values.secretRuntime,
+        enabled: secretRuntimeEnabled,
+      },
     };
 
     const saved = await settings.save(next, settings.revision);
@@ -227,6 +365,7 @@ function ReadyAskInboxSettings({
   };
 
   const type = typeScale(theme);
+  const accentText = accentTextColor(theme);
   const multilineStyle = {
     color: theme.colors.foreground,
     backgroundColor: theme.colors.surface0,
@@ -242,6 +381,184 @@ function ReadyAskInboxSettings({
 
   return (
     <>
+      <SettingsSection title="本机安全与密码授权">
+        <SettingsCard>
+          <SettingsSwitch
+            label="启用零明文 sudo 与秘密输入运行时"
+            hint="交互式会话执行 sudo、申请一次性密钥（/secret 或 request_secret）或终端口令时，直接在对话底部与收件箱弹出加密输入卡。"
+            value={secretRuntimeEnabled}
+            disabled={settings.saving}
+            onValueChange={(nextValue) => void handleToggleSecretRuntime(nextValue)}
+            testID="ask-inbox-secret-runtime-switch"
+          />
+
+          <SettingsRow
+            label={`本机管理员密码（macOS Keychain）${hostSecStatus.hostLabel ? ` · ${hostSecStatus.hostLabel}` : ""}`}
+            hint={
+              hostSecStatus.loading
+                ? "正在检测当前主机 Keychain 状态…"
+                : !hostSecStatus.supported
+                  ? "当前主机非 macOS，仅支持手动输入"
+                  : hostSecStatus.available
+                    ? "已保存，sudo 弹窗支持服务端一键授权（同轮后续 sudo 默认放行，可随时撤销）"
+                    : "未保存，可在此加密录入或在首次 sudo 弹窗勾选记住"
+            }
+          >
+            <View style={{ width: "100%", marginTop: 8, gap: 8 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                {hostSecStatus.supported ? (
+                  <Pressable
+                    testID="ask-inbox-keychain-edit-button"
+                    accessibilityRole="button"
+                    disabled={keychainBusy}
+                    onPress={() => {
+                      setKeychainMessage(null);
+                      setKeychainPasswordInput("");
+                      setEditingKeychainPassword((prev) => !prev);
+                    }}
+                    style={({ pressed }) => ({
+                      minHeight: 34,
+                      paddingHorizontal: 12,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                      justifyContent: "center",
+                    })}
+                  >
+                    <Text style={{ color: theme.colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
+                      {editingKeychainPassword
+                        ? "取消"
+                        : hostSecStatus.available
+                          ? "更新密码"
+                          : "保存本机密码"}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                {hostSecStatus.supported && hostSecStatus.available ? (
+                  <Pressable
+                    testID="ask-inbox-keychain-clear-button"
+                    accessibilityRole="button"
+                    disabled={keychainBusy}
+                    onPress={() => void handleClearKeychainPassword()}
+                    style={({ pressed }) => ({
+                      minHeight: 34,
+                      paddingHorizontal: 12,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.statusDanger,
+                      backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                      justifyContent: "center",
+                      opacity: keychainBusy ? 0.5 : 1,
+                    })}
+                  >
+                    <Text style={{ color: theme.colors.statusDanger, fontSize: type.sm, fontWeight: "600" }}>
+                      清除
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+
+              {editingKeychainPassword ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <TextInput
+                    testID="ask-inbox-keychain-password-input"
+                    value={keychainPasswordInput}
+                    onChangeText={setKeychainPasswordInput}
+                    placeholder="输入当前主机管理员密码"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    textContentType="password"
+                    autoComplete="off"
+                    editable={!keychainBusy}
+                    onSubmitEditing={() => void handleSaveKeychainPassword()}
+                    style={{
+                      flex: 1,
+                      minHeight: 38,
+                      paddingHorizontal: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                      color: theme.colors.foreground,
+                      fontSize: type.sm,
+                    }}
+                  />
+                  <Pressable
+                    testID="ask-inbox-keychain-save-button"
+                    accessibilityRole="button"
+                    disabled={keychainBusy || !keychainPasswordInput}
+                    onPress={() => void handleSaveKeychainPassword()}
+                    style={({ pressed }) => ({
+                      minHeight: 38,
+                      paddingHorizontal: 14,
+                      borderRadius: 8,
+                      backgroundColor: theme.colors.accent,
+                      justifyContent: "center",
+                      opacity: keychainBusy || !keychainPasswordInput ? 0.5 : pressed ? 0.85 : 1,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        color: theme.colors.accentForeground,
+                        fontSize: type.sm,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {keychainBusy ? "写入中…" : "加密保存"}
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+
+              {keychainMessage ? (
+                <Text
+                  style={{
+                    color:
+                      keychainMessage.tone === "ok"
+                        ? accentText
+                        : theme.colors.statusDanger,
+                    fontSize: type.caption,
+                  }}
+                >
+                  {keychainMessage.text}
+                </Text>
+              ) : null}
+            </View>
+          </SettingsRow>
+
+          <SettingsAction
+            label="Bitwarden Secrets (bws) 只读授权"
+            hint={
+              hostSecStatus.loading
+                ? "正在检测…"
+                : hostSecStatus.bwsAvailable
+                  ? `已就绪 · 检测到 ${hostSecStatus.bwsItemCount ?? 0} 条密钥（仅在卡片展示名称与项目元数据）`
+                  : hostSecStatus.error || "未检测到可用的 bws 或本机 Keychain 中的 bws-access-token"
+            }
+            actionLabel="重新检测"
+            disabled={hostSecStatus.loading}
+            onPress={() => void loadHostSecurityStatus(true)}
+          />
+
+          <View
+            style={{
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              borderTopWidth: 1,
+              borderTopColor: theme.colors.border,
+            }}
+          >
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: type.caption, lineHeight: type.lineHeight(type.caption, 1.45) }}>
+              本机管理员密码仅写入当前主机的 macOS 登录钥匙串（同系统用户进程具备访问权限），不落盘到插件配置、聊天记录或模型上下文；一次性密钥仅驻留服务端内存，消费或超时后立即清零。
+            </Text>
+          </View>
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title="对话内按段批注">
         <SettingsCard>
           <SettingsSwitch
@@ -560,6 +877,7 @@ export function createAskInboxSettings(openInbox: () => void) {
   return function AskInboxSettings({ theme, host }: PluginSurfaceProps) {
     const settings = useSettings(askInboxSettings);
     const type = typeScale(theme);
+  const accentText = accentTextColor(theme);
 
     if (settings.status === "loading") {
       return <Text style={{ color: theme.colors.foregroundMuted, fontSize: type.sm }}>读取中…</Text>;

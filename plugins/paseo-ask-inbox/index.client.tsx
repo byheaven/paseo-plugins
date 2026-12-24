@@ -20,6 +20,11 @@ import {
   registerChatFooterAskCardActive,
 } from "./client/inline-ask-card";
 import { connectInboxHostRpc } from "./client/rpc-bridge";
+import { ChatFooterSecretCard } from "./client/secret-card";
+import {
+  openProactiveSecretComposer,
+  registerChatFooterSecretCardActive,
+} from "./client/secret-runtime-store";
 import { createAskInboxSettings } from "./client/settings-screen";
 import { AskInboxSidebarItem } from "./client/sidebar-item";
 import { webChatAnnotationStorageAdapter } from "./client/web";
@@ -162,15 +167,36 @@ export default function contribute(client: PluginClientContext) {
     ? () => {}
     : (() => {
         const unregisterFlag = registerChatFooterAskCardActive();
+        const unregisterSecretFlag = registerChatFooterSecretCardActive();
         const removeFooter = client.addChatFooterItem({
           id: "ask-inbox-pending-card",
           Component: ChatFooterAskCard,
         });
+        const removeSecretFooter = client.addChatFooterItem({
+          id: "ask-inbox-secret-card",
+          Component: ChatFooterSecretCard,
+        });
         return () => {
+          removeSecretFooter();
           removeFooter();
+          unregisterSecretFlag();
           unregisterFlag();
         };
       })();
+
+  // Only register /secret when addChatFooterItem can mount the proactive card in chat (Finding #12).
+  const removeSecretSlashCommand =
+    Boolean(client.addChatFooterItem) && typeof client.addSlashCommand === "function"
+      ? client.addSlashCommand({
+          name: "secret",
+          description: "安全注入一次性密码、API Key 或 Bitwarden 密钥（零明文）",
+          argumentHint: "[标签]",
+          context: "agent",
+          onSubmit({ agent, args }) {
+            openProactiveSecretComposer(agent.hostId, agent.id, args);
+          },
+        })
+      : () => {};
 
   const removeTimelineCard = client.addTimelineRenderer({
     kind: ASK_CARD_TIMELINE_KIND,
@@ -279,6 +305,7 @@ export default function contribute(client: PluginClientContext) {
     removeAskCardCall();
     removeCardAnswers();
     removeAskCardAnswer();
+    removeSecretSlashCommand();
     removeChatFooterCard();
     for (const cleanup of actionCleanups.reverse()) cleanup();
     removeSidebarView();

@@ -13,6 +13,7 @@ import {
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import { isRateLimitErrorItem, isRateLimitHistoryEntry } from "../shared/recovery-contract";
+import { summarizeSecretRequest } from "../shared/secret-request";
 import type {
   HistoryGroupMode,
   HistoryTypeFilter,
@@ -66,6 +67,9 @@ interface ItemSection {
 }
 
 function previewRowSubtitle(item: InboxItem): string {
+  if (item.kind === "secret-request") {
+    return summarizeSecretRequest(item.request);
+  }
   if (item.kind === "report") {
     return item.summary || "定时汇总待阅";
   }
@@ -85,6 +89,7 @@ function previewRowSubtitle(item: InboxItem): string {
 
 function matchesTypeFilter(candidate: InboxItem, filter: InboxTypeFilter): boolean {
   if (filter === "all") return true;
+  if (filter === "secrets") return candidate.kind === "secret-request";
   if (filter === "approvals") return candidate.kind === "permission";
   if (filter === "errors") return candidate.kind === "error";
   if (filter === "reports") return candidate.kind === "report";
@@ -100,8 +105,14 @@ function buildGroupedSections(items: readonly InboxItem[], mode: InboxGroupMode)
     return items.length > 0 ? [{ key: "all", label: "", order: 0, items: items.slice() }] : [];
   }
 
+  // Keep active secret requests strictly pinned above project/host sections (Finding #11).
+  const secretItems: InboxItem[] = [];
   const map = new Map<string, ItemSection>();
   for (const item of items) {
+    if (item.kind === "secret-request") {
+      secretItems.push(item);
+      continue;
+    }
     const key = mode === "project" ? item.projectKey : item.serverId;
     const label = mode === "project" ? item.projectLabel : item.hostLabel;
     const order = mode === "project" ? item.projectOrder : 0;
@@ -113,10 +124,18 @@ function buildGroupedSections(items: readonly InboxItem[], mode: InboxGroupMode)
     }
   }
 
-  return Array.from(map.values()).sort((a, b) => {
+  const grouped = Array.from(map.values()).sort((a, b) => {
     if (a.order !== b.order) return a.order - b.order;
     return a.label.localeCompare(b.label, "zh-CN");
   });
+
+  if (secretItems.length > 0) {
+    return [
+      { key: "__pinned_secrets__", label: "需立即处理 · 凭据授权", order: -1, items: secretItems },
+      ...grouped,
+    ];
+  }
+  return grouped;
 }
 
 export function AskInboxScreen(props: PluginScreenProps) {
@@ -289,6 +308,10 @@ function InboxScreen({
     [inbox.hostStates],
   );
 
+  const secretCount = useMemo(
+    () => inbox.items.filter((item) => item.kind === "secret-request").length,
+    [inbox.items],
+  );
   const approvalCount = useMemo(
     () => inbox.items.filter((item) => item.kind === "permission").length,
     [inbox.items],
@@ -865,7 +888,17 @@ function InboxScreen({
               </Text>
             </View>
           ) : null}
-          {item.kind === "permission" ? (
+          {item.kind === "secret-request" ? (
+            <Text
+              style={{ color: colors.statusWarning, fontSize: type.badge, fontWeight: "700" }}
+            >
+              {item.request.kind === "sudo"
+                ? "sudo"
+                : item.request.kind === "terminal-input"
+                  ? "终端口令"
+                  : "凭据"}
+            </Text>
+          ) : item.kind === "permission" ? (
             <Text
               style={{ color: colors.statusWarning, fontSize: type.badge, fontWeight: "700" }}
             >
@@ -980,12 +1013,13 @@ function InboxScreen({
       : []),
   ];
 
-  const activeCategories = [approvalCount, errorCount, questionCount, reportCount].filter(
+  const activeCategories = [secretCount, approvalCount, errorCount, questionCount, reportCount].filter(
     (c) => c > 0,
   ).length;
 
   const filterOptions: Array<{ id: InboxTypeFilter; label: string; count: number }> = [
     { id: "all", label: "全部", count: inbox.items.length },
+    ...(secretCount > 0 ? [{ id: "secrets" as const, label: "凭据", count: secretCount }] : []),
     ...(approvalCount > 0 ? [{ id: "approvals" as const, label: "审批", count: approvalCount }] : []),
     ...(errorCount > 0 ? [{ id: "errors" as const, label: errorFilterLabel, count: errorCount }] : []),
     ...(questionCount > 0 ? [{ id: "questions" as const, label: "待答", count: questionCount }] : []),

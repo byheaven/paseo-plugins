@@ -15,6 +15,7 @@ import type { AskNotifier } from "./notifier";
 
 const askToolName = "ask_user_async";
 export const CARD_GUIDANCE_KEY = "ask-inbox.cardGuidance";
+export const SECRET_GUIDANCE_KEY = "ask-inbox.secretGuidance";
 const cardGuidance =
   `For user decisions, look up ${askToolName} in your Paseo tools or on the paseo MCP server. If listed, load its schema as needed and call it. ` +
   "Paseo renders interactive cards even when the CLI or IDE reports no desktop UI. Fall back to text choices only if unavailable.";
@@ -28,9 +29,13 @@ export type AskToolLaunch = PluginSessionOpenRequest & {
   };
 };
 
-export function attachAskTool(request: AskToolLaunch, tool: AgentToolDefinition) {
+export function attachAskTool(
+  request: AskToolLaunch,
+  tool: AgentToolDefinition,
+  extraGuidance?: string,
+) {
   const { capabilities, appendSystemPrompt = [] } = request;
-  const guide =
+  const baseEligible =
     request.metadata?.[CARD_GUIDANCE_KEY] === 1 &&
     request.reason !== "import" &&
     request.purpose === "interactive" &&
@@ -39,12 +44,19 @@ export function attachAskTool(request: AskToolLaunch, tool: AgentToolDefinition)
     !/^(codex|omp)(-|$)/i.test(request.provider) &&
     capabilities?.tools &&
     capabilities.appendSystemPrompt &&
-    !capabilities.disabledTools?.includes(tool.name) &&
-    !appendSystemPrompt.includes(cardGuidance);
+    !capabilities.disabledTools?.includes(tool.name);
+  const fullGuidance =
+    extraGuidance && request.metadata?.[SECRET_GUIDANCE_KEY] === 1
+      ? `${cardGuidance} ${extraGuidance}`
+      : cardGuidance;
+  const alreadyPresent = appendSystemPrompt.some(
+    (entry) => entry === fullGuidance || entry === cardGuidance || entry.includes(cardGuidance),
+  );
+  const guide = Boolean(baseEligible && !alreadyPresent);
   return {
     ...request,
     tools: [...request.tools, tool],
-    ...(guide ? { appendSystemPrompt: [...appendSystemPrompt, cardGuidance] } : {}),
+    ...(guide ? { appendSystemPrompt: [...appendSystemPrompt, fullGuidance] } : {}),
   };
 }
 

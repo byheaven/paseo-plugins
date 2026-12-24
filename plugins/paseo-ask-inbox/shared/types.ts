@@ -3,6 +3,7 @@ import type { AskCardData } from "./ask-card";
 import type { BotSource } from "./bot-identity";
 import type { FailureKind } from "./rate-limit";
 import type { ErrorRetrySummary } from "./recovery-contract";
+import type { PendingSecretRequest } from "./secret-request";
 
 export type MetadataJsonValue =
   | string
@@ -65,7 +66,7 @@ export type InboxHistoryAction =
   | "acknowledged";
 
 export interface InboxHistoryMetadataRecord {
-  kind: InboxItemKind;
+  kind: PersistedInboxItemKind;
   failureKind?: FailureKind;
   action: InboxHistoryAction;
   handledAt: string;
@@ -92,7 +93,7 @@ export interface InboxHistoryEntry {
   agentId: string;
   workspaceId: string | null;
   provider: string;
-  kind: InboxItemKind;
+  kind: PersistedInboxItemKind;
   failureKind?: FailureKind;
   action: InboxHistoryAction;
   handledAtMs: number;
@@ -153,7 +154,7 @@ export interface ProjectClassification {
   order: number;
 }
 
-export type InboxItemKind =
+export type PersistedInboxItemKind =
   | "structured-question"
   | "text-question"
   | "native-question"
@@ -161,9 +162,17 @@ export type InboxItemKind =
   | "error"
   | "report";
 
+export type InboxItemKind = PersistedInboxItemKind | "secret-request";
+
 export type InboxGroupMode = "project" | "host" | "time";
 
-export type InboxTypeFilter = "all" | "approvals" | "errors" | "questions" | "reports";
+export type InboxTypeFilter =
+  | "all"
+  | "secrets"
+  | "approvals"
+  | "errors"
+  | "questions"
+  | "reports";
 
 export interface InboxItemBase {
   fingerprint: string;
@@ -246,16 +255,23 @@ export interface ReportInboxItem extends InboxItemBase {
   replyMessageId?: string;
 }
 
+export interface SecretRequestInboxItem extends InboxItemBase {
+  kind: "secret-request";
+  request: PendingSecretRequest;
+}
+
 export type QuestionInboxItem =
   | StructuredQuestionInboxItem
   | TextQuestionInboxItem
   | NativeQuestionInboxItem;
 
-export type InboxItem =
+export type PersistedInboxItem =
   | QuestionInboxItem
   | PermissionInboxItem
   | ErrorInboxItem
   | ReportInboxItem;
+
+export type InboxItem = PersistedInboxItem | SecretRequestInboxItem;
 
 export interface PrimaryReturnTarget {
   serverId: string;

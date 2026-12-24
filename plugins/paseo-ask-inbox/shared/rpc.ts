@@ -19,6 +19,14 @@ import {
   quickCaptureItemSchema,
   visionPrStatusSchema,
 } from "./project-overview";
+import {
+  bwsSecretMetadataSchema,
+  hostSecretRuntimeSnapshotSchema,
+  proactiveSecretSubmitInputSchema,
+  secretActionInputSchema,
+  secretActionOutputSchema,
+} from "./secret-request";
+import { sealedEnvelopeSchema, sealingTicketSchema } from "./secret-seal";
 
 export const readLinkedFileRpc = defineRpc({
   name: "ask-inbox.read-file",
@@ -462,6 +470,115 @@ export const overviewCaptureUndoRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     removed: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const secretRuntimeSnapshotRpc = defineRpc({
+  name: "ask-inbox.secret.snapshot",
+  input: z.object({
+    refreshCapabilities: z.boolean().optional(),
+  }),
+  output: hostSecretRuntimeSnapshotSchema,
+});
+
+export const secretRuntimeEventsSub = defineSubscription({
+  name: "ask-inbox.secret.events",
+  input: z.object({}),
+  event: hostSecretRuntimeSnapshotSchema,
+});
+
+export const secretActRpc = defineRpc({
+  name: "ask-inbox.secret.act",
+  input: secretActionInputSchema,
+  output: secretActionOutputSchema,
+});
+
+export const secretRevokeLeaseRpc = defineRpc({
+  name: "ask-inbox.secret.revoke-lease",
+  input: z.object({
+    agentId: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    revoked: z.boolean(),
+  }),
+});
+
+export const secretProactiveTicketRpc = defineRpc({
+  name: "ask-inbox.secret.proactive-ticket",
+  input: z.object({
+    agentId: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    ticket: sealingTicketSchema,
+    bwsAvailable: z.boolean(),
+  }),
+});
+
+export const secretProactiveSubmitRpc = defineRpc({
+  name: "ask-inbox.secret.proactive-submit",
+  input: proactiveSecretSubmitInputSchema,
+  output: z.object({
+    ok: z.boolean(),
+    grantId: z.string().optional(),
+    warning: z.string().optional(),
+  }),
+});
+
+export const secretKeychainStatusRpc = defineRpc({
+  name: "ask-inbox.secret.keychain.status",
+  input: z.object({
+    refresh: z.boolean().optional(),
+  }),
+  output: z.object({
+    supported: z.boolean(),
+    available: z.boolean(),
+    bwsAvailable: z.boolean(),
+    bwsItemCount: z.number().int().nonnegative().nullable(),
+    hostLabel: z.string(),
+    error: z.string().optional(),
+  }),
+});
+
+export const secretKeychainTicketRpc = defineRpc({
+  name: "ask-inbox.secret.keychain.ticket",
+  input: z.object({}),
+  output: z.object({
+    ticket: sealingTicketSchema,
+  }),
+});
+
+export const secretKeychainSetRpc = defineRpc({
+  name: "ask-inbox.secret.keychain.set",
+  input: z.object({
+    ticketId: z.string().min(8).max(96),
+    sealed: sealedEnvelopeSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    available: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const secretKeychainClearRpc = defineRpc({
+  name: "ask-inbox.secret.keychain.clear",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    cleared: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const secretListBwsRpc = defineRpc({
+  name: "ask-inbox.secret.bws.list",
+  input: z.object({
+    refresh: z.boolean().optional(),
+  }),
+  output: z.object({
+    available: z.boolean(),
+    items: z.array(bwsSecretMetadataSchema),
     error: z.string().optional(),
   }),
 });

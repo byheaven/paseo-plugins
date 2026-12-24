@@ -8,7 +8,7 @@ import {
   stripQuestionNumberPrefix,
 } from "./question-prefix";
 import type {
-  InboxItemKind,
+  PersistedInboxItemKind,
   ParsedOption,
   ParsedQuestion,
   ProjectedTimelineRow,
@@ -308,7 +308,7 @@ function findUserReplyAndFollowUp(
 export function resolveHistoryDetailFromTimeline(
   rows: readonly ProjectedTimelineRow[],
   options: {
-    kind: InboxItemKind;
+    kind: PersistedInboxItemKind;
     replyAtIso?: string | null;
     handledAtMs?: number;
     askedPromptText?: string;

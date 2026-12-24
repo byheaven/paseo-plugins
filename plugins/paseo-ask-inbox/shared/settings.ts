@@ -197,6 +197,37 @@ export type ProjectOverviewConfig = z.output<typeof projectOverviewConfigSchema>
 export const DEFAULT_PROJECT_OVERVIEW_CONFIG: ProjectOverviewConfig =
   projectOverviewConfigSchema.parse({});
 
+const KEYCHAIN_SERVICE_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const SAFE_BINARY_RE = /^(?:[A-Za-z0-9._-]+|(?:\/|~\/)[A-Za-z0-9._/@+-]+)$/;
+
+export const secretRuntimeConfigSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    keychainService: z
+      .string()
+      .trim()
+      .regex(KEYCHAIN_SERVICE_RE, "Invalid Keychain service identifier")
+      .default("com.paseo.ask-inbox.host-sudo-password"),
+    bwsAccessTokenKeychainService: z
+      .string()
+      .trim()
+      .regex(KEYCHAIN_SERVICE_RE, "Invalid Bitwarden Keychain service identifier")
+      .default("bws-access-token"),
+    bwsBinary: z
+      .string()
+      .trim()
+      .regex(SAFE_BINARY_RE, "Invalid bws binary name or path")
+      .default("bws"),
+    sudoLeaseMinutes: z.number().int().min(1).max(5).default(5),
+    pendingTimeoutMinutes: z.number().int().min(1).max(30).default(10),
+  })
+  .strict();
+
+export type SecretRuntimeConfig = z.output<typeof secretRuntimeConfigSchema>;
+
+export const DEFAULT_SECRET_RUNTIME_CONFIG: SecretRuntimeConfig =
+  secretRuntimeConfigSchema.parse({});
+
 export const askInboxSettingsSchema = z.object({
   inlineChatAnnotations: z.boolean().default(true),
   hostLabelStripPrefix: z.string().max(64).default(""),
@@ -212,6 +243,7 @@ export const askInboxSettingsSchema = z.object({
   idleArchiveIntervalMinutes: z.number().int().min(5).max(1440).default(180),
   idleArchiveOptOutLabel: z.string().trim().max(64).default("keep"),
   idleArchiveSnapshotDirtyWorktrees: z.boolean().default(false),
+  secretRuntime: secretRuntimeConfigSchema.default(DEFAULT_SECRET_RUNTIME_CONFIG),
 });
 
 export type AskInboxConfig = z.output<typeof askInboxSettingsSchema>;
@@ -303,6 +335,11 @@ export function parseAskInboxConfig(raw: unknown): AskInboxConfig {
       shape.idleArchiveSnapshotDirtyWorktrees,
       record.idleArchiveSnapshotDirtyWorktrees,
       DEFAULT_ASK_INBOX_CONFIG.idleArchiveSnapshotDirtyWorktrees,
+    ),
+    secretRuntime: parseField(
+      shape.secretRuntime,
+      record.secretRuntime,
+      DEFAULT_ASK_INBOX_CONFIG.secretRuntime,
     ),
   };
 }

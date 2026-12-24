@@ -100,10 +100,11 @@ import {
   type InboxHistoryEntry,
   type InboxHistoryMetadataRecord,
   type InboxItem,
-  type InboxItemKind,
   type MetadataJsonValue,
   type NativeQuestionInboxItem,
   type PermissionInboxItem,
+  type PersistedInboxItem,
+  type PersistedInboxItemKind,
   type PrimaryReturnTarget,
   type ProjectClassification,
   type ProjectedTimelineRow,
@@ -164,10 +165,16 @@ import {
   handoffErroredAgentOnHost,
   hasHostRpcBundle,
   refreshHostInboxOnServer,
+  refreshHostSecretSnapshot,
   removeDismissedHistoryOnHost,
   settleReportOnHost,
   type ClientScheduleMeta,
 } from "./rpc-bridge";
+import {
+  hasPendingSecretRequest,
+  subscribeSecretRuntimeStore,
+  useCrossHostSecretInboxItems,
+} from "./secret-runtime-store";
 import { webInboxCacheStorageAdapter } from "./web";
 
 type PaseoApi = ReturnType<typeof getPaseoClient>;
@@ -186,7 +193,7 @@ const INVALIDATE_DEBOUNCE_MS = 650;
 
 interface CachedTimelineScan {
   cacheKey: string;
-  item: InboxItem | null;
+  item: PersistedInboxItem | null;
 }
 
 const timelineScanCache = new Map<string, CachedTimelineScan>();
@@ -525,7 +532,7 @@ export async function scanHostInboxFallbackSnapshot(
   for (const entry of agentEntries) {
     workspaceByAgentId.set(entry.agent.id, entry.agent.workspaceId ?? null);
   }
-  const items: InboxItem[] = [];
+  const items: PersistedInboxItem[] = [];
   const botChats: Array<{ bot: BotIdentity; target: PrimaryReturnTarget }> = [];
   const textCandidates: Array<{
     agent: PaseoAgent;
@@ -799,7 +806,7 @@ export async function scanHostInboxFallbackSnapshot(
       pendingCards,
       listReadAtRaw,
       listDismissedAtRaw,
-    }): Promise<InboxItem | null> => {
+    }): Promise<PersistedInboxItem | null> => {
       const agentKey = `${host.serverId}/${agent.id}`;
       const source = await replySourceFor(agent);
       const cached = timelineScanCache.get(agentKey);
@@ -1443,10 +1450,12 @@ export function useCrossHostInbox(): CrossHostInboxState {
     });
   }, [hosts, storeVersion]);
 
+  const secretItems = useCrossHostSecretInboxItems();
+
   const visibleItems = useMemo(() => {
     void localVersion;
     const nowMs = Date.now();
-    return derived.items.filter((item) => {
+    const filteredBase = derived.items.filter((item) => {
       const isLiveHost = derived.hostStates.get(item.serverId)?.canMutate === true;
       if (
         isLocallySuppressed(dismissedFingerprints, item, isLiveHost, nowMs) ||
@@ -1468,7 +1477,9 @@ export function useCrossHostInbox(): CrossHostInboxState {
       }
       return true;
     });
-  }, [derived.items, derived.hostStates, localVersion]);
+    if (secretItems.length === 0) return filteredBase;
+    return sortInboxItems([...secretItems, ...filteredBase]);
+  }, [derived.items, derived.hostStates, localVersion, secretItems]);
 
   useEffect(() => {
     const nowMs = Date.now();
@@ -1537,6 +1548,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
     clearScheduleMetaCache();
     for (const host of onlineHosts) {
       void refreshHostSlot(host, true);
+      void refreshHostSecretSnapshot(host.serverId, false);
     }
   }, [onlineHosts]);
 
@@ -1564,7 +1576,7 @@ function trimText(value: string, maxLen: number): string {
 }
 
 function buildHistoryRecords(params: {
-  item: InboxItem;
+  item: PersistedInboxItem;
   action: InboxHistoryAction;
   responseText?: string;
   responsePreview?: string;
@@ -1756,7 +1768,7 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
     obj.failureKind === "rate_limit" || obj.failureKind === "error" ? obj.failureKind : undefined;
 
   return {
-    kind: kind as InboxItemKind,
+    kind: kind as PersistedInboxItemKind,
     ...(failureKind ? { failureKind } : {}),
     action,
     handledAt,
@@ -2442,6 +2454,13 @@ export function watchLiveItemConversation(
   item: InboxItem,
   onActivity: () => void,
 ): () => void {
+  if (item.kind === "secret-request") {
+    return subscribeSecretRuntimeStore(() => {
+      if (!hasPendingSecretRequest(item.serverId, item.request.requestId)) {
+        onActivity();
+      }
+    });
+  }
   if (item.kind === "report") {
     return watchReportConversation(item, onActivity);
   }
@@ -2577,6 +2596,11 @@ export async function probeLiveItemSettlement(
 export async function probeLiveItemSettlementDetails(
   item: InboxItem,
 ): Promise<LiveItemSettlementResult> {
+  if (item.kind === "secret-request") {
+    return {
+      outcome: hasPendingSecretRequest(item.serverId, item.request.requestId) ? "open" : "closed",
+    };
+  }
   if (item.kind === "report") {
     return settleReportIfRepliedDetailed(item);
   }

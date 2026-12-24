@@ -4,7 +4,12 @@ import type {
   PluginServerContext,
 } from "@getpaseo/plugin/server";
 import { ServerAnnotationStore } from "./server/annotation-store";
-import { attachAskTool, CARD_GUIDANCE_KEY, createAskUserAsyncTool } from "./server/ask-tool";
+import {
+  attachAskTool,
+  CARD_GUIDANCE_KEY,
+  createAskUserAsyncTool,
+  SECRET_GUIDANCE_KEY,
+} from "./server/ask-tool";
 import {
   actOnAskCard,
   clearPendingCardsForWorkspaceOnArchive,
@@ -28,6 +33,7 @@ import { AskNotifier } from "./server/notifier";
 import { ProjectOverviewService } from "./server/project-overview-service";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { getRetainedRuns, listScheduleMeta, localScheduleTitle, SCHEDULE_TITLE_KEY } from "./server/schedule-meta";
+import { SecretRuntimeService } from "./server/secret-runtime/service";
 import { ServerSettledCardStore } from "./server/settled-card-store";
 import {
   FAILURE_SETTLE_DELAY_MS,
@@ -37,6 +43,7 @@ import type { SettledCardChange } from "./shared/ask-card";
 import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
 import type { HostInboxSnapshot } from "./shared/inbox-snapshot";
 import type { HostProjectOverviewSnapshot } from "./shared/project-overview";
+import type { HostSecretRuntimeSnapshot } from "./shared/secret-request";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
 import {
   detectRateLimitStop,
@@ -75,6 +82,17 @@ import {
   readLinkedFileRpc,
   resolveAskCardRpc,
   restorePendingCardsRpc,
+  secretActRpc,
+  secretKeychainClearRpc,
+  secretKeychainSetRpc,
+  secretKeychainStatusRpc,
+  secretKeychainTicketRpc,
+  secretListBwsRpc,
+  secretProactiveSubmitRpc,
+  secretProactiveTicketRpc,
+  secretRevokeLeaseRpc,
+  secretRuntimeEventsSub,
+  secretRuntimeSnapshotRpc,
   settledCardEventsSub,
   settleReportRpc,
   upsertDraftRpc,
@@ -128,6 +146,12 @@ export default function contribute(server: PluginServerContext) {
   });
   const notifier = new AskNotifier((notice, paseo) => notices.enqueue(notice, paseo));
   const notices: NoticeQueue = new NoticeQueue(server.notifications, inboxIndexer, notifier);
+  let isWorkspaceArchiving = (_workspaceId: string | null | undefined) => false;
+  const secretRuntime = new SecretRuntimeService({
+    getConfig,
+    notifications: server.notifications,
+    isWorkspaceArchiving: (workspaceId) => isWorkspaceArchiving(workspaceId),
+  });
   const archiveReaders = {
     getInboxSnapshot: async (paseo: PluginHandlerContext["paseo"]) => {
       const snapshot = await inboxIndexer.getSnapshot(paseo, { force: true });
@@ -146,6 +170,7 @@ export default function contribute(server: PluginServerContext) {
         return { readable: false, agentIds: [] };
       }
     },
+    getActiveSecretState: async () => secretRuntime.getActiveBlockerState(),
   };
   const scheduleCleanup = new ScheduleCleanupCoordinator({
     getHostServerId: resolveHostServerId,
@@ -159,6 +184,7 @@ export default function contribute(server: PluginServerContext) {
   const idleArchive = new IdleArchiveCoordinator({
     getConfig, ...archiveReaders, beforeSweep: paseo => scheduleCleanup.reconcile(paseo),
   });
+  isWorkspaceArchiving = (workspaceId) => idleArchive.isWorkspaceArchiving(workspaceId);
   const adoptArchiveHost = (paseo: PluginHandlerContext["paseo"]) => {
     idleArchive.adopt(paseo);
     scheduleCleanup.adopt(paseo);
@@ -179,6 +205,7 @@ export default function contribute(server: PluginServerContext) {
     historyStore.invalidateHostIdentity();
     overviewService.invalidate();
     idleArchive.onSettingsChanged();
+    secretRuntime.onSettingsChanged();
   };
 
   const settingsReady = settings?.read().then(applySettingsState).catch(() => {});
@@ -499,14 +526,94 @@ export default function contribute(server: PluginServerContext) {
     return overviewService.undoCapture(captureId, paseo);
   });
 
+  server.handle(secretRuntimeSnapshotRpc, async ({ refreshCapabilities }, { paseo }) => {
+    await settingsReady;
+    return secretRuntime.getSnapshot(paseo, {
+      refreshCapabilities: refreshCapabilities === true,
+    });
+  });
+  server.handle(secretRuntimeEventsSub, async (_input, { paseo, push, signal }) => {
+    await settingsReady;
+    let dirty = true;
+    let wake: (() => void) | undefined;
+    const stop = () => wake?.();
+    signal.addEventListener("abort", stop);
+    const unsubscribe = secretRuntime.subscribe(() => {
+      dirty = true;
+      wake?.();
+    });
+    try {
+      while (!signal.aborted) {
+        if (!dirty) {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          wake = undefined;
+          continue;
+        }
+        dirty = false;
+        const next: HostSecretRuntimeSnapshot = await secretRuntime.getSnapshot(paseo);
+        if (signal.aborted) break;
+        await push(next);
+      }
+    } finally {
+      signal.removeEventListener("abort", stop);
+      unsubscribe();
+    }
+  });
+  server.handle(secretActRpc, async (input, { paseo }) => {
+    await settingsReady;
+    return secretRuntime.handleAct(input, paseo);
+  });
+  server.handle(secretRevokeLeaseRpc, async ({ agentId }, { paseo }) => {
+    secretRuntime.adoptPaseo(paseo);
+    return secretRuntime.handleRevokeLease(agentId);
+  });
+  server.handle(secretProactiveTicketRpc, async ({ agentId }, { paseo }) => {
+    await settingsReady;
+    return secretRuntime.handleProactiveTicket(agentId, paseo);
+  });
+  server.handle(secretProactiveSubmitRpc, async (input, { paseo }) => {
+    await settingsReady;
+    return secretRuntime.handleProactiveSubmit(input, paseo);
+  });
+  server.handle(secretKeychainStatusRpc, async ({ refresh }, { paseo }) => {
+    await settingsReady;
+    return secretRuntime.handleKeychainStatus(refresh, paseo);
+  });
+  server.handle(secretKeychainTicketRpc, async (_, { paseo }) => {
+    await settingsReady;
+    return secretRuntime.handleKeychainTicket(paseo);
+  });
+  server.handle(secretKeychainSetRpc, async (input, { paseo }) => {
+    await settingsReady;
+    return secretRuntime.handleKeychainSet(input, paseo);
+  });
+  server.handle(secretKeychainClearRpc, async (_, { paseo }) => {
+    await settingsReady;
+    return secretRuntime.handleKeychainClear(paseo);
+  });
+  server.handle(secretListBwsRpc, async ({ refresh }, { paseo }) => {
+    await settingsReady;
+    return secretRuntime.handleListBws(refresh, paseo);
+  });
+
   // A changed prompt on refresh reopens the session. Keep each generation's launch stable.
   const stopCreateBefore = server.addHook("agent.create.before", async ({ request }) => {
     if (request.config.internal || request.config.mcpServers?.paseo) return;
-    return { ...request, metadata: { ...request.metadata, [CARD_GUIDANCE_KEY]: 1 } };
+    return {
+      ...request,
+      metadata: {
+        ...request.metadata,
+        [CARD_GUIDANCE_KEY]: 1,
+        [SECRET_GUIDANCE_KEY]: 1,
+      },
+    };
   });
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
+    await settingsReady;
     const workspaceId = request.workspaceId;
     if (workspaceId && request.reason === "create" && request.labels["paseo.schedule-run"]) {
       // Read the unbound run before the daemon records the agent. Never fail the open.
@@ -534,7 +641,12 @@ export default function contribute(server: PluginServerContext) {
         .catch((error) => console.warn("Could not name scheduled workspace", workspaceId, error))
         .finally(() => clearTimeout(timer));
     }
-    return attachAskTool(request, askUserAsyncTool);
+    const withAsk = attachAskTool(
+      request,
+      askUserAsyncTool,
+      secretRuntime.getPromptGuidance(request),
+    );
+    return secretRuntime.attachToAgentOpen(withAsk, paseo);
   });
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
@@ -548,6 +660,8 @@ export default function contribute(server: PluginServerContext) {
   const stopTurnBefore = server.addHook(
     "agent.turn.before",
     async ({ agent, turnId }, { paseo }) => {
+      secretRuntime.adoptPaseo(paseo);
+      secretRuntime.onTurnBefore(agent.id, turnId);
       notices.cancelTurn(agent.id);
       await reconcileTurn(paseo, agent, turnId, false, undefined, makeCardCallbacks(paseo));
       inboxIndexer.invalidateAgent(agent.id);
@@ -559,6 +673,8 @@ export default function contribute(server: PluginServerContext) {
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
       adoptArchiveHost(paseo);
+      secretRuntime.adoptPaseo(paseo);
+      secretRuntime.onTurnAfter(agent.id);
       // Register failed-turn settle suppression before awaiting reconcileTurn so concurrent
       // snapshot refreshes cannot flash an unverified failure during smart-router takeover.
       if (outcome.kind === "failed") {
@@ -618,6 +734,7 @@ export default function contribute(server: PluginServerContext) {
   );
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
+    secretRuntime.onAgentClosed(agent.id);
     if (agent.parentAgentId) scheduleCleanup.requestRecheck(paseo);
     notifier.cancelPermissionNotices(agent.id);
     notices.cancel(agent.id, undefined, true);
@@ -626,6 +743,7 @@ export default function contribute(server: PluginServerContext) {
     overviewService.scheduleRefresh(paseo, 250);
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
+    secretRuntime.onAgentArchived(agent.id);
     if (agent.parentAgentId) scheduleCleanup.requestRecheck(paseo);
     notifier.cancelPermissionNotices(agent.id);
     notices.cancel(agent.id);
@@ -707,7 +825,7 @@ export default function contribute(server: PluginServerContext) {
     },
   );
 
-  return () => {
+  return async () => {
     disposed = true;
     notifier.cancelPermissionNotices();
     notices.dispose();
@@ -730,5 +848,6 @@ export default function contribute(server: PluginServerContext) {
     stopTurnAfter();
     stopPermissionBefore();
     stopPermissionAfter();
+    await secretRuntime.dispose();
   };
 }

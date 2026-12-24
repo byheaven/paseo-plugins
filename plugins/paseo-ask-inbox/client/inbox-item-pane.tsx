@@ -55,6 +55,8 @@ import { PermissionCard } from "./permission-card";
 import { QuestionCard } from "./question-card";
 import { formatLegacyReportResidualText, migrateLegacyReportDraft } from "./report-legacy-draft";
 import { resolveLiveComposerOnHost } from "./rpc-bridge";
+import { SecretInboxCard } from "./secret-card";
+import { isChatFooterSecretCardActive } from "./secret-runtime-store";
 import { accentTextColor, typeScale } from "./theme";
 
 export interface InboxItemPaneProps {
@@ -84,6 +86,8 @@ export interface InboxItemPaneProps {
 
 function composerPlaceholderFor(item: InboxItem): string {
   switch (item.kind) {
+    case "secret-request":
+      return "请在上方凭据卡片中完成输入或授权…";
     case "report":
     case "text-question":
       return "直接回复，或在上文选段批注…";
@@ -1272,9 +1276,13 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   const settlingNotice = Boolean(props.noticeStatus && departed && canChat && canWatch);
   if (props.noticeStatus && !settlingNotice) return props.noticeStatus;
 
-  const showCard = !canChat && item.kind !== "report";
+  // Older clients with AgentChat but without addChatFooterItem need the standalone secret card (Finding #12).
+  const needsStandaloneSecretCard =
+    item.kind === "secret-request" && !isChatFooterSecretCardActive();
+  const showCard = (!canChat && item.kind !== "report") || needsStandaloneSecretCard;
   const showOrPreserveLiveChat =
-    canChat || (!pinnedRequest && mountedChatFp === item.fingerprint && isAgentChatSupported());
+    !needsStandaloneSecretCard &&
+    (canChat || (!pinnedRequest && mountedChatFp === item.fingerprint && isAgentChatSupported()));
 
   const showDormantWakeStrip =
     canChat &&
@@ -1379,7 +1387,17 @@ export function InboxItemPane(props: InboxItemPaneProps) {
             </Text>
           </View> : null}
           <View style={{ flex: 1, minHeight: 0 }}>
-            {item.kind === "permission" ? (
+            {item.kind === "secret-request" ? (
+              <SecretInboxCard
+                item={item}
+                theme={theme}
+                compact={compact}
+                offline={isOfflineHost}
+                onHandled={(handled) =>
+                  emitSettledOnce(handled.fingerprint, () => onHandled(handled))
+                }
+              />
+            ) : item.kind === "permission" ? (
               <PermissionCard
                 item={item}
                 theme={theme}

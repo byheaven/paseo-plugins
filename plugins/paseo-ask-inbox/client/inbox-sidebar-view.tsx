@@ -26,6 +26,7 @@ import {
   parseErrorRetrySummary,
 } from "../shared/recovery-contract";
 import { localCalendarDayKey } from "../shared/time-buckets";
+import { summarizeSecretRequest } from "../shared/secret-request";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import {
   buildWorkspaceStatusSummary,
@@ -59,6 +60,9 @@ import { accentTextColor, typeScale, wcagContrastRatio } from "./theme";
 import { webSidebarPrefsStorageAdapter } from "./web";
 
 function inboxRowSubtitle(item: InboxItem): string {
+  if (item.kind === "secret-request") {
+    return summarizeSecretRequest(item.request);
+  }
   if (item.kind === "report") {
     return item.summary || "定时汇报待阅";
   }
@@ -77,6 +81,7 @@ function inboxRowSubtitle(item: InboxItem): string {
 }
 
 function inboxDotColor(item: InboxItem, colors: PluginTheme["colors"]): string {
+  if (item.kind === "secret-request") return colors.statusWarning;
   if (item.kind === "permission") return colors.statusWarning;
   if (item.kind === "error") {
     return isRateLimitErrorItem(item) ? colors.statusWarning : colors.statusDanger;

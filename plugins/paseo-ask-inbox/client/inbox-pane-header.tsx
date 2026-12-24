@@ -49,6 +49,15 @@ function headerStatusBadge(
 ): { readonly label: string; readonly color: string } {
   const colors = theme.colors;
   const accentText = accentTextColor(theme);
+  if (item.kind === "secret-request") {
+    const label =
+      item.request.kind === "sudo"
+        ? "sudo 授权"
+        : item.request.kind === "terminal-input"
+          ? "终端口令"
+          : "凭据输入";
+    return { label, color: colors.statusWarning };
+  }
   if (item.kind === "permission") {
     return { label: "待审批", color: colors.statusWarning };
   }

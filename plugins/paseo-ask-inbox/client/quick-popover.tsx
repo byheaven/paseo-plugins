@@ -29,6 +29,8 @@ import {
 } from "./inbox-data";
 import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
+import { SecretRequestCard } from "./secret-card";
+import { useAgentSecretState } from "./secret-runtime-store";
 import { onFirstPress, useQuestionDeck } from "./use-question-deck";
 import { doublePressStyle, maximumPreviewHeight } from "./web";
 import { typeScale } from "./theme";
@@ -228,6 +230,7 @@ function QuickPreviewItem({
     }
   };
 
+  const secretState = useAgentSecretState(currentItem.serverId, currentItem.agentId);
   const questions = "questions" in currentItem ? currentItem.questions : [];
   const deck = useQuestionDeck(
     {
@@ -270,15 +273,17 @@ function QuickPreviewItem({
             </Text>
             <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
               ·{" "}
-              {currentItem.kind === "report"
-                ? "汇报"
-                : currentItem.kind === "permission"
-                  ? "审批"
-                  : currentItem.kind === "error"
-                    ? isRateLimitErrorItem(currentItem)
-                      ? "额度受限"
-                      : "出错"
-                    : "提问"}
+              {currentItem.kind === "secret-request"
+                ? "凭据"
+                : currentItem.kind === "report"
+                  ? "汇报"
+                  : currentItem.kind === "permission"
+                    ? "审批"
+                    : currentItem.kind === "error"
+                      ? isRateLimitErrorItem(currentItem)
+                        ? "额度受限"
+                        : "出错"
+                      : "提问"}
             </Text>
           </View>
         </View>
@@ -334,7 +339,15 @@ function QuickPreviewItem({
         ) : null}
       </View>
 
-      {currentItem.kind === "permission" ? (
+      {currentItem.kind === "secret-request" ? (
+        <SecretRequestCard
+          request={currentItem.request}
+          bwsAvailable={secretState.bwsAvailable}
+          theme={theme}
+          compact={true}
+          onSettled={() => preview.finish(currentItem, true)}
+        />
+      ) : currentItem.kind === "permission" ? (
         <View style={{ gap: 10 }}>
           <View
             style={{
