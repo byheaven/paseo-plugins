@@ -82,6 +82,13 @@ export function isWorkspaceSafeToArchive(
   return !!workspace && !workspace.background && !workspaceStateBlocker(workspace, optOutLabel);
 }
 
+// An unrelated session can keep a shared workspace active during an empty scheduled run.
+// A workspace wait can still belong to that run, even if its own snapshot looks idle.
+function allowsAgentOnlyCleanup(workspace: ScheduleCleanupWorkspace): boolean {
+  return !workspace.archivedAt && !workspace.archivingAt && !workspace.waitingOn &&
+    (workspace.status === "done" || workspace.status === "attention" || workspace.status === "running");
+}
+
 export function extractTurnAssistantReply(
   entries: readonly TimelineEntryLike[],
   turnId: string | null,
@@ -536,15 +543,24 @@ export class ScheduleCleanupCoordinator {
     ]);
     if (this.disposed || fresh.error) return false;
     const { state } = fresh;
+    const allowsCleanup = (ws: ScheduleCleanupWorkspace) =>
+      agentOnly ? allowsAgentOnlyCleanup(ws) : isWorkspaceSafeToArchive(ws, this.getOptOutLabel());
     if (workspace && (
       !refreshed || refreshed.id !== workspace.id ||
       refreshed.workspaceKind !== workspace.workspaceKind ||
       refreshed.workspaceDirectory !== workspace.workspaceDirectory ||
       refreshed.worktreeSlug !== workspace.worktreeSlug ||
-      !state.allWorkspaces.some(w => w.id === workspace.id && isWorkspaceSafeToArchive(w, this.getOptOutLabel())) ||
-      !isWorkspaceSafeToArchive(refreshed, this.getOptOutLabel())
+      !state.allWorkspaces.some(w => w.id === workspace.id && allowsCleanup(w)) ||
+      !allowsCleanup(refreshed)
     )) return false;
 
+    if (agentOnly && workspace) {
+      if (state.inboxSnapshot.awaitingWorkspaceIds?.includes(workspace.id)) return false;
+      const siblings = state.grouped.get(workspace.id) ?? [];
+      if (siblings.length < 2 || siblings.some(a => extractParentAgentLink(a)?.parentAgentId === members[0]?.id)) {
+        return false;
+      }
+    }
     const current = workspace && !agentOnly
       ? state.grouped.get(workspace.id) ?? []
       : state.allAgents.filter(a => a.id === members[0]?.id && !a.archivedAt);
@@ -556,7 +572,7 @@ export class ScheduleCleanupCoordinator {
           isTopLevelScheduledAgent(prior) !== isTopLevelScheduledAgent(agent) ||
           extractParentAgentLink(prior)?.parentAgentId !== extractParentAgentLink(agent)?.parentAgentId) return false;
     }
-    if (workspaceBlocker(refreshed, current, state, this.getOptOutLabel(), supersededScheduleId)) return false;
+    if (workspaceBlocker(agentOnly ? null : refreshed, current, state, this.getOptOutLabel(), supersededScheduleId)) return false;
     return true;
   }
 
@@ -590,7 +606,8 @@ export class ScheduleCleanupCoordinator {
       const owner = workspaceAgents.find((member) => member.id === liveAgent.id);
       const wholeWorkspace = canArchiveWorkspaceForAgent(workspaceAgents, liveAgent.id);
       if (
-        !listing.complete || !workspace || !isWorkspaceSafeToArchive(workspace, this.getOptOutLabel()) ||
+        !listing.complete || !workspace ||
+        !(wholeWorkspace ? isWorkspaceSafeToArchive(workspace, this.getOptOutLabel()) : allowsAgentOnlyCleanup(workspace)) ||
         !owner || hasBlockingAgentState(owner) || isTopLevelScheduledAgent(owner) !== scheduleId ||
         !(await this.safeToArchive(paseo, workspace, wholeWorkspace ? workspaceAgents : [owner], undefined, !wholeWorkspace))
       ) {

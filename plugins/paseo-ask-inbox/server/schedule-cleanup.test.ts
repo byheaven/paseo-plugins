@@ -146,6 +146,7 @@ function createHarness(options: {
   const archivedAgentCalls: string[] = [];
 
   const annotations: string[] = [];
+  const awaitingWorkspaceIds: string[] = [];
   const targets = { readable: true, agentIds: new Set<string>(), workspaceIds: new Set<string>(), cwds: new Set<string>() };
   const terminals: { workspaceId: string }[] = [];
   const pageInfo = { hasMore: false, nextCursor: null };
@@ -249,7 +250,7 @@ function createHarness(options: {
     getPendingAnnotationState: async () => ({ readable: true, agentIds: annotations }),
     getInboxSnapshot: async () => ({
       incomplete: false, failedAgentIds: new Set<string>(),
-      snapshot: { items: visibleUnreadScheduleReports().map(agentId => ({
+      snapshot: { awaitingWorkspaceIds, items: visibleUnreadScheduleReports().map(agentId => ({
         agentId, workspaceId: agentMap.get(agentId)?.workspaceId, kind: "report", scheduleId: DIGEST_SCHEDULE_ID,
       })) },
     }),
@@ -280,7 +281,7 @@ function createHarness(options: {
   }
 
   return {
-    coordinator, annotations, targets, terminals, pageInfo,
+    coordinator, annotations, awaitingWorkspaceIds, targets, terminals, pageInfo,
     api: paseo,
     paseo: paseo as never,
     agentMap,
@@ -984,6 +985,55 @@ test("protects newer runs from straggler completions and guards NO_REPLY with pr
     ),
     true,
   );
+});
+
+test("shared NO_REPLY removes only the empty run, leaving a protected workspace and its active sessions intact", async () => {
+  const owner = makeAgent({ id: "quiet" });
+  const workspaceId = owner.workspaceId!;
+  const sibling = makeAgent({ id: "busy", workspaceId, status: "running", labels: {} });
+  const report = makeAgent({ id: "report", workspaceId });
+  const h = createHarness({
+    agents: [owner, sibling, report],
+    timelines: {
+      quiet: { entries: makeTurnTimeline({ turnId: "t", reply: "NO_REPLY" }) },
+      report: { entries: makeTurnTimeline({ turnId: "r", reply: SUBSTANTIVE_REPORT }) },
+    },
+  });
+  const ws = h.workspaceMap.get(workspaceId)!;
+  Object.assign(ws, { status: "running", pinnedAt: owner.createdAt, labels: ["keep"],
+    workspaceDirectory: "/example/plugin-data/personal-assistants/bots" });
+  h.terminals.push({ workspaceId });
+  const run = () => h.coordinator.onTurnCompleted(owner as never, "t", h.paseo);
+  const stays = async () => {
+    await run();
+    assert.deepEqual(h.archivedAgentCalls, []);
+    assert.deepEqual(h.archivedWorkspaceCalls, []);
+  };
+  ws.status = "waiting";
+  await stays();
+  ws.status = "running";
+  ws.waitingOn = 1;
+  await stays();
+  ws.waitingOn = 0;
+  h.awaitingWorkspaceIds.push(workspaceId);
+  await stays();
+  h.awaitingWorkspaceIds.pop();
+  h.annotations.push(owner.id);
+  await stays();
+  h.annotations.pop();
+  h.targets.agentIds.add(owner.id);
+  await stays();
+  h.targets.agentIds.clear();
+  sibling.parentAgentId = owner.id;
+  await stays();
+  sibling.parentAgentId = null;
+  h.annotations.push(sibling.id);
+  assert.deepEqual((await run()).archivedAgents, [owner.id]);
+  assert.deepEqual(h.archivedAgentCalls, [owner.id]);
+  assert.deepEqual(h.archivedWorkspaceCalls, []);
+  assert.equal(ws.archivedAt, null);
+  assert.equal(sibling.archivedAt, null);
+  assert.deepEqual(h.visibleUnreadScheduleReports(), [report.id]);
 });
 
 test("handles workspace-less scheduled agents by archiving the superseded agent directly", async () => {
