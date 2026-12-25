@@ -448,6 +448,39 @@ describe("idle archive schedule targets", () => {
 describe("IdleArchiveCoordinator protection boundaries", () => {
   const fakePaseo = {} as Parameters<IdleArchiveCoordinator["sweep"]>[0];
 
+  test("explains expired holds with categories only, even for untrusted status and filenames", async () => {
+    const dir = makeTempRepo();
+    mkdirSync(join(dir, "dist"));
+    writeFileSync(join(dir, "dist", ".env.private-name"), "private-content");
+    const { read, write } = scheduleFixture();
+    write({ status: "private-status", target: { type: "agent", agentId: "private-agent" } });
+    const workspaces = [
+      makeWorkspace({ id: "private-files", workspaceKind: "worktree", worktreeSlug: "private", workspaceDirectory: dir }),
+      makeWorkspace({ id: "private-job" }), makeWorkspace({ id: "private-error" }),
+    ];
+    const agents = [
+      makeAgent({ id: "private-agent", workspaceId: "private-job" }),
+      makeAgent({ workspaceId: "private-error", status: "closed", attentionReason: "error",
+        attentionTimestamp: OLD_ISO, lastError: "private-message" }),
+    ];
+    const { host } = createFakeHost({ workspaces, agents });
+    const logs: string[] = [];
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(), createHost: () => host, listScheduleTargets: read, log: line => logs.push(line),
+    });
+    await coordinator.sweep(fakePaseo);
+    const output = logs.join("\n");
+    expect(output).not.toContain("private");
+    expect(output).not.toContain(dir);
+    expect(output).not.toContain(".env");
+    expect(output).toContain("sensitive_path");
+    expect(output).toContain("top_level_unacked_error");
+    expect(output).toContain("unknown");
+    write({ status: "active", target: { type: "agent", agentId: "private-agent" } });
+    await coordinator.sweep(fakePaseo);
+    expect(logs.at(-1)).toContain("active");
+  });
+
   test("allows only a closed child's historical error with a verified settled local parent chain", async () => {
     const parent = makeAgent({ id: "parent", status: "closed", parentAgentId: "dispatcher" });
     const error = { attentionReason: "error", attentionTimestamp: OLD_ISO, lastError: "5h usage limit" };
