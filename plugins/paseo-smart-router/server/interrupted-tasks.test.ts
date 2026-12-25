@@ -5,6 +5,8 @@ import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { FailureReporter } from "./failure-reporter";
 import { InterruptedTasksCoordinator } from "./interrupted-tasks";
+import { checkAgentEligibility } from "../shared/auto-resume";
+import { ERROR_RETRY_METADATA_KEY, errorRetrySummarySchema } from "../shared/error-retry";
 import {
   DISMISSED_CARD_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
@@ -12,6 +14,7 @@ import {
   PENDING_CARD_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
   PENDING_CARDS_SYNC_METADATA_KEY,
+  SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY,
 } from "../shared/route-metadata";
 import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
 
@@ -82,6 +85,7 @@ function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: u
   }> = [];
   let reportSucceeds = true;
   let sendThrows: Error | null = null;
+  let timeline = [...timelineEntries];
 
   const reporter: FailureReporter = {
     async reportFailure(agent, _turnId, message, _paseo, options) {
@@ -109,10 +113,20 @@ function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: u
             sent.push({ text, options });
             state.status = "running";
             state.activeTurn = true;
+            // Match Paseo agent-manager.js:6217-6222 updating lastUserMessageAt & whole-turn tail on synthetic sends
+            const ts = new Date().toISOString();
+            state.lastUserMessageAt = ts;
+            timeline = [
+              {
+                turnId: `t-synth-${sent.length}`,
+                timestamp: ts,
+                item: { type: "user_message", text, messageId: options?.messageId as string },
+              },
+            ];
           },
           timeline: {
             async refetch() {
-              return { entries: timelineEntries };
+              return { entries: timeline };
             },
           },
         };
@@ -214,12 +228,112 @@ describe("InterruptedTasksCoordinator (H1-H5, M4-M5)", () => {
     });
     await coord2.scan(h.paseo);
 
-    // Must NOT auto-wake a second time; must escalate directly to Inbox
+    // Must NOT auto-wake a second time even after synthetic recovery updated lastUserMessageAt & tail page (H1)
     expect(h.sent.length).toBe(1);
     expect(h.reported.length).toBe(1);
     expect(h.reported[0]!.options?.notifyDirectly).toBe(true);
     expect((h.reported[0]!.options?.retrySummary as { disposition?: string })?.disposition).toBe("exhausted");
     expect((h.reported[0]!.options?.retrySummary as { category?: string })?.category).toBe("process_exit");
+  });
+
+  test("H4/H5/H6/H7/M1: noCreditsBurn fails closed, stale disabled retry never swallows high-risk alert, failed send+report retries alert idempotently with clamped summary, and auto-resume shares multi-card guard", async () => {
+    const dir = await makeTempDir("it-invariants-");
+    // 1. H7: auto-resume eligibility rejects multi-card pendingCards (A pending, B dismissed legacy mirror) + unknown status
+    const multiCardMeta = {
+      [PENDING_CARDS_METADATA_KEY]: [
+        { cardId: "card-a", createdAt: "2026-12-25T14:00:00.000Z", status: "pending" },
+        { cardId: "card-b", createdAt: "2026-12-25T14:05:00.000Z", status: "pending" },
+      ],
+      [PENDING_CARDS_SYNC_METADATA_KEY]: { mirrorCardId: "card-b" },
+      [PENDING_CARD_METADATA_KEY]: { cardId: "card-b", status: "dismissed" },
+      [DISMISSED_CARD_METADATA_KEY]: { cardId: "card-b", status: "dismissed" },
+    };
+    expect(checkAgentEligibility({ agent: { provider: "antigravity", metadata: multiCardMeta }, workspaceBackground: false }).eligible).toBe(false);
+    const unknownStatusMeta = {
+      [PENDING_CARDS_METADATA_KEY]: [{ cardId: "card-x", createdAt: "2026-12-25T14:00:00.000Z", status: "draft_unknown" }],
+    };
+    expect(checkAgentEligibility({ agent: { provider: "antigravity", metadata: unknownStatusMeta }, workspaceBackground: false }).eligible).toBe(false);
+
+    // 2. H4: noCreditsBurn metadata without usageCache fails closed (no auto-wake; escalates alert)
+    const hStrict = makeHarness({ metadata: { [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true } });
+    const cStrict = new InterruptedTasksCoordinator(hStrict.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => Date.parse("2026-12-25T15:44:00.000Z"),
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => DEFAULT_SMART_ROUTER_CONFIG,
+      isSettingsUsable: () => true,
+    });
+    await writeBreadcrumb(dir, "1-strict.json", {
+      version: 1, eventId: "ev-strict", agentId: "ag-1", sessionId: "s1",
+      occurredAt: "2026-12-25T15:43:54.000Z", reason: "session_close",
+      commands: [{ toolCallId: "c1", label: "bun test", highRisk: false, startedAt: 1 }],
+    });
+    await cStrict.scan(hStrict.paseo);
+    expect(hStrict.sent.length).toBe(0);
+    expect(hStrict.reported.length).toBe(1);
+
+    // 3. H5: disabled errorRetry + stale waiting job must NEVER silently drop a high-risk interrupt
+    const hStale = makeHarness({
+      metadata: {
+        [ERROR_RETRY_METADATA_KEY]: {
+          jobId: "stale-1", provider: "antigravity", model: "gemini-4-neon", category: "process_exit",
+          reasonMessage: "old", stoppedAt: "2026-12-25T13:00:00.000Z", dueAt: "2026-12-25T13:01:00.000Z",
+          baseline: null, attempts: 0, maxAttempts: 2, lastSentAt: null, status: "waiting", statusNote: null, history: [],
+        },
+      },
+    });
+    const cDisabled = new InterruptedTasksCoordinator(hStale.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => Date.parse("2026-12-25T15:44:00.000Z"),
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => ({ ...DEFAULT_SMART_ROUTER_CONFIG, recovery: { ...DEFAULT_SMART_ROUTER_CONFIG.recovery, errorRetryEnabled: false } }),
+      isSettingsUsable: () => true,
+    });
+    await writeBreadcrumb(dir, "2-stale.json", {
+      version: 1, eventId: "ev-stale", agentId: "ag-1", sessionId: "s1",
+      occurredAt: "2026-12-25T15:43:54.000Z", reason: "session_close",
+      anyHighRisk: true,
+      commands: [{ toolCallId: "c1", label: "git push", highRisk: true, startedAt: 1 }],
+    });
+    await cDisabled.scan(hStale.paseo);
+    expect(hStale.reported.length).toBe(1);
+    expect(hStale.state.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+
+    // 4. H6 & M1: send fails with >400-char error AND first reportFailure fails -> retains breadcrumb,
+    // next scan escalates WITHOUT double-sending, and RetrySummary passes Ask Inbox schema (<=400 chars)
+    const hSendFail = makeHarness();
+    hSendFail.setSendThrows(new Error("X".repeat(500)));
+    hSendFail.setReportSucceeds(false);
+    let clock = Date.parse("2026-12-25T15:44:00.000Z");
+    const cRetry = new InterruptedTasksCoordinator(hSendFail.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => clock,
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => DEFAULT_SMART_ROUTER_CONFIG,
+      isSettingsUsable: () => true,
+    });
+    await writeBreadcrumb(dir, "3-sendfail.json", {
+      version: 1, eventId: "ev-sendfail", agentId: "ag-1", sessionId: "s1",
+      occurredAt: "2026-12-25T15:43:54.000Z", reason: "session_close",
+      commands: [{ toolCallId: "c1", label: "bun test", highRisk: false, startedAt: 1 }],
+    });
+    await cRetry.scan(hSendFail.paseo);
+    expect(hSendFail.reported.length).toBe(1);
+    expect(await readdir(dir)).toContain("3-sendfail.json");
+
+    // Advance past retain backoff and let reportFailure succeed -> delivers alert without re-sending prompt
+    hSendFail.setReportSucceeds(true);
+    hSendFail.setSendThrows(null);
+    clock += 5_000;
+    await cRetry.scan(hSendFail.paseo);
+    expect(hSendFail.sent.length).toBe(0);
+    expect(hSendFail.reported.length).toBe(2);
+    expect(await readdir(dir)).toEqual([]);
+    const parsedSummary = errorRetrySummarySchema.safeParse(hSendFail.reported[1]!.options?.retrySummary);
+    expect(parsedSummary.success).toBe(true);
   });
 
   test("H2: high-risk or missing-command interrupted tasks NEVER auto-wake and always escalate as side_effect_blocked", async () => {

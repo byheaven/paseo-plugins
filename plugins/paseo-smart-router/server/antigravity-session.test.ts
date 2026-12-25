@@ -102,8 +102,9 @@ describe("official session continuity", () => {
     guard.incoming(JSON.stringify(prompt));
     guard.outgoing(JSON.stringify(tool("late-done", { status: "pending", rawInput: { CommandLine: "sleep 1" } })));
     guard.outgoing(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "late-done", status: "in_progress" } } }));
-    guard.outgoing(JSON.stringify(tool("hung-safe", { rawInput: { CommandLine: "SECRET=topsecret bun /Users/example/build.mjs --token=abc123", IsDaemon: false } })));
-    guard.outgoing(JSON.stringify(tool("hung-risky", { rawInput: { CommandLine: "git push origin main", IsDaemon: false } })));
+    guard.outgoing(JSON.stringify(tool("hung-safe", { rawInput: { CommandLine: "SECRET=topsecret echo TEST_PRIVATE_VALUE --token=abc123", IsDaemon: false } })));
+    guard.outgoing(JSON.stringify(tool("hung-risky", { rawInput: { CommandLine: "git -C repo push origin main", IsDaemon: false } })));
+    guard.outgoing(JSON.stringify(tool("hung-gh-risky", { rawInput: { CommandLine: "gh -R org/repo pr merge 5", IsDaemon: false } })));
     guard.outgoing(JSON.stringify(end));
 
     // After end_turn (prompts.size === 0), late completion must STILL clear late-done
@@ -115,13 +116,19 @@ describe("official session continuity", () => {
     guard.outgoing(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "hung-risky", status: "cancelled" } } }));
 
     const snapshot = guard.getInterruptedSnapshot();
-    expect(snapshot.map((c: { toolCallId: string }) => c.toolCallId).sort()).toEqual(["hung-risky", "hung-safe"]);
+    expect(snapshot.map((c: { toolCallId: string }) => c.toolCallId).sort()).toEqual(["hung-gh-risky", "hung-risky", "hung-safe"]);
     const safe = snapshot.find((c: { toolCallId: string }) => c.toolCallId === "hung-safe")!;
     const risky = snapshot.find((c: { toolCallId: string }) => c.toolCallId === "hung-risky")!;
+    const ghRisky = snapshot.find((c: { toolCallId: string }) => c.toolCallId === "hung-gh-risky")!;
     expect(safe.highRisk).toBe(false);
+    expect(safe.label).toBe("echo");
+    expect(safe.label).not.toContain("TEST_PRIVATE_VALUE");
     expect(safe.label).not.toContain("topsecret");
     expect(safe.label).not.toContain("abc123");
     expect(risky.highRisk).toBe(true);
+    expect(risky.label).toBe("git push");
+    expect(ghRisky.highRisk).toBe(true);
+    expect(ghRisky.label).toBe("gh pr merge");
     expect(isHighRiskShellCommand("git push origin main")).toBe(true);
     expect(isHighRiskShellCommand("SECRET=topsecret bun /Users/example/build.mjs --token=abc123")).toBe(false);
 
@@ -142,10 +149,13 @@ describe("official session continuity", () => {
         "rl.on('line', (line) => {",
         "  const msg = JSON.parse(line);",
         "  if (msg.method === 'session/prompt') {",
-        "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', status: 'in_progress', name: 'run_command', toolCallId: 'call_hang', rawInput: { CommandLine: 'bun capture.mjs --secret=xyz', IsDaemon: false } } } }));",
+        "    for (let i = 1; i <= 8; i++) {",
+        "      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', status: 'in_progress', name: 'run_command', toolCallId: 'call_safe_' + i, rawInput: { CommandLine: 'bun capture.mjs --secret=xyz', IsDaemon: false } } } }));",
+        "    }",
+        "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', status: 'in_progress', name: 'run_command', toolCallId: 'call_risk_9', rawInput: { CommandLine: 'git -C repo push origin main', IsDaemon: false } } } }));",
         "    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));",
         "  } else if (msg.method === 'session/close') {",
-        "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call_hang', status: 'failed' } } }));",
+        "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call_risk_9', status: 'failed' } } }));",
         "    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));",
         "    process.exit(0);",
         "  }",
@@ -193,10 +203,14 @@ describe("official session continuity", () => {
       const record = JSON.parse(await readFile(join(dir, files[0]!), "utf8"));
       expect(record.agentId).toBe("agent-test-123");
       expect(record.reason).toBe("session_close");
-      expect(record.commands.length).toBe(1);
-      expect(record.commands[0].toolCallId).toBe("call_hang");
-      expect(record.commands[0].highRisk).toBe(false);
-      expect(record.commands[0].label).not.toContain("xyz");
+      expect(record.anyHighRisk).toBe(true);
+      expect(record.truncatedCount).toBe(1);
+      expect(record.commands.length).toBe(8);
+      expect(record.commands[0].toolCallId).toBe("call_risk_9");
+      expect(record.commands[0].highRisk).toBe(true);
+      expect(record.commands[0].label).toBe("git push");
+      expect(JSON.stringify(record)).not.toContain("xyz");
+      expect(JSON.stringify(record)).not.toContain("capture.mjs");
     } finally {
       await rm(paseoHome, { recursive: true, force: true });
     }

@@ -403,6 +403,8 @@ export function parseRecoveryClaimMetadata(raw: unknown): RecoveryClaimMetadata 
   return { ...(claimId ? { claimId } : {}), turnId, claimedAt, expiresAt };
 }
 
+const KNOWN_ASK_CARD_STATUSES = new Set(["pending", "answered", "dismissed", "superseded"]);
+
 export function hasPendingAskCard(raw: unknown): boolean {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const obj = raw as Record<string, unknown>;
@@ -456,8 +458,8 @@ function isLegacyMirrorSettled(
 
 /**
  * Mirrors paseo-ask-inbox multi-card reconciliation (`pendingCards` + `pendingCardsSync` + legacy
- * `pendingCard`), failing closed (true) when `pendingCards` is present in an unreadable shape so
- * automatic recovery never wakes an agent while a user question may still be unanswered.
+ * `pendingCard`), failing closed (true) when `pendingCards` is unreadable or contains an unknown
+ * status so automatic recovery never wakes an agent while a user question may still be unanswered.
  */
 export function hasAnyPendingAskCard(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
@@ -466,6 +468,8 @@ export function hasAnyPendingAskCard(
   const rawLegacy = metadata[PENDING_CARD_METADATA_KEY];
   const hasListKey = PENDING_CARDS_METADATA_KEY in metadata && metadata[PENDING_CARDS_METADATA_KEY] != null;
   if (!hasListKey) {
+    const legacy = readRawAskCardIdentity(rawLegacy);
+    if (legacy && !KNOWN_ASK_CARD_STATUSES.has(legacy.status)) return true;
     return hasPendingAskCard(rawLegacy);
   }
   const rawList = metadata[PENDING_CARDS_METADATA_KEY];
@@ -474,7 +478,7 @@ export function hasAnyPendingAskCard(
   const byId = new Map<string, { readonly cardId: string; readonly createdAt: string }>();
   for (const item of rawList) {
     const parsed = readRawAskCardIdentity(item);
-    if (!parsed) return true;
+    if (!parsed || !KNOWN_ASK_CARD_STATUSES.has(parsed.status)) return true;
     if (parsed.status !== "pending") continue;
     byId.set(parsed.cardId, { cardId: parsed.cardId, createdAt: parsed.createdAt });
   }
@@ -489,6 +493,7 @@ export function hasAnyPendingAskCard(
     ? sync.mirrorCardId
     : (ordered.length > 0 ? ordered[ordered.length - 1]!.cardId : null);
   const legacy = readRawAskCardIdentity(rawLegacy);
+  if (legacy && !KNOWN_ASK_CARD_STATUSES.has(legacy.status)) return true;
 
   if (!legacy) {
     if (sync.present && expectedMirrorId !== null) {
@@ -517,13 +522,23 @@ export function hasAnyPendingAskCard(
   return ordered.length > 0;
 }
 
+export const interruptedTaskRecoveryStatusSchema = z.enum([
+  "reserved",
+  "sent",
+  "escalate_pending",
+  "escalated",
+]);
+export type InterruptedTaskRecoveryStatus = z.output<typeof interruptedTaskRecoveryStatusSchema>;
+
 export const interruptedTaskRecoveryChainSchema = z.object({
   chainAnchor: z.string().max(128),
   lastEventId: z.string().min(1).max(96),
   attempts: z.number().int().min(0).max(10),
   maxAttempts: z.number().int().min(1).max(10),
   lastTriggeredAt: z.string().min(1).max(64),
+  status: interruptedTaskRecoveryStatusSchema.default("sent"),
   messageId: z.string().max(128).optional(),
+  pendingErrorMessage: z.string().max(400).optional(),
 });
 export type InterruptedTaskRecoveryChain = z.output<typeof interruptedTaskRecoveryChainSchema>;
 

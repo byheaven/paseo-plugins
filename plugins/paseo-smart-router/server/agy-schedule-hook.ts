@@ -463,10 +463,19 @@ export class AgyScheduleHookManager {
 
   private async ensureRunTimeoutMarker(): Promise<void> {
     if (this.disposed || this.platform === "win32") return;
+    const markerPath = this.getRunTimeoutMarkerPath();
     try {
-      await writeFileAtomicExclusive(this.getRunTimeoutMarkerPath(), `${this.markerFilename}\n`, 0o600);
+      await writeFileAtomicExclusive(markerPath, `${this.markerFilename}\n`, 0o600);
+      if (this.disposed) {
+        await rm(markerPath, { force: true }).catch(() => {});
+        return;
+      }
       await this.pruneDeadProcessMarkers(this.getRunTimeoutSentinelDir());
     } catch (err) {
+      if (this.disposed) {
+        await rm(markerPath, { force: true }).catch(() => {});
+        return;
+      }
       this.logger.warn(
         "[smart-router:agy-schedule-hook] failed to write run-timeout marker:",
         err instanceof Error ? err.message : String(err),

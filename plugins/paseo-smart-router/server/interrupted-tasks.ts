@@ -87,7 +87,10 @@ const DEFAULT_SETTLE_DELAY_MS = 2_000;
 const DEFAULT_MAX_BREADCRUMB_AGE_MS = 24 * 60 * 60_000;
 const STALE_PROCESSING_MS = 5 * 60_000;
 const WATCH_DEBOUNCE_MS = 250;
+const WATCHER_RECOVER_DELAY_MS = 5_000;
+const RETAIN_BACKOFF_MS = [2_000, 10_000, 30_000] as const;
 const MAX_AUTO_WAKE_PER_TURN = 1;
+const MAX_HISTORY_ERROR_LEN = 240;
 
 const interruptedCommandSchema = z.object({
   toolCallId: z.string().min(1).max(160),
@@ -106,6 +109,9 @@ const interruptedBreadcrumbSchema = z.object({
   reason: z.enum(["session_close", "signal", "process_exit", "stdin_eof"]),
   signal: z.string().max(32).optional(),
   exitCode: z.number().int().optional(),
+  anyHighRisk: z.boolean().optional(),
+  anyMissingCommand: z.boolean().optional(),
+  truncatedCount: z.number().int().min(0).optional(),
   commands: z.array(interruptedCommandSchema).min(1).max(16),
 });
 
@@ -140,18 +146,101 @@ interface TimelineEntryLike {
   } | null;
 }
 
-function resolveRealUserAnchor(
-  entries: readonly TimelineEntryLike[],
-  fallbackLastUserAt: string | null | undefined,
-): string {
+function clampSingleLine(text: string, maxLen: number): string {
+  const normalized = text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  return (normalized || "执行异常中断").slice(0, maxLen);
+}
+
+// Strip shell command arguments from timeline tool labels before placing them in notifications (H2).
+function sanitizeToolLabel(rawLabel: string): string {
+  const colonIdx = rawLabel.indexOf(":");
+  const head = (colonIdx >= 0 ? rawLabel.slice(0, colonIdx) : rawLabel).trim();
+  const safe = head.replace(/[^A-Za-z0-9._/-]/g, "").slice(0, 64);
+  return safe || "高风险工具";
+}
+
+function inspectTimelineUserMessages(entries: readonly TimelineEntryLike[]): {
+  readonly latestUserIsSynthetic: boolean;
+  readonly latestUserMessageId: string | null;
+  readonly latestUserAtMs: number;
+  readonly latestRealUserAnchor: string | null;
+  readonly latestRealUserAtMs: number;
+} {
+  let latestUserIsSynthetic = false;
+  let latestUserMessageId: string | null = null;
+  let latestUserAtMs = 0;
+  let sawAnyUser = false;
+  let latestRealUserAnchor: string | null = null;
+  let latestRealUserAtMs = 0;
+
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const row = entries[i];
     if (row?.item?.type !== "user_message") continue;
-    const msgId = row.item.clientMessageId || row.item.messageId;
-    if (isRecoverySyntheticMessageId(msgId)) continue;
-    return msgId || row.timestamp || row.turnId || `idx:${i}`;
+    const msgId = row.item.clientMessageId || row.item.messageId || null;
+    const atMs = timeMs(row.timestamp);
+    const synthetic = isRecoverySyntheticMessageId(msgId);
+    if (!sawAnyUser) {
+      sawAnyUser = true;
+      latestUserIsSynthetic = synthetic;
+      latestUserMessageId = msgId;
+      latestUserAtMs = atMs;
+    }
+    if (!synthetic) {
+      latestRealUserAnchor = msgId || row.timestamp || row.turnId || `idx:${i}`;
+      latestRealUserAtMs = atMs;
+      break;
+    }
   }
-  return fallbackLastUserAt ?? "session-start";
+
+  return {
+    latestUserIsSynthetic,
+    latestUserMessageId,
+    latestUserAtMs,
+    latestRealUserAnchor,
+    latestRealUserAtMs,
+  };
+}
+
+function resolveChainState(
+  priorChain: InterruptedTaskRecoveryChain | null,
+  timelineUsers: ReturnType<typeof inspectTimelineUserMessages>,
+  fallbackLastUserAt: string | null | undefined,
+): { readonly chainAnchor: string; readonly sameChain: boolean; readonly priorAttempts: number } {
+  if (!priorChain) {
+    return {
+      chainAnchor: timelineUsers.latestRealUserAnchor ?? fallbackLastUserAt ?? "session-start",
+      sameChain: false,
+      priorAttempts: 0,
+    };
+  }
+
+  // Only reset the recovery chain when a genuinely NEW real (non-synthetic) user turn is observed (H1).
+  if (timelineUsers.latestRealUserAnchor) {
+    const priorTriggeredMs = timeMs(priorChain.lastTriggeredAt);
+    const newerRealTurn =
+      timelineUsers.latestRealUserAnchor !== priorChain.chainAnchor &&
+      (timelineUsers.latestRealUserAtMs === 0 || timelineUsers.latestRealUserAtMs > priorTriggeredMs);
+    if (newerRealTurn) {
+      return {
+        chainAnchor: timelineUsers.latestRealUserAnchor,
+        sameChain: false,
+        priorAttempts: 0,
+      };
+    }
+    return {
+      chainAnchor: priorChain.chainAnchor,
+      sameChain: true,
+      priorAttempts: priorChain.attempts,
+    };
+  }
+
+  // Tail page contained only synthetic recovery turns (or failed to load): preserve the existing chain
+  // so Paseo updating `lastUserMessageAt` on synthetic prompts can never reset the attempt budget (H1).
+  return {
+    chainAnchor: priorChain.chainAnchor,
+    sameChain: true,
+    priorAttempts: priorChain.attempts,
+  };
 }
 
 function reasonDescription(reason: InterruptedBreadcrumb["reason"]): string {
@@ -175,7 +264,10 @@ export class InterruptedTasksCoordinator {
   private readonly lock: AgentRecoveryLock;
   private readonly diskFreeBytes: (targetPath?: string | null) => Promise<number | null>;
   private watcher: FSWatcher | null = null;
+  private watcherRecoverTimer: ReturnType<typeof setTimeout> | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private retainTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly retainBackoff = new Map<string, { attempts: number; dueMs: number }>();
   private scanning: Promise<void> | null = null;
   private rescanRequested = false;
   private disposed = false;
@@ -195,20 +287,35 @@ export class InterruptedTasksCoordinator {
   async start(paseo: Paseo): Promise<void> {
     if (this.disposed) return;
     await mkdir(this.dir, { recursive: true, mode: 0o700 }).catch(() => {});
-    // Attach directory watch BEFORE scanning so macOS FSEvents cannot drop events arriving during startup scan (M5).
-    if (!this.watcher && !this.disposed) {
-      try {
-        this.watcher = watch(this.dir, () => {
-          this.scheduleScan(paseo);
-        });
-        this.watcher.on("error", () => {
-          this.stopWatcher();
-        });
-      } catch {
-        this.watcher = null;
-      }
-    }
+    this.attachWatcher(paseo);
     await this.scan(paseo);
+  }
+
+  private attachWatcher(paseo: Paseo): void {
+    if (this.watcher || this.disposed) return;
+    try {
+      this.watcher = watch(this.dir, () => {
+        this.scheduleScan(paseo);
+      });
+      this.watcher.on("error", () => {
+        this.stopWatcher();
+        if (!this.disposed && !this.watcherRecoverTimer) {
+          this.watcherRecoverTimer = setTimeout(() => {
+            this.watcherRecoverTimer = null;
+            if (this.disposed) return;
+            void mkdir(this.dir, { recursive: true, mode: 0o700 })
+              .catch(() => {})
+              .then(() => {
+                this.attachWatcher(paseo);
+                this.scheduleScan(paseo);
+              });
+          }, WATCHER_RECOVER_DELAY_MS);
+          (this.watcherRecoverTimer as { unref?: () => void }).unref?.();
+        }
+      });
+    } catch {
+      this.watcher = null;
+    }
   }
 
   scheduleScan(paseo: Paseo): void {
@@ -219,6 +326,16 @@ export class InterruptedTasksCoordinator {
       void this.scan(paseo).catch(() => {});
     }, WATCH_DEBOUNCE_MS);
     (this.debounceTimer as { unref?: () => void }).unref?.();
+  }
+
+  private scheduleRetainedRetry(paseo: Paseo, delayMs: number): void {
+    if (this.disposed) return;
+    if (this.retainTimer) return;
+    this.retainTimer = setTimeout(() => {
+      this.retainTimer = null;
+      void this.scan(paseo).catch(() => {});
+    }, Math.max(50, delayMs));
+    (this.retainTimer as { unref?: () => void }).unref?.();
   }
 
   async scan(paseo: Paseo): Promise<void> {
@@ -245,6 +362,15 @@ export class InterruptedTasksCoordinator {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.retainTimer) {
+      clearTimeout(this.retainTimer);
+      this.retainTimer = null;
+    }
+    if (this.watcherRecoverTimer) {
+      clearTimeout(this.watcherRecoverTimer);
+      this.watcherRecoverTimer = null;
+    }
+    this.retainBackoff.clear();
     this.stopWatcher();
   }
 
@@ -266,7 +392,6 @@ export class InterruptedTasksCoordinator {
       return;
     }
 
-    // Reclaim stale .processing files left behind by an earlier plugin crash.
     const now = this.nowMs();
     for (const name of entries) {
       if (!name.endsWith(".processing")) continue;
@@ -285,9 +410,28 @@ export class InterruptedTasksCoordinator {
       return;
     }
 
+    const present = new Set(entries);
+    for (const key of this.retainBackoff.keys()) {
+      if (!present.has(key)) this.retainBackoff.delete(key);
+    }
+
+    let earliestDueMs = Number.POSITIVE_INFINITY;
     for (const name of entries) {
       if (this.disposed) break;
+      const pending = this.retainBackoff.get(name);
+      if (pending && pending.dueMs > this.nowMs()) {
+        earliestDueMs = Math.min(earliestDueMs, pending.dueMs);
+        continue;
+      }
       await this.processFile(name, paseo);
+      const updated = this.retainBackoff.get(name);
+      if (updated && updated.dueMs > this.nowMs()) {
+        earliestDueMs = Math.min(earliestDueMs, updated.dueMs);
+      }
+    }
+
+    if (Number.isFinite(earliestDueMs) && !this.disposed) {
+      this.scheduleRetainedRetry(paseo, Math.max(50, earliestDueMs - this.nowMs()));
     }
   }
 
@@ -305,11 +449,13 @@ export class InterruptedTasksCoordinator {
       const raw = JSON.parse(await readFile(claimedPath, "utf8"));
       const checked = interruptedBreadcrumbSchema.safeParse(raw);
       if (!checked.success) {
+        this.retainBackoff.delete(filename);
         await rm(claimedPath, { force: true }).catch(() => {});
         return;
       }
       parsed = checked.data;
     } catch {
+      this.retainBackoff.delete(filename);
       await rm(claimedPath, { force: true }).catch(() => {});
       return;
     }
@@ -317,11 +463,11 @@ export class InterruptedTasksCoordinator {
     const occurredAtMs = Date.parse(parsed.occurredAt) || 0;
     const ageMs = occurredAtMs > 0 ? this.nowMs() - occurredAtMs : 0;
     if (!occurredAtMs || ageMs > this.maxAgeMs) {
+      this.retainBackoff.delete(filename);
       await rm(claimedPath, { force: true }).catch(() => {});
       return;
     }
 
-    // Allow intentional close/archive/turn hooks to settle before inspecting live agent state.
     const remainingSettle = this.settleDelayMs - Math.max(0, ageMs);
     if (remainingSettle > 0 && !this.disposed) {
       await delay(remainingSettle);
@@ -336,15 +482,19 @@ export class InterruptedTasksCoordinator {
     );
 
     if (outcome === "retain") {
+      const prev = this.retainBackoff.get(filename);
+      const attempts = (prev?.attempts ?? 0) + 1;
+      const delayMs = RETAIN_BACKOFF_MS[Math.min(attempts - 1, RETAIN_BACKOFF_MS.length - 1)]!;
+      this.retainBackoff.set(filename, { attempts, dueMs: this.nowMs() + delayMs });
       await rename(claimedPath, srcPath).catch(() => {});
     } else {
+      this.retainBackoff.delete(filename);
       await rm(claimedPath, { force: true }).catch(() => {});
     }
   }
 
   private async canAutoWakeByPolicy(
     snapshot: ResumeAgent,
-    paseo: Paseo,
     nowMs: number,
   ): Promise<{ allowed: true } | { allowed: false; reason: string }> {
     const config = this.deps.getConfig?.();
@@ -363,7 +513,10 @@ export class InterruptedTasksCoordinator {
     }
 
     const providerId = snapshot.provider;
-    const noCreditsBurn = hasNoCreditsBurnOptOut(snapshot);
+    const noCreditsBurn = hasNoCreditsBurnOptOut(snapshot.metadata, snapshot.labels);
+    if (noCreditsBurn && !this.deps.usageCache) {
+      return { allowed: false, reason: "缺少实时额度核验，受限于禁止消耗额外额度策略" };
+    }
     if (this.deps.usageCache) {
       const providerMeta = this.deps.usageCache.peekProviderMeta();
       const metaUnavailable = this.deps.usageCache.peekProviderMetaUnavailable();
@@ -467,6 +620,17 @@ export class InterruptedTasksCoordinator {
     return { allowed: true };
   }
 
+  private hasActiveCompetingRecovery(snapshot: ResumeAgent): boolean {
+    const config = this.deps.getConfig?.();
+    const usable = this.deps.isSettingsUsable ? this.deps.isSettingsUsable() : Boolean(config);
+    if (!usable || !config?.recovery.enabled) return false;
+    const autoResumeJob = readAgentAutoResumeState(snapshot.metadata);
+    if (autoResumeJob) return true;
+    const errorRetryJob = readAgentErrorRetryState(snapshot.metadata);
+    if (errorRetryJob && config.recovery.errorRetryEnabled) return true;
+    return false;
+  }
+
   private async handleClaimedEvent(
     event: InterruptedBreadcrumb,
     occurredAtMs: number,
@@ -492,37 +656,46 @@ export class InterruptedTasksCoordinator {
     if (snapshot.status === "running" || snapshot.status === "initializing" || snapshot.activeTurn) {
       return "done";
     }
-    if (timeMs(snapshot.lastUserMessageAt) > occurredAtMs) return "done";
     if (timeMs(snapshot.metadata?.[ERROR_ACK_AT_METADATA_KEY]) >= occurredAtMs) return "done";
     const storedLastError = parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]);
     if (storedLastError && timeMs(storedLastError.occurredAt) >= occurredAtMs) return "done";
-    if (readAgentAutoResumeState(snapshot.metadata) || readAgentErrorRetryState(snapshot.metadata)) {
-      return "done";
-    }
 
     const page = await handle.timeline
       .refetch({ direction: "tail", limit: 1, wholeTurns: true })
       .catch(() => null);
     const entries = (Array.isArray(page?.entries) ? page.entries : []) as TimelineEntryLike[];
+    const timelineUsers = inspectTimelineUserMessages(entries);
     const latestTurnId = entries.findLast((row) => row.turnId)?.turnId ?? null;
-    const chainAnchor = resolveRealUserAnchor(entries, snapshot.lastUserMessageAt);
+
+    // A user message after `occurredAt` only cancels recovery if it is a REAL user message,
+    // not our own synthetic recovery message (H1).
+    const lastUserMs = timeMs(snapshot.lastUserMessageAt);
+    if (
+      lastUserMs > occurredAtMs &&
+      !(timelineUsers.latestUserIsSynthetic && timelineUsers.latestRealUserAtMs <= occurredAtMs)
+    ) {
+      return "done";
+    }
+
     const priorChain = readInterruptedTaskRecoveryChain(snapshot.metadata);
-    const sameChain = Boolean(priorChain && priorChain.chainAnchor === chainAnchor);
-    if (sameChain && priorChain!.lastEventId === event.eventId) return "done";
-    const priorAttempts = sameChain ? priorChain!.attempts : 0;
+    const { chainAnchor, sameChain, priorAttempts } = resolveChainState(
+      priorChain,
+      timelineUsers,
+      snapshot.lastUserMessageAt,
+    );
 
     const labels = event.commands.map((c) => c.label);
     const commandSummary = labels.slice(0, 3).join("、") || "后台命令";
     const reasonText = reasonDescription(event.reason);
-    const baseMessage = `后台命令（${commandSummary}）因${reasonText}被中止`;
+    const baseMessage = clampSingleLine(`后台命令（${commandSummary}）因${reasonText}被中止`, 300);
     const nowMs = this.nowMs();
     const nowIso = new Date(nowMs).toISOString();
 
     const escalate = async (
       message: string,
       summary: ErrorRetrySummary,
+      markChain?: InterruptedTaskRecoveryChain,
     ): Promise<"done" | "retain"> => {
-      // Clear any stale active recovery metadata so Ask Inbox does not suppress the error card.
       if (snapshot.metadata?.[ERROR_RETRY_METADATA_KEY] || snapshot.metadata?.[LEGACY_ERROR_RETRY_METADATA_KEY]) {
         await handle
           .setMetadata({
@@ -531,6 +704,14 @@ export class InterruptedTasksCoordinator {
           })
           .catch(() => {});
       }
+      const clampedSummary: ErrorRetrySummary = {
+        ...summary,
+        ...(summary.blockedTool ? { blockedTool: clampSingleLine(summary.blockedTool, 120) } : {}),
+        history: summary.history.map((h) => ({
+          ...h,
+          error: clampSingleLine(h.error, MAX_HISTORY_ERROR_LEN),
+        })),
+      };
       const persisted = await this.reporter.reportFailure(
         {
           id: snapshot.id,
@@ -542,23 +723,88 @@ export class InterruptedTasksCoordinator {
           metadata: (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
         },
         latestTurnId,
-        message,
+        clampSingleLine(message, 400),
         paseo,
         {
           failureKind: "error",
-          retrySummary: summary,
+          retrySummary: clampedSummary,
           notifyDirectly: true,
         },
       );
-      return persisted === false ? "retain" : "done";
+      if (persisted === false) {
+        if (markChain) {
+          await handle
+            .setMetadata({
+              [INTERRUPTED_TASK_RECOVERY_METADATA_KEY]: {
+                ...markChain,
+                status: "escalate_pending",
+                pendingErrorMessage: clampSingleLine(message, 360),
+              } as unknown as JsonValue,
+            })
+            .catch(() => {});
+        }
+        return "retain";
+      }
+      if (markChain) {
+        await handle
+          .setMetadata({
+            [INTERRUPTED_TASK_RECOVERY_METADATA_KEY]: {
+              ...markChain,
+              status: "escalated",
+            } as unknown as JsonValue,
+          })
+          .catch(() => {});
+      }
+      return "done";
     };
 
+    // H6: Handle idempotent replay of the exact same breadcrumb event across crashes/metadata errors.
+    if (priorChain && priorChain.lastEventId === event.eventId) {
+      if (priorChain.status === "sent" || priorChain.status === "escalated") {
+        return "done";
+      }
+      if (priorChain.status === "reserved" && priorChain.messageId) {
+        const alreadySentInTimeline = entries.some(
+          (row) =>
+            row.item?.type === "user_message" &&
+            (row.item.clientMessageId === priorChain.messageId || row.item.messageId === priorChain.messageId),
+        );
+        if (alreadySentInTimeline) {
+          await handle
+            .setMetadata({
+              [INTERRUPTED_TASK_RECOVERY_METADATA_KEY]: {
+                ...priorChain,
+                status: "sent",
+              } as unknown as JsonValue,
+            })
+            .catch(() => {});
+          return "done";
+        }
+      }
+      // `escalate_pending` or ambiguous `reserved` (never double-send): finish inbox escalation cleanly.
+      const pendingMsg = priorChain.pendingErrorMessage || `${baseMessage}（自动恢复状态未确认，请手动检查）`;
+      return escalate(
+        pendingMsg,
+        {
+          disposition: "exhausted",
+          category: "process_exit",
+          attempts: priorChain.attempts,
+          maxAttempts: MAX_AUTO_WAKE_PER_TURN,
+          history: [{ attempt: priorChain.attempts, at: nowIso, error: pendingMsg }],
+        },
+        priorChain,
+      );
+    }
+
     const riskyCmd = event.commands.find((c) => c.highRisk || c.missingCommand);
+    const hasTruncatedOrSummaryRisk = Boolean(event.anyHighRisk || event.anyMissingCommand);
     const timelineRisk = detectUnsettledHighRiskTool(entries, latestTurnId);
-    if (riskyCmd || timelineRisk.blocked) {
+    if (riskyCmd || hasTruncatedOrSummaryRisk || timelineRisk.blocked) {
       const blockedTool = riskyCmd
         ? (riskyCmd.missingCommand ? "未记录命令内容（保守拦截）" : riskyCmd.label)
-        : (timelineRisk.blocked ? timelineRisk.toolLabel : commandSummary);
+        : hasTruncatedOrSummaryRisk
+          ? "包含高风险或未记录后台命令"
+          : (timelineRisk.blocked ? sanitizeToolLabel(timelineRisk.toolLabel) : "高风险操作");
       return escalate(`${baseMessage}，含高风险或不可确认操作，已暂停自动恢复`, {
         disposition: "side_effect_blocked",
         category: "side_effect_blocked",
@@ -567,6 +813,11 @@ export class InterruptedTasksCoordinator {
         blockedTool,
         history: [{ attempt: priorAttempts, at: nowIso, error: baseMessage }],
       });
+    }
+
+    // H5: Only yield to an actually active, enabled recovery coordinator; never drop high-risk or disabled stale state.
+    if (this.hasActiveCompetingRecovery(snapshot)) {
+      return "done";
     }
 
     if (hasPendingUserInput(snapshot)) {
@@ -579,7 +830,7 @@ export class InterruptedTasksCoordinator {
       });
     }
 
-    if (priorAttempts >= MAX_AUTO_WAKE_PER_TURN) {
+    if (sameChain && priorAttempts >= MAX_AUTO_WAKE_PER_TURN) {
       return escalate(`${baseMessage}（已自动恢复 ${priorAttempts} 次后再次中断，请检查死锁或超时）`, {
         disposition: "exhausted",
         category: "process_exit",
@@ -589,7 +840,7 @@ export class InterruptedTasksCoordinator {
       });
     }
 
-    const policy = await this.canAutoWakeByPolicy(snapshot, paseo, nowMs);
+    const policy = await this.canAutoWakeByPolicy(snapshot, nowMs);
     if (!policy.allowed) {
       return escalate(`${baseMessage}（${policy.reason}，未自动恢复）`, {
         disposition: "non_retryable",
@@ -612,15 +863,23 @@ export class InterruptedTasksCoordinator {
       });
     }
 
-    // Re-check pending user cards & live state immediately before sending (H5).
-    const fresh = (await handle.refresh().catch(() => null))?.agent;
+    // H5: Distinguish transient pre-send refresh outage (retain) from settled deletion (done).
+    const fresh = await refreshForRecovery(handle);
+    if (fresh === undefined) return "retain";
     if (
       !fresh ||
       Boolean(fresh.archivedAt) ||
       isEnded(fresh) ||
       fresh.status === "running" ||
-      fresh.activeTurn ||
-      timeMs(fresh.lastUserMessageAt) > occurredAtMs
+      fresh.status === "initializing" ||
+      fresh.activeTurn
+    ) {
+      return "done";
+    }
+    const freshLastUserMs = timeMs(fresh.lastUserMessageAt);
+    if (
+      freshLastUserMs > occurredAtMs &&
+      !(timelineUsers.latestUserIsSynthetic && timelineUsers.latestRealUserAtMs <= occurredAtMs)
     ) {
       return "done";
     }
@@ -634,20 +893,33 @@ export class InterruptedTasksCoordinator {
       });
     }
 
+    // H4: Re-verify live policy immediately before reserving and sending.
+    const freshPolicy = await this.canAutoWakeByPolicy(fresh, this.nowMs());
+    if (!freshPolicy.allowed) {
+      return escalate(`${baseMessage}（${freshPolicy.reason}，未自动恢复）`, {
+        disposition: "non_retryable",
+        category: "process_exit",
+        attempts: priorAttempts,
+        maxAttempts: MAX_AUTO_WAKE_PER_TURN,
+        history: [{ attempt: priorAttempts, at: nowIso, error: `${baseMessage}：${freshPolicy.reason}` }],
+      });
+    }
+
     const nextAttempts = priorAttempts + 1;
     const messageId = buildErrorRetryMessageId(`interrupt-${event.eventId}`, nextAttempts);
-    const nextChain: InterruptedTaskRecoveryChain = {
+    const reservedChain: InterruptedTaskRecoveryChain = {
       chainAnchor,
       lastEventId: event.eventId,
       attempts: nextAttempts,
       maxAttempts: MAX_AUTO_WAKE_PER_TURN,
       lastTriggeredAt: nowIso,
+      status: "reserved",
       messageId,
     };
 
     try {
       await handle.setMetadata({
-        [INTERRUPTED_TASK_RECOVERY_METADATA_KEY]: nextChain as unknown as JsonValue,
+        [INTERRUPTED_TASK_RECOVERY_METADATA_KEY]: reservedChain as unknown as JsonValue,
       });
     } catch {
       return "retain";
@@ -658,16 +930,28 @@ export class InterruptedTasksCoordinator {
         messageId,
         activeTurnBehavior: "queue",
       });
+      await handle
+        .setMetadata({
+          [INTERRUPTED_TASK_RECOVERY_METADATA_KEY]: {
+            ...reservedChain,
+            status: "sent",
+          } as unknown as JsonValue,
+        })
+        .catch(() => {});
       return "done";
     } catch (error) {
-      const sendErr = error instanceof Error ? error.message : "自动恢复发送失败";
-      return escalate(`${baseMessage}（自动恢复失败：${sendErr}）`, {
-        disposition: "exhausted",
-        category: "process_exit",
-        attempts: nextAttempts,
-        maxAttempts: MAX_AUTO_WAKE_PER_TURN,
-        history: [{ attempt: nextAttempts, at: nowIso, error: sendErr }],
-      });
+      const sendErr = clampSingleLine(error instanceof Error ? error.message : "自动恢复发送失败", 160);
+      return escalate(
+        `${baseMessage}（自动恢复失败：${sendErr}）`,
+        {
+          disposition: "exhausted",
+          category: "process_exit",
+          attempts: nextAttempts,
+          maxAttempts: MAX_AUTO_WAKE_PER_TURN,
+          history: [{ attempt: nextAttempts, at: nowIso, error: sendErr }],
+        },
+        reservedChain,
+      );
     }
   }
 }
