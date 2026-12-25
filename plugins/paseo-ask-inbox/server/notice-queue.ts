@@ -4,7 +4,14 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { isPendingCardVisible, parsePendingCardsMetadata } from "../shared/ask-card";
+import {
+  ERROR_ACK_AT_METADATA_KEY,
+  LAST_ERROR_METADATA_KEY,
+  isPendingCardVisible,
+  parseLastErrorMetadata,
+  parseMetadataTimestampMs,
+  parsePendingCardsMetadata,
+} from "../shared/ask-card";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import { asyncQuestionTool } from "../shared/native-questions";
 import { fingerprintString, summarizeQuestionTitle } from "../shared/question-parser";
@@ -12,6 +19,7 @@ import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import {
   failureKindSchema,
   formatDiskBytes,
+  hasActiveRecoveryMetadata,
   isRateLimitErrorItem,
   readActiveRecoveryClaim,
   recoveryClaimKey,
@@ -388,7 +396,13 @@ export class NoticeQueue {
         void this.refresh(key, paseo);
         continue;
       }
-      const item = snapshot.items.find(item => matches(notice, item));
+      let item = snapshot.items.find(candidate => matches(notice, candidate));
+      if (!item && notice.kind === "error") {
+        const tracked = this.index.getTrackedError(notice.agentId);
+        if (tracked && matches(notice, tracked)) {
+          item = tracked;
+        }
+      }
       if (!item) continue;
       this.sending.add(key);
       void this.send(key, row, item, paseo).catch(() => {
@@ -452,23 +466,79 @@ export class NoticeQueue {
         return;
       }
     }
-    if (this.stopped || this.pending.get(key) !== row ||
-      !this.index.peekSnapshot()?.items.some(i => i.fingerprint === item.fingerprint)) return;
-    const target = {
-      serverId: item.serverId, agentId: item.agentId, fingerprint: item.fingerprint,
-      ...(item.kind === "structured-question" ? { cardId: item.cardId } : {}),
-      notice: "1", view: "pending", focusAt: String(Date.now()),
-    };
-    const open = { type: "screen" as const, screenId: ASK_INBOX_SCREEN_ID, params: target };
-    if (Buffer.byteLength(JSON.stringify(open)) > 1024) {
-      target.fingerprint = `hash:${fingerprintString(item.fingerprint)}`;
+    const isHiddenRateLimitError = item.kind === "error" && isRateLimitErrorItem(item);
+    if (isHiddenRateLimitError) {
+      const live = (await paseo.agents.ref(item.agentId).refresh().catch(() => null))?.agent;
+      if (live) {
+        if (
+          live.archivedAt ||
+          live.activeTurn ||
+          live.status === "running" ||
+          live.status === "initializing"
+        ) {
+          this.remove(key);
+          return;
+        }
+        const liveMeta =
+          live.metadata && typeof live.metadata === "object" && !Array.isArray(live.metadata)
+            ? (live.metadata as Readonly<Record<string, unknown>>)
+            : null;
+        if (hasActiveRecoveryMetadata(liveMeta)) {
+          this.remove(key);
+          return;
+        }
+        const activeClaim = readActiveRecoveryClaim(liveMeta);
+        if (activeClaim && !this.isClaimReleased(item.agentId, recoveryClaimKey(activeClaim))) {
+          this.remove(key);
+          return;
+        }
+        const stored = parseLastErrorMetadata(liveMeta?.[LAST_ERROR_METADATA_KEY]);
+        if (stored?.notifiedDirectly) {
+          this.remove(key);
+          return;
+        }
+        const ackMs = parseMetadataTimestampMs(liveMeta?.[ERROR_ACK_AT_METADATA_KEY]);
+        if (ackMs > 0 && item.askedAt > 0 && ackMs >= item.askedAt) {
+          this.remove(key);
+          return;
+        }
+      }
+    }
+    const stillPresent =
+      Boolean(this.index.peekSnapshot()?.items.some(i => i.fingerprint === item.fingerprint)) ||
+      (item.kind === "error" && this.index.getTrackedError(item.agentId)?.fingerprint === item.fingerprint);
+    if (this.stopped || this.pending.get(key) !== row || !stillPresent) return;
+
+    let open:
+      | { type: "agent"; agentId: string }
+      | { type: "screen"; screenId: string; params: Record<string, string> };
+    let data: Record<string, string>;
+    if (isHiddenRateLimitError) {
+      // Rate-limit stops stay out of Inbox screens, so tapping the push jumps directly to the conversation.
+      open = { type: "agent", agentId: item.agentId };
+      data = {
+        openTarget: "agent",
+        serverId: item.serverId,
+        agentId: item.agentId,
+      };
+    } else {
+      const target = {
+        serverId: item.serverId, agentId: item.agentId, fingerprint: item.fingerprint,
+        ...(item.kind === "structured-question" ? { cardId: item.cardId } : {}),
+        notice: "1", view: "pending", focusAt: String(Date.now()),
+      };
+      open = { type: "screen", screenId: ASK_INBOX_SCREEN_ID, params: target };
+      if (Buffer.byteLength(JSON.stringify(open)) > 1024) {
+        target.fingerprint = `hash:${fingerprintString(item.fingerprint)}`;
+      }
+      data = target;
     }
     const result = await this.notifications.send({
       key: key.length <= 128 ? key : `${key.slice(0, 110)}:${fingerprintString(key)}`,
       title: item.agentTitle || "收件箱",
       body: preview(item),
       open,
-      data: target,
+      data,
     });
     if (this.stopped || this.pending.get(key) !== row) return;
     // Newer hosts can also suppress delivery while the destination is focused.

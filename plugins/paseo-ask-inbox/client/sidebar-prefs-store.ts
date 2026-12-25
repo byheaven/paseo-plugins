@@ -68,7 +68,6 @@ function prefsEqual(a: SidebarWorkspacesPrefs, b: SidebarWorkspacesPrefs): boole
     a.collapsedDoneTimeGroups.pinned === b.collapsedDoneTimeGroups.pinned &&
     a.collapsedDoneTimeGroups.today === b.collapsedDoneTimeGroups.today &&
     a.collapsedDoneTimeGroups.yesterday === b.collapsedDoneTimeGroups.yesterday &&
-    a.collapsedDoneTimeGroups.last_7_days === b.collapsedDoneTimeGroups.last_7_days &&
     a.collapsedDoneTimeGroups.earlier === b.collapsedDoneTimeGroups.earlier
   );
 }
@@ -76,8 +75,16 @@ function prefsEqual(a: SidebarWorkspacesPrefs, b: SidebarWorkspacesPrefs): boole
 function clonePrefs(prefs: SidebarWorkspacesPrefs): SidebarWorkspacesPrefs {
   return {
     workspacesOpen: prefs.workspacesOpen,
-    expandedBuckets: { ...prefs.expandedBuckets },
-    collapsedDoneTimeGroups: { ...prefs.collapsedDoneTimeGroups },
+    expandedBuckets: {
+      running: prefs.expandedBuckets.running,
+      done: prefs.expandedBuckets.done,
+    },
+    collapsedDoneTimeGroups: {
+      pinned: prefs.collapsedDoneTimeGroups.pinned,
+      today: prefs.collapsedDoneTimeGroups.today,
+      yesterday: prefs.collapsedDoneTimeGroups.yesterday,
+      earlier: prefs.collapsedDoneTimeGroups.earlier,
+    },
   };
 }
 
@@ -146,8 +153,10 @@ export function exportSidebarWorkspacesPrefs(): SidebarWorkspacesPrefs {
 }
 
 export function hydrateDeviceSidebarWorkspacesPrefs(incoming: SidebarWorkspacesPrefs): void {
+  const checked = sidebarWorkspacesPrefsSchema.safeParse(incoming);
+  if (!checked.success) return;
   const store = getStore();
-  if (applyExternalPrefs(store, incoming, false)) {
+  if (applyExternalPrefs(store, checked.data, false)) {
     emit(store, false);
   }
 }

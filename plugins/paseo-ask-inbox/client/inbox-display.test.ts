@@ -424,3 +424,75 @@ test("three cards in one chat never show the newest card in place of the selecte
   await render(true);
   expect(page.textContent).toContain("Answer two");
 });
+
+test("rate-limit errors never surface in Inbox screen, sidebar header badge, or hover popover while real faults stay visible", async () => {
+  const nowIso = new Date().toISOString();
+  const rateLimitErr: InboxItem = {
+    fingerprint: `err:${live.serverId}:rl-agent:${nowIso}:rl`,
+    kind: "error",
+    serverId: live.serverId,
+    hostLabel: live.label,
+    agentId: "rl-agent",
+    workspaceId: "wks-rl",
+    agentTitle: "QuotaStoppedAgent",
+    workspaceTitle: "QuotaWorkspace",
+    provider: "codex",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.now(),
+    errorMessage: "You've hit your 5-hour usage limit",
+    occurredAtIso: nowIso,
+    turnId: "t-rl",
+    failureKind: "rate_limit",
+  };
+  const realFaultErr: InboxItem = {
+    fingerprint: `err:${live.serverId}:crash-agent:${nowIso}:crash`,
+    kind: "error",
+    serverId: live.serverId,
+    hostLabel: live.label,
+    agentId: "crash-agent",
+    workspaceId: "wks-crash",
+    agentTitle: "CrashedAgent",
+    workspaceTitle: "CrashWorkspace",
+    provider: "codex",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.now(),
+    errorMessage: "ENOSPC: no space left on device",
+    occurredAtIso: nowIso,
+    turnId: "t-crash",
+    failureKind: "error",
+  };
+
+  hosts = [live];
+  // Even if a pre-upgrade host sends a rate_limit error item, Inbox surfaces show 0 pending items.
+  receiveHostSnapshot(snapshot(live, [rateLimitErr], 1), "subscription");
+  await render(false, { view: "pending" });
+  expect(win.document.body.textContent).not.toContain("QuotaStoppedAgent");
+  expect(win.document.body.textContent).not.toContain("额度受限");
+
+  await act(() => root.render(h(AskInboxSidebarItem, {
+    theme,
+    layout: { platform: "web", compact: false },
+    currentScreen: null,
+    openScreen: () => {},
+    openPopover: () => {},
+  })));
+  expect(win.document.body.textContent).not.toContain("QuotaStoppedAgent");
+  expect(win.document.body.textContent).not.toContain("1");
+
+  // Once a real fault joins alongside the hidden rate_limit item, Inbox shows only the real fault (count 1).
+  await act(() => {
+    receiveHostSnapshot(snapshot(live, [rateLimitErr, realFaultErr], 2), "subscription");
+  });
+  expect(win.document.body.textContent).toContain("CrashedAgent");
+  expect(win.document.body.textContent).toContain("出错");
+  expect(win.document.body.textContent).not.toContain("QuotaStoppedAgent");
+  expect(win.document.body.textContent).not.toContain("额度受限");
+});

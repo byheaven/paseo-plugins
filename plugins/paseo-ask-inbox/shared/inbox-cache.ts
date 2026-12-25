@@ -6,6 +6,7 @@ import {
   sortInboxItems,
   type HostInboxSnapshot,
 } from "./inbox-snapshot";
+import { isRateLimitErrorItem } from "./recovery-contract";
 import type { PersistedInboxItem, PersistedInboxItemKind } from "./types";
 
 export const INBOX_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -149,6 +150,11 @@ export function isInboxItemSuppressedByLocalState(params: {
   const { item, isLiveSnapshot, settledAt, dismissedAgents, pendingReadOps, nowMs } = params;
   const liveGraceMs = params.liveGraceMs ?? LIVE_SETTLEMENT_GRACE_MS;
 
+  // Rate-limit stops surface on Workspaces rows and via direct push, never as Inbox items.
+  if (item.kind === "error" && isRateLimitErrorItem(item)) {
+    return true;
+  }
+
   if (hasPendingReadOp(pendingReadOps, item.fingerprint)) {
     return true;
   }
@@ -229,6 +235,7 @@ export function boundSnapshotForCache(
     items: sorted,
   };
   delete candidate.awaitingWorkspaceIds;
+  delete candidate.rateLimitedAgentIds;
   if (estimateUtf8Bytes(candidate) <= maxBytes) {
     return candidate;
   }

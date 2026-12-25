@@ -282,10 +282,24 @@ export default function contribute(client: PluginClientContext) {
     })
     .catch(() => {});
 
-  const removeNotificationOpen = client.onNotificationOpen(({ event, openScreen }) => {
+  const removeNotificationOpen = client.onNotificationOpen(({ event, navigation, openScreen }) => {
+    const data = event.data;
+    if (
+      data?.openTarget === "agent" &&
+      typeof data.agentId === "string" &&
+      data.agentId
+    ) {
+      navigation.openAgent({
+        agentId: data.agentId,
+        ...(typeof data.serverId === "string" && data.serverId
+          ? { serverId: data.serverId }
+          : {}),
+      });
+      return;
+    }
     openScreen({
       screenId: ASK_INBOX_SCREEN_ID,
-      params: inboxNoticeParams(event.data),
+      params: inboxNoticeParams(data),
     });
   });
 

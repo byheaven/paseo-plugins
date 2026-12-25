@@ -13,7 +13,12 @@ import {
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
-import { LAST_ERROR_METADATA_KEY, parseLastErrorMetadata } from "../shared/ask-card";
+import {
+  ERROR_ACK_AT_METADATA_KEY,
+  LAST_ERROR_METADATA_KEY,
+  parseLastErrorMetadata,
+  parseMetadataTimestampMs,
+} from "../shared/ask-card";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
@@ -70,7 +75,7 @@ function inboxRowSubtitle(item: InboxItem): string {
     return `待审批 · ${item.requestTitle}`;
   }
   if (item.kind === "error") {
-    return `${isRateLimitErrorItem(item) ? "额度受限" : "出错"} · ${item.errorMessage}`;
+    return `出错 · ${item.errorMessage}`;
   }
   const firstQuestion = item.questions[0];
   return summarizeQuestionTitle(
@@ -84,7 +89,7 @@ function inboxDotColor(item: InboxItem, colors: PluginTheme["colors"]): string {
   if (item.kind === "secret-request") return colors.statusWarning;
   if (item.kind === "permission") return colors.statusWarning;
   if (item.kind === "error") {
-    return isRateLimitErrorItem(item) ? colors.statusWarning : colors.statusDanger;
+    return colors.statusDanger;
   }
   if (item.kind === "report") return colors.foregroundMuted;
   return colors.accent;
@@ -117,7 +122,7 @@ function useMemberWorkByWorkspace() {
   }, [running, waiting]);
 }
 
-type WorkspaceFailureState = "error" | "rate_limit" | "recovering";
+type WorkspaceFailureState = "error" | "rate_limit" | "recovering" | "acknowledged";
 
 const PRE_CLAIM_FAILURE_GRACE_MS = 3_000;
 const TIMED_RECOVERY_RECHECK_MS = 1_500;
@@ -140,18 +145,29 @@ function isWithinPreClaimGrace(agent: PluginAgentSnapshot, nowMs: number): boole
 
 function classifyFailedMemberAgent(
   agent: PluginAgentSnapshot,
-  inboxErrorKindByAgentKey: ReadonlyMap<string, "error" | "rate_limit">,
+  realFaultAgentKeys: ReadonlySet<string>,
+  liveRateLimitedAgentKeys: ReadonlySet<string>,
   nowMs: number,
 ): WorkspaceFailureState {
   const meta = agentMetadataRecord(agent);
   if (hasActiveRecoveryMetadata(meta) || hasActiveRecoveryClaim(meta, nowMs)) {
     return "recovering";
   }
-  const inboxKind = inboxErrorKindByAgentKey.get(`${agent.hostId}:${agent.id}`);
-  if (inboxKind === "rate_limit") return "rate_limit";
-  if (inboxKind === "error") return "error";
+  const agentKey = `${agent.hostId}:${agent.id}`;
+  // Live server-verified real faults take precedence so stale rate-limit metadata cannot mask a newer crash.
+  if (realFaultAgentKeys.has(agentKey)) {
+    return "error";
+  }
+  if (liveRateLimitedAgentKeys.has(agentKey)) {
+    return "rate_limit";
+  }
   const stored = parseLastErrorMetadata(meta?.[LAST_ERROR_METADATA_KEY]);
   if (stored) {
+    const storedMs = Date.parse(stored.occurredAt);
+    const ackMs = parseMetadataTimestampMs(meta?.[ERROR_ACK_AT_METADATA_KEY]);
+    if (ackMs > 0 && Number.isFinite(storedMs) && storedMs <= ackMs) {
+      return isWithinPreClaimGrace(agent, nowMs) ? "recovering" : "acknowledged";
+    }
     return resolveFailureKind({
       explicit: stored.failureKind,
       message: stored.message,
@@ -166,71 +182,119 @@ function classifyFailedMemberAgent(
 
 function isTimedFailureSuppression(
   agent: PluginAgentSnapshot,
-  inboxErrorKindByAgentKey: ReadonlyMap<string, "error" | "rate_limit">,
+  realFaultAgentKeys: ReadonlySet<string>,
+  liveRateLimitedAgentKeys: ReadonlySet<string>,
   nowMs: number,
 ): boolean {
   const meta = agentMetadataRecord(agent);
   if (hasActiveRecoveryMetadata(meta)) return false;
   if (hasActiveRecoveryClaim(meta, nowMs)) return true;
-  if (inboxErrorKindByAgentKey.has(`${agent.hostId}:${agent.id}`)) return false;
-  if (parseLastErrorMetadata(meta?.[LAST_ERROR_METADATA_KEY])) return false;
+  const agentKey = `${agent.hostId}:${agent.id}`;
+  if (realFaultAgentKeys.has(agentKey) || liveRateLimitedAgentKeys.has(agentKey)) return false;
+  const stored = parseLastErrorMetadata(meta?.[LAST_ERROR_METADATA_KEY]);
+  if (stored) {
+    const storedMs = Date.parse(stored.occurredAt);
+    const ackMs = parseMetadataTimestampMs(meta?.[ERROR_ACK_AT_METADATA_KEY]);
+    if (!(ackMs > 0 && Number.isFinite(storedMs) && storedMs <= ackMs)) {
+      return false;
+    }
+  }
   return isWithinPreClaimGrace(agent, nowMs);
 }
 
 function isFailedMember(agent: PluginAgentSnapshot): boolean {
-  return visibleMember(agent) && (agent.status === "error" || agent.attentionReason === "error");
+  if (!visibleMember(agent)) return false;
+  if (agent.status === "running" || agent.status === "initializing") return false;
+  return agent.status === "error" || agent.attentionReason === "error";
 }
 
 function useWorkspaceFailureStateByWorkspace(
   inboxItems: readonly InboxItem[],
+  liveRateLimitedAgentKeys: ReadonlySet<string>,
 ): ReadonlyMap<string, WorkspaceFailureState> {
   const [failureClockMs, setFailureClockMs] = useState(() => Date.now());
-  const inboxErrorKindByAgentKey = useMemo(() => {
-    const map = new Map<string, "error" | "rate_limit">();
+  const realFaultAgentKeys = useMemo(() => {
+    const keys = new Set<string>();
     for (const item of inboxItems) {
-      if (item.kind !== "error") continue;
-      map.set(`${item.serverId}:${item.agentId}`, isRateLimitErrorItem(item) ? "rate_limit" : "error");
+      if (item.kind === "error" && !isRateLimitErrorItem(item)) {
+        keys.add(`${item.serverId}:${item.agentId}`);
+      }
     }
-    return map;
+    return keys;
   }, [inboxItems]);
 
+  const acknowledgedQuery = useMemo(
+    () => ({
+      where: (agent: PluginAgentSnapshot) =>
+        isFailedMember(agent) &&
+        classifyFailedMemberAgent(
+          agent,
+          realFaultAgentKeys,
+          liveRateLimitedAgentKeys,
+          failureClockMs,
+        ) === "acknowledged",
+      groupBy: (agent: PluginAgentSnapshot) => agent.workspace.key,
+    }),
+    [realFaultAgentKeys, liveRateLimitedAgentKeys, failureClockMs],
+  );
   const recoveringQuery = useMemo(
     () => ({
       where: (agent: PluginAgentSnapshot) =>
         isFailedMember(agent) &&
-        classifyFailedMemberAgent(agent, inboxErrorKindByAgentKey, failureClockMs) === "recovering",
+        classifyFailedMemberAgent(
+          agent,
+          realFaultAgentKeys,
+          liveRateLimitedAgentKeys,
+          failureClockMs,
+        ) === "recovering",
       groupBy: (agent: PluginAgentSnapshot) => agent.workspace.key,
     }),
-    [inboxErrorKindByAgentKey, failureClockMs],
+    [realFaultAgentKeys, liveRateLimitedAgentKeys, failureClockMs],
   );
   const timedSuppressionQuery = useMemo(
     () => ({
       where: (agent: PluginAgentSnapshot) =>
         isFailedMember(agent) &&
-        isTimedFailureSuppression(agent, inboxErrorKindByAgentKey, failureClockMs),
+        isTimedFailureSuppression(
+          agent,
+          realFaultAgentKeys,
+          liveRateLimitedAgentKeys,
+          failureClockMs,
+        ),
       groupBy: (agent: PluginAgentSnapshot) => agent.workspace.key,
     }),
-    [inboxErrorKindByAgentKey, failureClockMs],
+    [realFaultAgentKeys, liveRateLimitedAgentKeys, failureClockMs],
   );
   const rateLimitedQuery = useMemo(
     () => ({
       where: (agent: PluginAgentSnapshot) =>
         isFailedMember(agent) &&
-        classifyFailedMemberAgent(agent, inboxErrorKindByAgentKey, failureClockMs) === "rate_limit",
+        classifyFailedMemberAgent(
+          agent,
+          realFaultAgentKeys,
+          liveRateLimitedAgentKeys,
+          failureClockMs,
+        ) === "rate_limit",
       groupBy: (agent: PluginAgentSnapshot) => agent.workspace.key,
     }),
-    [inboxErrorKindByAgentKey, failureClockMs],
+    [realFaultAgentKeys, liveRateLimitedAgentKeys, failureClockMs],
   );
   const realFaultQuery = useMemo(
     () => ({
       where: (agent: PluginAgentSnapshot) =>
         isFailedMember(agent) &&
-        classifyFailedMemberAgent(agent, inboxErrorKindByAgentKey, failureClockMs) === "error",
+        classifyFailedMemberAgent(
+          agent,
+          realFaultAgentKeys,
+          liveRateLimitedAgentKeys,
+          failureClockMs,
+        ) === "error",
       groupBy: (agent: PluginAgentSnapshot) => agent.workspace.key,
     }),
-    [inboxErrorKindByAgentKey, failureClockMs],
+    [realFaultAgentKeys, liveRateLimitedAgentKeys, failureClockMs],
   );
 
+  const acknowledged = useAgents(acknowledgedQuery);
   const recovering = useAgents(recoveringQuery);
   const timedSuppressions = useAgents(timedSuppressionQuery);
   const rateLimited = useAgents(rateLimitedQuery);
@@ -246,11 +310,12 @@ function useWorkspaceFailureStateByWorkspace(
 
   return useMemo(() => {
     const state = new Map<string, WorkspaceFailureState>();
+    for (const group of acknowledged) state.set(group.key, "acknowledged");
     for (const group of recovering) state.set(group.key, "recovering");
     for (const group of rateLimited) state.set(group.key, "rate_limit");
     for (const group of realFault) state.set(group.key, "error");
     return state;
-  }, [recovering, rateLimited, realFault]);
+  }, [acknowledged, recovering, rateLimited, realFault]);
 }
 
 function workspaceStatusBadge(
@@ -263,12 +328,15 @@ function workspaceStatusBadge(
     if (failureState === "rate_limit") {
       return { color: theme.colors.statusWarning, label: "额度受限" };
     }
-    if (failureState !== "recovering") {
+    if (failureState !== "recovering" && failureState !== "acknowledged") {
       return { color: theme.colors.statusDanger, label: "出错" };
     }
   }
   if (indicator === "needs_input" || status === "needs_input") {
     return { color: theme.colors.statusWarning, label: "待回复" };
+  }
+  if (failureState === "rate_limit") {
+    return { color: theme.colors.statusWarning, label: "额度受限" };
   }
   if (work === "waiting") {
     const accent = accentTextColor(theme);
@@ -465,7 +533,10 @@ export function createInboxSidebarView(
     }, []);
 
     const memberWork = useMemberWorkByWorkspace();
-    const workspaceFailureState = useWorkspaceFailureStateByWorkspace(items);
+    const workspaceFailureState = useWorkspaceFailureStateByWorkspace(
+      items,
+      inbox.rateLimitedAgentKeys,
+    );
     const workspacesQuery = useMemo(() => {
       const anchorNowMs = Date.now();
       const row = (workspace: PluginWorkspaceSnapshot) => {

@@ -217,6 +217,17 @@ describe("history domain logic", () => {
       responsePreview: "",
       responseText: "",
     });
+    const threeDaysAgoReport = makeEntry({
+      id: "e-3days",
+      kind: "report",
+      action: "read",
+      handledAtMs: new Date(2026, 11, 11, 12, 0, 0).getTime(),
+      projectKey: "workflow",
+      projectLabel: "Workflow",
+      questions: undefined,
+      title: "三天前汇报",
+      summary: "3 days ago",
+    });
     const earlierError = makeEntry({
       id: "e-earlier",
       kind: "error",
@@ -229,12 +240,12 @@ describe("history domain logic", () => {
       summary: "network timeout",
     });
 
-    const all = [todayQuestion, yesterdayDismissed, earlierError];
+    const all = [todayQuestion, yesterdayDismissed, threeDaysAgoReport, earlierError];
     expect(countHistoryTypes(all)).toEqual({
-      all: 3,
+      all: 4,
       questions: 2,
       approvals: 0,
-      reports: 0,
+      reports: 1,
       errors: 1,
       dismissed: 1,
     });
@@ -249,22 +260,24 @@ describe("history domain logic", () => {
       filterHistoryEntries(all, { typeFilter: "errors", query: "" }).map((e) => e.id),
     ).toEqual(["e-earlier"]);
 
+    // History MUST retain the last_7_days ("最近 7 天") bucket even though Workspaces folds it into earlier.
     const byTime = groupHistoryEntries(all, "time", nowMs);
     expect(byTime.map((s) => [s.key, s.label, s.items.length])).toEqual([
       ["today", "今天", 1],
       ["yesterday", "昨天", 1],
+      ["last_7_days", "最近 7 天", 1],
       ["earlier", "更早", 1],
     ]);
 
     const byProject = groupHistoryEntries(all, "project", nowMs);
     expect(byProject.map((s) => [s.label, s.items.length])).toEqual([
-      ["Workflow", 2],
+      ["Workflow", 3],
       ["AMIO", 1],
     ]);
 
     const byHost = groupHistoryEntries(all, "host", nowMs);
     expect(byHost.map((s) => [s.label, s.items.length])).toEqual([
-      ["M4", 2],
+      ["M4", 3],
       ["M6", 1],
     ]);
   });
