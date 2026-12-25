@@ -85,6 +85,8 @@ export const providerRuntimeMetaSchema = z.object({
   isolatedHomePath: z.string().max(512).nullable().default(null),
   authStatus: providerAuthStatusSchema.default("unknown"),
   accountLabel: z.string().max(160).nullable().default(null),
+  /** Local anonymous account hash (`acct:...`) when available; never contains emails or raw IDs. */
+  accountKey: z.string().max(128).nullable().optional(),
   familyDisabledOnHost: z.boolean().optional(),
   lifecycleState: accountLifecycleStateSchema.optional(),
 });

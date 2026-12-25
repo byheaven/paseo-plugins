@@ -1754,7 +1754,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
         ),
       ).rejects.toThrow("安全保留");
 
-      // 7. M2: Omitted modeId when source snapshot cannot be read MUST fail closed (never escalate to unattended!)
+      // 7. M2: Unreadable source snapshot MUST fail closed (never escalate or bypass credits guards!)
       await expect(
         tool.execute(
           {
@@ -1765,7 +1765,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
           },
           { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
         ),
-      ).rejects.toThrow("显式指定 modeId");
+      ).rejects.toThrow("无法读取源会话");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

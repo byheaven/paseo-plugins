@@ -109,6 +109,60 @@ export const DEFAULT_REBOUND_MIN_REMAINING_PCT = 40;
 export const DEFAULT_REBOUND_MIN_URGENCY_PCT_PER_HOUR = 0.8;
 export const DEFAULT_REBOUND_MANAGER_COOLDOWN_MINUTES = 360;
 
+export const DEFAULT_EXPIRING_PUMP_MIN_REMAINING_PCT = 15;
+export const DEFAULT_EXPIRING_PUMP_CREDITS_WINDOW_HOURS = 168;
+export const DEFAULT_EXPIRING_PUMP_MIN_CREDITS_REMAINING = 100;
+export const DEFAULT_EXPIRING_PUMP_BASE_COOLDOWN_MINUTES = 90;
+export const DEFAULT_EXPIRING_PUMP_IDLE_BACKOFF_MINUTES = 360;
+export const DEFAULT_EXPIRING_PUMP_MIN_IDLE_MINUTES = 10;
+export const DEFAULT_EXPIRING_PUMP_ACTIVITY_OBSERVE_MINUTES = 20;
+
+export const expiringSurplusPumpPolicySchema = z.object({
+  enabled: z.boolean().default(true),
+  minSubscriptionRemainingPct: z
+    .number()
+    .min(2)
+    .max(95)
+    .default(DEFAULT_EXPIRING_PUMP_MIN_REMAINING_PCT),
+  creditsExpiringWindowHours: z
+    .number()
+    .min(1)
+    .max(720)
+    .default(DEFAULT_EXPIRING_PUMP_CREDITS_WINDOW_HOURS),
+  minCreditsRemaining: z
+    .number()
+    .min(1)
+    .max(1_000_000)
+    .default(DEFAULT_EXPIRING_PUMP_MIN_CREDITS_REMAINING),
+  baseCooldownMinutes: z
+    .number()
+    .int()
+    .min(15)
+    .max(1440)
+    .default(DEFAULT_EXPIRING_PUMP_BASE_COOLDOWN_MINUTES),
+  idleBackoffMinutes: z
+    .number()
+    .int()
+    .min(60)
+    .max(1440)
+    .default(DEFAULT_EXPIRING_PUMP_IDLE_BACKOFF_MINUTES),
+  minIdleMinutes: z
+    .number()
+    .int()
+    .min(0)
+    .max(240)
+    .default(DEFAULT_EXPIRING_PUMP_MIN_IDLE_MINUTES),
+  activityObserveMinutes: z
+    .number()
+    .int()
+    .min(5)
+    .max(120)
+    .default(DEFAULT_EXPIRING_PUMP_ACTIVITY_OBSERVE_MINUTES),
+  respectPeerBusyForSharedFamilies: z.boolean().default(true),
+});
+
+export type ExpiringSurplusPumpPolicyConfig = z.output<typeof expiringSurplusPumpPolicySchema>;
+
 export const quotaReboundTargetSchema = z.object({
   botMatch: z.string().trim().min(1).max(64),
   agentId: z.string().trim().min(1).max(128).optional(),
@@ -138,6 +192,9 @@ export const quotaReboundPolicySchema = z.object({
     .default(DEFAULT_REBOUND_MANAGER_COOLDOWN_MINUTES),
   managerTargets: z.array(quotaReboundTargetSchema).max(8).default([]),
   qualityBrakePath: z.string().trim().min(1).max(512).optional(),
+  expiringPump: expiringSurplusPumpPolicySchema.default(() =>
+    expiringSurplusPumpPolicySchema.parse({}),
+  ),
 });
 
 export type QuotaReboundPolicyConfig = z.output<typeof quotaReboundPolicySchema>;
@@ -213,14 +270,177 @@ export const botHandoffConfigSchema = z.object({
 
 export type BotHandoffConfig = z.output<typeof botHandoffConfigSchema>;
 
+export const creditsKindSchema = z.enum(["paid", "expiring_free"]);
+export type CreditsKind = z.output<typeof creditsKindSchema>;
+
 export const providerControlSchema = z.object({
   paused: z.boolean().default(false),
   billingMode: z.enum(["auto", "subscription", "metered"]).default("auto"),
   allowCreditsBurn: z.boolean().default(false),
+  creditsKind: creditsKindSchema.optional(),
+  /** Optional ISO-8601 expiry for expiring free bonus credits; malformed or past timestamps fail closed to `"paid"`. */
+  creditsExpiresAt: z.string().trim().max(64).optional(),
+  /** Optional local anonymous account hash (`acct:...`) binding expiring-free credits authorization to one account. */
+  creditsAccountKey: z.string().trim().min(1).max(128).optional(),
   note: z.string().trim().max(160).default(""),
 });
 
 export type ProviderControlConfig = z.output<typeof providerControlSchema>;
+
+export type CreditsAuthContext = {
+  nowMs?: number;
+  accountKey?: string | null;
+  providerId?: string;
+  revokedProviders?: ReadonlySet<string> | null;
+  /** True when the slot carries positive extra credits (`hasPaidCredits`, `creditsRemaining > 0`, or `knownCreditsProviders`). */
+  hasCreditsBalance?: boolean;
+  /** When explicitly `false`, a credits-bearing/burning slot's reading is stale or unavailable and fails closed under strict mode. */
+  creditsFresh?: boolean;
+};
+
+const STRICT_ISO_TZ_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * Parses `creditsExpiresAt` strictly:
+ * - `undefined` -> `null` (no expiry configured)
+ * - blank/whitespace string, missing timezone, or calendar-invalid date (e.g. `2027-02-30T12:00:00Z`)
+ *   -> `Number.NaN` (fails closed).
+ */
+export function parseCreditsExpiresAtMs(raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  const match = STRICT_ISO_TZ_RE.exec(trimmed);
+  if (!match) return Number.NaN;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracStr = match[7] ?? "";
+  const ms = fracStr ? Number(fracStr.padEnd(3, "0")) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return Number.NaN;
+  if (hour > 23 || minute > 59 || second > 59) return Number.NaN;
+
+  // Verify real calendar date (rejects rolled-over dates like Feb 30 or Apr 31).
+  const checkDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day ||
+    checkDate.getUTCHours() !== hour ||
+    checkDate.getUTCMinutes() !== minute ||
+    checkDate.getUTCSeconds() !== second
+  ) {
+    return Number.NaN;
+  }
+
+  let offsetMs = 0;
+  if (match[8] !== "Z") {
+    const sign = match[9] === "-" ? -1 : 1;
+    const offH = Number(match[10]);
+    const offM = Number(match[11]);
+    if (offH > 23 || offM > 59) return Number.NaN;
+    offsetMs = sign * (offH * 60 + offM) * 60_000;
+  }
+  const epochMs = checkDate.getTime() - offsetMs;
+  return Number.isFinite(epochMs) ? epochMs : Number.NaN;
+}
+
+/**
+ * True ONLY when a slot explicitly opts in to `allowCreditsBurn: true` AND `creditsKind: "expiring_free"`,
+ * is not revoked, has either omitted `creditsExpiresAt` or a valid unexpired strict ISO-8601 timestamp,
+ * and matches `creditsAccountKey` whenever bound.
+ * Any missing/blank/malformed/expired/revoked/mismatched field fails closed to conservative `"paid"` protection.
+ */
+export function isAuthorizedExpiringFreeCredits(
+  control:
+    | Pick<
+        ProviderControlConfig,
+        "allowCreditsBurn" | "creditsKind" | "creditsExpiresAt" | "creditsAccountKey"
+      >
+    | null
+    | undefined,
+  ctx?: CreditsAuthContext,
+): boolean {
+  if (control?.allowCreditsBurn !== true) return false;
+  if (control.creditsKind !== "expiring_free") return false;
+  if (ctx?.providerId && ctx.revokedProviders?.has(ctx.providerId)) return false;
+  if (control.creditsExpiresAt !== undefined) {
+    const expiresAtMs = parseCreditsExpiresAtMs(control.creditsExpiresAt);
+    const nowMs = ctx?.nowMs ?? Date.now();
+    if (expiresAtMs === null || !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+      return false;
+    }
+  }
+  if (control.creditsAccountKey !== undefined) {
+    const bound = control.creditsAccountKey.trim();
+    const live = ctx?.accountKey?.trim() ?? "";
+    if (!bound || !live || bound !== live) return false;
+  }
+  return true;
+}
+
+/**
+ * Unified whole-slot strict admission predicate for `smart-router.noCreditsBurn: true`:
+ * - Any revoked provider slot is excluded.
+ * - Any slot with `allowCreditsBurn: true` is excluded unless currently authorized as valid
+ *   `expiring_free` AND (when `creditsFresh` is provided) backed by a fresh credits reading.
+ * - Any slot WITHOUT `allowCreditsBurn: true` that carries positive extra credits
+ *   (`hasCreditsBalance === true`) is excluded as a whole slot so strict/surplus sessions
+ *   only enter pure-subscription slots or freshly verified authorized `expiring_free` slots.
+ */
+export function isBlockedByNoCreditsBurn(
+  control:
+    | Pick<
+        ProviderControlConfig,
+        "allowCreditsBurn" | "creditsKind" | "creditsExpiresAt" | "creditsAccountKey"
+      >
+    | null
+    | undefined,
+  ctx?: CreditsAuthContext,
+): boolean {
+  if (ctx?.providerId && ctx.revokedProviders?.has(ctx.providerId)) return true;
+  if (control?.allowCreditsBurn === true) {
+    if (!isAuthorizedExpiringFreeCredits(control, ctx)) return true;
+    if (ctx?.creditsFresh === false) return true;
+    return false;
+  }
+  if (ctx?.hasCreditsBalance === true) return true;
+  return false;
+}
+
+export function canBurnCreditsForSession(
+  control:
+    | Pick<
+        ProviderControlConfig,
+        "allowCreditsBurn" | "creditsKind" | "creditsExpiresAt" | "creditsAccountKey"
+      >
+    | null
+    | undefined,
+  noCreditsBurn: boolean,
+  ctx?: CreditsAuthContext,
+): boolean {
+  if (control?.allowCreditsBurn !== true) return false;
+  if (ctx?.providerId && ctx.revokedProviders?.has(ctx.providerId)) return false;
+  return !noCreditsBurn || isAuthorizedExpiringFreeCredits(control, ctx);
+}
+
+export function clearCreditsAuthorization(
+  control: ProviderControlConfig,
+): ProviderControlConfig {
+  const {
+    creditsKind: _kind,
+    creditsExpiresAt: _exp,
+    creditsAccountKey: _acct,
+    ...rest
+  } = control;
+  return {
+    ...rest,
+    allowCreditsBurn: false,
+  };
+}
 
 export const clusterHostRoleSchema = z.enum(["auto", "interactive", "compute"]);
 export type ClusterHostRole = z.output<typeof clusterHostRoleSchema>;

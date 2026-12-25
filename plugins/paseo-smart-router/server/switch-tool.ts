@@ -37,7 +37,11 @@ import {
   executeSwitchOutputSchema,
   type ExecuteSwitchOutput,
 } from "../shared/rpc";
-import type { SmartRouterConfig } from "../shared/settings";
+import {
+  canBurnCreditsForSession,
+  isBlockedByNoCreditsBurn,
+  type SmartRouterConfig,
+} from "../shared/settings";
 import {
   getCodexCreditsRemaining,
   hasPaidSubscriptionCredits,
@@ -63,6 +67,7 @@ import {
   timeMs,
   type ResumeAgent,
 } from "./resume-lifecycle";
+import { verifyStrictSlotAdmissionSync } from "./route-hook";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -232,18 +237,16 @@ export async function executeAuthorizedLocalSwitch(
     const handle = paseo.agents?.ref?.(input.agentId);
     const nowMs = nowFn();
     const sourceResult = handle ? await refreshForRecovery(handle) : null;
-    if (sourceResult === undefined) {
+    if (!sourceResult) {
       if (input.expectedJobId) {
         throw new Error(`无法读取目标会话「${input.agentId}」的最新状态，拒绝执行配额交办切模。`);
       }
-      if (!input.modeId?.trim()) {
-        throw new Error(
-          `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
-        );
-      }
+      throw new Error(
+        `无法读取源会话「${input.agentId}」的当前状态与计费护栏标记，为防误升权或绕过 credits 护栏，已拒绝切换。`,
+      );
     }
-    const source: ResumeAgent | null = sourceResult ?? null;
-    const liveJob = source ? isActiveDelegatedJob(source, null, nowMs) : null;
+    const source: ResumeAgent = sourceResult;
+    const liveJob = isActiveDelegatedJob(source, null, nowMs);
     const hasActiveDelegation = liveJob !== null;
 
     if (hasActiveDelegation && !input.expectedJobId) {
@@ -388,14 +391,25 @@ export async function executeAuthorizedLocalSwitch(
           }
         }
 
-        if (noCreditsBurn && cfg.providerControls[input.provider]?.allowCreditsBurn === true) {
+        const targetAcctKey = deps?.usageCache?.getStableAccountKey(input.provider, input.model) ?? null;
+        if (
+          noCreditsBurn &&
+          isBlockedByNoCreditsBurn(cfg.providerControls[input.provider], {
+            nowMs: nowFn(),
+            accountKey: targetAcctKey,
+          })
+        ) {
           throw new Error(
-            `当前会话标记为严禁消耗付费 credits，拒绝切换至开启 credits 扣费的槽位「${input.provider}」。`,
+            `当前会话标记为严禁消耗自费 credits，拒绝切换至未获临期免费授权的 credits 槽位「${input.provider}」。`,
           );
         }
 
         if (deps?.usageCache) {
-          const allowBurn = !noCreditsBurn && cfg.providerControls[input.provider]?.allowCreditsBurn === true;
+          const allowBurn = canBurnCreditsForSession(
+            cfg.providerControls[input.provider],
+            noCreditsBurn,
+            { nowMs: nowFn(), accountKey: targetAcctKey },
+          );
           const metaMap = buildProviderMetaMap(localProviderMeta);
           const targetMeta = metaMap.get(input.provider) ?? null;
           let knownProtected: ReadonlySet<string>;
@@ -481,6 +495,125 @@ export async function executeAuthorizedLocalSwitch(
       }
     }
 
+    // Shared strict billing/credits authorization for non-delegated `smart-router.noCreditsBurn: true`
+    // switches (C2, C4): prevents bypassing paid-credits, metered, cooldown, or busy-queue guards
+    // outside active quota delegations.
+    if (!hasActiveDelegation && noCreditsBurn) {
+      if (!cfg) {
+        throw new Error("本机智能路由配置不可用，严格会话禁止执行跨引擎切换。");
+      }
+      if (cfg.providerControls[input.provider]?.paused) {
+        throw new Error(`目标槽位「${input.provider}」已全局停用，严格会话拒绝切换。`);
+      }
+      const targetAcctKey = deps?.usageCache?.getStableAccountKey(input.provider, input.model) ?? null;
+      const targetRevoked = deps?.usageCache?.peekRevokedCreditsBurnProviders() ?? null;
+      const checkNow = nowFn();
+      if (
+        isBlockedByNoCreditsBurn(cfg.providerControls[input.provider], {
+          nowMs: checkNow,
+          accountKey: targetAcctKey,
+          providerId: input.provider,
+          revokedProviders: targetRevoked,
+        })
+      ) {
+        throw new Error(
+          `当前会话标记为严禁消耗自费 credits，拒绝切换至未获临期免费授权的 credits 槽位「${input.provider}」。`,
+        );
+      }
+      if (deps?.cooldownStore) {
+        const cooldowns = await deps.cooldownStore.listActive(checkNow).catch(() => null);
+        if (!cooldowns) {
+          throw new Error(`无法核实目标槽位「${input.provider}」的限额冷却状态，严格会话拒绝切换。`);
+        }
+        if (cooldowns.some((c) => appliesToModel(c, input.provider, input.model))) {
+          throw new Error(`目标槽位「${input.provider}」当前处于限额冷却中，严格会话拒绝切换。`);
+        }
+      }
+      const allowBurn = canBurnCreditsForSession(
+        cfg.providerControls[input.provider],
+        true,
+        {
+          nowMs: checkNow,
+          accountKey: targetAcctKey,
+          providerId: input.provider,
+          revokedProviders: targetRevoked,
+        },
+      );
+      // C4 & Finding #6: Never queue a strict session onto a busy agent, because queued execution
+      // could start after authorization/credits expire or diverge from the admitted state.
+      const sourceBusy = Boolean(
+        source.activeTurn ||
+          source.status === "running" ||
+          source.status === "initializing" ||
+          (source as { nextTurnPending?: unknown }).nextTurnPending,
+      );
+      if (sourceBusy) {
+        throw new Error(
+          `目标会话当前正在运行中，禁止将严格会话排队切换至「${input.provider}」。`,
+        );
+      }
+      if (!deps?.usageCache) {
+        throw new Error(`无法核实目标槽位「${input.provider}」的实时配额与计费状态，严格会话拒绝切换。`);
+      }
+      const metaMap = buildProviderMetaMap(localProviderMeta);
+      const targetMeta = metaMap.get(input.provider) ?? null;
+      const [knownProtected, knownCredits] = await Promise.all([
+        deps.usageCache.getKnownProtectedProviders(),
+        deps.usageCache.getKnownCreditsProviders(),
+      ]);
+      const usageSnap = await readUsageForDelegatedSwitch({
+        usageCache: deps.usageCache,
+        paseo,
+        allowCreditsBurn: allowBurn,
+        nowMs: nowFn(),
+      });
+      initialUsageSnap = usageSnap;
+      initialKnownProtected = knownProtected;
+      initialKnownCredits = knownCredits;
+      const matching = usageSnap.reports.filter((r) => r.sourceId === input.provider);
+      const billingMode = resolveProviderBillingMode({
+        providerId: input.provider,
+        controlBillingMode: cfg.providerControls[input.provider]?.billingMode,
+        meta: targetMeta,
+        matchingReports: matching,
+        knownProtectedProviders: knownProtected,
+        knownCreditsProviders: knownCredits,
+      });
+      if (billingMode === "metered") {
+        throw new Error(
+          `目标槽位「${input.provider}」属于按量付费 API，严格会话禁止切入按量计费。`,
+        );
+      }
+      const readiness = evaluateUsageReadiness({
+        provider: input.provider,
+        model: input.model,
+        reports: usageSnap.reports,
+        nowMs: nowFn(),
+        providerMeta: localProviderMeta,
+        weeklyCutoffPct: cfg.policy.weeklyCutoffPct,
+        sessionCutoffPct: cfg.policy.sessionCutoffPct,
+        excludeFreePlans: true,
+        enforceStrictRecoveryGuards: true,
+        allowCreditsBurn: allowBurn,
+        strictNoCreditsBurn: true,
+        revokedCreditsProviders: targetRevoked,
+        knownProtectedProviders: knownProtected,
+        knownCreditsProviders: knownCredits,
+        snapshotFetchedAtMs: usageSnap.fetchedAtMs,
+        creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+      });
+      if (readiness.status !== "ready") {
+        throw new Error(
+          `目标槽位「${input.provider}」未通过严格配额准入核验（${readiness.status}），拒绝切换。`,
+        );
+      }
+      if (readiness.usingCreditsBurn) {
+        usingCreditsBurn = true;
+        creditsReport = matching.length === 1 ? matching[0] : undefined;
+        creditsSnapshotFetchedAtMs = usageSnap.fetchedAtMs;
+      }
+    }
+
     let targetProviderModes: readonly ProviderModeEntryLike[] | undefined;
     if (deps?.usageCache) {
       const hostProviders = await deps.usageCache.getHostProviders(paseo).catch(() => null);
@@ -510,29 +643,67 @@ export async function executeAuthorizedLocalSwitch(
     const effectiveModeId = mode.modeId ?? null;
     const mergedProviderOptions = { ...input.providerOptions, ...mode.extraProviderOptions };
 
-    // Final pre-commit re-verification right before reserving budget and executing switch (F3, F6, F10).
+    // Final pre-commit re-verification right before reserving budget and executing switch (F3, F6, F10, Finding #6).
     await checkSettingsUsable();
-    if (hasActiveDelegation && handle && source && liveJob) {
+    let effectiveNoCreditsBurn = noCreditsBurn;
+    if (handle) {
       const preCommit = await refreshForRecovery(handle);
       const preCommitNowMs = nowFn();
-      const preCommitJob = preCommit ? isActiveDelegatedJob(preCommit, liveJob.jobId, preCommitNowMs) : null;
-      if (
-        !preCommit ||
-        !preCommitJob ||
-        preCommit.activeTurn ||
-        preCommit.status === "running" ||
-        preCommit.status === "initializing" ||
-        preCommit.provider !== source.provider ||
-        agentModel(preCommit) !== agentModel(source) ||
-        preCommit.currentModeId !== source.currentModeId ||
-        (await obsoleteJob(handle, preCommit, preCommitJob)) ||
-        !(await isEligible(paseo, preCommit))
-      ) {
-        return {
-          ok: false,
-          skipped: true,
-          text: "The quota handoff has ended.",
-        };
+      if (!preCommit) {
+        if (hasActiveDelegation) {
+          return {
+            ok: false,
+            skipped: true,
+            text: "The quota handoff has ended.",
+          };
+        }
+        throw new Error(
+          `切模提交前无法重新核实源会话「${input.agentId}」状态，为防绕过计费或委托护栏已中止切换。`,
+        );
+      }
+      const preCommitNoCreditsBurn = hasNoCreditsBurnOptOut(
+        (preCommit.metadata as Record<string, unknown> | null | undefined) ?? null,
+        preCommit.labels ?? null,
+      );
+      effectiveNoCreditsBurn = noCreditsBurn || preCommitNoCreditsBurn;
+
+      if (hasActiveDelegation && liveJob) {
+        const preCommitJob = isActiveDelegatedJob(preCommit, liveJob.jobId, preCommitNowMs);
+        if (
+          !preCommitJob ||
+          preCommit.activeTurn ||
+          preCommit.status === "running" ||
+          preCommit.status === "initializing" ||
+          preCommit.provider !== source.provider ||
+          agentModel(preCommit) !== agentModel(source) ||
+          preCommit.currentModeId !== source.currentModeId ||
+          (await obsoleteJob(handle, preCommit, preCommitJob)) ||
+          !(await isEligible(paseo, preCommit))
+        ) {
+          return {
+            ok: false,
+            skipped: true,
+            text: "The quota handoff has ended.",
+          };
+        }
+      } else {
+        const lateDelegation = isActiveDelegatedJob(preCommit, null, preCommitNowMs);
+        if (lateDelegation) {
+          throw new Error(
+            `目标会话「${input.agentId}」在切模前进入配额交办状态，必须传入匹配的 expectedJobId（\`${lateDelegation.jobId}\`）。`,
+          );
+        }
+        const preCommitBusy = Boolean(
+          preCommit.activeTurn ||
+            preCommit.status === "running" ||
+            preCommit.status === "initializing" ||
+            (preCommit as { nextTurnPending?: unknown }).nextTurnPending,
+        );
+        if (effectiveNoCreditsBurn && preCommitBusy) {
+          throw new Error(
+            `目标会话「${input.agentId}」在切模前变为运行中，禁止将严格会话排队切入「${input.provider}」。`,
+          );
+        }
       }
     }
 
@@ -540,7 +711,7 @@ export async function executeAuthorizedLocalSwitch(
     const messageId = `${BOT_SWITCH_MESSAGE_PREFIX}${commitNowMs.toString(36)}-${randomBytes(3).toString("hex")}`;
 
     const reservation =
-      hasActiveDelegation && handle && source
+      hasActiveDelegation && handle
         ? await reserveRecoverySwitch({
             handle,
             metadata: source.metadata,
@@ -553,10 +724,10 @@ export async function executeAuthorizedLocalSwitch(
           })
         : null;
 
-    if (hasActiveDelegation) {
+    if (hasActiveDelegation || effectiveNoCreditsBurn) {
       const preCommitNow = nowFn();
       const abortWithRelease = async (message: string): Promise<never> => {
-        if (reservation && handle && source) {
+        if (reservation && handle) {
           await releaseRecoverySwitchIfUnchanged({
             handle,
             switchId: reservation.id,
@@ -577,15 +748,52 @@ export async function executeAuthorizedLocalSwitch(
       if (latestCfg?.providerControls[input.provider]?.paused) {
         await abortWithRelease(`目标槽位「${input.provider}」已全局停用，已拒绝切换。`);
       }
-      if (noCreditsBurn && latestCfg?.providerControls[input.provider]?.allowCreditsBurn === true) {
+      const preCommitAcctKey =
+        deps?.usageCache?.getStableAccountKey(input.provider, input.model) ?? null;
+      const preCommitRevoked = deps?.usageCache?.peekRevokedCreditsBurnProviders() ?? null;
+      if (
+        effectiveNoCreditsBurn &&
+        isBlockedByNoCreditsBurn(latestCfg?.providerControls[input.provider], {
+          nowMs: preCommitNow,
+          accountKey: preCommitAcctKey,
+          providerId: input.provider,
+          revokedProviders: preCommitRevoked,
+        })
+      ) {
         await abortWithRelease(
-          `当前会话标记为严禁消耗付费 credits，拒绝切换至开启 credits 扣费的槽位「${input.provider}」。`,
+          `当前会话标记为严禁消耗自费 credits，拒绝切换至未获临期免费授权的 credits 槽位「${input.provider}」。`,
         );
       }
 
-      if (deps?.usageCache && latestCfg) {
-        const latestAllowBurn =
-          !noCreditsBurn && latestCfg.providerControls[input.provider]?.allowCreditsBurn === true;
+      if (effectiveNoCreditsBurn) {
+        if (!deps?.usageCache || !latestCfg) {
+          await abortWithRelease("无法核实目标槽位实时配额与计费状态，严格会话已拒绝切换。");
+        }
+        const finalStrict = verifyStrictSlotAdmissionSync({
+          provider: input.provider,
+          model: input.model,
+          config: latestCfg!,
+          settingsUsable: deps?.isSettingsUsable ? deps.isSettingsUsable() : true,
+          usageCache: deps!.usageCache!,
+          cooldownStore: deps?.cooldownStore,
+          nowMs: preCommitNow,
+          knownProtectedFallback: initialKnownProtected,
+          knownCreditsFallback: initialKnownCredits,
+        });
+        if (!finalStrict.admitted) {
+          await abortWithRelease(`${finalStrict.reason}，严格会话已拒绝切换。`);
+        }
+      } else if (deps?.usageCache && latestCfg) {
+        const latestAllowBurn = canBurnCreditsForSession(
+          latestCfg.providerControls[input.provider],
+          false,
+          {
+            nowMs: preCommitNow,
+            accountKey: preCommitAcctKey,
+            providerId: input.provider,
+            revokedProviders: preCommitRevoked,
+          },
+        );
         const latestSnap =
           typeof deps.usageCache.peekUsageSnapshot === "function"
             ? deps.usageCache.peekUsageSnapshot()
@@ -714,6 +922,7 @@ export async function executeAuthorizedLocalSwitch(
       model: input.model,
       modeId: effectiveModeId,
       messageId,
+      strictCreditsGuardVersion: 2,
     };
   });
 }
@@ -796,6 +1005,37 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
         Boolean(input.expectedJobId) ||
         (!deps?.switchProvider && !deps?.fetchRemoteHostHealth);
       if (shouldTryAuthoritativeRpc) {
+        // Rolling-upgrade protection (Finding #6): older peers may expose `smart-router.execute-switch`
+        // without non-delegated strict credits v2 guards. When `fetchRemoteHostHealth` is available
+        // (or on live remote RPCs), require `strictCreditsGuardVersion >= 2` for strict/unreadable sources.
+        const checkRemoteCapability = !deps?.executeRemoteSwitch || Boolean(deps?.fetchRemoteHostHealth);
+        if (checkRemoteCapability) {
+          const capHealth = await fetchRemoteHealth(targetServerId!).catch(() => null);
+          if ((capHealth?.strictCreditsGuardVersion ?? 0) < 2) {
+            const capRemote = await paseo.hosts.client(targetServerId!).catch(() => null);
+            try {
+              const capHandle = capRemote?.agents?.ref?.(input.agentId);
+              const capSource = capHandle ? await refreshForRecovery(capHandle) : null;
+              if (!capSource) {
+                throw new Error(
+                  `目标主机「${targetServerId}」尚未升级至 strictCreditsGuardVersion >= 2 且无法核实源会话状态，拒绝跨主机切换。`,
+                );
+              }
+              if (
+                hasNoCreditsBurnOptOut(
+                  (capSource.metadata as Record<string, unknown> | null | undefined) ?? null,
+                  capSource.labels ?? null,
+                )
+              ) {
+                throw new Error(
+                  `目标主机「${targetServerId}」尚未升级至支持严格 credits v2 护栏的 Smart Router，拒绝跨主机切换严格会话「${input.agentId}」。`,
+                );
+              }
+            } finally {
+              if (capRemote) await capRemote.dispose().catch(() => {});
+            }
+          }
+        }
         try {
           const remoteRes = await executeRemoteSwitch(targetServerId!, localPayload);
           return {
@@ -858,12 +1098,23 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
         const handle = remote?.agents?.ref?.(input.agentId);
         const nowMs = nowFn();
         const source = handle ? await refreshForRecovery(handle) : null;
-        if (source === undefined && !input.modeId?.trim()) {
+        if (!source) {
           throw new Error(
-            `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
+            `无法读取目标主机「${targetServerId}」上的源会话「${input.agentId}」状态，拒绝绕过目标主机权威校验执行切模。`,
           );
         }
-        const liveSource = source ?? null;
+        const liveSource = source;
+        if (
+          liveSource &&
+          hasNoCreditsBurnOptOut(
+            (liveSource.metadata as Record<string, unknown> | null | undefined) ?? null,
+            liveSource.labels ?? null,
+          )
+        ) {
+          throw new Error(
+            `目标主机「${targetServerId}」上的严格会话「${input.agentId}」标记了 smart-router.noCreditsBurn，必须经目标主机权威接口（smart-router.execute-switch）校验后方可切模。`,
+          );
+        }
         if (liveSource && isActiveDelegatedJob(liveSource, null, nowMs)) {
           throw new Error(
             `目标主机「${targetServerId}」上的会话「${input.agentId}」处于配额交办状态，必须经目标主机权威接口校验后方可切模。`,

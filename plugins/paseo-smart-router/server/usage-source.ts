@@ -24,7 +24,12 @@ import {
   type SameFamilySlotEvaluation,
   type SlotAccountIdentity,
 } from "../shared/routing-engine";
-import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
+import {
+  SMART_ROUTER_PROVIDER_ID,
+  isAuthorizedExpiringFreeCredits,
+  type ProviderControlConfig,
+  type SmartRouterConfig,
+} from "../shared/settings";
 import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
@@ -82,7 +87,9 @@ function formatPctBrief(value: number): string {
 
 function formatSlotQuotaBrief(
   ev: SameFamilySlotEvaluation,
-  allowCreditsBurn: boolean,
+  control: ProviderControlConfig | undefined,
+  nowMs: number,
+  accountKey: string | null,
 ): string {
   const parts: string[] = [];
   if (ev.evaluation.weeklyRemainingPct !== null) {
@@ -93,7 +100,15 @@ function formatSlotQuotaBrief(
   }
   if (typeof ev.evaluation.creditsRemaining === "number" && ev.evaluation.creditsRemaining > 0) {
     parts.push(formatCreditsCompact(ev.evaluation.creditsRemaining));
-    parts.push(allowCreditsBurn ? "burn ON" : "burn OFF");
+    if (control?.allowCreditsBurn === true) {
+      parts.push(
+        isAuthorizedExpiringFreeCredits(control, { nowMs, accountKey })
+          ? "burn ON (expiring free)"
+          : "burn ON",
+      );
+    } else {
+      parts.push("burn OFF");
+    }
   }
   return parts.join(" · ");
 }
@@ -429,8 +444,9 @@ export function createSmartRouterUsageSource(params: {
           );
         if (showPoolDetails) {
           for (const ev of visibleSlots) {
-            const allowBurn = config.providerControls[ev.provider]?.allowCreditsBurn === true;
-            const brief = formatSlotQuotaBrief(ev, allowBurn);
+            const ctrl = config.providerControls[ev.provider];
+            const acctKey = usageCache.getStableAccountKey(ev.provider);
+            const brief = formatSlotQuotaBrief(ev, ctrl, nowMs, acctKey);
             const statusText = ev.evaluation.usingCreditsBurn
               ? needsLiveRecheck(ev.provider)
                 ? "burning credits · refreshing"
@@ -479,8 +495,9 @@ export function createSmartRouterUsageSource(params: {
           if (famSpec.baseFamily === "codex") {
             preferredCodex = best;
           }
-          const allowBurn = config.providerControls[best.provider]?.allowCreditsBurn === true;
-          const brief = formatSlotQuotaBrief(best, allowBurn);
+          const ctrl = config.providerControls[best.provider];
+          const acctKey = usageCache.getStableAccountKey(best.provider);
+          const brief = formatSlotQuotaBrief(best, ctrl, nowMs, acctKey);
           const modeNote = best.evaluation.usingCreditsBurn
             ? needsLiveRecheck(best.provider)
               ? "burning credits · refreshing"

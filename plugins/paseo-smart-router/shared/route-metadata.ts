@@ -1,7 +1,13 @@
 import { z } from "zod";
 import type { DirectNativeModeChangeReason } from "./mode-mapping";
 import type { FailureKind } from "./rate-limit";
-import { routeTierSchema, type SmartRouteConfig } from "./settings";
+import {
+  clearCreditsAuthorization,
+  isBlockedByNoCreditsBurn,
+  routeTierSchema,
+  type ProviderControlConfig,
+  type SmartRouteConfig,
+} from "./settings";
 
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
 export const SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY = "smart-router.directReroute";
@@ -265,14 +271,26 @@ export function hasNoCreditsBurnOptOut(
 }
 
 export function stripCreditsBurnFromControls(
-  controls: SmartRouteConfig extends never ? never : Readonly<Record<string, { paused: boolean; billingMode: "auto" | "subscription" | "metered"; allowCreditsBurn: boolean; note: string }>>,
-): Record<string, { paused: boolean; billingMode: "auto" | "subscription" | "metered"; allowCreditsBurn: boolean; note: string }> {
-  const out: Record<string, { paused: boolean; billingMode: "auto" | "subscription" | "metered"; allowCreditsBurn: boolean; note: string }> = {};
+  controls: Readonly<Record<string, ProviderControlConfig>>,
+  opts?: {
+    nowMs?: number;
+    getAccountKey?: (providerId: string) => string | null;
+    revokedProviders?: ReadonlySet<string> | null;
+  },
+): Record<string, ProviderControlConfig> {
+  const out: Record<string, ProviderControlConfig> = {};
+  const nowMs = opts?.nowMs ?? Date.now();
   for (const [id, ctrl] of Object.entries(controls)) {
-    // Whole-slot exclusion: sessions marked `smart-router.noCreditsBurn: true` must never enter
-    // any slot opted in to burn extra credits, even when its weekly window is below cutoff.
-    out[id] = ctrl.allowCreditsBurn
-      ? { ...ctrl, paused: true, allowCreditsBurn: false }
+    const accountKey = opts?.getAccountKey ? opts.getAccountKey(id) : undefined;
+    // Exclude paid, unmarked, expired, revoked, or account-mismatched credits-burn slots completely under
+    // `smart-router.noCreditsBurn: true`, while preserving explicitly authorized `expiring_free` slots.
+    out[id] = isBlockedByNoCreditsBurn(ctrl, {
+      nowMs,
+      accountKey,
+      providerId: id,
+      revokedProviders: opts?.revokedProviders,
+    })
+      ? { ...clearCreditsAuthorization(ctrl), paused: true }
       : ctrl;
   }
   return out;
@@ -300,7 +318,9 @@ export const DRAFT_OVERRIDE_INELIGIBLE_STATUSES: ReadonlySet<string> = new Set([
 export function isDraftOverrideEligibleStatus(
   status: string,
   hasProtectedCredits = false,
+  strictNoCreditsBurn = false,
 ): boolean {
+  if (strictNoCreditsBurn) return status === "healthy";
   if (DRAFT_OVERRIDE_INELIGIBLE_STATUSES.has(status)) return false;
   if (hasProtectedCredits && status !== "healthy") return false;
   return true;

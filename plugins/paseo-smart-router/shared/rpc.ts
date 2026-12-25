@@ -442,6 +442,7 @@ export const executeSwitchOutputSchema = z.object({
   model: z.string().optional(),
   modeId: z.string().nullable().optional(),
   messageId: z.string().optional(),
+  strictCreditsGuardVersion: z.number().int().min(1).optional(),
 });
 
 export type ExecuteSwitchOutput = z.output<typeof executeSwitchOutputSchema>;

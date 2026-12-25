@@ -83,6 +83,8 @@ import {
 } from "../shared/routing-engine";
 import {
   DEFAULT_SMART_ROUTER_CONFIG,
+  canBurnCreditsForSession,
+  isBlockedByNoCreditsBurn,
   resolveEffectiveRouteWaitPolicy,
   resolveUnifiedWaitMinutes,
   type SmartRouterConfig,
@@ -104,6 +106,7 @@ import {
 } from "../shared/quota-rebound";
 import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import type { ReboundWakeRequest } from "./quota-rebound";
+import { verifyStrictSlotAdmissionSync } from "./route-hook";
 import { resolveHostRoute } from "./omp-auth";
 import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
@@ -394,6 +397,15 @@ export class AutoResumeCoordinator {
 
   snapshot(): AutoResumeSnapshot {
     return { entries: Array.from(this.tracked.values()) };
+  }
+
+  hasActiveWork(): boolean {
+    for (const entry of this.tracked.values()) {
+      if (entry.state.mode === "wait" || entry.state.status === "resuming") {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Returns distinct providers with active local `wait` jobs so existing timers cover native waits (H8). */
@@ -1032,6 +1044,7 @@ export class AutoResumeCoordinator {
         (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
         freshSnapshot.labels ?? null,
       );
+      const inRouteRevoked = this.deps?.usageCache?.peekRevokedCreditsBurnProviders();
       const resolved = resolveHostRoute({
         route,
         policy: strictPolicy,
@@ -1040,7 +1053,11 @@ export class AutoResumeCoordinator {
         disabledProviders: hostProviders.disabledProviders,
         disabledFamilies: config.cluster.disabledFamilies,
         providerControls: inRouteNoCreditsBurn
-          ? stripCreditsBurnFromControls(config.providerControls)
+          ? stripCreditsBurnFromControls(config.providerControls, {
+              nowMs: iterNowMs,
+              getAccountKey: (id) => this.deps?.usageCache?.getStableAccountKey(id) ?? null,
+              revokedProviders: inRouteRevoked,
+            })
           : config.providerControls,
         providerMeta,
         providerMetaUnavailable,
@@ -1057,6 +1074,8 @@ export class AutoResumeCoordinator {
         creditsBurnStale: failoverCreditsBurnStale,
         creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
         strictNoCreditsBurn: inRouteNoCreditsBurn,
+        getAccountKey: (id) => this.deps?.usageCache?.getStableAccountKey(id) ?? null,
+        revokedCreditsProviders: inRouteRevoked,
       });
 
       if (!resolved.ok) return { switched: false };
@@ -1209,8 +1228,19 @@ export class AutoResumeCoordinator {
         ? (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null)
         : usageSnap.fetchedAtMs;
       const commitMatching = commitReports.filter((r) => matchesUsage(r, winner.provider, winner.model));
-      const commitAllowBurn =
-        !noCreditsBurnInRoute && postReserveCfg.providerControls[winner.provider]?.allowCreditsBurn === true;
+      const commitAcctKey =
+        this.deps?.usageCache?.getStableAccountKey(winner.provider, winner.model) ?? null;
+      const commitAllowBurn = canBurnCreditsForSession(
+        postReserveCfg.providerControls[winner.provider],
+        noCreditsBurnInRoute,
+        { nowMs: commitNowMs, accountKey: commitAcctKey },
+      );
+      const commitBlockedWholeSlot =
+        noCreditsBurnInRoute &&
+        isBlockedByNoCreditsBurn(postReserveCfg.providerControls[winner.provider], {
+          nowMs: commitNowMs,
+          accountKey: commitAcctKey,
+        });
       const commitNeedsGuard =
         Boolean(winnerEval?.usingCreditsBurn) ||
         commitAllowBurn ||
@@ -1218,6 +1248,7 @@ export class AutoResumeCoordinator {
         commitMatching.some((r) => hasPaidSubscriptionCredits(r));
       let preCommitBlocked =
         !this.isRecoveryActive() ||
+        commitBlockedWholeSlot ||
         Boolean(
           this.deps?.cooldownStore
             ?.peekActive(commitNowMs)
@@ -1556,6 +1587,9 @@ export class AutoResumeCoordinator {
       (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
       freshSnapshot.labels ?? null,
     );
+    const directFailoverAccountKey = (id: string): string | null =>
+      this.deps?.usageCache?.getStableAccountKey(id, currentModel) ?? null;
+    const directFailoverRevoked = this.deps?.usageCache?.peekRevokedCreditsBurnProviders();
     const evaluated = evaluateSameFamilySlots({
       baseFamily: verifiedFamily,
       slotIds: Array.from(sameFamilySlotIds),
@@ -1567,7 +1601,11 @@ export class AutoResumeCoordinator {
       disabledProviders: hostProviders.disabledProviders,
       disabledFamilies: config.cluster.disabledFamilies,
       providerControls: directFailoverNoCreditsBurn
-        ? stripCreditsBurnFromControls(config.providerControls)
+        ? stripCreditsBurnFromControls(config.providerControls, {
+            nowMs: postProbeNowMs,
+            getAccountKey: directFailoverAccountKey,
+            revokedProviders: directFailoverRevoked,
+          })
         : config.providerControls,
       providerMeta: metaMap,
       providerMetaUnavailable,
@@ -1579,6 +1617,8 @@ export class AutoResumeCoordinator {
       creditsBurnStale,
       creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
       strictNoCreditsBurn: directFailoverNoCreditsBurn,
+      getAccountKey: directFailoverAccountKey,
+      revokedCreditsProviders: directFailoverRevoked,
     });
 
     const eligible = filterEligibleSameFamilyTargets({
@@ -1721,9 +1761,19 @@ export class AutoResumeCoordinator {
         ? (latestSnap.fetchedAtMs > 0 ? latestSnap.fetchedAtMs : null)
         : params.usageSnap.fetchedAtMs;
       const commitMatching = commitReports.filter((r) => matchesUsage(r, candidate.provider, currentModel));
-      const commitAllowBurn =
-        !noCreditsBurnDirect &&
-        postReserveCfg.providerControls[candidate.provider]?.allowCreditsBurn === true;
+      const commitDirectAcctKey =
+        this.deps?.usageCache?.getStableAccountKey(candidate.provider, currentModel) ?? null;
+      const commitAllowBurn = canBurnCreditsForSession(
+        postReserveCfg.providerControls[candidate.provider],
+        noCreditsBurnDirect,
+        { nowMs: commitNowMs, accountKey: commitDirectAcctKey },
+      );
+      const commitBlockedWholeSlot =
+        noCreditsBurnDirect &&
+        isBlockedByNoCreditsBurn(postReserveCfg.providerControls[candidate.provider], {
+          nowMs: commitNowMs,
+          accountKey: commitDirectAcctKey,
+        });
       const commitNeedsGuard =
         Boolean(candidate.evaluation.usingCreditsBurn) ||
         commitAllowBurn ||
@@ -1731,6 +1781,7 @@ export class AutoResumeCoordinator {
         commitMatching.some((r) => hasPaidSubscriptionCredits(r));
       let preCommitBlocked =
         !this.isRecoveryActive() ||
+        commitBlockedWholeSlot ||
         Boolean(
           this.deps?.cooldownStore
             ?.peekActive(commitNowMs)
@@ -2725,11 +2776,17 @@ export class AutoResumeCoordinator {
             sessionCutoffPct: policyCfg.policy.sessionCutoffPct,
             excludeFreePlans: true,
             enforceStrictRecoveryGuards: true,
-            allowCreditsBurn:
-              !hasNoCreditsBurnOptOut(
+            allowCreditsBurn: canBurnCreditsForSession(
+              policyCfg.providerControls[snapshot.provider],
+              hasNoCreditsBurnOptOut(
                 (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
                 snapshot.labels ?? null,
-              ) && policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
+              ),
+              {
+                nowMs: this.nowMs(),
+                accountKey: this.deps?.usageCache?.getStableAccountKey(snapshot.provider, model) ?? null,
+              },
+            ),
             knownProtectedProviders,
             knownCreditsProviders,
             snapshotFetchedAtMs: usageSnap.fetchedAtMs,
@@ -2781,8 +2838,15 @@ export class AutoResumeCoordinator {
     const cfgAtStart = this.getConfig();
     if (!cfgAtStart.recovery.quotaRebound.enabled) return 0;
     if (!req.accountKey) return 0;
-    // C1: Whole-slot exclusion for credits-burning slots.
-    if (cfgAtStart.providerControls[req.provider]?.allowCreditsBurn === true) return 0;
+    // C1: Whole-slot exclusion for paid/unmarked/expired/mismatched credits-burning slots.
+    if (
+      isBlockedByNoCreditsBurn(cfgAtStart.providerControls[req.provider], {
+        nowMs: this.nowMs(),
+        accountKey: req.accountKey,
+      })
+    ) {
+      return 0;
+    }
 
     await this.ensureAttached(paseo);
     if (!this.isRecoveryActive()) return 0;
@@ -3317,11 +3381,17 @@ export class AutoResumeCoordinator {
             sessionCutoffPct: policyCfg.policy.sessionCutoffPct,
             excludeFreePlans: true,
             enforceStrictRecoveryGuards: true,
-            allowCreditsBurn:
-              !hasNoCreditsBurnOptOut(
+            allowCreditsBurn: canBurnCreditsForSession(
+              policyCfg.providerControls[snapshot.provider],
+              hasNoCreditsBurnOptOut(
                 (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
                 snapshot.labels ?? null,
-              ) && policyCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true,
+              ),
+              {
+                nowMs: this.nowMs(),
+                accountKey: this.deps?.usageCache?.getStableAccountKey(snapshot.provider, model) ?? null,
+              },
+            ),
             knownProtectedProviders,
             knownCreditsProviders,
             snapshotFetchedAtMs: usageSnap.fetchedAtMs,
@@ -3515,9 +3585,15 @@ export class AutoResumeCoordinator {
             (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
             snapshot.labels ?? null,
           );
+          const preSendAcctKey =
+            this.deps?.usageCache?.getStableAccountKey(snapshot.provider, agentModel(snapshot)) ??
+            null;
           if (
             preSendNoCreditsBurn &&
-            preSendCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true
+            isBlockedByNoCreditsBurn(preSendCfg.providerControls[snapshot.provider], {
+              nowMs: preSendNowMs,
+              accountKey: preSendAcctKey,
+            })
           ) {
             await this.retire(handle, snapshot, job);
             return;
@@ -3547,9 +3623,11 @@ export class AutoResumeCoordinator {
             matchesUsage(r, snapshot.provider, agentModel(snapshot)),
           );
           const preSendReport = preSendMatching.length === 1 ? preSendMatching[0] : undefined;
-          const allowStillOn =
-            !preSendNoCreditsBurn &&
-            preSendCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true;
+          const allowStillOn = canBurnCreditsForSession(
+            preSendCfg.providerControls[snapshot.provider],
+            preSendNoCreditsBurn,
+            { nowMs: preSendNowMs, accountKey: preSendAcctKey },
+          );
           const needsPreSendCreditsCheck =
             Boolean(readiness.usingCreditsBurn) ||
             allowStillOn ||
@@ -3568,6 +3646,8 @@ export class AutoResumeCoordinator {
               excludeFreePlans: true,
               enforceStrictRecoveryGuards: true,
               allowCreditsBurn: allowStillOn,
+              strictNoCreditsBurn: preSendNoCreditsBurn,
+              revokedCreditsProviders: this.deps?.usageCache?.peekRevokedCreditsBurnProviders(),
               knownProtectedProviders,
               knownCreditsProviders,
               snapshotFetchedAtMs: preSendFetchedAtMs,
@@ -3625,8 +3705,79 @@ export class AutoResumeCoordinator {
               cache: this.deps?.usageCache,
               report: preSendReport,
               usingCreditsBurn: readiness.usingCreditsBurn,
+              noCreditsBurn: preSendNoCreditsBurn,
+              accountKey: preSendAcctKey,
               nowMs: preSendNowMs,
             });
+            // C4 & Finding #5: Full synchronous pre-send re-verification AFTER async Fast tier write
+            // against live snapshot, balance, freshness, revocation, and strict readiness right before `handle.send()`.
+            const afterFastNowMs = this.nowMs();
+            const afterFastCfg = this.getConfig();
+            const afterFastAcctKey =
+              this.deps?.usageCache?.getStableAccountKey(snapshot.provider, agentModel(snapshot)) ??
+              null;
+            if (preSendNoCreditsBurn) {
+              if (!this.deps?.usageCache) {
+                await this.retire(handle, snapshot, resumingState);
+                return;
+              }
+              const finalStrict = verifyStrictSlotAdmissionSync({
+                provider: snapshot.provider,
+                model: agentModel(snapshot),
+                config: afterFastCfg,
+                settingsUsable: this.deps?.isSettingsUsable ? this.deps.isSettingsUsable() : true,
+                usageCache: this.deps.usageCache,
+                cooldownStore: this.deps.cooldownStore,
+                nowMs: afterFastNowMs,
+                knownProtectedFallback: knownProtectedProviders,
+                knownCreditsFallback: knownCreditsProviders,
+              });
+              if (!finalStrict.admitted) {
+                await this.retire(handle, snapshot, resumingState);
+                return;
+              }
+            } else if (readiness.usingCreditsBurn) {
+              const afterFastSnap = this.deps?.usageCache?.peekUsageSnapshot();
+              const afterFastMatching =
+                afterFastSnap?.reports.filter((r) =>
+                  matchesUsage(r, snapshot.provider, agentModel(snapshot)),
+                ) ?? [];
+              const afterFastReport =
+                afterFastMatching.length === 1 ? afterFastMatching[0] : undefined;
+              const afterFastCredits = afterFastReport
+                ? getCodexCreditsRemaining(afterFastReport)
+                : null;
+              const afterFastAllowed = canBurnCreditsForSession(
+                afterFastCfg.providerControls[snapshot.provider],
+                false,
+                {
+                  nowMs: afterFastNowMs,
+                  accountKey: afterFastAcctKey,
+                  providerId: snapshot.provider,
+                  revokedProviders: this.deps?.usageCache?.peekRevokedCreditsBurnProviders(),
+                },
+              );
+              const afterFastFresh =
+                afterFastReport !== undefined &&
+                isCreditsBurnReportFresh({
+                  report: afterFastReport,
+                  nowMs: afterFastNowMs,
+                  snapshotFetchedAtMs:
+                    afterFastSnap && afterFastSnap.fetchedAtMs > 0
+                      ? afterFastSnap.fetchedAtMs
+                      : null,
+                  freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+                });
+              if (
+                !afterFastAllowed ||
+                !afterFastFresh ||
+                afterFastCredits === null ||
+                afterFastCredits <= 0
+              ) {
+                await this.retire(handle, snapshot, resumingState);
+                return;
+              }
+            }
             await handle.send(AUTO_RESUME_DEFAULT_PROMPT, {
               messageId: buildAutoResumeMessageId(job.jobId, nextAttempts),
               activeTurnBehavior: "queue",
