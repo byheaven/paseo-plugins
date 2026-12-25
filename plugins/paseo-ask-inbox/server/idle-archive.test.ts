@@ -232,6 +232,7 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     mkdirSync(products, { recursive: true });
     symlinkSync("out/Products/Debug", join(cache, "debug"));
     writeFileSync(join(cache, "build.db"), "");
+    writeFileSync(join(cache, "build.db-wal"), "");
     for (const base of [cache, join(dir, "DerivedData")]) {
       const data = join(base, "out", "Intermediates.noindex", "XCBuildData");
       mkdirSync(data, { recursive: true });

@@ -255,12 +255,15 @@ function isLiveTerminal(terminal: IdleArchiveTerminal): boolean {
   return st !== "exited" && st !== "closed" && st !== "stopped";
 }
 
-export function isSensitiveSnapshotPath(relPath: string): boolean {
+function isPrivateFilePath(relPath: string): boolean {
   const clean = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   if (!clean) return true;
   const normalized = join(sep, clean);
-  if (isSensitivePath(normalized) || basename(normalized).toLowerCase().startsWith(".env")) return true;
-  return LOCAL_DB_FILE_PATTERN.test(clean);
+  return isSensitivePath(normalized) || basename(normalized).toLowerCase().startsWith(".env");
+}
+
+export function isSensitiveSnapshotPath(relPath: string): boolean {
+  return isPrivateFilePath(relPath) || LOCAL_DB_FILE_PATTERN.test(relPath.replace(/[\\/]+$/, ""));
 }
 
 interface ParsedPorcelainEntry {
@@ -318,9 +321,19 @@ async function gitOperationBlocker(directory: string): Promise<string | null> {
 
 const BUILD_OUTPUT_DIRS = new Set([".build", ".swiftpm", "DerivedData", ".next", ".turbo", "dist"]);
 
-function isBuildDatabase(path: string): boolean {
-  return /(?:^|\/)\.build\/build\.db$/.test(path) ||
-    /(?:^|\/)(?:\.build|DerivedData)\/(?:[^/]+\/)*Intermediates\.noindex\/XCBuildData\/build\.db$/.test(path);
+async function isBuildDatabase(root: string, path: string): Promise<boolean> {
+  const database = path.replace(/-(?:wal|shm|journal)$/, "");
+  if (!/(?:^|\/)\.build\/build\.db$/.test(database) &&
+      !/(?:^|\/)(?:\.build|DerivedData)\/(?:[^/]+\/)*Intermediates\.noindex\/XCBuildData\/build\.db$/.test(database)) {
+    return false;
+  }
+  if (database === path) return true;
+  // Only the regular build database can establish ownership of a SQLite sidecar.
+  const file = join(root, database);
+  const entry = await lstat(file);
+  if (!entry.isFile() || !(entry.mode & 0o444)) return false;
+  await access(file, constants.R_OK);
+  return true;
 }
 
 // Git can report a whole ignored directory or just its children. Stream both forms
@@ -337,9 +350,10 @@ async function ignoredEntryBlocker(directory: string, paths: readonly string[]):
     if (!output && ++inspected > MAX_INSPECTED_IGNORED_ENTRIES) return "entry_limit";
     const fullPath = join(root, path);
     const entry = await lstat(fullPath);
-    if (isSensitiveSnapshotPath(path)) {
-      if (!LOCAL_DB_FILE_PATTERN.test(path) || isSensitivePath(fullPath.slice(root.length))) return "sensitive_path";
-      if (!entry.isFile() || !isBuildDatabase(path)) return "local_database";
+    if (segments.some(part => part.toLowerCase() === ".git")) return "nested_repository";
+    if (isPrivateFilePath(path)) return "sensitive_path";
+    if (LOCAL_DB_FILE_PATTERN.test(path) && (!entry.isFile() || !(await isBuildDatabase(root, path)))) {
+      return "local_database";
     }
 
     if (entry.isSymbolicLink()) {
