@@ -54,7 +54,15 @@ import {
   setTagAttribute,
 } from "./html-patch";
 import { inlineHtml } from "./inline";
-import { assertSafeDesignDir, designDir, resolveInsideExisting, resolveInsideForCreate } from "./paths";
+import {
+  ALLOWED_SHARED_TOP_DIRS,
+  assertSafeDesignDir,
+  designDir,
+  DISALLOWED_SHARED_FILENAMES,
+  inspectInsideWithoutSymlinks,
+  resolveInsideExisting,
+  resolveInsideForCreate,
+} from "./paths";
 import { renderArtboardToPng, renderDesignPngZip } from "./png-export";
 import { readZip, writeZip, type ZipEntry } from "./zip";
 
@@ -631,16 +639,20 @@ export function rememberDesignAgent(
         ? { agentId: agent, updatedAt: Date.now() }
         : { ...agent, updatedAt: agent.updatedAt ?? Date.now() };
     const agents: Record<string, AgentRecord> = { ...(base.agents ?? {}), [slug]: record };
+    const effectiveMeta =
+      meta?.workspaceId && existing?.workspaceId && existing.workspaceId !== meta.workspaceId && !meta.rebind
+        ? { repositoryId: meta.repositoryId }
+        : meta;
     const next: CanvasFile = {
       ...base,
       version: 1,
-      ...(meta?.workspaceId ? { workspaceId: meta.workspaceId } : {}),
-      ...(meta?.workspaceRoot ? { workspaceRoot: meta.workspaceRoot } : {}),
-      ...(meta?.projectId ? { projectId: meta.projectId } : {}),
-      ...(meta?.project ? { project: meta.project } : {}),
-      ...(meta?.projectRootPath ? { projectRootPath: meta.projectRootPath } : {}),
-      ...(meta?.repositoryId ? { repositoryId: meta.repositoryId } : {}),
-      ...(meta?.workspaceName ? { workspaceName: meta.workspaceName } : {}),
+      ...(effectiveMeta?.workspaceId ? { workspaceId: effectiveMeta.workspaceId } : {}),
+      ...(effectiveMeta?.workspaceRoot ? { workspaceRoot: effectiveMeta.workspaceRoot } : {}),
+      ...(effectiveMeta?.projectId ? { projectId: effectiveMeta.projectId } : {}),
+      ...(effectiveMeta?.project ? { project: effectiveMeta.project } : {}),
+      ...(effectiveMeta?.projectRootPath ? { projectRootPath: effectiveMeta.projectRootPath } : {}),
+      ...(effectiveMeta?.repositoryId ? { repositoryId: effectiveMeta.repositoryId } : {}),
+      ...(effectiveMeta?.workspaceName ? { workspaceName: effectiveMeta.workspaceName } : {}),
       agents,
     };
     await writeFileAtomic(file, `${JSON.stringify(next, null, 2)}\n`);
@@ -684,6 +696,23 @@ export async function exportDesign(storageRoot: string, slug: string): Promise<{
     if (relative.startsWith("..") || path.isAbsolute(relative) || relative.endsWith(".tmp")) continue;
     const name = relative.split(path.sep).join("/");
     if (names.has(name)) continue;
+    const relSegments = name.split("/");
+    if (relSegments[0] !== slug) {
+      const topDirName = relSegments[0]!;
+      const topDirHasManifest =
+        relSegments.length >= 2 &&
+        (await lstat(path.join(realBase, topDirName, MANIFEST_FILE)).catch(() => null)) !== null;
+      if (
+        relSegments.length < 2 ||
+        !ALLOWED_SHARED_TOP_DIRS.has(topDirName) ||
+        topDirHasManifest ||
+        relSegments.some((seg) => seg.startsWith(".") || DISALLOWED_SHARED_FILENAMES.has(seg.toLowerCase()))
+      ) {
+        throw new Error(
+          `Cannot export ${slug}: referenced shared file "${name}" is outside portable shared directories (${[...ALLOWED_SHARED_TOP_DIRS].join(", ")}).`,
+        );
+      }
+    }
     let info;
     try {
       info = await stat(realFile);
@@ -792,17 +821,41 @@ export async function importDesign(storageRoot: string, zip: Buffer, meta?: Canv
   if (top.length > 1) throw new Error("The zip has more than one design; import them one at a time");
   const prefix = top[0]!.segments!.slice(0, -2);
   const from = top[0]!.segments!.at(-2)!;
+  const externalManifest = manifests.find((item) => {
+    const segs = item.segments!;
+    return segs.length <= prefix.length || prefix.some((segment, i) => segs[i] !== segment) || segs[prefix.length] !== from;
+  });
+  if (externalManifest) {
+    throw new Error("The zip has more than one design; import them one at a time");
+  }
   const manifest = manifestSchema.safeParse(JSON.parse(top[0]!.entry.data.toString("utf8")));
   if (!manifest.success) throw new Error(`${from}/${MANIFEST_FILE}: ${formatZodError(manifest.error)}`);
 
   const own: { rel: string[]; data: Buffer }[] = [];
   const shared: { rel: string[]; data: Buffer }[] = [];
+  const seenSharedLower = new Set<string>();
   for (const { entry, segments } of parsed) {
     const rel = segments!;
     if (rel.length <= prefix.length || prefix.some((segment, i) => rel[i] !== segment)) continue;
     const inner = rel.slice(prefix.length);
-    if (inner[0] === from) own.push({ rel: inner.slice(1), data: entry.data });
-    else if (inner.length >= 2 && !RESERVED.has(inner[0]!) && !inner[0]!.startsWith(".")) shared.push({ rel: inner, data: entry.data });
+    if (inner[0] === from) {
+      own.push({ rel: inner.slice(1), data: entry.data });
+    } else if (inner.length >= 2 && !RESERVED.has(inner[0]!) && !inner[0]!.startsWith(".")) {
+      const topDirName = inner[0]!;
+      const relName = inner.join("/");
+      if (
+        !ALLOWED_SHARED_TOP_DIRS.has(topDirName) ||
+        inner.some((seg) => seg.startsWith(".") || DISALLOWED_SHARED_FILENAMES.has(seg.toLowerCase()))
+      ) {
+        throw new Error(`Disallowed shared path in zip: ${relName}`);
+      }
+      const lowerRel = relName.toLowerCase();
+      if (seenSharedLower.has(lowerRel)) {
+        throw new Error(`Duplicate shared path in zip: ${relName}`);
+      }
+      seenSharedLower.add(lowerRel);
+      shared.push({ rel: inner, data: entry.data });
+    }
   }
 
   // Validate imported comments.json upfront so legacy v1 files carrying region anchors or malformed payloads never land on disk.
@@ -861,16 +914,17 @@ export async function importDesign(storageRoot: string, zip: Buffer, meta?: Canv
 
           const kept: string[] = [];
           for (const file of shared) {
-            const target = path.join(realBase, ...file.rel);
             const name = file.rel.join("/");
-            let info;
-            try {
-              info = await lstat(target);
-            } catch (error) {
-              if (!isMissing(error)) throw error;
+            const inspected = await inspectInsideWithoutSymlinks(realBase, file.rel);
+            const topDir = path.resolve(realBase, file.rel[0]!);
+            const siblingManifest = await lstat(path.join(topDir, MANIFEST_FILE)).catch(() => null);
+            if (siblingManifest) {
+              throw new Error(`Disallowed shared path "${name}": directory "${file.rel[0]}" contains ${MANIFEST_FILE}.`);
             }
-            if (info) {
-              if (!info.isFile() || !(await readFile(target)).equals(file.data)) kept.push(name);
+            if (inspected.exists) {
+              if (inspected.isSymbolicLink || !inspected.isFile || !(await readFile(inspected.filePath)).equals(file.data)) {
+                kept.push(name);
+              }
               continue;
             }
             const { filePath } = await resolveInsideForCreate(realBase, file.rel.slice(0, -1), file.rel.at(-1)!);
@@ -1249,17 +1303,38 @@ export async function unusedVariables(storageRoot: string, slug: string, manifes
 // ---- Deleting & renaming -----------------------------------------------------------------
 
 export function trashDesign(storageRoot: string, slug: string, now: number): Promise<{ trashedTo: string }> {
-  const dir = designDir(storageRoot, slug);
+  designDir(storageRoot, slug);
   return withDesignLock(storageRoot, slug, async () => {
+    const dir = await assertSafeDesignDir(storageRoot, slug);
     let info;
     try {
       info = await lstat(dir);
     } catch (error) {
       throw isMissing(error) ? new Error(`No design ${slug}`) : error;
     }
-    if (!info.isDirectory() && !info.isSymbolicLink()) throw new Error(`No design ${slug}`);
-    const trash = path.join(storageRoot, TRASH_DIR);
-    await mkdir(trash, { recursive: true });
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`No design ${slug}`);
+    const manifestInfo = await lstat(path.join(dir, MANIFEST_FILE)).catch(() => null);
+    if (!manifestInfo || manifestInfo.isSymbolicLink() || !manifestInfo.isFile()) {
+      throw new Error(`Refusing to trash "${slug}": directory is not a Design Canvas folder (missing ${MANIFEST_FILE}).`);
+    }
+    const realRoot = await realpath(storageRoot);
+    const trash = path.join(realRoot, TRASH_DIR);
+    const existingTrash = await lstat(trash).catch((error) => {
+      if (isMissing(error)) return null;
+      throw error;
+    });
+    if (existingTrash) {
+      if (existingTrash.isSymbolicLink() || !existingTrash.isDirectory()) {
+        throw new Error(`Refusing to use unsafe ${TRASH_DIR} directory.`);
+      }
+      const realTrash = await realpath(trash);
+      const relTrash = path.relative(realRoot, realTrash);
+      if (relTrash.startsWith("..") || path.isAbsolute(relTrash)) {
+        throw new Error(`Refusing to use ${TRASH_DIR} outside storage root.`);
+      }
+    } else {
+      await mkdir(trash, { recursive: true });
+    }
     const stamp = new Date(now).toISOString().replace(/\.\d+Z$/, "Z").replace(/[:]/g, "-");
     let target = path.join(trash, `${slug}-${stamp}`);
     for (let n = 2; await exists(target); n++) target = path.join(trash, `${slug}-${stamp}-${n}`);
@@ -1276,7 +1351,7 @@ export function trashDesign(storageRoot: string, slug: string, now: number): Pro
         }
       }
     }
-    return { trashedTo: path.relative(storageRoot, target) };
+    return { trashedTo: path.relative(realRoot, target) };
   });
 }
 

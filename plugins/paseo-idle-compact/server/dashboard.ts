@@ -138,10 +138,12 @@ export function buildHostDashboard(input: {
     });
   }
 
-  const daysToShow = range === "7d" ? 7 : 14;
+  const daysToShow = range === "7d" ? 7 : 30;
+  const baseDate = new Date(nowMs);
   const dailyMap = new Map<string, DailyDashboardBucket>();
   for (let offset = daysToShow - 1; offset >= 0; offset -= 1) {
-    const key = localDateKey(nowMs - offset * DAY_MS);
+    const d = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() - offset);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
     dailyMap.set(key, {
       date: key,
       autoCount: 0,

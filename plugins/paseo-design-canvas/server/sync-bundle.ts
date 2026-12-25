@@ -8,48 +8,45 @@ import {
   type CommentsFile,
   commentsFileSchema,
   EMPTY_COMMENTS,
-  HOME_CATALOG_FILE,
   type Manifest,
   MANIFEST_FILE,
   manifestSchema,
   README_FILE,
-  REPO_AUTH_CACHE_FILE,
   TRASH_DIR,
 } from "../shared/design";
-import { TWEAKS_CSS, TWEAKS_FILE, tweaksFileSchema } from "../shared/tweaks";
+import { TWEAKS_FILE, tweaksFileSchema } from "../shared/tweaks";
 import { inlineHtml } from "./inline";
-import { assertSafeDesignDir, resolveInsideExisting, resolveInsideForCreate } from "./paths";
+import {
+  ALLOWED_SHARED_TOP_DIRS,
+  assertSafeDesignDir,
+  DISALLOWED_SHARED_FILENAMES,
+  inspectInsideWithoutSymlinks,
+  resolveInsideExisting,
+  resolveInsideForCreate,
+} from "./paths";
 import * as store from "./store";
 
+export { ALLOWED_SHARED_TOP_DIRS, DISALLOWED_SHARED_FILENAMES };
 export const MAX_BUNDLE_FILES = 2000;
 export const MAX_BUNDLE_BYTES = 20 * 1024 * 1024;
 export const SHARED_PREFIX = ".shared/";
 const MAX_SNAPSHOT_ATTEMPTS = 3;
-/** Only explicit shared asset/design-system directories may be installed outside `<storageRoot>/<slug>/`. */
-export const ALLOWED_SHARED_TOP_DIRS: ReadonlySet<string> = new Set([
-  "systems",
-  "shared",
-  "assets",
-  "tokens",
-  "styles",
-  "fonts",
-  "images",
-]);
-
-/** Design manifests and control files that `.shared/` dependencies are strictly forbidden from creating or overwriting (H8). */
-const DISALLOWED_SHARED_FILENAMES: ReadonlySet<string> = new Set([
-  MANIFEST_FILE.toLowerCase(),
-  COMMENTS_FILE.toLowerCase(),
-  CANVAS_FILE.toLowerCase(),
-  TWEAKS_FILE.toLowerCase(),
-  TWEAKS_CSS.toLowerCase(),
-  HOME_CATALOG_FILE.toLowerCase(),
-  REPO_AUTH_CACHE_FILE.toLowerCase(),
-  ".design-canvas-ready.json",
-]);
 
 export class SnapshotUnstableError extends Error {}
-export class BundleValidationError extends Error {}
+export class BundleValidationError extends Error {
+  override name = "BundleValidationError";
+}
+
+/** Single canonical hash shared by snapshot capture (PR publish) and remote PNG cover verification. */
+export function computeArtboardSnapshotHash(
+  width: number,
+  height: number | null | undefined,
+  inlinedHtml: string,
+): string {
+  return createHash("sha256")
+    .update(`${width}x${height ?? "auto"}\0${inlinedHtml}`)
+    .digest("hex");
+}
 export class TargetDirectoryCollisionError extends Error {}
 export class SharedDependencyConflictError extends Error {
   readonly paths: string[];
@@ -411,6 +408,9 @@ export async function captureDesignSnapshot(
         totalBytes += rec.data.length;
         recordByRealAbs.set(realAbs, rec);
         if (!seenBundlePaths.has(bundlePath)) {
+          if (records.length >= MAX_BUNDLE_FILES) {
+            throw new BundleValidationError(`Design exceeds ${MAX_BUNDLE_FILES} file limit`);
+          }
           seenBundlePaths.add(bundlePath);
           records.push(rec);
         }
@@ -437,6 +437,7 @@ export async function captureDesignSnapshot(
           const htmlPath = await resolveInsideExisting(dir, dir, board.file);
           const inlined = await inlineHtml(htmlBuf.toString("utf8"), htmlPath, realBase, {
             readLocalFile: readLocalCached,
+            rethrowError: (error) => error instanceof BundleValidationError,
           });
           artboards.push({
             id: board.id,
@@ -445,9 +446,7 @@ export async function captureDesignSnapshot(
             width: board.width,
             height: board.height ?? null,
             inlinedHtml: inlined.html,
-            contentHash: createHash("sha256")
-              .update(`${board.width}x${board.height ?? "auto"}\0${inlined.html}`)
-              .digest("hex"),
+            contentHash: computeArtboardSnapshotHash(board.width, board.height, inlined.html),
             error: null,
           });
         } catch (error) {
@@ -608,7 +607,7 @@ export async function installBundleAtomically(
     // Check ALL shared dependencies BEFORE mutating any file on disk (H8).
     const conflictingShared: string[] = [];
     const sharedToCreate: Array<{ segments: string[]; relName: string; data: Buffer }> = [];
-    const sharedToOverwrite: Array<{ dest: string; backupPath: string; data: Buffer }> = [];
+    const sharedToOverwrite: Array<{ segments: string[]; dest: string; backupPath: string; data: Buffer }> = [];
     const seenNormalizedSharedDest = new Set<string>();
 
     for (const shared of sharedEntries) {
@@ -619,6 +618,8 @@ export async function installBundleAtomically(
       ) {
         throw new BundleValidationError(`Refusing disallowed shared dependency "${shared.relName}".`);
       }
+      // Verify every path segment strictly inside storageRoot with zero intermediate symlink traversal.
+      const inspected = await inspectInsideWithoutSymlinks(realBase, shared.segments);
       // Never write into a sibling folder that is itself a design folder.
       const topDir = path.resolve(realBase, shared.segments[0]!);
       const siblingManifest = await lstat(path.join(topDir, MANIFEST_FILE)).catch(() => null);
@@ -627,7 +628,7 @@ export async function installBundleAtomically(
           `Refusing shared dependency "${shared.relName}": top directory "${shared.segments[0]}" contains ${MANIFEST_FILE}.`,
         );
       }
-      const dest = path.resolve(realBase, ...shared.segments);
+      const dest = inspected.filePath;
       const relFromTop = path.relative(topDir, dest);
       if (!relFromTop || relFromTop.startsWith("..") || path.isAbsolute(relFromTop)) {
         throw new BundleValidationError(`Shared dependency escapes allowed top directory: "${shared.relName}".`);
@@ -637,21 +638,16 @@ export async function installBundleAtomically(
         throw new BundleValidationError(`Duplicate normalized shared dependency path: "${shared.relName}".`);
       }
       seenNormalizedSharedDest.add(lowerDest);
-      let info = null;
-      try {
-        info = await lstat(dest);
-      } catch (error) {
-        if (!isMissing(error)) throw error;
-      }
-      if (!info) {
+      if (!inspected.exists) {
         sharedToCreate.push(shared);
-      } else if (info.isSymbolicLink() || !info.isFile()) {
+      } else if (inspected.isSymbolicLink || !inspected.isFile) {
         conflictingShared.push(shared.relName);
       } else {
         const existingBytes = await readFile(dest);
         if (!existingBytes.equals(shared.data)) {
           if (opts.allowOverwriteShared) {
             sharedToOverwrite.push({
+              segments: shared.segments,
               dest,
               backupPath: `${dest}.sync-bak-${randomBytes(4).toString("hex")}`,
               data: shared.data,
@@ -697,6 +693,10 @@ export async function installBundleAtomically(
       }
 
       for (const item of sharedToOverwrite) {
+        const rechecked = await inspectInsideWithoutSymlinks(realBase, item.segments);
+        if (!rechecked.exists || rechecked.isSymbolicLink || !rechecked.isFile || rechecked.filePath !== item.dest) {
+          throw new BundleValidationError(`Refusing unsafe concurrent shared overwrite at "${item.segments.join("/")}".`);
+        }
         await rename(item.dest, item.backupPath);
         backedUpShared.push({ dest: item.dest, backupPath: item.backupPath });
         await writeFile(item.dest, item.data, { flag: "wx" });

@@ -137,6 +137,10 @@ function propertyOf(declaration: string): string {
   return declaration.slice(0, declaration.indexOf(":")).trim().toLowerCase();
 }
 
+function escapeStyleQuote(value: string, quote: '"' | "'"): string {
+  return quote === '"' ? value.replace(/"/g, "&quot;") : value.replace(/'/g, "&#39;");
+}
+
 export function setInlineStyle(html: string, tag: StartTag, properties: Readonly<Record<string, string>>): string {
   const style = tag.attributes.find((attr) => attr.name === "style");
   const names = Object.keys(properties).map((name) => name.toLowerCase());
@@ -149,12 +153,12 @@ export function setInlineStyle(html: string, tag: StartTag, properties: Readonly
       while (from > tag.start && SPACE.test(html[from - 1]!)) from--;
       return html.slice(0, from) + html.slice(style.end);
     }
-    const quote = style.quote || '"';
-    return `${html.slice(0, style.start)}style=${quote}${value}${quote}${html.slice(style.end)}`;
+    const quote: '"' | "'" = style.quote || '"';
+    return `${html.slice(0, style.start)}style=${quote}${escapeStyleQuote(value, quote)}${quote}${html.slice(style.end)}`;
   }
   if (!value) return html;
   const at = tag.selfClosing ? tag.end - 2 : tag.end - 1;
-  return `${html.slice(0, at)} style="${value}"${html.slice(at)}`;
+  return `${html.slice(0, at)} style="${escapeStyleQuote(value, '"')}"${html.slice(at)}`;
 }
 
 function escapeAttrValue(value: string): string {
@@ -181,9 +185,17 @@ export function insertImageElement(
   const left = Math.max(0, Math.round(input.x ?? 24));
   const top = Math.max(0, Math.round(input.y ?? 24));
   const tag = `\n<img data-dc-id="${escapeAttrValue(input.dcId)}" src="${escapeAttrValue(input.src)}" alt="${escapeAttrValue(input.alt)}" style="position: absolute; left: ${left}px; top: ${top}px; max-width: 240px; height: auto; border-radius: 8px; z-index: 20;">\n`;
-  const closeBody = /<\/body\s*>/i.exec(html);
-  if (closeBody) {
-    return `${html.slice(0, closeBody.index)}${tag}${html.slice(closeBody.index)}`;
+  const tokens = tokenize(html);
+  let closeBodyStart = -1;
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const token = tokens[i]!;
+    if (token.kind === "end" && token.name === "body") {
+      closeBodyStart = token.start;
+      break;
+    }
+  }
+  if (closeBodyStart >= 0) {
+    return `${html.slice(0, closeBodyStart)}${tag}${html.slice(closeBodyStart)}`;
   }
   return `${html}${tag}`;
 }

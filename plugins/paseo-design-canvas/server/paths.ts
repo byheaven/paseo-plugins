@@ -6,12 +6,40 @@ import {
   CANVAS_FILE,
   type CanvasFile,
   canvasFileSchema,
+  COMMENTS_FILE,
   DESIGN_DIR,
   EXTERNAL_DESIGN_DIR,
+  HOME_CATALOG_FILE,
+  MANIFEST_FILE,
+  REPO_AUTH_CACHE_FILE,
   slugSchema,
   storageKeySchema,
 } from "../shared/design";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
+import { TWEAKS_CSS, TWEAKS_FILE } from "../shared/tweaks";
+
+/** Only explicit shared asset/design-system directories may be installed outside `<storageRoot>/<slug>/`. */
+export const ALLOWED_SHARED_TOP_DIRS: ReadonlySet<string> = new Set([
+  "systems",
+  "shared",
+  "assets",
+  "tokens",
+  "styles",
+  "fonts",
+  "images",
+]);
+
+/** Design manifests and control files that shared dependencies are strictly forbidden from creating or overwriting. */
+export const DISALLOWED_SHARED_FILENAMES: ReadonlySet<string> = new Set([
+  MANIFEST_FILE.toLowerCase(),
+  COMMENTS_FILE.toLowerCase(),
+  CANVAS_FILE.toLowerCase(),
+  TWEAKS_FILE.toLowerCase(),
+  TWEAKS_CSS.toLowerCase(),
+  HOME_CATALOG_FILE.toLowerCase(),
+  REPO_AUTH_CACHE_FILE.toLowerCase(),
+  ".design-canvas-ready.json",
+]);
 
 export class PathError extends Error {}
 
@@ -283,10 +311,30 @@ export async function resolveStorageLocation(input: {
   }
 
   // 4. Default new external storage location (disambiguated if another workspace owns the path key).
-  const finalKey =
-    pathKeyCollision && input.workspaceId
-      ? `${key}-${createHash("sha1").update(input.workspaceId).digest("hex").slice(0, 6)}`
-      : key;
+  let finalKey = key;
+  if (pathKeyCollision) {
+    const disambiguator = input.workspaceId
+      ? createHash("sha1").update(input.workspaceId).digest("hex").slice(0, 6)
+      : createHash("sha256").update(normalizedRoot).digest("hex").slice(0, 8);
+    const baseCandidate = `${key}-${disambiguator}`;
+    let candidateKey = baseCandidate;
+    for (let suffix = 1; suffix <= 16; suffix++) {
+      candidateKey = suffix === 1 ? baseCandidate : `${baseCandidate}-${suffix}`;
+      const candidateDir = path.join(externalBase, candidateKey);
+      await assertSafeStorageRoot(candidateDir, externalBase);
+      const candidateMeta = assertMarkerHealthy(await readCanvasMetaStatus(candidateDir));
+      if (!candidateMeta) break;
+      const recordedRoot = candidateMeta.workspaceRoot;
+      const recordedWsId = candidateMeta.workspaceId;
+      const sameRoot = !recordedRoot || (await normalizeWorkspacePath(recordedRoot)) === normalizedRoot;
+      const conflictingWorkspace = Boolean(input.workspaceId && recordedWsId && recordedWsId !== input.workspaceId);
+      if (sameRoot && !conflictingWorkspace) break;
+      if (suffix === 16) {
+        throw new PathError(`Unable to allocate non-colliding external storage key for ${normalizedRoot}`);
+      }
+    }
+    finalKey = candidateKey;
+  }
   const finalDir = path.join(externalBase, finalKey);
   await assertSafeStorageRoot(finalDir, externalBase);
   return {
@@ -502,6 +550,91 @@ export async function resolveInsideForCreate(
   const filePath = path.join(current, fileName);
   if (!within(realRoot, filePath)) throw new PathError(`${fileName} escapes ${allowedRoot}`);
   return { dir: current, filePath, createdDirs };
+}
+
+export type InspectedInsidePath =
+  | { exists: false; filePath: string }
+  | { exists: true; isSymbolicLink: boolean; isFile: boolean; isDirectory: boolean; filePath: string };
+
+/**
+ * Walks every path segment under `allowedRoot` with `lstat` + `realpath` containment checks,
+ * refusing any symlinked root, intermediate symlink directory, or escape outside `allowedRoot`.
+ */
+export async function inspectInsideWithoutSymlinks(
+  allowedRoot: string,
+  segments: readonly string[],
+): Promise<InspectedInsidePath> {
+  if (segments.length === 0) {
+    throw new PathError("Path segments must not be empty");
+  }
+  for (const segment of segments) {
+    if (!segment || segment === "." || segment === ".." || /[\\/\0]/.test(segment)) {
+      throw new PathError(`Invalid path segment: ${segment}`);
+    }
+  }
+  const rootInfo = await lstat(allowedRoot);
+  if (rootInfo.isSymbolicLink()) {
+    throw new PathError(`Refusing to access symlinked root: ${allowedRoot}`);
+  }
+  const realRoot = await realpath(allowedRoot);
+  let current = realRoot;
+
+  for (let i = 0; i < segments.length - 1; i++) {
+    const segment = segments[i]!;
+    const next = path.join(current, segment);
+    if (!within(realRoot, next)) {
+      throw new PathError(`${segment} escapes ${allowedRoot}`);
+    }
+    let info;
+    try {
+      info = await lstat(next);
+    } catch (error) {
+      if (isMissing(error)) {
+        return { exists: false, filePath: path.join(current, ...segments.slice(i)) };
+      }
+      throw error;
+    }
+    if (info.isSymbolicLink()) {
+      throw new PathError(`Refusing to traverse symlink directory: ${segment}`);
+    }
+    if (!info.isDirectory()) {
+      throw new PathError(`Expected directory at ${segment}`);
+    }
+    const realNext = await realpath(next);
+    if (!within(realRoot, realNext)) {
+      throw new PathError(`${segment} resolves outside ${allowedRoot}`);
+    }
+    current = realNext;
+  }
+
+  const leaf = segments.at(-1)!;
+  const target = path.join(current, leaf);
+  if (!within(realRoot, target)) {
+    throw new PathError(`${leaf} escapes ${allowedRoot}`);
+  }
+  let leafInfo;
+  try {
+    leafInfo = await lstat(target);
+  } catch (error) {
+    if (isMissing(error)) {
+      return { exists: false, filePath: target };
+    }
+    throw error;
+  }
+  if (leafInfo.isSymbolicLink()) {
+    return { exists: true, isSymbolicLink: true, isFile: false, isDirectory: false, filePath: target };
+  }
+  const realTarget = await realpath(target);
+  if (!within(realRoot, realTarget)) {
+    throw new PathError(`${leaf} resolves outside ${allowedRoot}`);
+  }
+  return {
+    exists: true,
+    isSymbolicLink: false,
+    isFile: leafInfo.isFile(),
+    isDirectory: leafInfo.isDirectory(),
+    filePath: realTarget,
+  };
 }
 
 export const resolveInside = resolveInsideExisting;

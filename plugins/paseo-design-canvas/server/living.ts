@@ -1730,6 +1730,37 @@ async function writeUndoBackup(input: {
   return dir;
 }
 
+function materializeNonScopedBaselines(manifest: Manifest, snapshot: BaselineSnapshot): Manifest {
+  if (!manifest.living || manifest.living.reflectedCommit === snapshot.designReflectedCommit) {
+    return manifest;
+  }
+  const scopedSet = new Set(Object.keys(snapshot.artboards));
+  const materializedArtboards: NonNullable<LivingScopes["artboards"]> = {
+    ...(manifest.livingScopes?.artboards ?? {}),
+  };
+  for (const board of manifest.artboards) {
+    if (scopedSet.has(board.id)) continue;
+    const existingEntry = materializedArtboards[board.id];
+    if (!existingEntry || !("reflectedCommit" in existingEntry)) {
+      materializedArtboards[board.id] = {
+        ...(existingEntry ?? {}),
+        reflectedCommit: baselineOf(manifest, board.id),
+      };
+    }
+  }
+  return {
+    ...manifest,
+    livingScopes: {
+      version: 1,
+      ...(manifest.livingScopes?.sharedWatchPaths
+        ? { sharedWatchPaths: manifest.livingScopes.sharedWatchPaths }
+        : {}),
+      ...(manifest.livingScopes?.ignorePaths ? { ignorePaths: manifest.livingScopes.ignorePaths } : {}),
+      artboards: materializedArtboards,
+    },
+  };
+}
+
 /** Puts back the artboards the last refresh replaced. Refuses once any of them was edited again. */
 export async function undoLivingRefresh(input: {
   storageRoot: string;
@@ -1769,7 +1800,7 @@ export async function undoLivingRefresh(input: {
     for (const [file, hash] of Object.entries(record.added)) {
       if (hashOf(files.get(file)) === hash && !texts.some((text) => text.includes(file))) files.delete(file);
     }
-    const manifest = withBaselines(read.manifest, record.baselines);
+    const manifest = withBaselines(materializeNonScopedBaselines(read.manifest, record.baselines), record.baselines);
     files.set(MANIFEST_FILE, Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8"));
 
     await installBundleAtomically(input.storageRoot, input.slug, files, {
@@ -1935,6 +1966,19 @@ export async function checkLivingDesigns(
                 if (resv.stagingDir) await safeRemoveCandidateDir(resv.stagingDir, paseoHome);
               }
             });
+          } else if (probe.terminal) {
+            await store.withDesignLock(input.storageRoot, slug, async () => {
+              const freshRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
+              const cur = freshRead.canvas?.livingState?.[slug];
+              if (!cur?.recaptureReservation || cur.recaptureReservation.runId !== resv.runId) return;
+              await tryPersistLivingState(
+                input.storageRoot,
+                slug,
+                { ...cur, recaptureReservation: null, updatedAt: now() },
+                meta,
+              );
+              if (resv.stagingDir) await safeRemoveCandidateDir(resv.stagingDir, paseoHome);
+            });
           } else {
             await store.withDesignLock(input.storageRoot, slug, async () => {
               const freshRead = await readCanvasFileDistinguishingMissing(input.storageRoot);
@@ -1951,7 +1995,7 @@ export async function checkLivingDesigns(
                     targetSource: resv.targetSource ?? null,
                     targetBranch: resv.targetBranch ?? null,
                     artboardIds: [...resv.artboardIds],
-                    sentAt: now(),
+                    sentAt: resv.startedAt,
                     runId: resv.runId,
                     designId: resv.designId ?? null,
                     workspaceId: resv.workspaceId ?? input.workspaceId ?? undefined,
@@ -3346,33 +3390,7 @@ export async function restoreLivingBaselines(input: {
         }
       }
       // Preserve non-scoped artboards' current baselines before reverting design-level reflectedCommit.
-      let baseManifest = read.manifest;
-      if (read.manifest.living.reflectedCommit !== input.snapshot.designReflectedCommit) {
-        const materializedArtboards: NonNullable<LivingScopes["artboards"]> = {
-          ...(read.manifest.livingScopes?.artboards ?? {}),
-        };
-        for (const board of read.manifest.artboards) {
-          if (scopedSet.has(board.id)) continue;
-          const existingEntry = materializedArtboards[board.id];
-          if (!existingEntry || !("reflectedCommit" in existingEntry)) {
-            materializedArtboards[board.id] = {
-              ...(existingEntry ?? {}),
-              reflectedCommit: baselineOf(read.manifest, board.id),
-            };
-          }
-        }
-        baseManifest = {
-          ...read.manifest,
-          livingScopes: {
-            version: 1,
-            ...(read.manifest.livingScopes?.sharedWatchPaths
-              ? { sharedWatchPaths: read.manifest.livingScopes.sharedWatchPaths }
-              : {}),
-            ...(read.manifest.livingScopes?.ignorePaths ? { ignorePaths: read.manifest.livingScopes.ignorePaths } : {}),
-            artboards: materializedArtboards,
-          },
-        };
-      }
+      const baseManifest = materializeNonScopedBaselines(read.manifest, input.snapshot);
       restoredManifest = withBaselines(baseManifest, input.snapshot);
     } else {
       throw new Error("Design changed after marking aligned; undo skipped to preserve newer edits.");

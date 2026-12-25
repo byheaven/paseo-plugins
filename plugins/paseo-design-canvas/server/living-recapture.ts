@@ -285,6 +285,10 @@ export async function inspectLivingRecapture(input: {
       terminal: false,
     }));
     if (probe.outcome === "accepted") {
+      const elapsed = nowMs - candidate.sentAt;
+      if (status === "idle" && !(elapsed >= 0 && elapsed < RECAPTURE_PICKUP_MS)) {
+        return { ...baseOut, active: false, state: "stopped", error: null };
+      }
       return { ...baseOut, active: true, state: "running", error: null };
     }
     const elapsed = nowMs - candidate.sentAt;
@@ -678,72 +682,103 @@ async function executeStartLivingRecapture(
             requireConcreteModel: true,
           });
           if (policyViolation) {
-            await archiveAgentConfirmed(input.paseo, existingRes.agentId).catch(() => false);
+            const archived = probe.terminal || (await archiveAgentConfirmed(input.paseo, existingRes.agentId).catch(() => false));
+            if (archived) {
+              await persistLivingState(
+                input.storageRoot,
+                input.slug,
+                {
+                  ...(curState ?? { status: "stale" as const, updatedAt: nowMs }),
+                  recaptureReservation: null,
+                  lastError: policyViolation,
+                  updatedAt: nowMs,
+                },
+                meta,
+              );
+              if (existingRes.stagingDir) await safeRemoveCandidateDir(existingRes.stagingDir, paseoHome);
+            }
             throw new Error(policyViolation);
           }
-          const promoted: LivingRecapture = {
-            agentId: existingRes.agentId,
-            targetCommit: existingRes.targetCommit,
-            ...(existingRes.targetSource !== undefined ? { targetSource: existingRes.targetSource } : {}),
-            ...(existingRes.targetBranch !== undefined ? { targetBranch: existingRes.targetBranch } : {}),
-            artboardIds: existingRes.artboardIds,
-            sentAt: existingRes.startedAt,
-            runId: existingRes.runId,
-            designId: existingRes.designId ?? manifest.designId ?? null,
-            workspaceId: existingRes.workspaceId ?? input.workspaceId,
-            ...(existingRes.requestedModel !== undefined ? { requestedModel: existingRes.requestedModel } : {}),
-            resolvedModel: existingRes.resolvedModel ?? null,
-            stagingDir: existingRes.stagingDir ?? null,
-            isolated: true,
-            ...(existingRes.startFiles ? { startFiles: existingRes.startFiles } : {}),
-            ...(existingRes.startTracking ? { startTracking: existingRes.startTracking } : {}),
-          };
-          await persistLivingState(
-            input.storageRoot,
-            input.slug,
-            {
-              ...(curState ?? { status: "stale" as const, updatedAt: nowMs }),
-              recapture: promoted,
-              recaptureReservation: null,
-              updatedAt: nowMs,
-            },
-            meta,
-          );
-          if (
-            existingRes.targetCommit === resolvedTargetCommit &&
-            selectedIds.every((id) => existingRes.artboardIds.includes(id))
-          ) {
-            return {
-              kind: "reused",
-              result: {
-                slug: input.slug,
-                agentId: existingRes.agentId,
-                runId: existingRes.runId,
-                targetCommit: existingRes.targetCommit,
-                artboardIds: existingRes.artboardIds,
-                resolvedModel: existingRes.resolvedModel ?? null,
-                reused: true,
+          const elapsed = nowMs - existingRes.startedAt;
+          const stillActive =
+            !probe.terminal &&
+            (isAgentTurnActiveOrQueued(probe.agent) ||
+              (probe.agent?.status === "idle" && elapsed >= 0 && elapsed < RECAPTURE_PICKUP_MS));
+          if (!stillActive) {
+            await persistLivingState(
+              input.storageRoot,
+              input.slug,
+              {
+                ...(curState ?? { status: "stale" as const, updatedAt: nowMs }),
+                recaptureReservation: null,
+                updatedAt: nowMs,
               },
+              meta,
+            );
+            if (existingRes.stagingDir) await safeRemoveCandidateDir(existingRes.stagingDir, paseoHome);
+          } else {
+            const promoted: LivingRecapture = {
+              agentId: existingRes.agentId,
+              targetCommit: existingRes.targetCommit,
+              ...(existingRes.targetSource !== undefined ? { targetSource: existingRes.targetSource } : {}),
+              ...(existingRes.targetBranch !== undefined ? { targetBranch: existingRes.targetBranch } : {}),
+              artboardIds: existingRes.artboardIds,
+              sentAt: existingRes.startedAt,
+              runId: existingRes.runId,
+              designId: existingRes.designId ?? manifest.designId ?? null,
+              workspaceId: existingRes.workspaceId ?? input.workspaceId,
+              ...(existingRes.requestedModel !== undefined ? { requestedModel: existingRes.requestedModel } : {}),
+              resolvedModel: existingRes.resolvedModel ?? null,
+              stagingDir: existingRes.stagingDir ?? null,
+              isolated: true,
+              ...(existingRes.startFiles ? { startFiles: existingRes.startFiles } : {}),
+              ...(existingRes.startTracking ? { startTracking: existingRes.startTracking } : {}),
             };
+            await persistLivingState(
+              input.storageRoot,
+              input.slug,
+              {
+                ...(curState ?? { status: "stale" as const, updatedAt: nowMs }),
+                recapture: promoted,
+                recaptureReservation: null,
+                updatedAt: nowMs,
+              },
+              meta,
+            );
+            if (
+              existingRes.targetCommit === resolvedTargetCommit &&
+              selectedIds.every((id) => existingRes.artboardIds.includes(id))
+            ) {
+              return {
+                kind: "reused",
+                result: {
+                  slug: input.slug,
+                  agentId: existingRes.agentId,
+                  runId: existingRes.runId,
+                  targetCommit: existingRes.targetCommit,
+                  artboardIds: existingRes.artboardIds,
+                  resolvedModel: existingRes.resolvedModel ?? null,
+                  reused: true,
+                },
+              };
+            }
+            throw new Error(
+              "Another screenshot recapture session is already running for different artboards or a different commit. Wait for it to finish or inspect it first.",
+            );
           }
-          throw new Error(
-            "Another screenshot recapture session is already running for different artboards or a different commit. Wait for it to finish or inspect it first.",
-          );
-        }
-
-        if (probe.outcome === "unknown") {
+        } else if (probe.outcome === "unknown") {
           // NEVER drop reservation or spawn a fresh runId while the previous send outcome is unknown!
           throw new Error(
             "A previous screenshot recapture session dispatch is still unconfirmed on this host; keeping its reservation to prevent duplicate sessions. Try again once the host responds.",
           );
-        }
-
-        // Confirmed `not_accepted`: only release the old reservation once the previous agent is confirmed terminated.
-        const confirmedDead = probe.terminal || (await archiveAgentConfirmed(input.paseo, existingRes.agentId));
-        if (!confirmedDead) {
-          throw new Error(
-            "Could not confirm termination of the previous unaccepted screenshot recapture session; keeping its reservation to prevent duplicate sessions.",
-          );
+        } else {
+          // Confirmed `not_accepted`: only release the old reservation once the previous agent is confirmed terminated.
+          const confirmedDead = probe.terminal || (await archiveAgentConfirmed(input.paseo, existingRes.agentId));
+          if (!confirmedDead) {
+            throw new Error(
+              "Could not confirm termination of the previous unaccepted screenshot recapture session; keeping its reservation to prevent duplicate sessions.",
+            );
+          }
         }
       } else if (existingRes.phase === "creating" && nowMs - existingRes.updatedAt < RESERVATION_STALE_MS) {
         throw new Error("A screenshot recapture session is already starting for this design. Try again in a moment.");

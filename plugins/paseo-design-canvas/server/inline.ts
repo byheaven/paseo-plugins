@@ -86,7 +86,10 @@ export async function inlineHtml(
   html: string,
   htmlFile: string,
   allowedRoot: string,
-  options?: { readLocalFile?: (absPath: string) => Promise<Buffer> },
+  options?: {
+    readLocalFile?: (absPath: string) => Promise<Buffer>;
+    rethrowError?: (error: unknown) => boolean;
+  },
 ): Promise<InlineResult> {
   const files = new Set<string>();
   const readBytes = options?.readLocalFile ?? ((absPath: string) => readFile(absPath));
@@ -106,6 +109,9 @@ export async function inlineHtml(
       if (!info.isFile() || info.size > MAX_ASSET_BYTES) return null;
       return { file, bytes: await readBytes(file) };
     } catch (error) {
+      if (options?.rethrowError?.(error) || (error instanceof Error && error.name === "BundleValidationError")) {
+        throw error;
+      }
       // Track missing files inside the allowed root so the artboard reloads once created (e.g. tweaks.css).
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         const lexical = await resolveLexicalInside(allowedRoot, fromDir, relative).catch(() => null);
@@ -204,13 +210,14 @@ export async function inlineHtml(
 /**
  * Inlines CSS, images, fonts, and media strictly from an in-memory remote bundle map (`files`,
  * keyed relative to `designs/<slug>/`, with shared files under `.shared/<rel>`), never touching
- * the host filesystem and never inlining `<script>` tags. Intended for untrusted remote covers
- * paired with `prepareHtmlForPngExport()`.
+ * the host filesystem. Script inlining defaults to `false` for untrusted web covers and may be
+ * enabled strictly for non-rendered hash parity against `captureDesignSnapshot()`.
  */
 export async function inlineBundleHtmlFromMemory(
   html: string,
   htmlRelPath: string,
   bundleFiles: ReadonlyMap<string, Buffer>,
+  options?: { inlineScripts?: boolean },
 ): Promise<string> {
   function lookup(fromDir: string, reference: string): { key: string; bytes: Buffer } | null {
     if (!isLocalReference(reference)) return null;
@@ -274,7 +281,13 @@ export async function inlineBundleHtmlFromMemory(
     const tag = match[0];
     const rel = (attribute(tag, "rel") ?? "").toLowerCase().split(/\s+/);
     const href = attribute(tag, "href");
-    if (!href || !rel.includes("stylesheet")) return tag;
+    if (!href || !rel.includes("stylesheet")) {
+      if (href && rel.includes("icon")) {
+        const url = dataUrl(baseDir, href);
+        if (url) return tag.replace(/\shref\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i, ` href="${escapeAttribute(url)}"`);
+      }
+      return tag;
+    }
     const found = lookup(baseDir, href);
     if (!found) return isLocalReference(href) ? `<style data-dc-href="${escapeAttribute(href)}"></style>` : tag;
     const cssDir = path.posix.dirname(found.key);
@@ -283,6 +296,19 @@ export async function inlineBundleHtmlFromMemory(
     const mediaAttr = media ? ` media="${escapeAttribute(media)}"` : "";
     return `<style data-dc-href="${escapeAttribute(href)}"${mediaAttr}>\n${css}\n</style>`;
   });
+
+  if (options?.inlineScripts) {
+    out = await replaceAsync(out, /<script\b([^>]*)>([\s\S]*?)<\/script>/gi, async (match) => {
+      const attrs = match[1] ?? "";
+      const src = attribute(` ${attrs}`, "src");
+      if (!src) return match[0];
+      const found = lookup(baseDir, src);
+      if (!found) return match[0];
+      const rest = attrs.replace(/\ssrc\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i, "");
+      const code = found.bytes.toString("utf8").replace(/<\/script/gi, "<\\/script");
+      return `<script${rest} data-dc-src="${escapeAttribute(src)}">\n${code}\n</script>`;
+    });
+  }
 
   out = await replaceAsync(
     out,

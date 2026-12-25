@@ -21,11 +21,13 @@ import {
   openDesignOnHost,
   resetDesignHostBridgeForTests,
 } from "../client/host-bridge";
+import { type HomeCacheStorageAdapter, type PersistedHomeCache } from "../client/web/home-cache";
 import { mountThumbnailFrame } from "../client/web/thumbnail-frame";
 import { type CommandRunner, defaultCommandRunner } from "../server/github-guard";
 import { clearRemoteRepoIndexCache, readCachedRemoteRepoIndex, syncCatalogWithRemote, syncWorkspaceDesigns } from "../server/github-sync";
 import { mutateLocalHomeCatalog, readLocalHomeCatalog } from "../server/home-catalog";
 import { clearHomeIndexCaches } from "../server/home-index";
+import { mergeCatalogEntries } from "../shared/catalog-lww";
 import { EXTERNAL_DESIGN_DIR, type HomeCatalogEntry } from "../shared/design";
 import {
   aggregateCrossHostHome,
@@ -1348,5 +1350,124 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     expect(idx2!.commit).not.toBe(idx1!.commit);
     // Catalog-only commit MUST NOT change Alpha's updatedAt!
     expect(idx2!.designs[0]!.updatedAt).toBe(alphaTime1);
+  });
+
+  test("pruned offline hosts invalidate in-flight fetches, cold failures never poison cache, and mergeCatalogEntries is commutative", async () => {
+    // 1. Offline prune invalidates in-flight Batch 1 response so offline hostB cannot resurrect.
+    let persistedCache: PersistedHomeCache = {};
+    const memAdapter: HomeCacheStorageAdapter = {
+      isAvailable: () => true,
+      read: () => ({ ...persistedCache }),
+      write: (next) => {
+        persistedCache = { ...next };
+      },
+    };
+    clearCrossHostHomeStoreForTests(memAdapter);
+    resetDesignHostBridgeForTests();
+
+    let resolveHostB!: (value: { projects: HomeProject[]; hasSyncRepos: boolean }) => void;
+    const clientA = makeMockClient({
+      serverId: "srv_live_a",
+      label: "Host A",
+      onListHome: async () => ({
+        hasSyncRepos: false,
+        projects: [
+          makeProject({
+            projectKey: "prj:a",
+            designs: [makeDesign({ slug: "only-a", designId: "d-onlya1", title: "Only A" })],
+          }),
+        ],
+      }),
+    });
+    const clientB = makeMockClient({
+      serverId: "srv_gone_b",
+      label: "Host B",
+      onListHome: () =>
+        new Promise((resolve) => {
+          resolveHostB = resolve;
+        }),
+    });
+    const bA = connectDesignHostBridge(clientA);
+    const bB = connectDesignHostBridge(clientB);
+    bA.ensureHost("srv_live_a", "Host A");
+    bB.ensureHost("srv_gone_b", "Host B");
+
+    const batch1 = refreshAllOnlineHosts({
+      hosts: [
+        { serverId: "srv_live_a", label: "Host A", status: "online" },
+        { serverId: "srv_gone_b", label: "Host B", status: "online" },
+      ],
+      preferredHostId: "srv_live_a",
+      waitForPending: false,
+    });
+
+    // Host B disconnects and Batch 2 prunes it BEFORE Batch 1's hostB response settles.
+    bB.disconnect();
+    await refreshAllOnlineHosts({
+      hosts: [
+        { serverId: "srv_live_a", label: "Host A", status: "online" },
+        { serverId: "srv_gone_b", label: "Host B", status: "offline" },
+      ],
+      preferredHostId: "srv_live_a",
+      waitForPending: false,
+    });
+
+    resolveHostB({
+      hasSyncRepos: false,
+      projects: [
+        makeProject({
+          projectKey: "prj:b",
+          designs: [makeDesign({ slug: "ghost-b", designId: "d-ghostb1", title: "Ghost B" })],
+        }),
+      ],
+    });
+    await batch1;
+    expect(Object.keys(persistedCache)).toEqual(["srv_live_a"]);
+    expect(
+      getCrossHostHomeState().committed?.aggregated.projects.flatMap((p) => p.designs).map((d) => d.slug),
+    ).toEqual(["only-a"]);
+    bA.disconnect();
+
+    // 2. Cold-start fetch failure must NEVER persist an empty slot that hydrates as a false empty cache.
+    persistedCache = {};
+    clearCrossHostHomeStoreForTests(memAdapter);
+    resetDesignHostBridgeForTests();
+    const failClient = makeMockClient({
+      serverId: "srv_fail",
+      label: "Failing Host",
+      onListHome: async () => {
+        throw new Error("timeout");
+      },
+    });
+    const bFail = connectDesignHostBridge(failClient);
+    bFail.ensureHost("srv_fail", "Failing Host");
+    await refreshAllOnlineHosts({
+      hosts: [{ serverId: "srv_fail", label: "Failing Host", status: "online" }],
+      preferredHostId: "srv_fail",
+      waitForPending: false,
+    });
+    expect(Object.keys(persistedCache)).toEqual([]);
+    bFail.disconnect();
+
+    // 3. mergeCatalogEntries is strictly commutative for slug and designId.
+    const entryNewer = {
+      pinned: true,
+      pinnedStamp: { ts: 200, seq: 1, deviceId: "dev-a" },
+      slug: "alpha",
+      designId: "d-alpha1",
+    };
+    const entryOlder = {
+      pinned: false,
+      pinnedStamp: { ts: 100, seq: 1, deviceId: "dev-b" },
+      slug: "beta",
+      designId: "d-beta01",
+    };
+    expect(mergeCatalogEntries(entryNewer, entryOlder)).toEqual(mergeCatalogEntries(entryOlder, entryNewer));
+    expect(mergeCatalogEntries(entryNewer, entryOlder).slug).toBe("alpha");
+    expect(mergeCatalogEntries(entryNewer, entryOlder).designId).toBe("d-alpha1");
+
+    const tieA = { slug: "zeta", designId: "d-zeta01" };
+    const tieB = { slug: "alpha", designId: "d-alpha1" };
+    expect(mergeCatalogEntries(tieA, tieB)).toEqual(mergeCatalogEntries(tieB, tieA));
   });
 });

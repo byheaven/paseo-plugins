@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   clearTelemetryCaches,
   getTelemetryCacheStats,
+  observeSessionCacheStatus,
   scanLocalTranscriptTurns,
 } from "./cache-telemetry.ts";
 import { buildHostDashboard, rangeSinceMs } from "./dashboard.ts";
@@ -411,3 +412,259 @@ test("restarts reuse only verified summaries, recover from broken storage and pr
     await rm(home, { recursive: true, force: true });
   }
 }, 15000);
+
+test("IC-3: readCachedTailStatus expands beyond 64 KB when initial tail window has not reached turn boundary", async () => {
+  clearTelemetryCaches();
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "idle-compact-ic3-"));
+  try {
+    const cwd = "/tmp/ic3-proj";
+    const claudePath = path.join(tmpHome, ".claude", "projects", "-tmp-ic3-proj", "sess-ic3.jsonl");
+    const t1 = "2026-12-25T10:00:00.000Z";
+    const t2 = "2026-12-25T10:00:05.000Z";
+    const lines = [
+      JSON.stringify({ type: "user", timestamp: t1, message: { role: "user", content: "read big file" } }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-cold",
+        timestamp: t1,
+        message: {
+          id: "msg-cold",
+          model: "claude-opus-5-6",
+          usage: {
+            input_tokens: 200_000,
+            cache_creation_input_tokens: 200_000,
+            cache_read_input_tokens: 0,
+            cache_creation: { ephemeral_1h_input_tokens: 200_000 },
+          },
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        timestamp: t1,
+        toolUseResult: { ok: true },
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "X".repeat(72 * 1024) }] },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-warm",
+        timestamp: t2,
+        message: {
+          id: "msg-warm",
+          model: "claude-opus-5-6",
+          usage: {
+            input_tokens: 2_000,
+            cache_creation_input_tokens: 2_000,
+            cache_read_input_tokens: 196_000,
+            cache_creation: { ephemeral_1h_input_tokens: 2_000 },
+          },
+        },
+      }),
+    ];
+    await writeTranscript(claudePath, lines.join("\n"));
+
+    const observed = await observeSessionCacheStatus(
+      { provider: "claude", cwd, persistence: { sessionId: "sess-ic3" } },
+      { homeDir: tmpHome },
+    );
+    assert.equal(observed.cacheStatus.hitPercent, 0);
+    assert.equal(observed.cacheStatus.turnCallCount, 2);
+
+    // Also verify turns >512 KB (e.g. ~700 KB across 35 tool calls) expand cleanly to reach turn start.
+    const bigPath = path.join(tmpHome, ".claude", "projects", "-tmp-ic3-proj", "sess-ic3-big.jsonl");
+    const bigLines: string[] = [
+      JSON.stringify({ type: "user", timestamp: t1, message: { role: "user", content: "long multi-tool turn" } }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-big-0",
+        timestamp: t1,
+        message: {
+          id: "msg-big-0",
+          model: "claude-opus-5-6",
+          usage: {
+            input_tokens: 200_000,
+            cache_creation_input_tokens: 200_000,
+            cache_read_input_tokens: 0,
+            cache_creation: { ephemeral_1h_input_tokens: 200_000 },
+          },
+        },
+      }),
+    ];
+    for (let i = 1; i <= 35; i += 1) {
+      bigLines.push(
+        JSON.stringify({
+          type: "user",
+          timestamp: t1,
+          toolUseResult: { ok: true },
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: `tb-${i}`, content: "Y".repeat(20 * 1024) }] },
+        }),
+      );
+      bigLines.push(
+        JSON.stringify({
+          type: "assistant",
+          requestId: `req-big-${i}`,
+          timestamp: t2,
+          message: {
+            id: `msg-big-${i}`,
+            model: "claude-opus-5-6",
+            usage: {
+              input_tokens: 2_000,
+              cache_creation_input_tokens: 2_000,
+              cache_read_input_tokens: 196_000,
+              cache_creation: { ephemeral_1h_input_tokens: 2_000 },
+            },
+          },
+        }),
+      );
+    }
+    await writeTranscript(bigPath, bigLines.join("\n"));
+    const observedBig = await observeSessionCacheStatus(
+      { provider: "claude", cwd, persistence: { sessionId: "sess-ic3-big" } },
+      { homeDir: tmpHome },
+    );
+    assert.equal(observedBig.cacheStatus.hitPercent, 0);
+    assert.equal(observedBig.cacheStatus.turnCallCount, 36);
+  } finally {
+    clearTelemetryCaches();
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("IC-4: Claude fast path ignores subagent progress lines and reads cache_read_input_tokens after iterations", async () => {
+  clearTelemetryCaches();
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "idle-compact-ic4-"));
+  try {
+    const nowMs = Date.now();
+    const t1 = new Date(nowMs - 60_000).toISOString();
+    const t2 = new Date(nowMs - 30_000).toISOString();
+    const claudeDir = path.join(tmpHome, ".claude", "projects", "-tmp-ic4");
+
+    // 1. Subagent progress lines containing nested user/assistant/usage must NOT create phantom turns or calls.
+    const progressPath = path.join(claudeDir, "progress-subagent.jsonl");
+    const progressLines = [
+      JSON.stringify({ type: "user", timestamp: t1, message: { role: "user", content: "run parent task" } }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-p1",
+        timestamp: t1,
+        message: { id: "m-p1", model: "claude-opus-5-6", usage: { input_tokens: 1000, cache_read_input_tokens: 9000 } },
+      }),
+      JSON.stringify({
+        type: "progress",
+        timestamp: t1,
+        data: {
+          type: "agent_progress",
+          message: { type: "user", message: { role: "user", content: "subagent prompt" } },
+        },
+      }),
+      JSON.stringify({
+        type: "progress",
+        timestamp: t1,
+        data: {
+          type: "agent_progress",
+          message: {
+            type: "assistant",
+            requestId: "req-sub",
+            message: { id: "m-sub", model: "claude-opus-5-6", usage: { input_tokens: 100, cache_read_input_tokens: 99_900 } },
+          },
+        },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-p2",
+        timestamp: t2,
+        message: { id: "m-p2", model: "claude-opus-5-6", usage: { input_tokens: 500, cache_read_input_tokens: 9500 } },
+      }),
+    ];
+    await writeTranscript(progressPath, progressLines.join("\n"), nowMs);
+
+    // 2. usage with "iterations" before "cache_read_input_tokens" must preserve cache_read_input_tokens.
+    const iterPath = path.join(claudeDir, "iterations-order.jsonl");
+    const iterLines = [
+      JSON.stringify({ type: "user", timestamp: t2, message: { role: "user", content: "check iterations" } }),
+      `{"type":"assistant","requestId":"req-it","timestamp":"${t2}","message":{"id":"m-it","model":"claude-opus-5-6","usage":{"input_tokens":100,"iterations":[{"type":"message","input_tokens":50}],"cache_read_input_tokens":99900}}}`,
+    ];
+    await writeTranscript(iterPath, iterLines.join("\n"), nowMs);
+
+    const turns = await scanLocalTranscriptTurns({ homeDir: tmpHome, sinceMs: nowMs - 86400_000 });
+    assert.equal(turns.length, 2);
+    const parentTurn = turns.find((t) => t.callCount === 2);
+    assert.ok(parentTurn, "expected exactly 1 parent turn with 2 calls (progress lines ignored)");
+    assert.equal(parentTurn.entryCachedTokens, 9000);
+    assert.equal(parentTurn.entryTotalTokens, 10_000);
+
+    const iterTurn = turns.find((t) => t.callCount === 1);
+    assert.ok(iterTurn, "expected iterations-order turn");
+    assert.equal(iterTurn.entryCachedTokens, 99_900);
+    assert.equal(iterTurn.entryTotalTokens, 100_000);
+  } finally {
+    clearTelemetryCaches();
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("IC-6 & IC-7: buildHostDashboard emits full 30d daily buckets and handles DST spring-forward/fall-back without dropping days", () => {
+  const nowMs = Date.parse("2026-12-25T12:00:00Z");
+  const twentyDaysAgo = nowMs - 20 * 24 * 60 * 60_000;
+  const dash30 = buildHostDashboard({
+    nowMs,
+    range: "30d",
+    config: baseConfig,
+    ledger: { version: 1, startedAtMs: nowMs - 25 * 24 * 60 * 60_000, records: [] },
+    turns: [
+      {
+        engine: "claude",
+        atMs: twentyDaysAgo,
+        entryCachedTokens: 900,
+        entryTotalTokens: 1000,
+        allCachedTokens: 900,
+        allTotalTokens: 1000,
+        callCount: 1,
+      },
+    ],
+  });
+  assert.equal(dash30.daily.length, 30);
+  const dailyTurnsSum = dash30.daily.reduce((sum, d) => sum + d.turnCount, 0);
+  assert.equal(dailyTurnsSum, 1);
+
+  // Verify DST spring-forward (2026-03-08) and fall-back (2026-11-01) under TZ=America/Los_Angeles.
+  const dstOut = JSON.parse(
+    execFileSync(
+      "bun",
+      [
+        "-e",
+        `
+        import { buildHostDashboard } from ${JSON.stringify(path.join(import.meta.dir, "dashboard.ts"))};
+        const cfg = ${JSON.stringify(baseConfig)};
+        const emptyLedger = { version: 1, startedAtMs: 0, records: [] };
+        const springNow = Date.parse("2026-03-09T07:30:00Z"); // 2026-03-09 00:30 PDT
+        const springDash = buildHostDashboard({
+          nowMs: springNow,
+          range: "7d",
+          config: cfg,
+          ledger: emptyLedger,
+          turns: [{ engine: "claude", atMs: Date.parse("2026-03-08T18:00:00Z"), entryCachedTokens: 800, entryTotalTokens: 1000, allCachedTokens: 800, allTotalTokens: 1000, callCount: 1 }],
+        });
+        const fallNow = Date.parse("2026-11-02T07:30:00Z"); // 2026-11-01 23:30 PST
+        const fallDash = buildHostDashboard({
+          nowMs: fallNow,
+          range: "7d",
+          config: cfg,
+          ledger: emptyLedger,
+          turns: [],
+        });
+        console.log(JSON.stringify({
+          springHasMar08: springDash.daily.some((d) => d.date === "2026-03-08"),
+          springDailyLen: springDash.daily.length,
+          springDailyTurnsSum: springDash.daily.reduce((s, d) => s + d.turnCount, 0),
+          fallDailyLen: fallDash.daily.length,
+        }));
+      `,
+      ],
+      { env: { ...process.env, TZ: "America/Los_Angeles" }, encoding: "utf8" },
+    ),
+  );
+  assert.equal(dstOut.springHasMar08, true);
+  assert.equal(dstOut.springDailyLen, 7);
+  assert.equal(dstOut.springDailyTurnsSum, 1);
+  assert.equal(dstOut.fallDailyLen, 7);
+});

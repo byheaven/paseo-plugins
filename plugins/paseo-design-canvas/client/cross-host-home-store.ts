@@ -38,6 +38,7 @@ interface HostHomeSlot {
   readonly hasSyncRepos: boolean;
   readonly fetchedAtMs: number;
   readonly source: "cache" | "live";
+  readonly hadSuccessfulFetch: boolean;
   readonly error: string | null;
 }
 
@@ -171,6 +172,7 @@ function hydrateFromCache(store: CrossHostHomeStoreState): void {
       hasSyncRepos: entry.hasSyncRepos,
       fetchedAtMs: entry.savedAtMs,
       source: "cache",
+      hadSuccessfulFetch: true,
       error: null,
     });
     hostInputs.push({
@@ -194,6 +196,7 @@ function persistLiveSlots(store: CrossHostHomeStoreState): void {
   if (!store.cacheAdapter.isAvailable()) return;
   const out: PersistedHomeCache = {};
   for (const [serverId, slot] of store.hostSlots.entries()) {
+    if (!slot.hadSuccessfulFetch) continue;
     if (slot.source !== "live" && slot.projects.length === 0) continue;
     out[serverId] = {
       hostLabel: slot.hostLabel,
@@ -472,7 +475,7 @@ export async function refreshAllOnlineHosts(options: {
     return;
   }
 
-  // Prune slots for hosts explicitly offline or removed from the configured host directory.
+  // Prune slots and invalidate in-flight requests for hosts explicitly offline or removed from the host directory.
   if (store.latestHosts.length > 0) {
     const knownOnlineOrConnecting = new Set(
       store.latestHosts
@@ -480,16 +483,15 @@ export async function refreshAllOnlineHosts(options: {
         .map((h) => h.serverId),
     );
     let pruned = false;
-    for (const serverId of [...store.hostSlots.keys()]) {
-      if (!knownOnlineOrConnecting.has(serverId) && !hasRegisteredDesignHost(serverId)) {
-        store.hostSlots.delete(serverId);
-        pruned = true;
-      } else {
-        const summary = store.latestHosts.find((h) => h.serverId === serverId);
-        if (summary && (summary.status === "offline" || summary.status === "error")) {
-          store.hostSlots.delete(serverId);
-          pruned = true;
-        }
+    const candidateIds = new Set([...store.hostSlots.keys(), ...store.hostRequestSeq.keys()]);
+    for (const serverId of candidateIds) {
+      const summary = store.latestHosts.find((h) => h.serverId === serverId);
+      const isOfflineOrRemoved =
+        (summary !== undefined && (summary.status === "offline" || summary.status === "error")) ||
+        (!knownOnlineOrConnecting.has(serverId) && !hasRegisteredDesignHost(serverId));
+      if (isOfflineOrRemoved) {
+        if (store.hostSlots.delete(serverId)) pruned = true;
+        store.hostRequestSeq.set(serverId, (store.hostRequestSeq.get(serverId) ?? 0) + 1);
       }
     }
     if (pruned) persistLiveSlots(store);
@@ -572,6 +574,7 @@ export async function refreshAllOnlineHosts(options: {
             hasSyncRepos: Boolean(data.hasSyncRepos),
             fetchedAtMs: Date.now(),
             source: "live",
+            hadSuccessfulFetch: true,
             error: null,
           });
           pruneConvergedOverrides(store, serverId, data.projects);
@@ -590,6 +593,7 @@ export async function refreshAllOnlineHosts(options: {
             hasSyncRepos: prev?.hasSyncRepos ?? false,
             fetchedAtMs: prev?.fetchedAtMs ?? Date.now(),
             source: prev?.source ?? "live",
+            hadSuccessfulFetch: prev?.hadSuccessfulFetch ?? false,
             error: msg,
           });
           anySlotUpdated = true;

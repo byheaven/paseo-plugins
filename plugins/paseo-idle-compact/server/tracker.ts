@@ -125,6 +125,10 @@ export class IdleCompactTracker {
   private readonly tracked = new Map<string, TrackedEntry>();
   private readonly compactedTurns = new Map<string, string>();
   private readonly pendingCompactions = new Map<string, PendingCompaction>();
+  private readonly evaluatingAgents = new Set<string>();
+  private readonly mutationSeq = new Map<string, number>();
+  private readonly scheduleSeq = new Map<string, number>();
+  private seqCounter = 0;
   private readonly recentActions: ActionRecord[] = [];
   private readonly listeners = new Set<(snapshot: StatusSnapshot) => void>();
   private readonly ledger: CompactionLedger;
@@ -185,6 +189,41 @@ export class IdleCompactTracker {
     return this.config;
   }
 
+  private bumpMutation(agentId: string, affectsSchedule = true): number {
+    const next = ++this.seqCounter;
+    this.mutationSeq.set(agentId, next);
+    if (affectsSchedule) {
+      this.scheduleSeq.set(agentId, next);
+    }
+    if (this.mutationSeq.size > 4000) {
+      const floor = next - 2000;
+      for (const [id, seq] of this.mutationSeq.entries()) {
+        if (seq < floor && !this.tracked.has(id)) {
+          this.mutationSeq.delete(id);
+          this.scheduleSeq.delete(id);
+        }
+      }
+    }
+    return next;
+  }
+
+  private getMutationSeq(agentId: string): number {
+    return this.mutationSeq.get(agentId) ?? 0;
+  }
+
+  private getScheduleSeq(agentId: string): number {
+    return this.scheduleSeq.get(agentId) ?? 0;
+  }
+
+  private rearmIfScheduledWithoutTimer(agentId: string, paseo: PaseoApi): void {
+    if (this.disposed || this.pendingCompactions.has(agentId)) return;
+    const current = this.tracked.get(agentId);
+    if (!current || current.state !== "scheduled" || !current.turnId || current.dueAtMs === null) return;
+    if (current.timer === undefined) {
+      this.armTimer(current, paseo);
+    }
+  }
+
   applySettings(values: IdleCompactConfig, paseo?: PaseoApi): void {
     if (paseo) {
       this.lastPaseo = paseo;
@@ -194,6 +233,7 @@ export class IdleCompactTracker {
     this.invalidateDashboardCache();
     for (const entry of this.tracked.values()) {
       if (entry.state !== "scheduled") continue;
+      this.bumpMutation(entry.agentId);
       const idleMinutes = idleMinutesForProvider(entry.provider, this.config);
       if (!entry.autoEnabled || idleMinutes === null || idleMinutes <= 0) {
         this.clearTimer(entry);
@@ -338,8 +378,18 @@ export class IdleCompactTracker {
           this.cancelAgent(snap.id, true);
           return;
         }
+        const prev = this.tracked.get(snap.id);
+        const prevAuto = prev?.autoEnabled;
+        const prevRunning = prev?.isRunning;
+        const prevState = prev?.state;
         const changed = this.upsertAgentSnapshot(snap, undefined);
         if (changed) {
+          const nextEntry = this.tracked.get(snap.id);
+          const scheduleChanged =
+            prevAuto !== nextEntry?.autoEnabled ||
+            prevRunning !== nextEntry?.isRunning ||
+            prevState !== nextEntry?.state;
+          this.bumpMutation(snap.id, scheduleChanged);
           this.emit();
         }
       });
@@ -361,10 +411,13 @@ export class IdleCompactTracker {
     if (inflight) return inflight;
 
     const run = (async () => {
+      const startSeq = this.seqCounter;
       await this.syncSettings();
       await this.ledger.ensureLoaded();
+      if (this.disposed || this.getMutationSeq(agentId) > startSeq) return;
       try {
         const refreshed = await paseo.agents.ref(agentId).refresh();
+        if (this.disposed || this.getMutationSeq(agentId) > startSeq) return;
         const snap = refreshed?.agent ?? null;
         if (!snap || snap.archivedAt || snap.background || snap.internal || !snap.provider.trim()) {
           if (this.tracked.has(agentId)) {
@@ -376,6 +429,7 @@ export class IdleCompactTracker {
         const { cacheStatus } = await observeSessionCacheStatus(snap, {
           fallbackLastCallAtMs: existing?.turnId ? existing.completedAtMs : null,
         });
+        if (this.disposed || this.getMutationSeq(agentId) > startSeq) return;
         this.upsertAgentSnapshot(snap, cacheStatus);
         this.emit();
       } catch (error) {
@@ -517,8 +571,10 @@ export class IdleCompactTracker {
   }
 
   private async runHydrateAgents(paseo: PaseoApi): Promise<void> {
+    const hydrateStartSeq = this.seqCounter;
     await this.syncSettings();
     await this.ledger.ensureLoaded();
+    if (this.disposed) return;
     try {
       const activeIds = new Set<string>();
       const collected: ListedAgentSnap[] = [];
@@ -532,6 +588,7 @@ export class IdleCompactTracker {
           includeBackground: true,
           page: { limit: 100, cursor },
         });
+        if (this.disposed) return;
         for (const item of result.entries) {
           const snap = item.agent;
           if (snap.archivedAt || snap.background || snap.internal || !snap.provider.trim()) continue;
@@ -548,14 +605,17 @@ export class IdleCompactTracker {
         cursor = next;
       }
 
+      if (this.disposed) return;
       let seededChange = false;
       for (const snap of collected) {
+        if (this.getMutationSeq(snap.id) > hydrateStartSeq) continue;
         if (this.upsertAgentSnapshot(snap, undefined)) {
           seededChange = true;
         }
       }
       if (completedFullScan) {
         for (const [id, entry] of this.tracked.entries()) {
+          if (this.getMutationSeq(id) > hydrateStartSeq) continue;
           if (!activeIds.has(id) && entry.state !== "scheduled") {
             this.clearTimer(entry);
             this.tracked.delete(id);
@@ -568,12 +628,14 @@ export class IdleCompactTracker {
       }
 
       // Prioritize live non-closed and recently active sessions so interactive chats receive telemetry first.
-      const prioritized = [...collected].sort((a, b) => {
-        const aClosed = a.status === "closed" ? 1 : 0;
-        const bClosed = b.status === "closed" ? 1 : 0;
-        if (aClosed !== bClosed) return aClosed - bClosed;
-        return (parseIsoMs(b.updatedAt) ?? 0) - (parseIsoMs(a.updatedAt) ?? 0);
-      });
+      const prioritized = [...collected]
+        .filter((snap) => this.getMutationSeq(snap.id) <= hydrateStartSeq)
+        .sort((a, b) => {
+          const aClosed = a.status === "closed" ? 1 : 0;
+          const bClosed = b.status === "closed" ? 1 : 0;
+          if (aClosed !== bClosed) return aClosed - bClosed;
+          return (parseIsoMs(b.updatedAt) ?? 0) - (parseIsoMs(a.updatedAt) ?? 0);
+        });
 
       const observations = await runWithConcurrency(
         prioritized,
@@ -586,8 +648,10 @@ export class IdleCompactTracker {
           }),
       );
 
+      if (this.disposed) return;
       for (let i = 0; i < prioritized.length; i += 1) {
         const snap = prioritized[i]!;
+        if (this.getMutationSeq(snap.id) > hydrateStartSeq) continue;
         const cacheStatus = observations[i]?.cacheStatus ?? null;
         this.upsertAgentSnapshot(snap, cacheStatus);
       }
@@ -616,6 +680,7 @@ export class IdleCompactTracker {
       return;
     }
     if (this.tracked.has(agent.id)) return;
+    this.bumpMutation(agent.id);
     const policy = resolveSessionPolicy(agent);
     this.tracked.set(agent.id, {
       agentId: agent.id,
@@ -683,6 +748,7 @@ export class IdleCompactTracker {
       changed = true;
     }
     if (changed) {
+      this.bumpMutation(agentId);
       this.emit();
     }
   }
@@ -696,6 +762,7 @@ export class IdleCompactTracker {
       this.tracked.delete(agentId);
       this.compactedTurns.delete(agentId);
       this.pendingCompactions.delete(agentId);
+      this.bumpMutation(agentId);
       removed += 1;
     }
     if (removed > 0) {
@@ -718,6 +785,7 @@ export class IdleCompactTracker {
       if (typeof agent === "string" || agent.background || !agent.provider.trim()) {
         return;
       }
+      this.bumpMutation(agent.id);
       const policy = resolveSessionPolicy(agent);
       this.tracked.set(agent.id, {
         agentId: agent.id,
@@ -753,6 +821,7 @@ export class IdleCompactTracker {
       changed = true;
     }
     if (changed) {
+      this.bumpMutation(agentId);
       this.emit();
     }
   }
@@ -773,11 +842,15 @@ export class IdleCompactTracker {
       changed = true;
     }
     if (changed) {
+      this.bumpMutation(agentId);
       this.emit();
     }
   }
 
   cancelAgent(agentId: string, removeRecord = false): boolean {
+    if (removeRecord) {
+      this.bumpMutation(agentId);
+    }
     const entry = this.tracked.get(agentId);
     if (!entry) return false;
     this.clearTimer(entry);
@@ -789,6 +862,7 @@ export class IdleCompactTracker {
       return true;
     }
     if (entry.state === "scheduled") {
+      this.bumpMutation(agentId);
       entry.state = "skipped";
       entry.dueAtMs = null;
       entry.reason = "cancelled";
@@ -892,6 +966,7 @@ export class IdleCompactTracker {
     }
 
     this.pendingCompactions.delete(agent.id);
+    this.bumpMutation(agent.id);
     const outcomeKind: CompactionOutcome = outcome.kind === "canceled" ? "skipped" : "failed";
     const reason =
       outcome.kind === "canceled"
@@ -1039,6 +1114,7 @@ export class IdleCompactTracker {
     });
     const tailEntries = entries as unknown as readonly TailTimelineEntry[];
     if (isCompactionTurn(tailEntries, turnId)) {
+      this.bumpMutation(agent.id);
       const pending = this.pendingCompactions.get(agent.id);
       const entryMessageId = findCompactionMessageId(tailEntries, turnId);
       const matchesPending =
@@ -1051,7 +1127,28 @@ export class IdleCompactTracker {
         : null;
       const pluginTrigger = matchesPending ? pending.trigger : recoveredTrigger;
 
-      const boundaryPost = latestCompactBoundary?.postTokens ?? null;
+      // Only accept a transcript compact_boundary that was actually produced by THIS compaction turn,
+      // never a stale boundary left over from an earlier compaction hours ago.
+      const freshCompactBoundary = (() => {
+        if (!latestCompactBoundary) return null;
+        const bAt = latestCompactBoundary.atMs;
+        if (bAt === null) {
+          return previous?.compactedAtMs == null ? latestCompactBoundary : null;
+        }
+        if (matchesPending && pending) {
+          if (bAt < pending.sentAtMs - COMPACT_RECENT_TOLERANCE_MS) return null;
+          if (previous?.compactedAtMs != null && bAt <= previous.compactedAtMs) return null;
+          return latestCompactBoundary;
+        }
+        if (previous?.compactedAtMs != null && bAt <= previous.compactedAtMs) return null;
+        const floorMs = Math.max(
+          nowMs - PENDING_COMPACTION_TTL_MS,
+          (previous?.completedAtMs ?? 0) - COMPACT_RECENT_TOLERANCE_MS,
+        );
+        return bAt >= floorMs ? latestCompactBoundary : null;
+      })();
+
+      const boundaryPost = freshCompactBoundary?.postTokens ?? null;
       const measuredPost =
         boundaryPost !== null && boundaryPost > 0
           ? boundaryPost
@@ -1068,7 +1165,7 @@ export class IdleCompactTracker {
         }
         const preTokens = Math.max(
           matchesPending ? pending.preTokens : 0,
-          latestCompactBoundary?.preTokens ?? 0,
+          freshCompactBoundary?.preTokens ?? 0,
           usedTokens,
         );
         if (engine) {
@@ -1090,7 +1187,7 @@ export class IdleCompactTracker {
             agent.id,
             measuredPost,
             nowMs,
-            latestCompactBoundary?.preTokens ?? null,
+            freshCompactBoundary?.preTokens ?? null,
           );
         }
         baseEntry.state = "compacted";
@@ -1110,16 +1207,19 @@ export class IdleCompactTracker {
           agent.id,
           measuredPost,
           nowMs,
-          latestCompactBoundary?.preTokens ?? null,
+          freshCompactBoundary?.preTokens ?? null,
         );
       }
+      const sameCompactedTurn = previous?.state === "compacted" && previous.turnId === turnId;
       baseEntry.state = "compacted";
-      baseEntry.compactedAtMs = previous?.compactedAtMs ?? nowMs;
-      baseEntry.reason = previous?.state === "compacted" ? previous.reason : "manual";
+      baseEntry.compactedAtMs = sameCompactedTurn ? (previous?.compactedAtMs ?? nowMs) : nowMs;
+      baseEntry.reason = sameCompactedTurn ? previous.reason : "manual";
       this.tracked.set(agent.id, baseEntry);
       this.emit();
       return;
     }
+
+    this.bumpMutation(agent.id);
 
     const pendingCompaction = this.pendingCompactions.get(agent.id);
     if (pendingCompaction && nowMs - pendingCompaction.sentAtMs > PENDING_COMPACTION_TTL_MS) {
@@ -1201,6 +1301,7 @@ export class IdleCompactTracker {
       const sessionKind = classifySession(snap);
       const nextMetaValue = metadataValueForOverride(sessionKind, enabled);
       await session.setMetadata({ [AUTO_COMPACT_OVERRIDE_METADATA_KEY]: nextMetaValue });
+      this.bumpMutation(agentId);
 
       const autoOverride: AutoOverride =
         nextMetaValue === true ? "on" : nextMetaValue === false ? "off" : "default";
@@ -1326,10 +1427,15 @@ export class IdleCompactTracker {
 
   async compactNow(agentId: string, paseo: PaseoApi): Promise<{ ok: boolean; message: string }> {
     if (this.disposed) return { ok: false, message: "插件已停止" };
+    if (this.pendingCompactions.has(agentId) || this.evaluatingAgents.has(agentId)) {
+      return { ok: false, message: "压缩已在执行中" };
+    }
     this.lastPaseo = paseo;
+    this.evaluatingAgents.add(agentId);
     const session = paseo.agents.ref(agentId);
     try {
       const refreshed = await session.refresh();
+      if (this.disposed) return { ok: false, message: "插件已停止" };
       const snap = refreshed?.agent ?? session.current();
       if (snap?.archivedAt || session.archivedAt) {
         return { ok: false, message: "会话已归档" };
@@ -1340,6 +1446,7 @@ export class IdleCompactTracker {
         return { ok: false, message: "当前引擎暂仅支持只读观测，请直接在对话中使用原生命令" };
       }
       const { commands } = await session.commands();
+      if (this.disposed) return { ok: false, message: "插件已停止" };
       const hasCompactCommand = commands.some(
         ({ name, kind }) => name === "compact" && kind === "command",
       );
@@ -1350,6 +1457,7 @@ export class IdleCompactTracker {
         snap?.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
       const nowMs = Date.now();
       const messageId = manualCompactionMessageId(nowMs);
+      this.bumpMutation(agentId, true);
       await session.send(COMPACT_COMMAND, {
         activeTurnBehavior: "queue",
         messageId,
@@ -1413,21 +1521,41 @@ export class IdleCompactTracker {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return { ok: false, message };
+    } finally {
+      this.evaluatingAgents.delete(agentId);
+      this.rearmIfScheduledWithoutTimer(agentId, paseo);
     }
   }
 
   async evaluateEntry(agentId: string, paseo: PaseoApi): Promise<boolean> {
-    if (this.disposed || this.pendingCompactions.has(agentId)) return false;
+    if (this.disposed || this.pendingCompactions.has(agentId) || this.evaluatingAgents.has(agentId)) {
+      return false;
+    }
     this.lastPaseo = paseo;
     const entry = this.tracked.get(agentId);
     if (!entry || entry.state !== "scheduled" || !entry.turnId) return false;
 
-    const config = await this.syncSettings();
-    const session = paseo.agents.ref(agentId);
+    const expectedTurnId = entry.turnId;
+    const expectedScheduleSeq = this.getScheduleSeq(agentId);
+    const isStillValid = (): boolean =>
+      !this.disposed &&
+      !this.pendingCompactions.has(agentId) &&
+      this.tracked.get(agentId) === entry &&
+      entry.state === "scheduled" &&
+      entry.turnId === expectedTurnId &&
+      this.getScheduleSeq(agentId) === expectedScheduleSeq;
+
+    this.evaluatingAgents.add(agentId);
     const engine = normalizeEngine(entry.provider);
+    let sendStarted = false;
 
     try {
+      const config = await this.syncSettings();
+      if (!isStillValid()) return false;
+      const session = paseo.agents.ref(agentId);
+
       const refreshed = await session.refresh();
+      if (!isStillValid()) return false;
       const snap = refreshed?.agent ?? session.current();
       const snapUsedTokens =
         snap?.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
@@ -1453,10 +1581,12 @@ export class IdleCompactTracker {
         const { cacheStatus } = await observeSessionCacheStatus(snap, {
           fallbackLastCallAtMs: entry.completedAtMs,
         });
+        if (!isStillValid()) return false;
         entry.cacheStatus = cacheStatus;
       }
 
       const { commands } = await session.commands();
+      if (!isStillValid()) return false;
       const hasCompactCommand = commands.some(
         ({ name, kind }) => name === "compact" && kind === "command",
       );
@@ -1466,6 +1596,7 @@ export class IdleCompactTracker {
         limit: 1,
         wholeTurns: true,
       });
+      if (!isStillValid()) return false;
       const tailEntries = entries as unknown as readonly TailTimelineEntry[];
       const latestTailTurnId = latestTurnId(tailEntries);
       const wasCompactionTurn = isCompactionTurn(tailEntries, entry.turnId);
@@ -1500,6 +1631,7 @@ export class IdleCompactTracker {
       entry.dueAtMs = null;
 
       if (decision.action === "skip") {
+        this.bumpMutation(agentId);
         entry.state = decision.reason === "session-auto-disabled" ? "monitoring" : "skipped";
         entry.reason = decision.reason === "session-auto-disabled" ? undefined : decision.reason;
         this.pushAction(entry, "skipped", decision.reason);
@@ -1522,6 +1654,7 @@ export class IdleCompactTracker {
       }
 
       if (decision.action === "dry_run") {
+        this.bumpMutation(agentId);
         entry.state = "dry_run";
         entry.reason = "dry-run";
         this.pushAction(entry, "dry_run", "dry-run");
@@ -1545,6 +1678,11 @@ export class IdleCompactTracker {
         this.emit();
         return true;
       }
+
+      // Final synchronous re-check immediately before issuing /compact.
+      if (!isStillValid() || entry.isRunning || !entry.autoEnabled) return false;
+      this.bumpMutation(agentId);
+      sendStarted = true;
 
       await session.send(COMPACT_COMMAND, {
         activeTurnBehavior: "queue",
@@ -1598,8 +1736,12 @@ export class IdleCompactTracker {
       this.emit();
       return true;
     } catch (error) {
+      if (this.disposed || this.tracked.get(agentId) !== entry || (!sendStarted && !isStillValid())) {
+        return false;
+      }
       this.clearTimer(entry);
       const message = error instanceof Error ? error.message : String(error);
+      this.bumpMutation(agentId);
       entry.state = "failed";
       entry.dueAtMs = null;
       entry.reason = message;
@@ -1623,6 +1765,9 @@ export class IdleCompactTracker {
       );
       this.emit();
       return false;
+    } finally {
+      this.evaluatingAgents.delete(agentId);
+      this.rearmIfScheduledWithoutTimer(agentId, paseo);
     }
   }
 
@@ -1658,6 +1803,9 @@ export class IdleCompactTracker {
     }
     this.tracked.clear();
     this.ensureInFlight.clear();
+    this.evaluatingAgents.clear();
+    this.mutationSeq.clear();
+    this.scheduleSeq.clear();
     this.compactedTurns.clear();
     this.pendingCompactions.clear();
     this.dashboards.clear();
@@ -1678,6 +1826,7 @@ export class IdleCompactTracker {
     if (entry.dueAtMs === null) return;
     const delayMs = Math.max(0, entry.dueAtMs - Date.now());
     entry.timer = setTimeout(() => {
+      entry.timer = undefined;
       void this.evaluateEntry(entry.agentId, paseo);
     }, delayMs);
   }
