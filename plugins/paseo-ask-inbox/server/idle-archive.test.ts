@@ -211,7 +211,7 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
         allowSnapshot: true,
         reverifySafe: async () => true,
       }),
-    ).toEqual({ action: "skip", reason: "ignored_files" });
+    ).toMatchObject({ action: "skip", reason: "ignored_files" });
 
     rmSync(join(dir, "build", ".env"));
     mkdirSync(join(dir, ".wrangler", "state"), { recursive: true });
@@ -221,7 +221,7 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
         allowSnapshot: true,
         reverifySafe: async () => true,
       }),
-    ).toEqual({ action: "skip", reason: "ignored_files" });
+    ).toMatchObject({ action: "skip", reason: "ignored_files" });
   });
 
   test("accepts Swift and Xcode build state without hiding private or unreadable output", async () => {
@@ -245,11 +245,11 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
       const file = join(dir, path);
       mkdirSync(join(file, ".."), { recursive: true });
       writeFileSync(file, "local");
-      expect(await check()).toEqual(blocked);
+      expect(await check()).toMatchObject(blocked);
       rmSync(file);
     }
     chmodSync(join(cache, "build.db"), 0);
-    expect(await check()).toEqual(blocked);
+    expect(await check()).toMatchObject(blocked);
   });
 
   test("verifies expanded cache paths and never follows an alias out of the cache", async () => {
@@ -265,7 +265,7 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     tempDirs.push(outside);
     for (const link of [join(cache, "debug"), join(cache, "nested"), join(dir, "DerivedData")]) {
       symlinkSync(outside, link);
-      expect(await check()).toEqual({ action: "skip", reason: "ignored_files" });
+      expect(await check()).toMatchObject({ action: "skip", reason: "ignored_files" });
       rmSync(link);
     }
   });
@@ -289,17 +289,17 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     for (const name of [".env.production", "id_ed25519", "auth.p8", "secrets.json", "local.db",
       "local.sqlite", "local.sqlite3-wal", "local.sqlite-journal", "local.duckdb.wal", ".git"]) {
       writeFileSync(join(output, name), "local");
-      expect(await check()).toEqual({ action: "skip", reason: "ignored_files" });
+      expect(await check()).toMatchObject({ action: "skip", reason: "ignored_files" });
       rmSync(join(output, name));
     }
     chmodSync(output, 0);
     try {
-      expect(await check()).toEqual({ action: "skip", reason: "ignored_files" });
+      expect(await check()).toMatchObject({ action: "skip", reason: "ignored_files" });
     } finally {
       chmodSync(output, 0o700);
     }
     mkdirSync(join(output, "deep/".repeat(80)), { recursive: true });
-    expect(await check()).toEqual({ action: "skip", reason: "ignored_files" });
+    expect(await check()).toMatchObject({ action: "skip", reason: "ignored_files" });
   });
 
   test("does not trust ignored symlinks at the root, inside generated trees or named as caches", async () => {
@@ -313,7 +313,7 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     ] as const) {
       symlinkSync(target, join(dir, link));
       expect(await prepareWorktreeForArchive(dir, { allowSnapshot: true, reverifySafe: async () => true }))
-        .toEqual({ action: "skip", reason: "ignored_files" });
+        .toMatchObject({ action: "skip", reason: "ignored_files" });
       rmSync(join(dir, link));
     }
   });
@@ -322,7 +322,7 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     const dir = makeTempRepo();
     const check = () => prepareWorktreeForArchive(dir, { allowSnapshot: true, reverifySafe: async () => true });
     writeFileSync(join(dir, ".git", "REVERT_HEAD"), git(dir, "rev-parse", "HEAD"));
-    expect(await check()).toEqual({ action: "skip", reason: "git_operation_in_progress" });
+    expect(await check()).toEqual({ action: "skip", reason: "git_operation_in_progress", detail: "REVERT_HEAD" });
     rmSync(join(dir, ".git", "REVERT_HEAD"));
     const oid = git(dir, "rev-parse", "HEAD:README.md");
     execFileSync("git", ["-C", dir, "update-index", "--index-info"], {

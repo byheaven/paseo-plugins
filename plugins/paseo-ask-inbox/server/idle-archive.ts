@@ -2,14 +2,15 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { access, constants, lstat, opendir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { residentBot } from "../shared/bot-identity";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
+import { extractParentAgentLink } from "../shared/project-classifier";
 import { extractPendingReplyFromTimeline } from "../shared/question-parser";
 import type { AskInboxConfig } from "../shared/settings";
 import { isSensitivePath } from "./file-reader";
-import { hasBlockingAgentState, type ArchiveAgent } from "./archive-agent";
+import { blockingAgentReason, hasBlockingAgentState, type ArchiveAgent, type IdleWorkspaceAgents } from "./archive-agent";
 import type { ProjectedTimelineRow } from "../shared/types";
 import { listActiveScheduleTargets, type ActiveScheduleTargets } from "./schedule-meta";
 
@@ -93,7 +94,7 @@ export interface IdleArchiveHost {
   listWorkspaces(): Promise<{ readonly complete: boolean; readonly workspaces: IdleArchiveWorkspace[] }>;
   listAgents(): Promise<{ readonly complete: boolean; readonly agents: IdleArchiveAgent[] }>;
   listActiveTerminals(): Promise<{ readonly readable: boolean; readonly terminals: IdleArchiveTerminal[] }>;
-  hasUnansweredTimelineQuestion(agent: IdleArchiveAgent): Promise<{ readonly readable: boolean; readonly pending: boolean }>;
+  hasUnansweredTimelineQuestion(agent: IdleArchiveAgent, idleWorkspace?: IdleWorkspaceAgents): Promise<{ readonly readable: boolean; readonly pending: boolean }>;
   refreshWorkspace(workspaceId: string): Promise<IdleArchiveWorkspace | null>;
   setMetadata(workspaceId: string, patch: Record<string, unknown>): Promise<void>;
   archive(workspaceId: string): Promise<IdleArchiveArchiveResult>;
@@ -106,16 +107,21 @@ export interface WorktreeSnapshotReceipt {
   readonly directory: string;
 }
 
+interface ArchiveBlocker {
+  readonly reason: string;
+  readonly detail?: string;
+}
+
 export type WorktreePrepOutcome =
   | { readonly action: "clean" }
   | { readonly action: "snapshotted"; readonly receipt: WorktreeSnapshotReceipt }
-  | { readonly action: "skip"; readonly reason: string };
+  | ({ readonly action: "skip" } & ArchiveBlocker);
 
 export interface IdleArchiveSweepSummary {
   readonly abortedReason?: string;
   readonly archived: string[];
   readonly snapshotted: string[];
-  readonly skipped: Array<{ readonly workspaceId: string; readonly reason: string }>;
+  readonly skipped: Array<{ readonly workspaceId: string } & ArchiveBlocker>;
   readonly failed: Array<{ readonly workspaceId: string; readonly error: string }>;
 }
 
@@ -253,7 +259,7 @@ export function isSensitiveSnapshotPath(relPath: string): boolean {
   const clean = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   if (!clean) return true;
   const normalized = join(sep, clean);
-  if (isSensitivePath(normalized)) return true;
+  if (isSensitivePath(normalized) || basename(normalized).toLowerCase().startsWith(".env")) return true;
   return LOCAL_DB_FILE_PATTERN.test(clean);
 }
 
@@ -299,59 +305,96 @@ async function existsPath(filePath: string): Promise<boolean> {
   }
 }
 
-async function hasGitOperationInProgress(directory: string): Promise<boolean> {
+async function gitOperationBlocker(directory: string): Promise<string | null> {
   const gitDirRes = await runGit(directory, ["rev-parse", "--git-dir"]);
-  if (gitDirRes.code !== 0) return true;
   const rawGitDir = gitDirRes.stdout.trim();
-  if (!rawGitDir) return true;
+  if (gitDirRes.code !== 0 || !rawGitDir) return "git_dir_unreadable";
   const gitDir = resolve(directory, rawGitDir);
   for (const sentinel of GIT_IN_PROGRESS_SENTINELS) {
-    if (await existsPath(join(gitDir, sentinel))) return true;
+    if (await existsPath(join(gitDir, sentinel))) return sentinel;
   }
-  return false;
+  return null;
 }
 
-// Git collapses a matched directory into a single !! record. Share one budget across
-// all roots and stream children so a wide directory cannot defeat the limit.
-async function ignoredEntriesSafe(directory: string, paths: readonly string[]): Promise<boolean> {
-  if (!paths.length) return true;
-  if (paths.length > MAX_INSPECTED_IGNORED_ENTRIES) return false;
-  const root = await realpath(directory);
-  const queue = paths.map(path => path.replace(/\/$/, ""));
-  try {
-    for (let i = 0; i < queue.length; i++) {
-      const path = queue[i]!;
-      const segments = path.split("/");
-      if (
-        segments.length > MAX_IGNORED_DEPTH || path.includes("\uFFFD") ||
-        segments.some(part => !part || part === "." || part === "..") ||
-        isSensitiveSnapshotPath(path)
-      ) return false;
+const BUILD_OUTPUT_DIRS = new Set([".build", ".swiftpm", "DerivedData", ".next", ".turbo", "dist"]);
 
-      const fullPath = join(root, path);
-      const entry = await lstat(fullPath);
-      if (entry.isSymbolicLink()) {
-        const target = await realpath(fullPath);
-        if (!target.startsWith(root + sep) || isSensitiveSnapshotPath(relative(root, target))) return false;
-        if (!(await lstat(target)).isFile()) return false;
-      } else if (!entry.isFile() && !entry.isDirectory()) {
-        return false;
-      }
-      if ((entry.mode & 0o444) === 0) return false;
-      await access(fullPath, constants.R_OK);
-      if (!entry.isDirectory()) continue;
-      // Skip only a verified package directory, never a link or a matching ancestor name.
-      if (await realpath(fullPath) !== fullPath) return false;
-      if (segments.at(-1) === "node_modules") continue;
-      const children = await opendir(fullPath);
-      for await (const child of children) {
-        if (queue.length >= MAX_INSPECTED_IGNORED_ENTRIES) return false;
-        queue.push(path + "/" + child.name);
-      }
+function isBuildDatabase(path: string): boolean {
+  return /(?:^|\/)\.build\/build\.db$/.test(path) ||
+    /(?:^|\/)(?:\.build|DerivedData)\/(?:[^/]+\/)*Intermediates\.noindex\/XCBuildData\/build\.db$/.test(path);
+}
+
+// Git can report a whole ignored directory or just its children. Stream both forms
+// and keep checking hazards even in output that need not count against the ordinary scan.
+async function ignoredEntryBlocker(directory: string, paths: readonly string[]): Promise<string | null> {
+  if (!paths.length) return null;
+  const root = await realpath(directory);
+  let inspected = 0;
+
+  async function visit(path: string, output: boolean): Promise<string | null> {
+    const segments = path.split("/");
+    if (segments.length > MAX_IGNORED_DEPTH) return "depth_limit";
+    if (path.includes("\uFFFD") || segments.some(part => !part || part === "." || part === "..")) return "invalid_path";
+    if (!output && ++inspected > MAX_INSPECTED_IGNORED_ENTRIES) return "entry_limit";
+    const fullPath = join(root, path);
+    const entry = await lstat(fullPath);
+    if (isSensitiveSnapshotPath(path)) {
+      if (!LOCAL_DB_FILE_PATTERN.test(path) || isSensitivePath(fullPath.slice(root.length))) return "sensitive_path";
+      if (!entry.isFile() || !isBuildDatabase(path)) return "local_database";
     }
-    return true;
+
+    if (entry.isSymbolicLink()) {
+      if (BUILD_OUTPUT_DIRS.has(basename(fullPath)) || basename(fullPath) === "node_modules") return "unsafe_link";
+      const target = await realpath(fullPath);
+      if (!target.startsWith(root + sep) || isSensitiveSnapshotPath(relative(root, target))) return "unsafe_link";
+      const linked = await lstat(target);
+      if (!linked.isFile()) {
+        // SwiftPM aliases the selected product directory. Never traverse a directory link.
+        const cache = dirname(fullPath);
+        if (!linked.isDirectory() || basename(cache) !== ".build" || !/^(debug|release)$/.test(basename(fullPath)) ||
+            !target.startsWith(cache + sep) || await realpath(cache) !== cache) return "unsafe_link";
+      }
+      if (!(linked.mode & 0o444)) return "unreadable";
+    } else if (!entry.isFile() && !entry.isDirectory()) {
+      return "special_file";
+    }
+    if (!(entry.mode & 0o444)) return "unreadable";
+    await access(fullPath, constants.R_OK);
+    if (!entry.isDirectory()) return null;
+    if (await realpath(fullPath) !== fullPath) return "unsafe_link";
+    const name = basename(fullPath);
+    if (name === "node_modules") return null;
+    const generated = output || BUILD_OUTPUT_DIRS.has(name) ||
+      (name === "tmp" && basename(dirname(fullPath)) === ".wrangler");
+    for await (const child of await opendir(fullPath)) {
+      const blocker = await visit(path + "/" + child.name, generated);
+      if (blocker) return blocker;
+    }
+    return null;
+  }
+
+  try {
+    for (const raw of paths) {
+      const path = raw.replace(/\/$/, "");
+      const parents = path.split("/").slice(0, -1);
+      let parent = root;
+      let output = false;
+      for (const part of parents) {
+        if (!part || part === "." || part === "..") return "invalid_path";
+        parent = join(parent, part);
+        if (!BUILD_OUTPUT_DIRS.has(part)) continue;
+        const dir = await lstat(parent);
+        if (!dir.isDirectory() || await realpath(parent) !== parent) return "unsafe_link";
+        if (!(dir.mode & 0o444)) return "unreadable";
+        await access(parent, constants.R_OK);
+        output = true;
+      }
+      if (parent !== root && await realpath(parent) !== parent) return "unsafe_link";
+      const blocker = await visit(path, output);
+      if (blocker) return blocker;
+    }
+    return null;
   } catch {
-    return false;
+    return "unreadable";
   }
 }
 
@@ -417,9 +460,8 @@ export async function prepareWorktreeForArchive(
     `paseo-idle-archive-idx-${process.pid}-${randomBytes(6).toString("hex")}`,
   );
   try {
-    if (await hasGitOperationInProgress(directory)) {
-      return { action: "skip", reason: "git_operation_in_progress" };
-    }
+    const operation = await gitOperationBlocker(directory);
+    if (operation) return { action: "skip", reason: "git_operation_in_progress", detail: operation };
 
     const symRef = await runGit(directory, ["symbolic-ref", "-q", "HEAD"]);
     const isDetached = symRef.code !== 0;
@@ -468,9 +510,8 @@ export async function prepareWorktreeForArchive(
       if (entry.origPath) dirtyPaths.add(entry.origPath);
     }
 
-    if (!(await ignoredEntriesSafe(directory, ignoredPaths))) {
-      return { action: "skip", reason: "ignored_files" };
-    }
+    const detail = await ignoredEntryBlocker(directory, ignoredPaths);
+    if (detail) return { action: "skip", reason: "ignored_files", detail };
 
     if (dirtyPaths.size === 0) {
       return { action: "clean" };
@@ -728,7 +769,7 @@ export function createArchiveHost(paseo: Paseo): IdleArchiveHost {
         return { readable: false, terminals: [] };
       }
     },
-    async hasUnansweredTimelineQuestion(agent) {
+    async hasUnansweredTimelineQuestion(agent, idleWorkspace) {
       try {
         const page = await paseo.agents.ref(agent.id).timeline.refetch({
           direction: "tail",
@@ -742,7 +783,10 @@ export function createArchiveHost(paseo: Paseo): IdleArchiveHost {
         if (!liveAgent || liveAgent.id !== agent.id || liveAgent.archivedAt || liveAgent.workspaceId !== agent.workspaceId) {
           return { readable: false, pending: true };
         }
-        if (residentBot(liveAgent) || hasBlockingAgentState(liveAgent) ||
+        const parent = extractParentAgentLink(agent);
+        const currentParent = extractParentAgentLink(liveAgent);
+        if (residentBot(liveAgent) || hasBlockingAgentState(liveAgent, { idleWorkspace }) ||
+            parent?.parentAgentId !== currentParent?.parentAgentId || parent?.parentServerId !== currentParent?.parentServerId ||
             liveAgent.lastUserMessageAt !== agent.lastUserMessageAt || liveAgent.updatedAt !== agent.updatedAt) {
           return { readable: true, pending: true };
         }
@@ -894,7 +938,8 @@ export function workspaceStateBlocker(workspace: IdleArchiveWorkspace, optOutLab
   if (workspace.archivingAt) return "archiving";
   if (workspace.pinnedAt) return "pinned";
   if (workspace.status !== "done" && workspace.status !== "attention") {
-    return `status_${workspace.status ?? "unknown"}`;
+    const status = workspace.status ?? "unknown";
+    return ["running", "waiting", "needs_input", "failed", "initializing"].includes(status) ? "status_" + status : "status_unknown";
   }
   if ((workspace.waitingOn ?? 0) > 0) return "awaiting_workspace";
   if (workspace.workspaceKind === "worktree" && (!workspace.worktreeSlug || !workspace.workspaceDirectory)) {
@@ -918,6 +963,35 @@ export function workspaceStateBlocker(workspace: IdleArchiveWorkspace, optOutLab
   return null;
 }
 
+function scheduleBlocker(
+  workspace: IdleArchiveWorkspace | null,
+  agents: readonly IdleArchiveAgent[],
+  scheduleTargets: ActiveScheduleTargets,
+): ArchiveBlocker | null {
+  const held = (key: string) => ({ reason: "schedule_target", detail: scheduleTargets.statuses?.get(key) ?? "unknown" });
+  if (workspace && scheduleTargets.workspaceIds.has(workspace.id)) {
+    return held(workspace.id);
+  }
+
+  const wsDir = normalizePath(workspace?.workspaceDirectory);
+  if (wsDir && workspace && isPaseoOwnedWorktree(workspace)) {
+    for (const schedCwd of scheduleTargets.cwds) {
+      if (
+        wsDir === schedCwd ||
+        schedCwd.startsWith(`${wsDir}${sep}`) ||
+        wsDir.startsWith(`${schedCwd}${sep}`)
+      ) {
+        return held(schedCwd);
+      }
+    }
+  }
+
+  for (const agent of agents) {
+    if (scheduleTargets.agentIds.has(agent.id)) return held(agent.id);
+  }
+  return null;
+}
+
 export function workspaceBlocker(
   workspace: IdleArchiveWorkspace | null,
   agents: readonly IdleArchiveAgent[],
@@ -925,6 +999,16 @@ export function workspaceBlocker(
   optOutLabel: string,
   supersededScheduleId?: string,
 ): string | null {
+  return checkWorkspace(workspace, agents, state, optOutLabel, { supersededScheduleId })?.reason ?? null;
+}
+
+function checkWorkspace(
+  workspace: IdleArchiveWorkspace | null,
+  agents: readonly IdleArchiveAgent[],
+  state: ArchiveState,
+  optOutLabel: string,
+  { supersededScheduleId, idleWorkspace }: { supersededScheduleId?: string; idleWorkspace?: IdleWorkspaceAgents },
+): ArchiveBlocker | null {
   const {
     allWorkspaces,
     inboxSnapshot,
@@ -936,36 +1020,23 @@ export function workspaceBlocker(
     scheduleTargets,
   } = state;
   if (workspace && activeSecretWorkspaceIds.has(workspace.id)) {
-    return "active_secret_request";
+    return { reason: "active_secret_request" };
   }
   if (workspace) {
     const blocker = workspaceStateBlocker(workspace, optOutLabel);
-    if (blocker) return blocker;
+    if (blocker) return { reason: blocker };
     if (isPaseoOwnedWorktree(workspace) && hasSharedOrNestedDirectory(workspace, allWorkspaces)) {
-      return "shared_directory";
+      return { reason: "shared_directory" };
     }
   }
-  if (workspace && scheduleTargets.workspaceIds.has(workspace.id)) {
-    return "schedule_target";
-  }
+  const scheduled = scheduleBlocker(workspace, agents, scheduleTargets);
+  if (scheduled) return scheduled;
 
   const wsDir = normalizePath(workspace?.workspaceDirectory);
-  if (wsDir && workspace && isPaseoOwnedWorktree(workspace)) {
-    for (const schedCwd of scheduleTargets.cwds) {
-      if (
-        wsDir === schedCwd ||
-        schedCwd.startsWith(`${wsDir}${sep}`) ||
-        wsDir.startsWith(`${schedCwd}${sep}`)
-      ) {
-        return "schedule_target";
-      }
-    }
-  }
-
   for (const terminal of liveTerminals) {
     if (!isLiveTerminal(terminal)) continue;
     if (terminal.workspaceId && terminal.workspaceId === workspace?.id) {
-      return "live_terminal";
+      return { reason: "live_terminal" };
     }
     // Several local workspaces can share a checkout. Only worktree removal affects other terminals there.
     if (supersededScheduleId && terminal.workspaceId &&
@@ -974,40 +1045,38 @@ export function workspaceBlocker(
       normalizePath(terminal.cwd) === wsDir ||
       (workspace && isPaseoOwnedWorktree(workspace) && terminal.cwd.startsWith(wsDir + sep))
     )) {
-      return "live_terminal";
+      return { reason: "live_terminal" };
     }
   }
 
   if (isPersonalAssistantsBotsRoot(workspace?.workspaceDirectory)) {
-    return "resident_bot";
+    return { reason: "resident_bot" };
   }
 
   const agentIds = new Set<string>();
   for (const agent of agents) {
     agentIds.add(agent.id);
-    if (residentBot(agent) !== null) return "resident_bot";
-    if (hasBlockingAgentState(agent)) return "agent_busy_or_pending";
-    if (scheduleTargets.agentIds.has(agent.id)) {
-      return "schedule_target";
-    }
+    if (residentBot(agent) !== null) return { reason: "resident_bot" };
+    const detail = blockingAgentReason(agent, { idleWorkspace });
+    if (detail) return { reason: "agent_busy_or_pending", detail };
     if (failedInboxAgentIds.has(agent.id)) {
-      return "inbox_scan_failed";
+      return { reason: "inbox_scan_failed" };
     }
     if (pendingAnnotationAgentIds.has(agent.id)) {
-      return "pending_annotation";
+      return { reason: "pending_annotation" };
     }
     if (activeSecretAgentIds.has(agent.id)) {
-      return "active_secret_request";
+      return { reason: "active_secret_request" };
     }
   }
 
   if (workspace && inboxSnapshot.awaitingWorkspaceIds?.includes(workspace.id)) {
-    return "awaiting_workspace";
+    return { reason: "awaiting_workspace" };
   }
   for (const item of inboxSnapshot.items) {
     if ((workspace && item.workspaceId === workspace.id) || agentIds.has(item.agentId)) {
       if (supersededScheduleId && item.kind === "report" && item.scheduleId === supersededScheduleId) continue;
-      return `inbox_${item.kind}`;
+      return { reason: `inbox_${item.kind}` };
     }
   }
 
@@ -1019,12 +1088,14 @@ function evaluateWorkspaceProtection(
   state: ArchiveState,
   config: AskInboxConfig,
   nowMs: number,
-): { readonly eligible: false; readonly reason: string } | { readonly eligible: true; readonly idleDays: number } {
+): ({ readonly eligible: false } & ArchiveBlocker) | { readonly eligible: true; readonly idleDays: number } {
   const { grouped, inboxSnapshot } = state;
   const agents = grouped.get(workspace.id) ?? [];
   if (!config.idleArchiveEnabled) return { eligible: false, reason: "disabled" };
-  const reason = workspaceBlocker(workspace, agents, state, config.idleArchiveOptOutLabel);
-  if (reason) return { eligible: false, reason };
+  const blocker = checkWorkspace(workspace, agents, state, config.idleArchiveOptOutLabel, {
+    idleWorkspace: { workspaceId: workspace.id, serverId: inboxSnapshot.serverId, members: agents },
+  });
+  if (blocker) return { eligible: false, ...blocker };
 
   const activity = computeLastActivityMs(
     workspace,
@@ -1117,8 +1188,8 @@ export class IdleArchiveCoordinator {
         this.arm(intervalMinutes * MINUTE_MS, intervalMinutes);
       }
       if (this.paseo) {
-        void this.sweep(this.paseo).catch((error) => {
-          this.warn("[paseo-ask-inbox] idle-archive sweep failed", error);
+        void this.sweep(this.paseo).catch(() => {
+          this.warn("[paseo-ask-inbox] idle-archive sweep failed");
         });
       }
     }, delayMs);
@@ -1174,17 +1245,19 @@ export class IdleArchiveCoordinator {
       const evaluation = evaluateWorkspaceProtection(workspace, state, liveConfig, nowMs);
       if (!evaluation.eligible) {
         if (evaluation.reason !== "recent") {
-          summary.skipped.push({ workspaceId: workspace.id, reason: evaluation.reason });
+          summary.skipped.push({ workspaceId: workspace.id, reason: evaluation.reason, detail: evaluation.detail });
         }
         continue;
       }
 
       const expectedDir = normalizePath(workspace.workspaceDirectory);
       const members = state.grouped.get(workspace.id) ?? [];
+      const idleWorkspace = { workspaceId: workspace.id, serverId: state.inboxSnapshot.serverId, members };
       const reverifyFresh = async (requireSnapshotEnabled = false, final = false): Promise<{
         readonly safe: boolean;
         readonly idleDays: number;
         readonly reason?: string;
+        readonly detail?: string;
       }> => {
         const cfg = this.getConfig();
         if (!cfg.idleArchiveEnabled) return { safe: false, idleDays: 0, reason: "disabled" };
@@ -1193,7 +1266,7 @@ export class IdleArchiveCoordinator {
         }
         // Independent unanswered text-question check without Inbox's 7-day display cutoff.
         for (const member of members) {
-          const tl = await host.hasUnansweredTimelineQuestion(member);
+          const tl = await host.hasUnansweredTimelineQuestion(member, idleWorkspace);
           if (!tl.readable) {
             return { safe: false, idleDays: 0, reason: "timeline_unreadable" };
           }
@@ -1205,7 +1278,9 @@ export class IdleArchiveCoordinator {
         if (final && isPaseoOwnedWorktree(workspace)) {
           const scan = await this.prepareWorktree(expectedDir, { allowSnapshot: false, reverifySafe: async () => false });
           if (scan.action !== "clean") {
-            return { safe: false, idleDays: 0, reason: scan.action === "skip" ? scan.reason : "state_changed" };
+            return scan.action === "skip"
+              ? { safe: false, idleDays: 0, reason: scan.reason, detail: scan.detail }
+              : { safe: false, idleDays: 0, reason: "state_changed" };
           }
         }
         const [freshWs, fresh] = await Promise.all([
@@ -1222,23 +1297,26 @@ export class IdleArchiveCoordinator {
         const freshMembers = fresh.state.grouped.get(freshWs.id) ?? [];
         const listed = fresh.state.allWorkspaces.find(ws => ws.id === workspace.id);
         const currentConfig = this.getConfig();
-        if (!listed || !evaluateWorkspaceProtection(listed, fresh.state, currentConfig, this.now()).eligible ||
-            (requireSnapshotEnabled && !currentConfig.idleArchiveSnapshotDirtyWorktrees) ||
+        if (!listed || (requireSnapshotEnabled && !currentConfig.idleArchiveSnapshotDirtyWorktrees) ||
             freshMembers.length !== members.length ||
             !members.every(member => freshMembers.some(other => other.id === member.id &&
               other.updatedAt === member.updatedAt && other.lastUserMessageAt === member.lastUserMessageAt))) {
           return { safe: false, idleDays: 0, reason: "state_changed" };
         }
+        const listedCheck = evaluateWorkspaceProtection(listed, fresh.state, currentConfig, this.now());
+        if (!listedCheck.eligible) {
+          return { safe: false, idleDays: 0, reason: listedCheck.reason, detail: listedCheck.detail };
+        }
         const recheck = evaluateWorkspaceProtection(freshWs, fresh.state, currentConfig, this.now());
         if (!recheck.eligible) {
-          return { safe: false, idleDays: 0, reason: recheck.reason };
+          return { safe: false, idleDays: 0, reason: recheck.reason, detail: recheck.detail };
         }
         return { safe: true, idleDays: recheck.idleDays };
       };
 
       const prePrepCheck = await reverifyFresh(false);
       if (!prePrepCheck.safe) {
-        summary.skipped.push({ workspaceId: workspace.id, reason: prePrepCheck.reason ?? "state_changed" });
+        summary.skipped.push({ workspaceId: workspace.id, reason: prePrepCheck.reason ?? "state_changed", detail: prePrepCheck.detail });
         continue;
       }
 
@@ -1250,7 +1328,7 @@ export class IdleArchiveCoordinator {
           reverifySafe: async () => (await reverifyFresh(true)).safe,
         });
         if (prep.action === "skip") {
-          summary.skipped.push({ workspaceId: workspace.id, reason: prep.reason });
+          summary.skipped.push({ workspaceId: workspace.id, reason: prep.reason, detail: prep.detail });
           continue;
         }
         if (prep.action === "snapshotted") {
@@ -1258,14 +1336,17 @@ export class IdleArchiveCoordinator {
         }
       }
 
-      const finalCheck = await reverifyFresh(!!snapshotReceipt, true);
-      if (!finalCheck.safe) {
+      const rollback = async () => {
         if (snapshotReceipt) {
-          await this.rollbackSnapshot(snapshotReceipt).catch((err) => {
-            this.warn(`[paseo-ask-inbox] failed to rollback WIP snapshot for ${workspace.id}`, err);
+          await this.rollbackSnapshot(snapshotReceipt).catch(() => {
+            this.warn("[paseo-ask-inbox] failed to rollback WIP snapshot");
           });
         }
-        summary.skipped.push({ workspaceId: workspace.id, reason: finalCheck.reason ?? "state_changed" });
+      };
+      const finalCheck = await reverifyFresh(!!snapshotReceipt, true);
+      if (!finalCheck.safe) {
+        await rollback();
+        summary.skipped.push({ workspaceId: workspace.id, reason: finalCheck.reason ?? "state_changed", detail: finalCheck.detail });
         continue;
       }
 
@@ -1277,35 +1358,32 @@ export class IdleArchiveCoordinator {
         })
         .catch(() => {});
 
-      // Lock out new secret authorizations and recheck immediately before archive commit so
-      // a secret request created while awaiting setMetadata aborts archive cleanly (Finding #9).
+      // A schedule or authorization may have started during the metadata write.
       this.archivingWorkspaceIds.add(workspace.id);
       let archiveResult: IdleArchiveArchiveResult;
       try {
-        if (this.readers.getActiveSecretState) {
-          const postMetaSecret = await this.readers.getActiveSecretState().catch(() => null);
-          const secretBlocked =
-            !postMetaSecret?.readable ||
-            postMetaSecret.workspaceIds.includes(workspace.id) ||
-            members.some((member) => postMetaSecret.agentIds.includes(member.id));
-          if (secretBlocked) {
-            if (snapshotReceipt) {
-              await this.rollbackSnapshot(snapshotReceipt).catch((err) => {
-                this.warn(`[paseo-ask-inbox] failed to rollback WIP snapshot for ${workspace.id}`, err);
-              });
-            }
-            summary.skipped.push({
-              workspaceId: workspace.id,
-              reason: !postMetaSecret?.readable ? "secret_state_unreadable" : "active_secret_request",
-            });
-            continue;
-          }
+        const [secrets, schedules] = await Promise.all([
+          this.readers.getActiveSecretState?.().catch(() => null),
+          (this.readers.listScheduleTargets ?? listActiveScheduleTargets)().catch(() => null),
+        ]);
+        let hold: ArchiveBlocker | null;
+        if (this.readers.getActiveSecretState && !secrets?.readable) {
+          hold = { reason: "secret_state_unreadable" };
+        } else if (secrets && (secrets.workspaceIds.includes(workspace.id) || members.some(m => secrets.agentIds.includes(m.id)))) {
+          hold = { reason: "active_secret_request" };
+        } else {
+          hold = schedules?.readable ? scheduleBlocker(workspace, members, schedules) : { reason: "schedules_unreadable" };
+        }
+        if (hold) {
+          await rollback();
+          summary.skipped.push({ workspaceId: workspace.id, ...hold });
+          continue;
         }
         archiveResult = await host.archive(workspace.id);
       } catch (error) {
         // Keep the local snapshot intact when archive outcome is unknown (e.g. RPC timeout after start).
         const message = error instanceof Error ? error.message : String(error);
-        this.warn(`[paseo-ask-inbox] idle-archive threw for ${workspace.id}: ${message}`);
+        this.warn("[paseo-ask-inbox] idle-archive RPC failed");
         summary.failed.push({ workspaceId: workspace.id, error: message });
         continue;
       } finally {
@@ -1314,36 +1392,34 @@ export class IdleArchiveCoordinator {
 
       const hasWarnings = Array.isArray(archiveResult.warnings) && archiveResult.warnings.length > 0;
       if (archiveResult.error || hasWarnings || !archiveResult.archivedAt) {
-        if (snapshotReceipt) {
-          await this.rollbackSnapshot(snapshotReceipt).catch((err) => {
-            this.warn(`[paseo-ask-inbox] failed to rollback WIP snapshot for ${workspace.id}`, err);
-          });
-        }
+        await rollback();
         const message = archiveResult.error ?? (hasWarnings ? "archive_warnings" : "archive_not_confirmed");
-        this.warn(`[paseo-ask-inbox] idle-archive blocked for ${workspace.id}: ${message}`);
+        this.warn("[paseo-ask-inbox] idle-archive not confirmed");
         summary.failed.push({ workspaceId: workspace.id, error: message });
         continue;
       }
 
       if (snapshotReceipt) summary.snapshotted.push(workspace.id);
       summary.archived.push(workspace.id);
-      this.log(
-        `[paseo-ask-inbox] idle-archived ${workspace.projectDisplayName ?? ""}/${workspace.name ?? workspace.id} after ${Math.floor(finalCheck.idleDays)} idle days${snapshotReceipt ? " (wip snapshot)" : ""}`,
-      );
     }
 
     const retained: Record<string, number> = {};
+    const retainedDetails: Record<string, number> = {};
     const byId = new Map(workspaces.map(ws => [ws.id, ws]));
-    for (const { workspaceId, reason } of summary.skipped) {
+    for (const { workspaceId, reason, detail } of summary.skipped) {
       const ws = byId.get(workspaceId);
       if (!ws) continue;
       const activity = computeLastActivityMs(ws, state.grouped.get(ws.id) ?? [], state.inboxSnapshot.workspaceActivityAtMs?.[ws.id], nowMs);
       if (activity.ok && nowMs - activity.lastActivityMs >= this.getConfig().idleArchiveDays * DAY_MS) {
         retained[reason] = (retained[reason] ?? 0) + 1;
+        if (detail) {
+          const category = reason + "." + detail;
+          retainedDetails[category] = (retainedDetails[category] ?? 0) + 1;
+        }
       }
     }
     this.log("[paseo-ask-inbox] idle-archive sweep " + JSON.stringify({
-      archived: summary.archived.length, retained, failed: summary.failed.length,
+      archived: summary.archived.length, retained, retainedDetails, failed: summary.failed.length,
     }));
     return summary;
   }

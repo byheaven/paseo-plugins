@@ -294,6 +294,7 @@ export interface ActiveScheduleTargets {
   readonly agentIds: ReadonlySet<string>;
   readonly workspaceIds: ReadonlySet<string>;
   readonly cwds: ReadonlySet<string>;
+  readonly statuses?: ReadonlyMap<string, string>;
 }
 
 function normalizeScheduleCwd(raw: unknown): string {
@@ -301,13 +302,20 @@ function normalizeScheduleCwd(raw: unknown): string {
   return raw.trim().replace(/[\\/]+$/, "");
 }
 
-/** Fail-closed scan of enabled schedules targeting existing agents, workspaces, or worktree cwds. */
+const terminalScheduleStatuses = new Set([
+  "completed", "expired", "finished", "canceled", "cancelled", "succeeded", "deleted", "archived",
+]);
+const terminalRunStatuses = new Set([...terminalScheduleStatuses, "failed", "skipped", "timed_out"]);
+const knownScheduleStatuses = new Set([...terminalScheduleStatuses, "active", "running", "paused", "disabled"]);
+
+/** A schedule can stop accepting new work while its last run is still live. */
 export async function listActiveScheduleTargets(
   paseoHome = resolvePaseoHome(),
 ): Promise<ActiveScheduleTargets> {
   const agentIds = new Set<string>();
   const workspaceIds = new Set<string>();
   const cwds = new Set<string>();
+  const statuses = new Map<string, string>();
   const dirState = await readSchedulesDirMtime(paseoHome);
   if (!dirState.readable) return { readable: false, agentIds, workspaceIds, cwds };
   if (!dirState.exists) return { readable: true, agentIds, workspaceIds, cwds };
@@ -334,14 +342,34 @@ export async function listActiveScheduleTargets(
             readable = false;
             return;
           }
-          if (
-            parsed.enabled === false ||
-            parsed.paused === true ||
-            parsed.status === "paused" ||
-            parsed.status === "disabled"
-          ) {
+          const runs = parsed.runs === undefined ? [] : parsed.runs;
+          if (!Array.isArray(runs) || (parsed.status != null && typeof parsed.status !== "string")) {
+            readable = false;
             return;
           }
+          const status = parsed.status?.trim().toLowerCase() ??
+            (parsed.enabled === false ? "disabled" : parsed.paused === true ? "paused" : "unknown");
+          const summary = knownScheduleStatuses.has(status) ? status : "unknown";
+          let hasLiveRun = false;
+          const protect = (targets: Set<string>, id: string) => {
+            targets.add(id);
+            statuses.set(id, hasLiveRun ? summary + "_with_live_run" : summary);
+          };
+          for (const run of runs) {
+            if (!run || typeof run !== "object" || Array.isArray(run) || typeof run.status !== "string") {
+              readable = false;
+              return;
+            }
+            if (terminalRunStatuses.has(run.status.trim().toLowerCase())) continue;
+            hasLiveRun = true;
+            if (typeof run.agentId === "string" && run.agentId.trim()) protect(agentIds, run.agentId.trim());
+            if (typeof run.workspaceId === "string" && run.workspaceId.trim()) protect(workspaceIds, run.workspaceId.trim());
+          }
+
+          const inactive = status === "paused" || status === "disabled" || terminalScheduleStatuses.has(status);
+          // A new run may not yet have an agent or workspace ID of its own.
+          if (inactive && !hasLiveRun) return;
+
           const target =
             parsed.target && typeof parsed.target === "object" && !Array.isArray(parsed.target)
               ? (parsed.target as Record<string, unknown>)
@@ -358,8 +386,8 @@ export async function listActiveScheduleTargets(
               readable = false;
               return;
             }
-            if (agentId) agentIds.add(agentId);
-            if (workspaceId) workspaceIds.add(workspaceId);
+            if (agentId) protect(agentIds, agentId);
+            if (workspaceId) protect(workspaceIds, workspaceId);
           } else if (target.type === "new-agent") {
             const cfg =
               target.config && typeof target.config === "object" && !Array.isArray(target.config)
@@ -370,26 +398,13 @@ export async function listActiveScheduleTargets(
               return;
             }
             const cfgWorkspaceId = typeof cfg.workspaceId === "string" ? cfg.workspaceId.trim() : "";
-            if (cfgWorkspaceId) workspaceIds.add(cfgWorkspaceId);
+            if (cfgWorkspaceId) protect(workspaceIds, cfgWorkspaceId);
             const cfgCwd = normalizeScheduleCwd(cfg.cwd);
-            if (cfgCwd) cwds.add(cfgCwd);
+            if (cfgCwd) protect(cwds, cfgCwd);
+            if (!cfgWorkspaceId && !cfgCwd) readable = false;
           } else {
             readable = false;
             return;
-          }
-
-          if (Array.isArray(parsed.runs)) {
-            for (const run of parsed.runs) {
-              if (!run || typeof run !== "object" || Array.isArray(run)) continue;
-              const rec = run as Record<string, unknown>;
-              const st = typeof rec.status === "string" ? rec.status.toLowerCase() : "";
-              if (st === "running" || st === "queued" || st === "pending") {
-                if (typeof rec.agentId === "string" && rec.agentId.trim()) agentIds.add(rec.agentId.trim());
-                if (typeof rec.workspaceId === "string" && rec.workspaceId.trim()) {
-                  workspaceIds.add(rec.workspaceId.trim());
-                }
-              }
-            }
           }
         } catch {
           readable = false;
@@ -397,5 +412,5 @@ export async function listActiveScheduleTargets(
       }),
   );
 
-  return { readable, agentIds, workspaceIds, cwds };
+  return { readable, agentIds, workspaceIds, cwds, statuses };
 }
