@@ -54,11 +54,14 @@ export interface StoredEphemeralGrant {
   readonly expiresAtMs: number;
 }
 
+export type SudoLeaseSource = "keychain" | "manual";
+
 export interface StoredSudoLease {
   readonly agentId: string;
   readonly workspaceId: string | null;
   readonly hostLabel: string;
   readonly turnId: string;
+  readonly source: SudoLeaseSource;
   readonly secretBuf: Buffer;
   approvedCount: number;
   lastCommandDisplay: string;
@@ -73,9 +76,11 @@ export interface StoredSealingTicket {
   readonly agentId?: string;
 }
 
+export type NonceAttemptMode = "keychain" | "lease-keychain" | "lease-manual" | "manual";
+
 interface NonceAttemptRecord {
   attempts: number;
-  lastMode: "keychain" | "lease" | "manual" | null;
+  lastMode: NonceAttemptMode | null;
   keychainFailed: boolean;
   updatedAtMs: number;
 }
@@ -196,7 +201,8 @@ export class SecretRuntimeStore {
     const nowMs = this.now();
     const existing = this.nonceAttempts.get(key);
     if (existing) {
-      if (existing.lastMode === "keychain" || existing.lastMode === "lease") {
+      // Only a failure from Keychain (directly or via a Keychain-backed lease) invalidates Keychain for this nonce.
+      if (existing.lastMode === "keychain" || existing.lastMode === "lease-keychain") {
         existing.keychainFailed = true;
       }
       existing.attempts += 1;
@@ -219,7 +225,7 @@ export class SecretRuntimeStore {
   markNonceAttemptMode(
     agentId: string,
     nonce: string,
-    mode: "keychain" | "lease" | "manual",
+    mode: NonceAttemptMode,
   ): void {
     const entry = this.nonceAttempts.get(`${agentId}:${nonce}`);
     if (entry) {
@@ -556,6 +562,7 @@ export class SecretRuntimeStore {
     readonly workspaceId: string | null;
     readonly hostLabel: string;
     readonly turnId: string;
+    readonly source: SudoLeaseSource;
     readonly secretBuf: Buffer;
     readonly commandDisplay: string;
     readonly ttlMs: number;
@@ -571,6 +578,7 @@ export class SecretRuntimeStore {
       workspaceId: input.workspaceId,
       hostLabel: truncateSecretDisplay(input.hostLabel || "Host", 120),
       turnId: input.turnId,
+      source: input.source,
       secretBuf: Buffer.from(input.secretBuf),
       approvedCount: 1,
       lastCommandDisplay: truncateSecretDisplay(
@@ -584,14 +592,14 @@ export class SecretRuntimeStore {
   }
 
   /**
-   * Returns a cloned secret Buffer only when the live verified turnId matches the lease's turnId
-   * and the hard TTL has not expired.
+   * Returns a cloned secret Buffer and its origin source only when the live verified turnId
+   * matches the lease's turnId and the hard TTL has not expired.
    */
   useSudoLease(
     agentId: string,
     liveTurnId: string | null | undefined,
     commandDisplay: string,
-  ): Buffer | null {
+  ): { readonly secret: Buffer; readonly source: SudoLeaseSource } | null {
     const lease = this.sudoLeases.get(agentId);
     if (!lease) return null;
     if (!liveTurnId || liveTurnId !== lease.turnId || this.now() >= lease.expiresAtMs) {
@@ -604,7 +612,7 @@ export class SecretRuntimeStore {
       MAX_SECRET_COMMAND_DISPLAY_CHARS,
     );
     this.emitChange();
-    return Buffer.from(lease.secretBuf);
+    return { secret: Buffer.from(lease.secretBuf), source: lease.source };
   }
 
   revokeSudoLease(agentId: string): boolean {
@@ -614,6 +622,17 @@ export class SecretRuntimeStore {
     this.sudoLeases.delete(agentId);
     this.emitChange();
     return true;
+  }
+
+  revokeSudoLeasesBySource(source: SudoLeaseSource): void {
+    let changed = false;
+    for (const [agentId, lease] of this.sudoLeases) {
+      if (lease.source !== source) continue;
+      lease.secretBuf.fill(0);
+      this.sudoLeases.delete(agentId);
+      changed = true;
+    }
+    if (changed) this.emitChange();
   }
 
   private cancelPendingSudoForAgent(

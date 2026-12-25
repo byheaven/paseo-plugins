@@ -95,6 +95,8 @@ export class SecretScrubber {
   private sorted: string[] = [];
   private dirty = false;
   private shortSecretSeen = false;
+  private maxVariantLen = 0;
+  private maxVariantBytes = 0;
 
   add(secret: string): void {
     if (typeof secret !== "string" || secret.length === 0) return;
@@ -107,6 +109,13 @@ export class SecretScrubber {
     for (const variant of buildSecretVariants(secret)) {
       if (!this.variants.has(variant)) {
         this.variants.add(variant);
+        if (variant.length > this.maxVariantLen) {
+          this.maxVariantLen = variant.length;
+        }
+        const byteLen = Buffer.byteLength(variant, "utf8");
+        if (byteLen > this.maxVariantBytes) {
+          this.maxVariantBytes = byteLen;
+        }
         this.dirty = true;
       }
     }
@@ -123,6 +132,14 @@ export class SecretScrubber {
 
   get variantCount(): number {
     return this.variants.size;
+  }
+
+  get maxVariantLength(): number {
+    return this.maxVariantLen;
+  }
+
+  get maxVariantByteLength(): number {
+    return this.maxVariantBytes;
   }
 
   private getSortedVariants(): readonly string[] {
@@ -163,6 +180,80 @@ export class SecretScrubber {
     return { text: out, matches };
   }
 
+  /**
+   * Scrubs `input` using full lookahead past `safePrefixChars` so variants crossing
+   * `safePrefixChars` are redacted while the unverified tail beyond `safePrefixChars`
+   * is discarded even if earlier replacements shrink the prefix.
+   */
+  scrubPrefix(input: string, safePrefixChars: number): { text: string; matches: number } {
+    if (typeof input !== "string" || input.length === 0 || safePrefixChars <= 0) {
+      return { text: "", matches: 0 };
+    }
+    let cutPos = Math.min(input.length, safePrefixChars);
+    const variants = this.getSortedVariants();
+    if (variants.length === 0) {
+      if (cutPos > 0 && cutPos < input.length) {
+        const prev = input.charCodeAt(cutPos - 1);
+        if (prev >= 0xd800 && prev <= 0xdbff) cutPos -= 1;
+      }
+      return { text: input.slice(0, cutPos), matches: 0 };
+    }
+
+    let out = input;
+    let matches = 0;
+    for (const needle of variants) {
+      const firstIdx = out.indexOf(needle);
+      if (firstIdx === -1 || firstIdx >= cutPos) continue;
+      const parts: string[] = [];
+      let cursor = 0;
+      let idx = firstIdx;
+      let delta = 0;
+      let crossed = false;
+      let nextCutPos = cutPos;
+      while (idx !== -1 && idx < cutPos) {
+        parts.push(out.slice(cursor, idx), REDACTED);
+        matches += 1;
+        const matchEnd = idx + needle.length;
+        cursor = matchEnd;
+        if (matchEnd <= cutPos) {
+          delta += REDACTED.length - needle.length;
+          idx = out.indexOf(needle, matchEnd);
+        } else {
+          crossed = true;
+          nextCutPos = idx + delta + REDACTED.length;
+          break;
+        }
+      }
+      if (!crossed) {
+        nextCutPos = cutPos + delta;
+      }
+      parts.push(out.slice(cursor));
+      out = parts.join("");
+      cutPos = nextCutPos;
+    }
+
+    if (out.includes("\x1B[")) {
+      const stripped = out.replace(ANSI_CSI_RE, "");
+      const strippedCutPos = out
+        .slice(0, cutPos)
+        .replace(ANSI_CSI_RE, "")
+        .replace(/\x1B(?:\[[0-?]*[ -/]*)?$/, "").length;
+      for (const needle of variants) {
+        const idx = stripped.indexOf(needle);
+        if (idx !== -1 && idx < strippedCutPos) {
+          const strippedResult = this.scrubPrefix(stripped, strippedCutPos);
+          return { text: strippedResult.text, matches: matches + strippedResult.matches };
+        }
+      }
+    }
+
+    if (cutPos > 0 && cutPos < out.length) {
+      const prev = out.charCodeAt(cutPos - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) cutPos -= 1;
+    }
+    return { text: out.slice(0, cutPos), matches };
+  }
+
   scrubError(err: unknown): string {
     const raw = err instanceof Error ? err.message : String(err ?? "");
     if (this.shortSecretSeen) {
@@ -177,5 +268,7 @@ export class SecretScrubber {
     this.sorted = [];
     this.dirty = false;
     this.shortSecretSeen = false;
+    this.maxVariantLen = 0;
+    this.maxVariantBytes = 0;
   }
 }

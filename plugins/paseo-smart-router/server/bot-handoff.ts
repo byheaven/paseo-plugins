@@ -63,6 +63,7 @@ interface BotChat {
 
 interface HostBotDirectory {
   readonly hostId: string;
+  readonly isLocal: boolean;
   readonly paMatch: BotChat | null;
   readonly paMatches: readonly BotChat[];
   readonly paPrimary: BotChat | null;
@@ -178,6 +179,7 @@ async function collectHostDirectory(
   api: Pick<Paseo, "agents">,
   hostId: string,
   options: {
+    readonly isLocal: boolean;
     readonly excludeAgentId?: string | null;
     readonly preferredBotMatch?: string | null;
     readonly repoToken?: string | null;
@@ -216,16 +218,16 @@ async function collectHostDirectory(
       if (matchesPreferred) {
         paMatches.push(chat);
       }
+      const matchesOwner = preferredMatch
+        ? matchesPreferred
+        : Boolean(repoToken && agent.title?.trim().toLowerCase() === repoToken);
+      if (matchesOwner) {
+        paMatch ??= chat;
+      }
       if (bot.isPrimary) {
         paPrimary ??= chat;
         paPrimaries.push(chat);
         continue;
-      }
-      const matchesOwner = preferredMatch
-        ? matchesPreferred
-        : repoToken && agent.title?.trim().toLowerCase() === repoToken;
-      if (matchesOwner) {
-        paMatch ??= chat;
       }
       paSecondary ??= chat;
     }
@@ -236,6 +238,7 @@ async function collectHostDirectory(
 
   return {
     hostId,
+    isLocal: options.isLocal,
     paMatch,
     paMatches,
     paPrimary,
@@ -246,13 +249,30 @@ async function collectHostDirectory(
   };
 }
 
-function selectBotFromDirectories(
+async function filterActiveOtherBots(
+  list: readonly { hostId: string; isLocal: boolean; chat: BotChat }[],
+  isActivePaseoBot: ActivePaseoBotCheck,
+): Promise<Array<{ hostId: string; isLocal: boolean; chat: BotChat }>> {
+  const active: Array<{ hostId: string; isLocal: boolean; chat: BotChat }> = [];
+  for (const entry of list) {
+    // Local paseo-bots settings (bots.json) reflect only this host; never use them to drop live remote bots.
+    if (entry.isLocal && entry.chat.bot.source === "paseo-bots") {
+      const botId = entry.chat.bot.botId;
+      if (!botId || !(await isActivePaseoBot(botId))) continue;
+    }
+    active.push(entry);
+  }
+  return active;
+}
+
+async function selectBotFromDirectories(
   directories: readonly HostBotDirectory[],
   options: {
     readonly preferredBotMatch?: string | null;
     readonly allHostsScanned: boolean;
+    readonly isActivePaseoBot: ActivePaseoBotCheck;
   },
-): { readonly hostId: string; readonly target: BotTarget } | null {
+): Promise<{ readonly hostId: string; readonly target: BotTarget } | null> {
   const preferredMatch = options.preferredBotMatch?.trim() || "";
 
   for (const dir of directories) {
@@ -262,11 +282,12 @@ function selectBotFromDirectories(
   const complete = options.allHostsScanned && directories.every((dir) => dir.sawWholeDirectory);
   // Non-PA bots have no ownership hints, so a guess or an unseen second match must not receive work.
   if (complete && preferredMatch) {
-    const matches = directories.flatMap((dir) =>
+    const rawMatches = directories.flatMap((dir) =>
       dir.otherBots
         .filter(({ target }) => contains(target.botName, preferredMatch))
-        .map((chat) => ({ hostId: dir.hostId, chat })),
+        .map((chat) => ({ hostId: dir.hostId, isLocal: dir.isLocal, chat })),
     );
+    const matches = await filterActiveOtherBots(rawMatches, options.isActivePaseoBot);
     const [newest] = matches;
     if (
       newest &&
@@ -281,12 +302,22 @@ function selectBotFromDirectories(
   }
 
   if (complete) {
-    const allOtherPrimaries = directories.flatMap((dir) =>
+    const rawOtherPrimaries = directories.flatMap((dir) =>
       dir.otherBots
         .filter(({ bot }) => bot.isPrimary)
-        .map((chat) => ({ hostId: dir.hostId, bot: chat.bot, target: chat.target })),
+        .map((chat) => ({ hostId: dir.hostId, isLocal: dir.isLocal, chat })),
     );
-    const picked = pickPrimary(allOtherPrimaries);
+    const activeOtherPrimaries = await filterActiveOtherBots(
+      rawOtherPrimaries,
+      options.isActivePaseoBot,
+    );
+    const picked = pickPrimary(
+      activeOtherPrimaries.map(({ hostId, chat }) => ({
+        hostId,
+        bot: chat.bot,
+        target: chat.target,
+      })),
+    );
     if (picked) return { hostId: picked.hostId, target: picked.target };
   }
 
@@ -308,6 +339,7 @@ export async function findBotOnApi(
     isActivePaseoBot?: ActivePaseoBotCheck;
   },
 ): Promise<BotTarget | null> {
+  const isActivePaseoBot = options.isActivePaseoBot ?? defaultActivePaseoBotCheck();
   const parent = await readBotChat(api, options.preferredAgentId, options.excludeAgentId);
   if (parent) return parent.target;
 
@@ -316,20 +348,24 @@ export async function findBotOnApi(
       api,
       options.reportToChatId,
       options.excludeAgentId,
-      options.isActivePaseoBot ?? defaultActivePaseoBotCheck(),
+      isActivePaseoBot,
     );
     if (reported) return reported.target;
   }
 
   const dir = await collectHostDirectory(api, LOCAL_HOST_KEY, {
+    isLocal: true,
     excludeAgentId: options.excludeAgentId,
     preferredBotMatch: options.preferredBotMatch,
     repoToken: options.repoToken,
   });
-  return selectBotFromDirectories([dir], {
-    preferredBotMatch: options.preferredBotMatch,
-    allHostsScanned: true,
-  })?.target ?? null;
+  return (
+    await selectBotFromDirectories([dir], {
+      preferredBotMatch: options.preferredBotMatch,
+      allHostsScanned: true,
+      isActivePaseoBot,
+    })
+  )?.target ?? null;
 }
 
 async function selectStrictBotFromDirectories(
@@ -352,20 +388,6 @@ async function selectStrictBotFromDirectories(
     );
   }
 
-  const filterActiveOtherBots = async (
-    list: readonly { hostId: string; chat: BotChat }[],
-  ): Promise<Array<{ hostId: string; chat: BotChat }>> => {
-    const active: Array<{ hostId: string; chat: BotChat }> = [];
-    for (const entry of list) {
-      if (entry.chat.bot.source === "paseo-bots") {
-        const botId = entry.chat.bot.botId;
-        if (!botId || !(await options.isActivePaseoBot(botId))) continue;
-      }
-      active.push(entry);
-    }
-    return active;
-  };
-
   if (preferredMatch) {
     const paMatches = directories.flatMap((dir) =>
       dir.paMatches.map((chat) => ({ hostId: dir.hostId, chat })),
@@ -373,9 +395,9 @@ async function selectStrictBotFromDirectories(
     const rawOtherMatches = directories.flatMap((dir) =>
       dir.otherBots
         .filter(({ target }) => contains(target.botName, preferredMatch))
-        .map((chat) => ({ hostId: dir.hostId, chat })),
+        .map((chat) => ({ hostId: dir.hostId, isLocal: dir.isLocal, chat })),
     );
-    const otherMatches = await filterActiveOtherBots(rawOtherMatches);
+    const otherMatches = await filterActiveOtherBots(rawOtherMatches, options.isActivePaseoBot);
     // H1: Unify candidates across ALL bot sources so a PA bot never silently wins over a colliding active bot.
     const candidates = [...paMatches, ...otherMatches];
     if (candidates.length === 0) {
@@ -405,9 +427,9 @@ async function selectStrictBotFromDirectories(
     const rawOtherPrimaries = directories.flatMap((dir) =>
       dir.otherBots
         .filter(({ bot }) => bot.isPrimary)
-        .map((chat) => ({ hostId: dir.hostId, chat })),
+        .map((chat) => ({ hostId: dir.hostId, isLocal: dir.isLocal, chat })),
     );
-    const otherPrimaries = await filterActiveOtherBots(rawOtherPrimaries);
+    const otherPrimaries = await filterActiveOtherBots(rawOtherPrimaries, options.isActivePaseoBot);
     const allPrimaries = [...paPrimaries, ...otherPrimaries];
     if (allPrimaries.length === 0) {
       throw new BotHandoffPreSendError("not_found", "未找到主 Bot");
@@ -473,6 +495,7 @@ export async function deliverPromptToOwningBot(params: {
     if (preferredServerId) {
       if (selfServerId && preferredServerId === selfServerId) {
         const localDir = await collectHostDirectory(params.paseo, selfServerId, {
+          isLocal: true,
           excludeAgentId,
           preferredBotMatch,
           repoToken: null,
@@ -503,6 +526,7 @@ export async function deliverPromptToOwningBot(params: {
       }
       try {
         const remoteDir = await collectHostDirectory(remote, preferredServerId, {
+          isLocal: false,
           preferredBotMatch,
           repoToken: null,
         });
@@ -519,6 +543,7 @@ export async function deliverPromptToOwningBot(params: {
     }
 
     const localDir = await collectHostDirectory(params.paseo, LOCAL_HOST_KEY, {
+      isLocal: true,
       excludeAgentId,
       preferredBotMatch,
       repoToken: null,
@@ -542,6 +567,7 @@ export async function deliverPromptToOwningBot(params: {
       try {
         directories.push(
           await collectHostDirectory(remote, serverId, {
+            isLocal: false,
             preferredBotMatch,
             repoToken: null,
           }),
@@ -605,6 +631,7 @@ export async function deliverPromptToOwningBot(params: {
   }
 
   const localDir = await collectHostDirectory(params.paseo, LOCAL_HOST_KEY, {
+    isLocal: true,
     excludeAgentId,
     preferredBotMatch,
     repoToken,
@@ -630,6 +657,7 @@ export async function deliverPromptToOwningBot(params: {
     try {
       directories.push(
         await collectHostDirectory(remote, serverId, {
+          isLocal: false,
           preferredBotMatch,
           repoToken,
         }),
@@ -639,9 +667,10 @@ export async function deliverPromptToOwningBot(params: {
     }
   }
 
-  const chosen = selectBotFromDirectories(directories, {
+  const chosen = await selectBotFromDirectories(directories, {
     preferredBotMatch,
     allHostsScanned,
+    isActivePaseoBot,
   });
   if (!chosen) {
     throw new BotHandoffPreSendError(

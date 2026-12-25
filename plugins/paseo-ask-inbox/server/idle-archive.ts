@@ -1267,6 +1267,52 @@ export class IdleArchiveCoordinator {
       const expectedDir = normalizePath(workspace.workspaceDirectory);
       const members = state.grouped.get(workspace.id) ?? [];
       const idleWorkspace = { workspaceId: workspace.id, serverId: state.inboxSnapshot.serverId, members };
+      const recheckLiveState = async (requireSnapshotEnabled: boolean): Promise<{
+        readonly safe: boolean;
+        readonly idleDays: number;
+        readonly reason?: string;
+        readonly detail?: string;
+      }> => {
+        const [freshWs, fresh] = await Promise.all([
+          host.refreshWorkspace(workspace.id).catch(() => null),
+          readArchiveState(paseo, host, this.readers),
+        ]);
+        if (this.disposed) {
+          return { safe: false, idleDays: 0, reason: "disposed" };
+        }
+        const currentConfig = this.getConfig();
+        if (!currentConfig.idleArchiveEnabled) {
+          return { safe: false, idleDays: 0, reason: "disabled" };
+        }
+        if (fresh.error) {
+          return { safe: false, idleDays: 0, reason: fresh.error };
+        }
+        if (!freshWs || freshWs.id !== workspace.id) {
+          return { safe: false, idleDays: 0, reason: "fresh_read_failed" };
+        }
+        if (normalizePath(freshWs.workspaceDirectory) !== expectedDir ||
+            freshWs.workspaceKind !== workspace.workspaceKind || freshWs.worktreeSlug !== workspace.worktreeSlug) {
+          return { safe: false, idleDays: 0, reason: "directory_changed" };
+        }
+        const freshMembers = fresh.state.grouped.get(freshWs.id) ?? [];
+        const listed = fresh.state.allWorkspaces.find(ws => ws.id === workspace.id);
+        if (!listed || (requireSnapshotEnabled && !currentConfig.idleArchiveSnapshotDirtyWorktrees) ||
+            freshMembers.length !== members.length ||
+            !members.every(member => freshMembers.some(other => other.id === member.id &&
+              other.updatedAt === member.updatedAt && other.lastUserMessageAt === member.lastUserMessageAt))) {
+          return { safe: false, idleDays: 0, reason: "state_changed" };
+        }
+        const listedCheck = evaluateWorkspaceProtection(listed, fresh.state, currentConfig, this.now());
+        if (!listedCheck.eligible) {
+          return { safe: false, idleDays: 0, reason: listedCheck.reason, detail: listedCheck.detail };
+        }
+        const recheck = evaluateWorkspaceProtection(freshWs, fresh.state, currentConfig, this.now());
+        if (!recheck.eligible) {
+          return { safe: false, idleDays: 0, reason: recheck.reason, detail: recheck.detail };
+        }
+        return { safe: true, idleDays: recheck.idleDays };
+      };
+
       const reverifyFresh = async (requireSnapshotEnabled = false, final = false): Promise<{
         readonly safe: boolean;
         readonly idleDays: number;
@@ -1297,35 +1343,7 @@ export class IdleArchiveCoordinator {
               : { safe: false, idleDays: 0, reason: "state_changed" };
           }
         }
-        const [freshWs, fresh] = await Promise.all([
-          host.refreshWorkspace(workspace.id).catch(() => null),
-          readArchiveState(paseo, host, this.readers),
-        ]);
-        if (this.disposed || !freshWs || fresh.error || freshWs.id !== workspace.id) {
-          return { safe: false, idleDays: 0, reason: "fresh_read_failed" };
-        }
-        if (normalizePath(freshWs.workspaceDirectory) !== expectedDir ||
-            freshWs.workspaceKind !== workspace.workspaceKind || freshWs.worktreeSlug !== workspace.worktreeSlug) {
-          return { safe: false, idleDays: 0, reason: "directory_changed" };
-        }
-        const freshMembers = fresh.state.grouped.get(freshWs.id) ?? [];
-        const listed = fresh.state.allWorkspaces.find(ws => ws.id === workspace.id);
-        const currentConfig = this.getConfig();
-        if (!listed || (requireSnapshotEnabled && !currentConfig.idleArchiveSnapshotDirtyWorktrees) ||
-            freshMembers.length !== members.length ||
-            !members.every(member => freshMembers.some(other => other.id === member.id &&
-              other.updatedAt === member.updatedAt && other.lastUserMessageAt === member.lastUserMessageAt))) {
-          return { safe: false, idleDays: 0, reason: "state_changed" };
-        }
-        const listedCheck = evaluateWorkspaceProtection(listed, fresh.state, currentConfig, this.now());
-        if (!listedCheck.eligible) {
-          return { safe: false, idleDays: 0, reason: listedCheck.reason, detail: listedCheck.detail };
-        }
-        const recheck = evaluateWorkspaceProtection(freshWs, fresh.state, currentConfig, this.now());
-        if (!recheck.eligible) {
-          return { safe: false, idleDays: 0, reason: recheck.reason, detail: recheck.detail };
-        }
-        return { safe: true, idleDays: recheck.idleDays };
+        return recheckLiveState(requireSnapshotEnabled);
       };
 
       const prePrepCheck = await reverifyFresh(false);
@@ -1372,25 +1390,20 @@ export class IdleArchiveCoordinator {
         })
         .catch(() => {});
 
-      // A schedule or authorization may have started during the metadata write.
+      // Re-run full live protection checks (config, workspace state, terminals, annotations,
+      // schedules, secrets, and member activity) after the metadata write before archiving.
       this.archivingWorkspaceIds.add(workspace.id);
       let archiveResult: IdleArchiveArchiveResult;
       try {
-        const [secrets, schedules] = await Promise.all([
-          this.readers.getActiveSecretState?.().catch(() => null),
-          (this.readers.listScheduleTargets ?? listActiveScheduleTargets)().catch(() => null),
-        ]);
-        let hold: ArchiveBlocker | null;
-        if (this.readers.getActiveSecretState && !secrets?.readable) {
-          hold = { reason: "secret_state_unreadable" };
-        } else if (secrets && (secrets.workspaceIds.includes(workspace.id) || members.some(m => secrets.agentIds.includes(m.id)))) {
-          hold = { reason: "active_secret_request" };
-        } else {
-          hold = schedules?.readable ? scheduleBlocker(workspace, members, schedules) : { reason: "schedules_unreadable" };
-        }
-        if (hold) {
+        const postMetaCheck = await recheckLiveState(!!snapshotReceipt);
+        if (!postMetaCheck.safe) {
           await rollback();
-          summary.skipped.push({ workspaceId: workspace.id, ...hold });
+          if (postMetaCheck.reason === "disposed") break;
+          summary.skipped.push({
+            workspaceId: workspace.id,
+            reason: postMetaCheck.reason ?? "state_changed",
+            detail: postMetaCheck.detail,
+          });
           continue;
         }
         archiveResult = await host.archive(workspace.id);

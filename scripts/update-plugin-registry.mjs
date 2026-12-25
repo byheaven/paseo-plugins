@@ -327,6 +327,11 @@ export function updatePluginRegistry({
       );
     }
     if (prevCommit !== targetSha && isAncestor(absSource, targetSha, prevCommit)) {
+      if (bootstrap) {
+        throw new Error(
+          `${relPath}: existing manifest pin ${prevCommit} is newer than target ${targetSha}; refusing --bootstrap downgrade (pass a target at or after all existing pins)`,
+        );
+      }
       anyPinNewerThanTarget = true;
     } else if (prevCommit !== targetSha && !isAncestor(absSource, prevCommit, targetSha)) {
       throw new Error(
@@ -400,6 +405,12 @@ export function updatePluginRegistry({
       results.push({ pluginId, relPath, status: "unchanged", previousCommit: prevCommit, commit: prevCommit });
       pins[pluginId] = prevCommit;
       continue;
+    }
+
+    if (!isAncestor(absSource, prevCommit, targetSha)) {
+      throw new Error(
+        `${relPath}: refusing to overwrite existing pin ${prevCommit} with non-descendant target ${targetSha}`,
+      );
     }
 
     // Compare plugin subtree tree hashes so cross-plugin moves, deletions, mode changes, and

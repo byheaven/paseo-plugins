@@ -116,7 +116,8 @@ const ASSISTANT_LIMIT_START_PATTERNS = [
   /^rate[- ]limited\b/i,
   /^too\s+many\s+requests\b/i,
   /^resource[_ ]exhausted\b|^resource\s+has\s+been\s+exhausted\b/i,
-  /^(?:monthly\s+google\s+ai\s+ultra\s+allowance|.*allowance\s+in\s+third-party\s+apps)\b/i,
+  /^(?:you(?:'|’)?ve|you\s+have)\s+(?:hit|reached|exceeded|exhausted|used\s+up)\s+your\s+(?:monthly\s+google\s+ai\s+ultra\s+allowance|(?:(?:monthly|daily|weekly)\s+)?allowance\s+in\s+third-party\s+apps)\b/i,
+  /^(?:your\s+)?(?:monthly\s+google\s+ai\s+ultra\s+allowance|(?:(?:monthly|daily|weekly)\s+)?allowance\s+in\s+third-party\s+apps)\b[^\n]{0,40}\b(?:reached|exceeded|exhausted|hit|used\s+up|depleted|out)\b/i,
   /^(?:http(?:\/[12](?:\.\d)?)?\s*429|status(?:\s+code)?\s*429|429\s+too\s+many\s+requests)\b/i,
 ];
 
@@ -196,6 +197,32 @@ function isDiagnosticAssistantLimitNotice(text: string): boolean {
   return ASSISTANT_LIMIT_START_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 
+const DURATION_INTRO_RE = /(?:reset(?:s)?|try again|retry|available)\s+(?:in|after)\s+/gi;
+const DURATION_UNIT_RE =
+  /^(\d+)\s*(d(?:ays?)?|h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)(?![A-Za-z])/i;
+const DURATION_SEP_RE = /^(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*)/i;
+
+function readZonedWallClock(
+  ms: number,
+  fmt: Intl.DateTimeFormat,
+): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
+  return {
+    year: Number(parts.year),
+    month: Number(parts.month),
+    day: Number(parts.day),
+    hour: Number(parts.hour === "24" ? "0" : parts.hour),
+    minute: Number(parts.minute),
+    second: Number(parts.second),
+  };
+}
+
+function zonedOffsetMs(ms: number, fmt: Intl.DateTimeFormat): number {
+  const wholeSecMs = Math.floor(ms / 1000) * 1000;
+  const p = readZonedWallClock(wholeSecMs, fmt);
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - wholeSecMs;
+}
+
 function resolveNextWallClockMs(
   nowMs: number,
   targetHour: number,
@@ -210,18 +237,101 @@ function resolveNextWallClockMs(
       day: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
-      hour12: false,
+      second: "2-digit",
+      hourCycle: "h23",
     });
-    const parts = Object.fromEntries(fmt.formatToParts(new Date(nowMs)).map((p) => [p.type, p.value]));
-    const curHour = Number(parts.hour === "24" ? "0" : parts.hour);
-    const curMinute = Number(parts.minute);
-    const curTotal = curHour * 60 + curMinute;
-    const targetTotal = targetHour * 60 + targetMinute;
-    const deltaMins = targetTotal > curTotal ? targetTotal - curTotal : 24 * 60 - curTotal + targetTotal;
-    return nowMs + deltaMins * 60_000;
+    const cur = readZonedWallClock(nowMs, fmt);
+
+    for (let dayOffset = 0; dayOffset <= 2; dayOffset += 1) {
+      const targetLocalUtc = Date.UTC(
+        cur.year,
+        cur.month - 1,
+        cur.day + dayOffset,
+        targetHour,
+        targetMinute,
+        0,
+      );
+      const targetDate = new Date(targetLocalUtc);
+      const y = targetDate.getUTCFullYear();
+      const m = targetDate.getUTCMonth() + 1;
+      const d = targetDate.getUTCDate();
+
+      // Iteratively converge the UTC instant and probe ±2h offsets to handle DST spring-forward
+      // and ambiguous fall-back repeated wall-clock times accurately.
+      const g1 = targetLocalUtc - zonedOffsetMs(targetLocalUtc, fmt);
+      const g2 = targetLocalUtc - zonedOffsetMs(g1, fmt);
+      const g3 = targetLocalUtc - zonedOffsetMs(g2, fmt);
+      const probePoints = [g3, g2, g1, g3 - 7_200_000, g3 + 7_200_000];
+      const exactMatches = new Set<number>();
+      for (const probe of probePoints) {
+        const cand = targetLocalUtc - zonedOffsetMs(probe, fmt);
+        const check = readZonedWallClock(cand, fmt);
+        if (
+          check.year === y &&
+          check.month === m &&
+          check.day === d &&
+          check.hour === targetHour &&
+          check.minute === targetMinute &&
+          check.second === 0
+        ) {
+          exactMatches.add(cand);
+        }
+      }
+
+      const futureExact = [...exactMatches].filter((ms) => ms > nowMs).sort((a, b) => a - b);
+      if (futureExact.length > 0) {
+        return futureExact[0]!;
+      }
+
+      // Non-existent spring-forward gap time resolves to the post-transition instant.
+      if (exactMatches.size === 0) {
+        const postGap = Math.max(g1, g2, g3);
+        if (postGap > nowMs) return postGap;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
+}
+
+function parseCompoundDurationMs(text: string): number | null {
+  const rankAndFactor = (rawUnit: string): { rank: number; factorMs: number } => {
+    const ch = rawUnit[0]!.toLowerCase();
+    if (ch === "d") return { rank: 3, factorMs: 86_400_000 };
+    if (ch === "h") return { rank: 2, factorMs: 3_600_000 };
+    if (ch === "m") return { rank: 1, factorMs: 60_000 };
+    return { rank: 0, factorMs: 1_000 };
+  };
+
+  DURATION_INTRO_RE.lastIndex = 0;
+  let intro: RegExpExecArray | null;
+  while ((intro = DURATION_INTRO_RE.exec(text)) !== null) {
+    let pos = intro.index + intro[0].length;
+    const first = DURATION_UNIT_RE.exec(text.slice(pos));
+    if (!first) continue;
+
+    let { rank: lastRank, factorMs } = rankAndFactor(first[2]!);
+    let totalMs = Number(first[1]) * factorMs;
+    pos += first[0].length;
+
+    while (pos < text.length) {
+      const rest = text.slice(pos);
+      const sepMatch = DURATION_SEP_RE.exec(rest);
+      if (!sepMatch) break;
+      const afterSep = rest.slice(sepMatch[0].length);
+      const next = DURATION_UNIT_RE.exec(afterSep);
+      if (!next) break;
+      const nextUnit = rankAndFactor(next[2]!);
+      if (nextUnit.rank >= lastRank) break;
+      totalMs += Number(next[1]) * nextUnit.factorMs;
+      lastRank = nextUnit.rank;
+      pos += sepMatch[0].length + next[0].length;
+    }
+
+    if (totalMs > 0) return totalMs;
+  }
+  return null;
 }
 
 export function parseResetInstant(text: string, nowMs: number): number | null {
@@ -246,16 +356,9 @@ export function parseResetInstant(text: string, nowMs: number): number | null {
     if (parsed !== null) return parsed;
   }
 
-  const compoundMatch = text.match(
-    /(?:reset(?:s)?|try again|retry|available)\s+(?:in|after)\s+(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?\b/i,
-  );
-  if (compoundMatch && (compoundMatch[1] || compoundMatch[2] || compoundMatch[3] || compoundMatch[4])) {
-    const days = Number(compoundMatch[1] ?? 0);
-    const hours = Number(compoundMatch[2] ?? 0);
-    const mins = Number(compoundMatch[3] ?? 0);
-    const secs = Number(compoundMatch[4] ?? 0);
-    const deltaMs = (((days * 24 + hours) * 60 + mins) * 60 + secs) * 1000;
-    const parsed = clamp(nowMs + deltaMs);
+  const compoundDeltaMs = parseCompoundDurationMs(text);
+  if (compoundDeltaMs !== null) {
+    const parsed = clamp(nowMs + compoundDeltaMs);
     if (parsed !== null) return parsed;
   }
 
