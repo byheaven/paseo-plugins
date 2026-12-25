@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -36,10 +37,19 @@ export interface AntigravityDemand {
   backgroundAntigravity?: boolean;
 }
 
+export interface AntigravityReadMeta {
+  probeId: string;
+  probeStartedAtMs: number;
+  accountKey: string | null;
+  freshRead: boolean;
+}
+
 interface Sample {
   home: string;
   identity: string | null;
   sampledAt: number;
+  probeStartedAtMs: number;
+  probeId: string;
   expires: number;
   report: NormalizedUsageReport;
 }
@@ -83,7 +93,13 @@ async function sameLaunch(meta: ProviderRuntimeMeta, home: string, configPath: s
 }
 
 function sample(
-  sourceId: string, home: string, identity: string | null, windows: NormalizedUsageWindow[], sampledAt: number,
+  sourceId: string,
+  home: string,
+  identity: string | null,
+  windows: NormalizedUsageWindow[],
+  sampledAt: number,
+  probeStartedAtMs = sampledAt,
+  probeId = randomUUID(),
 ): Sample {
   const resets = windows.flatMap(w => w.resetsAt ? [Date.parse(w.resetsAt)] : []);
   const available = windows.length > 0 && resets.every(reset => reset > sampledAt);
@@ -91,6 +107,8 @@ function sample(
     home,
     identity,
     sampledAt,
+    probeStartedAtMs,
+    probeId,
     expires: available ? Math.min(sampledAt + TTL_MS, ...resets) : sampledAt + RETRY_MS,
     report: {
       sourceId,
@@ -117,7 +135,11 @@ export class AntigravityUsage {
 
   constructor(
     private readonly now: () => number,
-    private readonly changed: (prev: NormalizedUsageReport | undefined, next: NormalizedUsageReport | undefined) => void,
+    private readonly changed: (
+      prev: NormalizedUsageReport | undefined,
+      next: NormalizedUsageReport | undefined,
+      meta?: AntigravityReadMeta,
+    ) => void,
     private readonly reader: AntigravityReader = antigravityReader,
     homeOverride?: string,
   ) {
@@ -227,7 +249,12 @@ export class AntigravityUsage {
       if (prev !== next) {
         // A preview may have observed a gap even when renewal leaves the percentages unchanged.
         const restored = prev && prev.expires <= next.sampledAt && next.report.status === "available";
-        this.changed(restored ? undefined : prev?.report, next.report);
+        this.changed(restored ? undefined : prev?.report, next.report, {
+          probeId: next.probeId,
+          probeStartedAtMs: next.probeStartedAtMs,
+          accountKey: next.identity,
+          freshRead: next.report.status === "available",
+        });
       }
       return next.report;
     })();
@@ -248,11 +275,13 @@ export class AntigravityUsage {
     if (warm && prev.identity === identity && this.now() < prev.expires && !this.pending.get(meta.id)?.force) {
       return await sameLaunch(meta, this.home, this.configPath) ? prev : unknown();
     }
+    const probeStartedAtMs = this.now();
+    const probeId = randomUUID();
     const windows = await this.reader.usage(home, meta.isCustomProfile, signal);
     if (signal.aborted) return unknown();
     if (!await sameLaunch(meta, this.home, this.configPath) || signal.aborted) return unknown();
     // The zero-turn usage response contains no account ID. Discard a read spanning a login change.
     if (identity !== await this.reader.identity(home, meta.isCustomProfile, signal) || signal.aborted) return unknown();
-    return sample(meta.id, home, identity, windows, this.now());
+    return sample(meta.id, home, identity, windows, this.now(), probeStartedAtMs, probeId);
   }
 }

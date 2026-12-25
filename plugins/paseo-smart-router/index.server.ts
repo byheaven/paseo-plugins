@@ -56,6 +56,7 @@ import { invokePluginRpc } from "./server/host-rpc";
 import { antigravitySessionWrap } from "./server/antigravity-launch";
 import { NativeModeGuardCoordinator } from "./server/native-mode-guard";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
+import { QuotaReboundCoordinator } from "./server/quota-rebound";
 import {
   discoverRetainedAccountDirs,
   manageNativeProviderProfile,
@@ -144,11 +145,23 @@ export function createSmartRouterServer(
     currentConfig.cluster.disabledFamilies;
   const stateEpoch = new HostStateEpochTracker();
   const cooldownStore = new CooldownStore();
-  const activeCandidates = () => settingsReady && settingsValid && !disposed
-    ? currentConfig.routes.flatMap(route => route.candidates
-        .filter(c => c.enabled && !currentConfig.providerControls[c.provider]?.paused)
-        .map(c => c.provider))
-    : [];
+  let getWaitingProvidersFn: () => string[] = () => [];
+  const activeCandidates = () => {
+    if (!settingsReady || !settingsValid || disposed) return [];
+    const ids = new Set<string>(
+      currentConfig.routes.flatMap((route) =>
+        route.candidates
+          .filter((c) => c.enabled && !currentConfig.providerControls[c.provider]?.paused)
+          .map((c) => c.provider),
+      ),
+    );
+    // Include standalone native waiting sessions and active cooldowns so existing timers cover them (H8).
+    for (const provider of getWaitingProvidersFn()) ids.add(provider);
+    for (const cd of cooldownStore.peekActive(Date.now())) {
+      if (!currentConfig.providerControls[cd.provider]?.paused) ids.add(cd.provider);
+    }
+    return Array.from(ids);
+  };
   const usageCache = new SmartRouterUsageCache({
     getAntigravityProviders: activeCandidates,
     cooldownStore,
@@ -173,6 +186,7 @@ export function createSmartRouterServer(
     onLoginSucceeded: async (providerId, verified): Promise<PostLoginRefreshOutcome> => {
       recentlyReattachedIds.delete(providerId);
       usageCache.invalidateHostProviders(providerId);
+      usageCache.forgetAccountState(providerId);
       clusterHealth.invalidate();
       const api = lastPaseo;
       if (!api) {
@@ -292,6 +306,15 @@ export function createSmartRouterServer(
     usageCache,
     cooldownStore,
     decisionLog,
+  });
+  getWaitingProvidersFn = () => autoResume.getWaitingProviders();
+  const quotaRebound = new QuotaReboundCoordinator({
+    getConfig,
+    isSettingsUsable,
+    cooldownStore,
+    usageCache,
+    clusterHealth,
+    triggerAutoResumeWake: (paseo, req) => autoResume.triggerReboundWake(paseo, req),
   });
   const errorRetry = new ErrorRetryCoordinator(reporter, {
     handlingFailure: isHandlingFailure,
@@ -553,6 +576,14 @@ export function createSmartRouterServer(
       );
     }
   });
+  const stopObservationSub = usageCache.subscribeObservations((samples, observedNowMs) => {
+    void quotaRebound.observeSamples(samples, lastPaseo, observedNowMs).catch((error) => {
+      console.warn("[smart-router:quota-rebound] observation failed", error);
+    });
+  });
+  const stopForgetSub = usageCache.subscribeProviderForget((providerId) => {
+    void quotaRebound.forgetProvider(providerId).catch(() => {});
+  });
   const stopCooldownSub = cooldownStore.subscribe(() => {
     clusterHealth.invalidate();
     stateEpoch.bump("cooldown_changed");
@@ -560,6 +591,7 @@ export function createSmartRouterServer(
   });
 
   void cooldownStore.ensureLoaded().catch(() => {});
+  void quotaRebound.ensureLoaded().catch(() => {});
   autoResume.start();
 
   server.registerProvider(
@@ -777,6 +809,9 @@ export function createSmartRouterServer(
       recentlyReattachedIds.delete(input.id);
     }
     usageCache.invalidateHostProviders(input.id);
+    if (input.action === "delete" || input.action === "edit" || input.action === "create") {
+      usageCache.forgetAccountState(input.id);
+    }
     clusterHealth.invalidate();
     const changeReason: AccountStateChangeReason =
       input.action === "create"
@@ -1137,9 +1172,12 @@ export function createSmartRouterServer(
     disposed = true;
     accountLogin.dispose();
     stopCooldownSub();
+    stopForgetSub();
+    stopObservationSub();
     stopUsageSub();
     stopSettings();
     cooldownStore.dispose();
+    quotaRebound.dispose();
     stateEpoch.dispose();
     usageCache.dispose();
     cyberPolicyFailover.dispose();

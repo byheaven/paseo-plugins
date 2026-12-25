@@ -753,6 +753,7 @@ export async function handleAgentCreateBefore(
         getSlotAccountIdentity,
         reportsExpired: snapshotExpired,
         reportsStale: !snapshotFresh,
+        strictNoCreditsBurn: noCreditsBurn,
       });
 
       if (reroute.reroute) {
@@ -760,6 +761,12 @@ export async function handleAgentCreateBefore(
         nextConfig.provider = effectiveProvider as typeof nextConfig.provider;
         modified = true;
         reroutedDirect = true;
+      }
+
+      if (noCreditsBurn && finalConfig.providerControls[effectiveProvider]?.allowCreditsBurn === true) {
+        throw new Error(
+          `当前会话标记为严禁消耗付费 credits（smart-router.noCreditsBurn），拒绝进入开启 credits 扣费的槽位「${effectiveProvider}」`,
+        );
       }
 
       const target = reroute.reroute ? reroute.targetEvaluation : reroute.requestedEvaluation;
@@ -1074,6 +1081,7 @@ export async function handleAgentCreateBefore(
     codexFastPrevStateByProvider: prevFastOnByProvider,
     creditsBurnStale: routeCreditsBurnStale,
     creditsBurnFreshTtlMs: 60_000,
+    strictNoCreditsBurn: routeNoCreditsBurn,
   });
 
   const manualWinner = resolveDraftOverrideWinner({

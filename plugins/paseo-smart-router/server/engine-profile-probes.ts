@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { resolvePluginDataDir } from "./paths";
+import { derivePersistentAntigravityIdentity } from "./account-identity";
 import {
   isFamilyDisabled,
   type ProviderBaseFamily,
@@ -1478,7 +1479,10 @@ export function createAntigravityReader(agyCommand = "agy"): AntigravityReader {
         await agyProbeOptions(home, isolated, 5_000, signal),
       );
       const login = /Signed in as\s+([^\s(]+@[^\s(]+)/i.exec(result.stdout)?.[1];
-      return login ? createHmac("sha256", loginKey).update(login.toLowerCase()).digest("hex") : null;
+      if (!login) return null;
+      const persistent = await derivePersistentAntigravityIdentity(login).catch(() => null);
+      if (persistent) return persistent.identity;
+      return `ephemeral:${createHmac("sha256", loginKey).update(login.toLowerCase()).digest("hex")}`;
     },
     async usage(home, isolated, signal) {
       const result = await execCommand(

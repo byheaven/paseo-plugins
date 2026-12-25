@@ -95,8 +95,15 @@ import {
   getCodexCreditsRemaining,
   hasPaidSubscriptionCredits,
   isAntigravityProvider,
+  isPartnerModel,
   type NormalizedUsageReport,
 } from "../shared/usage-types";
+import {
+  canonicalizeWindowId,
+  evaluateStrictSubscriptionAdmission,
+} from "../shared/quota-rebound";
+import { hasAntigravityNoCreditsLaunch } from "./account-identity";
+import type { ReboundWakeRequest } from "./quota-rebound";
 import { resolveHostRoute } from "./omp-auth";
 import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
@@ -314,6 +321,8 @@ export interface AutoResumeCoordinatorDeps {
     canSend: () => Promise<boolean>,
   ) => Promise<BotHandoffResult>;
   switchProvider?: (params: ProviderSwitchParams) => Promise<void>;
+  checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
+  paseoHome?: string;
 }
 
 export class AutoResumeCoordinator {
@@ -385,6 +394,17 @@ export class AutoResumeCoordinator {
 
   snapshot(): AutoResumeSnapshot {
     return { entries: Array.from(this.tracked.values()) };
+  }
+
+  /** Returns distinct providers with active local `wait` jobs so existing timers cover native waits (H8). */
+  getWaitingProviders(): string[] {
+    const out = new Set<string>();
+    for (const entry of this.tracked.values()) {
+      if (entry.state.mode === "wait" && entry.state.status !== "resuming") {
+        out.add(entry.state.provider);
+      }
+    }
+    return Array.from(out);
   }
 
   subscribe(listener: (snapshot: AutoResumeSnapshot) => void): () => void {
@@ -1008,6 +1028,10 @@ export class AutoResumeCoordinator {
           ? iterNowMs - usageSnap.fetchedAtMs > CREDITS_BURN_FRESH_TTL_MS
           : undefined;
 
+      const inRouteNoCreditsBurn = hasNoCreditsBurnOptOut(
+        (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+        freshSnapshot.labels ?? null,
+      );
       const resolved = resolveHostRoute({
         route,
         policy: strictPolicy,
@@ -1015,10 +1039,7 @@ export class AutoResumeCoordinator {
         availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
         disabledProviders: hostProviders.disabledProviders,
         disabledFamilies: config.cluster.disabledFamilies,
-        providerControls: hasNoCreditsBurnOptOut(
-          (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-          freshSnapshot.labels ?? null,
-        )
+        providerControls: inRouteNoCreditsBurn
           ? stripCreditsBurnFromControls(config.providerControls)
           : config.providerControls,
         providerMeta,
@@ -1035,6 +1056,7 @@ export class AutoResumeCoordinator {
         requireHealthy: true,
         creditsBurnStale: failoverCreditsBurnStale,
         creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+        strictNoCreditsBurn: inRouteNoCreditsBurn,
       });
 
       if (!resolved.ok) return { switched: false };
@@ -1530,6 +1552,10 @@ export class AutoResumeCoordinator {
         ? postProbeNowMs - params.usageSnap.fetchedAtMs > CREDITS_BURN_FRESH_TTL_MS
         : undefined;
 
+    const directFailoverNoCreditsBurn = hasNoCreditsBurnOptOut(
+      (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+      freshSnapshot.labels ?? null,
+    );
     const evaluated = evaluateSameFamilySlots({
       baseFamily: verifiedFamily,
       slotIds: Array.from(sameFamilySlotIds),
@@ -1540,10 +1566,7 @@ export class AutoResumeCoordinator {
       availableProviders: hostProviders.availableProviders,
       disabledProviders: hostProviders.disabledProviders,
       disabledFamilies: config.cluster.disabledFamilies,
-      providerControls: hasNoCreditsBurnOptOut(
-        (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-        freshSnapshot.labels ?? null,
-      )
+      providerControls: directFailoverNoCreditsBurn
         ? stripCreditsBurnFromControls(config.providerControls)
         : config.providerControls,
       providerMeta: metaMap,
@@ -1555,6 +1578,7 @@ export class AutoResumeCoordinator {
       enforceFreeBan: true,
       creditsBurnStale,
       creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+      strictNoCreditsBurn: directFailoverNoCreditsBurn,
     });
 
     const eligible = filterEligibleSameFamilyTargets({
@@ -1957,22 +1981,63 @@ export class AutoResumeCoordinator {
     // OMP models (e.g. metered fallbacks) are never locked out by an unscoped provider cooldown.
     if (this.deps?.cooldownStore && isHardExhaustion && !isOmpUltraMonthlyExhaustion) {
       const maxAutoCooldownMs = 6 * 3_600_000;
-      const untilMs =
-        effectiveResetAtMs !== null && effectiveResetAtMs > nowMs
-          ? Math.min(effectiveResetAtMs, nowMs + maxAutoCooldownMs)
-          : nowMs + 30 * 60_000;
-      await this.deps.cooldownStore
-        .setCooldown({
-          provider: params.snapshot.provider,
-          untilMs,
-          reason: sanitizeCooldownReason(
-            params.readiness.status === "exhausted"
-              ? `${params.readiness.windowLabel} 已用满`
-              : params.reasonMessage,
-          ),
-          nowMs,
-        })
-        .catch(() => {});
+      const isAgy = isAntigravityFamily(params.snapshot.provider, params.providerMeta);
+      const modelPool =
+        isAgy && params.model?.trim()
+          ? isPartnerModel(params.model)
+            ? ("3p" as const)
+            : ("gemini" as const)
+          : undefined;
+      if (
+        params.readiness.status === "exhausted" &&
+        params.readiness.blockingWindows.length > 0
+      ) {
+        for (const bw of params.readiness.blockingWindows) {
+          const untilMs =
+            bw.resetsAtMs !== null && bw.resetsAtMs > nowMs
+              ? Math.min(bw.resetsAtMs, nowMs + maxAutoCooldownMs)
+              : nowMs + 30 * 60_000;
+          const canonicalId =
+            canonicalizeWindowId({
+              provider: params.snapshot.provider,
+              rawId: bw.id,
+              windowKind: bw.kind,
+              providerMeta: params.providerMeta,
+            }) ?? bw.id;
+          await this.deps.cooldownStore
+            .setCooldown({
+              provider: params.snapshot.provider,
+              untilMs,
+              reason: sanitizeCooldownReason(`${bw.label} 已用满`),
+              nowMs,
+              trigger: "threshold",
+              windowKind: bw.kind,
+              windowId: canonicalId,
+              ...(modelPool ? { modelPool } : {}),
+              ...(bw.resetsAtMs !== null ? { resetsAt: new Date(bw.resetsAtMs).toISOString() } : {}),
+            })
+            .catch(() => {});
+        }
+      } else {
+        const untilMs =
+          effectiveResetAtMs !== null && effectiveResetAtMs > nowMs
+            ? Math.min(effectiveResetAtMs, nowMs + maxAutoCooldownMs)
+            : nowMs + 30 * 60_000;
+        await this.deps.cooldownStore
+          .setCooldown({
+            provider: params.snapshot.provider,
+            untilMs,
+            reason: sanitizeCooldownReason(params.reasonMessage),
+            nowMs,
+            trigger: "explicit_error",
+            windowKind: params.detected.windowKind ?? "unknown",
+            ...(modelPool ? { modelPool } : {}),
+            ...(effectiveResetAtMs !== null
+              ? { resetsAt: new Date(effectiveResetAtMs).toISOString() }
+              : {}),
+          })
+          .catch(() => {});
+      }
     }
 
     let handoffDecision: Extract<typeof decision, { kind: "bot_handoff" }> | null = null;
@@ -2254,6 +2319,34 @@ export class AutoResumeCoordinator {
       nowMs,
     });
 
+    const canonicalBlockingWindowIds =
+      params.readiness.status === "exhausted"
+        ? Array.from(
+            new Set(
+              params.readiness.blockingWindows
+                .map(
+                  (bw) =>
+                    canonicalizeWindowId({
+                      provider: params.snapshot.provider,
+                      rawId: bw.id,
+                      windowKind: bw.kind,
+                      providerMeta: params.providerMeta,
+                    }) ?? bw.id,
+                )
+                .filter((id) => id.length > 0),
+            ),
+          )
+        : undefined;
+    const canonicalWaitWindowId =
+      params.readiness.status === "exhausted"
+        ? (canonicalizeWindowId({
+            provider: params.snapshot.provider,
+            rawId: params.readiness.windowId,
+            windowKind: params.readiness.windowKind,
+            providerMeta: params.providerMeta,
+          }) ?? params.readiness.windowId)
+        : null;
+
     const nextState: AutoResumeState = {
       ...(params.effectiveTurnId ? { stopTurnId: params.effectiveTurnId } : {}),
       runtimeModel: params.snapshot.runtimeInfo?.model ?? null,
@@ -2261,7 +2354,10 @@ export class AutoResumeCoordinator {
       mode: "wait",
       provider: params.snapshot.provider,
       model: params.model,
-      windowId: params.readiness.status === "exhausted" ? params.readiness.windowId : null,
+      windowId: canonicalWaitWindowId,
+      ...(canonicalBlockingWindowIds && canonicalBlockingWindowIds.length > 0
+        ? { blockingWindowIds: canonicalBlockingWindowIds }
+        : {}),
       windowLabel:
         params.readiness.status === "exhausted" ? params.readiness.windowLabel : null,
       ...(params.readiness.status === "exhausted"
@@ -2293,6 +2389,8 @@ export class AutoResumeCoordinator {
       thresholdMinutes: waitDecision.effectiveThresholdMinutes,
       waitPolicyKind: waitDecision.waitPolicyKind,
       delegationGuard: null,
+      accountKey:
+        this.deps?.usageCache?.getStableAccountKey(params.snapshot.provider, params.model) ?? null,
     };
 
     await params.handle.setMetadata({
@@ -2671,6 +2769,418 @@ export class AutoResumeCoordinator {
     });
   }
 
+  /**
+   * Priority 1 early wake on confirmed cooldown thaw or quota rebound (C1, C3, C4, H6, H7, H9, F1, F8).
+   * Strictly subscription-only (excludes whole `allowCreditsBurn: true` slots), enforces 95%/98%
+   * stop lines, matches bound `accountKey`, Antigravity `modelPool`, and exact blocking windows,
+   * shares a per-provider batch budget, re-verifies live state AFTER metadata persistence right
+   * before `send`, and leaves ineligible jobs untouched on their original wait schedule.
+   */
+  async triggerReboundWake(paseo: Paseo, req: ReboundWakeRequest): Promise<number> {
+    if (!this.isRecoveryActive()) return 0;
+    const cfgAtStart = this.getConfig();
+    if (!cfgAtStart.recovery.quotaRebound.enabled) return 0;
+    if (!req.accountKey) return 0;
+    // C1: Whole-slot exclusion for credits-burning slots.
+    if (cfgAtStart.providerControls[req.provider]?.allowCreditsBurn === true) return 0;
+
+    await this.ensureAttached(paseo);
+    if (!this.isRecoveryActive()) return 0;
+
+    const batchBudget = req.sharedBudgetByProvider ?? new Map<string, number>();
+    let resumedCount = 0;
+
+    const reqCanonicalWindowId = req.windowId
+      ? (canonicalizeWindowId({
+          provider: req.provider,
+          rawId: req.windowId,
+          windowKind: req.windowKind,
+          ompGoogleUltra: req.sample?.ompGoogleUltra === true,
+        }) ?? req.windowId)
+      : null;
+
+    const jobMatchesWakeEvent = (
+      job: AutoResumeState,
+      providerMeta?: readonly ProviderRuntimeMeta[],
+    ): { matches: boolean; requiredBlockingWindowIds: string[] } => {
+      const rawBlockingIds =
+        job.blockingWindowIds && job.blockingWindowIds.length > 0
+          ? job.blockingWindowIds
+          : job.windowId
+            ? [job.windowId]
+            : [];
+      const canonicalBlockingIds = Array.from(
+        new Set(
+          rawBlockingIds
+            .map(
+              (id) =>
+                canonicalizeWindowId({
+                  provider: job.provider,
+                  rawId: id,
+                  windowKind: job.windowKind,
+                  ompGoogleUltra: req.sample?.ompGoogleUltra === true,
+                  providerMeta,
+                }) ?? id,
+            )
+            .filter((id) => id.length > 0),
+        ),
+      );
+      if (canonicalBlockingIds.length > 0) {
+        if (reqCanonicalWindowId) {
+          if (!canonicalBlockingIds.includes(reqCanonicalWindowId)) {
+            return { matches: false, requiredBlockingWindowIds: canonicalBlockingIds };
+          }
+          return { matches: true, requiredBlockingWindowIds: canonicalBlockingIds };
+        }
+        // Event carried only windowKind (e.g. legacy cooldown thaw): match only if kind matches
+        // and job isn't pinned exclusively to an unrelated model-specific window.
+        if (job.windowKind && job.windowKind !== "unknown" && job.windowKind !== req.windowKind) {
+          return { matches: false, requiredBlockingWindowIds: canonicalBlockingIds };
+        }
+        return { matches: true, requiredBlockingWindowIds: canonicalBlockingIds };
+      }
+      if (job.windowKind && job.windowKind !== "unknown" && job.windowKind !== req.windowKind) {
+        return { matches: false, requiredBlockingWindowIds: [] };
+      }
+      return { matches: true, requiredBlockingWindowIds: [] };
+    };
+
+    const candidateIds = Array.from(this.tracked.values())
+      .filter((entry) => {
+        if (entry.state.mode !== "wait" || entry.state.status === "resuming") return false;
+        if (entry.state.provider !== req.provider) return false;
+        if (!entry.state.accountKey || entry.state.accountKey !== req.accountKey) return false;
+        if (req.modelPool) {
+          const m = entry.state.model?.trim() || "";
+          if (!m) return false;
+          const jobPool = isPartnerModel(m) ? "3p" : "gemini";
+          if (jobPool !== req.modelPool) return false;
+        }
+        return jobMatchesWakeEvent(entry.state).matches;
+      })
+      .map((entry) => entry.agentId);
+
+    for (const agentId of candidateIds) {
+      if ((batchBudget.get(req.provider) ?? 0) >= MAX_RESUMES_PER_PROVIDER_PER_TICK) break;
+      if (!this.isRecoveryActive()) break;
+
+      const didResume = await this.serialize(agentId, async (): Promise<boolean> => {
+        if (!this.isRecoveryActive()) return false;
+        if ((batchBudget.get(req.provider) ?? 0) >= MAX_RESUMES_PER_PROVIDER_PER_TICK) return false;
+
+        const handle = paseo.agents.ref(agentId);
+        const snapshot = await refreshForRecovery(handle);
+        if (!snapshot || this.disposed) return false;
+        if (
+          snapshot.activeTurn ||
+          snapshot.status === "running" ||
+          snapshot.status === "initializing"
+        ) {
+          return false;
+        }
+        const job = await this.currentJob(paseo, handle, snapshot);
+        if (!job || job.mode !== "wait" || job.status === "resuming") return false;
+        if (this.canceling.has(`${agentId}/${job.jobId}`)) return false;
+        if (job.provider !== req.provider) return false;
+        // H7: Require proven matching account identity; never cross-account wake.
+        if (!job.accountKey || job.accountKey !== req.accountKey) return false;
+
+        const model = agentModel(snapshot);
+        if (req.modelPool) {
+          if (!model?.trim()) return false;
+          const livePool = isPartnerModel(model) ? "3p" : "gemini";
+          if (livePool !== req.modelPool) return false;
+        }
+
+        // F1: When usageCache is attached, NEVER fall back to stale event accountKey/sample!
+        const liveAcctKey = this.deps?.usageCache
+          ? this.deps.usageCache.getStableAccountKey(snapshot.provider, model)
+          : req.accountKey;
+        if (!liveAcctKey || liveAcctKey !== job.accountKey) return false;
+
+        const [hostProviders, providerMeta, knownProtected, cooldowns] = await Promise.all([
+          this.deps?.usageCache
+            ? this.deps.usageCache.getHostProviders(paseo).catch(() => this.deps!.usageCache!.peekHostProviders())
+            : Promise.resolve({
+                availableProviders: new Set<string>(),
+                disabledProviders: new Set<string>(),
+                catalog: [],
+                snapshotLoaded: false,
+              }),
+          this.deps?.usageCache
+            ? this.deps.usageCache.getProviderMeta().catch(() => [])
+            : Promise.resolve([]),
+          this.deps?.usageCache
+            ? this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>())
+            : Promise.resolve(new Set<string>()),
+          this.deps?.cooldownStore
+            ? this.deps.cooldownStore.listActive(this.nowMs()).catch(() => [])
+            : Promise.resolve([]),
+        ]);
+
+        const windowCheck = jobMatchesWakeEvent(job, providerMeta);
+        if (!windowCheck.matches) return false;
+
+        const metaMap = buildProviderMetaMap(providerMeta);
+        if (isAntigravityFamily(snapshot.provider, metaMap)) {
+          const checkNoG1 =
+            this.deps?.checkAntigravityNoCredits ??
+            ((id: string) => hasAntigravityNoCreditsLaunch(id, this.deps?.paseoHome));
+          const noG1 = await checkNoG1(snapshot.provider).catch(() => false);
+          if (!noG1) return false;
+        }
+
+        const initialCfg = this.getConfig();
+        const initialSample = this.deps?.usageCache
+          ? this.deps.usageCache.peekLatestEvidence(snapshot.provider, model)
+          : req.sample;
+        const initialAdmission = evaluateStrictSubscriptionAdmission({
+          provider: snapshot.provider,
+          model,
+          sample: initialSample,
+          policy: initialCfg.policy,
+          providerControls: initialCfg.providerControls,
+          providerMeta: metaMap,
+          disabledProviders: hostProviders.disabledProviders,
+          disabledFamilies: initialCfg.cluster.disabledFamilies,
+          knownProtectedProviders: knownProtected,
+          cooldowns,
+          capabilities: req.capabilities,
+          requiredBlockingWindowIds: windowCheck.requiredBlockingWindowIds,
+          nowMs: this.nowMs(),
+          requireShortWindowHeadroomForManager: false,
+        });
+        if (!initialAdmission.admitted) return false;
+
+        const safety = await inspectStopTurnSafety({
+          handle,
+          stopTurnId: job.stopTurnId ?? null,
+          stoppedAt: job.stoppedAt,
+        });
+        if (safety.blocked) {
+          await this.retire(handle, snapshot, job);
+          await this.reporter.reportFailure(
+            {
+              id: snapshot.id,
+              workspaceId: snapshot.workspaceId,
+              title: snapshot.title,
+              cwd: snapshot.cwd,
+              archivedAt: snapshot.archivedAt,
+              labels: snapshot.labels,
+              metadata: (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
+            },
+            job.stopTurnId ?? null,
+            `限额等待期间检测到未落盘高风险操作（${safety.toolLabel}），已暂停自动续跑：${job.reasonMessage}`,
+            paseo,
+            {
+              notifyDirectly: true,
+              failureKind: "error",
+              retrySummary: {
+                disposition: "side_effect_blocked",
+                category: "side_effect_blocked",
+                attempts: job.attempts,
+                maxAttempts: job.maxAttempts,
+                blockedTool: safety.toolLabel,
+                history: [],
+              },
+            },
+          );
+          return false;
+        }
+
+        const fastReport = this.deps?.usageCache
+          ?.peekReports()
+          .find((r) => matchesUsage(r, snapshot.provider, model));
+        try {
+          await applyRecoveryFastTier({
+            handle,
+            agent: snapshot,
+            config: this.getConfig(),
+            cache: this.deps?.usageCache,
+            report: fastReport,
+            usingCreditsBurn: false,
+            nowMs: this.nowMs(),
+          });
+        } catch {
+          // Leave wait job intact on transient tier-apply failure (H9).
+          return false;
+        }
+
+        // Pre-persist verification before writing `resuming` metadata.
+        const postAsyncSnap = await refreshForRecovery(handle);
+        if (!postAsyncSnap || this.disposed || !this.isRecoveryActive()) return false;
+        if (
+          postAsyncSnap.activeTurn ||
+          postAsyncSnap.status === "running" ||
+          postAsyncSnap.status === "initializing" ||
+          postAsyncSnap.provider !== snapshot.provider ||
+          agentModel(postAsyncSnap) !== model ||
+          postAsyncSnap.lastUserMessageAt !== snapshot.lastUserMessageAt ||
+          !(await isEligible(paseo, postAsyncSnap))
+        ) {
+          return false;
+        }
+        const liveJob = readAgentAutoResumeState(
+          (postAsyncSnap.metadata as Record<string, unknown> | null | undefined) ?? null,
+        );
+        if (
+          !liveJob ||
+          liveJob.jobId !== job.jobId ||
+          liveJob.mode !== "wait" ||
+          liveJob.status === "resuming" ||
+          this.canceling.has(`${agentId}/${liveJob.jobId}`)
+        ) {
+          return false;
+        }
+
+        const prePersistNowMs = this.nowMs();
+        const nextAttempts = liveJob.attempts + 1;
+        const nowIso = new Date(prePersistNowMs).toISOString();
+        const resumingState: AutoResumeState = {
+          ...liveJob,
+          attempts: nextAttempts,
+          lastSentAt: nowIso,
+          status: "resuming",
+          statusNote: `检测到额度回血并解冻，发起第 ${nextAttempts}/${liveJob.maxAttempts} 次续跑`,
+        };
+
+        const restoreWaitJob = async (snapForRestore: typeof postAsyncSnap): Promise<void> => {
+          await handle
+            .setMetadata({ [AUTO_RESUME_METADATA_KEY]: liveJob as unknown as JsonValue })
+            .catch(() => {});
+          await this.track(snapForRestore, liveJob).catch(() => {});
+        };
+
+        try {
+          await handle.setMetadata({
+            [AUTO_RESUME_METADATA_KEY]: resumingState as unknown as JsonValue,
+          });
+          await this.track(postAsyncSnap, resumingState);
+        } catch {
+          await restoreWaitJob(postAsyncSnap);
+          return false;
+        }
+
+        // F1 & C4: Unconditional final re-verification AFTER `setMetadata` and `track`, right before `send`.
+        // Re-checks agent takeover/cancel/new user turn, live config (`allowCreditsBurn`), live non-fallback
+        // accountKey & usage evidence, host provider state, cooldowns, and strict subscription admission.
+        const postPersistSnap = await refreshForRecovery(handle);
+        const postPersistJob = postPersistSnap
+          ? readAgentAutoResumeState(
+              (postPersistSnap.metadata as Record<string, unknown> | null | undefined) ?? null,
+            )
+          : null;
+        const userOrExternalTakeover =
+          !postPersistSnap ||
+          postPersistSnap.activeTurn ||
+          postPersistSnap.status === "running" ||
+          postPersistSnap.status === "initializing" ||
+          postPersistSnap.provider !== snapshot.provider ||
+          agentModel(postPersistSnap) !== model ||
+          postPersistSnap.lastUserMessageAt !== snapshot.lastUserMessageAt ||
+          !postPersistJob ||
+          postPersistJob.jobId !== liveJob.jobId ||
+          postPersistJob.mode !== "wait" ||
+          postPersistJob.status !== "resuming" ||
+          postPersistJob.attempts !== nextAttempts ||
+          this.canceling.has(`${agentId}/${liveJob.jobId}`);
+
+        if (userOrExternalTakeover) {
+          // Only restore if the job is still ours (not taken over by a new user turn or retired).
+          const stillUnclaimedByUser =
+            Boolean(postPersistSnap) &&
+            !postPersistSnap!.activeTurn &&
+            postPersistSnap!.status !== "running" &&
+            postPersistSnap!.status !== "initializing" &&
+            postPersistSnap!.lastUserMessageAt === snapshot.lastUserMessageAt &&
+            Boolean(postPersistJob) &&
+            postPersistJob!.jobId === liveJob.jobId &&
+            !this.canceling.has(`${agentId}/${liveJob.jobId}`);
+          if (stillUnclaimedByUser) {
+            await restoreWaitJob(postPersistSnap!);
+          }
+          return false;
+        }
+
+        const stillEligible = await isEligible(paseo, postPersistSnap);
+        const finalCfg = this.getConfig();
+        const finalNowMs = this.nowMs();
+        const finalAcctKey = this.deps?.usageCache
+          ? this.deps.usageCache.getStableAccountKey(postPersistSnap.provider, model)
+          : req.accountKey;
+        const finalSample = this.deps?.usageCache
+          ? this.deps.usageCache.peekLatestEvidence(postPersistSnap.provider, model)
+          : req.sample;
+        const finalHostProviders = this.deps?.usageCache?.peekHostProviders() ?? hostProviders;
+        const finalMeta = this.deps?.usageCache?.peekProviderMeta() ?? providerMeta;
+        const finalMetaMap = buildProviderMetaMap(finalMeta.length > 0 ? finalMeta : providerMeta);
+        const finalKnownProtected =
+          this.deps?.usageCache?.peekKnownProtectedProviders() ?? knownProtected;
+        const finalCooldowns = this.deps?.cooldownStore?.peekActive(finalNowMs) ?? [];
+
+        let agyStillSafe = true;
+        if (isAntigravityFamily(postPersistSnap.provider, finalMetaMap)) {
+          const checkNoG1 =
+            this.deps?.checkAntigravityNoCredits ??
+            ((id: string) => hasAntigravityNoCreditsLaunch(id, this.deps?.paseoHome));
+          agyStillSafe = await checkNoG1(postPersistSnap.provider).catch(() => false);
+        }
+
+        const finalAdmission = evaluateStrictSubscriptionAdmission({
+          provider: postPersistSnap.provider,
+          model,
+          sample: finalSample,
+          policy: finalCfg.policy,
+          providerControls: finalCfg.providerControls,
+          providerMeta: finalMetaMap,
+          disabledProviders: finalHostProviders.disabledProviders,
+          disabledFamilies: finalCfg.cluster.disabledFamilies,
+          knownProtectedProviders: finalKnownProtected,
+          cooldowns: finalCooldowns,
+          capabilities: req.capabilities,
+          requiredBlockingWindowIds: windowCheck.requiredBlockingWindowIds,
+          nowMs: finalNowMs,
+          requireShortWindowHeadroomForManager: false,
+        });
+
+        if (
+          this.disposed ||
+          !this.isRecoveryActive() ||
+          !stillEligible ||
+          !agyStillSafe ||
+          !finalCfg.recovery.enabled ||
+          !finalCfg.recovery.quotaRebound.enabled ||
+          !finalAcctKey ||
+          finalAcctKey !== liveJob.accountKey ||
+          !finalAdmission.admitted
+        ) {
+          await restoreWaitJob(postPersistSnap);
+          return false;
+        }
+
+        try {
+          await handle.send(AUTO_RESUME_DEFAULT_PROMPT, {
+            messageId: buildAutoResumeMessageId(liveJob.jobId, nextAttempts),
+            activeTurnBehavior: "queue",
+          });
+          return true;
+        } catch {
+          // Restore original wait job cleanly if send fails (H9).
+          await restoreWaitJob(postPersistSnap);
+          return false;
+        }
+      }).catch(() => false);
+
+      if (didResume) {
+        resumedCount += 1;
+        batchBudget.set(req.provider, (batchBudget.get(req.provider) ?? 0) + 1);
+        req.resumedAgentIdsOut?.add(agentId);
+      }
+    }
+
+    return resumedCount;
+  }
+
   async tick(paseo: Paseo): Promise<void> {
     if (this.ticking || !this.isRecoveryActive()) return;
     this.ticking = true;
@@ -3005,6 +3515,13 @@ export class AutoResumeCoordinator {
             (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
             snapshot.labels ?? null,
           );
+          if (
+            preSendNoCreditsBurn &&
+            preSendCfg.providerControls[snapshot.provider]?.allowCreditsBurn === true
+          ) {
+            await this.retire(handle, snapshot, job);
+            return;
+          }
           if (
             this.deps?.cooldownStore
               ?.peekActive(preSendNowMs)

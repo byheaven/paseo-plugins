@@ -1,10 +1,10 @@
 import {
-  ANTIGRAVITY_BUDGET_MS, ANTIGRAVITY_RUN_MS, AntigravityUsage, type AntigravityDemand,
+  ANTIGRAVITY_BUDGET_MS, ANTIGRAVITY_RUN_MS, AntigravityUsage, type AntigravityDemand, type AntigravityReadMeta,
 } from "./antigravity-usage";
-import { isUltraReport } from "../shared/omp-quota";
+import { isOmpUltra, isUltraReport } from "../shared/omp-quota";
 import { supplementOmpUsage } from "./omp-quota";
 import type { CooldownStore } from "./cooldown-store";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -19,11 +19,17 @@ import {
   type ProviderBaseFamily,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
+import {
+  canonicalizeWindowEvidence,
+  type ProviderObservationEvidence,
+  type WindowSampleEvidence,
+} from "../shared/quota-rebound";
 import type { CodexFastDecision } from "../shared/routing-engine";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   getCodexCreditsRemaining,
   getCodexCreditsState,
+  hasConflictingUsageReports,
   hasConfirmedZeroCredits,
   hasPaidSubscriptionCredits,
   hasSubscriptionQuotaWindows,
@@ -35,6 +41,10 @@ import {
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "../shared/usage-types";
+import {
+  hashAnonymousAccountId,
+  isPersistentAntigravityIdentity,
+} from "./account-identity";
 import { ANTIGRAVITY_SIDEBAR_USAGE_SOURCE_ID } from "./antigravity-usage-source";
 import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
 import { RESERVED_PROVIDER_IDS } from "./isolated-home-guard";
@@ -139,6 +149,8 @@ interface AttributedUsageReport extends NormalizedUsageReport {
   _accountId?: string | null;
   /** True when returned by a direct isolated slot probe in the current refresh cycle. */
   _fromDirectProbe?: boolean;
+  /** True when returned by anonymous legacy SDK fallback (excluded from thaw/rebound evidence). */
+  _fromSdkFallback?: boolean;
 }
 
 function stripInternalUsageFields(report: AttributedUsageReport): NormalizedUsageReport {
@@ -359,7 +371,8 @@ export async function probeLiveUsageDirect(
               ...(observedAt ? { observedAt } : {}),
               windows: normalizeWindows(p.windows),
               balances: normalizeBalances(p.balances),
-            };
+              _fromSdkFallback: true,
+            } as AttributedUsageReport;
           })
           .filter((entry): entry is NormalizedUsageReport => entry !== null),
       );
@@ -982,6 +995,8 @@ export class SmartRouterUsageCache {
   private knownCreditsProviders = new Set<string>();
   private directProbeBalances = new Map<string, DirectProbeBalanceRecord>();
   private slotAccountIds = new Map<string, string>();
+  private ompUltraAccountKey: string | null = null;
+  private latestEvidenceByKey = new Map<string, ProviderObservationEvidence>();
   private defaultHomeApiKeys = new Map<"codex" | "claude", DefaultHomeApiKeyInspection>();
   private refreshDetectedApiKeySlots = new Map<string, { hasCredentials: boolean; seq: number }>();
   private apiKeyDetectionSeq = 0;
@@ -1000,6 +1015,10 @@ export class SmartRouterUsageCache {
   private lastReportsFingerprint: string | null = null;
   private lastHostProvidersFingerprint: string | null = null;
   private readonly listeners = new Set<(event: UsageCacheChangeEvent) => void>();
+  private readonly observationListeners = new Set<
+    (samples: readonly ProviderObservationEvidence[], nowMs: number) => void
+  >();
+  private readonly forgetListeners = new Set<(providerId?: string) => void>();
   private disposed = false;
 
   constructor(
@@ -1034,8 +1053,11 @@ export class SmartRouterUsageCache {
     if (!deps?.probeUsage || deps.antigravity) {
       this.antigravity = new AntigravityUsage(
         () => this.nowMs(),
-        (prev, next) => {
+        (prev, next, meta) => {
           this.reportsRevision += 1;
+          if (meta?.freshRead && next && next.status === "available") {
+            this.recordAndEmitAntigravityEvidence(next, meta);
+          }
           if (!prev || !next || fingerprintUsageReports([prev]) !== fingerprintUsageReports([next])) {
             this.notifyListeners("usage", false);
           }
@@ -1075,6 +1097,329 @@ export class SmartRouterUsageCache {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  subscribeObservations(
+    listener: (samples: readonly ProviderObservationEvidence[], nowMs: number) => void,
+  ): () => void {
+    this.observationListeners.add(listener);
+    return () => {
+      this.observationListeners.delete(listener);
+    };
+  }
+
+  subscribeProviderForget(listener: (providerId?: string) => void): () => void {
+    this.forgetListeners.add(listener);
+    return () => {
+      this.forgetListeners.delete(listener);
+    };
+  }
+
+  private notifyObservations(samples: readonly ProviderObservationEvidence[], nowMs: number): void {
+    if (this.disposed || samples.length === 0) return;
+    for (const listener of this.observationListeners) {
+      try {
+        listener(samples, nowMs);
+      } catch {
+      }
+    }
+  }
+
+  private notifyProviderForget(providerId?: string): void {
+    if (this.disposed) return;
+    for (const listener of this.forgetListeners) {
+      try {
+        listener(providerId);
+      } catch {
+      }
+    }
+  }
+
+  private evidenceKey(provider: string, ompGoogleUltra?: boolean): string {
+    return provider === "omp" && ompGoogleUltra ? "omp/google-ai-ultra" : provider;
+  }
+
+  peekLatestEvidence(
+    provider: string,
+    model?: string | null,
+  ): ProviderObservationEvidence | undefined {
+    const key = this.evidenceKey(provider, isOmpUltra(provider, model));
+    return this.latestEvidenceByKey.get(key);
+  }
+
+  getStableAccountKey(providerId: string, model?: string | null): string | null {
+    if (providerId === "omp" && isOmpUltra(providerId, model)) {
+      return this.ompUltraAccountKey;
+    }
+    if (this.antigravity && isAntigravityProvider(providerId)) {
+      const id = this.antigravity.identity(providerId);
+      return isPersistentAntigravityIdentity(id) ? id : null;
+    }
+    const rawId = this.slotAccountIds.get(providerId);
+    return rawId ? hashAnonymousAccountId("acct", rawId) : null;
+  }
+
+  private recordAndEmitAntigravityEvidence(
+    report: NormalizedUsageReport,
+    meta: AntigravityReadMeta,
+  ): void {
+    const now = this.nowMs();
+    const metaMap = buildProviderMetaMap(this.peekProviderMeta());
+    const windows = canonicalizeWindowEvidence({
+      provider: report.sourceId,
+      windows: report.windows,
+      providerMeta: metaMap,
+    });
+    const accountKey = isPersistentAntigravityIdentity(meta.accountKey) ? meta.accountKey : null;
+    // Use probeStartedAtMs as conservative observation timestamp so a probe started before
+    // cooldown.setAt can never pass causality checks after finishing late (H2).
+    const evidence: ProviderObservationEvidence = {
+      provider: report.sourceId,
+      accountKey,
+      sourceKind: "antigravity",
+      probeId: meta.probeId,
+      probeStartedAtMs: meta.probeStartedAtMs,
+      observedAtMs: meta.probeStartedAtMs,
+      isConflicting: false,
+      isMetered: false,
+      isFreeOrProtected: isFreePlanReport(report) || isProtectedPaidCreditsReport(report),
+      hasPaidCredits: false,
+      authStatus: report.authStatus ?? "unknown",
+      planLabel: report.planLabel,
+      windows,
+    };
+    const key = this.evidenceKey(report.sourceId, false);
+    const prev = this.latestEvidenceByKey.get(key);
+    if (prev?.accountKey && accountKey && prev.accountKey !== accountKey) {
+      this.notifyProviderForget(report.sourceId);
+    }
+    this.latestEvidenceByKey.set(key, evidence);
+    this.notifyObservations([evidence], now);
+  }
+
+  private buildPreMergeEvidence(params: {
+    attributedReports: readonly AttributedUsageReport[];
+    directReports: readonly AttributedUsageReport[];
+    combinedReports: readonly NormalizedUsageReport[];
+    slotAccountIds: ReadonlyMap<string, string>;
+    metaMap: ReadonlyMap<string, ProviderRuntimeMeta>;
+    baseProbeId: string;
+    baseProbeStartedAtMs: number;
+    extProbeId: string;
+    extProbeStartedAtMs: number;
+  }): ProviderObservationEvidence[] {
+    const out: ProviderObservationEvidence[] = [];
+    const groupedBase = new Map<string, AttributedUsageReport[]>();
+    for (const r of params.attributedReports) {
+      if (r._fromSdkFallback) continue;
+      const key = this.evidenceKey(r.sourceId, isUltraReport(r));
+      const list = groupedBase.get(key) ?? [];
+      list.push(r);
+      groupedBase.set(key, list);
+    }
+
+    const groupedDirect = new Map<string, AttributedUsageReport[]>();
+    for (const ext of params.directReports) {
+      const key = this.evidenceKey(ext.sourceId, isUltraReport(ext));
+      const list = groupedDirect.get(key) ?? [];
+      list.push(ext);
+      groupedDirect.set(key, list);
+    }
+
+    const groupedCombined = new Map<string, NormalizedUsageReport[]>();
+    for (const r of params.combinedReports) {
+      const key = this.evidenceKey(r.sourceId, isUltraReport(r));
+      const list = groupedCombined.get(key) ?? [];
+      list.push(r);
+      groupedCombined.set(key, list);
+    }
+
+    const hasGroupConflict = (
+      list: readonly AttributedUsageReport[],
+      combinedList: readonly NormalizedUsageReport[],
+    ): boolean => {
+      if (hasConflictingUsageReports(combinedList)) return true;
+      if (list.length <= 1) return false;
+      const acctIds = new Set(
+        list
+          .map((r) => (r._accountId ?? r._entryId ?? "").trim().toLowerCase())
+          .filter((v) => v.length > 0),
+      );
+      const emails = new Set(
+        list.map((r) => r.accountLabel?.trim().toLowerCase() ?? "").filter((v) => v.length > 0),
+      );
+      const plans = new Set(
+        list.map((r) => r.planLabel?.trim().toLowerCase() ?? "").filter((v) => v.length > 0),
+      );
+      const anyProtected = list.some((r) => isProtectedPaidCreditsReport(r));
+      const anyAvailNormal = list.some(
+        (r) => r.status === "available" && !isProtectedPaidCreditsReport(r),
+      );
+      return (
+        acctIds.size > 1 ||
+        emails.size > 1 ||
+        plans.size > 1 ||
+        (anyProtected && anyAvailNormal)
+      );
+    };
+
+    // Unify overlapping windows across CLI + direct reports for the same non-conflicting key by
+    // tightening to the stricter (higher usedPct) reading WITHOUT copying missing windows across
+    // sources, so routing and rebound/wake agree (F2) while stale CLI cannot refresh direct probes (H1).
+    const reconcileStricterWindows = (
+      primary: readonly WindowSampleEvidence[],
+      peerSets: readonly (readonly WindowSampleEvidence[])[],
+    ): WindowSampleEvidence[] => {
+      const merged = new Map<string, WindowSampleEvidence>();
+      for (const w of primary) {
+        merged.set(w.windowId, w);
+      }
+      for (const peer of peerSets) {
+        for (const w of peer) {
+          const cur = merged.get(w.windowId);
+          if (cur && w.usedPct > cur.usedPct) {
+            merged.set(w.windowId, w);
+          }
+        }
+      }
+      return Array.from(merged.values());
+    };
+
+    const allKeys = new Set<string>([...groupedBase.keys(), ...groupedDirect.keys()]);
+
+    for (const key of allKeys) {
+      const baseList = groupedBase.get(key) ?? [];
+      const directList = groupedDirect.get(key) ?? [];
+      const combinedList = groupedCombined.get(key) ?? [];
+      const allForKey = [...baseList, ...directList];
+      const conflicting = hasGroupConflict(allForKey, combinedList);
+
+      const baseWindowSets: WindowSampleEvidence[][] = [];
+      for (const r of baseList) {
+        if (r.status !== "available") continue;
+        baseWindowSets.push(
+          canonicalizeWindowEvidence({
+            provider: r.sourceId,
+            windows: r.windows,
+            ompGoogleUltra: isUltraReport(r),
+            providerMeta: params.metaMap,
+          }),
+        );
+      }
+      const directWindowSets: WindowSampleEvidence[][] = [];
+      for (const ext of directList) {
+        if (ext.status !== "available") continue;
+        directWindowSets.push(
+          canonicalizeWindowEvidence({
+            provider: ext.sourceId,
+            windows: ext.windows,
+            ompGoogleUltra: isUltraReport(ext),
+            providerMeta: params.metaMap,
+          }),
+        );
+      }
+
+      for (const r of baseList) {
+        if (r.status !== "available") continue;
+        // Require explicit upstream observation time on CLI/supplement reports (H1, H2).
+        const parsedObserved = r.observedAt ? Date.parse(r.observedAt) : Number.NaN;
+        if (!Number.isFinite(parsedObserved)) continue;
+        const ultra = isUltraReport(r);
+        const meta = params.metaMap.get(r.sourceId);
+        const isMetered =
+          r.billingHint === "metered" ||
+          meta?.billingMode === "metered" ||
+          meta?.hasApiKeyEnv === true;
+        const isFreeOrProtected =
+          !ultra &&
+          (isFreePlanReport(r) ||
+            isProtectedPaidCreditsReport(r) ||
+            this.knownProtectedProviders.has(r.sourceId));
+
+        let accountKey: string | null = null;
+        if (ultra) {
+          accountKey = r._entryId
+            ? hashAnonymousAccountId("omp", r._entryId)
+            : this.ompUltraAccountKey;
+        } else {
+          const rawAcct = r._accountId ?? params.slotAccountIds.get(r.sourceId) ?? null;
+          if (rawAcct) {
+            accountKey = hashAnonymousAccountId("acct", rawAcct);
+          } else if (r._entryId) {
+            accountKey = hashAnonymousAccountId("acct", r._entryId);
+          }
+        }
+
+        const rawWindows = canonicalizeWindowEvidence({
+          provider: r.sourceId,
+          windows: r.windows,
+          ompGoogleUltra: ultra,
+          providerMeta: params.metaMap,
+        });
+        const windows =
+          !conflicting && directWindowSets.length > 0
+            ? reconcileStricterWindows(rawWindows, directWindowSets)
+            : rawWindows;
+        out.push({
+          provider: r.sourceId,
+          accountKey,
+          sourceKind: ultra && !r._entryId ? "omp_supplement" : "cli",
+          probeId: params.baseProbeId,
+          probeStartedAtMs: params.baseProbeStartedAtMs,
+          observedAtMs: parsedObserved,
+          isConflicting: conflicting,
+          isMetered,
+          isFreeOrProtected,
+          hasPaidCredits: hasPaidSubscriptionCredits(r),
+          ...(ultra ? { ompGoogleUltra: true } : {}),
+          authStatus: r.authStatus ?? "unknown",
+          planLabel: r.planLabel,
+          windows,
+        });
+      }
+
+      for (const ext of directList) {
+        if (ext.status !== "available") continue;
+        const meta = params.metaMap.get(ext.sourceId);
+        const isMetered =
+          ext.billingHint === "metered" ||
+          meta?.billingMode === "metered" ||
+          meta?.hasApiKeyEnv === true;
+        const isFreeOrProtected =
+          isFreePlanReport(ext) ||
+          isProtectedPaidCreditsReport(ext) ||
+          this.knownProtectedProviders.has(ext.sourceId);
+        const rawAcct = ext._accountId ?? params.slotAccountIds.get(ext.sourceId) ?? null;
+        const accountKey = rawAcct ? hashAnonymousAccountId("acct", rawAcct) : null;
+        const rawWindows = canonicalizeWindowEvidence({
+          provider: ext.sourceId,
+          windows: ext.windows,
+          providerMeta: params.metaMap,
+        });
+        const windows =
+          !conflicting && baseWindowSets.length > 0
+            ? reconcileStricterWindows(rawWindows, baseWindowSets)
+            : rawWindows;
+        // Direct probes use `extProbeStartedAtMs` as conservative observation time (H1, H2).
+        out.push({
+          provider: ext.sourceId,
+          accountKey,
+          sourceKind: "direct_probe",
+          probeId: params.extProbeId,
+          probeStartedAtMs: params.extProbeStartedAtMs,
+          observedAtMs: params.extProbeStartedAtMs,
+          isConflicting: conflicting,
+          isMetered,
+          isFreeOrProtected,
+          hasPaidCredits: hasPaidSubscriptionCredits(ext),
+          authStatus: ext.authStatus ?? "unknown",
+          planLabel: ext.planLabel,
+          windows,
+        });
+      }
+    }
+
+    return out;
   }
 
   private notifyListeners(kind: UsageCacheChangeKind, initialHydration = false): void {
@@ -1490,11 +1835,17 @@ export class SmartRouterUsageCache {
       this.lastCodexFastOn = undefined;
     }
     this.slotAccountIds.delete(providerId);
+    this.latestEvidenceByKey.delete(providerId);
+    if (providerId === "omp") {
+      this.ompUltraAccountKey = null;
+      this.latestEvidenceByKey.delete("omp/google-ai-ultra");
+    }
     this.refreshDetectedApiKeySlots.delete(providerId);
     if (providerId === "codex" || providerId === "claude") {
       this.defaultHomeApiKeys.delete(providerId);
     }
     this.reports = this.reports.filter((r) => r.sourceId !== providerId);
+    this.notifyProviderForget(providerId);
     if (removedProtected || removedCredits || removedDirectBalance || removedFast || clearedLegacyFast) {
       await this.persistState();
     }
@@ -1682,6 +2033,20 @@ export class SmartRouterUsageCache {
     return run;
   }
 
+  /**
+   * Explicitly forgets persisted rebound/capability state for a single provider slot when an
+   * account login, logout, switch, or deletion occurs (F7). Separated from cache invalidation
+   * so startup/settings reloads never wipe unrelated subscriptions' persisted high-water marks.
+   */
+  forgetAccountState(providerId: string): void {
+    this.latestEvidenceByKey.delete(providerId);
+    if (providerId === "omp") {
+      this.ompUltraAccountKey = null;
+      this.latestEvidenceByKey.delete("omp/google-ai-ultra");
+    }
+    this.notifyProviderForget(providerId);
+  }
+
   invalidateHostProviders(changedProviderId?: string): void {
     this.antigravity?.invalidate(changedProviderId);
     this.invalidationSeq += 1;
@@ -1700,14 +2065,22 @@ export class SmartRouterUsageCache {
     if (changedProviderId) {
       this.reports = this.reports.filter((r) => r.sourceId !== changedProviderId);
       this.slotAccountIds.delete(changedProviderId);
+      this.latestEvidenceByKey.delete(changedProviderId);
+      if (changedProviderId === "omp") {
+        this.ompUltraAccountKey = null;
+        this.latestEvidenceByKey.delete("omp/google-ai-ultra");
+      }
       this.refreshDetectedApiKeySlots.delete(changedProviderId);
       if (changedProviderId === "codex" || changedProviderId === "claude") {
         this.defaultHomeApiKeys.delete(changedProviderId);
       }
     } else {
-      // Global invalidation purges cached reports so a subsequent empty refresh cannot resurrect stale data (P1 #10).
+      // Global invalidation purges in-memory cached reports without wiping persisted high-water
+      // state across restarts/settings updates (P1 #10, F7).
       this.reports = [];
       this.slotAccountIds.clear();
+      this.ompUltraAccountKey = null;
+      this.latestEvidenceByKey.clear();
       this.defaultHomeApiKeys.clear();
       this.refreshDetectedApiKeySlots.clear();
     }
@@ -1768,6 +2141,8 @@ export class SmartRouterUsageCache {
       this.periodicTimer = null;
     }
     this.listeners.clear();
+    this.observationListeners.clear();
+    this.forgetListeners.clear();
   }
 
   getLastFetchedAtIso(): string | null {
@@ -2052,6 +2427,8 @@ export class SmartRouterUsageCache {
           : this.reports;
       }
 
+      const baseProbeStartedAtMs = this.nowMs();
+      const baseProbeId = randomUUID();
       const [baseReports, metaList] = await Promise.all([
         probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => []),
         this.getProviderMeta(force).catch(() => []),
@@ -2067,6 +2444,17 @@ export class SmartRouterUsageCache {
       // The stock source is a manual, potentially stale, account-unbound snapshot.
       const cleanedBase = filterOutSelf(baseReports as AttributedUsageReport[])
         .filter(r => !this.antigravity || !isRouterAntigravity(r.sourceId));
+      const ompUltraEntry = cleanedBase.find(
+        (r) => r.sourceId === "omp" && r._entryId?.startsWith("omp:google-ai-ultra."),
+      );
+      if (ompUltraEntry?._entryId) {
+        const nextOmpKey = hashAnonymousAccountId("omp", ompUltraEntry._entryId);
+        if (this.ompUltraAccountKey && this.ompUltraAccountKey !== nextOmpKey) {
+          this.latestEvidenceByKey.delete("omp/google-ai-ultra");
+          this.notifyProviderForget("omp");
+        }
+        this.ompUltraAccountKey = nextOmpKey;
+      }
       await this.deps?.cooldownStore?.observeOmpQuota(
         cleanedBase,
         this.nowMs(),
@@ -2128,6 +2516,8 @@ export class SmartRouterUsageCache {
               .map((r) => r.sourceId),
           );
 
+      const extProbeStartedAtMs = this.nowMs();
+      const extProbeId = randomUUID();
       const extendedReports = await probeExtended(metaList, availableBaseIds, {
         disabledFamilies: liveDisabledFamilies,
         homeOverride: this.deps?.homeOverride,
@@ -2220,6 +2610,8 @@ export class SmartRouterUsageCache {
         }
       }
       for (const slotId of invalidatedSlotIds) {
+        this.latestEvidenceByKey.delete(slotId);
+        this.notifyProviderForget(slotId);
         if (this.directProbeBalances.delete(slotId)) stateChanged = true;
         if (Object.hasOwn(this.lastCodexFastOnByProvider, slotId)) {
           delete this.lastCodexFastOnByProvider[slotId];
@@ -2345,6 +2737,58 @@ export class SmartRouterUsageCache {
       if (stateChanged) {
         void this.persistState();
       }
+      // Build and emit pre-merge per-window evidence strictly AFTER cache state commits,
+      // independent of display-fingerprint diffing (H1, H2, M1).
+      const preMergeEvidence = this.buildPreMergeEvidence({
+        attributedReports: attributed.reports,
+        directReports: taggedExtended,
+        combinedReports: combined,
+        slotAccountIds: attributed.slotAccountIds,
+        metaMap,
+        baseProbeId,
+        baseProbeStartedAtMs,
+        extProbeId,
+        extProbeStartedAtMs,
+      });
+      const latestByKey = new Map<string, ProviderObservationEvidence>();
+      const conflictedKeys = new Set<string>();
+      for (const sample of preMergeEvidence) {
+        const key = this.evidenceKey(sample.provider, sample.ompGoogleUltra);
+        if (sample.isConflicting) {
+          conflictedKeys.add(key);
+          latestByKey.delete(key);
+          this.latestEvidenceByKey.delete(key);
+          continue;
+        }
+        if (conflictedKeys.has(key) || sample.windows.length === 0) continue;
+        const prev = latestByKey.get(key);
+        if (!prev) {
+          latestByKey.set(key, sample);
+        } else {
+          // Combine complementary non-conflicting windows (e.g. CLI weekly + direct 5h) taking
+          // stricter usedPct on overlaps and conservative min observedAtMs so stale CLI stays visible.
+          const winMap = new Map<string, WindowSampleEvidence>();
+          for (const w of prev.windows) winMap.set(w.windowId, w);
+          for (const w of sample.windows) {
+            const cur = winMap.get(w.windowId);
+            if (!cur || w.usedPct > cur.usedPct) winMap.set(w.windowId, w);
+          }
+          latestByKey.set(key, {
+            ...prev,
+            accountKey: prev.accountKey ?? sample.accountKey,
+            observedAtMs: Math.min(prev.observedAtMs, sample.observedAtMs),
+            probeStartedAtMs: Math.min(prev.probeStartedAtMs, sample.probeStartedAtMs),
+            isMetered: prev.isMetered || sample.isMetered,
+            isFreeOrProtected: prev.isFreeOrProtected || sample.isFreeOrProtected,
+            hasPaidCredits: prev.hasPaidCredits || sample.hasPaidCredits,
+            windows: Array.from(winMap.values()),
+          });
+        }
+      }
+      for (const [key, sample] of latestByKey) {
+        this.latestEvidenceByKey.set(key, sample);
+      }
+      this.notifyObservations(preMergeEvidence, now);
       return this.reports;
     })().finally(() => {
       if (this.inFlightUsage === run) {

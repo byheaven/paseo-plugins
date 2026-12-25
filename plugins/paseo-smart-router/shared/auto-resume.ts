@@ -110,6 +110,7 @@ export const autoResumeStateSchema = z.object({
   provider: z.string().min(1).max(96),
   model: z.string().max(128).nullable(),
   windowId: z.string().max(96).nullable(),
+  blockingWindowIds: z.array(z.string().max(96)).max(8).optional(),
   windowLabel: z.string().max(120).nullable(),
   windowKind: z.enum(["session", "weekly", "monthly", "unknown"]).optional(),
   reasonMessage: z.string().min(1).max(600),
@@ -128,6 +129,7 @@ export const autoResumeStateSchema = z.object({
   thresholdMinutes: z.number().int().min(0).max(1440).nullable().optional(),
   waitPolicyKind: z.enum(["threshold", "wait_only"]).optional(),
   delegationGuard: delegationGuardSchema.nullable().optional(),
+  accountKey: z.string().max(128).nullable().optional(),
 });
 
 export type AutoResumeState = z.output<typeof autoResumeStateSchema>;

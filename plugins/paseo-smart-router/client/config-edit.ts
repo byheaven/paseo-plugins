@@ -298,8 +298,22 @@ export function sameValue(a: unknown, b: unknown): boolean {
 
 export function exportConfigJson(config: SmartRouterConfig): string {
   // Re-sanitize and normalize so disallowed providerOptions keys and redundant inherit overrides
-  // are omitted, and rollback-compat fields stay valid.
-  return `${JSON.stringify(normalizeSmartRouterConfigForWrite(parseSmartRouterConfig(config)), null, 2)}\n`;
+  // are omitted, rollback-compat fields stay valid, and host-private rebound Manager wakeup
+  // bindings/paths never leak into exported JSON.
+  const normalized = normalizeSmartRouterConfigForWrite(parseSmartRouterConfig(config));
+  const { qualityBrakePath: _omittedBrakePath, ...reboundPublic } = normalized.recovery.quotaRebound;
+  const sanitized: SmartRouterConfig = {
+    ...normalized,
+    recovery: {
+      ...normalized.recovery,
+      quotaRebound: {
+        ...reboundPublic,
+        managerWakeEnabled: false,
+        managerTargets: [],
+      },
+    },
+  };
+  return `${JSON.stringify(sanitized, null, 2)}\n`;
 }
 
 const SECTION_LABEL: Record<keyof SmartRouterConfig, string> = {
@@ -408,6 +422,30 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
     finalConfig = {
       ...finalConfig,
       providerControls: sanitizedControls,
+    };
+  }
+
+  if ("recovery" in patch) {
+    const localRebound = current.recovery.quotaRebound;
+    const {
+      managerWakeEnabled: _dropWake,
+      managerTargets: _dropTargets,
+      qualityBrakePath: _dropBrake,
+      ...importedRebound
+    } = finalConfig.recovery.quotaRebound;
+    finalConfig = {
+      ...finalConfig,
+      recovery: {
+        ...finalConfig.recovery,
+        quotaRebound: {
+          ...importedRebound,
+          managerWakeEnabled: localRebound.managerWakeEnabled,
+          managerTargets: localRebound.managerTargets.map((t) => ({ ...t })),
+          ...(localRebound.qualityBrakePath !== undefined
+            ? { qualityBrakePath: localRebound.qualityBrakePath }
+            : {}),
+        },
+      },
     };
   }
 
