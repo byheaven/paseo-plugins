@@ -127,6 +127,7 @@ export class IdleCompactTracker {
   private readonly pendingCompactions = new Map<string, PendingCompaction>();
   private readonly evaluatingAgents = new Set<string>();
   private readonly mutationSeq = new Map<string, number>();
+  private readonly scheduleSeq = new Map<string, number>();
   private seqCounter = 0;
   private readonly recentActions: ActionRecord[] = [];
   private readonly listeners = new Set<(snapshot: StatusSnapshot) => void>();
@@ -188,14 +189,18 @@ export class IdleCompactTracker {
     return this.config;
   }
 
-  private bumpMutation(agentId: string): number {
+  private bumpMutation(agentId: string, affectsSchedule = true): number {
     const next = ++this.seqCounter;
     this.mutationSeq.set(agentId, next);
+    if (affectsSchedule) {
+      this.scheduleSeq.set(agentId, next);
+    }
     if (this.mutationSeq.size > 4000) {
       const floor = next - 2000;
       for (const [id, seq] of this.mutationSeq.entries()) {
         if (seq < floor && !this.tracked.has(id)) {
           this.mutationSeq.delete(id);
+          this.scheduleSeq.delete(id);
         }
       }
     }
@@ -204,6 +209,19 @@ export class IdleCompactTracker {
 
   private getMutationSeq(agentId: string): number {
     return this.mutationSeq.get(agentId) ?? 0;
+  }
+
+  private getScheduleSeq(agentId: string): number {
+    return this.scheduleSeq.get(agentId) ?? 0;
+  }
+
+  private rearmIfScheduledWithoutTimer(agentId: string, paseo: PaseoApi): void {
+    if (this.disposed || this.pendingCompactions.has(agentId)) return;
+    const current = this.tracked.get(agentId);
+    if (!current || current.state !== "scheduled" || !current.turnId || current.dueAtMs === null) return;
+    if (current.timer === undefined) {
+      this.armTimer(current, paseo);
+    }
   }
 
   applySettings(values: IdleCompactConfig, paseo?: PaseoApi): void {
@@ -360,9 +378,18 @@ export class IdleCompactTracker {
           this.cancelAgent(snap.id, true);
           return;
         }
+        const prev = this.tracked.get(snap.id);
+        const prevAuto = prev?.autoEnabled;
+        const prevRunning = prev?.isRunning;
+        const prevState = prev?.state;
         const changed = this.upsertAgentSnapshot(snap, undefined);
         if (changed) {
-          this.bumpMutation(snap.id);
+          const nextEntry = this.tracked.get(snap.id);
+          const scheduleChanged =
+            prevAuto !== nextEntry?.autoEnabled ||
+            prevRunning !== nextEntry?.isRunning ||
+            prevState !== nextEntry?.state;
+          this.bumpMutation(snap.id, scheduleChanged);
           this.emit();
         }
       });
@@ -1400,10 +1427,15 @@ export class IdleCompactTracker {
 
   async compactNow(agentId: string, paseo: PaseoApi): Promise<{ ok: boolean; message: string }> {
     if (this.disposed) return { ok: false, message: "插件已停止" };
+    if (this.pendingCompactions.has(agentId) || this.evaluatingAgents.has(agentId)) {
+      return { ok: false, message: "压缩已在执行中" };
+    }
     this.lastPaseo = paseo;
+    this.evaluatingAgents.add(agentId);
     const session = paseo.agents.ref(agentId);
     try {
       const refreshed = await session.refresh();
+      if (this.disposed) return { ok: false, message: "插件已停止" };
       const snap = refreshed?.agent ?? session.current();
       if (snap?.archivedAt || session.archivedAt) {
         return { ok: false, message: "会话已归档" };
@@ -1414,6 +1446,7 @@ export class IdleCompactTracker {
         return { ok: false, message: "当前引擎暂仅支持只读观测，请直接在对话中使用原生命令" };
       }
       const { commands } = await session.commands();
+      if (this.disposed) return { ok: false, message: "插件已停止" };
       const hasCompactCommand = commands.some(
         ({ name, kind }) => name === "compact" && kind === "command",
       );
@@ -1424,11 +1457,11 @@ export class IdleCompactTracker {
         snap?.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
       const nowMs = Date.now();
       const messageId = manualCompactionMessageId(nowMs);
+      this.bumpMutation(agentId, true);
       await session.send(COMPACT_COMMAND, {
         activeTurnBehavior: "queue",
         messageId,
       });
-      this.bumpMutation(agentId);
       const existing = this.tracked.get(agentId);
       const provider = snap?.provider ?? existing?.provider ?? "";
       const engine = normalizeEngine(provider);
@@ -1488,6 +1521,9 @@ export class IdleCompactTracker {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return { ok: false, message };
+    } finally {
+      this.evaluatingAgents.delete(agentId);
+      this.rearmIfScheduledWithoutTimer(agentId, paseo);
     }
   }
 
@@ -1500,14 +1536,14 @@ export class IdleCompactTracker {
     if (!entry || entry.state !== "scheduled" || !entry.turnId) return false;
 
     const expectedTurnId = entry.turnId;
-    const expectedSeq = this.getMutationSeq(agentId);
+    const expectedScheduleSeq = this.getScheduleSeq(agentId);
     const isStillValid = (): boolean =>
       !this.disposed &&
       !this.pendingCompactions.has(agentId) &&
       this.tracked.get(agentId) === entry &&
       entry.state === "scheduled" &&
       entry.turnId === expectedTurnId &&
-      this.getMutationSeq(agentId) === expectedSeq;
+      this.getScheduleSeq(agentId) === expectedScheduleSeq;
 
     this.evaluatingAgents.add(agentId);
     const engine = normalizeEngine(entry.provider);
@@ -1731,6 +1767,7 @@ export class IdleCompactTracker {
       return false;
     } finally {
       this.evaluatingAgents.delete(agentId);
+      this.rearmIfScheduledWithoutTimer(agentId, paseo);
     }
   }
 
@@ -1768,6 +1805,7 @@ export class IdleCompactTracker {
     this.ensureInFlight.clear();
     this.evaluatingAgents.clear();
     this.mutationSeq.clear();
+    this.scheduleSeq.clear();
     this.compactedTurns.clear();
     this.pendingCompactions.clear();
     this.dashboards.clear();
@@ -1788,6 +1826,7 @@ export class IdleCompactTracker {
     if (entry.dueAtMs === null) return;
     const delayMs = Math.max(0, entry.dueAtMs - Date.now());
     entry.timer = setTimeout(() => {
+      entry.timer = undefined;
       void this.evaluateEntry(entry.agentId, paseo);
     }, delayMs);
   }

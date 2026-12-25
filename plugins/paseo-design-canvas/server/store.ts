@@ -696,6 +696,23 @@ export async function exportDesign(storageRoot: string, slug: string): Promise<{
     if (relative.startsWith("..") || path.isAbsolute(relative) || relative.endsWith(".tmp")) continue;
     const name = relative.split(path.sep).join("/");
     if (names.has(name)) continue;
+    const relSegments = name.split("/");
+    if (relSegments[0] !== slug) {
+      const topDirName = relSegments[0]!;
+      const topDirHasManifest =
+        relSegments.length >= 2 &&
+        (await lstat(path.join(realBase, topDirName, MANIFEST_FILE)).catch(() => null)) !== null;
+      if (
+        relSegments.length < 2 ||
+        !ALLOWED_SHARED_TOP_DIRS.has(topDirName) ||
+        topDirHasManifest ||
+        relSegments.some((seg) => seg.startsWith(".") || DISALLOWED_SHARED_FILENAMES.has(seg.toLowerCase()))
+      ) {
+        throw new Error(
+          `Cannot export ${slug}: referenced shared file "${name}" is outside portable shared directories (${[...ALLOWED_SHARED_TOP_DIRS].join(", ")}).`,
+        );
+      }
+    }
     let info;
     try {
       info = await stat(realFile);
@@ -799,10 +816,19 @@ export async function importDesign(storageRoot: string, zip: Buffer, meta?: Canv
   if (unsafe) throw new Error(`The zip has a file outside its own folder: ${unsafe.entry.name}`);
   const manifests = parsed.filter((item) => item.segments!.at(-1) === MANIFEST_FILE && item.segments!.length >= 2);
   if (manifests.length === 0) throw new Error("The zip has no design: no folder with a design.json");
-  if (manifests.length > 1) throw new Error("The zip has more than one design; import them one at a time");
-  const prefix = manifests[0]!.segments!.slice(0, -2);
-  const from = manifests[0]!.segments!.at(-2)!;
-  const manifest = manifestSchema.safeParse(JSON.parse(manifests[0]!.entry.data.toString("utf8")));
+  const depth = Math.min(...manifests.map((item) => item.segments!.length));
+  const top = manifests.filter((item) => item.segments!.length === depth);
+  if (top.length > 1) throw new Error("The zip has more than one design; import them one at a time");
+  const prefix = top[0]!.segments!.slice(0, -2);
+  const from = top[0]!.segments!.at(-2)!;
+  const externalManifest = manifests.find((item) => {
+    const segs = item.segments!;
+    return segs.length <= prefix.length || prefix.some((segment, i) => segs[i] !== segment) || segs[prefix.length] !== from;
+  });
+  if (externalManifest) {
+    throw new Error("The zip has more than one design; import them one at a time");
+  }
+  const manifest = manifestSchema.safeParse(JSON.parse(top[0]!.entry.data.toString("utf8")));
   if (!manifest.success) throw new Error(`${from}/${MANIFEST_FILE}: ${formatZodError(manifest.error)}`);
 
   const own: { rel: string[]; data: Buffer }[] = [];

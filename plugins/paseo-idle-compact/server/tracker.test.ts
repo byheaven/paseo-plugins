@@ -1030,10 +1030,12 @@ test("IC-1: evaluateEntry guards across awaits against cancelAgent and prevents 
     assert.equal(agents.get("codex-cancel")!.sentCommands.length, 0);
     assert.equal(tracker.snapshot().tracked.find((t) => t.agentId === "codex-cancel")?.state, "skipped");
 
-    // Subcase B: concurrent evaluateEntry + sweepAll must send /compact strictly once and record once.
+    // Subcase B: concurrent evaluateEntry + sweepAll + compactNow must send /compact strictly once and record once.
     const raceEvalPromise = tracker.evaluateEntry("codex-race", gatedPaseo);
     await raceEntered;
     const sweepPromise = tracker.sweepAll(gatedPaseo);
+    const manualOverlap = await tracker.compactNow("codex-race", gatedPaseo);
+    assert.equal(manualOverlap.ok, false);
     gateRace();
     const [r1, r2] = await Promise.all([raceEvalPromise, sweepPromise]);
     assert.equal(r1, true);
@@ -1041,6 +1043,77 @@ test("IC-1: evaluateEntry guards across awaits against cancelAgent and prevents 
     assert.equal(agents.get("codex-race")!.sentCommands.length, 1);
     const raceRecords = ledger.snapshot().records.filter((r) => r.agentId === "codex-race" && r.outcome === "compacted");
     assert.equal(raceRecords.length, 1);
+
+    // Subcase C (F1): applySettings during an in-flight evaluation must re-arm the timer in finally rather than stranding an overdue session.
+    agents.set("codex-settings", {
+      id: "codex-settings",
+      workspaceId: "ws-1",
+      parentAgentId: null,
+      title: "Codex Settings",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      cwd: dir,
+      background: false,
+      archivedAt: null,
+      activeTurn: null,
+      status: "idle",
+      usedTokens: 260_000,
+      metadata: { "idle-compact.auto": true },
+      labels: {},
+      tailEntries: [{ turnId: "turn-s1", item: { type: "assistant_message", text: "done" } }],
+      sentCommands: [],
+    });
+    let settingsGated = false;
+    let releaseSettings!: () => void;
+    let enteredSettings!: () => void;
+    const settingsEntered = new Promise<void>((r) => { enteredSettings = r; });
+    const settingsGate = new Promise<void>((r) => { releaseSettings = r; });
+    const settingsPaseo = {
+      ...basePaseo,
+      agents: {
+        ...basePaseo.agents,
+        ref(id: string) {
+          const ref = basePaseo.agents.ref(id);
+          return {
+            ...ref,
+            timeline: {
+              async refetch(opts?: unknown) {
+                if (id === "codex-settings" && settingsGated) {
+                  settingsGated = false;
+                  enteredSettings();
+                  await settingsGate;
+                }
+                return ref.timeline.refetch(opts as never);
+              },
+            },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    gating = false;
+    await tracker.onTurnEnded(
+      { id: "codex-settings", workspaceId: "ws-1", parentAgentId: null, title: "Codex Settings", provider: "codex", cwd: dir, background: false, metadata: { "idle-compact.auto": true } } as PluginHookAgent,
+      { kind: "completed" },
+      "turn-s1",
+      settingsPaseo,
+    );
+    const sInternal = (tracker as unknown as { tracked: Map<string, { completedAtMs: number; dueAtMs: number | null }> }).tracked.get("codex-settings")!;
+    sInternal.completedAtMs = oldTurnAt;
+    sInternal.dueAtMs = oldTurnAt + 30 * 60_000;
+
+    settingsGated = true;
+    const firstEval = tracker.evaluateEntry("codex-settings", settingsPaseo);
+    await settingsEntered;
+    tracker.applySettings(idleCompactSettings.schema.parse({ codexIdleMinutes: 31, tokenThreshold: 200_000 }), settingsPaseo);
+    // Allow applySettings's 0ms re-arm timer to fire and hit the lock while firstEval is still gated.
+    await new Promise((r) => setTimeout(r, 10));
+    releaseSettings();
+    await firstEval;
+    // The finally re-arm must drive the overdue session to completion without stalling.
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(agents.get("codex-settings")!.sentCommands.length, 1);
+    assert.equal(tracker.snapshot().tracked.find((t) => t.agentId === "codex-settings")?.state, "compacted");
   } finally {
     tracker.dispose();
     await rm(dir, { recursive: true, force: true });

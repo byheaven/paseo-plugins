@@ -75,6 +75,12 @@ export interface TelemetryCacheStats {
 
 const INITIAL_TAIL_READ_BYTES = 64 * 1024;
 const TAIL_READ_BYTES = 524_288;
+const TAIL_READ_WINDOWS = [
+  INITIAL_TAIL_READ_BYTES,
+  TAIL_READ_BYTES,
+  2 * 1024 * 1024,
+  4 * 1024 * 1024,
+] as const;
 const MAX_SCAN_FILE_BYTES = 16 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 256 * 1024;
 const MAX_SCAN_LINE_BYTES = 2 * 1024 * 1024;
@@ -1193,24 +1199,34 @@ async function readCachedTailStatus(
     const cached = getTailStatusCache(filePath, stamp);
     if (cached.hit) return cached.parsed;
 
-    const readWindow = async (maxBytes: number): Promise<ParsedTurnCache | null> => {
+    const readWindow = async (maxBytes: number): Promise<{ parsed: ParsedTurnCache | null; bytesRead: number }> => {
       const length = Math.min(stats.size, maxBytes);
       const start = stats.size - length;
       const buffer = Buffer.allocUnsafe(length);
       const { bytesRead } = await handle!.read(buffer, 0, length, start);
       const filtered = extractFilteredTailLines(buffer.subarray(0, bytesRead), engine);
-      return filtered ? parseTailForEngine(engine, filtered) : null;
+      return { parsed: filtered ? parseTailForEngine(engine, filtered) : null, bytesRead };
     };
 
-    let parsed = await readWindow(INITIAL_TAIL_READ_BYTES);
-    const needsLargerWindow =
-      stats.size > INITIAL_TAIL_READ_BYTES &&
-      (parsed === null ||
-        parsed.hitPercent === null ||
-        !parsed.sawTurnBoundary ||
-        (engine === "claude" && parsed.ttlMinutes === null));
-    if (needsLargerWindow) {
-      parsed = await readWindow(TAIL_READ_BYTES);
+    let parsed: ParsedTurnCache | null = null;
+    let lastReadBytes = 0;
+    for (const windowBytes of TAIL_READ_WINDOWS) {
+      const res = await readWindow(windowBytes);
+      parsed = res.parsed;
+      lastReadBytes = res.bytesRead;
+      const readEntireFile = stats.size <= windowBytes;
+      const complete =
+        parsed !== null &&
+        parsed.hitPercent !== null &&
+        parsed.sawTurnBoundary === true &&
+        (engine !== "claude" || parsed.ttlMinutes !== null);
+      if (readEntireFile || complete) break;
+    }
+
+    // If even the maximum tail window could not reach the turn start boundary, never misreport
+    // a mid-turn warm call as the turn's entry hit rate.
+    if (parsed !== null && stats.size > lastReadBytes && !parsed.sawTurnBoundary) {
+      parsed = { ...parsed, hitPercent: null };
     }
 
     setTailStatusCache(filePath, stamp, parsed);

@@ -468,6 +468,61 @@ test("IC-3: readCachedTailStatus expands beyond 64 KB when initial tail window h
     );
     assert.equal(observed.cacheStatus.hitPercent, 0);
     assert.equal(observed.cacheStatus.turnCallCount, 2);
+
+    // Also verify turns >512 KB (e.g. ~700 KB across 35 tool calls) expand cleanly to reach turn start.
+    const bigPath = path.join(tmpHome, ".claude", "projects", "-tmp-ic3-proj", "sess-ic3-big.jsonl");
+    const bigLines: string[] = [
+      JSON.stringify({ type: "user", timestamp: t1, message: { role: "user", content: "long multi-tool turn" } }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-big-0",
+        timestamp: t1,
+        message: {
+          id: "msg-big-0",
+          model: "claude-opus-5-6",
+          usage: {
+            input_tokens: 200_000,
+            cache_creation_input_tokens: 200_000,
+            cache_read_input_tokens: 0,
+            cache_creation: { ephemeral_1h_input_tokens: 200_000 },
+          },
+        },
+      }),
+    ];
+    for (let i = 1; i <= 35; i += 1) {
+      bigLines.push(
+        JSON.stringify({
+          type: "user",
+          timestamp: t1,
+          toolUseResult: { ok: true },
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: `tb-${i}`, content: "Y".repeat(20 * 1024) }] },
+        }),
+      );
+      bigLines.push(
+        JSON.stringify({
+          type: "assistant",
+          requestId: `req-big-${i}`,
+          timestamp: t2,
+          message: {
+            id: `msg-big-${i}`,
+            model: "claude-opus-5-6",
+            usage: {
+              input_tokens: 2_000,
+              cache_creation_input_tokens: 2_000,
+              cache_read_input_tokens: 196_000,
+              cache_creation: { ephemeral_1h_input_tokens: 2_000 },
+            },
+          },
+        }),
+      );
+    }
+    await writeTranscript(bigPath, bigLines.join("\n"));
+    const observedBig = await observeSessionCacheStatus(
+      { provider: "claude", cwd, persistence: { sessionId: "sess-ic3-big" } },
+      { homeDir: tmpHome },
+    );
+    assert.equal(observedBig.cacheStatus.hitPercent, 0);
+    assert.equal(observedBig.cacheStatus.turnCallCount, 36);
   } finally {
     clearTelemetryCaches();
     await rm(tmpHome, { recursive: true, force: true });

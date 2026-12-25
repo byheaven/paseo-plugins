@@ -27,6 +27,8 @@ export interface CrossProcessLockOptions {
   renewMs?: number;
   waitMs?: number;
   pollMs?: number;
+  /** Optional lifecycle hook invoked during renewal right before overwriting owner.json (for deterministic concurrency tests). */
+  onBeforeRenewWrite?: () => Promise<void>;
 }
 
 const DEFAULT_STALE_MS = 2 * 60_000;
@@ -183,7 +185,10 @@ async function acquireAndRun<T>(
           clearInterval(renewTimer);
           return;
         }
-        if (released) return;
+        if (options?.onBeforeRenewWrite) {
+          await options.onBeforeRenewWrite();
+        }
+        if (released || ownershipLost) return;
         await writeOwnerAtomically(lockDir, ownerFile, { token, pid: process.pid, updatedAt: Date.now() });
       } catch {
         // Ignore transient renewal errors; assertHeld verifies before writes.

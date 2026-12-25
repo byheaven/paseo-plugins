@@ -1044,6 +1044,12 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
       workspaceRoot: input.workspaceRoot,
     };
     const pulledCommitsAcrossAttempts = new Map<string, string | null>();
+    const withPulledHistory = (items: SyncDesignOutcome[]): SyncDesignOutcome[] =>
+      items.map((item) =>
+        item.action === "noop" && pulledCommitsAcrossAttempts.has(item.slug)
+          ? { ...item, action: "pulled" as const, commit: pulledCommitsAcrossAttempts.get(item.slug) ?? item.commit }
+          : item,
+      );
 
     for (let attempt = 1; attempt <= MAX_PUSH_RETRIES; attempt++) {
       // Re-verify latest settings and visibility policy inside the lock on every attempt.
@@ -1339,7 +1345,7 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
           policy: currentPolicy.policy,
           policyReason: null,
           remoteCommit,
-          results: outcomes,
+          results: withPulledHistory(outcomes),
         };
       }
 
@@ -1471,17 +1477,12 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         outcomes.push({ slug, action: "pushed", commit: newCommit, error: null });
       }
       await persistSyncStates(input.storageRoot, stateUpdates, meta);
-      const mergedOutcomes = outcomes.map((item) =>
-        item.action === "noop" && pulledCommitsAcrossAttempts.has(item.slug)
-          ? { ...item, action: "pulled" as const, commit: pulledCommitsAcrossAttempts.get(item.slug) ?? item.commit }
-          : item,
-      );
       return {
         repositoryId: repo.repositoryId,
         policy: currentPolicy.policy,
         policyReason: null,
         remoteCommit: newCommit,
-        results: mergedOutcomes,
+        results: withPulledHistory(outcomes),
       };
     }
 

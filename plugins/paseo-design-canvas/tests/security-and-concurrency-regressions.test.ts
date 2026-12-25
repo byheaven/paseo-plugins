@@ -186,38 +186,62 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
   });
 
   test("DC-3: withCrossProcessLock never races renewTimer against release to clobber next holder", async () => {
-    // Use two distinct non-canonical path spellings for the same lock directory so both run concurrently
-    // without being serialized by the single-process map (simulating two competing OS processes).
+    // Use a symlink alias so p1 and p2 bypass the single-process map (simulating competing OS processes),
+    // and deterministically pause p1's renewal right between owner-read and owner-write while p1 releases.
     const lockDirA = path.join(tempRoot, "race.lock");
     const linkDir = path.join(tempRoot, "race-alias");
     await symlink(tempRoot, linkDir);
     const lockDirB = path.join(linkDir, "race.lock");
 
-    for (let iter = 0; iter < 25; iter += 1) {
-      const p1 = withCrossProcessLock(
-        lockDirA,
-        async () => {
-          await new Promise((r) => setTimeout(r, 5 + (iter % 5)));
+    let renewPaused!: () => void;
+    const renewEntered = new Promise<void>((r) => { renewPaused = r; });
+    let allowRenewWrite!: () => void;
+    const renewGate = new Promise<void>((r) => { allowRenewWrite = r; });
+    let p2Acquired = false;
+
+    const p1 = withCrossProcessLock(
+      lockDirA,
+      async () => {
+        await renewEntered;
+      },
+      {
+        renewMs: 5,
+        waitMs: 1000,
+        pollMs: 5,
+        staleMs: 60_000,
+        onBeforeRenewWrite: async () => {
+          renewPaused();
+          await renewGate;
         },
-        { renewMs: 5, waitMs: 400, pollMs: 3, staleMs: 60_000 },
-      );
-      const p2 = withCrossProcessLock(
-        lockDirB,
-        async (assertHeld) => {
-          await new Promise((r) => setTimeout(r, 15));
-          await assertHeld();
-        },
-        { renewMs: 5, waitMs: 400, pollMs: 3, staleMs: 60_000 },
-      );
-      const p3 = withCrossProcessLock(
-        lockDirA,
-        async (assertHeld) => {
-          await assertHeld();
-        },
-        { renewMs: 5, waitMs: 400, pollMs: 3, staleMs: 60_000 },
-      );
-      await Promise.all([p1, p2, p3]);
-    }
+      },
+    );
+
+    await renewEntered;
+    const p2 = withCrossProcessLock(
+      lockDirB,
+      async (assertHeld) => {
+        p2Acquired = true;
+        await assertHeld();
+      },
+      { renewMs: 50, waitMs: 1000, pollMs: 5, staleMs: 60_000 },
+    );
+
+    // While p1's in-flight renewal is still paused, p1 must NOT release lockDir yet so p2 cannot enter early.
+    await new Promise((r) => setTimeout(r, 25));
+    expect(p2Acquired).toBe(false);
+
+    allowRenewWrite();
+    await Promise.all([p1, p2]);
+    expect(p2Acquired).toBe(true);
+
+    // Lock directory must be cleanly removed (no stale lock left behind blocking p3).
+    await withCrossProcessLock(
+      lockDirA,
+      async (assertHeld) => {
+        await assertHeld();
+      },
+      { renewMs: 50, waitMs: 500, pollMs: 5, staleMs: 60_000 },
+    );
   });
 
   test("DC-4: publishPrDecisionCard PNG cover verifies cleanly through readRemoteDesignCover(asImage: true)", async () => {

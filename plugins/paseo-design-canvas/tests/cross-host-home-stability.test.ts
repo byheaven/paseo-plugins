@@ -1449,7 +1449,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     expect(Object.keys(persistedCache)).toEqual([]);
     bFail.disconnect();
 
-    // 3. mergeCatalogEntries is strictly commutative and associative for slug and designId.
+    // 3. mergeCatalogEntries is strictly commutative for slug and designId.
     const entryNewer = {
       pinned: true,
       pinnedStamp: { ts: 200, seq: 1, deviceId: "dev-a" },

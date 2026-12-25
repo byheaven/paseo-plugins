@@ -194,6 +194,23 @@ describe("zip", () => {
       { name: "systems/tokens.css", data: Buffer.from("SECRET_OUTSIDE"), mtime: 0 },
     ]);
     await expect(store.importDesign(target, symlinkReadZip)).rejects.toThrow(/symlink/i);
+
+    // Own-subfolder design.json still round-trips cleanly, while exportDesign refuses non-portable shared paths.
+    const ownNestedZip = writeZip([
+      { name: "nested-ok/design.json", data: Buffer.from(manifest), mtime: 0 },
+      { name: "nested-ok/page.html", data: Buffer.from("<p>ok</p>"), mtime: 0 },
+      { name: "nested-ok/fixtures/design.json", data: Buffer.from("{}"), mtime: 0 },
+    ]);
+    const importedNested = await store.importDesign(target, ownNestedZip);
+    expect(importedNested.slug).toBe("nested-ok");
+
+    const expRoot = path.join(root, "export-guard");
+    await mkdir(path.join(expRoot, "demo"), { recursive: true });
+    await mkdir(path.join(expRoot, "brand"), { recursive: true });
+    await writeFile(path.join(expRoot, "demo", "design.json"), manifest);
+    await writeFile(path.join(expRoot, "demo", "page.html"), '<link rel="stylesheet" href="../brand/t.css">');
+    await writeFile(path.join(expRoot, "brand", "t.css"), "body{}");
+    await expect(store.exportDesign(expRoot, "demo")).rejects.toThrow(/portable shared directories/i);
   });
 
   test("readZip verifies CRC32, local header signature, and out-of-bounds offsets without RangeError", () => {
