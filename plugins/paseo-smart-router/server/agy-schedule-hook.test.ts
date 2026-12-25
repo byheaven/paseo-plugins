@@ -15,6 +15,8 @@ import {
 } from "../shared/route-metadata";
 import { DEFAULT_SMART_ROUTER_CONFIG, parseSmartRouterConfig } from "../shared/settings";
 import {
+  AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS,
+  AGY_RUN_TIMEOUT_SENTINEL_DIRNAME,
   AGY_SCHEDULE_HOOK_KEY,
   AGY_SCHEDULE_SENTINEL_DIRNAME,
   AgyScheduleHookManager,
@@ -862,7 +864,7 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
   });
 });
 
-test("only wrapped Paseo commands detach, even when the schedule guard is off", async () => {
+test("run_command hook injects default NotificationTimeoutSeconds independently of detach, preserves explicit args/daemons, and coexists with dispatch deny", async () => {
   const home = await makeTempDir("guard-home-");
   await mkdir(join(home, ".gemini", "config"), { recursive: true });
   const paseoHome = join(home, ".paseo");
@@ -874,21 +876,85 @@ test("only wrapped Paseo commands detach, even when the schedule guard is off", 
     const file = JSON.parse(await readFile(join(home, ".gemini/config/hooks.json"), "utf8"));
     const group = file[AGY_SCHEDULE_HOOK_KEY].PreToolUse.find((g: { matcher: string }) => g.matcher === "^run_command$");
     expect(group).toBeDefined();
-    const args = { CommandLine: "echo example", IsDaemon: false, WaitMsBeforeAsync: 2500 };
-    const run = (agent?: string, active?: string) => runPreToolHookCommand(
-      group.hooks[0].command,
-      { hookEventName: "PreToolUse", toolCall: { name: "run_command", args } },
-      { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: agent, PASEO_AGY_GUARD_ACTIVE: active },
-    ).stdout;
-    expect(run("agent")).toBe("");
-    expect(run(undefined, "1")).toBe("");
-    expect(JSON.parse(run("agent", "1"))).toEqual({ overwrite: { IsDaemon: true } });
+    expect(hooks.getRunTimeoutMarkerPath()).toContain(AGY_RUN_TIMEOUT_SENTINEL_DIRNAME);
+    expect(await stat(hooks.getRunTimeoutMarkerPath()).catch(() => null)).not.toBeNull();
+
+    const baseArgs = { CommandLine: "echo example", IsDaemon: false, WaitMsBeforeAsync: 2500 };
+    const run = (
+      args: Record<string, unknown> = baseArgs,
+      agent?: string,
+      active?: string,
+    ) =>
+      runPreToolHookCommand(
+        group.hooks[0].command,
+        { hookEventName: "PreToolUse", toolCall: { name: "run_command", args } },
+        { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: agent, PASEO_AGY_GUARD_ACTIVE: active },
+      );
+
+    // Non-Paseo standalone CLI/IDE stays a strict no-op
+    expect(run(baseArgs, undefined, "1").stdout).toBe("");
+    // Paseo session without shell-detach guard (e.g. post-v0.22.5) still gets default timeout
+    expect(JSON.parse(run(baseArgs, "agent").stdout)).toEqual({
+      overwrite: { NotificationTimeoutSeconds: AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS },
+    });
+    // Wrapped session combines IsDaemon + default NotificationTimeoutSeconds in one overwrite
+    expect(JSON.parse(run(baseArgs, "agent", "1").stdout)).toEqual({
+      overwrite: {
+        IsDaemon: true,
+        NotificationTimeoutSeconds: AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS,
+      },
+    });
+    // Preserves caller's explicit NotificationTimeoutSeconds
+    expect(run({ ...baseArgs, NotificationTimeoutSeconds: 600 }, "agent").stdout).toBe("");
+    expect(JSON.parse(run({ ...baseArgs, NotificationTimeoutSeconds: 600 }, "agent", "1").stdout)).toEqual({
+      overwrite: { IsDaemon: true },
+    });
+    // Never adds timeout to explicit daemons
+    expect(run({ CommandLine: "bun dev", IsDaemon: true, WaitMsBeforeAsync: 500 }, "agent").stdout).toBe("");
+    expect(run({ CommandLine: "bun dev", IsDaemon: true, WaitMsBeforeAsync: 500 }, "agent", "1").stdout).toBe("");
+    // Malformed stdin fails safe with empty stdout and exit 0
+    const bad = spawnSync("/bin/sh", ["-c", group.hooks[0].command], {
+      input: "{ not valid json",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent", PASEO_AGY_GUARD_ACTIVE: "1" },
+      encoding: "utf8",
+    });
+    expect(bad.status).toBe(0);
+    expect(bad.stdout).toBe("");
+
+    // Coexistence with dispatchToolHook: dispatch hook still denies git push
+    const dispatchGroup = file[AGY_SCHEDULE_HOOK_KEY].PreToolUse.find((g: { matcher: string }) =>
+      g.matcher.includes("edit_file"),
+    );
+    const dispatchDenied = runPreToolHookCommand(
+      dispatchGroup.hooks[0].command,
+      { hookEventName: "PreToolUse", cwd: home, toolCall: { name: "run_command", args: { CommandLine: "git push origin main" } } },
+      { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "sched-1", SMART_ROUTER_DISPATCH_AGENT: "sched-1" },
+    );
+    expect(JSON.parse(dispatchDenied.stdout).decision).toBe("deny");
+
+    // Disabling schedule guard clears agy-ban-schedule.d but keeps permanent run-timeout active
     await hooks.sync({ enabled: false });
-    expect(JSON.parse(run("agent", "1"))).toEqual({ overwrite: { IsDaemon: true } });
+    expect(await stat(hooks.getMarkerPath()).catch(() => null)).toBeNull();
+    expect(await stat(hooks.getRunTimeoutMarkerPath()).catch(() => null)).not.toBeNull();
+    expect(JSON.parse(run(baseArgs, "agent").stdout)).toEqual({
+      overwrite: { NotificationTimeoutSeconds: AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS },
+    });
+    expect(JSON.parse(run(baseArgs, "agent", "1").stdout)).toEqual({
+      overwrite: {
+        IsDaemon: true,
+        NotificationTimeoutSeconds: AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS,
+      },
+    });
+
     await rm(join(home, ".gemini/config/hooks.json"));
     await hooks.ensureSessionGuard();
     const restored = JSON.parse(await readFile(join(home, ".gemini/config/hooks.json"), "utf8"));
     expect(restored[AGY_SCHEDULE_HOOK_KEY].PreToolUse).toContainEqual(group);
     expect(await stat(hooks.getMarkerPath()).catch(() => null)).toBeNull();
+
+    // Disposing the plugin removes the run-timeout marker so uninstalled plugins become no-ops
+    hooks.dispose();
+    expect(await stat(hooks.getRunTimeoutMarkerPath()).catch(() => null)).toBeNull();
+    expect(run(baseArgs, "agent").stdout).toBe("");
   } finally { hooks.dispose(); }
 });

@@ -44,6 +44,7 @@ import { isAntigravityFamily, type ProviderBaseFamily } from "./shared/provider-
 import { hashAnonymousAccountId } from "./server/account-identity";
 import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/account-login";
 import { AgyScheduleHookManager } from "./server/agy-schedule-hook";
+import { InterruptedTasksCoordinator } from "./server/interrupted-tasks";
 import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-source";
 import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
@@ -456,12 +457,20 @@ export function createSmartRouterServer(
   let recoveryStarted = false;
   let recoveryCompleted = false;
   let guardRecoveryStarted = false;
+  let interruptedTasksStarted = false;
   const errorRetry = new ErrorRetryCoordinator(reporter, {
     handlingFailure: isHandlingFailure,
     isEnabled: () =>
       isSettingsUsable() && currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
     isSettingsUsable,
     getConfig,
+    usageCache,
+    cooldownStore,
+  });
+  const interruptedTasks = new InterruptedTasksCoordinator(reporter, {
+    recoveryLock: agentRecoveryLock,
+    getConfig,
+    isSettingsUsable,
     usageCache,
     cooldownStore,
   });
@@ -519,6 +528,7 @@ export function createSmartRouterServer(
   };
 
   const needsRecovery = () =>
+    !interruptedTasksStarted ||
     (currentConfig.policy.nativeUnattendedModeGuard && !guardRecoveryStarted) ||
     (currentConfig.recovery.enabled && !recoveryStarted) ||
     (!lastPaseo && activeCandidates().some(id => isAntigravityFamily(id)));
@@ -543,6 +553,13 @@ export function createSmartRouterServer(
   };
   const startRecovery = (paseo: Paseo) => {
     if (disposed || !settingsReady) return;
+    if (!interruptedTasksStarted) {
+      interruptedTasksStarted = true;
+      void interruptedTasks.start(paseo).catch((error) => {
+        interruptedTasksStarted = false;
+        console.warn("[smart-router:interrupted-tasks] startup watch/scan failed", error);
+      });
+    }
     if (currentConfig.policy.nativeUnattendedModeGuard && !guardRecoveryStarted) {
       guardRecoveryStarted = true;
       void nativeModeGuard.recover(paseo).catch(error => {
@@ -1276,6 +1293,7 @@ export function createSmartRouterServer(
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
     lastPaseo = paseo;
     nativeModeGuard.onAgentEnded(agent.id);
+    interruptedTasks.scheduleScan(paseo);
     await Promise.all([
       autoResume.onAgentEnded(agent, paseo),
       errorRetry.onAgentEnded(agent, paseo),
@@ -1319,6 +1337,7 @@ export function createSmartRouterServer(
     cyberPolicyFailover.dispose();
     autoResume.dispose();
     errorRetry.dispose();
+    interruptedTasks.dispose();
     reporter.dispose?.();
     nativeModeGuard.dispose();
     agyScheduleHook.dispose();

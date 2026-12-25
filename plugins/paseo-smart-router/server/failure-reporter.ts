@@ -35,7 +35,7 @@ export interface FailureReporter {
     errorMessage: string,
     paseo: Paseo,
     options?: { retrySummary?: ErrorRetrySummary; notifyDirectly?: boolean; failureKind?: FailureKind },
-  ): Promise<void>;
+  ): Promise<boolean | void>;
   dispose?: () => void;
 }
 
@@ -192,9 +192,9 @@ export function createFailureReporter(
   };
 
   return {
-    async reportFailure(agent, turnId, errorMessage, paseo, options) {
-      if (Boolean(agent.archivedAt) || isHiddenHelperAgent(agent)) return;
-      if (await isSameWorkspaceChild(paseo, agent)) return;
+    async reportFailure(agent, turnId, errorMessage, paseo, options): Promise<boolean> {
+      if (Boolean(agent.archivedAt) || isHiddenHelperAgent(agent)) return true;
+      if (await isSameWorkspaceChild(paseo, agent)) return true;
       cancelPendingRetry(agent.id);
 
       const cleaned = errorMessage.trim() || "执行异常中断";
@@ -224,13 +224,16 @@ export function createFailureReporter(
       // asynchronous delayed escalations (timer exhaustion / 15m bot handoff timeout) notify
       // directly so alerts still reach the user without another turn.after event.
       if (!options?.notifyDirectly) {
+        let persisted = true;
         await paseo.agents
           .ref(agent.id)
           .setMetadata({
             [LAST_ERROR_METADATA_KEY]: baseRecord,
           })
-          .catch(() => {});
-        return;
+          .catch(() => {
+            persisted = false;
+          });
+        return persisted;
       }
 
       const isRateLimit = failureKind === "rate_limit";
@@ -271,6 +274,7 @@ export function createFailureReporter(
         }
       }
 
+      let persisted = true;
       await paseo.agents
         .ref(agent.id)
         .setMetadata({
@@ -278,7 +282,9 @@ export function createFailureReporter(
             ? { ...baseRecord, notifiedDirectly: true }
             : baseRecord,
         })
-        .catch(() => {});
+        .catch(() => {
+          persisted = false;
+        });
 
       if (!delivered) {
         scheduleDirectRetry({
@@ -291,6 +297,7 @@ export function createFailureReporter(
           attempt: 1,
         });
       }
+      return persisted;
     },
     dispose() {
       disposed = true;

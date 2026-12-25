@@ -18,6 +18,7 @@ import {
   LEGACY_BOT_SWITCH_MESSAGE_PREFIX,
   PENDING_CARD_METADATA_KEY,
   ROUTE_FAILOVER_MESSAGE_PREFIX,
+  hasAnyPendingAskCard,
   hasPendingAskCard,
 } from "./route-metadata";
 import {
@@ -255,6 +256,7 @@ export function checkAgentEligibility(input: {
   if (
     (agent.pendingPermissions && agent.pendingPermissions.length > 0) ||
     agent.attentionReason === "permission" ||
+    hasAnyPendingAskCard(agent.metadata) ||
     hasPendingAskCard(agent.metadata?.[PENDING_CARD_METADATA_KEY])
   ) {
     return { eligible: false, reason: "pending_user" };
