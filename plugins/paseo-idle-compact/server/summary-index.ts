@@ -4,15 +4,15 @@ import path from "node:path";
 import { ENGINE_KINDS, type EngineKind } from "../shared/config";
 import { resolveDefaultLedgerPath } from "./ledger";
 
-export const MAX_SCAN_FILES_PER_ENGINE = 250;
+export const MAX_SCAN_FILES_PER_ENGINE = 2_000;
 export const MAX_SUMMARY_CACHE_FILES = 2 * MAX_SCAN_FILES_PER_ENGINE * ENGINE_KINDS.length;
-export const MAX_SUMMARY_CACHE_BYTES = 8 * 1024 * 1024;
-const MAX_ENTRY_BYTES = 1024 * 1024;
-const MAX_INDEX_BYTES = 16 * 1024 * 1024;
+export const MAX_SUMMARY_CACHE_BYTES = 32 * 1024 * 1024;
+const MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 const DAY_MS = 86_400_000;
-// Bump when transcript parsing, tail limits or the seven numeric bucket fields change.
-const VERSION = 1;
-export const BUCKET_STRIDE = 7;
+// Bump when transcript parsing, full-file streaming bounds, or the 13 numeric bucket fields change.
+const VERSION = 2;
+export const BUCKET_STRIDE = 13;
 
 export interface TranscriptFile {
   engine: EngineKind;

@@ -42,7 +42,6 @@ const MARKER_LANE_HEIGHT = 16;
 const VOLUME_HEIGHT = 30;
 const MAX_EVENTS = 3;
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
-const ENGINE_SHADES = [0.78, 0.56, 0.4, 0.26, 0.16] as const;
 
 type Theme = PluginScreenProps["theme"];
 type ThemeColors = Theme["colors"];
@@ -75,6 +74,10 @@ function bandColor(colors: ThemeColors, band: HitBand): string {
     case "none":
       return colors.foregroundMuted;
   }
+}
+
+function coldBarOpacity(dark: boolean): number {
+  return dark ? 0.62 : 0.52;
 }
 
 function pct(value: number): Percent {
@@ -283,6 +286,8 @@ export function createDashboardScreen(openSettings: () => void) {
       if (!dashboard) return [];
       return dashboard.daily.slice(range === "7d" ? -7 : -30);
     }, [dashboard, range]);
+    const showDaily =
+      days.length > 0 && !(dashboard?.cache.entrySplit && dashboard.cache.entrySplit.warmTurnCount === 0);
 
     const retry = () => {
       for (const query of hostQueries) void query.refetch();
@@ -384,35 +389,83 @@ export function createDashboardScreen(openSettings: () => void) {
           )
         ) : (
           <View style={[s.body, isSwitching && s.bodySwitching]}>
-            <View style={s.heroRow}>
-              <CacheCard s={s} colors={colors} dashboard={dashboard} />
-              <CompactionCard
-                s={s}
-                colors={colors}
-                dashboard={dashboard}
-                config={config}
-                openSettings={openSettings}
-              />
-            </View>
-            {days.length > 0 ? (
-              <DailyCard
-                key={`${range}:${hostFilter}`}
-                s={s}
-                colors={colors}
-                days={days}
-                todayKey={todayKey}
-                compact={compact}
-                dark={dark}
-              />
-            ) : null}
-            <EnginesCard
-              s={s}
-              colors={colors}
-              dashboard={dashboard}
-              config={config}
-              compact={compact}
-              openSettings={openSettings}
-            />
+            {compact ? (
+              <>
+                <CacheCard
+                  s={s}
+                  colors={colors}
+                  dashboard={dashboard}
+                  compact={compact}
+                  dark={dark}
+                />
+                <EnginesCard
+                  s={s}
+                  colors={colors}
+                  dashboard={dashboard}
+                  config={config}
+                  compact={compact}
+                  dark={dark}
+                  openSettings={openSettings}
+                />
+                {showDaily ? (
+                  <DailyCard
+                    key={`${range}:${hostFilter}`}
+                    s={s}
+                    colors={colors}
+                    days={days}
+                    todayKey={todayKey}
+                    compact={compact}
+                    dark={dark}
+                  />
+                ) : null}
+                <CompactionCard
+                  s={s}
+                  colors={colors}
+                  dashboard={dashboard}
+                  config={config}
+                  openSettings={openSettings}
+                />
+              </>
+            ) : (
+              <>
+                <View style={s.heroRow}>
+                  <CacheCard
+                    s={s}
+                    colors={colors}
+                    dashboard={dashboard}
+                    compact={compact}
+                    dark={dark}
+                  />
+                  <CompactionCard
+                    s={s}
+                    colors={colors}
+                    dashboard={dashboard}
+                    config={config}
+                    openSettings={openSettings}
+                  />
+                </View>
+                <EnginesCard
+                  s={s}
+                  colors={colors}
+                  dashboard={dashboard}
+                  config={config}
+                  compact={compact}
+                  dark={dark}
+                  openSettings={openSettings}
+                />
+                {showDaily ? (
+                  <DailyCard
+                    key={`${range}:${hostFilter}`}
+                    s={s}
+                    colors={colors}
+                    days={days}
+                    todayKey={todayKey}
+                    compact={compact}
+                    dark={dark}
+                  />
+                ) : null}
+              </>
+            )}
           </View>
         )}
       </ScrollView>
@@ -493,12 +546,14 @@ function Meter({
   color,
   height,
   markerPercent,
+  fillOpacity,
 }: {
   s: Styles;
   percent: number | null;
   color: string;
   height: number;
   markerPercent?: number;
+  fillOpacity?: number;
 }) {
   return (
     <View style={[s.meterTrack, { height, borderRadius: height / 2 }]}>
@@ -506,9 +561,11 @@ function Meter({
         <View
           style={{
             width: pct(percent),
+            minWidth: percent > 0 ? Math.min(height, 4) : 0,
             height,
             borderRadius: height / 2,
             backgroundColor: color,
+            opacity: fillOpacity,
           }}
         />
       ) : null}
@@ -525,67 +582,151 @@ function CacheCard({
   s,
   colors,
   dashboard,
+  compact,
+  dark,
 }: {
   s: Styles;
   colors: ThemeColors;
   dashboard: AggregatedDashboard;
+  compact: boolean;
+  dark: boolean;
 }) {
-  const entry = dashboard.cache.entryHitPercent;
+  const split = dashboard.cache.entrySplit;
+  const isColdOnly = Boolean(split && split.warmTurnCount === 0);
+  const primary = split ? split.warmHitPercent : dashboard.cache.entryHitPercent;
   const turn = dashboard.cache.turnHitPercent;
-  const band = hitBand(entry);
-  const rows: { label: string; value: number | null; height: number }[] = [
-    { label: "首次调用", value: entry, height: 10 },
-    { label: "全部调用", value: turn, height: 6 },
-  ];
+  const band = hitBand(primary);
+  const coldOpacity = coldBarOpacity(dark);
+
+  const splitTotalTurns = split ? split.warmTurnCount + split.coldTurnCount : 0;
+  const coldShareText =
+    split && splitTotalTurns > 0 && split.coldTurnCount > 0
+      ? (() => {
+          const share = Math.round((split.coldTurnCount / splitTotalTurns) * 100);
+          if (share === 0) return compact ? "<1%" : "占 <1%";
+          return compact ? `${share}%` : `占 ${share}%`;
+        })()
+      : null;
 
   return (
     <Card
       s={s}
-      title="缓存命中"
-      meta={<StatusChip s={s} color={bandColor(colors, band)} label={BAND_LABEL[band]} />}
+      title="Token 缓存命中"
+      meta={split ? null : <StatusChip s={s} color={bandColor(colors, band)} label={BAND_LABEL[band]} />}
       style={s.heroCacheCard}
     >
-      <View style={s.heroValueBlock}>
-        <View style={s.heroValueLine}>
-          <Text style={s.heroValue}>{entry ?? "—"}</Text>
-          {entry !== null ? <Text style={s.heroUnit}>%</Text> : null}
-        </View>
-        <Text style={s.heroCaption}>每轮首次调用的缓存命中率 · 闲置过久会冷启动、拉低这项</Text>
-      </View>
+      {isColdOnly && split ? (
+        <>
+          <View style={s.heroValueBlock}>
+            <View style={s.heroColdHead}>
+              <Text numberOfLines={1} style={s.heroSecondaryLabel}>
+                新会话冷启动
+              </Text>
+              <View style={s.quietTag}>
+                <Text numberOfLines={1} style={s.quietTagText}>
+                  暂无续聊
+                </Text>
+              </View>
+            </View>
+            <View style={s.heroValueLine}>
+              <Text style={s.heroColdOnlyValue}>{split.coldHitPercent ?? "—"}</Text>
+              {split.coldHitPercent !== null ? <Text style={s.heroUnit}>%</Text> : null}
+            </View>
+            <Text numberOfLines={1} style={s.heroCaption}>
+              {groupDigits(split.coldTurnCount)} 轮
+            </Text>
+          </View>
+          <View style={s.compareBars}>
+            <Meter
+              s={s}
+              percent={split.coldHitPercent}
+              color={colors.foregroundMuted}
+              fillOpacity={coldOpacity}
+              height={8}
+            />
+          </View>
+        </>
+      ) : (
+        <>
+          {split ? (
+            <View style={s.heroPair}>
+              <View style={s.heroPairPrimary}>
+                <View style={s.heroColdHead}>
+                  <Text numberOfLines={1} style={s.heroEyebrow}>
+                    续聊首轮
+                  </Text>
+                  <StatusChip s={s} color={bandColor(colors, band)} label={BAND_LABEL[band]} />
+                </View>
+                <View style={s.heroValueLine}>
+                  <Text style={[s.heroValue, { color: bandColor(colors, band) }]}>
+                    {primary ?? "—"}
+                  </Text>
+                  {primary !== null ? <Text style={s.heroUnit}>%</Text> : null}
+                </View>
+                <Text numberOfLines={1} style={s.heroCaption}>
+                  {groupDigits(split.warmTurnCount)} 轮
+                </Text>
+              </View>
+              <View style={s.heroPairDivider} />
+              <View style={s.heroPairSecondary}>
+                <Text numberOfLines={1} style={s.heroSecondaryLabel}>
+                  新会话冷启动
+                </Text>
+                <View style={s.heroSecondaryValueLine}>
+                  <Text style={s.heroSecondaryValue}>{split.coldHitPercent ?? "—"}</Text>
+                  {split.coldHitPercent !== null ? <Text style={s.heroSecondaryUnit}>%</Text> : null}
+                </View>
+                <Text numberOfLines={1} style={s.heroCaption}>
+                  {groupDigits(split.coldTurnCount)} 轮
+                  {coldShareText ? ` · ${coldShareText}` : ""}
+                </Text>
+              </View>
+            </View>
+          ) : (
+            <View style={s.heroValueBlock}>
+              <Text numberOfLines={1} style={s.heroEyebrow}>
+                首轮命中（含冷启动）
+              </Text>
+              <View style={s.heroValueLine}>
+                <Text style={[s.heroValue, { color: bandColor(colors, band) }]}>{primary ?? "—"}</Text>
+                {primary !== null ? <Text style={s.heroUnit}>%</Text> : null}
+              </View>
+              <Text style={s.heroCaption}>{groupDigits(dashboard.cache.turnCount)} 轮</Text>
+            </View>
+          )}
 
-      <View style={s.pairBars}>
-        {rows.map((row) => (
-          <View key={row.label} style={s.pairRow}>
-            <Text style={s.pairLabel}>{row.label}</Text>
-            <View style={s.pairMeter}>
+          <View style={s.compareBars}>
+            <Meter
+              s={s}
+              percent={primary}
+              color={bandColor(colors, band)}
+              height={10}
+              markerPercent={GOOD_PERCENT}
+            />
+            {split ? (
               <Meter
                 s={s}
-                percent={row.value}
-                color={bandColor(colors, hitBand(row.value))}
-                height={row.height}
-                markerPercent={GOOD_PERCENT}
+                percent={split.coldHitPercent}
+                color={colors.foregroundMuted}
+                fillOpacity={coldOpacity}
+                height={5}
               />
-            </View>
-            <Text style={s.pairValue}>{percentText(row.value)}</Text>
-          </View>
-        ))}
-        <View style={s.pairLegendRow}>
-          <View style={s.pairLabelSpacer} />
-          <View style={s.pairLegendTrack}>
-            <View style={[s.pairLegend, { left: pct(GOOD_PERCENT) }]}>
-              <Text numberOfLines={1} style={s.pairLegendText}>
-                良好线 {GOOD_PERCENT}%
-              </Text>
+            ) : null}
+            <View style={s.compareLegendTrack}>
+              <View style={[s.pairLegend, { left: pct(GOOD_PERCENT) }]}>
+                <Text numberOfLines={1} style={s.pairLegendText}>
+                  良好线 {GOOD_PERCENT}%
+                </Text>
+              </View>
             </View>
           </View>
-          <View style={s.pairValueSpacer} />
-        </View>
-      </View>
+        </>
+      )}
 
       <View style={s.cardFoot}>
         <Text numberOfLines={1} style={s.footText}>
-          <Text style={s.footStrong}>{groupDigits(dashboard.cache.turnCount)}</Text> 轮 ·{" "}
-          <Text style={s.footStrong}>{groupDigits(dashboard.cache.callCount)}</Text> 次调用
+          全部调用 <Text style={s.footStrong}>{percentText(turn)}</Text> ·{" "}
+          {groupDigits(dashboard.cache.callCount)} 次
         </Text>
         <Text numberOfLines={1} style={s.footText}>
           命中 <Text style={s.footStrong}>{formatTokensShort(dashboard.cache.allCachedTokens)}</Text>{" "}
@@ -609,6 +750,7 @@ function CompactionCard({
   config: IdleCompactConfig | null;
   openSettings: () => void;
 }) {
+  const [showEvents, setShowEvents] = useState(false);
   const { compactions } = dashboard;
   const total = compactions.autoCount + compactions.manualCount;
   const saved =
@@ -643,11 +785,6 @@ function CompactionCard({
             <Icon name="Minimize2" size={16} color={colors.foregroundMuted} />
           </View>
           <Text style={s.compactEmptyTitle}>这段时间还没有压缩</Text>
-          <Text style={s.compactEmptyBody}>
-            {threshold
-              ? `会话上下文超过 ${threshold} 并闲置到时后，会自动压缩。`
-              : "会话上下文超过阈值并闲置到时后，会自动压缩。"}
-          </Text>
         </View>
       ) : (
         <>
@@ -660,19 +797,39 @@ function CompactionCard({
               压缩后省下的读取（估算）{countParts.length > 0 ? ` · ${countParts.join(" · ")}` : ""}
             </Text>
           </View>
-          <View style={s.eventList}>
-            {events.map((event) => (
-              <CompactionEventRow
-                key={event.id}
-                s={s}
-                colors={colors}
-                event={event}
-                todayKey={todayKey}
-                showHost={dashboard.hostCount > 1}
-              />
-            ))}
-            {remaining > 0 ? <Text style={s.eventMore}>另有 {remaining} 次压缩</Text> : null}
-          </View>
+          {events.length > 0 ? (
+            <View style={s.eventDisclosure}>
+              <Tap
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showEvents }}
+                onPress={() => setShowEvents((open) => !open)}
+                style={s.eventToggle}
+                activeStyle={s.iconButtonActive}
+              >
+                <Text style={s.eventToggleText}>
+                  {showEvents ? "收起记录" : `最近 ${groupDigits(dashboard.recentEvents.length)} 次记录`}
+                </Text>
+                <View style={showEvents ? s.chevronOpen : undefined}>
+                  <Icon name="ChevronDown" size={13} color={colors.foregroundMuted} />
+                </View>
+              </Tap>
+              {showEvents ? (
+                <View style={s.eventList}>
+                  {events.map((event) => (
+                    <CompactionEventRow
+                      key={event.id}
+                      s={s}
+                      colors={colors}
+                      event={event}
+                      todayKey={todayKey}
+                      showHost={dashboard.hostCount > 1}
+                    />
+                  ))}
+                  {remaining > 0 ? <Text style={s.eventMore}>另有 {remaining} 次压缩</Text> : null}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
         </>
       )}
       <View style={s.cardFoot}>
@@ -819,6 +976,9 @@ function DailyCard({
   const [hovered, setHovered] = useState<number | null>(null);
   const [pinned, setPinned] = useState<number | null>(null);
   const focus = hovered ?? pinned;
+  const hasSplit = days.length > 0 && days.every((day) => day.entrySplit !== undefined);
+  const primaryHitOf = (day: DailyDashboardBucket): number | null =>
+    hasSplit ? (day.entrySplit?.warmHitPercent ?? null) : day.entryHitPercent;
 
   const stats = useMemo(() => {
     let low: number | null = null;
@@ -826,12 +986,16 @@ function DailyCard({
     let lowValue = Number.POSITIVE_INFINITY;
     let highValue = Number.NEGATIVE_INFINITY;
     let measured = 0;
+    let activeDays = 0;
     let good = 0;
     let maxTurns = 0;
     for (let index = 0; index < days.length; index += 1) {
       const day = days[index]!;
       maxTurns = Math.max(maxTurns, day.turnCount);
-      const value = day.entryHitPercent;
+      if (day.turnCount > 0 || day.entryHitPercent !== null) {
+        activeDays += 1;
+      }
+      const value = hasSplit ? (day.entrySplit?.warmHitPercent ?? null) : day.entryHitPercent;
       if (value === null) continue;
       measured += 1;
       if (value >= GOOD_PERCENT) good += 1;
@@ -844,8 +1008,8 @@ function DailyCard({
         high = index;
       }
     }
-    return { low, high, measured, good, maxTurns };
-  }, [days]);
+    return { low, high, measured, activeDays, good, maxTurns };
+  }, [days, hasSplit]);
 
   const hasCompactions = days.some((day) => day.autoCount + day.manualCount > 0);
   const baseLabels = useMemo(() => {
@@ -857,14 +1021,14 @@ function DailyCard({
   const focusDay = focus !== null ? days[focus] : undefined;
   let latest: number | null = null;
   for (let index = days.length - 1; index >= 0; index -= 1) {
-    if (days[index]!.entryHitPercent !== null) {
+    if (primaryHitOf(days[index]!) !== null) {
       latest = index;
       break;
     }
   }
   let previous: number | null = null;
   for (let index = (latest ?? 0) - 1; index >= 0; index -= 1) {
-    if (days[index]!.entryHitPercent !== null) {
+    if (primaryHitOf(days[index]!) !== null) {
       previous = index;
       break;
     }
@@ -872,7 +1036,7 @@ function DailyCard({
   const latestDelta =
     latest !== null && previous !== null
       ? (() => {
-          const delta = days[latest]!.entryHitPercent! - days[previous]!.entryHitPercent!;
+          const delta = primaryHitOf(days[latest]!)! - primaryHitOf(days[previous]!)!;
           const sign = delta > 0 ? "+" : delta < 0 ? "−" : "±";
           return `${compact ? "较前日" : "较前一天"} ${sign}${Math.abs(delta)} 点`;
         })()
@@ -888,13 +1052,16 @@ function DailyCard({
         ];
   const firstKey = days[0]!.date;
   const lastKey = days[days.length - 1]!.date;
+  const inactiveDays = days.length - (hasSplit ? stats.activeDays : stats.measured);
 
   const togglePin = (index: number) => setPinned((current) => (current === index ? null : index));
+
+  if (hasSplit && stats.measured === 0) return null;
 
   return (
     <Card
       s={s}
-      title="每日首次调用命中"
+      title={hasSplit ? "每日续聊首轮" : "每日首轮命中（含冷启动）"}
       meta={
         <View style={s.legend}>
           <LegendSwatch s={s} color={colors.statusSuccess} label="良好" />
@@ -910,257 +1077,364 @@ function DailyCard({
       }
     >
       <View style={s.inspector}>
-        <View style={s.inspectorHead}>
-          <Text numberOfLines={1} style={s.inspectorTitle}>
-            {focusDay
-              ? longDay(focusDay.date, todayKey)
-              : `${shortDay(firstKey, todayKey)} – ${shortDay(lastKey, todayKey)} · 共 ${days.length} 天${
-                  !compact && days.length - stats.measured > 0
-                    ? `，${days.length - stats.measured} 天无对话`
-                    : ""
-                }`}
-          </Text>
-          {pinned !== null ? (
-            <Tap
-              accessibilityRole="button"
-              accessibilityLabel="取消选中"
-              onPress={() => {
-                setPinned(null);
-                setHovered(null);
-              }}
-              hitSlop={8}
-              style={s.clearPin}
-              activeStyle={s.iconButtonActive}
-            >
-              <Icon name="X" size={12} color={colors.foregroundMuted} />
-            </Tap>
-          ) : (
-            <Text numberOfLines={1} style={s.inspectorHint}>
-              {compact ? "点按柱子看当天" : "悬停或点按查看当天"}
-            </Text>
-          )}
-        </View>
-        <View style={s.inspectorCells}>
-          {focusDay ? (
-            focusDay.entryHitPercent === null ? (
-              <Text style={s.inspectorEmpty}>这一天没有对话，所以没有命中数据</Text>
-            ) : (
-              <>
-                <InspectorCell
-                  s={s}
-                  label="首次调用"
-                  value={percentText(focusDay.entryHitPercent)}
-                  color={bandColor(colors, hitBand(focusDay.entryHitPercent))}
-                  sub={BAND_LABEL[hitBand(focusDay.entryHitPercent)]}
-                />
-                <InspectorCell
-                  s={s}
-                  label="全部调用"
-                  value={percentText(focusDay.turnHitPercent)}
-                  sub="命中率"
-                />
-                <InspectorCell
-                  s={s}
-                  label="对话"
-                  value={`${groupDigits(focusDay.turnCount)} 轮`}
-                  sub={`命中 ${formatTokensShort(focusDay.allCachedTokens)}`}
-                />
-                <InspectorCell
-                  s={s}
-                  label="压缩"
-                  value={
-                    focusDay.autoCount + focusDay.manualCount > 0
-                      ? `${focusDay.autoCount + focusDay.manualCount} 次`
-                      : "—"
-                  }
-                  sub={
-                    focusDay.postCompactSavedTokens > 0
-                      ? `省 ${formatTokensShort(focusDay.postCompactSavedTokens)}`
-                      : " "
-                  }
-                />
-              </>
-            )
-          ) : (
-            <>
-              <InspectorCell
-                s={s}
-                label={latest !== null && days[latest]!.date === todayKey ? "今天" : "最近一天"}
-                value={latest !== null ? percentText(days[latest]!.entryHitPercent) : "—"}
-                color={
-                  latest !== null
-                    ? bandColor(colors, hitBand(days[latest]!.entryHitPercent))
-                    : undefined
-                }
-                sub={latestDelta}
-              />
-              <InspectorCell
-                s={s}
-                label="最低"
-                value={stats.low !== null ? percentText(days[stats.low]!.entryHitPercent) : "—"}
-                sub={stats.low !== null ? shortDay(days[stats.low]!.date, todayKey) : " "}
-                onPress={stats.low !== null ? () => togglePin(stats.low!) : undefined}
-              />
-              <InspectorCell
-                s={s}
-                label="最高"
-                value={stats.high !== null ? percentText(days[stats.high]!.entryHitPercent) : "—"}
-                sub={stats.high !== null ? shortDay(days[stats.high]!.date, todayKey) : " "}
-                onPress={stats.high !== null ? () => togglePin(stats.high!) : undefined}
-              />
-              <InspectorCell
-                s={s}
-                label={`≥ ${GOOD_PERCENT}% 的天数`}
-                value={`${stats.good} / ${stats.measured}`}
-                sub={`${stats.measured} 天有对话`}
-              />
-            </>
-          )}
-        </View>
-      </View>
-
-      <View style={s.chartRow}>
-        <View style={s.gutter} pointerEvents="none">
-          {[100, GOOD_PERCENT, FAIR_PERCENT].map((tick) => (
-            <Text
-              key={tick}
-              style={[
-                s.gutterLabel,
-                { top: PLOT_HEIGHT * (1 - tick / 100) - 7 },
-                tick === GOOD_PERCENT && s.gutterLabelStrong,
-              ]}
-            >
-              {`${tick}%`}
-            </Text>
-          ))}
-          <Text
-            style={[
-              s.gutterLabel,
-              { top: PLOT_HEIGHT + MARKER_LANE_HEIGHT + VOLUME_HEIGHT - 14 },
-            ]}
-          >
-            轮
-          </Text>
-        </View>
-
-        <View style={s.plot}>
-          <View style={[s.gridLayer, { height: PLOT_HEIGHT }]} pointerEvents="none">
-            {[100, FAIR_PERCENT].map((tick) => (
-              <View key={tick} style={[s.gridLine, { top: PLOT_HEIGHT * (1 - tick / 100) }]} />
-            ))}
-            <View style={[s.gridBase, { top: PLOT_HEIGHT - 1 }]} />
-          </View>
-
-          <View style={s.columns}>
-            {days.map((day, index) => {
-              const value = day.entryHitPercent;
-              const band = hitBand(value);
-              const isFocus = focus === index;
-              const dimmed = focus !== null && !isFocus;
-              const compactions = day.autoCount + day.manualCount;
-              const volume =
-                stats.maxTurns > 0 && day.turnCount > 0
-                  ? Math.max(2, (day.turnCount / stats.maxTurns) * (VOLUME_HEIGHT - 4))
-                  : 0;
-              return (
-                <Pressable
-                  key={day.date}
+            <View style={s.inspectorHead}>
+              <Text numberOfLines={1} style={s.inspectorTitle}>
+                {focusDay
+                  ? longDay(focusDay.date, todayKey)
+                  : `${shortDay(firstKey, todayKey)} – ${shortDay(lastKey, todayKey)} · 共 ${days.length} 天${
+                      !compact && inactiveDays > 0 ? `，${inactiveDays} 天无对话` : ""
+                    }`}
+              </Text>
+              {pinned !== null ? (
+                <Tap
                   accessibilityRole="button"
-                  accessibilityState={{ selected: pinned === index }}
-                  accessibilityLabel={
-                    value === null
-                      ? `${longDay(day.date, todayKey)}，无对话`
-                      : `${longDay(day.date, todayKey)}，首次调用命中 ${value}%，${day.turnCount} 轮`
-                  }
-                  onHoverIn={() => setHovered(index)}
-                  onHoverOut={() => setHovered((current) => (current === index ? null : current))}
-                  onPress={() => togglePin(index)}
-                  style={s.column}
+                  accessibilityLabel="取消选中"
+                  onPress={() => {
+                    setPinned(null);
+                    setHovered(null);
+                  }}
+                  hitSlop={8}
+                  style={s.clearPin}
+                  activeStyle={s.iconButtonActive}
                 >
-                  {isFocus ? <View style={s.columnFocus} pointerEvents="none" /> : null}
-                  <View style={s.columnPlot}>
-                    {value !== null ? (
-                      <View
-                        style={[
-                          s.bar,
-                          {
-                            height: Math.max(4, (PLOT_HEIGHT - 2) * (value / 100)),
-                            opacity: dimmed ? 0.5 : 1,
-                          },
-                        ]}
-                      >
-                        <View
-                          style={[
-                            StyleSheet.absoluteFill,
-                            {
-                              backgroundColor: bandColor(colors, band),
-                              opacity: isFocus ? 0.9 : dark ? 0.34 : 0.26,
-                            },
-                          ]}
-                        />
-                        <View style={[s.barCap, { backgroundColor: bandColor(colors, band) }]} />
-                      </View>
-                    ) : (
-                      <Text style={s.barEmptyText}>无</Text>
-                    )}
-                  </View>
-                  <View style={s.markerLane}>
-                    {compactions > 0 ? (
-                      <View
-                        style={[
-                          s.diamond,
-                          { backgroundColor: colors.foreground, opacity: dimmed ? 0.35 : 1 },
-                        ]}
+                  <Icon name="X" size={12} color={colors.foregroundMuted} />
+                </Tap>
+              ) : (
+                <Text numberOfLines={1} style={s.inspectorHint}>
+                  {compact ? "点按柱子看当天" : "悬停或点按查看当天"}
+                </Text>
+              )}
+            </View>
+            <View style={s.inspectorCells}>
+              {focusDay ? (
+                hasSplit && focusDay.entrySplit ? (
+                  focusDay.turnCount === 0 &&
+                  focusDay.entryHitPercent === null &&
+                  focusDay.entrySplit.warmHitPercent === null &&
+                  focusDay.entrySplit.coldHitPercent === null ? (
+                    <Text style={s.inspectorEmpty}>这一天没有对话，所以没有命中数据</Text>
+                  ) : (
+                    <>
+                      <InspectorCell
+                        s={s}
+                        label="续聊首轮"
+                        value={percentText(focusDay.entrySplit.warmHitPercent)}
+                        color={bandColor(colors, hitBand(focusDay.entrySplit.warmHitPercent))}
+                        sub={
+                          focusDay.entrySplit.warmHitPercent === null
+                            ? "无续聊"
+                            : compact
+                              ? `${groupDigits(focusDay.entrySplit.warmTurnCount)} 轮`
+                              : `${groupDigits(focusDay.entrySplit.warmTurnCount)} 轮 · ${
+                                  BAND_LABEL[hitBand(focusDay.entrySplit.warmHitPercent)]
+                                }`
+                        }
                       />
-                    ) : null}
-                  </View>
-                  <View style={s.volumeLane}>
-                    {volume > 0 ? (
-                      <View
-                        style={[
-                          s.volumeBar,
-                          { height: volume, opacity: isFocus ? 0.75 : dimmed ? 0.16 : 0.32 },
-                        ]}
+                      <InspectorCell
+                        s={s}
+                        label={compact ? "冷启动" : "新会话冷启动"}
+                        value={percentText(focusDay.entrySplit.coldHitPercent)}
+                        color={colors.foregroundMuted}
+                        sub={
+                          focusDay.entrySplit.coldTurnCount > 0
+                            ? `${groupDigits(focusDay.entrySplit.coldTurnCount)} 轮`
+                            : "无新会话"
+                        }
                       />
-                    ) : null}
-                  </View>
-                </Pressable>
-              );
-            })}
+                      <InspectorCell
+                        s={s}
+                        label="全部调用"
+                        value={percentText(focusDay.turnHitPercent)}
+                        sub={
+                          focusDay.allTotalTokens > 0
+                            ? `命中 ${formatTokensShort(focusDay.allCachedTokens)}`
+                            : `${groupDigits(focusDay.turnCount)} 轮`
+                        }
+                      />
+                      <InspectorCell
+                        s={s}
+                        label="压缩"
+                        value={
+                          focusDay.autoCount + focusDay.manualCount > 0
+                            ? `${focusDay.autoCount + focusDay.manualCount} 次`
+                            : "—"
+                        }
+                        sub={
+                          focusDay.postCompactSavedTokens > 0
+                            ? `省 ${formatTokensShort(focusDay.postCompactSavedTokens)}`
+                            : " "
+                        }
+                      />
+                    </>
+                  )
+                ) : focusDay.entryHitPercent === null ? (
+                  <Text style={s.inspectorEmpty}>这一天没有对话，所以没有命中数据</Text>
+                ) : (
+                  <>
+                    <InspectorCell
+                      s={s}
+                      label="首轮命中"
+                      value={percentText(focusDay.entryHitPercent)}
+                      color={bandColor(colors, hitBand(focusDay.entryHitPercent))}
+                      sub={BAND_LABEL[hitBand(focusDay.entryHitPercent)]}
+                    />
+                    <InspectorCell
+                      s={s}
+                      label="全部调用"
+                      value={percentText(focusDay.turnHitPercent)}
+                      sub="命中率"
+                    />
+                    <InspectorCell
+                      s={s}
+                      label="对话"
+                      value={`${groupDigits(focusDay.turnCount)} 轮`}
+                      sub={`命中 ${formatTokensShort(focusDay.allCachedTokens)}`}
+                    />
+                    <InspectorCell
+                      s={s}
+                      label="压缩"
+                      value={
+                        focusDay.autoCount + focusDay.manualCount > 0
+                          ? `${focusDay.autoCount + focusDay.manualCount} 次`
+                          : "—"
+                      }
+                      sub={
+                        focusDay.postCompactSavedTokens > 0
+                          ? `省 ${formatTokensShort(focusDay.postCompactSavedTokens)}`
+                          : " "
+                      }
+                    />
+                  </>
+                )
+              ) : hasSplit ? (
+                <>
+                  <InspectorCell
+                    s={s}
+                    label={latest !== null && days[latest]!.date === todayKey ? "今天续聊" : "最近续聊"}
+                    value={latest !== null ? percentText(primaryHitOf(days[latest]!)) : "—"}
+                    color={
+                      latest !== null
+                        ? bandColor(colors, hitBand(primaryHitOf(days[latest]!)))
+                        : colors.foregroundMuted
+                    }
+                    sub={latestDelta}
+                  />
+                  <InspectorCell
+                    s={s}
+                    label="续聊最低"
+                    value={stats.low !== null ? percentText(primaryHitOf(days[stats.low]!)) : "—"}
+                    sub={stats.low !== null ? shortDay(days[stats.low]!.date, todayKey) : " "}
+                    onPress={stats.low !== null ? () => togglePin(stats.low!) : undefined}
+                  />
+                  <InspectorCell
+                    s={s}
+                    label="续聊最高"
+                    value={stats.high !== null ? percentText(primaryHitOf(days[stats.high]!)) : "—"}
+                    sub={stats.high !== null ? shortDay(days[stats.high]!.date, todayKey) : " "}
+                    onPress={stats.high !== null ? () => togglePin(stats.high!) : undefined}
+                  />
+                  <InspectorCell
+                    s={s}
+                    label={`≥ ${GOOD_PERCENT}% 天数`}
+                    value={`${stats.good} / ${stats.measured}`}
+                    sub={`${stats.measured} 天有续聊`}
+                  />
+                </>
+              ) : (
+                <>
+                  <InspectorCell
+                    s={s}
+                    label={latest !== null && days[latest]!.date === todayKey ? "今天" : "最近一天"}
+                    value={latest !== null ? percentText(days[latest]!.entryHitPercent) : "—"}
+                    color={
+                      latest !== null
+                        ? bandColor(colors, hitBand(days[latest]!.entryHitPercent))
+                        : undefined
+                    }
+                    sub={latestDelta}
+                  />
+                  <InspectorCell
+                    s={s}
+                    label="最低"
+                    value={stats.low !== null ? percentText(days[stats.low]!.entryHitPercent) : "—"}
+                    sub={stats.low !== null ? shortDay(days[stats.low]!.date, todayKey) : " "}
+                    onPress={stats.low !== null ? () => togglePin(stats.low!) : undefined}
+                  />
+                  <InspectorCell
+                    s={s}
+                    label="最高"
+                    value={stats.high !== null ? percentText(days[stats.high]!.entryHitPercent) : "—"}
+                    sub={stats.high !== null ? shortDay(days[stats.high]!.date, todayKey) : " "}
+                    onPress={stats.high !== null ? () => togglePin(stats.high!) : undefined}
+                  />
+                  <InspectorCell
+                    s={s}
+                    label={`≥ ${GOOD_PERCENT}% 天数`}
+                    value={`${stats.good} / ${stats.measured}`}
+                    sub={`${stats.measured} 天有对话`}
+                  />
+                </>
+              )}
+            </View>
           </View>
 
-          <View style={[s.targetLayer, { top: PLOT_HEIGHT * (1 - GOOD_PERCENT / 100) }]} pointerEvents="none">
-            <DashedLine color={colors.foreground} opacity={0.45} />
-          </View>
-        </View>
-      </View>
-
-      <View style={s.axisRow}>
-        <View style={s.axisSpacer} />
-        <View style={s.axis}>
-          {labelIndexes.map((index) => {
-            const n = days.length;
-            const edge = n > 8 ? (index === 0 ? "start" : index === n - 1 ? "end" : null) : null;
-            return (
+          <View style={s.chartRow}>
+            <View style={s.gutter} pointerEvents="none">
+              {[100, GOOD_PERCENT, FAIR_PERCENT].map((tick) => (
+                <Text
+                  key={tick}
+                  style={[
+                    s.gutterLabel,
+                    { top: PLOT_HEIGHT * (1 - tick / 100) - 7 },
+                    tick === GOOD_PERCENT && s.gutterLabelStrong,
+                  ]}
+                >
+                  {`${tick}%`}
+                </Text>
+              ))}
               <Text
-                key={index}
-                numberOfLines={1}
                 style={[
-                  s.axisLabel,
-                  focus === index && s.axisLabelFocus,
-                  edge === "start"
-                    ? { left: 0, textAlign: "left" }
-                    : edge === "end"
-                      ? { right: 0, textAlign: "right" }
-                      : { left: pct(((index + 0.5) / n) * 100), marginLeft: -24, textAlign: "center" },
+                  s.gutterLabel,
+                  { top: PLOT_HEIGHT + MARKER_LANE_HEIGHT + VOLUME_HEIGHT - 14 },
                 ]}
               >
-                {shortDay(days[index]!.date, todayKey)}
+                轮
               </Text>
-            );
-          })}
-        </View>
-      </View>
+            </View>
+
+            <View style={s.plot}>
+              <View style={[s.gridLayer, { height: PLOT_HEIGHT }]} pointerEvents="none">
+                {[100, FAIR_PERCENT].map((tick) => (
+                  <View key={tick} style={[s.gridLine, { top: PLOT_HEIGHT * (1 - tick / 100) }]} />
+                ))}
+                <View style={[s.gridBase, { top: PLOT_HEIGHT - 1 }]} />
+              </View>
+
+              <View style={s.columns}>
+                {days.map((day, index) => {
+                  const value = primaryHitOf(day);
+                  const band = hitBand(value);
+                  const isFocus = focus === index;
+                  const dimmed = focus !== null && !isFocus;
+                  const compactions = day.autoCount + day.manualCount;
+                  const isColdOnly = hasSplit && value === null && day.turnCount > 0;
+                  const volume =
+                    stats.maxTurns > 0 && day.turnCount > 0
+                      ? Math.max(2, (day.turnCount / stats.maxTurns) * (VOLUME_HEIGHT - 4))
+                      : 0;
+                  const dayAccessibilityLabel = hasSplit
+                    ? day.turnCount === 0 && day.entryHitPercent === null
+                      ? `${longDay(day.date, todayKey)}，无对话`
+                      : `${longDay(day.date, todayKey)}，续聊首轮命中 ${percentText(
+                          day.entrySplit!.warmHitPercent,
+                        )}，新会话冷启动 ${percentText(day.entrySplit!.coldHitPercent)}，${day.turnCount} 轮`
+                    : value === null
+                      ? `${longDay(day.date, todayKey)}，无对话`
+                      : `${longDay(day.date, todayKey)}，首轮命中（含冷启动）${value}%，${day.turnCount} 轮`;
+                  return (
+                    <Pressable
+                      key={day.date}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: pinned === index }}
+                      accessibilityLabel={dayAccessibilityLabel}
+                      onHoverIn={() => setHovered(index)}
+                      onHoverOut={() => setHovered((current) => (current === index ? null : current))}
+                      onPress={() => togglePin(index)}
+                      style={s.column}
+                    >
+                      {isFocus ? <View style={s.columnFocus} pointerEvents="none" /> : null}
+                      <View style={s.columnPlot}>
+                        {value !== null ? (
+                          <View
+                            style={[
+                              s.bar,
+                              {
+                                height: Math.max(4, (PLOT_HEIGHT - 2) * (value / 100)),
+                                opacity: dimmed ? 0.5 : 1,
+                              },
+                            ]}
+                          >
+                            <View
+                              style={[
+                                StyleSheet.absoluteFill,
+                                {
+                                  backgroundColor: bandColor(colors, band),
+                                  opacity: isFocus ? 0.9 : dark ? 0.34 : 0.26,
+                                },
+                              ]}
+                            />
+                            <View style={[s.barCap, { backgroundColor: bandColor(colors, band) }]} />
+                          </View>
+                        ) : isColdOnly ? (
+                          <Text style={s.barEmptyText}>—</Text>
+                        ) : (
+                          <Text style={s.barEmptyText}>无</Text>
+                        )}
+                      </View>
+                      <View style={s.markerLane}>
+                        {compactions > 0 ? (
+                          <View
+                            style={[
+                              s.diamond,
+                              { backgroundColor: colors.foreground, opacity: dimmed ? 0.35 : 1 },
+                            ]}
+                          />
+                        ) : null}
+                      </View>
+                      <View style={s.volumeLane}>
+                        {volume > 0 ? (
+                          <View
+                            style={[
+                              s.volumeBar,
+                              { height: volume, opacity: isFocus ? 0.75 : dimmed ? 0.16 : 0.32 },
+                            ]}
+                          />
+                        ) : null}
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <View
+                style={[s.targetLayer, { top: PLOT_HEIGHT * (1 - GOOD_PERCENT / 100) }]}
+                pointerEvents="none"
+              >
+                <DashedLine color={colors.foreground} opacity={0.45} />
+              </View>
+            </View>
+          </View>
+
+          <View style={s.axisRow}>
+            <View style={s.axisSpacer} />
+            <View style={s.axis}>
+              {labelIndexes.map((index) => {
+                const n = days.length;
+                const edge = n > 8 ? (index === 0 ? "start" : index === n - 1 ? "end" : null) : null;
+                return (
+                  <Text
+                    key={index}
+                    numberOfLines={1}
+                    style={[
+                      s.axisLabel,
+                      focus === index && s.axisLabelFocus,
+                      edge === "start"
+                        ? { left: 0, textAlign: "left" }
+                        : edge === "end"
+                          ? { right: 0, textAlign: "right" }
+                          : {
+                              left: pct(((index + 0.5) / n) * 100),
+                              marginLeft: -24,
+                              textAlign: "center",
+                            },
+                    ]}
+                  >
+                    {shortDay(days[index]!.date, todayKey)}
+                  </Text>
+                );
+              })}
+            </View>
+          </View>
     </Card>
   );
 }
@@ -1221,6 +1495,7 @@ function EnginesCard({
   dashboard,
   config,
   compact,
+  dark,
   openSettings,
 }: {
   s: Styles;
@@ -1228,9 +1503,9 @@ function EnginesCard({
   dashboard: AggregatedDashboard;
   config: IdleCompactConfig | null;
   compact: boolean;
+  dark: boolean;
   openSettings: () => void;
 }) {
-  const [hovered, setHovered] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
 
   const engines = useMemo(
@@ -1244,87 +1519,172 @@ function EnginesCard({
   const totalTurns = engines.reduce((sum, item) => sum + item.turnCount, 0);
   if (engines.length === 0) return null;
 
+  const hasSplit = engines.every((item) => item.entrySplit !== undefined);
+  const isColdOnly = Boolean(
+    hasSplit && dashboard.cache.entrySplit && dashboard.cache.entrySplit.warmTurnCount === 0,
+  );
+  const coldOpacity = coldBarOpacity(dark);
+
   return (
     <Card
       s={s}
       title="引擎"
-      meta={<Text style={s.cardMeta}>轮次占比 · 首次调用命中</Text>}
+      meta={
+        <Text numberOfLines={1} style={s.cardMeta}>
+          {isColdOnly
+            ? compact
+              ? "新会话冷启动"
+              : "Token 命中 · 新会话冷启动"
+            : hasSplit
+              ? compact
+                ? "续聊首轮 / 冷启动"
+                : "Token 命中 · 续聊首轮 / 新会话冷启动"
+              : compact
+                ? "首轮命中（含冷启动）"
+                : "Token 命中 · 首轮命中（含冷启动）"}
+        </Text>
+      }
     >
-      <View style={s.shareBar}>
-        {engines.map((item, index) => {
-          const share = totalTurns > 0 ? item.turnCount / totalTurns : 0;
-          if (share <= 0) return null;
-          const lit = hovered === null || hovered === item.engine;
-          return (
-            <View
-              key={item.engine}
-              style={[
-                s.shareSegment,
-                {
-                  flex: Math.max(share, 0.025),
-                  backgroundColor: colors.foreground,
-                  opacity: (ENGINE_SHADES[index] ?? 0.2) * (lit ? 1 : 0.4),
-                },
-              ]}
-            />
-          );
-        })}
-      </View>
-
       <View style={s.engineList}>
-        {engines.map((item, index) => {
-          const share = totalTurns > 0 ? Math.round((item.turnCount / totalTurns) * 100) : 0;
-          const band = hitBand(item.entryHitPercent);
+        {engines.map((item) => {
+          const shareText =
+            totalTurns > 0 && item.turnCount > 0
+              ? (() => {
+                  const rounded = Math.round((item.turnCount / totalTurns) * 100);
+                  return rounded === 0 ? "<1%" : `${rounded}%`;
+                })()
+              : "0%";
+          const split = item.entrySplit;
+          const primary = split ? split.warmHitPercent : item.entryHitPercent;
+          const band = hitBand(primary);
           const isOpen = expanded === item.engine;
           const compactCount = item.autoCount + item.manualCount;
+          const compactionDetail =
+            compactCount > 0
+              ? item.postCompactSavedTokens > 0
+                ? `${compactCount} 次 · 省 ${formatTokensShort(item.postCompactSavedTokens)}`
+                : item.shedContextTokens > 0
+                  ? `${compactCount} 次 · 释放 ${formatTokensShort(item.shedContextTokens)}`
+                  : `${compactCount} 次`
+              : idleRuleText(item.engine, config);
           return (
             <View key={item.engine} style={[s.engineItem, isOpen && s.engineItemOpen]}>
               <Tap
                 accessibilityRole="button"
                 accessibilityState={{ expanded: isOpen }}
-                accessibilityLabel={`${engineDisplayName(item.engine)}，${item.turnCount} 轮，首次调用命中 ${percentText(item.entryHitPercent)}`}
-                onHoverIn={() => setHovered(item.engine)}
-                onHoverOut={() => setHovered((current) => (current === item.engine ? null : current))}
+                accessibilityLabel={
+                  isColdOnly && split
+                    ? `${engineDisplayName(item.engine)}，${item.turnCount} 轮，新会话冷启动 ${percentText(
+                        split.coldHitPercent,
+                      )}`
+                    : split
+                      ? `${engineDisplayName(item.engine)}，${item.turnCount} 轮，续聊首轮命中 ${percentText(
+                          split.warmHitPercent,
+                        )}，新会话冷启动 ${percentText(split.coldHitPercent)}`
+                      : `${engineDisplayName(item.engine)}，${item.turnCount} 轮，首轮命中（含冷启动）${percentText(
+                          item.entryHitPercent,
+                        )}`
+                }
                 onPress={() => setExpanded((current) => (current === item.engine ? null : item.engine))}
                 style={s.engineRow}
                 activeStyle={isOpen ? null : s.engineRowHover}
               >
                 <View style={s.engineIdentity}>
-                  <View
-                    style={[
-                      s.engineSwatch,
-                      { backgroundColor: colors.foreground, opacity: ENGINE_SHADES[index] ?? 0.2 },
-                    ]}
-                  />
                   <View style={s.engineNames}>
                     <Text numberOfLines={1} style={s.engineName}>
                       {engineDisplayName(item.engine)}
                     </Text>
                     <Text numberOfLines={1} style={s.engineVolume}>
-                      {groupDigits(item.turnCount)} 轮 · 占 {share}%
+                      {compact
+                        ? `${groupDigits(item.turnCount)} 轮 · ${shareText}`
+                        : `${groupDigits(item.turnCount)} 轮 · 占 ${shareText}`}
                     </Text>
                   </View>
                 </View>
-                <View style={s.engineMeter}>
-                  <Meter
-                    s={s}
-                    percent={item.entryHitPercent}
-                    color={bandColor(colors, band)}
-                    height={8}
-                    markerPercent={GOOD_PERCENT}
-                  />
-                </View>
-                <Text style={[s.enginePercent, { color: bandColor(colors, band) }]}>
-                  {percentText(item.entryHitPercent)}
-                </Text>
+                {isColdOnly && split ? (
+                  <View style={s.engineMeter}>
+                    <Meter
+                      s={s}
+                      percent={split.coldHitPercent}
+                      color={colors.foregroundMuted}
+                      fillOpacity={coldOpacity}
+                      height={8}
+                    />
+                  </View>
+                ) : split ? (
+                  <View style={[s.engineMeter, s.engineMetersSplit]}>
+                    <Meter
+                      s={s}
+                      percent={split.warmHitPercent}
+                      color={bandColor(colors, band)}
+                      height={8}
+                      markerPercent={GOOD_PERCENT}
+                    />
+                    <Meter
+                      s={s}
+                      percent={split.coldHitPercent}
+                      color={colors.foregroundMuted}
+                      fillOpacity={coldOpacity}
+                      height={4}
+                    />
+                  </View>
+                ) : (
+                  <View style={s.engineMeter}>
+                    <Meter
+                      s={s}
+                      percent={item.entryHitPercent}
+                      color={bandColor(colors, band)}
+                      height={8}
+                      markerPercent={GOOD_PERCENT}
+                    />
+                  </View>
+                )}
+                {isColdOnly && split ? (
+                  <Text style={[s.enginePercent, { color: colors.foreground }]}>
+                    {percentText(split.coldHitPercent)}
+                  </Text>
+                ) : split ? (
+                  <View style={s.engineValues}>
+                    <Text
+                      numberOfLines={1}
+                      style={[s.enginePercent, { color: bandColor(colors, band) }]}
+                    >
+                      {percentText(split.warmHitPercent)}
+                    </Text>
+                    <Text numberOfLines={1} style={s.engineColdPercent}>
+                      冷启动 {percentText(split.coldHitPercent)}
+                    </Text>
+                  </View>
+                ) : (
+                  <Text style={[s.enginePercent, { color: bandColor(colors, band) }]}>
+                    {percentText(item.entryHitPercent)}
+                  </Text>
+                )}
                 <View style={[s.chevron, isOpen && s.chevronOpen]}>
                   <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
                 </View>
               </Tap>
               {isOpen ? (
                 <View style={s.engineDetail}>
-                  <DetailCell s={s} label="全部调用命中" value={percentText(item.turnHitPercent)} />
-                  <DetailCell s={s} label="调用" value={`${groupDigits(item.callCount)} 次`} />
+                  {split ? (
+                    <>
+                      <DetailCell
+                        s={s}
+                        label="续聊 / 冷启动"
+                        value={`${groupDigits(split.warmTurnCount)} / ${groupDigits(split.coldTurnCount)} 轮`}
+                      />
+                      <DetailCell
+                        s={s}
+                        label="全部调用"
+                        value={`${percentText(item.turnHitPercent)} · ${groupDigits(item.callCount)} 次`}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <DetailCell s={s} label="全部调用命中" value={percentText(item.turnHitPercent)} />
+                      <DetailCell s={s} label="调用" value={`${groupDigits(item.callCount)} 次`} />
+                    </>
+                  )}
                   <DetailCell
                     s={s}
                     label="命中 token"
@@ -1333,15 +1693,7 @@ function EnginesCard({
                   <DetailCell
                     s={s}
                     label="自动压缩"
-                    value={
-                      compactCount > 0
-                        ? item.postCompactSavedTokens > 0
-                          ? `${compactCount} 次 · 省 ${formatTokensShort(item.postCompactSavedTokens)}`
-                          : item.shedContextTokens > 0
-                            ? `${compactCount} 次 · 释放 ${formatTokensShort(item.shedContextTokens)}`
-                            : `${compactCount} 次`
-                        : idleRuleText(item.engine, config)
-                    }
+                    value={compactionDetail}
                     action={compact ? undefined : { label: "调整", onPress: openSettings }}
                     colors={colors}
                   />
@@ -1402,7 +1754,7 @@ function Skeleton({ s }: { s: Styles }) {
           <View style={[s.skeletonBlock, { width: 72, height: 12 }]} />
           <View style={[s.skeletonBlock, { width: 120, height: 40 }]} />
           <View style={[s.skeletonBlock, { width: "100%", height: 10 }]} />
-          <View style={[s.skeletonBlock, { width: "100%", height: 6 }]} />
+          <View style={[s.skeletonBlock, { width: "100%", height: 5 }]} />
         </View>
         <View style={[s.card, s.heroCompactCard, s.skeletonCard]}>
           <View style={[s.skeletonBlock, { width: 72, height: 12 }]} />
@@ -1585,9 +1937,11 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
     },
     cardHead: {
       flexDirection: "row",
+      flexWrap: "wrap",
       alignItems: "center",
       justifyContent: "space-between",
-      gap: 10,
+      columnGap: 10,
+      rowGap: 6,
       minHeight: 22,
     },
     cardTitle: {
@@ -1620,6 +1974,82 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
       fontSize: type.badge,
       fontWeight: "600",
     },
+    heroEyebrow: {
+      color: colors.foreground,
+      fontSize: type.caption,
+      fontWeight: "600",
+    },
+    heroPair: {
+      flexDirection: "row",
+      alignItems: "stretch",
+    },
+    heroPairPrimary: {
+      flex: 1.15,
+      minWidth: 0,
+      gap: 4,
+      paddingRight: compact ? 12 : 16,
+    },
+    heroPairDivider: {
+      width: 1,
+      backgroundColor: colors.border,
+      marginVertical: 4,
+    },
+    heroPairSecondary: {
+      flex: 1,
+      minWidth: 0,
+      gap: 4,
+      paddingLeft: compact ? 14 : 20,
+      justifyContent: "space-between",
+    },
+    heroSecondaryLabel: {
+      color: colors.foregroundMuted,
+      fontSize: type.caption,
+      fontWeight: "500",
+    },
+    heroColdHead: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+    },
+    quietTag: {
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 999,
+      backgroundColor: colors.surface2,
+    },
+    quietTagText: {
+      color: colors.foregroundMuted,
+      fontSize: type.badge,
+      fontWeight: "500",
+    },
+    heroColdOnlyValue: {
+      color: colors.foregroundMuted,
+      fontSize: type.hero,
+      lineHeight: type.lineHeight(type.hero, 1.1),
+      fontWeight: "600",
+      letterSpacing: -1.4,
+      fontVariant: tabular,
+    },
+    heroSecondaryValueLine: {
+      flexDirection: "row",
+      alignItems: "flex-end",
+      gap: 2,
+      marginTop: "auto",
+    },
+    heroSecondaryValue: {
+      color: colors.foregroundMuted,
+      fontSize: type.title3xl,
+      lineHeight: type.lineHeight(type.title3xl, 1.15),
+      fontWeight: "600",
+      letterSpacing: -0.8,
+      fontVariant: tabular,
+    },
+    heroSecondaryUnit: {
+      color: colors.foregroundMuted,
+      fontSize: type.lg,
+      lineHeight: type.lineHeight(type.lg, 1.45),
+      fontWeight: "500",
+    },
     heroValueBlock: {
       gap: 4,
     },
@@ -1645,48 +2075,14 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
     heroCaption: {
       color: colors.foregroundMuted,
       fontSize: type.caption,
-    },
-    pairBars: {
-      gap: 10,
-    },
-    pairRow: {
-      flexDirection: "row",
-      alignItems: "center",
-      gap: 10,
-    },
-    pairLabel: {
-      minWidth: 54,
-      color: colors.foregroundMuted,
-      fontSize: type.caption,
-      fontWeight: "500",
-    },
-    pairLabelSpacer: {
-      minWidth: 54,
-    },
-    pairMeter: {
-      flex: 1,
-      minWidth: 0,
-    },
-    pairValue: {
-      minWidth: 44,
-      textAlign: "right",
-      color: colors.foreground,
-      fontSize: type.sm,
-      fontWeight: "600",
       fontVariant: tabular,
     },
-    pairValueSpacer: {
-      minWidth: 44,
+    compareBars: {
+      gap: 8,
     },
-    pairLegendRow: {
-      flexDirection: "row",
-      gap: 10,
+    compareLegendTrack: {
       height: 14,
-      marginTop: -4,
-    },
-    pairLegendTrack: {
-      flex: 1,
-      minWidth: 0,
+      marginTop: -2,
     },
     pairLegend: {
       position: "absolute",
@@ -1770,10 +2166,27 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
       fontSize: type.base,
       fontWeight: "600",
     },
-    compactEmptyBody: {
+    eventDisclosure: {
+      gap: 10,
+    },
+    eventToggle: {
+      flexDirection: "row",
+      alignItems: "center",
+      alignSelf: "flex-start",
+      gap: 5,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface0,
+      cursor: "pointer",
+    },
+    eventToggleText: {
       color: colors.foregroundMuted,
       fontSize: type.caption,
-      lineHeight: type.lineHeight(type.caption, 1.5),
+      fontWeight: "500",
+      fontVariant: tabular,
     },
     eventList: {
       gap: 12,
@@ -1942,6 +2355,7 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
     cellValue: {
       color: colors.foreground,
       fontSize: compact ? type.lg : type.xl,
+      lineHeight: type.lineHeight(compact ? type.lg : type.xl, 1.25),
       fontWeight: "600",
       letterSpacing: -0.3,
       fontVariant: tabular,
@@ -2097,16 +2511,6 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
       color: colors.foreground,
       fontWeight: "600",
     },
-    shareBar: {
-      flexDirection: "row",
-      height: 10,
-      gap: 2,
-      borderRadius: 5,
-      overflow: "hidden",
-    },
-    shareSegment: {
-      height: "100%",
-    },
     engineList: {
       gap: 2,
       marginHorizontal: compact ? -8 : -10,
@@ -2123,7 +2527,7 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
     engineRow: {
       flexDirection: "row",
       alignItems: "center",
-      gap: compact ? 10 : 14,
+      gap: compact ? 7 : 14,
       paddingHorizontal: compact ? 8 : 10,
       paddingVertical: 10,
       borderRadius: 10,
@@ -2135,13 +2539,7 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
     engineIdentity: {
       flexDirection: "row",
       alignItems: "center",
-      gap: 10,
-      width: compact ? 112 : 168,
-    },
-    engineSwatch: {
-      width: 10,
-      height: 10,
-      borderRadius: 3,
+      width: compact ? 104 : 156,
     },
     engineNames: {
       flexShrink: 1,
@@ -2162,6 +2560,14 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
       flex: 1,
       minWidth: 0,
     },
+    engineMetersSplit: {
+      gap: 6,
+    },
+    engineValues: {
+      minWidth: compact ? 68 : 78,
+      alignItems: "flex-end",
+      gap: 2,
+    },
     enginePercent: {
       minWidth: 46,
       textAlign: "right",
@@ -2169,8 +2575,14 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
       fontWeight: "600",
       fontVariant: tabular,
     },
+    engineColdPercent: {
+      color: colors.foregroundMuted,
+      fontSize: type.badge,
+      fontVariant: tabular,
+      textAlign: "right",
+    },
     chevron: {
-      width: 16,
+      width: compact ? 14 : 16,
       alignItems: "center",
     },
     chevronOpen: {

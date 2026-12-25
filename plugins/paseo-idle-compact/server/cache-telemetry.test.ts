@@ -668,3 +668,286 @@ test("IC-6 & IC-7: buildHostDashboard emits full 30d daily buckets and handles D
   assert.equal(dstOut.springDailyTurnsSum, 1);
   assert.equal(dstOut.fallDailyLen, 7);
 });
+
+test("multi-account Codex discovery scans aliases and flat archived_sessions, dedups realpaths, isolates CODEX_HOME, and separates telemetry from compaction", async () => {
+  clearTelemetryCaches();
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "idle-compact-codex-multi-"));
+  const decoyCodexHome = await mkdtemp(path.join(os.tmpdir(), "idle-compact-decoy-codex-"));
+  const prevCodexHome = process.env.CODEX_HOME;
+  try {
+    process.env.CODEX_HOME = decoyCodexHome;
+    const nowMs = Date.now();
+    const ts = new Date(nowMs - 60_000).toISOString();
+    const mkCodexLine = (cached: number, total: number) =>
+      [
+        JSON.stringify({ timestamp: ts, type: "event_msg", payload: { type: "user_message" } }),
+        JSON.stringify({
+          timestamp: ts,
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: total, cached_input_tokens: cached },
+              total_token_usage: { input_tokens: total },
+            },
+          },
+        }),
+      ].join("\n");
+
+    const defaultSession = path.join(tmpHome, ".codex", "sessions", "2026", "12", "24", "rollout-2026-12-24T01-00-00-sess-default.jsonl");
+    const defaultArchived = path.join(tmpHome, ".codex", "archived_sessions", "rollout-2026-12-24T02-00-00-sess-arch.jsonl");
+    const aliasSession = path.join(tmpHome, ".ai-accounts", "codex", "byheaven", "sessions", "2026", "12", "24", "rollout-2026-12-24T03-00-00-sess-byh.jsonl");
+    const aliasArchived = path.join(tmpHome, ".ai-accounts", "codex", "byheaven", "archived_sessions", "rollout-2026-12-24T04-00-00-sess-byh-arch.jsonl");
+    const decoySession = path.join(decoyCodexHome, "sessions", "2026", "12", "24", "rollout-2026-12-24T05-00-00-sess-decoy.jsonl");
+
+    await writeTranscript(defaultSession, mkCodexLine(0, 1000), nowMs);
+    await writeTranscript(defaultArchived, mkCodexLine(800, 1000), nowMs);
+    await writeTranscript(aliasSession, mkCodexLine(900, 1000), nowMs);
+    await writeTranscript(aliasArchived, mkCodexLine(700, 1000), nowMs);
+    await writeTranscript(decoySession, mkCodexLine(100, 1000), nowMs);
+
+    // Symlink duplicate across account dirs must be deduplicated by realpath.
+    const symlinkDir = path.join(tmpHome, ".ai-accounts", "codex", "dup", "archived_sessions");
+    await mkdir(symlinkDir, { recursive: true });
+    const { symlink } = await import("node:fs/promises");
+    await symlink(defaultSession, path.join(symlinkDir, "rollout-dup.jsonl"));
+
+    const turns = await scanLocalTranscriptTurns({ homeDir: tmpHome, sinceMs: nowMs - 86400_000 });
+    assert.equal(turns.length, 4, `expected 4 deduplicated codex turns (excluding decoy and symlink), got ${turns.length}`);
+    const totalCached = turns.reduce((s, t) => s + t.entryCachedTokens, 0);
+    assert.equal(totalCached, 2400);
+
+    // Alias provider resolves live cache status from its account dir and uses Codex denominator,
+    // while keeping compaction disabled (normalizeEngine stays strict).
+    const observed = await observeSessionCacheStatus(
+      {
+        provider: "codex-byheaven",
+        persistence: { sessionId: "sess-byh" },
+        lastUsage: { inputTokens: 1000, cachedInputTokens: 900 },
+      },
+      { homeDir: tmpHome },
+    );
+    assert.equal(observed.cacheStatus.hitPercent, 90);
+    assert.equal(observed.cacheStatus.turnCallCount, 1);
+
+    const { evaluateCompactionCandidate } = await import("./policy.ts");
+    const decision = evaluateCompactionCandidate(
+      {
+        agentId: "alias-1",
+        provider: "codex-byheaven",
+        autoEnabled: true,
+        turnId: "t1",
+        completedAtMs: nowMs - 60 * 60_000,
+        usedTokens: 300_000,
+        archived: false,
+        hasActiveTurn: false,
+        hasCompactCommand: true,
+        latestTailTurnId: "t1",
+        wasCompactionTurn: false,
+        lastCompactedTurnId: null,
+      },
+      { ...baseConfig, codexIdleMinutes: 30 },
+      nowMs,
+    );
+    assert.deepEqual(decision, { action: "skip", reason: "unsupported-provider" });
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    clearTelemetryCaches();
+    await rm(tmpHome, { recursive: true, force: true });
+    await rm(decoyCodexHome, { recursive: true, force: true });
+  }
+});
+
+test("streams >18MB transcripts from byte 0 so early Turn 1 cold start is preserved alongside later warm turns", async () => {
+  clearTelemetryCaches();
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "idle-compact-fullstream-"));
+  try {
+    const nowMs = Date.now();
+    const t1 = new Date(nowMs - 10 * 60_000).toISOString();
+    const t2 = new Date(nowMs - 60_000).toISOString();
+    const claudePath = path.join(tmpHome, ".claude", "projects", "-tmp-full", "sess-full.jsonl");
+    const earlyTurn = [
+      JSON.stringify({ type: "user", timestamp: t1, message: { role: "user", content: "first turn before 17MB noise" } }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-early",
+        timestamp: t1,
+        message: { id: "m-early", model: "claude-opus-5-6", usage: { input_tokens: 100, cache_creation_input_tokens: 7900, cache_read_input_tokens: 2000 } },
+      }),
+    ].join("\n");
+    const noiseLine = `${JSON.stringify({ type: "progress", payload: "n".repeat(4000) })}\n`;
+    const noiseRepeats = Math.ceil((17 * 1024 * 1024) / noiseLine.length);
+    const lateTurn = [
+      JSON.stringify({ type: "user", timestamp: t2, message: { role: "user", content: "second warm turn" } }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-late",
+        timestamp: t2,
+        message: { id: "m-late", model: "claude-opus-5-6", usage: { input_tokens: 50, cache_creation_input_tokens: 450, cache_read_input_tokens: 9500 } },
+      }),
+    ].join("\n");
+    await writeTranscript(claudePath, `${earlyTurn}\n${noiseLine.repeat(noiseRepeats)}${lateTurn}\n`, nowMs);
+
+    const turns = await scanLocalTranscriptTurns({ homeDir: tmpHome, sinceMs: nowMs - 86400_000 });
+    assert.equal(turns.length, 2, "must scan Turn 1 before the 17MB middle noise instead of tail-truncating at 16MB");
+    const dash = buildHostDashboard({
+      nowMs,
+      range: "7d",
+      config: baseConfig,
+      ledger: { version: 1, startedAtMs: nowMs - 86400_000, records: [] },
+      turns,
+    });
+    assert.equal(dash.cache.entrySplit?.coldTurnCount, 1);
+    assert.equal(dash.cache.entrySplit?.coldHitPercent, 20);
+    assert.equal(dash.cache.entrySplit?.warmTurnCount, 1);
+    assert.equal(dash.cache.entrySplit?.warmHitPercent, 95);
+  } finally {
+    clearTelemetryCaches();
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("excludes Claude and omp mid-turn compactions from inflating turn counts while preserving latestCompactBoundary", async () => {
+  clearTelemetryCaches();
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "idle-compact-midturn-"));
+  try {
+    const nowMs = Date.now();
+    const t1 = new Date(nowMs - 5 * 60_000).toISOString();
+    const t1b = new Date(nowMs - 4 * 60_000).toISOString();
+    const t1c = new Date(nowMs - 3 * 60_000).toISOString();
+    const t2 = new Date(nowMs - 60_000).toISOString();
+    const cwd = "/tmp/midturn";
+    const claudePath = path.join(tmpHome, ".claude", "projects", "-tmp-midturn", "sess-mid.jsonl");
+    const claudeLines = [
+      JSON.stringify({ type: "user", timestamp: t1, message: { role: "user", content: "start long task" } }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-1",
+        timestamp: t1,
+        message: { id: "m-1", model: "claude-opus-5-6", usage: { input_tokens: 100, cache_creation_input_tokens: 6900, cache_read_input_tokens: 3000, cache_creation: { ephemeral_1h_input_tokens: 6900 } } },
+      }),
+      // Mid-turn auto compaction MUST NOT split Turn 1 into a fake Turn 2.
+      JSON.stringify({ type: "system", subtype: "compact_boundary", timestamp: t1b, compactMetadata: { trigger: "auto", preTokens: 350_000, postTokens: 25_000 } }),
+      JSON.stringify({ type: "user", timestamp: t1b, isCompactSummary: true, isVisibleInTranscriptOnly: true, message: { role: "user", content: "This session is being continued from a previous conversation..." } }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-2",
+        timestamp: t1b,
+        message: { id: "m-2", model: "claude-opus-5-6", usage: { input_tokens: 100, cache_creation_input_tokens: 7900, cache_read_input_tokens: 2000 } },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-3",
+        timestamp: t1c,
+        message: { id: "m-3", model: "claude-opus-5-6", usage: { input_tokens: 50, cache_creation_input_tokens: 450, cache_read_input_tokens: 9500 } },
+      }),
+      // Manual /compact between turns with synthetic command echoes MUST NOT create a phantom turn.
+      JSON.stringify({ type: "system", subtype: "compact_boundary", timestamp: t1c, compactMetadata: { trigger: "manual", preTokens: 220_000, postTokens: 18_000 } }),
+      JSON.stringify({ type: "user", timestamp: t1c, isCompactSummary: true, message: { role: "user", content: "This session is being continued..." } }),
+      JSON.stringify({ type: "user", timestamp: t1c, message: { role: "user", content: "<command-name>/compact</command-name>" } }),
+      JSON.stringify({ type: "user", timestamp: t1c, message: { role: "user", content: "<local-command-stdout>Compacted </local-command-stdout>" } }),
+      // Real Turn 2
+      JSON.stringify({ type: "user", timestamp: t2, message: { role: "user", content: "follow up question" } }),
+      JSON.stringify({
+        type: "assistant",
+        requestId: "req-4",
+        timestamp: t2,
+        message: { id: "m-4", model: "claude-opus-5-6", usage: { input_tokens: 100, cache_creation_input_tokens: 900, cache_read_input_tokens: 9000 } },
+      }),
+    ];
+    await writeTranscript(claudePath, claudeLines.join("\n"), nowMs);
+
+    // Mid-turn active session (before Turn 2) for tail observation test.
+    const activeClaudePath = path.join(tmpHome, ".claude", "projects", "-tmp-midturn", "sess-active-mid.jsonl");
+    await writeTranscript(activeClaudePath, claudeLines.slice(0, 6).join("\n"), nowMs);
+
+    // OMP session with mid-turn compaction.
+    const ompPath = path.join(tmpHome, ".omp", "agent", "sessions", "--tmp-midturn--", "2026-12-25_sess-omp.jsonl");
+    const ompLines = [
+      JSON.stringify({ type: "message", timestamp: t1, message: { role: "user", content: "omp turn 1" } }),
+      JSON.stringify({ type: "message", timestamp: t1, message: { role: "assistant", usage: { input: 700, cacheRead: 300, cacheWrite: 0 } } }),
+      JSON.stringify({ type: "compaction", timestamp: t1b, tokensBefore: 180_000 }),
+      JSON.stringify({ type: "message", timestamp: t1b, message: { role: "assistant", usage: { input: 800, cacheRead: 200, cacheWrite: 0 } } }),
+      JSON.stringify({ type: "message", timestamp: t2, message: { role: "user", content: "omp turn 2" } }),
+      JSON.stringify({ type: "message", timestamp: t2, message: { role: "assistant", usage: { input: 100, cacheRead: 900, cacheWrite: 0 } } }),
+    ];
+    await writeTranscript(ompPath, ompLines.join("\n"), nowMs);
+
+    const turns = await scanLocalTranscriptTurns({ homeDir: tmpHome, sinceMs: nowMs - 86400_000 });
+    const totalClaudeTurns = turns.filter((t) => t.engine === "claude");
+    // sess-mid has 2 turns (30_000 total + 10_000 total); sess-active-mid has 1 turn (30_000 total) -> 3 total Claude turns.
+    assert.equal(totalClaudeTurns.length, 3, `expected 3 Claude turns across both files, got ${totalClaudeTurns.length}`);
+
+    const ompTurns = turns.filter((t) => t.engine === "omp");
+    assert.equal(ompTurns.length, 2);
+    assert.equal(ompTurns[0]!.callCount, 2);
+    assert.equal(ompTurns[0]!.entryCachedTokens, 300);
+    assert.equal(ompTurns[1]!.callCount, 1);
+    assert.equal(ompTurns[1]!.entryCachedTokens, 900);
+
+    const tail = await observeSessionCacheStatus(
+      { provider: "claude", cwd, persistence: { sessionId: "sess-active-mid" } },
+      { homeDir: tmpHome },
+    );
+    assert.equal(tail.cacheStatus.hitPercent, 30);
+    assert.equal(tail.cacheStatus.turnCallCount, 3);
+    assert.equal(tail.latestCompactBoundary?.preTokens, 350_000);
+  } finally {
+    clearTelemetryCaches();
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("classifies Turn 1 cold start vs Turn >= 2 warm entry before time filtering and 5-minute bucketing", async () => {
+  clearTelemetryCaches();
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), "idle-compact-split-"));
+  try {
+    const nowMs = Date.parse("2026-12-25T12:00:00Z");
+    const dayMs = 24 * 60 * 60_000;
+    const agyPath = path.join(tmpHome, ".gemini", "antigravity-cli", "brain", "split-session", ".system_generated", "logs", "transcript.jsonl");
+    const lines: string[] = [];
+
+    // Turn 1 (cold start, 0% hit) occurred 10 days ago.
+    const t0 = new Date(nowMs - 10 * dayMs).toISOString();
+    lines.push(JSON.stringify({ type: "USER_INPUT", created_at: t0 }));
+    lines.push(JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", created_at: t0, input_tokens: 1000, cache_read_tokens: 0 }));
+
+    // 35 warm turns 10 days ago + 35 warm turns 1 day ago (>64 total turns triggers 5-min bucketing).
+    for (let i = 1; i <= 35; i += 1) {
+      const ts = new Date(nowMs - 10 * dayMs + i * 5_000).toISOString();
+      lines.push(JSON.stringify({ type: "USER_INPUT", created_at: ts }));
+      lines.push(JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", created_at: ts, input_tokens: 50, cache_read_tokens: 950 }));
+    }
+    for (let i = 1; i <= 35; i += 1) {
+      const ts = new Date(nowMs - 1 * dayMs + i * 5_000).toISOString();
+      lines.push(JSON.stringify({ type: "USER_INPUT", created_at: ts }));
+      lines.push(JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", created_at: ts, input_tokens: 50, cache_read_tokens: 950 }));
+    }
+    await writeTranscript(agyPath, lines.join("\n"), nowMs);
+
+    const turns7d = await scanLocalTranscriptTurns({ homeDir: tmpHome, sinceMs: rangeSinceMs("7d", nowMs) });
+    const turns30d = await scanLocalTranscriptTurns({ homeDir: tmpHome, sinceMs: rangeSinceMs("30d", nowMs) });
+    const emptyLedger = { version: 1 as const, startedAtMs: nowMs - 20 * dayMs, records: [] };
+
+    const dash30d = buildHostDashboard({ nowMs, range: "30d", config: baseConfig, ledger: emptyLedger, turns: turns30d });
+    assert.equal(dash30d.cache.entrySplit?.coldTurnCount, 1);
+    assert.equal(dash30d.cache.entrySplit?.coldHitPercent, 0);
+    assert.equal(dash30d.cache.entrySplit?.warmTurnCount, 70);
+    assert.equal(dash30d.cache.entrySplit?.warmHitPercent, 95);
+    assert.equal(
+      (dash30d.cache.entrySplit?.coldTotalTokens ?? 0) + (dash30d.cache.entrySplit?.warmTotalTokens ?? 0),
+      dash30d.cache.entryTotalTokens,
+    );
+
+    const dash7d = buildHostDashboard({ nowMs, range: "7d", config: baseConfig, ledger: emptyLedger, turns: turns7d });
+    // Turn 37 (first turn inside 7d) is STILL a continuing-session warm turn, never misclassified as Turn 1 cold start!
+    assert.equal(dash7d.cache.entrySplit?.coldTurnCount, 0);
+    assert.equal(dash7d.cache.entrySplit?.coldHitPercent, null);
+    assert.equal(dash7d.cache.entrySplit?.warmTurnCount, 35);
+    assert.equal(dash7d.cache.entrySplit?.warmHitPercent, 95);
+  } finally {
+    clearTelemetryCaches();
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});

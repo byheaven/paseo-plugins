@@ -5,6 +5,7 @@ import {
   type DashboardRange,
   type EngineDashboardStats,
   type EngineKind,
+  type EntrySplit,
   type HostDashboardSnapshot,
   type IdleCompactConfig,
 } from "../shared/config";
@@ -71,6 +72,48 @@ function pct(cached: number, total: number): number | null {
   return Math.min(100, Math.max(0, Math.round((cached / total) * 100)));
 }
 
+interface MutableSplit {
+  warmCachedTokens: number;
+  warmTotalTokens: number;
+  warmTurnCount: number;
+  coldCachedTokens: number;
+  coldTotalTokens: number;
+  coldTurnCount: number;
+}
+
+function emptyMutableSplit(): MutableSplit {
+  return {
+    warmCachedTokens: 0,
+    warmTotalTokens: 0,
+    warmTurnCount: 0,
+    coldCachedTokens: 0,
+    coldTotalTokens: 0,
+    coldTurnCount: 0,
+  };
+}
+
+function addTurnSplit(target: MutableSplit, turn: ScannedTurnSample): void {
+  target.warmCachedTokens += turn.warmEntryCachedTokens ?? 0;
+  target.warmTotalTokens += turn.warmEntryTotalTokens ?? 0;
+  target.warmTurnCount += turn.warmTurnCount ?? 0;
+  target.coldCachedTokens += turn.coldStartCachedTokens ?? 0;
+  target.coldTotalTokens += turn.coldStartTotalTokens ?? 0;
+  target.coldTurnCount += turn.coldStartTurnCount ?? 0;
+}
+
+function finalizeSplit(split: MutableSplit): EntrySplit {
+  return {
+    warmHitPercent: pct(split.warmCachedTokens, split.warmTotalTokens),
+    warmCachedTokens: split.warmCachedTokens,
+    warmTotalTokens: split.warmTotalTokens,
+    warmTurnCount: split.warmTurnCount,
+    coldHitPercent: pct(split.coldCachedTokens, split.coldTotalTokens),
+    coldCachedTokens: split.coldCachedTokens,
+    coldTotalTokens: split.coldTotalTokens,
+    coldTurnCount: split.coldTurnCount,
+  };
+}
+
 function toDashboardEvent(
   record: CompactionLedgerRecord,
   config: IdleCompactConfig,
@@ -114,7 +157,9 @@ export function buildHostDashboard(input: {
   const filteredTurns = turns.filter((item) => item.atMs >= sinceMs);
 
   const engineMap = new Map<EngineKind, EngineDashboardStats>();
+  const engineSplitMap = new Map<EngineKind, MutableSplit>();
   for (const engine of ENGINES) {
+    engineSplitMap.set(engine, emptyMutableSplit());
     engineMap.set(engine, {
       engine,
       autoCount: 0,
@@ -141,9 +186,11 @@ export function buildHostDashboard(input: {
   const daysToShow = range === "7d" ? 7 : 30;
   const baseDate = new Date(nowMs);
   const dailyMap = new Map<string, DailyDashboardBucket>();
+  const dailySplitMap = new Map<string, MutableSplit>();
   for (let offset = daysToShow - 1; offset >= 0; offset -= 1) {
     const d = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() - offset);
     const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    dailySplitMap.set(key, emptyMutableSplit());
     dailyMap.set(key, {
       date: key,
       autoCount: 0,
@@ -224,6 +271,7 @@ export function buildHostDashboard(input: {
   let allTotalTokens = 0;
   let turnCount = 0;
   let callCount = 0;
+  const totalSplit = emptyMutableSplit();
 
   for (const turn of filteredTurns) {
     const count = turn.turnCount ?? 1;
@@ -233,6 +281,7 @@ export function buildHostDashboard(input: {
     allTotalTokens += turn.allTotalTokens;
     turnCount += count;
     callCount += turn.callCount;
+    addTurnSplit(totalSplit, turn);
 
     const eng = engineMap.get(turn.engine)!;
     eng.entryCachedTokens += turn.entryCachedTokens;
@@ -241,14 +290,17 @@ export function buildHostDashboard(input: {
     eng.allTotalTokens += turn.allTotalTokens;
     eng.turnCount += count;
     eng.callCount += turn.callCount;
+    addTurnSplit(engineSplitMap.get(turn.engine)!, turn);
 
-    const day = dailyMap.get(localDateKey(turn.atMs));
+    const dayKey = localDateKey(turn.atMs);
+    const day = dailyMap.get(dayKey);
     if (day) {
       day.entryCachedTokens += turn.entryCachedTokens;
       day.entryTotalTokens += turn.entryTotalTokens;
       day.allCachedTokens += turn.allCachedTokens;
       day.allTotalTokens += turn.allTotalTokens;
       day.turnCount += count;
+      addTurnSplit(dailySplitMap.get(dayKey)!, turn);
     }
   }
 
@@ -259,6 +311,7 @@ export function buildHostDashboard(input: {
       estimatedSavingsUsd: Math.round(item.estimatedSavingsUsd * 10_000) / 10_000,
       entryHitPercent: pct(item.entryCachedTokens, item.entryTotalTokens),
       turnHitPercent: pct(item.allCachedTokens, item.allTotalTokens),
+      entrySplit: finalizeSplit(engineSplitMap.get(engine)!),
     };
   });
 
@@ -267,6 +320,7 @@ export function buildHostDashboard(input: {
     estimatedSavingsUsd: Math.round(bucket.estimatedSavingsUsd * 10_000) / 10_000,
     entryHitPercent: pct(bucket.entryCachedTokens, bucket.entryTotalTokens),
     turnHitPercent: pct(bucket.allCachedTokens, bucket.allTotalTokens),
+    entrySplit: finalizeSplit(dailySplitMap.get(bucket.date)!),
   }));
 
   return {
@@ -295,6 +349,7 @@ export function buildHostDashboard(input: {
       allTotalTokens,
       turnCount,
       callCount,
+      entrySplit: finalizeSplit(totalSplit),
     },
     byEngine,
     daily,
