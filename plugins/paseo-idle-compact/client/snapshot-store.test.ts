@@ -133,3 +133,37 @@ test("connectIdleCompactHostBridge retries host registration after initial start
     disconnect();
   }
 });
+
+test("IC-8: disposing an older host bridge instance never removes a newer active registration for the same hostId", async () => {
+  const makeClient = (label: string) => ({
+    paseo: {
+      hosts: {
+        async list() {
+          return { self: { serverId: "host-x", label }, hosts: [] };
+        },
+      },
+    },
+    async rpc() {
+      return { checked: 0, triggered: 0 };
+    },
+  });
+
+  const shared = (globalThis as Record<symbol, { hosts: Map<string, { label: string }> }>)[
+    Symbol.for("paseo-idle-compact.rpc-bridge.v1")
+  ]!;
+  const d1 = connectIdleCompactHostBridge(makeClient("First") as never);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(shared.hosts.get("host-x")?.label, "First");
+
+  const d2 = connectIdleCompactHostBridge(makeClient("Second") as never);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(shared.hosts.get("host-x")?.label, "Second");
+
+  // Disposing stale d1 MUST NOT delete live d2!
+  d1();
+  assert.equal(shared.hosts.has("host-x"), true);
+  assert.equal(shared.hosts.get("host-x")?.label, "Second");
+
+  d2();
+  assert.equal(shared.hosts.has("host-x"), false);
+});

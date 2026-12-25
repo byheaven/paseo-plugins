@@ -95,6 +95,7 @@ export interface ReadZipLimits {
 
 /** Reads the files of a zip archive written by `writeZip` or a common zip tool (stored or deflated). */
 export function readZip(zip: Buffer, limits: ReadZipLimits = { maxEntries: 5000, maxBytes: 200 * 1024 * 1024 }): ZipEntry[] {
+  if (zip.length < 22) throw new Error("Not a zip archive");
   let end = -1;
   for (let at = zip.length - 22; at >= Math.max(0, zip.length - 22 - 0xffff); at--) {
     if (zip.readUInt32LE(at) === 0x06054b50) {
@@ -109,25 +110,39 @@ export function readZip(zip: Buffer, limits: ReadZipLimits = { maxEntries: 5000,
   const entries: ZipEntry[] = [];
   let total = 0;
   for (let i = 0; i < count; i++) {
-    if (zip.readUInt32LE(at) !== 0x02014b50) throw new Error("Broken zip directory");
+    if (at + 46 > end || zip.readUInt32LE(at) !== 0x02014b50) throw new Error("Broken zip directory");
     const method = zip.readUInt16LE(at + 10);
+    const expectedCrc = zip.readUInt32LE(at + 16);
     const size = zip.readUInt32LE(at + 20);
     const unpacked = zip.readUInt32LE(at + 24);
     const nameLength = zip.readUInt16LE(at + 28);
     const extraLength = zip.readUInt16LE(at + 30);
     const commentLength = zip.readUInt16LE(at + 32);
     const localAt = zip.readUInt32LE(at + 42);
+    const nextAt = at + 46 + nameLength + extraLength + commentLength;
+    if (nextAt > end) throw new Error("Broken zip directory");
     const name = zip.toString("utf8", at + 46, at + 46 + nameLength);
-    at += 46 + nameLength + extraLength + commentLength;
+    at = nextAt;
     if (name.endsWith("/")) continue;
-    const dataAt = localAt + 30 + zip.readUInt16LE(localAt + 26) + zip.readUInt16LE(localAt + 28);
+    if (localAt + 30 > end || zip.readUInt32LE(localAt) !== 0x04034b50) {
+      throw new Error(`Broken zip entry header for ${name}`);
+    }
+    const localNameLen = zip.readUInt16LE(localAt + 26);
+    const localExtraLen = zip.readUInt16LE(localAt + 28);
+    const dataAt = localAt + 30 + localNameLen + localExtraLen;
+    if (dataAt > end || dataAt + size > end) {
+      throw new Error(`Broken zip entry bounds for ${name}`);
+    }
     const body = zip.subarray(dataAt, dataAt + size);
     if (method !== 0 && method !== 8) throw new Error(`${name} uses an unsupported zip compression`);
+    if (method === 0 && size !== unpacked) throw new Error(`${name} is damaged in the zip`);
     total += unpacked;
     if (total > limits.maxBytes) throw new Error(`The zip unpacks to more than ${limits.maxBytes / 1024 / 1024} MB`);
     // The declared size bounds the output too, so a lying header cannot unpack more.
     const data = method === 8 ? inflateRawSync(body, { maxOutputLength: Math.max(1, unpacked) }) : Buffer.from(body);
-    if (data.length !== unpacked) throw new Error(`${name} is damaged in the zip`);
+    if (data.length !== unpacked || crc32(data) !== expectedCrc) {
+      throw new Error(`${name} is damaged in the zip`);
+    }
     entries.push({ name, data, mtime: 0 });
   }
   return entries;

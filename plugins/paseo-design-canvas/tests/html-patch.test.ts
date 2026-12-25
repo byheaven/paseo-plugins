@@ -93,6 +93,32 @@ describe("rewriting style, attributes, text and images", () => {
     expect(removed).toBe(base);
   });
 
+  test("insertImageElement ignores </body> inside scripts or comments and setInlineStyle escapes conflicting quotes", () => {
+    const base = '<!doctype html><html><body><!-- </body> --><script>const s = "</body>";</script><h1>Hi</h1></body></html>';
+    const inserted = insertImageElement(base, {
+      dcId: "img-1",
+      src: "assets/pic.png",
+      alt: "Pic",
+    });
+    expect(inserted).toContain('<script>const s = "</body>";</script>');
+    expect(inserted.lastIndexOf("img-1")).toBeGreaterThan(inserted.indexOf("<h1>Hi</h1>"));
+    expect(inserted.lastIndexOf("img-1")).toBeLessThan(inserted.lastIndexOf("</body>"));
+    expect(removeImageElementByDcId(inserted, "img-1")).toBe(base);
+
+    const unquoted = '<div data-dc-id="bg" style=background:url("a.png")>x</div>';
+    const styled = move(unquoted, "bg", { translate: "10px 20px" });
+    expect(styled).toBe('<div data-dc-id="bg" style="background:url(&quot;a.png&quot;); translate: 10px 20px">x</div>');
+    const [reparsed] = findByDcId(styled, "bg");
+    expect(reparsed?.attributes.find((a) => a.name === "style")?.value).toBe(
+      "background:url(&quot;a.png&quot;); translate: 10px 20px",
+    );
+
+    const singleQuoted = `<div data-dc-id="sq" style='color: red'>x</div>`;
+    expect(move(singleQuoted, "sq", { "font-family": "'Inter', sans-serif" })).toBe(
+      `<div data-dc-id="sq" style='color: red; font-family: &#39;Inter&#39;, sans-serif'>x</div>`,
+    );
+  });
+
   test("replaceText updates only the edited substring and preserves surrounding entities", () => {
     const html = '<body><h1 data-dc-id="title">Price &amp; Plan</h1></body>';
     const next = replaceText(html, { dcId: "title", path: [], index: 0 }, "Price & Plan", "Price & Pro");

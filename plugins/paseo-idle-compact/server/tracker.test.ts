@@ -915,3 +915,366 @@ test("only opted-in cold callers get pending while legacy and forced requests sh
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("IC-1: evaluateEntry guards across awaits against cancelAgent and prevents concurrent double /compact", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-ic1-"));
+  const ledger = new CompactionLedger(path.join(dir, "ledger.json"));
+  const tracker = new IdleCompactTracker(createFakeSettings({ codexIdleMinutes: 30 }), ledger);
+  try {
+    // Subcase A: cancelAgent during awaited timeline.refetch must abort send and preserve skipped state.
+    const oldTurnAt = Date.now() - 35 * 60_000;
+    const agents = new Map<string, FakeAgentState>([
+      [
+        "codex-cancel",
+        {
+          id: "codex-cancel",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Codex Cancel",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 260_000,
+          metadata: { "idle-compact.auto": true },
+          labels: {},
+          tailEntries: [{ turnId: "turn-1", item: { type: "assistant_message", text: "done" } }],
+          sentCommands: [],
+        },
+      ],
+      [
+        "codex-race",
+        {
+          id: "codex-race",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Codex Race",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 260_000,
+          metadata: { "idle-compact.auto": true },
+          labels: {},
+          tailEntries: [{ turnId: "turn-r1", item: { type: "assistant_message", text: "done" } }],
+          sentCommands: [],
+        },
+      ],
+    ]);
+
+    const basePaseo = createFakePaseo(agents);
+    let gateCancel!: () => void;
+    let enteredCancel!: () => void;
+    const cancelEntered = new Promise<void>((r) => { enteredCancel = r; });
+    const cancelGate = new Promise<void>((r) => { gateCancel = r; });
+
+    let gateRace!: () => void;
+    let enteredRace!: () => void;
+    const raceEntered = new Promise<void>((r) => { enteredRace = r; });
+    const raceGate = new Promise<void>((r) => { gateRace = r; });
+
+    let gating = false;
+    const gatedPaseo = {
+      ...basePaseo,
+      agents: {
+        ...basePaseo.agents,
+        ref(id: string) {
+          const ref = basePaseo.agents.ref(id);
+          return {
+            ...ref,
+            timeline: {
+              async refetch(opts?: unknown) {
+                if (gating && id === "codex-cancel") {
+                  enteredCancel();
+                  await cancelGate;
+                } else if (gating && id === "codex-race") {
+                  enteredRace();
+                  await raceGate;
+                }
+                return ref.timeline.refetch(opts as never);
+              },
+            },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    for (const id of ["codex-cancel", "codex-race"]) {
+      const a = agents.get(id)!;
+      await tracker.onTurnEnded(
+        { id: a.id, workspaceId: a.workspaceId, parentAgentId: null, title: a.title, provider: a.provider, cwd: a.cwd, background: false, metadata: a.metadata } as PluginHookAgent,
+        { kind: "completed" },
+        a.tailEntries[0]!.turnId!,
+        gatedPaseo,
+      );
+      // Force due time into the past by overriding internal entry timestamp via scheduled state.
+      const internal = (tracker as unknown as { tracked: Map<string, { completedAtMs: number; dueAtMs: number | null }> }).tracked.get(id)!;
+      internal.completedAtMs = oldTurnAt;
+      internal.dueAtMs = oldTurnAt + 30 * 60_000;
+    }
+
+    gating = true;
+    const evalCancelPromise = tracker.evaluateEntry("codex-cancel", gatedPaseo);
+    await cancelEntered;
+    tracker.cancelAgent("codex-cancel");
+    assert.equal(tracker.snapshot().tracked.find((t) => t.agentId === "codex-cancel")?.state, "skipped");
+    gateCancel();
+    const cancelResult = await evalCancelPromise;
+    assert.equal(cancelResult, false);
+    assert.equal(agents.get("codex-cancel")!.sentCommands.length, 0);
+    assert.equal(tracker.snapshot().tracked.find((t) => t.agentId === "codex-cancel")?.state, "skipped");
+
+    // Subcase B: concurrent evaluateEntry + sweepAll must send /compact strictly once and record once.
+    const raceEvalPromise = tracker.evaluateEntry("codex-race", gatedPaseo);
+    await raceEntered;
+    const sweepPromise = tracker.sweepAll(gatedPaseo);
+    gateRace();
+    const [r1, r2] = await Promise.all([raceEvalPromise, sweepPromise]);
+    assert.equal(r1, true);
+    assert.equal(r2.triggered, 0);
+    assert.equal(agents.get("codex-race")!.sentCommands.length, 1);
+    const raceRecords = ledger.snapshot().records.filter((r) => r.agentId === "codex-race" && r.outcome === "compacted");
+    assert.equal(raceRecords.length, 1);
+  } finally {
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("IC-2: runHydrateAgents never clobbers concurrent setSessionAuto or archived removals with stale snapshots", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-ic2-"));
+  const ledger = new CompactionLedger(path.join(dir, "ledger.json"));
+  const tracker = new IdleCompactTracker(createFakeSettings({ codexIdleMinutes: 30 }), ledger);
+  try {
+    const agents = new Map<string, FakeAgentState>([
+      [
+        "task-1",
+        {
+          id: "task-1",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Task 1",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 250_000,
+          metadata: {},
+          labels: {},
+          tailEntries: [{ turnId: "t-1", item: { type: "assistant_message", text: "ok" } }],
+          sentCommands: [],
+        },
+      ],
+      [
+        "task-2",
+        {
+          id: "task-2",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Task 2",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 100_000,
+          metadata: {},
+          labels: {},
+          tailEntries: [],
+          sentCommands: [],
+        },
+      ],
+    ]);
+
+    const basePaseo = createFakePaseo(agents);
+    let releaseList!: () => void;
+    let listEntered!: () => void;
+    const enteredPromise = new Promise<void>((r) => { listEntered = r; });
+    const listGate = new Promise<void>((r) => { releaseList = r; });
+
+    const staleEntries = [...agents.values()].map((a) => ({
+      agent: {
+        id: a.id,
+        workspaceId: a.workspaceId,
+        parentAgentId: a.parentAgentId,
+        title: a.title,
+        provider: a.provider,
+        model: a.model,
+        cwd: a.cwd,
+        background: a.background,
+        internal: false,
+        archivedAt: null,
+        activeTurn: null,
+        status: a.status,
+        metadata: {},
+        labels: {},
+        lastUsage: { contextWindowUsedTokens: a.usedTokens },
+        runtimeInfo: { model: a.model },
+        persistence: null,
+        updatedAt: new Date().toISOString(),
+      },
+    }));
+
+    const paseo = {
+      ...basePaseo,
+      agents: {
+        ...basePaseo.agents,
+        async list() {
+          listEntered();
+          await listGate;
+          return { entries: staleEntries, pageInfo: {} };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    const hydratePromise = tracker.hydrateAgents(paseo, { force: true });
+    await enteredPromise;
+
+    // Concurrent local mutations while agents.list() is in flight:
+    // 1. User enables auto-compact on task-1 -> becomes scheduled.
+    const res = await tracker.setSessionAuto("task-1", true, paseo);
+    assert.equal(res.ok, true);
+    assert.equal(tracker.snapshot().tracked.find((t) => t.agentId === "task-1")?.state, "scheduled");
+    // 2. task-2 gets tracked then archived/removed.
+    tracker.onAgentCreated({ id: "task-2", workspaceId: "ws-1", parentAgentId: null, title: "Task 2", provider: "codex", cwd: dir, background: false, metadata: {} } as PluginHookAgent);
+    tracker.cancelAgent("task-2", true);
+
+    releaseList();
+    await hydratePromise;
+
+    const t1 = tracker.snapshot().tracked.find((t) => t.agentId === "task-1");
+    assert.equal(t1?.autoEnabled, true);
+    assert.equal(t1?.state, "scheduled");
+    assert.equal(tracker.snapshot().tracked.find((t) => t.agentId === "task-2"), undefined);
+  } finally {
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("IC-5: stale compact_boundary never pollutes a newer compaction ledger entry, and manual /compact updates compactedAtMs", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-ic5-"));
+  const origHome = process.env.HOME;
+  const ledger = new CompactionLedger(path.join(dir, "ledger.json"));
+  const tracker = new IdleCompactTracker(createFakeSettings(), ledger);
+  try {
+    const projectDir = path.join(dir, ".claude", "projects", dir.replace(/[^a-zA-Z0-9]/g, "-"));
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    await mkdir(projectDir, { recursive: true });
+    const oldBoundaryIso = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    const nowIso = new Date().toISOString();
+    await writeFile(
+      path.join(projectDir, "sess-ic5.jsonl"),
+      [
+        JSON.stringify({
+          type: "system",
+          subtype: "compact_boundary",
+          timestamp: oldBoundaryIso,
+          compactMetadata: { preTokens: 450_000, postTokens: 15_000 },
+        }),
+        JSON.stringify({
+          type: "user",
+          timestamp: nowIso,
+          message: { role: "user", content: "continue" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          requestId: "req-1",
+          timestamp: nowIso,
+          message: { id: "m1", model: "claude-opus-5-6", usage: { input_tokens: 1000, cache_read_input_tokens: 79_000 } },
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    // Subcase A: compactNow at 210k -> completes at 80k while transcript only contains a 2h-old 450k->15k boundary.
+    const agents = new Map<string, FakeAgentState>([
+      [
+        "claude-ic5",
+        {
+          id: "claude-ic5",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Claude IC5",
+          provider: "claude",
+          model: "claude-opus-5-6",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 210_000,
+          persistenceSessionId: "sess-ic5",
+          metadata: {},
+          labels: {},
+          tailEntries: [],
+          sentCommands: [],
+        },
+      ],
+    ]);
+
+    const paseo = createFakePaseo(agents);
+    const prevHome = os.homedir;
+    // Redirect os.homedir() cleanly for observeSessionCacheStatus in this test.
+    (os as { homedir: () => string }).homedir = () => dir;
+    try {
+      const compactRes = await tracker.compactNow("claude-ic5", paseo);
+      assert.equal(compactRes.ok, true);
+      const sentMsgId = agents.get("claude-ic5")!.sentCommands[0]!.messageId!;
+
+      agents.get("claude-ic5")!.usedTokens = 80_000;
+      agents.get("claude-ic5")!.tailEntries = [
+        { turnId: "compact-turn-1", item: { type: "user_message", text: "/compact", clientMessageId: sentMsgId } },
+      ];
+      await tracker.onTurnEnded(
+        { id: "claude-ic5", workspaceId: "ws-1", parentAgentId: null, title: "Claude IC5", provider: "claude", cwd: dir, background: false, metadata: {} } as PluginHookAgent,
+        { kind: "completed" },
+        "compact-turn-1",
+        paseo,
+      );
+
+      const rec = ledger.snapshot().records.find((r) => r.agentId === "claude-ic5" && r.outcome === "compacted");
+      assert.ok(rec);
+      assert.equal(rec.preTokens, 210_000);
+      assert.equal(rec.postTokens, 80_000);
+      assert.equal(rec.savedContextTokens, 130_000);
+
+      // Subcase B: user manually types /compact on a session whose previous compactedAtMs was 3 days ago.
+      const threeDaysAgo = Date.now() - 3 * 24 * 60 * 60_000;
+      const internal = (tracker as unknown as { tracked: Map<string, { compactedAtMs: number | null; turnId: string | null }> }).tracked.get("claude-ic5")!;
+      internal.compactedAtMs = threeDaysAgo;
+      internal.turnId = "old-turn";
+
+      agents.get("claude-ic5")!.usedTokens = 45_000;
+      agents.get("claude-ic5")!.tailEntries = [
+        { turnId: "manual-user-compact-turn", item: { type: "user_message", text: "/compact" } },
+      ];
+      const beforeManual = Date.now();
+      await tracker.onTurnEnded(
+        { id: "claude-ic5", workspaceId: "ws-1", parentAgentId: null, title: "Claude IC5", provider: "claude", cwd: dir, background: false, metadata: {} } as PluginHookAgent,
+        { kind: "completed" },
+        "manual-user-compact-turn",
+        paseo,
+      );
+      const afterSnap = tracker.snapshot().tracked.find((t) => t.agentId === "claude-ic5");
+      assert.ok(afterSnap?.compactedAtMs && afterSnap.compactedAtMs >= beforeManual);
+    } finally {
+      (os as { homedir: () => string }).homedir = prevHome;
+    }
+  } finally {
+    if (origHome !== undefined) process.env.HOME = origHome;
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

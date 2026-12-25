@@ -34,6 +34,7 @@ import { PathError, resolvePaseoHome } from "./paths";
 import * as store from "./store";
 import {
   captureDesignSnapshot,
+  computeArtboardSnapshotHash,
   type DesignSnapshot,
   installBundleAtomically,
   MAX_BUNDLE_BYTES,
@@ -1042,6 +1043,7 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
       workspaceId: input.workspaceId,
       workspaceRoot: input.workspaceRoot,
     };
+    const pulledCommitsAcrossAttempts = new Map<string, string | null>();
 
     for (let attempt = 1; attempt <= MAX_PUSH_RETRIES; attempt++) {
       // Re-verify latest settings and visibility policy inside the lock on every attempt.
@@ -1262,7 +1264,7 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
               outcomes.push({ slug, action: "conflict", commit: remoteCommit, error: msg });
               continue;
             }
-            stateUpdates.set(slug, {
+            const syncedState: DesignSyncState = {
               repositoryId: repo.repositoryId,
               repoNodeId: activeNodeId,
               designId: remoteBundle.designId ?? prevState?.designId,
@@ -1276,7 +1278,11 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
               conflictLocalDigest: null,
               conflictRemoteCommit: null,
               conflictRemoteDigest: null,
-            });
+            };
+            stateUpdates.set(slug, syncedState);
+            // Persist pulled baseline immediately so a subsequent non_fast_forward retry never re-reads a stale pre-pull baseline.
+            await persistSyncStates(input.storageRoot, new Map([[slug, syncedState]]), meta);
+            pulledCommitsAcrossAttempts.set(slug, remoteCommit);
             outcomes.push({ slug, action: "pulled", commit: remoteCommit, error: null });
           } catch (error) {
             if (error instanceof SyncAbortedByConfigError) {
@@ -1411,7 +1417,12 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         };
       }
       if (pushRes.status === "non_fast_forward") {
-        if (attempt < MAX_PUSH_RETRIES) continue;
+        if (attempt < MAX_PUSH_RETRIES) {
+          if (stateUpdates.size > 0) {
+            await persistSyncStates(input.storageRoot, stateUpdates, meta).catch(() => {});
+          }
+          continue;
+        }
         for (const { slug, snapshot } of toPush) {
           const prevState = canvas?.syncState?.[slug];
           const msg = "Remote design-canvas branch changed concurrently during push; retry sync to reconcile.";
@@ -1460,12 +1471,17 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         outcomes.push({ slug, action: "pushed", commit: newCommit, error: null });
       }
       await persistSyncStates(input.storageRoot, stateUpdates, meta);
+      const mergedOutcomes = outcomes.map((item) =>
+        item.action === "noop" && pulledCommitsAcrossAttempts.has(item.slug)
+          ? { ...item, action: "pulled" as const, commit: pulledCommitsAcrossAttempts.get(item.slug) ?? item.commit }
+          : item,
+      );
       return {
         repositoryId: repo.repositoryId,
         policy: currentPolicy.policy,
         policyReason: null,
         remoteCommit: newCommit,
-        results: outcomes,
+        results: mergedOutcomes,
       };
     }
 
@@ -1746,8 +1762,20 @@ export async function deleteRemoteDesignBundle(input: {
         return { slug: input.slug, deleted: false, commit: fetched.commit };
       }
       if (input.expectedRemoteCommit && fetched.commit !== input.expectedRemoteCommit) {
-        // Only allow commit drift if THIS slug's content didn't change on GitHub.
-        if (recorded?.baseContentDigest && remoteBundle.contentDigest !== recorded.baseContentDigest) {
+        // Fail closed on commit drift unless we can prove THIS slug's content/identity stayed unchanged.
+        const priorBundle = await readRemoteDesignBundle(bareDir, input.expectedRemoteCommit, input.slug, runner).catch(
+          () => null,
+        );
+        const unchangedFromPrior =
+          Boolean(priorBundle) &&
+          priorBundle!.contentDigest === remoteBundle.contentDigest &&
+          (priorBundle!.designId ?? null) === (remoteBundle.designId ?? null);
+        const unchangedFromRecorded =
+          !priorBundle &&
+          recorded?.baseCommit === input.expectedRemoteCommit &&
+          Boolean(recorded?.baseContentDigest) &&
+          remoteBundle.contentDigest === recorded!.baseContentDigest;
+        if (!unchangedFromPrior && !unchangedFromRecorded) {
           throw new Error(
             `Remote design "${input.slug}" changed since commit ${input.expectedRemoteCommit.slice(0, 7)}; sync before deleting.`,
           );
@@ -2296,10 +2324,12 @@ export async function readRemoteDesignCover(
   const coverVersion = `${commit.slice(0, 12)}-${bundle.contentDigest.slice(0, 12)}`;
   const rawHtml = bundle.files.get(first.file);
   if (!rawHtml) return { cover: null, dataUrl: null, version: coverVersion };
-  const inlined = await inlineBundleHtmlFromMemory(rawHtml.toString("utf8"), first.file, bundle.files);
 
   if (options?.asImage) {
-    const expectedContentHash = createHash("sha256").update(inlined).digest("hex");
+    const inlinedForHash = await inlineBundleHtmlFromMemory(rawHtml.toString("utf8"), first.file, bundle.files, {
+      inlineScripts: true,
+    });
+    const expectedContentHash = computeArtboardSnapshotHash(first.width, first.height, inlinedForHash);
     const snapManifest = (await readRemoteJsonBlob(
       bareDir,
       commit,
@@ -2346,6 +2376,7 @@ export async function readRemoteDesignCover(
     return { cover: null, dataUrl: null, version: coverVersion };
   }
 
+  const inlined = await inlineBundleHtmlFromMemory(rawHtml.toString("utf8"), first.file, bundle.files);
   const safeHtml = prepareHtmlForPngExport(inlined);
   return {
     cover: {

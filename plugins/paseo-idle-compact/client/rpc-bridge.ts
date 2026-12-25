@@ -51,6 +51,7 @@ export function connectIdleCompactHostBridge(
 ): () => void {
   const backoff = options.backoffMs ?? HOST_REGISTER_BACKOFF_MS;
   let hostId: string | null = null;
+  let registeredEntry: RegisteredHostBridge | null = null;
   let disposed = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
@@ -58,12 +59,14 @@ export function connectIdleCompactHostBridge(
   const register = (id: string, label: string) => {
     if (disposed) return;
     hostId = id;
-    sharedState.hosts.set(id, {
+    const entry: RegisteredHostBridge = {
       hostId: id,
       label,
       fetchDashboard: (range, allowPending) => client.rpc(idleCompactDashboardRpc, { range, allowPending }),
       runSweep: () => client.rpc(idleCompactSweepRpc, {}),
-    });
+    };
+    registeredEntry = entry;
+    sharedState.hosts.set(id, entry);
     notifyBridgeChange();
   };
 
@@ -102,7 +105,7 @@ export function connectIdleCompactHostBridge(
       clearTimeout(retryTimer);
       retryTimer = null;
     }
-    if (hostId) {
+    if (hostId && registeredEntry && sharedState.hosts.get(hostId) === registeredEntry) {
       sharedState.hosts.delete(hostId);
       notifyBridgeChange();
     }

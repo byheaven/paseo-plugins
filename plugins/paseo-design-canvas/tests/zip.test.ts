@@ -150,4 +150,80 @@ describe("zip", () => {
     await expect(readFile(path.join(outside, "brand.css"))).rejects.toThrow();
     expect(await store.listSlugs(target)).toEqual([]);
   });
+
+  test("refuses sibling design injection, disallowed shared control files, nested design.json, and symlinked shared reads", async () => {
+    const target = path.join(root, "target");
+    await mkdir(path.join(target, "victim"), { recursive: true });
+    const manifest = JSON.stringify({
+      version: 1,
+      title: "Harmless",
+      kind: "prototype",
+      artboards: [{ id: "a", title: "A", file: "page.html", width: 800 }],
+    });
+    await writeFile(path.join(target, "victim", "design.json"), manifest);
+    await writeFile(path.join(target, "victim", "page.html"), "<p>victim</p>");
+
+    const injectionZip = writeZip([
+      { name: "harmless/design.json", data: Buffer.from(manifest), mtime: 0 },
+      { name: "harmless/page.html", data: Buffer.from("<p>ok</p>"), mtime: 0 },
+      { name: "victim/comments.json", data: Buffer.from("{corrupt"), mtime: 0 },
+      { name: "victim/tweaks.css", data: Buffer.from("body{display:none}"), mtime: 0 },
+      { name: "other/sub/design.json", data: Buffer.from(manifest), mtime: 0 },
+    ]);
+    await expect(store.importDesign(target, injectionZip)).rejects.toThrow();
+    await expect(readFile(path.join(target, "victim", "comments.json"))).rejects.toThrow();
+    await expect(readFile(path.join(target, "victim", "tweaks.css"))).rejects.toThrow();
+    await expect(readFile(path.join(target, "other", "sub", "design.json"))).rejects.toThrow();
+
+    // Even inside an allowed shared dir, control filenames like design.json or comments.json are refused.
+    const controlInSharedZip = writeZip([
+      { name: "harmless/design.json", data: Buffer.from(manifest), mtime: 0 },
+      { name: "harmless/page.html", data: Buffer.from("<p>ok</p>"), mtime: 0 },
+      { name: "systems/comments.json", data: Buffer.from("{}"), mtime: 0 },
+    ]);
+    await expect(store.importDesign(target, controlInSharedZip)).rejects.toThrow(/disallowed|shared/i);
+
+    // Existing file behind a symlinked allowed shared dir is also refused (never read/compared across boundary).
+    const outside = path.join(root, "outside-existing");
+    await mkdir(outside, { recursive: true });
+    await writeFile(path.join(outside, "tokens.css"), "SECRET_OUTSIDE");
+    await symlink(outside, path.join(target, "systems"));
+    const symlinkReadZip = writeZip([
+      { name: "harmless/design.json", data: Buffer.from(manifest), mtime: 0 },
+      { name: "harmless/page.html", data: Buffer.from("<p>ok</p>"), mtime: 0 },
+      { name: "systems/tokens.css", data: Buffer.from("SECRET_OUTSIDE"), mtime: 0 },
+    ]);
+    await expect(store.importDesign(target, symlinkReadZip)).rejects.toThrow(/symlink/i);
+  });
+
+  test("readZip verifies CRC32, local header signature, and out-of-bounds offsets without RangeError", () => {
+    const valid = writeZip([{ name: "a/file.txt", data: Buffer.from("hello"), mtime: 0 }]);
+
+    // Tamper stored payload without updating CRC32 -> must reject.
+    const tampered = Buffer.from(valid);
+    const payloadPos = tampered.indexOf(Buffer.from("hello"));
+    expect(payloadPos).toBeGreaterThan(0);
+    tampered[payloadPos] = "j".charCodeAt(0);
+    expect(() => readZip(tampered)).toThrow(/damaged|crc/i);
+
+    // Corrupt local header offset to 0xffffffff -> must throw structured Error, never RangeError.
+    const oob = Buffer.from(valid);
+    const cdPos = oob.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(cdPos).toBeGreaterThan(0);
+    oob.writeUInt32LE(0xffffffff, cdPos + 42);
+    let caught: unknown;
+    try {
+      readZip(oob);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(RangeError);
+    expect((caught as Error).message).toMatch(/broken|damaged|invalid|zip/i);
+
+    // Corrupt local header signature -> must reject.
+    const badSig = Buffer.from(valid);
+    badSig.writeUInt32LE(0xdeadbeef, 0);
+    expect(() => readZip(badSig)).toThrow(/broken|damaged|invalid|zip/i);
+  });
 });

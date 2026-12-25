@@ -169,23 +169,26 @@ async function acquireAndRun<T>(
   }
 
   let ownershipLost = false;
-  let renewing = false;
+  let released = false;
+  let renewInFlight: Promise<void> | null = null;
   const renewTimer = setInterval(() => {
-    if (ownershipLost || renewing) return;
-    renewing = true;
-    void (async () => {
+    if (ownershipLost || released || renewInFlight) return;
+    renewInFlight = (async () => {
       try {
+        if (released || ownershipLost) return;
         const current = await readOwnerRecord(ownerFile);
+        if (released || ownershipLost) return;
         if (!current || current.token !== token) {
           ownershipLost = true;
           clearInterval(renewTimer);
           return;
         }
+        if (released) return;
         await writeOwnerAtomically(lockDir, ownerFile, { token, pid: process.pid, updatedAt: Date.now() });
       } catch {
         // Ignore transient renewal errors; assertHeld verifies before writes.
       } finally {
-        renewing = false;
+        renewInFlight = null;
       }
     })();
   }, renewMs);
@@ -205,7 +208,12 @@ async function acquireAndRun<T>(
   try {
     return await task(assertHeld);
   } finally {
+    released = true;
     clearInterval(renewTimer);
+    const pendingRenew = renewInFlight as Promise<void> | null;
+    if (pendingRenew) {
+      await pendingRenew.catch(() => {});
+    }
     try {
       const current = await readOwnerRecord(ownerFile);
       if (current && current.token === token) {

@@ -46,6 +46,7 @@ export interface ParsedTurnCache {
   hitPercent: number | null;
   turnHitPercent: number | null;
   turnCallCount: number;
+  sawTurnBoundary?: boolean;
   ttlMinutes?: number | null;
   latestCompactBoundary?: {
     atMs: number | null;
@@ -376,8 +377,6 @@ function parseClaudeUsageObjectBytes(
             } else {
               read = parsed;
             }
-          } else if (sawInput && bufEqualsAscii(buf, keyStart, keyLen, "iterations")) {
-            break;
           }
         }
       }
@@ -391,7 +390,59 @@ function parseClaudeUsageObjectBytes(
     i += 1;
   }
 
+  if (depth !== 0) return null;
   return sawInput || create > 0 || read > 0 ? { input, create, read } : null;
+}
+
+// Reads a top-level (depth === 1) ASCII string field value from a JSON object buffer without allocating
+// or confusing nested fields (such as subagent messages inside Claude `type:"progress"` entries).
+function readTopLevelJsonAsciiString(buf: Buffer, fieldName: string): string | null {
+  if (buf.length < 2 || buf[0] !== 0x7b) return null;
+  let i = 1;
+  let depth = 1;
+  while (i < buf.length && depth > 0) {
+    const ch = buf[i]!;
+    if (ch === 0x22) {
+      const strStart = i + 1;
+      i += 1;
+      let escaped = false;
+      while (i < buf.length) {
+        const c = buf[i]!;
+        if (escaped) {
+          escaped = false;
+        } else if (c === 0x5c) {
+          escaped = true;
+        } else if (c === 0x22) {
+          break;
+        }
+        i += 1;
+      }
+      if (i >= buf.length) return null;
+      const strLen = i - strStart;
+      i += 1;
+      if (depth === 1 && bufEqualsAscii(buf, strStart, strLen, fieldName)) {
+        let j = i;
+        while (j < buf.length && (buf[j] === 0x20 || buf[j] === 0x09)) j += 1;
+        if (j < buf.length && buf[j] === 0x3a) {
+          j += 1;
+          while (j < buf.length && (buf[j] === 0x20 || buf[j] === 0x09)) j += 1;
+          if (j >= buf.length || buf[j] !== 0x22) return null;
+          const valStart = j + 1;
+          const valEnd = findAsciiStringEnd(buf, valStart, buf.length);
+          if (valEnd === -1) return null;
+          return buf.toString("latin1", valStart, valEnd);
+        }
+      }
+      continue;
+    }
+    if (ch === 0x7b || ch === 0x5b) {
+      depth += 1;
+    } else if (ch === 0x7d || ch === 0x5d) {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return null;
 }
 
 // Byte-level fast-path extractors avoid decoding and JSON.parse-ing tens of MB of thinking/tool_use
@@ -443,21 +494,21 @@ function tryFastParseClaudeBuffer(
   if (buf.includes(BUF_CLAUDE_SIDECHAIN_TRUE)) {
     return { kind: "ignore" };
   }
-  if (buf.includes(BUF_CLAUDE_COMPACT)) return null;
+  const topType = readTopLevelJsonAsciiString(buf, "type");
+  if (topType === null) return null;
+  if (topType === "system") return null;
+  if (topType !== "assistant" && topType !== "user") {
+    return { kind: "ignore" };
+  }
 
   const headEnd = Math.min(buf.length, 512);
-  const usageIdx = buf.lastIndexOf(BUF_CLAUDE_USAGE_OBJ);
-  if (usageIdx !== -1) {
+  if (topType === "assistant") {
+    const usageIdx = buf.lastIndexOf(BUF_CLAUDE_USAGE_OBJ);
+    if (usageIdx === -1) return { kind: "ignore" };
     if (buf.includes(BUF_CLAUDE_API_ERR_TRUE)) {
       return { kind: "ignore" };
     }
     const endStart = Math.max(0, buf.length - 1536);
-    const hasAssistantType =
-      findBufInRange(buf, BUF_CLAUDE_TYPE_ASSISTANT, 0, headEnd) !== -1 ||
-      findBufInRange(buf, BUF_CLAUDE_TYPE_ASSISTANT, endStart, buf.length) !== -1;
-    if (!hasAssistantType) {
-      return null;
-    }
     if (
       findBufInRange(buf, BUF_CLAUDE_MODEL_SYNTHETIC, 0, headEnd) !== -1 ||
       findBufInRange(buf, BUF_CLAUDE_MODEL_SYNTHETIC, endStart, buf.length) !== -1
@@ -490,7 +541,6 @@ function tryFastParseClaudeBuffer(
   }
 
   if (
-    findBufInRange(buf, BUF_CLAUDE_TYPE_USER, 0, headEnd) !== -1 &&
     !buf.includes(BUF_CLAUDE_IS_META_TRUE) &&
     !buf.includes(BUF_CLAUDE_TOOL_RESULT)
   ) {
@@ -758,6 +808,7 @@ export function parseAntigravityTranscriptTail(tailText: string): ParsedTurnCach
   const lines = tailText.split("\n");
   const reversedCalls: { atMs: number | null; cached: number; total: number }[] = [];
   let latestCompactBoundary: ParsedTurnCache["latestCompactBoundary"] = null;
+  let sawTurnBoundary = false;
 
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]?.trim();
@@ -790,7 +841,10 @@ export function parseAntigravityTranscriptTail(tailText: string): ParsedTurnCach
       continue;
     }
     if (parsed.type === "USER_INPUT") {
-      if (reversedCalls.length > 0) break;
+      if (reversedCalls.length > 0) {
+        sawTurnBoundary = true;
+        break;
+      }
       continue;
     }
     if (parsed.type !== "PLANNER_RESPONSE") continue;
@@ -809,6 +863,7 @@ export function parseAntigravityTranscriptTail(tailText: string): ParsedTurnCach
           hitPercent: null,
           turnHitPercent: null,
           turnCallCount: 0,
+          sawTurnBoundary: false,
           latestCompactBoundary,
         }
       : null;
@@ -816,6 +871,7 @@ export function parseAntigravityTranscriptTail(tailText: string): ParsedTurnCach
   const calls = reversedCalls.reverse();
   return {
     ...summarizeCalls(calls),
+    sawTurnBoundary,
     latestCompactBoundary,
   };
 }
@@ -851,6 +907,7 @@ export function parseClaudeTranscriptTail(tailText: string): ParsedTurnCache | n
   const reversedCalls: { atMs: number | null; cached: number; total: number }[] = [];
   const seenRequestKeys = new Set<string>();
   let collectingTurn = true;
+  let sawTurnBoundary = false;
   let ttlMinutes: number | null = null;
   let latestCompactBoundary: ParsedTurnCache["latestCompactBoundary"] = null;
 
@@ -883,6 +940,7 @@ export function parseClaudeTranscriptTail(tailText: string): ParsedTurnCache | n
       }
       if (reversedCalls.length > 0) {
         collectingTurn = false;
+        sawTurnBoundary = true;
       }
       if (!collectingTurn && ttlMinutes !== null && latestCompactBoundary !== null) break;
       continue;
@@ -891,12 +949,13 @@ export function parseClaudeTranscriptTail(tailText: string): ParsedTurnCache | n
     if (collectingTurn && isClaudeUserTurnBoundary(parsed)) {
       if (reversedCalls.length > 0) {
         collectingTurn = false;
+        sawTurnBoundary = true;
         if (ttlMinutes !== null && latestCompactBoundary !== null) break;
       }
       continue;
     }
 
-    if (parsed.isApiErrorMessage === true) continue;
+    if (parsed.type !== "assistant" || parsed.isApiErrorMessage === true) continue;
     const message = asRecord(parsed.message);
     if (!message || message.model === "<synthetic>") continue;
     const usage = asRecord(message.usage);
@@ -938,6 +997,7 @@ export function parseClaudeTranscriptTail(tailText: string): ParsedTurnCache | n
       hitPercent: null,
       turnHitPercent: null,
       turnCallCount: 0,
+      sawTurnBoundary: false,
       ttlMinutes,
       latestCompactBoundary,
     };
@@ -945,6 +1005,7 @@ export function parseClaudeTranscriptTail(tailText: string): ParsedTurnCache | n
   const calls = reversedCalls.reverse();
   return {
     ...summarizeCalls(calls),
+    sawTurnBoundary,
     ttlMinutes,
     latestCompactBoundary,
   };
@@ -954,6 +1015,7 @@ export function parseCodexTranscriptTail(tailText: string): ParsedTurnCache | nu
   const lines = tailText.split("\n");
   const reversedCalls: { atMs: number | null; cached: number; total: number }[] = [];
   let lastSeenTotalInput: number | null = null;
+  let sawTurnBoundary = false;
 
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]?.trim();
@@ -975,7 +1037,10 @@ export function parseCodexTranscriptTail(tailText: string): ParsedTurnCache | nu
     const payload = asRecord(parsed.payload);
     if (!payload) continue;
     if (payload.type === "task_started" || payload.type === "user_message") {
-      if (reversedCalls.length > 0) break;
+      if (reversedCalls.length > 0) {
+        sawTurnBoundary = true;
+        break;
+      }
       continue;
     }
     if (payload.type !== "token_count") continue;
@@ -995,7 +1060,10 @@ export function parseCodexTranscriptTail(tailText: string): ParsedTurnCache | nu
   }
 
   if (reversedCalls.length === 0) return null;
-  return summarizeCalls(reversedCalls.reverse());
+  return {
+    ...summarizeCalls(reversedCalls.reverse()),
+    sawTurnBoundary,
+  };
 }
 
 function parsePiEntryTimestampMs(
@@ -1012,6 +1080,7 @@ export function parsePiTranscriptTail(tailText: string): ParsedTurnCache | null 
   const lines = tailText.split("\n");
   const reversedCalls: { atMs: number | null; cached: number; total: number }[] = [];
   let latestCompactBoundary: ParsedTurnCache["latestCompactBoundary"] = null;
+  let sawTurnBoundary = false;
 
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]?.trim();
@@ -1032,14 +1101,20 @@ export function parsePiTranscriptTail(tailText: string): ParsedTurnCache | null 
           postTokens: null,
         };
       }
-      if (reversedCalls.length > 0) break;
+      if (reversedCalls.length > 0) {
+        sawTurnBoundary = true;
+        break;
+      }
       continue;
     }
     if (parsed.type !== "message") continue;
     const message = asRecord(parsed.message);
     if (!message) continue;
     if (message.role === "user") {
-      if (reversedCalls.length > 0) break;
+      if (reversedCalls.length > 0) {
+        sawTurnBoundary = true;
+        break;
+      }
       continue;
     }
     if (message.role !== "assistant") continue;
@@ -1061,11 +1136,13 @@ export function parsePiTranscriptTail(tailText: string): ParsedTurnCache | null 
       hitPercent: null,
       turnHitPercent: null,
       turnCallCount: 0,
+      sawTurnBoundary: false,
       latestCompactBoundary,
     };
   }
   return {
     ...summarizeCalls(reversedCalls.reverse()),
+    sawTurnBoundary,
     latestCompactBoundary,
   };
 }
@@ -1130,6 +1207,7 @@ async function readCachedTailStatus(
       stats.size > INITIAL_TAIL_READ_BYTES &&
       (parsed === null ||
         parsed.hitPercent === null ||
+        !parsed.sawTurnBoundary ||
         (engine === "claude" && parsed.ttlMinutes === null));
     if (needsLargerWindow) {
       parsed = await readWindow(TAIL_READ_BYTES);
@@ -1713,7 +1791,7 @@ function createClaudeTurnCollector(
       flush();
       return;
     }
-    if (parsed.isApiErrorMessage === true) return;
+    if (parsed.type !== "assistant" || parsed.isApiErrorMessage === true) return;
     const message = asRecord(parsed.message);
     if (!message || message.model === "<synthetic>") return;
     const usage = asRecord(message.usage);

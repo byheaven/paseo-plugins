@@ -32,6 +32,7 @@ import {
   syncWorkspaceDesigns,
 } from "../server/github-sync";
 import { registerHandlers } from "../server/handlers";
+import { computeArtboardSnapshotHash } from "../server/sync-bundle";
 import {
   CatalogRepoIdentityMismatchError,
   catalogScopeKey,
@@ -1891,7 +1892,7 @@ describe("Cross-family PR #59 review regressions (C1-C2, H1-H13, M1-M5)", () => 
     await git(tempRoot, ["clone", "--branch", "design-canvas", origin, tmpClone]);
     const fakePng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 7)]);
     const validPngSha = createHash("sha256").update(fakePng).digest("hex");
-    const validContentHash = createHash("sha256").update(html).digest("hex");
+    const validContentHash = computeArtboardSnapshotHash(800, 600, html);
     await mkdir(path.join(tmpClone, "snapshots", "card"), { recursive: true });
     await writeFile(path.join(tmpClone, "snapshots", "card", "home.png"), fakePng);
     await writeFile(

@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { inlineHtml } from "../server/inline";
 import {
   assertSafeDesignDir,
+  externalStorageKey,
+  normalizeWorkspacePath,
   PathError,
   resolveInsideExisting,
   resolveInsideForCreate,
@@ -256,5 +258,65 @@ describe("corrupt canvas.json preservation & strict initialization checks (Red-T
     } finally {
       await chmod(locked, 0o700);
     }
+  });
+
+  test("resolveStorageLocation disambiguates path-key collisions even when workspaceId is null", async () => {
+    const dirA = path.join(root, "collision-a");
+    const dirB = path.join(root, "collision-b");
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    const normA = await normalizeWorkspacePath(dirA);
+    const collidingDir = path.join(externalRoot, externalStorageKey(normA));
+    await mkdir(collidingDir, { recursive: true });
+    await writeFile(
+      path.join(collidingDir, "canvas.json"),
+      JSON.stringify({ version: 1, canvasId: "dc-other", workspaceId: "ws-other", workspaceRoot: dirB }),
+      "utf8",
+    );
+
+    const first = await resolveStorageLocation({ workspaceRoot: dirA, workspaceId: null, config: extConfig() });
+    expect(first.storageRoot).not.toBe(collidingDir);
+    expect(first.storageKey).not.toBe(externalStorageKey(normA));
+
+    // Deterministic across repeat calls when workspaceId remains null.
+    const second = await resolveStorageLocation({ workspaceRoot: dirA, workspaceId: null, config: extConfig() });
+    expect(second.storageRoot).toBe(first.storageRoot);
+  });
+
+  test("trashDesign refuses non-design folders like systems/ and symlinked .trash directories", async () => {
+    const storage = path.join(root, "trash-guard");
+    await mkdir(path.join(storage, "systems"), { recursive: true });
+    await writeFile(path.join(storage, "systems", "tokens.css"), ":root{}");
+
+    await expect(store.trashDesign(storage, "systems", 1700000000000)).rejects.toThrow(/design|not a design|shared/i);
+    expect(await readFile(path.join(storage, "systems", "tokens.css"), "utf8")).toBe(":root{}");
+
+    const validDir = path.join(storage, "hero");
+    await mkdir(validDir, { recursive: true });
+    await writeFile(
+      path.join(validDir, "design.json"),
+      JSON.stringify({ version: 1, title: "Hero", kind: "prototype", artboards: [{ id: "a", title: "A", file: "a.html", width: 800 }] }),
+    );
+    const outsideTrash = path.join(root, "outside-trash");
+    await mkdir(outsideTrash, { recursive: true });
+    await symlink(outsideTrash, path.join(storage, ".trash"));
+    await expect(store.trashDesign(storage, "hero", 1700000000000)).rejects.toThrow(/symlink|trash/i);
+    expect(await readFile(path.join(validDir, "design.json"), "utf8")).toContain('"Hero"');
+  });
+
+  test("rememberDesignAgent respects rebind guard so stale workspace calls cannot hijack canvas.json", async () => {
+    const storage = path.join(root, "rebind-guard");
+    await store.initCanvas(storage, { workspaceId: "ws-old", workspaceRoot: "/old" });
+    await store.initCanvas(storage, { workspaceId: "ws-new", workspaceRoot: "/new", rebind: true });
+
+    await store.rememberDesignAgent(storage, "demo", "agt_late", {
+      workspaceId: "ws-old",
+      workspaceRoot: "/old",
+      workspaceName: "Old Name",
+    });
+    const saved = JSON.parse(await readFile(path.join(storage, "canvas.json"), "utf8"));
+    expect(saved.workspaceId).toBe("ws-new");
+    expect(saved.workspaceRoot).toBe("/new");
+    expect(saved.agents.demo.agentId).toBe("agt_late");
   });
 });

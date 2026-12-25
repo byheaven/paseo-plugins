@@ -52,6 +52,30 @@ function mergeCategoryField(
     : { value: bVal, stamp: bStamp ?? aStamp };
 }
 
+function maxEntryStamp(entry: HomeCatalogEntry): LwwStamp | undefined {
+  let max: LwwStamp | undefined;
+  for (const stamp of [entry.pinnedStamp, entry.archivedStamp, entry.categoryStamp]) {
+    if (stamp && compareLwwStamps(stamp, max) > 0) {
+      max = stamp;
+    }
+  }
+  return max;
+}
+
+function mergeIdentityMetaField(
+  aVal: string | undefined,
+  aStamp: LwwStamp | undefined,
+  bVal: string | undefined,
+  bStamp: LwwStamp | undefined,
+): string | undefined {
+  if (aVal === undefined) return bVal;
+  if (bVal === undefined || aVal === bVal) return aVal;
+  const cmp = compareLwwStamps(aStamp, bStamp);
+  if (cmp > 0) return aVal;
+  if (cmp < 0) return bVal;
+  return aVal < bVal ? aVal : bVal;
+}
+
 export function mergeCatalogEntries(
   a: HomeCatalogEntry | undefined,
   b: HomeCatalogEntry | undefined,
@@ -61,11 +85,15 @@ export function mergeCatalogEntries(
   const pinned = mergeBoolField(a.pinned, a.pinnedStamp, b.pinned, b.pinnedStamp);
   const archived = mergeBoolField(a.archived, a.archivedStamp, b.archived, b.archivedStamp);
   const category = mergeCategoryField(a.category, a.categoryStamp, b.category, b.categoryStamp);
+  const aMax = maxEntryStamp(a);
+  const bMax = maxEntryStamp(b);
+  const slug = mergeIdentityMetaField(a.slug, aMax, b.slug, bMax);
+  const designId = mergeIdentityMetaField(a.designId, aMax, b.designId, bMax);
   return {
     ...(pinned.value !== undefined && pinned.stamp ? { pinned: pinned.value, pinnedStamp: pinned.stamp } : {}),
     ...(archived.value !== undefined && archived.stamp ? { archived: archived.value, archivedStamp: archived.stamp } : {}),
     ...(category.value !== undefined && category.stamp ? { category: category.value, categoryStamp: category.stamp } : {}),
-    ...(b.slug ?? a.slug ? { slug: b.slug ?? a.slug } : {}),
-    ...(b.designId ?? a.designId ? { designId: b.designId ?? a.designId } : {}),
+    ...(slug ? { slug } : {}),
+    ...(designId ? { designId } : {}),
   };
 }
