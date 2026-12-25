@@ -10,6 +10,7 @@ import {
 } from "./settings";
 
 export const SMART_ROUTER_ROUTE_METADATA_KEY = "smart-router.route";
+export const SMART_ROUTER_TARGET_MODEL_METADATA_KEY = "smart-router.targetModel";
 export const SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY = "smart-router.directReroute";
 export const SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY = "smart-router.noCreditsBurn";
 export const SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY = "smart-router.no-credits-burn";
@@ -453,4 +454,12 @@ export function readAgySubagentWaitGuardStamp(
   return (raw as Record<string, unknown>).dispatchSchedules === true
     ? { version, dispatchSchedules: true }
     : { version };
+}
+
+export function parseTargetModelHint(raw: unknown, expectedProvider: string): string | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as { provider?: unknown; model?: unknown };
+  if (typeof rec.provider !== "string" || rec.provider.trim() !== expectedProvider) return null;
+  if (typeof rec.model !== "string" || !rec.model.trim()) return null;
+  return rec.model.trim();
 }

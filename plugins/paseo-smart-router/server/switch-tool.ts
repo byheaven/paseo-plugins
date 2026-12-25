@@ -15,6 +15,7 @@ import { appliesToModel } from "../shared/omp-quota";
 import {
   buildProviderMetaMap,
   inferBaseFamilyFromId,
+  isAntigravityFamily,
   isCodexFamily,
   isFamilyDisabled,
   resolveKnownFamilyOrFailClosed,
@@ -24,6 +25,7 @@ import {
 } from "../shared/provider-family";
 import {
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  SMART_ROUTER_TARGET_MODEL_METADATA_KEY,
   classifySessionOrigin,
   hasNoCreditsBurnOptOut,
   parseRouteProvenance,
@@ -47,6 +49,7 @@ import {
   hasPaidSubscriptionCredits,
   type NormalizedUsageReport,
 } from "../shared/usage-types";
+import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import type { CooldownStore } from "./cooldown-store";
 import { invokePluginRpc } from "./host-rpc";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
@@ -99,6 +102,7 @@ export interface SwitchToolDeps {
     input: LocalSwitchInput,
   ) => Promise<ExecuteSwitchOutput>;
   switchProvider?: (params: ProviderSwitchParams) => Promise<void>;
+  checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
 }
 
 function isRpcMethodMissingError(error: unknown): boolean {
@@ -111,16 +115,21 @@ async function readUsageForDelegatedSwitch(params: {
   paseo: Paseo;
   allowCreditsBurn: boolean;
   nowMs: number;
+  antigravityProviderId?: string | null;
 }): Promise<{
   reports: readonly NormalizedUsageReport[];
   fetchedAtMs: number | null;
   revision: number | null;
 }> {
-  const { usageCache, paseo, allowCreditsBurn, nowMs } = params;
+  const { usageCache, paseo, allowCreditsBurn, nowMs, antigravityProviderId } = params;
   const peeked =
     typeof usageCache.peekUsageSnapshot === "function"
       ? usageCache.peekUsageSnapshot()
       : null;
+  const missingTargetAgy = Boolean(
+    antigravityProviderId &&
+      (!peeked || !peeked.reports.some((r) => r.sourceId === antigravityProviderId)),
+  );
   const peekedFreshForCredits = Boolean(
     peeked &&
       peeked.reports.length > 0 &&
@@ -129,13 +138,14 @@ async function readUsageForDelegatedSwitch(params: {
   );
   if (
     typeof usageCache.getUsageSnapshotForCreateHook === "function" &&
-    (allowCreditsBurn ? !peekedFreshForCredits : !peeked || peeked.isExpired)
+    (allowCreditsBurn ? !peekedFreshForCredits : !peeked || peeked.isExpired || missingTargetAgy)
   ) {
     const snap = await usageCache
       .getUsageSnapshotForCreateHook(paseo, {
         forceRefresh: allowCreditsBurn && !peekedFreshForCredits,
         requireFresh: allowCreditsBurn,
         waitBudgetMs: 5_000,
+        ...(antigravityProviderId ? { antigravityProviders: [antigravityProviderId] } : {}),
       })
       .catch(() => null);
     if (snap) {
@@ -425,11 +435,24 @@ export async function executeAuthorizedLocalSwitch(
             );
           }
 
+          const isTargetAgy = isAntigravityFamily(input.provider, localProviderMeta);
+          if (isTargetAgy && noCreditsBurn) {
+            const checkNoG1 =
+              deps?.checkAntigravityNoCredits ??
+              ((providerId: string) => hasAntigravityNoCreditsLaunch(providerId));
+            if (!(await checkNoG1(input.provider).catch(() => false))) {
+              throw new Error(
+                `目标 Antigravity 槽位「${input.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝配额交办切模。`,
+              );
+            }
+          }
+
           const usageSnap = await readUsageForDelegatedSwitch({
             usageCache: deps.usageCache,
             paseo,
             allowCreditsBurn: allowBurn,
             nowMs: nowFn(),
+            antigravityProviderId: isTargetAgy ? input.provider : null,
           });
           initialUsageSnap = usageSnap;
           initialKnownProtected = knownProtected;
@@ -480,7 +503,8 @@ export async function executeAuthorizedLocalSwitch(
             (allowBurn ||
               knownCredits.has(input.provider) ||
               matching.length > 0 ||
-              isCodexFamily(input.provider, localProviderMeta))
+              isCodexFamily(input.provider, localProviderMeta) ||
+              isTargetAgy)
           ) {
             throw new Error(
               `无法核实目标槽位「${input.provider}」的新鲜订阅余量或 credits 余额（${readiness.detail}），已拒绝配额交办切模。`,
@@ -561,11 +585,23 @@ export async function executeAuthorizedLocalSwitch(
         deps.usageCache.getKnownProtectedProviders(),
         deps.usageCache.getKnownCreditsProviders(),
       ]);
+      const isTargetAgy = isAntigravityFamily(input.provider, localProviderMeta);
+      if (isTargetAgy) {
+        const checkNoG1 =
+          deps?.checkAntigravityNoCredits ??
+          ((providerId: string) => hasAntigravityNoCreditsLaunch(providerId));
+        if (!(await checkNoG1(input.provider).catch(() => false))) {
+          throw new Error(
+            `目标 Antigravity 槽位「${input.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝切换。`,
+          );
+        }
+      }
       const usageSnap = await readUsageForDelegatedSwitch({
         usageCache: deps.usageCache,
         paseo,
         allowCreditsBurn: allowBurn,
         nowMs: nowFn(),
+        antigravityProviderId: isTargetAgy ? input.provider : null,
       });
       initialUsageSnap = usageSnap;
       initialKnownProtected = knownProtected;
@@ -817,7 +853,8 @@ export async function executeAuthorizedLocalSwitch(
           latestAllowBurn ||
           initialKnownCredits.has(input.provider) ||
           matchingNow.some((r) => hasPaidSubscriptionCredits(r)) ||
-          isCodexFamily(input.provider, localProviderMeta);
+          isCodexFamily(input.provider, localProviderMeta) ||
+          isAntigravityFamily(input.provider, localProviderMeta);
 
         if (targetIsProtectedOrBurn) {
           const finalReadiness = evaluateUsageReadiness({
@@ -862,6 +899,21 @@ export async function executeAuthorizedLocalSwitch(
           }
         }
       }
+    }
+
+    if (
+      handle &&
+      isAntigravityFamily(input.provider, deps?.usageCache?.peekProviderMeta()) &&
+      input.model?.trim()
+    ) {
+      await handle
+        .setMetadata({
+          [SMART_ROUTER_TARGET_MODEL_METADATA_KEY]: {
+            provider: input.provider,
+            model: input.model.trim(),
+          },
+        })
+        .catch(() => {});
     }
 
     try {

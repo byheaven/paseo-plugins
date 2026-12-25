@@ -110,7 +110,13 @@ function RefreshControl({
 export type ActiveAnomalyAction =
   | { kind: "retry_preview" }
   | { kind: "login"; providerId: string; displayLabel: string }
-  | { kind: "clear_cooldown"; providerId: string; scope?: "google-ai-ultra"; displayLabel: string }
+  | {
+      kind: "clear_cooldown";
+      providerId: string;
+      scope?: "google-ai-ultra";
+      modelPool?: "gemini" | "3p";
+      displayLabel: string;
+    }
   | { kind: "refresh_usage" };
 
 export interface ActiveAnomalyItem {
@@ -265,13 +271,26 @@ export function summarizeActiveAnomalies(
 
     for (const cd of data.cooldowns) {
       if (isHiddenBuiltinCooldown(cd.provider)) continue;
-      const name = cleanNameFor(cd.provider) + (cd.scope ? " · Google AI Ultra" : "");
+      const poolSuffix =
+        cd.modelPool === "3p"
+          ? " · Claude / GPT"
+          : cd.modelPool === "gemini"
+            ? " · Gemini"
+            : "";
+      const name =
+        cleanNameFor(cd.provider) + (cd.scope ? " · Google AI Ultra" : poolSuffix);
       const remaining = formatCooldownRemaining(cd.untilIso, nowMs);
       items.push({
-        key: `cooldown:${cd.provider}/${cd.scope ?? ""}`,
+        key: `cooldown:${cd.provider}/${cd.scope ?? ""}/${cd.modelPool ?? ""}`,
         tone: "warning",
         text: `${name} 冷却${remaining.startsWith("剩") ? ` ${remaining}` : `中（${remaining}）`}`,
-        action: { kind: "clear_cooldown", providerId: cd.provider, ...(cd.scope ? { scope: cd.scope } : {}), displayLabel: name },
+        action: {
+          kind: "clear_cooldown",
+          providerId: cd.provider,
+          ...(cd.scope ? { scope: cd.scope } : {}),
+          ...(cd.modelPool ? { modelPool: cd.modelPool } : {}),
+          displayLabel: name,
+        },
       });
     }
   }
@@ -454,7 +473,11 @@ function ReadySmartRouterSettings({
       }
       if (action.kind === "clear_cooldown") {
         setClearingCooldownId(action.providerId);
-        void clearCooldown({ provider: action.providerId, scope: action.scope ?? null })
+        void clearCooldown({
+          provider: action.providerId,
+          scope: action.scope ?? null,
+          ...(action.modelPool ? { modelPool: action.modelPool } : {}),
+        })
           .then((res) => {
             toast.show(
               res.cleared

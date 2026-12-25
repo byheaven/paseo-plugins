@@ -1,4 +1,5 @@
 import { appliesToModel, isOmpUltra, matchesUsage, ultraMonthlyWindow } from "./omp-quota";
+import { antigravityPoolForModel, classifyAntigravityPool } from "./antigravity-pool";
 import {
   buildProviderMetaMap,
   isAntigravityFamily,
@@ -71,6 +72,7 @@ export interface CandidateEvaluation {
   baseFamily?: ProviderBaseFamily;
   isMetered?: boolean;
   hasProtectedCredits?: boolean;
+  disableFailOpen?: boolean;
   creditsRemaining?: number | null;
   usingCreditsBurn?: boolean;
   weeklyUsedPct: number | null;
@@ -798,6 +800,9 @@ function evaluateCandidate(
       ? Number(value.toFixed(1)).toString()
       : String(Math.round(value));
 
+  const isAgyFamily =
+    baseFamily === "better-paseo-antigravity" || isAntigravityFamily(candidate.provider, metaMap);
+
   const summaryParts: string[] = [];
   if (weeklyRemainingPct !== null) {
     const resetSuffix = hoursToReset !== null ? ` / ${formatDurationCompact(hoursToReset)}` : "";
@@ -807,18 +812,6 @@ function evaluateCandidate(
     summaryParts.push(`5h 余 ${formatRemainingPct(sessionRemainingPct)}%`);
   }
   const quotaSummary = summaryParts.length > 0 ? summaryParts.join(" · ") : "配额未知";
-
-  if (candidate.provider === "antigravity" && (weeklyUsedPct === null || sessionUsedPct === null)) {
-    return { ...base, status: "unavailable_on_host", skipReason: "当前模型缺少周或 5h 配额读数", quotaSummary };
-  }
-  if (weeklyUsedPct === null && sessionUsedPct === null) {
-    return {
-      ...base,
-      status: "usage_unknown",
-      skipReason: "未返回有效配额窗口",
-      quotaSummary,
-    };
-  }
 
   const isSurplusExpiring =
     hoursToReset !== null &&
@@ -836,6 +829,97 @@ function evaluateCandidate(
   if (input.strictNoCreditsBurn) {
     effectiveWeeklyCutoff = Math.min(effectiveWeeklyCutoff, isSurplusExpiring ? 98 : 95);
     effectiveSessionCutoff = Math.min(effectiveSessionCutoff, 95);
+  }
+
+  if (isAgyFamily) {
+    const hasAnySessionWindowInReport = report.windows.some((w) => {
+      const low = w.id.trim().toLowerCase();
+      return low === "gemini-5h" || low === "3p-5h";
+    });
+    const isLegacyBetterPaseoProvider =
+      candidate.provider === "better-paseo-antigravity" ||
+      candidate.provider.startsWith("better-paseo-antigravity-");
+    const agyPool = classifyAntigravityPool({
+      pool: antigravityPoolForModel(candidate.model),
+      windows: report.windows,
+      nowMs: input.nowMs,
+      weeklyCutoffPct: effectiveWeeklyCutoff,
+      sessionCutoffPct: effectiveSessionCutoff,
+      requireSessionWindow:
+        !isLegacyBetterPaseoProvider ||
+        input.strictNoCreditsBurn === true ||
+        hasAnySessionWindowInReport,
+    });
+    if (agyPool.kind === "missing" || agyPool.kind === "incomplete") {
+      return {
+        ...base,
+        status: "unavailable_on_host",
+        weeklyUsedPct: agyPool.weeklyUsedPct,
+        weeklyRemainingPct: agyPool.weeklyRemainingPct,
+        weeklyResetsAt: agyPool.weekly?.resetsAt ?? null,
+        hoursToReset,
+        sessionUsedPct: agyPool.sessionUsedPct,
+        sessionRemainingPct: agyPool.sessionRemainingPct,
+        skipReason: "当前模型缺少周或 5h 配额读数",
+        quotaSummary,
+      };
+    }
+    if (agyPool.kind === "exhausted_weekly") {
+      const fiveHourDisabled = agyPool.weekly?.fiveHourDisabled === true;
+      return {
+        ...base,
+        status: "weekly_exhausted",
+        ...(agyPool.weeklyUsedPct! >= 100 ? { disableFailOpen: true } : {}),
+        weeklyUsedPct: agyPool.weeklyUsedPct,
+        weeklyRemainingPct: agyPool.weeklyRemainingPct,
+        weeklyResetsAt: agyPool.weekly?.resetsAt ?? null,
+        hoursToReset,
+        sessionUsedPct: agyPool.sessionUsedPct,
+        sessionRemainingPct: agyPool.sessionRemainingPct,
+        skipReason: fiveHourDisabled
+          ? `周已用 ${Math.round(agyPool.weeklyUsedPct!)}% ≥ ${effectiveWeeklyCutoff}% 熔断线（5h 窗口已停用）`
+          : `周已用 ${Math.round(agyPool.weeklyUsedPct!)}% ≥ ${effectiveWeeklyCutoff}% 熔断线`,
+        quotaSummary,
+      };
+    }
+    if (agyPool.kind === "exhausted_session") {
+      return {
+        ...base,
+        status: "session_exhausted",
+        weeklyUsedPct: agyPool.weeklyUsedPct,
+        weeklyRemainingPct: agyPool.weeklyRemainingPct,
+        weeklyResetsAt: agyPool.weekly?.resetsAt ?? null,
+        hoursToReset,
+        sessionUsedPct: agyPool.sessionUsedPct,
+        sessionRemainingPct: agyPool.sessionRemainingPct,
+        skipReason: `5h 窗口已用 ${Math.round(agyPool.sessionUsedPct!)}% ≥ ${effectiveSessionCutoff}%`,
+        quotaSummary,
+      };
+    }
+    if (agyPool.kind === "unactivated") {
+      return {
+        ...base,
+        status: "healthy",
+        weeklyUsedPct: agyPool.weeklyUsedPct,
+        weeklyRemainingPct: agyPool.weeklyRemainingPct,
+        weeklyResetsAt: agyPool.weekly?.resetsAt ?? null,
+        hoursToReset,
+        sessionUsedPct: agyPool.sessionUsedPct,
+        sessionRemainingPct: agyPool.sessionRemainingPct,
+        isExpiring: false,
+        burnUrgency: null,
+        quotaSummary: hoursToReset !== null ? quotaSummary : "周余 100% · 待首个会话开启计时",
+      };
+    }
+  }
+
+  if (weeklyUsedPct === null && sessionUsedPct === null) {
+    return {
+      ...base,
+      status: "usage_unknown",
+      skipReason: "未返回有效配额窗口",
+      quotaSummary,
+    };
   }
 
   const weeklyExhausted = weeklyUsedPct !== null && weeklyUsedPct >= effectiveWeeklyCutoff;
@@ -1175,21 +1259,35 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
   }
 
   // Fail-open strictly within host-available non-free, unpaused, uncooled, authenticated subscription candidates,
-  // never entering cooldown slots, never spilling onto credits-protected accounts, and never auto-escalating into metered API slots.
+  // never entering cooldown slots, never spilling onto credits-protected accounts, never launching into an
+  // upstream-disabled 0%-remaining Antigravity pool, and never auto-escalating into metered API slots.
+  const canFailOpenExhausted = (e: CandidateEvaluation): boolean =>
+    !e.isMetered &&
+    !e.hasProtectedCredits &&
+    !e.disableFailOpen &&
+    (e.status === "weekly_exhausted" || e.status === "session_exhausted");
+  const hasRemainingBuffer = (e: CandidateEvaluation): boolean =>
+    (e.weeklyRemainingPct === null || e.weeklyRemainingPct > 0) &&
+    (e.sessionRemainingPct === null || e.sessionRemainingPct > 0);
   const subscriptionFailOpen =
     evaluations.find(
       (e) =>
         !e.isMetered &&
         !e.hasProtectedCredits &&
+        !e.disableFailOpen &&
         (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
         e.status === "usage_unknown",
     ) ??
     evaluations.find(
       (e) =>
-        !e.isMetered &&
-        !e.hasProtectedCredits &&
         (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
-        (e.status === "weekly_exhausted" || e.status === "session_exhausted"),
+        canFailOpenExhausted(e) &&
+        hasRemainingBuffer(e),
+    ) ??
+    evaluations.find(
+      (e) =>
+        (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
+        canFailOpenExhausted(e),
     );
   const anyFailOpen =
     subscriptionFailOpen ??
@@ -1197,10 +1295,10 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       (e) =>
         !e.isMetered &&
         !e.hasProtectedCredits &&
-        (e.status === "weekly_exhausted" ||
-          e.status === "session_exhausted" ||
-          e.status === "usage_unknown"),
-    );
+        !e.disableFailOpen &&
+        (e.status === "usage_unknown" || (canFailOpenExhausted(e) && hasRemainingBuffer(e))),
+    ) ??
+    evaluations.find((e) => canFailOpenExhausted(e));
 
   if (!anyFailOpen) {
     return {

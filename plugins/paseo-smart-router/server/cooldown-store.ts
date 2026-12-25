@@ -9,6 +9,7 @@ import {
   type CooldownModelPool,
   type CooldownWindowKind,
   type ProviderCooldownEntry,
+  type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import {
   DEFAULT_SESSION_CUTOFF_PCT,
@@ -376,6 +377,7 @@ export class CooldownStore {
       weeklyCutoffPct?: number;
       sessionCutoffPct?: number;
       getCapabilities?: (provider: string, accountKey: string | null) => ProviderWindowCapabilities | undefined;
+      providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
     } = {},
   ): Promise<ThawedCooldownEvent[]> {
     if (samples.length === 0) return [];
@@ -409,6 +411,7 @@ export class CooldownStore {
             weeklyCutoffPct,
             sessionCutoffPct,
             capabilities: options.getCapabilities?.(sample.provider, sample.accountKey),
+            providerMeta: options.providerMeta,
           });
           if (!verdict.eligible) {
             if (verdict.resetPending) {
@@ -534,11 +537,16 @@ export class CooldownStore {
     provider: string,
     nowMs = Date.now(),
     scope?: ProviderCooldownEntry["scope"] | null,
+    modelPool?: CooldownModelPool | null,
   ): Promise<boolean> {
     await this.ensureLoaded(nowMs);
     let existed = false;
     for (const [key, entry] of this.entries) {
-      if (entry.provider === provider && (scope === undefined || (entry.scope ?? null) === scope)) {
+      if (
+        entry.provider === provider &&
+        (scope === undefined || (entry.scope ?? null) === scope) &&
+        (modelPool === undefined || (entry.modelPool ?? null) === modelPool)
+      ) {
         this.entries.delete(key);
         this.thawPending.delete(key);
         existed = true;
@@ -556,7 +564,8 @@ export class CooldownStore {
     provider: string,
     nowMs = Date.now(),
     scope?: ProviderCooldownEntry["scope"] | null,
+    modelPool?: CooldownModelPool | null,
   ): Promise<boolean> {
-    return this.runSerialized(() => this.clearCooldownUnlocked(provider, nowMs, scope));
+    return this.runSerialized(() => this.clearCooldownUnlocked(provider, nowMs, scope, modelPool));
   }
 }

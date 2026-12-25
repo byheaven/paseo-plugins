@@ -7,6 +7,7 @@ export const normalizedUsageWindowSchema = z.object({
   remainingPct: z.number().nullable(),
   resetsAt: z.string().nullable(),
   durationSeconds: z.number().nullable().optional(),
+  fiveHourDisabled: z.boolean().optional(),
 });
 
 export type NormalizedUsageWindow = z.output<typeof normalizedUsageWindowSchema>;

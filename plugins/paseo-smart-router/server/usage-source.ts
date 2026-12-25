@@ -11,7 +11,9 @@ import {
   buildProviderMetaMap,
   isCodexFamily,
   isFamilyDisabled,
+  resolveModelFamily,
   resolveProviderBaseFamily,
+  type ModelFamily,
   type ProviderBaseFamily,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
@@ -114,43 +116,53 @@ function formatSlotQuotaBrief(
 }
 
 const PREFERRED_NATIVE_FAMILIES: ReadonlyArray<{
-  key: string;
+  key: "openai" | "anthropic" | "google";
   label: string;
   baseFamily: ProviderBaseFamily;
+  modelFamily: ModelFamily;
 }> = [
-  { key: "openai", label: "Preferred · OpenAI", baseFamily: "codex" },
-  { key: "anthropic", label: "Preferred · Anthropic", baseFamily: "claude" },
-  { key: "google", label: "Preferred · Google", baseFamily: "better-paseo-antigravity" },
+  { key: "openai", label: "Preferred · OpenAI", baseFamily: "codex", modelFamily: "openai" },
+  { key: "anthropic", label: "Preferred · Anthropic", baseFamily: "claude", modelFamily: "anthropic" },
+  { key: "google", label: "Preferred · Google", baseFamily: "better-paseo-antigravity", modelFamily: "google" },
 ];
 
 function resolveRepresentativeFamilyModel(params: {
   baseFamily: ProviderBaseFamily;
+  modelFamily?: ModelFamily;
+  slotIds?: ReadonlySet<string>;
   routes: SmartRouterConfig["routes"];
   metaMap: ReadonlyMap<string, ProviderRuntimeMeta>;
   providerMetaUnavailable: boolean;
   catalog: ReadonlyArray<{ id: string; models: ReadonlyArray<{ id: string }> }>;
 }): string {
+  const matchesTargetModelFamily = (providerId: string, modelId: string): boolean => {
+    if (!params.modelFamily) return true;
+    return resolveModelFamily(providerId, modelId, params.metaMap) === params.modelFamily;
+  };
   for (const route of params.routes) {
     for (const cand of route.candidates) {
       if (cand.enabled === false || !cand.model?.trim()) continue;
+      if (params.slotIds && !params.slotIds.has(cand.provider)) continue;
       const fam = resolveVerifiedSameFamily({
         providerId: cand.provider,
         metaMap: params.metaMap,
         providerMetaUnavailable: params.providerMetaUnavailable,
       });
-      if (fam === params.baseFamily) {
+      if (fam === params.baseFamily && matchesTargetModelFamily(cand.provider, cand.model.trim())) {
         return cand.model.trim();
       }
     }
   }
   for (const entry of params.catalog) {
+    if (params.slotIds && !params.slotIds.has(entry.id)) continue;
     const fam = resolveVerifiedSameFamily({
       providerId: entry.id,
       metaMap: params.metaMap,
       providerMetaUnavailable: params.providerMetaUnavailable,
     });
-    if (fam === params.baseFamily && entry.models.length > 0) {
-      return entry.models[0]!.id;
+    if (fam === params.baseFamily) {
+      const matched = entry.models.find((m) => matchesTargetModelFamily(entry.id, m.id));
+      if (matched) return matched.id;
     }
   }
   return "";
@@ -395,20 +407,48 @@ export function createSmartRouterUsageSource(params: {
       };
 
       let preferredCodex: SameFamilySlotEvaluation | undefined;
-      for (const famSpec of PREFERRED_NATIVE_FAMILIES) {
-        if (isFamilyDisabled(famSpec.baseFamily, disabledFamilies)) continue;
-        const slotSet = slotIdsByFamily.get(famSpec.baseFamily);
-        if (!slotSet || slotSet.size === 0) continue;
-        const familyModel = resolveRepresentativeFamilyModel({
-          baseFamily: famSpec.baseFamily,
-          routes: config.routes,
-          metaMap,
-          providerMetaUnavailable,
-          catalog: hostProviders.catalog,
+      const emittedPoolDetailIds = new Set<string>();
+      const pushPoolDetail = (
+        ev: SameFamilySlotEvaluation,
+        detailId: string,
+        labelSuffix = "",
+      ) => {
+        if (emittedPoolDetailIds.has(detailId)) return;
+        emittedPoolDetailIds.add(detailId);
+        const ctrl = config.providerControls[ev.provider];
+        const acctKey = usageCache.getStableAccountKey(ev.provider);
+        const brief = formatSlotQuotaBrief(ev, ctrl, nowMs, acctKey);
+        const statusText = ev.evaluation.usingCreditsBurn
+          ? needsLiveRecheck(ev.provider)
+            ? "burning credits · refreshing"
+            : "burning credits"
+          : ev.evaluation.status === "healthy"
+            ? "healthy"
+            : ev.evaluation.status;
+        const rep = reportsBySource.get(ev.provider)?.[0];
+        const cleanPlan = rep?.planLabel ? sanitizeSummaryText(rep.planLabel) : "";
+        const planPrefix = cleanPlan ? `${cleanPlan} · ` : "";
+        details.push({
+          id: detailId,
+          label: `Pool · ${shortProviderTag(ev.provider, metaMap)}${labelSuffix}`,
+          value: sanitizeSummaryText(`${planPrefix}${statusText}${brief ? ` (${brief})` : ""}`),
+          tone:
+            ev.evaluation.status === "healthy"
+              ? ev.evaluation.usingCreditsBurn
+                ? "warning"
+                : "ok"
+              : "danger",
         });
+      };
+
+      const evaluateFamilyTrack = (
+        baseFamily: ProviderBaseFamily,
+        slotIds: readonly string[],
+        familyModel: string,
+      ) => {
         const evaluated = evaluateSameFamilySlots({
-          baseFamily: famSpec.baseFamily,
-          slotIds: Array.from(slotSet),
+          baseFamily,
+          slotIds,
           model: familyModel,
           routes: config.routes,
           policy: config.policy,
@@ -426,8 +466,6 @@ export function createSmartRouterUsageSource(params: {
           enforceFreeBan: true,
           ...displayCredits,
         });
-
-        // Emit per-slot pool details when a family has multiple non-free slots OR a slot carries positive credits.
         const visibleSlots = evaluated.filter(
           (ev) =>
             !ev.evaluation.isMetered &&
@@ -435,47 +473,10 @@ export function createSmartRouterUsageSource(params: {
             ev.evaluation.status !== "disabled_on_host" &&
             ev.evaluation.status !== "unavailable_on_host",
         );
-        const showPoolDetails =
-          visibleSlots.length > 1 ||
-          visibleSlots.some(
-            (ev) =>
-              typeof ev.evaluation.creditsRemaining === "number" &&
-              ev.evaluation.creditsRemaining > 0,
-          );
-        if (showPoolDetails) {
-          for (const ev of visibleSlots) {
-            const ctrl = config.providerControls[ev.provider];
-            const acctKey = usageCache.getStableAccountKey(ev.provider);
-            const brief = formatSlotQuotaBrief(ev, ctrl, nowMs, acctKey);
-            const statusText = ev.evaluation.usingCreditsBurn
-              ? needsLiveRecheck(ev.provider)
-                ? "burning credits · refreshing"
-                : "burning credits"
-              : ev.evaluation.status === "healthy"
-                ? "healthy"
-                : ev.evaluation.status;
-            const rep = reportsBySource.get(ev.provider)?.[0];
-            const cleanPlan = rep?.planLabel ? sanitizeSummaryText(rep.planLabel) : "";
-            const planPrefix = cleanPlan ? `${cleanPlan} · ` : "";
-            details.push({
-              id: `pool:${sanitizeSummaryId(ev.provider)}`,
-              label: `Pool · ${shortProviderTag(ev.provider, metaMap)}`,
-              value: sanitizeSummaryText(`${planPrefix}${statusText}${brief ? ` (${brief})` : ""}`),
-              tone:
-                ev.evaluation.status === "healthy"
-                  ? ev.evaluation.usingCreditsBurn
-                    ? "warning"
-                    : "ok"
-                  : "danger",
-            });
-          }
-        }
-
         const requireModelProof = hostProviders.snapshotLoaded && Boolean(familyModel);
-        // Summary mirrors the create-hook pre-probe (unbounded observedAt); actual spend still enforces the 60s live barrier.
         const { eligible: healthySorted, excludedReasons } = partitionSameFamilyTargets({
           evaluated,
-          baseFamily: famSpec.baseFamily,
+          baseFamily,
           reports,
           metaMap,
           providerMetaUnavailable,
@@ -490,6 +491,172 @@ export function createSmartRouterUsageSource(params: {
           reportsExpired: isUsageExpired,
           ...displayCredits,
         });
+        return { evaluated, visibleSlots, healthySorted, excludedReasons, familyModel };
+      };
+
+      for (const famSpec of PREFERRED_NATIVE_FAMILIES) {
+        if (famSpec.key === "anthropic") {
+          const claudeSlots = !isFamilyDisabled("claude", disabledFamilies)
+            ? Array.from(slotIdsByFamily.get("claude") ?? [])
+            : [];
+          const agySlotsAll = !isFamilyDisabled("better-paseo-antigravity", disabledFamilies)
+            ? Array.from(slotIdsByFamily.get("better-paseo-antigravity") ?? [])
+            : [];
+          const agyAnthropicModel =
+            agySlotsAll.length > 0
+              ? resolveRepresentativeFamilyModel({
+                  baseFamily: "better-paseo-antigravity",
+                  modelFamily: "anthropic",
+                  slotIds: new Set(agySlotsAll),
+                  routes: config.routes,
+                  metaMap,
+                  providerMetaUnavailable,
+                  catalog: hostProviders.catalog,
+                })
+              : "";
+          const agyAnthropicSlots = agyAnthropicModel
+            ? agySlotsAll.filter((slotId) => {
+                if (hostProviders.snapshotLoaded) {
+                  const supported = supportedModelsByProvider.get(slotId);
+                  return Boolean(supported?.has(agyAnthropicModel));
+                }
+                return config.routes.some((route) =>
+                  route.candidates.some(
+                    (c) =>
+                      c.enabled !== false &&
+                      c.provider === slotId &&
+                      resolveModelFamily(slotId, c.model, metaMap) === "anthropic",
+                  ),
+                );
+              })
+            : [];
+
+          if (claudeSlots.length === 0 && agyAnthropicSlots.length === 0) continue;
+
+          const claudeModel =
+            claudeSlots.length > 0
+              ? resolveRepresentativeFamilyModel({
+                  baseFamily: "claude",
+                  modelFamily: "anthropic",
+                  slotIds: new Set(claudeSlots),
+                  routes: config.routes,
+                  metaMap,
+                  providerMetaUnavailable,
+                  catalog: hostProviders.catalog,
+                })
+              : "";
+
+          const claudeTrack =
+            claudeSlots.length > 0
+              ? evaluateFamilyTrack("claude", claudeSlots, claudeModel)
+              : null;
+          const agyTrack =
+            agyAnthropicSlots.length > 0
+              ? evaluateFamilyTrack(
+                  "better-paseo-antigravity",
+                  agyAnthropicSlots,
+                  agyAnthropicModel,
+                )
+              : null;
+
+          const combinedVisibleCount =
+            (claudeTrack?.visibleSlots.length ?? 0) + (agyTrack?.visibleSlots.length ?? 0);
+          const showPoolDetails =
+            combinedVisibleCount > 1 ||
+            Boolean(
+              claudeTrack?.visibleSlots.some(
+                (ev) =>
+                  typeof ev.evaluation.creditsRemaining === "number" &&
+                  ev.evaluation.creditsRemaining > 0,
+              ),
+            );
+          if (showPoolDetails) {
+            for (const ev of claudeTrack?.visibleSlots ?? []) {
+              pushPoolDetail(ev, `pool:${sanitizeSummaryId(ev.provider)}`);
+            }
+            for (const ev of agyTrack?.visibleSlots ?? []) {
+              pushPoolDetail(ev, `pool:${sanitizeSummaryId(ev.provider)}:3p`, " (3p)");
+            }
+          }
+
+          const claudeBest = claudeTrack?.healthySorted[0];
+          const agyBest = agyTrack?.healthySorted[0];
+          const best = claudeBest ?? agyBest;
+          const bestModel = claudeBest ? claudeModel : agyAnthropicModel;
+
+          if (best) {
+            const ctrl = config.providerControls[best.provider];
+            const acctKey = usageCache.getStableAccountKey(best.provider);
+            const brief = formatSlotQuotaBrief(best, ctrl, nowMs, acctKey);
+            const modeNote = best.evaluation.usingCreditsBurn
+              ? needsLiveRecheck(best.provider)
+                ? "burning credits · refreshing"
+                : "burning credits"
+              : "healthy";
+            const modelNote = bestModel ? ` · model ${sanitizeSummaryText(bestModel)}` : "";
+            details.push({
+              id: `preferred-native:${famSpec.key}`,
+              label: famSpec.label,
+              value: sanitizeSummaryText(
+                `${best.provider} (${modeNote}${brief ? ` · ${brief}` : ""}${modelNote})`,
+              ),
+              tone: best.evaluation.usingCreditsBurn ? "warning" : "ok",
+            });
+          } else if (combinedVisibleCount > 0) {
+            const parts: string[] = [];
+            for (const ev of claudeTrack?.visibleSlots ?? []) {
+              const excl = claudeTrack!.excludedReasons.get(ev.provider);
+              const reasonText =
+                excl && excl !== "not_healthy" ? excl : ev.evaluation.status;
+              parts.push(`${sanitizeSummaryId(ev.provider)}: ${reasonText}`);
+            }
+            for (const ev of agyTrack?.visibleSlots ?? []) {
+              const excl = agyTrack!.excludedReasons.get(ev.provider);
+              const reasonText =
+                excl && excl !== "not_healthy" ? excl : ev.evaluation.status;
+              parts.push(`${sanitizeSummaryId(ev.provider)} (3p): ${reasonText}`);
+            }
+            details.push({
+              id: `preferred-native:${famSpec.key}`,
+              label: famSpec.label,
+              value: `none healthy (${parts.join(", ")})`,
+              tone: "danger",
+            });
+          }
+          continue;
+        }
+
+        if (isFamilyDisabled(famSpec.baseFamily, disabledFamilies)) continue;
+        const slotSet = slotIdsByFamily.get(famSpec.baseFamily);
+        if (!slotSet || slotSet.size === 0) continue;
+        const familyModel = resolveRepresentativeFamilyModel({
+          baseFamily: famSpec.baseFamily,
+          modelFamily: famSpec.modelFamily,
+          slotIds: slotSet,
+          routes: config.routes,
+          metaMap,
+          providerMetaUnavailable,
+          catalog: hostProviders.catalog,
+        });
+        const { visibleSlots, healthySorted, excludedReasons } = evaluateFamilyTrack(
+          famSpec.baseFamily,
+          Array.from(slotSet),
+          familyModel,
+        );
+
+        const showPoolDetails =
+          visibleSlots.length > 1 ||
+          visibleSlots.some(
+            (ev) =>
+              typeof ev.evaluation.creditsRemaining === "number" &&
+              ev.evaluation.creditsRemaining > 0,
+          );
+        if (showPoolDetails) {
+          for (const ev of visibleSlots) {
+            pushPoolDetail(ev, `pool:${sanitizeSummaryId(ev.provider)}`);
+          }
+        }
+
         const best = healthySorted[0];
         if (best) {
           if (famSpec.baseFamily === "codex") {

@@ -6,6 +6,10 @@ import { z } from "zod";
 import type { ProviderRuntimeMeta } from "../shared/provider-family";
 import type { NormalizedUsageReport, NormalizedUsageWindow } from "../shared/usage-types";
 import {
+  filterLiveAntigravityWindows,
+  normalizeSampledAntigravityWindows,
+} from "../shared/antigravity-pool";
+import {
   antigravityReader,
   inspectAntigravityIsolatedHome,
   type AntigravityReader,
@@ -50,7 +54,10 @@ interface Sample {
   sampledAt: number;
   probeStartedAtMs: number;
   probeId: string;
-  expires: number;
+  /** Earliest window reset or retry deadline used to schedule proactive background renewal. */
+  refreshAt: number;
+  /** Hard sample TTL governing overall report & account identity visibility (per-pool resets are filtered at read time). */
+  sampleExpires: number;
   report: NormalizedUsageReport;
 }
 
@@ -101,21 +108,27 @@ function sample(
   probeStartedAtMs = sampledAt,
   probeId = randomUUID(),
 ): Sample {
-  const resets = windows.flatMap(w => w.resetsAt ? [Date.parse(w.resetsAt)] : []);
-  const available = windows.length > 0 && resets.every(reset => reset > sampledAt);
+  const normalized = normalizeSampledAntigravityWindows(windows, sampledAt);
+  const liveWindows = normalized.windows;
+  const available = liveWindows.length > 0;
+  const resets = liveWindows.flatMap((w) => (w.resetsAt ? [Date.parse(w.resetsAt)] : []));
+  const refreshCap = normalized.droppedAnyPool ? sampledAt + RETRY_MS : sampledAt + TTL_MS;
+  const refreshAt = available ? Math.min(refreshCap, ...resets) : sampledAt + RETRY_MS;
+  const sampleExpires = available ? sampledAt + TTL_MS : sampledAt + RETRY_MS;
   return {
     home,
     identity,
     sampledAt,
     probeStartedAtMs,
     probeId,
-    expires: available ? Math.min(sampledAt + TTL_MS, ...resets) : sampledAt + RETRY_MS,
+    refreshAt,
+    sampleExpires,
     report: {
       sourceId,
       status: available ? "available" : "unavailable",
       planLabel: null,
       authStatus: identity ? "authenticated" : "unknown",
-      windows: available ? windows : [],
+      windows: available ? liveWindows : [],
       balances: [],
       observedAt: new Date(sampledAt).toISOString(),
     },
@@ -190,24 +203,42 @@ export class AntigravityUsage {
     let delay = TTL_MS;
     for (const id of ids) {
       const sample = this.samples.get(id);
-      delay = Math.min(delay, sample && sample.sampledAt <= now ? sample.expires - now : RETRY_MS);
+      delay = Math.min(delay, sample && sample.sampledAt <= now ? sample.refreshAt - now : RETRY_MS);
     }
     return Math.max(1_000, delay);
   }
 
+  private liveReportAt(s: Sample, now: number): NormalizedUsageReport | null {
+    if (!this.visible(s.report.sourceId) || s.sampledAt > now || now >= s.sampleExpires) {
+      return null;
+    }
+    if (s.report.status !== "available") {
+      return s.report;
+    }
+    const liveWindows = filterLiveAntigravityWindows(s.report.windows, now);
+    if (liveWindows.length === 0) return null;
+    if (liveWindows.length === s.report.windows.length) return s.report;
+    return {
+      ...s.report,
+      windows: liveWindows,
+    };
+  }
+
   reports(): NormalizedUsageReport[] {
     const now = this.now();
-    return Array.from(this.samples.values())
-      .filter(s => this.visible(s.report.sourceId) && s.sampledAt <= now && now < s.expires)
-      .map(s => s.report);
+    const out: NormalizedUsageReport[] = [];
+    for (const s of this.samples.values()) {
+      const report = this.liveReportAt(s, now);
+      if (report) out.push(report);
+    }
+    return out;
   }
 
   identity(id: string): string | null {
-    const sample = this.samples.get(id);
-    const now = this.now();
-    return sample && this.visible(id) && sample.sampledAt <= now && now < sample.expires
-      ? sample.identity
-      : null;
+    const s = this.samples.get(id);
+    if (!s) return null;
+    const report = this.liveReportAt(s, this.now());
+    return report && report.status === "available" ? s.identity : null;
   }
 
   refresh(
@@ -222,7 +253,7 @@ export class AntigravityUsage {
     const prev = this.samples.get(id);
     const home = meta.isolatedHomePath || this.home;
     const now = this.now();
-    if (!force && background && prev?.home === home && prev.sampledAt <= now && now < prev.expires) {
+    if (!force && background && prev?.home === home && prev.sampledAt <= now && now < prev.refreshAt) {
       return Promise.resolve(prev.report);
     }
     const controller = new AbortController();
@@ -247,8 +278,9 @@ export class AntigravityUsage {
       this.pending.delete(id);
       this.samples.set(id, next);
       if (prev !== next) {
-        // A preview may have observed a gap even when renewal leaves the percentages unchanged.
-        const restored = prev && prev.expires <= next.sampledAt && next.report.status === "available";
+        // A preview may have observed a gap (full expiry or single-pool expiry) even when renewal
+        // leaves the percentages unchanged.
+        const restored = prev && prev.refreshAt <= next.sampledAt && next.report.status === "available";
         this.changed(restored ? undefined : prev?.report, next.report, {
           probeId: next.probeId,
           probeStartedAtMs: next.probeStartedAtMs,
@@ -267,12 +299,12 @@ export class AntigravityUsage {
   ): Promise<Sample> {
     const unknown = () => sample(meta.id, home, null, [], this.now());
     const now = this.now();
-    const warm = !force && prev && prev.home === home && prev.sampledAt <= now && now < prev.expires;
+    const warm = !force && prev && prev.home === home && prev.sampledAt <= now && now < prev.refreshAt;
     if (warm && !prev.identity) return prev;
     if (!await sameLaunch(meta, this.home, this.configPath) || signal.aborted) return unknown();
     const identity = await this.reader.identity(home, meta.isCustomProfile, signal);
     if (!identity || signal.aborted) return unknown();
-    if (warm && prev.identity === identity && this.now() < prev.expires && !this.pending.get(meta.id)?.force) {
+    if (warm && prev.identity === identity && this.now() < prev.refreshAt && !this.pending.get(meta.id)?.force) {
       return await sameLaunch(meta, this.home, this.configPath) ? prev : unknown();
     }
     const probeStartedAtMs = this.now();

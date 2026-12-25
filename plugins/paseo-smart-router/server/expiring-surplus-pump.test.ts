@@ -14,6 +14,7 @@ import {
 import {
   evaluateExpiringPumpCandidates,
   isAgentBusyForIdlePump,
+  persistedExpiringPumpStateSchema,
   stepExpiringPumpConfirmations,
   type ProviderObservationEvidence,
 } from "../shared/quota-rebound";
@@ -123,7 +124,10 @@ function makePumpHarness(opts: {
   }>;
   botAgent?: Record<string, unknown>;
   localHealthState?: "ready" | "busy_process" | "resource_pressure" | "degraded";
+  localCpuBusyPct?: number;
   localFreeDiskGiB?: number | null;
+  antigravityModels?: string[];
+  peerClientFail?: boolean;
   sendBotError?: Error | null;
   recoveryReady?: () => boolean;
   pendingRecoveryWork?: () => boolean;
@@ -200,6 +204,7 @@ function makePumpHarness(opts: {
         })),
       }),
       client: async (serverId: string) => {
+        if (opts.peerClientFail) throw new Error("peer offline");
         const peerMap = peerAgentMaps.get(serverId) ?? new Map();
         return {
           agents: {
@@ -214,7 +219,12 @@ function makePumpHarness(opts: {
       snapshot: async () => ({
         entries: [
           { provider: "claude", label: "Claude", available: true, models: [{ id: "claude-opus-5-6" }] },
-          { provider: "antigravity", label: "Antigravity", available: true, models: [{ id: "gemini-4-neon" }] },
+          {
+            provider: "antigravity",
+            label: "Antigravity",
+            available: true,
+            models: (opts.antigravityModels ?? ["gemini-4-neon", "claude-opus-5-5"]).map((id) => ({ id })),
+          },
           { provider: "codex", label: "Codex", available: true, models: [{ id: "gpt-6.3-astra" }] },
           { provider: "codex-paid", label: "Codex Paid", available: true, models: [{ id: "gpt-6.3-astra" }] },
         ],
@@ -264,6 +274,7 @@ function makePumpHarness(opts: {
         remainingPct: w.remainingPct,
         resetsAt: w.resetsAtMs !== null ? new Date(w.resetsAtMs).toISOString() : null,
         durationSeconds: w.durationSeconds,
+        ...(w.fiveHourDisabled === true ? { fiveHourDisabled: true } : {}),
       })),
       balances:
         sample.creditsState === "positive" && typeof sample.creditsRemaining === "number"
@@ -323,7 +334,7 @@ function makePumpHarness(opts: {
       hostNote: "",
       cpuCores: 8,
       loadAvg1m: 1.0,
-      cpuBusyPct: healthStateRef.state === "ready" ? 15 : 90,
+      cpuBusyPct: opts.localCpuBusyPct ?? (healthStateRef.state === "ready" ? 15 : 90),
       totalMemoryGiB: 16,
       availableMemoryGiB: healthStateRef.state === "ready" ? 8 : 1,
       freeDiskGiB: healthStateRef.freeDiskGiB,
@@ -2063,6 +2074,434 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
         expect(gapStep.next.get("sub:claude:acct:claude-local:weekly")?.confirmed).toBe(false);
       } finally {
         env.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Antigravity 3p rolling_timer_unactivated: mutual exclusivity, cross-restart confirm, headroom/peer/no-credits guards, cross-target Flow+AMIO dedup, and attributable backoff (F1/F5/F6/F7/F8/F10)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-pump-3p-unact-"));
+    try {
+      const policy = parseSmartRouterConfig({}).policy;
+      const pumpPolicy = parseSmartRouterConfig({}).recovery.quotaRebound.expiringPump;
+
+      // 1) F5 & F10 pure invariants: future 3p-weekly + 100% unstarted 3p-5h emits ONLY
+      // `rolling_timer_unactivated` (never `subscription_expiring`); Gemini-only live report or
+      // non-Anthropic catalog blocks emission; cross-restart seq 521 -> 1 confirms with new probeId.
+      const unactivatedSample: ProviderObservationEvidence = makeObs({
+        provider: "antigravity",
+        accountKey: "agy:acct-3p-unact",
+        sourceKind: "antigravity",
+        probeId: "p-unact-1",
+        refreshSeq: 521,
+        observedAtMs: NOW - 2 * MIN,
+        windows: [
+          { windowId: "gemini-weekly", label: "Gemini Weekly", windowKind: "weekly", modelPool: "gemini", usedPct: 20, remainingPct: 80, resetsAtMs: NOW + 120 * HOUR, durationSeconds: 604800 },
+          { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: NOW + 3 * HOUR, durationSeconds: 18000 },
+          { windowId: "3p-weekly", label: "3p Weekly", windowKind: "weekly", modelPool: "3p", usedPct: 0, remainingPct: 100, resetsAtMs: NOW + 12 * HOUR, durationSeconds: 604800 },
+          { windowId: "3p-5h", label: "3p 5h", windowKind: "session", modelPool: "3p", usedPct: 0, remainingPct: 100, resetsAtMs: null, durationSeconds: 18000 },
+        ],
+      });
+      const matchingReport: NormalizedUsageReport = {
+        sourceId: "antigravity",
+        status: "available",
+        planLabel: null,
+        observedAt: new Date(NOW - 2 * MIN).toISOString(),
+        windows: unactivatedSample.windows.map((w) => ({
+          id: w.windowId,
+          label: w.label,
+          usedPct: w.usedPct,
+          remainingPct: w.remainingPct,
+          resetsAt: w.resetsAtMs ? new Date(w.resetsAtMs).toISOString() : null,
+          durationSeconds: w.durationSeconds,
+        })),
+        balances: [],
+      };
+      const geminiOnlyReport: NormalizedUsageReport = {
+        ...matchingReport,
+        windows: matchingReport.windows.filter((w) => w.id.startsWith("gemini-")),
+      };
+
+      const pureCands = evaluateExpiringPumpCandidates({
+        samples: [unactivatedSample],
+        reports: [matchingReport],
+        policy,
+        pumpPolicy,
+        supportedModelsByProvider: new Map([["antigravity", ["gemini-4-neon", "claude-opus-5-5"]]]),
+        nowMs: NOW,
+      });
+      expect(pureCands.map((c) => c.kind)).toEqual(["rolling_timer_unactivated"]);
+
+      // F10: Live Gemini-only report or Gemini-only catalog must NOT emit 3p candidate.
+      expect(
+        evaluateExpiringPumpCandidates({
+          samples: [unactivatedSample],
+          reports: [geminiOnlyReport],
+          policy,
+          pumpPolicy,
+          supportedModelsByProvider: new Map([["antigravity", ["gemini-4-neon", "claude-opus-5-5"]]]),
+          nowMs: NOW,
+        }),
+      ).toEqual([]);
+      expect(
+        evaluateExpiringPumpCandidates({
+          samples: [unactivatedSample],
+          reports: [matchingReport],
+          policy,
+          pumpPolicy,
+          supportedModelsByProvider: new Map([["antigravity", ["gemini-4-neon"]]]),
+          nowMs: NOW,
+        }),
+      ).toEqual([]);
+
+      // F5: Cross-restart confirmation (persisted refreshSeq 521 -> restarted refreshSeq 1 + distinct probeId).
+      const s1 = stepExpiringPumpConfirmations({
+        existing: new Map(),
+        candidates: pureCands,
+        refreshedProviders: new Set(["antigravity"]),
+        nowMs: NOW - 2 * MIN,
+      });
+      expect(s1.confirmed).toEqual([]);
+      const s2 = stepExpiringPumpConfirmations({
+        existing: s1.next,
+        candidates: [{ ...pureCands[0]!, probeId: "p-unact-after-restart", refreshSeq: 1, observedAtMs: NOW }],
+        refreshedProviders: new Set(["antigravity"]),
+        nowMs: NOW,
+      });
+      expect(s2.confirmed).toHaveLength(1);
+
+      // 2) Full coordinator E2E: Flow + AMIO targets, existing busy Codex agent on local (< maxRunningAgents),
+      // online peer M6 running Runner.Worker (busy_process) + unrelated Codex task -> wakes Flow ONCE,
+      // never duplicates to AMIO across cycles/restart, and old Codex does NOT shorten 6h backoff (F6/F7/F8).
+      const nowRef = { ms: NOW };
+      const cfg = parseSmartRouterConfig({
+        cluster: { enabled: true, maxRunningAgents: 3, maxCpuBusyPct: 80 },
+        recovery: {
+          enabled: true,
+          quotaRebound: {
+            enabled: true,
+            managerWakeEnabled: true,
+            managerTargets: [
+              { botMatch: "Flow", agentId: "bot-flow" },
+              { botMatch: "AMIO", agentId: "bot-amio" },
+            ],
+            expiringPump: { enabled: true, minIdleMinutes: 10, baseCooldownMinutes: 90, idleBackoffMinutes: 360 },
+          },
+        },
+      });
+      const flowBot = {
+        id: "bot-flow",
+        workspaceId: "ws-flow",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        status: "idle",
+        title: "Flow",
+        cwd: "/tmp/flow",
+        archivedAt: null,
+        background: false,
+        internal: false,
+        activeTurn: null,
+        labels: { "personal-assistants.bot-id": "flow" },
+        metadata: { "personal-assistants.bot-id": "flow" },
+      };
+      const amioBot = {
+        id: "bot-amio",
+        workspaceId: "ws-amio",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        status: "idle",
+        title: "AMIO",
+        cwd: "/tmp/amio",
+        archivedAt: null,
+        background: false,
+        internal: false,
+        activeTurn: null,
+        labels: { "personal-assistants.bot-id": "amio" },
+        metadata: { "personal-assistants.bot-id": "amio" },
+      };
+      const oldBusyCodex = {
+        id: "existing-codex-1",
+        workspaceId: "ws-work",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        status: "running",
+        activeTurn: { turnId: "old-t1" },
+        createdAt: new Date(NOW - 30 * MIN).toISOString(),
+        updatedAt: new Date(NOW - 20 * MIN).toISOString(),
+        archivedAt: null,
+        internal: false,
+        labels: {},
+        metadata: {},
+      };
+      let agyNoCreditsAllowed = false;
+      const env = makePumpHarness({
+        dir,
+        nowRef,
+        configRef: { cfg },
+        botAgent: flowBot,
+        localAgents: [amioBot, oldBusyCodex],
+        peerHosts: [
+          {
+            serverId: "srv-m6",
+            label: "M6",
+            state: "busy_process",
+            runningAgents: 1,
+            agents: [
+              {
+                id: "m6-codex-ci",
+                provider: "codex",
+                model: "gpt-6.3-astra",
+                status: "running",
+                activeTurn: { turnId: "ci-1" },
+                createdAt: new Date(NOW - 10 * MIN).toISOString(),
+                updatedAt: new Date(NOW - 5 * MIN).toISOString(),
+                archivedAt: null,
+                internal: false,
+                labels: {},
+                metadata: {},
+              },
+            ],
+          },
+        ],
+        checkAntigravityNoCredits: async () => agyNoCreditsAllowed,
+      });
+
+      const emit3pTick = async (seq: number, unactivated = true) => {
+        const obs = nowRef.ms - 5_000;
+        env.seedEvidence(
+          makeObs({
+            provider: "antigravity",
+            accountKey: "agy:shared-account",
+            sourceKind: "antigravity",
+            probeId: `agy-3p-${seq}`,
+            refreshSeq: seq,
+            observedAtMs: obs,
+            windows: [
+              { windowId: "gemini-weekly", label: "Gemini Weekly", windowKind: "weekly", modelPool: "gemini", usedPct: 20, remainingPct: 80, resetsAtMs: obs + 120 * HOUR, durationSeconds: 604800 },
+              { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: obs + 3 * HOUR, durationSeconds: 18000 },
+              unactivated
+                ? { windowId: "3p-weekly", label: "3p Weekly", windowKind: "weekly", modelPool: "3p", usedPct: 0, remainingPct: 100, resetsAtMs: null, durationSeconds: 604800, fiveHourDisabled: true }
+                : { windowId: "3p-weekly", label: "3p Weekly", windowKind: "weekly", modelPool: "3p", usedPct: 3, remainingPct: 97, resetsAtMs: obs + 168 * HOUR, durationSeconds: 604800 },
+              ...(unactivated
+                ? []
+                : [{ windowId: "3p-5h", label: "3p 5h", windowKind: "session" as const, modelPool: "3p" as const, usedPct: 5, remainingPct: 95, resetsAtMs: obs + 5 * HOUR, durationSeconds: 18000 }]),
+            ],
+          }),
+        );
+        await env.coordinator.onRefreshCycle(
+          {
+            source: "antigravity",
+            refreshSeq: seq,
+            nowMs: nowRef.ms,
+            failed: false,
+            refreshedProviders: new Set(["antigravity"]),
+            samples: [],
+          },
+          env.paseo,
+        );
+        await env.coordinator.flushForTest();
+      };
+
+      try {
+        // F1: While useG1Credits:false is NOT verified, 2 cycles confirm candidate yet ZERO wakeups send.
+        await emit3pTick(1);
+        nowRef.ms += 6 * MIN;
+        await emit3pTick(2);
+        expect(env.sentMessages).toHaveLength(0);
+
+        // Enable verified useG1Credits:false -> Flow wakes ONCE despite busy Codex + M6 Runner.Worker!
+        agyNoCreditsAllowed = true;
+        nowRef.ms += 6 * MIN;
+        await emit3pTick(3);
+        expect(env.sentMessages).toHaveLength(1);
+        expect(env.sentMessages[0]!.agentId).toBe("bot-flow");
+        expect(env.sentMessages[0]!.text).toContain("严禁发送空跑 ping");
+
+        // F8: Next cycle MUST NOT duplicate to AMIO!
+        nowRef.ms += 6 * MIN;
+        await emit3pTick(4);
+        expect(env.sentMessages).toHaveLength(1);
+
+        // F7: Pre-existing busy Codex agent MUST NOT shorten Flow's 6h backoff; after observeDeadline -> no_new_work (360m).
+        nowRef.ms += 30 * MIN;
+        await emit3pTick(5);
+        expect(env.sentMessages).toHaveLength(1);
+        const disk = persistedExpiringPumpStateSchema.parse(
+          JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8")),
+        );
+        expect(disk.targets["pa:bot-flow"]?.lastWakeStatus).toBe("no_new_work");
+        expect(disk.targets["pa:bot-flow"]?.cooldownUntilMs).toBe(NOW + 12 * MIN + 360 * MIN);
+        expect(disk.targets["pa:bot-amio"]).toBeUndefined();
+
+        // F8 across restart: restarted coordinator STILL suppresses AMIO during Flow's 6h backoff!
+        env.coordinator.dispose();
+        const restarted = env.createCoordinator();
+        nowRef.ms += 60 * MIN;
+        await restarted.onRefreshCycle(
+          {
+            source: "antigravity",
+            refreshSeq: 1,
+            nowMs: nowRef.ms,
+            failed: false,
+            refreshedProviders: new Set(["antigravity"]),
+            samples: [],
+          },
+          env.paseo,
+        );
+        await restarted.flushForTest();
+        expect(env.sentMessages).toHaveLength(1);
+
+        // F7 positive path: after 6h backoff expires, next wake settles `productive` (90m) ONLY when
+        // fresh evidence confirms the 3p timer ignited (or a new real 3p agent starts).
+        nowRef.ms = NOW + 12 * MIN + 365 * MIN;
+        const obsWake2 = nowRef.ms - 5_000;
+        env.seedEvidence(
+          makeObs({
+            provider: "antigravity",
+            accountKey: "agy:shared-account",
+            sourceKind: "antigravity",
+            probeId: "agy-3p-wake2-1",
+            refreshSeq: 2,
+            observedAtMs: obsWake2,
+            windows: [
+              { windowId: "gemini-weekly", label: "Gemini Weekly", windowKind: "weekly", modelPool: "gemini", usedPct: 20, remainingPct: 80, resetsAtMs: obsWake2 + 120 * HOUR, durationSeconds: 604800 },
+              { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: obsWake2 + 3 * HOUR, durationSeconds: 18000 },
+              { windowId: "3p-weekly", label: "3p Weekly", windowKind: "weekly", modelPool: "3p", usedPct: 0, remainingPct: 100, resetsAtMs: null, durationSeconds: 604800, fiveHourDisabled: true },
+            ],
+          }),
+        );
+        await restarted.onRefreshCycle(
+          { source: "antigravity", refreshSeq: 2, nowMs: nowRef.ms, failed: false, refreshedProviders: new Set(["antigravity"]), samples: [] },
+          env.paseo,
+        );
+        await restarted.flushForTest();
+        nowRef.ms += 5 * MIN;
+        const obsWake2b = nowRef.ms - 5_000;
+        env.seedEvidence(
+          makeObs({
+            provider: "antigravity",
+            accountKey: "agy:shared-account",
+            sourceKind: "antigravity",
+            probeId: "agy-3p-wake2-2",
+            refreshSeq: 3,
+            observedAtMs: obsWake2b,
+            windows: [
+              { windowId: "gemini-weekly", label: "Gemini Weekly", windowKind: "weekly", modelPool: "gemini", usedPct: 20, remainingPct: 80, resetsAtMs: obsWake2b + 120 * HOUR, durationSeconds: 604800 },
+              { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: obsWake2b + 3 * HOUR, durationSeconds: 18000 },
+              { windowId: "3p-weekly", label: "3p Weekly", windowKind: "weekly", modelPool: "3p", usedPct: 0, remainingPct: 100, resetsAtMs: null, durationSeconds: 604800, fiveHourDisabled: true },
+            ],
+          }),
+        );
+        await restarted.onRefreshCycle(
+          { source: "antigravity", refreshSeq: 3, nowMs: nowRef.ms, failed: false, refreshedProviders: new Set(["antigravity"]), samples: [] },
+          env.paseo,
+        );
+        await restarted.flushForTest();
+        expect(env.sentMessages).toHaveLength(2);
+        const secondWakeAt = nowRef.ms;
+
+        // Fresh evidence proves 3p rolling timer ignited (usedPct: 3%, 7d reset set) -> settles `productive` (90m)!
+        nowRef.ms += 6 * MIN;
+        const obsIgnited = nowRef.ms - 2_000;
+        env.seedEvidence(
+          makeObs({
+            provider: "antigravity",
+            accountKey: "agy:shared-account",
+            sourceKind: "antigravity",
+            probeId: "agy-3p-ignited",
+            refreshSeq: 4,
+            observedAtMs: obsIgnited,
+            windows: [
+              { windowId: "gemini-weekly", label: "Gemini Weekly", windowKind: "weekly", modelPool: "gemini", usedPct: 20, remainingPct: 80, resetsAtMs: obsIgnited + 120 * HOUR, durationSeconds: 604800 },
+              { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: obsIgnited + 3 * HOUR, durationSeconds: 18000 },
+              { windowId: "3p-weekly", label: "3p Weekly", windowKind: "weekly", modelPool: "3p", usedPct: 3, remainingPct: 97, resetsAtMs: obsIgnited + 168 * HOUR, durationSeconds: 604800 },
+              { windowId: "3p-5h", label: "3p 5h", windowKind: "session", modelPool: "3p", usedPct: 5, remainingPct: 95, resetsAtMs: obsIgnited + 5 * HOUR, durationSeconds: 18000 },
+            ],
+          }),
+        );
+        await restarted.onRefreshCycle(
+          { source: "antigravity", refreshSeq: 4, nowMs: nowRef.ms, failed: false, refreshedProviders: new Set(["antigravity"]), samples: [] },
+          env.paseo,
+        );
+        await restarted.flushForTest();
+        const afterIgnited = persistedExpiringPumpStateSchema.parse(
+          JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8")),
+        );
+        expect(afterIgnited.targets["pa:bot-flow"]?.lastWakeStatus).toBe("productive");
+        expect(afterIgnited.targets["pa:bot-flow"]?.cooldownUntilMs).toBe(secondWakeAt + 90 * MIN);
+        restarted.dispose();
+      } finally {
+        env.dispose();
+      }
+
+      // 3) F6 negative guards: active peer 3p agent, failed peer read, and high local CPU all suppress cleanly.
+      for (const variant of ["peer_3p_active", "peer_unreachable", "local_cpu_high"] as const) {
+        const subDir = await mkdtemp(join(dir, `${variant}-`));
+        const subNow = { ms: NOW };
+        const subEnv = makePumpHarness({
+          dir: subDir,
+          nowRef: subNow,
+          configRef: { cfg },
+          botAgent: flowBot,
+          localCpuBusyPct: variant === "local_cpu_high" ? 95 : 15,
+          peerClientFail: variant === "peer_unreachable",
+          peerHosts: [
+            {
+              serverId: "srv-m6",
+              label: "M6",
+              state: "ready",
+              agents:
+                variant === "peer_3p_active"
+                  ? [
+                      {
+                        id: "m6-agy-3p",
+                        provider: "antigravity",
+                        model: "claude-opus-5-5",
+                        status: "running",
+                        activeTurn: { turnId: "t-3p" },
+                        createdAt: new Date(NOW - 2 * MIN).toISOString(),
+                        updatedAt: new Date(NOW - MIN).toISOString(),
+                        archivedAt: null,
+                        internal: false,
+                        labels: {},
+                        metadata: {},
+                      },
+                    ]
+                  : [],
+            },
+          ],
+          checkAntigravityNoCredits: async () => true,
+        });
+        try {
+          for (let seq = 1; seq <= 2; seq += 1) {
+            if (seq > 1) subNow.ms += 6 * MIN;
+            const obs = subNow.ms - 5_000;
+            subEnv.seedEvidence(
+              makeObs({
+                provider: "antigravity",
+                accountKey: "agy:shared-account",
+                sourceKind: "antigravity",
+                probeId: `g-${variant}-${seq}`,
+                refreshSeq: seq,
+                observedAtMs: obs,
+                windows: [
+                  { windowId: "gemini-weekly", label: "Gemini Weekly", windowKind: "weekly", modelPool: "gemini", usedPct: 20, remainingPct: 80, resetsAtMs: obs + 120 * HOUR, durationSeconds: 604800 },
+                  { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: obs + 3 * HOUR, durationSeconds: 18000 },
+                  { windowId: "3p-weekly", label: "3p Weekly", windowKind: "weekly", modelPool: "3p", usedPct: 0, remainingPct: 100, resetsAtMs: null, durationSeconds: 604800, fiveHourDisabled: true },
+                ],
+              }),
+            );
+            await subEnv.coordinator.onRefreshCycle(
+              { source: "antigravity", refreshSeq: seq, nowMs: subNow.ms, failed: false, refreshedProviders: new Set(["antigravity"]), samples: [] },
+              subEnv.paseo,
+            );
+            await subEnv.coordinator.flushForTest();
+          }
+          expect(subEnv.sentMessages).toEqual([]);
+        } finally {
+          subEnv.dispose();
+        }
       }
     } finally {
       await rm(dir, { recursive: true, force: true });

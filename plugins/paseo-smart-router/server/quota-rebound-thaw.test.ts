@@ -11,6 +11,7 @@ import {
 } from "../shared/auto-resume";
 import {
   canonicalizeWindowEvidence,
+  evaluateCooldownThawCandidate,
   evaluateStrictSubscriptionAdmission,
   stepWindowReboundState,
   type ProviderObservationEvidence,
@@ -2051,6 +2052,128 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
       } finally {
         env.dispose();
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("F4 & F9: pool-scoped cooldown clear & Pi fallback isolation, incomplete 3p rejection, and reset disabled-5h thaw/waiver", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-3p-f4-f9-"));
+    try {
+      const store = new CooldownStore(join(dir, "cooldowns.json"));
+      await store.setCooldown({
+        provider: "antigravity",
+        modelPool: "3p",
+        windowKind: "weekly",
+        windowId: "3p-weekly",
+        trigger: "threshold",
+        reason: "3p 周额度已用满",
+        nowMs: NOW - 10 * MIN,
+        untilMs: NOW + 12 * HOUR,
+      });
+      await store.setCooldown({
+        provider: "antigravity",
+        modelPool: "gemini",
+        windowKind: "session",
+        windowId: "gemini-5h",
+        trigger: "threshold",
+        reason: "Gemini 5h 已用满",
+        nowMs: NOW - 10 * MIN,
+        untilMs: NOW + 2 * HOUR,
+      });
+
+      // F4: Clearing only 3p cooldown preserves Gemini cooldown; Pi fallback checks appliesToModel per pool.
+      await store.clearCooldown("antigravity", NOW, null, "3p");
+      const activeAfter3pClear = await store.listActive(NOW);
+      expect(activeAfter3pClear.map((c) => c.modelPool)).toEqual(["gemini"]);
+      expect(activeAfter3pClear.some((c) => appliesToModel(c, "antigravity", "claude-opus-5-5"))).toBe(false);
+      expect(activeAfter3pClear.some((c) => appliesToModel(c, "antigravity", "gemini-4-neon"))).toBe(true);
+
+      // F9a: Partially consumed 3p-weekly (20% used) missing non-disabled 3p-5h MUST NOT thaw.
+      const weeklyEntry = {
+        provider: "antigravity",
+        modelPool: "3p" as const,
+        windowKind: "weekly" as const,
+        windowId: "3p-weekly",
+        trigger: "threshold" as const,
+        reason: "3p 周额度已用满",
+        setAt: new Date(NOW - 20 * MIN).toISOString(),
+        untilIso: new Date(NOW + 12 * HOUR).toISOString(),
+      };
+      const partialSample = makeSample({
+        provider: "antigravity",
+        accountKey: "agy:acct-f9",
+        sourceKind: "antigravity",
+        probeId: "p-partial",
+        probeStartedAtMs: NOW - 30_000,
+        observedAtMs: NOW - 10_000,
+        windows: [
+          { windowId: "3p-weekly", label: "3p Weekly", windowKind: "weekly", modelPool: "3p", usedPct: 20, remainingPct: 80, resetsAtMs: NOW + 100 * HOUR, durationSeconds: 604800 },
+        ],
+      });
+      expect(
+        evaluateCooldownThawCandidate({ entry: weeklyEntry, sample: partialSample, nowMs: NOW }).eligible,
+      ).toBe(false);
+
+      // F9b: Reset unactivated 3p-weekly (0% used, fiveHourDisabled: true) thaws 3p-weekly & 3p-5h threshold cooldowns,
+      // waives absent 3p-5h in requiredBlockingWindowIds, yet still blocks explicit_error without new boundary and cross-pool gemini-5h.
+      const unactivatedSample = makeSample({
+        provider: "antigravity",
+        accountKey: "agy:acct-f9",
+        sourceKind: "antigravity",
+        probeId: "p-reset",
+        probeStartedAtMs: NOW - 30_000,
+        observedAtMs: NOW - 10_000,
+        windows: [
+          { windowId: "gemini-weekly", label: "Gemini Weekly", windowKind: "weekly", modelPool: "gemini", usedPct: 20, remainingPct: 80, resetsAtMs: NOW + 100 * HOUR, durationSeconds: 604800 },
+          { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: NOW + 3 * HOUR, durationSeconds: 18000 },
+          { windowId: "3p-weekly", label: "3p Weekly", windowKind: "weekly", modelPool: "3p", usedPct: 0, remainingPct: 100, resetsAtMs: null, durationSeconds: 604800, fiveHourDisabled: true },
+        ],
+      });
+      expect(
+        evaluateCooldownThawCandidate({ entry: weeklyEntry, sample: unactivatedSample, nowMs: NOW }).eligible,
+      ).toBe(true);
+      expect(
+        evaluateCooldownThawCandidate({
+          entry: { ...weeklyEntry, windowKind: "session", windowId: "3p-5h" },
+          sample: unactivatedSample,
+          nowMs: NOW,
+        }).eligible,
+      ).toBe(true);
+      expect(
+        evaluateCooldownThawCandidate({
+          entry: { ...weeklyEntry, trigger: "explicit_error", resetsAt: new Date(NOW + 2 * HOUR).toISOString() },
+          sample: unactivatedSample,
+          nowMs: NOW,
+        }).eligible,
+      ).toBe(false);
+
+      const policy = parseSmartRouterConfig({}).policy;
+      expect(
+        evaluateStrictSubscriptionAdmission({
+          provider: "antigravity",
+          model: "claude-opus-5-5",
+          sample: unactivatedSample,
+          policy,
+          requiredBlockingWindowIds: ["3p-weekly", "3p-5h"],
+          nowMs: NOW,
+        }).admitted,
+      ).toBe(true);
+      // Cross-pool missing gemini-5h is NEVER waived when admitting a gemini model.
+      const missingGemini5hSample = {
+        ...unactivatedSample,
+        windows: unactivatedSample.windows.filter((w) => w.windowId !== "gemini-5h"),
+      };
+      expect(
+        evaluateStrictSubscriptionAdmission({
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          sample: missingGemini5hSample,
+          policy,
+          requiredBlockingWindowIds: ["gemini-weekly", "gemini-5h"],
+          nowMs: NOW,
+        }).admitted,
+      ).toBe(false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

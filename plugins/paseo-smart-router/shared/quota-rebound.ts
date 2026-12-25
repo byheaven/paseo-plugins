@@ -1,4 +1,12 @@
 import { z } from "zod";
+import {
+  MIN_REAL_AGY_RESET_EPOCH_MS,
+  antigravityPoolForModel,
+  antigravityPoolForWindowId,
+  classifyAntigravityPool,
+  type AntigravityPoolId,
+  type ClassifiedAntigravityPool,
+} from "./antigravity-pool";
 import { isOmpUltra, matchesUsage } from "./omp-quota";
 import {
   buildProviderMetaMap,
@@ -77,6 +85,7 @@ export interface WindowSampleEvidence {
   remainingPct: number;
   resetsAtMs: number | null;
   durationSeconds: number | null;
+  fiveHourDisabled?: boolean;
 }
 
 export interface ProviderObservationEvidence {
@@ -209,6 +218,29 @@ export function resetCycleBucket(resetsAtMs: number | null): string {
   return String(Math.round(resetsAtMs / RESET_CYCLE_BUCKET_MS));
 }
 
+export function formatUnactivatedCandidateKey(provider: string, accountKey: string): string {
+  return `unactivated:${provider}:${accountKey}:3p-weekly`;
+}
+
+export function extractUnactivatedCandidateKeys(text: string | null | undefined): string[] {
+  if (!text) return [];
+  const matches = text.match(/unactivated:[^|,\s]+:3p-weekly/g);
+  return matches ? Array.from(new Set(matches)) : [];
+}
+
+export function parseUnactivatedCandidateKey(
+  key: string,
+): { provider: string; accountKey: string } | null {
+  if (!key.startsWith("unactivated:") || !key.endsWith(":3p-weekly")) return null;
+  const inner = key.slice("unactivated:".length, -":3p-weekly".length);
+  const colonIdx = inner.indexOf(":");
+  if (colonIdx <= 0 || colonIdx === inner.length - 1) return null;
+  return {
+    provider: inner.slice(0, colonIdx),
+    accountKey: inner.slice(colonIdx + 1),
+  };
+}
+
 export function isSameResetCycle(a: number | null, b: number | null): boolean {
   if (a === null || b === null) return false;
   return Math.abs(a - b) <= RESET_JITTER_TOLERANCE_MS;
@@ -298,8 +330,13 @@ export function canonicalizeWindowEvidence(params: {
     const usedPct = rawUsed !== null ? rawUsed : 100 - rawRem!;
     const remainingPct = rawRem !== null ? rawRem : 100 - rawUsed!;
     const rawId = w.id.trim().toLowerCase();
+    const isAgyProvider =
+      family === "better-paseo-antigravity" || isAntigravityFamily(provider, providerMeta);
     const resetsAtMs = w.resetsAt ? Date.parse(w.resetsAt) : Number.NaN;
-    const validResetMs = Number.isFinite(resetsAtMs) ? resetsAtMs : null;
+    const validResetMs =
+      Number.isFinite(resetsAtMs) && (!isAgyProvider || resetsAtMs >= MIN_REAL_AGY_RESET_EPOCH_MS)
+        ? resetsAtMs
+        : null;
     const durationSeconds =
       typeof w.durationSeconds === "number" && Number.isFinite(w.durationSeconds) && w.durationSeconds > 0
         ? w.durationSeconds
@@ -373,7 +410,12 @@ export function canonicalizeWindowEvidence(params: {
         remainingPct,
         resetsAtMs: validResetMs,
         durationSeconds,
+        ...(w.fiveHourDisabled === true || existing?.fiveHourDisabled === true
+          ? { fiveHourDisabled: true }
+          : {}),
       });
+    } else if (w.fiveHourDisabled === true && existing.fiveHourDisabled !== true) {
+      out.set(windowId, { ...existing, fiveHourDisabled: true });
     }
   }
 
@@ -445,6 +487,7 @@ export function evaluateCooldownThawCandidate(params: {
   weeklyCutoffPct?: number;
   sessionCutoffPct?: number;
   capabilities?: ProviderWindowCapabilities;
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
 }): CooldownThawSampleVerdict {
   const { entry, sample, nowMs } = params;
   if (sample.provider !== entry.provider) {
@@ -514,6 +557,29 @@ export function evaluateCooldownThawCandidate(params: {
     targetPool = legacy.modelPool;
   }
 
+  // Validate Antigravity pool completeness BEFORE selecting/thawing so a partially consumed
+  // weekly window missing its non-disabled 5h sibling never triggers a premature thaw (F9).
+  const isAgyEntry = isAntigravityFamily(entry.provider, params.providerMeta);
+  const agyClassifiedByPool = new Map<AntigravityPoolId, ClassifiedAntigravityPool<WindowSampleEvidence>>();
+  if (isAgyEntry) {
+    const inferredPool =
+      targetPool ?? (entry.windowId ? antigravityPoolForWindowId(entry.windowId) ?? undefined : undefined);
+    const requiredPools: AntigravityPoolId[] = inferredPool ? [inferredPool] : ["gemini", "3p"];
+    for (const pool of requiredPools) {
+      const classified = classifyAntigravityPool({
+        pool,
+        windows: sample.windows,
+        nowMs,
+        weeklyCutoffPct: weeklyCutoff,
+        sessionCutoffPct: sessionCutoff,
+      });
+      if (classified.kind === "missing" || classified.kind === "incomplete") {
+        return { eligible: false, resetPending: false, reason: "incomplete_antigravity_pools" };
+      }
+      agyClassifiedByPool.set(pool, classified);
+    }
+  }
+
   // Select target window(s) strictly matching the cooled scope, pool, and window kind (H5, H6, F4).
   let targetWindows: WindowSampleEvidence[] = [];
   if (entry.windowId) {
@@ -522,26 +588,55 @@ export function evaluateCooldownThawCandidate(params: {
       rawId: entry.windowId,
       windowKind: targetKind,
       ompGoogleUltra: entry.scope === "google-ai-ultra",
+      providerMeta: params.providerMeta,
     });
     const exact = sample.windows.find(
       (w) =>
         w.windowId === entry.windowId ||
         (canonicalEntryWindowId !== null && w.windowId === canonicalEntryWindowId),
     );
-    if (exact) targetWindows = [exact];
+    if (exact) {
+      targetWindows = [exact];
+    } else if (isAgyEntry && !requireNewCycle && targetKind === "session") {
+      const reqPool =
+        targetPool ??
+        (canonicalEntryWindowId ? antigravityPoolForWindowId(canonicalEntryWindowId) : null);
+      const classified = reqPool ? agyClassifiedByPool.get(reqPool) : undefined;
+      if (classified && classified.kind === "unactivated" && classified.weekly) {
+        targetWindows = [classified.weekly];
+      }
+    }
   } else if (targetKind === "monthly") {
     targetWindows = sample.windows.filter((w) => w.windowKind === "monthly");
   } else if (targetPool) {
     targetWindows = sample.windows.filter(
       (w) => w.windowKind === targetKind && w.modelPool === targetPool,
     );
+    if (targetWindows.length === 0 && isAgyEntry && !requireNewCycle && targetKind === "session") {
+      const classified = agyClassifiedByPool.get(targetPool);
+      if (classified && classified.kind === "unactivated" && classified.weekly) {
+        targetWindows = [classified.weekly];
+      }
+    }
   } else {
     targetWindows = sample.windows.filter((w) => w.windowKind === targetKind);
     // For unscoped Antigravity cooldowns, both known pools must be present when both pools exist.
-    if (isAntigravityFamily(entry.provider)) {
+    if (isAgyEntry) {
       const hasGemini = targetWindows.some((w) => w.modelPool === "gemini");
       const hasPartner = targetWindows.some((w) => w.modelPool === "3p");
-      if (!hasGemini || !hasPartner) {
+      if (
+        !hasPartner &&
+        !requireNewCycle &&
+        targetKind === "session" &&
+        agyClassifiedByPool.get("3p")?.kind === "unactivated" &&
+        agyClassifiedByPool.get("3p")?.weekly
+      ) {
+        targetWindows = [...targetWindows, agyClassifiedByPool.get("3p")!.weekly!];
+      }
+      if (
+        !targetWindows.some((w) => w.modelPool === "gemini") ||
+        !targetWindows.some((w) => w.modelPool === "3p")
+      ) {
         return { eligible: false, resetPending: false, reason: "incomplete_antigravity_pools" };
       }
     }
@@ -706,19 +801,24 @@ export function evaluateStrictSubscriptionAdmission(params: {
     return deny("in_cooldown");
   }
 
-  // Select applicable windows with strict completeness guarantees (H6).
+  // Select applicable windows with strict completeness guarantees (H6, F9).
   let applicable: WindowSampleEvidence[] = [];
+  let agyPoolClassified: ClassifiedAntigravityPool<WindowSampleEvidence> | null = null;
   if (family === "better-paseo-antigravity" || isAntigravityFamily(provider, params.providerMeta)) {
     if (!model || !model.trim()) return deny("antigravity_unknown_model_pool");
-    const targetPool: CooldownModelPool = isPartnerModel(model) ? "3p" : "gemini";
-    const poolWeekly = sample.windows.find(
-      (w) => w.modelPool === targetPool && w.windowKind === "weekly",
-    );
-    const poolFiveHour = sample.windows.find(
-      (w) => w.modelPool === targetPool && w.windowKind === "session",
-    );
-    if (!poolWeekly || !poolFiveHour) return deny("incomplete_antigravity_pool_windows");
-    applicable = [poolWeekly, poolFiveHour];
+    const targetPool = antigravityPoolForModel(model);
+    const classified = classifyAntigravityPool({
+      pool: targetPool,
+      windows: sample.windows,
+      nowMs,
+      weeklyCutoffPct: policy.weeklyCutoffPct,
+      sessionCutoffPct: policy.sessionCutoffPct,
+    });
+    if (classified.kind === "missing" || classified.kind === "incomplete" || !classified.weekly) {
+      return deny("incomplete_antigravity_pool_windows");
+    }
+    agyPoolClassified = classified;
+    applicable = [classified.weekly, ...(classified.session ? [classified.session] : [])];
   } else if (provider === "omp" && (isOmpUltra(provider, model) || sample.ompGoogleUltra === true)) {
     const monthly = sample.windows.find((w) => w.windowKind === "monthly");
     if (!monthly) return deny("missing_monthly_window");
@@ -762,7 +862,9 @@ export function evaluateStrictSubscriptionAdmission(params: {
     applicable = [...(weekly ? [weekly] : []), ...(fiveHour ? [fiveHour] : [])];
   }
 
-  // F8: Ensure every recorded blocking window ID on a waiting job is present in the fresh sample.
+  // F8 & F9: Ensure every recorded blocking window ID on a waiting job is present in the fresh
+  // sample, waiving an absent same-pool Antigravity `*-5h` window ONLY when the pool is
+  // explicitly proven unactivated or `fiveHourDisabled` after reset.
   if (params.requiredBlockingWindowIds && params.requiredBlockingWindowIds.length > 0) {
     for (const rawReqId of params.requiredBlockingWindowIds) {
       const canonicalReqId =
@@ -776,6 +878,16 @@ export function evaluateStrictSubscriptionAdmission(params: {
         (w) => w.windowId === rawReqId || w.windowId === canonicalReqId,
       );
       if (!found) {
+        const reqPool = antigravityPoolForWindowId(canonicalReqId);
+        const canWaiveDisabledFiveHour =
+          agyPoolClassified !== null &&
+          reqPool === agyPoolClassified.pool &&
+          canonicalReqId === `${reqPool}-5h` &&
+          (agyPoolClassified.kind === "unactivated" ||
+            agyPoolClassified.weekly?.fiveHourDisabled === true);
+        if (canWaiveDisabledFiveHour) {
+          continue;
+        }
         return deny("missing_required_blocking_window");
       }
       if (!applicable.includes(found)) {
@@ -1221,6 +1333,24 @@ export type ExpiringSurplusCandidate =
       creditsObservedAtMs: number;
       refreshSeq?: number;
       probeId: string;
+    }
+  | {
+      kind: "rolling_timer_unactivated";
+      candidateKey: string;
+      provider: string;
+      accountKey: string;
+      baseFamily: ProviderBaseFamily;
+      modelFamily: ModelFamily;
+      modelPool: "3p";
+      windowId: "3p-weekly";
+      windowKind: "weekly";
+      usedPct: number;
+      remainingPct: number;
+      resetsAtMs: null;
+      shortWindowUsedPct: number | null;
+      observedAtMs: number;
+      refreshSeq?: number;
+      probeId: string;
     };
 
 export interface BusyAgentShape {
@@ -1273,11 +1403,38 @@ function representativeModelForPool(
   return "";
 }
 
+function resolveVerifiedModelForPool(params: {
+  provider: string;
+  modelPool: CooldownModelPool | undefined;
+  ompGoogleUltra?: boolean;
+  supportedModelsByProvider?: ReadonlyMap<string, readonly string[]> | null;
+  metaMap: ReadonlyMap<string, ProviderRuntimeMeta>;
+  requireAnthropicForPartner?: boolean;
+}): string | null {
+  const { provider, modelPool, ompGoogleUltra, supportedModelsByProvider, metaMap } = params;
+  if (isAntigravityFamily(provider, metaMap) && supportedModelsByProvider && modelPool) {
+    const models = supportedModelsByProvider.get(provider);
+    if (!models || models.length === 0) return null;
+    if (modelPool === "3p") {
+      const anthropic = models.find((m) => resolveModelFamily(provider, m, metaMap) === "anthropic");
+      if (anthropic) return anthropic;
+      if (params.requireAnthropicForPartner) return null;
+      return models.find((m) => isPartnerModel(m)) ?? null;
+    }
+    return models.find((m) => resolveModelFamily(provider, m, metaMap) === "google") ?? null;
+  }
+  return representativeModelForPool(provider, modelPool, ompGoogleUltra);
+}
+
 /**
  * Pure evaluator producing all currently qualifying expiring surplus candidates across
- * (1) pure subscription expiring windows and (2) explicitly authorized `expiring_free` credits slots.
- * Enforces live routing-report agreement (H1), 60s credits freshness, account-key binding (C3),
- * short-window headroom, and strict exclusion of paid/unmarked/expired/revoked credits.
+ * (1) Antigravity 3p post-reset unactivated rolling-timer ignition (mutually exclusive with
+ *     normal expiring windows),
+ * (2) pure subscription expiring windows, and
+ * (3) explicitly authorized `expiring_free` credits slots.
+ * Enforces per-pool live routing-report agreement (H1, F10), catalog model proof (F10),
+ * 60s credits freshness, account-key binding (C3), short-window headroom, and strict exclusion
+ * of paid/unmarked/expired/revoked credits.
  */
 export function evaluateExpiringPumpCandidates(params: {
   samples: readonly ProviderObservationEvidence[];
@@ -1286,6 +1443,7 @@ export function evaluateExpiringPumpCandidates(params: {
   pumpPolicy: ExpiringSurplusPumpPolicyConfig;
   providerControls?: Readonly<Record<string, ProviderControlConfig>> | null;
   providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  supportedModelsByProvider?: ReadonlyMap<string, readonly string[]> | null;
   disabledProviders?: ReadonlySet<string> | null;
   disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | null;
   knownProtectedProviders?: ReadonlySet<string> | null;
@@ -1349,6 +1507,89 @@ export function evaluateExpiringPumpCandidates(params: {
         params.knownCreditsProviders?.has(provider) ||
         params.revokedCreditsProviders?.has(provider),
     );
+    // 0) Antigravity 3p post-reset unactivated rolling-timer ignition (F5, F10):
+    // Mutually exclusive with normal expiring windows; requires 100% full 3p weekly pool with
+    // unstarted 7-day timer, live report per-pool agreement, catalog Anthropic model proof, and
+    // strict zero-credits subscription admission.
+    const isAgyProvider = isAntigravityFamily(provider, metaMap);
+    if (isAgyProvider && !slotCarriesOrAllowsCredits) {
+      const samplePool3p = classifyAntigravityPool({
+        pool: "3p",
+        windows: sample.windows,
+        nowMs,
+        weeklyCutoffPct: policy.weeklyCutoffPct,
+        sessionCutoffPct: policy.sessionCutoffPct,
+      });
+      if (samplePool3p.kind === "unactivated") {
+        const winKey = windowStateKey(provider, sample.accountKey, "3p-weekly");
+        const repModel = resolveVerifiedModelForPool({
+          provider,
+          modelPool: "3p",
+          supportedModelsByProvider: params.supportedModelsByProvider,
+          metaMap,
+          requireAnthropicForPartner: true,
+        });
+        if (repModel && !params.pendingReboundWindowKeys?.has(winKey)) {
+          const matchingReports = reports.filter((r) => matchesUsage(r, provider, repModel));
+          const liveReport =
+            matchingReports.length === 1 && !hasConflictingUsageReports(matchingReports)
+              ? matchingReports[0]!
+              : null;
+          const reportPool3p =
+            liveReport && liveReport.status === "available"
+              ? classifyAntigravityPool({
+                  pool: "3p",
+                  windows: liveReport.windows,
+                  nowMs,
+                  weeklyCutoffPct: policy.weeklyCutoffPct,
+                  sessionCutoffPct: policy.sessionCutoffPct,
+                })
+              : null;
+          if (reportPool3p?.kind === "unactivated") {
+            const admission = evaluateStrictSubscriptionAdmission({
+              provider,
+              model: repModel,
+              sample,
+              policy,
+              providerControls: params.providerControls,
+              providerMeta: metaMap,
+              disabledProviders: params.disabledProviders,
+              disabledFamilies: params.disabledFamilies,
+              knownProtectedProviders: params.knownProtectedProviders,
+              knownCreditsProviders: params.knownCreditsProviders,
+              revokedCreditsProviders: params.revokedCreditsProviders,
+              cooldowns: params.cooldowns,
+              capabilities: params.getCapabilities?.(provider, sample.accountKey),
+              nowMs,
+              requireShortWindowHeadroomForManager: true,
+            });
+            const candidateKey = formatUnactivatedCandidateKey(provider, sample.accountKey);
+            if (admission.admitted && !seenKeys.has(candidateKey)) {
+              seenKeys.add(candidateKey);
+              out.push({
+                kind: "rolling_timer_unactivated",
+                candidateKey,
+                provider,
+                accountKey: sample.accountKey,
+                baseFamily,
+                modelFamily: resolveModelFamily(provider, repModel, metaMap),
+                modelPool: "3p",
+                windowId: "3p-weekly",
+                windowKind: "weekly",
+                usedPct: samplePool3p.weeklyUsedPct ?? 0,
+                remainingPct: samplePool3p.weeklyRemainingPct ?? 100,
+                resetsAtMs: null,
+                shortWindowUsedPct: admission.shortWindowUsedPct,
+                observedAtMs: sample.observedAtMs,
+                ...(sample.refreshSeq !== undefined ? { refreshSeq: sample.refreshSeq } : {}),
+                probeId: sample.probeId,
+              });
+            }
+          }
+        }
+      }
+    }
+
     const longWindows = slotCarriesOrAllowsCredits
       ? []
       : sample.windows.filter(
@@ -1357,6 +1598,18 @@ export function evaluateExpiringPumpCandidates(params: {
         );
     for (const w of longWindows) {
       if (w.resetsAtMs === null || w.resetsAtMs <= nowMs) continue;
+      if (isAgyProvider && w.modelPool) {
+        const samplePool = classifyAntigravityPool({
+          pool: w.modelPool,
+          windows: sample.windows,
+          nowMs,
+          weeklyCutoffPct: policy.weeklyCutoffPct,
+          sessionCutoffPct: policy.sessionCutoffPct,
+        });
+        // Keep unactivated/incomplete/exhausted Antigravity pools strictly excluded from normal
+        // expiring surplus candidates (F5 mutual exclusivity).
+        if (samplePool.kind !== "healthy") continue;
+      }
       const winKey = windowStateKey(provider, sample.accountKey, w.windowId);
       if (params.pendingReboundWindowKeys?.has(winKey)) continue;
 
@@ -1366,10 +1619,27 @@ export function evaluateExpiringPumpCandidates(params: {
         continue;
       }
 
-      const repModel = representativeModelForPool(provider, w.modelPool, sample.ompGoogleUltra);
+      const repModel = resolveVerifiedModelForPool({
+        provider,
+        modelPool: w.modelPool,
+        ompGoogleUltra: sample.ompGoogleUltra,
+        supportedModelsByProvider: params.supportedModelsByProvider,
+        metaMap,
+      });
+      if (repModel === null) continue;
       const matchingReports = reports.filter((r) => matchesUsage(r, provider, repModel));
       if (matchingReports.length !== 1 || hasConflictingUsageReports(matchingReports)) continue;
       if (matchingReports[0]!.status !== "available") continue;
+      if (isAgyProvider && w.modelPool) {
+        const reportPool = classifyAntigravityPool({
+          pool: w.modelPool,
+          windows: matchingReports[0]!.windows,
+          nowMs,
+          weeklyCutoffPct: policy.weeklyCutoffPct,
+          sessionCutoffPct: policy.sessionCutoffPct,
+        });
+        if (reportPool.kind !== "healthy") continue;
+      }
 
       const admission = evaluateStrictSubscriptionAdmission({
         provider,
@@ -1514,19 +1784,16 @@ export function evaluateExpiringPumpCandidates(params: {
   }
 
   // Deterministic urgency ordering: shortest expiry / highest burn urgency first.
+  const urgencyScore = (c: ExpiringSurplusCandidate): number => {
+    if (c.kind === "subscription_expiring") return c.burnUrgency;
+    if (c.kind === "expiring_free_credits") {
+      return c.hoursToExpiry !== null ? 100 / Math.max(0.25, c.hoursToExpiry) : 0.5;
+    }
+    return 100 / (7 * 24);
+  };
   out.sort((a, b) => {
-    const urgA =
-      a.kind === "subscription_expiring"
-        ? a.burnUrgency
-        : a.hoursToExpiry !== null
-          ? 100 / Math.max(0.25, a.hoursToExpiry)
-          : 0.5;
-    const urgB =
-      b.kind === "subscription_expiring"
-        ? b.burnUrgency
-        : b.hoursToExpiry !== null
-          ? 100 / Math.max(0.25, b.hoursToExpiry)
-          : 0.5;
+    const urgA = urgencyScore(a);
+    const urgB = urgencyScore(b);
     if (Math.abs(urgA - urgB) > 1e-6) return urgB - urgA;
     return a.candidateKey.localeCompare(b.candidateKey);
   });
@@ -1573,7 +1840,12 @@ export function stepExpiringPumpConfirmations(params: {
   for (const cand of candidates) {
     const prev = existing.get(cand.candidateKey);
     const seq = typeof cand.refreshSeq === "number" ? cand.refreshSeq : null;
-    const candResetMs = cand.kind === "subscription_expiring" ? cand.resetsAtMs : cand.creditsExpiresAtMs;
+    const candResetMs =
+      cand.kind === "subscription_expiring"
+        ? cand.resetsAtMs
+        : cand.kind === "expiring_free_credits"
+          ? cand.creditsExpiresAtMs
+          : null;
     const sameCycle =
       !prev ||
       prev.resetsAtMs === undefined ||
@@ -1603,10 +1875,11 @@ export function stepExpiringPumpConfirmations(params: {
       continue;
     }
 
-    const distinctRefresh =
-      seq !== null && prev.firstRefreshSeq !== null
-        ? seq > prev.firstRefreshSeq
-        : cand.probeId !== prev.firstProbeId;
+    // Block same-cycle double-probing (CLI + direct probe share one refreshSeq in-process),
+    // while allowing cross-restart confirmation when refreshSeq resets to 1 with a new probeId (F5).
+    const sameInProcessCycle =
+      seq !== null && prev.firstRefreshSeq !== null && seq === prev.firstRefreshSeq;
+    const distinctRefresh = !sameInProcessCycle && cand.probeId !== prev.firstProbeId;
     const strictlyNewerObs = cand.observedAtMs > prev.firstObservedAtMs;
     const withinSpan = cand.observedAtMs - prev.firstObservedAtMs <= MAX_CONFIRMATION_SPAN_MS;
 

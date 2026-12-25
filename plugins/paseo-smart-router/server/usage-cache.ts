@@ -930,7 +930,7 @@ function fingerprintUsageReports(reports: readonly NormalizedUsageReport[]): str
       w: r.windows
         .slice()
         .sort((x, y) => x.id.localeCompare(y.id))
-        .map((w) => [w.id, w.usedPct, w.remainingPct, w.resetsAt]),
+        .map((w) => [w.id, w.usedPct, w.remainingPct, w.resetsAt, w.fiveHourDisabled ?? false]),
       bal: r.balances
         .slice()
         .sort((x, y) => x.id.localeCompare(y.id))
@@ -1737,7 +1737,17 @@ export class SmartRouterUsageCache {
   }
 
   private combinedUsage(verified?: readonly NormalizedUsageReport[]) {
-    const extra = this.currentAntigravityReports().filter(report => !verified || verified.includes(report));
+    const extra = this.currentAntigravityReports().filter(
+      (report) =>
+        !verified ||
+        verified.some(
+          (v) =>
+            v === report ||
+            (v.sourceId === report.sourceId &&
+              v.observedAt !== undefined &&
+              v.observedAt === report.observedAt),
+        ),
+    );
     if (!extra.length) return { reports: this.reports, fetchedAtMs: this.fetchedAtMs };
     if (this.isExpired()) {
       return {
