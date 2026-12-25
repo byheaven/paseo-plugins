@@ -10,7 +10,8 @@ import {
   smartRouteConfigSchema,
   smartRouterSettingsSchema,
 } from "./settings";
-import type { ProviderRuntimeMeta } from "./provider-family";
+import { resolveModelFamily, type ProviderRuntimeMeta } from "./provider-family";
+import { evaluateUsageReadiness } from "./auto-resume";
 import type { NormalizedUsageReport } from "./usage-types";
 
 const NOW = Date.parse("2026-12-14T12:00:00Z");
@@ -1503,4 +1504,186 @@ test("a built-in subscription cannot win an automatic route with an unverified p
   for (const reports of [[], [partial]]) {
     expect(resolveSmartRoute({ route, policy: defaultPolicy, reports, nowMs: NOW }).ok).toBe(false);
   }
+});
+
+describe("Antigravity 3p pool routing, M4/M6 design routes, and F3 cutoff consistency", () => {
+  test("exhausted 3p with disabled 5h stays observable, skips fail-open, and keeps Gemini healthy", () => {
+    const designRoute = smartRouteConfigSchema.parse({
+      id: "design",
+      name: "Design",
+      strategy: "priority",
+      candidates: [
+        { provider: "antigravity", model: "claude-opus-5-5", tier: "primary" },
+        { provider: "antigravity", model: "gemini-4-neon", tier: "secondary" },
+      ],
+    });
+    const report: NormalizedUsageReport = {
+      sourceId: "antigravity",
+      status: "available",
+      planLabel: null,
+      balances: [],
+      windows: [
+        { id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 19, remainingPct: 81, resetsAt: isoAfterHours(120) },
+        { id: "gemini-5h", label: "Gemini · 5h", usedPct: 5, remainingPct: 95, resetsAt: isoAfterHours(4) },
+        { id: "3p-weekly", label: "Claude and GPT · Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(26), fiveHourDisabled: true },
+      ],
+    };
+    const res = resolveSmartRoute({
+      route: designRoute,
+      policy: defaultPolicy,
+      reports: [report],
+      availableProviders: new Set(["antigravity"]),
+      nowMs: NOW,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.evaluations[0]?.status).toBe("weekly_exhausted");
+    expect(res.evaluations[0]?.weeklyRemainingPct).toBe(0);
+    expect(res.evaluations[0]?.weeklyResetsAt).toBe(isoAfterHours(26));
+    expect(res.winner.model).toBe("gemini-4-neon");
+
+    // On a 3p-only route, fail_open_subscription must NOT launch into a 0%-remaining 3p pool
+    // whether 3p-5h is disabled:true OR omitted (F2).
+    const only3pRoute = smartRouteConfigSchema.parse({
+      id: "design-3p",
+      name: "Design 3p",
+      strategy: "priority",
+      candidates: [{ provider: "antigravity", model: "claude-opus-5-5", tier: "primary" }],
+    });
+    expect(
+      resolveSmartRoute({
+        route: only3pRoute,
+        policy: defaultPolicy,
+        reports: [report],
+        availableProviders: new Set(["antigravity"]),
+        nowMs: NOW,
+      }).ok,
+    ).toBe(false);
+    const omitted5hReport: NormalizedUsageReport = {
+      ...report,
+      windows: report.windows.map((w) => (w.id === "3p-weekly" ? { ...w, fiveHourDisabled: undefined } : w)),
+    };
+    expect(
+      resolveSmartRoute({
+        route: only3pRoute,
+        policy: defaultPolicy,
+        reports: [omitted5hReport],
+        availableProviders: new Set(["antigravity"]),
+        nowMs: NOW,
+      }).ok,
+    ).toBe(false);
+  });
+
+  test("unactivated 3p routes cleanly without expiring flag; M4 preserves Claude Code #1; M6 disabledFamilies:[claude] admits antigravity/claude-opus-5-5 as anthropic", () => {
+    const unactivatedReport: NormalizedUsageReport = {
+      sourceId: "antigravity",
+      status: "available",
+      planLabel: null,
+      balances: [],
+      windows: [
+        { id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 20, remainingPct: 80, resetsAt: isoAfterHours(10) },
+        { id: "gemini-5h", label: "Gemini · 5h", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(3) },
+        { id: "3p-weekly", label: "Claude and GPT · Weekly", usedPct: 0, remainingPct: 100, resetsAt: null, fiveHourDisabled: true },
+      ],
+    };
+    const claudeReport: NormalizedUsageReport = {
+      sourceId: "claude",
+      status: "available",
+      planLabel: "Max",
+      balances: [],
+      windows: [
+        { id: "weekly", label: "Weekly", usedPct: 30, remainingPct: 70, resetsAt: isoAfterHours(80) },
+        { id: "five_hour", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(3) },
+      ],
+    };
+    const m4Design = smartRouteConfigSchema.parse({
+      id: "design",
+      name: "Design",
+      strategy: "priority",
+      candidates: [
+        { provider: "claude", model: "claude-opus-5-6", tier: "primary" },
+        { provider: "antigravity", model: "claude-opus-5-5", tier: "secondary" },
+        { provider: "antigravity", model: "gemini-4-neon", tier: "secondary" },
+      ],
+    });
+    const m4Healthy = resolveSmartRoute({
+      route: m4Design,
+      policy: defaultPolicy,
+      reports: [claudeReport, unactivatedReport],
+      availableProviders: new Set(["claude", "antigravity"]),
+      nowMs: NOW,
+    });
+    expect(m4Healthy.ok).toBe(true);
+    if (m4Healthy.ok) {
+      expect(m4Healthy.winner).toMatchObject({ provider: "claude", model: "claude-opus-5-6" });
+      expect(m4Healthy.evaluations[1]).toMatchObject({ status: "healthy", isExpiring: false });
+    }
+
+    // M6 with disabledFamilies: ["claude"] blocks native claude yet admits antigravity/claude-opus-5-5
+    // while keeping its resolved modelFamily === "anthropic" for cross-family review accounting.
+    const m6Res = resolveSmartRoute({
+      route: m4Design,
+      policy: defaultPolicy,
+      reports: [claudeReport, unactivatedReport],
+      availableProviders: new Set(["claude", "antigravity"]),
+      disabledFamilies: ["claude"],
+      nowMs: NOW,
+    });
+    expect(m6Res.ok).toBe(true);
+    if (m6Res.ok) {
+      expect(m6Res.evaluations[0]?.status).toBe("disabled_on_host");
+      expect(m6Res.winner).toMatchObject({ provider: "antigravity", model: "claude-opus-5-5" });
+    }
+    expect(resolveModelFamily("antigravity", "claude-opus-5-5")).toBe("anthropic");
+    expect(resolveModelFamily("antigravity", "gemini-4-neon")).toBe("google");
+
+    // F3: Custom Antigravity slot missing 3p pool returns unavailable_on_host (never usage_unknown),
+    // and evaluateUsageReadiness honors passed 98% / 95% cutoffs on Antigravity 3p.
+    const customGeminiOnly: NormalizedUsageReport = {
+      sourceId: "antigravity-work",
+      status: "available",
+      planLabel: null,
+      balances: [],
+      windows: [
+        { id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 20, remainingPct: 80, resetsAt: isoAfterHours(90) },
+        { id: "gemini-5h", label: "Gemini · 5h", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(3) },
+      ],
+    };
+    const customRoute = smartRouteConfigSchema.parse({
+      id: "design-custom",
+      name: "Design Custom",
+      strategy: "priority",
+      candidates: [{ provider: "antigravity-work", model: "claude-opus-5-5", tier: "primary" }],
+    });
+    const customRes = resolveSmartRoute({
+      route: customRoute,
+      policy: defaultPolicy,
+      reports: [customGeminiOnly],
+      availableProviders: new Set(["antigravity-work"]),
+      nowMs: NOW,
+    });
+    expect(customRes.ok).toBe(false);
+    expect(customRes.evaluations[0]?.status).toBe("unavailable_on_host");
+
+    const agy98Report: NormalizedUsageReport = {
+      sourceId: "antigravity",
+      status: "available",
+      planLabel: null,
+      balances: [],
+      windows: [
+        { id: "3p-weekly", label: "3p · Weekly", usedPct: 98, remainingPct: 2, resetsAt: isoAfterHours(50) },
+        { id: "3p-5h", label: "3p · 5h", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(3) },
+      ],
+    };
+    expect(
+      evaluateUsageReadiness({
+        provider: "antigravity",
+        model: "claude-opus-5-5",
+        reports: [agy98Report],
+        nowMs: NOW,
+        weeklyCutoffPct: 98,
+        sessionCutoffPct: 98,
+      }).status,
+    ).toBe("exhausted");
+  });
 });

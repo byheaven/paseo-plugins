@@ -16,6 +16,7 @@ import {
   defaultIsolatedAccountRelativePath,
   inferBaseFamilyFromId,
   isCodexFamily,
+  type CooldownModelPool,
   type ProviderBaseFamily,
   type ProviderCooldownEntry,
   type ProviderRuntimeMeta,
@@ -1100,10 +1101,13 @@ export function AccountsSection({
     [data?.retainedAccountDirs, allowedFamilies],
   );
 
-  const cooldownMap = useMemo(() => {
-    const map = new Map<string, ProviderCooldownEntry>();
+  const cooldownsByProvider = useMemo(() => {
+    const map = new Map<string, ProviderCooldownEntry[]>();
     for (const c of data?.cooldowns ?? []) {
-      if (!c.scope) map.set(c.provider, c);
+      if (c.scope) continue;
+      const list = map.get(c.provider) ?? [];
+      list.push(c);
+      map.set(c.provider, list);
     }
     return map;
   }, [data?.cooldowns]);
@@ -1229,12 +1233,23 @@ export function AccountsSection({
     }
   };
 
-  const handleClearCooldown = async (providerId: string, cleanName: string) => {
+  const handleClearCooldown = async (
+    providerId: string,
+    cleanName: string,
+    modelPool?: CooldownModelPool | null,
+  ) => {
     setBusyId(providerId);
+    const poolLabel =
+      modelPool === "3p" ? "Claude / GPT" : modelPool === "gemini" ? "Gemini" : null;
+    const targetName = poolLabel ? `${cleanName} · ${poolLabel}` : cleanName;
     try {
-      const res = await clearCooldown({ provider: providerId, scope: null });
+      const res = await clearCooldown({
+        provider: providerId,
+        scope: null,
+        ...(modelPool !== undefined ? { modelPool } : {}),
+      });
       toast.show(
-        res.cleared ? `已解除「${cleanName}」冷却` : `「${cleanName}」冷却此前已恢复`,
+        res.cleared ? `已解除「${targetName}」冷却` : `「${targetName}」冷却此前已恢复`,
         { variant: res.cleared ? "success" : "info" },
       );
       syncAfterMutation({ instanceId: res.instanceId, stateEpoch: res.stateEpoch });
@@ -1367,7 +1382,13 @@ export function AccountsSection({
                   meta: effectiveProfile,
                   matchingReports,
                 });
-                const cooldown = cooldownMap.get(profile.id);
+                const providerCooldowns = cooldownsByProvider.get(profile.id) ?? [];
+                const distinctPoolCooldowns = Array.from(
+                  new Map(
+                    providerCooldowns.map((c) => [c.modelPool ?? "__all__", c] as const),
+                  ).values(),
+                );
+                const cooldown = distinctPoolCooldowns[0];
                 const isCodexSlot = isCodexFamily(profile.id, data?.providerProfiles);
                 const protectedFree =
                   values.policy.excludeFreePlans &&
@@ -1529,9 +1550,19 @@ export function AccountsSection({
                 if (profile.baseUrlHost) subParts.push(profile.baseUrlHost);
                 const subtitle = subParts.join(" · ");
                 const scoped = data?.cooldowns.find(c => c.provider === profile.id && c.scope);
-                const cooldownSummary = cooldown
-                  ? `冷却 ${formatCooldownRemaining(cooldown.untilIso, nowMs)}${cooldown.reason ? ` · ${cooldown.reason}` : ""}`
-                  : scoped ? `Google AI Ultra 冷却 ${formatCooldownRemaining(scoped.untilIso, nowMs)}` : null;
+                const formatPoolPrefix = (pool?: CooldownModelPool) =>
+                  pool === "3p" ? "Claude / GPT " : pool === "gemini" ? "Gemini " : "";
+                const cooldownSummary =
+                  distinctPoolCooldowns.length > 0
+                    ? distinctPoolCooldowns
+                        .map(
+                          (c) =>
+                            `${formatPoolPrefix(c.modelPool)}冷却 ${formatCooldownRemaining(c.untilIso, nowMs)}${c.reason ? ` · ${c.reason}` : ""}`,
+                        )
+                        .join("；")
+                    : scoped
+                      ? `Google AI Ultra 冷却 ${formatCooldownRemaining(scoped.untilIso, nowMs)}`
+                      : null;
                 const isLightTheme = (theme as Theme & { mode?: string }).mode === "light";
 
                 const showQuota =
@@ -1587,15 +1618,48 @@ export function AccountsSection({
                         onPress={() => setLoginTarget({ id: profile.id, label: fullName })}
                       />
                     ) : primaryKind === "cooldown" ? (
-                      <Button
-                        theme={theme}
-                        compact={false}
-                        variant="secondary"
-                        label="解除冷却"
-                        accessibilityLabel={`解除 ${fullName} 冷却`}
-                        busy={busyId === profile.id}
-                        onPress={() => void handleClearCooldown(profile.id, fullName)}
-                      />
+                      distinctPoolCooldowns.length > 1 ? (
+                        <>
+                          {distinctPoolCooldowns.map((cd) => {
+                            const shortPool =
+                              cd.modelPool === "3p"
+                                ? "Claude / GPT"
+                                : cd.modelPool === "gemini"
+                                  ? "Gemini"
+                                  : "";
+                            return (
+                              <Button
+                                key={cd.modelPool ?? "all"}
+                                theme={theme}
+                                compact={false}
+                                variant="secondary"
+                                label={shortPool ? `解除 ${shortPool}` : "解除冷却"}
+                                accessibilityLabel={`解除 ${fullName}${shortPool ? ` ${shortPool}` : ""} 冷却`}
+                                busy={busyId === profile.id}
+                                onPress={() =>
+                                  void handleClearCooldown(profile.id, fullName, cd.modelPool ?? null)
+                                }
+                              />
+                            );
+                          })}
+                        </>
+                      ) : (
+                        <Button
+                          theme={theme}
+                          compact={false}
+                          variant="secondary"
+                          label="解除冷却"
+                          accessibilityLabel={`解除 ${fullName} 冷却`}
+                          busy={busyId === profile.id}
+                          onPress={() =>
+                            void handleClearCooldown(
+                              profile.id,
+                              fullName,
+                              cooldown?.modelPool ?? null,
+                            )
+                          }
+                        />
+                      )
                     ) : primaryKind === "enable_host" ? (
                       <Button
                         theme={theme}

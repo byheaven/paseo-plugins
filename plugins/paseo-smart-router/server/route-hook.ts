@@ -29,15 +29,19 @@ import {
 import {
   AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY,
   CODEX_CREDITS_TIER_PROVIDER_KEY,
+  RECOVERY_SWITCHES_METADATA_KEY,
   nativeModeGuardPatch,
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  SMART_ROUTER_TARGET_MODEL_METADATA_KEY,
   hasDirectRerouteOptOut,
   hasNoCreditsBurnOptOut,
   isDraftOverrideEligibleStatus,
   parseDraftRouteOverride,
+  parseRecoverySwitches,
   parseRouteProvenance,
+  parseTargetModelHint,
   stripCreditsBurnFromControls,
   type DraftRouteOverride,
   type RouteProvenance,
@@ -48,6 +52,7 @@ import {
   isReportObservedAtStale,
   resolveProviderBillingMode,
   resolveVerifiedSameFamily,
+  selectPoolWindows,
   selectSameFamilyDirectReroute,
   type CandidateEvaluation,
   type CodexFastDecision,
@@ -76,6 +81,7 @@ import {
   type NormalizedUsageReport,
 } from "../shared/usage-types";
 import { isCreditsBurnReportFresh } from "../shared/routing-engine";
+import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import { resolveHostRoute } from "./omp-auth";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
@@ -288,6 +294,7 @@ export async function handleAgentCreateBefore(
     now?: () => number;
     isAgySubagentWaitGuardEnabled?: () => boolean;
     isSettingsUsable?: () => boolean;
+    checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
   },
 ): Promise<AgentCreateResult> {
   const { request } = payload;
@@ -615,6 +622,24 @@ export async function handleAgentCreateBefore(
     // Refresh lightweight local default-home API key credentials before the final synchronous
     // barrier so mid-TTL switches on ~/.codex/auth.json or ~/.claude/settings.json take effect immediately.
     await context.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+
+    // Pre-check Antigravity zero-paid-credits launch config before the synchronous barrier when
+    // `smart-router.noCreditsBurn` is active on an Antigravity direct launch (F1).
+    const directAgyNoCreditsAllowed = new Map<string, boolean>();
+    if (directNoCreditsBurn && isAntigravityFamily(request.config.provider, providerMeta)) {
+      const checkNoG1 =
+        context.checkAntigravityNoCredits ??
+        ((providerId: string) => hasAntigravityNoCreditsLaunch(providerId));
+      const agySlots = new Set<string>([request.config.provider]);
+      for (const m of providerMeta) {
+        if (m.baseFamily === "better-paseo-antigravity" && m.enabled) agySlots.add(m.id);
+      }
+      await Promise.all(
+        Array.from(agySlots).map(async (id) => {
+          directAgyNoCreditsAllowed.set(id, await checkNoG1(id).catch(() => false));
+        }),
+      );
+    }
 
     // === FINAL SYNCHRONOUS VERIFICATION BARRIER (ZERO AWAITS BELOW THIS LINE · P0 #2) ===
     const finalNowMs = context.now ? context.now() : Date.now();
@@ -966,13 +991,32 @@ export async function handleAgentCreateBefore(
           `目标槽位「${effectiveProvider}」配额读数已过期或存在冲突，严格会话拒绝直接启动。`,
         );
       }
+      if (
+        isAntigravityFamily(effectiveProvider, finalProviderMeta) &&
+        directAgyNoCreditsAllowed.get(effectiveProvider) !== true
+      ) {
+        throw new Error(
+          `目标 Antigravity 槽位「${effectiveProvider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝启动。`,
+        );
+      }
       const strictAllowFreeCredits = canBurnCreditsForSession(strictControl, true, {
         nowMs: finalNowMs,
         accountKey: strictAcctKey,
         providerId: effectiveProvider,
         revokedProviders: strictRevokedCredits,
       });
-      const strictWeeklyWin = singleStrictReport?.windows.find((w) => isWeeklySubscriptionWindow(w));
+      const isStrictAgy = isAntigravityFamily(effectiveProvider, finalProviderMeta);
+      const strictWeeklyWin = singleStrictReport
+        ? (selectPoolWindows(
+            effectiveProvider,
+            nextConfig.model ?? "",
+            singleStrictReport.windows,
+            resolveProviderBaseFamily(effectiveProvider, finalProviderMeta),
+          ).weekly ??
+            (isStrictAgy
+              ? undefined
+              : singleStrictReport.windows.find((w) => isWeeklySubscriptionWindow(w))))
+        : undefined;
       const strictWeeklyResetMs = strictWeeklyWin?.resetsAt ? Date.parse(strictWeeklyWin.resetsAt) : Number.NaN;
       const strictWeeklyRemPct =
         typeof strictWeeklyWin?.remainingPct === "number"
@@ -1088,6 +1132,30 @@ export async function handleAgentCreateBefore(
     if (effectiveProvider === "antigravity" && !nextConfig.modeId?.trim()) {
       nextConfig.modeId = "default";
       modified = true;
+    }
+
+    // Persist admitted Antigravity `{provider, model}` on direct launches so `agent.open.before`
+    // (whose SDK request omits `model` and delivers labels late) verifies the exact `gemini`/`3p`
+    // pool for both quota and cooldown isolation (F1).
+    if (
+      isAntigravityFamily(effectiveProvider, finalProviderMeta) &&
+      typeof nextConfig.model === "string" &&
+      nextConfig.model.trim()
+    ) {
+      const existingHint = parseTargetModelHint(
+        nextMetadata?.[SMART_ROUTER_TARGET_MODEL_METADATA_KEY],
+        effectiveProvider,
+      );
+      if (existingHint !== nextConfig.model.trim()) {
+        modified = true;
+        nextMetadata = {
+          ...(nextMetadata ?? {}),
+          [SMART_ROUTER_TARGET_MODEL_METADATA_KEY]: {
+            provider: effectiveProvider,
+            model: nextConfig.model.trim(),
+          } as unknown as JsonValue,
+        };
+      }
     }
 
     const effectiveAgyWaitGuardEnabled = context.isAgySubagentWaitGuardEnabled
@@ -1228,6 +1296,26 @@ export async function handleAgentCreateBefore(
   await context.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
 
   // Final synchronous selection barrier for virtual routes & manual pins (P1 #3 / P1 #5).
+  const routeNoCreditsBurnPre = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+  const routeAgyNoCreditsAllowed = new Map<string, boolean>();
+  if (routeNoCreditsBurnPre) {
+    const checkNoG1 =
+      context.checkAntigravityNoCredits ??
+      ((providerId: string) => hasAntigravityNoCreditsLaunch(providerId));
+    const agyRouteProviders = Array.from(
+      new Set(
+        route.candidates
+          .filter((c) => c.enabled !== false && isAntigravityFamily(c.provider, providerMeta))
+          .map((c) => c.provider),
+      ),
+    );
+    await Promise.all(
+      agyRouteProviders.map(async (id) => {
+        routeAgyNoCreditsAllowed.set(id, await checkNoG1(id).catch(() => false));
+      }),
+    );
+  }
+
   const finalRouteNowMs = context.now ? context.now() : Date.now();
   const latestConfig = context.getConfig();
   const latestDisabledFamilies = latestConfig.cluster.disabledFamilies;
@@ -1275,12 +1363,19 @@ export async function handleAgentCreateBefore(
     ? { ...latestConfig, providerControls: effectiveRouteControls }
     : latestConfig;
 
+  const effectiveRouteDisabledProviders = new Set(hostProviders.disabledProviders);
+  if (routeNoCreditsBurn) {
+    for (const [agyId, allowed] of routeAgyNoCreditsAllowed.entries()) {
+      if (!allowed) effectiveRouteDisabledProviders.add(agyId);
+    }
+  }
+
   const resolved = resolveHostRoute({
     route: latestRoute,
     policy: latestConfig.policy,
     reports,
     availableProviders: hostProviders.snapshotLoaded ? hostProviders.availableProviders : null,
-    disabledProviders: hostProviders.disabledProviders,
+    disabledProviders: effectiveRouteDisabledProviders,
     disabledFamilies: latestDisabledFamilies,
     providerControls: effectiveRouteControls,
     providerMeta: finalProviderMeta,
@@ -1341,6 +1436,14 @@ export async function handleAgentCreateBefore(
         creditsBurnStale: routeCreditsBurnStale,
         freshTtlMs: 60_000,
       });
+    if (
+      isAntigravityFamily(winner.provider, finalProviderMeta) &&
+      routeAgyNoCreditsAllowed.get(winner.provider) !== true
+    ) {
+      throw new Error(
+        `目标 Antigravity 槽位「${winner.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝路由。`,
+      );
+    }
     if (
       isBlockedByNoCreditsBurn(latestConfig.providerControls[winner.provider], {
         nowMs: finalRouteNowMs,
@@ -1976,6 +2079,10 @@ export function verifyStrictSlotAdmissionSync(params: {
     return deny(`目标槽位「${provider}」属于按量付费 API，严格会话禁止准入`);
   }
 
+  if (isAntigravityFamily(provider, providerMeta) && (!model || !model.trim())) {
+    return deny(`目标 Antigravity 槽位「${provider}」未提供模型标识，无法确认所属配额池（Gemini / 3p）`);
+  }
+
   const cooldowns = params.cooldownStore ? params.cooldownStore.peekActive(nowMs) : [];
   if (cooldowns.some((c) => appliesToModel(c, provider, model ?? null))) {
     return deny(`目标槽位「${provider}」当前处于限额冷却中`);
@@ -2019,7 +2126,16 @@ export function verifyStrictSlotAdmissionSync(params: {
     providerId: provider,
     revokedProviders: revokedCredits,
   });
-  const weeklyWin = singleReport?.windows.find((w) => isWeeklySubscriptionWindow(w));
+  const isAgyProvider = isAntigravityFamily(provider, providerMeta);
+  const weeklyWin = singleReport
+    ? (selectPoolWindows(
+        provider,
+        model ?? "",
+        singleReport.windows,
+        resolveProviderBaseFamily(provider, providerMeta),
+      ).weekly ??
+        (isAgyProvider ? undefined : singleReport.windows.find((w) => isWeeklySubscriptionWindow(w))))
+    : undefined;
   const weeklyResetMs = weeklyWin?.resetsAt ? Date.parse(weeklyWin.resetsAt) : Number.NaN;
   const weeklyRemPct =
     typeof weeklyWin?.remainingPct === "number"
@@ -2079,6 +2195,7 @@ export function verifyStrictSlotAdmissionSync(params: {
  */
 export async function enforceStrictNoCreditsBurnAtOpen(
   request: {
+    agentId?: string;
     provider: string;
     purpose: "interactive" | "history";
     labels: Readonly<Record<string, string>>;
@@ -2092,6 +2209,7 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     cooldownStore?: CooldownStore;
     isSettingsUsable?: () => boolean;
     now?: () => number;
+    checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
   },
 ): Promise<{ envChanged: boolean; nextEnv: Record<string, string> }> {
   if (request.purpose === "history") {
@@ -2121,6 +2239,17 @@ export async function enforceStrictNoCreditsBurnAtOpen(
   const initialConfig = context.getConfig();
   const providerMeta = await context.usageCache.getProviderMeta().catch(() => []);
   const needAntigravity = isAntigravityFamily(request.provider, providerMeta);
+  if (needAntigravity) {
+    const checkNoG1 =
+      context.checkAntigravityNoCredits ??
+      ((providerId: string) => hasAntigravityNoCreditsLaunch(providerId));
+    const noG1 = await checkNoG1(request.provider).catch(() => false);
+    if (!noG1) {
+      throw new Error(
+        `目标 Antigravity 槽位「${request.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝打开。`,
+      );
+    }
+  }
   const initialSnap = context.usageCache.peekUsageSnapshot();
   const control = initialConfig.providerControls[request.provider];
   const initialSnapAgeMs =
@@ -2147,8 +2276,38 @@ export async function enforceStrictNoCreditsBurnAtOpen(
   const finalNowMs = context.now ? context.now() : Date.now();
   const finalConfig = context.getConfig();
   const finalUsable = context.isSettingsUsable ? context.isSettingsUsable() : true;
+  const switchRecords = parseRecoverySwitches(
+    request.metadata?.[RECOVERY_SWITCHES_METADATA_KEY],
+  );
+  const matchingPendingSwitch = [...switchRecords]
+    .reverse()
+    .find((rec) => rec.status === "pending" && rec.toProvider === request.provider);
+  const matchingCommittedSwitch = [...switchRecords]
+    .reverse()
+    .find((rec) => rec.toProvider === request.provider);
+  const directTargetModel = parseTargetModelHint(
+    request.metadata?.[SMART_ROUTER_TARGET_MODEL_METADATA_KEY],
+    request.provider,
+  );
   const routeProv = parseRouteProvenance(request.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
-  const modelHint = routeProv?.provider === request.provider ? routeProv.model : null;
+  let modelHint: string | null =
+    matchingPendingSwitch?.toModel?.trim() ||
+    directTargetModel ||
+    (routeProv?.provider === request.provider ? routeProv.model : null) ||
+    matchingCommittedSwitch?.toModel?.trim() ||
+    null;
+  if (needAntigravity && !modelHint && request.agentId) {
+    const snap = await context.paseo?.agents?.ref?.(request.agentId)?.refresh?.().catch(() => null);
+    const liveAgent = snap?.agent as
+      | { provider?: string | null; model?: string | null; runtimeInfo?: { model?: string | null } | null }
+      | undefined;
+    if (liveAgent?.provider === request.provider) {
+      const liveModel = liveAgent.runtimeInfo?.model ?? liveAgent.model ?? null;
+      if (typeof liveModel === "string" && liveModel.trim()) {
+        modelHint = liveModel.trim();
+      }
+    }
+  }
 
   const check = verifyStrictSlotAdmissionSync({
     provider: request.provider,

@@ -18,6 +18,7 @@ import type {
   NormalizedUsageReport,
   NormalizedUsageWindow,
 } from "../shared/usage-types";
+import { parseAntigravityResetTime } from "../shared/antigravity-pool";
 import {
   AGY_APP_DATA_DIR_NAME,
   AGY_SESSION_SETTINGS,
@@ -1281,12 +1282,20 @@ const agyEnvelope = z.object({
   }),
 });
 
-const agyBucket = z.object({
-  id: z.enum(["gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"]),
+const agyWeeklyBucket = z.object({
+  id: z.enum(["gemini-weekly", "3p-weekly"]),
   disabled: z.boolean().optional(),
-  window: z.enum(["weekly", "5h"]),
+  window: z.literal("weekly"),
   remaining_fraction: z.number().min(0).max(1),
-  reset_time: z.iso.datetime({ offset: true }).nullish(),
+  reset_time: z.string().nullish(),
+});
+
+const agyFiveHourBucket = z.object({
+  id: z.enum(["gemini-5h", "3p-5h"]),
+  disabled: z.boolean().optional(),
+  window: z.literal("5h"),
+  remaining_fraction: z.number().min(0).max(1).optional(),
+  reset_time: z.string().nullish(),
 });
 
 export function parseAntigravityUsagePayload(
@@ -1296,27 +1305,56 @@ export function parseAntigravityUsagePayload(
   const windows: NormalizedUsageWindow[] = [];
   if (!result.success) return { windows, accountLabel: null };
   const buckets = result.data.command.data.groups.flatMap((group) => group.buckets);
-  for (const pool of ["gemini", "3p"]) {
-    const pair: NormalizedUsageWindow[] = [];
-    for (const period of ["weekly", "5h"]) {
-      const id = pool + "-" + period;
-      const matches = buckets.filter((b) => b && typeof b === "object" && "id" in b && b.id === id);
-      if (matches.length !== 1) continue;
-      const bucket = agyBucket.safeParse(matches[0]);
-      if (!bucket.success || bucket.data.disabled || bucket.data.window !== period) continue;
-      const { remaining_fraction, reset_time } = bucket.data;
-      const remainingPct = remaining_fraction * 100;
-      pair.push({
-        id,
-        label: (pool === "gemini" ? "Gemini" : "Claude / GPT") + " · " + period,
-        usedPct: 100 - remainingPct,
-        remainingPct,
-        resetsAt: reset_time && Date.parse(reset_time) > 0 ? reset_time : null,
-        durationSeconds: period === "weekly" ? 604_800 : 18_000,
-      });
+  for (const pool of ["gemini", "3p"] as const) {
+    const weeklyId = `${pool}-weekly`;
+    const sessionId = `${pool}-5h`;
+    const weeklyMatches = buckets.filter(
+      (b) => b && typeof b === "object" && "id" in b && b.id === weeklyId,
+    );
+    const sessionMatches = buckets.filter(
+      (b) => b && typeof b === "object" && "id" in b && b.id === sessionId,
+    );
+    if (weeklyMatches.length !== 1 || sessionMatches.length > 1) continue;
+
+    const weeklyParsed = agyWeeklyBucket.safeParse(weeklyMatches[0]);
+    if (!weeklyParsed.success || weeklyParsed.data.disabled) continue;
+
+    let sessionWindow: NormalizedUsageWindow | null = null;
+    let fiveHourDisabled = false;
+    if (sessionMatches.length === 1) {
+      const sessionParsed = agyFiveHourBucket.safeParse(sessionMatches[0]);
+      if (!sessionParsed.success) continue;
+      if (sessionParsed.data.disabled) {
+        fiveHourDisabled = true;
+      } else {
+        if (typeof sessionParsed.data.remaining_fraction !== "number") continue;
+        const remainingPct = sessionParsed.data.remaining_fraction * 100;
+        sessionWindow = {
+          id: sessionId,
+          label: `${pool === "gemini" ? "Gemini" : "Claude / GPT"} · 5h`,
+          usedPct: 100 - remainingPct,
+          remainingPct,
+          resetsAt: parseAntigravityResetTime(sessionParsed.data.reset_time),
+          durationSeconds: 18_000,
+        };
+      }
+    } else if (pool === "gemini" && weeklyParsed.data.remaining_fraction > 0) {
+      // A missing Gemini 5h limit on a non-exhausted pool must not let its healthy sibling authorize a route.
+      continue;
     }
-    // A missing weekly or five-hour limit must not let its healthy sibling authorize a route.
-    if (pair.length === 2) windows.push(...pair);
+
+    const weeklyRemainingPct = weeklyParsed.data.remaining_fraction * 100;
+    const weeklyWindow: NormalizedUsageWindow = {
+      id: weeklyId,
+      label: `${pool === "gemini" ? "Gemini" : "Claude / GPT"} · weekly`,
+      usedPct: 100 - weeklyRemainingPct,
+      remainingPct: weeklyRemainingPct,
+      resetsAt: parseAntigravityResetTime(weeklyParsed.data.reset_time),
+      durationSeconds: 604_800,
+      ...(fiveHourDisabled ? { fiveHourDisabled: true } : {}),
+    };
+    windows.push(weeklyWindow);
+    if (sessionWindow) windows.push(sessionWindow);
   }
   return { windows, accountLabel: null };
 }

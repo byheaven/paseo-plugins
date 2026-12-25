@@ -1,4 +1,4 @@
-import { isMonthlyAllowanceError, ultraMonthlyWindow } from "../shared/omp-quota";
+import { appliesToModel, isMonthlyAllowanceError, ultraMonthlyWindow } from "../shared/omp-quota";
 import { randomBytes } from "node:crypto";
 import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
@@ -319,7 +319,11 @@ export class PiFallbackCoordinator {
         : hostProviders.catalog;
       const target = selectAntigravityFallbackTarget({
         ...mapped, reports, config, catalog: scopedCatalog, providerMeta,
-        disabledProviders: new Set([...hostDisabled, ...hostProviders.disabledProviders, ...cooldowns.map(c => c.provider)]),
+        disabledProviders: new Set([
+          ...hostDisabled,
+          ...hostProviders.disabledProviders,
+          ...cooldowns.filter(c => appliesToModel(c, c.provider, mapped.model)).map(c => c.provider),
+        ]),
         nowMs: this.nowMs(),
       });
       // Pi has no selectable modes. Start attended there, and reject missing OMP permissions.

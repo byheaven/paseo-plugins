@@ -1,4 +1,5 @@
 import { isOmpUltra, matchesUsage, ultraMonthlyWindow } from "./omp-quota";
+import { antigravityPoolForModel, classifyAntigravityPool } from "./antigravity-pool";
 import { z } from "zod";
 import { isHiddenHelperAgent, residentBot } from "./bot-identity";
 import {
@@ -440,6 +441,86 @@ export function evaluateUsageReadiness(input: {
     };
   }
 
+  const isAgy = isAntigravityProvider(provider) || isAntigravityFamily(provider, providerMeta);
+  const enforceStrictCutoff =
+    input.strictNoCreditsBurn === true || input.enforceStrictRecoveryGuards === true;
+
+  if (isAgy) {
+    const agyWeeklyThreshold =
+      input.weeklyCutoffPct ?? (enforceStrictCutoff ? DEFAULT_WEEKLY_CUTOFF_PCT : 100);
+    const agySessionThreshold =
+      input.sessionCutoffPct ?? (enforceStrictCutoff ? DEFAULT_SESSION_CUTOFF_PCT : 100);
+    const hasAnySessionWindowInReport = report.windows.some((w) => {
+      const low = w.id.trim().toLowerCase();
+      return low === "gemini-5h" || low === "3p-5h";
+    });
+    const isLegacyBetterPaseoProvider =
+      provider === "better-paseo-antigravity" ||
+      provider.startsWith("better-paseo-antigravity-");
+    const agyPool = classifyAntigravityPool({
+      pool: antigravityPoolForModel(model),
+      windows: report.windows,
+      nowMs,
+      weeklyCutoffPct: agyWeeklyThreshold,
+      sessionCutoffPct: agySessionThreshold,
+      requireSessionWindow:
+        !isLegacyBetterPaseoProvider || enforceStrictCutoff || hasAnySessionWindowInReport,
+    });
+    if (agyPool.kind === "missing" || agyPool.kind === "incomplete") {
+      return {
+        status: "unverifiable",
+        detail: `${provider} 未返回完整的目标模型池配额窗口`,
+      };
+    }
+    if (agyPool.kind === "exhausted_weekly" || agyPool.kind === "exhausted_session") {
+      const blockingWindows: BlockingUsageWindow[] = [];
+      if (
+        agyPool.weekly &&
+        agyPool.weeklyUsedPct !== null &&
+        agyPool.weeklyUsedPct >= agyWeeklyThreshold
+      ) {
+        blockingWindows.push({
+          id: agyPool.weekly.id,
+          label: agyPool.weekly.label,
+          kind: "weekly",
+          resetsAtMs: parseFutureResetMs(agyPool.weekly.resetsAt, nowMs),
+        });
+      }
+      if (
+        agyPool.session &&
+        agyPool.sessionUsedPct !== null &&
+        agyPool.sessionUsedPct >= agySessionThreshold
+      ) {
+        blockingWindows.push({
+          id: agyPool.session.id,
+          label: agyPool.session.label,
+          kind: "session",
+          resetsAtMs: parseFutureResetMs(agyPool.session.resetsAt, nowMs),
+        });
+      }
+      const chosen = blockingWindows[0]!;
+      return {
+        status: "exhausted",
+        windowId: chosen.id,
+        windowLabel: chosen.label,
+        windowKind: chosen.kind,
+        resetsAtMs: chosen.resetsAtMs,
+        blockingWindows,
+      };
+    }
+    const tightestLabel =
+      agyPool.session &&
+      agyPool.sessionUsedPct !== null &&
+      agyPool.weeklyUsedPct !== null &&
+      agyPool.sessionUsedPct > agyPool.weeklyUsedPct
+        ? agyPool.session.label
+        : (agyPool.weekly?.label ?? null);
+    return {
+      status: "ready",
+      windowLabel: tightestLabel,
+    };
+  }
+
   const applicable = selectApplicableWindows(provider, model, report.windows, providerMeta);
   const measured = applicable
     .map((window) => ({ window, usedPct: resolveUsedPct(window) }))
@@ -498,18 +579,23 @@ export function evaluateUsageReadiness(input: {
 
   // Paid-subscription credits cutoff protection is decoupled from `excludeFreePlans` and remains
   // active whenever verified positive credits cannot be burned (including when `allowCreditsBurn`
-  // is enabled but credits dropped to 0).
-  const enforceCutoff =
+  // is enabled but credits dropped to 0). Strict / delegated recovery guards also enforce the
+  // passed weekly/session cutoffs across all subscription families.
+  const enforceCodexCreditsCutoff =
     isCodex &&
     (creditsRemaining !== null ||
       Boolean(input.knownCreditsProviders?.has(provider)) ||
       allowCreditsBurn);
-  const weeklyThreshold = enforceCutoff
+  const weeklyThreshold = enforceCodexCreditsCutoff
     ? Math.min(input.weeklyCutoffPct ?? DEFAULT_WEEKLY_CUTOFF_PCT, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
-    : 100;
-  const sessionThreshold = enforceCutoff
+    : enforceStrictCutoff
+      ? (input.weeklyCutoffPct ?? DEFAULT_WEEKLY_CUTOFF_PCT)
+      : 100;
+  const sessionThreshold = enforceCodexCreditsCutoff
     ? Math.min(input.sessionCutoffPct ?? DEFAULT_SESSION_CUTOFF_PCT, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
-    : 100;
+    : enforceStrictCutoff
+      ? (input.sessionCutoffPct ?? DEFAULT_SESSION_CUTOFF_PCT)
+      : 100;
 
   const exhausted = measured.filter((entry) => {
     const isSession =

@@ -6,6 +6,7 @@ import { errorRetrySnapshotSchema } from "./error-retry";
 import {
   accountLifecycleStateSchema,
   accountRefreshStateSchema,
+  cooldownModelPoolSchema,
   providerBaseFamilySchema,
   providerCooldownEntrySchema,
   providerRuntimeMetaSchema,
@@ -144,6 +145,7 @@ export const clearCooldownRpc = defineRpc({
   name: "smart-router.clear-cooldown",
   input: z.object({
     scope: z.literal("google-ai-ultra").nullish(),
+    modelPool: cooldownModelPoolSchema.nullish(),
     provider: z.string().min(1).max(96),
   }),
   output: z.object({

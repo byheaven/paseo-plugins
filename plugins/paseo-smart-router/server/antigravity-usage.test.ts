@@ -8,7 +8,9 @@ import { AntigravityUsage } from "./antigravity-usage";
 import { DecisionLogStore } from "./decision-log";
 import { parseAntigravityUsagePayload } from "./engine-profile-probes";
 import { readHostProviderMetaResult } from "./provider-profile-store";
-import { handleAgentCreateBefore } from "./route-hook";
+import { handleAgentCreateBefore, enforceStrictNoCreditsBurnAtOpen } from "./route-hook";
+import { CooldownStore } from "./cooldown-store";
+import { createAntigravitySidebarUsageSource } from "./antigravity-usage-source";
 import { SmartRouterUsageCache } from "./usage-cache";
 import { createSmartRouterUsageSource } from "./usage-source";
 
@@ -627,6 +629,386 @@ describe("Antigravity subscription demand", () => {
       state.onQuery = async () => {};
       await cache.refreshUsage(host, demand);
       expect(read().some(r => r.sourceId === official && r.windows.length)).toBe(false);
+    } finally { await close(); }
+  });
+
+  test("preserves 3p-weekly with disabled/unactivated 3p-5h, isolates per-pool expiry (F2), and enforces strict useG1Credits:false (F1/F3)", async () => {
+    const livePayload = {
+      status: "SUCCESS",
+      num_turns: 0,
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.81, reset_time: "2026-09-27T08:00:00Z" },
+                { id: "gemini-5h", window: "5h", remaining_fraction: 0.75, reset_time: "2026-09-20T16:01:00Z" },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", window: "weekly", remaining_fraction: 0, reset_time: "2026-09-26T09:19:53Z" },
+                { id: "3p-5h", window: "5h", disabled: true, remaining_fraction: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const parsedLive = parseAntigravityUsagePayload(livePayload);
+    expect(parsedLive.windows.map(w => w.id)).toEqual(["gemini-weekly", "gemini-5h", "3p-weekly"]);
+    const p3Live = parsedLive.windows.find(w => w.id === "3p-weekly")!;
+    expect(p3Live).toMatchObject({
+      usedPct: 100,
+      remainingPct: 0,
+      resetsAt: "2026-09-26T09:19:53Z",
+      fiveHourDisabled: true,
+    });
+
+    // Unactivated post-reset variants: null/missing/sentinel/elapsed reset_time & disabled/omitted 3p-5h.
+    for (const resetTime of [undefined, null, "", "0001-01-01T00:00:00Z", "1970-01-01T00:00:00Z"]) {
+      const unactivated = parseAntigravityUsagePayload({
+        status: "SUCCESS",
+        num_turns: 0,
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Claude and GPT models",
+                buckets: [
+                  { id: "3p-weekly", window: "weekly", remaining_fraction: 1, ...(resetTime !== undefined ? { reset_time: resetTime } : {}) },
+                  { id: "3p-5h", window: "5h", disabled: true, remaining_fraction: 1 },
+                ],
+              },
+            ],
+          },
+        },
+      });
+      expect(unactivated.windows).toHaveLength(1);
+      expect(unactivated.windows[0]).toMatchObject({
+        id: "3p-weekly",
+        usedPct: 0,
+        remainingPct: 100,
+        resetsAt: null,
+        fiveHourDisabled: true,
+      });
+    }
+
+    // Corrupt 3p-5h (contradictory window type / out-of-range) still rejects the 3p pool.
+    const corrupt3p = parseAntigravityUsagePayload({
+      status: "SUCCESS",
+      num_turns: 0,
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+                { id: "3p-5h", window: "weekly", remaining_fraction: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    expect(corrupt3p.windows).toEqual([]);
+
+    // F2: Expiring gemini-5h drops ONLY the gemini pool while keeping 3p-weekly and identity alive,
+    // and sidebar Antigravity (Auto) still surfaces Claude and GPT · Weekly.
+    const { home, paseoHome, host, providers, save, close } = await setup(true);
+    try {
+      let clock = now;
+      const elapsedResetPayload = {
+        status: "SUCCESS",
+        num_turns: 0,
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.81, reset_time: "2026-09-27T08:00:00Z" },
+                  { id: "gemini-5h", window: "5h", remaining_fraction: 0.75, reset_time: "2026-09-20T16:01:00Z" },
+                ],
+              },
+              {
+                name: "Claude and GPT models",
+                buckets: [
+                  { id: "3p-weekly", window: "weekly", remaining_fraction: 1, reset_time: "2026-09-20T15:00:00Z" },
+                  { id: "3p-5h", window: "5h", disabled: true, remaining_fraction: 1 },
+                ],
+              },
+            ],
+          },
+        },
+      };
+      const cache = new SmartRouterUsageCache({
+        statePath: join(home, "f2-state.json"),
+        homeOverride: home,
+        now: () => clock,
+        getAntigravityProviders: () => [official],
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => readHostProviderMetaResult({ paseoHome, homeOverride: home }),
+        probeUsage: async () => [],
+        antigravity: {
+          identity: async () => "acct-f2",
+          usage: async () => parseAntigravityUsagePayload(elapsedResetPayload).windows,
+        },
+      });
+      const sidebar = createAntigravitySidebarUsageSource({
+        usageCache: cache,
+        getDisabledFamilies: () => [],
+        getPaseo: () => host,
+        hasActiveAntigravityDemand: () => true,
+        paseoHomeOverride: paseoHome,
+      });
+      try {
+        await cache.scheduleAntigravityRefresh(host);
+        const before = cache.peekOfficialAntigravityUsage();
+        expect(before?.windows.map(w => w.id)).toEqual(["gemini-weekly", "gemini-5h", "3p-weekly"]);
+        expect(before?.windows.find(w => w.id === "3p-weekly")?.resetsAt).toBeNull();
+
+        // Advance past gemini-5h reset (16:01:00Z), still inside 5-min sample TTL (16:05:00Z).
+        clock = Date.parse("2026-09-20T16:02:00Z");
+        const afterGeminiExpiry = cache.peekOfficialAntigravityUsage();
+        expect(afterGeminiExpiry?.windows.map(w => w.id)).toEqual(["3p-weekly"]);
+        expect(cache.getSlotResolvedAccountId(official)).toBeTruthy();
+
+        // After the background refresh runs on expired gemini-5h, 3p-weekly remains available in sidebar!
+        await cache.scheduleAntigravityRefresh(host);
+        const accounts = await sidebar.discover({ kind: "global" });
+        expect(accounts).toHaveLength(1);
+        const sidebarRep = await sidebar.fetch(accounts[0]!.input);
+        expect(sidebarRep.status).toBe("available");
+        if (sidebarRep.status === "available") {
+          expect(sidebarRep.windows.map(w => w.id)).toEqual(["3p-weekly"]);
+        }
+
+        // Advance past 5-min hard sampleExpires (from 16:02 refresh -> 16:07:01) -> expires cleanly.
+        clock = Date.parse("2026-09-20T16:07:01Z");
+        expect(cache.peekOfficialAntigravityUsage()).toBeUndefined();
+
+        // F1 & F3: Stock `agy acp` without `--settings '{"useG1Credits":false}'` stays observable read-only
+        // yet is strictly rejected by noCreditsBurn direct launch, routed launch, and open guard;
+        // expiring Gemini weekly does NOT relax 3p Claude strict 95% cutoff to 98%.
+        clock = now;
+        providers[official].command = ["agy", "acp"];
+        await save();
+        cache.invalidateHostProviders();
+        await cache.refreshUsage(host, demand);
+        expect(cache.peekOfficialAntigravityUsage()?.windows.length).toBeGreaterThan(0);
+
+        const strictCfg = parseSmartRouterConfig({
+          routes: [
+            {
+              id: "design",
+              name: "Design",
+              strategy: "priority",
+              candidates: [{ provider: official, model: "claude-opus-5-5", tier: "primary" }],
+            },
+          ],
+        });
+        await expect(
+          handleAgentCreateBefore(
+            {
+              request: {
+                config: { provider: official as never, cwd: home, model: "claude-opus-5-5" },
+                metadata: { "smart-router.noCreditsBurn": true },
+                workspaceId: "ws-1",
+              },
+            },
+            {
+              paseo: host,
+              getConfig: () => strictCfg,
+              usageCache: cache,
+              decisionLog: new DecisionLogStore(join(home, "f1-log.json")),
+              now: () => clock,
+              checkAntigravityNoCredits: async () => false,
+            },
+          ),
+        ).rejects.toThrow("useG1Credits");
+
+        await expect(
+          enforceStrictNoCreditsBurnAtOpen(
+            {
+              agentId: "a1",
+              provider: official,
+              purpose: "interactive",
+              labels: {},
+              metadata: { "smart-router.noCreditsBurn": true },
+              env: {},
+            },
+            {
+              paseo: host,
+              getConfig: () => strictCfg,
+              usageCache: cache,
+              now: () => clock,
+              checkAntigravityNoCredits: async () => false,
+            },
+          ),
+        ).rejects.toThrow("useG1Credits");
+
+        // Post-review F1 & F3: Direct strict 3p launch stamps exact {provider, model} so real
+        // agent.open.before (which carries no model field) checks 3p pool strictly across quota &
+        // cooldowns (never gemini), fails closed if model is unknown, and strict routes skip a
+        // non-compliant Antigravity slot to select the next compliant candidate.
+        const createdDirect = await handleAgentCreateBefore(
+          {
+            request: {
+              config: { provider: official as never, cwd: home, model: "claude-opus-5-5" },
+              metadata: { "smart-router.noCreditsBurn": true },
+              workspaceId: "ws-1",
+            },
+          },
+          {
+            paseo: host,
+            getConfig: () => strictCfg,
+            usageCache: cache,
+            decisionLog: new DecisionLogStore(join(home, "f1-direct-log.json")),
+            now: () => clock,
+            checkAntigravityNoCredits: async () => true,
+          },
+        );
+        expect(createdDirect?.metadata?.["smart-router.targetModel"]).toEqual({
+          provider: official,
+          model: "claude-opus-5-5",
+        });
+
+        // 3p healthy + gemini-only cooldown -> direct 3p session opens cleanly via real open shape.
+        const openCooldowns = new CooldownStore(join(home, "f1-open-cooldowns.json"));
+        await openCooldowns.setCooldown({
+          provider: official,
+          modelPool: "gemini",
+          windowKind: "weekly",
+          windowId: "gemini-weekly",
+          trigger: "threshold",
+          reason: "Gemini 周额度已用满",
+          nowMs: clock - 10_000,
+          untilMs: clock + 3_600_000,
+        });
+        await expect(
+          enforceStrictNoCreditsBurnAtOpen(
+            {
+              agentId: "a-3p",
+              provider: official,
+              purpose: "interactive",
+              labels: { "smart-router.no-credits-burn": "true" },
+              metadata: (createdDirect?.metadata ?? {}) as Record<string, unknown>,
+              env: {},
+            },
+            {
+              paseo: host,
+              getConfig: () => strictCfg,
+              usageCache: cache,
+              cooldownStore: openCooldowns,
+              now: () => clock,
+              checkAntigravityNoCredits: async () => true,
+            },
+          ),
+        ).resolves.toMatchObject({ envChanged: false });
+
+        // Unknown Antigravity model (no metadata hint & no live snapshot) fails closed instead of defaulting to gemini.
+        await expect(
+          enforceStrictNoCreditsBurnAtOpen(
+            {
+              agentId: "a-unknown",
+              provider: official,
+              purpose: "interactive",
+              labels: { "smart-router.no-credits-burn": "true" },
+              metadata: {},
+              env: {},
+            },
+            {
+              paseo: host,
+              getConfig: () => strictCfg,
+              usageCache: cache,
+              now: () => clock,
+              checkAntigravityNoCredits: async () => true,
+            },
+          ),
+        ).rejects.toThrow("未提供模型标识");
+
+        // F3: Strict route skips non-compliant Antigravity candidate and picks next compliant sibling.
+        const fallbackHost = {
+          providers: {
+            snapshot: async () => ({
+              providers: [
+                { provider: official, available: true, models: [{ id: "claude-opus-5-5" }] },
+                { provider: "codex", available: true, models: [{ id: "gpt-6.3-astra" }] },
+              ],
+            }),
+          },
+        } as never;
+        const fallbackCache = new SmartRouterUsageCache({
+          statePath: join(home, "f3-fallback-state.json"),
+          homeOverride: home,
+          now: () => clock,
+          getAntigravityProviders: () => [official],
+          readDisabledProviders: async () => new Set(),
+          readProviderMetaResult: async () => readHostProviderMetaResult({ paseoHome, homeOverride: home }),
+          probeUsage: async () => [
+            {
+              sourceId: "codex",
+              status: "available",
+              planLabel: "prolite",
+              observedAt: new Date(clock).toISOString(),
+              windows: [
+                { id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: "2026-09-27T08:00:00Z", durationSeconds: 604800 },
+              ],
+              balances: [],
+            },
+          ],
+          antigravity: {
+            identity: async () => "acct-f3",
+            usage: async () => parseAntigravityUsagePayload(elapsedResetPayload).windows,
+          },
+        });
+        try {
+          await fallbackCache.refreshUsage(fallbackHost, { forceRefresh: true, antigravityProviders: [official] });
+          const strictFallbackCfg = parseSmartRouterConfig({
+            routes: [
+              {
+                id: "design",
+                name: "Design",
+                strategy: "priority",
+                candidates: [
+                  { provider: official, model: "claude-opus-5-5", tier: "primary" },
+                  { provider: "codex", model: "gpt-6.3-astra", tier: "secondary" },
+                ],
+              },
+            ],
+          });
+          const routedStrict = await handleAgentCreateBefore(
+            {
+              request: {
+                config: { provider: "smart-router" as never, cwd: home, model: "design" },
+                metadata: { "smart-router.noCreditsBurn": true },
+                workspaceId: "ws-1",
+              },
+            },
+            {
+              paseo: fallbackHost,
+              getConfig: () => strictFallbackCfg,
+              usageCache: fallbackCache,
+              decisionLog: new DecisionLogStore(join(home, "f3-log.json")),
+              now: () => clock,
+              checkAntigravityNoCredits: async () => false,
+            },
+          );
+          expect(routedStrict?.config.provider).toBe("codex");
+        } finally {
+          fallbackCache.dispose();
+        }
+      } finally {
+        cache.dispose();
+      }
     } finally { await close(); }
   });
 });

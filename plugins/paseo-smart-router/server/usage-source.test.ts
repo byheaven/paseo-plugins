@@ -167,4 +167,113 @@ describe("createSmartRouterUsageSource", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("F10: Preferred Anthropic & Google enforce catalog model capability, prefer native Claude, and emit distinct Antigravity pool detail IDs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-pref-3p-"));
+    try {
+      const agyReport: NormalizedUsageReport = {
+        sourceId: "antigravity",
+        status: "available",
+        planLabel: null,
+        observedAt: new Date(NOW).toISOString(),
+        windows: [
+          { id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 15, remainingPct: 85, resetsAt: new Date(NOW + 96 * 3_600_000).toISOString(), durationSeconds: 604800 },
+          { id: "gemini-5h", label: "Gemini · 5h", usedPct: 5, remainingPct: 95, resetsAt: new Date(NOW + 3 * 3_600_000).toISOString(), durationSeconds: 18000 },
+          { id: "3p-weekly", label: "Claude and GPT · Weekly", usedPct: 0, remainingPct: 100, resetsAt: null, durationSeconds: 604800, fiveHourDisabled: true },
+        ],
+        balances: [],
+      };
+      const claudeReport: NormalizedUsageReport = {
+        sourceId: "claude",
+        status: "available",
+        planLabel: "Max",
+        observedAt: new Date(NOW).toISOString(),
+        windows: [
+          { id: "weekly", label: "Weekly", usedPct: 25, remainingPct: 75, resetsAt: new Date(NOW + 80 * 3_600_000).toISOString(), durationSeconds: 604800 },
+          { id: "five_hour", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: new Date(NOW + 3 * 3_600_000).toISOString(), durationSeconds: 18000 },
+        ],
+        balances: [],
+      };
+
+      const runDiscovery = async (opts: {
+        agyModels: string[];
+        disabledFamilies: Array<"claude">;
+      }) => {
+        const cache = new SmartRouterUsageCache({
+          statePath: join(dir, `state-${opts.agyModels.join("-")}-${opts.disabledFamilies.length}.json`),
+          now: () => NOW,
+          probeUsage: async () => [claudeReport, agyReport],
+          readDisabledProviders: async () => new Set<string>(),
+          readProviderMetaResult: async () => ({
+            readError: false,
+            meta: [
+              { id: "claude", label: "Claude", extendsProvider: null, baseFamily: "claude", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+              { id: "antigravity", label: "Antigravity", extendsProvider: null, baseFamily: "better-paseo-antigravity", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+            ],
+          }),
+          probeExtendedProfiles: async () => [],
+        });
+        const mockPaseo = {
+          providers: {
+            snapshot: async () => ({
+              providers: [
+                { provider: "claude", available: true, models: [{ id: "claude-opus-5-6" }] },
+                { provider: "antigravity", available: true, models: opts.agyModels.map((id) => ({ id })) },
+              ],
+            }),
+          },
+        } as never;
+        await cache.getHostProviders(mockPaseo);
+        await cache.refreshUsage(mockPaseo, { forceRefresh: true });
+        const config = parseSmartRouterConfig({
+          cluster: { disabledFamilies: opts.disabledFamilies },
+          routes: [
+            {
+              id: "design",
+              name: "Design",
+              strategy: "priority",
+              candidates: [
+                { provider: "claude", model: "claude-opus-5-6", tier: "primary" },
+                { provider: "antigravity", model: "claude-opus-5-5", tier: "secondary" },
+                { provider: "antigravity", model: "gemini-4-neon", tier: "secondary" },
+              ],
+            },
+          ],
+        });
+        const src = createSmartRouterUsageSource({ usageCache: cache, getConfig: () => config, now: () => NOW });
+        const entries = await src.discover({ kind: "session", provider: "smart-router", env: {} });
+        const details = entries[0]?.report?.status === "available" ? entries[0].report.details ?? [] : [];
+        cache.dispose();
+        return details;
+      };
+
+      // M4: Both native Claude and AGY 3p healthy -> Preferred Anthropic picks native Claude; distinct 3p pool detail ID.
+      const m4Details = await runDiscovery({
+        agyModels: ["gemini-4-neon", "claude-opus-5-5"],
+        disabledFamilies: [],
+      });
+      expect(m4Details.find((d) => d.id === "preferred-native:anthropic")?.value).toContain("claude");
+      expect(m4Details.find((d) => d.id === "preferred-native:google")?.value).toContain("antigravity");
+      expect(m4Details.some((d) => d.id === "pool:antigravity:3p")).toBe(true);
+      expect(m4Details.filter((d) => d.id === "pool:antigravity")).toHaveLength(0);
+
+      // M6 (claude family disabled): Preferred Anthropic falls back to verified Antigravity 3p.
+      const m6Details = await runDiscovery({
+        agyModels: ["gemini-4-neon", "claude-opus-5-5"],
+        disabledFamilies: ["claude"],
+      });
+      expect(m6Details.find((d) => d.id === "preferred-native:anthropic")?.value).toContain("antigravity");
+      expect(m6Details.find((d) => d.id === "preferred-native:google")?.value).toContain("antigravity");
+
+      // Gemini-only catalog on M6 MUST NOT falsely advertise Antigravity as Preferred Anthropic.
+      const geminiOnlyDetails = await runDiscovery({
+        agyModels: ["gemini-4-neon"],
+        disabledFamilies: ["claude"],
+      });
+      expect(geminiOnlyDetails.find((d) => d.id === "preferred-native:anthropic")).toBeUndefined();
+      expect(geminiOnlyDetails.find((d) => d.id === "preferred-native:google")?.value).toContain("antigravity");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

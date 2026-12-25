@@ -865,7 +865,12 @@ export function createSmartRouterServer(
 
   server.handle(clearCooldownRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
-    const cleared = await cooldownStore.clearCooldown(input.provider, Date.now(), input.scope);
+    const cleared = await cooldownStore.clearCooldown(
+      input.provider,
+      Date.now(),
+      input.scope,
+      input.modelPool,
+    );
     if (cleared) syncCatalogIfChanged();
     return {
       cleared,
