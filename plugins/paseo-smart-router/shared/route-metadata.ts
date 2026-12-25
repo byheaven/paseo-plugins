@@ -22,6 +22,7 @@ export const HANDLED_DISCONNECT_AT_METADATA_KEY = "smart-router.handledDisconnec
 export const RECOVERY_CLAIM_METADATA_KEY = "smart-router.recoveryClaim";
 export const RECOVERY_SWITCHES_METADATA_KEY = "smart-router.recoverySwitches";
 export const DELEGATED_STOP_HISTORY_METADATA_KEY = "smart-router.lastDelegatedStop";
+export const INTERRUPTED_TASK_RECOVERY_METADATA_KEY = "smart-router.interruptedTaskRecovery";
 
 export const AUTO_RESUME_METADATA_KEY = "smart-router.autoResume";
 export const LEGACY_AUTO_RESUME_METADATA_KEY = "ask-inbox.autoResume";
@@ -44,6 +45,9 @@ export const LEGACY_DISMISSED_RETRY_METADATA_KEY = "ask-inbox.dismissedErrorRetr
 export const LAST_ERROR_METADATA_KEY = "ask-inbox.lastError";
 export const ERROR_ACK_AT_METADATA_KEY = "ask-inbox.errorAckAt";
 export const PENDING_CARD_METADATA_KEY = "ask-inbox.pendingCard";
+export const PENDING_CARDS_METADATA_KEY = "ask-inbox.pendingCards";
+export const PENDING_CARDS_SYNC_METADATA_KEY = "ask-inbox.pendingCardsSync";
+export const DISMISSED_CARD_METADATA_KEY = "ask-inbox.dismissedCard";
 
 export const AUTO_RESUME_MESSAGE_PREFIX = "smart-router:auto-resume:";
 export const LEGACY_AUTO_RESUME_MESSAGE_PREFIX = "ask-inbox:auto-resume:";
@@ -403,6 +407,133 @@ export function hasPendingAskCard(raw: unknown): boolean {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const obj = raw as Record<string, unknown>;
   return typeof obj.cardId === "string" && obj.cardId.trim().length > 0 && obj.status === "pending";
+}
+
+function readRawAskCardIdentity(
+  raw: unknown,
+): { readonly cardId: string; readonly status: string; readonly createdAt: string } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const cardId = typeof obj.cardId === "string" ? obj.cardId.trim() : "";
+  const status = typeof obj.status === "string" ? obj.status : "";
+  if (!cardId || !status) return null;
+  const createdAt = typeof obj.createdAt === "string" ? obj.createdAt : "";
+  return { cardId, status, createdAt };
+}
+
+function readPendingCardsSyncMirror(
+  metadata: Readonly<Record<string, unknown>>,
+): { readonly present: boolean; readonly mirrorCardId: string | null } {
+  const raw = metadata[PENDING_CARDS_SYNC_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { present: false, mirrorCardId: null };
+  }
+  const mirrorCardId = (raw as Record<string, unknown>).mirrorCardId;
+  if (typeof mirrorCardId === "string" && mirrorCardId.trim()) {
+    return { present: true, mirrorCardId: mirrorCardId.trim() };
+  }
+  if (mirrorCardId === null) {
+    return { present: true, mirrorCardId: null };
+  }
+  return { present: false, mirrorCardId: null };
+}
+
+function isLegacyMirrorSettled(
+  metadata: Readonly<Record<string, unknown>>,
+  expectedMirrorId: string,
+): boolean {
+  const dismissed = readRawAskCardIdentity(metadata[DISMISSED_CARD_METADATA_KEY]);
+  if (dismissed?.cardId === expectedMirrorId) return true;
+  const rawHistory = metadata["ask-inbox.history"];
+  if (rawHistory && typeof rawHistory === "object" && !Array.isArray(rawHistory)) {
+    const obj = rawHistory as Record<string, unknown>;
+    if (obj.cardId === expectedMirrorId && (obj.action === "dismissed" || obj.action === "answered")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Mirrors paseo-ask-inbox multi-card reconciliation (`pendingCards` + `pendingCardsSync` + legacy
+ * `pendingCard`), failing closed (true) when `pendingCards` is present in an unreadable shape so
+ * automatic recovery never wakes an agent while a user question may still be unanswered.
+ */
+export function hasAnyPendingAskCard(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): boolean {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return false;
+  const rawLegacy = metadata[PENDING_CARD_METADATA_KEY];
+  const hasListKey = PENDING_CARDS_METADATA_KEY in metadata && metadata[PENDING_CARDS_METADATA_KEY] != null;
+  if (!hasListKey) {
+    return hasPendingAskCard(rawLegacy);
+  }
+  const rawList = metadata[PENDING_CARDS_METADATA_KEY];
+  if (!Array.isArray(rawList)) return true;
+
+  const byId = new Map<string, { readonly cardId: string; readonly createdAt: string }>();
+  for (const item of rawList) {
+    const parsed = readRawAskCardIdentity(item);
+    if (!parsed) return true;
+    if (parsed.status !== "pending") continue;
+    byId.set(parsed.cardId, { cardId: parsed.cardId, createdAt: parsed.createdAt });
+  }
+
+  let ordered = [...byId.values()].sort((a, b) => {
+    const cmp = a.createdAt.localeCompare(b.createdAt);
+    return cmp !== 0 ? cmp : a.cardId.localeCompare(b.cardId);
+  });
+
+  const sync = readPendingCardsSyncMirror(metadata);
+  const expectedMirrorId = sync.present
+    ? sync.mirrorCardId
+    : (ordered.length > 0 ? ordered[ordered.length - 1]!.cardId : null);
+  const legacy = readRawAskCardIdentity(rawLegacy);
+
+  if (!legacy) {
+    if (sync.present && expectedMirrorId !== null) {
+      ordered = ordered.filter((c) => c.cardId !== expectedMirrorId);
+    }
+    return ordered.length > 0;
+  }
+
+  if (expectedMirrorId !== null && legacy.cardId === expectedMirrorId) {
+    if (legacy.status !== "pending") {
+      ordered = ordered.filter((c) => c.cardId !== expectedMirrorId);
+    }
+    return ordered.length > 0;
+  }
+
+  if (!sync.present) {
+    return ordered.length > 0;
+  }
+
+  if (expectedMirrorId !== null && isLegacyMirrorSettled(metadata, expectedMirrorId)) {
+    ordered = ordered.filter((c) => c.cardId !== expectedMirrorId);
+  }
+  if (legacy.status === "pending" && !ordered.some((c) => c.cardId === legacy.cardId)) {
+    ordered.push({ cardId: legacy.cardId, createdAt: legacy.createdAt });
+  }
+  return ordered.length > 0;
+}
+
+export const interruptedTaskRecoveryChainSchema = z.object({
+  chainAnchor: z.string().max(128),
+  lastEventId: z.string().min(1).max(96),
+  attempts: z.number().int().min(0).max(10),
+  maxAttempts: z.number().int().min(1).max(10),
+  lastTriggeredAt: z.string().min(1).max(64),
+  messageId: z.string().max(128).optional(),
+});
+export type InterruptedTaskRecoveryChain = z.output<typeof interruptedTaskRecoveryChainSchema>;
+
+export function readInterruptedTaskRecoveryChain(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): InterruptedTaskRecoveryChain | null {
+  const raw = metadata?.[INTERRUPTED_TASK_RECOVERY_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = interruptedTaskRecoveryChainSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
 
 export interface NativeModeGuardMetadataRecord {

@@ -9,6 +9,7 @@ import {
   LEGACY_ERROR_RETRY_MESSAGE_PREFIX,
   LEGACY_ERROR_RETRY_METADATA_KEY,
   PENDING_CARD_METADATA_KEY,
+  hasAnyPendingAskCard,
   hasPendingAskCard,
 } from "./route-metadata";
 import { isAntigravityProvider } from "./usage-types";
@@ -284,8 +285,17 @@ export function trailingAntigravityWarning(text: string): string | null {
 const HIGH_RISK_TOOL_NAME_PATTERN =
   /(?:send_agent_prompt|bot_delegate|send_message|slack|feishu|lark|telegram|discord|whatsapp|email|gmail|mail|tweet|publish|webhook|submit_order|place_order|cancel_order|modify_order|create_order|trade|transfer|payment|payout|delete_repo|delete_project|drop_table)/i;
 
-const HIGH_RISK_SHELL_COMMAND_PATTERN =
+export const HIGH_RISK_SHELL_COMMAND_PATTERN =
   /(?:\bgit\s+push\b|\bgh\s+pr\s+(?:merge|create|close)\b|\bgh\s+release\s+create\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bwrangler\s+deploy\b|\bvercel\s+(?:--prod|deploy)\b|\bfly(?:ctl)?\s+deploy\b|\bkubectl\s+(?:apply|delete)\b|\bterraform\s+(?:apply|destroy)\b|\bcurl\b[^\n]*(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b|\bcurl\b[^\n]*(?:-d|--data|--data-raw|--data-binary|--form|-F)\b|\b(?:ssh|scp|rsync)\s+|\bsendmail\b|\brm\s+-[^\s]*r[^\s]*f|\border\b[^\n]*(?:submit|place|cancel|execute))/i;
+
+export function isHighRiskShellCommand(command: string): boolean {
+  return HIGH_RISK_SHELL_COMMAND_PATTERN.test(command);
+}
+
+export function buildInterruptedTaskContinuationPrompt(labels: readonly string[]): string {
+  const summary = labels.filter(Boolean).slice(0, 3).join("、") || "后台命令";
+  return `[系统自动恢复] 上一轮仍在后台运行的命令（${summary}）因运行态闲置回收或服务重启被中止。请先核查当前磁盘与仓库实际状态并排查卡住原因，必要时补充超时或修复死锁后再继续，严禁盲目重复已完成的写入或外部副作用操作；如对任何外部副作用状态不确定，请先核实或向用户确认。请沿用当前对话语言继续。`;
+}
 
 const UNSETTLED_TOOL_STATUSES = new Set(["running", "pending", "in_progress"]);
 
@@ -564,6 +574,7 @@ export function hasPendingUserInput(agent: {
 }): boolean {
   return Boolean(agent.pendingPermissions?.length) ||
     agent.attentionReason === "permission" ||
+    hasAnyPendingAskCard(agent.metadata) ||
     hasPendingAskCard(agent.metadata?.[PENDING_CARD_METADATA_KEY]);
 }
 

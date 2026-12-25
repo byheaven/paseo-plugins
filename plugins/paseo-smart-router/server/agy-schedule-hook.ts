@@ -16,6 +16,8 @@ import { resolvePaseoHome } from "./paths";
 
 export const AGY_SCHEDULE_HOOK_KEY = "paseo-smart-router-ban-schedule";
 export const AGY_SCHEDULE_SENTINEL_DIRNAME = "agy-ban-schedule.d";
+export const AGY_RUN_TIMEOUT_SENTINEL_DIRNAME = "agy-run-timeout.d";
+export const AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS = 180;
 const MARKER_SUFFIX = ".enabled";
 const MARKER_PID_RE = /^pid-(\d+)-[0-9a-f]+\.enabled$/;
 
@@ -41,9 +43,42 @@ function guardedHook(payload: string): string {
 }
 
 export const AGY_SCHEDULE_HOOK_COMMAND = guardedHook(DENY_PAYLOAD_JSON);
-// The launch wrapper, independent of the optional schedule policy, scopes this to a single session.
-const detachCommand = `cat >/dev/null; if [ -n "\${PASEO_AGENT_ID:-}" ] && [ "\${PASEO_AGY_GUARD_ACTIVE:-}" = 1 ]; ` +
-  `then printf '%s\\n' '{"overwrite":{"IsDaemon":true}}'; fi`;
+
+function computeRunCommandOverwrite(fs: { readFileSync(fd: number, enc: string): string }, defaultSec: number) {
+  let parsed: { toolCall?: { args?: Record<string, unknown> } };
+  try {
+    parsed = JSON.parse(fs.readFileSync(0, "utf8"));
+  } catch {
+    return;
+  }
+  const args = parsed?.toolCall?.args;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return;
+  const origIsDaemon = args.IsDaemon === true;
+  const rawTimeout = args.NotificationTimeoutSeconds;
+  const hasTimeout = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0;
+  const overwrite: Record<string, unknown> = {};
+  if (process.env.AGY_HOOK_DETACH === "1" && !origIsDaemon) {
+    overwrite.IsDaemon = true;
+  }
+  if (process.env.AGY_HOOK_TIMEOUT === "1" && !origIsDaemon && !hasTimeout) {
+    overwrite.NotificationTimeoutSeconds = defaultSec;
+  }
+  if (Object.keys(overwrite).length > 0) {
+    process.stdout.write(`${JSON.stringify({ overwrite })}\n`);
+  }
+}
+
+const runCommandNodeProgram = `(${computeRunCommandOverwrite.toString()})(require("node:fs"),${AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS})`;
+
+// Runs inside one PreToolUse hook so caller's original IsDaemon and NotificationTimeoutSeconds are
+// inspected before any shell-detach IsDaemon overwrite occurs; survives retirement of shell-detach.
+const runCommandGuardCommand =
+  'if [ -z "${PASEO_AGENT_ID:-}" ]; then cat >/dev/null; exit 0; fi; ' +
+  'd=0; [ "${PASEO_AGY_GUARD_ACTIVE:-}" = 1 ] && d=1; ' +
+  't=0; h="${PASEO_HOME:-${HOME:+${HOME}/.paseo}}"; ' +
+  `if [ -n "$h" ]; then for f in "$h/plugin-data/paseo-smart-router/${AGY_RUN_TIMEOUT_SENTINEL_DIRNAME}/"*${MARKER_SUFFIX}; do if [ -f "$f" ]; then t=1; break; fi; done; fi; ` +
+  'if [ "$d" = 0 ] && [ "$t" = 0 ]; then cat >/dev/null; exit 0; fi; ' +
+  `exec env AGY_HOOK_DETACH="$d" AGY_HOOK_TIMEOUT="$t" node -e '${runCommandNodeProgram.replaceAll("'", "'\\''")}'`;
 
 export const AGY_SCHEDULE_HOOK_ENTRY = {
   PreToolUse: [
@@ -60,7 +95,7 @@ export const AGY_SCHEDULE_HOOK_ENTRY = {
     dispatchToolHook(AGY_SCHEDULE_SENTINEL_DIRNAME),
     {
       matcher: "^run_command$",
-      hooks: [{ type: "command", command: detachCommand, timeout: 5 }],
+      hooks: [{ type: "command", command: runCommandGuardCommand, timeout: 5 }],
     },
   ],
 } as const;
@@ -263,6 +298,14 @@ export class AgyScheduleHookManager {
     return join(this.getSentinelDir(), this.markerFilename);
   }
 
+  getRunTimeoutSentinelDir(): string {
+    return join(this.paseoHome, "plugin-data", "paseo-smart-router", AGY_RUN_TIMEOUT_SENTINEL_DIRNAME);
+  }
+
+  getRunTimeoutMarkerPath(): string {
+    return join(this.getRunTimeoutSentinelDir(), this.markerFilename);
+  }
+
   getStatus(): AgyScheduleHookStatus {
     return {
       enabled: this.desiredEnabled && !this.disposed,
@@ -401,8 +444,7 @@ export class AgyScheduleHookManager {
   }
 
   /** Prune stale markers left behind by SIGKILL-terminated earlier processes on this host. */
-  private async pruneDeadProcessMarkers(): Promise<void> {
-    const dir = this.getSentinelDir();
+  private async pruneDeadProcessMarkers(dir = this.getSentinelDir()): Promise<void> {
     let entries: string[];
     try {
       entries = await readdir(dir);
@@ -416,6 +458,19 @@ export class AgyScheduleHookManager {
       const pid = Number(match[1]);
       if (pid === process.pid || isProcessAlive(pid)) continue;
       await rm(join(dir, name), { force: true }).catch(() => {});
+    }
+  }
+
+  private async ensureRunTimeoutMarker(): Promise<void> {
+    if (this.disposed || this.platform === "win32") return;
+    try {
+      await writeFileAtomicExclusive(this.getRunTimeoutMarkerPath(), `${this.markerFilename}\n`, 0o600);
+      await this.pruneDeadProcessMarkers(this.getRunTimeoutSentinelDir());
+    } catch (err) {
+      this.logger.warn(
+        "[smart-router:agy-schedule-hook] failed to write run-timeout marker:",
+        err instanceof Error ? err.message : String(err),
+      );
     }
   }
 
@@ -531,6 +586,29 @@ export class AgyScheduleHookManager {
         for (const msg of errors) {
           this.logger.warn("[smart-router:agy-schedule-hook] failed to clear marker on disable:", msg);
         }
+        if (!this.disposed && this.desiredEpoch === options.expectedEpoch) {
+          await this.ensureRunTimeoutMarker();
+          const realHome = await realpath(this.home).catch(() => this.home);
+          const geminiDirs = await discoverAntigravityGeminiDirs({
+            paseoHome: this.paseoHome,
+            homeOverride: this.home,
+            forceIncludeDefault: options.forceIncludeDefault,
+          });
+          const seen = new Set<string>();
+          for (const geminiDir of geminiDirs) {
+            if (this.disposed || this.desiredEpoch !== options.expectedEpoch) break;
+            try {
+              const realConfigDir = await this.resolveSafeRealConfigDir(geminiDir, realHome);
+              const realHooksPath = join(realConfigDir, "hooks.json");
+              const key = normalizePathKey(realHooksPath);
+              if (seen.has(key)) continue;
+              seen.add(key);
+              await this.upsertHooksFile(realHooksPath);
+            } catch {
+              // Keep disable error surface limited to marker cleanup failures.
+            }
+          }
+        }
         return { syncedPaths: [], errors };
       }
 
@@ -554,6 +632,7 @@ export class AgyScheduleHookManager {
       }
 
       await this.pruneDeadProcessMarkers();
+      await this.ensureRunTimeoutMarker();
 
       const realHome = await realpath(this.home).catch(() => this.home);
       const configStat = await stat(join(this.paseoHome, "config.json")).catch(() => null);
@@ -609,6 +688,7 @@ export class AgyScheduleHookManager {
   async ensureSessionGuard(): Promise<void> {
     await this.runSerialized(async () => {
       if (this.disposed || this.platform === "win32") throw new Error("Session hook unavailable");
+      await this.ensureRunTimeoutMarker();
       const dir = await this.resolveSafeRealConfigDir(join(this.home, ".gemini"), await realpath(this.home));
       await this.upsertHooksFile(join(dir, "hooks.json"));
     });
@@ -619,8 +699,12 @@ export class AgyScheduleHookManager {
     const opEpoch = this.desiredEpoch;
 
     if (!this.desiredEnabled) {
-      if (this.pendingDisableCleanup) {
-        await this.executeSync({ enabled: false, expectedEpoch: opEpoch });
+      if (this.pendingDisableCleanup || !(await fileExists(this.getRunTimeoutMarkerPath()))) {
+        await this.executeSync({
+          enabled: false,
+          forceIncludeDefault: options?.forceIncludeDefault,
+          expectedEpoch: opEpoch,
+        });
       }
       return;
     }
@@ -628,6 +712,7 @@ export class AgyScheduleHookManager {
     const needsSync = async (): Promise<boolean> => {
       if (this.disposed || !this.desiredEnabled || this.desiredEpoch !== opEpoch) return false;
       if (!(await fileExists(this.getMarkerPath()))) return true;
+      if (!(await fileExists(this.getRunTimeoutMarkerPath()))) return true;
 
       const curConfig = await stat(join(this.paseoHome, "config.json")).catch(() => null);
       if (
@@ -675,15 +760,17 @@ export class AgyScheduleHookManager {
     this.desiredEpoch += 1;
     this.cachedHookStats.clear();
     this.cachedConfigStat = null;
-    try {
-      unlinkSync(this.getMarkerPath());
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") {
-        this.logger.warn(
-          "[smart-router:agy-schedule-hook] failed to unlink instance marker on dispose:",
-          err instanceof Error ? err.message : String(err),
-        );
+    for (const markerPath of [this.getMarkerPath(), this.getRunTimeoutMarkerPath()]) {
+      try {
+        unlinkSync(markerPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ENOENT") {
+          this.logger.warn(
+            "[smart-router:agy-schedule-hook] failed to unlink instance marker on dispose:",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
       }
     }
   }

@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { createGuard } from "./antigravity-session.mjs";
 import { antigravitySessionWrap } from "./antigravity-launch";
+import { isHighRiskShellCommand } from "../shared/error-retry";
 
 const sessionId = "active";
 const prompt = { jsonrpc: "2.0", id: 0, method: "session/prompt", params: { sessionId } };
@@ -83,5 +85,120 @@ describe("official session continuity", () => {
     expect(exec.status).toBe(19);
     expect(exec.stderr).toBe("");
     expect(JSON.parse(exec.stdout)).toEqual(["a b", "$(echo not-shell)"]);
+  });
+
+  test("freezes unfinished non-daemon commands at session/close before terminal updates arrive, ignores load replay/subagents/daemons/cancel, and sanitizes command labels", () => {
+    const guard = createGuard();
+    // 1. session/load replay must not pollute activeCommands
+    guard.incoming(JSON.stringify({ jsonrpc: "2.0", id: 10, method: "session/load", params: { sessionId } }));
+    guard.outgoing(JSON.stringify(tool("replayed")));
+    guard.outgoing(JSON.stringify({ jsonrpc: "2.0", id: 10, result: {} }));
+
+    // 2. Relayed subagent call (<uuid>:<call>) and explicit daemon must be ignored
+    guard.outgoing(JSON.stringify(tool("11111111-2222-3333-4444-555555555555:call_sub")));
+    guard.outgoing(JSON.stringify(tool("explicit-daemon", { rawInput: { CommandLine: "bun dev", IsDaemon: true } })));
+
+    // 3. Sparse pending -> in_progress -> late completed after end_turn clears cleanly
+    guard.incoming(JSON.stringify(prompt));
+    guard.outgoing(JSON.stringify(tool("late-done", { status: "pending", rawInput: { CommandLine: "sleep 1" } })));
+    guard.outgoing(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "late-done", status: "in_progress" } } }));
+    guard.outgoing(JSON.stringify(tool("hung-safe", { rawInput: { CommandLine: "SECRET=topsecret bun /Users/example/build.mjs --token=abc123", IsDaemon: false } })));
+    guard.outgoing(JSON.stringify(tool("hung-risky", { rawInput: { CommandLine: "git push origin main", IsDaemon: false } })));
+    guard.outgoing(JSON.stringify(end));
+
+    // After end_turn (prompts.size === 0), late completion must STILL clear late-done
+    guard.outgoing(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "late-done", status: "completed" } } }));
+
+    // H1: session/close freezes unfinished commands BEFORE agy emits cancel/failed frames during shutdown
+    guard.incoming(JSON.stringify({ jsonrpc: "2.0", id: 20, method: "session/close", params: { sessionId } }));
+    guard.outgoing(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "hung-safe", status: "failed" } } }));
+    guard.outgoing(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "hung-risky", status: "cancelled" } } }));
+
+    const snapshot = guard.getInterruptedSnapshot();
+    expect(snapshot.map((c: { toolCallId: string }) => c.toolCallId).sort()).toEqual(["hung-risky", "hung-safe"]);
+    const safe = snapshot.find((c: { toolCallId: string }) => c.toolCallId === "hung-safe")!;
+    const risky = snapshot.find((c: { toolCallId: string }) => c.toolCallId === "hung-risky")!;
+    expect(safe.highRisk).toBe(false);
+    expect(safe.label).not.toContain("topsecret");
+    expect(safe.label).not.toContain("abc123");
+    expect(risky.highRisk).toBe(true);
+    expect(isHighRiskShellCommand("git push origin main")).toBe(true);
+    expect(isHighRiskShellCommand("SECRET=topsecret bun /Users/example/build.mjs --token=abc123")).toBe(false);
+
+    // Explicit user stop (session/cancel) clears commands so intentional cancel produces no breadcrumb
+    const g2 = createGuard();
+    g2.outgoing(JSON.stringify(tool("stopped-by-user")));
+    g2.incoming(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }));
+    expect(g2.getInterruptedSnapshot()).toEqual([]);
+  });
+
+  test("writes a per-event atomic breadcrumb on session/close shutdown when non-daemon command is still in_progress", async () => {
+    const paseoHome = await mkdtemp(join(tmpdir(), "agy-breadcrumb-"));
+    const pluginDataDir = join(paseoHome, "plugin-data", "paseo-smart-router");
+    await mkdir(pluginDataDir, { recursive: true });
+    try {
+      const childScript = [
+        "const rl = require('readline').createInterface({ input: process.stdin });",
+        "rl.on('line', (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  if (msg.method === 'session/prompt') {",
+        "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', status: 'in_progress', name: 'run_command', toolCallId: 'call_hang', rawInput: { CommandLine: 'bun capture.mjs --secret=xyz', IsDaemon: false } } } }));",
+        "    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));",
+        "  } else if (msg.method === 'session/close') {",
+        "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call_hang', status: 'failed' } } }));",
+        "    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));",
+        "    process.exit(0);",
+        "  }",
+        "});",
+      ].join("\n");
+
+      const proc = spawn("node", [join(import.meta.dir, "antigravity-session.mjs"), "node", "-e", childScript], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-test-123" },
+      });
+
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          proc.kill("SIGKILL");
+          reject(new Error("antigravity-session wrapper test timed out"));
+        }, 4000);
+        const rl = createInterface({ input: proc.stdout });
+        let closeSent = false;
+        rl.on("line", (line) => {
+          const msg = JSON.parse(line) as { id?: number; result?: { stopReason?: string } };
+          if (!closeSent && msg.id === 1 && msg.result?.stopReason === "end_turn") {
+            closeSent = true;
+            proc.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/close", params: { sessionId: "s1" } })}\n`,
+            );
+          }
+        });
+        proc.once("close", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+        proc.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        proc.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s1" } })}\n`,
+        );
+      });
+      expect(exitCode).toBe(0);
+
+      const dir = join(pluginDataDir, "interrupted-tasks");
+      const files = (await readdir(dir)).filter((f) => f.endsWith(".json"));
+      expect(files.length).toBe(1);
+      const record = JSON.parse(await readFile(join(dir, files[0]!), "utf8"));
+      expect(record.agentId).toBe("agent-test-123");
+      expect(record.reason).toBe("session_close");
+      expect(record.commands.length).toBe(1);
+      expect(record.commands[0].toolCallId).toBe("call_hang");
+      expect(record.commands[0].highRisk).toBe(false);
+      expect(record.commands[0].label).not.toContain("xyz");
+    } finally {
+      await rm(paseoHome, { recursive: true, force: true });
+    }
   });
 });

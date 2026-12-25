@@ -1,0 +1,396 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { FailureReporter } from "./failure-reporter";
+import { InterruptedTasksCoordinator } from "./interrupted-tasks";
+import {
+  DISMISSED_CARD_METADATA_KEY,
+  ERROR_ACK_AT_METADATA_KEY,
+  INTERRUPTED_TASK_RECOVERY_METADATA_KEY,
+  PENDING_CARD_METADATA_KEY,
+  PENDING_CARDS_METADATA_KEY,
+  PENDING_CARDS_SYNC_METADATA_KEY,
+} from "../shared/route-metadata";
+import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
+
+type Paseo = PluginHandlerContext["paseo"];
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+interface MockAgentState {
+  id: string;
+  workspaceId: string | null;
+  provider: string;
+  model: string | null;
+  title: string;
+  cwd: string;
+  status: string;
+  activeTurn: boolean;
+  background: boolean;
+  internal: boolean;
+  archivedAt: string | null;
+  lastUserMessageAt: string | null;
+  attentionReason: string | null;
+  attentionTimestamp: string | null;
+  pendingPermissions: unknown[];
+  persistence: { sessionId?: string } | null;
+  labels: Record<string, string>;
+  metadata: Record<string, unknown>;
+}
+
+function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: unknown[] = []) {
+  const state: MockAgentState = {
+    id: "ag-1",
+    workspaceId: "ws-1",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "Test task",
+    cwd: "/tmp/work",
+    status: "idle",
+    activeTurn: false,
+    background: false,
+    internal: false,
+    archivedAt: null,
+    lastUserMessageAt: "2026-12-25T14:00:00.000Z",
+    attentionReason: null,
+    attentionTimestamp: null,
+    pendingPermissions: [],
+    persistence: { sessionId: "native-sess-1" },
+    labels: {},
+    metadata: {},
+    ...overrides,
+  };
+  const sent: Array<{ text: string; options?: Record<string, unknown> }> = [];
+  const reported: Array<{
+    agentId: string;
+    message: string;
+    options?: Record<string, unknown>;
+  }> = [];
+  let reportSucceeds = true;
+  let sendThrows: Error | null = null;
+
+  const reporter: FailureReporter = {
+    async reportFailure(agent, _turnId, message, _paseo, options) {
+      reported.push({ agentId: agent.id, message, options: options as Record<string, unknown> });
+      return reportSucceeds;
+    },
+  };
+
+  const paseo = {
+    agents: {
+      ref(id: string) {
+        return {
+          async refresh() {
+            if (id !== state.id) return null;
+            return { agent: { ...state, metadata: { ...state.metadata } } };
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) delete state.metadata[k];
+              else state.metadata[k] = v;
+            }
+          },
+          async send(text: string, options?: Record<string, unknown>) {
+            if (sendThrows) throw sendThrows;
+            sent.push({ text, options });
+            state.status = "running";
+            state.activeTurn = true;
+          },
+          timeline: {
+            async refetch() {
+              return { entries: timelineEntries };
+            },
+          },
+        };
+      },
+      async list() {
+        return { entries: [] };
+      },
+    },
+    workspaces: {
+      ref() {
+        return {
+          async refresh() {
+            return { id: state.workspaceId ?? "ws-1", background: false };
+          },
+        };
+      },
+    },
+  } as unknown as Paseo;
+
+  return {
+    state,
+    sent,
+    reported,
+    reporter,
+    paseo,
+    setReportSucceeds(v: boolean) {
+      reportSucceeds = v;
+    },
+    setSendThrows(err: Error | null) {
+      sendThrows = err;
+    },
+  };
+}
+
+async function writeBreadcrumb(
+  dir: string,
+  filename: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, filename), JSON.stringify(payload));
+}
+
+describe("InterruptedTasksCoordinator (H1-H5, M4-M5)", () => {
+  test("H4: safe interrupted background task auto-wakes ONCE per real user turn, and a second interrupt escalates to inbox without infinite loop", async () => {
+    const dir = await makeTempDir("it-h4-");
+    const h = makeHarness({}, [
+      {
+        turnId: "t1",
+        timestamp: "2026-12-25T14:00:00.000Z",
+        item: { type: "user_message", text: "Run QA", messageId: "user-msg-1" },
+      },
+    ]);
+    const coord = new InterruptedTasksCoordinator(h.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => Date.parse("2026-12-25T15:44:00.000Z"),
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => DEFAULT_SMART_ROUTER_CONFIG,
+      isSettingsUsable: () => true,
+    });
+
+    await writeBreadcrumb(dir, "1-ag-1-a.json", {
+      version: 1,
+      eventId: "ev-1",
+      agentId: "ag-1",
+      sessionId: "native-sess-1",
+      occurredAt: "2026-12-25T15:43:54.000Z",
+      reason: "session_close",
+      commands: [{ toolCallId: "c1", label: "bun capture.mjs", highRisk: false, missingCommand: false, startedAt: 1 }],
+    });
+    await coord.scan(h.paseo);
+
+    expect(h.sent.length).toBe(1);
+    expect(h.sent[0]!.text).toContain("bun capture.mjs");
+    expect(h.reported.length).toBe(0);
+    expect(h.state.metadata[INTERRUPTED_TASK_RECOVERY_METADATA_KEY]).toBeDefined();
+    expect(await readdir(dir)).toEqual([]);
+
+    // Simulate the auto-wake completing normally (status=idle), then hanging and getting killed AGAIN
+    h.state.status = "idle";
+    h.state.activeTurn = false;
+    await writeBreadcrumb(dir, "2-ag-1-b.json", {
+      version: 1,
+      eventId: "ev-2",
+      agentId: "ag-1",
+      sessionId: "native-sess-1",
+      occurredAt: "2026-12-25T16:45:00.000Z",
+      reason: "session_close",
+      commands: [{ toolCallId: "c2", label: "bun capture.mjs", highRisk: false, missingCommand: false, startedAt: 2 }],
+    });
+    const coord2 = new InterruptedTasksCoordinator(h.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => Date.parse("2026-12-25T16:45:05.000Z"),
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => DEFAULT_SMART_ROUTER_CONFIG,
+      isSettingsUsable: () => true,
+    });
+    await coord2.scan(h.paseo);
+
+    // Must NOT auto-wake a second time; must escalate directly to Inbox
+    expect(h.sent.length).toBe(1);
+    expect(h.reported.length).toBe(1);
+    expect(h.reported[0]!.options?.notifyDirectly).toBe(true);
+    expect((h.reported[0]!.options?.retrySummary as { disposition?: string })?.disposition).toBe("exhausted");
+    expect((h.reported[0]!.options?.retrySummary as { category?: string })?.category).toBe("process_exit");
+  });
+
+  test("H2: high-risk or missing-command interrupted tasks NEVER auto-wake and always escalate as side_effect_blocked", async () => {
+    const dir = await makeTempDir("it-h2-");
+    const h = makeHarness();
+    const coord = new InterruptedTasksCoordinator(h.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => Date.parse("2026-12-25T15:44:00.000Z"),
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => DEFAULT_SMART_ROUTER_CONFIG,
+      isSettingsUsable: () => true,
+    });
+
+    await writeBreadcrumb(dir, "1-ag-1-risk.json", {
+      version: 1,
+      eventId: "ev-risk",
+      agentId: "ag-1",
+      sessionId: "native-sess-1",
+      occurredAt: "2026-12-25T15:43:54.000Z",
+      reason: "session_close",
+      commands: [{ toolCallId: "c1", label: "git push", highRisk: true, missingCommand: false, startedAt: 1 }],
+    });
+    await coord.scan(h.paseo);
+
+    expect(h.sent.length).toBe(0);
+    expect(h.reported.length).toBe(1);
+    expect(h.reported[0]!.options?.notifyDirectly).toBe(true);
+    expect((h.reported[0]!.options?.retrySummary as { disposition?: string })?.disposition).toBe("side_effect_blocked");
+    expect((h.reported[0]!.options?.retrySummary as { category?: string })?.category).toBe("side_effect_blocked");
+  });
+
+  test("H3: when errorRetryEnabled is false or provider is paused, still detects interruption and escalates alert instead of silently dropping", async () => {
+    const dir = await makeTempDir("it-h3-");
+    const h = makeHarness();
+    const disabledCfg: SmartRouterConfig = {
+      ...DEFAULT_SMART_ROUTER_CONFIG,
+      recovery: { ...DEFAULT_SMART_ROUTER_CONFIG.recovery, errorRetryEnabled: false },
+    };
+    const coord = new InterruptedTasksCoordinator(h.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => Date.parse("2026-12-25T15:44:00.000Z"),
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => disabledCfg,
+      isSettingsUsable: () => true,
+    });
+
+    await writeBreadcrumb(dir, "1-ag-1-off.json", {
+      version: 1,
+      eventId: "ev-off",
+      agentId: "ag-1",
+      sessionId: "native-sess-1",
+      occurredAt: "2026-12-25T15:43:54.000Z",
+      reason: "session_close",
+      commands: [{ toolCallId: "c1", label: "bun test", highRisk: false, missingCommand: false, startedAt: 1 }],
+    });
+    await coord.scan(h.paseo);
+
+    expect(h.sent.length).toBe(0);
+    expect(h.reported.length).toBe(1);
+    expect(h.reported[0]!.options?.notifyDirectly).toBe(true);
+    expect((h.reported[0]!.options?.retrySummary as { disposition?: string })?.disposition).toBe("non_retryable");
+  });
+
+  test("H5: multi-card pendingCards with dismissed legacy mirror B blocks auto-wake while card A is still pending", async () => {
+    const dir = await makeTempDir("it-h5-");
+    const h = makeHarness({
+      metadata: {
+        [PENDING_CARDS_METADATA_KEY]: [
+          { cardId: "card-a", createdAt: "2026-12-25T14:00:00.000Z", status: "pending" },
+          { cardId: "card-b", createdAt: "2026-12-25T14:05:00.000Z", status: "pending" },
+        ],
+        [PENDING_CARDS_SYNC_METADATA_KEY]: { mirrorCardId: "card-b" },
+        [PENDING_CARD_METADATA_KEY]: { cardId: "card-b", status: "dismissed" },
+        [DISMISSED_CARD_METADATA_KEY]: { cardId: "card-b", status: "dismissed" },
+      },
+    });
+    const coord = new InterruptedTasksCoordinator(h.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => Date.parse("2026-12-25T15:44:00.000Z"),
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => DEFAULT_SMART_ROUTER_CONFIG,
+      isSettingsUsable: () => true,
+    });
+
+    await writeBreadcrumb(dir, "1-ag-1-card.json", {
+      version: 1,
+      eventId: "ev-card",
+      agentId: "ag-1",
+      sessionId: "native-sess-1",
+      occurredAt: "2026-12-25T15:43:54.000Z",
+      reason: "session_close",
+      commands: [{ toolCallId: "c1", label: "bun test", highRisk: false, missingCommand: false, startedAt: 1 }],
+    });
+    await coord.scan(h.paseo);
+
+    expect(h.sent.length).toBe(0);
+    expect(h.reported.length).toBe(1);
+    expect(h.reported[0]!.options?.notifyDirectly).toBe(true);
+  });
+
+  test("resumable closed session with persistence.sessionId recovers; user-taken-over or acked session discards silently; failed reportFailure retains breadcrumb", async () => {
+    const dir = await makeTempDir("it-edge-");
+    // 1. Closed but resumable (persistence.sessionId present) -> recovers!
+    const hClosed = makeHarness({ status: "closed", persistence: { sessionId: "native-1" } });
+    const c1 = new InterruptedTasksCoordinator(hClosed.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => Date.parse("2026-12-25T15:44:00.000Z"),
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => DEFAULT_SMART_ROUTER_CONFIG,
+      isSettingsUsable: () => true,
+    });
+    await writeBreadcrumb(dir, "1-closed.json", {
+      version: 1,
+      eventId: "ev-closed",
+      agentId: "ag-1",
+      sessionId: "native-1",
+      occurredAt: "2026-12-25T15:43:54.000Z",
+      reason: "session_close",
+      commands: [{ toolCallId: "c1", label: "bun test", highRisk: false, missingCommand: false, startedAt: 1 }],
+    });
+    await c1.scan(hClosed.paseo);
+    expect(hClosed.sent.length).toBe(1);
+
+    // 2. User already sent a newer message -> discard silently
+    const hUser = makeHarness({ lastUserMessageAt: "2026-12-25T15:56:18.000Z" });
+    await writeBreadcrumb(dir, "2-user.json", {
+      version: 1,
+      eventId: "ev-user",
+      agentId: "ag-1",
+      sessionId: "native-1",
+      occurredAt: "2026-12-25T15:43:54.000Z",
+      reason: "session_close",
+      commands: [{ toolCallId: "c1", label: "bun test", highRisk: false, missingCommand: false, startedAt: 1 }],
+    });
+    await c1.scan(hUser.paseo);
+    expect(hUser.sent.length).toBe(0);
+    expect(hUser.reported.length).toBe(0);
+    expect(await readdir(dir)).toEqual([]);
+
+    // 3. M5: when reportFailure fails to persist metadata, breadcrumb is retained rather than silently deleted
+    const hFail = makeHarness({
+      metadata: { [ERROR_ACK_AT_METADATA_KEY]: "2026-12-25T14:00:00.000Z" },
+    });
+    hFail.setReportSucceeds(false);
+    const cFail = new InterruptedTasksCoordinator(hFail.reporter, {
+      dir,
+      settleDelayMs: 0,
+      nowMs: () => Date.parse("2026-12-25T15:44:00.000Z"),
+      diskFreeBytes: async () => 50 * 1024 * 1024 * 1024,
+      getConfig: () => ({
+        ...DEFAULT_SMART_ROUTER_CONFIG,
+        recovery: { ...DEFAULT_SMART_ROUTER_CONFIG.recovery, errorRetryEnabled: false },
+      }),
+      isSettingsUsable: () => true,
+    });
+    await writeBreadcrumb(dir, "3-retain.json", {
+      version: 1,
+      eventId: "ev-retain",
+      agentId: "ag-1",
+      sessionId: "native-1",
+      occurredAt: "2026-12-25T15:43:54.000Z",
+      reason: "session_close",
+      commands: [{ toolCallId: "c1", label: "git push", highRisk: true, missingCommand: false, startedAt: 1 }],
+    });
+    await cFail.scan(hFail.paseo);
+    expect(hFail.reported.length).toBe(1);
+    const remaining = await readdir(dir);
+    expect(remaining).toContain("3-retain.json");
+  });
+});
