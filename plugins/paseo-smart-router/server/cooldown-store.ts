@@ -1,15 +1,28 @@
-import { ultraMonthlyWindow } from "../shared/omp-quota";
-import { DEFAULT_WEEKLY_CUTOFF_PCT } from "../shared/settings";
-import type { NormalizedUsageReport } from "../shared/usage-types";
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { ultraMonthlyWindow } from "../shared/omp-quota";
 import {
   providerCooldownEntrySchema,
   sanitizeCooldownReason,
+  type CooldownModelPool,
+  type CooldownWindowKind,
   type ProviderCooldownEntry,
 } from "../shared/provider-family";
+import {
+  DEFAULT_SESSION_CUTOFF_PCT,
+  DEFAULT_THAW_BELOW_PCT,
+  DEFAULT_WEEKLY_CUTOFF_PCT,
+} from "../shared/settings";
+import {
+  MAX_CONFIRMATION_SPAN_MS,
+  evaluateCooldownThawCandidate,
+  type ProviderObservationEvidence,
+  type ProviderWindowCapabilities,
+  type TrackedWindowKind,
+} from "../shared/quota-rebound";
+import type { NormalizedUsageReport } from "../shared/usage-types";
 import { resolvePluginDataDir } from "./paths";
 
 const cooldownFileSchema = z.object({
@@ -17,8 +30,35 @@ const cooldownFileSchema = z.object({
   entries: z.array(providerCooldownEntrySchema),
 });
 
-function cooldownKey({ provider, scope }: Pick<ProviderCooldownEntry, "provider" | "scope">) {
-  return scope ? provider + "/" + scope : provider;
+interface PendingThawConfirmation {
+  firstObservedAtMs: number;
+  firstProbeId: string;
+  accountKey: string | null;
+}
+
+export interface ThawedCooldownEvent {
+  provider: string;
+  scope?: ProviderCooldownEntry["scope"];
+  windowKind: TrackedWindowKind;
+  windowId?: string;
+  modelPool?: CooldownModelPool;
+  accountKey: string | null;
+  observedAtMs: number;
+  reason: string;
+}
+
+function cooldownKey(
+  entry: Pick<ProviderCooldownEntry, "provider" | "scope" | "modelPool" | "windowKind" | "windowId">,
+): string {
+  if (entry.scope) return `${entry.provider}/${entry.scope}`;
+  const parts = [entry.provider];
+  if (entry.modelPool) parts.push(`pool:${entry.modelPool}`);
+  if (entry.windowId) {
+    parts.push(`id:${entry.windowId}`);
+  } else if (entry.windowKind && entry.windowKind !== "unknown") {
+    parts.push(`win:${entry.windowKind}`);
+  }
+  return parts.join("#");
 }
 
 export class CooldownStore {
@@ -26,6 +66,7 @@ export class CooldownStore {
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
   private entries = new Map<string, ProviderCooldownEntry>();
+  private thawPending = new Map<string, PendingThawConfirmation>();
   private readonly listeners = new Set<() => void>();
   private nextExpiryTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -80,6 +121,7 @@ export class CooldownStore {
       clearTimeout(this.nextExpiryTimer);
       this.nextExpiryTimer = null;
     }
+    this.thawPending.clear();
     this.listeners.clear();
   }
 
@@ -101,10 +143,11 @@ export class CooldownStore {
 
   private pruneExpired(nowMs: number): boolean {
     let changed = false;
-    for (const [provider, entry] of this.entries) {
+    for (const [key, entry] of this.entries) {
       const untilMs = Date.parse(entry.untilIso);
       if (!Number.isFinite(untilMs) || untilMs <= nowMs) {
-        this.entries.delete(provider);
+        this.entries.delete(key);
+        this.thawPending.delete(key);
         changed = true;
       }
     }
@@ -169,9 +212,17 @@ export class CooldownStore {
   }
 
   private async writeSnapshot(): Promise<void> {
+    // Sort ascending by `untilIso` so an older plugin version loading multi-window entries for one
+    // provider retains the longest protection when overwriting into its provider-only Map (M8).
+    const sortedEntries = Array.from(this.entries.values()).sort((a, b) => {
+      const aMs = Date.parse(a.untilIso);
+      const bMs = Date.parse(b.untilIso);
+      if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return aMs - bMs;
+      return a.provider.localeCompare(b.provider);
+    });
     const payload = {
       version: 1 as const,
-      entries: Array.from(this.entries.values()),
+      entries: sortedEntries,
     };
     const dir = dirname(this.filePath);
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -245,6 +296,9 @@ export class CooldownStore {
           untilMs: targetUntilMs,
           reason: "Google AI Ultra 月度额度达限",
           trigger: "explicit_error",
+          windowKind: "monthly",
+          windowId: "monthly",
+          ...(window?.reset ? { resetsAt: new Date(window.reset).toISOString() } : {}),
         });
         return;
       }
@@ -272,13 +326,16 @@ export class CooldownStore {
           reason: "Google AI Ultra 月度额度达限",
           trigger: "threshold",
           observedUsedPct: window.used,
+          windowKind: "monthly",
+          windowId: "monthly",
+          ...(window.reset ? { resetsAt: new Date(window.reset).toISOString() } : {}),
         });
         return;
       }
-
-      if (window && !window.exhausted && currentActive && current!.trigger === "threshold") {
-        await this.clearCooldownUnlocked("omp", nowMs, "google-ai-ultra");
-      }
+      // Telemetry-driven thaw of OMP threshold cooldowns goes through `observeSamplesForThaw`
+      // (requiring two independent fresh readings below thawBelowPct) so single-reading glitches
+      // or stale caches cannot bypass confirmation (H3). Active policy cutoff raises stay handled
+      // immediately by `reconcileOmpThresholdCooldown`.
     });
   }
 
@@ -306,6 +363,106 @@ export class CooldownStore {
     });
   }
 
+  /**
+   * Evaluates pre-merge fresh usage observations against active cooldowns and clears any blocking
+   * entry proven healthy by TWO independent fresh post-`setAt` readings below `thawBelowPct`
+   * (H1–H6). Returns thawed events strictly AFTER the internal mutation lock releases (H9).
+   */
+  async observeSamplesForThaw(
+    samples: readonly ProviderObservationEvidence[],
+    options: {
+      nowMs?: number;
+      thawBelowPct?: number;
+      weeklyCutoffPct?: number;
+      sessionCutoffPct?: number;
+      getCapabilities?: (provider: string, accountKey: string | null) => ProviderWindowCapabilities | undefined;
+    } = {},
+  ): Promise<ThawedCooldownEvent[]> {
+    if (samples.length === 0) return [];
+    const nowMs = options.nowMs ?? Date.now();
+    const thawBelowPct = options.thawBelowPct ?? DEFAULT_THAW_BELOW_PCT;
+    const weeklyCutoffPct = options.weeklyCutoffPct ?? DEFAULT_WEEKLY_CUTOFF_PCT;
+    const sessionCutoffPct = options.sessionCutoffPct ?? DEFAULT_SESSION_CUTOFF_PCT;
+
+    return this.runSerialized(async () => {
+      await this.ensureLoaded(nowMs);
+      const pruned = this.pruneExpired(nowMs);
+      const thawed: ThawedCooldownEvent[] = [];
+      let mutated = pruned;
+
+      for (const [key, entry] of Array.from(this.entries.entries())) {
+        const matchingSamples = samples.filter(
+          (s) =>
+            s.provider === entry.provider &&
+            (entry.scope === "google-ai-ultra"
+              ? s.ompGoogleUltra === true
+              : !(s.provider === "omp" && s.ompGoogleUltra === true)),
+        );
+        if (matchingSamples.length === 0) continue;
+
+        for (const sample of matchingSamples) {
+          const verdict = evaluateCooldownThawCandidate({
+            entry,
+            sample,
+            nowMs,
+            thawBelowPct,
+            weeklyCutoffPct,
+            sessionCutoffPct,
+            capabilities: options.getCapabilities?.(sample.provider, sample.accountKey),
+          });
+          if (!verdict.eligible) {
+            if (verdict.resetPending) {
+              this.thawPending.delete(key);
+            }
+            continue;
+          }
+
+          const pending = this.thawPending.get(key);
+          const sameAccount =
+            pending?.accountKey === verdict.accountKey ||
+            (pending?.accountKey === null && verdict.accountKey === null);
+          if (
+            pending &&
+            sameAccount &&
+            verdict.probeId !== pending.firstProbeId &&
+            verdict.observedAtMs > pending.firstObservedAtMs &&
+            verdict.observedAtMs - pending.firstObservedAtMs <= MAX_CONFIRMATION_SPAN_MS
+          ) {
+            this.entries.delete(key);
+            this.thawPending.delete(key);
+            mutated = true;
+            thawed.push({
+              provider: entry.provider,
+              ...(entry.scope ? { scope: entry.scope } : {}),
+              windowKind: verdict.windowKind,
+              ...(entry.windowId ? { windowId: entry.windowId } : {}),
+              ...(verdict.modelPool ? { modelPool: verdict.modelPool } : {}),
+              accountKey: verdict.accountKey,
+              observedAtMs: verdict.observedAtMs,
+              reason: entry.reason,
+            });
+            break;
+          }
+
+          if (!pending || !sameAccount || verdict.observedAtMs - pending.firstObservedAtMs > MAX_CONFIRMATION_SPAN_MS) {
+            this.thawPending.set(key, {
+              firstObservedAtMs: verdict.observedAtMs,
+              firstProbeId: verdict.probeId,
+              accountKey: verdict.accountKey,
+            });
+          }
+        }
+      }
+
+      if (mutated) {
+        await this.persist().catch(() => {});
+        this.scheduleNextExpiry(nowMs);
+        this.notify();
+      }
+      return thawed;
+    });
+  }
+
   private async setCooldownUnlocked(params: {
     scope?: "google-ai-ultra";
     provider: string;
@@ -314,6 +471,10 @@ export class CooldownStore {
     nowMs?: number;
     trigger?: ProviderCooldownEntry["trigger"];
     observedUsedPct?: number;
+    windowKind?: CooldownWindowKind;
+    windowId?: string;
+    modelPool?: CooldownModelPool;
+    resetsAt?: string;
   }): Promise<ProviderCooldownEntry | null> {
     const nowMs = params.nowMs ?? Date.now();
     await this.ensureLoaded(nowMs);
@@ -330,8 +491,23 @@ export class CooldownStore {
       ...(typeof params.observedUsedPct === "number" && Number.isFinite(params.observedUsedPct)
         ? { observedUsedPct: params.observedUsedPct }
         : {}),
+      ...(params.windowKind ? { windowKind: params.windowKind } : {}),
+      ...(params.windowId ? { windowId: params.windowId } : {}),
+      ...(params.modelPool ? { modelPool: params.modelPool } : {}),
+      ...(params.resetsAt ? { resetsAt: params.resetsAt } : {}),
     };
-    this.entries.set(cooldownKey(entry), entry);
+    const key = cooldownKey(entry);
+    const existing = this.entries.get(key);
+    if (existing) {
+      const existingUntilMs = Date.parse(existing.untilIso);
+      const existingActive = Number.isFinite(existingUntilMs) && existingUntilMs > nowMs;
+      // Never allow a threshold entry to downgrade an active explicit rejection on the same key (H3).
+      if (existingActive && existing.trigger === "explicit_error" && entry.trigger === "threshold") {
+        return existing;
+      }
+    }
+    this.entries.set(key, entry);
+    this.thawPending.delete(key);
     await this.persist().catch(() => {});
     this.scheduleNextExpiry(nowMs);
     this.notify();
@@ -346,6 +522,10 @@ export class CooldownStore {
     nowMs?: number;
     trigger?: ProviderCooldownEntry["trigger"];
     observedUsedPct?: number;
+    windowKind?: CooldownWindowKind;
+    windowId?: string;
+    modelPool?: CooldownModelPool;
+    resetsAt?: string;
   }): Promise<ProviderCooldownEntry | null> {
     return this.runSerialized(() => this.setCooldownUnlocked(params));
   }
@@ -360,6 +540,7 @@ export class CooldownStore {
     for (const [key, entry] of this.entries) {
       if (entry.provider === provider && (scope === undefined || (entry.scope ?? null) === scope)) {
         this.entries.delete(key);
+        this.thawPending.delete(key);
         existed = true;
       }
     }
@@ -371,7 +552,11 @@ export class CooldownStore {
     return existed;
   }
 
-  async clearCooldown(provider: string, nowMs = Date.now(), scope?: ProviderCooldownEntry["scope"] | null): Promise<boolean> {
+  async clearCooldown(
+    provider: string,
+    nowMs = Date.now(),
+    scope?: ProviderCooldownEntry["scope"] | null,
+  ): Promise<boolean> {
     return this.runSerialized(() => this.clearCooldownUnlocked(provider, nowMs, scope));
   }
 }

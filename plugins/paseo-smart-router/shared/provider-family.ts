@@ -91,6 +91,12 @@ export const providerRuntimeMetaSchema = z.object({
 
 export type ProviderRuntimeMeta = z.output<typeof providerRuntimeMetaSchema>;
 
+export const cooldownWindowKindSchema = z.enum(["session", "weekly", "monthly", "unknown"]);
+export type CooldownWindowKind = z.output<typeof cooldownWindowKindSchema>;
+
+export const cooldownModelPoolSchema = z.enum(["gemini", "3p"]);
+export type CooldownModelPool = z.output<typeof cooldownModelPoolSchema>;
+
 export const providerCooldownEntrySchema = z.object({
   scope: z.literal("google-ai-ultra").optional(),
   provider: z.string().min(1).max(96),
@@ -99,6 +105,10 @@ export const providerCooldownEntrySchema = z.object({
   setAt: z.string().min(1).max(64),
   trigger: z.enum(["threshold", "explicit_error"]).optional(),
   observedUsedPct: z.number().min(0).max(100).optional(),
+  windowKind: cooldownWindowKindSchema.optional(),
+  windowId: z.string().min(1).max(96).optional(),
+  modelPool: cooldownModelPoolSchema.optional(),
+  resetsAt: z.string().min(1).max(64).optional(),
 });
 
 export type ProviderCooldownEntry = z.output<typeof providerCooldownEntrySchema>;

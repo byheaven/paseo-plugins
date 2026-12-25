@@ -1,6 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { providerBaseFamilySchema } from "./provider-family";
+import { modelFamilySchema, providerBaseFamilySchema } from "./provider-family";
 
 export const SMART_ROUTER_PROVIDER_ID = "smart-router";
 
@@ -103,6 +103,45 @@ export const routingPolicySchema = z.object({
 
 export type RoutingPolicyConfig = z.output<typeof routingPolicySchema>;
 
+export const DEFAULT_THAW_BELOW_PCT = 85;
+export const DEFAULT_REBOUND_MIN_DROP_PP = 25;
+export const DEFAULT_REBOUND_MIN_REMAINING_PCT = 40;
+export const DEFAULT_REBOUND_MIN_URGENCY_PCT_PER_HOUR = 0.8;
+export const DEFAULT_REBOUND_MANAGER_COOLDOWN_MINUTES = 360;
+
+export const quotaReboundTargetSchema = z.object({
+  botMatch: z.string().trim().min(1).max(64),
+  agentId: z.string().trim().min(1).max(128).optional(),
+  serverId: z.string().trim().min(1).max(96).optional(),
+  families: z.array(modelFamilySchema).max(4).optional(),
+  requireLocalHost: z.boolean().default(true),
+});
+
+export type QuotaReboundTargetConfig = z.output<typeof quotaReboundTargetSchema>;
+
+export const quotaReboundPolicySchema = z.object({
+  enabled: z.boolean().default(true),
+  minDropPp: z.number().min(5).max(95).default(DEFAULT_REBOUND_MIN_DROP_PP),
+  minRemainingPct: z.number().min(10).max(95).default(DEFAULT_REBOUND_MIN_REMAINING_PCT),
+  thawBelowPct: z.number().min(10).max(95).default(DEFAULT_THAW_BELOW_PCT),
+  managerWakeEnabled: z.boolean().default(false),
+  managerMinUrgencyPctPerHour: z
+    .number()
+    .min(0.1)
+    .max(20)
+    .default(DEFAULT_REBOUND_MIN_URGENCY_PCT_PER_HOUR),
+  managerCooldownMinutes: z
+    .number()
+    .int()
+    .min(30)
+    .max(1440)
+    .default(DEFAULT_REBOUND_MANAGER_COOLDOWN_MINUTES),
+  managerTargets: z.array(quotaReboundTargetSchema).max(8).default([]),
+  qualityBrakePath: z.string().trim().min(1).max(512).optional(),
+});
+
+export type QuotaReboundPolicyConfig = z.output<typeof quotaReboundPolicySchema>;
+
 export const recoveryPolicySchema = z.object({
   enabled: z.boolean().default(true),
   routeFailoverEnabled: z.boolean().default(true),
@@ -111,6 +150,7 @@ export const recoveryPolicySchema = z.object({
   botHandoffThresholdMinutes: z.number().int().min(0).max(1440).default(30),
   piFallbackEnabled: z.boolean().default(true),
   errorRetryEnabled: z.boolean().default(true),
+  quotaRebound: quotaReboundPolicySchema.default(() => quotaReboundPolicySchema.parse({})),
 });
 
 export type RecoveryPolicyConfig = z.output<typeof recoveryPolicySchema>;

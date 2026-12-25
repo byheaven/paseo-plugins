@@ -263,7 +263,26 @@ export class ClusterHealthCollector {
     const totalMemoryGiB = Math.round((totalmem() / GiB) * 10) / 10;
     const metaMap = buildProviderMetaMap(metaList);
     const reports = usageCache.peekReports();
-    const activeCooldownSet = new Set(cooldowns.filter(c => !c.scope).map(c => c.provider));
+    const activeCooldownSet = new Set<string>();
+    const cooledPoolsByProvider = new Map<string, Set<string>>();
+    for (const c of cooldowns) {
+      if (c.scope) continue;
+      if (!c.modelPool) {
+        activeCooldownSet.add(c.provider);
+        continue;
+      }
+      let pools = cooledPoolsByProvider.get(c.provider);
+      if (!pools) {
+        pools = new Set<string>();
+        cooledPoolsByProvider.set(c.provider, pools);
+      }
+      pools.add(c.modelPool);
+    }
+    for (const [providerId, pools] of cooledPoolsByProvider) {
+      if (pools.has("gemini") && pools.has("3p")) {
+        activeCooldownSet.add(providerId);
+      }
+    }
 
     const availableProviders: string[] = [];
     const families = new Set<ProviderBaseFamily>();

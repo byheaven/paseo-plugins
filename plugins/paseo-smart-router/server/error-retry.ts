@@ -1319,6 +1319,9 @@ export class ErrorRetryCoordinator {
           const initialMatching = reports.filter(r => matchesUsage(r, providerId, agentModel(snapshot)));
           if (hasConflictingUsageReports(initialMatching)) return "blocked";
 
+          if (noCreditsBurn && retryConfig.providerControls[providerId]?.allowCreditsBurn === true) {
+            return "blocked";
+          }
           if (family === "codex" && !isRealMetered) {
             const allowBurnPre = !noCreditsBurn && retryConfig.providerControls[providerId]?.allowCreditsBurn === true;
             const hasReport = initialMatching.length > 0;

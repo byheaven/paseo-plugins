@@ -269,7 +269,11 @@ export function stripCreditsBurnFromControls(
 ): Record<string, { paused: boolean; billingMode: "auto" | "subscription" | "metered"; allowCreditsBurn: boolean; note: string }> {
   const out: Record<string, { paused: boolean; billingMode: "auto" | "subscription" | "metered"; allowCreditsBurn: boolean; note: string }> = {};
   for (const [id, ctrl] of Object.entries(controls)) {
-    out[id] = ctrl.allowCreditsBurn ? { ...ctrl, allowCreditsBurn: false } : ctrl;
+    // Whole-slot exclusion: sessions marked `smart-router.noCreditsBurn: true` must never enter
+    // any slot opted in to burn extra credits, even when its weekly window is below cutoff.
+    out[id] = ctrl.allowCreditsBurn
+      ? { ...ctrl, paused: true, allowCreditsBurn: false }
+      : ctrl;
   }
   return out;
 }

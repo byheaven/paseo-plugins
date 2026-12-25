@@ -1,6 +1,6 @@
 import type { ProviderCooldownEntry } from "./provider-family";
 import { DEFAULT_WEEKLY_CUTOFF_PCT } from "./settings";
-import type { NormalizedUsageReport } from "./usage-types";
+import { isPartnerModel, type NormalizedUsageReport } from "./usage-types";
 
 export function isOmpUltra(provider: string, model: string | null | undefined): boolean {
   return provider === "omp" && model?.trim().toLowerCase().startsWith("google-ai-ultra/") === true;
@@ -13,7 +13,15 @@ export function isMonthlyAllowanceError(message: string): boolean {
 export function appliesToModel(
   entry: ProviderCooldownEntry, provider: string, model: string | null | undefined,
 ): boolean {
-  return entry.provider === provider && (!entry.scope || isOmpUltra(provider, model));
+  if (entry.provider !== provider) return false;
+  if (entry.scope) return isOmpUltra(provider, model);
+  if (entry.modelPool) {
+    // Unknown model cannot prove which Antigravity pool it belongs to; fail closed.
+    if (!model || !model.trim()) return true;
+    const targetPool = isPartnerModel(model) ? "3p" : "gemini";
+    return entry.modelPool === targetPool;
+  }
+  return true;
 }
 
 export function isUltraReport(report: NormalizedUsageReport): boolean {

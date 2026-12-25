@@ -388,6 +388,12 @@ export async function executeAuthorizedLocalSwitch(
           }
         }
 
+        if (noCreditsBurn && cfg.providerControls[input.provider]?.allowCreditsBurn === true) {
+          throw new Error(
+            `当前会话标记为严禁消耗付费 credits，拒绝切换至开启 credits 扣费的槽位「${input.provider}」。`,
+          );
+        }
+
         if (deps?.usageCache) {
           const allowBurn = !noCreditsBurn && cfg.providerControls[input.provider]?.allowCreditsBurn === true;
           const metaMap = buildProviderMetaMap(localProviderMeta);
@@ -570,6 +576,11 @@ export async function executeAuthorizedLocalSwitch(
       }
       if (latestCfg?.providerControls[input.provider]?.paused) {
         await abortWithRelease(`目标槽位「${input.provider}」已全局停用，已拒绝切换。`);
+      }
+      if (noCreditsBurn && latestCfg?.providerControls[input.provider]?.allowCreditsBurn === true) {
+        await abortWithRelease(
+          `当前会话标记为严禁消耗付费 credits，拒绝切换至开启 credits 扣费的槽位「${input.provider}」。`,
+        );
       }
 
       if (deps?.usageCache && latestCfg) {

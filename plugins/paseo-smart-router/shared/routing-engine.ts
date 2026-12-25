@@ -149,6 +149,8 @@ export interface ResolveRouteInput {
   creditsBurnStale?: boolean;
   /** Freshness window in ms for credits-burn `observedAt` checks (default 60s). */
   creditsBurnFreshTtlMs?: number;
+  /** Enforce strict subscription-only surplus stop (95% normal / 98% expiring, no metered, no fail-open). */
+  strictNoCreditsBurn?: boolean;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -680,17 +682,31 @@ function evaluateCandidate(
     };
   }
 
-  const monthlyCutoffPct = input.policy.weeklyCutoffPct;
-  if (
-    isOmpUltra(candidate.provider, candidate.model) &&
-    ultraMonthlyWindow(matchingReports, input.nowMs, monthlyCutoffPct)?.exhausted
-  ) {
-    return {
-      ...base,
-      status: "in_cooldown",
-      skipReason: "Google AI Ultra 月度额度已达上限",
-      quotaSummary: `月度额度 ≥ ${monthlyCutoffPct}%`,
-    };
+  const ompMonthly = isOmpUltra(candidate.provider, candidate.model)
+    ? ultraMonthlyWindow(matchingReports, input.nowMs, input.policy.weeklyCutoffPct)
+    : null;
+  if (ompMonthly) {
+    let ompCutoffPct = input.policy.weeklyCutoffPct;
+    if (input.strictNoCreditsBurn) {
+      const remPct = Math.max(0, 100 - ompMonthly.used);
+      const hrsLeft =
+        ompMonthly.reset !== null && ompMonthly.reset > input.nowMs
+          ? (ompMonthly.reset - input.nowMs) / 3_600_000
+          : null;
+      const ompExpiring =
+        hrsLeft !== null &&
+        hrsLeft <= input.policy.expiringWindowHours &&
+        remPct > input.policy.expiringMinRemainingPct;
+      ompCutoffPct = Math.min(ompCutoffPct, ompExpiring ? 98 : 95);
+    }
+    if (ompMonthly.used >= ompCutoffPct) {
+      return {
+        ...base,
+        status: "in_cooldown",
+        skipReason: "Google AI Ultra 月度额度已达上限",
+        quotaSummary: `月度额度 ≥ ${ompCutoffPct}%`,
+      };
+    }
   }
 
   const activeCooldown = findActiveCooldown(candidate, input.cooldowns, input.nowMs);
@@ -706,7 +722,9 @@ function evaluateCandidate(
 
   if (isMetered) {
     const allowedAuto =
-      !input.forbidMetered && input.policy.exhaustionBehavior === "allow_fallback_tier";
+      !input.forbidMetered &&
+      !input.strictNoCreditsBurn &&
+      input.policy.exhaustionBehavior === "allow_fallback_tier";
     if (!allowedAuto) {
       return {
         ...base,
@@ -777,12 +795,23 @@ function evaluateCandidate(
     };
   }
 
-  const effectiveWeeklyCutoff = hasProtectedCredits
+  const isSurplusExpiring =
+    hoursToReset !== null &&
+    hoursToReset <= input.policy.expiringWindowHours &&
+    weeklyRemainingPct !== null &&
+    weeklyRemainingPct > input.policy.expiringMinRemainingPct;
+
+  let effectiveWeeklyCutoff = hasProtectedCredits
     ? Math.min(input.policy.weeklyCutoffPct, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
     : input.policy.weeklyCutoffPct;
-  const effectiveSessionCutoff = hasProtectedCredits
+  let effectiveSessionCutoff = hasProtectedCredits
     ? Math.min(input.policy.sessionCutoffPct, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
     : input.policy.sessionCutoffPct;
+
+  if (input.strictNoCreditsBurn) {
+    effectiveWeeklyCutoff = Math.min(effectiveWeeklyCutoff, isSurplusExpiring ? 98 : 95);
+    effectiveSessionCutoff = Math.min(effectiveSessionCutoff, 95);
+  }
 
   const weeklyExhausted = weeklyUsedPct !== null && weeklyUsedPct >= effectiveWeeklyCutoff;
   const sessionExhausted =
@@ -1047,7 +1076,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       };
     }
 
-    if (input.requireHealthy || policy.exhaustionBehavior === "fail_closed") continue;
+    if (input.requireHealthy || input.strictNoCreditsBurn || policy.exhaustionBehavior === "fail_closed") continue;
 
     const unknownAvailable = tierSubs.filter(
       (e) => e.status === "usage_unknown" && !e.hasProtectedCredits,
@@ -1079,7 +1108,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
 
   // Pass 2: Approved metered API slots only when explicitly opted in via allow_fallback_tier
   // and never during automatic mid-session failover (`forbidMetered`).
-  if (!input.forbidMetered && policy.exhaustionBehavior === "allow_fallback_tier") {
+  if (!input.forbidMetered && !input.strictNoCreditsBurn && policy.exhaustionBehavior === "allow_fallback_tier") {
     for (const tier of TIER_ORDER) {
       const healthyMetered = evaluations.filter(
         (e) => e.candidate.tier === tier && e.isMetered && e.status === "healthy",
@@ -1101,7 +1130,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
     }
   }
 
-  if (input.requireHealthy || policy.exhaustionBehavior === "fail_closed") {
+  if (input.requireHealthy || input.strictNoCreditsBurn || policy.exhaustionBehavior === "fail_closed") {
     const hasAnyHostCandidate = evaluations.some(
       (e) =>
         e.status === "weekly_exhausted" ||
@@ -1197,6 +1226,7 @@ export interface EvaluateSameFamilySlotsInput {
   enforceFreeBan?: boolean;
   creditsBurnStale?: boolean;
   creditsBurnFreshTtlMs?: number;
+  strictNoCreditsBurn?: boolean;
 }
 
 function buildRoutePriorityMap(
@@ -1306,6 +1336,7 @@ export function evaluateSameFamilySlots(
     forbidMetered: true,
     creditsBurnStale: input.creditsBurnStale,
     creditsBurnFreshTtlMs: input.creditsBurnFreshTtlMs,
+    strictNoCreditsBurn: input.strictNoCreditsBurn,
   };
 
   const results: SameFamilySlotEvaluation[] = [];
@@ -1499,17 +1530,18 @@ export function partitionSameFamilyTargets(
   const requestedIdentity = input.requestedProvider
     ? (input.getSlotAccountIdentity?.(input.requestedProvider) ?? null)
     : null;
+  const requestedModel = input.requestedModel?.trim() || "";
   const cooledIdentities: SlotAccountIdentity[] = [];
   for (const cd of input.cooldowns ?? []) {
     const untilMs = Date.parse(cd.untilIso);
     if (!Number.isFinite(untilMs) || untilMs <= input.nowMs) continue;
+    if (requestedModel && !appliesToModel(cd, cd.provider, requestedModel)) continue;
     const identity = input.getSlotAccountIdentity?.(cd.provider) ?? null;
     if (identity && (identity.accountId || identity.accountLabel)) {
       cooledIdentities.push(identity);
     }
   }
 
-  const requestedModel = input.requestedModel?.trim() || "";
   const freshTtlMs = input.creditsBurnFreshTtlMs ?? DEFAULT_CREDITS_BURN_FRESH_TTL_MS;
 
   const eligible: SameFamilySlotEvaluation[] = [];
@@ -1656,6 +1688,7 @@ export function selectSameFamilyDirectReroute(input: {
   /** When true, cached reports are stale so siblings requiring credits burn are excluded (P0 #3). */
   reportsStale?: boolean;
   creditsBurnFreshTtlMs?: number;
+  strictNoCreditsBurn?: boolean;
 }): SameFamilyDirectRerouteResult {
   if (input.reportsExpired) {
     return { reroute: false, reason: "reports_expired", requestedEvaluation: null };
@@ -1696,6 +1729,7 @@ export function selectSameFamilyDirectReroute(input: {
     enforceFreeBan: true,
     creditsBurnStale: input.reportsStale,
     creditsBurnFreshTtlMs: input.creditsBurnFreshTtlMs,
+    strictNoCreditsBurn: input.strictNoCreditsBurn,
   });
 
   const requestedEntry = evaluated.find((e) => e.provider === input.requestedProvider) ?? null;
