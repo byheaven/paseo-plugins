@@ -19,6 +19,7 @@ import {
   sortInboxItems,
   type HostInboxSnapshot,
 } from "../shared/inbox-snapshot";
+import { isRateLimitErrorItem } from "../shared/recovery-contract";
 import type {
   HostIssue,
   InboxItem,
@@ -66,6 +67,7 @@ export interface DerivedHostState {
 
 export interface DerivedCrossHostInbox {
   readonly workspaceActivityByHost: WorkspaceActivityByHost;
+  readonly rateLimitedAgentKeys: ReadonlySet<string>;
   readonly pendingAnnotationAgentKeys: ReadonlySet<string>;
   readonly items: InboxItem[];
   readonly primaryReturnTarget: PrimaryReturnTarget | null;
@@ -1017,6 +1019,7 @@ export function deriveCrossHostInboxView(params: {
   const hostIssues: HostIssue[] = [];
   const hostStates = new Map<string, DerivedHostState>();
   const workspaceActivityByHost = new Map<string, HostWorkspaceActivity>();
+  const rateLimitedAgentKeys = new Set<string>();
   const pendingAnnotationAgentKeys = new Set<string>();
   const livePrimaryCandidates: Array<{
     readonly bot: { readonly source: BotSource; readonly isPrimary: true };
@@ -1103,6 +1106,17 @@ export function deriveCrossHostInboxView(params: {
       }
       // Older device caches can name a child as the primary bot. Only route on live data.
       if (usable.freshness === "live") {
+        if (slot?.phase === "ready") {
+          for (const agentId of usable.snapshot.rateLimitedAgentIds ?? []) {
+            rateLimitedAgentKeys.add(`${host.serverId}:${agentId}`);
+          }
+          // Mixed-version compatibility: older hosts still place rate_limit stops inside raw items.
+          for (const rawItem of slot.snapshot?.items ?? []) {
+            if (rawItem.kind === "error" && isRateLimitErrorItem(rawItem)) {
+              rateLimitedAgentKeys.add(`${host.serverId}:${rawItem.agentId}`);
+            }
+          }
+        }
         if (usable.snapshot.primaryReturnCandidates !== undefined) {
           for (const candidate of usable.snapshot.primaryReturnCandidates) {
             if (candidate.serverId !== host.serverId) continue;
@@ -1199,6 +1213,7 @@ export function deriveCrossHostInboxView(params: {
     hostIssues,
     hostStates,
     workspaceActivityByHost,
+    rateLimitedAgentKeys,
     pendingAnnotationAgentKeys,
     hasReadyOnlineHost,
     hasHydratedCache,

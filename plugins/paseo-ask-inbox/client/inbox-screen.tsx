@@ -12,7 +12,7 @@ import {
 } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
-import { isRateLimitErrorItem, isRateLimitHistoryEntry } from "../shared/recovery-contract";
+import { isRateLimitHistoryEntry } from "../shared/recovery-contract";
 import { summarizeSecretRequest } from "../shared/secret-request";
 import type {
   HistoryGroupMode,
@@ -316,22 +316,11 @@ function InboxScreen({
     () => inbox.items.filter((item) => item.kind === "permission").length,
     [inbox.items],
   );
-  const errorItems = useMemo(
-    () => inbox.items.filter((item) => item.kind === "error"),
+  const errorCount = useMemo(
+    () => inbox.items.filter((item) => item.kind === "error").length,
     [inbox.items],
   );
-  const errorCount = errorItems.length;
-  const errorFilterLabel = useMemo(() => {
-    let rateLimited = 0;
-    let realFault = 0;
-    for (const item of errorItems) {
-      if (isRateLimitErrorItem(item)) rateLimited += 1;
-      else realFault += 1;
-    }
-    if (rateLimited > 0 && realFault === 0) return "额度受限";
-    if (rateLimited > 0 && realFault > 0) return "异常";
-    return "出错";
-  }, [errorItems]);
+  const errorFilterLabel = "出错";
   const questionCount = useMemo(
     () =>
       inbox.items.filter(
@@ -905,15 +894,9 @@ function InboxScreen({
               审批
             </Text>
           ) : item.kind === "error" ? (
-            isRateLimitErrorItem(item) ? (
-              <Text style={{ color: colors.statusWarning, fontSize: type.badge, fontWeight: "700" }}>
-                额度受限
-              </Text>
-            ) : (
-              <Text style={{ color: colors.statusDanger, fontSize: type.badge, fontWeight: "700" }}>
-                出错
-              </Text>
-            )
+            <Text style={{ color: colors.statusDanger, fontSize: type.badge, fontWeight: "700" }}>
+              出错
+            </Text>
           ) : item.kind === "report" ? (
             <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
               汇报

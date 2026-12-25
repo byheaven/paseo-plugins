@@ -32,11 +32,35 @@ describe("workspace-sidebar-groups", () => {
         pinned: false,
         today: false,
         yesterday: false,
-        last_7_days: false,
         earlier: false,
       },
     });
     expect(sidebarWorkspacesPrefsSchema.parse({})).toEqual(initialPrefs);
+
+    // Legacy persisted prefs containing collapsedDoneTimeGroups.last_7_days must parse cleanly
+    // without throwing and strip the removed key while preserving remaining preferences.
+    const legacyParsed = sidebarWorkspacesPrefsSchema.parse({
+      workspacesOpen: false,
+      expandedBuckets: { running: true, done: true },
+      collapsedDoneTimeGroups: {
+        pinned: false,
+        today: true,
+        yesterday: false,
+        last_7_days: true,
+        earlier: false,
+      },
+    });
+    expect(legacyParsed).toEqual({
+      workspacesOpen: false,
+      expandedBuckets: { running: true, done: true },
+      collapsedDoneTimeGroups: {
+        pinned: false,
+        today: true,
+        yesterday: false,
+        earlier: false,
+      },
+    });
+    expect("last_7_days" in legacyParsed.collapsedDoneTimeGroups).toBe(false);
   });
 
   test("excludes background and archiving workspaces from visible sidebar items", () => {
@@ -180,7 +204,14 @@ describe("workspace-sidebar-groups", () => {
         { id: "w", name: "w", lastPromptAt: threeDaysAgoIso },
         nowMs,
       ),
-    ).toBe("last_7_days");
+    ).toBe("earlier");
+    const sixDaysAgoIso = new Date(2026, 11, 8, 10, 0, 0).toISOString();
+    expect(
+      resolveDoneWorkspaceTimeGroup(
+        { id: "w6", name: "w6", lastPromptAt: sixDaysAgoIso },
+        nowMs,
+      ),
+    ).toBe("earlier");
     expect(
       resolveDoneWorkspaceTimeGroup(
         { id: "e", name: "e", lastPromptAt: tenDaysAgoIso },
@@ -205,6 +236,7 @@ describe("workspace-sidebar-groups", () => {
   test("builds strictly running and time-grouped done sections in deterministic order", () => {
     const summary = buildWorkspaceStatusSummary([
       { key: "done:earlier", items: ["e1"] },
+      { key: "done:last_7_days", items: ["legacy-w7"] },
       { key: "done:today", items: ["t1", "t2"] },
       { key: "done:pinned", items: ["p1"] },
       { key: "running", items: ["r1"] },
@@ -214,10 +246,10 @@ describe("workspace-sidebar-groups", () => {
     ]);
 
     expect(summary.runningCount).toBe(2);
-    expect(summary.totalCount).toBe(8);
+    expect(summary.totalCount).toBe(9);
     expect(summary.sections.map((section) => [section.key, section.items.length])).toEqual([
       ["running", 2],
-      ["done", 6],
+      ["done", 7],
     ]);
     expect(
       summary.sections[1]!.timeGroups?.map((g) => [g.key, g.label, g.items]),
@@ -225,7 +257,7 @@ describe("workspace-sidebar-groups", () => {
       ["pinned", "置顶", ["p1"]],
       ["today", "今天", ["t1", "t2"]],
       ["yesterday", "昨天", ["y1"]],
-      ["earlier", "更早", ["e1", "legacy-a"]],
+      ["earlier", "更早", ["e1", "legacy-w7", "legacy-a"]],
     ]);
   });
 

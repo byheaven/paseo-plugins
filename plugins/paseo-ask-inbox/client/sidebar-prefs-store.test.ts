@@ -53,7 +53,6 @@ describe("sidebar-prefs-store", () => {
         pinned: false,
         today: false,
         yesterday: false,
-        last_7_days: false,
         earlier: false,
       },
     });
@@ -69,7 +68,6 @@ describe("sidebar-prefs-store", () => {
         pinned: false,
         today: false,
         yesterday: false,
-        last_7_days: false,
         earlier: true,
       },
     });
@@ -95,12 +93,11 @@ describe("sidebar-prefs-store", () => {
         pinned: false,
         today: false,
         yesterday: false,
-        last_7_days: false,
         earlier: true,
       },
     });
 
-    // Cross-tab storage sync updates live state cleanly.
+    // Cross-tab storage sync updates live state cleanly (including legacy payloads with last_7_days).
     reloadedStorage.simulateExternalStorageChange(
       JSON.stringify({
         workspacesOpen: false,
@@ -109,7 +106,7 @@ describe("sidebar-prefs-store", () => {
           pinned: false,
           today: true,
           yesterday: false,
-          last_7_days: false,
+          last_7_days: true,
           earlier: true,
         },
       }),
@@ -117,7 +114,42 @@ describe("sidebar-prefs-store", () => {
     expect(getSidebarWorkspacesPrefs().workspacesOpen).toBe(false);
     expect(getSidebarWorkspacesPrefs().expandedBuckets.running).toBe(false);
     expect(getSidebarWorkspacesPrefs().collapsedDoneTimeGroups.today).toBe(true);
+    expect("last_7_days" in getSidebarWorkspacesPrefs().collapsedDoneTimeGroups).toBe(false);
     detach2();
+  });
+
+  test("hydrates legacy persisted prefs carrying collapsedDoneTimeGroups.last_7_days without crashing or leaking", () => {
+    const legacyRaw = JSON.stringify({
+      workspacesOpen: true,
+      expandedBuckets: { running: true, done: true },
+      collapsedDoneTimeGroups: {
+        pinned: false,
+        today: false,
+        yesterday: true,
+        last_7_days: true,
+        earlier: false,
+      },
+    });
+    const storage = createMemoryWebAdapter(legacyRaw);
+    resetSidebarPrefsStoreForTests({ webAdapter: storage.adapter });
+    const detach = attachWebSidebarPrefsLifecycle(storage.adapter);
+
+    expect(getSidebarWorkspacesPrefs()).toEqual({
+      workspacesOpen: true,
+      expandedBuckets: { running: true, done: true },
+      collapsedDoneTimeGroups: {
+        pinned: false,
+        today: false,
+        yesterday: true,
+        earlier: false,
+      },
+    });
+    expect("last_7_days" in getSidebarWorkspacesPrefs().collapsedDoneTimeGroups).toBe(false);
+
+    toggleDoneTimeGroup("earlier");
+    const rewritten = JSON.parse(storage.readRaw() ?? "{}");
+    expect("last_7_days" in (rewritten.collapsedDoneTimeGroups ?? {})).toBe(false);
+    detach();
   });
 
   test("hydrates native device settings without clobbering manual in-session toggles", () => {
@@ -129,12 +161,13 @@ describe("sidebar-prefs-store", () => {
         pinned: false,
         today: false,
         yesterday: true,
-        last_7_days: false,
+        last_7_days: true,
         earlier: false,
       },
-    });
+    } as never);
     expect(getSidebarWorkspacesPrefs().workspacesOpen).toBe(false);
     expect(getSidebarWorkspacesPrefs().collapsedDoneTimeGroups.yesterday).toBe(true);
+    expect("last_7_days" in getSidebarWorkspacesPrefs().collapsedDoneTimeGroups).toBe(false);
 
     toggleWorkspacesDrawer();
     hydrateDeviceSidebarWorkspacesPrefs({
@@ -144,7 +177,6 @@ describe("sidebar-prefs-store", () => {
         pinned: false,
         today: false,
         yesterday: false,
-        last_7_days: false,
         earlier: false,
       },
     });

@@ -1,6 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { CALENDAR_TIME_BUCKETS, resolveCalendarTimeBucket } from "./time-buckets";
+import { resolveCalendarTimeBucket } from "./time-buckets";
 
 export type WorkspaceStatusBucketKey = "running" | "done";
 export type WorkspaceWork = "running" | "waiting";
@@ -9,7 +9,6 @@ export type DoneWorkspaceTimeGroupKey =
   | "pinned"
   | "today"
   | "yesterday"
-  | "last_7_days"
   | "earlier";
 
 export interface WorkspaceStatusBucketSpec {
@@ -33,7 +32,9 @@ export const WORKSPACE_STATUS_BUCKETS: readonly WorkspaceStatusBucketSpec[] = [
 
 export const DONE_WORKSPACE_TIME_GROUPS: readonly DoneWorkspaceTimeGroupSpec[] = [
   { key: "pinned", label: "置顶" },
-  ...CALENDAR_TIME_BUCKETS,
+  { key: "today", label: "今天" },
+  { key: "yesterday", label: "昨天" },
+  { key: "earlier", label: "更早" },
 ];
 
 export type ExpandedWorkspaceBuckets = Record<WorkspaceStatusBucketKey, boolean>;
@@ -52,14 +53,12 @@ export const sidebarWorkspacesPrefsSchema = z.object({
       pinned: z.boolean().default(false),
       today: z.boolean().default(false),
       yesterday: z.boolean().default(false),
-      last_7_days: z.boolean().default(false),
       earlier: z.boolean().default(false),
     })
     .default({
       pinned: false,
       today: false,
       yesterday: false,
-      last_7_days: false,
       earlier: false,
     }),
 });
@@ -178,7 +177,8 @@ export function resolveDoneWorkspaceTimeGroup(
   if (workspace.pinnedAt) {
     return "pinned";
   }
-  return resolveCalendarTimeBucket(workspaceActivityTimestamp(workspace, activity), nowMs);
+  const bucket = resolveCalendarTimeBucket(workspaceActivityTimestamp(workspace, activity), nowMs);
+  return bucket === "last_7_days" ? "earlier" : bucket;
 }
 
 export function resolveWorkspaceSidebarGroupKey(
@@ -230,7 +230,6 @@ export function createInitialCollapsedDoneTimeGroups(): CollapsedDoneTimeGroups 
     pinned: false,
     today: false,
     yesterday: false,
-    last_7_days: false,
     earlier: false,
   };
 }

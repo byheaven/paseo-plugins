@@ -533,6 +533,7 @@ export async function scanHostInboxFallbackSnapshot(
     workspaceByAgentId.set(entry.agent.id, entry.agent.workspaceId ?? null);
   }
   const items: PersistedInboxItem[] = [];
+  const rateLimitedAgentIds: string[] = [];
   const botChats: Array<{ bot: BotIdentity; target: PrimaryReturnTarget }> = [];
   const textCandidates: Array<{
     agent: PaseoAgent;
@@ -738,6 +739,10 @@ export async function scanHostInboxFallbackSnapshot(
         continue;
       }
       const occurredAtIso = error.occurredAt ? new Date(error.occurredAt).toISOString() : "";
+      if (error.failureKind === "rate_limit") {
+        rateLimitedAgentIds.push(agent.id);
+        continue;
+      }
       items.push({
         fingerprint: `err:${host.serverId}:${agent.id}:${occurredAtIso}:${fingerprintString(error.message)}`,
         kind: "error",
@@ -1062,6 +1067,7 @@ export async function scanHostInboxFallbackSnapshot(
     hostLabel: hostDisplay,
     generatedAtMs: nowMs,
     revision: nowMs,
+    ...(rateLimitedAgentIds.length > 0 ? { rateLimitedAgentIds: rateLimitedAgentIds.sort() } : {}),
     items,
     primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
     primaryReturnCandidates: botChats
@@ -1218,6 +1224,7 @@ function refreshHostById(serverId: string, force = true): void {
 
 export interface CrossHostInboxState {
   workspaceActivityByHost: DerivedCrossHostInbox["workspaceActivityByHost"];
+  rateLimitedAgentKeys: ReadonlySet<string>;
   pendingAnnotationAgentKeys: ReadonlySet<string>;
   items: InboxItem[];
   primaryReturnTarget: PrimaryReturnTarget | null;
@@ -1561,6 +1568,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
     hostIssues: derived.hostIssues,
     hostStates: derived.hostStates,
     workspaceActivityByHost: derived.workspaceActivityByHost,
+    rateLimitedAgentKeys: derived.rateLimitedAgentKeys,
     pendingAnnotationAgentKeys: derived.pendingAnnotationAgentKeys,
     isLoading: derived.isLoading && visibleItems.length === 0,
     isFetching: derived.isFetching,

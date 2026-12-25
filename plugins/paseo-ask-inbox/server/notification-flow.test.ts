@@ -42,7 +42,15 @@ function start(scheduled: boolean) {
   const handlers = new Map<string, Function>();
   const snapshot = async (refresh = false) =>
     inboxSnapshotRpc.output.parse(await handlers.get(inboxSnapshotRpc.name)!({ refresh }, { paseo }));
-  const sent: { key: string; title: string; body: string; params: object; data: object; snapshot: HostInboxSnapshot }[] = [];
+  const sent: {
+    key: string;
+    title: string;
+    body: string;
+    open: { type: string; agentId?: string; screenId?: string; params?: object };
+    params: object | undefined;
+    data: Record<string, unknown>;
+    snapshot: HostInboxSnapshot;
+  }[] = [];
   const responses: string[] = [];
   const load = () => contribute({
     handle(contract, handler) { handlers.set(contract.name, handler); },
@@ -57,7 +65,8 @@ function start(scheduled: boolean) {
           key: payload.key!,
           title: payload.title,
           body: payload.body,
-          params: payload.open.params,
+          open: payload.open,
+          params: payload.open?.type === "screen" ? payload.open.params : undefined,
           data: payload.data,
           snapshot: current,
         });
@@ -561,15 +570,17 @@ test("3-second smart-router takeover race stays completely silent with zero red 
   assert.deepEqual((await h.snapshot(true)).items, []);
   assert.equal(h.sent.length, 0);
 
-  // Smart-router commits autoResume and clears claim -> remains silent with zero alerts.
+  // Smart-router commits autoResume and clears claim -> remains silent with zero alerts and zero workspace rate-limit flag.
   h.agent.metadata["smart-router.autoResume"] = { jobId: "ar-1", status: "waiting" };
   delete h.agent.metadata["smart-router.recoveryClaim"];
   await tick(2_500);
-  assert.deepEqual((await h.snapshot(true)).items, []);
+  const autoResumeSnap = await h.snapshot(true);
+  assert.deepEqual(autoResumeSnap.items, []);
+  assert.deepEqual(autoResumeSnap.rateLimitedAgentIds ?? [], []);
   assert.equal(h.sent.length, 0);
 }));
 
-test("unhandled rate-limit stop survives reload mid-grace, surfaces mild quota state, and sends quota-limit push copy", () => run(async h => {
+test("unhandled rate-limit stop stays hidden from inbox, reports rateLimitedAgentIds, survives reload mid-grace, and sends direct-agent quota push", () => run(async h => {
   h.agent.status = "error";
   h.agent.activeTurn = null;
   h.agent.updatedAt = iso();
@@ -584,13 +595,54 @@ test("unhandled rate-limit stop survives reload mid-grace, surfaces mild quota s
   assert.deepEqual((await h.snapshot(true)).items, []);
   await tick(2_100);
   await tick(100);
-  const item = h.check("error");
-  assert.equal(item.kind === "error" && item.failureKind, "rate_limit");
+  const snap = await h.snapshot(true);
+  assert.deepEqual(snap.items, [], "rate_limit stop must never enter visible Inbox items");
+  assert.deepEqual(snap.rateLimitedAgentIds, [h.agent.id]);
+  assert.equal(h.sent.length, 1);
   assert.ok(h.sent[0]?.body.startsWith("额度受限待切换 · "), `unexpected body: ${h.sent[0]?.body}`);
   assert.ok(!h.sent[0]?.body.includes("执行出错"));
+  assert.deepEqual(h.sent[0]?.open, { type: "agent", agentId: h.agent.id });
+  assert.deepEqual(h.sent[0]?.data, {
+    openTarget: "agent",
+    serverId: "host",
+    agentId: h.agent.id,
+  });
+
+  // Reloading after delivery must not resend the rate-limit notification.
+  h.restart();
+  await h.snapshot(true);
+  await tick(10_000);
+  assert.equal(h.sent.length, 1);
 }));
 
-test("timed-out recoveryClaim stays suppressed past 21s probe window and releases cleanly at 35s", () => run(async h => {
+test("rate-limit push retry aborts if smart-router takes over or agent resumes before retry fires", () => run(async h => {
+  h.agent.status = "error";
+  h.agent.activeTurn = null;
+  h.agent.updatedAt = iso();
+  Object.assign(h.agent, {
+    lastError: "You've hit your 5-hour usage limit",
+    attentionReason: "error",
+    attentionTimestamp: iso(),
+  });
+  h.responses.push("rate_limited");
+  await h.emit("agent.turn.after", {
+    turnId: "turn-retry-abort",
+    outcome: { kind: "failed", error: { message: "You've hit your 5-hour usage limit", code: "usage_limit_reached" } },
+  });
+  await tick(2_600);
+  await tick(100);
+  assert.equal(h.sent.length, 1);
+
+  // Smart-router takes over before the 6s notification retry fires.
+  h.agent.metadata["smart-router.autoResume"] = { jobId: "ar-late", status: "waiting" };
+  await tick(6_500);
+  assert.equal(h.sent.length, 1, "retry must abort once recovery metadata is active");
+  const snap = await h.snapshot(true);
+  assert.deepEqual(snap.items, []);
+  assert.deepEqual(snap.rateLimitedAgentIds ?? [], []);
+}));
+
+test("timed-out recoveryClaim stays suppressed past 21s probe window and releases cleanly at 35s without entering Inbox", () => run(async h => {
   h.agent.status = "error";
   h.agent.activeTurn = null;
   h.agent.updatedAt = iso();
@@ -616,17 +668,20 @@ test("timed-out recoveryClaim stays suppressed past 21s probe window and release
   assert.equal(h.sent.length, 0);
   assert.deepEqual((await h.snapshot(true)).items, []);
 
-  // Cross 35s MAX_FAILURE_CLAIM_WAIT_MS: claim releases and item + mild push surface cleanly.
+  // Cross 35s MAX_FAILURE_CLAIM_WAIT_MS: claim releases, gentle push fires, Inbox stays empty, workspace badge signal surfaces.
   for (let i = 0; i < 7; i += 1) {
     await tick(2_100);
   }
   await tick(100);
-  const item = h.check("error");
-  assert.equal(item.kind === "error" && item.failureKind, "rate_limit");
+  const snap = await h.snapshot(true);
+  assert.deepEqual(snap.items, []);
+  assert.deepEqual(snap.rateLimitedAgentIds, [h.agent.id]);
+  assert.equal(h.sent.length, 1);
   assert.ok(h.sent[0]?.body.startsWith("额度受限待切换 · "));
+  assert.deepEqual(h.sent[0]?.open, { type: "agent", agentId: h.agent.id });
 }));
 
-test("direct smart-router escalation (notifiedDirectly) avoids duplicate push while surfacing the mild inbox item", () => run(async h => {
+test("direct smart-router escalation (notifiedDirectly) avoids duplicate push, keeps Inbox empty, and exposes rateLimitedAgentIds", () => run(async h => {
   h.agent.status = "error";
   h.agent.activeTurn = null;
   h.agent.updatedAt = iso();
@@ -645,9 +700,8 @@ test("direct smart-router escalation (notifiedDirectly) avoids duplicate push wh
   await tick(100);
   assert.equal(h.sent.length, 0);
   const snap = await h.snapshot(true);
-  assert.equal(snap.items.length, 1);
-  assert.equal(snap.items[0]?.kind, "error");
-  assert.equal(snap.items[0]?.kind === "error" && snap.items[0].failureKind, "rate_limit");
+  assert.deepEqual(snap.items, [], "direct smart-router rate_limit escalation must stay out of Inbox");
+  assert.deepEqual(snap.rateLimitedAgentIds, [h.agent.id]);
 }));
 
 test("real faults (ENOSPC / process crash) stay danger errors with original fault push copy", () => run(async h => {

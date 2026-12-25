@@ -933,3 +933,94 @@ test("cross-host primary return target preserves PA precedence and custom unique
     customA,
   );
 });
+
+test("rate-limit errors are stripped from Inbox items across live/cached/legacy hosts while live-ready hosts expose rateLimitedAgentKeys", () => {
+  const now = 200_000;
+  resetCrossHostStoreForTests({ now: () => now });
+  const hosts: PluginHostSummary[] = [
+    { serverId: "host-new", label: "New Host", status: "online" },
+    { serverId: "host-legacy", label: "Legacy Host", status: "online" },
+    { serverId: "host-offline", label: "Offline Host", status: "offline" },
+  ];
+  syncKnownHostSummaries(hosts);
+
+  const realFault = {
+    ...makeErrorItem("host-new", "New Host", "agent-crash", now),
+    errorMessage: "ENOSPC: no space left on device",
+    failureKind: "error" as const,
+  };
+  const legacyRateLimit = {
+    ...makeErrorItem("host-legacy", "Legacy Host", "agent-legacy-quota", now),
+    errorMessage: "You've hit your 5-hour usage limit",
+    failureKind: "rate_limit" as const,
+  };
+  const cachedRateLimit = {
+    ...makeErrorItem("host-offline", "Offline Host", "agent-cached-quota", now),
+    errorMessage: "You've hit your weekly usage limit",
+    failureKind: "rate_limit" as const,
+  };
+
+  hydrateDeviceInboxCache({
+    hosts: {
+      "host-offline": {
+        savedAtMs: now - 5_000,
+        snapshot: {
+          ...makeSnapshot("host-offline", "Offline Host", [cachedRateLimit], now - 5_000),
+          rateLimitedAgentIds: ["agent-cached-quota"],
+        },
+      },
+    },
+    settledAt: {},
+    dismissedAgents: {},
+    pendingReads: {},
+    pendingReadOps: {},
+    pendingReadTombstones: {},
+  });
+
+  receiveHostSnapshot(
+    {
+      ...makeSnapshot("host-new", "New Host", [realFault], now),
+      rateLimitedAgentIds: ["agent-new-quota"],
+    },
+    "subscription",
+    now,
+  );
+  // Pre-upgrade legacy host still sends a rate_limit item in snapshot.items.
+  receiveHostSnapshot(
+    makeSnapshot("host-legacy", "Legacy Host", [legacyRateLimit], now),
+    "subscription",
+    now,
+  );
+
+  const view = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    nowMs: now,
+  });
+
+  // Inbox visible items must contain ONLY the real fault (0 rate-limit items across all hosts).
+  assert.deepEqual(
+    view.items.map((item) => item.agentId),
+    ["agent-crash"],
+  );
+  // Live-ready hosts expose rateLimitedAgentKeys (both native field and legacy-host fallback); offline host does not.
+  assert.deepEqual(
+    [...view.rateLimitedAgentKeys].sort(),
+    ["host-legacy:agent-legacy-quota", "host-new:agent-new-quota"],
+  );
+
+  // Syncing/failed/timed-out host must not leak stale rateLimitedAgentKeys.
+  markHostSyncFailed("host-new", "timeout", "rpc", now + 100);
+  const degraded = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    nowMs: now + 100,
+  });
+  assert.deepEqual([...degraded.rateLimitedAgentKeys], ["host-legacy:agent-legacy-quota"]);
+
+  // Exported device cache strips rateLimitedAgentIds and cached rate_limit items.
+  const exported = exportDeviceInboxCache();
+  assert.equal(exported.hosts["host-new"]?.snapshot.rateLimitedAgentIds, undefined);
+  assert.deepEqual(exported.hosts["host-legacy"]?.snapshot.items, []);
+  assert.deepEqual(exported.hosts["host-offline"]?.snapshot.items, []);
+});

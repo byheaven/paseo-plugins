@@ -280,6 +280,7 @@ function snapshotSignature(snapshot: HostInboxSnapshot, latestPromptMs: number):
     primaryReturnCandidates: snapshot.primaryReturnCandidates ?? [],
     workspaceActivityAtMs: snapshot.workspaceActivityAtMs,
     awaitingWorkspaceIds: snapshot.awaitingWorkspaceIds,
+    rateLimitedAgentIds: snapshot.rateLimitedAgentIds,
     pendingAnnotationAgentIds: snapshot.pendingAnnotationAgentIds,
     items: snapshot.items,
   });
@@ -765,6 +766,8 @@ export class InboxIndexer {
     }
 
     const items: PersistedInboxItem[] = [];
+    const hiddenErrors: ErrorInboxItem[] = [];
+    const rateLimitedAgentIds: string[] = [];
     const workspaceAgents: ListedAgent[] = [];
     const awaitingWorkspaceIds = new Set<string>();
     const competingQuestions: NativeQuestionInboxItem[][] = [];
@@ -1001,7 +1004,7 @@ export class InboxIndexer {
       if (errorDisposition.kind === "surface") {
         const error = errorDisposition.error;
         const occurredAtIso = error.occurredAt ? new Date(error.occurredAt).toISOString() : "";
-        items.push({
+        const errorItem: ErrorInboxItem = {
           fingerprint: `err:${identity.serverId}:${agent.id}:${occurredAtIso}:${fingerprintString(error.message)}`,
           kind: "error",
           serverId: identity.serverId,
@@ -1022,7 +1025,15 @@ export class InboxIndexer {
           turnId: error.turnId,
           failureKind: error.failureKind,
           ...(error.retrySummary ? { retrySummary: error.retrySummary } : {}),
-        });
+        };
+        if (error.failureKind === "rate_limit") {
+          // Keep unhandled quota stops out of Inbox lists/counts while preserving tracked error state
+          // for direct push notifications, turn-retry cleanup, and Workspaces row badges.
+          hiddenErrors.push(errorItem);
+          rateLimitedAgentIds.push(agent.id);
+        } else {
+          items.push(errorItem);
+        }
         continue;
       }
 
@@ -1157,6 +1168,10 @@ export class InboxIndexer {
         this.trackedErrors.set(item.agentId, item);
       }
     }
+    for (const hiddenError of hiddenErrors) {
+      activeErrorAgents.add(hiddenError.agentId);
+      this.trackedErrors.set(hiddenError.agentId, hiddenError);
+    }
     for (const key of Array.from(this.trackedPermissions.keys())) {
       if (!activePermissionKeys.has(key)) {
         this.trackedPermissions.delete(key);
@@ -1244,6 +1259,7 @@ export class InboxIndexer {
       revision: this.revision,
       workspaceActivityAtMs: Object.fromEntries([...activity].sort(([a], [b]) => a.localeCompare(b))),
       ...(awaitingWorkspaceIds.size ? { awaitingWorkspaceIds: [...awaitingWorkspaceIds].sort() } : {}),
+      ...(rateLimitedAgentIds.length > 0 ? { rateLimitedAgentIds: rateLimitedAgentIds.sort() } : {}),
       ...(pendingAnnotationAgentIds.length > 0 ? { pendingAnnotationAgentIds } : {}),
       items: visibleItems,
       primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
