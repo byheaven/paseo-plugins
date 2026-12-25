@@ -57,6 +57,7 @@ import {
   type WorkspaceAgentSummary,
 } from "../shared/rpc";
 import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
+import { markHomeDirty } from "./cross-host-home-store";
 import { messages } from "./i18n";
 import {
   canonicalDesignKey,
@@ -788,6 +789,7 @@ export function DesignPanel({
         latest.current.calls.editText({ ...storageTarget, slug, artboardId, target, before, after, expected }),
       renameDesign: async (slug, title) => {
         await latest.current.calls.renameDesign({ ...storageTarget, slug, title });
+        markHomeDirty();
       },
       exportDesign: (slug) => latest.current.calls.exportDesign({ ...storageTarget, slug }),
       exportArtboardPng: (slug, artboardId, height) =>
@@ -796,14 +798,20 @@ export function DesignPanel({
       uploadAsset: (slug, input) => latest.current.calls.uploadAsset({ ...storageTarget, slug, ...input }),
       removeInsertedImage: (slug, artboardId, dcId, expected) =>
         latest.current.calls.removeInsertedImage({ ...storageTarget, slug, artboardId, dcId, expected }),
-      importDesign: (base64) => {
+      importDesign: async (base64) => {
         const ws = latest.current.boundWorkspaceId;
-        if (!ws) return Promise.reject(new Error("Cannot import into a read-only archive."));
-        return latest.current.calls.importDesign({ workspaceId: ws, base64 });
+        if (!ws) throw new Error("Cannot import into a read-only archive.");
+        const res = await latest.current.calls.importDesign({ workspaceId: ws, base64 });
+        markHomeDirty();
+        return res;
       },
       pickZip,
       pickImage,
-      deleteDesign: async (slug) => (await latest.current.calls.deleteDesign({ ...storageTarget, slug })).trashedTo,
+      deleteDesign: async (slug) => {
+        const res = await latest.current.calls.deleteDesign({ ...storageTarget, slug });
+        markHomeDirty();
+        return res.trashedTo;
+      },
       saveTweaks: (slug, values) => latest.current.calls.saveTweaks({ ...storageTarget, slug, values }),
       moveArtboard: async (slug, artboardId, position) => {
         await latest.current.calls.moveArtboard({ ...storageTarget, slug, artboardId, position });
@@ -852,16 +860,23 @@ export function DesignPanel({
         : undefined,
       getSyncStatus: (opts) => latest.current.calls.getSyncStatus({ ...storageTarget, ...(opts ?? {}) }),
       syncDesigns: boundWorkspaceId
-        ? (opts) => latest.current.calls.syncDesigns({ workspaceId: boundWorkspaceId, ...(opts ?? {}) })
+        ? async (opts) => {
+            const res = await latest.current.calls.syncDesigns({ workspaceId: boundWorkspaceId, ...(opts ?? {}) });
+            markHomeDirty();
+            return res;
+          }
         : undefined,
       resolveSyncConflict: boundWorkspaceId
-        ? (slug, strategy, expected) =>
-            latest.current.calls.resolveSyncConflict({
+        ? async (slug, strategy, expected) => {
+            const res = await latest.current.calls.resolveSyncConflict({
               workspaceId: boundWorkspaceId,
               slug,
               strategy,
               ...(expected ?? {}),
-            })
+            });
+            markHomeDirty();
+            return res;
+          }
         : undefined,
       publishPrDecisionCard: boundWorkspaceId
         ? (slug, prNumber) =>

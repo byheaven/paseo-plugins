@@ -11,18 +11,23 @@ export interface ThumbnailFrameInput {
   staticOnly?: boolean;
 }
 
-/** Mounts an isolated, non-interactive iframe thumbnail on web. Returns a cleanup function. */
-export function mountThumbnailFrame(input: ThumbnailFrameInput): () => void {
-  const { host, html, pageWidth, pageHeight, width, height, staticOnly } = input;
+export interface ThumbnailFrameHandle {
+  /** Updates iframe scale and centering in place on pure container resize (zero reload flash). */
+  updateSize(width: number, height: number): void;
+  destroy(): void;
+}
+
+function applyFrameLayout(
+  frame: HTMLIFrameElement,
+  pageWidth: number,
+  pageHeight: number | null,
+  width: number,
+  height: number,
+): void {
+  if (pageWidth <= 0 || width <= 0 || height <= 0) return;
   const frameHeight = pageHeight ?? Math.round((pageWidth * height) / width);
+  if (frameHeight <= 0) return;
   const scale = Math.min(width / pageWidth, height / frameHeight);
-  const frame = host.ownerDocument.createElement("iframe");
-  // No allow-same-origin: the design runs in an opaque origin and cannot reach Paseo.
-  // Remote covers go further and disable all scripts (`sandbox=""`).
-  frame.setAttribute("sandbox", staticOnly ? "" : "allow-scripts");
-  frame.setAttribute("tabindex", "-1");
-  frame.setAttribute("aria-hidden", "true");
-  frame.setAttribute("loading", "lazy");
   Object.assign(frame.style, {
     position: "absolute",
     left: `${(width - pageWidth * scale) / 2}px`,
@@ -35,7 +40,31 @@ export function mountThumbnailFrame(input: ThumbnailFrameInput): () => void {
     pointerEvents: "none",
     background: "transparent",
   });
+}
+
+/**
+ * Mounts an isolated, non-interactive iframe thumbnail on web. Callers must destroy and remount
+ * whenever `html`, `pageWidth`, `pageHeight`, or `staticOnly` changes so sandbox boundaries stay
+ * immutable; pure container size changes reuse the live iframe via `updateSize` (H7).
+ */
+export function mountThumbnailFrame(input: ThumbnailFrameInput): ThumbnailFrameHandle {
+  const { host, html, pageWidth, pageHeight, width, height, staticOnly } = input;
+  const frame = host.ownerDocument.createElement("iframe");
+  // No allow-same-origin: the design runs in an opaque origin and cannot reach Paseo.
+  // Remote covers go further and disable all scripts (`sandbox=""`).
+  frame.setAttribute("sandbox", staticOnly ? "" : "allow-scripts");
+  frame.setAttribute("tabindex", "-1");
+  frame.setAttribute("aria-hidden", "true");
+  frame.setAttribute("loading", "lazy");
+  applyFrameLayout(frame, pageWidth, pageHeight, width, height);
   frame.srcdoc = staticOnly ? html : buildSrcdoc(html);
   host.append(frame);
-  return () => frame.remove();
+  return {
+    updateSize(nextWidth: number, nextHeight: number) {
+      applyFrameLayout(frame, pageWidth, pageHeight, nextWidth, nextHeight);
+    },
+    destroy() {
+      frame.remove();
+    },
+  };
 }

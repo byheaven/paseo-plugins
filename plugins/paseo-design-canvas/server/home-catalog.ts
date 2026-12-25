@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { compareLwwStamps, mergeCatalogEntries } from "../shared/catalog-lww";
 import {
   catalogScopeKeySchema,
   type DesignCategory,
@@ -94,75 +95,7 @@ export function emptyRemoteCatalog(): RemoteCatalogFile {
   return { version: 1, entries: {}, migratedSlugs: {} };
 }
 
-/**
- * Total order on `(ts, seq, deviceId)` LWW stamps so concurrent edits across machines with clock
- * skew or equal wall-clock timestamps always converge deterministically on every device.
- */
-export function compareLwwStamps(a: LwwStamp | undefined, b: LwwStamp | undefined): number {
-  if (!a && !b) return 0;
-  if (!a) return -1;
-  if (!b) return 1;
-  if (a.ts !== b.ts) return a.ts > b.ts ? 1 : -1;
-  if (a.seq !== b.seq) return a.seq > b.seq ? 1 : -1;
-  if (a.deviceId !== b.deviceId) return a.deviceId > b.deviceId ? 1 : -1;
-  return 0;
-}
-
-function mergeBoolField(
-  aVal: boolean | undefined,
-  aStamp: LwwStamp | undefined,
-  bVal: boolean | undefined,
-  bStamp: LwwStamp | undefined,
-): { value?: boolean; stamp?: LwwStamp } {
-  if (aVal === undefined && bVal === undefined) return {};
-  if (aVal === undefined) return { value: bVal, stamp: bStamp };
-  if (bVal === undefined) return { value: aVal, stamp: aStamp };
-  const cmp = compareLwwStamps(aStamp, bStamp);
-  if (cmp > 0) return { value: aVal, stamp: aStamp };
-  if (cmp < 0) return { value: bVal, stamp: bStamp };
-  return aVal || !bVal ? { value: aVal, stamp: aStamp ?? bStamp } : { value: bVal, stamp: bStamp ?? aStamp };
-}
-
-function categoryRank(value: DesignCategory | null): number {
-  if (value === "live") return 2;
-  if (value === "new") return 1;
-  return 0;
-}
-
-function mergeCategoryField(
-  aVal: DesignCategory | null | undefined,
-  aStamp: LwwStamp | undefined,
-  bVal: DesignCategory | null | undefined,
-  bStamp: LwwStamp | undefined,
-): { value?: DesignCategory | null; stamp?: LwwStamp } {
-  if (aVal === undefined && bVal === undefined) return {};
-  if (aVal === undefined) return { value: bVal, stamp: bStamp };
-  if (bVal === undefined) return { value: aVal, stamp: aStamp };
-  const cmp = compareLwwStamps(aStamp, bStamp);
-  if (cmp > 0) return { value: aVal, stamp: aStamp };
-  if (cmp < 0) return { value: bVal, stamp: bStamp };
-  return categoryRank(aVal) >= categoryRank(bVal)
-    ? { value: aVal, stamp: aStamp ?? bStamp }
-    : { value: bVal, stamp: bStamp ?? aStamp };
-}
-
-export function mergeCatalogEntries(
-  a: HomeCatalogEntry | undefined,
-  b: HomeCatalogEntry | undefined,
-): HomeCatalogEntry {
-  if (!a) return b ? { ...b } : {};
-  if (!b) return { ...a };
-  const pinned = mergeBoolField(a.pinned, a.pinnedStamp, b.pinned, b.pinnedStamp);
-  const archived = mergeBoolField(a.archived, a.archivedStamp, b.archived, b.archivedStamp);
-  const category = mergeCategoryField(a.category, a.categoryStamp, b.category, b.categoryStamp);
-  return {
-    ...(pinned.value !== undefined && pinned.stamp ? { pinned: pinned.value, pinnedStamp: pinned.stamp } : {}),
-    ...(archived.value !== undefined && archived.stamp ? { archived: archived.value, archivedStamp: archived.stamp } : {}),
-    ...(category.value !== undefined && category.stamp ? { category: category.value, categoryStamp: category.stamp } : {}),
-    ...(b.slug ?? a.slug ? { slug: b.slug ?? a.slug } : {}),
-    ...(b.designId ?? a.designId ? { designId: b.designId ?? a.designId } : {}),
-  };
-}
+export { compareLwwStamps, mergeCatalogEntries };
 
 function maxStampSeqInEntry(entry: HomeCatalogEntry | undefined): number {
   if (!entry) return 0;
@@ -382,6 +315,7 @@ export interface EffectiveCatalogState {
   archivedAt: number | null;
   categoryOverride: DesignCategory | null;
   category: DesignCategory;
+  entry: HomeCatalogEntry | null;
 }
 
 /** Resolves effective Home presentation state for one design from a scope catalog (H6). */
@@ -407,6 +341,7 @@ export function resolveEffectiveCatalogState(
     archivedAt: archived ? (merged?.archivedStamp?.ts ?? null) : null,
     categoryOverride,
     category,
+    entry: merged ?? null,
   };
 }
 
@@ -550,6 +485,8 @@ export interface CatalogMutationInput {
   repoNodeId?: string | null;
   designId?: string | null;
   slug: string;
+  minStampTs?: number;
+  minStampSeq?: number;
   patch: {
     pinned?: boolean;
     archived?: boolean;
@@ -603,18 +540,32 @@ export async function mutateLocalHomeCatalog(input: CatalogMutationInput): Promi
       delete scope.entries[legacyKey];
     }
 
-    // Strict Lamport monotonicity capped at MAX_CATALOG_SEQ: once seq reaches the safe ceiling,
-    // advance ts by +1 instead of overflowing MAX_SAFE_INTEGER.
-    const maxKnownTs = maxStampTsInEntry(existing);
-    const maxKnownSeq = Math.max(current.seq, maxStampSeqInScope(scope), maxStampSeqInEntry(existing));
+    // Strict Lamport monotonicity capped at MAX_CATALOG_SEQ: honor any peer-observed lower bound
+    // (`minStampTs`/`minStampSeq`) so slow-clock hosts strictly win over peer state without bouncing.
+    const observedTsFloor =
+      input.minStampTs !== undefined && Number.isSafeInteger(input.minStampTs) && input.minStampTs >= 0
+        ? input.minStampTs
+        : 0;
+    const observedSeqFloor =
+      input.minStampSeq !== undefined && Number.isSafeInteger(input.minStampSeq) && input.minStampSeq >= 0
+        ? input.minStampSeq
+        : null;
+    const maxKnownTs = Math.max(maxStampTsInEntry(existing), observedTsFloor);
+    const maxKnownSeq = Math.max(
+      current.seq,
+      maxStampSeqInScope(scope),
+      maxStampSeqInEntry(existing),
+      observedSeqFloor ?? 0,
+    );
+    const minTsNoSeq = observedTsFloor > 0 && observedSeqFloor === null ? observedTsFloor + 1 : 0;
     let nextSeq: number;
     let nextTs: number;
     if (maxKnownSeq < MAX_CATALOG_SEQ) {
       nextSeq = maxKnownSeq + 1;
-      nextTs = Math.max(now(), maxKnownTs);
+      nextTs = Math.max(now(), maxKnownTs, minTsNoSeq);
     } else {
       nextSeq = MAX_CATALOG_SEQ;
-      nextTs = Math.max(now(), maxKnownTs + 1);
+      nextTs = Math.max(now(), maxKnownTs + 1, minTsNoSeq);
     }
     if (!Number.isSafeInteger(nextTs) || nextTs > MAX_CATALOG_TS) {
       throw new CorruptHomeCatalogError("Catalog timestamp reached maximum safe integer ceiling.");

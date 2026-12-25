@@ -15,6 +15,8 @@ import {
   homeCatalogEntrySchema,
   livingRuntimeStatusSchema,
   manifestSchema,
+  MAX_CATALOG_SEQ,
+  MAX_CATALOG_TS,
   moveStyleSchema,
   slugSchema,
   storageKeySchema,
@@ -245,8 +247,14 @@ export const homeDesignSchema = designSummarySchema.extend({
   catalogScopeId: z.string().min(1),
   syncScope: z.enum(["github", "local_only"]),
   repositoryId: z.string().nullable(),
+  /** Unambiguous single-repo hint preserved on orphaned unassigned designs for cross-host rescue. */
+  originRepositoryId: z.string().nullable().optional(),
   remoteCommit: z.string().nullable(),
   remoteContentDigest: z.string().nullable().optional(),
+  /** Portable content digest shared by local and remote copies for exact deduplication and cover stability. */
+  contentDigest: z.string().nullable().optional(),
+  /** Full resolved LWW catalog entry (including tombstone stamps) for cross-host state convergence. */
+  catalogEntry: homeCatalogEntrySchema.nullable().optional(),
   workspaceId: z.string().nullable(),
   storageKey: storageKeySchema.nullable(),
   directory: z.string().nullable(),
@@ -293,6 +301,9 @@ export const updateHomeDesignState = defineRpc({
       scopeId: z.string().trim().min(1).max(200),
       designId: designIdSchema.nullable().optional(),
       slug: slugSchema,
+      /** Optional lower-bound LWW stamp observed across peer hosts so slow-clock mutations strictly win. */
+      minStampTs: z.number().int().min(0).max(MAX_CATALOG_TS).optional(),
+      minStampSeq: z.number().int().min(0).max(MAX_CATALOG_SEQ).optional(),
       patch: z
         .object({
           pinned: z.boolean().optional(),

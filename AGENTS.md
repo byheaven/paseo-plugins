@@ -6,6 +6,10 @@
 - Shared source lives in `common/` and is copied into each consuming plugin so every plugin builds and packs standalone. After editing `common/`, run `node scripts/sync-common.mjs` and verify `node scripts/sync-common.mjs --check` plus `bun test common scripts`.
 - Keep this public repository strictly generic and sanitized: no personal emails, local home paths, host names/IPs, bot/schedule IDs, or private configs. Commit author and committer must use GitHub's noreply identity (`30173023+byheaven@users.noreply.github.com`).
 
+## Verification
+
+- Verify any plugin with a multi-host client view, shared list/cache, or background refresh under multi-host isolation (two hosts returning overlapping and host-unique items, plus single-host offline or timeout degradation) and open-stability checks (zero duplicate cards, zero cross-host cache clobbering, and zero multi-stage list flicker/jump during initial mount)—single-daemon static screenshots alone are insufficient.
+
 ## Per-Plugin Static Registry Releases
 
 - Installed daemons track per-plugin commits through the custom static Paseo Registry at `https://byheaven.github.io/plugins/byheaven/<plugin-id>.json` (`paseo plugin install byheaven.github.io/byheaven/<plugin-id>`).
