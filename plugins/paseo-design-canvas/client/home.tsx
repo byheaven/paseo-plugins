@@ -2,34 +2,61 @@ import {
   type PluginClientContext,
   type PluginScreenProps,
   type PluginSidebarItemProps,
-  useRpc,
+  useHosts,
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
-import { type ComponentType, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { focusManager, useQuery } from "@tanstack/react-query";
+import {
+  type ComponentType,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 import type { DesignCategory } from "../shared/design";
 import {
-  getCover,
-  getCoverImage,
-  type HomeDesign,
-  type HomeProject,
-  listHome,
-  refreshHomeRemote,
-  updateHomeDesignState,
-} from "../shared/rpc";
+  type AggregatedDesignCopy,
+  type AggregatedHomeDesign,
+  type AggregatedHomeProject,
+  compareAggregatedCards,
+} from "../shared/home-aggregate";
 import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
+import {
+  canTriggerForegroundRefresh,
+  computeHomeCoverQueryKey,
+  consumeHomeDirty,
+  getCrossHostHomeState,
+  mutateHomeDesignStateCrossHost,
+  noteForegroundRefresh,
+  refreshAllOnlineHosts,
+  runManualRemoteRefresh,
+  runSilentBackgroundRemoteRefresh,
+  subscribeCrossHostHomeStore,
+} from "./cross-host-home-store";
+import {
+  type ConnectedDesignHostBridge,
+  getCoverImageOnHost,
+  getCoverOnHost,
+  hasRegisteredDesignHost,
+  openDesignOnHost,
+  subscribeHostBridgeChanges,
+} from "./host-bridge";
 import { messages } from "./i18n";
 import { PLUGIN_ICON_SVG } from "./icons";
 import { livingStaleMeta, type Translate } from "./living";
-import { openDesignFromHome } from "./open";
 import { Thumbnail } from "./thumbnail";
 
 export const HOME_SCREEN_ID = "home";
 
 const WORKSPACE_REVEAL_MS = 2_000;
+const BRIDGE_CHANGE_DEBOUNCE_MS = 80;
 const CARD_MIN = 256;
 const CARD_MAX = 376;
 const GAP = 18;
@@ -49,28 +76,17 @@ export function HomeSidebarItem({ currentScreen, openScreen }: PluginSidebarItem
   );
 }
 
-interface HomeCard extends HomeDesign {
-  projectKey: string;
-  projectLabel: string;
-  projectActiveWorkspaceId: string | null;
-}
-
 interface ProjectSectionView {
-  project: HomeProject;
+  project: AggregatedHomeProject;
   label: string;
-  liveCards: HomeCard[];
-  newCards: HomeCard[];
+  liveCards: AggregatedHomeDesign[];
+  newCards: AggregatedHomeDesign[];
   totalCount: number;
 }
 
 interface OpeningCard {
-  key: string;
+  identityKey: string;
   label: string;
-}
-
-/** Stays the same while the design moves to its new workspace, unlike the card's id. */
-function openingKey(card: HomeCard): string {
-  return card.storageKey ? `${card.storageKey}:${card.slug}` : card.cardId;
 }
 
 function describe(error: unknown): string {
@@ -99,99 +115,177 @@ function relativeTime(at: number, now: number, locale: string): string {
   }
 }
 
-function sortCardsPinnedFirst(cards: readonly HomeCard[]): HomeCard[] {
-  return [...cards].sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    if (a.pinned && b.pinned && a.pinnedAt !== b.pinnedAt) {
-      return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
-    }
-    return b.updatedAt - a.updatedAt;
-  });
-}
-
-export function homeScreen(client: PluginClientContext): ComponentType<PluginScreenProps> {
+export function homeScreen(
+  _client: PluginClientContext,
+  bridge: ConnectedDesignHostBridge,
+): ComponentType<PluginScreenProps> {
   return function HomeScreen(props) {
-    return <Home {...props} client={client} />;
+    return <Home {...props} bridge={bridge} />;
   };
 }
 
-function Home({ theme, layout, navigation, client }: PluginScreenProps & { client: PluginClientContext }) {
+function Home({
+  theme,
+  layout,
+  navigation,
+  host,
+  bridge,
+}: PluginScreenProps & { bridge: ConnectedDesignHostBridge }) {
   const colors = theme.colors;
   const compact = layout.compact;
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
-  const callListHome = useRpc(listHome);
-  const callUpdateState = useRpc(updateHomeDesignState);
-  const callRefreshRemote = useRpc(refreshHomeRemote);
+  const hosts = useHosts();
   const settings = useSettings(designCanvasSettings);
   const placement: PanelPlacement = settings.status === "ready" ? settings.values.defaultPlacement : "explorer";
 
-  const home = useQuery({
-    queryKey: ["home"],
-    queryFn: () => callListHome({}),
-    refetchInterval: 8000,
-  });
-  const projects = home.data?.projects ?? [];
+  // Ensure this screen's own installation is registered synchronously before the first batch fetch.
+  useLayoutEffect(() => {
+    bridge.ensureHost(host.id, host.label);
+  }, [bridge, host.id, host.label]);
 
-  const [opening, setOpening] = useState<OpeningCard | null>(null);
-  const [mutatingCardId, setMutatingCardId] = useState<string | null>(null);
-  const [refreshingRemote, setRefreshingRemote] = useState(false);
-  const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
-  const [showArchived, setShowArchived] = useState(false);
-  const [menuCard, setMenuCard] = useState<HomeCard | null>(null);
-  const [innerWidth, setInnerWidth] = useState(0);
+  const storeView = useSyncExternalStore(
+    subscribeCrossHostHomeStore,
+    getCrossHostHomeState,
+    getCrossHostHomeState,
+  );
 
-  // One throttled non-blocking remote refresh on mount so Home stays instant while pulling latest cloud state.
-  const initialRefreshStarted = useRef(false);
+  const hostsRef = useRef(hosts);
+  hostsRef.current = hosts;
+  const hostIdRef = useRef(host.id);
+  hostIdRef.current = host.id;
+
+  const onlineHostKey = useMemo(
+    () =>
+      hosts
+        .filter((h) => h.status === "online")
+        .map((h) => h.serverId)
+        .sort()
+        .join("|"),
+    [hosts],
+  );
+
+  // Coalesced initial + online-host-set refresh, followed by at most one silent remote check (zero 8s polling).
   useEffect(() => {
-    if (initialRefreshStarted.current) return;
-    initialRefreshStarted.current = true;
-    void callRefreshRemote({ force: false })
-      .then((res) => {
-        if (res.refreshedRepos.length > 0 || res.syncedCatalogs.length > 0) {
-          void home.refetch();
-        }
-      })
-      .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    let cancelled = false;
+    const isDirty = consumeHomeDirty();
+    void refreshAllOnlineHosts({
+      hosts: hostsRef.current,
+      preferredHostId: hostIdRef.current,
+      waitForPending: !isDirty,
+    }).then(() => {
+      if (cancelled) return;
+      void runSilentBackgroundRemoteRefresh({
+        hosts: hostsRef.current,
+        preferredHostId: hostIdRef.current,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [onlineHostKey, host.id]);
+
+  const [bridgeRevision, setBridgeRevision] = useState(0);
+
+  // Late-registering or disconnecting peer host bundles trigger one debounced diff-checked merge.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = subscribeHostBridgeChanges(() => {
+      setBridgeRevision((prev) => prev + 1);
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void refreshAllOnlineHosts({
+          hosts: hostsRef.current,
+          preferredHostId: hostIdRef.current,
+          waitForPending: false,
+        });
+      }, BRIDGE_CHANGE_DEBOUNCE_MS);
+    });
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      unsub();
+    };
   }, []);
 
+  // Returning to foreground refreshes silently (throttled + diff-checked; zero redraw if unchanged).
+  useEffect(() => {
+    return focusManager.subscribe((focused) => {
+      if (!focused || !canTriggerForegroundRefresh()) return;
+      noteForegroundRefresh();
+      void refreshAllOnlineHosts({
+        hosts: hostsRef.current,
+        preferredHostId: hostIdRef.current,
+        waitForPending: false,
+      });
+    });
+  }, []);
+
+  const committed = storeView.committed;
+  const aggregated = committed?.aggregated ?? null;
+  const projects = aggregated?.projects ?? [];
+  const degradedHosts = aggregated?.degradedHosts ?? [];
+  const multiHost = (aggregated?.onlineHostCount ?? 1) > 1;
+  const snapshotNow = committed?.committedAtMs ?? Date.now();
+
+  const [opening, setOpening] = useState<OpeningCard | null>(null);
+  const [mutatingIdentityKey, setMutatingIdentityKey] = useState<string | null>(null);
+  const [refreshingRemote, setRefreshingRemote] = useState(false);
+  const [retryingDegraded, setRetryingDegraded] = useState(false);
+  const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  // Key the open Action Modal by canonical identityKey so it always reads the latest card state.
+  const [menuIdentityKey, setMenuIdentityKey] = useState<string | null>(null);
+  const [innerWidth, setInnerWidth] = useState(0);
+
   const labelForProject = useCallback(
-    (project: HomeProject) => (project.unassigned || !project.project.trim() ? t("homeUnassignedProject") : project.project),
+    (project: AggregatedHomeProject) => {
+      if (project.unassigned || !project.project.trim()) return t("homeUnassignedProject");
+      return project.hostDisambiguator ? `${project.project} · ${project.hostDisambiguator}` : project.project;
+    },
     [t],
   );
 
-  const { archivedCount, activeCount, filterableProjects, sections, visibleCount, hasAnySyncRepo } = useMemo(() => {
+  const {
+    archivedCount,
+    activeCount,
+    filterableProjects,
+    sections,
+    visibleCount,
+    hasAnySyncRepo,
+    cardsByIdentity,
+  } = useMemo(() => {
     let archivedTotal = 0;
     let activeTotal = 0;
     let syncRepoFound = false;
 
     const filterProjects: Array<{ projectKey: string; label: string; count: number }> = [];
     const builtSections: ProjectSectionView[] = [];
+    const byId = new Map<string, AggregatedHomeDesign>();
 
     for (const project of projects) {
-      if (project.repositoryId && (project.syncPolicy === "allowed_private" || project.syncPolicy === "allowed_public" || project.syncPolicy === "blocked_unknown")) {
+      if (
+        project.repositoryId &&
+        (project.syncPolicy === "allowed_private" ||
+          project.syncPolicy === "allowed_public" ||
+          project.syncPolicy === "blocked_unknown")
+      ) {
         syncRepoFound = true;
       }
       const pLabel = labelForProject(project);
       let projVisibleCount = 0;
-      const liveCards: HomeCard[] = [];
-      const newCards: HomeCard[] = [];
+      const liveCards: AggregatedHomeDesign[] = [];
+      const newCards: AggregatedHomeDesign[] = [];
 
       for (const design of project.designs) {
+        byId.set(design.identityKey, design);
         if (design.archived) archivedTotal += 1;
         else activeTotal += 1;
 
         if (design.archived !== showArchived) continue;
         projVisibleCount += 1;
-        const card: HomeCard = {
-          ...design,
-          projectKey: project.projectKey,
-          projectLabel: pLabel,
-          projectActiveWorkspaceId: project.activeWorkspaceId,
-        };
-        if (card.category === "live") liveCards.push(card);
-        else newCards.push(card);
+        if (design.category === "live") liveCards.push(design);
+        else newCards.push(design);
       }
 
       if (projVisibleCount > 0) {
@@ -199,8 +293,8 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
         builtSections.push({
           project,
           label: pLabel,
-          liveCards: sortCardsPinnedFirst(liveCards),
-          newCards: sortCardsPinnedFirst(newCards),
+          liveCards: [...liveCards].sort(compareAggregatedCards),
+          newCards: [...newCards].sort(compareAggregatedCards),
           totalCount: projVisibleCount,
         });
       }
@@ -219,9 +313,12 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
       filterableProjects: filterProjects,
       sections: shownSections,
       visibleCount: shownCount,
-      hasAnySyncRepo: Boolean(home.data?.hasSyncRepos) || syncRepoFound,
+      hasAnySyncRepo: Boolean(aggregated?.hasSyncRepos) || syncRepoFound,
+      cardsByIdentity: byId,
     };
-  }, [projects, home.data?.hasSyncRepos, labelForProject, showArchived, selectedProjectKey]);
+  }, [projects, aggregated?.hasSyncRepos, labelForProject, showArchived, selectedProjectKey]);
+
+  const menuCard = menuIdentityKey ? (cardsByIdentity.get(menuIdentityKey) ?? null) : null;
 
   const activeProjectFilter =
     selectedProjectKey && filterableProjects.some((p) => p.projectKey === selectedProjectKey)
@@ -232,8 +329,10 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
     if (refreshingRemote) return;
     setRefreshingRemote(true);
     try {
-      const res = await callRefreshRemote({ force: true });
-      await home.refetch();
+      const res = await runManualRemoteRefresh({
+        hosts: hostsRef.current,
+        preferredHostId: hostIdRef.current,
+      });
       if (res.errors.length > 0) {
         toast.error(t("error", { error: `${res.errors[0]!.repositoryId}: ${res.errors[0]!.error}` }));
       } else if (res.refreshedRepos.length > 0) {
@@ -246,90 +345,234 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
     } finally {
       setRefreshingRemote(false);
     }
-  }, [callRefreshRemote, home, refreshingRemote, t, toast]);
+  }, [refreshingRemote, t, toast]);
+
+  const handleRetryDegraded = useCallback(async () => {
+    if (retryingDegraded) return;
+    setRetryingDegraded(true);
+    try {
+      await refreshAllOnlineHosts({
+        hosts: hostsRef.current,
+        preferredHostId: hostIdRef.current,
+        waitForPending: true,
+        retryUnidentified: true,
+      });
+    } finally {
+      setRetryingDegraded(false);
+    }
+  }, [retryingDegraded]);
 
   const mutateCardState = useCallback(
     async (
-      card: HomeCard,
+      card: AggregatedHomeDesign,
       patch: { pinned?: boolean; archived?: boolean; category?: DesignCategory | null },
       successMessage: string,
     ) => {
-      if (mutatingCardId) return;
-      setMutatingCardId(card.cardId);
+      if (mutatingIdentityKey) return;
+      setMutatingIdentityKey(card.identityKey);
       try {
-        await callUpdateState({
-          scopeType: card.catalogScopeType,
-          scopeId: card.catalogScopeId,
-          designId: card.designId,
-          slug: card.slug,
+        await mutateHomeDesignStateCrossHost({
+          card,
           patch,
+          hosts: hostsRef.current,
+          preferredHostId: hostIdRef.current,
         });
-        setMenuCard(null);
+        setMenuIdentityKey(null);
         toast.show(successMessage, { variant: "success" });
-        await home.refetch();
       } catch (failure) {
         toast.error(t("error", { error: describe(failure) }));
       } finally {
-        setMutatingCardId(null);
+        setMutatingIdentityKey(null);
       }
     },
-    [callUpdateState, home, mutatingCardId, t, toast],
+    [mutatingIdentityKey, t, toast],
   );
 
-  async function openCard(card: HomeCard) {
-    if (opening) return;
-    setOpening({ key: openingKey(card), label: openingLabel(card) });
-    try {
-      const result = await openDesignFromHome({
-        client,
-        navigation,
-        source: card.source,
-        repositoryId: card.repositoryId,
-        designId: card.designId,
-        remoteCommit: card.remoteCommit,
-        remoteContentDigest: card.remoteContentDigest ?? null,
-        preferredWorkspaceId: card.projectActiveWorkspaceId,
-        workspaceId: card.workspaceId,
-        storageKey: card.storageKey,
-        slug: card.slug,
-        placement,
-        compact,
-      });
-      if (result.agentError) toast.error(t("homeOpenedWithoutChat", { error: result.agentError }));
-      // The host needs a moment to bring up a new workspace; until then the card still says it is opening.
-      setTimeout(() => {
+  const openingLabel = useCallback(
+    (source: "local" | "remote", orphaned: boolean): string =>
+      t(source === "remote" ? "homePullingDesign" : orphaned ? "homeOpeningFresh" : "homeOpening"),
+    [t],
+  );
+
+  const openCard = useCallback(
+    async (card: AggregatedHomeDesign) => {
+      if (opening) return;
+      if (card.ownerServerId !== host.id && !navigation) {
+        toast.error(t("homeNavigationUnavailable"));
+        return;
+      }
+      setOpening({ identityKey: card.identityKey, label: openingLabel(card.source, card.orphaned) });
+      try {
+        const result = await openDesignOnHost(card.ownerServerId, {
+          navigation,
+          source: card.source,
+          repositoryId: card.repositoryId,
+          designId: card.primaryOpenDesignId,
+          remoteCommit: card.remoteCommit,
+          remoteContentDigest: card.remoteContentDigest ?? null,
+          preferredWorkspaceId: card.projectActiveWorkspaceId,
+          workspaceId: card.workspaceId,
+          storageKey: card.storageKey,
+          slug: card.slug,
+          placement,
+          compact,
+        });
+        if (result.cancelled) {
+          setOpening(null);
+          return;
+        }
+        if (result.agentError) toast.error(t("homeOpenedWithoutChat", { error: result.agentError }));
+        setTimeout(() => {
+          setOpening(null);
+          if (result.fresh || card.source === "remote") {
+            void refreshAllOnlineHosts({
+              hosts: hostsRef.current,
+              preferredHostId: hostIdRef.current,
+              onlyServerIds: [card.ownerServerId],
+            });
+          }
+        }, WORKSPACE_REVEAL_MS);
+      } catch (failure) {
+        toast.error(t("homeOpenFailed", { title: card.title, error: describe(failure) }));
         setOpening(null);
-        if (result.fresh || card.source === "remote") void home.refetch();
-      }, WORKSPACE_REVEAL_MS);
-    } catch (failure) {
-      toast.error(t("homeOpenFailed", { title: card.title, error: describe(failure) }));
-      setOpening(null);
-    }
-  }
+      }
+    },
+    [compact, host.id, navigation, opening, openingLabel, placement, t, toast],
+  );
+
+  const openAlternateCopy = useCallback(
+    async (card: AggregatedHomeDesign, copy: AggregatedDesignCopy) => {
+      if (opening) return;
+      // If pulling a divergent remote copy into this host's sole active workspace would collide with
+      // the local copy of the same slug, route straight to the local copy so the user can sync safely
+      // inside the canvas without triggering a directory collision error.
+      if (copy.pullCollidesWithLocal && card.source === "local" && card.ownerServerId === copy.serverId) {
+        setMenuIdentityKey(null);
+        await openCard(card);
+        return;
+      }
+      if (copy.serverId !== host.id && !navigation) {
+        toast.error(t("homeNavigationUnavailable"));
+        return;
+      }
+      setMenuIdentityKey(null);
+      setOpening({ identityKey: card.identityKey, label: openingLabel(copy.source, copy.orphaned) });
+      try {
+        const result = await openDesignOnHost(copy.serverId, {
+          navigation,
+          source: copy.source,
+          repositoryId: copy.repositoryId,
+          designId: copy.designId,
+          remoteCommit: copy.remoteCommit,
+          remoteContentDigest: copy.remoteContentDigest,
+          preferredWorkspaceId: copy.pullCollidesWithLocal ? null : copy.targetActiveWorkspaceId,
+          workspaceId: copy.workspaceId,
+          storageKey: copy.storageKey,
+          slug: copy.slug,
+          placement,
+          compact,
+        });
+        if (result.cancelled) {
+          setOpening(null);
+          return;
+        }
+        if (result.agentError) toast.error(t("homeOpenedWithoutChat", { error: result.agentError }));
+        setTimeout(() => {
+          setOpening(null);
+          if (result.fresh || copy.source === "remote") {
+            void refreshAllOnlineHosts({
+              hosts: hostsRef.current,
+              preferredHostId: hostIdRef.current,
+              onlyServerIds: [copy.serverId],
+            });
+          }
+        }, WORKSPACE_REVEAL_MS);
+      } catch (failure) {
+        toast.error(t("homeOpenFailed", { title: card.title, error: describe(failure) }));
+        setOpening(null);
+      }
+    },
+    [compact, host.id, navigation, openCard, opening, openingLabel, placement, t, toast],
+  );
 
   const styles = useMemo(() => makeStyles(colors, compact), [colors, compact]);
-  const now = Date.now();
-
-  const openingLabel = (card: HomeCard): string =>
-    t(card.source === "remote" ? "homePullingDesign" : card.orphaned ? "homeOpeningFresh" : "homeOpening");
 
   let nativeCoverBudgetIndex = 0;
 
-  const metaForCard = (card: HomeCard): string => {
-    const parts: string[] = [];
-    if (card.source === "remote") parts.push(t("homeRemoteBadge"));
-    else if (card.contentConflict && card.workspaceName) parts.push(`${card.workspaceName} · ${t("homeConflictCopy")}`);
-    const rel = relativeTime(card.updatedAt, now, locale);
-    if (rel) parts.push(rel);
-    return parts.join(" · ");
-  };
+  const metaForCard = useCallback(
+    (card: AggregatedHomeDesign): string => {
+      const parts: string[] = [];
+      if (card.source === "remote") parts.push(t("homeRemoteBadge"));
+      else if (card.contentConflict && card.alternateCopies.length > 0) {
+        parts.push(t("homeOtherCopiesCue", { count: card.alternateCopies.length }));
+      }
+      const rel = relativeTime(card.updatedAt, snapshotNow, locale);
+      if (rel) parts.push(rel);
+      return parts.join(" · ");
+    },
+    [locale, snapshotNow, t],
+  );
 
-  const livingBadgeForCard = (card: HomeCard): { text: string; tone: "ready" | "stale" } | null => {
-    if (card.livingCandidateReady) return { text: t("homeLivingReadyShort"), tone: "ready" };
-    if (card.livingStatus === "stale" || card.livingStatus === "failed") {
-      return { text: livingStaleMeta(card, t as unknown as Translate), tone: "stale" };
-    }
-    return null;
+  const livingBadgeForCard = useCallback(
+    (card: AggregatedHomeDesign): { text: string; tone: "ready" | "stale" } | null => {
+      if (card.livingCandidateReady) return { text: t("homeLivingReadyShort"), tone: "ready" };
+      if (card.livingStatus === "stale" || card.livingStatus === "failed") {
+        return { text: livingStaleMeta(card, t as unknown as Translate), tone: "stale" };
+      }
+      return null;
+    },
+    [t],
+  );
+
+  const kindLabelFor = useCallback(
+    (card: AggregatedHomeDesign): string | null => {
+      if (!card.kind) return null;
+      if (card.kind === "prototype") return t("kind_prototype");
+      if (card.kind === "wireframe") return t("kind_wireframe");
+      if (card.kind === "slides") return t("kind_slides");
+      return t("kind_other");
+    },
+    [t],
+  );
+
+  const artboardsLabelFor = useCallback(
+    (card: AggregatedHomeDesign): string | null =>
+      card.artboards > 0 ? t("artboards", { count: card.artboards }) : null,
+    [t],
+  );
+
+  const commentsLabel = useCallback(
+    (card: AggregatedHomeDesign): string | null =>
+      card.openComments > 0 ? t("openComments", { count: card.openComments }) : null,
+    [t],
+  );
+
+  const pinLabel = useCallback((pinned: boolean) => (pinned ? t("homeUnpin") : t("homePin")), [t]);
+
+  const handleTogglePin = useCallback(
+    (card: AggregatedHomeDesign) => {
+      void mutateCardState(
+        card,
+        { pinned: !card.pinned },
+        card.pinned
+          ? t("homeUnpinnedToast", { title: card.title })
+          : t("homePinnedToast", { title: card.title }),
+      );
+    },
+    [mutateCardState, t],
+  );
+
+  const handleOpenMenu = useCallback((card: AggregatedHomeDesign) => {
+    setMenuIdentityKey(card.identityKey);
+  }, []);
+
+  const copyLabelFor = (copy: AggregatedDesignCopy): string => {
+    const parts: string[] = [];
+    if (multiHost && copy.hostLabel) parts.push(copy.hostLabel);
+    if (copy.source === "remote") parts.push(t("homeRemoteBadge"));
+    else if (copy.orphaned) parts.push(copy.workspaceName || t("homeCopyOrphaned"));
+    else if (copy.workspaceName) parts.push(copy.workspaceName);
+    return parts.join(" · ") || copy.slug;
   };
 
   return (
@@ -337,7 +580,10 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
       <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.listPane}>
         <View
           style={styles.inner}
-          onLayout={(event) => setInnerWidth(event.nativeEvent.layout.width)}
+          onLayout={(event) => {
+            const nextW = Math.round(event.nativeEvent.layout.width);
+            if (nextW > 0 && nextW !== innerWidth) setInnerWidth(nextW);
+          }}
         >
           {/* Responsive toolbar: on desktop, filters + utilities share one row; on compact mobile, utilities sit cleanly above a 100%-width filter strip */}
           <View style={styles.listHeader}>
@@ -623,9 +869,40 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
             )}
           </View>
 
-          {home.error ? <Text style={styles.error}>{t("error", { error: describe(home.error) })}</Text> : null}
+          {degradedHosts.length > 0 ? (
+            <View style={styles.degradedBar}>
+              <Icon name="AlertCircle" size={14} color={colors.statusWarning} />
+              <Text style={styles.degradedText} numberOfLines={2}>
+                {t("homeHostDegraded", {
+                  hosts: degradedHosts.map((h) => h.hostLabel).join(", "),
+                })}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                disabled={retryingDegraded}
+                onPress={() => void handleRetryDegraded()}
+                style={(state) => [
+                  styles.degradedRetryBtn,
+                  retryingDegraded && styles.disabled,
+                  (state as PressState).hovered && styles.hover,
+                ]}
+              >
+                <Text style={styles.degradedRetryText}>{t("homeRetry")}</Text>
+              </Pressable>
+            </View>
+          ) : null}
 
-          {home.data && sections.length === 0 ? (
+          {storeView.error ? (
+            <Text style={styles.error}>{t("error", { error: storeView.error })}</Text>
+          ) : null}
+
+          {storeView.isInitialLoading && !committed ? (
+            <View style={styles.emptyBox}>
+              <ActivityIndicator size="small" color={colors.foregroundMuted} />
+            </View>
+          ) : null}
+
+          {committed && sections.length === 0 ? (
             <View style={styles.emptyBox}>
               <View style={styles.emptyIcon}>
                 {showArchived ? (
@@ -714,111 +991,77 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
                 ) : null}
 
                 <View style={sideBySideCategories ? styles.categorySplitRow : styles.categoryStack}>
-                {section.liveCards.length > 0 ? (
-                  <View
-                    style={[
-                      styles.categoryBlock,
-                      sideBySideCategories && { flex: liveWeight, maxWidth: liveMaxWidth, minWidth: 0 },
-                    ]}
-                  >
-                    <View style={styles.categoryHeader}>
-                      <View style={[styles.categoryDot, { backgroundColor: colors.accent }]} />
-                      <Text style={styles.categoryHeading}>{t("homeCategoryLive")}</Text>
-                      <Text style={styles.categoryCount}>{section.liveCards.length}</Text>
+                  {section.liveCards.length > 0 ? (
+                    <View
+                      style={[
+                        styles.categoryBlock,
+                        sideBySideCategories && { flex: liveWeight, maxWidth: liveMaxWidth, minWidth: 0 },
+                      ]}
+                    >
+                      <View style={styles.categoryHeader}>
+                        <View style={[styles.categoryDot, { backgroundColor: colors.accent }]} />
+                        <Text style={styles.categoryHeading}>{t("homeCategoryLive")}</Text>
+                        <Text style={styles.categoryCount}>{section.liveCards.length}</Text>
+                      </View>
+                      <Grid
+                        cards={section.liveCards}
+                        baseIndex={liveStartIndex}
+                        fallbackWidth={sideBySideCategories ? 0 : innerWidth}
+                        bridgeRevision={bridgeRevision}
+                        colors={colors}
+                        styles={styles}
+                        compact={compact}
+                        opening={opening}
+                        mutatingIdentityKey={mutatingIdentityKey}
+                        kindLabelFor={kindLabelFor}
+                        artboardsLabelFor={artboardsLabelFor}
+                        meta={metaForCard}
+                        livingBadgeFor={livingBadgeForCard}
+                        commentsLabel={commentsLabel}
+                        moreLabel={t("moreActions")}
+                        pinLabel={pinLabel}
+                        onOpen={openCard}
+                        onTogglePin={handleTogglePin}
+                        onOpenMenu={handleOpenMenu}
+                      />
                     </View>
-                    <Grid
-                      cards={section.liveCards}
-                      baseIndex={liveStartIndex}
-                      colors={colors}
-                      styles={styles}
-                      compact={compact}
-                      opening={opening}
-                      mutatingCardId={mutatingCardId}
-                      kindLabelFor={(card) => {
-                        if (!card.kind) return null;
-                        if (card.kind === "prototype") return t("kind_prototype");
-                        if (card.kind === "wireframe") return t("kind_wireframe");
-                        if (card.kind === "slides") return t("kind_slides");
-                        return t("kind_other");
-                      }}
-                      artboardsLabelFor={(card) =>
-                        card.artboards > 0 ? t("artboards", { count: card.artboards }) : null
-                      }
-                      meta={metaForCard}
-                      livingBadgeFor={livingBadgeForCard}
-                      commentsLabel={(card) =>
-                        card.openComments > 0 ? t("openComments", { count: card.openComments }) : null
-                      }
-                      remoteBadgeLabel={t("homeRemoteBadge")}
-                      moreLabel={t("moreActions")}
-                      pinLabel={(pinned) => (pinned ? t("homeUnpin") : t("homePin"))}
-                      onOpen={(card) => void openCard(card)}
-                      onTogglePin={(card) =>
-                        void mutateCardState(
-                          card,
-                          { pinned: !card.pinned },
-                          card.pinned
-                            ? t("homeUnpinnedToast", { title: card.title })
-                            : t("homePinnedToast", { title: card.title }),
-                        )
-                      }
-                      onOpenMenu={setMenuCard}
-                    />
-                  </View>
-                ) : null}
+                  ) : null}
 
-                {section.newCards.length > 0 ? (
-                  <View
-                    style={[
-                      styles.categoryBlock,
-                      sideBySideCategories && { flex: newWeight, maxWidth: newMaxWidth, minWidth: 0 },
-                    ]}
-                  >
-                    <View style={styles.categoryHeader}>
-                      <View style={[styles.categoryDot, { backgroundColor: colors.foregroundMuted }]} />
-                      <Text style={styles.categoryHeading}>{t("homeCategoryNew")}</Text>
-                      <Text style={styles.categoryCount}>{section.newCards.length}</Text>
+                  {section.newCards.length > 0 ? (
+                    <View
+                      style={[
+                        styles.categoryBlock,
+                        sideBySideCategories && { flex: newWeight, maxWidth: newMaxWidth, minWidth: 0 },
+                      ]}
+                    >
+                      <View style={styles.categoryHeader}>
+                        <View style={[styles.categoryDot, { backgroundColor: colors.foregroundMuted }]} />
+                        <Text style={styles.categoryHeading}>{t("homeCategoryNew")}</Text>
+                        <Text style={styles.categoryCount}>{section.newCards.length}</Text>
+                      </View>
+                      <Grid
+                        cards={section.newCards}
+                        baseIndex={newStartIndex}
+                        fallbackWidth={sideBySideCategories ? 0 : innerWidth}
+                        bridgeRevision={bridgeRevision}
+                        colors={colors}
+                        styles={styles}
+                        compact={compact}
+                        opening={opening}
+                        mutatingIdentityKey={mutatingIdentityKey}
+                        kindLabelFor={kindLabelFor}
+                        artboardsLabelFor={artboardsLabelFor}
+                        meta={metaForCard}
+                        livingBadgeFor={livingBadgeForCard}
+                        commentsLabel={commentsLabel}
+                        moreLabel={t("moreActions")}
+                        pinLabel={pinLabel}
+                        onOpen={openCard}
+                        onTogglePin={handleTogglePin}
+                        onOpenMenu={handleOpenMenu}
+                      />
                     </View>
-                    <Grid
-                      cards={section.newCards}
-                      baseIndex={newStartIndex}
-                      colors={colors}
-                      styles={styles}
-                      compact={compact}
-                      opening={opening}
-                      mutatingCardId={mutatingCardId}
-                      kindLabelFor={(card) => {
-                        if (!card.kind) return null;
-                        if (card.kind === "prototype") return t("kind_prototype");
-                        if (card.kind === "wireframe") return t("kind_wireframe");
-                        if (card.kind === "slides") return t("kind_slides");
-                        return t("kind_other");
-                      }}
-                      artboardsLabelFor={(card) =>
-                        card.artboards > 0 ? t("artboards", { count: card.artboards }) : null
-                      }
-                      meta={metaForCard}
-                      livingBadgeFor={livingBadgeForCard}
-                      commentsLabel={(card) =>
-                        card.openComments > 0 ? t("openComments", { count: card.openComments }) : null
-                      }
-                      remoteBadgeLabel={t("homeRemoteBadge")}
-                      moreLabel={t("moreActions")}
-                      pinLabel={(pinned) => (pinned ? t("homeUnpin") : t("homePin"))}
-                      onOpen={(card) => void openCard(card)}
-                      onTogglePin={(card) =>
-                        void mutateCardState(
-                          card,
-                          { pinned: !card.pinned },
-                          card.pinned
-                            ? t("homeUnpinnedToast", { title: card.title })
-                            : t("homePinnedToast", { title: card.title }),
-                        )
-                      }
-                      onOpenMenu={setMenuCard}
-                    />
-                  </View>
-                ) : null}
+                  ) : null}
                 </View>
               </View>
             );
@@ -826,11 +1069,11 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
         </View>
       </ScrollView>
 
-      {/* Card Organization Action Modal (Pin / Category Switch / Archive) */}
+      {/* Card Organization & Alternate Copy Action Modal */}
       <Modal
         open={menuCard !== null}
         onOpenChange={(openNow) => {
-          if (!openNow && !mutatingCardId) setMenuCard(null);
+          if (!openNow && !mutatingIdentityKey) setMenuIdentityKey(null);
         }}
         title={menuCard?.title ?? t("homeActionMenuTitle")}
       >
@@ -839,7 +1082,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
             <View style={{ gap: 10 }}>
               <Pressable
                 accessibilityRole="button"
-                disabled={mutatingCardId !== null}
+                disabled={mutatingIdentityKey !== null}
                 onPress={() =>
                   void mutateCardState(
                     menuCard,
@@ -851,7 +1094,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
                 }
                 style={(state) => [
                   styles.sheetActionBtn,
-                  mutatingCardId !== null && styles.disabled,
+                  mutatingIdentityKey !== null && styles.disabled,
                   (state as PressState).hovered && styles.hover,
                 ]}
               >
@@ -867,7 +1110,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
 
               <Pressable
                 accessibilityRole="button"
-                disabled={mutatingCardId !== null}
+                disabled={mutatingIdentityKey !== null}
                 onPress={() => {
                   const targetCat: DesignCategory = menuCard.category === "live" ? "new" : "live";
                   void mutateCardState(
@@ -880,7 +1123,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
                 }}
                 style={(state) => [
                   styles.sheetActionBtn,
-                  mutatingCardId !== null && styles.disabled,
+                  mutatingIdentityKey !== null && styles.disabled,
                   (state as PressState).hovered && styles.hover,
                 ]}
               >
@@ -897,7 +1140,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
               {menuCard.categoryOverride !== null ? (
                 <Pressable
                   accessibilityRole="button"
-                  disabled={mutatingCardId !== null}
+                  disabled={mutatingIdentityKey !== null}
                   onPress={() =>
                     void mutateCardState(
                       menuCard,
@@ -909,7 +1152,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
                   }
                   style={(state) => [
                     styles.sheetActionBtn,
-                    mutatingCardId !== null && styles.disabled,
+                    mutatingIdentityKey !== null && styles.disabled,
                     (state as PressState).hovered && styles.hover,
                   ]}
                 >
@@ -920,7 +1163,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
 
               <Pressable
                 accessibilityRole="button"
-                disabled={mutatingCardId !== null}
+                disabled={mutatingIdentityKey !== null}
                 onPress={() =>
                   void mutateCardState(
                     menuCard,
@@ -932,7 +1175,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
                 }
                 style={(state) => [
                   styles.sheetActionBtn,
-                  mutatingCardId !== null && styles.disabled,
+                  mutatingIdentityKey !== null && styles.disabled,
                   (state as PressState).hovered && styles.hover,
                 ]}
               >
@@ -945,6 +1188,56 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
                   {menuCard.archived ? t("homeUnarchive") : t("homeArchive")}
                 </Text>
               </Pressable>
+
+              {menuCard.alternateCopies.length > 0 ? (
+                <View style={styles.copiesSection}>
+                  <Text style={styles.copiesHeading}>{t("homeOtherCopiesHeading")}</Text>
+                  {menuCard.source === "local" &&
+                  menuCard.alternateCopies.some((c) => c.source === "remote" && c.divergent) ? (
+                    <Text style={styles.copiesHint}>{t("homeCopyRemoteSyncHint")}</Text>
+                  ) : null}
+                  {menuCard.alternateCopies.map((copy) => {
+                    const rel = relativeTime(copy.updatedAt, snapshotNow, locale);
+                    return (
+                      <Pressable
+                        key={copy.copyId}
+                        accessibilityRole="button"
+                        disabled={opening !== null}
+                        onPress={() => void openAlternateCopy(menuCard, copy)}
+                        style={(state) => [
+                          styles.copyRowBtn,
+                          opening !== null && styles.disabled,
+                          (state as PressState).hovered && styles.hover,
+                        ]}
+                      >
+                        <Icon
+                          name={copy.source === "remote" ? "Cloud" : copy.orphaned ? "Archive" : "Monitor"}
+                          size={14}
+                          color={colors.foregroundMuted}
+                        />
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text style={styles.copyRowTitle} numberOfLines={1}>
+                            {copyLabelFor(copy)}
+                          </Text>
+                          <Text style={styles.copyRowMeta} numberOfLines={1}>
+                            {[
+                              copy.pullCollidesWithLocal
+                                ? t("homeCopyOpenLocalToSync")
+                                : copy.divergent
+                                  ? t("homeCopyDivergent")
+                                  : null,
+                              rel || null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </Text>
+                        </View>
+                        <Icon name="ArrowUpRight" size={14} color={colors.foregroundMuted} />
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
 
               <View style={styles.syncNoteRow}>
                 <Icon
@@ -967,72 +1260,81 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
 function Grid({
   cards,
   baseIndex,
+  fallbackWidth,
+  bridgeRevision,
   colors,
   styles,
   compact,
   opening,
-  mutatingCardId,
+  mutatingIdentityKey,
   kindLabelFor,
   artboardsLabelFor,
   meta,
   livingBadgeFor,
   commentsLabel,
-  remoteBadgeLabel,
   moreLabel,
   pinLabel,
   onOpen,
   onTogglePin,
   onOpenMenu,
 }: {
-  cards: HomeCard[];
+  cards: AggregatedHomeDesign[];
   baseIndex: number;
+  fallbackWidth: number;
+  bridgeRevision: number;
   colors: Colors;
   styles: Styles;
   compact: boolean;
   opening: OpeningCard | null;
-  mutatingCardId: string | null;
-  kindLabelFor: (card: HomeCard) => string | null;
-  artboardsLabelFor: (card: HomeCard) => string | null;
-  meta: (card: HomeCard) => string;
-  livingBadgeFor: (card: HomeCard) => { text: string; tone: "ready" | "stale" } | null;
-  commentsLabel: (card: HomeCard) => string | null;
-  remoteBadgeLabel: string;
+  mutatingIdentityKey: string | null;
+  kindLabelFor: (card: AggregatedHomeDesign) => string | null;
+  artboardsLabelFor: (card: AggregatedHomeDesign) => string | null;
+  meta: (card: AggregatedHomeDesign) => string;
+  livingBadgeFor: (card: AggregatedHomeDesign) => { text: string; tone: "ready" | "stale" } | null;
+  commentsLabel: (card: AggregatedHomeDesign) => string | null;
   moreLabel: string;
   pinLabel: (pinned: boolean) => string;
-  onOpen: (card: HomeCard) => void;
-  onTogglePin: (card: HomeCard) => void;
-  onOpenMenu: (card: HomeCard) => void;
+  onOpen: (card: AggregatedHomeDesign) => void;
+  onTogglePin: (card: AggregatedHomeDesign) => void;
+  onOpenMenu: (card: AggregatedHomeDesign) => void;
 }) {
-  const [width, setWidth] = useState(0);
+  const [measuredWidth, setMeasuredWidth] = useState(0);
+  const width = measuredWidth > 0 ? measuredWidth : fallbackWidth;
   const fitColumns = compact && width < 520 ? 1 : Math.max(1, Math.floor((width + GAP) / (CARD_MIN + GAP)));
   const columns = compact ? fitColumns : Math.max(1, Math.min(fitColumns, Math.max(1, cards.length)));
   const rawCardWidth = width > 0 ? Math.floor((width - GAP * (columns - 1)) / columns) : 0;
   const cardWidth = compact ? rawCardWidth : Math.min(CARD_MAX, rawCardWidth);
   return (
-    <View style={styles.grid} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
+    <View
+      style={styles.grid}
+      onLayout={(event) => {
+        const nextW = Math.round(event.nativeEvent.layout.width);
+        if (nextW > 0 && nextW !== measuredWidth) setMeasuredWidth(nextW);
+      }}
+    >
       {cardWidth > 0
         ? cards.map((card, index) => (
             <DesignCard
-              key={card.cardId}
+              key={card.identityKey}
               card={card}
               index={baseIndex + index}
+              bridgeRevision={bridgeRevision}
               width={cardWidth}
               compact={compact}
               colors={colors}
               styles={styles}
-              openingLabel={opening?.key === openingKey(card) ? opening.label : null}
-              mutating={mutatingCardId === card.cardId}
+              openingLabel={opening?.identityKey === card.identityKey ? opening.label : null}
+              mutating={mutatingIdentityKey === card.identityKey}
               kindLabel={kindLabelFor(card)}
               artboardsLabel={artboardsLabelFor(card)}
               meta={meta(card)}
               livingBadge={livingBadgeFor(card)}
               commentsBadge={commentsLabel(card)}
-              remoteBadgeLabel={remoteBadgeLabel}
               moreLabel={moreLabel}
               pinLabel={pinLabel(card.pinned)}
-              onOpen={() => onOpen(card)}
-              onTogglePin={() => onTogglePin(card)}
-              onOpenMenu={() => onOpenMenu(card)}
+              onOpen={onOpen}
+              onTogglePin={onTogglePin}
+              onOpenMenu={onOpenMenu}
             />
           ))
         : null}
@@ -1040,9 +1342,10 @@ function Grid({
   );
 }
 
-function DesignCard({
+const DesignCard = memo(function DesignCard({
   card,
   index,
+  bridgeRevision,
   width,
   compact,
   colors,
@@ -1054,20 +1357,19 @@ function DesignCard({
   meta,
   livingBadge,
   commentsBadge,
-  remoteBadgeLabel,
   moreLabel,
   pinLabel,
   onOpen,
   onTogglePin,
   onOpenMenu,
 }: {
-  card: HomeCard;
+  card: AggregatedHomeDesign;
   index: number;
+  bridgeRevision: number;
   width: number;
   compact: boolean;
   colors: Colors;
   styles: Styles;
-  /** Set while this card is being opened. */
   openingLabel: string | null;
   mutating: boolean;
   kindLabel: string | null;
@@ -1075,18 +1377,21 @@ function DesignCard({
   meta: string;
   livingBadge: { text: string; tone: "ready" | "stale" } | null;
   commentsBadge: string | null;
-  remoteBadgeLabel: string;
   moreLabel: string;
   pinLabel: string;
-  onOpen: () => void;
-  onTogglePin: () => void;
-  onOpenMenu: () => void;
+  onOpen: (card: AggregatedHomeDesign) => void;
+  onTogglePin: (card: AggregatedHomeDesign) => void;
+  onOpenMenu: (card: AggregatedHomeDesign) => void;
 }) {
-  const callGetCover = useRpc(getCover);
-  const callGetCoverImage = useRpc(getCoverImage);
   const [hovered, setHovered] = useState(false);
 
-  const coverKey = card.coverVersion ?? String(card.updatedAt);
+  const coverToken = card.contentDigest ?? card.coverVersion ?? String(card.updatedAt);
+  const copyScope =
+    card.source === "remote"
+      ? (card.remoteCommit ?? card.repositoryId ?? "")
+      : (card.workspaceId ?? card.storageKey ?? "");
+  const forceStaticOnly = card.source === "remote";
+
   const coverRequest =
     card.source === "remote" && card.repositoryId
       ? { repositoryId: card.repositoryId, slug: card.slug }
@@ -1096,21 +1401,67 @@ function DesignCard({
           ? { storageKey: card.storageKey, slug: card.slug }
           : null;
 
-  // Query key includes exact cardId (source + workspace/storage/repo + slug) + version so worktree switches never leak stale covers (H8).
+  const webCoverKey = computeHomeCoverQueryKey("web", {
+    identityKey: card.identityKey,
+    ownerServerId: card.ownerServerId,
+    source: card.source,
+    copyScope,
+    coverToken,
+    staticOnly: forceStaticOnly,
+  });
+
+  const nativeCoverKey = computeHomeCoverQueryKey("native", {
+    identityKey: card.identityKey,
+    ownerServerId: card.ownerServerId,
+    source: card.source,
+    copyScope,
+    coverToken,
+    staticOnly: forceStaticOnly,
+  });
+
+  // Wait until an eligible bridge host is registered before issuing cover queries so warm-cache
+  // startup never caches an empty cover before peer hosts connect.
+  void bridgeRevision;
+  const coverBridgeReady =
+    hasRegisteredDesignHost(card.ownerServerId) ||
+    (card.source === "remote" && card.remoteMirrorServerIds.some((id) => hasRegisteredDesignHost(id)));
+
   const webCover = useQuery({
-    queryKey: ["cover", card.cardId, coverKey],
-    queryFn: () => callGetCover(coverRequest!),
-    enabled: Platform.OS === "web" && card.error === null && coverRequest !== null,
+    queryKey: webCoverKey,
+    queryFn: () => getCoverOnHost(card.ownerServerId, coverRequest!, card.remoteMirrorServerIds),
+    enabled: Platform.OS === "web" && card.error === null && coverRequest !== null && coverBridgeReady,
     staleTime: 5 * 60_000,
-    placeholderData: (previous) => previous,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    // Keep previous cover strictly within the same design, host, source, and copy scope so host/source switches never flash stale covers.
+    placeholderData: (previous, previousQuery) =>
+      previousQuery?.queryKey?.[1] === card.identityKey &&
+      previousQuery?.queryKey?.[2] === card.ownerServerId &&
+      previousQuery?.queryKey?.[3] === card.source &&
+      previousQuery?.queryKey?.[4] === copyScope
+        ? previous
+        : undefined,
   });
 
   const nativeCover = useQuery({
-    queryKey: ["cover-image", card.cardId, coverKey],
-    queryFn: () => callGetCoverImage(coverRequest!),
-    enabled: Platform.OS !== "web" && card.error === null && coverRequest !== null && index < MAX_NATIVE_COVER_FETCH,
+    queryKey: nativeCoverKey,
+    queryFn: () => getCoverImageOnHost(card.ownerServerId, coverRequest!, card.remoteMirrorServerIds),
+    enabled:
+      Platform.OS !== "web" &&
+      card.error === null &&
+      coverRequest !== null &&
+      coverBridgeReady &&
+      index < MAX_NATIVE_COVER_FETCH,
     staleTime: 5 * 60_000,
-    placeholderData: (previous) => previous,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    placeholderData: (previous, previousQuery) =>
+      previousQuery?.queryKey?.[1] === card.identityKey &&
+      previousQuery?.queryKey?.[2] === card.ownerServerId &&
+      previousQuery?.queryKey?.[3] === card.source &&
+      previousQuery?.queryKey?.[4] === copyScope
+        ? previous
+        : undefined,
   });
 
   const thumbHeight = Math.round(width * THUMB_RATIO);
@@ -1121,7 +1472,7 @@ function DesignCard({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={card.title}
-        onPress={onOpen}
+        onPress={() => onOpen(card)}
         onHoverIn={() => setHovered(true)}
         onHoverOut={() => setHovered(false)}
       >
@@ -1130,6 +1481,7 @@ function DesignCard({
             <Thumbnail
               cover={webCover.data?.cover ?? null}
               coverImageUrl={nativeCover.data?.dataUrl ?? null}
+              forceStaticOnly={forceStaticOnly}
               width={width - 2}
               height={thumbHeight}
               background={colors.surface2}
@@ -1146,7 +1498,6 @@ function DesignCard({
               </View>
             ) : null}
 
-            {/* Keep thumbnail top corners 100% unobstructed (zero archive badges or overlapping stickers). */}
             {commentsBadge ? (
               <View style={styles.commentPill}>
                 <Text style={styles.commentPillText} numberOfLines={1}>
@@ -1163,7 +1514,7 @@ function DesignCard({
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}
       >
-        <Pressable accessibilityRole="button" onPress={onOpen} style={styles.cardTextCol}>
+        <Pressable accessibilityRole="button" onPress={() => onOpen(card)} style={styles.cardTextCol}>
           <Text style={styles.cardTitle} numberOfLines={1}>
             {card.title}
           </Text>
@@ -1217,7 +1568,7 @@ function DesignCard({
               accessibilityLabel={pinLabel}
               hitSlop={6}
               disabled={mutating}
-              onPress={onTogglePin}
+              onPress={() => onTogglePin(card)}
               style={(state) => [
                 styles.cardIconBtn,
                 card.pinned && styles.cardPinBtnActive,
@@ -1237,7 +1588,7 @@ function DesignCard({
             accessibilityLabel={moreLabel}
             hitSlop={6}
             disabled={mutating}
-            onPress={onOpenMenu}
+            onPress={() => onOpenMenu(card)}
             style={(state) => [
               styles.cardIconBtn,
               compact && styles.cardIconBtnCompact,
@@ -1250,7 +1601,7 @@ function DesignCard({
       </View>
     </View>
   );
-}
+});
 
 type Styles = ReturnType<typeof makeStyles>;
 
@@ -1331,6 +1682,27 @@ function makeStyles(colors: Colors, compact: boolean) {
     filterOn: { backgroundColor: colors.foreground, borderColor: colors.foreground },
     filterText: { color: colors.foreground, fontSize: 13, fontWeight: "500" as const },
     filterTextOn: { color: colors.surface0, fontWeight: "600" as const },
+    degradedBar: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 8,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+    },
+    degradedText: { color: colors.foregroundMuted, fontSize: 12, flex: 1, lineHeight: 17 },
+    degradedRetryBtn: {
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface0,
+    },
+    degradedRetryText: { color: colors.foreground, fontSize: 12, fontWeight: "500" as const },
     projectSection: { gap: compact ? 14 : 16 },
     projectHeader: {
       flexDirection: "row" as const,
@@ -1441,36 +1813,6 @@ function makeStyles(colors: Colors, compact: boolean) {
       opacity: 0.7,
     },
     thumbHover: { borderColor: colors.foregroundMuted },
-    thumbTopLeft: {
-      position: "absolute" as const,
-      left: 8,
-      top: 8,
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 5,
-    },
-    pinPill: {
-      width: 22,
-      height: 22,
-      borderRadius: 11,
-      backgroundColor: colors.surface1,
-      borderWidth: 1,
-      borderColor: colors.border,
-      alignItems: "center" as const,
-      justifyContent: "center" as const,
-    },
-    remotePill: {
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 4,
-      paddingHorizontal: 7,
-      height: 22,
-      borderRadius: 11,
-      backgroundColor: colors.surface1,
-      borderWidth: 1,
-      borderColor: colors.border,
-    },
-    remotePillText: { color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" as const },
     commentPill: {
       position: "absolute" as const,
       left: 8,
@@ -1513,6 +1855,38 @@ function makeStyles(colors: Colors, compact: boolean) {
     },
     sheetActionText: { color: colors.foreground, fontSize: 14, fontWeight: "500" as const },
     sheetActionTextMuted: { color: colors.foregroundMuted, fontSize: 14, fontWeight: "500" as const },
+    copiesSection: {
+      gap: 6,
+      paddingTop: 8,
+      borderTopWidth: 1,
+      borderColor: colors.border,
+    },
+    copiesHeading: {
+      color: colors.foregroundMuted,
+      fontSize: 12,
+      fontWeight: "600" as const,
+      paddingHorizontal: 2,
+    },
+    copiesHint: {
+      color: colors.foregroundMuted,
+      fontSize: 12,
+      lineHeight: 17,
+      paddingHorizontal: 2,
+    },
+    copyRowBtn: {
+      minHeight: 40,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 10,
+    },
+    copyRowTitle: { color: colors.foreground, fontSize: 13, fontWeight: "500" as const },
+    copyRowMeta: { color: colors.foregroundMuted, fontSize: 11, marginTop: 1 },
     syncNoteRow: {
       flexDirection: "row" as const,
       alignItems: "center" as const,

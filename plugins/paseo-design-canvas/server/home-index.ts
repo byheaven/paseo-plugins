@@ -515,6 +515,12 @@ export async function buildHomeIndex(
   for (const entry of externalEntries) {
     if (coveredStorageRoots.has(path.resolve(entry.storageRoot))) continue;
     const owner = (await resolveOrphanProject(registry, entry, runner)) ?? unassignedRecord;
+    const soleOrphanRepo = (() => {
+      const candidates = new Set<string>();
+      if (entry.repositoryId) candidates.add(entry.repositoryId.trim().toLowerCase());
+      for (const r of entry.syncRepositoryIds) candidates.add(r.trim().toLowerCase());
+      return candidates.size === 1 ? [...candidates][0]! : null;
+    })();
     await inspectStorageDesigns({
       project: owner,
       storageRoot: entry.storageRoot,
@@ -523,7 +529,7 @@ export async function buildHomeIndex(
       directory: entry.workspaceRoot ?? entry.storageRoot,
       workspaceName: entry.workspaceName ?? (entry.workspaceRoot ? path.basename(entry.workspaceRoot) : entry.key),
       orphaned: true,
-      repositoryId: owner.repo?.repositoryId ?? entry.repositoryId ?? null,
+      repositoryId: owner.repo?.repositoryId ?? soleOrphanRepo,
     });
   }
 
@@ -564,7 +570,10 @@ export async function buildHomeIndex(
       for (const bucket of byGroup.values()) {
         bucket.sort((a, b) => {
           if (a.orphaned !== b.orphaned) return a.orphaned ? 1 : -1;
-          return b.updatedAt - a.updatedAt;
+          if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+          const aLoc = a.workspaceId ?? a.storageKey ?? a.storageRoot;
+          const bLoc = b.workspaceId ?? b.storageKey ?? b.storageRoot;
+          return aLoc.localeCompare(bLoc);
         });
         const primary = bucket[0]!;
         if (bucket.length === 1) {
@@ -654,7 +663,10 @@ export async function buildHomeIndex(
         catalogScopeId: scopeId,
         syncScope: useRepoScope && syncAllowed ? "github" : "local_only",
         repositoryId: repoId,
+        originRepositoryId: !repoId ? item.repositoryId : null,
         remoteCommit: null,
+        contentDigest: item.contentDigest,
+        catalogEntry: eff.entry,
         workspaceId: item.workspaceId,
         storageKey: item.storageKey,
         directory: item.directory,
@@ -715,8 +727,11 @@ export async function buildHomeIndex(
           catalogScopeId: repoId,
           syncScope: "github",
           repositoryId: repoId,
+          originRepositoryId: null,
           remoteCommit: remote.remoteCommit,
           remoteContentDigest: remote.contentDigest || null,
+          contentDigest: remote.contentDigest || null,
+          catalogEntry: eff.entry,
           workspaceId: null,
           storageKey: null,
           directory: project.rootPath,
@@ -741,7 +756,8 @@ export async function buildHomeIndex(
       if (a.pinned && b.pinned && a.pinnedAt !== b.pinnedAt) {
         return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
       }
-      return b.updatedAt - a.updatedAt;
+      if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+      return a.cardId.localeCompare(b.cardId);
     });
 
     out.push({
@@ -766,7 +782,9 @@ export async function buildHomeIndex(
       const pool = visible.length > 0 ? visible : p.designs;
       return Math.max(0, ...pool.map((d) => d.updatedAt));
     };
-    return latestOf(b) - latestOf(a);
+    const diff = latestOf(b) - latestOf(a);
+    if (diff !== 0) return diff;
+    return a.projectKey.localeCompare(b.projectKey);
   });
 
   return { projects: out, hasSyncRepos };

@@ -2198,6 +2198,15 @@ export async function readCachedRemoteRepoIndex(
   const designs: RemoteDiscoveredDesign[] = [];
 
   for (const slug of slugs) {
+    // Derive per-design updatedAt from the latest commit touching `designs/<slug>` so catalog-only
+    // or sibling-design pushes never perturb untouched designs' timestamps or sort order (M5).
+    const designTimeRes = await runner
+      .run("git", ["--git-dir", bareDir, "log", "-1", "--format=%ct", commit, "--", `designs/${slug}`])
+      .catch(() => null);
+    const designSeconds = designTimeRes?.exitCode === 0 ? Number.parseInt(designTimeRes.stdout.trim(), 10) : Number.NaN;
+    const designUpdatedAt =
+      Number.isFinite(designSeconds) && designSeconds > 0 ? designSeconds * 1000 : commitTimeMs;
+
     try {
       const bundle = await readRemoteDesignBundle(bareDir, commit, slug, runner);
       if (!bundle) continue;
@@ -2209,7 +2218,7 @@ export async function readCachedRemoteRepoIndex(
         artboards: bundle.manifest.artboards.length,
         openComments: bundle.comments.comments.filter(isOpen).length,
         hasLiving: hasLivingTracking(bundle.manifest),
-        updatedAt: commitTimeMs,
+        updatedAt: designUpdatedAt,
         remoteCommit: commit,
         contentDigest: bundle.contentDigest,
         coverVersion: `${commit.slice(0, 12)}-${bundle.contentDigest.slice(0, 12)}`,
@@ -2227,7 +2236,7 @@ export async function readCachedRemoteRepoIndex(
         artboards: 0,
         openComments: 0,
         hasLiving: false,
-        updatedAt: commitTimeMs,
+        updatedAt: designUpdatedAt,
         remoteCommit: commit,
         contentDigest: "",
         coverVersion: commit.slice(0, 12),

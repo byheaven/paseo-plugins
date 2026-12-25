@@ -78,23 +78,29 @@ export async function showWorkspaceCanvas(
   navigation: Navigation,
   input: {
     workspaceId: string;
+    serverId?: string | null;
     agentId?: string | null;
     slug?: string | null;
     title?: string | null;
     placement?: PanelPlacement;
     compact?: boolean;
+    isCancelled?: () => boolean;
   },
-): Promise<{ tabId: string; paneId: string | null }> {
+): Promise<{ tabId: string; paneId: string | null } | null> {
+  if (input.isCancelled?.()) return null;
+  const serverTarget = input.serverId && input.serverId !== "local" ? { serverId: input.serverId } : {};
   if (input.agentId) {
-    navigation?.openAgent({ agentId: input.agentId });
+    navigation?.openAgent({ agentId: input.agentId, ...serverTarget });
   } else {
-    navigation?.openWorkspace({ workspaceId: input.workspaceId });
+    navigation?.openWorkspace({ workspaceId: input.workspaceId, ...serverTarget });
   }
   if (input.compact) {
     await new Promise((resolve) => setTimeout(resolve, 180));
   }
+  if (input.isCancelled?.()) return null;
   const deadline = Date.now() + 5000;
   for (;;) {
+    if (input.isCancelled?.()) return null;
     try {
       const layout = client.workspaceLayout(input.workspaceId);
       const loc = openCanvasInWorkspace(layout, {
@@ -108,7 +114,7 @@ export async function showWorkspaceCanvas(
       }
       return loc;
     } catch (error) {
-      if (Date.now() > deadline) throw error;
+      if (Date.now() > deadline || input.isCancelled?.()) throw error;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
   }
@@ -124,6 +130,7 @@ export async function showWorkspaceCanvas(
 export async function openDesignFromHome(input: {
   client: PluginClientContext;
   navigation: Navigation;
+  serverId?: string | null;
   source?: "local" | "remote";
   repositoryId?: string | null;
   designId?: string | null;
@@ -135,8 +142,14 @@ export async function openDesignFromHome(input: {
   slug: string;
   placement?: PanelPlacement;
   compact?: boolean;
-}): Promise<{ fresh: boolean; agentError: string | null }> {
-  const { client, navigation, workspaceId, storageKey, slug, placement, compact } = input;
+  isCancelled?: () => boolean;
+}): Promise<{ fresh: boolean; agentError: string | null; cancelled?: boolean }> {
+  const { client, navigation, serverId, workspaceId, storageKey, slug, placement, compact, isCancelled } = input;
+
+  if (isCancelled?.()) return { fresh: false, agentError: null, cancelled: true };
+  if (serverId && serverId !== "local" && !navigation) {
+    throw new Error("Navigation is unavailable on this Paseo client.");
+  }
 
   if (input.source === "remote") {
     if (!input.repositoryId) {
@@ -150,12 +163,15 @@ export async function openDesignFromHome(input: {
       expectedContentDigest: input.remoteContentDigest ?? null,
       workspaceId: input.preferredWorkspaceId ?? null,
     });
+    if (isCancelled?.()) return { fresh: false, agentError: null, cancelled: true };
     await showWorkspaceCanvas(client, navigation, {
       workspaceId: pulled.workspaceId,
+      serverId,
       agentId: null,
       slug: pulled.slug,
       placement,
       compact,
+      isCancelled,
     });
     return { fresh: false, agentError: null };
   }
@@ -166,12 +182,15 @@ export async function openDesignFromHome(input: {
     ...(storageKey ? { storageKey } : { workspaceId: workspaceId! }),
     slug,
   });
+  if (isCancelled?.()) return { fresh: opened.fresh, agentError: opened.agentError, cancelled: true };
   await showWorkspaceCanvas(client, navigation, {
     workspaceId: opened.workspaceId,
+    serverId,
     agentId: opened.agentId,
     slug,
     placement,
     compact,
+    isCancelled,
   });
   return { fresh: opened.fresh, agentError: opened.agentError };
 }

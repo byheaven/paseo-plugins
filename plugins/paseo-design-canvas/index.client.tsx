@@ -8,6 +8,7 @@ import {
   parseDesignCanvasConfig,
 } from "./shared/settings";
 import { HOME_SCREEN_ID, homeScreen, HomeSidebarItem } from "./client/home";
+import { connectDesignHostBridge } from "./client/host-bridge";
 import { label } from "./client/i18n";
 import { PLUGIN_ICON_SVG } from "./client/icons";
 import {
@@ -39,7 +40,10 @@ export default function contribute(client: PluginClientContext) {
   };
   void refreshPlacement();
 
+  const hostBridge = connectDesignHostBridge(client);
+
   const cleanups = [
+    hostBridge.disconnect,
     contributeDesignPills(client, getCachedPlacement),
     client.addSettingsScreen({
       id: SETTINGS_SCREEN_ID,
@@ -50,7 +54,7 @@ export default function contribute(client: PluginClientContext) {
     client.addScreen({
       id: HOME_SCREEN_ID,
       title: label("homeTitle"),
-      Component: homeScreen(client),
+      Component: homeScreen(client, hostBridge),
     }),
     client.addSidebarHeaderItem({
       id: HOME_SCREEN_ID,

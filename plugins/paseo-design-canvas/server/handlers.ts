@@ -352,6 +352,8 @@ export function registerHandlers(
       repoNodeId,
       designId: input.designId,
       slug: input.slug,
+      minStampTs: input.minStampTs,
+      minStampSeq: input.minStampSeq,
       patch: input.patch,
       now,
     });

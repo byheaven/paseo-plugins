@@ -3,17 +3,19 @@ import { useEffect, useRef } from "react";
 import { Image, Platform, Text, View } from "react-native";
 import type { ArtboardView } from "../shared/rpc";
 import { PLUGIN_ICON_SVG } from "./icons";
-import { mountThumbnailFrame } from "./web/thumbnail-frame";
+import { mountThumbnailFrame, type ThumbnailFrameHandle } from "./web/thumbnail-frame";
 
 /**
  * Renders a design's first artboard cover:
- * - On Web: lightweight isolated sandboxed iframe scaled to fit.
+ * - On Web: lightweight isolated sandboxed iframe scaled to fit (reusing the iframe on pure
+ *   container resize while recreating cleanly whenever HTML, dimensions, or sandbox policy change).
  * - On Native (iOS/Android): cached server-rendered PNG cover via `<Image>`, falling back to a
  *   clean typographic metadata card while loading or when Chrome is unavailable on the host.
  */
 export function Thumbnail({
   cover,
   coverImageUrl,
+  forceStaticOnly,
   width,
   height,
   background,
@@ -25,6 +27,8 @@ export function Thumbnail({
 }: {
   cover: ArtboardView | null;
   coverImageUrl?: string | null;
+  /** Enforces `sandbox=""` even when an older daemon omits `cover.staticOnly` on remote designs. */
+  forceStaticOnly?: boolean;
   width: number;
   height: number;
   background: string;
@@ -35,17 +39,45 @@ export function Thumbnail({
   artboardsLabel?: string | null;
 }) {
   const hostRef = useRef<View>(null);
+  const frameRef = useRef<ThumbnailFrameHandle | null>(null);
+  const sizeRef = useRef({ width, height });
+  sizeRef.current = { width, height };
+
   const html = cover?.html ?? null;
   const pageWidth = cover?.width ?? 0;
   const pageHeight = cover?.height ?? null;
-  const staticOnly = Boolean(cover?.staticOnly);
+  const staticOnly = Boolean(forceStaticOnly || cover?.staticOnly);
 
+  // Mount/recreate iframe ONLY when content or sandbox policy changes (never on pure resize).
   useEffect(() => {
-    if (Platform.OS !== "web" || !html || width <= 0 || height <= 0) return;
+    if (Platform.OS !== "web" || !html || pageWidth <= 0) {
+      frameRef.current?.destroy();
+      frameRef.current = null;
+      return;
+    }
     const host = hostRef.current as unknown as HTMLElement | null;
     if (!host) return;
-    return mountThumbnailFrame({ host, html, pageWidth, pageHeight, width, height, staticOnly });
-  }, [html, pageWidth, pageHeight, width, height, staticOnly]);
+    const handle = mountThumbnailFrame({
+      host,
+      html,
+      pageWidth,
+      pageHeight,
+      width: sizeRef.current.width,
+      height: sizeRef.current.height,
+      staticOnly,
+    });
+    frameRef.current = handle;
+    return () => {
+      handle.destroy();
+      if (frameRef.current === handle) frameRef.current = null;
+    };
+  }, [html, pageWidth, pageHeight, staticOnly]);
+
+  // Pure container resize updates transform in place with zero iframe reload flicker.
+  useEffect(() => {
+    if (Platform.OS !== "web" || width <= 0 || height <= 0) return;
+    frameRef.current?.updateSize(width, height);
+  }, [width, height]);
 
   if (Platform.OS !== "web") {
     if (coverImageUrl) {

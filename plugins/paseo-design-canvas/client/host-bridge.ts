@@ -1,0 +1,551 @@
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import type { PluginClientContext, PluginHostNavigationActions } from "@getpaseo/plugin/client";
+import {
+  getCover,
+  getCoverImage,
+  listHome,
+  refreshHomeRemote,
+  updateHomeDesignState,
+} from "../shared/rpc";
+import type { PanelPlacement } from "../shared/settings";
+import { getCachedPlacement } from "./layout-helper";
+import { openDesignFromHome } from "./open";
+
+export type ListHomeOutput = RpcOutput<typeof listHome>;
+export type RefreshHomeRemoteInput = RpcInput<typeof refreshHomeRemote>;
+export type RefreshHomeRemoteOutput = RpcOutput<typeof refreshHomeRemote>;
+export type UpdateHomeDesignStateInput = RpcInput<typeof updateHomeDesignState>;
+export type UpdateHomeDesignStateOutput = RpcOutput<typeof updateHomeDesignState>;
+export type GetCoverInput = RpcInput<typeof getCover>;
+export type GetCoverOutput = RpcOutput<typeof getCover>;
+export type GetCoverImageInput = RpcInput<typeof getCoverImage>;
+export type GetCoverImageOutput = RpcOutput<typeof getCoverImage>;
+
+export interface CrossHostOpenInput {
+  readonly navigation: PluginHostNavigationActions | undefined;
+  readonly source: "local" | "remote";
+  readonly repositoryId?: string | null;
+  readonly designId?: string | null;
+  readonly remoteCommit?: string | null;
+  readonly remoteContentDigest?: string | null;
+  readonly preferredWorkspaceId?: string | null;
+  readonly workspaceId: string | null;
+  readonly storageKey: string | null;
+  readonly slug: string;
+  readonly placement?: PanelPlacement;
+  readonly compact?: boolean;
+}
+
+interface HostDesignBridgeBundle {
+  readonly registration: number;
+  label: string;
+  readonly listHome: () => Promise<ListHomeOutput>;
+  readonly refreshHomeRemote: (input: RefreshHomeRemoteInput) => Promise<RefreshHomeRemoteOutput>;
+  readonly updateHomeDesignState: (input: UpdateHomeDesignStateInput) => Promise<UpdateHomeDesignStateOutput>;
+  readonly getCover: (input: GetCoverInput) => Promise<GetCoverOutput>;
+  readonly getCoverImage: (input: GetCoverImageInput) => Promise<GetCoverImageOutput>;
+  readonly openDesign: (
+    serverId: string,
+    input: CrossHostOpenInput,
+    isCancelled: () => boolean,
+  ) => Promise<{ fresh: boolean; agentError: string | null; cancelled?: boolean }>;
+}
+
+interface UnidentifiedEntry {
+  readonly registration: number;
+  readonly retry: () => void;
+  failed: boolean;
+}
+
+interface SharedDesignBridgeState {
+  nextRegistration: number;
+  activeOpenOpId: number;
+  hosts: Map<string, HostDesignBridgeBundle>;
+  pendingRegistrations: Set<number>;
+  pendingWaiters: Set<() => void>;
+  unidentified: Map<number, UnidentifiedEntry>;
+  hostWaiters: Map<string, Set<(bundle: HostDesignBridgeBundle) => void>>;
+  changeListeners: Set<(event: { type: "registered" | "disconnected" | "unidentified-changed"; serverId: string }) => void>;
+}
+
+const BRIDGE_KEY = Symbol.for("paseo-design-canvas.host-bridge.v1");
+const IDENTITY_DEADLINE_MS = 1_500;
+const IDENTITY_RETRY_BACKOFF_MS = [500, 1_500, 4_000] as const;
+const DEFAULT_PENDING_SETTLE_MS = 800;
+const DEFAULT_LIST_HOME_TIMEOUT_MS = 8_000;
+const DEFAULT_REMOTE_REFRESH_TIMEOUT_MS = 20_000;
+const DEFAULT_MUTATION_TIMEOUT_MS = 10_000;
+const DEFAULT_COVER_TIMEOUT_MS = 8_000;
+const DEFAULT_COVER_IMAGE_TIMEOUT_MS = 15_000;
+const DEFAULT_OPEN_TIMEOUT_MS = 20_000;
+
+const sharedGlobal = globalThis as typeof globalThis & {
+  [BRIDGE_KEY]?: Partial<SharedDesignBridgeState>;
+};
+
+function getSharedBridge(): SharedDesignBridgeState {
+  if (!sharedGlobal[BRIDGE_KEY]) {
+    sharedGlobal[BRIDGE_KEY] = {};
+  }
+  const raw = sharedGlobal[BRIDGE_KEY]!;
+  if (typeof raw.nextRegistration !== "number") raw.nextRegistration = 0;
+  if (typeof raw.activeOpenOpId !== "number") raw.activeOpenOpId = 0;
+  if (!raw.hosts) raw.hosts = new Map();
+  if (!raw.pendingRegistrations) raw.pendingRegistrations = new Set();
+  if (!raw.pendingWaiters) raw.pendingWaiters = new Set();
+  if (!raw.unidentified) raw.unidentified = new Map();
+  if (!raw.hostWaiters) raw.hostWaiters = new Map();
+  if (!raw.changeListeners) raw.changeListeners = new Set();
+  return raw as SharedDesignBridgeState;
+}
+
+function isValidServerId(serverId: string | null | undefined): serverId is string {
+  return typeof serverId === "string" && serverId.length > 0 && serverId === serverId.trim() && serverId !== "local";
+}
+
+function isCurrentBundle(serverId: string, bundle: HostDesignBridgeBundle): boolean {
+  return getSharedBridge().hosts.get(serverId) === bundle;
+}
+
+function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  if (timeoutMs <= 0) return Promise.reject(new Error(message));
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+function notifyPendingWaitersIfEmpty(state: SharedDesignBridgeState): void {
+  if (state.pendingRegistrations.size > 0) return;
+  const waiters = [...state.pendingWaiters];
+  state.pendingWaiters.clear();
+  for (const resolve of waiters) resolve();
+}
+
+function notifyHostWaiters(state: SharedDesignBridgeState, serverId: string, bundle: HostDesignBridgeBundle): void {
+  const listeners = state.hostWaiters.get(serverId);
+  if (!listeners || listeners.size === 0) return;
+  state.hostWaiters.delete(serverId);
+  for (const resolve of listeners) resolve(bundle);
+}
+
+function emitBridgeChange(
+  state: SharedDesignBridgeState,
+  type: "registered" | "disconnected" | "unidentified-changed",
+  serverId: string,
+): void {
+  for (const listener of state.changeListeners) {
+    try {
+      listener({ type, serverId });
+    } catch {
+      // Never allow one subscriber error to abort peer notifications.
+    }
+  }
+}
+
+export interface ConnectedDesignHostBridge {
+  readonly registration: number;
+  readonly ensureHost: (serverId: string, label?: string) => boolean;
+  readonly disconnect: () => void;
+}
+
+/**
+ * Registers one host installation of `paseo-design-canvas` into the shared multi-host RPC bridge.
+ * Each installation owns a monotonic `registration` ID so hot-reloads and late cleanups never
+ * clobber newer registrations, and transient startup `hosts.list()` failures retry with bounded
+ * backoff rather than permanently dropping the host.
+ */
+export function connectDesignHostBridge(client: PluginClientContext): ConnectedDesignHostBridge {
+  const state = getSharedBridge();
+  state.nextRegistration += 1;
+  const registration = state.nextRegistration;
+
+  let hostId: string | null = null;
+  let disposed = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempt = 0;
+  let identifyInFlight = false;
+
+  const bundle: HostDesignBridgeBundle = {
+    registration,
+    label: "",
+    listHome: () => client.rpc(listHome, {}),
+    refreshHomeRemote: (input) => client.rpc(refreshHomeRemote, input),
+    updateHomeDesignState: (input) => client.rpc(updateHomeDesignState, input),
+    getCover: (input) => client.rpc(getCover, input),
+    getCoverImage: (input) => client.rpc(getCoverImage, input),
+    // Executes RPC, navigation, workspaceLayout, and handOffToTab inside THIS host's own bundle closure.
+    openDesign: (serverId, input, isCancelled) =>
+      openDesignFromHome({
+        client,
+        navigation: input.navigation,
+        serverId,
+        source: input.source,
+        repositoryId: input.repositoryId,
+        designId: input.designId,
+        remoteCommit: input.remoteCommit,
+        remoteContentDigest: input.remoteContentDigest,
+        preferredWorkspaceId: input.preferredWorkspaceId,
+        workspaceId: input.workspaceId,
+        storageKey: input.storageKey,
+        slug: input.slug,
+        placement: input.placement ?? getCachedPlacement(),
+        compact: input.compact,
+        isCancelled,
+      }),
+  };
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  state.pendingRegistrations.add(registration);
+  const finishPending = () => {
+    clearTimeout(deadlineTimer);
+    state.pendingRegistrations.delete(registration);
+    notifyPendingWaitersIfEmpty(state);
+  };
+  const deadlineTimer = setTimeout(finishPending, IDENTITY_DEADLINE_MS);
+
+  const unidentifiedEntry: UnidentifiedEntry = {
+    registration,
+    failed: false,
+    retry: () => {
+      if (disposed || hostId !== null) return;
+      retryAttempt = 0;
+      clearRetryTimer();
+      void identifyInstallation();
+    },
+  };
+  state.unidentified.set(registration, unidentifiedEntry);
+
+  const registerHost = (resolvedId: string, resolvedLabel?: string): boolean => {
+    if (disposed || !isValidServerId(resolvedId)) return false;
+    const trimmedLabel = resolvedLabel?.trim() || "";
+    if (hostId) {
+      if (hostId === resolvedId && state.hosts.get(resolvedId) === bundle) {
+        if (trimmedLabel) bundle.label = trimmedLabel;
+        return true;
+      }
+      return false;
+    }
+    const existing = state.hosts.get(resolvedId);
+    if (existing && existing.registration > registration) {
+      clearRetryTimer();
+      state.unidentified.delete(registration);
+      finishPending();
+      return false;
+    }
+    hostId = resolvedId;
+    clearRetryTimer();
+    const wasFailed = unidentifiedEntry.failed;
+    state.unidentified.delete(registration);
+    if (trimmedLabel) bundle.label = trimmedLabel;
+    state.hosts.set(resolvedId, bundle);
+    finishPending();
+    notifyHostWaiters(state, resolvedId, bundle);
+    emitBridgeChange(state, "registered", resolvedId);
+    if (wasFailed) emitBridgeChange(state, "unidentified-changed", resolvedId);
+    return true;
+  };
+
+  async function identifyInstallation() {
+    if (disposed || hostId !== null || identifyInFlight) return;
+    identifyInFlight = true;
+    try {
+      const directory = await client.paseo.hosts.list();
+      const self = directory?.self;
+      if (self && isValidServerId(self.serverId)) {
+        registerHost(self.serverId, self.label);
+        return;
+      }
+    } catch {
+      // Transient startup failure; schedule bounded backoff retry and allow manual retry.
+    } finally {
+      identifyInFlight = false;
+    }
+
+    if (disposed || hostId !== null) return;
+    const delay = IDENTITY_RETRY_BACKOFF_MS[retryAttempt];
+    if (delay !== undefined) {
+      retryAttempt += 1;
+      clearRetryTimer();
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void identifyInstallation();
+      }, delay);
+      finishPending();
+      return;
+    }
+    if (!unidentifiedEntry.failed) {
+      unidentifiedEntry.failed = true;
+      emitBridgeChange(state, "unidentified-changed", "");
+    }
+    finishPending();
+  }
+
+  void identifyInstallation();
+
+  return {
+    registration,
+    ensureHost: (serverId: string, label?: string) => registerHost(serverId, label),
+    disconnect: () => {
+      if (disposed) return;
+      disposed = true;
+      clearRetryTimer();
+      const hadFailed = unidentifiedEntry.failed;
+      state.unidentified.delete(registration);
+      finishPending();
+      if (hostId && state.hosts.get(hostId) === bundle) {
+        state.hosts.delete(hostId);
+        emitBridgeChange(state, "disconnected", hostId);
+      } else if (hadFailed) {
+        emitBridgeChange(state, "unidentified-changed", "");
+      }
+    },
+  };
+}
+
+export function subscribeHostBridgeChanges(
+  listener: (event: { type: "registered" | "disconnected" | "unidentified-changed"; serverId: string }) => void,
+): () => void {
+  const state = getSharedBridge();
+  state.changeListeners.add(listener);
+  return () => {
+    state.changeListeners.delete(listener);
+  };
+}
+
+export function getRegisteredDesignHostIds(): string[] {
+  return [...getSharedBridge().hosts.keys()].sort();
+}
+
+export function hasRegisteredDesignHost(serverId: string): boolean {
+  return isValidServerId(serverId) && getSharedBridge().hosts.has(serverId);
+}
+
+export function hasPendingDesignRegistrations(): boolean {
+  return getSharedBridge().pendingRegistrations.size > 0;
+}
+
+export function getFailedUnidentifiedInstallationCount(): number {
+  let count = 0;
+  for (const entry of getSharedBridge().unidentified.values()) {
+    if (entry.failed) count += 1;
+  }
+  return count;
+}
+
+export function retryUnidentifiedInstallations(): void {
+  for (const entry of getSharedBridge().unidentified.values()) {
+    entry.retry();
+  }
+}
+
+export function getRegisteredDesignHostLabel(serverId: string): string | null {
+  return getSharedBridge().hosts.get(serverId)?.label || null;
+}
+
+/**
+ * Waits briefly while newly mounted `paseo-design-canvas` host bundles identify themselves so
+ * multi-host initial loads coalesce into one batch. Returns immediately when none are pending;
+ * hosts without the plugin installed never enter `pendingRegistrations` and cause zero delay.
+ */
+export function waitForPendingRegistrations(maxWaitMs = DEFAULT_PENDING_SETTLE_MS): Promise<void> {
+  const state = getSharedBridge();
+  if (state.pendingRegistrations.size === 0 || maxWaitMs <= 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      state.pendingWaiters.delete(done);
+      resolve();
+    };
+    const timer = setTimeout(done, maxWaitMs);
+    state.pendingWaiters.add(done);
+  });
+}
+
+function waitForHostBundle(serverId: string, timeoutMs: number): Promise<HostDesignBridgeBundle | null> {
+  if (!isValidServerId(serverId)) return Promise.resolve(null);
+  const state = getSharedBridge();
+  const immediate = state.hosts.get(serverId);
+  if (immediate) return Promise.resolve(immediate);
+  if (timeoutMs <= 0) return Promise.resolve(null);
+
+  return new Promise<HostDesignBridgeBundle | null>((resolve) => {
+    const set = state.hostWaiters.get(serverId) ?? new Set<(b: HostDesignBridgeBundle) => void>();
+    const onReady = (bundle: HostDesignBridgeBundle) => {
+      clearTimeout(timer);
+      resolve(bundle);
+    };
+    const timer = setTimeout(() => {
+      set.delete(onReady);
+      if (set.size === 0 && state.hostWaiters.get(serverId) === set) {
+        state.hostWaiters.delete(serverId);
+      }
+      resolve(null);
+    }, timeoutMs);
+    set.add(onReady);
+    state.hostWaiters.set(serverId, set);
+  });
+}
+
+export async function fetchHomeOnHost(
+  serverId: string,
+  timeoutMs = DEFAULT_LIST_HOME_TIMEOUT_MS,
+): Promise<ListHomeOutput> {
+  const bundle = getSharedBridge().hosts.get(serverId);
+  if (!bundle) throw new Error(`Design Canvas bridge is not connected for host "${serverId}".`);
+  const result = await withBoundedTimeout(bundle.listHome(), timeoutMs, `Host "${serverId}" timed out while listing designs.`);
+  if (!isCurrentBundle(serverId, bundle)) {
+    throw new Error(`Design Canvas host "${serverId}" reloaded while listing designs.`);
+  }
+  return result;
+}
+
+export async function refreshRemoteOnHost(
+  serverId: string,
+  input: RefreshHomeRemoteInput,
+  timeoutMs = DEFAULT_REMOTE_REFRESH_TIMEOUT_MS,
+): Promise<RefreshHomeRemoteOutput> {
+  const bundle = getSharedBridge().hosts.get(serverId);
+  if (!bundle) throw new Error(`Design Canvas bridge is not connected for host "${serverId}".`);
+  return withBoundedTimeout(
+    bundle.refreshHomeRemote(input),
+    timeoutMs,
+    `Host "${serverId}" timed out while syncing remote designs.`,
+  );
+}
+
+export async function updateHomeDesignStateOnHost(
+  serverId: string,
+  input: UpdateHomeDesignStateInput,
+  timeoutMs = DEFAULT_MUTATION_TIMEOUT_MS,
+): Promise<UpdateHomeDesignStateOutput> {
+  const bundle = await waitForHostBundle(serverId, 1_500);
+  if (!bundle || !isCurrentBundle(serverId, bundle)) {
+    throw new Error(`Host "${serverId}" is not reachable right now.`);
+  }
+  return withBoundedTimeout(
+    bundle.updateHomeDesignState(input),
+    timeoutMs,
+    `Host "${serverId}" timed out while saving design state.`,
+  );
+}
+
+export async function getCoverOnHost(
+  serverId: string,
+  input: GetCoverInput,
+  fallbackServerIds: readonly string[] = [],
+  timeoutMs = DEFAULT_COVER_TIMEOUT_MS,
+): Promise<GetCoverOutput> {
+  // Only allow fallback to peer mirror hosts for pure remote-repository cover requests (never local workspace requests).
+  const allowFallback = Boolean(input.repositoryId && !input.workspaceId && !input.storageKey);
+  const candidates = allowFallback
+    ? [serverId, ...fallbackServerIds.filter((id) => id !== serverId)]
+    : [serverId];
+
+  let attempted = 0;
+  let lastError: unknown = null;
+  for (const targetId of candidates) {
+    const bundle = getSharedBridge().hosts.get(targetId);
+    if (!bundle) continue;
+    attempted += 1;
+    try {
+      const res = await withBoundedTimeout(
+        bundle.getCover(input),
+        timeoutMs,
+        `Host "${targetId}" timed out while loading cover.`,
+      );
+      if (res.cover || candidates.length === 1) return res;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (attempted === 0) {
+    throw new Error(`Design Canvas bridge is not ready for host "${serverId}".`);
+  }
+  if (lastError) throw lastError;
+  return { cover: null };
+}
+
+export async function getCoverImageOnHost(
+  serverId: string,
+  input: GetCoverImageInput,
+  fallbackServerIds: readonly string[] = [],
+  timeoutMs = DEFAULT_COVER_IMAGE_TIMEOUT_MS,
+): Promise<GetCoverImageOutput> {
+  const allowFallback = Boolean(input.repositoryId && !input.workspaceId && !input.storageKey);
+  const candidates = allowFallback
+    ? [serverId, ...fallbackServerIds.filter((id) => id !== serverId)]
+    : [serverId];
+
+  let attempted = 0;
+  let lastError: unknown = null;
+  for (const targetId of candidates) {
+    const bundle = getSharedBridge().hosts.get(targetId);
+    if (!bundle) continue;
+    attempted += 1;
+    try {
+      const res = await withBoundedTimeout(
+        bundle.getCoverImage(input),
+        timeoutMs,
+        `Host "${targetId}" timed out while loading cover image.`,
+      );
+      if (res.dataUrl || candidates.length === 1) return res;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (attempted === 0) {
+    throw new Error(`Design Canvas bridge is not ready for host "${serverId}".`);
+  }
+  if (lastError) throw lastError;
+  return { dataUrl: null, version: null };
+}
+
+export async function openDesignOnHost(
+  serverId: string,
+  input: CrossHostOpenInput,
+  timeoutMs = DEFAULT_OPEN_TIMEOUT_MS,
+): Promise<{ fresh: boolean; agentError: string | null; cancelled?: boolean }> {
+  const state = getSharedBridge();
+  const bundle = await waitForHostBundle(serverId, 1_500);
+  if (!bundle || !isCurrentBundle(serverId, bundle)) {
+    throw new Error(`Host "${serverId}" is not reachable right now.`);
+  }
+  state.activeOpenOpId += 1;
+  const opId = state.activeOpenOpId;
+  let timedOut = false;
+  const isCancelled = () => timedOut || state.activeOpenOpId !== opId || !isCurrentBundle(serverId, bundle);
+
+  try {
+    return await withBoundedTimeout(
+      bundle.openDesign(serverId, input, isCancelled),
+      timeoutMs,
+      `Timed out opening design on host "${serverId}".`,
+    );
+  } catch (error) {
+    timedOut = true;
+    throw error;
+  }
+}
+
+export function resetDesignHostBridgeForTests(): void {
+  const state = getSharedBridge();
+  state.hosts.clear();
+  state.pendingRegistrations.clear();
+  state.unidentified.clear();
+  notifyPendingWaitersIfEmpty(state);
+  state.hostWaiters.clear();
+  state.changeListeners.clear();
+  state.activeOpenOpId = 0;
+}
