@@ -23,6 +23,15 @@ export function normalizeEngine(provider: string): EngineKind | null {
   }
 }
 
+// Telemetry classification admits Codex account-alias providers (e.g. codex-byheaven, codex-oldspaper)
+// without enabling automatic or manual compaction for aliases whose compaction policy stays gated by normalizeEngine.
+export function normalizeTelemetryEngine(provider: string): EngineKind | null {
+  const exact = normalizeEngine(provider);
+  if (exact) return exact;
+  if (/^codex-[a-z0-9._-]+$/i.test(provider)) return "codex";
+  return null;
+}
+
 export const sessionKindSchema = z.enum(["bot", "task", "scheduled"]);
 export type SessionKind = z.output<typeof sessionKindSchema>;
 
@@ -136,6 +145,18 @@ export const dashboardCompactionEventSchema = z.object({
 });
 export type DashboardCompactionEvent = z.output<typeof dashboardCompactionEventSchema>;
 
+export const entrySplitSchema = z.object({
+  warmHitPercent: z.number().int().min(0).max(100).nullable(),
+  warmCachedTokens: z.number().min(0),
+  warmTotalTokens: z.number().min(0),
+  warmTurnCount: z.number().int().min(0),
+  coldHitPercent: z.number().int().min(0).max(100).nullable(),
+  coldCachedTokens: z.number().min(0),
+  coldTotalTokens: z.number().min(0),
+  coldTurnCount: z.number().int().min(0),
+});
+export type EntrySplit = z.output<typeof entrySplitSchema>;
+
 export const engineDashboardStatsSchema = z.object({
   engine: engineKindSchema,
   autoCount: z.number(),
@@ -156,6 +177,7 @@ export const engineDashboardStatsSchema = z.object({
   allTotalTokens: z.number(),
   turnCount: z.number(),
   callCount: z.number(),
+  entrySplit: entrySplitSchema.optional(),
 });
 export type EngineDashboardStats = z.output<typeof engineDashboardStatsSchema>;
 
@@ -173,6 +195,7 @@ export const dailyDashboardBucketSchema = z.object({
   shedContextTokens: z.number(),
   postCompactSavedTokens: z.number(),
   estimatedSavingsUsd: z.number(),
+  entrySplit: entrySplitSchema.optional(),
 });
 export type DailyDashboardBucket = z.output<typeof dailyDashboardBucketSchema>;
 
@@ -203,6 +226,7 @@ export const hostDashboardSchema = z.object({
     allTotalTokens: z.number(),
     turnCount: z.number(),
     callCount: z.number(),
+    entrySplit: entrySplitSchema.optional(),
   }),
   byEngine: z.array(engineDashboardStatsSchema),
   daily: z.array(dailyDashboardBucketSchema),

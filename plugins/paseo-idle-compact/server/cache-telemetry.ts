@@ -1,4 +1,4 @@
-import { open, readdir, stat } from "node:fs/promises";
+import { open, readdir, realpath, stat } from "node:fs/promises";
 import {
   BUCKET_STRIDE,
   MAX_SCAN_FILES_PER_ENGINE,
@@ -10,7 +10,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import {
-  normalizeEngine,
+  normalizeTelemetryEngine,
   type CacheStatus,
   type EngineKind,
 } from "../shared/config";
@@ -64,6 +64,12 @@ export interface ScannedTurnSample {
   allTotalTokens: number;
   callCount: number;
   turnCount?: number;
+  warmEntryCachedTokens?: number;
+  warmEntryTotalTokens?: number;
+  warmTurnCount?: number;
+  coldStartCachedTokens?: number;
+  coldStartTotalTokens?: number;
+  coldStartTurnCount?: number;
 }
 
 export interface TelemetryCacheStats {
@@ -81,7 +87,7 @@ const TAIL_READ_WINDOWS = [
   2 * 1024 * 1024,
   4 * 1024 * 1024,
 ] as const;
-const MAX_SCAN_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_SCAN_FILE_BYTES = 512 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 256 * 1024;
 const MAX_SCAN_LINE_BYTES = 2 * 1024 * 1024;
 const SCAN_CONCURRENCY = 2;
@@ -119,10 +125,14 @@ const BUF_CLAUDE_TOOL_RESULT = Buffer.from('"type":"tool_result"');
 const BUF_CLAUDE_TOOL_USE_RESULT = Buffer.from(',"toolUseResult":');
 const BUF_CLAUDE_SIDECHAIN_TRUE = Buffer.from('"isSidechain":true');
 const BUF_CLAUDE_IS_META_TRUE = Buffer.from('"isMeta":true');
+const BUF_CLAUDE_IS_COMPACT_SUMMARY_TRUE = Buffer.from('"isCompactSummary":true');
+const BUF_CLAUDE_LOCAL_CMD_NAME = Buffer.from("<command-name>");
+const BUF_CLAUDE_LOCAL_CMD_STDOUT = Buffer.from("<local-command-stdout>");
 const BUF_CLAUDE_API_ERR_TRUE = Buffer.from('"isApiErrorMessage":true');
 const BUF_CODEX_TOKEN = Buffer.from('"token_count"');
 const BUF_CODEX_TASK = Buffer.from('"task_started"');
 const BUF_CODEX_USER = Buffer.from('"user_message"');
+const BUF_CODEX_SESSION_META = Buffer.from('"session_meta"');
 const BUF_PI_MESSAGE = Buffer.from('"message"');
 const BUF_PI_COMPACTION = Buffer.from('"compaction"');
 
@@ -188,7 +198,8 @@ function mayMatchEngineBufferRange(
       return (
         findBufInRange(buf, BUF_CODEX_TOKEN, start, end) !== -1 ||
         findBufInRange(buf, BUF_CODEX_TASK, start, end) !== -1 ||
-        findBufInRange(buf, BUF_CODEX_USER, start, end) !== -1
+        findBufInRange(buf, BUF_CODEX_USER, start, end) !== -1 ||
+        findBufInRange(buf, BUF_CODEX_SESSION_META, start, end) !== -1
       );
     case "omp":
     case "pi":
@@ -548,7 +559,10 @@ function tryFastParseClaudeBuffer(
 
   if (
     !buf.includes(BUF_CLAUDE_IS_META_TRUE) &&
-    !buf.includes(BUF_CLAUDE_TOOL_RESULT)
+    !buf.includes(BUF_CLAUDE_IS_COMPACT_SUMMARY_TRUE) &&
+    !buf.includes(BUF_CLAUDE_TOOL_RESULT) &&
+    !buf.includes(BUF_CLAUDE_LOCAL_CMD_NAME) &&
+    !buf.includes(BUF_CLAUDE_LOCAL_CMD_STDOUT)
   ) {
     if (
       findBufInRange(buf, BUF_CLAUDE_CONTENT_ARR_TEXT, 0, headEnd) !== -1 ||
@@ -763,7 +777,7 @@ export function computeUsageHitPercent(
 ): number | null {
   const cached = toNonNegativeNumber(usage?.cachedInputTokens);
   const input = toNonNegativeNumber(usage?.inputTokens);
-  const engine = provider ? normalizeEngine(provider) : null;
+  const engine = provider ? normalizeTelemetryEngine(provider) : null;
   if (cached !== null && input !== null) {
     if (engine === "codex") {
       if (input > 0 && cached <= input) {
@@ -883,12 +897,24 @@ export function parseAntigravityTranscriptTail(tailText: string): ParsedTurnCach
 }
 
 function isClaudeUserTurnBoundary(parsed: Readonly<Record<string, unknown>>): boolean {
-  if (parsed.type !== "user" || parsed.isMeta === true || parsed.isSidechain === true) return false;
+  if (
+    parsed.type !== "user" ||
+    parsed.isMeta === true ||
+    parsed.isSidechain === true ||
+    parsed.isCompactSummary === true
+  ) {
+    return false;
+  }
   const message = asRecord(parsed.message);
   if (!message) return false;
   const content = message.content;
   if (typeof content === "string") {
-    return content.trim().length > 0;
+    const trimmed = content.trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith("<command-name>") || trimmed.startsWith("<local-command-stdout>")) {
+      return false;
+    }
+    return true;
   }
   if (Array.isArray(content)) {
     return content.some((block) => {
@@ -943,10 +969,6 @@ export function parseClaudeTranscriptTail(tailText: string): ParsedTurnCache | n
           preTokens: toNonNegativeNumber(meta?.preTokens),
           postTokens: toNonNegativeNumber(meta?.postTokens),
         };
-      }
-      if (reversedCalls.length > 0) {
-        collectingTurn = false;
-        sawTurnBoundary = true;
       }
       if (!collectingTurn && ttlMinutes !== null && latestCompactBoundary !== null) break;
       continue;
@@ -1107,10 +1129,6 @@ export function parsePiTranscriptTail(tailText: string): ParsedTurnCache | null 
           postTokens: null,
         };
       }
-      if (reversedCalls.length > 0) {
-        sawTurnBoundary = true;
-        break;
-      }
       continue;
     }
     if (parsed.type !== "message") continue;
@@ -1242,6 +1260,7 @@ async function streamTranscriptLines(
   file: TranscriptFile,
   scratch: StreamScratch,
   onBuffer: (view: Buffer) => void,
+  onStart?: (fromStart: boolean) => void,
   maxBytes = MAX_SCAN_FILE_BYTES,
 ): Promise<"stable" | "changing" | "unreadable"> {
   const { filePath, engine } = file;
@@ -1255,6 +1274,7 @@ async function streamTranscriptLines(
     let offset = stats.size - length;
     const endOffset = stats.size;
     let skipFirstPartialLine = offset > 0;
+    onStart?.(offset === 0);
     let skippingOversized = false;
     let lineBytes = 0;
 
@@ -1338,27 +1358,50 @@ async function streamTranscriptLines(
   }
 }
 
-export async function findCodexTranscriptPath(
-  sessionId: string,
-  homeDir = os.homedir(),
-): Promise<string | null> {
-  const cacheKey = `${homeDir}:${sessionId}`;
-  const cachedPath = codexPathCache.get(cacheKey);
-  if (cachedPath) {
-    try {
-      await stat(cachedPath);
-      return cachedPath;
-    } catch {
-      codexPathCache.delete(cacheKey);
-    }
+async function canonicalPath(filePath: string): Promise<string> {
+  return realpath(filePath).catch(() => path.resolve(filePath));
+}
+
+async function discoverCodexAccountRoots(
+  homeDir: string,
+  includeEnvCodexHome: boolean,
+  preferredProvider?: string,
+): Promise<string[]> {
+  const rawRoots: string[] = [];
+  const aliasMatch = preferredProvider?.match(/^codex-([a-z0-9._-]+)$/i);
+  if (aliasMatch) {
+    rawRoots.push(path.join(homeDir, ".ai-accounts", "codex", aliasMatch[1]!));
+  }
+  rawRoots.push(path.join(homeDir, ".codex"));
+  const aiAccountsDir = path.join(homeDir, ".ai-accounts", "codex");
+  const accountEntries = await readdir(aiAccountsDir).catch(() => []);
+  for (const name of accountEntries.sort()) {
+    rawRoots.push(path.join(aiAccountsDir, name));
+  }
+  if (includeEnvCodexHome) {
+    const envCodexHome = process.env.CODEX_HOME?.trim();
+    if (envCodexHome) rawRoots.push(envCodexHome);
   }
 
-  const root = path.join(homeDir, ".codex", "sessions");
-  const suffix = `-${sessionId}.jsonl`;
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const root of rawRoots) {
+    const info = await stat(root).catch(() => null);
+    if (!info?.isDirectory()) continue;
+    const key = await canonicalPath(root);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(key);
+  }
+  return deduped;
+}
+
+async function findCodexSessionInRoot(root: string, suffix: string): Promise<string | null> {
+  const sessionsRoot = path.join(root, "sessions");
   try {
-    const years = (await readdir(root)).sort().reverse();
+    const years = (await readdir(sessionsRoot)).sort().reverse();
     for (const year of years) {
-      const yearDir = path.join(root, year);
+      const yearDir = path.join(sessionsRoot, year);
       let months: string[];
       try {
         months = (await readdir(yearDir)).sort().reverse();
@@ -1382,16 +1425,48 @@ export async function findCodexTranscriptPath(
             continue;
           }
           const match = files.find((name) => name.endsWith(suffix));
-          if (match) {
-            const fullPath = path.join(dayDir, match);
-            setCodexPathCache(cacheKey, fullPath);
-            return fullPath;
-          }
+          if (match) return path.join(dayDir, match);
         }
       }
     }
   } catch {
-    return null;
+  }
+
+  const archivedRoot = path.join(root, "archived_sessions");
+  try {
+    const archivedFiles = (await readdir(archivedRoot)).sort().reverse();
+    const match = archivedFiles.find((name) => name.endsWith(suffix));
+    if (match) return path.join(archivedRoot, match);
+  } catch {
+  }
+  return null;
+}
+
+export async function findCodexTranscriptPath(
+  sessionId: string,
+  homeDir = os.homedir(),
+  provider?: string,
+  includeEnvCodexHome = false,
+): Promise<string | null> {
+  const cacheKey = `${homeDir}:${provider ?? ""}:${sessionId}`;
+  const cachedPath = codexPathCache.get(cacheKey);
+  if (cachedPath) {
+    try {
+      await stat(cachedPath);
+      return cachedPath;
+    } catch {
+      codexPathCache.delete(cacheKey);
+    }
+  }
+
+  const suffix = `-${sessionId}.jsonl`;
+  const roots = await discoverCodexAccountRoots(homeDir, includeEnvCodexHome, provider);
+  for (const root of roots) {
+    const fullPath = await findCodexSessionInRoot(root, suffix);
+    if (fullPath) {
+      setCodexPathCache(cacheKey, fullPath);
+      return fullPath;
+    }
   }
   return null;
 }
@@ -1489,8 +1564,9 @@ export async function observeSessionCacheStatus(
   snap: CacheSnapshotLike,
   options: { fallbackLastCallAtMs?: number | null; homeDir?: string } = {},
 ): Promise<{ cacheStatus: CacheStatus; latestCompactBoundary: ParsedTurnCache["latestCompactBoundary"] }> {
+  const explicitHomeDir = options.homeDir !== undefined;
   const homeDir = options.homeDir ?? os.homedir();
-  const engine = normalizeEngine(snap.provider);
+  const engine = normalizeTelemetryEngine(snap.provider);
   const fallbackHit = computeUsageHitPercent(snap.lastUsage, snap.sessionMetrics, snap.provider);
   const createdAtMs = parseIsoMs(snap.createdAt);
   const updatedAtMs = parseIsoMs(snap.updatedAt);
@@ -1614,7 +1690,7 @@ export async function observeSessionCacheStatus(
   if (engine === "codex") {
     const sessionId = extractCodexSessionId(snap);
     if (sessionId) {
-      const transcriptPath = await findCodexTranscriptPath(sessionId, homeDir);
+      const transcriptPath = await findCodexTranscriptPath(sessionId, homeDir, snap.provider, !explicitHomeDir);
       const parsed = transcriptPath ? await readCachedTailStatus(transcriptPath, "codex") : null;
       if (parsed) {
         return {
@@ -1670,14 +1746,76 @@ export async function observeSessionCacheStatus(
 }
 
 interface StreamingTurnCollector {
+  begin(fromStart: boolean): void;
   feedLine(raw: string): void;
   feedBuffer(view: Buffer): void;
   finish(): void;
 }
 
+interface TurnPhaseTracker {
+  begin(fromStart: boolean): void;
+  markBoundary(): void;
+  attachPhase(sample: ScannedTurnSample): ScannedTurnSample;
+}
+
+function createTurnPhaseTracker(): TurnPhaseTracker {
+  let fromStart = true;
+  let seenBoundary = true;
+  let completedTurns = 0;
+
+  return {
+    begin(startedAtByteZero: boolean) {
+      fromStart = startedAtByteZero;
+      seenBoundary = startedAtByteZero;
+      completedTurns = 0;
+    },
+    markBoundary() {
+      seenBoundary = true;
+    },
+    attachPhase(sample: ScannedTurnSample): ScannedTurnSample {
+      if (!seenBoundary) {
+        // File was front-truncated at the safety ceiling and this pre-boundary tail has unknown turn origin.
+        completedTurns += 1;
+        return {
+          ...sample,
+          warmEntryCachedTokens: 0,
+          warmEntryTotalTokens: 0,
+          warmTurnCount: 0,
+          coldStartCachedTokens: 0,
+          coldStartTotalTokens: 0,
+          coldStartTurnCount: 0,
+        };
+      }
+      const isCold = fromStart && completedTurns === 0;
+      completedTurns += 1;
+      if (isCold) {
+        return {
+          ...sample,
+          warmEntryCachedTokens: 0,
+          warmEntryTotalTokens: 0,
+          warmTurnCount: 0,
+          coldStartCachedTokens: sample.entryCachedTokens,
+          coldStartTotalTokens: sample.entryTotalTokens,
+          coldStartTurnCount: sample.turnCount ?? 1,
+        };
+      }
+      return {
+        ...sample,
+        warmEntryCachedTokens: sample.entryCachedTokens,
+        warmEntryTotalTokens: sample.entryTotalTokens,
+        warmTurnCount: sample.turnCount ?? 1,
+        coldStartCachedTokens: 0,
+        coldStartTotalTokens: 0,
+        coldStartTurnCount: 0,
+      };
+    },
+  };
+}
+
 function createAntigravityTurnCollector(
   onTurn: (turn: ScannedTurnSample) => void,
 ): StreamingTurnCollector {
+  const phase = createTurnPhaseTracker();
   let current: { atMs: number; cached: number; total: number }[] = [];
 
   const flush = () => {
@@ -1690,16 +1828,23 @@ function createAntigravityTurnCollector(
       allCached += item.cached;
       allTotal += item.total;
     }
-    onTurn({
-      engine: "antigravity",
-      atMs: last.atMs,
-      entryCachedTokens: first.cached,
-      entryTotalTokens: first.total,
-      allCachedTokens: allCached,
-      allTotalTokens: allTotal,
-      callCount: current.length,
-    });
+    onTurn(
+      phase.attachPhase({
+        engine: "antigravity",
+        atMs: last.atMs,
+        entryCachedTokens: first.cached,
+        entryTotalTokens: first.total,
+        allCachedTokens: allCached,
+        allTotalTokens: allTotal,
+        callCount: current.length,
+      }),
+    );
     current = [];
+  };
+
+  const onBoundary = () => {
+    flush();
+    phase.markBoundary();
   };
 
   const feedLine = (raw: string) => {
@@ -1714,7 +1859,7 @@ function createAntigravityTurnCollector(
     }
     if (!parsed) return;
     if (parsed.type === "USER_INPUT") {
-      flush();
+      onBoundary();
       return;
     }
     if (parsed.type !== "PLANNER_RESPONSE") return;
@@ -1727,12 +1872,13 @@ function createAntigravityTurnCollector(
   };
 
   return {
+    begin: phase.begin,
     feedLine,
     feedBuffer(view: Buffer) {
       const fast = tryFastParseAntigravityBuffer(view);
       if (fast) {
         if (fast.kind === "user_input") {
-          flush();
+          onBoundary();
         } else if (fast.kind === "planner") {
           current.push({ atMs: fast.atMs, cached: fast.cached, total: fast.total });
         }
@@ -1747,6 +1893,7 @@ function createAntigravityTurnCollector(
 function createClaudeTurnCollector(
   onTurn: (turn: ScannedTurnSample) => void,
 ): StreamingTurnCollector {
+  const phase = createTurnPhaseTracker();
   let current: { key: string | null; atMs: number; cached: number; total: number }[] = [];
   const currentByKey = new Map<string, number>();
 
@@ -1760,17 +1907,24 @@ function createClaudeTurnCollector(
       allCached += item.cached;
       allTotal += item.total;
     }
-    onTurn({
-      engine: "claude",
-      atMs: last.atMs,
-      entryCachedTokens: first.cached,
-      entryTotalTokens: first.total,
-      allCachedTokens: allCached,
-      allTotalTokens: allTotal,
-      callCount: current.length,
-    });
+    onTurn(
+      phase.attachPhase({
+        engine: "claude",
+        atMs: last.atMs,
+        entryCachedTokens: first.cached,
+        entryTotalTokens: first.total,
+        allCachedTokens: allCached,
+        allTotalTokens: allTotal,
+        callCount: current.length,
+      }),
+    );
     current = [];
     currentByKey.clear();
+  };
+
+  const onBoundary = () => {
+    flush();
+    phase.markBoundary();
   };
 
   const recordCall = (reqKey: string | null, atMs: number, cached: number, total: number) => {
@@ -1788,7 +1942,6 @@ function createClaudeTurnCollector(
     if (!line || !line.startsWith("{")) return;
     if (
       !line.includes('"usage"') &&
-      !line.includes('"compact_boundary"') &&
       !(line.includes('"user"') && line.includes('"message"'))
     ) {
       return;
@@ -1800,11 +1953,8 @@ function createClaudeTurnCollector(
       return;
     }
     if (!parsed || parsed.isSidechain === true) return;
-    if (
-      isClaudeUserTurnBoundary(parsed) ||
-      (parsed.type === "system" && parsed.subtype === "compact_boundary")
-    ) {
-      flush();
+    if (isClaudeUserTurnBoundary(parsed)) {
+      onBoundary();
       return;
     }
     if (parsed.type !== "assistant" || parsed.isApiErrorMessage === true) return;
@@ -1828,12 +1978,13 @@ function createClaudeTurnCollector(
   };
 
   return {
+    begin: phase.begin,
     feedLine,
     feedBuffer(view: Buffer) {
       const fast = tryFastParseClaudeBuffer(view);
       if (fast) {
         if (fast.kind === "boundary") {
-          flush();
+          onBoundary();
         } else if (fast.kind === "call") {
           recordCall(fast.reqKey, fast.atMs, fast.cached, fast.total);
         }
@@ -1848,6 +1999,7 @@ function createClaudeTurnCollector(
 function createCodexTurnCollector(
   onTurn: (turn: ScannedTurnSample) => void,
 ): StreamingTurnCollector {
+  const phase = createTurnPhaseTracker();
   let current: { atMs: number; cached: number; total: number }[] = [];
   let prevCumulativeInput: number | null = null;
 
@@ -1861,16 +2013,23 @@ function createCodexTurnCollector(
       allCached += item.cached;
       allTotal += item.total;
     }
-    onTurn({
-      engine: "codex",
-      atMs: last.atMs,
-      entryCachedTokens: first.cached,
-      entryTotalTokens: first.total,
-      allCachedTokens: allCached,
-      allTotalTokens: allTotal,
-      callCount: current.length,
-    });
+    onTurn(
+      phase.attachPhase({
+        engine: "codex",
+        atMs: last.atMs,
+        entryCachedTokens: first.cached,
+        entryTotalTokens: first.total,
+        allCachedTokens: allCached,
+        allTotalTokens: allTotal,
+        callCount: current.length,
+      }),
+    );
     current = [];
+  };
+
+  const onBoundary = () => {
+    flush();
+    phase.markBoundary();
   };
 
   const feedLine = (raw: string) => {
@@ -1893,7 +2052,7 @@ function createCodexTurnCollector(
     const payload = asRecord(parsed.payload);
     if (!payload) return;
     if (payload.type === "task_started" || payload.type === "user_message") {
-      flush();
+      onBoundary();
       return;
     }
     if (payload.type !== "token_count") return;
@@ -1913,6 +2072,7 @@ function createCodexTurnCollector(
   };
 
   return {
+    begin: phase.begin,
     feedLine,
     feedBuffer(view: Buffer) {
       feedLine(view.toString("utf8"));
@@ -1925,6 +2085,7 @@ function createPiTurnCollector(
   onTurn: (turn: ScannedTurnSample) => void,
   engine: "pi" | "omp" = "pi",
 ): StreamingTurnCollector {
+  const phase = createTurnPhaseTracker();
   let current: { atMs: number; cached: number; total: number }[] = [];
 
   const flush = () => {
@@ -1937,38 +2098,40 @@ function createPiTurnCollector(
       allCached += item.cached;
       allTotal += item.total;
     }
-    onTurn({
-      engine,
-      atMs: last.atMs,
-      entryCachedTokens: first.cached,
-      entryTotalTokens: first.total,
-      allCachedTokens: allCached,
-      allTotalTokens: allTotal,
-      callCount: current.length,
-    });
+    onTurn(
+      phase.attachPhase({
+        engine,
+        atMs: last.atMs,
+        entryCachedTokens: first.cached,
+        entryTotalTokens: first.total,
+        allCachedTokens: allCached,
+        allTotalTokens: allTotal,
+        callCount: current.length,
+      }),
+    );
     current = [];
+  };
+
+  const onBoundary = () => {
+    flush();
+    phase.markBoundary();
   };
 
   const feedLine = (raw: string) => {
     const line = raw.trim();
     if (!line || !line.startsWith("{")) return;
-    if (!line.includes('"message"') && !line.includes('"compaction"')) return;
+    if (!line.includes('"message"')) return;
     let parsed: Readonly<Record<string, unknown>> | null;
     try {
       parsed = asRecord(JSON.parse(line));
     } catch {
       return;
     }
-    if (!parsed) return;
-    if (parsed.type === "compaction") {
-      flush();
-      return;
-    }
-    if (parsed.type !== "message") return;
+    if (!parsed || parsed.type !== "message") return;
     const message = asRecord(parsed.message);
     if (!message) return;
     if (message.role === "user") {
-      flush();
+      onBoundary();
       return;
     }
     if (message.role !== "assistant") return;
@@ -1984,6 +2147,7 @@ function createPiTurnCollector(
   };
 
   return {
+    begin: phase.begin,
     feedLine,
     feedBuffer(view: Buffer) {
       feedLine(view.toString("utf8"));
@@ -2074,12 +2238,18 @@ function packCompactSummary(turns: readonly ScannedTurnSample[]): Float64Array {
       data[base + 4] = turn.allTotalTokens;
       data[base + 5] = turn.callCount;
       data[base + 6] = turn.turnCount ?? 1;
+      data[base + 7] = turn.warmEntryCachedTokens ?? 0;
+      data[base + 8] = turn.warmEntryTotalTokens ?? 0;
+      data[base + 9] = turn.warmTurnCount ?? 0;
+      data[base + 10] = turn.coldStartCachedTokens ?? 0;
+      data[base + 11] = turn.coldStartTotalTokens ?? 0;
+      data[base + 12] = turn.coldStartTurnCount ?? 0;
     }
     return data;
   }
 
   // Merge long-lived transcripts into 5-minute buckets (aligns with every timezone midnight)
-  // so high-turn logs stay tiny in cache while preserving daily and rolling-window fidelity.
+  // while preserving pre-classified warm/cold split totals independently of bucket order.
   const buckets = new Map<
     number,
     {
@@ -2090,6 +2260,12 @@ function packCompactSummary(turns: readonly ScannedTurnSample[]): Float64Array {
       allTotalTokens: number;
       callCount: number;
       turnCount: number;
+      warmEntryCachedTokens: number;
+      warmEntryTotalTokens: number;
+      warmTurnCount: number;
+      coldStartCachedTokens: number;
+      coldStartTotalTokens: number;
+      coldStartTurnCount: number;
     }
   >();
   for (const turn of turns) {
@@ -2103,6 +2279,12 @@ function packCompactSummary(turns: readonly ScannedTurnSample[]): Float64Array {
       existing.allTotalTokens += turn.allTotalTokens;
       existing.callCount += turn.callCount;
       existing.turnCount += turn.turnCount ?? 1;
+      existing.warmEntryCachedTokens += turn.warmEntryCachedTokens ?? 0;
+      existing.warmEntryTotalTokens += turn.warmEntryTotalTokens ?? 0;
+      existing.warmTurnCount += turn.warmTurnCount ?? 0;
+      existing.coldStartCachedTokens += turn.coldStartCachedTokens ?? 0;
+      existing.coldStartTotalTokens += turn.coldStartTotalTokens ?? 0;
+      existing.coldStartTurnCount += turn.coldStartTurnCount ?? 0;
     } else {
       buckets.set(slot, {
         atMs: turn.atMs,
@@ -2112,6 +2294,12 @@ function packCompactSummary(turns: readonly ScannedTurnSample[]): Float64Array {
         allTotalTokens: turn.allTotalTokens,
         callCount: turn.callCount,
         turnCount: turn.turnCount ?? 1,
+        warmEntryCachedTokens: turn.warmEntryCachedTokens ?? 0,
+        warmEntryTotalTokens: turn.warmEntryTotalTokens ?? 0,
+        warmTurnCount: turn.warmTurnCount ?? 0,
+        coldStartCachedTokens: turn.coldStartCachedTokens ?? 0,
+        coldStartTotalTokens: turn.coldStartTotalTokens ?? 0,
+        coldStartTurnCount: turn.coldStartTurnCount ?? 0,
       });
     }
   }
@@ -2127,6 +2315,12 @@ function packCompactSummary(turns: readonly ScannedTurnSample[]): Float64Array {
     data[base + 4] = bucket.allTotalTokens;
     data[base + 5] = bucket.callCount;
     data[base + 6] = bucket.turnCount;
+    data[base + 7] = bucket.warmEntryCachedTokens;
+    data[base + 8] = bucket.warmEntryTotalTokens;
+    data[base + 9] = bucket.warmTurnCount;
+    data[base + 10] = bucket.coldStartCachedTokens;
+    data[base + 11] = bucket.coldStartTotalTokens;
+    data[base + 12] = bucket.coldStartTurnCount;
     idx += 1;
   }
   return data;
@@ -2150,6 +2344,12 @@ function appendMatchingSamples(
       allTotalTokens: data[base + 4]!,
       callCount: data[base + 5]!,
       turnCount: data[base + 6]!,
+      warmEntryCachedTokens: data[base + 7]!,
+      warmEntryTotalTokens: data[base + 8]!,
+      warmTurnCount: data[base + 9]!,
+      coldStartCachedTokens: data[base + 10]!,
+      coldStartTotalTokens: data[base + 11]!,
+      coldStartTurnCount: data[base + 12]!,
     });
   }
 }
@@ -2168,11 +2368,7 @@ async function listRecentFiles(
   if (engine === "antigravity") {
     paths = paths.map((dir) => path.join(dir, ".system_generated", "logs", "transcript.jsonl"));
   } else {
-    // Codex nests logs by year/month/day. The other engines use one project directory.
-    const levels = engine === "codex" ? 3 : 1;
-    for (let depth = 0; depth < levels; depth++) {
-      paths = (await runWithConcurrency(paths, DISCOVERY_CONCURRENCY, children)).flat();
-    }
+    paths = (await runWithConcurrency(paths, DISCOVERY_CONCURRENCY, children)).flat();
     paths = paths.filter((file) => file.endsWith(".jsonl"));
   }
   const candidates: TranscriptFile[] = [];
@@ -2186,6 +2382,42 @@ async function listRecentFiles(
   return candidates.slice(0, MAX_SCAN_FILES_PER_ENGINE);
 }
 
+async function listRecentCodexFiles(
+  homeDir: string,
+  includeEnvCodexHome: boolean,
+  sinceMs: number,
+): Promise<TranscriptFile[]> {
+  const roots = await discoverCodexAccountRoots(homeDir, includeEnvCodexHome);
+  const rawPaths: string[] = [];
+  for (const root of roots) {
+    // Active Codex rollouts nest by year/month/day; archived_sessions stores flat *.jsonl files.
+    let sessionPaths = await children(path.join(root, "sessions"));
+    for (let depth = 0; depth < 3; depth += 1) {
+      sessionPaths = (await runWithConcurrency(sessionPaths, DISCOVERY_CONCURRENCY, children)).flat();
+    }
+    for (const file of sessionPaths) {
+      if (file.endsWith(".jsonl")) rawPaths.push(file);
+    }
+    const archivedEntries = await children(path.join(root, "archived_sessions"));
+    for (const entry of archivedEntries) {
+      if (entry.endsWith(".jsonl")) rawPaths.push(entry);
+    }
+  }
+
+  const seenCanonical = new Set<string>();
+  const candidates: TranscriptFile[] = [];
+  await runWithConcurrency(rawPaths, DISCOVERY_CONCURRENCY, async (filePath) => {
+    const info = await stat(filePath).catch(() => null);
+    if (!info?.isFile() || info.size <= 0 || info.mtimeMs < sinceMs) return;
+    const real = await canonicalPath(filePath);
+    if (seenCanonical.has(real)) return;
+    seenCanonical.add(real);
+    candidates.push({ engine: "codex", filePath: real, size: info.size, mtimeMs: info.mtimeMs });
+  });
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.filePath.localeCompare(b.filePath));
+  return candidates.slice(0, MAX_SCAN_FILES_PER_ENGINE);
+}
+
 export async function scanLocalTranscriptTurns(options: {
   homeDir?: string;
   sinceMs: number;
@@ -2193,12 +2425,13 @@ export async function scanLocalTranscriptTurns(options: {
   const { signal } = scans;
   const run = async (): Promise<ScannedTurnSample[]> => {
     if (signal.aborted) return [];
+    const explicitHomeDir = options.homeDir !== undefined;
     const homeDir = options.homeDir ?? os.homedir();
     const { sinceMs } = options;
     const allCandidates = (await Promise.all([
       listRecentFiles("antigravity", path.join(homeDir, ".gemini", "antigravity-cli", "brain"), sinceMs),
       listRecentFiles("claude", path.join(homeDir, ".claude", "projects"), sinceMs),
-      listRecentFiles("codex", path.join(homeDir, ".codex", "sessions"), sinceMs),
+      listRecentCodexFiles(homeDir, !explicitHomeDir, sinceMs),
       listRecentFiles("omp", path.join(homeDir, ".omp", "agent", "sessions"), sinceMs),
       listRecentFiles("pi", path.join(homeDir, ".pi", "agent", "sessions"), sinceMs),
     ])).flat();
@@ -2228,6 +2461,7 @@ export async function scanLocalTranscriptTurns(options: {
         candidate,
         scratch[slot] ??= createStreamScratch(),
         (view) => collector.feedBuffer(view),
+        (fromStart) => collector.begin(fromStart),
       );
       if (status === "unreadable") return null;
       collector.finish();

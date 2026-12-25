@@ -5,6 +5,7 @@ import {
   type DashboardRange,
   type EngineDashboardStats,
   type EngineKind,
+  type EntrySplit,
   type HostDashboardSnapshot,
 } from "../shared/config";
 
@@ -31,6 +32,48 @@ const MAX_MERGED_EVENTS = 60;
 function pct(cached: number, total: number): number | null {
   if (!(total > 0)) return null;
   return Math.min(100, Math.max(0, Math.round((cached / total) * 100)));
+}
+
+interface MutableSplit {
+  warmCachedTokens: number;
+  warmTotalTokens: number;
+  warmTurnCount: number;
+  coldCachedTokens: number;
+  coldTotalTokens: number;
+  coldTurnCount: number;
+}
+
+function emptyMutableSplit(): MutableSplit {
+  return {
+    warmCachedTokens: 0,
+    warmTotalTokens: 0,
+    warmTurnCount: 0,
+    coldCachedTokens: 0,
+    coldTotalTokens: 0,
+    coldTurnCount: 0,
+  };
+}
+
+function addEntrySplit(target: MutableSplit, source: EntrySplit): void {
+  target.warmCachedTokens += source.warmCachedTokens;
+  target.warmTotalTokens += source.warmTotalTokens;
+  target.warmTurnCount += source.warmTurnCount;
+  target.coldCachedTokens += source.coldCachedTokens;
+  target.coldTotalTokens += source.coldTotalTokens;
+  target.coldTurnCount += source.coldTurnCount;
+}
+
+function finalizeSplit(split: MutableSplit): EntrySplit {
+  return {
+    warmHitPercent: pct(split.warmCachedTokens, split.warmTotalTokens),
+    warmCachedTokens: split.warmCachedTokens,
+    warmTotalTokens: split.warmTotalTokens,
+    warmTurnCount: split.warmTurnCount,
+    coldHitPercent: pct(split.coldCachedTokens, split.coldTotalTokens),
+    coldCachedTokens: split.coldCachedTokens,
+    coldTotalTokens: split.coldTotalTokens,
+    coldTurnCount: split.coldTurnCount,
+  };
 }
 
 export function aggregateHostDashboards(
@@ -66,8 +109,20 @@ export function aggregateHostDashboards(
   let turnCount = 0;
   let callCount = 0;
 
+  // Emit entrySplit only when every aggregated host reports complete v2 split data,
+  // preventing mixed-version rolling updates from displaying single-host splits as multi-host totals.
+  const allHostsHaveSplit = entries.every(
+    ({ snapshot }) =>
+      snapshot.cache.entrySplit !== undefined &&
+      snapshot.byEngine.every((item) => item.entrySplit !== undefined) &&
+      snapshot.daily.every((bucket) => bucket.entrySplit !== undefined),
+  );
+  const totalSplit = emptyMutableSplit();
+
   const engineMap = new Map<EngineKind, EngineDashboardStats>();
+  const engineSplitMap = new Map<EngineKind, MutableSplit>();
   for (const engine of ENGINES) {
+    engineSplitMap.set(engine, emptyMutableSplit());
     engineMap.set(engine, {
       engine,
       autoCount: 0,
@@ -92,6 +147,7 @@ export function aggregateHostDashboards(
   }
 
   const dailyMap = new Map<string, DailyDashboardBucket>();
+  const dailySplitMap = new Map<string, MutableSplit>();
   const recentEvents: TaggedCompactionEvent[] = [];
 
   for (const { hostId, hostLabel, snapshot } of entries) {
@@ -115,6 +171,9 @@ export function aggregateHostDashboards(
     allTotalTokens += snapshot.cache.allTotalTokens;
     turnCount += snapshot.cache.turnCount;
     callCount += snapshot.cache.callCount;
+    if (allHostsHaveSplit && snapshot.cache.entrySplit) {
+      addEntrySplit(totalSplit, snapshot.cache.entrySplit);
+    }
 
     for (const item of snapshot.byEngine) {
       const target = engineMap.get(item.engine)!;
@@ -134,6 +193,9 @@ export function aggregateHostDashboards(
       target.allTotalTokens += item.allTotalTokens;
       target.turnCount += item.turnCount;
       target.callCount += item.callCount;
+      if (allHostsHaveSplit && item.entrySplit) {
+        addEntrySplit(engineSplitMap.get(item.engine)!, item.entrySplit);
+      }
     }
 
     for (const bucket of snapshot.daily) {
@@ -163,6 +225,14 @@ export function aggregateHostDashboards(
       target.postCompactSavedTokens += bucket.postCompactSavedTokens;
       target.estimatedSavingsUsd += bucket.estimatedSavingsUsd;
       dailyMap.set(bucket.date, target);
+      if (allHostsHaveSplit && bucket.entrySplit) {
+        let splitTarget = dailySplitMap.get(bucket.date);
+        if (!splitTarget) {
+          splitTarget = emptyMutableSplit();
+          dailySplitMap.set(bucket.date, splitTarget);
+        }
+        addEntrySplit(splitTarget, bucket.entrySplit);
+      }
     }
 
     for (const event of snapshot.recentEvents) {
@@ -181,6 +251,7 @@ export function aggregateHostDashboards(
       estimatedSavingsUsd: Math.round(item.estimatedSavingsUsd * 10_000) / 10_000,
       entryHitPercent: pct(item.entryCachedTokens, item.entryTotalTokens),
       turnHitPercent: pct(item.allCachedTokens, item.allTotalTokens),
+      ...(allHostsHaveSplit ? { entrySplit: finalizeSplit(engineSplitMap.get(engine)!) } : {}),
     };
   });
 
@@ -191,6 +262,9 @@ export function aggregateHostDashboards(
       estimatedSavingsUsd: Math.round(bucket.estimatedSavingsUsd * 10_000) / 10_000,
       entryHitPercent: pct(bucket.entryCachedTokens, bucket.entryTotalTokens),
       turnHitPercent: pct(bucket.allCachedTokens, bucket.allTotalTokens),
+      ...(allHostsHaveSplit
+        ? { entrySplit: finalizeSplit(dailySplitMap.get(bucket.date) ?? emptyMutableSplit()) }
+        : {}),
     }));
 
   recentEvents.sort((a, b) => b.atMs - a.atMs);
@@ -213,6 +287,7 @@ export function aggregateHostDashboards(
       allTotalTokens,
       turnCount,
       callCount,
+      ...(allHostsHaveSplit ? { entrySplit: finalizeSplit(totalSplit) } : {}),
     },
     byEngine,
     daily,
