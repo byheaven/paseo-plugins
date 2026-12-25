@@ -205,3 +205,85 @@ test("inferWindowKindFromText and parseResetInstant handle hyphenated 5-hour and
   assert.equal(inferWindowKindFromText("monthly Google AI Ultra allowance"), "monthly");
   assert.equal(parseResetInstant("Your quota will reset after 2h 30m.", NOW), NOW + 150 * 60_000);
 });
+
+test("parseResetInstant handles US DST transitions accurately and parses 'and'/comma compound durations (CM-3)", () => {
+  // Spring forward (2026-03-08: America/New_York skips 02:00->03:00; 06:30Z = 01:30 EST -> 04:00 EDT = 08:00Z).
+  assert.equal(
+    parseResetInstant("resets 4am (America/New_York)", Date.parse("2026-03-08T06:30:00.000Z")),
+    Date.parse("2026-03-08T08:00:00.000Z"),
+  );
+  // Fall back (2026-11-01: America/New_York repeats 01:xx; 04:30Z = 00:30 EDT -> 04:00 EST = 09:00Z).
+  assert.equal(
+    parseResetInstant("resets 4am (America/New_York)", Date.parse("2026-11-01T04:30:00.000Z")),
+    Date.parse("2026-11-01T09:00:00.000Z"),
+  );
+  // Ambiguous fall-back repeated hour: at 01:45 EDT (05:45Z), next 1:30am is 01:30 EST (06:30Z).
+  assert.equal(
+    parseResetInstant("resets 1:30am (America/New_York)", Date.parse("2026-11-01T05:45:00.000Z")),
+    Date.parse("2026-11-01T06:30:00.000Z"),
+  );
+  // Non-DST control (2026-03-07: 06:30Z = 01:30 EST -> 04:00 EST = 09:00Z).
+  assert.equal(
+    parseResetInstant("resets 4am (America/New_York)", Date.parse("2026-03-07T06:30:00.000Z")),
+    Date.parse("2026-03-07T09:00:00.000Z"),
+  );
+
+  // Compound relative durations with "and", ",", ", and", compact, and decimal forms.
+  assert.equal(
+    parseResetInstant("Your quota will reset in 4 hours and 23 minutes.", NOW),
+    NOW + (4 * 60 + 23) * 60_000,
+  );
+  assert.equal(
+    parseResetInstant("Try again in 1 day, 4 hours.", NOW),
+    NOW + 28 * 3_600_000,
+  );
+  assert.equal(
+    parseResetInstant("Try again in 1 day, 4 hours, and 23 minutes.", NOW),
+    NOW + ((28 * 60 + 23) * 60_000),
+  );
+  assert.equal(
+    parseResetInstant("Your quota will reset after 4h23m.", NOW),
+    NOW + (4 * 60 + 23) * 60_000,
+  );
+  assert.equal(
+    parseResetInstant("Try again in 1.5 hours.", NOW),
+    NOW + 90 * 60_000,
+  );
+});
+
+test("detectRateLimitStop rejects completed prose mentioning allowance in third-party apps while keeping real notices (CM-4)", () => {
+  for (const prose of [
+    "Google limits the allowance in third-party apps to prevent abuse.",
+    "Google sets a monthly Google AI Ultra allowance for subscribers.",
+    "Your allowance in third-party apps is separate from the Gemini app and resets monthly.",
+    "Allowance in third-party apps is configured under Settings > Usage.",
+    "Monthly Google AI Ultra allowance covers Antigravity; see the pricing page.",
+  ]) {
+    assert.equal(
+      detectRateLimitStop({
+        outcome: { kind: "completed" },
+        errorMessages: [],
+        closingAssistantText: prose,
+        nowMs: NOW,
+      }),
+      null,
+      `Should NOT treat normal prose as a limit stop: ${prose}`,
+    );
+  }
+
+  for (const realNotice of [
+    "You've reached your monthly Google AI Ultra allowance in third-party apps.",
+    "You have exceeded your monthly Google AI Ultra allowance.",
+    "Your allowance in third-party apps has been reached.",
+    "Monthly Google AI Ultra allowance exhausted.",
+  ]) {
+    const detected = detectRateLimitStop({
+      outcome: { kind: "completed" },
+      errorMessages: [],
+      closingAssistantText: realNotice,
+      nowMs: NOW,
+    });
+    assert.ok(detected, `Expected real allowance notice to match: ${realNotice}`);
+    assert.equal(detected.transient, false);
+  }
+});

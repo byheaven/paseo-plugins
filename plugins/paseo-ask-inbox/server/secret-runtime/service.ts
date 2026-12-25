@@ -475,21 +475,26 @@ export class SecretRuntimeService {
     const commandDisplay = formatSudoCommandDisplay(req.commandArgs, req.parentArgs);
     const { attempt, keychainFailed } = this.store.recordNonceAttempt(session.agentId, req.nonce);
 
-    if (keychainFailed) {
-      // Sticky lockout guard (RT-3): once Keychain/lease failed for this nonce, keep manual only.
+    if (attempt >= 2) {
+      // Any retry on the same nonce proves the previous attempt's password was rejected;
+      // unconditionally wipe any active turn lease (whether Keychain-backed or manual).
       this.store.revokeSudoLease(session.agentId);
-    } else if (attempt === 1 && liveTurnId) {
+    } else if (!keychainFailed && liveTurnId) {
       const leased = this.store.useSudoLease(session.agentId, liveTurnId, commandDisplay);
       if (leased) {
-        this.store.markNonceAttemptMode(session.agentId, req.nonce, "lease");
+        this.store.markNonceAttemptMode(
+          session.agentId,
+          req.nonce,
+          leased.source === "keychain" ? "lease-keychain" : "lease-manual",
+        );
         try {
           return {
             ok: true,
-            passwordB64: leased.toString("base64"),
+            passwordB64: leased.secret.toString("base64"),
             clearSudoTimestamp: true,
           };
         } finally {
-          leased.fill(0);
+          leased.secret.fill(0);
         }
       }
     }
@@ -675,6 +680,7 @@ export class SecretRuntimeService {
             workspaceId: removed.request.workspaceId,
             hostLabel: removed.request.hostLabel,
             turnId: liveTurnId,
+            source: "keychain",
             secretBuf,
             commandDisplay: removed.request.commandDisplay,
             ttlMs: cfg.sudoLeaseMinutes * 60_000,
@@ -753,20 +759,14 @@ export class SecretRuntimeService {
           secretBuf.fill(0);
           return { status: "stale" };
         }
+        const attemptSource = keychainSaved ? "keychain" : "manual";
         if (removed.nonce) {
-          this.store.markNonceAttemptMode(input.agentId, removed.nonce, "manual");
+          this.store.markNonceAttemptMode(input.agentId, removed.nonce, attemptSource);
         }
-        if (originTurnId && liveTurnId && originTurnId === liveTurnId) {
-          this.store.setSudoLease({
-            agentId: input.agentId,
-            workspaceId: removed.request.workspaceId,
-            hostLabel: removed.request.hostLabel,
-            turnId: liveTurnId,
-            secretBuf,
-            commandDisplay: removed.request.commandDisplay,
-            ttlMs: cfg.sudoLeaseMinutes * 60_000,
-          });
-        }
+        // Never write an unverified hand-typed password into a cross-command turn lease:
+        // sudo does not emit a success callback, so a typo on the final attempt (or a killed command)
+        // would otherwise persist and silently replay on subsequent commands.
+        this.store.revokeSudoLease(input.agentId);
         removed.resolveSudoWaiter?.({
           ok: true,
           secret: secretBuf,
@@ -1095,6 +1095,7 @@ export class SecretRuntimeService {
       await this.keychain.writePassword(this.getConfig().secretRuntime.keychainService, secretBuf);
       this.keychainAvailable = true;
       this.capabilitiesProbed = true;
+      this.store.revokeSudoLeasesBySource("keychain");
       this.store.bumpRevision();
       return { ok: true, available: true };
     } catch (err) {
@@ -1119,6 +1120,7 @@ export class SecretRuntimeService {
       );
       this.keychainAvailable = false;
       this.capabilitiesProbed = true;
+      this.store.revokeSudoLeasesBySource("keychain");
       this.store.bumpRevision();
       return { ok: true, cleared };
     } catch (err) {

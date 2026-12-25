@@ -21,6 +21,7 @@ import {
   type IdleArchiveWorkspace,
 } from "../idle-archive";
 import { BwsSecretProvider } from "./bws-provider";
+import { executeWithEphemeralGrant } from "./exec-with-secret";
 import { HostKeychainStore, decodeKeychainEnvelope, encodeKeychainEnvelope } from "./keychain";
 import { SecretScrubber, isLikelyBinaryBuffer } from "./secret-scrubber";
 import { SecretRuntimeService } from "./service";
@@ -1080,4 +1081,453 @@ test("idle-archive blocks workspaces with active secret requests/grants/leases a
   assert.equal(receiveHostSecretSnapshot({ ...baseSnap, revision: 99 }, 10), false);
   assert.equal(getAllCrossHostSecretInboxItems().length, 0);
   resetSecretRuntimeStoreForTests();
+});
+
+test("executeWithEphemeralGrant never leaks secret prefixes across 256 KiB truncation and preserves truncated UTF-8 text (SR-1)", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sr1-"));
+  const secret = "tok_test_0123456789ABCDEF0123456789ABCDEF";
+  const dummyBws = {} as unknown as BwsSecretProvider;
+  const makeGrant = (val = secret) => ({
+    grantId: "grt-sr1",
+    agentId: "agent-1",
+    label: "SR-1",
+    fields: new Map([["API_KEY", { kind: "buffer" as const, value: Buffer.from(val, "utf8") }]]),
+    createdAtMs: Date.now(),
+    expiresAtMs: Date.now() + 60_000,
+  });
+
+  try {
+    // 1. Secret straddling the 256 KiB boundary must be fully redacted, never leaking its prefix.
+    const boundaryExact = await executeWithEphemeralGrant(
+      makeGrant(),
+      {
+        command: process.execPath,
+        args: ["-e", "process.stdout.write('a'.repeat(262144 - 24) + process.env.API_KEY)"],
+        cwd: tempRoot,
+        envMap: { API_KEY: "API_KEY" },
+      },
+      dummyBws,
+    );
+    assert.equal(boundaryExact.outputWithheld, false);
+    assert.equal(boundaryExact.stdout.includes("tok_test_"), false);
+    assert.ok(boundaryExact.redactedMatches >= 1);
+    assert.ok(boundaryExact.stdout.endsWith("[REDACTED]"));
+
+    // 2. Secret straddling 256 KiB with extra trailing output pushing past capture cap + earlier redactions shrinking string.
+    const boundaryOverflow = await executeWithEphemeralGrant(
+      makeGrant(),
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          [
+            "const k = process.env.API_KEY;",
+            "const chunk = (k + 'x'.repeat(20)).repeat(20);",
+            "const pad = 'a'.repeat(262144 - chunk.length - 20);",
+            "process.stdout.write(chunk + pad + k + 'z'.repeat(4000) + k);",
+          ].join(" "),
+        ],
+        cwd: tempRoot,
+        envMap: { API_KEY: "API_KEY" },
+      },
+      dummyBws,
+    );
+    assert.equal(boundaryOverflow.outputWithheld, false);
+    assert.equal(boundaryOverflow.truncated, true);
+    assert.equal(boundaryOverflow.stdout.includes("tok_test_"), false);
+    assert.equal(boundaryOverflow.stdout.includes("0123456789ABCDEF"), false);
+    assert.ok(boundaryOverflow.redactedMatches >= 21);
+
+    // 3. Secret placed at the very end of the expanded capture cap (adversarial prefix cut after earlier shrinkage).
+    const adversarialCapTail = await executeWithEphemeralGrant(
+      makeGrant(),
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          [
+            "const k = process.env.API_KEY;",
+            // Repeated secrets fill >520 KiB so the capture cap slices through a secret at ANY cap size.
+            "process.stdout.write((k + '|').repeat(16000));",
+          ].join(" "),
+        ],
+        cwd: tempRoot,
+        envMap: { API_KEY: "API_KEY" },
+      },
+      dummyBws,
+    );
+    assert.equal(adversarialCapTail.outputWithheld, false);
+    assert.equal(adversarialCapTail.truncated, true);
+    assert.equal(adversarialCapTail.stdout.includes("tok_test"), false);
+    assert.equal(adversarialCapTail.stdout.includes("0123456789"), false);
+
+    // 4. Valid multibyte UTF-8 Chinese and 4-byte emoji output > 256 KiB must NOT be misclassified as binary-output.
+    const zhOut = await executeWithEphemeralGrant(
+      makeGrant(),
+      {
+        command: process.execPath,
+        args: ["-e", "process.stdout.write('中'.repeat(90000))"],
+        cwd: tempRoot,
+      },
+      dummyBws,
+    );
+    assert.equal(zhOut.outputWithheld, false);
+    assert.equal(zhOut.withheldReason, undefined);
+    assert.equal(zhOut.truncated, true);
+    assert.ok(zhOut.stdout.length > 80_000);
+    assert.equal(zhOut.stdout.includes("\uFFFD"), false);
+    assert.ok(Buffer.byteLength(zhOut.stdout, "utf8") <= 256 * 1024);
+
+    const emojiOut = await executeWithEphemeralGrant(
+      makeGrant(),
+      {
+        command: process.execPath,
+        args: ["-e", "process.stdout.write('😀'.repeat(70000))"],
+        cwd: tempRoot,
+      },
+      dummyBws,
+    );
+    assert.equal(emojiOut.outputWithheld, false);
+    assert.equal(emojiOut.truncated, true);
+    assert.equal(emojiOut.stdout.includes("\uFFFD"), false);
+    assert.ok(Buffer.byteLength(emojiOut.stdout, "utf8") <= 256 * 1024);
+
+    // 5. Genuine non-truncated invalid UTF-8 / binary output must still be withheld as binary-output.
+    const brokenUtf8 = await executeWithEphemeralGrant(
+      makeGrant(),
+      {
+        command: process.execPath,
+        args: ["-e", "process.stdout.write(Buffer.from([0x61, 0x62, 0xe4, 0xb8]))"],
+        cwd: tempRoot,
+      },
+      dummyBws,
+    );
+    assert.equal(brokenUtf8.outputWithheld, true);
+    assert.equal(brokenUtf8.withheldReason, "binary-output");
+    assert.equal(brokenUtf8.stdout, "");
+
+    // 6. Signal/timeout termination mid-secret or mid-UTF-8 must neither leak secret prefix nor mis-withhold valid UTF-8.
+    const killedMidSecret = await executeWithEphemeralGrant(
+      makeGrant(),
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "const k=process.env.API_KEY; process.stdout.write('ok:' + k + '\\npartial:' + k.slice(0, 18)); process.kill(process.pid, 'SIGKILL');",
+        ],
+        cwd: tempRoot,
+        envMap: { API_KEY: "API_KEY" },
+      },
+      dummyBws,
+    );
+    assert.equal(killedMidSecret.signal, "SIGKILL");
+    assert.equal(killedMidSecret.truncated, true);
+    assert.equal(killedMidSecret.outputWithheld, false);
+    assert.equal(killedMidSecret.stdout.includes("tok_test_"), false);
+    assert.equal(killedMidSecret.stdout.includes("0123456789"), false);
+
+    const killedMidUtf8 = await executeWithEphemeralGrant(
+      makeGrant(),
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "const buf=Buffer.from('中'.repeat(100), 'utf8'); process.stdout.write(buf.subarray(0, buf.length - 1)); process.kill(process.pid, 'SIGKILL');",
+        ],
+        cwd: tempRoot,
+      },
+      dummyBws,
+    );
+    assert.equal(killedMidUtf8.signal, "SIGKILL");
+    assert.equal(killedMidUtf8.outputWithheld, false);
+    assert.equal(killedMidUtf8.stdout.includes("\uFFFD"), false);
+
+    // 7. NUL-bearing secret bound to env must fail closed without leaking the secret value in the error message.
+    await assert.rejects(
+      () =>
+        executeWithEphemeralGrant(
+          makeGrant("topsecret_nul_val\x00tail"),
+          {
+            command: process.execPath,
+            args: ["-e", "console.log('ok')"],
+            cwd: tempRoot,
+            envMap: { API_KEY: "API_KEY" },
+          },
+          dummyBws,
+        ),
+      (err: unknown) =>
+        err instanceof Error &&
+        /NUL/i.test(err.message) &&
+        !err.message.includes("topsecret_nul_val"),
+    );
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("wrong manual sudo password revokes poison lease on retry and never blacklists valid Keychain (SR-2)", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sr2-"));
+  const storedKeychain = new Map<string, Buffer>([
+    [
+      DEFAULT_ASK_INBOX_CONFIG.secretRuntime.keychainService,
+      Buffer.from(encodeKeychainEnvelope(Buffer.from("ValidKeychainPw!99", "utf8")), "ascii"),
+    ],
+  ]);
+  const keychain = new HostKeychainStore({
+    platform: "darwin",
+    account: "testuser",
+    runner: async (args) => {
+      if (args[0] === "find-generic-password") {
+        const svc = args[args.indexOf("-s") + 1]!;
+        const v = storedKeychain.get(svc);
+        if (!v) return { code: 44, stdout: Buffer.alloc(0), stderr: "not found" };
+        return {
+          code: 0,
+          stdout: args.includes("-w") ? Buffer.concat([v, Buffer.from("\n")]) : Buffer.from("ok\n"),
+          stderr: "",
+        };
+      }
+      return { code: 0, stdout: Buffer.alloc(0), stderr: "" };
+    },
+  });
+
+  const harness = createMockPaseoHarness();
+  harness.agents.set("agent-sr2", {
+    id: "agent-sr2",
+    status: "running",
+    background: false,
+    archivedAt: null,
+    workspaceId: "ws-1",
+    title: "SR-2 Session",
+    provider: "claude",
+    cwd: tempRoot,
+    labels: {},
+    metadata: {},
+    activeTurn: { turnId: "turn-sr2" },
+  });
+
+  const service = new SecretRuntimeService({
+    getConfig: () => DEFAULT_ASK_INBOX_CONFIG,
+    paseoHome: tempRoot,
+    keychain,
+  });
+
+  try {
+    service.adoptPaseo(harness.paseo);
+    const session = service.store.registerSession({
+      agentId: "agent-sr2",
+      workspaceId: "ws-1",
+      provider: "claude",
+      cwd: tempRoot,
+    });
+
+    const waitForPending = async () => {
+      for (let i = 0; i < 40; i++) {
+        const snap = await service.getSnapshot(harness.paseo);
+        if (snap.requests.length > 0) return snap.requests[0]!;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error("Expected pending sudo request");
+    };
+
+    // 1. cmd1 attempt 1 -> manual typo (saveToKeychain=false) -> sudo retries attempt 2 with same nonce.
+    const ac1a = new AbortController();
+    const p1a = service.handleAskpass(
+      {
+        op: "askpass",
+        sessionToken: session.token,
+        nonce: "nonce-cmd-1",
+        prompt: "Password:",
+        commandArgs: ["whoami"],
+        cwd: tempRoot,
+        pid: 1001,
+        ppid: 1000,
+      },
+      ac1a.signal,
+    );
+    const req1a = await waitForPending();
+    assert.equal(req1a.kind, "sudo");
+    await service.handleAct(
+      {
+        action: "submit-sudo-manual",
+        agentId: "agent-sr2",
+        requestId: req1a.requestId,
+        sealed: sealSecretJson(req1a.ticket, { password: "TYPO_WRONG_PASSWORD" }),
+        saveToKeychain: false,
+      },
+      harness.paseo,
+    );
+    const res1a = await p1a;
+    assert.equal(res1a.ok, true);
+
+    // Same nonce attempt 2 MUST immediately revoke the poisoned lease and keep Keychain available!
+    const ac1b = new AbortController();
+    const p1b = service.handleAskpass(
+      {
+        op: "askpass",
+        sessionToken: session.token,
+        nonce: "nonce-cmd-1",
+        prompt: "Password:",
+        commandArgs: ["whoami"],
+        cwd: tempRoot,
+        pid: 1002,
+        ppid: 1000,
+      },
+      ac1b.signal,
+    );
+    const req1b = await waitForPending();
+    assert.equal(req1b.kind, "sudo");
+    assert.equal(req1b.attempt, 2);
+    assert.equal(req1b.keychainFailed, false);
+    assert.equal(req1b.keychainAvailable, true);
+    const snapOnRetry = await service.getSnapshot(harness.paseo);
+    assert.equal(snapOnRetry.activeLeases.length, 0);
+
+    // Cancel cmd1 on retry.
+    ac1b.abort();
+    const res1b = await p1b;
+    assert.equal(res1b.ok, false);
+
+    // 2. Next command (cmd2) MUST prompt cleanly instead of replaying TYPO_WRONG_PASSWORD, with Keychain still enabled!
+    const ac2 = new AbortController();
+    const p2 = service.handleAskpass(
+      {
+        op: "askpass",
+        sessionToken: session.token,
+        nonce: "nonce-cmd-2",
+        prompt: "Password:",
+        commandArgs: ["id"],
+        cwd: tempRoot,
+        pid: 1003,
+        ppid: 1000,
+      },
+      ac2.signal,
+    );
+    const req2 = await waitForPending();
+    assert.equal(req2.kind, "sudo");
+    assert.equal(req2.attempt, 1);
+    assert.equal(req2.keychainFailed, false);
+    assert.equal(req2.keychainAvailable, true);
+    ac2.abort();
+    await p2;
+
+    // 3. Three consecutive wrong manual passwords (final sudo passwd_tries attempt where sudo exits
+    //    without asking again) must leave zero active leases so the next command never replays WRONG3.
+    for (const [idx, pw] of ["WRONG1", "WRONG2", "WRONG3"].entries()) {
+      const ac = new AbortController();
+      const p = service.handleAskpass(
+        {
+          op: "askpass",
+          sessionToken: session.token,
+          nonce: "nonce-cmd-3tries",
+          prompt: "Password:",
+          commandArgs: ["true"],
+          cwd: tempRoot,
+          pid: 1010 + idx,
+          ppid: 1000,
+        },
+        ac.signal,
+      );
+      const req = await waitForPending();
+      assert.equal(req.kind, "sudo");
+      assert.equal(req.attempt, idx + 1);
+      assert.equal(req.keychainFailed, false);
+      assert.equal(req.keychainAvailable, true);
+      await service.handleAct(
+        {
+          action: "submit-sudo-manual",
+          agentId: "agent-sr2",
+          requestId: req.requestId,
+          sealed: sealSecretJson(req.ticket, { password: pw }),
+          saveToKeychain: false,
+        },
+        harness.paseo,
+      );
+      assert.equal((await p).ok, true);
+    }
+    assert.equal((await service.getSnapshot(harness.paseo)).activeLeases.length, 0);
+
+    // cmd4 must prompt cleanly with Keychain intact instead of replaying WRONG3.
+    const ac4 = new AbortController();
+    const p4 = service.handleAskpass(
+      {
+        op: "askpass",
+        sessionToken: session.token,
+        nonce: "nonce-cmd-4",
+        prompt: "Password:",
+        commandArgs: ["uname"],
+        cwd: tempRoot,
+        pid: 1020,
+        ppid: 1000,
+      },
+      ac4.signal,
+    );
+    const req4 = await waitForPending();
+    assert.equal(req4.kind, "sudo");
+    assert.equal(req4.attempt, 1);
+    assert.equal(req4.keychainFailed, false);
+    assert.equal(req4.keychainAvailable, true);
+    ac4.abort();
+    await p4;
+  } finally {
+    await service.dispose();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("Node.js runtime preserves >64 KiB stdinField secrets without premature buffer zeroing (SR-3)", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sr3-"));
+  const { execFileSync } = await import("node:child_process");
+  const { dirname } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const execSrc = join(dirname(fileURLToPath(import.meta.url)), "exec-with-secret.ts");
+  const bundlePath = join(tempRoot, "exec-with-secret.mjs");
+
+  try {
+    // Bundle for Node.js so libuv's 64 KiB pipe buffer flush semantics are exercised directly.
+    execFileSync(process.execPath, ["build", execSrc, "--target=node", "--outfile", bundlePath], {
+      stdio: "pipe",
+    });
+    const driver = `
+      import { executeWithEphemeralGrant } from ${JSON.stringify(bundlePath)};
+      const size = Number(process.argv[2]);
+      const val = Buffer.alloc(size, 0x53); // 'S'
+      const grant = {
+        grantId: "grt-sr3",
+        agentId: "agent-1",
+        label: "SR-3",
+        fields: new Map([["BIG", { kind: "buffer", value: val }]]),
+        createdAtMs: Date.now(),
+        expiresAtMs: Date.now() + 60_000,
+      };
+      const res = await executeWithEphemeralGrant(
+        grant,
+        {
+          command: process.execPath,
+          args: [
+            "-e",
+            "const chunks=[]; process.stdin.on('data',c=>chunks.push(c)); process.stdin.on('end',()=>{ const b=Buffer.concat(chunks); let s=0,z=0; for (const x of b) { if (x===0x53) s++; else if (x===0) z++; } process.stdout.write(JSON.stringify({len:b.length,s,z})); });",
+          ],
+          cwd: ${JSON.stringify(tempRoot)},
+          stdinField: "BIG",
+        },
+        {},
+      );
+      process.stdout.write(JSON.stringify(res));
+    `;
+    const driverPath = join(tempRoot, "run-sr3.mjs");
+    await writeFile(driverPath, driver, "utf8");
+
+    const ctrlRaw = execFileSync("node", [driverPath, "32768"], { encoding: "utf8" });
+    const ctrlRes = JSON.parse(ctrlRaw);
+    assert.equal(ctrlRes.exitCode, 0);
+    assert.deepEqual(JSON.parse(ctrlRes.stdout), { len: 32768, s: 32768, z: 0 });
+
+    const bigRaw = execFileSync("node", [driverPath, "131072"], { encoding: "utf8" });
+    const bigRes = JSON.parse(bigRaw);
+    assert.equal(bigRes.exitCode, 0);
+    assert.deepEqual(JSON.parse(bigRes.stdout), { len: 131072, s: 131072, z: 0 });
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 });

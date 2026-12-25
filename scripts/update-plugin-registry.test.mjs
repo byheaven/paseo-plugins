@@ -929,3 +929,62 @@ test("HTTP URL verifier requires strict HTTP 200, rejects redirects and 206, and
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("bootstrap: true refuses to downgrade any existing manifest pinned newer than targetRef (SC-1)", () => {
+  const fx = createFixtureRepos();
+  try {
+    const c1 = fx.baseSha;
+    writeFileSync(path.join(fx.sourceRepo, "plugins/paseo-ask-inbox/index.server.ts"), "export const v = 2;\n");
+    git(fx.sourceRepo, ["add", "."]);
+    git(fx.sourceRepo, ["commit", "-m", "feat(ask-inbox): v2"]);
+    const c2 = git(fx.sourceRepo, ["rev-parse", "HEAD"]);
+
+    // Bootstrap at C2, then delete one manifest to simulate adding a new plugin while existing pins are at C2.
+    updatePluginRegistry({
+      sourceRepo: fx.sourceRepo,
+      registryDir: fx.registryRepo,
+      targetRef: c2,
+      bootstrap: true,
+    });
+    assert.equal(readPin(fx.registryRepo, "paseo-ask-inbox").artifact.commit, c2);
+    const missingManifestPath = path.join(fx.registryRepo, manifestRelativePath("paseo-idle-compact"));
+    unlinkSync(missingManifestPath);
+
+    // Passing stale targetRef=C1 with bootstrap=true MUST fail closed and never downgrade paseo-ask-inbox to C1.
+    assert.throws(
+      () =>
+        updatePluginRegistry({
+          sourceRepo: fx.sourceRepo,
+          registryDir: fx.registryRepo,
+          targetRef: c1,
+          bootstrap: true,
+        }),
+      /newer than target|downgrade/i,
+    );
+    assert.equal(readPin(fx.registryRepo, "paseo-ask-inbox").artifact.commit, c2);
+
+    // Positive control 1: bootstrap=true at targetRef=C2 keeps existing C2 pin and creates the missing manifest.
+    const okBoot = updatePluginRegistry({
+      sourceRepo: fx.sourceRepo,
+      registryDir: fx.registryRepo,
+      targetRef: c2,
+      bootstrap: true,
+    });
+    assert.deepEqual(okBoot.updated.map((u) => u.pluginId), ["paseo-idle-compact"]);
+    assert.equal(readPin(fx.registryRepo, "paseo-ask-inbox").artifact.commit, c2);
+    assert.equal(readPin(fx.registryRepo, "paseo-idle-compact").artifact.commit, c1);
+
+    // Positive control 2: non-bootstrap run at stale C1 cleanly reports superseded=true with zero writes.
+    const staleCi = updatePluginRegistry({
+      sourceRepo: fx.sourceRepo,
+      registryDir: fx.registryRepo,
+      targetRef: c1,
+      bootstrap: false,
+    });
+    assert.equal(staleCi.superseded, true);
+    assert.deepEqual(staleCi.updated, []);
+    assert.equal(readPin(fx.registryRepo, "paseo-ask-inbox").artifact.commit, c2);
+  } finally {
+    fx.cleanup();
+  }
+});

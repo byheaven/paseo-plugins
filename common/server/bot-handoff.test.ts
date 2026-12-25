@@ -183,7 +183,11 @@ test("other bots receive work by configured name only when one bot matches", asy
   const researcher: [typeof task, string] = [labelled("new", "r"), "Researcher"];
   const older: [typeof task, string] = [labelled("old", "r"), "Researcher"];
   const impostor: [typeof task, string] = [labelled("twin", "x"), "Researcher 2"];
-  const options = { preferredAgentId: null, preferredBotMatch: "researcher" };
+  const options = {
+    preferredAgentId: null,
+    preferredBotMatch: "researcher",
+    isActivePaseoBot: (id: string) => id === "r" || id === "x",
+  };
   assert.equal((await findBotOnApi(named([researcher, older, [primary, ""]]), options))?.agentId, "new");
   assert.equal((await findBotOnApi(named([researcher, impostor, [primary, ""]]), options))?.agentId, primary.id);
   assert.equal(await findBotOnApi(named([researcher, impostor]), options), null);
@@ -215,6 +219,7 @@ test("nominating a paseo-bots chat as primary keeps its workspace name routing",
   const target = await findBotOnApi(named([[nominated, "Researcher"], [primary, ""]]), {
     preferredAgentId: null,
     preferredBotMatch: "Researcher",
+    isActivePaseoBot: (id) => id === "r",
   });
   assert.deepEqual(target, { agentId: "chat", botName: "Researcher" });
 });
@@ -751,4 +756,188 @@ test("typed BotHandoffPreSendError distinguishes pre-send routing errors from po
     }),
     (err: unknown) => err instanceof Error && !isBotHandoffPreSendError(err),
   );
+});
+
+test("preferredBotMatch matching a PA primary bot wins over substring-matching non-PA bots (CM-1)", async () => {
+  const paFlow = {
+    ...primary,
+    id: "pa-flow",
+    title: "Flow",
+    metadata: { "personal-assistants.bot-id": "primary" },
+  };
+  const customWorkflow = declared("other-wf", false, "Workflow");
+
+  const api = named([
+    [paFlow, ""],
+    [customWorkflow, ""],
+  ]);
+  const found = await findBotOnApi(api, {
+    preferredAgentId: null,
+    preferredBotMatch: "Flow",
+  });
+  assert.deepEqual(found, { agentId: "pa-flow", botName: "Flow" });
+
+  const sent: string[] = [];
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "srv-1" }, hosts: [] }), client: async () => null },
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => null,
+        send: async () => { sent.push(id); },
+      }),
+      list: async () => ({
+        entries: [
+          { agent: paFlow, project: { workspaceName: "" } },
+          { agent: customWorkflow, project: { workspaceName: "" } },
+        ],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+    },
+  };
+  const delivered = await deliverPromptToOwningBot({
+    paseo: paseo as never,
+    cwd: null,
+    parentAgentId: null,
+    parentServerId: null,
+    reportToChatId: null,
+    preferredBotMatch: "Flow",
+    prompt: "handoff",
+    messageId: "cm1-1",
+  });
+  assert.equal(delivered.botAgentId, "pa-flow");
+  assert.deepEqual(sent, ["pa-flow"]);
+});
+
+test("non-strict handoff filters archived paseo-bots entries via isActivePaseoBot (CM-2)", async () => {
+  const archivedPrimary = {
+    ...labelled("pb-prim-old", "old-bot", "Old Primary"),
+    metadata: { "bot-identity.id": "old-bot", "bot-identity.primary": true },
+  } as unknown as typeof task;
+  const activePrimary = {
+    ...labelled("pb-prim-new", "new-bot", "New Primary"),
+    metadata: { "bot-identity.id": "new-bot", "bot-identity.primary": true },
+  } as unknown as typeof task;
+
+  const target = await findBotOnApi(
+    named([
+      [archivedPrimary, "Old Primary"],
+      [activePrimary, "New Primary"],
+    ]),
+    {
+      preferredAgentId: null,
+      isActivePaseoBot: (id) => id === "new-bot",
+    },
+  );
+  assert.equal(target?.agentId, "pb-prim-new");
+
+  // Archived paseo-bots bot matching preferredBotMatch must neither steal handoff nor trigger false ambiguity.
+  const archivedNamed = labelled("pb-old-r", "old-r", "Topic");
+  const activeNamed = labelled("pb-new-r", "new-r", "Topic");
+  const matched = await findBotOnApi(
+    named([
+      [archivedNamed, "Researcher"],
+      [activeNamed, "Researcher"],
+    ]),
+    {
+      preferredAgentId: null,
+      preferredBotMatch: "Researcher",
+      isActivePaseoBot: (id) => id === "new-r",
+    },
+  );
+  assert.equal(matched?.agentId, "pb-new-r");
+
+  // Non-strict deliverPromptToOwningBot must also filter archived paseo-bots entries.
+  const sent: string[] = [];
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "srv-1" }, hosts: [] }), client: async () => null },
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => null,
+        send: async () => { sent.push(id); },
+      }),
+      list: async () => ({
+        entries: [
+          { agent: archivedPrimary, project: { workspaceName: "Old Primary" } },
+          { agent: activePrimary, project: { workspaceName: "New Primary" } },
+        ],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+    },
+  };
+  const res = await deliverPromptToOwningBot({
+    paseo: paseo as never,
+    cwd: null,
+    parentAgentId: null,
+    parentServerId: null,
+    reportToChatId: null,
+    preferredBotMatch: null,
+    prompt: "handoff",
+    messageId: "cm2-1",
+    isActivePaseoBot: (id) => id === "new-bot",
+  });
+  assert.equal(res.botAgentId, "pb-prim-new");
+  assert.deepEqual(sent, ["pb-prim-new"]);
+
+  // Multi-host: local bots.json must NOT drop live paseo-bots on a remote host (named match & remote primary).
+  const remoteResBot = {
+    ...labelled("remote-res", "remote-r", "Topic"),
+    metadata: { "bot-identity.id": "remote-r", "bot-identity.primary": true },
+  } as unknown as typeof task;
+  const remoteSent: Array<{ host: string; agentId: string }> = [];
+  const remoteHostApi = {
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => null,
+        send: async () => { remoteSent.push({ host: "host-b", agentId: id }); },
+      }),
+      list: async () => ({
+        entries: [{ agent: remoteResBot, project: { workspaceName: "Researcher" } }],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+    },
+    dispose: async () => {},
+  };
+  const makeMultiHostPaseo = (localEntries: Array<{ agent: typeof task; project: { workspaceName: string } }>) => ({
+    hosts: {
+      list: async () => ({
+        self: { serverId: "host-a" },
+        hosts: [{ serverId: "host-b", enabled: true, status: "online" }],
+      }),
+      client: async (id: string) => (id === "host-b" ? remoteHostApi : null),
+    },
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => null,
+        send: async () => { remoteSent.push({ host: "host-a", agentId: id }); },
+      }),
+      list: async () => ({ entries: localEntries, pageInfo: { hasMore: false, nextCursor: null } }),
+    },
+  });
+  const namedRemote = await deliverPromptToOwningBot({
+    paseo: makeMultiHostPaseo([{ agent: primary, project: { workspaceName: "" } }]) as never,
+    cwd: null,
+    parentAgentId: null,
+    parentServerId: null,
+    reportToChatId: null,
+    preferredBotMatch: "Researcher",
+    prompt: "handoff",
+    messageId: "cm2-remote-named",
+    isActivePaseoBot: () => false,
+  });
+  assert.equal(namedRemote.botServerId, "host-b");
+  assert.equal(namedRemote.botAgentId, "remote-res");
+
+  const primaryRemote = await deliverPromptToOwningBot({
+    paseo: makeMultiHostPaseo([]) as never,
+    cwd: null,
+    parentAgentId: null,
+    parentServerId: null,
+    reportToChatId: null,
+    preferredBotMatch: null,
+    prompt: "handoff",
+    messageId: "cm2-remote-primary",
+    isActivePaseoBot: () => false,
+  });
+  assert.equal(primaryRemote.botServerId, "host-b");
+  assert.equal(primaryRemote.botAgentId, "remote-res");
 });

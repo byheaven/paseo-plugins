@@ -886,4 +886,122 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     expect(git(dir, "rev-parse", "HEAD")).toBe(beforeHead);
     expect(git(dir, "status", "--porcelain")).toContain("README.md");
   });
+
+  test("rechecks config toggle and workspace protection after setMetadata async wait before archiving (AI-1)", async () => {
+    const scenarios: Array<{
+      readonly label: string;
+      readonly expectedReason: string;
+      readonly mutate: (state: {
+        workspace: IdleArchiveWorkspace;
+        terminals: IdleArchiveTerminal[];
+        setEnabled: (v: boolean) => void;
+      }) => void;
+    }> = [
+      {
+        label: "pinned during setMetadata",
+        expectedReason: "pinned",
+        mutate: ({ workspace }) => {
+          Object.assign(workspace, { pinnedAt: RECENT_ISO });
+        },
+      },
+      {
+        label: "opt-out keep label added during setMetadata",
+        expectedReason: "opt_out_label",
+        mutate: ({ workspace }) => {
+          Object.assign(workspace, { labels: ["keep"] });
+        },
+      },
+      {
+        label: "workspace became active during setMetadata",
+        expectedReason: "status_running",
+        mutate: ({ workspace }) => {
+          Object.assign(workspace, { status: "running" });
+        },
+      },
+      {
+        label: "recent user message during setMetadata",
+        expectedReason: "recent",
+        mutate: ({ workspace }) => {
+          Object.assign(workspace, { lastUserMessageAt: RECENT_ISO });
+        },
+      },
+      {
+        label: "live terminal opened during setMetadata",
+        expectedReason: "live_terminal",
+        mutate: ({ terminals }) => {
+          terminals.push({ id: "term_toctou", workspaceId: "wks_toctou", status: "running" });
+        },
+      },
+      {
+        label: "idleArchiveEnabled disabled during setMetadata",
+        expectedReason: "disabled",
+        mutate: ({ setEnabled }) => {
+          setEnabled(false);
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const dir = makeTempRepo();
+      git(dir, "checkout", "-b", "explore/ai1-toctou");
+      const beforeHead = git(dir, "rev-parse", "HEAD");
+      writeFileSync(join(dir, "README.md"), "unsaved-work\n");
+
+      const workspace = makeWorkspace({
+        id: "wks_toctou",
+        workspaceKind: "worktree",
+        worktreeSlug: "ai1-toctou",
+        workspaceDirectory: dir,
+      });
+      const terminals: IdleArchiveTerminal[] = [];
+      let enabled = true;
+      const { host, archivedIds } = createFakeHost({
+        workspaces: [workspace],
+        agents: [makeAgent({ id: "agt_1", workspaceId: "wks_toctou" })],
+        terminals,
+      });
+      const coordinator = new IdleArchiveCoordinator({
+        ...archiveDeps(),
+        getConfig: () => makeConfig({ idleArchiveEnabled: enabled }),
+        log: () => {},
+        warn: () => {},
+        createHost: () => ({
+          ...host,
+          setMetadata: async () => {
+            scenario.mutate({
+              workspace,
+              terminals,
+              setEnabled: (v) => {
+                enabled = v;
+              },
+            });
+          },
+        }),
+      });
+
+      const result = await coordinator.sweep(fakePaseo);
+      expect(archivedIds, scenario.label).toEqual([]);
+      expect(result.archived, scenario.label).toEqual([]);
+      expect(result.skipped[0]?.reason, scenario.label).toBe(scenario.expectedReason);
+      // WIP snapshot taken before setMetadata must also be rolled back cleanly.
+      expect(git(dir, "rev-parse", "HEAD"), scenario.label).toBe(beforeHead);
+      expect(git(dir, "status", "--porcelain"), scenario.label).toContain("README.md");
+    }
+
+    // Positive control: unchanged workspace across setMetadata still archives cleanly.
+    const unchanged = makeWorkspace({ id: "wks_ok" });
+    const { host: okHost, archivedIds: okArchived } = createFakeHost({
+      workspaces: [unchanged],
+      agents: [makeAgent({ id: "agt_ok", workspaceId: "wks_ok" })],
+    });
+    const okCoord = new IdleArchiveCoordinator({
+      ...archiveDeps(),
+      createHost: () => okHost,
+      log: () => {},
+      warn: () => {},
+    });
+    const okRes = await okCoord.sweep(fakePaseo);
+    expect(okRes.archived).toEqual(["wks_ok"]);
+    expect(okArchived).toEqual(["wks_ok"]);
+  });
 });

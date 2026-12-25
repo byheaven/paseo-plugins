@@ -6,6 +6,92 @@ import { zeroGrantFields, type StoredEphemeralGrant } from "./secret-store";
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const MAX_EXEC_TIMEOUT_MS = 120_000;
 const MAX_CAPTURE_BYTES = 256 * 1024;
+const MAX_LOOKAHEAD_BYTES = 256 * 1024;
+const ANSI_OR_TRAILING_ESC_RE = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B(?:\[[0-?]*[ -/]*)?$/g;
+
+/**
+ * Strips an incomplete trailing UTF-8 multibyte sequence caused strictly by byte-cap truncation,
+ * leaving malformed lead/continuation bytes untouched so `isLikelyBinaryBuffer` still rejects them.
+ */
+function trimIncompleteTrailingUtf8(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let i = buf.length - 1;
+  let contCount = 0;
+  while (i >= 0 && contCount < 3 && (buf[i]! & 0xc0) === 0x80) {
+    i -= 1;
+    contCount += 1;
+  }
+  if (i < 0) return buf;
+  const lead = buf[i]!;
+  let expectedLen = 0;
+  if ((lead & 0x80) === 0) {
+    expectedLen = 1;
+  } else if (lead >= 0xc2 && lead <= 0xdf) {
+    expectedLen = 2;
+  } else if (lead >= 0xe0 && lead <= 0xef) {
+    expectedLen = 3;
+  } else if (lead >= 0xf0 && lead <= 0xf4) {
+    expectedLen = 4;
+  } else {
+    return buf;
+  }
+  return buf.length - i < expectedLen ? buf.subarray(0, i) : buf;
+}
+
+function findSafePrefixEnd(text: string, unsafeTailChars: number): number {
+  if (unsafeTailChars <= 0) return text.length;
+  if (!text.includes("\x1B")) {
+    let end = Math.max(0, text.length - unsafeTailChars);
+    if (end > 0 && end < text.length) {
+      const prev = text.charCodeAt(end - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) end -= 1;
+    }
+    return end;
+  }
+  const ansiRanges: Array<{ start: number; end: number }> = [];
+  const re = new RegExp(ANSI_OR_TRAILING_ESC_RE.source, "g");
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    ansiRanges.push({ start: match.index, end: match.index + match[0].length });
+  }
+  let rangeIdx = ansiRanges.length - 1;
+  let pos = text.length;
+  let skipped = 0;
+  while (pos > 0 && skipped < unsafeTailChars) {
+    while (rangeIdx >= 0 && ansiRanges[rangeIdx]!.end > pos) {
+      rangeIdx -= 1;
+    }
+    if (rangeIdx >= 0 && ansiRanges[rangeIdx]!.end === pos) {
+      pos = ansiRanges[rangeIdx]!.start;
+      rangeIdx -= 1;
+      continue;
+    }
+    pos -= 1;
+    skipped += 1;
+  }
+  if (skipped < unsafeTailChars) return 0;
+  if (pos > 0 && pos < text.length) {
+    const prev = text.charCodeAt(pos - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) pos -= 1;
+  }
+  return pos;
+}
+
+function truncateUtf8String(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return { text, truncated: false };
+  }
+  let bytes = 0;
+  let end = 0;
+  while (end < text.length) {
+    const cp = text.codePointAt(end)!;
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    end += cp > 0xffff ? 2 : 1;
+  }
+  return { text: text.slice(0, end), truncated: true };
+}
 
 const SAFE_INHERITED_ENV_KEYS = [
   "PATH",
@@ -84,6 +170,7 @@ export async function executeWithEphemeralGrant(
 ): Promise<RunWithSecretResult> {
   const resolvedBuffers = new Map<string, Buffer>();
   const scrubber = new SecretScrubber();
+  let stdinBuf: Buffer | null = null;
 
   try {
     // Resolve every field in the grant (static buffers + live read-only bws entries).
@@ -112,11 +199,15 @@ export async function executeWithEphemeralGrant(
         if (!buf) {
           throw new Error(`Granted secret does not contain field "${fieldName}".`);
         }
+        if (buf.includes(0)) {
+          throw new Error(
+            `Refusing to bind secret field "${fieldName}" containing NUL bytes to environment variable "${envVarName}"; use stdinField instead.`,
+          );
+        }
         secretEnv[envVarName] = buf.toString("utf8");
       }
     }
 
-    let stdinBuf: Buffer | null = null;
     if (input.stdinField) {
       const buf = resolvedBuffers.get(input.stdinField);
       if (!buf) {
@@ -129,6 +220,11 @@ export async function executeWithEphemeralGrant(
       // Convenience default: bind each granted field under its own valid env variable name.
       for (const [fieldName, buf] of resolvedBuffers.entries()) {
         if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(fieldName) && !BLOCKED_EXTRA_ENV_RE.test(fieldName)) {
+          if (buf.includes(0)) {
+            throw new Error(
+              `Refusing to bind secret field "${fieldName}" containing NUL bytes to environment variable "${fieldName}"; use stdinField instead.`,
+            );
+          }
           secretEnv[fieldName] = buf.toString("utf8");
         }
       }
@@ -139,27 +235,48 @@ export async function executeWithEphemeralGrant(
       1_000,
       Math.min(MAX_EXEC_TIMEOUT_MS, input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS),
     );
+    const lookaheadBytes =
+      scrubber.maxVariantByteLength > 0
+        ? Math.min(MAX_LOOKAHEAD_BYTES, scrubber.maxVariantByteLength * 2 + 1024)
+        : 0;
+    const captureLimitBytes = MAX_CAPTURE_BYTES + lookaheadBytes;
 
     const raw = await new Promise<{
       exitCode: number | null;
       signal: string | null;
       timedOut: boolean;
-      truncated: boolean;
+      stdoutHitCap: boolean;
+      stderrHitCap: boolean;
       stdoutBuf: Buffer;
       stderrBuf: Buffer;
     }>((resolve, reject) => {
-      const child = spawn(input.command, [...input.args], {
-        cwd: input.cwd,
-        env,
-        shell: false,
-        stdio: [stdinBuf ? "pipe" : "ignore", "pipe", "pipe"],
-      });
+      let stdinZeroed = false;
+      const zeroStdin = () => {
+        if (stdinZeroed || !stdinBuf) return;
+        stdinZeroed = true;
+        stdinBuf.fill(0);
+      };
+
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(input.command, [...input.args], {
+          cwd: input.cwd,
+          env,
+          shell: false,
+          stdio: [stdinBuf ? "pipe" : "ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        zeroStdin();
+        reject(new Error(scrubber.scrubError(err)));
+        return;
+      }
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
       let stdoutLen = 0;
       let stderrLen = 0;
-      let truncated = false;
+      let stdoutHitCap = false;
+      let stderrHitCap = false;
       let timedOut = false;
       let settled = false;
 
@@ -176,15 +293,15 @@ export async function executeWithEphemeralGrant(
       }, timeoutMs);
 
       child.stdout?.on("data", (chunk: Buffer) => {
-        if (stdoutLen >= MAX_CAPTURE_BYTES) {
-          truncated = true;
+        if (stdoutLen >= captureLimitBytes) {
+          stdoutHitCap = true;
           return;
         }
-        const remaining = MAX_CAPTURE_BYTES - stdoutLen;
+        const remaining = captureLimitBytes - stdoutLen;
         if (chunk.length > remaining) {
           stdoutChunks.push(chunk.subarray(0, remaining));
           stdoutLen += remaining;
-          truncated = true;
+          stdoutHitCap = true;
         } else {
           stdoutChunks.push(chunk);
           stdoutLen += chunk.length;
@@ -192,15 +309,15 @@ export async function executeWithEphemeralGrant(
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
-        if (stderrLen >= MAX_CAPTURE_BYTES) {
-          truncated = true;
+        if (stderrLen >= captureLimitBytes) {
+          stderrHitCap = true;
           return;
         }
-        const remaining = MAX_CAPTURE_BYTES - stderrLen;
+        const remaining = captureLimitBytes - stderrLen;
         if (chunk.length > remaining) {
           stderrChunks.push(chunk.subarray(0, remaining));
           stderrLen += remaining;
-          truncated = true;
+          stderrHitCap = true;
         } else {
           stderrChunks.push(chunk);
           stderrLen += chunk.length;
@@ -211,6 +328,11 @@ export async function executeWithEphemeralGrant(
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        zeroStdin();
+        for (const c of stdoutChunks) c.fill(0);
+        for (const c of stderrChunks) c.fill(0);
+        stdoutChunks.length = 0;
+        stderrChunks.length = 0;
         reject(new Error(scrubber.scrubError(err)));
       });
 
@@ -218,6 +340,7 @@ export async function executeWithEphemeralGrant(
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        zeroStdin();
         const stdoutBuf = Buffer.concat(stdoutChunks);
         const stderrBuf = Buffer.concat(stderrChunks);
         for (const c of stdoutChunks) c.fill(0);
@@ -228,71 +351,113 @@ export async function executeWithEphemeralGrant(
           exitCode: code,
           signal: signal ?? null,
           timedOut,
-          truncated,
+          stdoutHitCap,
+          stderrHitCap,
           stdoutBuf,
           stderrBuf,
         });
       });
 
       if (stdinBuf && child.stdin) {
-        child.stdin.on("error", () => {});
+        // Zero only after libuv finishes draining the buffer (or on error/close) so >64 KiB
+        // writes queued behind the kernel pipe buffer are not overwritten with NULs mid-flight.
+        child.stdin.on("error", zeroStdin);
+        child.stdin.on("close", zeroStdin);
         try {
-          child.stdin.write(stdinBuf);
+          child.stdin.write(stdinBuf, zeroStdin);
           child.stdin.end();
-        } finally {
-          stdinBuf.fill(0);
+        } catch {
+          zeroStdin();
         }
       }
     });
 
-    if (scrubber.hasShortSecret) {
-      raw.stdoutBuf.fill(0);
-      raw.stderrBuf.fill(0);
+    try {
+      // Timeout or signal termination can sever buffered stdio mid-secret or mid-UTF-8 codepoint
+      // just like hitting the byte cap; treat both streams as truncated whenever output exists.
+      const abnormalTermination = raw.timedOut || raw.signal !== null;
+      const stdoutCut = raw.stdoutHitCap || (abnormalTermination && raw.stdoutBuf.length > 0);
+      const stderrCut = raw.stderrHitCap || (abnormalTermination && raw.stderrBuf.length > 0);
+
+      if (scrubber.hasShortSecret) {
+        return {
+          exitCode: raw.exitCode,
+          signal: raw.signal,
+          timedOut: raw.timedOut,
+          truncated:
+            stdoutCut ||
+            stderrCut ||
+            raw.stdoutBuf.length > MAX_CAPTURE_BYTES ||
+            raw.stderrBuf.length > MAX_CAPTURE_BYTES,
+          outputWithheld: true,
+          withheldReason: "short-secret",
+          stdout: "",
+          stderr: "",
+          redactedMatches: 0,
+        };
+      }
+
+      const stdoutCheckBuf = stdoutCut
+        ? trimIncompleteTrailingUtf8(raw.stdoutBuf)
+        : raw.stdoutBuf;
+      const stderrCheckBuf = stderrCut
+        ? trimIncompleteTrailingUtf8(raw.stderrBuf)
+        : raw.stderrBuf;
+
+      if (isLikelyBinaryBuffer(stdoutCheckBuf) || isLikelyBinaryBuffer(stderrCheckBuf)) {
+        return {
+          exitCode: raw.exitCode,
+          signal: raw.signal,
+          timedOut: raw.timedOut,
+          truncated:
+            stdoutCut ||
+            stderrCut ||
+            raw.stdoutBuf.length > MAX_CAPTURE_BYTES ||
+            raw.stderrBuf.length > MAX_CAPTURE_BYTES,
+          outputWithheld: true,
+          withheldReason: "binary-output",
+          stdout: "",
+          stderr: "",
+          redactedMatches: 0,
+        };
+      }
+
+      const unsafeTailChars = scrubber.maxVariantLength > 0 ? scrubber.maxVariantLength - 1 : 0;
+      const scrubAndCap = (
+        buf: Buffer,
+        wasCut: boolean,
+      ): { text: string; matches: number; truncated: boolean } => {
+        const decoded = buf.toString("utf8");
+        if (wasCut) {
+          const safeEnd = findSafePrefixEnd(decoded, unsafeTailChars);
+          const scrubbed = scrubber.scrubPrefix(decoded, safeEnd);
+          const capped = truncateUtf8String(scrubbed.text, MAX_CAPTURE_BYTES);
+          return { text: capped.text, matches: scrubbed.matches, truncated: true };
+        }
+        const scrubbed = scrubber.scrubString(decoded);
+        const capped = truncateUtf8String(scrubbed.text, MAX_CAPTURE_BYTES);
+        return { text: capped.text, matches: scrubbed.matches, truncated: capped.truncated };
+      };
+
+      const outResult = scrubAndCap(stdoutCheckBuf, stdoutCut);
+      const errResult = scrubAndCap(stderrCheckBuf, stderrCut);
+
       return {
         exitCode: raw.exitCode,
         signal: raw.signal,
         timedOut: raw.timedOut,
-        truncated: raw.truncated,
-        outputWithheld: true,
-        withheldReason: "short-secret",
-        stdout: "",
-        stderr: "",
-        redactedMatches: 0,
+        truncated: outResult.truncated || errResult.truncated,
+        outputWithheld: false,
+        stdout: outResult.text,
+        stderr: errResult.text,
+        redactedMatches: outResult.matches + errResult.matches,
       };
-    }
-
-    if (isLikelyBinaryBuffer(raw.stdoutBuf) || isLikelyBinaryBuffer(raw.stderrBuf)) {
+    } finally {
       raw.stdoutBuf.fill(0);
       raw.stderrBuf.fill(0);
-      return {
-        exitCode: raw.exitCode,
-        signal: raw.signal,
-        timedOut: raw.timedOut,
-        truncated: raw.truncated,
-        outputWithheld: true,
-        withheldReason: "binary-output",
-        stdout: "",
-        stderr: "",
-        redactedMatches: 0,
-      };
     }
-
-    const outScrubbed = scrubber.scrubString(raw.stdoutBuf.toString("utf8"));
-    const errScrubbed = scrubber.scrubString(raw.stderrBuf.toString("utf8"));
-    raw.stdoutBuf.fill(0);
-    raw.stderrBuf.fill(0);
-
-    return {
-      exitCode: raw.exitCode,
-      signal: raw.signal,
-      timedOut: raw.timedOut,
-      truncated: raw.truncated,
-      outputWithheld: false,
-      stdout: outScrubbed.text,
-      stderr: errScrubbed.text,
-      redactedMatches: outScrubbed.matches + errScrubbed.matches,
-    };
   } finally {
+    stdinBuf?.fill(0);
     scrubber.clear();
     for (const buf of resolvedBuffers.values()) {
       buf.fill(0);
