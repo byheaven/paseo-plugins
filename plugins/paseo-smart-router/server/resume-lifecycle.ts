@@ -23,7 +23,7 @@ import {
 } from "../shared/route-metadata";
 
 import { evaluateCodexFastDecision } from "../shared/routing-engine";
-import type { SmartRouterConfig } from "../shared/settings";
+import { canBurnCreditsForSession, type SmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
@@ -39,6 +39,8 @@ export async function applyRecoveryFastTier(input: {
   cache?: SmartRouterUsageCache;
   report: NormalizedUsageReport | undefined;
   usingCreditsBurn?: boolean;
+  noCreditsBurn?: boolean;
+  accountKey?: string | null;
   nowMs: number;
 }): Promise<void> {
   const { handle, agent, config, cache, report, usingCreditsBurn } = input;
@@ -46,8 +48,18 @@ export async function applyRecoveryFastTier(input: {
   const provider = agent.provider;
   const forced = agent.metadata?.[CODEX_CREDITS_TIER_PROVIDER_KEY] === provider;
   if (!policy.enabled || (!usingCreditsBurn && !forced)) return;
-  if (usingCreditsBurn && config.providerControls[provider]?.allowCreditsBurn !== true) {
-    throw new Error("已停用 credits，取消本次续跑");
+  const accountKey =
+    input.accountKey !== undefined
+      ? input.accountKey
+      : cache?.getStableAccountKey(provider, agentModel(agent));
+  if (
+    usingCreditsBurn &&
+    !canBurnCreditsForSession(config.providerControls[provider], input.noCreditsBurn === true, {
+      nowMs: input.nowMs,
+      accountKey,
+    })
+  ) {
+    throw new Error("已停用或无有效免费 credits 授权，取消本次续跑");
   }
   const decision = evaluateCodexFastDecision({
     policy,

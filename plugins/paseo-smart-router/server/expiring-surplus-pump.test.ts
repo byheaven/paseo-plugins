@@ -1,0 +1,2071 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { exportConfigJson, parseConfigImport } from "../client/config-edit";
+import {
+  SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
+  SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
+  SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY,
+  SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY,
+  SMART_ROUTER_ROUTE_METADATA_KEY,
+  stripCreditsBurnFromControls,
+} from "../shared/route-metadata";
+import {
+  evaluateExpiringPumpCandidates,
+  isAgentBusyForIdlePump,
+  stepExpiringPumpConfirmations,
+  type ProviderObservationEvidence,
+} from "../shared/quota-rebound";
+import { evaluateSameFamilySlots } from "../shared/routing-engine";
+import {
+  isAuthorizedExpiringFreeCredits,
+  isBlockedByNoCreditsBurn,
+  parseCreditsExpiresAtMs,
+  parseSmartRouterConfig,
+  tryParseSmartRouterConfig,
+  type SmartRouterConfig,
+} from "../shared/settings";
+import type { NormalizedUsageReport } from "../shared/usage-types";
+import { hasAntigravityNoCreditsLaunch, hashAnonymousAccountId } from "./account-identity";
+import { ClusterHealthCollector } from "./cluster-health";
+import { CooldownStore } from "./cooldown-store";
+import { DecisionLogStore } from "./decision-log";
+import { QuotaReboundCoordinator } from "./quota-rebound";
+import {
+  enforceStrictNoCreditsBurnAtOpen,
+  handleAgentCreateBefore,
+  verifyStrictSlotAdmissionSync,
+} from "./route-hook";
+import { createSwitchAgentProviderTool, executeAuthorizedLocalSwitch } from "./switch-tool";
+import { SmartRouterUsageCache, parseCliUsageJsonForTest } from "./usage-cache";
+
+const NOW = Date.parse("2026-12-25T05:00:00.000Z");
+const MIN = 60_000;
+const HOUR = 3_600_000;
+
+function makeObs(
+  overrides: Partial<ProviderObservationEvidence> & {
+    provider: string;
+    probeId: string;
+    observedAtMs: number;
+    windows: ProviderObservationEvidence["windows"];
+  },
+): ProviderObservationEvidence {
+  return {
+    accountKey: "acct:1111222233334444",
+    sourceKind: "cli",
+    refreshSeq: 1,
+    probeStartedAtMs: overrides.observedAtMs,
+    isConflicting: false,
+    isMetered: false,
+    isFreeOrProtected: false,
+    hasPaidCredits: false,
+    authStatus: "authenticated",
+    planLabel: "Plus",
+    ...overrides,
+  };
+}
+
+function makeCodexCreditsReport(params: {
+  sourceId?: string;
+  observedAtMs: number;
+  weeklyUsedPct?: number;
+  fiveHourUsedPct?: number;
+  creditsRemaining?: number;
+  planLabel?: string;
+}): NormalizedUsageReport {
+  const weeklyUsed = params.weeklyUsedPct ?? 100;
+  const fiveHourUsed = params.fiveHourUsedPct ?? 0;
+  return {
+    sourceId: params.sourceId ?? "codex",
+    status: "available",
+    planLabel: params.planLabel ?? "Plus",
+    authStatus: "authenticated",
+    observedAt: new Date(params.observedAtMs).toISOString(),
+    windows: [
+      {
+        id: "five_hour",
+        label: "5h",
+        usedPct: fiveHourUsed,
+        remainingPct: 100 - fiveHourUsed,
+        resetsAt: new Date(params.observedAtMs + 4 * HOUR).toISOString(),
+        durationSeconds: 18000,
+      },
+      {
+        id: "weekly",
+        label: "Weekly",
+        usedPct: weeklyUsed,
+        remainingPct: 100 - weeklyUsed,
+        resetsAt: new Date(params.observedAtMs + 30 * HOUR).toISOString(),
+        durationSeconds: 604800,
+      },
+    ],
+    balances:
+      params.creditsRemaining !== undefined
+        ? [{ id: "credits", label: "Credits", remaining: params.creditsRemaining, unit: "credits" }]
+        : [],
+  };
+}
+
+function makePumpHarness(opts: {
+  dir: string;
+  nowRef: { ms: number };
+  configRef: { cfg: SmartRouterConfig };
+  localAgents?: Array<Record<string, unknown>>;
+  peerHosts?: Array<{
+    serverId: string;
+    label: string;
+    state?: "ready" | "busy_process" | "resource_pressure";
+    runningAgents?: number;
+    disabledFamilies?: string[];
+    agents?: Array<Record<string, unknown>>;
+  }>;
+  botAgent?: Record<string, unknown>;
+  localHealthState?: "ready" | "busy_process" | "resource_pressure" | "degraded";
+  localFreeDiskGiB?: number | null;
+  sendBotError?: Error | null;
+  recoveryReady?: () => boolean;
+  pendingRecoveryWork?: () => boolean;
+  checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
+}) {
+  const sentMessages: Array<{ agentId: string; text: string; messageId?: string }> = [];
+  const localAgents = new Map<string, Record<string, unknown>>();
+  for (const a of opts.localAgents ?? []) localAgents.set(String(a.id), a);
+  const botAgent = opts.botAgent ?? {
+    id: "bot-manager-1",
+    workspaceId: "ws-bot-1",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Manager",
+    cwd: "/tmp/bot",
+    archivedAt: null,
+    background: false,
+    internal: false,
+    activeTurn: null,
+    labels: { "personal-assistants.bot-id": "primary" },
+    metadata: { "personal-assistants.bot-id": "primary" },
+  };
+  localAgents.set(String(botAgent.id), botAgent);
+
+  const peerAgentMaps = new Map<string, Map<string, Record<string, unknown>>>();
+  for (const peer of opts.peerHosts ?? []) {
+    const m = new Map<string, Record<string, unknown>>();
+    for (const a of peer.agents ?? []) m.set(String(a.id), a);
+    peerAgentMaps.set(peer.serverId, m);
+  }
+
+  const makeAgentHandle = (map: Map<string, Record<string, unknown>>, id: string) => ({
+    refresh: async () => {
+      const a = map.get(id);
+      return a ? { agent: { ...a } } : null;
+    },
+    send: async (text: string, sendOpts?: { messageId?: string }) => {
+      if (id === botAgent.id && opts.sendBotError) throw opts.sendBotError;
+      sentMessages.push({ agentId: id, text, messageId: sendOpts?.messageId });
+    },
+  });
+
+  const makePagedList = (map: Map<string, Record<string, unknown>>) => async (listOpts?: {
+    page?: { limit?: number; cursor?: string };
+  }) => {
+    const entries = Array.from(map.values()).map((agent) => ({ agent }));
+    const pageSize = Math.min(listOpts?.page?.limit ?? 200, 2);
+    const start = listOpts?.page?.cursor ? Number(listOpts.page.cursor) : 0;
+    const slice = entries.slice(start, start + pageSize);
+    const nextIdx = start + pageSize;
+    return {
+      entries: slice,
+      pageInfo: {
+        hasMore: nextIdx < entries.length,
+        nextCursor: nextIdx < entries.length ? String(nextIdx) : null,
+      },
+    };
+  };
+
+  const paseo = {
+    agents: {
+      ref: (id: string) => makeAgentHandle(localAgents, id),
+      list: makePagedList(localAgents),
+    },
+    hosts: {
+      list: async () => ({
+        self: { serverId: "srv-local", label: "Local" },
+        hosts: (opts.peerHosts ?? []).map((p) => ({
+          serverId: p.serverId,
+          label: p.label,
+          enabled: true,
+          status: "online",
+        })),
+      }),
+      client: async (serverId: string) => {
+        const peerMap = peerAgentMaps.get(serverId) ?? new Map();
+        return {
+          agents: {
+            ref: (id: string) => makeAgentHandle(peerMap, id),
+            list: makePagedList(peerMap),
+          },
+          dispose: async () => {},
+        };
+      },
+    },
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          { provider: "claude", label: "Claude", available: true, models: [{ id: "claude-opus-5-6" }] },
+          { provider: "antigravity", label: "Antigravity", available: true, models: [{ id: "gemini-4-neon" }] },
+          { provider: "codex", label: "Codex", available: true, models: [{ id: "gpt-6.3-astra" }] },
+          { provider: "codex-paid", label: "Codex Paid", available: true, models: [{ id: "gpt-6.3-astra" }] },
+        ],
+      }),
+    },
+  } as never;
+
+  const cooldownStore = new CooldownStore(join(opts.dir, "cooldowns.json"));
+  const evidenceOverlay = new Map<string, ProviderObservationEvidence>();
+  const reportsOverlay: NormalizedUsageReport[] = [];
+
+  const usageCache = new SmartRouterUsageCache({
+    cooldownStore,
+    statePath: join(opts.dir, "router-state.json"),
+    now: () => opts.nowRef.ms,
+    probeUsage: async () => [],
+    probeExtendedProfiles: async () => [],
+    readProviderMeta: async () => [
+      { id: "claude", label: "Claude", extendsProvider: null, baseFamily: "claude", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+      { id: "antigravity", label: "Antigravity", extendsProvider: null, baseFamily: "better-paseo-antigravity", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+      { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+      { id: "codex-paid", label: "Codex Paid", extendsProvider: "codex", baseFamily: "codex", enabled: true, isCustomProfile: true, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+    ],
+    readDisabledProviders: async () => new Set<string>(),
+  });
+
+  const seedEvidence = (
+    sample: ProviderObservationEvidence,
+    report?: NormalizedUsageReport | null,
+  ) => {
+    evidenceOverlay.set(sample.provider, sample);
+    if (report === null) {
+      const idx = reportsOverlay.findIndex((r) => r.sourceId === sample.provider);
+      if (idx >= 0) reportsOverlay.splice(idx, 1);
+      return;
+    }
+    const resolvedReport: NormalizedUsageReport = report ?? {
+      sourceId: sample.provider,
+      status: "available",
+      planLabel: sample.planLabel ?? "Plus",
+      authStatus: sample.authStatus ?? "authenticated",
+      observedAt: new Date(sample.observedAtMs).toISOString(),
+      windows: sample.windows.map((w) => ({
+        id: w.windowId,
+        label: w.label,
+        usedPct: w.usedPct,
+        remainingPct: w.remainingPct,
+        resetsAt: w.resetsAtMs !== null ? new Date(w.resetsAtMs).toISOString() : null,
+        durationSeconds: w.durationSeconds,
+      })),
+      balances:
+        sample.creditsState === "positive" && typeof sample.creditsRemaining === "number"
+          ? [{ id: "credits", label: "Credits", unit: "credits", remaining: sample.creditsRemaining }]
+          : [],
+    };
+    const idx = reportsOverlay.findIndex((r) => r.sourceId === resolvedReport.sourceId);
+    if (idx >= 0) reportsOverlay[idx] = resolvedReport;
+    else reportsOverlay.push(resolvedReport);
+  };
+
+  // Seed healthy Manager execution slot (Antigravity Gemini) by default.
+  const seedBotHealthy = (observedAtMs: number, refreshSeq = 1) => {
+    seedEvidence(
+      makeObs({
+        provider: "antigravity",
+        accountKey: "agy:bot-exec-slot",
+        sourceKind: "antigravity",
+        probeId: `bot-p-${refreshSeq}`,
+        refreshSeq,
+        observedAtMs,
+        windows: [
+          { windowId: "gemini-weekly", label: "Gemini Weekly", windowKind: "weekly", modelPool: "gemini", usedPct: 30, remainingPct: 70, resetsAtMs: observedAtMs + 96 * HOUR, durationSeconds: 604800 },
+          { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: observedAtMs + 3 * HOUR, durationSeconds: 18000 },
+        ],
+      }),
+    );
+  };
+  seedBotHealthy(opts.nowRef.ms - 5_000, 1);
+
+  const origPeekLatest = usageCache.peekLatestEvidence.bind(usageCache);
+  usageCache.peekLatestEvidence = (provider: string, model?: string | null) =>
+    evidenceOverlay.get(provider) ?? origPeekLatest(provider, model);
+  usageCache.peekAllLatestEvidence = () => Array.from(evidenceOverlay.values());
+  const origPeekReports = usageCache.peekReports.bind(usageCache);
+  usageCache.peekReports = () =>
+    reportsOverlay.length > 0 ? [...reportsOverlay] : origPeekReports();
+  usageCache.getStableAccountKey = (providerId: string) =>
+    evidenceOverlay.get(providerId)?.accountKey ?? null;
+
+  const healthStateRef = {
+    state: (opts.localHealthState ?? "ready") as "ready" | "busy_process" | "resource_pressure" | "degraded",
+    freeDiskGiB: opts.localFreeDiskGiB !== undefined ? opts.localFreeDiskGiB : 50,
+  };
+
+  const clusterHealth = {
+    collectLocalHostHealth: async () => ({
+      serverId: "srv-local",
+      label: "Local",
+      isSelf: true,
+      online: true,
+      sampledAt: new Date(opts.nowRef.ms).toISOString(),
+      state: healthStateRef.state,
+      reason: healthStateRef.state === "ready" ? "空闲可用" : "繁忙",
+      hostRole: "auto" as const,
+      preferredForHeavy: false,
+      hostNote: "",
+      cpuCores: 8,
+      loadAvg1m: 1.0,
+      cpuBusyPct: healthStateRef.state === "ready" ? 15 : 90,
+      totalMemoryGiB: 16,
+      availableMemoryGiB: healthStateRef.state === "ready" ? 8 : 1,
+      freeDiskGiB: healthStateRef.freeDiskGiB,
+      runningAgents: 0,
+      maxRunningAgents: 2,
+      busyProcessMatches: healthStateRef.state === "busy_process" ? ["xcodebuild"] : [],
+      availableProviders: ["claude", "antigravity", "codex"],
+      availableFamilies: ["claude", "better-paseo-antigravity", "codex"] as const,
+      disabledFamilies: [] as const,
+      providerFamilies: { claude: "claude", antigravity: "better-paseo-antigravity", codex: "codex" } as const,
+      eligibleForOffload: healthStateRef.state === "ready",
+      telemetrySource: "smart_router_rpc" as const,
+    }),
+    collectClusterStatus: async () => ({
+      generatedAt: new Date(opts.nowRef.ms).toISOString(),
+      selfServerId: "srv-local",
+      hosts: [
+        {
+          serverId: "srv-local",
+          label: "Local",
+          isSelf: true,
+          online: true,
+          sampledAt: new Date(opts.nowRef.ms).toISOString(),
+          state: healthStateRef.state,
+          reason: "ok",
+          hostRole: "auto" as const,
+          preferredForHeavy: false,
+          hostNote: "",
+          cpuCores: 8,
+          loadAvg1m: 1.0,
+          cpuBusyPct: 15,
+          totalMemoryGiB: 16,
+          availableMemoryGiB: 8,
+          freeDiskGiB: healthStateRef.freeDiskGiB,
+          runningAgents: 0,
+          maxRunningAgents: 2,
+          busyProcessMatches: [],
+          availableProviders: ["claude", "antigravity", "codex"],
+          availableFamilies: ["claude", "better-paseo-antigravity", "codex"] as const,
+          disabledFamilies: [] as const,
+          providerFamilies: {},
+          eligibleForOffload: true,
+          telemetrySource: "smart_router_rpc" as const,
+        },
+        ...(opts.peerHosts ?? []).map((p) => ({
+          serverId: p.serverId,
+          label: p.label,
+          isSelf: false,
+          online: true,
+          sampledAt: new Date(opts.nowRef.ms).toISOString(),
+          state: p.state ?? "ready",
+          reason: "ok",
+          hostRole: "compute" as const,
+          preferredForHeavy: true,
+          hostNote: "",
+          cpuCores: 12,
+          loadAvg1m: 1.0,
+          cpuBusyPct: 20,
+          totalMemoryGiB: 32,
+          availableMemoryGiB: 18,
+          freeDiskGiB: 100,
+          runningAgents: p.runningAgents ?? 0,
+          maxRunningAgents: 4,
+          busyProcessMatches: [],
+          availableProviders: ["antigravity", "codex"],
+          availableFamilies: ["better-paseo-antigravity", "codex"] as const,
+          disabledFamilies: (p.disabledFamilies ?? []) as never,
+          providerFamilies: {},
+          eligibleForOffload: true,
+          telemetrySource: "smart_router_rpc" as const,
+        })),
+      ],
+      recommendations: {
+        heavyNonClaude: { serverId: "srv-local", label: "Local", reason: "ok" },
+        lightweight: { serverId: "srv-local", label: "Local", reason: "ok" },
+        claudeOnly: { serverId: "srv-local", label: "Local", reason: "ok" },
+      },
+    }),
+  } as unknown as ClusterHealthCollector;
+
+  const createCoordinator = () =>
+    new QuotaReboundCoordinator({
+      statePath: join(opts.dir, "quota-rebound-state.json"),
+      pumpStatePath: join(opts.dir, "expiring-pump-state.json"),
+      now: () => opts.nowRef.ms,
+      getConfig: () => opts.configRef.cfg,
+      isSettingsUsable: () => true,
+      isRecoveryReady: opts.recoveryReady ?? (() => true),
+      hasPendingRecoveryWork: opts.pendingRecoveryWork ?? (() => false),
+      cooldownStore,
+      usageCache,
+      clusterHealth,
+      triggerAutoResumeWake: async () => 0,
+      checkAntigravityNoCredits: opts.checkAntigravityNoCredits ?? (async () => true),
+    });
+
+  const coordinator = createCoordinator();
+
+  return {
+    paseo,
+    cooldownStore,
+    usageCache,
+    clusterHealth,
+    coordinator,
+    createCoordinator,
+    sentMessages,
+    localAgents,
+    peerAgentMaps,
+    evidenceOverlay,
+    reportsOverlay,
+    healthStateRef,
+    seedEvidence,
+    seedBotHealthy,
+    dispose: () => {
+      coordinator.dispose();
+      usageCache.dispose();
+      cooldownStore.dispose();
+    },
+  };
+}
+
+describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)", () => {
+  test("canonical helpers fail closed on omitted/paid/expired/malformed/account-mismatched credits and permit authorized expiring_free", () => {
+    const acctA = "acct:aaaa1111bbbb2222";
+    const acctB = "acct:cccc3333dddd4444";
+
+    expect(
+      isAuthorizedExpiringFreeCredits({ allowCreditsBurn: false, creditsKind: "expiring_free" }, { nowMs: NOW }),
+    ).toBe(false);
+    expect(
+      isAuthorizedExpiringFreeCredits({ allowCreditsBurn: true }, { nowMs: NOW }),
+    ).toBe(false);
+    expect(
+      isAuthorizedExpiringFreeCredits({ allowCreditsBurn: true, creditsKind: "paid" }, { nowMs: NOW }),
+    ).toBe(false);
+    expect(
+      isAuthorizedExpiringFreeCredits(
+        { allowCreditsBurn: true, creditsKind: "expiring_free", creditsExpiresAt: "2026-12-24T00:00:00Z" },
+        { nowMs: NOW },
+      ),
+    ).toBe(false);
+    expect(
+      isAuthorizedExpiringFreeCredits(
+        { allowCreditsBurn: true, creditsKind: "expiring_free", creditsExpiresAt: "not-a-date" },
+        { nowMs: NOW },
+      ),
+    ).toBe(false);
+    expect(
+      isAuthorizedExpiringFreeCredits(
+        { allowCreditsBurn: true, creditsKind: "expiring_free", creditsAccountKey: acctA },
+        { nowMs: NOW, accountKey: acctB },
+      ),
+    ).toBe(false);
+    expect(
+      isAuthorizedExpiringFreeCredits(
+        { allowCreditsBurn: true, creditsKind: "expiring_free", creditsAccountKey: acctA },
+        { nowMs: NOW, accountKey: null },
+      ),
+    ).toBe(false);
+
+    const validCtrl = {
+      paused: false,
+      billingMode: "auto" as const,
+      allowCreditsBurn: true,
+      creditsKind: "expiring_free" as const,
+      creditsExpiresAt: "2026-12-31T23:59:59Z",
+      creditsAccountKey: acctA,
+      note: "",
+    };
+    expect(isAuthorizedExpiringFreeCredits(validCtrl, { nowMs: NOW, accountKey: acctA })).toBe(true);
+    expect(isBlockedByNoCreditsBurn(validCtrl, { nowMs: NOW, accountKey: acctA })).toBe(false);
+    expect(isBlockedByNoCreditsBurn(validCtrl, { nowMs: NOW, accountKey: acctB })).toBe(true);
+    expect(
+      isBlockedByNoCreditsBurn(validCtrl, { nowMs: Date.parse("2027-01-01T00:00:01Z"), accountKey: acctA }),
+    ).toBe(true);
+
+    // Malformed creditsExpiresAt degrades ONLY that slot to paid without breaking whole config parsing (M2).
+    const parsed = tryParseSmartRouterConfig({
+      providerControls: {
+        codex: { allowCreditsBurn: true, creditsKind: "expiring_free", creditsExpiresAt: "invalid-date" },
+      },
+    });
+    expect(parsed.ok).toBe(true);
+    expect(isBlockedByNoCreditsBurn(parsed.config.providerControls.codex, { nowMs: NOW })).toBe(true);
+
+    // stripCreditsBurnFromControls preserves authorized expiring_free while whole-slot excluding paid/unmarked.
+    const stripped = stripCreditsBurnFromControls(
+      {
+        "codex-free": validCtrl,
+        "codex-paid": { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" },
+      },
+      { nowMs: NOW, getAccountKey: () => acctA },
+    );
+    expect(stripped["codex-free"]?.paused).toBe(false);
+    expect(stripped["codex-free"]?.allowCreditsBurn).toBe(true);
+    expect(stripped["codex-paid"]?.paused).toBe(true);
+    expect(stripped["codex-paid"]?.allowCreditsBurn).toBe(false);
+  });
+
+  test("C1: strict direct native launch and manual draft override block paid/expired/metered slots even with directReroute=false and permit fresh authorized expiring_free", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-c1-strict-"));
+    try {
+      const acctA = hashAnonymousAccountId("acct", "acct-alpha");
+      const nowRef = { ms: NOW };
+      const freshReport = makeCodexCreditsReport({
+        sourceId: "codex",
+        observedAtMs: NOW - 10_000,
+        weeklyUsedPct: 100,
+        fiveHourUsedPct: 0,
+        creditsRemaining: 7500,
+      });
+      const cooldownStore = new CooldownStore(join(dir, "cooldowns.json"));
+      const decisionLog = new DecisionLogStore(join(dir, "decisions.json"));
+      const usageCache = new SmartRouterUsageCache({
+        cooldownStore,
+        statePath: join(dir, "router-state.json"),
+        now: () => nowRef.ms,
+        probeUsage: async () => [
+          {
+            ...freshReport,
+            observedAt: new Date(nowRef.ms - 10_000).toISOString(),
+          },
+        ],
+        probeExtendedProfiles: async () => [],
+        readProviderMeta: async () => [
+          { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+          { id: "codex-api", label: "Codex API", extendsProvider: "codex", baseFamily: "codex", enabled: true, isCustomProfile: true, billingMode: "metered", hasApiKeyEnv: true, baseUrlHost: "api.example.test", isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+        ],
+        readDisabledProviders: async () => new Set<string>(),
+      });
+      usageCache.getStableAccountKey = () => acctA;
+
+      const paseo = {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              { provider: "codex", label: "Codex", available: true, models: [{ id: "gpt-6.3-astra" }], modes: [] },
+              { provider: "codex-api", label: "Codex API", available: true, models: [{ id: "gpt-6.3-astra" }], modes: [] },
+            ],
+          }),
+        },
+      } as never;
+
+      await usageCache.refreshUsage(paseo, { forceRefresh: true });
+
+      const buildConfig = (codexCtrl: SmartRouterConfig["providerControls"][string]) =>
+        parseSmartRouterConfig({
+          routes: [
+            {
+              id: "bug",
+              name: "Bug",
+              strategy: "priority",
+              candidates: [
+                { provider: "codex", model: "gpt-6.3-astra", tier: "primary", enabled: true },
+                { provider: "codex-api", model: "gpt-6.3-astra", tier: "fallback", enabled: true },
+              ],
+            },
+          ],
+          policy: {
+            codexFast: { enabled: false },
+            exhaustionBehavior: "allow_fallback_tier",
+          },
+          providerControls: {
+            codex: codexCtrl,
+          },
+        });
+
+      const directPayload = (provider: string, extraMeta: Record<string, unknown> = {}) =>
+        ({
+          request: {
+            config: {
+              provider,
+              model: "gpt-6.3-astra",
+              providerOptions: { service_tier: "default" },
+            },
+            metadata: {
+              [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+              [SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]: false,
+              ...extraMeta,
+            },
+          },
+          runtime: { labels: {} },
+        }) as never;
+
+      // 1) Paid / unmarked allowCreditsBurn slot blocked even with directReroute=false, Fast off, pinned service_tier.
+      await expect(
+        handleAgentCreateBefore(directPayload("codex"), {
+          paseo,
+          getConfig: () => buildConfig({ paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" }),
+          usageCache,
+          decisionLog,
+          cooldownStore,
+          now: () => nowRef.ms,
+          isSettingsUsable: () => true,
+        }),
+      ).rejects.toThrow("noCreditsBurn");
+
+      // 2) Expired expiring_free slot blocked on direct native launch.
+      await expect(
+        handleAgentCreateBefore(directPayload("codex"), {
+          paseo,
+          getConfig: () =>
+            buildConfig({
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: "2026-12-24T23:59:59Z",
+              creditsAccountKey: acctA,
+              note: "",
+            }),
+          usageCache,
+          decisionLog,
+          cooldownStore,
+          now: () => nowRef.ms,
+          isSettingsUsable: () => true,
+        }),
+      ).rejects.toThrow("noCreditsBurn");
+
+      // 3) Metered API slot blocked on strict direct launch.
+      await expect(
+        handleAgentCreateBefore(directPayload("codex-api"), {
+          paseo,
+          getConfig: () => buildConfig({ paused: false, billingMode: "auto", allowCreditsBurn: false, note: "" }),
+          usageCache,
+          decisionLog,
+          cooldownStore,
+          now: () => nowRef.ms,
+          isSettingsUsable: () => true,
+        }),
+      ).rejects.toThrow("按量");
+
+      // 4) Authorized non-expired expiring_free slot with matching accountKey & fresh positive credits SUCCEEDS,
+      // and direct native strict launch strips CODEX_HOME overrides (Finding #2).
+      const okDirect = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "codex",
+              model: "gpt-6.3-astra",
+              providerOptions: { service_tier: "default" },
+            },
+            env: { CODEX_HOME: "/tmp/hijack-paid", KEEP_VAR: "ok" },
+            metadata: {
+              [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+              [SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]: false,
+            },
+          },
+          runtime: { labels: {} },
+        } as never,
+        {
+          paseo,
+          getConfig: () =>
+            buildConfig({
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: "2026-12-31T23:59:59Z",
+              creditsAccountKey: acctA,
+              note: "",
+            }),
+          usageCache,
+          decisionLog,
+          cooldownStore,
+          now: () => nowRef.ms,
+          isSettingsUsable: () => true,
+        },
+      );
+      expect(okDirect?.config?.provider).toBe("codex");
+      expect(okDirect?.env).toEqual({ KEEP_VAR: "ok" });
+
+      // Finding #3: blank/whitespace and calendar-invalid creditsExpiresAt fail closed.
+      expect(Number.isNaN(parseCreditsExpiresAtMs("   "))).toBe(true);
+      expect(Number.isNaN(parseCreditsExpiresAtMs("2027-02-30T12:00:00Z"))).toBe(true);
+      for (const badExpiry of ["   ", "2027-02-30T12:00:00Z"]) {
+        await expect(
+          handleAgentCreateBefore(directPayload("codex"), {
+            paseo,
+            getConfig: () =>
+              buildConfig({
+                paused: false,
+                billingMode: "auto",
+                allowCreditsBurn: true,
+                creditsKind: "expiring_free",
+                creditsExpiresAt: badExpiry,
+                creditsAccountKey: acctA,
+                note: "",
+              }),
+            usageCache,
+            decisionLog,
+            cooldownStore,
+            now: () => nowRef.ms,
+            isSettingsUsable: () => true,
+          }),
+        ).rejects.toThrow("noCreditsBurn");
+      }
+
+      // Finding #4 & #7: label-only strict open hook enforces whole-slot isolation (unauthorized
+      // credits-bearing slot and stale-balance expiring_free slot are blocked even below cutoff),
+      // while fresh authorized expiring_free strips CODEX_HOME and opens cleanly.
+      await expect(
+        enforceStrictNoCreditsBurnAtOpen(
+          {
+            provider: "codex",
+            purpose: "interactive",
+            labels: { [SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]: "true" },
+            metadata: {},
+            env: { CODEX_HOME: "/tmp/other" },
+          },
+          {
+            paseo,
+            getConfig: () =>
+              buildConfig({ paused: false, billingMode: "auto", allowCreditsBurn: false, note: "" }),
+            usageCache,
+            cooldownStore,
+            now: () => nowRef.ms,
+            isSettingsUsable: () => true,
+          },
+        ),
+      ).rejects.toThrow("严格");
+
+      const openOk = await enforceStrictNoCreditsBurnAtOpen(
+        {
+          provider: "codex",
+          purpose: "interactive",
+          labels: { [SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]: "true" },
+          metadata: {},
+          env: { CODEX_HOME: "/tmp/other", SAFE: "1" },
+        },
+        {
+          paseo,
+          getConfig: () =>
+            buildConfig({
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: "2026-12-31T23:59:59Z",
+              creditsAccountKey: acctA,
+              note: "",
+            }),
+          usageCache,
+          cooldownStore,
+          now: () => nowRef.ms,
+          isSettingsUsable: () => true,
+        },
+      );
+      expect(openOk.envChanged).toBe(true);
+      expect(openOk.nextEnv).toEqual({ SAFE: "1" });
+
+      // Finding #5: synchronous pre-send guard catches stale balance after time advances past 60s.
+      const staleSync = verifyStrictSlotAdmissionSync({
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        config: buildConfig({
+          paused: false,
+          billingMode: "auto",
+          allowCreditsBurn: true,
+          creditsKind: "expiring_free",
+          creditsExpiresAt: "2026-12-31T23:59:59Z",
+          creditsAccountKey: acctA,
+          note: "",
+        }),
+        settingsUsable: true,
+        usageCache,
+        cooldownStore,
+        nowMs: nowRef.ms + 90_000,
+      });
+      expect(staleSync.admitted).toBe(false);
+
+      // Finding #12: evaluateSameFamilySlots admits account-bound expiring_free when getAccountKey is supplied.
+      const sameFam = evaluateSameFamilySlots({
+        baseFamily: "codex",
+        slotIds: ["codex"],
+        model: "gpt-6.3-astra",
+        routes: [],
+        policy: parseSmartRouterConfig({}).policy,
+        reports: usageCache.peekReports(),
+        availableProviders: new Set(["codex"]),
+        providerControls: {
+          codex: {
+            paused: false,
+            billingMode: "auto",
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsExpiresAt: "2026-12-31T23:59:59Z",
+            creditsAccountKey: acctA,
+            note: "",
+          },
+        },
+        providerMeta: usageCache.peekProviderMeta(),
+        nowMs: nowRef.ms,
+        strictNoCreditsBurn: true,
+        getAccountKey: () => acctA,
+      });
+      expect(sameFam[0]?.evaluation.status).toBe("healthy");
+
+      // 5) Manual draft override targeting metered_gated on strict routed session MUST NOT bypass guard.
+      await expect(
+        handleAgentCreateBefore(
+          {
+            request: {
+              config: { provider: "smart-router", model: "bug" },
+              metadata: {
+                [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+                [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: {
+                  routeId: "bug",
+                  provider: "codex-api",
+                  model: "gpt-6.3-astra",
+                },
+              },
+            },
+            runtime: { labels: {} },
+          } as never,
+          {
+            paseo,
+            getConfig: () => buildConfig({ paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" }),
+            usageCache,
+            decisionLog,
+            cooldownStore,
+            now: () => nowRef.ms,
+            isSettingsUsable: () => true,
+          },
+        ),
+      ).rejects.toThrow();
+
+      // 6) Settings unusable fails closed on strict direct launch.
+      await expect(
+        handleAgentCreateBefore(directPayload("codex"), {
+          paseo,
+          getConfig: () =>
+            buildConfig({
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: "2026-12-31T23:59:59Z",
+              creditsAccountKey: acctA,
+              note: "",
+            }),
+          usageCache,
+          decisionLog,
+          cooldownStore,
+          now: () => nowRef.ms,
+          isSettingsUsable: () => false,
+        }),
+      ).rejects.toThrow("不可用");
+
+      usageCache.dispose();
+      cooldownStore.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("C2 & C4: non-delegated switch_agent_provider blocks paid/expired/busy-queue strict switches and allows idle authorized expiring_free", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-c2-switch-"));
+    try {
+      const acctA = hashAnonymousAccountId("acct", "acct-alpha");
+      const nowRef = { ms: NOW };
+      const agentState: Record<string, unknown> = {
+        id: "ag-1",
+        workspaceId: "ws-1",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        status: "idle",
+        activeTurn: null,
+        currentModeId: "full-access",
+        labels: {},
+        metadata: {
+          [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+          [SMART_ROUTER_ROUTE_METADATA_KEY]: undefined,
+        },
+      };
+      const switches: unknown[] = [];
+      const paseo = {
+        agents: {
+          ref: () => ({
+            refresh: async () => ({ agent: { ...agentState } }),
+            setMetadata: async () => {},
+          }),
+        },
+        hosts: {
+          list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+        },
+        providers: {
+          snapshot: async () => ({
+            entries: [{ provider: "codex", label: "Codex", available: true, models: [{ id: "gpt-6.3-astra" }], modes: [{ id: "full-access", label: "Full Access", isUnattended: true }] }],
+          }),
+        },
+      } as never;
+
+      const cooldownStore = new CooldownStore(join(dir, "cooldowns.json"));
+      const usageCache = new SmartRouterUsageCache({
+        cooldownStore,
+        statePath: join(dir, "router-state.json"),
+        now: () => nowRef.ms,
+        probeUsage: async () => [
+          makeCodexCreditsReport({ sourceId: "codex", observedAtMs: nowRef.ms - 5_000, creditsRemaining: 5000 }),
+        ],
+        probeExtendedProfiles: async () => [],
+        readProviderMeta: async () => [
+          { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+        ],
+        readDisabledProviders: async () => new Set<string>(),
+      });
+      usageCache.getStableAccountKey = () => acctA;
+      await usageCache.refreshUsage(paseo, { forceRefresh: true });
+
+      const baseCfg = (ctrl: SmartRouterConfig["providerControls"][string]) =>
+        parseSmartRouterConfig({ providerControls: { codex: ctrl } });
+
+      // Paid credits blocked on non-delegated switch (no expectedJobId!).
+      await expect(
+        executeAuthorizedLocalSwitch(
+          { agentId: "ag-1", provider: "codex", model: "gpt-6.3-astra", modeId: "full-access", prompt: "continue" },
+          paseo,
+          {
+            getConfig: () => baseCfg({ paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" }),
+            usageCache,
+            cooldownStore,
+            now: () => nowRef.ms,
+            switchProvider: async (req) => { switches.push(req); },
+          },
+        ),
+      ).rejects.toThrow("自费 credits");
+
+      // Busy target agent refused for strict switch into expiring_free credits slot (C4 anti-queue expiry window).
+      agentState.status = "running";
+      agentState.activeTurn = { turnId: "t-live" };
+      await expect(
+        executeAuthorizedLocalSwitch(
+          { agentId: "ag-1", provider: "codex", model: "gpt-6.3-astra", modeId: "full-access", prompt: "continue" },
+          paseo,
+          {
+            getConfig: () =>
+              baseCfg({
+                paused: false,
+                billingMode: "auto",
+                allowCreditsBurn: true,
+                creditsKind: "expiring_free",
+                creditsExpiresAt: "2026-12-31T23:59:59Z",
+                creditsAccountKey: acctA,
+                note: "",
+              }),
+            usageCache,
+            cooldownStore,
+            now: () => nowRef.ms,
+            switchProvider: async (req) => { switches.push(req); },
+          },
+        ),
+      ).rejects.toThrow("排队");
+
+      // Idle agent switching to fresh authorized expiring_free credits succeeds.
+      agentState.status = "idle";
+      agentState.activeTurn = null;
+      const res = await executeAuthorizedLocalSwitch(
+        { agentId: "ag-1", provider: "codex", model: "gpt-6.3-astra", modeId: "full-access", prompt: "continue" },
+        paseo,
+        {
+          getConfig: () =>
+            baseCfg({
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: "2026-12-31T23:59:59Z",
+              creditsAccountKey: acctA,
+              note: "",
+            }),
+          usageCache,
+          cooldownStore,
+          now: () => nowRef.ms,
+          switchProvider: async (req) => { switches.push(req); },
+        },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.strictCreditsGuardVersion).toBe(2);
+      expect(switches).toHaveLength(1);
+
+      // Finding #6: null source fails closed even with explicit modeId; pre-commit busy transition
+      // aborts non-delegated strict switch; legacy remote peer without strictCreditsGuardVersion>=2
+      // rejects strict cross-host switches.
+      const nullPaseo = {
+        ...paseo,
+        agents: { ref: () => ({ refresh: async () => null, setMetadata: async () => {} }) },
+      } as never;
+      await expect(
+        executeAuthorizedLocalSwitch(
+          { agentId: "ag-null", provider: "codex", model: "gpt-6.3-astra", modeId: "full-access", prompt: "continue" },
+          nullPaseo,
+          { getConfig: () => baseCfg({ paused: false, billingMode: "auto", allowCreditsBurn: false, note: "" }), usageCache, cooldownStore, now: () => nowRef.ms, switchProvider: async () => { switches.push("bad"); } },
+        ),
+      ).rejects.toThrow("无法读取源会话");
+
+      let reads = 0;
+      const racingPaseo = {
+        ...paseo,
+        agents: {
+          ref: () => ({
+            refresh: async () => {
+              reads += 1;
+              return {
+                agent: {
+                  ...agentState,
+                  status: reads >= 2 ? "running" : "idle",
+                  activeTurn: reads >= 2 ? { turnId: "t-race" } : null,
+                },
+              };
+            },
+            setMetadata: async () => {},
+          }),
+        },
+      } as never;
+      await expect(
+        executeAuthorizedLocalSwitch(
+          { agentId: "ag-race", provider: "codex", model: "gpt-6.3-astra", modeId: "full-access", prompt: "continue" },
+          racingPaseo,
+          {
+            getConfig: () =>
+              baseCfg({
+                paused: false,
+                billingMode: "auto",
+                allowCreditsBurn: true,
+                creditsKind: "expiring_free",
+                creditsExpiresAt: "2026-12-31T23:59:59Z",
+                creditsAccountKey: acctA,
+                note: "",
+              }),
+            usageCache,
+            cooldownStore,
+            now: () => nowRef.ms,
+            switchProvider: async () => { switches.push("bad-race"); },
+          },
+        ),
+      ).rejects.toThrow("运行中");
+      expect(reads).toBeGreaterThanOrEqual(2);
+
+      const switchTool = createSwitchAgentProviderTool({
+        getConfig: () => baseCfg({ paused: false, billingMode: "auto", allowCreditsBurn: false, note: "" }),
+        usageCache,
+        cooldownStore,
+        now: () => nowRef.ms,
+        fetchRemoteHostHealth: async () => ({
+          serverId: "srv-old-peer",
+          label: "Old Peer",
+          isSelf: false,
+          online: true,
+          sampledAt: new Date(nowRef.ms).toISOString(),
+          state: "ready",
+          reason: "idle",
+          hostRole: "compute",
+          preferredForHeavy: false,
+          hostNote: "",
+          cpuCores: 8,
+          loadAvg1m: 0.2,
+          cpuBusyPct: 5,
+          totalMemoryGiB: 16,
+          availableMemoryGiB: 10,
+          freeDiskGiB: 100,
+          runningAgents: 0,
+          maxRunningAgents: 2,
+          busyProcessMatches: [],
+          availableProviders: ["codex"],
+          availableFamilies: ["codex"],
+          disabledFamilies: [],
+          providerFamilies: { codex: "codex" },
+          eligibleForOffload: true,
+          telemetrySource: "smart_router_rpc",
+        }),
+        executeRemoteSwitch: async () => {
+          switches.push("bad-old-peer");
+          return { ok: true, text: "bad" };
+        },
+      });
+      await expect(
+        switchTool.execute(
+          {
+            serverId: "srv-old-peer",
+            agentId: "ag-1",
+            provider: "codex",
+            model: "gpt-6.3-astra",
+            modeId: "full-access",
+            prompt: "continue",
+          },
+          {
+            paseo: {
+              hosts: {
+                list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+                client: async () => ({
+                  agents: { ref: () => ({ refresh: async () => ({ agent: { ...agentState } }) }) },
+                  dispose: async () => {},
+                }),
+              },
+            } as never,
+          } as never,
+        ),
+      ).rejects.toThrow("credits v2");
+      expect(switches).toHaveLength(1);
+
+      usageCache.dispose();
+      cooldownStore.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("C3 & M2 & Findings #1/#11: persisted account-switch revocation survives login/restart, and JSON export/import preserves local credits auth while ignoring imported auth", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-c3-m2-"));
+    try {
+      const statePath = join(dir, "router-state.json");
+      let activeAcct = "acct-alpha";
+      const probeMock = async (): Promise<NormalizedUsageReport[]> => [
+        {
+          ...makeCodexCreditsReport({ sourceId: "codex", observedAtMs: NOW - 5_000, creditsRemaining: 400 }),
+          accountLabel: `${activeAcct}@example.com`,
+          _accountId: activeAcct,
+        } as NormalizedUsageReport,
+      ];
+      const fakePaseo = {
+        hosts: { list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }) },
+        providers: { snapshot: async () => ({ entries: [{ provider: "codex", label: "Codex", available: true, models: [] }] }) },
+      } as never;
+
+      const cache1 = new SmartRouterUsageCache({
+        statePath,
+        now: () => NOW,
+        probeUsage: probeMock,
+        probeExtendedProfiles: async () => [],
+        readProviderMeta: async () => [
+          { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+        ],
+        readDisabledProviders: async () => new Set<string>(),
+      });
+      await cache1.refreshUsage(fakePaseo, { forceRefresh: true });
+      // Simulate login callback sequence: clear in-memory caches BEFORE refreshing with switched account B!
+      cache1.invalidateHostProviders("codex");
+      cache1.forgetAccountState("codex");
+      activeAcct = "acct-beta";
+      await cache1.refreshUsage(fakePaseo, { forceRefresh: true });
+      expect(cache1.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+      cache1.dispose();
+
+      // Brand-new instance after restart still sees persisted revocation.
+      const cache2 = new SmartRouterUsageCache({ statePath, now: () => NOW });
+      const revoked = await cache2.getRevokedCreditsBurnProviders();
+      expect(revoked.has("codex")).toBe(true);
+      cache2.dispose();
+
+      // Export strips allowCreditsBurn, creditsKind, creditsExpiresAt, creditsAccountKey.
+      const localCfg = parseSmartRouterConfig({
+        providerControls: {
+          codex: {
+            paused: false,
+            billingMode: "auto",
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsExpiresAt: "2026-12-31T23:59:59Z",
+            creditsAccountKey: "acct:1111222233334444",
+            note: "promo",
+          },
+          "codex-local-only": {
+            paused: false,
+            billingMode: "auto",
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsExpiresAt: "2026-12-31T23:59:59Z",
+            creditsAccountKey: "acct:localonly",
+            note: "local",
+          },
+        },
+        recovery: {
+          quotaRebound: {
+            managerWakeEnabled: true,
+            managerTargets: [{ botMatch: "Manager" }],
+            expiringPump: { enabled: false, baseCooldownMinutes: 120 },
+          },
+        },
+      });
+      const exportedJson = exportConfigJson(localCfg);
+      const exported = JSON.parse(exportedJson) as SmartRouterConfig;
+      expect(exported.providerControls.codex?.allowCreditsBurn).toBe(false);
+      expect(exported.providerControls.codex?.creditsKind).toBeUndefined();
+      expect(exported.providerControls.codex?.creditsExpiresAt).toBeUndefined();
+      expect(exported.providerControls.codex?.creditsAccountKey).toBeUndefined();
+
+      // Finding #11: round-trip import preserves local credits auth (including local-only slots)
+      // while ignoring imported credits auth from another host!
+      const roundTrip = parseConfigImport(exportedJson, localCfg);
+      expect(roundTrip.ok).toBe(true);
+      if (roundTrip.ok) {
+        expect(roundTrip.config.providerControls.codex?.allowCreditsBurn).toBe(true);
+        expect(roundTrip.config.providerControls.codex?.creditsKind).toBe("expiring_free");
+        expect(roundTrip.config.providerControls.codex?.creditsAccountKey).toBe("acct:1111222233334444");
+        expect(roundTrip.config.providerControls["codex-local-only"]?.allowCreditsBurn).toBe(true);
+      }
+
+      const freshHostCfg = parseSmartRouterConfig({});
+      const foreignImport = parseConfigImport(
+        JSON.stringify({
+          providerControls: {
+            codex: {
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: "2026-12-31T23:59:59Z",
+              creditsAccountKey: "acct:9999888877776666",
+            },
+          },
+          recovery: {
+            enabled: true,
+            routeFailoverMinWaitMinutes: 45,
+            quotaRebound: { enabled: true, minDropPp: 30 },
+          },
+        }),
+        freshHostCfg,
+      );
+      expect(foreignImport.ok).toBe(true);
+      if (foreignImport.ok) {
+        expect(foreignImport.config.providerControls.codex?.allowCreditsBurn).toBe(false);
+        expect(foreignImport.config.providerControls.codex?.creditsKind).toBeUndefined();
+        expect(foreignImport.config.providerControls.codex?.creditsExpiresAt).toBeUndefined();
+        expect(foreignImport.config.providerControls.codex?.creditsAccountKey).toBeUndefined();
+      }
+
+      // Importing legacy recovery JSON (lacking expiringPump) preserves local expiringPump.enabled=false (M2)
+      // AND local host credits auth (including local-only slots).
+      const legacyImport = parseConfigImport(
+        JSON.stringify({
+          providerControls: {
+            codex: {
+              allowCreditsBurn: true,
+              creditsKind: "paid",
+              creditsAccountKey: "acct:foreign",
+            },
+          },
+          recovery: {
+            enabled: true,
+            routeFailoverMinWaitMinutes: 45,
+            quotaRebound: { enabled: true, minDropPp: 30 },
+          },
+        }),
+        localCfg,
+      );
+      expect(legacyImport.ok).toBe(true);
+      if (legacyImport.ok) {
+        expect(legacyImport.config.providerControls.codex?.allowCreditsBurn).toBe(true);
+        expect(legacyImport.config.providerControls.codex?.creditsKind).toBe("expiring_free");
+        expect(legacyImport.config.providerControls.codex?.creditsAccountKey).toBe("acct:1111222233334444");
+        expect(legacyImport.config.providerControls["codex-local-only"]?.creditsAccountKey).toBe("acct:localonly");
+        expect(legacyImport.config.recovery.quotaRebound.expiringPump.enabled).toBe(false);
+        expect(legacyImport.config.recovery.quotaRebound.expiringPump.baseCooldownMinutes).toBe(120);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive 6h backoff & non-conflict (H1–H7, M1, M3)", () => {
+  test("H2 & H4 & M3: pure helpers enforce 2-cycle confirmation, complete busy predicates, and strict Antigravity --settings", async () => {
+    // 1) Busy predicate catches waitingOn, localWaitingOn, nextTurnPending, backgroundWork.count, pendingPermissions.
+    expect(isAgentBusyForIdlePump({ status: "idle", waitingOn: 2 })).toBe(true);
+    expect(isAgentBusyForIdlePump({ status: "idle", localWaitingOn: 1 })).toBe(true);
+    expect(isAgentBusyForIdlePump({ status: "idle", nextTurnPending: true })).toBe(true);
+    expect(isAgentBusyForIdlePump({ status: "idle", backgroundWork: { count: 1 } })).toBe(true);
+    expect(isAgentBusyForIdlePump({ status: "idle", pendingPermissions: [{ id: "p1" }] })).toBe(true);
+    expect(isAgentBusyForIdlePump({ status: "idle", waitingOn: 0, backgroundWork: { count: 0 }, pendingPermissions: [] })).toBe(false);
+    expect(isAgentBusyForIdlePump({ status: "closed", waitingOn: 2 })).toBe(false);
+
+    // 2) Same refreshSeq cannot double-confirm even with two distinct probeIds (H2).
+    const cfg = parseSmartRouterConfig({ policy: { expiringWindowHours: 48 } });
+    const cand1 = evaluateExpiringPumpCandidates({
+      samples: [
+        makeObs({
+          provider: "claude",
+          accountKey: "acct:sub-1",
+          probeId: "p-cli",
+          refreshSeq: 10,
+          observedAtMs: NOW - 30_000,
+          windows: [
+            { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 84, remainingPct: 16, resetsAtMs: NOW + 24 * HOUR, durationSeconds: 604800 },
+            { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 20, remainingPct: 80, resetsAtMs: NOW + 3 * HOUR, durationSeconds: 18000 },
+          ],
+        }),
+      ],
+      reports: [
+        {
+          sourceId: "claude",
+          status: "available",
+          planLabel: "Pro",
+          authStatus: "authenticated",
+          observedAt: new Date(NOW - 30_000).toISOString(),
+          windows: [
+            { id: "weekly", label: "Weekly", usedPct: 84, remainingPct: 16, resetsAt: new Date(NOW + 24 * HOUR).toISOString(), durationSeconds: 604800 },
+            { id: "five_hour", label: "5h", usedPct: 20, remainingPct: 80, resetsAt: new Date(NOW + 3 * HOUR).toISOString(), durationSeconds: 18000 },
+          ],
+          balances: [],
+        },
+      ],
+      policy: cfg.policy,
+      pumpPolicy: cfg.recovery.quotaRebound.expiringPump,
+      nowMs: NOW,
+    });
+    expect(cand1).toHaveLength(1);
+    // Finding #9: hidden/missing live report (e.g. during Antigravity verification) never pumps from stale evidence alone.
+    expect(
+      evaluateExpiringPumpCandidates({
+        samples: [
+          makeObs({
+            provider: "claude",
+            accountKey: "acct:sub-1",
+            probeId: "p-cli",
+            refreshSeq: 10,
+            observedAtMs: NOW - 30_000,
+            windows: [
+              { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 84, remainingPct: 16, resetsAtMs: NOW + 24 * HOUR, durationSeconds: 604800 },
+              { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 20, remainingPct: 80, resetsAtMs: NOW + 3 * HOUR, durationSeconds: 18000 },
+            ],
+          }),
+        ],
+        reports: [],
+        policy: cfg.policy,
+        pumpPolicy: cfg.recovery.quotaRebound.expiringPump,
+        nowMs: NOW,
+      }),
+    ).toHaveLength(0);
+    const step1 = stepExpiringPumpConfirmations({ existing: new Map(), candidates: cand1, nowMs: NOW });
+    expect(step1.confirmed).toHaveLength(0);
+
+    // Second observation with SAME refreshSeq=10 must NOT confirm.
+    const candSameSeq = [{ ...cand1[0]!, probeId: "p-direct", observedAtMs: NOW - 10_000, refreshSeq: 10 }];
+    const stepSameSeq = stepExpiringPumpConfirmations({ existing: step1.next, candidates: candSameSeq, nowMs: NOW });
+    expect(stepSameSeq.confirmed).toHaveLength(0);
+
+    // Next distinct refreshSeq=11 with strictly newer timestamp DOES confirm.
+    const candNextSeq = [{ ...cand1[0]!, probeId: "p-cli-2", observedAtMs: NOW + 3 * MIN, refreshSeq: 11 }];
+    const step2 = stepExpiringPumpConfirmations({ existing: stepSameSeq.next, candidates: candNextSeq, nowMs: NOW + 3 * MIN });
+    expect(step2.confirmed).toHaveLength(1);
+
+    // 3) Strict Antigravity --settings rejects duplicate or ambiguous --settings flags (M3).
+    const dir = await mkdtemp(join(tmpdir(), "sr-m3-agy-"));
+    try {
+      await writeFile(
+        join(dir, "config.json"),
+        JSON.stringify({
+          agents: {
+            providers: {
+              antigravity: {
+                enabled: true,
+                command: ["agy", "--settings", '{"useG1Credits":false}', "--settings", '{"useG1Credits":true}', "acp"],
+              },
+            },
+          },
+        }),
+      );
+      expect(await hasAntigravityNoCreditsLaunch("antigravity", dir)).toBe(false);
+
+      await writeFile(
+        join(dir, "config.json"),
+        JSON.stringify({
+          agents: {
+            providers: {
+              antigravity: {
+                enabled: true,
+                command: ["agy", '--settings={"useG1Credits":false}', "acp"],
+              },
+            },
+          },
+        }),
+      );
+      expect(await hasAntigravityNoCreditsLaunch("antigravity", dir)).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("expiring subscription + authorized expiring_free credits consolidate into 1 idle wake, while paid/expired/stale/busy suppress and no-new-work persists 6h backoff across restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-pump-e2e-"));
+    try {
+      const nowRef = { ms: NOW };
+      const codexAcct = "acct:freebonus12345678";
+      const paidAcct = "acct:paidextra87654321";
+      const baseConfig = (): SmartRouterConfig =>
+        parseSmartRouterConfig({
+          policy: { expiringWindowHours: 48, expiringMinRemainingPct: 2 },
+          providerControls: {
+            codex: {
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: "2026-12-31T23:59:59Z",
+              creditsAccountKey: codexAcct,
+              note: "",
+            },
+            "codex-paid": {
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "paid",
+              note: "",
+            },
+          },
+          recovery: {
+            enabled: true,
+            quotaRebound: {
+              enabled: true,
+              managerWakeEnabled: true,
+              managerTargets: [{ botMatch: "Manager", agentId: "bot-manager-1" }],
+              expiringPump: {
+                enabled: true,
+                minSubscriptionRemainingPct: 15,
+                creditsExpiringWindowHours: 168,
+                minCreditsRemaining: 100,
+                baseCooldownMinutes: 90,
+                idleBackoffMinutes: 360,
+                minIdleMinutes: 10,
+                activityObserveMinutes: 20,
+              },
+            },
+          },
+        });
+      const configRef = { cfg: baseConfig() };
+      const env = makePumpHarness({ dir, nowRef, configRef });
+
+      const fixedClaudeReset = NOW + 36 * HOUR;
+      const fixedCodexReset = NOW + 40 * HOUR;
+      const emitTick = async (seq: number, opts?: { subRemPct?: number; creditsRem?: number; creditsStale?: boolean }) => {
+        const subRem = opts?.subRemPct ?? 80;
+        const credRem = opts?.creditsRem ?? 7500;
+        const credObs = opts?.creditsStale ? nowRef.ms - 120_000 : nowRef.ms - 10_000;
+        env.seedBotHealthy(nowRef.ms - 5_000, seq);
+        env.seedEvidence(
+          makeObs({
+            provider: "claude",
+            accountKey: "acct:claude-sub-1",
+            probeId: `p-claude-${seq}`,
+            refreshSeq: seq,
+            observedAtMs: nowRef.ms - 10_000,
+            windows: [
+              // Include realistic 2-second jitter across reset timestamp to verify boundary resilience.
+              { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 100 - subRem, remainingPct: subRem, resetsAtMs: fixedClaudeReset + seq * 2_000, durationSeconds: 604800 },
+              { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 15, remainingPct: 85, resetsAtMs: nowRef.ms + 3 * HOUR, durationSeconds: 18000 },
+            ],
+          }),
+        );
+        env.seedEvidence(
+          makeObs({
+            provider: "codex",
+            accountKey: codexAcct,
+            probeId: `p-codex-${seq}`,
+            refreshSeq: seq,
+            observedAtMs: credObs,
+            creditsState: credRem > 0 ? "positive" : "zero",
+            creditsRemaining: credRem,
+            creditsObservedAtMs: credObs,
+            hasPaidCredits: credRem > 0,
+            windows: [
+              { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 100, remainingPct: 0, resetsAtMs: fixedCodexReset, durationSeconds: 604800 },
+              { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 0, remainingPct: 100, resetsAtMs: nowRef.ms + 4 * HOUR, durationSeconds: 18000 },
+            ],
+          }),
+          makeCodexCreditsReport({
+            sourceId: "codex",
+            observedAtMs: credObs,
+            weeklyUsedPct: 100,
+            fiveHourUsedPct: 0,
+            creditsRemaining: credRem,
+          }),
+        );
+        // Paid credits slot must NEVER appear in wakeup prompt!
+        env.seedEvidence(
+          makeObs({
+            provider: "codex-paid",
+            accountKey: paidAcct,
+            probeId: `p-paid-${seq}`,
+            refreshSeq: seq,
+            observedAtMs: nowRef.ms - 10_000,
+            creditsState: "positive",
+            creditsRemaining: 9000,
+            creditsObservedAtMs: nowRef.ms - 10_000,
+            hasPaidCredits: true,
+            windows: [
+              { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 100, remainingPct: 0, resetsAtMs: fixedCodexReset, durationSeconds: 604800 },
+              { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 0, remainingPct: 100, resetsAtMs: nowRef.ms + 4 * HOUR, durationSeconds: 18000 },
+            ],
+          }),
+          makeCodexCreditsReport({
+            sourceId: "codex-paid",
+            observedAtMs: nowRef.ms - 10_000,
+            weeklyUsedPct: 100,
+            fiveHourUsedPct: 0,
+            creditsRemaining: 9000,
+          }),
+        );
+        env.coordinator.onRefreshCycle(
+          {
+            source: "base",
+            refreshSeq: seq,
+            nowMs: nowRef.ms,
+            failed: false,
+            refreshedProviders: new Set(["claude", "codex", "codex-paid"]),
+            samples: env.usageCache.peekAllLatestEvidence(),
+          },
+          env.paseo,
+        );
+        await env.coordinator.flushForTest();
+      };
+
+      try {
+        // Tick 1 at t=0: first idle poll & first candidate sighting -> 0 sends.
+        await emitTick(1);
+        expect(env.sentMessages).toHaveLength(0);
+
+        // Tick 2 at t=11m: 2nd refresh cycle + >=10m sustained idle -> 1 consolidated wakeup covering BOTH claude & codex (and NEVER codex-paid!).
+        nowRef.ms = NOW + 11 * MIN;
+        await emitTick(2);
+        expect(env.sentMessages).toHaveLength(1);
+        expect(env.sentMessages[0]!.messageId).toMatch(/^smart-router:expiring-pump:/);
+        expect(env.sentMessages[0]!.text).toContain("`claude`");
+        expect(env.sentMessages[0]!.text).toContain("`codex`");
+        expect(env.sentMessages[0]!.text).not.toContain("codex-paid");
+
+        // Verify separate rollback-safe state file persisted BEFORE/AFTER send (M1, H7).
+        const pumpDiskRaw = JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8"));
+        expect(pumpDiskRaw.targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("awaiting_outcome");
+        expect(pumpDiskRaw.targets["pa:bot-manager-1"]?.cooldownUntilMs).toBe(NOW + 11 * MIN + 360 * MIN);
+
+        // Manager spawns ZERO new tasks -> after activityObserveMinutes (20m), transitions to no_new_work keeping 6h backoff!
+        nowRef.ms = NOW + 35 * MIN;
+        await emitTick(3);
+        expect(env.sentMessages).toHaveLength(1);
+        const afterNoWork = JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8"));
+        expect(afterNoWork.targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("no_new_work");
+        expect(afterNoWork.targets["pa:bot-manager-1"]?.consecutiveNoWorkWakes).toBe(1);
+
+        // Simulate daemon restart mid-6h-backoff (at t=120m): ZERO wakeups across restart!
+        env.coordinator.dispose();
+        const restarted = env.createCoordinator();
+        nowRef.ms = NOW + 120 * MIN;
+        env.seedBotHealthy(nowRef.ms - 5_000, 4);
+        restarted.onRefreshCycle(
+          {
+            source: "base",
+            refreshSeq: 4,
+            nowMs: nowRef.ms,
+            failed: false,
+            refreshedProviders: new Set(["claude", "codex"]),
+            samples: env.usageCache.peekAllLatestEvidence(),
+          },
+          env.paseo,
+        );
+        await restarted.flushForTest();
+        nowRef.ms = NOW + 131 * MIN;
+        env.seedBotHealthy(nowRef.ms - 5_000, 5);
+        restarted.onRefreshCycle(
+          {
+            source: "base",
+            refreshSeq: 5,
+            nowMs: nowRef.ms,
+            failed: false,
+            refreshedProviders: new Set(["claude", "codex"]),
+            samples: env.usageCache.peekAllLatestEvidence(),
+          },
+          env.paseo,
+        );
+        await restarted.flushForTest();
+        expect(env.sentMessages).toHaveLength(1);
+        restarted.dispose();
+      } finally {
+        env.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("productive wake shortens 6h backoff to baseCooldown (90m), stays silent while busy, and false-idle / brake / peer-busy guards suppress cleanly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-pump-prod-"));
+    try {
+      const nowRef = { ms: NOW };
+      const brakePath = join(dir, "brake.json");
+      await writeFile(brakePath, JSON.stringify({ paused: false, consecutiveDiscards: 0 }));
+
+      const configRef = {
+        cfg: parseSmartRouterConfig({
+          policy: { expiringWindowHours: 48 },
+          recovery: {
+            enabled: true,
+            quotaRebound: {
+              enabled: true,
+              managerWakeEnabled: true,
+              qualityBrakePath: brakePath,
+              managerTargets: [{ botMatch: "Manager", agentId: "bot-manager-1" }],
+              expiringPump: {
+                enabled: true,
+                minSubscriptionRemainingPct: 15,
+                baseCooldownMinutes: 90,
+                idleBackoffMinutes: 360,
+                minIdleMinutes: 10,
+                activityObserveMinutes: 20,
+              },
+            },
+          },
+        }),
+      };
+
+      const env = makePumpHarness({ dir, nowRef, configRef });
+      const fixedReset = NOW + 24 * HOUR;
+      const tick = async (seq: number) => {
+        env.seedBotHealthy(nowRef.ms - 5_000, seq);
+        env.seedEvidence(
+          makeObs({
+            provider: "claude",
+            accountKey: "acct:claude-1",
+            probeId: `p-${seq}`,
+            refreshSeq: seq,
+            observedAtMs: nowRef.ms - 5_000,
+            windows: [
+              { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 20, remainingPct: 80, resetsAtMs: fixedReset, durationSeconds: 604800 },
+              { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: nowRef.ms + 3 * HOUR, durationSeconds: 18000 },
+            ],
+          }),
+        );
+        env.coordinator.onRefreshCycle(
+          {
+            source: "base",
+            refreshSeq: seq,
+            nowMs: nowRef.ms,
+            failed: false,
+            refreshedProviders: new Set(["claude"]),
+            samples: env.usageCache.peekAllLatestEvidence(),
+          },
+          env.paseo,
+        );
+        await env.coordinator.flushForTest();
+      };
+
+      try {
+        // False-idle trap: an agent in `idle` status with `waitingOn: 2` suppresses idle accumulation!
+        env.localAgents.set("waiting-owner", {
+          id: "waiting-owner",
+          status: "idle",
+          waitingOn: 2,
+          activeTurn: null,
+          archivedAt: null,
+          internal: false,
+          labels: {},
+          metadata: {},
+        });
+        await tick(1);
+        nowRef.ms = NOW + 12 * MIN;
+        await tick(2);
+        expect(env.sentMessages).toHaveLength(0);
+
+        // Remove waiting agent, test empty `{}` quality brake file fails closed (M3).
+        env.localAgents.delete("waiting-owner");
+        await writeFile(brakePath, "{}");
+        nowRef.ms = NOW + 20 * MIN;
+        await tick(3);
+        nowRef.ms = NOW + 32 * MIN;
+        await tick(4);
+        expect(env.sentMessages).toHaveLength(0);
+
+        // Restore valid open quality brake -> pump fires at t=44m!
+        await writeFile(brakePath, JSON.stringify({ paused: false, consecutiveDiscards: 0 }));
+        nowRef.ms = NOW + 44 * MIN;
+        await tick(5);
+        expect(env.sentMessages).toHaveLength(1);
+
+        // Manager spawns a real non-bot worker at t=46m -> settles `productive`, shortens cooldown from 360m to 90m!
+        env.localAgents.set("new-worker-1", {
+          id: "new-worker-1",
+          status: "running",
+          activeTurn: { turnId: "t-1" },
+          createdAt: new Date(NOW + 46 * MIN).toISOString(),
+          archivedAt: null,
+          internal: false,
+          labels: {},
+          metadata: {},
+        });
+        nowRef.ms = NOW + 47 * MIN;
+        await tick(6);
+        const prodState = JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8"));
+        expect(prodState.targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("productive");
+        expect(prodState.targets["pa:bot-manager-1"]?.cooldownUntilMs).toBe(NOW + 44 * MIN + 90 * MIN);
+
+        // While worker runs past 90m (t=140m), pump stays SILENT!
+        nowRef.ms = NOW + 140 * MIN;
+        await tick(7);
+        expect(env.sentMessages).toHaveLength(1);
+
+        // Worker finishes at t=145m; after sustained 10m idle (t=156m), next wave fires (at < 6h)!
+        env.localAgents.delete("new-worker-1");
+        nowRef.ms = NOW + 145 * MIN;
+        await tick(8);
+        nowRef.ms = NOW + 156 * MIN;
+        await tick(9);
+        expect(env.sentMessages).toHaveLength(2);
+      } finally {
+        env.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("H5 & H6 & H7: family-aware 2-host check lets local-only Claude pump while peer is busy, blocks shared family, and isolates corrupt state & transport errors", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-pump-2host-"));
+    try {
+      const nowRef = { ms: NOW };
+      const configRef = {
+        cfg: parseSmartRouterConfig({
+          policy: { expiringWindowHours: 48 },
+          cluster: { enabled: true },
+          recovery: {
+            enabled: true,
+            quotaRebound: {
+              enabled: true,
+              managerWakeEnabled: true,
+              managerTargets: [{ botMatch: "Manager", agentId: "bot-manager-1" }],
+              expiringPump: {
+                enabled: true,
+                minSubscriptionRemainingPct: 15,
+                minIdleMinutes: 0,
+                baseCooldownMinutes: 90,
+                idleBackoffMinutes: 360,
+                respectPeerBusyForSharedFamilies: true,
+              },
+            },
+          },
+        }),
+      };
+
+      // Peer compute host disables Claude and has an agent waiting on a child -> shared Codex suppressed, local-only Claude ALLOWED (H5, Finding #8)!
+      const env = makePumpHarness({
+        dir,
+        nowRef,
+        configRef,
+        peerHosts: [
+          {
+            serverId: "srv-peer-compute",
+            label: "Compute Host",
+            state: "ready",
+            runningAgents: 0,
+            disabledFamilies: ["claude"],
+            agents: [
+              {
+                id: "peer-waiting-task",
+                status: "idle",
+                waitingOn: 1,
+                archivedAt: null,
+                internal: false,
+                background: true,
+                createdAt: new Date(NOW - 10 * MIN).toISOString(),
+              },
+            ],
+          },
+        ],
+      });
+
+      try {
+        for (let seq = 1; seq <= 2; seq += 1) {
+          nowRef.ms = NOW + (seq - 1) * 3 * MIN;
+          env.seedBotHealthy(nowRef.ms - 5_000, seq);
+          env.seedEvidence(
+            makeObs({
+              provider: "claude",
+              accountKey: "acct:claude-local",
+              probeId: `p-c-${seq}`,
+              refreshSeq: seq,
+              observedAtMs: nowRef.ms - 5_000,
+              windows: [
+                { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 15, remainingPct: 85, resetsAtMs: nowRef.ms + 24 * HOUR, durationSeconds: 604800 },
+                { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: nowRef.ms + 3 * HOUR, durationSeconds: 18000 },
+              ],
+            }),
+          );
+          env.seedEvidence(
+            makeObs({
+              provider: "codex",
+              accountKey: "acct:codex-shared",
+              probeId: `p-x-${seq}`,
+              refreshSeq: seq,
+              observedAtMs: nowRef.ms - 5_000,
+              windows: [
+                { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 15, remainingPct: 85, resetsAtMs: nowRef.ms + 24 * HOUR, durationSeconds: 604800 },
+                { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: nowRef.ms + 3 * HOUR, durationSeconds: 18000 },
+              ],
+            }),
+          );
+          env.coordinator.onRefreshCycle(
+            {
+              source: "base",
+              refreshSeq: seq,
+              nowMs: nowRef.ms,
+              failed: false,
+              refreshedProviders: new Set(["claude", "codex"]),
+              samples: env.usageCache.peekAllLatestEvidence(),
+            },
+            env.paseo,
+          );
+          await env.coordinator.flushForTest();
+        }
+
+        expect(env.sentMessages).toHaveLength(1);
+        expect(env.sentMessages[0]!.text).toContain("`claude`");
+        expect(env.sentMessages[0]!.text).not.toContain("`codex`");
+
+        // Bidirectional H6 check: a confirmed quota_rebound arriving right after expiring_pump is suppressed!
+        const rBase = nowRef.ms;
+        await env.coordinator.observeSamples(
+          [
+            makeObs({
+              provider: "claude",
+              accountKey: "acct:claude-local",
+              probeId: "rb-1",
+              refreshSeq: 10,
+              observedAtMs: rBase + 10_000,
+              windows: [
+                { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 90, remainingPct: 10, resetsAtMs: NOW + 24 * HOUR, durationSeconds: 604800 },
+                { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: rBase + 3 * HOUR, durationSeconds: 18000 },
+              ],
+            }),
+          ],
+          env.paseo,
+          rBase + 15_000,
+        );
+        await env.coordinator.observeSamples(
+          [
+            makeObs({
+              provider: "claude",
+              accountKey: "acct:claude-local",
+              probeId: "rb-2",
+              refreshSeq: 11,
+              observedAtMs: rBase + 20_000,
+              windows: [
+                { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 91, remainingPct: 9, resetsAtMs: NOW + 24 * HOUR, durationSeconds: 604800 },
+                { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: rBase + 3 * HOUR, durationSeconds: 18000 },
+              ],
+            }),
+          ],
+          env.paseo,
+          rBase + 25_000,
+        );
+        await env.coordinator.observeSamples(
+          [
+            makeObs({
+              provider: "claude",
+              accountKey: "acct:claude-local",
+              probeId: "rb-3",
+              refreshSeq: 12,
+              observedAtMs: rBase + 30_000,
+              windows: [
+                { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 10, remainingPct: 90, resetsAtMs: NOW + 24 * HOUR, durationSeconds: 604800 },
+                { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: rBase + 3 * HOUR, durationSeconds: 18000 },
+              ],
+            }),
+          ],
+          env.paseo,
+          rBase + 35_000,
+        );
+        await env.coordinator.observeSamples(
+          [
+            makeObs({
+              provider: "claude",
+              accountKey: "acct:claude-local",
+              probeId: "rb-4",
+              refreshSeq: 13,
+              observedAtMs: rBase + 40_000,
+              windows: [
+                { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 10, remainingPct: 90, resetsAtMs: NOW + 24 * HOUR, durationSeconds: 604800 },
+                { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: rBase + 3 * HOUR, durationSeconds: 18000 },
+              ],
+            }),
+          ],
+          env.paseo,
+          rBase + 45_000,
+        );
+        await env.coordinator.flushForTest();
+        // Still only 1 message total (quota_rebound saw pump's awaiting_outcome & cooldown!).
+        expect(env.sentMessages).toHaveLength(1);
+
+        // Transport error marks delivery `uncertain` and keeps 6h conservative backoff (H7).
+        const errDir = await mkdtemp(join(dir, "err-"));
+        const errNow = { ms: NOW };
+        const envErr = makePumpHarness({
+          dir: errDir,
+          nowRef: errNow,
+          configRef,
+          sendBotError: new Error("socket closed"),
+        });
+        try {
+          for (let seq = 1; seq <= 3; seq += 1) {
+            errNow.ms = NOW + (seq - 1) * 3 * MIN;
+            envErr.seedBotHealthy(errNow.ms - 5_000, seq);
+            envErr.seedEvidence(
+              makeObs({
+                provider: "claude",
+                accountKey: "acct:claude-err",
+                probeId: `pe-${seq}`,
+                refreshSeq: seq,
+                observedAtMs: errNow.ms - 5_000,
+                windows: [
+                  { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 15, remainingPct: 85, resetsAtMs: NOW + 24 * HOUR, durationSeconds: 604800 },
+                  { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: errNow.ms + 3 * HOUR, durationSeconds: 18000 },
+                ],
+              }),
+            );
+            envErr.coordinator.onRefreshCycle(
+              {
+                source: "base",
+                refreshSeq: seq,
+                nowMs: errNow.ms,
+                failed: false,
+                refreshedProviders: new Set(["claude"]),
+                samples: envErr.usageCache.peekAllLatestEvidence(),
+              },
+              envErr.paseo,
+            );
+            await envErr.coordinator.flushForTest();
+          }
+          const errState = JSON.parse(await readFile(join(errDir, "expiring-pump-state.json"), "utf8"));
+          const deliveries = Object.values(errState.deliveries) as Array<{ status: string }>;
+          expect(deliveries).toHaveLength(1);
+          expect(deliveries[0]?.status).toBe("uncertain");
+          expect(errState.targets["pa:bot-manager-1"]?.cooldownUntilMs).toBeGreaterThanOrEqual(
+            NOW + 3 * MIN + 360 * MIN,
+          );
+        } finally {
+          envErr.dispose();
+        }
+
+        // Corrupt state file (invalid JSON OR partial delivery-without-target state, Finding #10) pauses pump cleanly.
+        const corruptDir = await mkdtemp(join(dir, "corrupt-"));
+        await writeFile(join(corruptDir, "expiring-pump-state.json"), "{broken json");
+        const partialDir = await mkdtemp(join(dir, "partial-"));
+        await writeFile(
+          join(partialDir, "expiring-pump-state.json"),
+          JSON.stringify({
+            version: 1,
+            lastIdleCheckAtMs: NOW - MIN,
+            lastActiveAtMs: null,
+            confirmations: {},
+            deliveries: {
+              "pump:pa:bot-manager-1:1": {
+                status: "confirmed",
+                targetKey: "pa:bot-manager-1",
+                messageId: "msg-1",
+                claimedAtMs: NOW - 5 * MIN,
+                confirmedAtMs: NOW - 5 * MIN,
+              },
+            },
+            targets: {},
+          }),
+        );
+        for (const badDir of [corruptDir, partialDir]) {
+          const envBad = makePumpHarness({ dir: badDir, nowRef: { ms: NOW }, configRef });
+          try {
+            for (let seq = 1; seq <= 2; seq += 1) {
+              envBad.seedBotHealthy(NOW + seq * MIN - 5_000, seq);
+              envBad.seedEvidence(
+                makeObs({
+                  provider: "claude",
+                  accountKey: "acct:claude-c",
+                  probeId: `pc-${seq}`,
+                  refreshSeq: seq,
+                  observedAtMs: NOW + seq * MIN - 5_000,
+                  windows: [
+                    { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 15, remainingPct: 85, resetsAtMs: NOW + 24 * HOUR, durationSeconds: 604800 },
+                    { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: NOW + 3 * HOUR, durationSeconds: 18000 },
+                  ],
+                }),
+              );
+              envBad.coordinator.onRefreshCycle(
+                {
+                  source: "base",
+                  refreshSeq: seq,
+                  nowMs: NOW + seq * MIN,
+                  failed: false,
+                  refreshedProviders: new Set(["claude"]),
+                  samples: envBad.usageCache.peekAllLatestEvidence(),
+                },
+                envBad.paseo,
+              );
+              await envBad.coordinator.flushForTest();
+            }
+            expect(envBad.sentMessages).toHaveLength(0);
+          } finally {
+            envBad.dispose();
+          }
+        }
+
+        // Finding #9: stale confirmation expires across a 67-minute outage (never wakes on first reading back).
+        const gapStep = stepExpiringPumpConfirmations({
+          existing: new Map([
+            [
+              "sub:claude:acct:claude-local:weekly",
+              {
+                firstObservedAtMs: NOW - 70 * MIN,
+                firstRefreshSeq: 1,
+                firstProbeId: "old-1",
+                lastObservedAtMs: NOW - 67 * MIN,
+                lastRefreshSeq: 2,
+                lastProbeId: "old-2",
+                resetsAtMs: NOW + 24 * HOUR,
+                confirmed: true,
+              },
+            ],
+          ]),
+          candidates: [
+            {
+              kind: "subscription_expiring",
+              candidateKey: "sub:claude:acct:claude-local:weekly",
+              provider: "claude",
+              accountKey: "acct:claude-local",
+              baseFamily: "claude",
+              modelFamily: "anthropic",
+              windowId: "weekly",
+              windowKind: "weekly",
+              usedPct: 15,
+              remainingPct: 85,
+              resetsAtMs: NOW + 24 * HOUR,
+              hoursToReset: 24,
+              burnUrgency: 3.5,
+              shortWindowUsedPct: 10,
+              observedAtMs: NOW - 5_000,
+              refreshSeq: 3,
+              probeId: "fresh-1",
+            },
+          ],
+          refreshedProviders: new Set(["claude"]),
+          nowMs: NOW,
+        });
+        expect(gapStep.confirmed).toHaveLength(0);
+        expect(gapStep.next.get("sub:claude:acct:claude-local:weekly")?.confirmed).toBe(false);
+      } finally {
+        env.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

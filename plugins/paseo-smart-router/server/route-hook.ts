@@ -57,6 +57,8 @@ import {
 import type { CodexFastSummary, RoutePreview, RouterPreviewOutput } from "../shared/rpc";
 import {
   SMART_ROUTER_PROVIDER_ID,
+  canBurnCreditsForSession,
+  isBlockedByNoCreditsBurn,
   type SmartRouteConfig,
   type SmartRouterConfig,
 } from "../shared/settings";
@@ -64,7 +66,16 @@ import {
   lookupModelThinkingOptionIds,
   resolveEffectiveThinkingOption,
 } from "../shared/thinking-mapping";
-import { isProtectedPaidCreditsReport, type NormalizedUsageReport } from "../shared/usage-types";
+import { evaluateUsageReadiness } from "../shared/auto-resume";
+import { appliesToModel, matchesUsage } from "../shared/omp-quota";
+import {
+  getCodexCreditsRemaining,
+  hasConflictingUsageReports,
+  isProtectedPaidCreditsReport,
+  isWeeklySubscriptionWindow,
+  type NormalizedUsageReport,
+} from "../shared/usage-types";
+import { isCreditsBurnReportFresh } from "../shared/routing-engine";
 import { resolveHostRoute } from "./omp-auth";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
@@ -140,6 +151,7 @@ function resolveDraftOverrideWinner(params: {
   prevFastOnByProvider?: Readonly<Record<string, boolean>>;
   knownProtectedProviders?: ReadonlySet<string> | null;
   knownCreditsProviders?: ReadonlySet<string> | null;
+  strictNoCreditsBurn?: boolean;
 }): ResolvedRouteWinner | null {
   const {
     override,
@@ -154,6 +166,7 @@ function resolveDraftOverrideWinner(params: {
   } = params;
   if (!override) return null;
   if (override.routeId.toLowerCase() !== route.id.toLowerCase()) return null;
+  const strict = params.strictNoCreditsBurn === true;
 
   let matched: CandidateEvaluation | undefined;
   if (typeof override.candidateIndex === "number") {
@@ -171,10 +184,10 @@ function resolveDraftOverrideWinner(params: {
       (e) =>
         e.candidate.provider === override.provider &&
         e.candidate.model === override.model &&
-        isDraftOverrideEligibleStatus(e.status, e.hasProtectedCredits),
+        isDraftOverrideEligibleStatus(e.status, e.hasProtectedCredits, strict),
     );
   }
-  if (!matched || !isDraftOverrideEligibleStatus(matched.status, matched.hasProtectedCredits)) {
+  if (!matched || !isDraftOverrideEligibleStatus(matched.status, matched.hasProtectedCredits, strict)) {
     return null;
   }
 
@@ -313,6 +326,12 @@ export async function handleAgentCreateBefore(
       parseRouteProvenance(request.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]),
     );
     const settingsUsableInitial = context.isSettingsUsable ? context.isSettingsUsable() : true;
+    const directNoCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+    if (directNoCreditsBurn && !settingsUsableInitial) {
+      throw new Error(
+        "本机智能路由配置不可用，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝直接启动。",
+      );
+    }
     const callerOptions = request.config.providerOptions ?? {};
     const pinnedTier = callerOptions.service_tier ?? request.config.featureValues?.service_tier;
     const checkNativeFast =
@@ -324,6 +343,7 @@ export async function handleAgentCreateBefore(
       hasAnyEnv ||
       guardSyncEligible ||
       agyWaitGuardEnabled ||
+      directNoCreditsBurn ||
       (settingsUsableInitial &&
         !request.config.internal &&
         (checkNativeFast || !hasDirectRerouteOptOut(request.metadata)) &&
@@ -405,13 +425,22 @@ export async function handleAgentCreateBefore(
     let knownProtectedProviders = new Set<string>();
     let knownCreditsProviders = new Set<string>();
 
-    const directAntigravity = eligibleSubscription && isAntigravityFamily(request.config.provider, providerMeta);
-    if ((canAttemptDirectReroute || guardNativeFast || directAntigravity) && verifiedInitialFamily !== null) {
+    const directAntigravity =
+      (eligibleSubscription || directNoCreditsBurn) &&
+      isAntigravityFamily(request.config.provider, providerMeta);
+    const needDirectUsageSnapshot =
+      (canAttemptDirectReroute || guardNativeFast || directAntigravity) &&
+      verifiedInitialFamily !== null;
+    if (needDirectUsageSnapshot || directNoCreditsBurn) {
       const probeNowMs = context.now ? context.now() : Date.now();
       const [snap, hp, fastPrev, fastPrevMap] = await Promise.all([
         context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
           skipBackgroundRefresh: true,
-          antigravityProviders: directAntigravity ? (canAttemptDirectReroute ? "all" : [request.config.provider]) : [],
+          antigravityProviders: directAntigravity
+            ? canAttemptDirectReroute
+              ? "all"
+              : [request.config.provider]
+            : [],
         }),
         canAttemptDirectReroute
           ? context.usageCache.getHostProviders(context.paseo)
@@ -459,7 +488,11 @@ export async function handleAgentCreateBefore(
       }
 
       // Both native and rerouted slots use the same bounded refresh, only for a prospective burn.
-      if (!usageSnapshot.isExpired && (hostProvidersForDirect.snapshotLoaded || guardNativeFast)) {
+      if (
+        verifiedInitialFamily !== null &&
+        !usageSnapshot.isExpired &&
+        (hostProvidersForDirect.snapshotLoaded || guardNativeFast || directNoCreditsBurn)
+      ) {
         const preConfig = context.getConfig();
         const preMetaUnavailable = context.usageCache.peekProviderMetaUnavailable();
         const preMetaMap = buildProviderMetaMap(providerMeta);
@@ -724,8 +757,13 @@ export async function handleAgentCreateBefore(
         snapshotAgeMs > 5 * 60_000;
 
       const noCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+      const getAccountKey = (providerId: string): string | null =>
+        context.usageCache.getStableAccountKey(providerId, nextConfig.model);
       const effectiveDirectControls = noCreditsBurn
-        ? stripCreditsBurnFromControls(finalConfig.providerControls)
+        ? stripCreditsBurnFromControls(finalConfig.providerControls, {
+            nowMs: finalNowMs,
+            getAccountKey,
+          })
         : finalConfig.providerControls;
 
       const reroute = selectSameFamilyDirectReroute({
@@ -754,6 +792,7 @@ export async function handleAgentCreateBefore(
         reportsExpired: snapshotExpired,
         reportsStale: !snapshotFresh,
         strictNoCreditsBurn: noCreditsBurn,
+        getAccountKey,
       });
 
       if (reroute.reroute) {
@@ -763,9 +802,15 @@ export async function handleAgentCreateBefore(
         reroutedDirect = true;
       }
 
-      if (noCreditsBurn && finalConfig.providerControls[effectiveProvider]?.allowCreditsBurn === true) {
+      if (
+        noCreditsBurn &&
+        isBlockedByNoCreditsBurn(finalConfig.providerControls[effectiveProvider], {
+          nowMs: finalNowMs,
+          accountKey: getAccountKey(effectiveProvider),
+        })
+      ) {
         throw new Error(
-          `当前会话标记为严禁消耗付费 credits（smart-router.noCreditsBurn），拒绝进入开启 credits 扣费的槽位「${effectiveProvider}」`,
+          `当前会话标记为严禁消耗自费 credits（smart-router.noCreditsBurn），拒绝进入未获临期免费授权的 credits 槽位「${effectiveProvider}」`,
         );
       }
 
@@ -826,12 +871,174 @@ export async function handleAgentCreateBefore(
       }
     }
 
-    // Protect direct sessions targeting an isolated custom provider (and ANY direct same-family
-    // rerouted session) from session-env overrides on BOTH `request.env` and legacy `config.env`.
+    // Unconditional final strict admission barrier for `smart-router.noCreditsBurn: true` (C1):
+    // cannot be bypassed by disabling Fast, pinning service_tier, opting out of direct reroute,
+    // lacking same-family siblings, or expired/unverifiable quota snapshots.
+    if (directNoCreditsBurn) {
+      if (!finalSettingsUsable) {
+        throw new Error(
+          "本机智能路由配置不可用，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝直接启动。",
+        );
+      }
+      const strictControl = finalConfig.providerControls[effectiveProvider];
+      const strictTargetMeta = finalMetaMap.get(effectiveProvider) ?? null;
+      const strictAcctKey = context.usageCache.getStableAccountKey(
+        effectiveProvider,
+        nextConfig.model,
+      );
+      const strictRevokedCredits = context.usageCache.peekRevokedCreditsBurnProviders();
+      if (strictControl?.paused === true) {
+        throw new Error(`目标槽位「${effectiveProvider}」已全局停用，严格会话拒绝直接启动。`);
+      }
+      const strictSnap = usageSnapshot
+        ? finalUsageSnapshot(context.usageCache, usageSnapshot)
+        : context.usageCache.peekUsageSnapshot();
+      const strictSnapAgeMs =
+        strictSnap.fetchedAtMs > 0 ? finalNowMs - strictSnap.fetchedAtMs : Number.POSITIVE_INFINITY;
+      const strictSnapExpired =
+        strictSnap.isExpired ||
+        strictSnap.reports.length === 0 ||
+        strictSnap.fetchedAtMs <= 0 ||
+        strictSnapAgeMs > 5 * 60_000;
+      const strictMatching = strictSnap.reports.filter((r) =>
+        matchesUsage(r, effectiveProvider, nextConfig.model),
+      );
+      const strictKnownProtected = context.usageCache.peekKnownProtectedProviders();
+      const strictKnownCredits = context.usageCache.peekKnownCreditsProviders();
+      const effectiveStrictKnownProtected =
+        strictKnownProtected.size > 0 ? strictKnownProtected : knownProtectedProviders;
+      const effectiveStrictKnownCredits =
+        strictKnownCredits.size > 0 ? strictKnownCredits : knownCreditsProviders;
+      const singleStrictReport = strictMatching.length === 1 ? strictMatching[0] : undefined;
+      const strictCreditsRemaining =
+        singleStrictReport && singleStrictReport.status === "available"
+          ? getCodexCreditsRemaining(singleStrictReport)
+          : null;
+      const strictHasCreditsBalance =
+        strictCreditsRemaining !== null ||
+        effectiveStrictKnownCredits.has(effectiveProvider);
+      const strictCreditsFresh =
+        singleStrictReport !== undefined &&
+        singleStrictReport.status === "available" &&
+        isCreditsBurnReportFresh({
+          report: singleStrictReport,
+          nowMs: finalNowMs,
+          snapshotFetchedAtMs: strictSnap.fetchedAtMs > 0 ? strictSnap.fetchedAtMs : null,
+          freshTtlMs: 60_000,
+        });
+      if (
+        isBlockedByNoCreditsBurn(strictControl, {
+          nowMs: finalNowMs,
+          accountKey: strictAcctKey,
+          providerId: effectiveProvider,
+          revokedProviders: strictRevokedCredits,
+          hasCreditsBalance: strictHasCreditsBalance,
+          creditsFresh: strictCreditsFresh,
+        })
+      ) {
+        throw new Error(
+          `当前会话标记为严禁消耗自费 credits（smart-router.noCreditsBurn），拒绝进入未获新鲜临期免费授权的 credits 槽位「${effectiveProvider}」`,
+        );
+      }
+      const strictBilling = resolveProviderBillingMode({
+        providerId: effectiveProvider,
+        controlBillingMode: strictControl?.billingMode,
+        meta: strictTargetMeta,
+        matchingReports: strictMatching,
+        knownProtectedProviders: effectiveStrictKnownProtected,
+        knownCreditsProviders: effectiveStrictKnownCredits,
+      });
+      if (hasCallerApiOverride || strictBilling === "metered") {
+        throw new Error(
+          `当前会话标记为严禁消耗付费 credits/按量计费（smart-router.noCreditsBurn），拒绝进入按量槽位「${effectiveProvider}」。`,
+        );
+      }
+      const strictCooldowns = context.cooldownStore
+        ? context.cooldownStore.peekActive(finalNowMs)
+        : [];
+      if (strictCooldowns.some((c) => appliesToModel(c, effectiveProvider, nextConfig.model))) {
+        throw new Error(
+          `目标槽位「${effectiveProvider}」当前处于限额冷却中，严格会话拒绝直接启动。`,
+        );
+      }
+      if (strictSnapExpired || hasConflictingUsageReports(strictMatching)) {
+        throw new Error(
+          `目标槽位「${effectiveProvider}」配额读数已过期或存在冲突，严格会话拒绝直接启动。`,
+        );
+      }
+      const strictAllowFreeCredits = canBurnCreditsForSession(strictControl, true, {
+        nowMs: finalNowMs,
+        accountKey: strictAcctKey,
+        providerId: effectiveProvider,
+        revokedProviders: strictRevokedCredits,
+      });
+      const strictWeeklyWin = singleStrictReport?.windows.find((w) => isWeeklySubscriptionWindow(w));
+      const strictWeeklyResetMs = strictWeeklyWin?.resetsAt ? Date.parse(strictWeeklyWin.resetsAt) : Number.NaN;
+      const strictWeeklyRemPct =
+        typeof strictWeeklyWin?.remainingPct === "number"
+          ? strictWeeklyWin.remainingPct
+          : typeof strictWeeklyWin?.usedPct === "number"
+            ? Math.max(0, 100 - strictWeeklyWin.usedPct)
+            : null;
+      const strictIsExpiring =
+        Number.isFinite(strictWeeklyResetMs) &&
+        strictWeeklyResetMs > finalNowMs &&
+        (strictWeeklyResetMs - finalNowMs) / 3_600_000 <= finalConfig.policy.expiringWindowHours &&
+        strictWeeklyRemPct !== null &&
+        strictWeeklyRemPct > finalConfig.policy.expiringMinRemainingPct;
+      const strictReadiness = evaluateUsageReadiness({
+        provider: effectiveProvider,
+        model: nextConfig.model,
+        reports: strictSnap.reports,
+        nowMs: finalNowMs,
+        providerMeta: finalProviderMeta,
+        weeklyCutoffPct: Math.min(finalConfig.policy.weeklyCutoffPct, strictIsExpiring ? 98 : 95),
+        sessionCutoffPct: Math.min(finalConfig.policy.sessionCutoffPct, 95),
+        excludeFreePlans: true,
+        enforceStrictRecoveryGuards: true,
+        allowCreditsBurn: strictAllowFreeCredits,
+        strictNoCreditsBurn: true,
+        revokedCreditsProviders: strictRevokedCredits,
+        knownProtectedProviders: effectiveStrictKnownProtected,
+        knownCreditsProviders: effectiveStrictKnownCredits,
+        snapshotFetchedAtMs: strictSnap.fetchedAtMs > 0 ? strictSnap.fetchedAtMs : null,
+        creditsBurnFreshTtlMs: 60_000,
+      });
+      if (strictReadiness.status !== "ready") {
+        throw new Error(
+          `目标槽位「${effectiveProvider}」未通过严格配额准入核验（${strictReadiness.status}），拒绝直接启动。`,
+        );
+      }
+      if (strictReadiness.usingCreditsBurn) {
+        const remCredits = singleStrictReport ? getCodexCreditsRemaining(singleStrictReport) : null;
+        if (
+          !strictAllowFreeCredits ||
+          remCredits === null ||
+          remCredits <= 0 ||
+          !isCreditsBurnReportFresh({
+            report: singleStrictReport,
+            nowMs: finalNowMs,
+            snapshotFetchedAtMs: strictSnap.fetchedAtMs > 0 ? strictSnap.fetchedAtMs : null,
+            freshTtlMs: 60_000,
+          })
+        ) {
+          throw new Error(
+            `目标槽位「${effectiveProvider}」的临期免费 credits 余额读数已过期或耗尽，严格会话拒绝直接启动。`,
+          );
+        }
+      }
+    }
+
+    // Protect direct sessions targeting an isolated custom provider, ANY direct same-family
+    // rerouted session, AND any strict `noCreditsBurn` native launch (so CODEX_HOME/CLAUDE_CONFIG_DIR
+    // overrides can never divert execution away from the admitted account) on BOTH `request.env`
+    // and legacy `config.env`.
     if (hasAnyEnv) {
       const targetMeta = finalMetaMap.get(effectiveProvider);
       const shouldStripDirectEnv =
-        reroutedDirect || Boolean(targetMeta?.isCustomProfile && targetMeta.isolatedHomePath);
+        reroutedDirect ||
+        directNoCreditsBurn ||
+        Boolean(targetMeta?.isCustomProfile && targetMeta.isolatedHomePath);
       if (shouldStripDirectEnv) {
         const strippedReq = stripIsolationOverrideEnv(rawRequestEnv);
         const strippedCfg = stripIsolationOverrideEnv(rawLegacyConfigEnv);
@@ -1054,8 +1261,15 @@ export async function handleAgentCreateBefore(
   const routeCreditsBurnStale = finalRouteSnap.reports.length === 0 || routeSnapAgeMs > 60_000;
 
   const routeNoCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+  const routeRevokedCredits = context.usageCache.peekRevokedCreditsBurnProviders();
+  const getRouteAccountKey = (providerId: string): string | null =>
+    context.usageCache.getStableAccountKey(providerId);
   const effectiveRouteControls = routeNoCreditsBurn
-    ? stripCreditsBurnFromControls(latestConfig.providerControls)
+    ? stripCreditsBurnFromControls(latestConfig.providerControls, {
+        nowMs: finalRouteNowMs,
+        getAccountKey: getRouteAccountKey,
+        revokedProviders: routeRevokedCredits,
+      })
     : latestConfig.providerControls;
   const effectiveRouteConfig = routeNoCreditsBurn
     ? { ...latestConfig, providerControls: effectiveRouteControls }
@@ -1082,6 +1296,8 @@ export async function handleAgentCreateBefore(
     creditsBurnStale: routeCreditsBurnStale,
     creditsBurnFreshTtlMs: 60_000,
     strictNoCreditsBurn: routeNoCreditsBurn,
+    getAccountKey: getRouteAccountKey,
+    revokedCreditsProviders: routeRevokedCredits,
   });
 
   const manualWinner = resolveDraftOverrideWinner({
@@ -1098,6 +1314,7 @@ export async function handleAgentCreateBefore(
       finalKnownProtected.size > 0 ? finalKnownProtected : knownProtectedProviders,
     knownCreditsProviders:
       finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders,
+    strictNoCreditsBurn: routeNoCreditsBurn,
   });
 
   if (!manualWinner && !resolved.ok) {
@@ -1105,6 +1322,40 @@ export async function handleAgentCreateBefore(
   }
 
   const winner = manualWinner ?? (resolved.ok ? resolved.winner : null)!;
+  if (routeNoCreditsBurn) {
+    const winnerReports = reports.filter((r) => matchesUsage(r, winner.provider, winner.model));
+    const singleWinnerReport = winnerReports.length === 1 ? winnerReports[0] : undefined;
+    const effectiveRouteKnownCredits =
+      finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders;
+    const winnerHasCredits =
+      (singleWinnerReport !== undefined &&
+        singleWinnerReport.status === "available" &&
+        getCodexCreditsRemaining(singleWinnerReport) !== null) ||
+      effectiveRouteKnownCredits.has(winner.provider);
+    const winnerCreditsFresh =
+      singleWinnerReport !== undefined &&
+      singleWinnerReport.status === "available" &&
+      isCreditsBurnReportFresh({
+        report: singleWinnerReport,
+        nowMs: finalRouteNowMs,
+        creditsBurnStale: routeCreditsBurnStale,
+        freshTtlMs: 60_000,
+      });
+    if (
+      isBlockedByNoCreditsBurn(latestConfig.providerControls[winner.provider], {
+        nowMs: finalRouteNowMs,
+        accountKey: getRouteAccountKey(winner.provider),
+        providerId: winner.provider,
+        revokedProviders: routeRevokedCredits,
+        hasCreditsBalance: winnerHasCredits,
+        creditsFresh: winnerCreditsFresh,
+      })
+    ) {
+      throw new Error(
+        `当前会话标记为严禁消耗自费 credits（smart-router.noCreditsBurn），拒绝路由至未获新鲜临期免费授权的槽位「${winner.provider}」。`,
+      );
+    }
+  }
   if (winner.codexFast) {
     void context.usageCache.rememberCodexFastPace(winner.codexFast, winner.provider);
   }
@@ -1636,4 +1887,285 @@ export async function buildRouterPreview(params: {
     codexFast,
     codexFastByProvider,
   };
+}
+
+export interface StrictSlotAdmissionSyncResult {
+  admitted: boolean;
+  reason: string;
+  usingCreditsBurn: boolean;
+  report?: NormalizedUsageReport;
+}
+
+/**
+ * Shared synchronous strict admission barrier for `smart-router.noCreditsBurn: true` sessions
+ * across `agent.open.before`, `auto-resume` pre-send, and `error-retry` pre-send (Findings #4, #5, #7).
+ * Verifies live settings usability, disabled families, metered/free bans, active cooldowns,
+ * whole-slot credits isolation, live balance & 60s freshness, and strict 95%/98% readiness.
+ */
+export function verifyStrictSlotAdmissionSync(params: {
+  provider: string;
+  model?: string | null;
+  config: SmartRouterConfig;
+  settingsUsable: boolean;
+  usageCache: SmartRouterUsageCache;
+  cooldownStore?: CooldownStore;
+  nowMs: number;
+  hasExplicitApiEnv?: boolean;
+  knownProtectedFallback?: ReadonlySet<string> | null;
+  knownCreditsFallback?: ReadonlySet<string> | null;
+  usageSnapshotOverride?: UsageSnapshot | null;
+}): StrictSlotAdmissionSyncResult {
+  const deny = (reason: string): StrictSlotAdmissionSyncResult => ({
+    admitted: false,
+    reason,
+    usingCreditsBurn: false,
+  });
+
+  if (!params.settingsUsable) {
+    return deny("本机智能路由配置不可用，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件");
+  }
+  const { provider, model, config, usageCache, nowMs } = params;
+  const control = config.providerControls[provider];
+  if (control?.paused === true) {
+    return deny(`目标槽位「${provider}」已全局停用`);
+  }
+
+  const providerMeta = usageCache.peekProviderMeta();
+  const metaUnavailable = usageCache.peekProviderMetaUnavailable();
+  const metaMap = buildProviderMetaMap(providerMeta);
+  const targetMeta = metaMap.get(provider) ?? null;
+  const disabledFamilies = config.cluster.disabledFamilies;
+  if (disabledFamilies.length > 0) {
+    const family = resolveKnownFamilyOrFailClosed(provider, providerMeta, metaUnavailable);
+    if (family === null || isFamilyDisabled(family, disabledFamilies)) {
+      return deny(`目标槽位「${provider}」所属引擎族在本机已禁用或不可读`);
+    }
+  }
+
+  const snap = params.usageSnapshotOverride ?? usageCache.peekUsageSnapshot();
+  const snapAgeMs =
+    snap.fetchedAtMs > 0 ? nowMs - snap.fetchedAtMs : Number.POSITIVE_INFINITY;
+  const snapExpired =
+    snap.isExpired || snap.reports.length === 0 || snap.fetchedAtMs <= 0 || snapAgeMs > 5 * 60_000;
+  const matching = snap.reports.filter((r) => matchesUsage(r, provider, model ?? null));
+  if (snapExpired || hasConflictingUsageReports(matching)) {
+    return deny(`目标槽位「${provider}」实时配额读数已过期、缺失或存在冲突`);
+  }
+
+  const knownProtectedPeek = usageCache.peekKnownProtectedProviders();
+  const knownCreditsPeek = usageCache.peekKnownCreditsProviders();
+  const knownProtected =
+    knownProtectedPeek.size > 0
+      ? knownProtectedPeek
+      : (params.knownProtectedFallback ?? new Set<string>());
+  const knownCredits =
+    knownCreditsPeek.size > 0
+      ? knownCreditsPeek
+      : (params.knownCreditsFallback ?? new Set<string>());
+  const revokedCredits = usageCache.peekRevokedCreditsBurnProviders();
+
+  const billing = resolveProviderBillingMode({
+    providerId: provider,
+    controlBillingMode: control?.billingMode,
+    meta: targetMeta,
+    matchingReports: matching,
+    knownProtectedProviders: knownProtected,
+    knownCreditsProviders: knownCredits,
+  });
+  if (params.hasExplicitApiEnv || billing === "metered") {
+    return deny(`目标槽位「${provider}」属于按量付费 API，严格会话禁止准入`);
+  }
+
+  const cooldowns = params.cooldownStore ? params.cooldownStore.peekActive(nowMs) : [];
+  if (cooldowns.some((c) => appliesToModel(c, provider, model ?? null))) {
+    return deny(`目标槽位「${provider}」当前处于限额冷却中`);
+  }
+
+  const accountKey = usageCache.getStableAccountKey(provider, model ?? null);
+  const singleReport = matching.length === 1 ? matching[0] : undefined;
+  const creditsRemaining =
+    singleReport && singleReport.status === "available"
+      ? getCodexCreditsRemaining(singleReport)
+      : null;
+  const hasCreditsBalance = creditsRemaining !== null || knownCredits.has(provider);
+  const creditsFresh =
+    singleReport !== undefined &&
+    singleReport.status === "available" &&
+    isCreditsBurnReportFresh({
+      report: singleReport,
+      nowMs,
+      snapshotFetchedAtMs: snap.fetchedAtMs > 0 ? snap.fetchedAtMs : null,
+      freshTtlMs: 60_000,
+    });
+
+  if (
+    isBlockedByNoCreditsBurn(control, {
+      nowMs,
+      accountKey,
+      providerId: provider,
+      revokedProviders: revokedCredits,
+      hasCreditsBalance,
+      creditsFresh,
+    })
+  ) {
+    return deny(
+      `目标槽位「${provider}」未通过严格 credits 隔离校验（未授权、自费、已撤销、身份不匹配或余额读数已过期）`,
+    );
+  }
+
+  const allowFreeCredits = canBurnCreditsForSession(control, true, {
+    nowMs,
+    accountKey,
+    providerId: provider,
+    revokedProviders: revokedCredits,
+  });
+  const weeklyWin = singleReport?.windows.find((w) => isWeeklySubscriptionWindow(w));
+  const weeklyResetMs = weeklyWin?.resetsAt ? Date.parse(weeklyWin.resetsAt) : Number.NaN;
+  const weeklyRemPct =
+    typeof weeklyWin?.remainingPct === "number"
+      ? weeklyWin.remainingPct
+      : typeof weeklyWin?.usedPct === "number"
+        ? Math.max(0, 100 - weeklyWin.usedPct)
+        : null;
+  const isExpiring =
+    Number.isFinite(weeklyResetMs) &&
+    weeklyResetMs > nowMs &&
+    (weeklyResetMs - nowMs) / 3_600_000 <= config.policy.expiringWindowHours &&
+    weeklyRemPct !== null &&
+    weeklyRemPct > config.policy.expiringMinRemainingPct;
+
+  const readiness = evaluateUsageReadiness({
+    provider,
+    model: model ?? null,
+    reports: snap.reports,
+    nowMs,
+    providerMeta,
+    weeklyCutoffPct: Math.min(config.policy.weeklyCutoffPct, isExpiring ? 98 : 95),
+    sessionCutoffPct: Math.min(config.policy.sessionCutoffPct, 95),
+    excludeFreePlans: true,
+    enforceStrictRecoveryGuards: true,
+    allowCreditsBurn: allowFreeCredits,
+    strictNoCreditsBurn: true,
+    revokedCreditsProviders: revokedCredits,
+    knownProtectedProviders: knownProtected,
+    knownCreditsProviders: knownCredits,
+    snapshotFetchedAtMs: snap.fetchedAtMs > 0 ? snap.fetchedAtMs : null,
+    creditsBurnFreshTtlMs: 60_000,
+  });
+
+  if (readiness.status !== "ready") {
+    return deny(`目标槽位「${provider}」未通过严格配额准入核验（${readiness.status}）`);
+  }
+
+  if (readiness.usingCreditsBurn) {
+    if (!allowFreeCredits || !creditsFresh || creditsRemaining === null || creditsRemaining <= 0) {
+      return deny(`目标槽位「${provider}」的临期免费 credits 余额已过期或耗尽`);
+    }
+  }
+
+  return {
+    admitted: true,
+    reason: "admitted",
+    usingCreditsBurn: readiness.usingCreditsBurn === true,
+    report: singleReport,
+  };
+}
+
+/**
+ * Enforces `smart-router.noCreditsBurn` / `smart-router.no-credits-burn=true` at `agent.open.before`
+ * (where Paseo supplies BOTH `request.labels` and `request.metadata` before launching the harness
+ * process), stripping any account-diverting environment overrides and blocking non-compliant slots
+ * (Findings #2, #4, #7).
+ */
+export async function enforceStrictNoCreditsBurnAtOpen(
+  request: {
+    provider: string;
+    purpose: "interactive" | "history";
+    labels: Readonly<Record<string, string>>;
+    metadata: Readonly<Record<string, unknown>>;
+    env: Record<string, string>;
+  },
+  context: {
+    paseo: Paseo;
+    getConfig: () => SmartRouterConfig;
+    usageCache: SmartRouterUsageCache;
+    cooldownStore?: CooldownStore;
+    isSettingsUsable?: () => boolean;
+    now?: () => number;
+  },
+): Promise<{ envChanged: boolean; nextEnv: Record<string, string> }> {
+  if (request.purpose === "history") {
+    return { envChanged: false, nextEnv: request.env };
+  }
+  const strict = hasNoCreditsBurnOptOut(request.metadata, request.labels);
+  if (!strict) {
+    return { envChanged: false, nextEnv: request.env };
+  }
+  const hasExplicitApi = hasExplicitApiCredentialEnv(request.env);
+  if (hasExplicitApi) {
+    throw new Error(
+      `当前会话标记为严禁消耗付费 credits/按量计费（smart-router.noCreditsBurn），拒绝携带外部 API 凭据启动「${request.provider}」。`,
+    );
+  }
+  const stripped = stripIsolationOverrideEnv(request.env);
+  const nextEnv = stripped.changed ? (stripped.nextEnv ?? {}) : request.env;
+
+  const settingsUsableInitial = context.isSettingsUsable ? context.isSettingsUsable() : true;
+  if (!settingsUsableInitial) {
+    throw new Error(
+      "本机智能路由配置不可用，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝打开会话。",
+    );
+  }
+
+  const nowStart = context.now ? context.now() : Date.now();
+  const initialConfig = context.getConfig();
+  const providerMeta = await context.usageCache.getProviderMeta().catch(() => []);
+  const needAntigravity = isAntigravityFamily(request.provider, providerMeta);
+  const initialSnap = context.usageCache.peekUsageSnapshot();
+  const control = initialConfig.providerControls[request.provider];
+  const initialSnapAgeMs =
+    initialSnap.fetchedAtMs > 0 ? nowStart - initialSnap.fetchedAtMs : Number.POSITIVE_INFINITY;
+  const needRefresh =
+    initialSnap.isExpired ||
+    initialSnap.reports.length === 0 ||
+    (control?.allowCreditsBurn === true && initialSnapAgeMs > 60_000);
+  const usageSnap = needRefresh
+    ? await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
+        skipBackgroundRefresh: true,
+        requireFresh: true,
+        forceRefresh: control?.allowCreditsBurn === true,
+        antigravityProviders: needAntigravity ? [request.provider] : [],
+      })
+    : initialSnap;
+
+  const [knownProtected, knownCredits] = await Promise.all([
+    context.usageCache.getKnownProtectedProviders().catch(() => new Set<string>()),
+    context.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
+    context.cooldownStore ? context.cooldownStore.listActive(nowStart).catch(() => []) : Promise.resolve([]),
+  ]);
+
+  const finalNowMs = context.now ? context.now() : Date.now();
+  const finalConfig = context.getConfig();
+  const finalUsable = context.isSettingsUsable ? context.isSettingsUsable() : true;
+  const routeProv = parseRouteProvenance(request.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
+  const modelHint = routeProv?.provider === request.provider ? routeProv.model : null;
+
+  const check = verifyStrictSlotAdmissionSync({
+    provider: request.provider,
+    model: modelHint,
+    config: finalConfig,
+    settingsUsable: finalUsable,
+    usageCache: context.usageCache,
+    cooldownStore: context.cooldownStore,
+    nowMs: finalNowMs,
+    hasExplicitApiEnv: hasExplicitApi,
+    knownProtectedFallback: knownProtected,
+    knownCreditsFallback: knownCredits,
+    usageSnapshotOverride: finalUsageSnapshot(context.usageCache, usageSnap),
+  });
+  if (!check.admitted) {
+    throw new Error(`${check.reason}，严格会话拒绝打开。`);
+  }
+
+  return { envChanged: stripped.changed, nextEnv };
 }

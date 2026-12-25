@@ -28,6 +28,7 @@ import {
 import { CREDITS_BURN_FAST_SUMMARY, type CodexFastReason, type RouteReasonCode } from "./route-metadata";
 import {
   PROTECTED_CREDITS_MAX_CUTOFF_PCT,
+  isBlockedByNoCreditsBurn,
   type CodexFastPolicyConfig,
   type ProviderControlConfig,
   type RouteCandidate,
@@ -149,8 +150,12 @@ export interface ResolveRouteInput {
   creditsBurnStale?: boolean;
   /** Freshness window in ms for credits-burn `observedAt` checks (default 60s). */
   creditsBurnFreshTtlMs?: number;
-  /** Enforce strict subscription-only surplus stop (95% normal / 98% expiring, no metered, no fail-open). */
+  /** Enforce strict surplus stop (95% normal / 98% expiring, no metered, no fail-open, no paid credits). */
   strictNoCreditsBurn?: boolean;
+  /** Optional per-provider live anonymous account key lookup for `creditsAccountKey` enforcement. */
+  getAccountKey?: (providerId: string) => string | null;
+  /** Persisted revoked credits-burn slots that must fail closed under strict mode. */
+  revokedCreditsProviders?: ReadonlySet<string> | null;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -555,13 +560,15 @@ function evaluateCandidate(
   // Paid-subscription credits protection is decoupled from `policy.excludeFreePlans` and always
   // guards against fail-open / manual-pin spillover unless verified positive credits remain with
   // explicit `allowCreditsBurn`.
+  const hasCreditsBalance =
+    baseFamily === "codex" &&
+    !hasRealMeteredCredentials &&
+    (creditsRemaining !== null || Boolean(input.knownCreditsProviders?.has(candidate.provider)));
   const hasProtectedCredits =
     baseFamily === "codex" &&
     !hasRealMeteredCredentials &&
     !canBurnCreditsNow &&
-    (creditsRemaining !== null ||
-      Boolean(input.knownCreditsProviders?.has(candidate.provider)) ||
-      allowCreditsBurn);
+    (hasCreditsBalance || allowCreditsBurn);
 
   const base: CandidateEvaluation = {
     candidate,
@@ -589,6 +596,24 @@ function evaluateCandidate(
 
   if (control?.paused === true) {
     return { ...base, status: "paused_globally", skipReason: "该账号已全局临时停用" };
+  }
+
+  if (
+    input.strictNoCreditsBurn &&
+    isBlockedByNoCreditsBurn(control, {
+      nowMs: input.nowMs,
+      accountKey: input.getAccountKey ? input.getAccountKey(candidate.provider) : undefined,
+      providerId: candidate.provider,
+      revokedProviders: input.revokedCreditsProviders,
+      hasCreditsBalance,
+      creditsFresh: creditsReportFresh && report?.status === "available",
+    })
+  ) {
+    return {
+      ...base,
+      status: "paused_globally",
+      skipReason: "当前会话严禁消耗自费或未授权 credits，已跳过该槽位",
+    };
   }
 
   if (isExcludedCandidate(candidate, input.excludeCandidates)) {
@@ -1227,6 +1252,8 @@ export interface EvaluateSameFamilySlotsInput {
   creditsBurnStale?: boolean;
   creditsBurnFreshTtlMs?: number;
   strictNoCreditsBurn?: boolean;
+  getAccountKey?: (providerId: string) => string | null;
+  revokedCreditsProviders?: ReadonlySet<string> | null;
 }
 
 function buildRoutePriorityMap(
@@ -1337,6 +1364,8 @@ export function evaluateSameFamilySlots(
     creditsBurnStale: input.creditsBurnStale,
     creditsBurnFreshTtlMs: input.creditsBurnFreshTtlMs,
     strictNoCreditsBurn: input.strictNoCreditsBurn,
+    getAccountKey: input.getAccountKey,
+    revokedCreditsProviders: input.revokedCreditsProviders,
   };
 
   const results: SameFamilySlotEvaluation[] = [];
@@ -1689,6 +1718,7 @@ export function selectSameFamilyDirectReroute(input: {
   reportsStale?: boolean;
   creditsBurnFreshTtlMs?: number;
   strictNoCreditsBurn?: boolean;
+  getAccountKey?: (providerId: string) => string | null;
 }): SameFamilyDirectRerouteResult {
   if (input.reportsExpired) {
     return { reroute: false, reason: "reports_expired", requestedEvaluation: null };
@@ -1730,6 +1760,7 @@ export function selectSameFamilyDirectReroute(input: {
     creditsBurnStale: input.reportsStale,
     creditsBurnFreshTtlMs: input.creditsBurnFreshTtlMs,
     strictNoCreditsBurn: input.strictNoCreditsBurn,
+    getAccountKey: input.getAccountKey,
   });
 
   const requestedEntry = evaluated.find((e) => e.provider === input.requestedProvider) ?? null;

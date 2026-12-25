@@ -132,6 +132,8 @@ const routerStateSchema = z.object({
   lastCodexFastOnByProvider: z.record(z.string(), z.boolean()).optional(),
   protectedProviders: z.array(z.string()).optional(),
   creditsProviders: z.array(z.string()).optional(),
+  revokedCreditsBurnProviders: z.array(z.string()).optional(),
+  lastKnownAccountKeyByProvider: z.record(z.string(), z.string()).optional(),
   directProbeBalances: z.record(z.string(), directProbeBalanceRecordSchema).optional(),
   updatedAt: z.string().optional(),
 });
@@ -692,6 +694,9 @@ async function attributeCliUsageReports(
         mismatchedSlotIds.add(family);
         continue;
       }
+      if (explicitReportId && !slotAccountIds.has(family)) {
+        slotAccountIds.set(family, explicitReportId);
+      }
       output.push(only);
       continue;
     }
@@ -993,10 +998,13 @@ export class SmartRouterUsageCache {
   private lastCodexFastOnByProvider: Record<string, boolean> = {};
   private knownProtectedProviders = new Set<string>();
   private knownCreditsProviders = new Set<string>();
+  private revokedCreditsBurnProviders = new Set<string>();
+  private lastKnownAccountKeyByProvider = new Map<string, string>();
   private directProbeBalances = new Map<string, DirectProbeBalanceRecord>();
   private slotAccountIds = new Map<string, string>();
   private ompUltraAccountKey: string | null = null;
   private latestEvidenceByKey = new Map<string, ProviderObservationEvidence>();
+  private refreshSeqCounter = 0;
   private defaultHomeApiKeys = new Map<"codex" | "claude", DefaultHomeApiKeyInspection>();
   private refreshDetectedApiKeySlots = new Map<string, { hasCredentials: boolean; seq: number }>();
   private apiKeyDetectionSeq = 0;
@@ -1018,7 +1026,18 @@ export class SmartRouterUsageCache {
   private readonly observationListeners = new Set<
     (samples: readonly ProviderObservationEvidence[], nowMs: number) => void
   >();
+  private readonly refreshCycleListeners = new Set<
+    (cycle: {
+      source: "base" | "antigravity";
+      refreshSeq: number;
+      nowMs: number;
+      failed: boolean;
+      refreshedProviders: ReadonlySet<string> | null;
+      samples: readonly ProviderObservationEvidence[];
+    }) => void
+  >();
   private readonly forgetListeners = new Set<(providerId?: string) => void>();
+  private readonly creditsRevokedListeners = new Set<(providerId: string) => void>();
   private disposed = false;
 
   constructor(
@@ -1057,6 +1076,19 @@ export class SmartRouterUsageCache {
           this.reportsRevision += 1;
           if (meta?.freshRead && next && next.status === "available") {
             this.recordAndEmitAntigravityEvidence(next, meta);
+          } else {
+            const failedId = next?.sourceId ?? prev?.sourceId;
+            if (failedId) {
+              this.latestEvidenceByKey.delete(failedId);
+              this.notifyRefreshCycle({
+                source: "antigravity",
+                refreshSeq: ++this.refreshSeqCounter,
+                nowMs: this.nowMs(),
+                failed: true,
+                refreshedProviders: new Set([failedId]),
+                samples: [],
+              });
+            }
           }
           if (!prev || !next || fingerprintUsageReports([prev]) !== fingerprintUsageReports([next])) {
             this.notifyListeners("usage", false);
@@ -1115,11 +1147,51 @@ export class SmartRouterUsageCache {
     };
   }
 
+  subscribeRefreshCycle(
+    listener: (cycle: {
+      source: "base" | "antigravity";
+      refreshSeq: number;
+      nowMs: number;
+      failed: boolean;
+      refreshedProviders: ReadonlySet<string> | null;
+      samples: readonly ProviderObservationEvidence[];
+    }) => void,
+  ): () => void {
+    this.refreshCycleListeners.add(listener);
+    return () => {
+      this.refreshCycleListeners.delete(listener);
+    };
+  }
+
+  subscribeCreditsAuthRevoked(listener: (providerId: string) => void): () => void {
+    this.creditsRevokedListeners.add(listener);
+    return () => {
+      this.creditsRevokedListeners.delete(listener);
+    };
+  }
+
   private notifyObservations(samples: readonly ProviderObservationEvidence[], nowMs: number): void {
     if (this.disposed || samples.length === 0) return;
     for (const listener of this.observationListeners) {
       try {
         listener(samples, nowMs);
+      } catch {
+      }
+    }
+  }
+
+  private notifyRefreshCycle(cycle: {
+    source: "base" | "antigravity";
+    refreshSeq: number;
+    nowMs: number;
+    failed: boolean;
+    refreshedProviders: ReadonlySet<string> | null;
+    samples: readonly ProviderObservationEvidence[];
+  }): void {
+    if (this.disposed) return;
+    for (const listener of this.refreshCycleListeners) {
+      try {
+        listener(cycle);
       } catch {
       }
     }
@@ -1135,6 +1207,61 @@ export class SmartRouterUsageCache {
     }
   }
 
+  private notifyCreditsAuthRevoked(providerId: string): void {
+    if (this.disposed) return;
+    for (const listener of this.creditsRevokedListeners) {
+      try {
+        listener(providerId);
+      } catch {
+      }
+    }
+  }
+
+  peekRevokedCreditsBurnProviders(): Set<string> {
+    return new Set(this.revokedCreditsBurnProviders);
+  }
+
+  peekLastKnownAccountKey(providerId: string): string | null {
+    return this.lastKnownAccountKeyByProvider.get(providerId) ?? null;
+  }
+
+  async getLastKnownAccountKey(providerId: string): Promise<string | null> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    return this.lastKnownAccountKeyByProvider.get(providerId) ?? null;
+  }
+
+  async getRevokedCreditsBurnProviders(): Promise<Set<string>> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    return new Set(this.revokedCreditsBurnProviders);
+  }
+
+  async revokeCreditsAuthorization(providerId: string): Promise<void> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    if (this.disposed) return;
+    const added = !this.revokedCreditsBurnProviders.has(providerId);
+    this.revokedCreditsBurnProviders.add(providerId);
+    if (added) {
+      await this.persistState();
+    }
+    this.notifyCreditsAuthRevoked(providerId);
+  }
+
+  async clearCreditsAuthorizationRevocation(providerId: string): Promise<void> {
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    if (this.disposed) return;
+    if (this.revokedCreditsBurnProviders.delete(providerId)) {
+      await this.persistState();
+    }
+  }
+
   private evidenceKey(provider: string, ompGoogleUltra?: boolean): string {
     return provider === "omp" && ompGoogleUltra ? "omp/google-ai-ultra" : provider;
   }
@@ -1145,6 +1272,10 @@ export class SmartRouterUsageCache {
   ): ProviderObservationEvidence | undefined {
     const key = this.evidenceKey(provider, isOmpUltra(provider, model));
     return this.latestEvidenceByKey.get(key);
+  }
+
+  peekAllLatestEvidence(): ProviderObservationEvidence[] {
+    return Array.from(this.latestEvidenceByKey.values());
   }
 
   getStableAccountKey(providerId: string, model?: string | null): string | null {
@@ -1164,6 +1295,7 @@ export class SmartRouterUsageCache {
     meta: AntigravityReadMeta,
   ): void {
     const now = this.nowMs();
+    const refreshSeq = ++this.refreshSeqCounter;
     const metaMap = buildProviderMetaMap(this.peekProviderMeta());
     const windows = canonicalizeWindowEvidence({
       provider: report.sourceId,
@@ -1178,6 +1310,7 @@ export class SmartRouterUsageCache {
       accountKey,
       sourceKind: "antigravity",
       probeId: meta.probeId,
+      refreshSeq,
       probeStartedAtMs: meta.probeStartedAtMs,
       observedAtMs: meta.probeStartedAtMs,
       isConflicting: false,
@@ -1195,6 +1328,14 @@ export class SmartRouterUsageCache {
     }
     this.latestEvidenceByKey.set(key, evidence);
     this.notifyObservations([evidence], now);
+    this.notifyRefreshCycle({
+      source: "antigravity",
+      refreshSeq,
+      nowMs: now,
+      failed: false,
+      refreshedProviders: new Set([report.sourceId]),
+      samples: [evidence],
+    });
   }
 
   private buildPreMergeEvidence(params: {
@@ -1203,6 +1344,7 @@ export class SmartRouterUsageCache {
     combinedReports: readonly NormalizedUsageReport[];
     slotAccountIds: ReadonlyMap<string, string>;
     metaMap: ReadonlyMap<string, ProviderRuntimeMeta>;
+    refreshSeq: number;
     baseProbeId: string;
     baseProbeStartedAtMs: number;
     extProbeId: string;
@@ -1360,17 +1502,26 @@ export class SmartRouterUsageCache {
           !conflicting && directWindowSets.length > 0
             ? reconcileStricterWindows(rawWindows, directWindowSets)
             : rawWindows;
+        const creditsState = isCodexFamily(r.sourceId, params.metaMap) && !isMetered
+          ? getCodexCreditsState(r)
+          : undefined;
+        const creditsRemaining =
+          creditsState === "positive" ? getCodexCreditsRemaining(r) : creditsState === "zero" ? 0 : null;
         out.push({
           provider: r.sourceId,
           accountKey,
           sourceKind: ultra && !r._entryId ? "omp_supplement" : "cli",
           probeId: params.baseProbeId,
+          refreshSeq: params.refreshSeq,
           probeStartedAtMs: params.baseProbeStartedAtMs,
           observedAtMs: parsedObserved,
           isConflicting: conflicting,
           isMetered,
           isFreeOrProtected,
           hasPaidCredits: hasPaidSubscriptionCredits(r),
+          ...(creditsState !== undefined ? { creditsState } : {}),
+          ...(creditsRemaining !== null ? { creditsRemaining } : {}),
+          ...(creditsState !== undefined ? { creditsObservedAtMs: parsedObserved } : {}),
           ...(ultra ? { ompGoogleUltra: true } : {}),
           authStatus: r.authStatus ?? "unknown",
           planLabel: r.planLabel,
@@ -1400,18 +1551,31 @@ export class SmartRouterUsageCache {
           !conflicting && baseWindowSets.length > 0
             ? reconcileStricterWindows(rawWindows, baseWindowSets)
             : rawWindows;
+        const extCreditsState = isCodexFamily(ext.sourceId, params.metaMap) && !isMetered
+          ? getCodexCreditsState(ext)
+          : undefined;
+        const extCreditsRemaining =
+          extCreditsState === "positive"
+            ? getCodexCreditsRemaining(ext)
+            : extCreditsState === "zero"
+              ? 0
+              : null;
         // Direct probes use `extProbeStartedAtMs` as conservative observation time (H1, H2).
         out.push({
           provider: ext.sourceId,
           accountKey,
           sourceKind: "direct_probe",
           probeId: params.extProbeId,
+          refreshSeq: params.refreshSeq,
           probeStartedAtMs: params.extProbeStartedAtMs,
           observedAtMs: params.extProbeStartedAtMs,
           isConflicting: conflicting,
           isMetered,
           isFreeOrProtected,
           hasPaidCredits: hasPaidSubscriptionCredits(ext),
+          ...(extCreditsState !== undefined ? { creditsState: extCreditsState } : {}),
+          ...(extCreditsRemaining !== null ? { creditsRemaining: extCreditsRemaining } : {}),
+          ...(extCreditsState !== undefined ? { creditsObservedAtMs: params.extProbeStartedAtMs } : {}),
           authStatus: ext.authStatus ?? "unknown",
           planLabel: ext.planLabel,
           windows,
@@ -1429,6 +1593,19 @@ export class SmartRouterUsageCache {
       try {
         listener(event);
       } catch {
+      }
+    }
+  }
+
+  private invalidateAntigravity(id?: string): void {
+    this.antigravity?.invalidate(id);
+    if (id) {
+      this.latestEvidenceByKey.delete(id);
+      return;
+    }
+    for (const [key, ev] of this.latestEvidenceByKey.entries()) {
+      if (ev.sourceKind === "antigravity") {
+        this.latestEvidenceByKey.delete(key);
       }
     }
   }
@@ -1483,7 +1660,7 @@ export class SmartRouterUsageCache {
     const agy = this.antigravity;
     if (!agy || !ids || this.disposed || (ids !== "all" && !ids.some(isRouterAntigravity))) return;
     if (isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) {
-      agy.invalidate();
+      this.invalidateAntigravity();
       return;
     }
     const seq = this.invalidationSeq;
@@ -1508,7 +1685,7 @@ export class SmartRouterUsageCache {
         }
         if (this.providerMetaReadError ||
             isFamilyDisabled("better-paseo-antigravity", this.deps?.getDisabledFamilies?.())) {
-          return agy.invalidate();
+          return this.invalidateAntigravity();
         }
         const [host] = result;
         // Include healthy stock providers synthesized from the live catalog after both reads settle.
@@ -1521,7 +1698,7 @@ export class SmartRouterUsageCache {
           const remaining = started + ANTIGRAVITY_RUN_MS - performance.now();
           if (!host.availableProviders.has(id) || host.disabledProviders.has(id) ||
               !slot || !eligibleAntigravity(slot) || remaining <= 0) {
-            agy.invalidate(id);
+            this.invalidateAntigravity(id);
             continue;
           }
           pending.push(agy.refresh(slot, force, background, remaining).then(report => {
@@ -1705,6 +1882,7 @@ export class SmartRouterUsageCache {
         billingMode,
         hasApiKeyEnv,
         accountLabel: hasApiKeyEnv ? null : (report?.accountLabel ?? item.accountLabel ?? null),
+        accountKey: hasApiKeyEnv ? null : this.getStableAccountKey(item.id),
         authStatus: resolvedAuthStatus,
         familyDisabledOnHost:
           item.familyDisabledOnHost ?? isFamilyDisabled(item.baseFamily, disabledFamilies),
@@ -1744,6 +1922,7 @@ export class SmartRouterUsageCache {
             ? "authenticated"
             : (report?.authStatus ?? (cat.available ? "authenticated" : "unknown")),
         accountLabel: hasApiKeyEnv ? null : (report?.accountLabel ?? null),
+        accountKey: hasApiKeyEnv ? null : this.getStableAccountKey(cat.id),
         familyDisabledOnHost: isFamilyDisabled(baseFamily, disabledFamilies),
       });
     }
@@ -1825,6 +2004,7 @@ export class SmartRouterUsageCache {
     this.antigravity?.invalidate(providerId);
     const removedProtected = this.knownProtectedProviders.delete(providerId);
     const removedCredits = this.knownCreditsProviders.delete(providerId);
+    const removedLastAccountKey = this.lastKnownAccountKeyByProvider.delete(providerId);
     const removedDirectBalance = this.directProbeBalances.delete(providerId);
     const removedFast = Object.hasOwn(this.lastCodexFastOnByProvider, providerId);
     if (removedFast) {
@@ -1846,7 +2026,14 @@ export class SmartRouterUsageCache {
     }
     this.reports = this.reports.filter((r) => r.sourceId !== providerId);
     this.notifyProviderForget(providerId);
-    if (removedProtected || removedCredits || removedDirectBalance || removedFast || clearedLegacyFast) {
+    if (
+      removedProtected ||
+      removedCredits ||
+      removedLastAccountKey ||
+      removedDirectBalance ||
+      removedFast ||
+      clearedLegacyFast
+    ) {
       await this.persistState();
     }
   }
@@ -2007,12 +2194,12 @@ export class SmartRouterUsageCache {
         }
       }
 
-      if (nextReadError) this.antigravity?.invalidate();
+      if (nextReadError) this.invalidateAntigravity();
       for (const previous of this.providerMetaCache ?? []) {
         if (!isRouterAntigravity(previous.id)) continue;
         const next = nextMeta.find(slot => slot.id === previous.id);
         if (!next || !eligibleAntigravity(next) || previous.isolatedHomePath !== next.isolatedHomePath) {
-          this.antigravity?.invalidate(previous.id);
+          this.invalidateAntigravity(previous.id);
         }
       }
       this.providerMetaCache = nextMeta;
@@ -2142,7 +2329,9 @@ export class SmartRouterUsageCache {
     }
     this.listeners.clear();
     this.observationListeners.clear();
+    this.refreshCycleListeners.clear();
     this.forgetListeners.clear();
+    this.creditsRevokedListeners.clear();
   }
 
   getLastFetchedAtIso(): string | null {
@@ -2180,12 +2369,18 @@ export class SmartRouterUsageCache {
         for (const [k, v] of this.directProbeBalances.entries()) {
           directProbeBalancesObj[k] = v;
         }
+        const lastKnownAccountKeyObj: Record<string, string> = {};
+        for (const [k, v] of this.lastKnownAccountKeyByProvider.entries()) {
+          lastKnownAccountKeyObj[k] = v;
+        }
         const payload = JSON.stringify(
           {
             lastCodexFastOn: this.lastCodexFastOn,
             lastCodexFastOnByProvider: this.lastCodexFastOnByProvider,
             protectedProviders: Array.from(this.knownProtectedProviders).sort(),
             creditsProviders: Array.from(this.knownCreditsProviders).sort(),
+            revokedCreditsBurnProviders: Array.from(this.revokedCreditsBurnProviders).sort(),
+            lastKnownAccountKeyByProvider: lastKnownAccountKeyObj,
             directProbeBalances: directProbeBalancesObj,
             updatedAt: new Date(this.nowMs()).toISOString(),
           },
@@ -2280,6 +2475,18 @@ export class SmartRouterUsageCache {
           if (Array.isArray(parsed.data.creditsProviders)) {
             for (const p of parsed.data.creditsProviders) {
               this.knownCreditsProviders.add(p);
+            }
+          }
+          if (Array.isArray(parsed.data.revokedCreditsBurnProviders)) {
+            for (const p of parsed.data.revokedCreditsBurnProviders) {
+              this.revokedCreditsBurnProviders.add(p);
+            }
+          }
+          if (parsed.data.lastKnownAccountKeyByProvider) {
+            for (const [k, v] of Object.entries(parsed.data.lastKnownAccountKeyByProvider)) {
+              if (typeof v === "string" && v.trim() && !this.lastKnownAccountKeyByProvider.has(k)) {
+                this.lastKnownAccountKeyByProvider.set(k, v.trim());
+              }
             }
           }
           if (parsed.data.directProbeBalances) {
@@ -2429,8 +2636,12 @@ export class SmartRouterUsageCache {
 
       const baseProbeStartedAtMs = this.nowMs();
       const baseProbeId = randomUUID();
+      let baseProbeFailed = false;
       const [baseReports, metaList] = await Promise.all([
-        probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => []),
+        probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => {
+          baseProbeFailed = true;
+          return [];
+        }),
         this.getProviderMeta(force).catch(() => []),
       ]);
       const metaEpochAtFetch = this.providerMetaEpoch;
@@ -2608,10 +2819,24 @@ export class SmartRouterUsageCache {
         if (prevAcctId && prevAcctId.toLowerCase() !== nextAcctId.toLowerCase()) {
           invalidatedSlotIds.add(slotId);
         }
+        const nextAcctKey = hashAnonymousAccountId("acct", nextAcctId);
+        const prevPersistedKey = this.lastKnownAccountKeyByProvider.get(slotId) ?? null;
+        if (prevPersistedKey && prevPersistedKey !== nextAcctKey) {
+          invalidatedSlotIds.add(slotId);
+        }
+        if (prevPersistedKey !== nextAcctKey) {
+          this.lastKnownAccountKeyByProvider.set(slotId, nextAcctKey);
+          stateChanged = true;
+        }
       }
       for (const slotId of invalidatedSlotIds) {
         this.latestEvidenceByKey.delete(slotId);
         this.notifyProviderForget(slotId);
+        if (!this.revokedCreditsBurnProviders.has(slotId)) {
+          this.revokedCreditsBurnProviders.add(slotId);
+          stateChanged = true;
+        }
+        this.notifyCreditsAuthRevoked(slotId);
         if (this.directProbeBalances.delete(slotId)) stateChanged = true;
         if (Object.hasOwn(this.lastCodexFastOnByProvider, slotId)) {
           delete this.lastCodexFastOnByProvider[slotId];
@@ -2735,16 +2960,23 @@ export class SmartRouterUsageCache {
       }
 
       if (stateChanged) {
-        void this.persistState();
+        if (invalidatedSlotIds.size > 0) {
+          await this.persistState();
+        } else {
+          void this.persistState();
+        }
       }
       // Build and emit pre-merge per-window evidence strictly AFTER cache state commits,
-      // independent of display-fingerprint diffing (H1, H2, M1).
+      // using `guardedBaseReports` (post authoritative direct-probe balance correction, H1)
+      // and a shared monotonic `refreshSeq` per refresh cycle (H2).
+      const refreshSeq = ++this.refreshSeqCounter;
       const preMergeEvidence = this.buildPreMergeEvidence({
-        attributedReports: attributed.reports,
+        attributedReports: guardedBaseReports,
         directReports: taggedExtended,
         combinedReports: combined,
         slotAccountIds: attributed.slotAccountIds,
         metaMap,
+        refreshSeq,
         baseProbeId,
         baseProbeStartedAtMs,
         extProbeId,
@@ -2766,13 +2998,36 @@ export class SmartRouterUsageCache {
           latestByKey.set(key, sample);
         } else {
           // Combine complementary non-conflicting windows (e.g. CLI weekly + direct 5h) taking
-          // stricter usedPct on overlaps and conservative min observedAtMs so stale CLI stays visible.
+          // stricter usedPct on overlaps, conservative min observedAtMs, and never letting stale
+          // positive credits mask zero/unknown credits (H1).
           const winMap = new Map<string, WindowSampleEvidence>();
           for (const w of prev.windows) winMap.set(w.windowId, w);
           for (const w of sample.windows) {
             const cur = winMap.get(w.windowId);
             if (!cur || w.usedPct > cur.usedPct) winMap.set(w.windowId, w);
           }
+          const mergeCreditsState = (
+            a: CodexCreditsState | undefined,
+            b: CodexCreditsState | undefined,
+          ): CodexCreditsState | undefined => {
+            if (a === "zero" || b === "zero") return "zero";
+            if (a === "unknown" || b === "unknown") return "unknown";
+            if (a === "positive" || b === "positive") return "positive";
+            return a ?? b;
+          };
+          const mergedCreditsState = mergeCreditsState(prev.creditsState, sample.creditsState);
+          const mergedCreditsRemaining =
+            mergedCreditsState === "zero"
+              ? 0
+              : mergedCreditsState === "positive"
+                ? typeof prev.creditsRemaining === "number" && typeof sample.creditsRemaining === "number"
+                  ? Math.min(prev.creditsRemaining, sample.creditsRemaining)
+                  : (prev.creditsRemaining ?? sample.creditsRemaining ?? null)
+                : null;
+          const mergedCreditsObservedAtMs =
+            typeof prev.creditsObservedAtMs === "number" && typeof sample.creditsObservedAtMs === "number"
+              ? Math.min(prev.creditsObservedAtMs, sample.creditsObservedAtMs)
+              : (prev.creditsObservedAtMs ?? sample.creditsObservedAtMs ?? null);
           latestByKey.set(key, {
             ...prev,
             accountKey: prev.accountKey ?? sample.accountKey,
@@ -2781,14 +3036,44 @@ export class SmartRouterUsageCache {
             isMetered: prev.isMetered || sample.isMetered,
             isFreeOrProtected: prev.isFreeOrProtected || sample.isFreeOrProtected,
             hasPaidCredits: prev.hasPaidCredits || sample.hasPaidCredits,
+            ...(mergedCreditsState !== undefined ? { creditsState: mergedCreditsState } : {}),
+            ...(mergedCreditsRemaining !== null ? { creditsRemaining: mergedCreditsRemaining } : {}),
+            ...(mergedCreditsObservedAtMs !== null
+              ? { creditsObservedAtMs: mergedCreditsObservedAtMs }
+              : {}),
             windows: Array.from(winMap.values()),
           });
+        }
+      }
+      // Evict stale non-Antigravity evidence keys that vanished or became invalid on this base refresh (H1).
+      for (const [key, existingSample] of Array.from(this.latestEvidenceByKey.entries())) {
+        if (existingSample.sourceKind === "antigravity") continue;
+        if (!latestByKey.has(key)) {
+          this.latestEvidenceByKey.delete(key);
         }
       }
       for (const [key, sample] of latestByKey) {
         this.latestEvidenceByKey.set(key, sample);
       }
+      const refreshedBaseProviders = new Set<string>();
+      for (const m of metaList) {
+        if (!isRouterAntigravity(m.id)) refreshedBaseProviders.add(m.id);
+      }
+      for (const r of combined) {
+        if (!isRouterAntigravity(r.sourceId)) refreshedBaseProviders.add(r.sourceId);
+      }
+      for (const sample of preMergeEvidence) {
+        refreshedBaseProviders.add(sample.provider);
+      }
       this.notifyObservations(preMergeEvidence, now);
+      this.notifyRefreshCycle({
+        source: "base",
+        refreshSeq,
+        nowMs: now,
+        failed: baseProbeFailed && preMergeEvidence.length === 0,
+        refreshedProviders: refreshedBaseProviders,
+        samples: preMergeEvidence,
+      });
       return this.reports;
     })().finally(() => {
       if (this.inFlightUsage === run) {

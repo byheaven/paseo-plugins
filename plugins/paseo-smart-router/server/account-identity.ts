@@ -123,8 +123,9 @@ const agySettingsStrictSchema = z.object({ useG1Credits: z.literal(false) }).str
 
 /**
  * Verifies in `<PASEO_HOME>/config.json` that the given Antigravity provider's launch command
- * explicitly enforces `--settings '{"useG1Credits":false}'` so waking or resuming work on it can
- * never silently burn G1 paid credits (C2). Fails closed on missing/unreadable/ambiguous config.
+ * explicitly enforces a single unambiguous `--settings '{"useG1Credits":false}'` flag (M3) so
+ * waking or resuming work on it can never silently burn G1 paid credits (C2).
+ * Rejects missing, duplicate, or ambiguous `--settings` arguments and fails closed on read errors.
  */
 export async function hasAntigravityNoCreditsLaunch(
   providerId: string,
@@ -137,14 +138,24 @@ export async function hasAntigravityNoCreditsLaunch(
     };
     const entry = parsed.agents?.providers?.[providerId];
     if (!entry || typeof entry !== "object" || entry.enabled === false) return false;
-    if (!Array.isArray(entry.command) || entry.command.length < 3) return false;
+    if (!Array.isArray(entry.command) || entry.command.length < 2) return false;
     const cmd = entry.command;
     if (cmd[0] !== "agy") return false;
-    const settingsIdx = cmd.indexOf("--settings");
-    if (settingsIdx < 1 || settingsIdx + 1 >= cmd.length) return false;
-    const rawSettings = cmd[settingsIdx + 1];
-    if (typeof rawSettings !== "string") return false;
-    const parsedSettings = agySettingsStrictSchema.safeParse(JSON.parse(rawSettings));
+
+    const settingsValues: string[] = [];
+    for (let i = 1; i < cmd.length; i += 1) {
+      const arg = cmd[i];
+      if (typeof arg !== "string") return false;
+      if (arg === "--settings") {
+        if (i + 1 >= cmd.length || typeof cmd[i + 1] !== "string") return false;
+        settingsValues.push(cmd[i + 1] as string);
+        i += 1;
+      } else if (arg.startsWith("--settings=")) {
+        settingsValues.push(arg.slice("--settings=".length));
+      }
+    }
+    if (settingsValues.length !== 1) return false;
+    const parsedSettings = agySettingsStrictSchema.safeParse(JSON.parse(settingsValues[0]!));
     return parsedSettings.success;
   } catch {
     return false;

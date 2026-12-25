@@ -373,6 +373,9 @@ export function evaluateUsageReadiness(input: {
   snapshotFetchedAtMs?: number | null;
   creditsBurnFreshTtlMs?: number;
   enforceStrictRecoveryGuards?: boolean;
+  /** Whole-slot strict credits isolation: rejects unauthorized credits-bearing slots and stale credits readings even below cutoff. */
+  strictNoCreditsBurn?: boolean;
+  revokedCreditsProviders?: ReadonlySet<string> | null;
 }): UsageReadiness {
   const { provider, model, reports, nowMs, providerMeta } = input;
   const excludeFree = input.enforceStrictRecoveryGuards === true || input.excludeFreePlans !== false;
@@ -466,6 +469,32 @@ export function evaluateUsageReadiness(input: {
     !isProtectedPaidCreditsReport(report) &&
     creditsRemaining !== null &&
     creditsRemaining > 0;
+
+  if (input.strictNoCreditsBurn) {
+    if (input.revokedCreditsProviders?.has(provider)) {
+      return {
+        status: "blocked",
+        reason: "protected_credits",
+        detail: "该槽位 credits 授权已撤销，严格会话拒绝准入",
+      };
+    }
+    const hasCreditsBalance =
+      isCodex &&
+      (creditsRemaining !== null || Boolean(input.knownCreditsProviders?.has(provider)));
+    if (allowCreditsBurn && !creditsFresh) {
+      return {
+        status: "unverifiable",
+        detail: "临期免费 credits 余额读数已过期，严格会话拒绝准入",
+      };
+    }
+    if (!allowCreditsBurn && hasCreditsBalance) {
+      return {
+        status: "blocked",
+        reason: "protected_credits",
+        detail: "目标槽位携带未授权 credits 余额，严格会话整槽隔离",
+      };
+    }
+  }
 
   // Paid-subscription credits cutoff protection is decoupled from `excludeFreePlans` and remains
   // active whenever verified positive credits cannot be burned (including when `allowCreditsBurn`

@@ -40,6 +40,7 @@ export const hostHealthSnapshotSchema = z.object({
   availableProviders: z.array(z.string().max(96)).default([]),
   availableFamilies: z.array(providerBaseFamilySchema).default([]),
   nativeUnattendedModeGuard: z.boolean().optional(),
+  strictCreditsGuardVersion: z.number().int().min(1).optional(),
   disabledFamilies: z.array(providerBaseFamilySchema).default([]),
   providerFamilies: z.record(z.string(), providerBaseFamilySchema).default({}),
   eligibleForOffload: z.boolean().default(false),

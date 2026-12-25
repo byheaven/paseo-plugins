@@ -417,6 +417,8 @@ export class ClusterHealthCollector {
       busyProcessMatches: busyProbe.matches,
       availableProviders,
       availableFamilies: Array.from(families),
+      nativeUnattendedModeGuard: config.policy.nativeUnattendedModeGuard === true,
+      strictCreditsGuardVersion: 2,
       disabledFamilies,
       providerFamilies,
       eligibleForOffload: clusterCfg.enabled && state === "ready" && availableProviders.length > 0,

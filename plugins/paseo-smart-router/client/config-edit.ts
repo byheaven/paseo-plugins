@@ -7,6 +7,7 @@ import {
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   botMatchRuleSchema,
+  clearCreditsAuthorization,
   normalizeRouteId,
   normalizeSmartRouterConfigForWrite,
   parseSmartRouterConfig,
@@ -298,12 +299,17 @@ export function sameValue(a: unknown, b: unknown): boolean {
 
 export function exportConfigJson(config: SmartRouterConfig): string {
   // Re-sanitize and normalize so disallowed providerOptions keys and redundant inherit overrides
-  // are omitted, rollback-compat fields stay valid, and host-private rebound Manager wakeup
-  // bindings/paths never leak into exported JSON.
+  // are omitted, rollback-compat fields stay valid, per-slot credits authorizations/account hashes
+  // never leak across hosts (M2), and host-private rebound Manager wakeup bindings/paths stay private.
   const normalized = normalizeSmartRouterConfigForWrite(parseSmartRouterConfig(config));
   const { qualityBrakePath: _omittedBrakePath, ...reboundPublic } = normalized.recovery.quotaRebound;
+  const sanitizedControls: SmartRouterConfig["providerControls"] = {};
+  for (const [id, ctrl] of Object.entries(normalized.providerControls)) {
+    sanitizedControls[id] = clearCreditsAuthorization(ctrl);
+  }
   const sanitized: SmartRouterConfig = {
     ...normalized,
+    providerControls: sanitizedControls,
     recovery: {
       ...normalized.recovery,
       quotaRebound: {
@@ -411,26 +417,63 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
   }
 
   if ("providerControls" in patch) {
-    const sanitizedControls: SmartRouterConfig["providerControls"] = {};
-    for (const [id, ctrl] of Object.entries(finalConfig.providerControls)) {
-      // Never transfer per-slot credits spending authorization across hosts via JSON import (H9).
-      sanitizedControls[id] = {
-        ...ctrl,
-        allowCreditsBurn: false,
+    const mergedControls: SmartRouterConfig["providerControls"] = {};
+    const copyLocalCreditsAuth = (
+      base: SmartRouterConfig["providerControls"][string],
+      local: SmartRouterConfig["providerControls"][string] | undefined,
+    ): SmartRouterConfig["providerControls"][string] => {
+      const stripped = clearCreditsAuthorization(base);
+      if (!local) return stripped;
+      const out: SmartRouterConfig["providerControls"][string] = {
+        ...stripped,
+        allowCreditsBurn: local.allowCreditsBurn,
       };
+      if (local.creditsKind !== undefined) out.creditsKind = local.creditsKind;
+      if (local.creditsExpiresAt !== undefined) out.creditsExpiresAt = local.creditsExpiresAt;
+      if (local.creditsAccountKey !== undefined) out.creditsAccountKey = local.creditsAccountKey;
+      return out;
+    };
+
+    for (const [id, ctrl] of Object.entries(finalConfig.providerControls)) {
+      // Ignore all imported credits authorization fields while preserving this host's local
+      // credits authorization bindings across cross-host or round-trip config imports (H9, M2).
+      mergedControls[id] = copyLocalCreditsAuth(ctrl, current.providerControls[id]);
+    }
+    for (const [id, localCtrl] of Object.entries(current.providerControls)) {
+      if (Object.hasOwn(mergedControls, id)) continue;
+      if (
+        localCtrl.allowCreditsBurn ||
+        localCtrl.creditsKind !== undefined ||
+        localCtrl.creditsExpiresAt !== undefined ||
+        localCtrl.creditsAccountKey !== undefined
+      ) {
+        mergedControls[id] = { ...localCtrl };
+      }
     }
     finalConfig = {
       ...finalConfig,
-      providerControls: sanitizedControls,
+      providerControls: mergedControls,
     };
   }
 
   if ("recovery" in patch) {
     const localRebound = current.recovery.quotaRebound;
+    const rawRecovery = patch.recovery as Record<string, unknown> | undefined;
+    const rawRebound =
+      rawRecovery && typeof rawRecovery === "object" && !Array.isArray(rawRecovery)
+        ? (rawRecovery.quotaRebound as Record<string, unknown> | undefined)
+        : undefined;
+    const hasExplicitExpiringPump = Boolean(
+      rawRebound &&
+        typeof rawRebound === "object" &&
+        !Array.isArray(rawRebound) &&
+        Object.hasOwn(rawRebound, "expiringPump"),
+    );
     const {
       managerWakeEnabled: _dropWake,
       managerTargets: _dropTargets,
       qualityBrakePath: _dropBrake,
+      expiringPump: importedExpiringPump,
       ...importedRebound
     } = finalConfig.recovery.quotaRebound;
     finalConfig = {
@@ -441,6 +484,10 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
           ...importedRebound,
           managerWakeEnabled: localRebound.managerWakeEnabled,
           managerTargets: localRebound.managerTargets.map((t) => ({ ...t })),
+          // Preserve local expiring-pump settings when importing legacy recovery JSON (M2).
+          expiringPump: hasExplicitExpiringPump
+            ? { ...importedExpiringPump, enabled: localRebound.expiringPump.enabled }
+            : { ...localRebound.expiringPump },
           ...(localRebound.qualityBrakePath !== undefined
             ? { qualityBrakePath: localRebound.qualityBrakePath }
             : {}),

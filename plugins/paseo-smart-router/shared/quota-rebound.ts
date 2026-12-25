@@ -1,41 +1,60 @@
 import { z } from "zod";
-import { isOmpUltra } from "./omp-quota";
+import { isOmpUltra, matchesUsage } from "./omp-quota";
 import {
+  buildProviderMetaMap,
   cooldownModelPoolSchema,
   isAntigravityFamily,
   isClaudeFamily,
   isCodexFamily,
   isFamilyDisabled,
+  resolveModelFamily,
   resolveProviderBaseFamily,
   type CooldownModelPool,
   type CooldownWindowKind,
+  type ModelFamily,
   type ProviderBaseFamily,
   type ProviderCooldownEntry,
   type ProviderRuntimeMeta,
 } from "./provider-family";
 import {
+  DEFAULT_EXPIRING_PUMP_CREDITS_WINDOW_HOURS,
+  DEFAULT_EXPIRING_PUMP_MIN_CREDITS_REMAINING,
+  DEFAULT_EXPIRING_PUMP_MIN_REMAINING_PCT,
   DEFAULT_REBOUND_MIN_DROP_PP,
   DEFAULT_REBOUND_MIN_REMAINING_PCT,
   DEFAULT_REBOUND_MIN_URGENCY_PCT_PER_HOUR,
   DEFAULT_SESSION_CUTOFF_PCT,
   DEFAULT_THAW_BELOW_PCT,
   DEFAULT_WEEKLY_CUTOFF_PCT,
+  isAuthorizedExpiringFreeCredits,
+  isBlockedByNoCreditsBurn,
+  parseCreditsExpiresAtMs,
+  type ExpiringSurplusPumpPolicyConfig,
   type ProviderControlConfig,
   type QuotaReboundPolicyConfig,
   type RoutingPolicyConfig,
 } from "./settings";
 import {
+  getCodexCreditsRemaining,
+  getCodexCreditsState,
+  hasConflictingUsageReports,
   isFiveHourSessionWindow,
+  isPaidSubscriptionPlanReport,
   isPartnerModel,
+  isProtectedPaidCreditsReport,
   isSpecialtyQuotaWindow,
   isThirtyDayFreeWindow,
   isWeeklySubscriptionWindow,
+  type CodexCreditsState,
+  type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "./usage-types";
 
 export const MAX_EVIDENCE_AGE_MS = 5 * 60_000;
+export const CREDITS_PUMP_FRESH_TTL_MS = 60_000;
 export const MAX_FUTURE_SKEW_MS = 60_000;
 export const MAX_CONFIRMATION_SPAN_MS = 30 * 60_000;
+export const MAX_IDLE_POLL_GAP_MS = 15 * 60_000;
 export const RESET_JITTER_TOLERANCE_MS = 15 * 60_000;
 export const RESET_CYCLE_BUCKET_MS = 15 * 60_000;
 export const HIGH_WATER_SPIKE_THRESHOLD_PP = 25;
@@ -65,12 +84,17 @@ export interface ProviderObservationEvidence {
   accountKey: string | null;
   sourceKind: EvidenceSourceKind;
   probeId: string;
+  /** Monotonic refresh cycle sequence so CLI + direct probe inside one refresh cannot double-confirm (H2). */
+  refreshSeq?: number;
   probeStartedAtMs: number;
   observedAtMs: number;
   isConflicting: boolean;
   isMetered: boolean;
   isFreeOrProtected: boolean;
   hasPaidCredits: boolean;
+  creditsState?: CodexCreditsState;
+  creditsRemaining?: number | null;
+  creditsObservedAtMs?: number | null;
   ompGoogleUltra?: boolean;
   authStatus: "authenticated" | "unauthenticated" | "unknown";
   planLabel: string | null;
@@ -584,6 +608,8 @@ export function evaluateStrictSubscriptionAdmission(params: {
   disabledProviders?: ReadonlySet<string> | null;
   disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | null;
   knownProtectedProviders?: ReadonlySet<string> | null;
+  knownCreditsProviders?: ReadonlySet<string> | null;
+  revokedCreditsProviders?: ReadonlySet<string> | null;
   cooldowns?: readonly ProviderCooldownEntry[] | null;
   capabilities?: ProviderWindowCapabilities;
   requiredBlockingWindowIds?: readonly string[];
@@ -604,8 +630,29 @@ export function evaluateStrictSubscriptionAdmission(params: {
 
   const { provider, model, sample, policy, nowMs } = params;
   const control = params.providerControls?.[provider];
-  // C1: Whole-slot exclusion for any slot opted in to burn extra credits.
-  if (control?.allowCreditsBurn === true) return deny("credits_burn_slot_excluded");
+  const hasCreditsBalance = Boolean(
+    sample?.hasPaidCredits ||
+      sample?.creditsState === "positive" ||
+      params.knownCreditsProviders?.has(provider),
+  );
+  const creditsFresh = sample
+    ? isFreshCreditsObservationTime(sample.creditsObservedAtMs ?? sample.observedAtMs, nowMs)
+    : false;
+  // Whole-slot exclusion for revoked, paid, unmarked, expired, stale-balance, unauthorized-credits,
+  // or account-mismatched slots; pure subscription slots and freshly verified authorized
+  // `expiring_free` bonus credits slots remain eligible when their windows pass.
+  if (
+    isBlockedByNoCreditsBurn(control, {
+      nowMs,
+      accountKey: sample?.accountKey,
+      providerId: provider,
+      revokedProviders: params.revokedCreditsProviders,
+      hasCreditsBalance,
+      creditsFresh,
+    })
+  ) {
+    return deny("credits_burn_slot_excluded");
+  }
   if (control?.paused === true) return deny("paused_globally");
   if (params.disabledProviders?.has(provider)) return deny("disabled_on_host");
   const family = resolveProviderBaseFamily(provider, params.providerMeta);
@@ -1094,4 +1141,520 @@ export function stepWindowReboundState(params: {
   }
 
   return { next, confirmed: null, changed: true };
+}
+
+export const expiringPumpConfirmRecordSchema = z.object({
+  firstObservedAtMs: z.number(),
+  firstRefreshSeq: z.number().int().nullable().default(null),
+  firstProbeId: z.string().min(1).max(128),
+  lastObservedAtMs: z.number(),
+  lastRefreshSeq: z.number().int().nullable().default(null),
+  lastProbeId: z.string().min(1).max(128),
+  resetsAtMs: z.number().nullable().optional(),
+  confirmed: z.boolean().default(false),
+});
+
+export type ExpiringPumpConfirmRecord = z.output<typeof expiringPumpConfirmRecordSchema>;
+
+export const expiringPumpTargetStateSchema = z.object({
+  lastWakeAtMs: z.number().nullable().default(null),
+  lastWakeMessageId: z.string().nullable().default(null),
+  lastWakeDeliveryKey: z.string().nullable().default(null),
+  lastWakeStatus: z.enum(["none", "awaiting_outcome", "productive", "no_new_work"]).default("none"),
+  observeDeadlineMs: z.number().nullable().default(null),
+  cooldownUntilMs: z.number().default(0),
+  consecutiveNoWorkWakes: z.number().int().min(0).default(0),
+  baselineAgentKeys: z.array(z.string()).max(600).default([]),
+  lastCandidateSummary: z.string().max(400).nullable().default(null),
+});
+
+export type ExpiringPumpTargetState = z.output<typeof expiringPumpTargetStateSchema>;
+
+export const persistedExpiringPumpStateSchema = z.object({
+  version: z.literal(1),
+  idleSinceMs: z.number().nullable().default(null),
+  consecutiveIdlePolls: z.number().int().min(0).default(0),
+  lastIdleCheckAtMs: z.number().nullable().default(null),
+  lastIdleRefreshSeq: z.number().int().nullable().default(null),
+  lastActiveAtMs: z.number().nullable().default(null),
+  confirmations: z.record(z.string(), expiringPumpConfirmRecordSchema).default({}),
+  deliveries: z.record(z.string(), quotaReboundDeliveryRecordSchema).default({}),
+  targets: z.record(z.string(), expiringPumpTargetStateSchema).default({}),
+  updatedAt: z.string().optional(),
+});
+
+export type PersistedExpiringPumpState = z.output<typeof persistedExpiringPumpStateSchema>;
+
+export type ExpiringSurplusCandidate =
+  | {
+      kind: "subscription_expiring";
+      candidateKey: string;
+      provider: string;
+      accountKey: string;
+      baseFamily: ProviderBaseFamily;
+      modelFamily: ModelFamily;
+      modelPool?: CooldownModelPool;
+      windowId: string;
+      windowKind: "weekly" | "monthly";
+      usedPct: number;
+      remainingPct: number;
+      resetsAtMs: number;
+      hoursToReset: number;
+      burnUrgency: number;
+      shortWindowUsedPct: number | null;
+      observedAtMs: number;
+      refreshSeq?: number;
+      probeId: string;
+    }
+  | {
+      kind: "expiring_free_credits";
+      candidateKey: string;
+      provider: string;
+      accountKey: string;
+      baseFamily: ProviderBaseFamily;
+      modelFamily: ModelFamily;
+      creditsRemaining: number;
+      creditsExpiresAtMs: number | null;
+      hoursToExpiry: number | null;
+      shortWindowUsedPct: number | null;
+      observedAtMs: number;
+      creditsObservedAtMs: number;
+      refreshSeq?: number;
+      probeId: string;
+    };
+
+export interface BusyAgentShape {
+  status?: string | null;
+  archivedAt?: string | null;
+  internal?: boolean | null;
+  activeTurn?: unknown;
+  nextTurnPending?: boolean | null;
+  backgroundWork?: { count?: number | null; runningCount?: number | null } | null;
+  waitingOn?: number | null;
+  localWaitingOn?: number | null;
+  pendingPermissions?: readonly unknown[] | null;
+}
+
+/**
+ * Complete anti-false-idle predicate aligned with Paseo runtime fields (H4):
+ * treats running/initializing turns, queued next turns, any active background work,
+ * waiting subscriptions (`waitingOn` / `localWaitingOn`), and pending permission requests
+ * as busy so transient turn gaps or subagent waits never register as idle.
+ */
+export function isAgentBusyForIdlePump(agent: BusyAgentShape): boolean {
+  if (agent.archivedAt) return false;
+  if (agent.status === "running" || agent.status === "initializing") return true;
+  if (agent.activeTurn) return true;
+  if (agent.nextTurnPending === true) return true;
+  if ((agent.backgroundWork?.count ?? 0) > 0 || (agent.backgroundWork?.runningCount ?? 0) > 0) {
+    return true;
+  }
+  if (agent.status !== "closed") {
+    if ((agent.waitingOn ?? 0) > 0 || (agent.localWaitingOn ?? 0) > 0) return true;
+    if (Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length > 0) return true;
+  }
+  return false;
+}
+
+export function isFreshCreditsObservationTime(observedAtMs: number | null | undefined, nowMs: number): boolean {
+  if (typeof observedAtMs !== "number" || !Number.isFinite(observedAtMs)) return false;
+  const age = nowMs - observedAtMs;
+  return age >= -MAX_FUTURE_SKEW_MS && age <= CREDITS_PUMP_FRESH_TTL_MS;
+}
+
+function representativeModelForPool(
+  provider: string,
+  modelPool: CooldownModelPool | undefined,
+  ompGoogleUltra?: boolean,
+): string {
+  if (provider === "omp" && ompGoogleUltra) return "google-ai-ultra/gemini-4-neon";
+  if (modelPool === "3p") return "claude-opus";
+  if (modelPool === "gemini") return "gemini-4-neon";
+  return "";
+}
+
+/**
+ * Pure evaluator producing all currently qualifying expiring surplus candidates across
+ * (1) pure subscription expiring windows and (2) explicitly authorized `expiring_free` credits slots.
+ * Enforces live routing-report agreement (H1), 60s credits freshness, account-key binding (C3),
+ * short-window headroom, and strict exclusion of paid/unmarked/expired/revoked credits.
+ */
+export function evaluateExpiringPumpCandidates(params: {
+  samples: readonly ProviderObservationEvidence[];
+  reports: readonly NormalizedUsageReport[];
+  policy: RoutingPolicyConfig;
+  pumpPolicy: ExpiringSurplusPumpPolicyConfig;
+  providerControls?: Readonly<Record<string, ProviderControlConfig>> | null;
+  providerMeta?: ReadonlyMap<string, ProviderRuntimeMeta> | readonly ProviderRuntimeMeta[] | null;
+  disabledProviders?: ReadonlySet<string> | null;
+  disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | null;
+  knownProtectedProviders?: ReadonlySet<string> | null;
+  knownCreditsProviders?: ReadonlySet<string> | null;
+  revokedCreditsProviders?: ReadonlySet<string> | null;
+  cooldowns?: readonly ProviderCooldownEntry[] | null;
+  getCapabilities?: (provider: string, accountKey: string) => ProviderWindowCapabilities | undefined;
+  pendingReboundWindowKeys?: ReadonlySet<string> | null;
+  nowMs: number;
+}): ExpiringSurplusCandidate[] {
+  const { samples, reports, policy, pumpPolicy, nowMs } = params;
+  const metaMap =
+    params.providerMeta instanceof Map
+      ? params.providerMeta
+      : buildProviderMetaMap(params.providerMeta as readonly ProviderRuntimeMeta[] | undefined);
+  const minSubRemainingPct = Math.max(
+    policy.expiringMinRemainingPct,
+    pumpPolicy.minSubscriptionRemainingPct ?? DEFAULT_EXPIRING_PUMP_MIN_REMAINING_PCT,
+  );
+  const creditsWindowHours =
+    pumpPolicy.creditsExpiringWindowHours ?? DEFAULT_EXPIRING_PUMP_CREDITS_WINDOW_HOURS;
+  const minCreditsRemaining =
+    pumpPolicy.minCreditsRemaining ?? DEFAULT_EXPIRING_PUMP_MIN_CREDITS_REMAINING;
+
+  const out: ExpiringSurplusCandidate[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const sample of samples) {
+    if (
+      !sample.accountKey ||
+      sample.isConflicting ||
+      sample.isMetered ||
+      sample.isFreeOrProtected ||
+      sample.authStatus === "unauthenticated" ||
+      !isFreshObservationTime(sample.observedAtMs, nowMs)
+    ) {
+      continue;
+    }
+
+    const provider = sample.provider;
+    const control = params.providerControls?.[provider];
+    if (control?.paused === true) continue;
+    if (params.disabledProviders?.has(provider)) continue;
+    const baseFamily = resolveProviderBaseFamily(provider, metaMap);
+    if (isFamilyDisabled(baseFamily, params.disabledFamilies)) continue;
+    if (params.knownProtectedProviders?.has(provider)) continue;
+    const meta = metaMap.get(provider);
+    if (meta?.enabled === false) continue;
+    if (meta?.hasApiKeyEnv || meta?.billingMode === "metered" || control?.billingMode === "metered") {
+      continue;
+    }
+    if (meta?.authStatus === "unauthenticated") continue;
+
+    // 1) Pure subscription expiring windows (weekly or OMP Ultra monthly).
+    // Strictly exclude any slot carrying extra credits, configured with `allowCreditsBurn`, or revoked
+    // from the pure-subscription branch (authorized `expiring_free` slots are evaluated in branch 2).
+    const slotCarriesOrAllowsCredits = Boolean(
+      control?.allowCreditsBurn === true ||
+        sample.hasPaidCredits ||
+        sample.creditsState === "positive" ||
+        params.knownCreditsProviders?.has(provider) ||
+        params.revokedCreditsProviders?.has(provider),
+    );
+    const longWindows = slotCarriesOrAllowsCredits
+      ? []
+      : sample.windows.filter(
+          (w): w is WindowSampleEvidence & { windowKind: "weekly" | "monthly" } =>
+            w.windowKind === "weekly" || w.windowKind === "monthly",
+        );
+    for (const w of longWindows) {
+      if (w.resetsAtMs === null || w.resetsAtMs <= nowMs) continue;
+      const winKey = windowStateKey(provider, sample.accountKey, w.windowId);
+      if (params.pendingReboundWindowKeys?.has(winKey)) continue;
+
+      const hoursToReset = (w.resetsAtMs - nowMs) / 3_600_000;
+      if (hoursToReset > policy.expiringWindowHours) continue;
+      if (w.remainingPct <= policy.expiringMinRemainingPct || w.remainingPct < minSubRemainingPct) {
+        continue;
+      }
+
+      const repModel = representativeModelForPool(provider, w.modelPool, sample.ompGoogleUltra);
+      const matchingReports = reports.filter((r) => matchesUsage(r, provider, repModel));
+      if (matchingReports.length !== 1 || hasConflictingUsageReports(matchingReports)) continue;
+      if (matchingReports[0]!.status !== "available") continue;
+
+      const admission = evaluateStrictSubscriptionAdmission({
+        provider,
+        model: repModel,
+        sample,
+        policy,
+        providerControls: params.providerControls,
+        providerMeta: metaMap,
+        disabledProviders: params.disabledProviders,
+        disabledFamilies: params.disabledFamilies,
+        knownProtectedProviders: params.knownProtectedProviders,
+        knownCreditsProviders: params.knownCreditsProviders,
+        revokedCreditsProviders: params.revokedCreditsProviders,
+        cooldowns: params.cooldowns,
+        capabilities: params.getCapabilities?.(provider, sample.accountKey),
+        nowMs,
+        requireShortWindowHeadroomForManager: true,
+      });
+      if (!admission.admitted || !admission.isExpiring) continue;
+
+      const candidateKey = `sub:${provider}:${sample.accountKey}:${w.windowId}`;
+      if (seenKeys.has(candidateKey)) continue;
+      seenKeys.add(candidateKey);
+
+      const urgency = computeWindowUrgency({
+        remainingPct: w.remainingPct,
+        resetsAtMs: w.resetsAtMs,
+        nowMs,
+        windowKind: w.windowKind,
+        durationSeconds: w.durationSeconds,
+      });
+
+      out.push({
+        kind: "subscription_expiring",
+        candidateKey,
+        provider,
+        accountKey: sample.accountKey,
+        baseFamily,
+        modelFamily: resolveModelFamily(provider, repModel, metaMap),
+        ...(w.modelPool ? { modelPool: w.modelPool } : {}),
+        windowId: w.windowId,
+        windowKind: w.windowKind,
+        usedPct: w.usedPct,
+        remainingPct: w.remainingPct,
+        resetsAtMs: w.resetsAtMs,
+        hoursToReset,
+        burnUrgency: urgency.urgency ?? w.remainingPct / Math.max(0.25, hoursToReset),
+        shortWindowUsedPct: admission.shortWindowUsedPct,
+        observedAtMs: sample.observedAtMs,
+        ...(sample.refreshSeq !== undefined ? { refreshSeq: sample.refreshSeq } : {}),
+        probeId: sample.probeId,
+      });
+    }
+
+    // 2) Explicitly authorized expiring free bonus credits (Codex paid subscription slots only).
+    if (
+      isCodexFamily(provider, metaMap) &&
+      isAuthorizedExpiringFreeCredits(control, {
+        nowMs,
+        accountKey: sample.accountKey,
+        providerId: provider,
+        revokedProviders: params.revokedCreditsProviders,
+      })
+    ) {
+      const creditsObservedAtMs = sample.creditsObservedAtMs ?? sample.observedAtMs;
+      if (!isFreshCreditsObservationTime(creditsObservedAtMs, nowMs)) continue;
+      if (
+        sample.creditsState !== "positive" ||
+        typeof sample.creditsRemaining !== "number" ||
+        !Number.isFinite(sample.creditsRemaining) ||
+        sample.creditsRemaining < minCreditsRemaining
+      ) {
+        continue;
+      }
+
+      // Live routing-report agreement (H1): routing cache must also agree on positive credits with zero conflict.
+      const matchingReports = reports.filter((r) => matchesUsage(r, provider, null));
+      if (matchingReports.length !== 1) continue;
+      const liveReport = matchingReports[0]!;
+      if (
+        liveReport.status !== "available" ||
+        !isPaidSubscriptionPlanReport(liveReport) ||
+        isProtectedPaidCreditsReport(liveReport) ||
+        getCodexCreditsState(liveReport) !== "positive"
+      ) {
+        continue;
+      }
+      const liveCredits = getCodexCreditsRemaining(liveReport);
+      if (liveCredits === null || liveCredits < minCreditsRemaining) continue;
+      const effectiveCredits = Math.min(sample.creditsRemaining, liveCredits);
+
+      // Optional explicit expiry window enforcement (blank/malformed fails closed).
+      let expiresAtMs: number | null = null;
+      let hoursToExpiry: number | null = null;
+      if (control?.creditsExpiresAt !== undefined) {
+        const parsed = parseCreditsExpiresAtMs(control.creditsExpiresAt);
+        if (parsed === null || !Number.isFinite(parsed) || parsed <= nowMs) continue;
+        expiresAtMs = parsed;
+        hoursToExpiry = (parsed - nowMs) / 3_600_000;
+        if (hoursToExpiry > creditsWindowHours) continue;
+      }
+
+      // Respect active cooldowns and short-window starvation guard (when 5h window exists).
+      const hasActiveCooldown = (params.cooldowns ?? []).some((cd) => {
+        const untilMs = Date.parse(cd.untilIso);
+        return Number.isFinite(untilMs) && untilMs > nowMs && cd.provider === provider && !cd.scope;
+      });
+      if (hasActiveCooldown) continue;
+
+      const fiveHour = sample.windows.find((w) => w.windowKind === "session");
+      const caps = params.getCapabilities?.(provider, sample.accountKey);
+      if (caps?.hasFiveHourWindow && !fiveHour) continue;
+      const sessionLimit = Math.min(
+        MANAGER_SHORT_WINDOW_MAX_USED_PCT,
+        SURPLUS_NORMAL_STOP_PCT,
+        policy.sessionCutoffPct,
+      );
+      if (fiveHour && fiveHour.usedPct >= sessionLimit) continue;
+
+      const expiryTag = expiresAtMs !== null ? resetCycleBucket(expiresAtMs) : "open";
+      const candidateKey = `credits:${provider}:${sample.accountKey}:${expiryTag}`;
+      if (seenKeys.has(candidateKey)) continue;
+      seenKeys.add(candidateKey);
+
+      out.push({
+        kind: "expiring_free_credits",
+        candidateKey,
+        provider,
+        accountKey: sample.accountKey,
+        baseFamily,
+        modelFamily: resolveModelFamily(provider, null, metaMap),
+        creditsRemaining: effectiveCredits,
+        creditsExpiresAtMs: expiresAtMs,
+        hoursToExpiry,
+        shortWindowUsedPct: fiveHour ? fiveHour.usedPct : null,
+        observedAtMs: sample.observedAtMs,
+        creditsObservedAtMs,
+        ...(sample.refreshSeq !== undefined ? { refreshSeq: sample.refreshSeq } : {}),
+        probeId: sample.probeId,
+      });
+    }
+  }
+
+  // Deterministic urgency ordering: shortest expiry / highest burn urgency first.
+  out.sort((a, b) => {
+    const urgA =
+      a.kind === "subscription_expiring"
+        ? a.burnUrgency
+        : a.hoursToExpiry !== null
+          ? 100 / Math.max(0.25, a.hoursToExpiry)
+          : 0.5;
+    const urgB =
+      b.kind === "subscription_expiring"
+        ? b.burnUrgency
+        : b.hoursToExpiry !== null
+          ? 100 / Math.max(0.25, b.hoursToExpiry)
+          : 0.5;
+    if (Math.abs(urgA - urgB) > 1e-6) return urgB - urgA;
+    return a.candidateKey.localeCompare(b.candidateKey);
+  });
+
+  return out;
+}
+
+/**
+ * Pure two-refresh-cycle confirmation tracker for expiring pump candidates (H2).
+ * Prevents a single-poll glitch (e.g. 87% -> 84% or transient credits probe) or two probes inside
+ * the same refresh cycle from firing a wakeup.
+ */
+export function stepExpiringPumpConfirmations(params: {
+  existing: ReadonlyMap<string, ExpiringPumpConfirmRecord>;
+  candidates: readonly ExpiringSurplusCandidate[];
+  /** Providers actually refreshed in this cycle; absent keys from refreshed providers are reset. */
+  refreshedProviders?: ReadonlySet<string> | null;
+  nowMs: number;
+}): {
+  next: Map<string, ExpiringPumpConfirmRecord>;
+  confirmed: ExpiringSurplusCandidate[];
+  changed: boolean;
+} {
+  const { existing, candidates, refreshedProviders, nowMs } = params;
+  const next = new Map<string, ExpiringPumpConfirmRecord>();
+  const currentKeys = new Set(candidates.map((c) => c.candidateKey));
+  let changed = false;
+
+  // Retain unexpired confirmations for providers NOT refreshed in this partial tick (e.g. AGY vs base).
+  for (const [key, rec] of existing) {
+    if (currentKeys.has(key)) continue;
+    const parts = key.split(":");
+    const provider = parts[1] ?? "";
+    const wasRefreshed = !refreshedProviders || refreshedProviders.has(provider);
+    if (wasRefreshed || nowMs - rec.lastObservedAtMs > MAX_CONFIRMATION_SPAN_MS) {
+      changed = true;
+      continue;
+    }
+    next.set(key, rec);
+  }
+
+  const confirmed: ExpiringSurplusCandidate[] = [];
+
+  for (const cand of candidates) {
+    const prev = existing.get(cand.candidateKey);
+    const seq = typeof cand.refreshSeq === "number" ? cand.refreshSeq : null;
+    const candResetMs = cand.kind === "subscription_expiring" ? cand.resetsAtMs : cand.creditsExpiresAtMs;
+    const sameCycle =
+      !prev ||
+      prev.resetsAtMs === undefined ||
+      prev.resetsAtMs === null ||
+      candResetMs === null ||
+      isSameResetCycle(prev.resetsAtMs, candResetMs);
+    const gapSinceLast = prev ? cand.observedAtMs - prev.lastObservedAtMs : 0;
+    const gapFromNow = prev ? nowMs - prev.lastObservedAtMs : 0;
+    const confirmationExpired = Boolean(
+      prev &&
+        (gapSinceLast < 0 ||
+          gapSinceLast > MAX_CONFIRMATION_SPAN_MS ||
+          gapFromNow > MAX_CONFIRMATION_SPAN_MS),
+    );
+    if (!prev || !sameCycle || confirmationExpired) {
+      next.set(cand.candidateKey, {
+        firstObservedAtMs: cand.observedAtMs,
+        firstRefreshSeq: seq,
+        firstProbeId: cand.probeId,
+        lastObservedAtMs: cand.observedAtMs,
+        lastRefreshSeq: seq,
+        lastProbeId: cand.probeId,
+        resetsAtMs: candResetMs,
+        confirmed: false,
+      });
+      changed = true;
+      continue;
+    }
+
+    const distinctRefresh =
+      seq !== null && prev.firstRefreshSeq !== null
+        ? seq > prev.firstRefreshSeq
+        : cand.probeId !== prev.firstProbeId;
+    const strictlyNewerObs = cand.observedAtMs > prev.firstObservedAtMs;
+    const withinSpan = cand.observedAtMs - prev.firstObservedAtMs <= MAX_CONFIRMATION_SPAN_MS;
+
+    if (prev.confirmed) {
+      const updated: ExpiringPumpConfirmRecord = {
+        ...prev,
+        lastObservedAtMs: Math.max(prev.lastObservedAtMs, cand.observedAtMs),
+        lastRefreshSeq: seq ?? prev.lastRefreshSeq,
+        lastProbeId: cand.probeId,
+        resetsAtMs: candResetMs,
+      };
+      next.set(cand.candidateKey, updated);
+      if (updated.lastObservedAtMs !== prev.lastObservedAtMs || updated.lastProbeId !== prev.lastProbeId) {
+        changed = true;
+      }
+      confirmed.push(cand);
+      continue;
+    }
+
+    if (distinctRefresh && strictlyNewerObs && withinSpan) {
+      next.set(cand.candidateKey, {
+        ...prev,
+        lastObservedAtMs: cand.observedAtMs,
+        lastRefreshSeq: seq,
+        lastProbeId: cand.probeId,
+        resetsAtMs: candResetMs,
+        confirmed: true,
+      });
+      changed = true;
+      confirmed.push(cand);
+    } else if (!withinSpan) {
+      // Previous observation expired; restart 2-cycle confirmation window cleanly.
+      next.set(cand.candidateKey, {
+        firstObservedAtMs: cand.observedAtMs,
+        firstRefreshSeq: seq,
+        firstProbeId: cand.probeId,
+        lastObservedAtMs: cand.observedAtMs,
+        lastRefreshSeq: seq,
+        lastProbeId: cand.probeId,
+        resetsAtMs: candResetMs,
+        confirmed: false,
+      });
+      changed = true;
+    } else {
+      // Same refresh cycle or identical upstream timestamp: hold unconfirmed without advancing.
+      next.set(cand.candidateKey, prev);
+    }
+  }
+
+  return { next, confirmed, changed };
 }
