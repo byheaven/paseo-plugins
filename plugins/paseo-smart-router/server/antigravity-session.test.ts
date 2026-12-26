@@ -241,3 +241,26 @@ describe("official session continuity", () => {
     }
   });
 });
+
+test("a null load response ends history replay", () => {
+  const guard = createGuard();
+  guard.incoming(JSON.stringify({ method: "session/load", id: 1, params: { sessionId } }));
+  guard.outgoing(JSON.stringify(tool("history")));
+  guard.outgoing(JSON.stringify({ id: 1, result: null }));
+  guard.outgoing(JSON.stringify(tool("active")));
+  expect(guard.getInterruptedSnapshot().map(c => c.toolCallId)).toEqual(["active"]);
+});
+
+test("partial updates cannot revive explicit daemons", () => {
+  const guard = createGuard();
+  guard.outgoing(JSON.stringify(tool("daemon", { rawInput: { IsDaemon: true, CommandLine: "bun run dev" } })));
+  guard.outgoing(JSON.stringify(tool("daemon", { sessionUpdate: "tool_call_update", rawInput: undefined })));
+  expect(guard.getInterruptedSnapshot()).toEqual([]);
+});
+
+test("a parent prompt cannot detach a forwarded child command", () => {
+  const guard = createGuard();
+  guard.incoming(JSON.stringify(prompt));
+  guard.outgoing(JSON.stringify(tool("12345678-1234-1234-1234-123456789abc:child")));
+  expect(guard.outgoing(JSON.stringify(end))).toEqual(lines([end]));
+});

@@ -195,6 +195,7 @@ async function createHarness(options: {
   disabledProviders?: Set<string>;
   timelineEntries?: unknown[];
   timelinePageExtra?: Record<string, unknown>;
+  duringProbe?: () => void;
   switchError?: Error;
   checkAntigravityNoCredits?: (provider: string) => Promise<boolean>;
   workspaceBackground?: boolean;
@@ -301,7 +302,7 @@ async function createHarness(options: {
     statePath: join(dir, "usage-state.json"),
     readProviderMeta: async () => parsedMeta,
     readDisabledProviders: async () => options.disabledProviders ?? new Set<string>(),
-    probeUsage: async () => reports,
+    probeUsage: async () => { options.duringProbe?.(); return reports; },
   });
 
   const decisionLog = new DecisionLogStore(join(dir, "decisions.json"));
@@ -312,7 +313,7 @@ async function createHarness(options: {
   const config = options.config ?? parseSmartRouterConfig({});
   const coordinator = new CyberPolicyFailoverCoordinator(reporter, {
     now: () => now,
-    getConfig: () => config,
+    getConfig: () => options.config ?? config,
     usageCache,
     decisionLog,
     checkAntigravityNoCredits: options.checkAntigravityNoCredits,
@@ -1363,4 +1364,21 @@ describe("CyberPolicyFailoverCoordinator end-to-end failover", () => {
     await hNonOpenAi.coordinator.recover(hNonOpenAi.paseo as never);
     expect(hNonOpenAi.switches).toHaveLength(0);
   });
+});
+
+test.each(["switch", "family"])("probe invalidation revokes %s authorization", async kind => {
+  const opts = {
+    config: parseSmartRouterConfig({ routes: [] }),
+    reports: [codexReport(), claudeReport()],
+    duringProbe: () => {
+      opts.config = parseSmartRouterConfig({ routes: [], ...(kind === "switch"
+        ? { recovery: { routeFailoverEnabled: false } } : { cluster: { disabledFamilies: ["claude"] } }) });
+    },
+  };
+  const h = await createHarness(opts);
+  await h.coordinator.onTurnAfter({
+    agent: h.agent as never, turnId: "turn-1",
+    outcome: { kind: "failed", error: { message: REAL_CYBER_POLICY_ERROR } },
+  }, h.paseo as never);
+  expect(h.switches).toHaveLength(0);
 });

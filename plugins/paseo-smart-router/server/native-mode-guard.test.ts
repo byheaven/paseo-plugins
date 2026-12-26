@@ -1562,6 +1562,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
 
   test("M1: agent.permission.before hook is registered only while policy.nativeUnattendedModeGuard is enabled", async () => {
     const activeHooks = new Set<string>();
+    const callbacks = new Map<string, (...args: any[]) => Promise<void>>();
     let settingsListener: ((state: { status: "ready"; revision: string; values: unknown }) => void) | null = null;
 
     const fakeServer = {
@@ -1583,7 +1584,8 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
       registerUsageSource: () => {},
       registerWorktreeManager: () => () => {},
       registerTunnelProvider: () => () => {},
-      addHook: (name: string) => {
+      addHook: (name: string, fn: (...args: any[]) => Promise<void>) => {
+        callbacks.set(name, fn);
         activeHooks.add(name);
         return () => {
           activeHooks.delete(name);
@@ -1609,6 +1611,30 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         values: parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } }),
       });
       expect(activeHooks.has("agent.permission.before")).toBe(true);
+
+      const key = "smart-router.pendingNativeMode";
+      const checkpoint = { agentId: "guarded", provider: "codex", turnId: "first",
+        fromModeId: "auto", fromPlan: false, toModeId: "full-access" };
+      const agent = {
+        id: "guarded", provider: "codex", currentModeId: "full-access", activeTurn: { turnId: "first" },
+        labels: { "paseo.parent-agent-id": "parent" }, metadata: { [key]: checkpoint },
+        pendingPermissions: [],
+      };
+      const handle = {
+        refresh: async () => ({ agent: structuredClone(agent) }),
+        setMetadata: async (patch: Record<string, unknown>) => { Object.assign(agent.metadata, patch); },
+      };
+      const paseo = {
+        agents: { ref: () => handle, list: async () => ({ entries: [{ agent }] }) },
+        providers: { refresh: async () => {}, snapshot: async () => ({ providers: [] }) },
+      };
+      await callbacks.get("agent.permission.before")!(
+        { agent, request: { id: "question", kind: "question" } }, { paseo });
+      await Bun.sleep(20);
+      expect(agent.metadata[key]).toMatchObject({ turnId: "first" });
+      settingsListener?.({ status: "loading" } as never);
+      expect(activeHooks.has("agent.permission.before")).toBe(false);
+      expect(agent.metadata[key]).toMatchObject({ turnId: "first" });
 
       // Flip back OFF -> unregistered immediately
       settingsListener?.({
@@ -2007,6 +2033,38 @@ describe("late dispatch during the first turn", () => {
       d.guard.dispose();
     });
   }
+
+  test("first-turn permissions survive mode publication before the initial snapshot", async () => {
+    const d = dispatch();
+    const read = d.handle.refresh;
+    const published = Promise.withResolvers<void>();
+    d.handle.refresh = async () => { await published.promise; return read(); };
+    d.deps.setAgentMode = async ({ modeId }) => {
+      d.agent.currentModeId = modeId;
+      published.resolve();
+      return { notice: { type: "deferred", message: "Applies next turn" } };
+    };
+    try {
+      d.open();
+      d.queue("early");
+      await d.create();
+      await d.notify(d.queue("late"));
+      await d.finish();
+      expect(d.allowed).toEqual(["early", "late"]);
+    } finally { d.guard.dispose(); }
+  });
+
+  test("a lagging plan exit can converge to acceptEdits on the next permission", async () => {
+    const d = dispatch("claude", "plan", "bypassPermissions");
+    try {
+      d.open();
+      d.queue("exit", "plan").name = "ExitPlanMode";
+      await d.create();
+      d.agent.currentModeId = "acceptEdits";
+      await d.notify(d.queue("tool"));
+      expect(d.allowed).toEqual(["exit", "tool"]);
+    } finally { d.guard.dispose(); }
+  });
 
   test("Claude ExitPlanMode uses the bypass resume action or follows its own acceptEdits change", async () => {
     for (const immediate of [false, true]) {

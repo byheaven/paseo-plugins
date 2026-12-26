@@ -504,3 +504,77 @@ describe("ErrorRetryCoordinator on completed turns", () => {
     }
   });
 });
+
+test.each([
+  ["cancelled", "git push", null],
+  ["failed", "git push", { type: "assistant_message", text: "  " }],
+  ["running", "git push", { type: "user_message", text: "/compact" }],
+  ["running", "git -C repo -c key=value push", null],
+] as const)("keeps unresolved %s tool risk through %j and %j", (status, command, extra) => {
+  const rows = [
+    { turnId: "stop", item: { type: "user_message", text: "work" } },
+    { turnId: "stop", item: { type: "tool_call", name: "shell", status, detail: { command } } },
+    ...(extra ? [{ item: extra }] : []),
+  ];
+  expect(detectUnsettledHighRiskTool(rows, "stop").blocked).toBe(true);
+});
+
+test.each([
+  "Done.\n\n⚠ Cannot run e2e tests...",
+  "Build succeeded.\n\n⚠ Could not download optional font due to network error.",
+])("does not treat a closing caveat as a provider diagnostic: %s", text => {
+  expect(classify(text)).toMatchObject({ ignore: true });
+});
+
+test("retries failed persistence without repeating a delivered push", async () => {
+  const pushes: string[] = [];
+  const reporter = createFailureReporter({ notifications: {
+    send: async ({ body }: { body: string }) => { pushes.push(body); },
+  } } as never);
+  let stored: Record<string, unknown> | undefined;
+  let down = true;
+  const paseo = { agents: { ref: () => ({
+    refresh: async () => ({ agent: { id: "worker", parentAgentId: null } }),
+    async setMetadata(patch: Record<string, unknown>) {
+      if (down) throw new Error("offline");
+      stored = patch;
+    },
+  }) } } as never;
+  const notify = (turn: string) => reporter.reportFailure({ id: "worker" }, turn, "interrupted", paseo, { notifyDirectly: true });
+  try {
+    expect(await notify("one")).toBe(false);
+    expect(await notify("one")).toBe(false);
+    down = false;
+    expect(await notify("one")).toBe(true);
+    expect(stored?.[LAST_ERROR_METADATA_KEY]).toMatchObject({ notifiedDirectly: true });
+    expect(await notify("two")).toBe(true);
+    expect(pushes).toHaveLength(2);
+  } finally { reporter.dispose?.(); }
+});
+
+test("a delayed earlier failure cannot overwrite a later one", async () => {
+  const reporter = createFailureReporter({} as never);
+  let latest: unknown;
+  const slow = Promise.withResolvers<void>();
+  const writing = Promise.withResolvers<void>();
+  const paseo = { agents: { ref: () => ({
+    refresh: async () => ({ agent: { id: "worker", parentAgentId: null } }),
+    async setMetadata(patch: Record<string, { turnId: string }>) {
+      const error = patch[LAST_ERROR_METADATA_KEY];
+      if (error.turnId === "one") {
+        writing.resolve();
+        await slow.promise;
+      }
+      latest = error;
+    },
+  }) } } as never;
+  const report = (turn: string) => reporter.reportFailure({ id: "worker" }, turn, turn, paseo);
+  const first = report("one");
+  await writing.promise;
+  const last = report("two");
+  await Bun.sleep(0);
+  slow.resolve();
+  await Promise.all([first, last]);
+  expect(latest).toMatchObject({ turnId: "two" });
+  reporter.dispose?.();
+});

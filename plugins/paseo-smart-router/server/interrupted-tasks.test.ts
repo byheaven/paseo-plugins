@@ -4,13 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { FailureReporter } from "./failure-reporter";
+import { SmartRouterUsageCache } from "./usage-cache";
 import { InterruptedTasksCoordinator } from "./interrupted-tasks";
 import { checkAgentEligibility } from "../shared/auto-resume";
-import { ERROR_RETRY_METADATA_KEY, errorRetrySummarySchema } from "../shared/error-retry";
+import { hasPendingUserInput, ERROR_RETRY_METADATA_KEY, errorRetrySummarySchema } from "../shared/error-retry";
 import {
   DISMISSED_CARD_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   INTERRUPTED_TASK_RECOVERY_METADATA_KEY,
+  readInterruptedTaskRecoveryChain,
   PENDING_CARD_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
   PENDING_CARDS_SYNC_METADATA_KEY,
@@ -86,6 +88,7 @@ function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: u
   let reportSucceeds = true;
   let sendThrows: Error | null = null;
   let timeline = [...timelineEntries];
+  let timelineUnavailable = false;
 
   const reporter: FailureReporter = {
     async reportFailure(agent, _turnId, message, _paseo, options) {
@@ -126,7 +129,8 @@ function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: u
           },
           timeline: {
             async refetch() {
-              return { entries: timeline };
+              if (timelineUnavailable) throw new Error("timeline offline");
+              return { entries: structuredClone(timeline) };
             },
           },
         };
@@ -152,6 +156,8 @@ function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: u
     reported,
     reporter,
     paseo,
+    replaceTimeline(entries: unknown[]) { timeline = entries; },
+    failTimeline() { timelineUnavailable = true; },
     setReportSucceeds(v: boolean) {
       reportSucceeds = v;
     },
@@ -507,5 +513,89 @@ describe("InterruptedTasksCoordinator (H1-H5, M4-M5)", () => {
     expect(hFail.reported.length).toBe(1);
     const remaining = await readdir(dir);
     expect(remaining).toContain("3-retain.json");
+  });
+});
+
+describe("interrupted recovery boundaries", () => {
+  const start = Date.parse("2026-12-25T15:00:00Z");
+  const user = (messageId: string, offset: number, text = "work") => ({
+    turnId: "turn-" + offset, timestamp: new Date(start + offset).toISOString(),
+    item: { type: "user_message", text, messageId },
+  });
+  async function scan(h: ReturnType<typeof makeHarness>, eventId: string, offset: number,
+    deps: Partial<ConstructorParameters<typeof InterruptedTasksCoordinator>[1]> = {}) {
+    const dir = await makeTempDir("interrupt-");
+    const coord = new InterruptedTasksCoordinator(h.reporter, {
+      dir, settleDelayMs: 0, nowMs: () => start + offset + 1000,
+      diskFreeBytes: async () => 50 * 1024 ** 3, getConfig: () => DEFAULT_SMART_ROUTER_CONFIG,
+      isSettingsUsable: () => true, ...deps,
+    });
+    await writeBreadcrumb(dir, "one.json", {
+      version: 1, eventId, agentId: h.state.id, sessionId: h.state.persistence!.sessionId,
+      reason: "session_close", occurredAt: new Date(start + offset).toISOString(),
+      commands: [{ toolCallId: "call", label: "bun", highRisk: false, missingCommand: false, startedAt: 1 }],
+    });
+    await coord.scan(h.paseo);
+  }
+
+  test.each(["long user", "long event", "compact"])("one wake across reload and %s", async kind => {
+    const h = makeHarness({}, [user(kind === "long user" ? "u".repeat(134) : "user", -1000)]);
+    await scan(h, kind === "long event" ? "e".repeat(96) : "one", 0);
+    const first = readInterruptedTaskRecoveryChain(h.state.metadata);
+    h.state.status = "idle";
+    h.state.activeTurn = false;
+    if (kind === "compact") h.replaceTimeline([user("paseo-idle-compact:auto", 2000, "/compact")]);
+    await scan(h, "two", 3000);
+    expect([h.sent.length, h.reported.length]).toEqual([1, 1]);
+    expect(first).toMatchObject({ status: "sent", attempts: 1, messageId: h.sent[0].options?.messageId });
+  });
+
+  test.each(["metered", "unauthenticated", "unavailable", "subscription"])(
+    "cold recovery reads %s slot policy", async kind => {
+      const h = makeHarness({ provider: "codex", model: "basic" }, [user("start", -1000)]);
+      const dir = await makeTempDir("cold-");
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"), homeOverride: dir,
+        readProviderMetaResult: async () => ({
+          readError: kind === "unavailable",
+          meta: kind === "unavailable" ? [] : [{
+            id: "codex", baseFamily: "codex", enabled: true,
+            authStatus: kind === "unauthenticated" ? kind : "authenticated",
+            billingMode: kind === "metered" ? kind : "subscription", hasApiKeyEnv: kind === "metered",
+          }],
+        }),
+      });
+      try {
+        await scan(h, "cold", 0, { usageCache: cache });
+        expect([h.sent.length, h.reported.length]).toEqual(kind === "subscription" ? [1, 0] : [0, 1]);
+      } finally { cache.dispose(); }
+    },
+  );
+
+  test.each(["takeover", "offline", "late outage"])("refuses to wake on %s", async kind => {
+    const h = makeHarness({}, [user("smart-router:auto-resume:one", -1000)]);
+    if (kind === "offline") h.failTimeline();
+    await scan(h, "race", 0, {
+      diskFreeBytes: async () => {
+        if (kind === "takeover") {
+          const incoming = user("manual", 500);
+          h.replaceTimeline([incoming]);
+          h.state.lastUserMessageAt = incoming.timestamp;
+        } else h.failTimeline();
+        return 50 * 1024 ** 3;
+      },
+    });
+    expect(h.sent).toHaveLength(0);
+    if (kind === "takeover") expect(h.reported).toHaveLength(0);
+  });
+
+  test("reconciled empty question lists supersede stale mirrors in both recovery paths", () => {
+    const legacy = { [PENDING_CARD_METADATA_KEY]: { cardId: "old", status: "pending" } };
+    const decisions = (metadata: Record<string, unknown>) => {
+      const agent = { provider: "codex", metadata };
+      return [hasPendingUserInput(agent), !checkAgentEligibility({ agent, workspaceBackground: false }).eligible];
+    };
+    expect(decisions(legacy)).toEqual([true, true]);
+    expect(decisions({ ...legacy, [PENDING_CARDS_METADATA_KEY]: [] })).toEqual([false, false]);
   });
 });

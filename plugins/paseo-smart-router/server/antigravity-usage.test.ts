@@ -1211,3 +1211,23 @@ test("a real reset expires cached evidence for just that pool at the boundary", 
       .toBe("missing");
   } finally { await close(); }
 });
+
+test.each(["sibling", "missing model"])("strict direct pool selection: %s", async kind => {
+  const { home, providers, save, cache, host, paseoHome, close } = await setup();
+  try {
+    providers[isolated].command.splice(1, 0, "--settings", '{"useG1Credits":false}');
+    if (kind === "sibling") providers[official].command = ["agy", "acp"];
+    await save();
+    await cache.refreshUsage(host, manual);
+    const launch = handleAgentCreateBefore({ request: {
+      config: { provider: official, cwd: home, ...(kind === "sibling" ? { model: "gemini-4-neon" } : {}) },
+      metadata: { "smart-router.noCreditsBurn": true }, workspaceId: "ws",
+    } }, {
+      paseo: host, usageCache: cache, getConfig: () => settings, now: () => now,
+      decisionLog: new DecisionLogStore(join(home, "log.json")),
+      checkAntigravityNoCredits: id => hasAntigravityNoCreditsLaunch(id, paseoHome),
+    });
+    if (kind === "missing model") await expect(launch).rejects.toThrow(/模型|model/);
+    else expect((await launch)?.config?.provider).toBe(isolated);
+  } finally { await close(); }
+});

@@ -1,3 +1,4 @@
+import { hasExceededRecoverySwitchBudget, listRecentRecoverySwitches } from "./recovery-switches";
 import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -137,7 +138,8 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
     },
   });
 
-  test("a limited peer engine can select a cold official subscription in the same route", async () => {
+  test.each([0, 5])("one in-route failover spends one switch with clock step %d", async step => {
+    let clock = NOW;
     const dir = await mkdtemp(join(tmpdir(), "smart-router-cold-"));
     const route = config.routes[0]!;
     const origin = route.candidates[1]!;
@@ -154,7 +156,7 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       id, label: id, usedPct, remainingPct: 100 - usedPct, resetsAt: new Date(NOW + 2 * HOUR).toISOString(),
     });
     const coord = new AutoResumeCoordinator(reporter, {
-      indexPath: join(dir, "index.json"), legacyIndexPath: join(dir, "legacy.json"), now: () => NOW,
+      indexPath: join(dir, "index.json"), legacyIndexPath: join(dir, "legacy.json"), now: () => clock += step,
       getConfig: () => ({ ...config, routes: [{ ...route, candidates: [
         origin, { ...route.candidates[0]!, provider: "antigravity" },
       ] }] }),
@@ -180,6 +182,8 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
         outcome: { kind: "failed", error: { message: "You have reached your 5-hour usage limit", code: "rate_limit_exceeded" } },
       }, paseo as never);
       expect(switched).toEqual(["antigravity"]);
+      expect(listRecentRecoverySwitches(agent.metadata, clock)).toHaveLength(1);
+      expect(hasExceededRecoverySwitchBudget(agent.metadata, clock)).toBe(false);
     } finally {
       coord.dispose();
       await rm(dir, { recursive: true, force: true });

@@ -981,3 +981,59 @@ test("run_command hook injects default NotificationTimeoutSeconds independently 
     expect(run(baseArgs, "agent").stdout).toBe("");
   } finally { hooks.dispose(); }
 });
+
+describe("scheduled dispatcher process", () => {
+  async function invoke(input: string, root?: string) {
+    const home = root ?? await makeTempDir("dispatch-");
+    const { dispatchToolHook } = await import("./scheduled-dispatch");
+    const dir = join(home, "plugin-data", "paseo-smart-router", "dispatch");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "active.enabled"), "");
+    const result = spawnSync("/bin/sh", ["-c", dispatchToolHook("dispatch").hooks[0].command], {
+      input, encoding: "utf8", timeout: 5000,
+      env: { PATH: process.env.PATH, PASEO_HOME: home, PASEO_AGENT_ID: "test", SMART_ROUTER_DISPATCH_AGENT: "test" },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe("");
+    return result.stdout ? JSON.parse(result.stdout).decision : "allow";
+  }
+
+  test.each([
+    'GIT_AUTHOR_NAME="Sample Author" git commit -m fix',
+    "env -i git push",
+    'git "push" origin main',
+    "timeout 60 gh run watch 23",
+  ])("denies delivery under %s", async CommandLine => {
+    expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toBe("deny");
+  });
+
+  test("refuses malformed hook input without crashing", async () => {
+    expect(await invoke("{")).toBe("deny");
+  });
+
+  test.each(["", "/file.ts"])("checks dangling symlink targets before creating %s", async suffix => {
+    const home = await makeTempDir("dispatch-");
+    await mkdir(join(home, "repo", ".git"), { recursive: true });
+    await symlink("repo/uncreated", join(home, "link"));
+    const toolCall = { name: "write_file", args: { Path: "link" + suffix } };
+    expect(await invoke(JSON.stringify({ cwd: home, toolCall }), home)).toBe("deny");
+  });
+});
+
+test("timeout protection repairs overwritten hooks with schedule enforcement off", async () => {
+  const home = await makeTempDir("timeout-");
+  const paseoHome = join(home, ".paseo");
+  const hooksPath = join(home, ".gemini/config/hooks.json");
+  await mkdir(join(home, ".gemini/config"), { recursive: true });
+  await mkdir(paseoHome);
+  await writeFile(join(paseoHome, "config.json"), "{}");
+  const manager = new AgyScheduleHookManager({ homeOverride: home, paseoHome, platform: "darwin" });
+  try {
+    await manager.sync({ enabled: false });
+    await writeFile(hooksPath, "{}");
+    await manager.ensureSynced();
+    const hooks = JSON.parse(await readFile(hooksPath, "utf8"))[AGY_SCHEDULE_HOOK_KEY];
+    expect(hooks?.PreToolUse).toContainEqual(expect.objectContaining({ matcher: "^run_command$" }));
+    expect(await stat(manager.getMarkerPath()).catch(() => null)).toBeNull();
+  } finally { manager.dispose(); }
+});

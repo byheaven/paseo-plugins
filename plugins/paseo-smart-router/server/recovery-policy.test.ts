@@ -1616,6 +1616,74 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
     };
   }
 
+  test("missing source mode requires an explicit mode", async () => {
+    const h = createHarness({ agent: { provider: "pi", currentModeId: null } });
+    const switches: ProviderSwitchParams[] = [];
+    const change = (modeId?: string) => executeAuthorizedLocalSwitch({
+      agentId: h.agent.id, provider: "claude", model: "claude-opus-5-6", prompt: "resume", modeId,
+    }, h.paseo as never, {
+      getConfig: () => parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: false } }),
+      switchProvider: async p => { switches.push(p); },
+    });
+    await expect(change()).rejects.toThrow(/modeId/);
+    await change("default");
+    expect(switches.map(p => p.modeId)).toEqual(["default"]);
+  });
+
+  test("skipped remote handoff preserves the actual result", async () => {
+    const h = createHarness({});
+    const text = "The quota handoff has ended.";
+    const tool = createSwitchAgentProviderTool({
+      executeRemoteSwitch: async () => ({ ok: false, skipped: true, text }),
+    });
+    const result = await tool.execute({
+      agentId: h.agent.id, serverId: "peer", expectedJobId: "ended",
+      provider: "claude", model: "claude-opus-5-6", prompt: "resume",
+    }, { paseo: h.paseo } as never);
+    expect(result.structuredContent).toMatchObject({ ok: false, skipped: true, serverId: "peer" });
+    expect(result.text).toBe(text);
+  });
+
+  test("delegated switch keeps prior provider restriction after a policy stop", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "handoff-"));
+    const target = { provider: "codex", model: "gpt-6.3-astra" };
+    const source = { provider: "claude", model: "claude-opus-5-6" };
+    const h = createHarness({ agent: {
+      ...source, lastUserMessageAt: new Date(NOW - 6 * MIN).toISOString(),
+      metadata: {
+        ...makeDelegatedMeta(source),
+        "smart-router.cyberPolicyFailover": {
+          at: new Date(NOW - HOUR).toISOString(), turnId: "prior", count: 1,
+          fromProvider: target.provider, fromModel: target.model, toProvider: source.provider, toModel: source.model,
+        },
+      },
+    } });
+    const config = parseSmartRouterConfig({ routes: [{
+      id: "feature", name: "Feature", candidates: [{ ...target, tier: "primary" }, { ...source, tier: "secondary" }],
+    }] });
+    const usageCache = new SmartRouterUsageCache({
+      now: () => NOW, statePath: join(dir, "state.json"), homeOverride: dir,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [makeMeta({ id: "codex" }), makeMeta({ id: "claude" })] }),
+      probeUsage: async () => [makeReport("codex", [
+        { id: "five_hour", label: "5h", usedPct: 10, resetsAt: new Date(NOW + HOUR).toISOString() },
+        { id: "weekly", label: "Weekly", usedPct: 10, resetsAt: new Date(NOW + 80 * HOUR).toISOString() },
+      ])],
+    });
+    try {
+      const switches: ProviderSwitchParams[] = [];
+      await expect(executeAuthorizedLocalSwitch({
+        agentId: h.agent.id, ...target, expectedJobId: "job-1", modeId: "full-access", prompt: "resume",
+      }, h.paseo as never, {
+        now: () => NOW, usageCache, getConfig: () => config, switchProvider: async p => { switches.push(p); },
+      })).rejects.toThrow(/OpenAI/);
+      expect(switches).toHaveLength(0);
+    } finally {
+      usageCache.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("F1: cross-host quota delegation delegates authorization to target host RPC and fails closed if missing", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-f1-remote-"));
     try {
@@ -2410,7 +2478,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
     }
   });
 
-  test("F8: CyberPolicyFailover keeps route-bound sessions inside own enabled candidates (never pulls disabled/other-route Claude)", async () => {
+  test.each([undefined, "off", { optOut: true }])("route membership survives direct opt-out marker %j", async marker => {
     const dir = await mkdtemp(join(tmpdir(), "sr-f8-cyber-"));
     try {
       const cfg = parseSmartRouterConfig({
@@ -2436,6 +2504,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
           model: "gpt-6.3-astra",
           currentModeId: "full-access",
           metadata: {
+            "smart-router.directReroute": marker,
             [SMART_ROUTER_ROUTE_METADATA_KEY]: {
               routeId: "codex-only",
               routeName: "Codex Only",

@@ -7,6 +7,7 @@ import {
   AUTO_RESUME_METADATA_KEY,
   CODEX_CREDITS_TIER_PROVIDER_KEY,
   DISMISSED_RETRY_METADATA_KEY,
+  DISMISSED_STOP_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   ERROR_RETRY_METADATA_KEY,
   HANDLED_DISCONNECT_AT_METADATA_KEY,
@@ -193,6 +194,7 @@ async function setup(options: {
     paseo,
     sends,
     sentTiers,
+    handle,
     addRisk,
     reports: () => reports,
     lists: () => lists,
@@ -514,3 +516,38 @@ describe("provider reload recovery", () => {
     }
   });
 });
+
+for (const path of ["resume", "retry"] as const) {
+  test.each(["cancel", "takeover"])("%s during " + path + " tier adjustment fences dispatch", async change => {
+    const f = await setup({ codexUsage: 100 });
+    await f.retry.onTurnAfter(f.event, f.paseo);
+    const job = f.retry.snapshot().entries[0]!.state;
+    const id = { agentId: f.agent.id, jobId: job.jobId };
+    if (path === "resume") {
+      await f.retry.cancel(id, f.paseo);
+      f.metadata[AUTO_RESUME_METADATA_KEY] = {
+        ...job, dueAt: at(-1), windowId: null, windowLabel: null, resetAt: null, verifyChecks: 0,
+      };
+    }
+    const adjusting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const apply = f.handle.setOptions;
+    f.handle.setOptions = async patch => {
+      adjusting.resolve();
+      await release.promise;
+      await apply(patch);
+    };
+    const run = path === "resume" ? f.resume.recover(f.paseo) : f.retry.triggerNow(id, f.paseo);
+    await Promise.race([adjusting.promise, run.then(() => { throw new Error("tier adjustment was skipped"); })]);
+    const canceled = change === "cancel" ? f[path].cancel(id, f.paseo) : null;
+    if (!canceled) f.agent.lastUserMessageAt = at(1);
+    await Bun.sleep(0);
+    release.resolve();
+    await run;
+    expect(f.sends).toEqual([]);
+    if (canceled) {
+      expect(await canceled).toEqual({ canceled: true });
+      expect(f.metadata[path === "resume" ? DISMISSED_STOP_METADATA_KEY : DISMISSED_RETRY_METADATA_KEY]).toBeDefined();
+    }
+  });
+}
